@@ -3375,6 +3375,15 @@ func (p *Provider) ignoreProviderOccupancy(state State, slotsFree int, thermal b
 		if slotsFree < p.SlotsFree {
 			p.SlotsFree = slotsFree
 		}
+	} else if p.capacitySafetyHold && state == StateReady && slotsFree > 0 {
+		// A clean ready/free report clears a thermal hold (SPEC-002 v1.6.2)
+		// even while other chats are forwarded. The hold zeroed the count and
+		// restores skipped it, so the coordinator count is no fresher than
+		// this report: take the report, and clampFreeToForwarded keeps it
+		// within slots_total minus the chats still forwarded. Waiting for the
+		// in-flight set to drain left free seats unroutable (#2530 5.1).
+		p.capacitySafetyHold = false
+		p.SlotsFree = slotsFree
 	}
 	return p.forwardedInFlight > 0 || p.awaitingReadyOccupancy || p.capacitySafetyHold
 }

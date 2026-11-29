@@ -189,9 +189,48 @@ func TestQueueFullHoldClearsOnReadyFreeReportWhileChatsInFlight(t *testing.T) {
 	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateBusy, Reason: "thermal_throttled", SlotsFree: &thermalFree})
 	registry.ConsumeForwardedSlot("p1", "s1")
 	registry.MarkForwardedSlotFull("p1", "s1", true)
-	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateReady, SlotsFree: &free})
+	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateBusy, SlotsFree: &busy})
 	if got, _ := registry.Resolve("p1", "s1"); got.RoutingEligible() {
-		t.Fatal("ready report with chats in flight cleared a thermal hold")
+		t.Fatal("busy report with chats in flight cleared a thermal hold")
+	}
+	// #2530 5.1: a clean ready/free report clears the thermal hold while
+	// chats are still forwarded, capped at slots_total minus those chats.
+	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateReady, SlotsFree: &free})
+	got, _ = registry.Resolve("p1", "s1")
+	inFlight := registry.ForwardedInFlight("p1", "s1")
+	want := min(free, got.SlotsTotal-inFlight)
+	if inFlight == 0 || !got.RoutingEligible() || got.SlotsFree != want {
+		t.Fatalf("ready/free report under thermal hold with %d in flight: routing=%v slots_free=%d, want true/%d", inFlight, got.RoutingEligible(), got.SlotsFree, want)
+	}
+}
+
+func TestThermalHoldClearsOnReadyFreeHeartbeatWhileChatsInFlight(t *testing.T) {
+	// #2530 5.1: with a chat still decoding, a thermal hold must not strand
+	// the free seats the Mac reports once it is cool.
+	registry := registerWithForwarded(t, 4, 2)
+	hb := func(status State, free int, thermal bool) {
+		update := HeartbeatUpdate{
+			Status: status, ModelID: "model-a", MaxContextTokens: 8192, MaxConcurrency: 4,
+			SlotsFree: free, SlotsTotal: 4, At: time.Now().UTC(),
+		}
+		if thermal {
+			update.SafetyTelemetry = &ProviderSafetyTelemetry{ThermallyThrottled: true}
+		}
+		registry.ApplyHeartbeat("p1", "s1", update)
+	}
+	hb(StateBusy, 0, true)
+	registry.RestoreForwardedSlot("p1", "s1")
+	if got, _ := registry.Resolve("p1", "s1"); got.RoutingEligible() || got.SlotsFree != 0 {
+		t.Fatalf("thermal hold reopened by restore: routing=%v slots_free=%d", got.RoutingEligible(), got.SlotsFree)
+	}
+	hb(StateReady, 4, false)
+	got, _ := registry.Resolve("p1", "s1")
+	if !got.RoutingEligible() || got.SlotsFree != 3 {
+		t.Fatalf("ready/free heartbeat with 1 in flight: routing=%v slots_free=%d, want true/3", got.RoutingEligible(), got.SlotsFree)
+	}
+	hb(StateBusy, 0, true)
+	if got, _ := registry.Resolve("p1", "s1"); got.RoutingEligible() || got.SlotsFree != 0 {
+		t.Fatalf("second thermal heartbeat did not close capacity: routing=%v slots_free=%d", got.RoutingEligible(), got.SlotsFree)
 	}
 }
 
