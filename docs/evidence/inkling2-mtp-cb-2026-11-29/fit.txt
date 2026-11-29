@@ -1,0 +1,3 @@
+source=memguard 30s samples, Studio M3 Ultra 256 GB, run 20261129T100134Z, samples=45
+min_free_pct=90
+max_provider_rss_kb=16094448

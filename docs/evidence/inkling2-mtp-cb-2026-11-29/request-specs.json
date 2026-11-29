@@ -1,0 +1,62 @@
+{
+  "main/spec-c1.json": [
+    {
+      "max_tokens": 256,
+      "name": "c1",
+      "prompt": "Explain in five sentences how a lighthouse lens concentrates light."
+    }
+  ],
+  "main/spec-c2a.json": [
+    {
+      "max_tokens": 256,
+      "name": "c2a_0",
+      "prompt": "List six practical tips for keeping sourdough starter healthy."
+    },
+    {
+      "max_tokens": 256,
+      "name": "c2a_1",
+      "prompt": "Write a short Python function that merges two sorted lists, then explain it."
+    }
+  ],
+  "main/spec-c2b.json": [
+    {
+      "max_tokens": 256,
+      "name": "c2b_0",
+      "prompt": "Describe the water cycle for a ten-year-old."
+    },
+    {
+      "max_tokens": 256,
+      "name": "c2b_1",
+      "prompt": "Compare TCP and UDP in a short table."
+    },
+    {
+      "max_tokens": 256,
+      "name": "c2b_2",
+      "prompt": "Give a three-day itinerary for Lisbon on a budget."
+    },
+    {
+      "max_tokens": 256,
+      "name": "c2b_3",
+      "prompt": "Prove that the square root of two is irrational."
+    }
+  ],
+  "p32/spec-p32.json": [
+    {
+      "long_words": 20000,
+      "max_tokens": 2048,
+      "name": "p_long"
+    },
+    {
+      "long_words": 13000,
+      "max_tokens": null,
+      "name": "p_open"
+    }
+  ],
+  "swap/spec-c3.json": [
+    {
+      "max_tokens": 256,
+      "name": "c3",
+      "prompt": "Explain in five sentences how a lighthouse lens concentrates light."
+    }
+  ]
+}

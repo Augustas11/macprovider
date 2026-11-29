@@ -1,0 +1,8 @@
+event=native_mtp_self_check_point point=challenge result=passed speedup=1.422 prompt_tokens=6 output_tokens=32 native_s=0.506 ordinary_s=0.720 min_speedup=1.03
+event=native_mtp_self_check_point point=ctx200_out128 result=passed speedup=1.214 prompt_tokens=205 output_tokens=128 native_s=2.452 ordinary_s=2.977 min_speedup=1.03
+event=native_mtp_self_check_point point=ctx4000_out256 result=no_net_gain speedup=0.946 prompt_tokens=4146 output_tokens=256 native_s=10.559 ordinary_s=9.991 min_speedup=1.03
+event=native_mtp_self_check route=serial result=no_net_gain speedup=0.95 tokens=32 point=ctx4000_out256 points=3
+event=native_mtp_self_check route=serial result=passed_prompt_ceiling max_prompt_tokens=205 failing_point=ctx4000_out256
+event=native_mtp_self_check_record challenge_id=native-mtp-selftest-inkling2-mini-0001 record={"expected_committed_state_sha256":"125a7ea8e905477ded1552cc643eb2cfca3afe647504e60dc7ad1f2f8a4f590d","expected_counters":{"accepted":21,"bonus":9,"committed":32,"rejected":33},"expected_terminal_reason":"length","expected_token_ids":[6864,315,220,6864,315,220,6864,315,220,6864,315,220,6864,315,220,6864,315,220,6864,315,220,6864,315,220,6864,315,220,6864,315,220,6864,315]}
+event=cb_self_check action=measured slots=2 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=47.6 serial_tps=38.9 gain=1.22
+event=cb_self_check action=applied source=measured reason=granted slots=2 verified_k=2 model_sha256=75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34
