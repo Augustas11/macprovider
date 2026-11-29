@@ -5725,14 +5725,24 @@ final class CoordinatorClientTests: XCTestCase {
             modelLoaded: true,
             capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
         )
+        // The socket ends once the client has sent a heartbeat (or after a
+        // generous bound), not after a fixed wall-clock window, so a loaded
+        // runner cannot end it before the first keepalive tick.
+        let receives = KeepaliveReceiveCounter()
         let socket = FakeProviderWebSocketTask(
-            receiveResults: [
-                .success(.string("""
-                {"type":"hello_ack","assigned_id":"session-1","heartbeat_interval_s":1,"tier":"pinned","compatibility_policy":"unconfigured"}
-                """)),
-                .failure(CancellationError()),
-            ],
-            receiveDelayNanoseconds: 1_200_000_000
+            receiveResults: [],
+            receiveOverride: { socket in
+                if await receives.next() == 1 {
+                    return .string("""
+                    {"type":"hello_ack","assigned_id":"session-1","heartbeat_interval_s":1,"tier":"pinned","compatibility_policy":"unconfigured"}
+                    """)
+                }
+                let deadline = Date().addingTimeInterval(30)
+                while Date() < deadline, !socket.sentFrames().contains(where: { $0["type"] as? String == "heartbeat" }) {
+                    try await Task.sleep(nanoseconds: 10_000_000)
+                }
+                throw CancellationError()
+            }
         )
         let runtime = try await ModelRuntime(modelID: nil)
         let client = try XCTUnwrap(CoordinatorClient(
@@ -5753,7 +5763,7 @@ final class CoordinatorClientTests: XCTestCase {
         }
 
         // A heartbeat text frame is emitted on the keepalive tick (interval 1s,
-        // tick capped at <= interval, fires inside the 1.2s receive window)...
+        // tick capped at <= interval)...
         XCTAssertTrue(socket.sentFrames().contains { $0["type"] as? String == "heartbeat" })
         // ...and no WebSocket control ping is ever sent.
         XCTAssertEqual(socket.pingCountSnapshot(), 0)
@@ -13555,6 +13565,14 @@ private final class FakeProviderWebSocketFactory: @unchecked Sendable {
 
     func requestsSnapshot() -> [URLRequest] {
         queue.sync { requests }
+    }
+}
+
+private actor KeepaliveReceiveCounter {
+    private var count = 0
+    func next() -> Int {
+        count += 1
+        return count
     }
 }
 
