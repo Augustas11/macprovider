@@ -142,6 +142,19 @@ var exactModelKeyAliases = map[string]string{
 	// The bare Sage S2.1 Flash name bills as its catalog key (#2466); the
 	// served Hygaard id lowercases to the key itself.
 	"sage-s2.1-flash-oq4e-mtp": "hygaard/sage-s2.1-flash-oq4e-mtp",
+	// Gemma 4 26B's published catalog key is google-gemma-4-26b-a4b-it, while
+	// its served mlx-community artifact and the google/ slug normalize to the
+	// bare name (#2530 5.2). The bare name bills as the catalog key; both rate
+	// rows carry the same prices.
+	"gemma-4-26b-a4b-it": "google-gemma-4-26b-a4b-it",
+}
+
+// ExactModelKeyAlias returns the catalog key an exact alias names. The signed
+// rate card may carry the alias's own row for normalizers that lack the alias
+// table; parity accepts it only at its target's rates (#2530 5.2).
+func ExactModelKeyAlias(key string) (string, bool) {
+	target, ok := exactModelKeyAliases[key]
+	return target, ok
 }
 
 func normalizeServedAlias(namespace, key string) string {

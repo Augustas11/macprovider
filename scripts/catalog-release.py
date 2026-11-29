@@ -639,6 +639,7 @@ EXACT_MODEL_KEY_ALIASES = {
     "inkling-2-mini-uncensored": "openuncensored/inkling-2-mini-uncensored",
     "daisyrose-27b": "radixark/daisyrose-27b",
     "sage-s2.1-flash-oq4e-mtp": "hygaard/sage-s2.1-flash-oq4e-mtp",
+    "gemma-4-26b-a4b-it": "google-gemma-4-26b-a4b-it",
 }
 
 
@@ -1173,7 +1174,7 @@ def validate_rate_card(data: bytes) -> dict:
             # validator so `verify-directory` and the parity gate enforce it on
             # bytes they did not generate: billing resolves exact spelling first.
             normalized = normalize_model_key(key)
-            if normalized != key:
+            if normalized != key and not superseded_alias_row(key, row, rows):
                 fail(
                     f"rate-card row {key}: must be the SPEC-005 normalized model key "
                     f"({normalized!r}); billing resolves exact spelling first"
@@ -1208,6 +1209,16 @@ def validate_rate_card(data: bytes) -> dict:
     if value["version"] != expected_version:
         fail(f"rate-card: version must equal projection hash {expected_version}")
     return value
+
+
+def superseded_alias_row(key: str, row: object, rows: dict) -> bool:
+    """True for a row an exact alias folds onto its target row at identical
+    rates (#2530 5.2: `gemma-4-26b-a4b-it`). The card keeps that row for
+    normalizers without the alias table (shipped CLIs, older coordinators), and
+    every spelling prices the same. Only a declared exact alias qualifies, never
+    an arbitrary spelling."""
+    target = EXACT_MODEL_KEY_ALIASES.get(key)
+    return target is not None and target in rows and rows[target] == row
 
 
 def _credit_row(value: object, label: str) -> dict:
@@ -1273,7 +1284,7 @@ def validate_rate_card_source(data: bytes, label: str = "rate-card-source") -> d
             # its equivalents. Requiring every key to be its own normalization
             # also makes two rows colliding under normalization unrepresentable.
             normalized = normalize_model_key(key)
-            if normalized != key:
+            if normalized != key and not superseded_alias_row(key, row, rows):
                 fail(
                     f"{label} row {key}: must be the SPEC-005 normalized model key "
                     f"({normalized!r}); billing resolves exact spelling first"

@@ -173,9 +173,13 @@ func runtimeParityEntry(prompt, cacheHit, completion int64) config.RateCardEntry
 
 func runtimeParityFeeds(t *testing.T, rewards config.RewardsConfig, usd float64) AutotuneFeeds {
 	t.Helper()
+	return runtimeParityFeedsFromRows(t, buildRecommendationRateCardRows(rewards), usd)
+}
+
+func runtimeParityFeedsFromRows(t *testing.T, rows map[string]recommendationRateCardRow, usd float64) AutotuneFeeds {
+	t.Helper()
 	providerShareBPS := int64(9000)
 	globalMultiplierPPM := int64(1000000)
-	rows := buildRecommendationRateCardRows(rewards)
 	feed := struct {
 		Version              string                               `json:"version"`
 		PolicyVersion        string                               `json:"policy_version"`
@@ -197,4 +201,39 @@ func runtimeParityFeeds(t *testing.T, rewards config.RewardsConfig, usd float64)
 		t.Fatalf("test feed invalid: %v\n%s", err, raw)
 	}
 	return AutotuneFeeds{RateCardJSON: raw, RateCardSig: []byte("test-signature")}
+}
+
+// #2530 5.2: gemma-4-26b-a4b-it is an exact alias of google-gemma-4-26b-a4b-it,
+// and the signed rate card keeps both rows at the same rates for normalizers
+// without the alias table. Parity accepts the alias row at the target's rates,
+// with or without a settlement row of its own, and only then.
+func TestRuntimeRateCardParityAcceptsSupersededExactAliasRow(t *testing.T) {
+	rewards := runtimeParityRewards(map[string]config.RateCardEntry{
+		"default":                   runtimeParityEntry(100, 100, 200),
+		"google-gemma-4-26b-a4b-it": runtimeParityEntry(60000, 15000, 240000),
+		"gemma-4-26b-a4b-it":        runtimeParityEntry(60000, 15000, 240000),
+	})
+	rows := buildRecommendationRateCardRows(rewards)
+	rows["gemma-4-26b-a4b-it"] = rows["google-gemma-4-26b-a4b-it"]
+	if err := ValidateRuntimeRateCardParity(runtimeParityFeedsFromRows(t, rows, 1.0), rewards, 1.0); err != nil {
+		t.Fatalf("alias row at target rates: %v", err)
+	}
+	targetOnly := runtimeParityRewards(map[string]config.RateCardEntry{
+		"default":                   runtimeParityEntry(100, 100, 200),
+		"google-gemma-4-26b-a4b-it": runtimeParityEntry(60000, 15000, 240000),
+	})
+	if err := ValidateRuntimeRateCardParity(runtimeParityFeedsFromRows(t, rows, 1.0), targetOnly, 1.0); err != nil {
+		t.Fatalf("alias row at target rates, no settlement row of its own: %v", err)
+	}
+	drift := rows["google-gemma-4-26b-a4b-it"]
+	drift.CompletionRatePerMtok++
+	rows["gemma-4-26b-a4b-it"] = drift
+	if err := ValidateRuntimeRateCardParity(runtimeParityFeedsFromRows(t, rows, 1.0), rewards, 1.0); err == nil || !strings.Contains(err.Error(), "missing signed row") {
+		t.Fatalf("alias row at other rates: err=%v, want missing signed row", err)
+	}
+	other := buildRecommendationRateCardRows(rewards)
+	other["mlx-community/gemma-4-26b-a4b-it-4bit"] = other["google-gemma-4-26b-a4b-it"]
+	if err := ValidateRuntimeRateCardParity(runtimeParityFeedsFromRows(t, other, 1.0), rewards, 1.0); err == nil {
+		t.Fatal("an unnormalized row that is not an exact alias was accepted")
+	}
 }
