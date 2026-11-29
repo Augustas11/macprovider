@@ -15,7 +15,10 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
   gate. Recorded keep: a keep is recorded only when every planned row has a
   benchmark and no probe diagnostic; a keep after a dropped download, the
   run cap, the disk floor, a failed probe or a swap/thermal-flagged probe
-  is retried after 24 hours.
+  is retried after 24 hours. Stagger: the anchor is never later than the
+  one in force when the gate first held the provider in the stagger since
+  its last run (`pending_anchor` in the attempt record), so releases or
+  re-stamps that come faster than the offset cannot starve it.
 - **v0.22.50 (2026-11-27, Related: #2530)** — SPEC-023-R018 items 5 and 9,
   SPEC-023-R009 automatic application, and AC-44: on the continuous-batching
   path, `PagedKVCache` stores every Inkling visit (paged-attention and
@@ -3572,7 +3575,12 @@ use it.
      decision and the recorded keep. The run acts only from
      `anchor + offset`. `anchor` is the newest of the three feeds'
      `generated_at` and the time this binary version was first seen by the
-     gate (persisted in the attempt record). `offset` is the first 8 bytes
+     gate (persisted in the attempt record), but never later than the
+     anchor in force when the gate first held this provider in the stagger
+     since its last run: that anchor is persisted as `pending_anchor` in the
+     attempt record and cleared when a run proceeds, so releases or
+     re-stamps that come faster than the offset cannot hold a provider past
+     it plus 48 hours (v0.22.51). `offset` is the first 8 bytes
      of `SHA-256(diversification_id "\n" inputs_key)` modulo 48 hours. Each
      input release therefore moves the fleet evenly over 48 hours, and the
      order changes with every release. Before its offset the run exits 0
@@ -3754,7 +3762,7 @@ of an attempt on the same catalog and binary; its offsets are stable per
 provider, spread across the 48-hour window and reordered by a new catalog.
 The stagger anchors on the newest feed release or the first sighting of
 a binary, so a rate-card-only or binary-only change also waits for the
-offset; an unwritable attempt record stops the run, and an input set tried
+offset, but a provider already waiting keeps its earlier anchor; an unwritable attempt record stops the run, and an input set tried
 within 24 hours, even after a flip to another set, waits. A held upgrade lock
 or lifecycle lease, a persisted operator pause, or a provider never confirmed
 idle (a status error is not idle) exits 75 without a stop. This run's

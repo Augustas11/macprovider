@@ -1005,6 +1005,49 @@ extension AutotuneModelUpgradeTests {
         XCTAssertEqual(gate(retryAt), .proceed)
     }
 
+    // #2530 item 1.6: daily releases or re-stamps must not hold a provider
+    // whose offset is above 24 h in the stagger for ever.
+    func testDailyReleasesDoNotStarveAProviderWithALongStaggerOffset() {
+        let released = Date(timeIntervalSince1970: 1_800_000_000)
+        let digests = ["candidate_catalog=c", "rate_card=r", "demand_rank=d"]
+        let store = RecordBox(AutotuneModelUpgrade.AttemptRecord(binaryVersion: "1.2.3", binaryFirstSeenAt: released.addingTimeInterval(-86_400)))
+        let inputsKey = AutotuneModelUpgrade.inputsKey(inputDigests: digests, binaryVersion: "1.2.3")
+        let provider = (0..<1_000).map { "provider-\($0)" }.first {
+            let offset = AutotuneModelUpgrade.staggerOffsetSeconds(providerKey: $0, inputsKey: inputsKey)
+            return offset > 30 * 3600 && offset < 47 * 3600
+        }!
+        let offset = AutotuneModelUpgrade.staggerOffsetSeconds(providerKey: provider, inputsKey: inputsKey)
+        func gate(_ now: Date, feedAt: Date) -> AutotuneModelUpgrade.UnattendedGate {
+            AutotuneModelUpgrade.unattendedGate(
+                now: now,
+                feedGeneratedAt: [feedAt],
+                inputDigests: digests,
+                binaryVersion: "1.2.3",
+                providerKey: provider,
+                readRecord: { store.record },
+                writeRecord: { store.record = $0 }
+            )
+        }
+        let firstSeen = released.addingTimeInterval(60)
+        XCTAssertEqual(gate(firstSeen, feedAt: released), .staggered(until: released.addingTimeInterval(offset)))
+        XCTAssertEqual(store.record?.pendingAnchor, released)
+        // A re-stamp a day later keeps the wait it already had.
+        let restamped = released.addingTimeInterval(86_400)
+        XCTAssertEqual(gate(restamped.addingTimeInterval(60), feedAt: restamped), .staggered(until: released.addingTimeInterval(offset)))
+        XCTAssertEqual(store.record?.pendingAnchor, released)
+        XCTAssertEqual(gate(released.addingTimeInterval(offset), feedAt: restamped), .proceed)
+        XCTAssertNil(store.record?.pendingAnchor)
+
+        XCTAssertEqual(
+            AutotuneModelUpgrade.staggerNotBefore(anchor: restamped, pendingAnchor: released, offset: offset),
+            released.addingTimeInterval(offset)
+        )
+        XCTAssertEqual(
+            AutotuneModelUpgrade.staggerNotBefore(anchor: released, pendingAnchor: nil, offset: offset),
+            released.addingTimeInterval(offset)
+        )
+    }
+
     func testStaggerAnchorsOnARateCardOnlyRelease() {
         let catalogReleased = Date(timeIntervalSince1970: 1_800_000_000)
         let rateCardReleased = catalogReleased.addingTimeInterval(10 * 86_400)

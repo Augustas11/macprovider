@@ -796,19 +796,32 @@ enum AutotuneModelUpgrade {
         /// Inputs a completed run kept the incumbent for without writing a
         /// benchmarked row; the unattended check skips them until they change.
         var keeps: [Attempt] = []
+        /// The stagger anchor in force when the unattended check first held
+        /// this provider in the stagger since its last run (#2530 item 1.6).
+        /// A later release or re-stamp cannot move the anchor past it; a run
+        /// clears it.
+        var pendingAnchor: Date?
 
         enum CodingKeys: String, CodingKey {
             case binaryVersion = "binary_version"
             case binaryFirstSeenAt = "binary_first_seen_at"
             case attempts
             case keeps
+            case pendingAnchor = "pending_anchor"
         }
 
-        init(binaryVersion: String? = nil, binaryFirstSeenAt: Date? = nil, attempts: [Attempt] = [], keeps: [Attempt] = []) {
+        init(
+            binaryVersion: String? = nil,
+            binaryFirstSeenAt: Date? = nil,
+            attempts: [Attempt] = [],
+            keeps: [Attempt] = [],
+            pendingAnchor: Date? = nil
+        ) {
             self.binaryVersion = binaryVersion
             self.binaryFirstSeenAt = binaryFirstSeenAt
             self.attempts = attempts
             self.keeps = keeps
+            self.pendingAnchor = pendingAnchor
         }
 
         init(from decoder: Decoder) throws {
@@ -817,6 +830,7 @@ enum AutotuneModelUpgrade {
             binaryFirstSeenAt = try c.decodeIfPresent(Date.self, forKey: .binaryFirstSeenAt)
             attempts = try c.decodeIfPresent([Attempt].self, forKey: .attempts) ?? []
             keeps = try c.decodeIfPresent([Attempt].self, forKey: .keeps) ?? []
+            pendingAnchor = try c.decodeIfPresent(Date.self, forKey: .pendingAnchor)
         }
 
         mutating func recordKeep(inputsKey: String, at date: Date) {
@@ -872,7 +886,11 @@ enum AutotuneModelUpgrade {
     /// input release, then the retry interval for the same inputs. The time
     /// a binary version is first seen is persisted before the stagger is
     /// evaluated, and an attempt is recorded before the run proceeds; a
-    /// failed write stops the run.
+    /// failed write stops the run. The anchor is never later than the one in
+    /// force when the check first held this provider in the stagger since
+    /// its last run (`pendingAnchor`), so releases or re-stamps that come
+    /// faster than the offset cannot hold it past that anchor plus the 48 h
+    /// window (#2530 item 1.6).
     static func unattendedGate(
         now: Date,
         feedGeneratedAt: [Date],
@@ -896,9 +914,18 @@ enum AutotuneModelUpgrade {
         if let kept = record.keeps.last(where: { $0.inputsKey == key }) {
             return .kept(since: kept.attemptedAt)
         }
-        let notBefore = staggerAnchor(feedGeneratedAt: feedGeneratedAt, binaryFirstSeenAt: record.binaryFirstSeenAt)
-            .addingTimeInterval(staggerOffsetSeconds(providerKey: providerKey, inputsKey: key))
+        let anchor = staggerAnchor(feedGeneratedAt: feedGeneratedAt, binaryFirstSeenAt: record.binaryFirstSeenAt)
+        let notBefore = staggerNotBefore(
+            anchor: anchor,
+            pendingAnchor: record.pendingAnchor,
+            offset: staggerOffsetSeconds(providerKey: providerKey, inputsKey: key)
+        )
         if now < notBefore {
+            if record.pendingAnchor == nil {
+                // Best effort: an unwritten anchor only loses the bound.
+                record.pendingAnchor = anchor
+                try? writeRecord(record)
+            }
             return .staggered(until: notBefore)
         }
         if let last = record.attempts.last(where: { $0.inputsKey == key }) {
@@ -908,12 +935,19 @@ enum AutotuneModelUpgrade {
             }
         }
         record.recordAttempt(inputsKey: key, at: now)
+        record.pendingAnchor = nil
         do {
             try writeRecord(record)
         } catch {
             return .recordUnwritable(String(describing: error))
         }
         return .proceed
+    }
+
+    /// #2530 item 1.6: the stagger anchor, held at `pendingAnchor` when the
+    /// provider was already waiting before it, plus the offset.
+    static func staggerNotBefore(anchor: Date, pendingAnchor: Date?, offset: TimeInterval) -> Date {
+        min(anchor, pendingAnchor ?? anchor).addingTimeInterval(offset)
     }
 
     // MARK: - Single run, lifecycle lease and operator pause
