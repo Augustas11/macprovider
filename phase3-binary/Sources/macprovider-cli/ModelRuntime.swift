@@ -4079,6 +4079,7 @@ maxTokens: 1,
             "zai-org/glm-5.3-flash-uncensored": "Glm5NextForConditionalGeneration",
             "hygaard/sage-s2.1-flash-oq4e-mtp": "Glm5NextForConditionalGeneration",
             "deepseek/deepseek-v4-flash": "DeepseekV4ForCausalLM",
+            "deepseek/deepseek-v4-flash-abliterated": "DeepseekV4ForCausalLM",
             "minimaxai/minimax-m3.1-flash": "MiniMaxM3SparseForConditionalGeneration",
             "minimaxai/minimax-m3.1-flash-abliterated": "MiniMaxM3SparseForConditionalGeneration",
             "latent-variable/qwen3.8-flash-next-heretic-2-oq4e-mtp": "Qwen4ExpForConditionalGeneration",
@@ -4161,7 +4162,10 @@ maxTokens: 1,
             }
         }()
         let deepseekV4Pool: DeepseekV4PoolLayout? = {
-            guard modelID?.lowercased() == "deepseek/deepseek-v4-flash", let configObject,
+            // Exact allowlisted identities only (SPEC-039 v0.1.41): the
+            // abliterated row ships the base row's byte-identical config.
+            guard let id = modelID?.lowercased(),
+                  hybridArchitectureAllowlist[id] == "DeepseekV4ForCausalLM", let configObject,
                   configObject["architectures"] == nil
                     || configObject["architectures"] as? [String] == ["DeepseekV4ForCausalLM"]
             else { return nil }
