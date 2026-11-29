@@ -3955,16 +3955,18 @@ func (s *Store) DemandSummary(ctx context.Context, query storage.DemandSummaryQu
 const buyerModelUsageLimit = 100
 
 // BuyerDemandUsage reads one buyer's own demand rows: per requested model
-// since `since`, and the newest `recentLimit` rows. buyerHash is the
-// gateway's keyed account hash; an empty hash matches nothing.
-func (s *Store) BuyerDemandUsage(ctx context.Context, buyerHash string, since time.Time, recentLimit int) ([]storage.BuyerModelUsage, []storage.BuyerRecentRequest, error) {
+// since `since`, and the newest `recentLimit` rows since `recentSince`.
+// Failed counts failure and timeout rows; a buyer cancellation is not a
+// failure. buyerHash is the gateway's keyed account hash; an empty hash
+// matches nothing.
+func (s *Store) BuyerDemandUsage(ctx context.Context, buyerHash string, since, recentSince time.Time, recentLimit int) ([]storage.BuyerModelUsage, []storage.BuyerRecentRequest, error) {
 	if buyerHash == "" {
 		return []storage.BuyerModelUsage{}, []storage.BuyerRecentRequest{}, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT requested_model,
 			COUNT(*),
-			SUM(CASE WHEN terminal_result = 'success' THEN 0 ELSE 1 END),
+			SUM(CASE WHEN terminal_result IN ('failure', 'timeout') THEN 1 ELSE 0 END),
 			SUM(prompt_tokens), SUM(cached_prompt_tokens), SUM(completion_tokens)
 		FROM demand_events
 		WHERE buyer_hash = ? AND created_at >= ?
@@ -3996,9 +3998,9 @@ func (s *Store) BuyerDemandUsage(ctx context.Context, buyerHash string, since ti
 		SELECT created_at, requested_model, stream, prompt_tokens, cached_prompt_tokens,
 			completion_tokens, terminal_result, failure_reason, total_latency_ms
 		FROM demand_events
-		WHERE buyer_hash = ?
+		WHERE buyer_hash = ? AND created_at >= ?
 		ORDER BY created_at DESC, event_id DESC
-		LIMIT ?`, buyerHash, recentLimit)
+		LIMIT ?`, buyerHash, encodeTime(recentSince.UTC()), recentLimit)
 	if err != nil {
 		return nil, nil, err
 	}

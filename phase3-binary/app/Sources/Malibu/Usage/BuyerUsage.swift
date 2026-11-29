@@ -6,7 +6,8 @@ import Foundation
 // per-model usage and recent requests, SPEC-006 §5.5) and `GET /v1/stake`
 // (the MALIBU stake allowance, SPEC-050-R011). Public buyers are
 // donation-only (SPEC-005 D1): there is no balance, no charge and no top-up
-// to show, and the screen says so instead of inventing one.
+// to show, and the screen says so instead of inventing one. Wholesale
+// accounts (D1a) are billed by monthly statement, which the app does not show.
 
 enum BuyerUsageWindow: String, CaseIterable, Identifiable, Hashable {
     case today
@@ -37,10 +38,9 @@ struct BuyerUsage: Equatable {
 
     struct Key: Equatable, Identifiable {
         let id: String
-        let label: String
         let prefix: String
         let status: String
-        let lastUsedAt: Date?
+        let createdAt: Date?
     }
 
     struct ModelUsage: Equatable, Identifiable {
@@ -51,7 +51,7 @@ struct BuyerUsage: Equatable {
         let promptTokens: Int64
         let cachedPromptTokens: Int64
         let completionTokens: Int64
-        var totalTokens: Int64 { promptTokens + completionTokens }
+        var totalTokens: Int64 { BuyerUsage.sum(promptTokens, completionTokens) }
     }
 
     struct RecentRequest: Equatable, Identifiable {
@@ -69,6 +69,9 @@ struct BuyerUsage: Equatable {
 
     let window: BuyerUsageWindow
     let windowStart: Date?
+    /// True for a wholesale (D1a) account; false for donation and for a
+    /// gateway that does not send `billing_class`.
+    var isWholesale: Bool = false
     let quota: Quota
     let keys: [Key]
     let models: [ModelUsage]
@@ -88,10 +91,9 @@ struct BuyerUsage: Equatable {
             guard let id = text(row["key_id"]) else { return nil }
             return Key(
                 id: id,
-                label: text(row["label"]) ?? "",
                 prefix: text(row["prefix"]) ?? "",
                 status: text(row["status"]) ?? "",
-                lastUsedAt: date(row["last_used_at"])
+                createdAt: date(row["created_at"])
             )
         }
         let models = (root["models"] as? [[String: Any]] ?? []).prefix(100).compactMap { row -> ModelUsage? in
@@ -123,11 +125,12 @@ struct BuyerUsage: Equatable {
         return BuyerUsage(
             window: (root["window"] as? String).flatMap(BuyerUsageWindow.init(rawValue:)) ?? .today,
             windowStart: date(root["window_start"]),
+            isWholesale: root["billing_class"] as? String == "wholesale_postpaid",
             quota: Quota(
                 limitTokens: max(0, limit),
                 usedTokens: max(0, used),
                 reservedTokens: max(0, int64(quota["daily_tokens_reserved"]) ?? 0),
-                remainingTokens: max(0, int64(quota["daily_tokens_remaining"]) ?? max(0, limit - used)),
+                remainingTokens: max(0, int64(quota["daily_tokens_remaining"]) ?? max(0, max(0, limit) - max(0, used))),
                 resetsAt: date(quota["resets_at"]),
                 concurrencyLimit: int64(quota["concurrency_limit"]).map { Int(clamping: $0) },
                 requestRatePerSecond: int64(quota["request_rate_per_second"]).map { Int(clamping: $0) }
@@ -142,6 +145,12 @@ struct BuyerUsage: Equatable {
     static func text(_ value: Any?) -> String? {
         guard let raw = value as? String, !raw.isEmpty, raw.utf8.count <= 512 else { return nil }
         return ShellText.display(raw, maxLength: 160)
+    }
+
+    /// Sum that saturates instead of trapping on gateway numbers.
+    static func sum(_ a: Int64, _ b: Int64) -> Int64 {
+        let (value, overflow) = a.addingReportingOverflow(b)
+        return overflow ? .max : value
     }
 
     static func int64(_ value: Any?) -> Int64? {
@@ -165,6 +174,12 @@ struct BuyerStakeAllowance: Equatable {
     let spentCredits: Int64
     let remainingCredits: Int64
     let nextRefreshAt: Date?
+    /// The SPEC-050-R012 text, shown unchanged.
+    var disclosure: String = BuyerStakeAllowance.r012Disclosure
+
+    /// SPEC-050-R012, as the coordinator sends it; used when a response
+    /// carries none.
+    static let r012Disclosure = "Staked MALIBU stays locked while staked and during the unlock cooldown. The daily allowance is inference credit on this network only. It cannot be withdrawn, transferred, or sold, and unused allowance expires at 00:00 UTC. Its size depends on the operator's daily network budget and can change."
 
     static func decode(_ data: Data) throws -> BuyerStakeAllowance {
         guard data.count <= 65_536 else { throw ConnectedAppsError.invalidResponse }
@@ -175,7 +190,11 @@ struct BuyerStakeAllowance: Equatable {
             grantedCredits: max(0, BuyerUsage.int64(root["allowance_credits"]) ?? 0),
             spentCredits: max(0, BuyerUsage.int64(root["allowance_spent_credits"]) ?? 0),
             remainingCredits: max(0, BuyerUsage.int64(root["allowance_remaining_credits"]) ?? 0),
-            nextRefreshAt: BuyerUsage.date(root["next_refresh_at"])
+            nextRefreshAt: BuyerUsage.date(root["next_refresh_at"]),
+            disclosure: (root["disclosure"] as? String).flatMap { raw -> String? in
+                guard !raw.isEmpty, raw.utf8.count <= 2_048 else { return nil }
+                return ShellText.display(raw, maxLength: 2_048)
+            } ?? r012Disclosure
         )
     }
 }
@@ -197,17 +216,50 @@ enum BuyerUsagePresentation {
     static let recentEmpty = "No requests in the last 14 days."
     static let modelsEmpty = "No requests in this window."
     static let freeLine = "Public Malibu use is free: there is no balance to top up and nothing is charged. Your limit is the daily token quota above."
+    static let wholesaleLine = "This is a wholesale account: it has no daily token cap and is billed by monthly statement. Malibu does not show the statement."
+    static let unrecognisedModel = "Unrecognised model"
+
+    static func costLine(_ usage: BuyerUsage) -> String {
+        usage.isWholesale ? wholesaleLine : freeLine
+    }
+
+    /// A model id for display. The gateway groups ids it does not know.
+    static func modelName(_ id: String) -> String {
+        switch id {
+        case "unknown_model_id", "invalid_model_id": return unrecognisedModel
+        default: return ShellSidebarPresentation.shortModelName(id)
+        }
+    }
+
+    /// Said when the per-model rows on screen are from another window than
+    /// the one picked, because the new read failed.
+    static func staleWindowLine(shown: BuyerUsageWindow, picked: BuyerUsageWindow) -> String? {
+        shown == picked ? nil : "Showing \(shown.title.lowercased()): \(picked.title.lowercased()) could not be read yet."
+    }
     static let retentionNote = "Per-model usage and recent requests cover the last 14 days. Private (relay-blind) requests are not listed."
 
     static func quotaFraction(_ quota: BuyerUsage.Quota) -> Double {
         guard quota.limitTokens > 0 else { return 0 }
-        return min(1, Double(quota.usedTokens + quota.reservedTokens) / Double(quota.limitTokens))
+        return min(1, (Double(quota.usedTokens) + Double(quota.reservedTokens)) / Double(quota.limitTokens))
     }
 
-    static func quotaLine(_ quota: BuyerUsage.Quota) -> String {
-        var line = "\(tokens(quota.usedTokens)) of \(tokens(quota.limitTokens)) tokens used today (UTC)"
+    /// Fraction of the daily cap in use; nil when the account has no cap.
+    static func quotaFraction(_ usage: BuyerUsage) -> Double? {
+        usage.isWholesale ? nil : quotaFraction(usage.quota)
+    }
+
+    static func quotaLine(_ usage: BuyerUsage) -> String {
+        let quota = usage.quota
+        var line = usage.isWholesale
+            ? "\(tokens(quota.usedTokens)) tokens used today (UTC) · no daily cap"
+            : "\(tokens(quota.usedTokens)) of \(tokens(quota.limitTokens)) tokens used today (UTC)"
         if quota.reservedTokens > 0 { line += " · \(tokens(quota.reservedTokens)) reserved by running requests" }
         return line
+    }
+
+    static func resetLine(_ usage: BuyerUsage, now: Date) -> String? {
+        guard !usage.isWholesale else { return nil }
+        return resetLine(usage.quota, now: now)
     }
 
     static func resetLine(_ quota: BuyerUsage.Quota, now: Date) -> String? {
@@ -220,7 +272,9 @@ enum BuyerUsagePresentation {
     }
 
     static func limitLines(_ usage: BuyerUsage) -> [String] {
-        var lines = ["Tokens: \(tokens(usage.quota.limitTokens)) a day, input and output together"]
+        var lines = [usage.isWholesale
+            ? "Tokens: no daily cap"
+            : "Tokens: \(tokens(usage.quota.limitTokens)) a day, input and output together"]
         if let concurrency = usage.quota.concurrencyLimit, concurrency > 0 {
             lines.append("Requests at once: \(concurrency)")
         }
@@ -230,14 +284,18 @@ enum BuyerUsagePresentation {
         return lines
     }
 
-    /// The limit that stops this buyer first, when one is close.
-    static func nextLimit(_ usage: BuyerUsage, now: Date) -> String? {
-        let fraction = quotaFraction(usage.quota)
-        guard fraction >= 0.8 else { return nil }
+    /// The limit that stops this buyer first, when one is close. A stake
+    /// allowance with credit left keeps paying past the quota (SPEC-050-R007).
+    static func nextLimit(_ usage: BuyerUsage, allowance: BuyerStakeAllowance? = nil, now: Date) -> String? {
+        guard let fraction = quotaFraction(usage), fraction >= 0.8 else { return nil }
         let reset = resetLine(usage.quota, now: now).map { " " + $0 + "." } ?? ""
-        return fraction >= 1
-            ? "Daily token quota used up. New requests are refused until the reset." + reset
-            : "Daily token quota is \(Int((fraction * 100).rounded(.down)))% used." + reset
+        guard fraction >= 1 else {
+            return "Daily token quota is \(Int((fraction * 100).rounded(.down)))% used." + reset
+        }
+        if let allowance, allowance.remainingCredits > 0 {
+            return "Daily token quota used up. New requests draw on your stake allowance." + reset
+        }
+        return "Daily token quota used up. New requests are refused until the reset." + reset
     }
 
     static func modelLine(_ model: BuyerUsage.ModelUsage, caps: ConnectedModel?) -> String {
@@ -258,20 +316,20 @@ enum BuyerUsagePresentation {
     }
 
     static func keyLine(_ key: BuyerUsage.Key, now: Date) -> String {
-        var parts = [key.label.isEmpty ? "Key" : key.label]
-        if !key.prefix.isEmpty { parts.append("\(key.prefix)…") }
-        if !key.status.isEmpty, key.status != "active" { parts.append(key.status) }
-        parts.append(key.lastUsedAt.map { "last used \(AgentSnapshotPresenter.relativeTime($0, now: now))" } ?? "not used yet")
+        var parts = [key.prefix.isEmpty ? "Key" : "\(key.prefix)…"]
+        parts.append(key.status.isEmpty ? "unknown" : key.status)
+        if let created = key.createdAt { parts.append("created \(AgentSnapshotPresenter.relativeTime(created, now: now))") }
         return parts.joined(separator: " · ")
     }
 
+    /// The allowance figure; the R012 disclosure is shown beside it unchanged.
     static func allowanceLine(_ allowance: BuyerStakeAllowance) -> String? {
         guard allowance.grantedCredits > 0 else { return nil }
-        return "Stake allowance: \(usd(allowance.remainingCredits)) of \(usd(allowance.grantedCredits)) left today. It pays for requests before the daily quota and cannot be withdrawn."
+        return "Stake allowance: \(usd(allowance.remainingCredits)) of \(usd(allowance.grantedCredits)) left today. It pays for requests before the daily quota."
     }
 
     static func requestLine(_ request: BuyerUsage.RecentRequest) -> String {
-        var parts = [ShellSidebarPresentation.shortModelName(request.model)]
+        var parts = [modelName(request.model)]
         if request.result == "success" {
             var input = "\(tokens(request.promptTokens)) in"
             if request.cachedPromptTokens > 0 { input += " (\(tokens(request.cachedPromptTokens)) cached)" }
@@ -291,10 +349,12 @@ enum BuyerUsagePresentation {
         default: break
         }
         switch request.failureReason {
+        // The gateway's reasons are coarse (SPEC-006 §5.5): each line names
+        // every cause its reason covers.
         case "quota_exhausted": return ("Refused: daily token quota used up", true)
-        case "tenant_concurrency_limited": return ("Refused: too many requests at once", true)
-        case "no_provider": return ("No Mac is serving this model right now", true)
-        case "all_providers_busy": return ("Every Mac serving this model was busy", true)
+        case "tenant_concurrency_limited": return ("Refused: request limit reached (at once or per second)", true)
+        case "no_provider": return ("Model not found on the network", true)
+        case "all_providers_busy": return ("No Mac could take it: none serving this model, or all busy", true)
         case "unsupported_context": return ("Prompt longer than this model's context", true)
         case "unsupported_tools": return ("This model does not support the tools sent", true)
         case "buyer_cancelled": return ("Cancelled", false)
@@ -306,7 +366,8 @@ enum BuyerUsagePresentation {
 
     /// The compact sidebar meter.
     static func footerMeter(_ usage: BuyerUsage) -> String {
-        "Usage \(Int((quotaFraction(usage.quota) * 100).rounded(.down)))% of today's tokens"
+        guard let fraction = quotaFraction(usage) else { return "Usage \(tokens(usage.quota.usedTokens)) tokens today" }
+        return "Usage \(Int((fraction * 100).rounded(.down)))% of today's tokens"
     }
 
     static func errorText(_ error: Error) -> String {
@@ -365,6 +426,7 @@ final class BuyerUsageStore: ObservableObject {
     private var refreshing = false
     private var refreshAgain = false
     private var requestFinishedObserver: NSObjectProtocol?
+    private var pendingRequestRefresh: Task<Void, Never>?
 
     init(
         hasKey: @escaping () -> Bool = { ConnectedBuyerKeychain.exists() },
@@ -408,19 +470,29 @@ final class BuyerUsageStore: ObservableObject {
             requestFinishedObserver = NotificationCenter.default.addObserver(
                 forName: .malibuBuyerRequestFinished, object: nil, queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    await self?.refresh()
-                }
+                Task { @MainActor [weak self] in self?.scheduleRequestRefresh() }
             }
         }
         defer {
             if let requestFinishedObserver { NotificationCenter.default.removeObserver(requestFinishedObserver) }
             requestFinishedObserver = nil
+            pendingRequestRefresh?.cancel()
+            pendingRequestRefresh = nil
         }
         while !Task.isCancelled {
             await refresh()
             try? await Task.sleep(nanoseconds: Self.refreshIntervalNanoseconds)
+        }
+    }
+
+    /// One read a second after the last of a burst of Agents requests: a
+    /// tool loop finishing every few hundred ms reads once, not per step.
+    func scheduleRequestRefresh(delayNanoseconds: UInt64 = 1_000_000_000) {
+        pendingRequestRefresh?.cancel()
+        pendingRequestRefresh = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
+            guard !Task.isCancelled else { return }
+            await self?.refresh()
         }
     }
 

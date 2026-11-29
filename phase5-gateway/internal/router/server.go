@@ -72,6 +72,7 @@ type Server struct {
 	privacyRejectMetrics     *privacyRejectMetrics
 	chatStartLimits          *requestRateLimiter
 	relayBlindMetadataLimits *requestRateLimiter
+	usageReadLimits          *requestRateLimiter
 	publicStatsLimits        *publicStatsRateLimiter
 	// idlessDedupe backs the #762 id-less retry replay/coalesce cache. It is
 	// per-process and non-authoritative; see idless_dedupe.go.
@@ -138,7 +139,7 @@ type ReadStore interface {
 	ListWalletSessionUsageDetails(ctx context.Context, accountID, sessionID string, limit int, cursor string, since, until time.Time) ([]storage.WalletSessionUsageDetail, string, error)
 	GetCapacityTier(ctx context.Context) (storage.CapacityTier, error)
 	DemandLatencyPercentiles(ctx context.Context, since, until time.Time) ([]storage.DemandLatencyCell, error)
-	BuyerDemandUsage(ctx context.Context, buyerHash string, since time.Time, recentLimit int) ([]storage.BuyerModelUsage, []storage.BuyerRecentRequest, error)
+	BuyerDemandUsage(ctx context.Context, buyerHash string, since, recentSince time.Time, recentLimit int) ([]storage.BuyerModelUsage, []storage.BuyerRecentRequest, error)
 	DemandServedPathLatencyPercentiles(ctx context.Context, since, until time.Time) ([]storage.DemandServedPathLatencyCell, error)
 }
 
@@ -210,6 +211,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		privacyRejectMetrics:     newPrivacyRejectMetrics(),
 		chatStartLimits:          newRequestRateLimiter(),
 		relayBlindMetadataLimits: newRequestRateLimiter(),
+		usageReadLimits:          newRequestRateLimiter(),
 		publicStatsLimits:        newPublicStatsRateLimiter(),
 		idlessDedupe:             newIdlessDedupeIndex(),
 		journal:                  discardSettlementJournal{},
@@ -982,6 +984,13 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Each read scans the caller's demand rows for the window, so reads are
+	// capped per account. The Malibu app reads every 30 s and after a request.
+	if decision := s.usageReadLimits.allowPerMinute(validation.AccountID, usageReadsPerMinute, s.now()); !decision.Admitted {
+		setConcurrencyRateLimitHeaders(w, decision.Limit, decision.Remaining, decision.RetryAfterSeconds, s.now())
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "usage_rate_limited", "Usage read rate limit exceeded")
+		return
+	}
 	now := s.now().UTC()
 	usageWindow, since, ok := usageWindowStart(r.URL.Query().Get("window"), now)
 	if !ok {
@@ -1004,13 +1013,21 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	// The buyer's own demand rows: per model over the window and the newest
 	// requests, failures included. Relay-blind and privacy-class requests
-	// write no demand row, so they are absent here too.
-	models, recent, err := s.readStore().BuyerDemandUsage(r.Context(), demandBuyerHash(s.cfg.Auth.KeyHashSecret, validation.AccountID), since, usageRecentRequestsLimit)
+	// write no demand row, so they are absent here too. The breakdown is
+	// telemetry: a slow or failed read leaves it empty and keeps the quota.
+	demandCtx, cancelDemand := context.WithTimeout(r.Context(), usageDemandReadTimeout)
+	models, recent, err := s.readStore().BuyerDemandUsage(demandCtx, demandBuyerHash(s.cfg.Auth.KeyHashSecret, validation.AccountID), since, now.Add(-demandTelemetryRetention), usageRecentRequestsLimit)
+	cancelDemand()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "server_error", "usage_load_failed", "Could not load usage")
-		return
+		slog.Warn("gateway usage demand read failed", "error", err)
+		models, recent = nil, nil
 	}
-	limit := s.effectiveAccountDailyQuota(r.Context())
+	// The limit chat admission enforces for this account, wholesale included.
+	limit := s.dailyQuotaForAccount(r.Context(), validation.AccountID)
+	billingClass := "donation"
+	if s.isWholesaleAccount(validation.AccountID) {
+		billingClass = "wholesale_postpaid"
+	}
 	remaining := limit - used - reserved
 	if remaining < 0 {
 		remaining = 0
@@ -1019,9 +1036,10 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	setRateLimitHeaders(w, limit, remaining, reset)
 	tier, _ := s.readStore().GetCapacityTier(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"account_id":   validation.AccountID,
-		"window":       usageWindow,
-		"window_start": since.Format(time.RFC3339),
+		"account_id":    validation.AccountID,
+		"billing_class": billingClass,
+		"window":        usageWindow,
+		"window_start":  since.Format(time.RFC3339),
 		"quota": map[string]any{
 			"window_date": window, "daily_tokens_used": used, "daily_tokens_reserved": reserved,
 			"daily_tokens_remaining": remaining, "daily_tokens_limit": limit,
@@ -1031,16 +1049,22 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		},
 		"settlement_disclosure": makeVerifiedModelSettlementDisclosure(s.cfg.Features.ResponsesAPIEnabled, s.cfg.Features.AnthropicMessagesEnabled),
 		"capacity":              map[string]any{"tier": tier.Tier},
-		"keys":                  keys,
+		"keys":                  usageKeysJSON(keys),
 		"models":                usageModelsJSON(models),
 		"recent_requests":       usageRecentJSON(recent),
 		"rating":                nil,
 	})
 }
 
-// usageRecentRequestsLimit is how many of the buyer's newest requests
-// /v1/usage lists.
-const usageRecentRequestsLimit = 20
+const (
+	// usageRecentRequestsLimit is how many of the buyer's newest requests
+	// /v1/usage lists.
+	usageRecentRequestsLimit = 20
+	// usageReadsPerMinute caps /v1/usage reads per account.
+	usageReadsPerMinute = 30
+	// usageDemandReadTimeout bounds the per-model and recent-request read.
+	usageDemandReadTimeout = 2 * time.Second
+)
 
 // usageWindowStart maps the /v1/usage `window` to its start: the UTC day for
 // today (the default), else 7 or 30 days back, never earlier than the demand
@@ -1063,6 +1087,26 @@ func usageWindowStart(raw string, now time.Time) (string, time.Time, bool) {
 		since = kept
 	}
 	return window, since, true
+}
+
+// usageKeysJSON gives the caller's keys in the SPEC-006 §5.5 shape. `prefix`
+// is the key's visible first characters, the same `key_prefix` key creation
+// returns; the key itself and its hash are never sent.
+func usageKeysJSON(keys []storage.APIKeySummary) []map[string]any {
+	out := make([]map[string]any, 0, len(keys))
+	for _, k := range keys {
+		key := map[string]any{
+			"key_id":     k.KeyID,
+			"prefix":     k.KeyHashPrefix,
+			"status":     k.Status,
+			"created_at": k.CreatedAt.UTC().Format(time.RFC3339),
+		}
+		if !k.RevokedAt.IsZero() {
+			key["revoked_at"] = k.RevokedAt.UTC().Format(time.RFC3339)
+		}
+		out = append(out, key)
+	}
+	return out
 }
 
 func usageModelsJSON(models []storage.BuyerModelUsage) []map[string]any {

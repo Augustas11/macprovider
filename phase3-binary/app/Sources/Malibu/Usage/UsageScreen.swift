@@ -87,7 +87,7 @@ struct UsageScreen: View {
                 }
             }
             .accessibilityIdentifier("malibu.usage.limits")
-            costPanel
+            costPanel(usage)
         }
         modelsPanel(usage)
         if !usage.keys.isEmpty {
@@ -109,18 +109,20 @@ struct UsageScreen: View {
 
     private func quotaPanel(_ usage: BuyerUsage, now: Date) -> some View {
         ShellPanel(BuyerUsagePresentation.quotaTitle) {
-            ProgressView(value: BuyerUsagePresentation.quotaFraction(usage.quota))
-                .tint(BuyerUsagePresentation.quotaFraction(usage.quota) >= 0.8 ? .orange : .accentColor)
-                .accessibilityLabel(Text(BuyerUsagePresentation.quotaTitle))
-                .accessibilityValue(Text(BuyerUsagePresentation.quotaLine(usage.quota)))
-            Text(BuyerUsagePresentation.quotaLine(usage.quota))
+            if let fraction = BuyerUsagePresentation.quotaFraction(usage) {
+                ProgressView(value: fraction)
+                    .tint(fraction >= 0.8 ? .orange : .accentColor)
+                    .accessibilityLabel(Text(BuyerUsagePresentation.quotaTitle))
+                    .accessibilityValue(Text(BuyerUsagePresentation.quotaLine(usage)))
+            }
+            Text(BuyerUsagePresentation.quotaLine(usage))
                 .font(.callout.monospacedDigit())
-            if let reset = BuyerUsagePresentation.resetLine(usage.quota, now: now) {
+            if let reset = BuyerUsagePresentation.resetLine(usage, now: now) {
                 Text(reset)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if let warning = BuyerUsagePresentation.nextLimit(usage, now: now) {
+            if let warning = BuyerUsagePresentation.nextLimit(usage, allowance: store.allowance, now: now) {
                 Text(warning)
                     .font(.caption.weight(.semibold))
                     .fixedSize(horizontal: false, vertical: true)
@@ -130,9 +132,9 @@ struct UsageScreen: View {
         .accessibilityIdentifier("malibu.usage.quota")
     }
 
-    private var costPanel: some View {
+    private func costPanel(_ usage: BuyerUsage) -> some View {
         ShellPanel(BuyerUsagePresentation.costTitle) {
-            Text(BuyerUsagePresentation.freeLine)
+            Text(BuyerUsagePresentation.costLine(usage))
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
             if let allowance = store.allowance, let line = BuyerUsagePresentation.allowanceLine(allowance) {
@@ -140,6 +142,12 @@ struct UsageScreen: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                // SPEC-050-R012: shown unchanged wherever the allowance is.
+                Text(allowance.disclosure)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("malibu.usage.allowance-disclosure")
             }
         }
         .accessibilityIdentifier("malibu.usage.cost")
@@ -159,6 +167,11 @@ struct UsageScreen: View {
             .labelsHidden()
             .frame(maxWidth: 260)
             .accessibilityIdentifier("malibu.usage.window")
+            if let stale = BuyerUsagePresentation.staleWindowLine(shown: usage.window, picked: store.window) {
+                Text(stale)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if usage.models.isEmpty {
                 Text(BuyerUsagePresentation.modelsEmpty)
                     .font(.caption)
@@ -166,7 +179,7 @@ struct UsageScreen: View {
             } else {
                 ForEach(usage.models) { model in
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(ShellSidebarPresentation.shortModelName(model.model))
+                        Text(BuyerUsagePresentation.modelName(model.model))
                             .font(.callout.monospaced())
                             .lineLimit(1)
                             .truncationMode(.middle)

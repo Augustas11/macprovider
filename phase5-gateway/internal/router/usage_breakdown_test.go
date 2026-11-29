@@ -27,6 +27,7 @@ type usageBreakdownBody struct {
 		TotalTokens      int64  `json:"total_tokens"`
 	} `json:"models"`
 	RecentRequests []map[string]any `json:"recent_requests"`
+	Keys           []map[string]any `json:"keys"`
 }
 
 func decodeUsageBreakdown(t *testing.T, raw []byte) usageBreakdownBody {
@@ -86,6 +87,16 @@ func TestUsageReportsLimitsModelsAndRecentRequestsForTheCallerOnly(t *testing.T)
 			t.Fatalf("recent request leaks %q: %+v", field, first)
 		}
 	}
+	if len(body.Keys) != 1 || body.Keys[0]["status"] != "active" || !strings.HasPrefix(key, body.Keys[0]["prefix"].(string)) ||
+		body.Keys[0]["key_id"] == "" || body.Keys[0]["created_at"] == "" {
+		t.Fatalf("keys = %+v, want the one active key in the §5.5 shape", body.Keys)
+	}
+	if _, ok := body.Keys[0]["KeyHashPrefix"]; ok {
+		t.Fatalf("keys use the storage field names: %+v", body.Keys)
+	}
+	if strings.Contains(resp.Body.String(), key) {
+		t.Fatalf("usage echoes the full API key")
+	}
 	if strings.Contains(resp.Body.String(), "secret prompt") {
 		t.Fatalf("usage echoes prompt text: %s", resp.Body.String())
 	}
@@ -110,4 +121,48 @@ func TestUsageWindowParameter(t *testing.T) {
 	for _, bad := range []string{"1h", "yesterday", "7D"} {
 		assertStatus(t, h, http.MethodGet, "/v1/usage?window="+bad, key, "", "1.2.3.4", http.StatusBadRequest)
 	}
+}
+
+// A wholesale (SPEC-005 D1a) account is shown the limit chat admission
+// enforces for it and its billing class, never the public donation cap.
+func TestUsageReportsTheWholesaleAccountsOwnLimitAndBillingClass(t *testing.T) {
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Auth.WholesaleAccountIDs = []string{"acct_usage_wholesale"}
+	})
+	wholesale := createAccountAndKey(t, store, cfg, "acct_usage_wholesale")
+	public := createAccountAndKey(t, store, cfg, "acct_usage_public")
+
+	var body struct {
+		BillingClass string `json:"billing_class"`
+		Quota        struct {
+			DailyTokensLimit int64 `json:"daily_tokens_limit"`
+		} `json:"quota"`
+	}
+	raw := assertStatus(t, h, http.MethodGet, "/v1/usage", wholesale, "", "1.2.3.4", http.StatusOK).Body.Bytes()
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.BillingClass != "wholesale_postpaid" || body.Quota.DailyTokensLimit != wholesaleAccountDailyQuota {
+		t.Fatalf("wholesale usage = %+v, want wholesale_postpaid with the wholesale limit", body)
+	}
+	raw = assertStatus(t, h, http.MethodGet, "/v1/usage", public, "", "1.2.3.4", http.StatusOK).Body.Bytes()
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.BillingClass != "donation" || body.Quota.DailyTokensLimit != int64(cfg.Quotas.AccountDailyTokens) {
+		t.Fatalf("public usage = %+v, want donation with the public cap", body)
+	}
+}
+
+// Reads are capped per account: each one scans that account's demand rows.
+func TestUsageReadsAreRateLimitedPerAccount(t *testing.T) {
+	h, store, _, cfg := newTestHarness(t, fakeOAuth{})
+	key := createAccountAndKey(t, store, cfg, "acct_usage_rate")
+	other := createAccountAndKey(t, store, cfg, "acct_usage_rate_other")
+	for i := 0; i < usageReadsPerMinute; i++ {
+		assertStatus(t, h, http.MethodGet, "/v1/usage", key, "", "1.2.3.4", http.StatusOK)
+	}
+	resp := assertStatus(t, h, http.MethodGet, "/v1/usage", key, "", "1.2.3.4", http.StatusTooManyRequests)
+	assertErrorCode(t, resp.Body.String(), "usage_rate_limited")
+	assertStatus(t, h, http.MethodGet, "/v1/usage", other, "", "1.2.3.4", http.StatusOK)
 }

@@ -263,9 +263,11 @@ struct MainShellView: View {
                 }
                 if let usage = usageStore.usage {
                     HStack(spacing: 6) {
-                        ProgressView(value: BuyerUsagePresentation.quotaFraction(usage.quota))
-                            .frame(width: 44)
-                            .controlSize(.mini)
+                        if let fraction = BuyerUsagePresentation.quotaFraction(usage) {
+                            ProgressView(value: fraction)
+                                .frame(width: 44)
+                                .controlSize(.mini)
+                        }
                         Text(BuyerUsagePresentation.footerMeter(usage))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
