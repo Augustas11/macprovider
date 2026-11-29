@@ -10,6 +10,7 @@ final class NativeMTPRemeasureTests: XCTestCase {
 
     func testOnlyASpeedOnlyMissIsRetried() {
         XCTAssertTrue(Remeasure.isRetryable(rejection: "selftest_no_net_gain"))
+        XCTAssertTrue(Remeasure.isRetryable(rejection: "selftest_backpressure"))
         for reason in [
             "selftest_token_mismatch", "selftest_empty_output", "selftest_no_probe_points",
             "selftest_execution_failed", "selftest_scheduler_unavailable", "selftest_passed", "",

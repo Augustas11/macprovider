@@ -8303,6 +8303,8 @@ maxTokens: 1,
                 FileHandle.standardError.write(Data(
                     "event=native_mtp_self_check result=execution_failed error=\(String(describing: error))\n".utf8
                 ))
+                // A probe refused before it ran (a request arrived first) measured nothing.
+                if (error as? ContinuousBatchSchedulerError) == .backpressure { rejection = "selftest_backpressure" }
                 selfTestReceipt = Self.rejectNativeMTPSelfTest(reasonCode: "selftest_execution_failed")
             }
         } else {
@@ -8349,7 +8351,7 @@ maxTokens: 1,
                 let requests = await providerStatus?.servedRequestsTotal() ?? 0
                 let schedule = previousSchedule?.afterMiss(at: now, requestsTotal: requests)
                     ?? NativeMTPOnDeviceSelfCheck.Remeasure(attempt: 0, failedAt: now, requestsAtFailure: requests)
-                pendingNativeMTPRemeasure = (nativeMTPLoad, currentModelID, schedule)
+                pendingNativeMTPRemeasure = (load: nativeMTPLoad, modelID: currentModelID, schedule: schedule)
                 FileHandle.standardError.write(Data(
                     "event=native_mtp_self_check action=remeasure_scheduled attempt=\(schedule.attempt) after_s=\(Int(schedule.waitSeconds)) or_requests=\(schedule.requestThreshold)\n".utf8
                 ))

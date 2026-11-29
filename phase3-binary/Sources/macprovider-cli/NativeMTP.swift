@@ -821,8 +821,10 @@ extension NativeMTPOnDeviceSelfCheck {
     /// (`selftest_no_net_gain`), native MTP stays off but is measured again
     /// later: after `waitSeconds` or after `requestThreshold` further served
     /// requests, whichever comes first, and only while the Mac is idle. Each
-    /// further miss doubles both, up to the caps. A token mismatch, an empty
-    /// output or a failed run keeps native MTP off for the process, as before.
+    /// further miss doubles both, up to the caps. A probe the scheduler refused
+    /// before it ran (`selftest_backpressure`) is retried the same way. A token
+    /// mismatch, an empty output or a failed run keeps native MTP off for the
+    /// process, as before.
     /// A re-measure is the full self-check, so native MTP serves only while a
     /// measured gain holds.
     struct Remeasure: Equatable, Sendable {
@@ -837,8 +839,9 @@ extension NativeMTPOnDeviceSelfCheck {
         /// The provider's served-request total when the miss was recorded.
         let requestsAtFailure: Int
 
+        /// A speed-only miss, or a probe the scheduler refused before it ran.
         static func isRetryable(rejection: String) -> Bool {
-            rejection == "selftest_no_net_gain"
+            rejection == "selftest_no_net_gain" || rejection == "selftest_backpressure"
         }
 
         var waitSeconds: Double {
