@@ -1,6 +1,11 @@
 package config
 
-import "testing"
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 // #2530 5.4: every catalog row is demand-known under each accepted spelling,
 // matched by NormalizeModelKey; near misses are not.
@@ -23,6 +28,30 @@ func TestKnownDemandModelIDMatchesCatalogSpellings(t *testing.T) {
 	} {
 		if KnownDemandModelID(model) {
 			t.Errorf("%q must not be a known demand model id", model)
+		}
+	}
+}
+
+// #2530 5.4: the list is pinned to the candidate catalog, so a row added there
+// without a demand entry fails here instead of landing in unknown_model_id.
+func TestKnownDemandModelIDCoversCandidateCatalog(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "phase3-binary", "catalog", "autotune", "autotune-candidates.json"))
+	if err != nil {
+		t.Fatalf("read candidate catalog: %v", err)
+	}
+	var catalog struct {
+		Rows map[string]struct {
+			ModelID string `json:"model_id"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal(data, &catalog); err != nil || len(catalog.Rows) == 0 {
+		t.Fatalf("parse candidate catalog: %v (%d rows)", err, len(catalog.Rows))
+	}
+	for key, row := range catalog.Rows {
+		for _, model := range []string{key, row.ModelID} {
+			if !KnownDemandModelID(model) {
+				t.Errorf("catalog row %q: %q is not a known demand model id", key, model)
+			}
 		}
 	}
 }
