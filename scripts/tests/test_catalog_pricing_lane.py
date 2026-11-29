@@ -284,17 +284,17 @@ class EffectiveDiffTests(unittest.TestCase):
 
     def test_removal_moves_served_model_to_default_unless_acknowledged(self) -> None:
         candidate = copy.deepcopy(self.live)
-        del candidate["gemma-4-26b-a4b-it"]
-        served = "mlx-community/gemma-4-26b-a4b-it-4bit"
+        del candidate["qwen3-8b"]
+        served = "mlx-community/Qwen3-8B-4bit"
         diff, _ = self.diff(candidate, names={served})
-        self.assertEqual(diff["unacknowledged_moves"], ["gemma-4-26b-a4b-it", served])
+        self.assertEqual(diff["unacknowledged_moves"], sorted(["qwen3-8b", served]))
         entry = next(e for e in diff["models"] if e["model"] == served)
-        self.assertEqual((entry["old_row"], entry["new_row"], entry["move"]), ("gemma-4-26b-a4b-it", "default", True))
-        self.assertEqual(diff["rows"]["removed"], [{"row": "gemma-4-26b-a4b-it", "old": self.live["gemma-4-26b-a4b-it"]}])
-        ack = acks(("gemma-4-26b-a4b-it", "gemma-4-26b-a4b-it", "default"), (served, "gemma-4-26b-a4b-it", "default"))
+        self.assertEqual((entry["old_row"], entry["new_row"], entry["move"]), ("qwen3-8b", "default", True))
+        self.assertEqual(diff["rows"]["removed"], [{"row": "qwen3-8b", "old": self.live["qwen3-8b"]}])
+        ack = acks(("qwen3-8b", "qwen3-8b", "default"), (served, "qwen3-8b", "default"))
         self.assertEqual(self.diff(candidate, names={served}, ack=ack)[0]["unacknowledged_moves"], [])
         # An acknowledgement binds the exact destination row.
-        wrong = acks(("gemma-4-26b-a4b-it", "gemma-4-26b-a4b-it", "default"), (served, "gemma-4-26b-a4b-it", "qwen3-8b"))
+        wrong = acks(("qwen3-8b", "qwen3-8b", "default"), (served, "qwen3-8b", "meta-llama/llama-3.1-8b-instruct"))
         self.assertEqual(self.diff(candidate, names={served}, ack=wrong)[0]["unacknowledged_moves"], [served])
 
     def test_shadowing_addition_is_refused_unless_acknowledged(self) -> None:

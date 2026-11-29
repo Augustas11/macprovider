@@ -21,6 +21,7 @@ ROOT = artifact_tests.ROOT
 CATALOG = catalog_release.CATALOG_DIR
 COORDINATOR_YAML = ROOT / "phase4-coordinator" / "dist" / "coordinator.yaml"
 RELEASE_ID = "published-2026-11-26-sage-s21-flash-listed-v296"
+INTAKE_DECISION_SHA256 = "61793dfab18a8ca3652999533c2939274ab85d45675b94a48d224974c528e36e"
 KEY = "hygaard/sage-s2.1-flash-oq4e-mtp"
 SERVED = "Hygaard/Sage-S2.1-Flash-oQ4e-mtp"
 REVISION = "a972e256db2553562bd718e677d100089aca5fce"
@@ -51,18 +52,15 @@ def manifest_records(sha: str) -> list[list[str]]:
 
 class SageCatalogRowTests(unittest.TestCase):
     def test_listed_in_the_signed_release(self):
-        self.assertEqual(load("release.json")["release_id"], RELEASE_ID)
-        self.assertIn(RELEASE_ID, load("release-ledger.json")["releases"])
+        # The listing release stays in the ledger with the digest of the intake decision that
+        # admitted the row (admit_listed, coldstart_slot, tier_target <= 256 GB). Later releases
+        # that change no admission tier carry no intake-decision.json of their own.
+        row = load("release-ledger.json")["releases"][RELEASE_ID]
+        self.assertEqual(row["intake_decision_sha256"], INTAKE_DECISION_SHA256)
         candidate = load("autotune-candidates.json")["rows"][KEY]
         # SPEC-023 §16.3: a new key enters as `listed`; only a later release promotes it.
         self.assertEqual(candidate["runtime_status"], "listed")
         self.assertIs(load("demand-rank.json")["rows"][KEY]["recommendable"], False)
-        decisions = load("intake-decision.json")
-        self.assertEqual(decisions["release_id"], RELEASE_ID)
-        decision = {d["model_key"]: d for d in decisions["decisions"]}[KEY]
-        self.assertEqual((decision["action"], decision["admission_clause"], decision["fit_clause"]),
-                         ("admit_listed", "coldstart_slot", "tier_target"))
-        self.assertEqual(decisions["thresholds"]["tier_target"], "<= 256 GB")
         self.assertLessEqual(candidate["min_ram_gb"] + 4, 256)
 
     def test_identity_fragments_agree(self):

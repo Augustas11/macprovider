@@ -1,6 +1,35 @@
 # SPEC-002 — Phase 4 Coordinator: Mac Provider Request Router
 
-**Version:** 1.6.43 (2026-11-24, Inkling 2 joins the reasoning-split provider gate)
+**Version:** 1.6.44 (2026-11-29, catalog rows resolve model aliases; state_update slot raise)
+
+**Change log v1.6.44 (2026-11-29, Related: #2530):** Three coordinator
+capacity and admission fixes.
+(1) SPEC-002-R011 sanction identity and catalog admission (the hello gate,
+the admission ceiling and every other `HighestClaimedTier` lookup) resolve a
+model alias. After the exact row key and `model_id` lookups miss, a name
+that `billing.ModelsEquivalent` makes the same model as rows' keys or
+`model_id`s, with the same quantization suffix (`-4bit`, `-8bit`,
+`-mxfp4-q8`) as each row's `model_id` or none, names those rows when they
+share one `model_id` (tier rows of one model), and admission takes the
+highest tier of them. Routing and
+billing already accepted these spellings, so a provider advertising the bare
+`sage-s2.1-flash-oq4e-mtp` got `autotune_model_uncatalogued` from a hello
+gate that its buyers' requests passed. An alias that matches rows of two
+different `model_id`s, or another quantization of a row's weights, names no row. An alias maps to the
+row's identity, so a per-model sanction cannot be dodged by advertising it.
+(2) A clean `ready` report with free seats clears a thermal hold while chats
+are forwarded (v1.6.2), at the report's count capped at `slots_total` minus
+the forwarded chats, and a provider left `busy` with free seats by a
+cleared hold returns to `ready`.
+(3) A `state_update` whose `slots_total` is above the live `max_concurrency`
+(a CB self-check grant raising 1 row to 4) applies at once, bounded by
+`pool.max_concurrency_ceiling`, the bound a heartbeat's own
+`max_concurrency` gets, and raises the live `max_concurrency` with it so
+`slots_total` never exceeds the relay's admission cap. Seats a raise adds
+while the coordinator owns occupancy open at once, within `slots_total`
+minus the forwarded chats and never above the `slots_free` the same report
+gives. A `state_update` never lowers `max_concurrency`;
+the next heartbeat sets it.
 
 **Change log v1.6.43 (2026-11-24, Related: #2467):** The v1.6.34 gate for a
 family whose reasoning the provider must split off the answer now also
@@ -6351,6 +6380,9 @@ model when they are consumed and end there.
   not-loaded strikes, identity pins) key on the resolved catalog row, not on
   the spelling. A signed catalog row is reachable under two names, its row
   key and its `model_id`; both map to one identity, the row's normalized
+  `model_id`. (v1.6.44) When neither name matches, a model alias of rows
+  sharing one `model_id` (`billing.ModelsEquivalent` to their row key or
+  `model_id`, with no different quantization suffix) also maps to that
   `model_id`. A name that is some row's `model_id` is its own identity; a
   name that is only a row key maps to its row's `model_id`. The active
   catalog release decides, then each retained compatible release in a fixed

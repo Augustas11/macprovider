@@ -815,3 +815,100 @@ enum NativeMTPOnDeviceSelfCheck {
         return header + String(body.prefix(bodyCount)) + workloadInstruction
     }
 }
+
+extension NativeMTPOnDeviceSelfCheck {
+    /// #2530 item 2.4: when the load-time self-check misses only the speed bar
+    /// (`selftest_no_net_gain`), native MTP stays off but is measured again
+    /// later: after `waitSeconds` or after `requestThreshold` further served
+    /// requests, whichever comes first, and only while the Mac is idle. Each
+    /// further miss doubles both, up to the caps. A probe the scheduler refused
+    /// before it ran (`selftest_backpressure`) is retried the same way. A token
+    /// mismatch, an empty output or a failed run keeps native MTP off for the
+    /// process, as before.
+    /// A re-measure is the full self-check, so native MTP serves only while a
+    /// measured gain holds.
+    struct Remeasure: Equatable, Sendable {
+        static let baseSeconds: Double = 10 * 60
+        static let maxSeconds: Double = 4 * 60 * 60
+        static let baseRequests = 64
+        static let maxRequests = 4_096
+
+        /// Misses since the first one: 0 after the load-time miss.
+        let attempt: Int
+        let failedAt: Date
+        /// The provider's served-request total when the miss was recorded.
+        let requestsAtFailure: Int
+
+        /// A speed-only miss, or a probe the scheduler refused before it ran.
+        static func isRetryable(rejection: String) -> Bool {
+            rejection == "selftest_no_net_gain" || rejection == "selftest_backpressure"
+        }
+
+        var waitSeconds: Double {
+            min(Self.baseSeconds * pow(2, Double(min(max(attempt, 0), 16))), Self.maxSeconds)
+        }
+
+        var requestThreshold: Int {
+            min(Self.baseRequests << min(max(attempt, 0), 16), Self.maxRequests)
+        }
+
+        func isDue(now: Date, requestsTotal: Int) -> Bool {
+            now.timeIntervalSince(failedAt) >= waitSeconds
+                || requestsTotal - requestsAtFailure >= requestThreshold
+        }
+
+        /// The schedule after this re-measure missed again.
+        func afterMiss(at now: Date, requestsTotal: Int) -> Remeasure {
+            Remeasure(attempt: attempt + 1, failedAt: now, requestsAtFailure: requestsTotal)
+        }
+    }
+}
+
+/// #2530 item 2.4: runs a due native-MTP re-measure while the provider is
+/// idle, holding the process's self-check turn so it never measures beside
+/// a continuous-batching self-check. Never blocks serving.
+actor NativeMTPRemeasureDriver {
+    private let pollSeconds: Double
+    private let turn: ContinuousBatchingSelfCheckTurn?
+    private let idle: @Sendable () async -> Bool
+    private let due: @Sendable (Date) async -> Bool
+    private let remeasure: @Sendable () async -> Void
+
+    init(
+        pollSeconds: Double = 30,
+        turn: ContinuousBatchingSelfCheckTurn?,
+        idle: @escaping @Sendable () async -> Bool,
+        due: @escaping @Sendable (Date) async -> Bool,
+        remeasure: @escaping @Sendable () async -> Void
+    ) {
+        self.pollSeconds = max(0.1, pollSeconds)
+        self.turn = turn
+        self.idle = idle
+        self.due = due
+        self.remeasure = remeasure
+    }
+
+    func run() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: UInt64(pollSeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            _ = await step(now: Date())
+        }
+    }
+
+    /// One poll: re-measures when one is due and the provider is idle, both
+    /// read again under the turn. Returns whether a re-measure ran.
+    func step(now: Date) async -> Bool {
+        guard await due(now), await idle() else { return false }
+        if let turn {
+            guard await turn.acquire() else { return false }
+        }
+        var ran = false
+        if await due(now), await idle() {
+            await remeasure()
+            ran = true
+        }
+        if let turn { await turn.release() }
+        return ran
+    }
+}

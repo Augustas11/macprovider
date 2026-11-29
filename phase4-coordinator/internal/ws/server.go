@@ -7329,16 +7329,6 @@ func poolHardwareCapacity(summary *HardwareSummary) *pool.ProviderHardwareCapaci
 	}
 }
 
-// clampStateUpdateSlots applies the capacity ceiling to a state_update's
-// optional slot pair. state_update carries no max_concurrency, so the
-// reference total is the provider's LIVE (already ingest-clamped) cap — not
-// the global ceiling: a provider admitted at MaxConcurrency=2 must not hold
-// slots_total=8 via state_update until the next heartbeat repairs it (#764
-// audit R1, security lane; HTTP-forwarding providers have no relay-side
-// active limiter, so inflated slots there are real over-admission). The
-// ceiling is the fallback reference when the provider is unknown. Absent
-// (nil) fields stay absent — the clamp never materializes a value the
-// provider did not send.
 func admitProvisionalLoopbackHTTP(allow bool, raw string) (string, bool) {
 	if !allow {
 		return "", false
@@ -7364,14 +7354,35 @@ func provisionalLoopbackHTTPEndpoint(raw string) (string, bool) {
 	return "http://" + u.Host, true
 }
 
-func (s *Server) clampStateUpdateSlots(providerID string, slotsTotal, slotsFree *int) (*int, *int) {
+// clampStateUpdateSlots applies the capacity ceiling to a state_update's
+// optional slot pair and returns the max_concurrency it implies. state_update
+// carries no max_concurrency, so the reference is the provider's LIVE
+// (already ingest-clamped) cap. A slots_total above it is a raise (a CB
+// self-check grant moving 1 row to 4, #2530 5.7): it is bounded by the
+// operator ceiling, exactly what a heartbeat's own max_concurrency may claim,
+// and raiseMax lifts the live cap with it, so slots_total never exceeds the
+// MaxConcurrency the relay's admission check enforces (#764 audit R1). Absent
+// (nil) fields stay absent — the clamp never materializes a value the
+// provider did not send.
+func (s *Server) clampStateUpdateSlots(providerID string, slotsTotal, slotsFree *int) (outTotal, outFree *int, raiseMax int) {
 	ceiling := s.maxConcurrencyCeiling()
-	if ceiling <= 0 || (slotsTotal == nil && slotsFree == nil) {
-		return slotsTotal, slotsFree
+	if slotsTotal == nil && slotsFree == nil {
+		return slotsTotal, slotsFree, 0
+	}
+	live, liveOK := s.pool.CurrentMaxConcurrency(providerID)
+	if ceiling <= 0 {
+		if slotsTotal != nil && liveOK && *slotsTotal > live {
+			raiseMax = *slotsTotal
+		}
+		return slotsTotal, slotsFree, raiseMax
 	}
 	reference := ceiling
-	if live, ok := s.pool.CurrentMaxConcurrency(providerID); ok && live > 0 && live < reference {
+	if liveOK && live > 0 && live < reference {
 		reference = live
+	}
+	if slotsTotal != nil && *slotsTotal > reference && reference < ceiling {
+		reference = min(*slotsTotal, ceiling)
+		raiseMax = reference
 	}
 	total, free := reference, reference
 	if slotsTotal != nil {
@@ -7382,7 +7393,7 @@ func (s *Server) clampStateUpdateSlots(providerID string, slotsTotal, slotsFree 
 	}
 	clamped := pool.ClampCapacity(reference, total, free, reference)
 	if clamped.SlotsTotal == total && clamped.SlotsFree == free {
-		return slotsTotal, slotsFree
+		return slotsTotal, slotsFree, raiseMax
 	}
 	s.recordCapacityOverClaim(capacityPhaseStateUpdate)
 	s.log.Warn().
@@ -7395,7 +7406,7 @@ func (s *Server) clampStateUpdateSlots(providerID string, slotsTotal, slotsFree 
 		Int("effective_slots_total", clamped.SlotsTotal).
 		Int("effective_slots_free", clamped.SlotsFree).
 		Msg("provider capacity claim exceeds the operator ceiling; clamped")
-	outTotal, outFree := slotsTotal, slotsFree
+	outTotal, outFree = slotsTotal, slotsFree
 	if slotsTotal != nil {
 		v := clamped.SlotsTotal
 		outTotal = &v
@@ -7404,7 +7415,7 @@ func (s *Server) clampStateUpdateSlots(providerID string, slotsTotal, slotsFree 
 		v := clamped.SlotsFree
 		outFree = &v
 	}
-	return outTotal, outFree
+	return outTotal, outFree, raiseMax
 }
 
 func (s *Server) handleStateUpdate(providerID, assignedID string, payload []byte) {
@@ -7426,12 +7437,13 @@ func (s *Server) handleStateUpdate(providerID, assignedID string, payload []byte
 	// the pool entry. Leaving it unclamped would let a provider restore an
 	// inflated free-slot count immediately after a clamped heartbeat, so the
 	// ceiling applies here too.
-	slotsTotal, slotsFree := s.clampStateUpdateSlots(providerID, update.MetricsSnapshot.SlotsTotal, update.MetricsSnapshot.SlotsFree)
+	slotsTotal, slotsFree, raiseMax := s.clampStateUpdateSlots(providerID, update.MetricsSnapshot.SlotsTotal, update.MetricsSnapshot.SlotsFree)
 	entry, ok := s.pool.ApplyStateUpdate(providerID, assignedID, pool.StateUpdate{
 		State:               state,
 		Reason:              update.Reason,
 		SlotsFree:           slotsFree,
 		SlotsTotal:          slotsTotal,
+		RaiseMaxConcurrency: raiseMax,
 		LastAutoupdateEvent: update.LastAutoupdateEvent,
 		At:                  s.now(),
 	})

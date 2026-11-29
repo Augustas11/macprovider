@@ -189,9 +189,48 @@ func TestQueueFullHoldClearsOnReadyFreeReportWhileChatsInFlight(t *testing.T) {
 	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateBusy, Reason: "thermal_throttled", SlotsFree: &thermalFree})
 	registry.ConsumeForwardedSlot("p1", "s1")
 	registry.MarkForwardedSlotFull("p1", "s1", true)
-	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateReady, SlotsFree: &free})
+	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateBusy, SlotsFree: &busy})
 	if got, _ := registry.Resolve("p1", "s1"); got.RoutingEligible() {
-		t.Fatal("ready report with chats in flight cleared a thermal hold")
+		t.Fatal("busy report with chats in flight cleared a thermal hold")
+	}
+	// #2530 5.1: a clean ready/free report clears the thermal hold while
+	// chats are still forwarded, capped at slots_total minus those chats.
+	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateReady, SlotsFree: &free})
+	got, _ = registry.Resolve("p1", "s1")
+	inFlight := registry.ForwardedInFlight("p1", "s1")
+	want := min(free, got.SlotsTotal-inFlight)
+	if inFlight == 0 || !got.RoutingEligible() || got.SlotsFree != want {
+		t.Fatalf("ready/free report under thermal hold with %d in flight: routing=%v slots_free=%d, want true/%d", inFlight, got.RoutingEligible(), got.SlotsFree, want)
+	}
+}
+
+func TestThermalHoldClearsOnReadyFreeHeartbeatWhileChatsInFlight(t *testing.T) {
+	// #2530 5.1: with a chat still decoding, a thermal hold must not strand
+	// the free seats the Mac reports once it is cool.
+	registry := registerWithForwarded(t, 4, 2)
+	hb := func(status State, free int, thermal bool) {
+		update := HeartbeatUpdate{
+			Status: status, ModelID: "model-a", MaxContextTokens: 8192, MaxConcurrency: 4,
+			SlotsFree: free, SlotsTotal: 4, At: time.Now().UTC(),
+		}
+		if thermal {
+			update.SafetyTelemetry = &ProviderSafetyTelemetry{ThermallyThrottled: true}
+		}
+		registry.ApplyHeartbeat("p1", "s1", update)
+	}
+	hb(StateBusy, 0, true)
+	registry.RestoreForwardedSlot("p1", "s1")
+	if got, _ := registry.Resolve("p1", "s1"); got.RoutingEligible() || got.SlotsFree != 0 {
+		t.Fatalf("thermal hold reopened by restore: routing=%v slots_free=%d", got.RoutingEligible(), got.SlotsFree)
+	}
+	hb(StateReady, 4, false)
+	got, _ := registry.Resolve("p1", "s1")
+	if !got.RoutingEligible() || got.SlotsFree != 3 || got.State != StateReady {
+		t.Fatalf("ready/free heartbeat with 1 in flight: routing=%v state=%q slots_free=%d, want true/ready/3", got.RoutingEligible(), got.State, got.SlotsFree)
+	}
+	hb(StateBusy, 0, true)
+	if got, _ := registry.Resolve("p1", "s1"); got.RoutingEligible() || got.SlotsFree != 0 {
+		t.Fatalf("second thermal heartbeat did not close capacity: routing=%v slots_free=%d", got.RoutingEligible(), got.SlotsFree)
 	}
 }
 
@@ -4276,4 +4315,53 @@ func TestEntryViewsMatchEntrySnapshot(t *testing.T) {
 	if _, ok := legacy.EntryMember(); ok {
 		t.Fatal("a provider without a warm set has no member")
 	}
+}
+
+// #2530 5.7: a state_update raising slots while a chat is forwarded opens the
+// added seats at once; the ignored free count cannot open them.
+func TestStateUpdateSlotRaiseOpensSeatsWhileChatForwarded(t *testing.T) {
+	registry := NewRegistry(nil)
+	registry.Register(&Provider{ProviderID: "p1", AssignedID: "s1", State: StateReady, SlotsTotal: 1, SlotsFree: 1, MaxConcurrency: 1, MaxContextTokens: 8192}, nil)
+	registry.ConsumeForwardedSlot("p1", "s1")
+	four, three := 4, 3
+	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateReady, SlotsTotal: &four, SlotsFree: &three, RaiseMaxConcurrency: 4})
+	got := assertStateSlots(t, registry, StateReady, 3, "raise with 1 forwarded")
+	if got.MaxConcurrency != 4 || !got.RoutingEligible() {
+		t.Fatalf("raise with 1 forwarded: max=%d routing=%v, want 4/true", got.MaxConcurrency, got.RoutingEligible())
+	}
+	// The raise never opens more than slots_total minus the forwarded chats.
+	registry.ConsumeForwardedSlot("p1", "s1")
+	registry.ConsumeForwardedSlot("p1", "s1")
+	eight, seven := 8, 7
+	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateReady, SlotsTotal: &eight, SlotsFree: &seven, RaiseMaxConcurrency: 8})
+	assertStateSlots(t, registry, StateReady, 5, "raise with 3 forwarded")
+}
+
+// The raise never opens seats the same report says local work holds.
+func TestStateUpdateSlotRaiseBoundedByReportedFree(t *testing.T) {
+	registry := NewRegistry(nil)
+	registry.Register(&Provider{ProviderID: "p1", AssignedID: "s1", State: StateReady, SlotsTotal: 1, SlotsFree: 1, MaxConcurrency: 1, MaxContextTokens: 8192}, nil)
+	registry.ConsumeForwardedSlot("p1", "s1")
+	four, zero, one := 4, 0, 1
+	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateBusy, SlotsTotal: &four, SlotsFree: &zero, RaiseMaxConcurrency: 4})
+	if got := assertStateSlots(t, registry, StateBusy, 0, "raise reporting 0 free"); got.RoutingEligible() {
+		t.Fatalf("raise reporting 0 free: routable, want not")
+	}
+	eight := 8
+	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateReady, SlotsTotal: &eight, SlotsFree: &one, RaiseMaxConcurrency: 8})
+	assertStateSlots(t, registry, StateReady, 1, "raise reporting 1 free")
+}
+
+// A report that clears a thermal hold and raises slots_total adopts the
+// reported free count once; the raise does not add the new rows on top.
+func TestStateUpdateHoldClearWithSlotRaiseCountsSeatsOnce(t *testing.T) {
+	registry := registerWithForwarded(t, 1, 1)
+	registry.ApplyHeartbeat("p1", "s1", HeartbeatUpdate{
+		Status: StateBusy, ModelID: "model-a", MaxContextTokens: 8192, MaxConcurrency: 1,
+		SlotsFree: 0, SlotsTotal: 1, At: time.Now().UTC(),
+		SafetyTelemetry: &ProviderSafetyTelemetry{ThermallyThrottled: true},
+	})
+	four, one := 4, 1
+	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateReady, SlotsTotal: &four, SlotsFree: &one, RaiseMaxConcurrency: 4})
+	assertStateSlots(t, registry, StateReady, 1, "hold clear with raise")
 }

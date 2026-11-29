@@ -617,7 +617,7 @@ func TestResponsesStreamingPostTranslationValidationErrorIsForwarded(t *testing.
 	h, store, dbPath, cfg := newTestHarnessConfig(t, fakeOAuth{}, enableResponsesWithCoordinator, WithHTTPClient(client))
 	key := createAccountAndKey(t, store, cfg, "acct_responses_stream_validation")
 
-	resp := postResponses(t, h, key, `{"model":"llama","input":"hi","stream":true,"max_output_tokens":999999999,"store":false}`, nil)
+	resp := postResponses(t, h, key, `{"model":"llama","input":"hi","stream":true,"max_output_tokens":-1,"store":false}`, nil)
 
 	if resp.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d want 400 body=%s", resp.Code, resp.Body.String())

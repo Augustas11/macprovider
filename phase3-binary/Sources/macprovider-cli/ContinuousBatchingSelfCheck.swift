@@ -322,6 +322,22 @@ enum ContinuousBatchingSelfCheck {
 
     static let deviceRouteKeyBoundary = routeKeyBoundary(architecture: PagedKVVectorAttentionRoute.deviceArchitecture)
 
+    /// The smallest boundary of the route table (Max/Ultra-class GPUs).
+    static let smallestRouteKeyBoundary = 1024
+
+    /// SPEC-038 FR-CB10 (v0.3.71): the boundary the exactness probe crosses
+    /// on a target whose rows hold at most `maxRequestTokens` (prompt plus
+    /// completion budget; the scheduler refuses more). A decode or verify
+    /// step reads at most `maxRequestTokens - 1` keys, so when that is below
+    /// the device boundary no served row ever takes the two-pass kernel and
+    /// the probe crosses the smallest boundary of the route table instead.
+    /// Any other target keeps the device boundary. The result is stamped in
+    /// the self-check key, so a grant measured below the device boundary
+    /// never serves a context that reaches it.
+    static func exactnessProbeKeyBoundary(deviceBoundary: Int, maxRequestTokens: Int) -> Int {
+        maxRequestTokens <= deviceBoundary ? min(deviceBoundary, smallestRouteKeyBoundary) : deviceBoundary
+    }
+
     /// Prompt length of exactness-probe row `index`, in tokens. Rows repeat
     /// short, long (past the route boundary), crossing (starts below it and
     /// crosses it mid-completion) and mid, each a little longer than the last
@@ -333,14 +349,19 @@ enum ContinuousBatchingSelfCheck {
     /// length; per-row attention already gives every row its own route
     /// (Studio: 256/256 bitwise at 300-16,380 keys with the row bound), and
     /// a 16k prompt per row is more KV and prefill than an 8 GB Mac's pool
-    /// holds at its row count.
-    static func exactnessPromptLength(index: Int, keyBoundary: Int, outputTokens: Int) -> Int {
+    /// holds at its row count. (v0.3.71) The first long row is shortened to
+    /// fit `maxRequestTokens` with its completion while it still starts at
+    /// or past the boundary, so its whole decode stays past it.
+    static func exactnessPromptLength(index: Int, keyBoundary: Int, outputTokens: Int, maxRequestTokens: Int = .max) -> Int {
         let round = index / 4
         let firstRound = round == 0 || keyBoundary <= 1024
         let half = max(1, outputTokens / 2)
         switch index % 4 {
         case 1 where firstRound:
-            return keyBoundary + keyBoundary / 8 + 8 * index
+            let full = keyBoundary + keyBoundary / 8 + 8 * index
+            let (fit, overflow) = maxRequestTokens.subtractingReportingOverflow(outputTokens)
+            guard index == 1, !overflow, fit >= keyBoundary else { return full }
+            return min(full, fit)
         case 2 where firstRound:
             return keyBoundary - half + round % half
         case 0, 2:
@@ -350,9 +371,16 @@ enum ContinuousBatchingSelfCheck {
         }
     }
 
-    static func exactnessPromptLengths(count: Int, keyBoundary: Int, outputTokens: Int) -> [Int] {
+    static func exactnessPromptLengths(
+        count: Int,
+        keyBoundary: Int,
+        outputTokens: Int,
+        maxRequestTokens: Int = .max
+    ) -> [Int] {
         (0 ..< max(0, count)).map {
-            exactnessPromptLength(index: $0, keyBoundary: keyBoundary, outputTokens: outputTokens)
+            exactnessPromptLength(
+                index: $0, keyBoundary: keyBoundary, outputTokens: outputTokens, maxRequestTokens: maxRequestTokens
+            )
         }
     }
 
@@ -379,7 +407,8 @@ enum ContinuousBatchingSelfCheck {
         var total = 0
         var bound = 0
         for length in exactnessPromptLengths(
-            count: maxCount, keyBoundary: target.probeKeyBoundary, outputTokens: outputTokens
+            count: maxCount, keyBoundary: target.probeKeyBoundary, outputTokens: outputTokens,
+            maxRequestTokens: target.maxRequestTokens
         ) {
             let (rowTokens, rowOverflow) = length.addingReportingOverflow(outputTokens)
             guard !rowOverflow, rowTokens <= target.maxRequestTokens,
@@ -407,7 +436,8 @@ enum ContinuousBatchingSelfCheck {
         let outputTokens = exactnessOutputTokens(decodeWindow: target.key.decodeWindow)
         var fit = 0
         for length in exactnessPromptLengths(
-            count: maxCount, keyBoundary: target.probeKeyBoundary, outputTokens: outputTokens
+            count: maxCount, keyBoundary: target.probeKeyBoundary, outputTokens: outputTokens,
+            maxRequestTokens: target.maxRequestTokens
         ).prefix(bound) {
             guard let cost = exactnessRowCost(
                 promptTokens: length, outputTokens: outputTokens, blockSizeTokens: target.blockSizeTokens
@@ -731,7 +761,8 @@ enum ContinuousBatchingSelfCheck {
 
     /// Consecutive clear losses (best exact batch slower than serial) are
     /// counted and logged and stretch the re-measure interval; throughput
-    /// alone never lowers or removes a prior grant.
+    /// alone never lowers or removes a prior grant. On a Mac with no prior
+    /// grant, this many consecutive `no_net_gain` results settle the key.
     static let confirmedNoGainStreak = 3
     static let remeasureBaseSeconds = 3_600.0
 
@@ -747,7 +778,16 @@ enum ContinuousBatchingSelfCheck {
         measurements: [ContinuousBatchingSelfCheckMeasurement],
         previousStreak: Int
     ) -> (decision: ContinuousBatchingSelfCheckDecision, streak: Int, remeasureAfterSeconds: Double?) {
-        guard let prior = priorGrant, prior > 1 else { return (fresh, 0, nil) }
+        guard let prior = priorGrant, prior > 1 else {
+            // SPEC-038 FR-CB10 (v0.3.69): a fresh Mac's no-gain result is the
+            // full check run again after 1 h, then 2 h; only
+            // `confirmedNoGainStreak` consecutive no-gain results settle it
+            // serial, so one sample near the 1.2x bar never decides the key.
+            guard fresh.reason == "no_net_gain" else { return (fresh, 0, nil) }
+            let streak = previousStreak + 1
+            guard streak < confirmedNoGainStreak else { return (fresh, streak, nil) }
+            return (fresh, streak, remeasureBaseSeconds * pow(2, Double(streak - 1)))
+        }
         switch fresh.reason {
         case "granted":
             let kept = min(prior, fresh.verifiedSlots)
@@ -2176,7 +2216,8 @@ actor ContinuousBatchingSelfCheckDriver {
         outputTokens: Int
     ) async throws -> [[Int]] {
         let lengths = ContinuousBatchingSelfCheck.exactnessPromptLengths(
-            count: count, keyBoundary: target.probeKeyBoundary, outputTokens: outputTokens
+            count: count, keyBoundary: target.probeKeyBoundary, outputTokens: outputTokens,
+            maxRequestTokens: target.maxRequestTokens
         )
         let runtime = runtime
         let full = try await yieldingToRequests {

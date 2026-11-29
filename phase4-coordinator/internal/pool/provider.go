@@ -3375,8 +3375,32 @@ func (p *Provider) ignoreProviderOccupancy(state State, slotsFree int, thermal b
 		if slotsFree < p.SlotsFree {
 			p.SlotsFree = slotsFree
 		}
+	} else if p.capacitySafetyHold && state == StateReady && slotsFree > 0 {
+		// A clean ready/free report clears a thermal hold (SPEC-002 v1.6.2)
+		// even while other chats are forwarded. The hold zeroed the count and
+		// restores skipped it, so the coordinator count is no fresher than
+		// this report: take the report, and clampFreeToForwarded keeps it
+		// within slots_total minus the chats still forwarded. Waiting for the
+		// in-flight set to drain left free seats unroutable (#2530 5.1).
+		p.capacitySafetyHold = false
+		p.SlotsFree = slotsFree
 	}
 	return p.forwardedInFlight > 0 || p.awaitingReadyOccupancy || p.capacitySafetyHold
+}
+
+// applyOccupancyStateAfterHoldClearLocked moves a ready/busy provider to the
+// state its coordinator-owned count gives once a capacity hold that was up
+// before this report has cleared (or a slot raise opened seats). The report
+// itself is ignored while chats are forwarded, so without this a provider
+// with free seats stayed busy, out of the ready-only surfaces, until the next
+// restore (#2530 5.1).
+func (r *Registry) applyOccupancyStateAfterHoldClearLocked(p *Provider, heldBefore bool) {
+	if !heldBefore || p.capacitySafetyHold || (p.State != StateReady && p.State != StateBusy) {
+		return
+	}
+	if next := p.coordinatorOccupancyState(); next != p.State && r.canApplyProviderStateLocked(p, next) {
+		r.setStateLocked(p, next)
+	}
 }
 
 // clampFreeToForwarded keeps free seats within slots_total minus the chats the
@@ -3396,8 +3420,10 @@ func (p *Provider) clampFreeToForwarded() {
 // state_update says only that it is healthy again: a provider leaving
 // degraded with chats still forwarded to it returns as busy or ready from this
 // count, not from its report, so it never gains seats it does not have
-// (#2399). Only the explicit state_update does this. A heartbeat's ready does
-// not, so wake warm-up (SPEC-002 FR-P8) still waits for the provider's
+// (#2399). The explicit state_update does this, and so does a heartbeat that
+// clears a capacity hold (applyOccupancyStateAfterHoldClearLocked). Any other
+// heartbeat's ready does not, and that helper acts only on ready or busy, so
+// wake warm-up (SPEC-002 FR-P8) still waits for the provider's
 // warm_up-complete state_update or the fallback while chats are forwarded.
 // Draining is never left this way; the coordinator may have imposed it.
 func (p *Provider) coordinatorOccupancyState() State {
@@ -3517,6 +3543,7 @@ func (r *Registry) applyHeartbeatLocked(providerID, assignedID string, hb Heartb
 	p.MaxContextTokens = hb.MaxContextTokens
 	p.MaxConcurrency = hb.MaxConcurrency
 	thermal := hb.SafetyTelemetry != nil && hb.SafetyTelemetry.ThermallyThrottled
+	heldBefore := p.capacitySafetyHold
 	ignoreOccupancy := p.ignoreProviderOccupancy(hb.Status, hb.SlotsFree, thermal)
 	if !ignoreOccupancy {
 		p.SlotsFree = hb.SlotsFree
@@ -3565,6 +3592,7 @@ func (r *Registry) applyHeartbeatLocked(providerID, assignedID string, hb Heartb
 			r.setStateLocked(p, hb.Status)
 		}
 	}
+	r.applyOccupancyStateAfterHoldClearLocked(p, heldBefore)
 	if hb.LoadingPresent {
 		if !priorLoadingState && hb.Loading {
 			p.LoadingStartedAt = hb.At
@@ -3732,10 +3760,14 @@ func modelKnownMatch(stored, modelID, normalizedQuery string) bool {
 }
 
 type StateUpdate struct {
-	State               State
-	Reason              string
-	SlotsFree           *int
-	SlotsTotal          *int
+	State      State
+	Reason     string
+	SlotsFree  *int
+	SlotsTotal *int
+	// RaiseMaxConcurrency, when above the live MaxConcurrency, lifts it with
+	// a slots_total raise the ingest already bounded by the operator ceiling
+	// (#2530 5.7). It never lowers the cap; the next heartbeat sets it.
+	RaiseMaxConcurrency int
 	LastAutoupdateEvent json.RawMessage
 	At                  time.Time
 }
@@ -3752,6 +3784,7 @@ func (r *Registry) ApplyStateUpdate(providerID, assignedID string, update StateU
 		slotsFree = *update.SlotsFree
 	}
 	thermal := update.Reason == "thermal_throttled"
+	heldBefore := p.capacitySafetyHold
 	staleCapacity := p.ignoreProviderOccupancy(update.State, slotsFree, thermal)
 	returnsFromDegraded := false
 	if r.canApplyProviderStateLocked(p, update.State) {
@@ -3768,7 +3801,25 @@ func (r *Registry) ApplyStateUpdate(providerID, assignedID string, update StateU
 	if update.SlotsFree != nil && !staleCapacity {
 		p.SlotsFree = *update.SlotsFree
 	}
+	if update.RaiseMaxConcurrency > p.MaxConcurrency {
+		p.MaxConcurrency = update.RaiseMaxConcurrency
+	}
+	seatsRaised := false
 	if update.SlotsTotal != nil {
+		// While the coordinator owns occupancy the reported free count is
+		// ignored, so seats a raise adds (a CB grant moving 1 row to 4,
+		// #2530 5.7) are added here. The added seats never exceed the free
+		// count the same report gives, so rows the Mac says local work holds
+		// stay closed; clampFreeToForwarded keeps the count within
+		// slots_total minus the chats still forwarded.
+		if staleCapacity && !thermal && !p.capacitySafetyHold && *update.SlotsTotal > p.SlotsTotal && p.SlotsTotal >= 0 {
+			raised := p.SlotsFree + *update.SlotsTotal - p.SlotsTotal
+			if update.SlotsFree != nil {
+				raised = min(raised, max(p.SlotsFree, *update.SlotsFree))
+			}
+			seatsRaised = raised > p.SlotsFree
+			p.SlotsFree = raised
+		}
 		p.SlotsTotal = *update.SlotsTotal
 		if p.SlotsTotal > 0 && p.SlotsFree > p.SlotsTotal {
 			p.SlotsFree = p.SlotsTotal
@@ -3778,6 +3829,10 @@ func (r *Registry) ApplyStateUpdate(providerID, assignedID string, update StateU
 	if returnsFromDegraded {
 		r.setStateLocked(p, p.coordinatorOccupancyState())
 	}
+	if seatsRaised {
+		heldBefore = true
+	}
+	r.applyOccupancyStateAfterHoldClearLocked(p, heldBefore)
 	if len(update.LastAutoupdateEvent) > 0 {
 		p.LastAutoupdateEvent = append(p.LastAutoupdateEvent[:0], update.LastAutoupdateEvent...)
 	}

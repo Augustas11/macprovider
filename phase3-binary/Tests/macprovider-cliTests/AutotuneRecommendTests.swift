@@ -1516,6 +1516,46 @@ final class AutotuneRecommendTests: XCTestCase {
     /// #2530: a 32 GB Mac cannot store two full 120k Inkling histories. The
     /// paged reservation still serves two rows, at the longest context where
     /// one row holds that context and the other holds 4,000 tokens.
+    /// #2530 item 3.2 / #2542: the operator's 32 GB M5 served Inkling 2 Mini
+    /// (15.7 GiB of weights) at the 120k RAM-tier default with one row, so the
+    /// CB self-check could only answer single_row. The RAM-tier default now
+    /// gives way like a generated context: two rows at a shorter context.
+    func testRAMTierDefaultContextGivesWayToTwoInklingRowsOnA32GBMac() throws {
+        let config = Data(Self.inklingPagedLayoutJSON.utf8)
+        let weights: UInt64 = 16_873_811_514
+        let defaults = AppConfig.defaults()
+        XCTAssertNil(defaults.maxContextOverride)
+        func bound(_ appConfig: AppConfig, raise: Bool) -> (context: Int, slots: Int)? {
+            ModelSwitchContext.pagedStartupBound(
+                config: appConfig, slots: 1, memoryGB: 32, configJSONData: config,
+                catalogMinRAMGB: 28, modelWeightSizeBytes: weights,
+                allowInklingRaise: raise, ramTierDefaultContext: 120_000)
+        }
+        let raised = try XCTUnwrap(bound(defaults, raise: true))
+        XCTAssertGreaterThanOrEqual(raised.slots, 2, "the paged budget fits two rows before collapsing to one")
+        XCTAssertLessThan(raised.context, 120_000)
+        XCTAssertGreaterThanOrEqual(raised.context, AutotuneModelContextCap.minimumServeContext)
+        let pair = AutotuneModelContextCap.pagedBoundedServePair(
+            context: raised.context, slots: raised.slots,
+            verifiedConfigJSONData: config, verifiedConfigSHA256: Self.sha256Hex(config),
+            hardwareMemoryGB: 32, catalogMinRAMGB: 28, verifiedArtifactSizeBytes: Int(weights))
+        XCTAssertEqual(pair.context, raised.context, "the raised pair fits the paged-KV budget")
+        XCTAssertEqual(pair.slots, raised.slots)
+        // Without the raise one row still gets a context the cache can hold.
+        let single = try XCTUnwrap(bound(defaults, raise: false))
+        XCTAssertEqual(single.slots, 1)
+        XCTAssertLessThan(single.context, 120_000)
+        // An operator value is never lowered.
+        var owned = defaults
+        owned.maxContextOverride = 120_000
+        owned.maxContextSource = .operatorConfig
+        XCTAssertNil(bound(owned, raise: true))
+        // No RAM-tier default handed in: nothing changes.
+        XCTAssertNil(ModelSwitchContext.pagedStartupBound(
+            config: defaults, slots: 1, memoryGB: 32, configJSONData: config,
+            catalogMinRAMGB: 28, modelWeightSizeBytes: weights, allowInklingRaise: true))
+    }
+
     func testPagedRowCountRaisesA32GBMacAboveOneSerialRow() throws {
         let artifactSizes = try Self.signedCandidateArtifactSizeBytes()
         let inklingBytes = try XCTUnwrap(artifactSizes["thinkingmachines/inkling-2-mini"])
@@ -5109,6 +5149,89 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertEqual(prober.probedModels, [artifactPath])
     }
 
+    // #2530 item 1.3: one warm sample must not decide the hard bench gate.
+    func testMissesBenchGateFlagsOnlyValidFeasibleGateMisses() throws {
+        let request = try makeRequest()
+        let row = try XCTUnwrap(request.candidateCatalog.rows["qwen3-coder-30b-a3b-instruct"])
+        let gateTTFT = Double(row.benchGate.max4KTTFTMS)
+        let gateTPS = row.benchGate.minSustainedTPS
+        XCTAssertFalse(AutotuneRecommendationBenchmarker.missesBenchGate(
+            .feasible(medianTPS: gateTPS + 1, p95TTFTMS: gateTTFT), row: row
+        ))
+        XCTAssertTrue(AutotuneRecommendationBenchmarker.missesBenchGate(
+            .feasible(medianTPS: gateTPS + 1, p95TTFTMS: gateTTFT + 0.5), row: row
+        ))
+        XCTAssertTrue(AutotuneRecommendationBenchmarker.missesBenchGate(
+            .feasible(medianTPS: gateTPS / 2, p95TTFTMS: 1), row: row
+        ))
+        XCTAssertFalse(AutotuneRecommendationBenchmarker.missesBenchGate(
+            .infeasible(reason: "HTTP 500", nErr: 1), row: row
+        ))
+        XCTAssertFalse(AutotuneRecommendationBenchmarker.missesBenchGate(
+            .feasible(medianTPS: .nan, p95TTFTMS: 1), row: row
+        ))
+    }
+
+    func testBenchmarksReMeasuresABenchGateMissBeforeRecordingIt() async throws {
+        let modelKey = "qwen3-coder-30b-a3b-instruct"
+        var request = try makeRequest(modelKey: modelKey)
+        request.benchmarks = [:]
+        let row = try XCTUnwrap(request.candidateCatalog.rows[modelKey])
+        let revision = try XCTUnwrap(row.modelRevision)
+        let hub = try tempDir()
+        let snapshot = hub
+            .appendingPathComponent("models--mlx-community--Qwen3-Coder-30B-A3B-Instruct-4bit", isDirectory: true)
+            .appendingPathComponent("snapshots", isDirectory: true)
+            .appendingPathComponent(revision, isDirectory: true)
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try Data("weights".utf8).write(to: snapshot.appendingPathComponent("weights.bin"))
+        request.candidateCatalog.rows[modelKey]?.modelSHA256 = try ModelArtifactVerifier.canonicalArtifactHash(directory: snapshot)
+        let gateTTFT = Double(row.benchGate.max4KTTFTMS)
+        let tps = row.benchGate.minSustainedTPS * 3
+        let probeRequest = request
+
+        func run(_ sequence: [Stage1ProbeResult]) async throws -> (BenchmarkOutcomes, SequencedStage1Prober) {
+            let prober = SequencedStage1Prober(results: sequence)
+            let benchmarker = AutotuneRecommendationBenchmarker(
+                artifactResolver: CachedModelArtifactResolver(hubRoot: hub),
+                runnerFactory: { try CandidateProviderRunner(providerBinaryPath: "/bin/true") },
+                prober: prober,
+                safetySampler: StaticProbeSafetySampler()
+            )
+            let outcomes = try await benchmarker.benchmarks(
+                request: probeRequest,
+                targetContext: 4_000,
+                gateTTFTMS: 0,
+                replicates: 1,
+                port: 18080
+            )
+            return (outcomes, prober)
+        }
+
+        // A miss followed by a clean sample records the clean sample.
+        let (recovered, recoveredProber) = try await run([
+            .feasible(medianTPS: tps, p95TTFTMS: gateTTFT + 183),
+            .feasible(medianTPS: tps, p95TTFTMS: gateTTFT - 100),
+        ])
+        XCTAssertEqual(recoveredProber.probeCount, 2)
+        XCTAssertEqual(recovered.benchmarks[modelKey]?.ttftMS, row.benchGate.max4KTTFTMS - 100)
+
+        // A miss whose re-measure fails keeps the first, real sample.
+        let (kept, keptProber) = try await run([
+            .feasible(medianTPS: tps, p95TTFTMS: gateTTFT + 183),
+            .infeasible(reason: "HTTP 500", nErr: 1),
+        ])
+        XCTAssertEqual(keptProber.probeCount, 2)
+        XCTAssertEqual(kept.benchmarks[modelKey]?.ttftMS, row.benchGate.max4KTTFTMS + 183)
+
+        // A sample inside the gate is not re-measured.
+        let (clean, cleanProber) = try await run([
+            .feasible(medianTPS: tps, p95TTFTMS: gateTTFT - 100),
+        ])
+        XCTAssertEqual(cleanProber.probeCount, 1)
+        XCTAssertEqual(clean.benchmarks[modelKey]?.ttftMS, row.benchGate.max4KTTFTMS - 100)
+    }
+
     func testBenchmarksEmitsPerModelProgressAndReusesDurableProbeCache() async throws {
         let modelKey = "qwen3-coder-30b-a3b-instruct"
         var request = try makeRequest(modelKey: modelKey)
@@ -5397,8 +5520,11 @@ final class AutotuneRecommendTests: XCTestCase {
             revision: revision,
             sha256: try XCTUnwrap(request.candidateCatalog.rows[modelKey]?.modelSHA256)
         )
+        // A result that clears the row's bench gate: a miss is probed once
+        // more (#2530 item 1.3), which this listed-row test does not exercise.
         let prober = RecordingStage1Prober(results: [
-            durablePath: .feasible(medianTPS: 12, p95TTFTMS: 900),
+            durablePath: .feasible(medianTPS: row.benchGate.minSustainedTPS + 1,
+                                   p95TTFTMS: Double(min(900, row.benchGate.max4KTTFTMS))),
         ])
         let benchmarker = AutotuneRecommendationBenchmarker(
             artifactResolver: resolver,
@@ -7623,6 +7749,31 @@ private final class RecordingStage1Prober: Stage1Probing {
         probedArtifactBindings.append(artifactBinding)
         probedDeadlines.append(deadline)
         return results[model] ?? .infeasible(reason: "missing stub probe result", nErr: 1)
+    }
+}
+
+/// Returns `results` in order, one per probe, across every model.
+private final class SequencedStage1Prober: Stage1Probing {
+    private var results: [Stage1ProbeResult]
+    private(set) var probeCount = 0
+
+    init(results: [Stage1ProbeResult]) {
+        self.results = results
+    }
+
+    func probe(
+        model: String,
+        port: Int,
+        runner: Stage1ProviderRunning,
+        targetContext: Int,
+        gateTTFTMS: Int,
+        replicates: Int
+    ) async throws -> Stage1ProbeResult {
+        probeCount += 1
+        guard !results.isEmpty else {
+            return .infeasible(reason: "missing stub probe result", nErr: 1)
+        }
+        return results.removeFirst()
     }
 }
 

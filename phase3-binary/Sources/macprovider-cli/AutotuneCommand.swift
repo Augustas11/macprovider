@@ -1405,7 +1405,8 @@ struct AutotuneCommand: AsyncParsableCommand {
                 incumbentKey: upgradeIncumbentKey,
                 benchmarks: request.benchmarks,
                 catalog: catalog.value,
-                acceleration: acceleration
+                acceleration: acceleration,
+                rateCard: rateCard.value
             )
             if case .switchModel = decision {
                 upgradeSwitching = true
@@ -1416,7 +1417,26 @@ struct AutotuneCommand: AsyncParsableCommand {
                 incumbentKey: upgradeIncumbentKey,
                 benchmarks: request.benchmarks
             )
-            upgradeKeepToRecord = AutotuneModelUpgrade.recordsKeep(decision, wroteRow: selectedForConfig != nil)
+            // The plan as prefetch made it, re-derived here: a planned row
+            // with no benchmark was dropped before or during its probe.
+            let plannedModelIDs = AutotuneModelUpgrade.candidateModelIDs(
+                catalog: catalog.value,
+                demandRank: demand.value,
+                rateCard: rateCard.value,
+                hardware: hardware,
+                incumbentKey: upgradeIncumbentKey,
+                cachedBenchmarks: AutotuneProbeCacheStore().loadIdentityMatched(request: request)
+            )
+            upgradeKeepToRecord = AutotuneModelUpgrade.recordsKeep(
+                decision,
+                wroteRow: selectedForConfig != nil,
+                measuredEveryPlannedRow: AutotuneModelUpgrade.measuredEveryPlannedRow(
+                    plannedModelIDs: plannedModelIDs,
+                    catalog: catalog.value,
+                    benchmarks: request.benchmarks,
+                    diagnostics: outcomes.diagnostics
+                )
+            )
             applyingDonorFallback = false
             switch decision {
             case let .switchModel(from, to, reason):

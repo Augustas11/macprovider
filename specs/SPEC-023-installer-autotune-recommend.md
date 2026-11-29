@@ -1,6 +1,6 @@
 # SPEC-023 — Installer-Integrated Autotune Recommend
 
-version: v0.22.50
+version: v0.22.53
 status: LOCKED
 owner: operator (a11)
 last-locked: 2026-10-02
@@ -8,6 +8,37 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 ## Change log
 
+- **v0.22.53 (2026-11-29, Related: #2530, #2542)** — SPEC-023-R018 item 9
+  at serve start: when nothing set a context, the RAM-tier default is a
+  generated value and gives way like one. On a 32 GB M5 serving Inkling 2
+  Mini (15.7 GiB of weights) the 120,000-token default fit no paged row, so
+  serve planned one row and the self-check could only answer single_row.
+  Serve now fits the paged-KV budget at a shorter per-row context (two rows)
+  before collapsing to one, and the context stays labelled
+  `ram_tier_default`. An operator, environment, CLI or draft-clamped value is
+  never lowered this way.
+- **v0.22.52 (2026-11-29, Related: #2530)** — §3.3.1 rule 3: a rate-card
+  row key that a SPEC-005 exact model-key alias folds onto another row is
+  valid only at exactly that row's rates. `gemma-4-26b-a4b-it` is now an exact
+  alias of `google-gemma-4-26b-a4b-it`; the card keeps the bare row at the
+  same rates, because the CLI's normalizer and coordinators before the alias
+  resolve the served id and `google/` slug to the bare key, and dropping the
+  row would price them at `default`. The coordinator's runtime parity accepts
+  such a row only at its target's rates. Any other un-normalized row key
+  still fails the release closed.
+- **v0.22.51 (2026-11-29, Related: #2530)** — SPEC-023-R029 step 4: a
+  feasible probe that misses the step 5 bench gate is probed once more with
+  a fresh provider before it is recorded; the re-measure replaces it only
+  when it is itself feasible, so one warm sample no longer decides the hard
+  gate. Recorded keep: a keep is recorded only when every planned row has a
+  benchmark and no probe diagnostic; a keep after a dropped download, the
+  run cap, the disk floor, a failed probe or a swap/thermal-flagged probe
+  is retried after 24 hours. Stagger: the anchor is never later than the
+  one in force when the gate first held the provider in the stagger since
+  its last run (`pending_anchor` in the attempt record), so releases or
+  re-stamps that come faster than the offset cannot starve it. Steps 1 and
+  5: a non-incumbent row priced only by the rate card's `default` tier
+  (`rate_card_default_tier_used`) is not planned and is never switched to.
 - **v0.22.50 (2026-11-27, Related: #2530)** — SPEC-023-R018 items 5 and 9,
   SPEC-023-R009 automatic application, and AC-44: on the continuous-batching
   path, `PagedKVCache` stores every Inkling visit (paged-attention and
@@ -1560,7 +1591,7 @@ Pricing is expressed by **model class**, market-pegged per the `RESEARCH_224` ex
 
 1. **Closed class enum.** `rate_class` is one of `class-3b`, `class-8b`, `class-20b-moe`, `class-30b-moe`, `class-32b`, `class-70b`, `class-120b-moe`. The enum keys on parameter scale and dense-vs-small-active-MoE shape, because those two properties are what both the buyer market price and the §5 hardware gates actually track. Extending the enum is a SPEC-023 revision, not an operator edit. A `recommendable` row MUST declare a `rate_class`; a `candidate` or `listed` row MAY omit it.
 2. **Where `rate_class` lives.** The model key's `rate_class` is carried on its §3.7 artifact-feed model entry. It MUST NOT be added to the candidate-catalog rows for the forward-compatibility reason stated in §3.2 and §12.2. If a future activation gate, mirroring §12.2, establishes that every deployed candidate-catalog consumer accepts unknown row keys, `rate_class` MAY additionally be mirrored into the candidate row; until then the artifact feed is its sole carrier.
-3. **The rate-card SOURCE gains a `classes` block carrying credit rates ONLY.** The rate-card authoring source document (the catalog release generator's input) is a **named, versioned, never-published artifact**: `rate-card-source.json`, carrying `"schema_version": "macprovider.rate-card-source.v1"`. It is committed with the release inputs, is read only by the release generator, and is **never served at `/v1/rate-card`, never baked into a CLI release payload, never bound in `release.json`, and never recorded in the release-ledger feed set** — it is authoring input, not a published feed, and the published `rate-card.json` is materialised FROM it and is never equal to it. Its top level is the exact closed set `{schema_version, generated_at, policy_version, usd_per_million_credits, provider_share_bps, global_multiplier_ppm, rows, classes}`, where `usd_per_million_credits`, `provider_share_bps`, and `global_multiplier_ppm` are the **release-global** values rule 4 materialises onto every published row, `rows` is an object mapping a normalized model key to an explicit row carrying exactly the three credit-rate fields, and `classes` is the object defined in the rest of this rule. Both `rows` and `classes` MAY be empty objects but MUST be present. An unknown top-level key, a missing top-level key, a wrong-typed value, or a `rows`/`classes` entry carrying any field beyond the three credit-rate fields MUST fail the release closed before signing, exactly as an invalid published feed does (AC-CAT-9). Naming and closing the source schema is what makes class expansion reproducible from named release inputs and its test fixtures portable; it changes no published bytes. The `classes` object maps each `rate_class` to **exactly the three credit-rate fields** a §3.3 row prices with: `prompt_rate_per_mtok`, `prompt_cache_hit_rate_per_mtok`, and `completion_rate_per_mtok`. A class entry MUST NOT carry `provider_share_bps` or `global_multiplier_ppm`, and a release whose rate-card source declares either on a class MUST fail closed at generation.
+3. **The rate-card SOURCE gains a `classes` block carrying credit rates ONLY.** The rate-card authoring source document (the catalog release generator's input) is a **named, versioned, never-published artifact**: `rate-card-source.json`, carrying `"schema_version": "macprovider.rate-card-source.v1"`. It is committed with the release inputs, is read only by the release generator, and is **never served at `/v1/rate-card`, never baked into a CLI release payload, never bound in `release.json`, and never recorded in the release-ledger feed set** — it is authoring input, not a published feed, and the published `rate-card.json` is materialised FROM it and is never equal to it. Its top level is the exact closed set `{schema_version, generated_at, policy_version, usd_per_million_credits, provider_share_bps, global_multiplier_ppm, rows, classes}`, where `usd_per_million_credits`, `provider_share_bps`, and `global_multiplier_ppm` are the **release-global** values rule 4 materialises onto every published row, `rows` is an object mapping a normalized model key to an explicit row carrying exactly the three credit-rate fields (v0.22.52: or a SPEC-005 exact model-key alias at exactly its target row's rates), and `classes` is the object defined in the rest of this rule. Both `rows` and `classes` MAY be empty objects but MUST be present. An unknown top-level key, a missing top-level key, a wrong-typed value, or a `rows`/`classes` entry carrying any field beyond the three credit-rate fields MUST fail the release closed before signing, exactly as an invalid published feed does (AC-CAT-9). Naming and closing the source schema is what makes class expansion reproducible from named release inputs and its test fixtures portable; it changes no published bytes. The `classes` object maps each `rate_class` to **exactly the three credit-rate fields** a §3.3 row prices with: `prompt_rate_per_mtok`, `prompt_cache_hit_rate_per_mtok`, and `completion_rate_per_mtok`. A class entry MUST NOT carry `provider_share_bps` or `global_multiplier_ppm`, and a release whose rate-card source declares either on a class MUST fail closed at generation.
 
    `provider_share_bps` and `global_multiplier_ppm` are **release-global values, not per-class and not per-model**. The coordinator holds them exactly once, as `rewards.provider_share` and `rewards.global_multiplier` (`phase4-coordinator/internal/config/config.go`, `RewardsConfig`), while every `rewards.rate_card` row in `phase4-coordinator/dist/coordinator.yaml` carries only the three credit fields (`RateCardEntry`). A per-class share or multiplier is therefore not representable in the billing fallback the expansion writes into, and permitting one would let signed recommendation economics diverge from actual coordinator billing while rule 6 keeps billing code untouched. The generator applies the release-global values to every expanded row at expansion time, and those values MUST equal the coordinator globals of the release being published (rule 9).
 
@@ -3377,7 +3408,9 @@ use it.
    and it ignores `MACPROVIDER_CANDIDATE_MODELS` / `MACPROVIDER_MAX_MODEL_SIZE`.
    A non-incumbent row whose cached probe on this Mac (same catalog row,
    binary and hardware identity, within the §9 benchmark age) already fails
-   the step 5 bench gate is not planned, because it can never be switched to.
+   the step 5 bench gate is not planned, because it can never be switched to;
+   neither is a non-incumbent row whose rate-card match is the `default`
+   tier (v0.22.51).
 2. **Prefetch.** Every planned row is downloaded and hash-verified against
    its signed row while the incumbent keeps serving. Rows are fetched in
    order: the incumbent first, then the rest by estimated §4 ordering score
@@ -3444,7 +3477,10 @@ use it.
    profile for Qwen2-VL, whose per-file pins stay the gate. A probe
    request's TTFT is request start to its first streamed delta, either
    `delta.content` or `delta.reasoning_content`, as in the R009
-   calibration; a request with neither counts its whole duration.
+   calibration; a request with neither counts its whole duration. A
+   feasible probe that misses the step 5 bench gate is probed once more
+   with a fresh provider before it is recorded or cached; the re-measure
+   replaces it only when it is itself feasible (v0.22.51).
 5. **Decision.** The catalog bench gate is hard for the automatic switch:
    a row whose measured sustained TPS is below its `bench_gate.min_sustained_tps`
    (or not finite), or whose 4k TTFT exceeds `bench_gate.max_4k_ttft_ms`,
@@ -3452,7 +3488,10 @@ use it.
    `--recommend`, which still selects and reports such a row. Let I be the
    incumbent. The challengers are the eligible rows the engine orders ahead
    of I (every eligible row when I is not eligible), in engine order; rows
-   failing the hard gate are skipped. The provider switches to the first
+   failing the hard gate are skipped, and so is a challenger whose rate-card
+   match is the `default` tier, whose score rests on a placeholder price
+   (keep reason `challenger_priced_by_default_tier` when no other challenger
+   wins; v0.22.51). The provider switches to the first
    challenger S for which one of these holds: I is absent from the signed catalog or not eligible; I is
    demoted by a §4.1 policy rule (RAM-class onboarding SKU or 8 GB tier
    preference) and S is not; or S's unrounded ordering score (§4) is
@@ -3543,7 +3582,12 @@ use it.
      keep for `acceleration_admission_unverified` is not recorded, since a
      later check may read the admission sets; a
      `challenger_lacks_incumbent_acceleration` keep is recorded, since the
-     admission sets are in the inputs key.
+     admission sets are in the inputs key. A keep is recorded only when
+     every row the run planned (step 1) has a benchmark and no probe
+     diagnostic: a keep after a dropped download, the run cap, the disk
+     floor, a failed probe, or a probe flagged for swap or thermal
+     throttle may rest on a transient failure, so it is not recorded and
+     the inputs are retried like a failed prefetch (v0.22.51).
    - **Stagger.** The inputs key is the SHA-256 over the signed candidate
      catalog, rate card and demand rank content digests (each feed's JSON
      without its top-level `generated_at` and `version`, keys sorted, so a
@@ -3556,7 +3600,12 @@ use it.
      decision and the recorded keep. The run acts only from
      `anchor + offset`. `anchor` is the newest of the three feeds'
      `generated_at` and the time this binary version was first seen by the
-     gate (persisted in the attempt record). `offset` is the first 8 bytes
+     gate (persisted in the attempt record), but never later than the
+     anchor in force when the gate first held this provider in the stagger
+     since its last run: that anchor is persisted as `pending_anchor` in the
+     attempt record and cleared when a run proceeds, so releases or
+     re-stamps that come faster than the offset cannot hold a provider past
+     it plus 48 hours (v0.22.51). `offset` is the first 8 bytes
      of `SHA-256(diversification_id "\n" inputs_key)` modulo 48 hours. Each
      input release therefore moves the fleet evenly over 48 hours, and the
      order changes with every release. Before its offset the run exits 0
@@ -3738,7 +3787,7 @@ of an attempt on the same catalog and binary; its offsets are stable per
 provider, spread across the 48-hour window and reordered by a new catalog.
 The stagger anchors on the newest feed release or the first sighting of
 a binary, so a rate-card-only or binary-only change also waits for the
-offset; an unwritable attempt record stops the run, and an input set tried
+offset, but a provider already waiting keeps its earlier anchor; an unwritable attempt record stops the run, and an input set tried
 within 24 hours, even after a flip to another set, waits. A held upgrade lock
 or lifecycle lease, a persisted operator pause, or a provider never confirmed
 idle (a status error is not idle) exits 75 without a stop. This run's

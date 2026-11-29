@@ -70,6 +70,8 @@ INKLING_TARGET = (
 INKLING_DEFAULT_PROMPT_TOKEN_IDS = [791, 6864, 315, 9822, 374, 220]
 INKLING_CB_DEFAULT_MAX_SERVED_SLOTS = 2
 INKLING_CB_DEFAULT_KERNEL_IDENTIFIER = "macprovider_paged_kv_gather_v1"
+# The artifact's config.json model_type, which a cached-turns grant names.
+INKLING_BACKEND_FAMILY = "inkling2_loop"
 TOKENIZER_SHA256 = "87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4"
 MTP_MANIFEST_SHA256 = "7b38a336fa246a285ee23cc990351989bf2ee6c040506a2b793ee24e463f35a7"
 FACT_KEYS = {
@@ -760,8 +762,21 @@ def inkling_cb_policy_entry(
     evidence_id: str = "inkling2-native-mtp-cb-rehearsal-test-key",
     rollout: str = "canary",
     max_served_slots: int | None = None,
+    cached_turns: bool = False,
 ) -> dict:
+    """`cached_turns`: the signed entry grants cached turns, citing the AC-26
+    proof named by `facts["cb_ac26_evidence_id"]` (the operator rule: a CB
+    entry never ships with cached turns false). The on-device AC-26 leg (a)
+    still decides on each Mac."""
     artifact_hash = _resolve_inkling_artifact_hash(facts, identity)
+    if cached_turns:
+        ac26 = facts.get("cb_ac26_evidence_id")
+        if not isinstance(ac26, str) or not catalog_release.CB_AC26_EVIDENCE_ID.search(ac26):
+            raise SystemExit(
+                "inkling production CB entry grants cached turns: facts need cb_ac26_evidence_id naming the "
+                "AC-26 proof (an 'ac26' token; docs/runbooks/continuous-batching-enable-gate.md)"
+            )
+        evidence_id = ac26
     cb_tok = facts.get("cb_tokenizer_sha256") or identity.get("cb_tokenizer_sha256") or facts.get("tokenizer_sha256")
     chat_tmpl = facts.get("chat_template_sha256") or identity.get("chat_template_sha256")
     if not isinstance(cb_tok, str) or len(cb_tok) != 64:
@@ -792,7 +807,7 @@ def inkling_cb_policy_entry(
             f"got {resolved_slots!r}"
         )
     resolved_rollout = str(facts.get("cb_rollout") or rollout)
-    return {
+    entry = {
         "model_key": INKLING_MODEL_KEY,
         "model_id": INKLING_MODEL_KEY,
         "model_sha256": artifact_hash,
@@ -806,7 +821,7 @@ def inkling_cb_policy_entry(
         "kernel_identifier": kernel_id,
         "max_served_slots": resolved_slots,
         "rollout": resolved_rollout,
-        "cached_turns_accepted": False,
+        "cached_turns_accepted": cached_turns,
         "provenance": {
             "source": "operator_review",
             "status": "qualified",
@@ -817,6 +832,9 @@ def inkling_cb_policy_entry(
             "live_executable_cdhash": str(facts["live_executable_cdhash"]),
         },
     }
+    if cached_turns:
+        entry["backend_family"] = INKLING_BACKEND_FAMILY
+    return entry
 
 
 def resolve_inkling_identity(
@@ -1023,8 +1041,13 @@ def build_inkling_production_inputs(
     signer_key_id: str = "streamvc-autotune-static-v5",
     release_id: str | None = None,
     evidence_digests: dict[str, str] | None = None,
+    omit_cb_entry: bool = False,
 ) -> dict:
-    """Emits the merged production signing inputs for `thinkingmachines/inkling-2-mini`
+    """`omit_cb_entry`: sign the native-MTP tuple without any Inkling CB policy
+    entry (every Inkling entry is dropped from the CB source), for a cut that
+    precedes the AC-26 retained-KV proof.
+
+    Emits the merged production signing inputs for `thinkingmachines/inkling-2-mini`
     (`inkling2_dspark_v1`) from the exact same builders as `build_inkling`,
     ready to be copied into `phase3-binary/catalog/autotune/` and signed via
     `scripts/ops/catalog-activate.sh`."""
@@ -1108,21 +1131,29 @@ def build_inkling_production_inputs(
 
     # 5. Merge continuous-batching-policy-source.json
     existing_cb = json.loads((catalog_dir / "continuous-batching-policy-source.json").read_text("utf-8"))
-    inkling_cb = inkling_cb_policy_entry(
-        facts,
-        resolved_identity,
-        evidence_id=str(facts.get("cb_evidence_id") or "inkling2-native-mtp-cb-production"),
-        rollout=cb_rollout,
-        max_served_slots=cb_max_served_slots,
-    )
-    kept_cb = [
-        e for e in existing_cb.get("entries", [])
-        if not (e.get("model_key") == INKLING_MODEL_KEY and e.get("hardware_class") == inkling_cb["hardware_class"])
-    ]
-    merged_cb = {
-        "schema_version": catalog_release.CB_POLICY_SOURCE_SCHEMA,
-        "entries": kept_cb + [inkling_cb],
-    }
+    if omit_cb_entry:
+        inkling_cb = None
+        merged_cb = {
+            "schema_version": catalog_release.CB_POLICY_SOURCE_SCHEMA,
+            "entries": [e for e in existing_cb.get("entries", []) if e.get("model_key") != INKLING_MODEL_KEY],
+        }
+    else:
+        inkling_cb = inkling_cb_policy_entry(
+            facts,
+            resolved_identity,
+            evidence_id=str(facts.get("cb_evidence_id") or "inkling2-native-mtp-cb-production"),
+            rollout=cb_rollout,
+            max_served_slots=cb_max_served_slots,
+            cached_turns=True,
+        )
+        kept_cb = [
+            e for e in existing_cb.get("entries", [])
+            if not (e.get("model_key") == INKLING_MODEL_KEY and e.get("hardware_class") == inkling_cb["hardware_class"])
+        ]
+        merged_cb = {
+            "schema_version": catalog_release.CB_POLICY_SOURCE_SCHEMA,
+            "entries": kept_cb + [inkling_cb],
+        }
 
     (out_dir / "native-mtp-admission-tuple.json").write_text(
         json.dumps(merged_tuples, indent=2, sort_keys=True) + "\n", "utf-8"
@@ -1153,7 +1184,7 @@ def build_inkling_production_inputs(
         "artifact_manifest_sha256": sha256(merged_manifest),
         "challenge_bank_sha256": sha256(merged_bank),
         "sidecar_identity": sidecar_ident,
-        "cb_policy_entry": {
+        "cb_policy_entry": None if inkling_cb is None else {
             "model_key": inkling_cb["model_key"],
             "hardware_class": inkling_cb["hardware_class"],
             "kernel_identifier": inkling_cb["kernel_identifier"],
@@ -1181,6 +1212,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cb-max-served-slots", type=int, default=None,
                         help="Signed CB max_served_slots for the Inkling policy entry (defaults to 2 for the 32 GB tier).")
     parser.add_argument("--cb-rollout", choices=("canary", "on"), default="canary")
+    parser.add_argument("--omit-cb-entry", action="store_true",
+                        help="production-inputs: emit no Inkling CB policy entry (native-MTP-only cut).")
     parser.add_argument("--key-id", type=str, default=None)
     parser.add_argument("--release-id", type=str, default=None)
     args = parser.parse_args(argv)
@@ -1214,6 +1247,7 @@ def main(argv: list[str] | None = None) -> int:
             cb_rollout=args.cb_rollout,
             signer_key_id=args.key_id or "streamvc-autotune-static-v5",
             release_id=args.release_id,
+            omit_cb_entry=args.omit_cb_entry,
         )
         print(json.dumps(summary, sort_keys=True))
         return 0

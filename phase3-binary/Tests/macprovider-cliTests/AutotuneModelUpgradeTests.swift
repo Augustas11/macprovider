@@ -45,6 +45,45 @@ final class AutotuneModelUpgradeTests: XCTestCase {
         )
     }
 
+    // #2530 item 1.7: a row priced only by the rate card's `default` tier is
+    // scored at a placeholder price, so an automatic switch never moves to
+    // it and the plan never downloads it.
+    func testAChallengerPricedByTheDefaultTierIsNeitherPlannedNorSwitchedTo() throws {
+        var request = try makeSmallDenseRequest(benchmarkTPS: Self.defaultTPS)
+        XCTAssertFalse(AutotuneModelUpgrade.pricedByDefaultTier(modelKey: Self.llama8BKey, rateCard: request.rateCard))
+        XCTAssertNotNil(request.rateCard.rows["default"])
+        request.rateCard.rows[Self.llama8BKey] = nil
+        XCTAssertTrue(AutotuneModelUpgrade.pricedByDefaultTier(modelKey: Self.llama8BKey, rateCard: request.rateCard))
+        XCTAssertFalse(AutotuneModelUpgrade.pricedByDefaultTier(modelKey: Self.qwen8BKey, rateCard: request.rateCard))
+        let result = AutotuneRecommendEngine().recommend(request)
+        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.llama8BKey)
+
+        let decision = AutotuneModelUpgrade.decide(
+            result: result,
+            incumbentKey: Self.qwen8BKey,
+            benchmarks: request.benchmarks,
+            catalog: request.candidateCatalog,
+            acceleration: .init(),
+            rateCard: request.rateCard
+        )
+        XCTAssertNotEqual(decision, .switchModel(from: Self.qwen8BKey, to: Self.llama8BKey, reason: "strictly_higher_expected_earnings"))
+        if case let .switchModel(_, to, _) = decision {
+            XCTAssertNotEqual(to, Self.llama8BKey)
+        }
+
+        let plan = AutotuneModelUpgrade.candidateModelIDs(
+            catalog: request.candidateCatalog,
+            demandRank: request.demandRank,
+            rateCard: request.rateCard,
+            hardware: request.hardware,
+            incumbentKey: Self.qwen8BKey
+        )
+        let llama = try XCTUnwrap(request.candidateCatalog.rows[Self.llama8BKey])
+        let qwen = try XCTUnwrap(request.candidateCatalog.rows[Self.qwen8BKey])
+        XCTAssertFalse(plan.contains(llama.modelID))
+        XCTAssertTrue(plan.contains(qwen.modelID))
+    }
+
     func testPolicyDemotedIncumbentSwitchesEvenThoughItOutscores() throws {
         let request = try makeSmallDenseRequest(benchmarkTPS: Self.defaultTPS)
         let result = AutotuneRecommendEngine().recommend(request)
@@ -1005,6 +1044,49 @@ extension AutotuneModelUpgradeTests {
         XCTAssertEqual(gate(retryAt), .proceed)
     }
 
+    // #2530 item 1.6: daily releases or re-stamps must not hold a provider
+    // whose offset is above 24 h in the stagger for ever.
+    func testDailyReleasesDoNotStarveAProviderWithALongStaggerOffset() {
+        let released = Date(timeIntervalSince1970: 1_800_000_000)
+        let digests = ["candidate_catalog=c", "rate_card=r", "demand_rank=d"]
+        let store = RecordBox(AutotuneModelUpgrade.AttemptRecord(binaryVersion: "1.2.3", binaryFirstSeenAt: released.addingTimeInterval(-86_400)))
+        let inputsKey = AutotuneModelUpgrade.inputsKey(inputDigests: digests, binaryVersion: "1.2.3")
+        let provider = (0..<1_000).map { "provider-\($0)" }.first {
+            let offset = AutotuneModelUpgrade.staggerOffsetSeconds(providerKey: $0, inputsKey: inputsKey)
+            return offset > 30 * 3600 && offset < 47 * 3600
+        }!
+        let offset = AutotuneModelUpgrade.staggerOffsetSeconds(providerKey: provider, inputsKey: inputsKey)
+        func gate(_ now: Date, feedAt: Date) -> AutotuneModelUpgrade.UnattendedGate {
+            AutotuneModelUpgrade.unattendedGate(
+                now: now,
+                feedGeneratedAt: [feedAt],
+                inputDigests: digests,
+                binaryVersion: "1.2.3",
+                providerKey: provider,
+                readRecord: { store.record },
+                writeRecord: { store.record = $0 }
+            )
+        }
+        let firstSeen = released.addingTimeInterval(60)
+        XCTAssertEqual(gate(firstSeen, feedAt: released), .staggered(until: released.addingTimeInterval(offset)))
+        XCTAssertEqual(store.record?.pendingAnchor, released)
+        // A re-stamp a day later keeps the wait it already had.
+        let restamped = released.addingTimeInterval(86_400)
+        XCTAssertEqual(gate(restamped.addingTimeInterval(60), feedAt: restamped), .staggered(until: released.addingTimeInterval(offset)))
+        XCTAssertEqual(store.record?.pendingAnchor, released)
+        XCTAssertEqual(gate(released.addingTimeInterval(offset), feedAt: restamped), .proceed)
+        XCTAssertNil(store.record?.pendingAnchor)
+
+        XCTAssertEqual(
+            AutotuneModelUpgrade.staggerNotBefore(anchor: restamped, pendingAnchor: released, offset: offset),
+            released.addingTimeInterval(offset)
+        )
+        XCTAssertEqual(
+            AutotuneModelUpgrade.staggerNotBefore(anchor: released, pendingAnchor: nil, offset: offset),
+            released.addingTimeInterval(offset)
+        )
+    }
+
     func testStaggerAnchorsOnARateCardOnlyRelease() {
         let catalogReleased = Date(timeIntervalSince1970: 1_800_000_000)
         let rateCardReleased = catalogReleased.addingTimeInterval(10 * 86_400)
@@ -1764,6 +1846,47 @@ extension AutotuneModelUpgradeTests {
         XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(byKey["winner"]).path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(byKey["incumbent"]).path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(byKey["loser"]).path))
+    }
+
+    // #2530 item 1.5: a keep from a run that left a planned row unmeasured
+    // may rest on a transient failure, so it is retried, not pinned.
+    func testAKeepFromARunWithAnUnmeasuredPlannedRowIsNotRecorded() throws {
+        let request = try makeSmallDenseRequest(benchmarkTPS: [Self.threeBKey: 40, Self.llama8BKey: 30])
+        let catalog = request.candidateCatalog
+        let planned = Set([Self.threeBKey, Self.llama8BKey].compactMap { catalog.rows[$0]?.modelID })
+        XCTAssertEqual(planned.count, 2)
+        let complete = AutotuneModelUpgrade.measuredEveryPlannedRow(
+            plannedModelIDs: planned, catalog: catalog, benchmarks: request.benchmarks, diagnostics: [:]
+        )
+        XCTAssertTrue(complete)
+        // A planned row with no benchmark: dropped by a download failure,
+        // the run cap, the disk floor or a failed probe.
+        var missing = request.benchmarks
+        missing[Self.llama8BKey] = nil
+        let dropped = AutotuneModelUpgrade.measuredEveryPlannedRow(
+            plannedModelIDs: planned, catalog: catalog, benchmarks: missing, diagnostics: [:]
+        )
+        XCTAssertFalse(dropped)
+        // A probe flagged for swap or thermal throttle.
+        let flagged = AutotuneModelUpgrade.measuredEveryPlannedRow(
+            plannedModelIDs: planned,
+            catalog: catalog,
+            benchmarks: request.benchmarks,
+            diagnostics: [Self.threeBKey: "feasible but swap detected"]
+        )
+        XCTAssertFalse(flagged)
+        // A row outside the plan does not count.
+        let unplanned = AutotuneModelUpgrade.measuredEveryPlannedRow(
+            plannedModelIDs: planned,
+            catalog: catalog,
+            benchmarks: request.benchmarks,
+            diagnostics: [Self.qwen8BKey: "min_ram exceeds"]
+        )
+        XCTAssertTrue(unplanned)
+
+        XCTAssertTrue(AutotuneModelUpgrade.recordsKeep(.keep(reason: "no_eligible_candidate"), wroteRow: false, measuredEveryPlannedRow: complete))
+        XCTAssertFalse(AutotuneModelUpgrade.recordsKeep(.keep(reason: "no_eligible_candidate"), wroteRow: false, measuredEveryPlannedRow: dropped))
+        XCTAssertFalse(AutotuneModelUpgrade.recordsKeep(.keep(reason: "candidate_below_bench_gate"), wroteRow: false, measuredEveryPlannedRow: flagged))
     }
 
     func testARecordedKeepHoldsUntilTheInputsChange() throws {

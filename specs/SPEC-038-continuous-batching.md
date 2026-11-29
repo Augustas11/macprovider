@@ -1,11 +1,50 @@
 # SPEC-038 — Continuous batching for concurrent provider inference
 
-Version: v0.3.68
+Version: v0.3.71
 Status: draft (normative contract; runtime enablement is default-on per Mac behind the FR-CB10 on-device self-check, v0.3.15)
 Owner: provider runtime / inference scheduler
 Decision source: `docs/research/RESEARCH_232_MULTISTREAM_BATCHING_MEMO.md` (original memo, commit `8d80f6c4`), `docs/research/RESEARCH_232_ADDENDUM_PAGED_REDECISION_2026-07-29.md`, `docs/research/SPIKE_PAGED_ATTN_PHASE0_RESULT_2026-07-29.md` (commit `e5ded571`), `docs/research/SPIKE_PAGED_ATTN_PHASE2_RESULT_2026-07-29.md` (commit `acc30b1e`), and `docs/research/SPIKE_PAGED_ATTN_PHASE3_MOE_RESULT_2026-07-29.md` (commit `da21af53`).
 Audit history: v0.2 is subject to three-lane codex SPEC audit (code / security / architect). Convergence and any carried LOW/INFO findings are recorded in the SPEC PR body and `audits/2026-07-29/SPEC-038-v0_2-rN-audit.md`.
 Depends on: SPEC-005, SPEC-010, SPEC-015, SPEC-023, SPEC-024, SPEC-028, SPEC-032, SPEC-037, SPEC-039.
+**Change log v0.3.71 (2026-11-29, FR-CB10: the exactness probe fits a lowered served context, Related: #2530):**
+FR-CB10 exactness probe items 1 and 5: on GPUs whose route boundary is 4096
+keys, the long probe row needs 4,616 prompt tokens plus its completion, so a
+served context below that recorded `probe_shape_unavailable` and the Mac
+could never batch. A served row reads at most C − 1 keys (C = prompt plus
+completion budget, which the scheduler caps), so a context C ≤ 4096 never
+reaches the two-pass kernel; its probe crosses the 1024-key boundary instead
+and its key says `route1024`, so its result never qualifies a context that
+reaches 4096 keys. A context above 4096 that cannot hold the full long row
+shortens that row to fit, still starting at or past 4096 keys. The probe
+keeps rows on both sides of its boundary, a crossing row from three rows,
+unequal lengths, its comparison and tolerance. Contexts that hold the full
+shape keep their shape and key. A context from 4,097 to 4,095 + the
+completion length (4,143 at the default 48 tokens) still fits no row past
+the boundary and stays `probe_shape_unavailable`.
+
+**Change log v0.3.70 (2026-11-29, FR-CB11: hardware-scoped `max_served_slots`, Related: #2530):**
+FR-CB11 item 5: the signed served-slot ceiling was the lowest
+`max_served_slots` over every positive entry for the model on any hardware,
+so evidence measured on one Mac class capped every other class, the owner pin
+included (an M3 Ultra pinned to 8 served 4 for `qwen3-8b` and
+`llama-3.1-8b`, whose only capped entries are for an M3 16 GB and an M5
+32 GB). Positive entries carrying this Mac's `hardware_class` now decide the
+ceiling, and entries for other hardware do not cap it. A Mac whose hardware
+class no positive entry for the model carries keeps the previous rule (the
+lowest over every positive entry), so the ceiling is never lifted without
+signed evidence for that hardware. Rollout-off revocations, the unverified
+policy rule and every other bound are unchanged.
+
+**Change log v0.3.69 (2026-11-29, FR-CB10: a first `no_net_gain` is re-measured, Related: #2530):**
+FR-CB10 item 2: on a Mac with no prior grant, a `no_net_gain` decision is no
+longer final on its first sample. It schedules a re-measurement of the full,
+unchanged check after 1 h, then 2 h, waiting for an idle window like every
+re-measurement of a stored decision. Three consecutive `no_net_gain` results
+settle the key serial (no re-measurement scheduled), which is when FR-CB9 reads
+it as a one-row verdict for the serial-only small-row route; until then the
+key counts as a pending re-check. A grant resets the count. Batching still
+serves only on a measured exact gain of at least 1.2x.
+
 **Change log v0.3.68 (2026-11-27, FR-CB1/FR-CB11/FR-CB16/FR-CB17/AC-24: paged reservation raises above full-context fit, running-build revocation, owner-pin warm swap, and suspend-plus-preempt pool pressure handling, Related: #2530):**
 FR-CB11 item 3: scheduler row capacity for an autotune-derived provider is the
 larger of the full-context `memory_fit_cap` at the served context (or the
@@ -2606,7 +2645,10 @@ buyer traffic. No extra runtime enable flag is introduced.
    width measured without a cohort; it is not adjusted for that. It grants the rung with the highest gain, preferring the lowest k
    within 3% of it (a noise band only: widths reaching selection are already
    memory-bounded by the auto-served-slots cap and verified exact), only when that gain is at least 1.2x; otherwise a fresh
-   Mac serves serially. The highest k whose rows all passed is recorded as
+   Mac serves serially. (v0.3.69) A fresh Mac's `no_net_gain` result schedules
+   a re-measurement of the full, unchanged check (1 h, then 2 h); the key
+   settles serial only after three consecutive `no_net_gain` results, and any
+   grant resets the count. The highest k whose rows all passed is recorded as
    `verified_k`.
    **Throughput noise never switches batching off.** On a Mac that already
    batches the model (a signed provisional grant, the previous result on this
@@ -2734,8 +2776,8 @@ divergence; the check is defence in depth.
    `cached_turns_accepted` grant below. The emergency `continuous_batching:
    off` override still forces serial. **(v0.3.22)** A positive entry's
    optional `max_served_slots` only lowers: it is one more ladder bound
-   (item 1) and caps every grant served for that model artifact
-   (FR-CB11 item 5).
+   (item 1) and caps every grant served for that model artifact, scoped to
+   the entry's hardware class from v0.3.70 (FR-CB11 item 5).
 
 **(v0.2.9)** An accepted-tuple entry MAY carry `cached_turns_accepted`
 (boolean, default false; any non-boolean value MUST be rejected at
@@ -2815,7 +2857,16 @@ from 2 runs an exactness probe through the production scheduler:
    depends on the row count, per-row attention already gives each row its
    own route (Studio, with the row bound: 256/256 bitwise at 300-16,380
    keys), and a 16k prompt per row is more prefill and KV than an 8 GB Mac
-   holds at its row count.
+   holds at its row count. **(v0.3.71)** The shape fits the served context
+   C (the scheduler's per-request cap on prompt plus completion budget)
+   without losing a row on either side of the boundary. A decode or verify
+   step of a served row reads at most C − 1 keys, so when C ≤ B no served
+   row takes the two-pass kernel: the probe then uses B = 1024 (the
+   smallest boundary of the route table) and keeps every other rule. When
+   C > B and the first long row does not fit C with its completion, that row
+   is shortened to C minus the completion length, provided it still starts
+   at or past B, so its whole decode stays past B; otherwise the shape does
+   not fit (item 4). A context that holds the full shape keeps it unchanged.
 2. Cohort. The k rows are one cohort, identified by an id the self-check
    assigns. No row is admitted until all k are queued, and none beside a
    buyer row. A cohort still being submitted never holds up rows queued
@@ -2903,8 +2954,10 @@ from 2 runs an exactness probe through the production scheduler:
    shape is the result even before a serial baseline exists, so it never
    reads as `serial_baseline_unavailable`, which keeps a prior grant.
 5. Key. The stored key carries the probe version and the route boundary
-   (`cb-probe-v2/route<B>`). With the decode window already in the key,
-   they fix the probe prompts and completion length. Each stored lone
+   (`cb-probe-v2/route<B>`, with B as item 1 chose it for the served
+   context, v0.3.71). With the decode window already in the key, they fix
+   the probe prompts and completion length (a shortened first long row also
+   follows the served context). Each stored lone
    output is also bound to the SHA-256 of its prompt and reused only for
    that prompt at that completion length; the store file is read only when
    no other user can read or write it. A result measured by an older probe
@@ -2993,7 +3046,15 @@ NOT change `slots_total`.
 5. **(v0.3.22)** When the verified signed policy carries `max_served_slots`
    on a positive entry for the served model (by catalog key before load, by
    model SHA-256 once loaded; the lowest value when several entries carry
-   one), no count above it is built, measured or served. It caps the scheduler
+   one), no count above it is built, measured or served. **(v0.3.70)** The
+   ceiling is hardware-scoped: when one or more positive entries for the
+   served model carry this Mac's `hardware_class`
+   (`apple-silicon:<chip>:ram-<N>gb`, as the runtime tuple records it), only
+   those entries decide it (none of them carrying one means no ceiling), and
+   entries for other hardware do not cap this Mac. When no positive entry for
+   the served model carries this Mac's hardware class, or the hardware class
+   is unknown, the lowest value over every positive entry for the model
+   applies, as before. It caps the scheduler
    rows and the initial count at startup, an owner pin (the pin itself is kept,
    so a warm swap to another model applies that model's ceiling), the FR-CB10
    ladder bound, every stored, prior or provisional grant, and, on a warm

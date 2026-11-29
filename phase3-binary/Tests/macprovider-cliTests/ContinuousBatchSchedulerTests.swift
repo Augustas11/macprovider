@@ -11462,13 +11462,19 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
     }
 
     func testSelfCheckRowsUseEverySchedulerRow() async throws {
-        let backend = ScriptedBackend(scripts: ["p1": [1, 2, 3], "p2": [4, 5, 6], "p3": [7, 8, 9]])
+        // The first probe is held in decode until the other two are queued, so
+        // all three share a batch whatever order the tasks start in.
+        let decodeGate = AsyncGate()
+        let backend = ScriptedBackend(scripts: ["p1": [1, 2, 3], "p2": [4, 5, 6], "p3": [7, 8, 9]], decodeGate: decodeGate)
         let scheduler = try await makeScheduler(maxActiveRows: 3, maxPrefillRowsPerIteration: 3, backend: backend)
         await scheduler.setBuyerRowLimit(1)
-        async let r1 = scheduler.submit(.init(id: "p1", conversationKey: "", promptTokens: [1], maxOutputTokens: 3, selfCheckProbe: true))
-        async let r2 = scheduler.submit(.init(id: "p2", conversationKey: "", promptTokens: [2], maxOutputTokens: 3, selfCheckProbe: true))
-        async let r3 = scheduler.submit(.init(id: "p3", conversationKey: "", promptTokens: [3], maxOutputTokens: 3, selfCheckProbe: true))
-        let results = try await [r1, r2, r3]
+        let r1 = Task { try await scheduler.submit(.init(id: "p1", conversationKey: "", promptTokens: [1], maxOutputTokens: 3, selfCheckProbe: true)) }
+        try await eventually { await backend.decodeCallCount() == 1 }
+        let r2 = Task { try await scheduler.submit(.init(id: "p2", conversationKey: "", promptTokens: [2], maxOutputTokens: 3, selfCheckProbe: true)) }
+        let r3 = Task { try await scheduler.submit(.init(id: "p3", conversationKey: "", promptTokens: [3], maxOutputTokens: 3, selfCheckProbe: true)) }
+        try await eventually { await scheduler.metrics().waitingCount == 2 }
+        await decodeGate.open()
+        let results = [try await r1.value, try await r2.value, try await r3.value]
         XCTAssertEqual(results.map(\.outputTokens), [[1, 2, 3], [4, 5, 6], [7, 8, 9]])
         let depth = await scheduler.metrics().maxObservedBatchDepth
         XCTAssertEqual(depth, 3)

@@ -133,8 +133,8 @@ func TestRateFor_NormalizesGLM53FlashAliasesExactly(t *testing.T) {
 // Bolt's served artifact (#2329), DeepSeek-V4-Flash and the abliterated
 // DeepSeek-V4-Flash and Qwen3.8-Flash-Next artifacts, Inkling-2-Mini's and
 // its uncensored build's served artifacts and bare names (#2467) and
-// DaisyRose-27B's served artifact (#2465) only, so no other model's normalization can
-// change through it.
+// DaisyRose-27B's served artifact (#2465) and Gemma 4 26B's bare served name
+// (#2530 5.2) only, so no other model's normalization can change through it.
 func TestExactModelKeyAliasesAreOnlyTheCatalogIdentities(t *testing.T) {
 	want := map[string]string{
 		"z-ai/glm-5.3-flash":                                    "zai-org/glm-5.3-flash",
@@ -160,6 +160,7 @@ func TestExactModelKeyAliasesAreOnlyTheCatalogIdentities(t *testing.T) {
 		"inkling-2-mini-uncensored":                             "openuncensored/inkling-2-mini-uncensored",
 		"daisyrose-27b":                                         "radixark/daisyrose-27b",
 		"sage-s2.1-flash-oq4e-mtp":                              "hygaard/sage-s2.1-flash-oq4e-mtp",
+		"gemma-4-26b-a4b-it":                                    "google-gemma-4-26b-a4b-it",
 	}
 	if len(exactModelKeyAliases) != len(want) {
 		t.Fatalf("exactModelKeyAliases = %v, want %v", exactModelKeyAliases, want)
@@ -171,6 +172,32 @@ func TestExactModelKeyAliasesAreOnlyTheCatalogIdentities(t *testing.T) {
 		if NormalizeModelKey(to) != to {
 			t.Fatalf("alias target %q must be a fixed point", to)
 		}
+	}
+}
+
+// #2530 5.2: the published Gemma key, its served artifact and the google/
+// slug are one catalog identity for routing, billing and intake.
+func TestGemma4CatalogKeyMatchesServedID(t *testing.T) {
+	for _, spelling := range []string{
+		"google-gemma-4-26b-a4b-it", "google/gemma-4-26b-a4b-it", "gemma-4-26b-a4b-it",
+		"mlx-community/gemma-4-26b-a4b-it-4bit", "Google/Gemma-4-26B-A4B-it",
+	} {
+		if got := NormalizeModelKey(spelling); got != "google-gemma-4-26b-a4b-it" {
+			t.Errorf("NormalizeModelKey(%q) = %q, want google-gemma-4-26b-a4b-it", spelling, got)
+		}
+		if !ModelsEquivalent(spelling, "mlx-community/gemma-4-26b-a4b-it-4bit") {
+			t.Errorf("%q is not equivalent to the served Gemma id", spelling)
+		}
+	}
+	if ModelsEquivalent("gemma-4-31b-it", "google-gemma-4-26b-a4b-it") {
+		t.Fatal("another Gemma size collapsed into the 26B key")
+	}
+	card := map[string]RateCardEntry{
+		"google-gemma-4-26b-a4b-it": {PromptCreditsPerMtok: 60000, CompletionCreditsPerMtok: 240000},
+		"default":                   {PromptCreditsPerMtok: 1, CompletionCreditsPerMtok: 1},
+	}
+	if got := RateFor(card, "mlx-community/gemma-4-26b-a4b-it-4bit"); got != card["google-gemma-4-26b-a4b-it"] {
+		t.Fatalf("served Gemma id billed at %+v, want the catalog row", got)
 	}
 }
 

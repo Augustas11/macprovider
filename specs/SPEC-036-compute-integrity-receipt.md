@@ -1,9 +1,15 @@
 # SPEC-036 — Compute-Integrity Receipt Companion
 
-**Status:** v0.3.6-draft
-**Date:** 2026-11-16
+**Status:** v0.3.7-draft
+**Date:** 2026-11-29
 **Depends on:** SPEC-015 v0.4.4, SPEC-022 v0.4.9, SPEC-026 v0.26, SPEC-030 v0.1-draft (Losslessness Probe — shared distribution-snapshot / support-selection / TV-interval / probe-transport primitive)
 **Companion research:** `docs/research/compute-integrity-receipt-2026-07.md`
+
+**Change log v0.3.7 (2026-11-29, Related: #2530):** Follows SPEC-002
+v1.6.44: when neither the row key nor the `model_id` matches, a model alias
+of exactly one catalog row names that row, so its sanction identity is the
+row's normalized `model_id` and a suspension cannot be dodged by
+advertising the alias.
 
 **Change log v0.3.6 (2026-11-16, Related: #2338 — keys on the resolved catalog row):**
 A verification key, its due time, its scorer pool, its tolerance key, the
@@ -2206,7 +2212,8 @@ verification request in flight across the re-spelling still counts.
 As built, the key's `model_id` is the model's sanction identity
 (SPEC-002-R011), not the spelling: a signed catalog row is reachable under
 its row key and under its `model_id`, and both map to the row's normalized
-`model_id`; an id that names no catalog row keeps its canonical form above.
+`model_id`; a model alias of rows sharing one `model_id` (SPEC-002 v1.6.44) maps there
+too; an id that names no catalog row keeps its canonical form above.
 Verification keys, due times, scorer pools, tolerance keys, the matching of
 a scorer's answer to its in-flight request, the FR-25 suspension and the
 passing set that SPEC-022 R-16.2a reads all key on it. A session that

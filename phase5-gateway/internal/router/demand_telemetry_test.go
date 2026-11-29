@@ -466,13 +466,13 @@ func demandEventCount(t *testing.T, dbPath, accountID string) int {
 
 // GLM-5.3-Flash (epic #2029): the catalog key, the OpenRouter slug and the
 // served artifact id are recorded as themselves; near misses stay bucketed.
-func TestDemandTelemetryKnowsGLM53FlashIdentitiesExactly(t *testing.T) {
-	for _, model := range []string{"zai-org/glm-5.3-flash", "z-ai/glm-5.3-flash", "Jundot/GLM-5.3-Flash-oQ4e-mtp", "z-ai/glm-4.5-air", "mlx-community/GLM-4.5-Air-4bit"} {
+func TestDemandTelemetryKnowsGLM53FlashIdentities(t *testing.T) {
+	for _, model := range []string{"zai-org/glm-5.3-flash", "z-ai/glm-5.3-flash", "Jundot/GLM-5.3-Flash-oQ4e-mtp", "z-ai/glm-4.5-air", "mlx-community/GLM-4.5-Air-4bit", "glm-5.3-flash", "jundot/glm-5.3-flash-oq4e-mtp"} {
 		if got := sanitizeDemandModelID(model); got != model {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want the model itself", model, got)
 		}
 	}
-	for _, model := range []string{"z-ai/glm-5.3-flashx", "zai-org/glm-5.3", "glm-5.3-flash", "jundot/glm-5.3-flash-oq4e-mtp"} {
+	for _, model := range []string{"z-ai/glm-5.3-flashx", "zai-org/glm-5.3"} {
 		if got := sanitizeDemandModelID(model); got != demandUnknownModelID {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want %q", model, got, demandUnknownModelID)
 		}
@@ -480,13 +480,13 @@ func TestDemandTelemetryKnowsGLM53FlashIdentitiesExactly(t *testing.T) {
 }
 
 // #2244: the uncensored GLM-5.3-Flash build's identities are recorded exactly.
-func TestDemandTelemetryKnowsGLM53FlashUncensoredIdentitiesExactly(t *testing.T) {
-	for _, model := range []string{"zai-org/glm-5.3-flash-uncensored", "z-ai/glm-5.3-flash-uncensored", "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2"} {
+func TestDemandTelemetryKnowsGLM53FlashUncensoredIdentities(t *testing.T) {
+	for _, model := range []string{"zai-org/glm-5.3-flash-uncensored", "z-ai/glm-5.3-flash-uncensored", "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2", "solstice-ai/glm-5.3-flash-uncensored-mlx-oq4e-dflash2"} {
 		if got := sanitizeDemandModelID(model); got != model {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want the model itself", model, got)
 		}
 	}
-	for _, model := range []string{"zai-org/glm-5.3-flash-uncensoredx", "solstice-ai/glm-5.3-flash-uncensored-mlx-oq4e-dflash2"} {
+	for _, model := range []string{"zai-org/glm-5.3-flash-uncensoredx"} {
 		if got := sanitizeDemandModelID(model); got != demandUnknownModelID {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want %q", model, got, demandUnknownModelID)
 		}
@@ -495,13 +495,13 @@ func TestDemandTelemetryKnowsGLM53FlashUncensoredIdentitiesExactly(t *testing.T)
 
 // #2270: Ripple-65B Preview's catalog key and served artifact id are recorded
 // exactly.
-func TestDemandTelemetryKnowsRippleIdentitiesExactly(t *testing.T) {
-	for _, model := range []string{"ricursiveai/ripple-65b-preview", "frogggias/Ripple-65B-Preview-MLX-4bit"} {
+func TestDemandTelemetryKnowsRippleIdentities(t *testing.T) {
+	for _, model := range []string{"ricursiveai/ripple-65b-preview", "frogggias/Ripple-65B-Preview-MLX-4bit", "frogggias/ripple-65b-preview-mlx-4bit"} {
 		if got := sanitizeDemandModelID(model); got != model {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want the model itself", model, got)
 		}
 	}
-	for _, model := range []string{"ricursiveai/ripple-65b-previewx", "frogggias/ripple-65b-preview-mlx-4bit"} {
+	for _, model := range []string{"ricursiveai/ripple-65b-previewx"} {
 		if got := sanitizeDemandModelID(model); got != demandUnknownModelID {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want %q", model, got, demandUnknownModelID)
 		}
@@ -509,13 +509,13 @@ func TestDemandTelemetryKnowsRippleIdentitiesExactly(t *testing.T) {
 }
 
 // #2231: LFM3 1.7B's catalog key and served artifact ids are recorded exactly.
-func TestDemandTelemetryKnowsLFM3IdentitiesExactly(t *testing.T) {
-	for _, model := range []string{"liquidai/lfm3-1.7b", "LiquidAI/LFM3-1.7B-MLX-4bit", "LiquidAI/LFM3-1.7B-MLX-8bit"} {
+func TestDemandTelemetryKnowsLFM3Identities(t *testing.T) {
+	for _, model := range []string{"liquidai/lfm3-1.7b", "LiquidAI/LFM3-1.7B-MLX-4bit", "LiquidAI/LFM3-1.7B-MLX-8bit", "liquidai/lfm3-1.7b-mlx-4bit"} {
 		if got := sanitizeDemandModelID(model); got != model {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want the model itself", model, got)
 		}
 	}
-	for _, model := range []string{"liquidai/lfm3-1.7bx", "liquidai/lfm3-1.7b-mlx-4bit"} {
+	for _, model := range []string{"liquidai/lfm3-1.7bx"} {
 		if got := sanitizeDemandModelID(model); got != demandUnknownModelID {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want %q", model, got, demandUnknownModelID)
 		}
@@ -524,13 +524,13 @@ func TestDemandTelemetryKnowsLFM3IdentitiesExactly(t *testing.T) {
 
 // #2189: the abliterated GLM-5.3-Flash build's catalog key, slug and served
 // artifact id are recorded as themselves, never folded into GLM-5.3-Flash.
-func TestDemandTelemetryKnowsGLM53FlashAbliteratedIdentitiesExactly(t *testing.T) {
-	for _, model := range []string{"zai-org/glm-5.3-flash-abliterated", "z-ai/glm-5.3-flash-abliterated", "grant-ai/GLM-5.3-Flash-Abliterated-MLX-4bit"} {
+func TestDemandTelemetryKnowsGLM53FlashAbliteratedIdentities(t *testing.T) {
+	for _, model := range []string{"zai-org/glm-5.3-flash-abliterated", "z-ai/glm-5.3-flash-abliterated", "grant-ai/GLM-5.3-Flash-Abliterated-MLX-4bit", "grant-ai/glm-5.3-flash-abliterated-mlx-4bit"} {
 		if got := sanitizeDemandModelID(model); got != model {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want the model itself", model, got)
 		}
 	}
-	for _, model := range []string{"zai-org/glm-5.3-flash-abliteratedx", "grant-ai/glm-5.3-flash-abliterated-mlx-4bit"} {
+	for _, model := range []string{"zai-org/glm-5.3-flash-abliteratedx"} {
 		if got := sanitizeDemandModelID(model); got != demandUnknownModelID {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want %q", model, got, demandUnknownModelID)
 		}
@@ -539,15 +539,14 @@ func TestDemandTelemetryKnowsGLM53FlashAbliteratedIdentitiesExactly(t *testing.T
 
 // #2189: MiniMax M3.1-Flash's catalog key, its OpenRouter-style slug and the served
 // artifact id are recorded exactly.
-func TestDemandTelemetryKnowsMiniMaxM3IdentitiesExactly(t *testing.T) {
+func TestDemandTelemetryKnowsMiniMaxM3Identities(t *testing.T) {
 	for _, model := range []string{"minimaxai/minimax-m3.1-flash", "minimax/minimax-m3.1-flash", "mlx-community/MiniMax-M3.1-Flash-oQ3e-mtp",
-		"minimaxai/minimax-m3.1-flash-abliterated", "minimax/minimax-m3.1-flash-abliterated", "aug11/MiniMax-M3.1-Flash-oQ3e-mtp-abliterated"} {
+		"minimaxai/minimax-m3.1-flash-abliterated", "minimax/minimax-m3.1-flash-abliterated", "aug11/MiniMax-M3.1-Flash-oQ3e-mtp-abliterated", "mlx-community/minimax-m3.1-flash-oq3e-mtp", "aug11/minimax-m3.1-flash-oq3e-mtp-abliterated"} {
 		if got := sanitizeDemandModelID(model); got != model {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want the model itself", model, got)
 		}
 	}
-	for _, model := range []string{"minimaxai/minimax-m3.1-flashx", "mlx-community/minimax-m3.1-flash-oq3e-mtp",
-		"aug11/minimax-m3.1-flash-oq3e-mtp-abliterated", "mlx-community/MiniMax-M3.1-Flash-oQ3e-mtp-abliterated"} {
+	for _, model := range []string{"minimaxai/minimax-m3.1-flashx", "mlx-community/MiniMax-M3.1-Flash-oQ3e-mtp-abliterated"} {
 		if got := sanitizeDemandModelID(model); got != demandUnknownModelID {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want %q", model, got, demandUnknownModelID)
 		}
@@ -557,16 +556,14 @@ func TestDemandTelemetryKnowsMiniMaxM3IdentitiesExactly(t *testing.T) {
 // The abliterated DeepSeek-V4-Flash and Qwen3.8-Flash-Next catalog keys and
 // the Qwen served artifact id are recorded as themselves, never folded into a
 // base model.
-func TestDemandTelemetryKnowsAbliteratedDeepSeekAndQwenIdentitiesExactly(t *testing.T) {
+func TestDemandTelemetryKnowsAbliteratedDeepSeekAndQwenIdentities(t *testing.T) {
 	for _, model := range []string{"deepseek/deepseek-v4-flash-abliterated", "qwen/qwen3.8-flash-next-abliterated", "latent-variable/Qwen3.8-Flash-Next-heretic-2-oQ4e-mtp",
-		"aug11/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated"} {
+		"aug11/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated", "latent-variable/qwen3.8-flash-next-heretic-2-oq4e-mtp", "aug11/deepseek-v4-flash-0731-mxfp4-mlx-abliterated"} {
 		if got := sanitizeDemandModelID(model); got != model {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want the model itself", model, got)
 		}
 	}
-	for _, model := range []string{"deepseek/deepseek-v4-flash-abliteratedx", "qwen/qwen3.8-flash-next-abliteratedx",
-		"latent-variable/qwen3.8-flash-next-heretic-2-oq4e-mtp", "mlx-community/Qwen3.8-Flash-Next-heretic-2-oQ4e-mtp",
-		"aug11/deepseek-v4-flash-0731-mxfp4-mlx-abliterated", "TensorFold/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated"} {
+	for _, model := range []string{"deepseek/deepseek-v4-flash-abliteratedx", "qwen/qwen3.8-flash-next-abliteratedx", "mlx-community/Qwen3.8-Flash-Next-heretic-2-oQ4e-mtp", "TensorFold/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated"} {
 		if got := sanitizeDemandModelID(model); got != demandUnknownModelID {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want %q", model, got, demandUnknownModelID)
 		}
@@ -575,15 +572,14 @@ func TestDemandTelemetryKnowsAbliteratedDeepSeekAndQwenIdentitiesExactly(t *test
 
 // #2467: the Inkling-2-Mini and uncensored Inkling-2-Mini catalog keys and
 // served artifact ids are recorded as themselves; look-alikes are not.
-func TestDemandTelemetryKnowsInkling2MiniIdentitiesExactly(t *testing.T) {
+func TestDemandTelemetryKnowsInkling2MiniIdentities(t *testing.T) {
 	for _, model := range []string{"thinkingmachines/inkling-2-mini", "mlx-community/Inkling-2-Mini-oQ4e-mtp",
-		"openuncensored/inkling-2-mini-uncensored", "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored"} {
+		"openuncensored/inkling-2-mini-uncensored", "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored", "inkling-2-mini", "mlx-community/inkling-2-mini-oq4e-mtp", "ThinkingMachines/Inkling-2-Mini", "OpenUncensored/Inkling-2-Mini-Uncensored", "inkling-2-mini-uncensored", "aug11/inkling-2-mini-oq4e-mtp-uncensored"} {
 		if got := sanitizeDemandModelID(model); got != model {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want the model itself", model, got)
 		}
 	}
-	for _, model := range []string{"thinkingmachines/inkling-2-minix", "inkling-2-mini", "mlx-community/inkling-2-mini-oq4e-mtp", "ThinkingMachines/Inkling-2-Mini",
-		"OpenUncensored/Inkling-2-Mini-Uncensored", "inkling-2-mini-uncensored", "aug11/inkling-2-mini-oq4e-mtp-uncensored", "openuncensored/inkling-2-mini-uncensoredx"} {
+	for _, model := range []string{"thinkingmachines/inkling-2-minix", "openuncensored/inkling-2-mini-uncensoredx"} {
 		if got := sanitizeDemandModelID(model); got != demandUnknownModelID {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want %q", model, got, demandUnknownModelID)
 		}
@@ -592,13 +588,13 @@ func TestDemandTelemetryKnowsInkling2MiniIdentitiesExactly(t *testing.T) {
 
 // #2465: the DaisyRose-27B catalog key and served artifact id are recorded as
 // themselves, never folded into Qwen3.8-27B.
-func TestDemandTelemetryKnowsDaisyRoseIdentitiesExactly(t *testing.T) {
-	for _, model := range []string{"radixark/daisyrose-27b", "mlx-community/DaisyRose-27B-4bit"} {
+func TestDemandTelemetryKnowsDaisyRoseIdentities(t *testing.T) {
+	for _, model := range []string{"radixark/daisyrose-27b", "mlx-community/DaisyRose-27B-4bit", "daisyrose-27b", "mlx-community/daisyrose-27b-4bit", "radixark/DaisyRose-27B"} {
 		if got := sanitizeDemandModelID(model); got != model {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want the model itself", model, got)
 		}
 	}
-	for _, model := range []string{"radixark/daisyrose-27bx", "daisyrose-27b", "mlx-community/daisyrose-27b-4bit", "radixark/DaisyRose-27B"} {
+	for _, model := range []string{"radixark/daisyrose-27bx"} {
 		if got := sanitizeDemandModelID(model); got != demandUnknownModelID {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want %q", model, got, demandUnknownModelID)
 		}
@@ -607,13 +603,13 @@ func TestDemandTelemetryKnowsDaisyRoseIdentitiesExactly(t *testing.T) {
 
 // #2466: the Sage S2.1 Flash catalog key and served artifact id are recorded
 // as themselves, never folded into GLM-5.3-Flash.
-func TestDemandTelemetryKnowsSageIdentitiesExactly(t *testing.T) {
-	for _, model := range []string{"hygaard/sage-s2.1-flash-oq4e-mtp", "Hygaard/Sage-S2.1-Flash-oQ4e-mtp"} {
+func TestDemandTelemetryKnowsSageIdentities(t *testing.T) {
+	for _, model := range []string{"hygaard/sage-s2.1-flash-oq4e-mtp", "Hygaard/Sage-S2.1-Flash-oQ4e-mtp", "sage-s2.1-flash-oq4e-mtp", "Hygaard/sage-s2.1-flash-oq4e-mtp"} {
 		if got := sanitizeDemandModelID(model); got != model {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want the model itself", model, got)
 		}
 	}
-	for _, model := range []string{"hygaard/sage-s2.1-flash-oq4e-mtpx", "sage-s2.1-flash-oq4e-mtp", "Hygaard/sage-s2.1-flash-oq4e-mtp"} {
+	for _, model := range []string{"hygaard/sage-s2.1-flash-oq4e-mtpx"} {
 		if got := sanitizeDemandModelID(model); got != demandUnknownModelID {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want %q", model, got, demandUnknownModelID)
 		}
@@ -622,13 +618,13 @@ func TestDemandTelemetryKnowsSageIdentitiesExactly(t *testing.T) {
 
 // #2236: the Nemotron 3.5 Lightning catalog key and served artifact id are
 // recorded as themselves, never folded into Nemotron 3 Nano.
-func TestDemandTelemetryKnowsNemotron35LightningIdentitiesExactly(t *testing.T) {
-	for _, model := range []string{"nvidia/nemotron-3.5-lightning-30b-a3b", "mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit"} {
+func TestDemandTelemetryKnowsNemotron35LightningIdentities(t *testing.T) {
+	for _, model := range []string{"nvidia/nemotron-3.5-lightning-30b-a3b", "mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit", "mlx-community/nvidia-nemotron-3.5-lightning-30b-a3b-4bit"} {
 		if got := sanitizeDemandModelID(model); got != model {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want the model itself", model, got)
 		}
 	}
-	for _, model := range []string{"nvidia/nemotron-3.5-lightning-30b-a3bx", "mlx-community/nvidia-nemotron-3.5-lightning-30b-a3b-4bit"} {
+	for _, model := range []string{"nvidia/nemotron-3.5-lightning-30b-a3bx"} {
 		if got := sanitizeDemandModelID(model); got != demandUnknownModelID {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want %q", model, got, demandUnknownModelID)
 		}
@@ -637,13 +633,13 @@ func TestDemandTelemetryKnowsNemotron35LightningIdentitiesExactly(t *testing.T) 
 
 // #2329: the Nemotron 3.5 Bolt catalog key and served artifact id are
 // recorded as themselves, never folded into another Nemotron row.
-func TestDemandTelemetryKnowsNemotron35BoltIdentitiesExactly(t *testing.T) {
-	for _, model := range []string{"nvidia/nemotron-3.5-bolt-74b-a9b", "rapid-mlx/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-MLX-4bit"} {
+func TestDemandTelemetryKnowsNemotron35BoltIdentities(t *testing.T) {
+	for _, model := range []string{"nvidia/nemotron-3.5-bolt-74b-a9b", "rapid-mlx/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-MLX-4bit", "rapid-mlx/nvidia-nemotron-3.5-bolt-74b-a9b-mlx-4bit"} {
 		if got := sanitizeDemandModelID(model); got != model {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want the model itself", model, got)
 		}
 	}
-	for _, model := range []string{"nvidia/nemotron-3.5-bolt-74b-a9bx", "rapid-mlx/nvidia-nemotron-3.5-bolt-74b-a9b-mlx-4bit"} {
+	for _, model := range []string{"nvidia/nemotron-3.5-bolt-74b-a9bx"} {
 		if got := sanitizeDemandModelID(model); got != demandUnknownModelID {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want %q", model, got, demandUnknownModelID)
 		}

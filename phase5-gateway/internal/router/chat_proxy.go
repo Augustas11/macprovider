@@ -360,7 +360,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		maxAllowed = modelMaxOutput
 	}
 	if chat.MaxTokens != nil {
-		maxTokens = *chat.MaxTokens
+		// SPEC-006 v0.9.84 §5.4: a max_tokens above the model's limit is
+		// clamped to that limit, not refused (#2530 5.3). The body stays
+		// buyer-authored (receipt prompt hash); the clamped budget reaches the
+		// provider as X-MacProvider-Internal-Max-Output-Tokens, and reservation,
+		// stream ceiling and usage bounds all use it.
+		maxTokens = min(*chat.MaxTokens, maxAllowed)
 	}
 	demand.setRequest(chat, "", "", maxTokens)
 	if chat.N != nil && *chat.N != 1 {
@@ -396,9 +401,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	demand.setRequest(chat, poolID, engineClass, maxTokens)
-	if maxTokens < 0 || maxTokens > maxAllowed {
+	if maxTokens < 0 {
 		demand.markGatewayFailure(http.StatusBadRequest, "max_tokens_exceeded")
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens_exceeded", "max_tokens exceeds configured limit")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens_exceeded", "max_tokens must be non-negative")
 		return
 	}
 	structuredStreaming := chat.Stream && chat.hasStructuredOutput()

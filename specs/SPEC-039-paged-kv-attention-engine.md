@@ -1,7 +1,8 @@
 # SPEC-039 — Paged KV / paged-attention engine
 
-Version: v0.1.40
-Status: draft (normative design). v0.1.40 adds the FR-PKV12
+Version: v0.1.41
+Status: draft (normative design). v0.1.41 adds the FR-PKV12
+`deepseek/deepseek-v4-flash-abliterated` identity (`deepseek_v4`). v0.1.40 adds the FR-PKV12
 `hygaard/sage-s2.1-flash-oq4e-mtp` identity (`glm5_next`). v0.1.39 adds the `inkling2` paged family:
 the flat per-visit layout (each layer visit's attention cache, then its
 four-slot convolution tails as row-local recurrent state), row attention
@@ -119,6 +120,18 @@ is `RotatingKVCache` only because the serve path caps KV for memory attaches to
 paged mode (the block pool bounds memory), while a genuine sliding-window model
 stays fail-safe. IMPL lands with this revision.
 Owner: provider runtime / inference engine
+Change log v0.1.41 (2026-11-29): FR-PKV12 gains the catalog key
+`deepseek/deepseek-v4-flash-abliterated` with `DeepseekV4ForCausalLM`
+(Related: #2530). Its verified artifact splices the abliterated weights into
+the served layout of the `deepseek/deepseek-v4-flash` artifact; every file
+other than the steered weights and the model card is byte-identical to the
+base, `config.json` included, so it has the same `deepseek_v4` architecture,
+compress ratios and sliding window. It gets the base entry's row-owned pool
+layout through the same exact config checks and fails closed the same way;
+the attach parity and isolation probes still gate every attach. The entry is
+exact: no other DeepSeek identity or prefix is admitted. No signed CB policy
+entry or native-MTP tuple exists for it yet. Refines SPEC-039-R012.
+
 Change log v0.1.40 (2026-11-26): FR-PKV12 gains the catalog key
 `hygaard/sage-s2.1-flash-oq4e-mtp` with `Glm5NextForConditionalGeneration`
 (Related: #2466). Its artifact `Hygaard/Sage-S2.1-Flash-oQ4e-mtp` @ `a972e256`

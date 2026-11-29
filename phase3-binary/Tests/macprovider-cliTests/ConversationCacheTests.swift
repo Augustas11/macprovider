@@ -641,6 +641,154 @@ final class ConversationCacheTests: XCTestCase {
         XCTAssertEqual(budget(visits(slidingAsRing: true)).hotByteLimit(), 8 * gib)
     }
 
+    /// #2542: a 32 GB M5 serving Inkling 2 Mini (15.7 GiB of weights) kept no
+    /// turn: hot_byte_limit 0, 17 cold misses, 16 lru_byte_limit evictions.
+    /// Serial rows hold sliding visits in 1,024-token rings, and the cap is an
+    /// eighth of physical memory, so a 35k-token agent turn stays hot and
+    /// turn 2 reuses it. Lazy CPU metadata only: no tensor evaluation.
+    func testThirtyTwoGBInklingKeepsA35kTurnAndTurnTwoHits() async throws {
+        try await Device.withDefaultDevice(Device(.cpu)) {
+            let gib = 1024 * 1024 * 1024
+            let physical = 32 * gib
+            let weights = 16_873_811_514
+            let tokens = int32Range(0..<35_000)
+            func kv(_ count: Int) -> [MLXArray] {
+                (0..<2).map { _ in
+                    MLXArray.arange(8 * count * 128, dtype: .bfloat16, stream: .cpu)
+                        .reshaped(1, 8, count, 128, stream: .cpu)
+                }
+            }
+            // 48 visits: 40 sliding (window 1,024) and 8 global, 4 KiB per
+            // visit per token.
+            let layers: [KVCache] = (0..<48).map { index in
+                if index % 6 != 5 {
+                    let ring = RotatingKVCache(maxSize: 1_024, keep: 0)
+                    ring.state = kv(1_024)
+                    ring.metaState = ["0", "1024", "256", "35000", "1024"]
+                    return ring
+                }
+                let simple = KVCacheSimple()
+                simple.state = kv(35_000)
+                return simple
+            }
+            // Serial sliding-window rows publish a prompt snapshot (as
+            // ModelRuntime does); a plain ring entry is never reused.
+            let snapshot = ConversationCacheLayers(layers, promptSnapshot: true)
+            let entryBytes = ConversationCacheMemoryBudget.tensorBytes(snapshot) + tokens.count * 4
+            XCTAssertEqual(entryBytes, 8 * 35_000 * 4_096 + 40 * 1_024 * 4_096 + 140_000)
+            XCTAssertGreaterThan(entryBytes, physical / 32, "the old 1 GiB cap evicted this turn")
+            // Free memory with the entry resident: weights and a 4 GiB system
+            // share are gone too.
+            let available = physical - weights - 4 * gib - entryBytes
+            func budget(pagedRows: Bool) -> ConversationCacheMemoryBudget {
+                let budget = ConversationCacheMemoryBudget(probe: .init(identity: "m5-inkling-\(pagedRows)") {
+                    .init(availableBytes: available, physicalBytes: physical)
+                })
+                // The RAM-tier default context the M5 served, one serial row.
+                budget.configure(maxContextTokens: 120_000, slots: 1, residentTokens: 124_000,
+                                 verifyBytes: 0, pagedRows: pagedRows)
+                budget.observe(layers: snapshot, tokenCount: tokens.count)
+                return budget
+            }
+            // Old charge: every sliding visit at the full pool, 22 GiB.
+            XCTAssertEqual(budget(pagedRows: true).hotByteLimit(), 0)
+            let serial = budget(pagedRows: false)
+            let serving = 120_000 * 8 * 4_096 + 1_024 * 40 * 4_096
+            let reserved = (physical + 9) / 10 + serving + serving / 20
+            let expected = min(physical / 8, available - reserved - 512 * 1024 * 1024)
+            XCTAssertEqual(serial.hotByteLimit(), expected)
+            XCTAssertLessThanOrEqual(serial.hotByteLimit(), ConversationCacheMemoryBudget.retentionCap(physicalBytes: physical))
+            XCTAssertGreaterThanOrEqual(serial.hotByteLimit(), entryBytes)
+
+            let cache = makeConversationCacheForTest(memoryBudget: serial)
+            let first = await cache.begin(conversationKey: "conv:m5-agent", incomingTokens: tokens,
+                                          modelID: "inkling", kvBits: nil)
+            XCTAssertEqual(first?.cachedPromptTokens, 0)
+            await cache.commit(try XCTUnwrap(first), cache: snapshot, fullTokens: tokens)
+            let stats = await cache.snapshotStats()
+            XCTAssertEqual(stats.entries, 1, "the 35k-token turn is kept")
+            let second = await cache.begin(conversationKey: "conv:m5-agent", incomingTokens: tokens + [7],
+                                           modelID: "inkling", kvBits: nil)
+            XCTAssertEqual(second?.cachedPromptTokens, 35_000)
+            XCTAssertGreaterThan(second?.cachedPromptTokens ?? 0, 0)
+            if let second { await cache.abort(second) }
+            let counters = await cache.countersSnapshot()
+            XCTAssertEqual(counters.models.first?.hits, 1)
+            XCTAssertNil(counters.models.first?.evictions["lru_byte_limit"])
+
+            // The cap still protects serving memory: less free memory than the
+            // entry needs evicts it.
+            let tight = ConversationCacheMemoryBudget(probe: .init(identity: "m5-inkling-tight") {
+                .init(availableBytes: reserved + 512 * 1024 * 1024 + entryBytes - 1, physicalBytes: physical)
+            })
+            tight.configure(maxContextTokens: 120_000, slots: 1, residentTokens: 124_000,
+                            verifyBytes: 0, pagedRows: false)
+            tight.observe(layers: snapshot, tokenCount: tokens.count)
+            XCTAssertEqual(tight.hotByteLimit(), entryBytes - 1)
+        }
+    }
+
+    /// #2542 / #2530 AC-26 window 20261129T163843Z: 1.8.301 on the 256 GB
+    /// Studio served Inkling 2 Mini under CB at 6 rows x the 200k RAM-tier
+    /// context, with the paged pool sized to cover them (200k + 5 x 4k). Every
+    /// committed entry was evicted at once (lru_byte_limit, hot_byte_limit 0):
+    /// each row's 40 sliding visits were charged their full 200k history, about
+    /// 220 GiB in all. Rows that share the pool are bounded by it together.
+    func testCBInklingRowsSharingTheirPoolLeaveRetentionOn256GB() {
+        let gib = 1024 * 1024 * 1024
+        let physical = 256 * gib
+        let available = 242_000_000_000
+        let pool = 200_000 + 5 * 4_000
+        let geometry = ConversationCacheMemoryBudget.Geometry(
+            fixedRowBytes: 0, bytesPerToken: 8 * 4_096,
+            windowedBytesPerToken: 40 * 4_096, windowTokens: 1_024)
+        let budget = ConversationCacheMemoryBudget(probe: .init(identity: "studio-inkling-cb") {
+            .init(availableBytes: available, physicalBytes: physical)
+        })
+        budget.configure(maxContextTokens: 200_000, slots: 6, residentTokens: pool, verifyBytes: 0)
+        budget.observe(geometry: geometry)
+        XCTAssertEqual(budget.hotByteLimit(), 8 * gib)
+        // The old charge: six full rows of global and sliding history.
+        let oldServing = 6 * 200_000 * (8 + 40) * 4_096
+        XCTAssertGreaterThan((physical + 9) / 10 + oldServing + oldServing / 20, available)
+        // The pool bound is exactly the pool's tokens at full density.
+        let serving = pool * (8 + 40) * 4_096
+        let tight = ConversationCacheMemoryBudget(probe: .init(identity: "studio-inkling-cb-tight") {
+            .init(availableBytes: (physical + 9) / 10 + serving + serving / 20 + 2 * gib + 4_096,
+                  physicalBytes: physical)
+        })
+        tight.configure(maxContextTokens: 200_000, slots: 6, residentTokens: pool, verifyBytes: 0)
+        tight.observe(geometry: geometry)
+        XCTAssertEqual(tight.hotByteLimit(), 4_096, "serving rows and the floor are still reserved first")
+        // A pool smaller than one row keeps every slot at full context.
+        let small = ConversationCacheMemoryBudget(probe: .init(identity: "studio-inkling-cb-small-pool") {
+            .init(availableBytes: available, physicalBytes: physical)
+        })
+        small.configure(maxContextTokens: 200_000, slots: 6, residentTokens: 16_384, verifyBytes: 0)
+        small.observe(geometry: geometry)
+        let smallServing = 6 * 200_000 * 8 * 4_096 + 6 * 16_384 * 40 * 4_096
+        XCTAssertEqual(small.hotByteLimit(),
+                       min(8 * gib, available - (physical + 9) / 10 - smallServing - smallServing / 20 - 2 * gib))
+    }
+
+    /// AC-26 leg (a): turn 1's reasoning travels on the assistant turn, so the
+    /// warm key (which would restore it by key) and the new cold key render
+    /// the same turn-2 prompt.
+    func testCachedTurnsProbeSendsTurnOneReasoningOnTheAssistantTurn() throws {
+        let reasoned = CompletionResult(content: "Paris.", finishReason: "stop", promptTokens: 10,
+                                        completionTokens: 4, settlementDisposition: .eligibleOwner,
+                                        reasoningContent: "The capital is Paris.")
+        let message = ModelRuntime.cachedTurnsProbeAssistantMessage(reasoned)
+        XCTAssertEqual(message, ["role": "assistant", "content": "Paris.",
+                                 "reasoning_content": "The capital is Paris."])
+        let body: [String: Any] = ["model": "m", "messages": [["role": "user", "content": "Capital?"], message]]
+        let parsed = try ChatCompletionRequest.parse(data: JSONSerialization.data(withJSONObject: body))
+        XCTAssertEqual(parsed.messages.last?.reasoningContent, "The capital is Paris.")
+        let plain = CompletionResult(content: "Paris.", finishReason: "stop", promptTokens: 10, completionTokens: 1,
+                                     settlementDisposition: .eligibleOwner)
+        XCTAssertEqual(ModelRuntime.cachedTurnsProbeAssistantMessage(plain), ["role": "assistant", "content": "Paris."])
+    }
+
     func testGLMBudgetPreservesVerifyStagingAndFreeFloorAtFullSlots() {
         let gib = 1024 * 1024 * 1024
         let layer = ConversationCacheMemoryBudget.glmGeometry(

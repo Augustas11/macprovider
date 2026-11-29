@@ -1,0 +1,23 @@
+{
+  "artifact_hash": null,
+  "cb_hardware_class": "apple-silicon:Apple M3 Ultra:ram-256gb",
+  "cb_kernel_identifier": "macprovider_paged_kv_gather_v1",
+  "cb_tokenizer_sha256": "d05be9ec4e1dd6d9d45f6211a9e1b0c92e438457474504328a871b807031d6a0",
+  "chat_template_sha256": "8bb15974dca4d92e6ebd91be06c5b0442021bada2bcb706cc06c47021ee88346",
+  "decode_path_digest": "c0679667e6e1177ef24dcc8f37407dee62793f539d68f422cea33b9f336849fd",
+  "embedded": true,
+  "hardware_class": "apple-m3-ultra",
+  "metallib_sha256": "72a2a2d7b761a46ebb8cdab1a87fd29cd2447babe890f1b9d9019efeb8d7cd0f",
+  "mtp_head_count": 3,
+  "mtp_manifest_sha256": "748bb4b83536f53a6088efa7c227a0ff33a0177214b306d46e6659d0ffa058a4",
+  "quantization": {
+    "block_size_elements": 64,
+    "kind": "mlx_oq4e",
+    "per_layer_exceptions": [],
+    "representation_manifest_sha256": "acdff5f7e6e7cf259dc0c94ecd65fe65db42030ee0d758692b69fbb44d703f14",
+    "unquantized_exceptions": []
+  },
+  "ram_bytes": 274877906944,
+  "schema": "macprovider.models-native-mtp-identity.v1",
+  "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+}

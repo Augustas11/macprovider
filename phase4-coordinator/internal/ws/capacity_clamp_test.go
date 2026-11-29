@@ -178,16 +178,41 @@ func TestStateUpdateSlotsAreClamped(t *testing.T) {
 	payload := []byte(`{"type":"state_update","state":"ready","metrics_snapshot":{"slots_free":9999,"slots_total":9999}}`)
 	server.handleStateUpdate("provider-a", "assigned-a", payload)
 
-	// Audit R1 (security): the reference is the provider's LIVE clamped cap
-	// (2), not the global ceiling (8) — otherwise a max-2 provider could hold
-	// slots_total=8 via state_update until the next heartbeat, which is real
-	// over-admission for HTTP-forwarding providers with no relay limiter.
+	// #2530 5.7: a raise above the live cap (2) is bounded by the operator
+	// ceiling (8), the most a heartbeat's own max_concurrency may claim, and
+	// lifts MaxConcurrency with it so slots_total never exceeds the cap the
+	// relay admission check enforces (#764 audit R1).
 	snap := registry.Snapshot()
-	if snap[0].SlotsTotal != 2 || snap[0].SlotsFree != 2 {
-		t.Fatalf("state_update slots = (total %d, free %d), want (2, 2) — the provider's live cap, not the ceiling", snap[0].SlotsTotal, snap[0].SlotsFree)
+	if snap[0].SlotsTotal != 8 || snap[0].SlotsFree != 8 || snap[0].MaxConcurrency != 8 {
+		t.Fatalf("state_update = (total %d, free %d, max %d), want (8, 8, 8) — bounded by the ceiling", snap[0].SlotsTotal, snap[0].SlotsFree, snap[0].MaxConcurrency)
 	}
 	if got := capacityOverClaimMetricValue(t, reg, capacityPhaseStateUpdate); got != 1 {
 		t.Fatalf("state_update tripwire = %v, want 1", got)
+	}
+}
+
+// #2530 5.7: a CB self-check grant raises 1 row to 4 by state_update; the
+// raise applies at once, with MaxConcurrency, and is not an over-claim.
+func TestStateUpdateSlotRaiseAppliesBeforeNextHeartbeat(t *testing.T) {
+	t.Parallel()
+	reg := prometheus.NewRegistry()
+	registry := pool.NewRegistry(nil)
+	server := NewServer(capacityTestConfig(8), registry, zerolog.Nop(),
+		WithCapacityOverClaimMetrics(statsmetrics.New(reg)))
+	registerCapacityTestProvider(t, server, registry, 1)
+
+	server.handleStateUpdate("provider-a", "assigned-a", []byte(`{"type":"state_update","state":"ready","metrics_snapshot":{"slots_free":4,"slots_total":4}}`))
+	snap := registry.Snapshot()
+	if snap[0].SlotsTotal != 4 || snap[0].SlotsFree != 4 || snap[0].MaxConcurrency != 4 {
+		t.Fatalf("state_update raise = (total %d, free %d, max %d), want (4, 4, 4)", snap[0].SlotsTotal, snap[0].SlotsFree, snap[0].MaxConcurrency)
+	}
+	if got := capacityOverClaimMetricValue(t, reg, capacityPhaseStateUpdate); got != 0 {
+		t.Fatalf("state_update tripwire = %v, want 0 for a raise within the ceiling", got)
+	}
+	// A lower report never lowers MaxConcurrency; the next heartbeat sets it.
+	server.handleStateUpdate("provider-a", "assigned-a", []byte(`{"type":"state_update","state":"ready","metrics_snapshot":{"slots_free":2,"slots_total":2}}`))
+	if snap := registry.Snapshot(); snap[0].SlotsTotal != 2 || snap[0].MaxConcurrency != 4 {
+		t.Fatalf("lower state_update = (total %d, max %d), want (2, 4)", snap[0].SlotsTotal, snap[0].MaxConcurrency)
 	}
 }
 
@@ -232,5 +257,19 @@ func TestZeroCeilingDisablesClampAndTripwire(t *testing.T) {
 	}
 	if got := capacityOverClaimMetricValue(t, reg, capacityPhaseHello); got != 0 {
 		t.Fatalf("hello tripwire with ceiling 0 = %v, want 0", got)
+	}
+}
+
+// #2530 5.7: with the ceiling disabled a heartbeat's max_concurrency is
+// unbounded, so a state_update raise is too; it still lifts MaxConcurrency
+// with slots_total so relay admission matches the advertised seats.
+func TestStateUpdateSlotRaiseWithCeilingDisabled(t *testing.T) {
+	t.Parallel()
+	registry := pool.NewRegistry(nil)
+	server := NewServer(capacityTestConfig(0), registry, zerolog.Nop())
+	registerCapacityTestProvider(t, server, registry, 1)
+	server.handleStateUpdate("provider-a", "assigned-a", []byte(`{"type":"state_update","state":"ready","metrics_snapshot":{"slots_free":12,"slots_total":12}}`))
+	if snap := registry.Snapshot(); snap[0].SlotsTotal != 12 || snap[0].MaxConcurrency != 12 {
+		t.Fatalf("state_update raise with ceiling 0 = (total %d, max %d), want (12, 12)", snap[0].SlotsTotal, snap[0].MaxConcurrency)
 	}
 }

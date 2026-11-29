@@ -48,3 +48,29 @@ func TestEffectiveMaxOutputTokensValidationAndProviderForwarding(t *testing.T) {
 		})
 	}
 }
+
+// #2530 5.3: the gateway clamps max_tokens into the authenticated header and
+// forwards the body unchanged, so the stream tripwire uses the lower of the
+// two and a huge body value cannot disable it.
+func TestStreamingOutputCeilingHonoursAuthenticatedLimit(t *testing.T) {
+	limited := http.Header{}
+	limited.Set(effectiveMaxOutputTokensHeader, "32768")
+	for _, tc := range []struct {
+		name    string
+		body    string
+		headers http.Header
+		want    int64
+	}{
+		{"body below limit", `{"max_tokens":100}`, limited, 800},
+		{"body above limit", `{"max_tokens":131073}`, limited, 32768 * 8},
+		{"body beyond validation", `{"max_tokens":20000000}`, limited, 32768 * 8},
+		{"absent max_tokens takes the header", `{"model":"m"}`, limited, 32768 * 8},
+		{"null max_tokens takes the header", `{"max_tokens":null}`, limited, 32768 * 8},
+		{"neither keeps no ceiling", `{"model":"m"}`, http.Header{}, 0},
+		{"no header keeps the body", `{"max_tokens":131073}`, http.Header{}, 131073 * 8},
+	} {
+		if got := streamingRequestOutputHardByteCeiling([]byte(tc.body), tc.headers); got != tc.want {
+			t.Errorf("%s: ceiling=%d want %d", tc.name, got, tc.want)
+		}
+	}
+}

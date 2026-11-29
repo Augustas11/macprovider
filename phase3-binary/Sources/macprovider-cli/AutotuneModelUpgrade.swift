@@ -55,7 +55,8 @@ enum AutotuneModelUpgrade {
     /// pre-benchmark §5 gates on this Mac. Prefetch needs an exact row match,
     /// so a `model_id` shared by several rows is planned only for the incumbent.
     /// A row whose cached probe on this Mac already fails its hard bench gate
-    /// (step 5) can never be switched to, so it is not downloaded.
+    /// (step 5), or that is priced only by the rate card's `default` tier,
+    /// can never be switched to, so it is not downloaded.
     static func candidateModelIDs(
         catalog: CandidateCatalog,
         demandRank: DemandRank,
@@ -83,6 +84,7 @@ enum AutotuneModelUpgrade {
                   )
             else { continue }
             if let cached = cachedBenchmarks[key], !clearsHardBenchGate(cached, row: row) { continue }
+            if pricedByDefaultTier(modelKey: key, rateCard: rateCard) { continue }
             modelIDs.insert(row.modelID)
         }
         return modelIDs
@@ -149,18 +151,29 @@ enum AutotuneModelUpgrade {
         return AutotuneRecommendEngine.advisoryBenchmarkWarnings(benchmark, candidate: row).isEmpty
     }
 
+    /// #2530 item 1.7: a row with no rate-card row of its own is scored at
+    /// the rate card's `default` tier (`rate_card_default_tier_used`), a
+    /// placeholder price, so its expected earnings are not known and an
+    /// automatic switch never moves to it.
+    static func pricedByDefaultTier(modelKey: String, rateCard: RateCardProjection) -> Bool {
+        modelKey != "default" && rateCard.rowForRecommendation(modelKey: modelKey)?.key == "default"
+    }
+
     /// R029 step 5, under the §4 / §4.1 selection rule. The challengers are
     /// the eligible rows the engine orders ahead of the incumbent (every
     /// eligible row when the incumbent is not eligible), in that order; the
     /// first one that clears the hard bench gate and beats the incumbent wins.
     /// When either acceleration admission set could not be verified, no
-    /// switch is made (`acceleration_admission_unverified`).
+    /// switch is made (`acceleration_admission_unverified`). A challenger
+    /// priced only by the `default` rate-card tier is skipped
+    /// (`pricedByDefaultTier`); the run passes its `rateCard`.
     static func decide(
         result: AutotuneRecommendResult,
         incumbentKey: String,
         benchmarks: [String: CandidateBenchmark],
         catalog: CandidateCatalog,
-        acceleration: AccelerationAdmissions
+        acceleration: AccelerationAdmissions,
+        rateCard: RateCardProjection? = nil
     ) -> Decision {
         guard let selected = result.selectedCandidate else {
             return .keep(reason: "no_eligible_candidate")
@@ -171,8 +184,13 @@ enum AutotuneModelUpgrade {
         let incumbent = result.allCandidates.first { $0.catalogKey == incumbentKey }
         var belowGate = false
         var tradesAcceleration = false
+        var unpriced = false
         for challenger in result.allCandidates where challenger.eligible {
             if challenger.catalogKey == incumbentKey { break }
+            if let rateCard, pricedByDefaultTier(modelKey: challenger.catalogKey, rateCard: rateCard) {
+                unpriced = true
+                continue
+            }
             guard clearsHardBenchGate(benchmarks[challenger.catalogKey], row: catalog.rows[challenger.catalogKey]) else {
                 belowGate = true
                 continue
@@ -203,7 +221,8 @@ enum AutotuneModelUpgrade {
             }
         }
         if tradesAcceleration { return .keep(reason: "challenger_lacks_incumbent_acceleration") }
-        return .keep(reason: belowGate ? "candidate_below_bench_gate" : "not_strictly_better")
+        if belowGate { return .keep(reason: "candidate_below_bench_gate") }
+        return .keep(reason: unpriced ? "challenger_priced_by_default_tier" : "not_strictly_better")
     }
 
     /// The catalog keys holding a signed acceleration admission an automatic
@@ -723,10 +742,30 @@ enum AutotuneModelUpgrade {
     /// Whether a keep is recorded so the unattended check skips these inputs:
     /// a keep that wrote no benchmarked row (so the state stays stale), but
     /// not one caused by an admission set that could not be read, which a
-    /// later check may resolve.
-    static func recordsKeep(_ decision: Decision, wroteRow: Bool) -> Bool {
+    /// later check may resolve, and not one from a run that left a planned
+    /// row unmeasured (`measuredEveryPlannedRow`, #2530 item 1.5): that
+    /// keep may rest on a transient failure, so it is retried after
+    /// `unattendedRetrySeconds` like a failed prefetch.
+    static func recordsKeep(_ decision: Decision, wroteRow: Bool, measuredEveryPlannedRow: Bool = true) -> Bool {
         guard case let .keep(reason) = decision else { return false }
-        return !wroteRow && reason != "acceleration_admission_unverified"
+        return !wroteRow && measuredEveryPlannedRow && reason != "acceleration_admission_unverified"
+    }
+
+    /// #2530 item 1.5: whether every catalog row whose `model_id` the run
+    /// planned has a benchmark and no probe diagnostic. A row dropped by a
+    /// failed download, the run cap or the disk floor, a failed probe, and a
+    /// probe flagged for swap or thermal throttle each leave the run
+    /// incomplete.
+    static func measuredEveryPlannedRow(
+        plannedModelIDs: Set<String>,
+        catalog: CandidateCatalog,
+        benchmarks: [String: CandidateBenchmark],
+        diagnostics: [String: String]
+    ) -> Bool {
+        for (key, row) in catalog.rows where plannedModelIDs.contains(row.modelID) {
+            if benchmarks[key] == nil || diagnostics[key] != nil { return false }
+        }
+        return true
     }
 
     /// Adds a keep for `inputsKey` to the record at `url`.
@@ -776,19 +815,32 @@ enum AutotuneModelUpgrade {
         /// Inputs a completed run kept the incumbent for without writing a
         /// benchmarked row; the unattended check skips them until they change.
         var keeps: [Attempt] = []
+        /// The stagger anchor in force when the unattended check first held
+        /// this provider in the stagger since its last run (#2530 item 1.6).
+        /// A later release or re-stamp cannot move the anchor past it; a run
+        /// clears it.
+        var pendingAnchor: Date?
 
         enum CodingKeys: String, CodingKey {
             case binaryVersion = "binary_version"
             case binaryFirstSeenAt = "binary_first_seen_at"
             case attempts
             case keeps
+            case pendingAnchor = "pending_anchor"
         }
 
-        init(binaryVersion: String? = nil, binaryFirstSeenAt: Date? = nil, attempts: [Attempt] = [], keeps: [Attempt] = []) {
+        init(
+            binaryVersion: String? = nil,
+            binaryFirstSeenAt: Date? = nil,
+            attempts: [Attempt] = [],
+            keeps: [Attempt] = [],
+            pendingAnchor: Date? = nil
+        ) {
             self.binaryVersion = binaryVersion
             self.binaryFirstSeenAt = binaryFirstSeenAt
             self.attempts = attempts
             self.keeps = keeps
+            self.pendingAnchor = pendingAnchor
         }
 
         init(from decoder: Decoder) throws {
@@ -797,6 +849,7 @@ enum AutotuneModelUpgrade {
             binaryFirstSeenAt = try c.decodeIfPresent(Date.self, forKey: .binaryFirstSeenAt)
             attempts = try c.decodeIfPresent([Attempt].self, forKey: .attempts) ?? []
             keeps = try c.decodeIfPresent([Attempt].self, forKey: .keeps) ?? []
+            pendingAnchor = try c.decodeIfPresent(Date.self, forKey: .pendingAnchor)
         }
 
         mutating func recordKeep(inputsKey: String, at date: Date) {
@@ -852,7 +905,11 @@ enum AutotuneModelUpgrade {
     /// input release, then the retry interval for the same inputs. The time
     /// a binary version is first seen is persisted before the stagger is
     /// evaluated, and an attempt is recorded before the run proceeds; a
-    /// failed write stops the run.
+    /// failed write stops the run. The anchor is never later than the one in
+    /// force when the check first held this provider in the stagger since
+    /// its last run (`pendingAnchor`), so releases or re-stamps that come
+    /// faster than the offset cannot hold it past that anchor plus the 48 h
+    /// window (#2530 item 1.6).
     static func unattendedGate(
         now: Date,
         feedGeneratedAt: [Date],
@@ -876,9 +933,18 @@ enum AutotuneModelUpgrade {
         if let kept = record.keeps.last(where: { $0.inputsKey == key }) {
             return .kept(since: kept.attemptedAt)
         }
-        let notBefore = staggerAnchor(feedGeneratedAt: feedGeneratedAt, binaryFirstSeenAt: record.binaryFirstSeenAt)
-            .addingTimeInterval(staggerOffsetSeconds(providerKey: providerKey, inputsKey: key))
+        let anchor = staggerAnchor(feedGeneratedAt: feedGeneratedAt, binaryFirstSeenAt: record.binaryFirstSeenAt)
+        let notBefore = staggerNotBefore(
+            anchor: anchor,
+            pendingAnchor: record.pendingAnchor,
+            offset: staggerOffsetSeconds(providerKey: providerKey, inputsKey: key)
+        )
         if now < notBefore {
+            if record.pendingAnchor == nil {
+                // Best effort: an unwritten anchor only loses the bound.
+                record.pendingAnchor = anchor
+                try? writeRecord(record)
+            }
             return .staggered(until: notBefore)
         }
         if let last = record.attempts.last(where: { $0.inputsKey == key }) {
@@ -888,12 +954,19 @@ enum AutotuneModelUpgrade {
             }
         }
         record.recordAttempt(inputsKey: key, at: now)
+        record.pendingAnchor = nil
         do {
             try writeRecord(record)
         } catch {
             return .recordUnwritable(String(describing: error))
         }
         return .proceed
+    }
+
+    /// #2530 item 1.6: the stagger anchor, held at `pendingAnchor` when the
+    /// provider was already waiting before it, plus the offset.
+    static func staggerNotBefore(anchor: Date, pendingAnchor: Date?, offset: TimeInterval) -> Date {
+        min(anchor, pendingAnchor ?? anchor).addingTimeInterval(offset)
     }
 
     // MARK: - Single run, lifecycle lease and operator pause

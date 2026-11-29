@@ -70,6 +70,14 @@ func compareRuntimeRateCardRows(published, expected map[string]recommendationRat
 	for _, key := range sortedRateCardKeys(published) {
 		want, ok := expected[key]
 		if !ok {
+			// The signed card keeps an exact alias's own row (gemma-4-26b-a4b-it,
+			// #2530 5.2) for normalizers without the alias table; at its target's
+			// rates it is not drift.
+			if target, alias := billing.ExactModelKeyAlias(key); alias {
+				if canonical, signed := published[target]; signed && canonical == published[key] && expected[target] == canonical {
+					continue
+				}
+			}
 			return fmt.Errorf("runtime rate-card parity: effective rewards.rate_card missing signed row %q", key)
 		}
 		if published[key] != want {
@@ -90,7 +98,10 @@ func validateRuntimeSettlementLookupRows(rewards config.RewardsConfig, published
 			continue
 		}
 		if _, ok := rewards.RateCard[key]; !ok {
-			return fmt.Errorf("runtime rate-card parity: signed row %q has no exact settlement row", key)
+			// An exact alias's signed row settles through its target row.
+			if target, alias := billing.ExactModelKeyAlias(key); !alias || published[target] != published[key] {
+				return fmt.Errorf("runtime rate-card parity: signed row %q has no exact settlement row", key)
+			}
 		}
 		settlement := recommendationRateCardRowFromEntry(billing.RateFor(rewards.RateCard, key), providerShareBPS, globalMultiplierPPM)
 		if settlement != published[key] {

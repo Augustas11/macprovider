@@ -203,8 +203,8 @@ func TestOpenRouterSupportedParametersGateToolFeaturesBySpec018Family(t *testing
 	other := []string{"mlx-community/Llama-3.2-3B-Instruct-4bit", "mlx-community/gpt-oss-20b-MXFP4-Q8", "mlx-community/gemma-4-26b-a4b-it-4bit", "mlx-community/GLM-4.5-Air-4bit",
 		"TensorFold/DeepSeek-V4-Flash-0731-MXFP4-MLX", "mlx-community/MiniMax-M3.1-Flash-oQ3e-mtp"}
 	for _, model := range family {
-		if !openRouterToolFamilyModel(model) || !openRouterStructuredOutputModel(model) {
-			t.Fatalf("%s must match both the SPEC-018 §3.8 and SPEC-019 §4 predicates", model)
+		if !openRouterToolFamilyModel(model) {
+			t.Fatalf("%s must match the SPEC-018 §3.8 predicate", model)
 		}
 		params := openRouterSupportedParameters(model, 4096, fullCapabilities())
 		for _, key := range append(append([]string{}, toolKeys...), structuredKeys...) {
@@ -215,14 +215,15 @@ func TestOpenRouterSupportedParametersGateToolFeaturesBySpec018Family(t *testing
 	}
 	for _, model := range other {
 		// #2107: every catalog family with a template tool grammar is a
-		// tool family; the SPEC-019 structured-output families are unchanged.
-		if !openRouterToolFamilyModel(model) || openRouterStructuredOutputModel(model) {
-			t.Fatalf("%s must be a tool family without the structured-output predicate", model)
+		// tool family. #2530 5.6: response_format follows the coordinator's
+		// capability for every family, not only Qwen and Llama-3.3.
+		if !openRouterToolFamilyModel(model) {
+			t.Fatalf("%s must be a tool family", model)
 		}
 		params := openRouterSupportedParameters(model, 4096, fullCapabilities())
 		for _, key := range structuredKeys {
-			if _, ok := params[key]; ok {
-				t.Fatalf("%s must not declare %q: %+v", model, key, params)
+			if _, ok := params[key]; !ok {
+				t.Fatalf("%s must declare %q: %+v", model, key, params)
 			}
 		}
 		for _, key := range toolKeys {
@@ -236,6 +237,21 @@ func TestOpenRouterSupportedParametersGateToolFeaturesBySpec018Family(t *testing
 	}
 	if openRouterToolFamilyModel("mlx-community/Qwen2-VL-2B-Instruct-4bit") {
 		t.Fatal("Qwen2-VL's template has no tool grammar")
+	}
+	// A row outside every tool family still advertises structured output
+	// when the coordinator does, and never when it withholds it.
+	vl := "mlx-community/Qwen2-VL-2B-Instruct-4bit"
+	has := func(params map[string]openRouterParameterDescriptor, key string) bool {
+		_, ok := params[key]
+		return ok
+	}
+	if params := openRouterSupportedParameters(vl, 4096, fullCapabilities()); !has(params, "response_format") || !has(params, "structured_outputs") || has(params, "tools") {
+		t.Fatalf("%s structured output not projected from capabilities: %+v", vl, params)
+	}
+	withheld := fullCapabilities()
+	withheld.ResponseFormat = false
+	if params := openRouterSupportedParameters(vl, 4096, withheld); has(params, "response_format") || has(params, "structured_outputs") {
+		t.Fatalf("%s advertised a withheld response_format: %+v", vl, params)
 	}
 }
 

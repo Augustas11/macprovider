@@ -97,6 +97,35 @@ final class ModelRuntimeSwapTests: XCTestCase {
         ))
     }
 
+    /// #2537: a strict signature check that blocks returns within the bound
+    /// and yields no live identity, so native MTP is not admitted; a finished
+    /// verdict then serves the CDHash, and a failed one never does.
+    func testNativeMTPLiveCodeIdentityBoundsABlockingCheckAndFailsClosed() {
+        let release = DispatchSemaphore(value: 0)
+        let cdHash = String(repeating: "c", count: 40)
+        var valid = PrivacyCodeIdentity.unavailable
+        valid.signatureValid = true
+        valid.cdhashHex = cdHash
+        let verdict = valid
+        let reader = PrivacyCodeIdentityReader(timeout: 0.2) {
+            release.wait()
+            return verdict
+        }
+
+        let started = Date()
+        XCTAssertNil(ModelRuntime.nativeMTPLiveProcessCDHashForTest(reader: reader))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+
+        release.signal()
+        XCTAssertEqual(ModelRuntime.nativeMTPLiveProcessCDHashForTest(reader: reader), cdHash)
+
+        var invalid = valid
+        invalid.signatureValid = false
+        let invalidVerdict = invalid
+        let failed = PrivacyCodeIdentityReader(timeout: 5) { invalidVerdict }
+        XCTAssertNil(ModelRuntime.nativeMTPLiveProcessCDHashForTest(reader: failed))
+    }
+
     func testNativeMTPCapabilityRejectsSignedFieldMismatches() {
         let modelCapabilities = PagedKVRuntimeModelCapabilities(
             modelFamily: "qwen",
@@ -444,6 +473,25 @@ final class ModelRuntimeSwapTests: XCTestCase {
             ModelRuntime.nativeMTPActivationRefusal(mode: .auto, route: .stockOrder, mixed: false, serialAdmitted: true),
             "small_m_route_stock_order"
         )
+    }
+
+    /// #2530 2.6: a route refusal found before any set is read reports
+    /// `sidecar_missing` when the target has no admission set, and keeps the
+    /// route reason when a set exists. `mode_not_auto` is never rewritten.
+    func testEarlyRouteRefusalWithNoSetReportsSidecarMissing() {
+        for route in ["small_m_route_stock_order", "small_m_route_serial_only"] {
+            let missing = ModelRuntime.nativeMTPEarlyRefusal(reasonCode: route, sidecarPresent: false)
+            XCTAssertEqual(missing.reasonCode, "sidecar_missing", route)
+            XCTAssertEqual(missing.artifactRole, "sidecar", route)
+            let present = ModelRuntime.nativeMTPEarlyRefusal(reasonCode: route, sidecarPresent: true)
+            XCTAssertEqual(present.reasonCode, route)
+            XCTAssertEqual(present.artifactRole, "runtime", route)
+        }
+        for present in [false, true] {
+            let modeOff = ModelRuntime.nativeMTPEarlyRefusal(reasonCode: "mode_not_auto", sidecarPresent: present)
+            XCTAssertEqual(modeOff.reasonCode, "mode_not_auto")
+            XCTAssertEqual(modeOff.artifactRole, "runtime")
+        }
     }
 
     /// The serial-only refusal waits for the signed adapter only for an
@@ -973,6 +1021,144 @@ final class ModelRuntimeSwapTests: XCTestCase {
             let snapshot = await runtime.currentSnapshot()
             XCTAssertEqual(snapshot.state, .ready)
         }
+    }
+
+    func testPrepareModelAdoptionResolvesATargetVerifiedAfterStartup() async throws {
+        let authority = makeAdoptionAuthority()
+        let verified = ModelRuntimeTargetAuthority(
+            modelArgument: authority.targetArtifactPath,
+            artifactSHA256: authority.targetArtifactSHA256,
+            catalogRevision: authority.targetCatalogRevision
+        )
+        let runtime = makeRuntime(
+            modelID: "old-model",
+            modelHash: "old-hash",
+            warmSwapEnabled: true,
+            targetAuthorities: [
+                "other-model": ModelRuntimeTargetAuthority(
+                    modelArgument: "/verified/other-model",
+                    artifactSHA256: String(repeating: "e", count: 64),
+                    catalogRevision: "catalog-r1"
+                )
+            ],
+            authorizedSwitchModelIDs: ["other-model"],
+            loader: { target in (target, "new-hash") }
+        )
+        // Not verified at startup and no late resolver: refused.
+        let refused = await runtime.prepareModelAdoption(authority)
+        XCTAssertFalse(refused.accepted)
+        XCTAssertEqual(refused.reason, ModelRuntimeAdoptionError.unsupportedTarget.description)
+
+        // A resolver result that does not name the target admits nothing.
+        await runtime.setLateSwitchTargetResolver { _ in ["unrelated-model": verified] }
+        let unrelated = await runtime.prepareModelAdoption(authority)
+        XCTAssertFalse(unrelated.accepted)
+        XCTAssertEqual(unrelated.reason, ModelRuntimeAdoptionError.unsupportedTarget.description)
+        let unrelatedIDs = await runtime.authorizedSwitchModelIDList()
+        XCTAssertEqual(unrelatedIDs, ["other-model"])
+
+        // Verified after startup: the same authority checks then apply.
+        await runtime.setLateSwitchTargetResolver { target in
+            target == "new-model" ? ["new-model": verified] : [:]
+        }
+        let prepared = await runtime.prepareModelAdoption(authority)
+        XCTAssertTrue(prepared.accepted, prepared.reason ?? "")
+        let ids = await runtime.authorizedSwitchModelIDList()
+        XCTAssertEqual(ids, ["other-model", "new-model"])
+    }
+
+    func testLateTargetAuthorityMustMatchTheAdoptionRequest() async throws {
+        let authority = makeAdoptionAuthority()
+        let runtime = makeRuntime(
+            modelID: "old-model",
+            modelHash: "old-hash",
+            warmSwapEnabled: true,
+            loader: { target in (target, "new-hash") }
+        )
+        await runtime.setLateSwitchTargetResolver { _ in
+            ["new-model": ModelRuntimeTargetAuthority(
+                modelArgument: authority.targetArtifactPath,
+                artifactSHA256: String(repeating: "c", count: 64),
+                catalogRevision: authority.targetCatalogRevision
+            )]
+        }
+        let result = await runtime.prepareModelAdoption(authority)
+        XCTAssertFalse(result.accepted)
+        XCTAssertEqual(result.reason, ModelRuntimeAdoptionError.authorityMismatch.description)
+    }
+
+    func testPlainSwitchUnderAGeneratedContextDoesNotResolveALateTarget() async throws {
+        let calls = LateResolverCallCounter()
+        let runtime = ModelRuntime(
+            modelID: "old-model",
+            modelHash: "old-hash",
+            warmSwapEnabled: true,
+            switchMaxContextByTarget: ["old-model": 8_192],
+            loader: { _ in throw TestError.unexpectedContainerLoader },
+            testLoader: { target in (target, "\(target)-hash") }
+        )
+        await runtime.setLateSwitchTargetResolver { _ in
+            await calls.increment()
+            return ["late-model": ModelRuntimeTargetAuthority(
+                modelArgument: "/verified/late-model",
+                artifactSHA256: String(repeating: "b", count: 64),
+                catalogRevision: "catalog-r1"
+            )]
+        }
+        // The per-target context is computed at startup only, so a plain
+        // switch (no serve knobs) never resolves a late target here.
+        let task = try await runtime.beginSwap(targetModelID: "late-model")
+        try await task.value
+        let count = await calls.count
+        XCTAssertEqual(count, 0)
+        let ids = await runtime.authorizedSwitchModelIDList()
+        XCTAssertTrue(ids.isEmpty)
+    }
+
+    func testPagedKVPoolCoversTheServedContextAndRowsAndOnlyGrows() {
+        let startup = PagedKVConfig(enabled: true, blockSizeTokens: 32, maxPhysicalBlocks: 64)
+        let grown = ModelRuntime.pagedKVConfigCoveringServedRows(startup, contextTokens: 32_768, rows: 3)
+        XCTAssertEqual(grown.maxResidentTokens, 32_768 + 2 * AutotuneModelContextCap.minimumServeContext)
+        XCTAssertEqual(grown.blockSizeTokens, 32)
+        // A smaller served model keeps the larger pool, as startup sizing does.
+        XCTAssertEqual(ModelRuntime.pagedKVConfigCoveringServedRows(grown, contextTokens: 4_096, rows: 1), grown)
+        // An explicit operator block count is never changed.
+        let pinned = PagedKVConfig(enabled: true, blockSizeTokens: 32, maxPhysicalBlocks: 64, maxPhysicalBlocksExplicit: true)
+        XCTAssertEqual(ModelRuntime.pagedKVConfigCoveringServedRows(pinned, contextTokens: 32_768, rows: 3), pinned)
+        // Never past the engine's block cap.
+        XCTAssertEqual(
+            ModelRuntime.pagedKVConfigCoveringServedRows(startup, contextTokens: Int.max, rows: 2).maxPhysicalBlocks,
+            PagedKVConfig.maximumPhysicalBlocks)
+    }
+
+    func testAdoptionThatRaisesTheServedContextGrowsThePagedKVPool() async throws {
+        let authority = makeAdoptionAuthority(targetMaxContext: 65_536)
+        let runtime = makeRuntime(
+            modelID: "old-model",
+            modelHash: "old-hash",
+            warmSwapEnabled: true,
+            targetAuthorities: [
+                "new-model": ModelRuntimeTargetAuthority(
+                    modelArgument: authority.targetArtifactPath,
+                    artifactSHA256: authority.targetArtifactSHA256,
+                    catalogRevision: authority.targetCatalogRevision
+                )
+            ],
+            authorizedSwitchModelIDs: ["new-model"],
+            loader: { target in (target, "new-hash") }
+        )
+        let before = await runtime.pagedKVMaxResidentTokensForTest()
+        XCTAssertLessThan(before, 65_536)
+        let prepared = await runtime.prepareModelAdoption(authority)
+        XCTAssertTrue(prepared.accepted, prepared.reason ?? "")
+        let (_, task) = try await runtime.beginPreparedModelAdoption(transactionID: authority.transactionID)
+        try await task.value
+        let servedContext = await runtime.maxContextTokensForTest()
+        let servedRows = await runtime.maxBatchForTest()
+        XCTAssertEqual(servedContext, 65_536)
+        let after = await runtime.pagedKVMaxResidentTokensForTest()
+        XCTAssertGreaterThanOrEqual(
+            after, AutotuneModelContextCap.pagedPoolTokens(contextTokens: servedContext, rows: servedRows))
     }
 
     func testPrepareModelAdoptionRejectsIncumbentMismatch() async throws {
@@ -2664,7 +2850,8 @@ final class ModelRuntimeSwapTests: XCTestCase {
     private func makeAdoptionAuthority(
         transactionID: String = "d13c5d4c-3e4f-47ac-b72d-7f8f172747a0",
         expectedIncumbentModelID: String = "old-model",
-        targetMaxBatch: Int = 2
+        targetMaxBatch: Int = 2,
+        targetMaxContext: Int = 4_000
     ) -> ModelAdoptionAuthorityWire {
         ModelAdoptionAuthorityWire(
             transactionID: transactionID,
@@ -2675,12 +2862,12 @@ final class ModelRuntimeSwapTests: XCTestCase {
             targetArtifactSHA256: String(repeating: "b", count: 64),
             targetCatalogRevision: "catalog-r1",
             targetKVBits: 4,
-            targetMaxContext: 4_000,
+            targetMaxContext: targetMaxContext,
             targetMaxBatch: targetMaxBatch,
             targetDonorMode: false,
             serveKnobsSHA256: ModelAdoptionAuthorityWire.serveKnobsDigest(
                 kvBits: 4,
-                maxContext: 4_000,
+                maxContext: targetMaxContext,
                 maxBatch: targetMaxBatch,
                 donorMode: false
             ),
@@ -2981,4 +3168,9 @@ private func waitUntil(
         try await Task.sleep(nanoseconds: 10_000_000)
     }
     XCTFail("Timed out waiting for condition")
+}
+
+private actor LateResolverCallCounter {
+    private(set) var count = 0
+    func increment() { count += 1 }
 }

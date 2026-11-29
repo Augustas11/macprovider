@@ -183,6 +183,47 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         ).decision, fresh)
     }
 
+    /// Issue 2530 item 3.4: a fresh Mac's first no-gain result is re-measured
+    /// with bounded backoff; only consecutive no-gain results settle it.
+    func testFirstNoNetGainIsRemeasuredWithBoundedBackoff() {
+        // Gain 1.18x: just under the 1.2x bar.
+        let nearBar = [m(2, tps: 59), m(4, tps: 59)]
+        let fresh = ContinuousBatchingSelfCheck.decide(serialTPS: 50, measurements: nearBar)
+        XCTAssertEqual(fresh.reason, "no_net_gain")
+        var streak = 0
+        var intervals: [Double] = []
+        for round in 1..<ContinuousBatchingSelfCheck.confirmedNoGainStreak {
+            let result = ContinuousBatchingSelfCheck.reconcile(
+                fresh: fresh, priorGrant: nil, serialTPS: 50, measurements: nearBar, previousStreak: streak
+            )
+            XCTAssertEqual(result.decision, fresh, "round \(round): a fresh Mac still serves serially meanwhile")
+            XCTAssertEqual(result.streak, round)
+            intervals.append(try! XCTUnwrap(result.remeasureAfterSeconds, "round \(round) must re-measure"))
+            streak = result.streak
+        }
+        XCTAssertEqual(intervals.first, ContinuousBatchingSelfCheck.remeasureBaseSeconds)
+        XCTAssertEqual(intervals, intervals.sorted(), "the re-measure interval grows")
+        let settled = ContinuousBatchingSelfCheck.reconcile(
+            fresh: fresh, priorGrant: nil, serialTPS: 50, measurements: nearBar, previousStreak: streak
+        )
+        XCTAssertEqual(settled.decision, fresh)
+        XCTAssertNil(settled.remeasureAfterSeconds, "consecutive no-gain results settle the key")
+        // A later gain grants and resets the streak; a divergence is never re-timed.
+        let gained = [m(2, tps: 90)]
+        let grant = ContinuousBatchingSelfCheck.reconcile(
+            fresh: ContinuousBatchingSelfCheck.decide(serialTPS: 50, measurements: gained),
+            priorGrant: nil, serialTPS: 50, measurements: gained, previousStreak: 2
+        )
+        XCTAssertEqual(grant.decision.state, .granted(slots: 2))
+        XCTAssertEqual(grant.streak, 0)
+        XCTAssertNil(grant.remeasureAfterSeconds)
+        let diverged = [m(2, exact: false, tps: 90)]
+        XCTAssertNil(ContinuousBatchingSelfCheck.reconcile(
+            fresh: ContinuousBatchingSelfCheck.decide(serialTPS: 50, measurements: diverged),
+            priorGrant: nil, serialTPS: 50, measurements: diverged, previousStreak: 0
+        ).remeasureAfterSeconds)
+    }
+
     func testPriorGrantComesFromAnOlderRuntimeIdentity() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("cb-self-check-prior-\(UUID().uuidString)", isDirectory: true)
@@ -675,6 +716,72 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
                     XCTAssertTrue(lengths.allSatisfy { $0 < 16_384 })
                 }
             }
+        }
+    }
+
+    /// Issue 2530 item 3.7: a served context below the full 4096-boundary
+    /// shape no longer makes the probe impossible. A context no row can take
+    /// past the device boundary probes across the 1024 boundary; a context
+    /// that can reach it shortens the first long row, which still starts past
+    /// it. The probe keeps rows on both sides of its boundary.
+    func testProbeShapeFitsAServedContextBelowTheFullShape() {
+        XCTAssertEqual(ContinuousBatchingSelfCheck.exactnessProbeKeyBoundary(deviceBoundary: 4096, maxRequestTokens: 4096), 1024)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.exactnessProbeKeyBoundary(deviceBoundary: 4096, maxRequestTokens: 2048), 1024)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.exactnessProbeKeyBoundary(deviceBoundary: 4096, maxRequestTokens: 4097), 4096)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.exactnessProbeKeyBoundary(deviceBoundary: 4096, maxRequestTokens: 131_072), 4096)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.exactnessProbeKeyBoundary(deviceBoundary: 1024, maxRequestTokens: 512), 1024)
+        // The boundary is part of the key, so the two shapes never share a result.
+        XCTAssertNotEqual(
+            ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 8, routeKeyBoundary: 1024),
+            ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 8, routeKeyBoundary: 4096)
+        )
+
+        let key = ContinuousBatchingSelfCheckKey(
+            modelSHA256: "m", metallibSHA256: "x", kernelIdentifier: "k", hardwareClass: "h", osBuild: "o", decodeWindow: 16
+        )
+        let output = ContinuousBatchingSelfCheck.exactnessOutputTokens(decodeWindow: 16)
+        func probe(context: Int, boundary: Int) -> (bound: Int, lengths: [Int]) {
+            var target = ContinuousBatchingSelfCheckTarget(key: key, maxRows: 8)
+            target.maxRequestTokens = context
+            target.probeKeyBoundary = boundary
+            let bound = ContinuousBatchingSelfCheck.exactnessProbeBound(target: target, maxCount: 8)
+            return (bound, ContinuousBatchingSelfCheck.exactnessPromptLengths(
+                count: bound, keyBoundary: boundary, outputTokens: output, maxRequestTokens: context
+            ))
+        }
+        func assertShape(_ lengths: [Int], boundary: Int, context: Int) {
+            XCTAssertEqual(Set(lengths).count, lengths.count, "unequal rows: \(lengths)")
+            XCTAssertTrue(lengths.allSatisfy { $0 + output <= context }, "every row fits \(context): \(lengths)")
+            XCTAssertTrue(lengths.contains { $0 + output < boundary }, "a row stays below \(boundary)")
+            XCTAssertTrue(lengths.contains { $0 >= boundary }, "a row starts past \(boundary): \(lengths)")
+            if lengths.count >= 3 {
+                XCTAssertTrue(lengths.contains { $0 < boundary && $0 + output > boundary }, "a row crosses \(boundary)")
+            }
+        }
+        // Context 4096 on a 4096-boundary GPU: the old shape fits no width.
+        XCTAssertEqual(probe(context: 4096, boundary: 4096).bound, 1)
+        let lowered = probe(
+            context: 4096,
+            boundary: ContinuousBatchingSelfCheck.exactnessProbeKeyBoundary(deviceBoundary: 4096, maxRequestTokens: 4096)
+        )
+        XCTAssertEqual(lowered.bound, 8)
+        assertShape(lowered.lengths, boundary: 1024, context: 4096)
+        // Context 4500 reaches the 4096 boundary: the long row is shortened
+        // to fit and still starts past it.
+        let shortened = probe(context: 4500, boundary: 4096)
+        XCTAssertEqual(shortened.bound, 8)
+        XCTAssertEqual(shortened.lengths[1], 4500 - output)
+        assertShape(shortened.lengths, boundary: 4096, context: 4500)
+        // A context too short for a row past the boundary still fails closed.
+        XCTAssertEqual(probe(context: 4096 + output - 1, boundary: 4096).bound, 1)
+        // A context that holds the full shape keeps it unchanged.
+        for context in [4096 + 4096 / 8 + 8 + output, 8192, 131_072] {
+            XCTAssertEqual(
+                ContinuousBatchingSelfCheck.exactnessPromptLengths(
+                    count: 8, keyBoundary: 4096, outputTokens: output, maxRequestTokens: context
+                ),
+                ContinuousBatchingSelfCheck.exactnessPromptLengths(count: 8, keyBoundary: 4096, outputTokens: output)
+            )
         }
     }
 
@@ -1241,7 +1348,11 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         )
         XCTAssertEqual(lengths.count, 2)
         var shortContext = fits
+        // v0.3.71: a context just under the full shape shortens the long row
+        // instead; only one with no room for a row past the boundary fails.
         shortContext.maxRequestTokens = lengths.max()! + outputTokens - 1
+        XCTAssertEqual(ContinuousBatchingSelfCheck.ladderUpperBound(target: shortContext, ownerPinned: nil, crashedSlots: nil), 2)
+        shortContext.maxRequestTokens = fits.probeKeyBoundary + outputTokens - 1
         XCTAssertEqual(ContinuousBatchingSelfCheck.ladderUpperBound(target: shortContext, ownerPinned: nil, crashedSlots: nil), 1)
         var smallPool = fits
         smallPool.poolTokens = try XCTUnwrap(ContinuousBatchingSelfCheck.exactnessRowCost(

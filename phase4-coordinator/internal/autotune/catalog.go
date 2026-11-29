@@ -359,6 +359,9 @@ func (c *Catalog) HighestClaimedTier(modelID string) (key string, row Row, ok bo
 	}
 	keys := c.keysByModel[normalized]
 	if len(keys) == 0 {
+		keys = c.equivalentKeys(modelID)
+	}
+	if len(keys) == 0 {
 		return "", Row{}, false
 	}
 	bestKey := keys[0]
@@ -391,7 +394,55 @@ func (c *Catalog) CanonicalModelID(modelID string) (string, bool) {
 	if row, ok := c.rowsByKey[normalized]; ok {
 		return normalizeModelID(row.ModelID), true
 	}
+	// An alias resolves to the row HighestClaimedTier admits it as, so a
+	// sanction on a model cannot be dodged by advertising its alias.
+	if _, row, ok := c.HighestClaimedTier(modelID); ok {
+		return normalizeModelID(row.ModelID), true
+	}
 	return "", false
+}
+
+// equivalentKeys lists the row an alias names: the rows whose key or
+// model_id is the same model as modelID under billing.ModelsEquivalent, the
+// equivalence routing and billing use, so admission and the hello gate accept
+// the same aliases they do (#2530 5.5). Exact key and model_id matches are
+// resolved before this. An alias resolves only to a single model: the
+// matching rows must share one model_id (tier rows of the same weights are
+// one model, and HighestClaimedTier picks among them). It never resolves
+// across a different quantization suffix: NormalizeModelKey strips -4bit,
+// -8bit and -mxfp4-q8, but those are different artifacts, so an -8bit id is
+// not admitted as a row pinned to the -4bit weights.
+func (c *Catalog) equivalentKeys(modelID string) []string {
+	var keys []string
+	model := ""
+	quant := quantizationSuffix(modelID)
+	for key, row := range c.rowsByKey {
+		if quant != "" && quant != quantizationSuffix(row.ModelID) {
+			continue
+		}
+		if !billing.ModelsEquivalent(key, modelID) && !billing.ModelsEquivalent(row.ModelID, modelID) {
+			continue
+		}
+		rowModel := normalizeModelID(row.ModelID)
+		if model != "" && rowModel != model {
+			return nil
+		}
+		model = rowModel
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+// quantizationSuffix is the artifact suffix NormalizeModelKey folds away,
+// after its "-free" SKU suffix, or "" when the id carries none.
+func quantizationSuffix(modelID string) string {
+	id := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(modelID)), "-free")
+	for _, suffix := range []string{"-mxfp4-q8", "-4bit", "-8bit"} {
+		if strings.HasSuffix(id, suffix) {
+			return suffix
+		}
+	}
+	return ""
 }
 
 func normalizeModelID(modelID string) string {

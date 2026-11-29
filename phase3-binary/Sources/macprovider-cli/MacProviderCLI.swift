@@ -839,15 +839,18 @@ struct ServeCommand: AsyncParsableCommand {
     /// switch target also needs a signed catalog row and a locally verified
     /// artifact snapshot. Keeping this map at serve startup prevents the list
     /// command and the runtime from disagreeing about what Ready means.
+    /// `catalog` is a signature-verified candidate catalog
+    /// (`AutotuneStaticInputs.loadCandidateCatalog()`); nil reads the baked one.
     static func localRuntimeTargetAuthorities(
         supportedModels: [String]?,
+        catalog verifiedCatalog: CandidateCatalog? = nil,
         artifactResolver: CachedModelArtifactResolver = CachedModelArtifactResolver(),
         onVerifiedTarget: ((_ ids: [String], _ row: CandidateCatalog.Row, _ artifact: VerifiedModelArtifact) -> Void)? = nil
     ) -> [String: ModelRuntimeTargetAuthority] {
         guard let supportedModels, !supportedModels.isEmpty,
-              let catalog = try? AutotuneStaticInputs.decodeSignedStaticCandidateCatalog(
+              let catalog = verifiedCatalog ?? (try? AutotuneStaticInputs.decodeSignedStaticCandidateCatalog(
                   Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8)
-              ) else { return [:] }
+              )) else { return [:] }
 
         var authorities: [String: ModelRuntimeTargetAuthority] = [:]
         for target in supportedModels {
@@ -903,6 +906,28 @@ struct ServeCommand: AsyncParsableCommand {
                 : directory.appendingPathComponent(NativeMTPAdmissionFeed.sidecarFileName)
         }
         return SmallMRoute.nativeMTPAdmission(sidecarURL: sidecarURL, modelID: modelID, modelRevision: modelArtifactSHA256)
+    }
+
+    /// #2530: a switch or adoption target verified after startup (its
+    /// artifact downloaded later, or its row added to the live catalog
+    /// between CLI cuts). The startup rules apply unchanged: a configured
+    /// supported model, a row in the signature-verified candidate catalog
+    /// (the one `models adopt-recommendation` checks; the baked signed
+    /// catalog when the live feed does not verify), and a locally verified
+    /// artifact for that row.
+    static func lateSwitchTargetAuthorities(
+        target: String,
+        supportedModels: [String]?,
+        artifactResolver: CachedModelArtifactResolver,
+        loadCatalog: () async -> CandidateCatalog = { await AutotuneStaticInputs().loadCandidateCatalog().value }
+    ) async -> [String: ModelRuntimeTargetAuthority] {
+        let key = target.lowercased(with: nil)
+        guard let configured = supportedModels?.first(where: { $0.lowercased(with: nil) == key }) else { return [:] }
+        return localRuntimeTargetAuthorities(
+            supportedModels: [configured],
+            catalog: await loadCatalog(),
+            artifactResolver: artifactResolver
+        )
     }
 
     static func localRuntimeTargetModelIDs(
@@ -1702,7 +1727,9 @@ struct ServeCommand: AsyncParsableCommand {
         } else {
             // SPEC-023 §12.5 Stage A: the release's signed admission set,
             // fetched from the static-feed origin into a private directory.
-            guard let fetched = try? await NativeMTPAdmissionFeed.fetchAndMaterialize(
+            // Without network the same release's verified set on disk is
+            // reused, so an offline restart keeps native MTP (#2530 2.2).
+            guard let fetched = await NativeMTPAdmissionFeed.fetchAndMaterializeOrReuse(
                 releaseID: releaseID,
                 signerKeyID: AutotuneStaticInputs.keyID,
                 trustedPublicKeys: staticInputs.trustedPublicKeys,
@@ -2242,6 +2269,7 @@ struct ServeCommand: AsyncParsableCommand {
         staticInputs: AutotuneStaticInputs = AutotuneStaticInputs(),
         artifactResolver: CachedModelArtifactResolver = CachedModelArtifactResolver(),
         probeRoot: URL = ServeCommand.nativeMTPAdmissionProbeRoot(),
+        startupAdmissionRoot: URL = NativeMTPAdmissionFeed.defaultRoot(),
         admissionFetcher: @escaping NativeMTPAdmissionFeed.Fetcher = NativeMTPAdmissionFeed.defaultFetch,
         resolve: ((URL) async -> NativeMTPAdmissionResolution)? = nil,
         admissionProbe: ((URL, URL?, NativeMTPAdmissionSidecar.TrustedKeyring, NativeMTPResolvedArtifactAuthority?) async -> String?)? = nil
@@ -2330,6 +2358,19 @@ struct ServeCommand: AsyncParsableCommand {
                 "event=native_mtp_admission_pickup action=probe_refused reason=\(reason)\n".utf8
             ))
             return .notActivatable
+        }
+        // This process found no set at startup, so it read none from the
+        // startup root. Leave the verified probe set there: if the restart
+        // is offline too, startup reuses it instead of staying ordinary
+        // until the next release (#2530 2.2).
+        if binding.nativeMTPAdmissionUnresolved,
+           let members = NativeMTPAdmissionFeed.materializedMembers(
+               releaseID: envelope.releaseID,
+               signerKeyID: AutotuneStaticInputs.keyID,
+               trustedPublicKeys: staticInputs.trustedPublicKeys,
+               root: probeRoot
+           ) {
+            _ = try? NativeMTPAdmissionFeed.materialize(members, releaseID: envelope.releaseID, root: startupAdmissionRoot)
         }
         return .activatable
     }
@@ -3521,8 +3562,13 @@ struct ServeCommand: AsyncParsableCommand {
         // model's signed ceiling does not travel with the switch (SPEC-038
         // FR-CB11 v0.3.22). One row keeps that target's context; further rows
         // reserve the 4,000-token floor.
+        // #2530: switch and adoption targets resolve against the same
+        // signature-verified catalog the adoption check reads, so a row
+        // added live between CLI cuts is a target too.
+        let switchTargetCatalog = await AutotuneStaticInputs().loadCandidateCatalog().value
         let targetAuthorities = Self.localRuntimeTargetAuthorities(
             supportedModels: resolved.supportedModels,
+            catalog: switchTargetCatalog,
             artifactResolver: targetResolver,
             onVerifiedTarget: { ids, row, artifact in
                 if let key = ids.last {
@@ -3586,6 +3632,7 @@ struct ServeCommand: AsyncParsableCommand {
         // count this serve runs (config, environment, or --max-batch) would
         // not fit memory at it; an operator value is kept (status warns).
         let servedSlots = ProviderCapacity.servedSlotCount(maxConcurrencyOverride: resolved.maxConcurrencyOverride)
+        let ramTierDefaultContext = ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: nil).maxContextTokens
         // An owner pin still shrinks context so that many full contexts fit.
         // An autotune-derived count uses the paged reservation, so raising
         // the row count does not collapse the served context.
@@ -3605,7 +3652,8 @@ struct ServeCommand: AsyncParsableCommand {
                 configJSONData: servedConfigJSONData,
                 catalogMinRAMGB: servedCatalogMinRAMGB,
                 modelWeightSizeBytes: servedWeightsBytes,
-                allowInklingRaise: allowInklingContextRaise
+                allowInklingRaise: allowInklingContextRaise,
+                ramTierDefaultContext: ramTierDefaultContext
             )
         let switchMaxContextByTarget = ModelSwitchContext.serveContextsByTarget(
             config: resolved,
@@ -3624,24 +3672,32 @@ struct ServeCommand: AsyncParsableCommand {
             configuredModelIDs: [resolved.model, catalogModelIDAlias].compactMap { $0 },
             targets: switchTargets.map { ($0.ids, $0.recomputed) }
         )
-        if let startupBound, let configured = resolved.maxContextOverride {
+        if let startupBound {
+            // Nothing set a context: the RAM-tier default gives way like a
+            // generated one, and stays labelled as the RAM-tier default.
+            let origin = resolved.maxContextOverride
+                .map { "max_context_override \($0) was generated by a recommendation" }
+                ?? "the RAM-tier default context \(ramTierDefaultContext) is not operator-set"
+            if resolved.maxContextOverride == nil {
+                resolved.maxContextSource = .ramTierDefault
+            }
             if startupBound.slots != servedSlots {
                 resolved.maxConcurrencyOverride = startupBound.slots
             }
             if startupBound.slots > servedSlots {
                 FileHandle.standardError.write(Data(
-                    "max_context_override \(configured) was generated by a recommendation; serving \(startupBound.context) tokens with \(startupBound.slots) slots so the paged reservation fits\n".utf8
+                    "\(origin); serving \(startupBound.context) tokens with \(startupBound.slots) slots so the paged reservation fits\n".utf8
                 ))
             } else if startupBound.slots < servedSlots {
                 // SPEC-023-R018 item 9: even the minimum context does not fit
                 // the configured slots, so serve runs fewer rather than an
                 // over-envelope pair.
                 FileHandle.standardError.write(Data(
-                    "max_context_override \(configured) was generated by a recommendation; even the \(AutotuneModelContextCap.minimumServeContext)-token minimum context does not fit \(servedSlots) slots in memory, so serving \(startupBound.context) tokens with \(startupBound.slots) slots\n".utf8
+                    "\(origin); even the \(AutotuneModelContextCap.minimumServeContext)-token minimum context does not fit \(servedSlots) slots in memory, so serving \(startupBound.context) tokens with \(startupBound.slots) slots\n".utf8
                 ))
             } else {
                 FileHandle.standardError.write(Data(
-                    "max_context_override \(configured) was generated by a recommendation; lowered to \(startupBound.context) tokens so \(servedSlots) slots fit in memory\n".utf8
+                    "\(origin); lowered to \(startupBound.context) tokens so \(servedSlots) slots fit in memory\n".utf8
                 ))
             }
             resolved.maxContextOverride = startupBound.context
@@ -4240,6 +4296,15 @@ struct ServeCommand: AsyncParsableCommand {
             await providerStatus.setState(.unavailable, reason: "operator_pause_restored")
         }
         await modelRuntime.setProviderStatus(providerStatus)
+        if let mlxRuntime = modelRuntime as? ModelRuntime {
+            // #2530: a target verified after startup resolves on demand.
+            let lateSupportedModels = resolved.supportedModels
+            let lateArtifactResolver = targetResolver
+            await mlxRuntime.setLateSwitchTargetResolver { target in
+                await Self.lateSwitchTargetAuthorities(
+                    target: target, supportedModels: lateSupportedModels, artifactResolver: lateArtifactResolver)
+            }
+        }
         // SPEC-001-R016/R017: an MLX primary heads a warm set (a set of one
         // without `warm_models`). Only the primary has the provider status,
         // the KV disk tier and the idle prewarmer; a further member is built
@@ -4420,6 +4485,21 @@ struct ServeCommand: AsyncParsableCommand {
             return Task { await driver.run() }
         }()
         defer { cbSelfCheckTask?.cancel() }
+        // #2530 item 2.4: a native-MTP self-check that missed only the speed
+        // bar is measured again later, while idle, under the same turn.
+        let nativeMTPRemeasureTask: Task<Void, Never>? = (modelRuntime as? ModelRuntime).map { mlxRuntime in
+            let driver = NativeMTPRemeasureDriver(
+                turn: cbSelfCheckTurn,
+                idle: {
+                    guard await !providerStatus.hasInferenceWork() else { return false }
+                    return await providerStatus.secondsSinceLastActivityOrPrewarm() >= 10
+                },
+                due: { now in await mlxRuntime.nativeMTPRemeasureDue(now: now) },
+                remeasure: { await mlxRuntime.remeasureNativeMTP() }
+            )
+            return Task { await driver.run() }
+        }
+        defer { nativeMTPRemeasureTask?.cancel() }
         let receiptKeyStore = ProviderCredentialStoreFactory.receiptKeyStore(for: resolved)
         let admissionIdentitySigningKeyCandidates: [Curve25519.Signing.PrivateKey]
         let persistAdmissionIdentitySigningKey: (@Sendable (Curve25519.Signing.PrivateKey) throws -> Void)?

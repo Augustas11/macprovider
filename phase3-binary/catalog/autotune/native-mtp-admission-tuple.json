@@ -35,7 +35,7 @@
         "decode_path": "ordinary",
         "measurement_sha256": "ba847838ae02290eb57738051deac5af2b7e0d96a22102f1a4289719a9963ff6",
         "qualified_slots": 4,
-        "runtime_revision": "6c27b743bae5dd60eb07954f2819316b22b92094"
+        "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322"
       },
       "performance_evidence_sha256": "ba847838ae02290eb57738051deac5af2b7e0d96a22102f1a4289719a9963ff6",
       "proposal_depth": 1,
@@ -56,7 +56,7 @@
       },
       "ram_bytes": 274877906944,
       "request_feature_profile": "native_mtp_sampled_text_v1",
-      "runtime_revision": "6c27b743bae5dd60eb07954f2819316b22b92094",
+      "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322",
       "security_negative_evidence_sha256": "de5920e497ba12e44fb04c6808433f5bcf62541ad86e25cd0d6a661ad70928cc",
       "state_rollback_evidence_sha256": "5ec6a7788483f5c357b2060d65f97ce283209c50420d5db86421d23fafe2b6b1",
       "throughput_delta_ppm": 6221,
@@ -100,7 +100,7 @@
         "decode_path": "ordinary",
         "measurement_sha256": "e9c1daf7dae76db904f8f8b65d96d926d28711fa3548be4b0d712264ea7c250c",
         "qualified_slots": 8,
-        "runtime_revision": "6c27b743bae5dd60eb07954f2819316b22b92094"
+        "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322"
       },
       "performance_evidence_sha256": "e9c1daf7dae76db904f8f8b65d96d926d28711fa3548be4b0d712264ea7c250c",
       "proposal_depth": 1,
@@ -202,7 +202,7 @@
       },
       "ram_bytes": 274877906944,
       "request_feature_profile": "native_mtp_sampled_text_v1",
-      "runtime_revision": "6c27b743bae5dd60eb07954f2819316b22b92094",
+      "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322",
       "security_negative_evidence_sha256": "043a940328bc8ad4eb4d3350e43f87f0a5ca19b099bf692c35374000de4c7cb6",
       "state_rollback_evidence_sha256": "80def00e4b07705402c3936f4bc9b2a9097b9197faf5727d38ab6040a13e758c",
       "throughput_delta_ppm": 6533,
@@ -246,7 +246,7 @@
         "decode_path": "ordinary",
         "measurement_sha256": "8f9a2ea1dd0a3981715ff83f8c867492dde32010c36090164b685b8e41e1c807",
         "qualified_slots": 4,
-        "runtime_revision": "6c27b743bae5dd60eb07954f2819316b22b92094"
+        "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322"
       },
       "performance_evidence_sha256": "8f9a2ea1dd0a3981715ff83f8c867492dde32010c36090164b685b8e41e1c807",
       "proposal_depth": 1,
@@ -267,7 +267,7 @@
       },
       "ram_bytes": 274877906944,
       "request_feature_profile": "native_mtp_sampled_text_v1",
-      "runtime_revision": "6c27b743bae5dd60eb07954f2819316b22b92094",
+      "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322",
       "security_negative_evidence_sha256": "752052f9a01cd5111f11e968ab275675c1a6ca0d6a6002682f28f8ab6f7aa0f2",
       "state_rollback_evidence_sha256": "47f1c6e5e44bf831f651bff001898fbc56449160b003aba7c5659c575fbdaf0f",
       "throughput_delta_ppm": 19105,
@@ -311,7 +311,7 @@
         "decode_path": "ordinary",
         "measurement_sha256": "8f9a2ea1dd0a3981715ff83f8c867492dde32010c36090164b685b8e41e1c807",
         "qualified_slots": 4,
-        "runtime_revision": "6c27b743bae5dd60eb07954f2819316b22b92094"
+        "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322"
       },
       "performance_evidence_sha256": "8f9a2ea1dd0a3981715ff83f8c867492dde32010c36090164b685b8e41e1c807",
       "proposal_depth": 1,
@@ -332,11 +332,81 @@
       },
       "ram_bytes": 274877906944,
       "request_feature_profile": "native_mtp_sampled_text_v1",
-      "runtime_revision": "6c27b743bae5dd60eb07954f2819316b22b92094",
+      "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322",
       "security_negative_evidence_sha256": "752052f9a01cd5111f11e968ab275675c1a6ca0d6a6002682f28f8ab6f7aa0f2",
       "state_rollback_evidence_sha256": "47f1c6e5e44bf831f651bff001898fbc56449160b003aba7c5659c575fbdaf0f",
       "throughput_delta_ppm": 19105,
       "tokenizer_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
+    },
+    "schema_version": "macprovider.native-mtp-admission-tuple-input.v1"
+  },
+  {
+    "entry": {
+      "artifact_hash": "75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34",
+      "artifact_id": "mlx-oq4e-mtp",
+      "batch_evidence_sha256": "2a604b7c150438d3bd3f8fd3026666dc5cff5935514794a4b170f3d139a58474",
+      "benchmark_policy_sha256": "4b57e667ab0f8ee0eaa2c18e21e1262322748f382a6967555a7ca545ad4cbf79",
+      "cache_state_classes": [
+        "hybrid_stageable_rewindable"
+      ],
+      "complete_window_bytes_by_depth": [
+        1024,
+        2048,
+        3072,
+        4096,
+        5120,
+        6144,
+        7168
+      ],
+      "correctness_evidence_sha256": "2a604b7c150438d3bd3f8fd3026666dc5cff5935514794a4b170f3d139a58474",
+      "decode_path": "native_mtp",
+      "decode_path_digest": "c0679667e6e1177ef24dcc8f37407dee62793f539d68f422cea33b9f336849fd",
+      "decrease_threshold_ppm": 400000,
+      "fit_evidence_sha256": "b6da5c0c4089c54bb23ce1c809d2d330a13b8d632cf0828162baa8199802a6d7",
+      "hardware_class": "apple-m3-ultra",
+      "hash_algorithm": "macprovider.snapshot-manifest.v1",
+      "increase_threshold_ppm": 700000,
+      "max_native_active_rows": 1,
+      "max_prompt_tokens": 32768,
+      "max_verification_positions_per_committed_milli": 2500,
+      "metallib_sha256": "72a2a2d7b761a46ebb8cdab1a87fd29cd2447babe890f1b9d9019efeb8d7cd0f",
+      "model_key": "thinkingmachines/inkling-2-mini",
+      "mtp_family_adapter": "inkling2_dspark_v1",
+      "mtp_head_count": 3,
+      "mtp_manifest_sha256": "748bb4b83536f53a6088efa7c227a0ff33a0177214b306d46e6659d0ffa058a4",
+      "mtp_state_class": "hybrid_stageable_rewindable",
+      "ordinary_baseline": {
+        "aggregate_tps_milli": 46890,
+        "artifact_hash": "75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34",
+        "decode_path": "ordinary",
+        "measurement_sha256": "2a604b7c150438d3bd3f8fd3026666dc5cff5935514794a4b170f3d139a58474",
+        "qualified_slots": 1,
+        "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322"
+      },
+      "performance_evidence_sha256": "2a604b7c150438d3bd3f8fd3026666dc5cff5935514794a4b170f3d139a58474",
+      "proposal_depth": 6,
+      "qualified_slots": 1,
+      "quality_evidence_sha256": "2a604b7c150438d3bd3f8fd3026666dc5cff5935514794a4b170f3d139a58474",
+      "quantization": {
+        "alignment_bytes": null,
+        "block_size_elements": 64,
+        "kind": "mlx_oq4e",
+        "packed_data_dtype": "uint32",
+        "packed_layout": "mlx_array_native_v1",
+        "padding_rule": "none",
+        "per_layer_exceptions": [],
+        "representation_manifest_sha256": "acdff5f7e6e7cf259dc0c94ecd65fe65db42030ee0d758692b69fbb44d703f14",
+        "scale_dtype": "bfloat16",
+        "scale_layout": "per_block",
+        "unquantized_exceptions": []
+      },
+      "ram_bytes": 274877906944,
+      "request_feature_profile": "native_mtp_greedy_text_v1",
+      "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322",
+      "security_negative_evidence_sha256": "12a93076df2a3f0501394061a423f9e7960f5844df63ed9b5c46dbb0d7d59641",
+      "state_rollback_evidence_sha256": "2a604b7c150438d3bd3f8fd3026666dc5cff5935514794a4b170f3d139a58474",
+      "throughput_delta_ppm": 10000,
+      "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
     },
     "schema_version": "macprovider.native-mtp-admission-tuple-input.v1"
   },
@@ -376,7 +446,7 @@
         "decode_path": "ordinary",
         "measurement_sha256": "f607170c08d5ec3293cefd1bb7f122ba1fc5698aaccdb171e3e9f455ed29a4d6",
         "qualified_slots": 4,
-        "runtime_revision": "6c27b743bae5dd60eb07954f2819316b22b92094"
+        "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322"
       },
       "performance_evidence_sha256": "dbae94535c24274be65082f51330138e70deab4d9462555abb5ed4ec758e2595",
       "proposal_depth": 1,
@@ -952,7 +1022,7 @@
       },
       "ram_bytes": 274877906944,
       "request_feature_profile": "native_mtp_greedy_text_v1",
-      "runtime_revision": "6c27b743bae5dd60eb07954f2819316b22b92094",
+      "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322",
       "security_negative_evidence_sha256": "62cc8eb1037174fc410da1e00ad064b3a05c27ef6a3453450b39719298a8ef40",
       "state_rollback_evidence_sha256": "fef89c32109269893db2450900140dba4d982f64db165d7514a5f3c6d7ea4d1a",
       "throughput_delta_ppm": -2899,
@@ -996,7 +1066,7 @@
         "decode_path": "ordinary",
         "measurement_sha256": "f607170c08d5ec3293cefd1bb7f122ba1fc5698aaccdb171e3e9f455ed29a4d6",
         "qualified_slots": 4,
-        "runtime_revision": "6c27b743bae5dd60eb07954f2819316b22b92094"
+        "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322"
       },
       "performance_evidence_sha256": "dbae94535c24274be65082f51330138e70deab4d9462555abb5ed4ec758e2595",
       "proposal_depth": 1,
@@ -1561,7 +1631,7 @@
       },
       "ram_bytes": 274877906944,
       "request_feature_profile": "native_mtp_greedy_text_v1",
-      "runtime_revision": "6c27b743bae5dd60eb07954f2819316b22b92094",
+      "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322",
       "security_negative_evidence_sha256": "62cc8eb1037174fc410da1e00ad064b3a05c27ef6a3453450b39719298a8ef40",
       "state_rollback_evidence_sha256": "fef89c32109269893db2450900140dba4d982f64db165d7514a5f3c6d7ea4d1a",
       "throughput_delta_ppm": -2899,

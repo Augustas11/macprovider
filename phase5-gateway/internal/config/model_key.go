@@ -52,6 +52,7 @@ var exactModelKeyAliases = map[string]string{
 	"inkling-2-mini-uncensored":                             "openuncensored/inkling-2-mini-uncensored",
 	"daisyrose-27b":                                         "radixark/daisyrose-27b",
 	"sage-s2.1-flash-oq4e-mtp":                              "hygaard/sage-s2.1-flash-oq4e-mtp",
+	"gemma-4-26b-a4b-it":                                    "google-gemma-4-26b-a4b-it",
 }
 
 func normalizeServedModelAlias(namespace, key string) string {

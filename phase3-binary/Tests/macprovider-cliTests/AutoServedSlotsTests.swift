@@ -228,20 +228,71 @@ final class AutoServedSlotsTests: XCTestCase {
         XCTAssertNil(AutoServedSlots.policyServedSlotCeiling(load([capped]), modelKeys: ["qwen/qwen3.6-35b-a3b"]))
     }
 
+    /// Issue 2530 item 3.5: a ceiling signed for other hardware does not cap
+    /// this Mac when an entry for its own hardware class exists; with none for
+    /// this hardware the lowest over every entry still applies.
+    func testPolicyServedSlotCeilingIsScopedToThisMacsHardwareClass() {
+        let ultra = ContinuousBatchingPolicySelection.hardwareClass(chip: " Apple M3 Ultra\n", ramGB: 256)
+        XCTAssertEqual(ultra, "apple-silicon:Apple M3 Ultra:ram-256gb")
+        let m3 = ContinuousBatchingPolicySelection.hardwareClass(chip: "Apple M3", ramGB: 16)
+        var smallMac = Self.entry(modelKey: "qwen3-8b", rollout: .on, hardwareClass: m3)
+        smallMac.maxServedSlots = 4
+        let ultraUnbounded = Self.entry(modelKey: "qwen3-8b", rollout: .on, hardwareClass: ultra)
+        var ultraCapped = Self.entry(modelKey: "qwen3-8b", rollout: .on, hardwareClass: ultra)
+        ultraCapped.maxServedSlots = 12
+        var ultraRevoked = Self.entry(modelKey: "qwen3-8b", rollout: .off, hardwareClass: ultra)
+        ultraRevoked.maxServedSlots = 1
+        func ceiling(_ entries: [ContinuousBatchingPolicyEntry], on hardwareClass: String?) -> Int? {
+            AutoServedSlots.policyServedSlotCeiling(
+                ContinuousBatchingPolicyLoadResult(
+                    selection: ContinuousBatchingPolicySelection(
+                        releaseID: "r", policyVersion: "v", generatedAt: .distantPast, expiresAt: .distantFuture,
+                        candidateCatalogSHA256: "", signerKeyID: "k", source: "coordinator", entries: entries
+                    ),
+                    status: .liveVerified, policySHA256: "p", signerKeyID: "k"
+                ),
+                modelKeys: ["qwen3-8b"],
+                hardwareClass: hardwareClass
+            )
+        }
+        // The M3's ceiling no longer caps an Ultra that has its own entry.
+        XCTAssertNil(ceiling([smallMac, ultraUnbounded], on: ultra))
+        XCTAssertEqual(ceiling([smallMac, ultraCapped], on: ultra), 12)
+        XCTAssertEqual(ceiling([smallMac, ultraCapped], on: m3), 4)
+        // A rollout-off entry is not a positive entry for this hardware.
+        XCTAssertEqual(ceiling([smallMac, ultraRevoked], on: ultra), 4)
+        // No entry for this hardware (or unknown hardware): conservative.
+        XCTAssertEqual(ceiling([smallMac, ultraCapped], on: "apple-silicon:Apple M5:ram-32gb"), 4)
+        XCTAssertEqual(ceiling([smallMac, ultraCapped], on: nil), 4)
+        // The owner pin follows the scoped ceiling.
+        let pinned = AutoServedSlots.plan(
+            configuredSlots: 8, source: .owner, draftConfigured: false, emergencyOff: false,
+            provisionalPolicyEntry: true, recommendedSlots: { 8 },
+            policyCeiling: ceiling([smallMac, ultraUnbounded], on: ultra),
+            physicalMemoryBytes: 256 * 1_073_741_824
+        )
+        XCTAssertEqual(pinned.rows, 8)
+        XCTAssertEqual(pinned.ownerPinned, 8)
+    }
+
     // MARK: - Helpers
 
     private func load(file: String, environment: [String: String] = [:], cli: CLIOverrides = CLIOverrides()) throws -> AppConfig {
         try ConfigLoader.load(cli: cli, environment: environment, fileExists: { _ in true }, readFile: { _ in file })
     }
 
-    static func entry(modelKey: String, rollout: ContinuousBatchingMode) -> ContinuousBatchingPolicyEntry {
+    static func entry(
+        modelKey: String,
+        rollout: ContinuousBatchingMode,
+        hardwareClass: String = ""
+    ) -> ContinuousBatchingPolicyEntry {
         ContinuousBatchingPolicyEntry(
             tupleSHA256: String(repeating: "a", count: 64),
             modelKey: modelKey,
             rollout: rollout,
             tuple: ContinuousBatchingAcceptedTuple(
                 modelID: modelKey, modelSHA256: "", cacheClass: "", kvDType: .fp16,
-                requiresMoE: false, hardwareClass: "", metallibSHA256: "", kernelIdentifier: ""
+                requiresMoE: false, hardwareClass: hardwareClass, metallibSHA256: "", kernelIdentifier: ""
             ),
             provenance: ContinuousBatchingPolicyProvenance(
                 source: "", status: "", evidenceID: "", packageManifestSHA256: "",

@@ -459,7 +459,11 @@ func openRouterSupportedParameters(modelID string, maxTokens int, caps *openRout
 		}
 		params["tool_choice"] = openRouterParameterDescriptor{Type: "enum", Values: values}
 	}
-	if caps.ResponseFormat && openRouterStructuredOutputModel(modelID) {
+	// SPEC-006 v0.9.85: response_format follows the coordinator's capability
+	// alone. Every provider renders structured output (SPEC-019 §4 has a
+	// generic family besides Qwen and Llama-3.3), so a family filter here hid
+	// it from every other row (#2530 5.6).
+	if caps.ResponseFormat {
 		// response_format is an object on the wire, so it is an OpenRouter
 		// object descriptor: its "type" member is the closed SPEC-019 enum
 		// and the json_schema body is not machine-described ("unknown").
@@ -500,15 +504,6 @@ func openRouterToolFamilyModel(modelID string) bool {
 		}
 	}
 	return false
-}
-
-// openRouterStructuredOutputModel mirrors the SPEC-019 §4 family-rendering
-// predicate: only these families have a specified structured-output schema
-// instruction. It is kept separate from the SPEC-018 predicate because the two
-// specs govern them independently, even though the families coincide today.
-func openRouterStructuredOutputModel(modelID string) bool {
-	lower := strings.ToLower(modelID)
-	return strings.Contains(lower, "qwen2.5") || strings.Contains(lower, "qwen3") || strings.Contains(lower, "llama-3.3")
 }
 
 func openRouterRangeParameter(minValue, maxValue float64) openRouterParameterDescriptor {

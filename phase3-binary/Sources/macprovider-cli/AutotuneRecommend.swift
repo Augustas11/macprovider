@@ -6503,22 +6503,46 @@ struct AutotuneRecommendationBenchmarker {
                 }
                 // Cancel the sampler even if the probe throws.
                 defer { samplingTask.cancel() }
-                let probe = try await prober.probe(
+                let binding = CandidateArtifactBinding(
+                    path: artifact.modelArgument,
+                    sha256: artifact.sha256,
+                    sizeBytes: artifact.sizeBytes,
+                    minRAMGB: row.minRAMGB,
+                    catalogModelID: row.modelID
+                )
+                var probe = try await prober.probe(
                     model: artifact.modelArgument,
                     port: port,
                     runner: runner,
                     targetContext: targetContext,
                     gateTTFTMS: gateTTFTMS,
                     replicates: replicates,
-                    artifactBinding: CandidateArtifactBinding(
-                        path: artifact.modelArgument,
-                        sha256: artifact.sha256,
-                        sizeBytes: artifact.sizeBytes,
-                        minRAMGB: row.minRAMGB,
-                        catalogModelID: row.modelID
-                    ),
+                    artifactBinding: binding,
                     deadline: deadline
                 )
+                // #2530 item 1.3: the probe's TTFT and TPS are one warm
+                // sample, and a miss of the row's bench gate is hard for an
+                // automatic switch and keeps the row out of later downloads
+                // while the cached probe stays admitted. A miss is measured
+                // once more with a fresh provider before it decides; the
+                // re-measure replaces it only when it is itself feasible.
+                if Self.missesBenchGate(probe, row: row) {
+                    progress("paid-yield: \(step) re-measuring \(row.modelID): first probe missed the catalog bench gate")
+                    let confirmRunner = try runnerFactory()
+                    let confirm = try await prober.probe(
+                        model: artifact.modelArgument,
+                        port: port,
+                        runner: confirmRunner,
+                        targetContext: targetContext,
+                        gateTTFTMS: gateTTFTMS,
+                        replicates: replicates,
+                        artifactBinding: binding,
+                        deadline: deadline
+                    )
+                    if case .feasible = confirm {
+                        probe = confirm
+                    }
+                }
                 // Round-1 audit fix (MEDIUM): stop the sampler and WAIT for its
                 // loop to finish so no in-flight boundary sample races the
                 // snapshot, then take one final synchronous sample. This
@@ -6666,6 +6690,17 @@ struct AutotuneRecommendationBenchmarker {
             return "bandwidth tier \(hardware.bandwidthTier.rawValue) below minimum \(row.minBandwidthTier.rawValue)"
         }
         return nil
+    }
+
+    /// #2530 item 1.3: a valid feasible probe whose TPS is below the row's
+    /// `min_sustained_tps` or whose TTFT, recorded as `ttftMS`, is above its
+    /// `max_4k_ttft_ms`. Infeasible and invalid probes are not gate misses.
+    static func missesBenchGate(_ probe: Stage1ProbeResult, row: CandidateCatalog.Row) -> Bool {
+        guard case let .feasible(medianTPS, p95TTFTMS) = probe,
+              invalidFeasibleDiagnostic(medianTPS: medianTPS, p95TTFTMS: p95TTFTMS) == nil
+        else { return false }
+        return medianTPS < row.benchGate.minSustainedTPS
+            || Int(p95TTFTMS.rounded(.up)) > row.benchGate.max4KTTFTMS
     }
 
     private static func invalidFeasibleDiagnostic(
