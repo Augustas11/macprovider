@@ -18,7 +18,9 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
   is retried after 24 hours. Stagger: the anchor is never later than the
   one in force when the gate first held the provider in the stagger since
   its last run (`pending_anchor` in the attempt record), so releases or
-  re-stamps that come faster than the offset cannot starve it.
+  re-stamps that come faster than the offset cannot starve it. Steps 1 and
+  5: a non-incumbent row priced only by the rate card's `default` tier
+  (`rate_card_default_tier_used`) is not planned and is never switched to.
 - **v0.22.50 (2026-11-27, Related: #2530)** — SPEC-023-R018 items 5 and 9,
   SPEC-023-R009 automatic application, and AC-44: on the continuous-batching
   path, `PagedKVCache` stores every Inkling visit (paged-attention and
@@ -3388,7 +3390,9 @@ use it.
    and it ignores `MACPROVIDER_CANDIDATE_MODELS` / `MACPROVIDER_MAX_MODEL_SIZE`.
    A non-incumbent row whose cached probe on this Mac (same catalog row,
    binary and hardware identity, within the §9 benchmark age) already fails
-   the step 5 bench gate is not planned, because it can never be switched to.
+   the step 5 bench gate is not planned, because it can never be switched to;
+   neither is a non-incumbent row whose rate-card match is the `default`
+   tier (v0.22.51).
 2. **Prefetch.** Every planned row is downloaded and hash-verified against
    its signed row while the incumbent keeps serving. Rows are fetched in
    order: the incumbent first, then the rest by estimated §4 ordering score
@@ -3466,7 +3470,10 @@ use it.
    `--recommend`, which still selects and reports such a row. Let I be the
    incumbent. The challengers are the eligible rows the engine orders ahead
    of I (every eligible row when I is not eligible), in engine order; rows
-   failing the hard gate are skipped. The provider switches to the first
+   failing the hard gate are skipped, and so is a challenger whose rate-card
+   match is the `default` tier, whose score rests on a placeholder price
+   (keep reason `challenger_priced_by_default_tier` when no other challenger
+   wins; v0.22.51). The provider switches to the first
    challenger S for which one of these holds: I is absent from the signed catalog or not eligible; I is
    demoted by a §4.1 policy rule (RAM-class onboarding SKU or 8 GB tier
    preference) and S is not; or S's unrounded ordering score (§4) is

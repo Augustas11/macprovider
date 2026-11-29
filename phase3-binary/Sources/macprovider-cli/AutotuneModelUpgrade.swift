@@ -55,7 +55,8 @@ enum AutotuneModelUpgrade {
     /// pre-benchmark §5 gates on this Mac. Prefetch needs an exact row match,
     /// so a `model_id` shared by several rows is planned only for the incumbent.
     /// A row whose cached probe on this Mac already fails its hard bench gate
-    /// (step 5) can never be switched to, so it is not downloaded.
+    /// (step 5), or that is priced only by the rate card's `default` tier,
+    /// can never be switched to, so it is not downloaded.
     static func candidateModelIDs(
         catalog: CandidateCatalog,
         demandRank: DemandRank,
@@ -83,6 +84,7 @@ enum AutotuneModelUpgrade {
                   )
             else { continue }
             if let cached = cachedBenchmarks[key], !clearsHardBenchGate(cached, row: row) { continue }
+            if pricedByDefaultTier(modelKey: key, rateCard: rateCard) { continue }
             modelIDs.insert(row.modelID)
         }
         return modelIDs
@@ -149,18 +151,29 @@ enum AutotuneModelUpgrade {
         return AutotuneRecommendEngine.advisoryBenchmarkWarnings(benchmark, candidate: row).isEmpty
     }
 
+    /// #2530 item 1.7: a row with no rate-card row of its own is scored at
+    /// the rate card's `default` tier (`rate_card_default_tier_used`), a
+    /// placeholder price, so its expected earnings are not known and an
+    /// automatic switch never moves to it.
+    static func pricedByDefaultTier(modelKey: String, rateCard: RateCardProjection) -> Bool {
+        modelKey != "default" && rateCard.rowForRecommendation(modelKey: modelKey)?.key == "default"
+    }
+
     /// R029 step 5, under the §4 / §4.1 selection rule. The challengers are
     /// the eligible rows the engine orders ahead of the incumbent (every
     /// eligible row when the incumbent is not eligible), in that order; the
     /// first one that clears the hard bench gate and beats the incumbent wins.
     /// When either acceleration admission set could not be verified, no
-    /// switch is made (`acceleration_admission_unverified`).
+    /// switch is made (`acceleration_admission_unverified`). A challenger
+    /// priced only by the `default` rate-card tier is skipped
+    /// (`pricedByDefaultTier`); the run passes its `rateCard`.
     static func decide(
         result: AutotuneRecommendResult,
         incumbentKey: String,
         benchmarks: [String: CandidateBenchmark],
         catalog: CandidateCatalog,
-        acceleration: AccelerationAdmissions
+        acceleration: AccelerationAdmissions,
+        rateCard: RateCardProjection? = nil
     ) -> Decision {
         guard let selected = result.selectedCandidate else {
             return .keep(reason: "no_eligible_candidate")
@@ -171,8 +184,13 @@ enum AutotuneModelUpgrade {
         let incumbent = result.allCandidates.first { $0.catalogKey == incumbentKey }
         var belowGate = false
         var tradesAcceleration = false
+        var unpriced = false
         for challenger in result.allCandidates where challenger.eligible {
             if challenger.catalogKey == incumbentKey { break }
+            if let rateCard, pricedByDefaultTier(modelKey: challenger.catalogKey, rateCard: rateCard) {
+                unpriced = true
+                continue
+            }
             guard clearsHardBenchGate(benchmarks[challenger.catalogKey], row: catalog.rows[challenger.catalogKey]) else {
                 belowGate = true
                 continue
@@ -203,7 +221,8 @@ enum AutotuneModelUpgrade {
             }
         }
         if tradesAcceleration { return .keep(reason: "challenger_lacks_incumbent_acceleration") }
-        return .keep(reason: belowGate ? "candidate_below_bench_gate" : "not_strictly_better")
+        if belowGate { return .keep(reason: "candidate_below_bench_gate") }
+        return .keep(reason: unpriced ? "challenger_priced_by_default_tier" : "not_strictly_better")
     }
 
     /// The catalog keys holding a signed acceleration admission an automatic
