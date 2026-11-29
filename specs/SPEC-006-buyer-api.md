@@ -1,11 +1,13 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.84 (2026-11-29, OpenRouter response_format follows the coordinator capability)
+**Version:** 0.9.85 (2026-11-29, OpenRouter response_format follows the coordinator capability)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
 
-**Change log v0.9.84 (2026-11-29, Related: #2530):** §5.3.2. `/v1/openrouter/models` declares `response_format` and `structured_outputs` for a row whenever the coordinator's `/v1/models` capability object carries `response_format: true` for it, without the SPEC-019 §4 `qwen2.5` / `qwen3` / `llama-3.3` substring filter. Every provider renders structured output: the provider's schema-instruction renderer (`StructuredOutputRenderer`) has a generic family besides the Qwen and Llama-3.3 ones SPEC-019 §4 names, and the coordinator already advertises the capability for every native provider. The v0.9.40 and v0.9.64 change-log entries keep their historical text; this entry supersedes their family bound. The filter is latent today, because the listing set is only Qwen3.6-35B-A3B, but would have hidden structured output from any other listed row. Tool descriptors keep the SPEC-018 family predicate.
+**Change log v0.9.85 (2026-11-29, Related: #2530):** §5.3.2. `/v1/openrouter/models` declares `response_format` and `structured_outputs` for a row whenever the coordinator's `/v1/models` capability object carries `response_format: true` for it, without the SPEC-019 §4 `qwen2.5` / `qwen3` / `llama-3.3` substring filter. Every provider renders structured output: the provider's schema-instruction renderer (`StructuredOutputRenderer`) has a generic family besides the Qwen and Llama-3.3 ones SPEC-019 §4 names, and the coordinator already advertises the capability for every native provider. The v0.9.40 and v0.9.64 change-log entries keep their historical text; this entry supersedes their family bound. The filter is latent today, because the listing set is only Qwen3.6-35B-A3B, but would have hidden structured output from any other listed row. Tool descriptors keep the SPEC-018 family predicate.
 
-**Change log v0.9.83 (2026-11-29, Related: #2530):** §5.4. An authenticated or demo request whose Chat Completions `max_tokens`, Responses `max_output_tokens` or `/v1/messages` `max_tokens` exceeds the model's output limit (`limits.model_max_output_tokens`, else `limits.max_tokens_per_request`, never above the demo cap for a demo caller) is clamped to that limit instead of answered `400 max_tokens_exceeded`. A 64,000-token request was refused on the 1M-context rows without a raised limit (Sage S2.1 Flash, DeepSeek-V4-Flash, MiniMax-M3.1, Inkling 2 Mini). The body stays buyer-authored (it is in the receipt prompt hash); the clamped budget is what the gateway reserves, forwards as `X-MacProvider-Internal-Max-Output-Tokens`, derives the stream ceiling from, and bounds usage by, so the provider never generates past it and billing never exceeds it. A negative value is still refused with `400 max_tokens_exceeded`. The coordinator reads the same clamped budget: where the body's `max_tokens` exceeds the authenticated `X-MacProvider-Internal-Max-Output-Tokens`, its phase classification and its streaming over-generation byte ceiling use the header value. Relay-blind envelopes are unchanged: their `max_output_tokens` is bound into the sealed envelope, so a value above the cap is still refused.
+**Change log v0.9.84 (2026-11-29, Related: #2530):** §5.4. An authenticated or demo request whose Chat Completions `max_tokens`, Responses `max_output_tokens` or `/v1/messages` `max_tokens` exceeds the model's output limit (`limits.model_max_output_tokens`, else `limits.max_tokens_per_request`, never above the demo cap for a demo caller) is clamped to that limit instead of answered `400 max_tokens_exceeded`. A 64,000-token request was refused on the 1M-context rows without a raised limit (Sage S2.1 Flash, DeepSeek-V4-Flash, MiniMax-M3.1, Inkling 2 Mini). The body stays buyer-authored (it is in the receipt prompt hash); the clamped budget is what the gateway reserves, forwards as `X-MacProvider-Internal-Max-Output-Tokens`, derives the stream ceiling from, and bounds usage by, so the provider never generates past it and billing never exceeds it. A negative value is still refused with `400 max_tokens_exceeded`. The coordinator reads the same clamped budget: where the body's `max_tokens` exceeds the authenticated `X-MacProvider-Internal-Max-Output-Tokens`, its phase classification and its streaming over-generation byte ceiling use the header value. Relay-blind envelopes are unchanged: their `max_output_tokens` is bound into the sealed envelope, so a value above the cap is still refused.
+
+**Change log v0.9.83 (2026-11-29, Related: #2536):** §5.5. `GET /v1/usage` implements the `window` parameter (`today`, `7d`, `30d`; anything else is 400 `invalid_window`) and returns `window` and `window_start`; a window never starts before the gateway's kept demand rows (14 days). `quota` adds `resets_at`, `concurrency_limit` and `request_rate_per_second`. `models` is filled from the caller's own demand rows over the window, failed attempts included (`failed_requests`, `cached_prompt_tokens`). New `recent_requests`: the caller's newest 20 demand rows with time, model, stream, token counts, `result`, `failure_reason` and `total_latency_ms`. New `billing_class` (`donation` or `wholesale_postpaid`); `daily_tokens_limit` is now the limit enforced for the account, wholesale included. `keys` uses the §5.5 field names. No prompt, output, request id, provider, pool or routing label is returned. Relay-blind and privacy-class requests write no demand row and so do not appear. Reads are capped at 30 a minute per account. The Malibu app's Usage screen reads this endpoint.
 
 **Change log v0.9.82 (2026-11-21):** §7.7. The `quota_exhausted` and `allowance_exhausted` 429s carry error type `insufficient_quota` instead of `rate_limit_exceeded` (gateway) or `rate_limit_error` (coordinator). Codes, `retryable: false`, and headers are unchanged. Codex rust-v0.168.0 to v0.171.0 maps a 429 of type `insufficient_quota` to its quota error ("Quota exceeded. Check your plan and billing details."; app-server `usageLimitExceeded`). Before, these 429s already ended the turn, since they carry no `Retry-After` (v0.9.79), but Codex reported them as "exceeded retry limit, last status: 429 Too Many Requests".
 
@@ -1607,7 +1609,7 @@ may continue using the canonical `id`; alias discovery is additive.
 
 `GET /v1/models` returns public model availability.
 
-(v0.9.73) Each model entry MUST carry `max_output_tokens`, the largest output budget the gateway grants for that entry's `id` (v0.9.83: a larger `max_tokens` is clamped to it) (§5.4: the `limits.model_max_output_tokens` entry, else `limits.max_tokens_per_request`; for a demo caller, never above the demo cap). When the entry carries `capabilities`, the same value MUST also appear as `capabilities.max_output_tokens`.
+(v0.9.73) Each model entry MUST carry `max_output_tokens`, the largest output budget the gateway grants for that entry's `id` (v0.9.84: a larger `max_tokens` is clamped to it) (§5.4: the `limits.model_max_output_tokens` entry, else `limits.max_tokens_per_request`; for a demo caller, never above the demo cap). When the entry carries `capabilities`, the same value MUST also appear as `capabilities.max_output_tokens`.
 
 Authentication:
 
@@ -1917,7 +1919,7 @@ Normative rules:
 
 - The document publishes exactly the gateway's OpenRouter listing set (v0.9.40: `mlx-community/Qwen3.6-35B-A3B-4bit` only, paid, no free alias). Catalog rows outside the set MUST NOT appear, even when served.
 - A listing that declares a free alias emits dual rows when that pool id has enough ready-slot capacity to split without double-counting: paid id equals the pool `ModelID`; free id is that string plus `-free` with `is_free: true` and `$0` cost. OpenRouter's catalog `:free` suffix is **their** display form, not the wire id.
-- `supported_parameters` MUST declare `tools` and `tool_choice` only for a row whose modelID matches a SPEC-018 §3.1 family with a §3.8 multi-turn profile (`qwen2.5`, `qwen3`, `llama-3.3`). It MUST declare `response_format` and `structured_outputs` exactly when the coordinator's capability object for the row carries `response_format: true` (v0.9.84). The descriptor shapes are those in the example above; the `tool_choice.values` strings are `auto` plus `none` and/or `required` only when the eligible live capability projection in §5.6 supports them for that model. `named` MUST NOT be added to this string enum: named selection uses the function object defined by SPEC-018 §3.11. Rows outside the SPEC-018 family MUST omit `tools` and `tool_choice`.
+- `supported_parameters` MUST declare `tools` and `tool_choice` only for a row whose modelID matches a SPEC-018 §3.1 family with a §3.8 multi-turn profile (`qwen2.5`, `qwen3`, `llama-3.3`). It MUST declare `response_format` and `structured_outputs` exactly when the coordinator's capability object for the row carries `response_format: true` (v0.9.85). The descriptor shapes are those in the example above; the `tool_choice.values` strings are `auto` plus `none` and/or `required` only when the eligible live capability projection in §5.6 supports them for that model. `named` MUST NOT be added to this string enum: named selection uses the function object defined by SPEC-018 §3.11. Rows outside the SPEC-018 family MUST omit `tools` and `tool_choice`.
 - `is_ready` MUST be true only when that pool id currently has at least one free slot on a provider in `ready` state.
 - `supported_inputs.max_context_length` (v0.9.54) MUST be the largest `max_context_tokens` granted by a serving provider of that pool id: one in `ready` or `busy` state that the coordinator reports `serving_eligible` on `/poolz` (routing-eligible apart from free slots, SPEC-002 v1.6.17), so a provider that is full still counts. Unavailable and draining providers, providers failing any other routing gate, catalog maxima and RAM-tier defaults of providers not serving MUST NOT raise it. Against a coordinator without `serving_eligible` the gateway uses `routing_eligible`. With no serving provider the row keeps the 8192 placeholder and `is_ready: false`.
 - Modality-owned `pricing[].cost_usd` MUST be decimal per-token strings from the live rate card (`credits_per_mtok × usd_per_million_credits / 1e12`). Missing paid catalog keys, non-positive paid rates, and non-positive/non-finite USD conversion inputs MUST fail the document projection instead of emitting a paid `$0` row. Free rows MUST be `"0"`.
@@ -2082,7 +2084,7 @@ Gateway request caps:
 - `max_tokens` MUST be capped at `limits.max_tokens_per_request`, default 32768. The cap bounds generated output tokens only (prompt plus output stays bounded by the provider context window); reasoning models spend part of the budget before the visible answer, so 4096 truncated real work.
 - (v0.9.73) A model with a `limits.model_max_output_tokens` entry MUST be capped at that value instead, on Chat Completions `max_tokens`, Responses `max_output_tokens` and `/v1/messages` `max_tokens` alike. Entry keys MUST match request model ids by the coordinator's model equivalence (`NormalizeModelKey`), so the catalog id, its OpenRouter slug and its served artifact id resolve to one entry; values MUST be 1..262144, and two keys naming one model MUST fail config validation. A model without an entry MUST keep `limits.max_tokens_per_request`. When `max_tokens` is omitted the resolved budget (reservation, forwarded `X-MacProvider-Internal-Max-Output-Tokens`, stream ceiling) MUST stay `limits.max_tokens_per_request`, or the model limit when lower. The quota reservation and the #760 stream ceiling MUST be derived from the accepted `max_tokens`, so a larger accepted value reserves and allows proportionally more, up to `timeouts.stream_ceiling_max_seconds`.
 - Demo `max_tokens` SHOULD be further capped by `demo.max_tokens_per_request`, default 512.
-- (v0.9.83) On a plaintext request, a `max_tokens` (Responses `max_output_tokens`) above the cap that applies to the request MUST be clamped to that cap, not refused. Relay-blind envelopes keep refusing a value above the cap. The clamped value is the accepted `max_tokens` for the reservation, the forwarded `X-MacProvider-Internal-Max-Output-Tokens`, the #760 stream ceiling and the usage bounds; the request body is forwarded unchanged. A negative value MUST receive `400` `max_tokens_exceeded`.
+- (v0.9.84) On a plaintext request, a `max_tokens` (Responses `max_output_tokens`) above the cap that applies to the request MUST be clamped to that cap, not refused. Relay-blind envelopes keep refusing a value above the cap. The clamped value is the accepted `max_tokens` for the reservation, the forwarded `X-MacProvider-Internal-Max-Output-Tokens`, the #760 stream ceiling and the usage bounds; the request body is forwarded unchanged. A negative value MUST receive `400` `max_tokens_exceeded`.
 
 The gateway MUST match model IDs ASCII case-insensitively when interpreting coordinator availability.
 
@@ -2623,23 +2625,24 @@ Response shape:
 ```json
 {
   "account_id": "acct_public_...",
+  "billing_class": "donation",
   "window": "today",
+  "window_start": "2026-05-28T00:00:00Z",
   "quota": {
-    "daily_token_limit": 100000,
+    "window_date": "2026-05-28",
+    "daily_tokens_limit": 100000,
     "daily_tokens_used": 12000,
     "daily_tokens_reserved": 0,
     "daily_tokens_remaining": 88000,
     "resets_at": "2026-05-29T00:00:00Z",
     "concurrency_limit": 2,
-    "concurrency_in_use": 0
+    "request_rate_per_second": 2
   },
   "keys": [
     {
       "key_id": "key_...",
-      "label": "default",
-      "prefix": "mp_abcd",
+      "prefix": "mp_abcd12345",
       "created_at": "2026-05-28T00:00:00Z",
-      "last_used_at": "2026-05-28T02:00:00Z",
       "status": "active"
     }
   ],
@@ -2647,9 +2650,24 @@ Response shape:
     {
       "model": "mlx-community/Qwen2.5-7B-Instruct-4bit",
       "requests": 4,
+      "failed_requests": 1,
       "prompt_tokens": 1000,
+      "cached_prompt_tokens": 400,
       "completion_tokens": 600,
       "total_tokens": 1600
+    }
+  ],
+  "recent_requests": [
+    {
+      "created_at": "2026-05-28T02:00:00Z",
+      "model": "mlx-community/Qwen2.5-7B-Instruct-4bit",
+      "stream": true,
+      "prompt_tokens": 250,
+      "cached_prompt_tokens": 100,
+      "completion_tokens": 150,
+      "result": "success",
+      "failure_reason": "",
+      "total_latency_ms": 1800
     }
   ],
   "rating": {
@@ -2688,6 +2706,40 @@ Response shape:
 The response MUST NOT include the full API key.
 
 The response MAY include a key prefix for identification.
+
+Implemented fields (v0.9.83). `window` echoes the resolved window and
+`window_start` its RFC 3339 start: the UTC day for `today`, else 7 or 30 days
+back, clamped to the oldest demand row the gateway keeps (14 days).
+`billing_class` is `donation` for public accounts (SPEC-005 D1) and
+`wholesale_postpaid` for wholesale accounts (D1a). `quota` carries
+`daily_tokens_limit` (the limit chat admission enforces for this account),
+`daily_tokens_used`, `daily_tokens_reserved`, `daily_tokens_remaining`,
+`window_date`, `resets_at`, `concurrency_limit` and `request_rate_per_second`.
+`keys` lists each key's `key_id`, `prefix` (its visible first characters, the
+`key_prefix` key creation returns), `status`, `created_at` and, once revoked,
+`revoked_at`. `models` has one entry per requested model in the window
+(`model`, `requests`, `failed_requests` counting `failure` and `timeout` rows,
+`prompt_tokens`, `cached_prompt_tokens`, `completion_tokens`, `total_tokens`),
+from the caller's own demand rows. `recent_requests` lists the caller's newest
+20 demand rows of the last 14 days, newest first, each with `created_at`,
+`model`, `stream`, `prompt_tokens`, `cached_prompt_tokens`,
+`completion_tokens`, `result` (`success`, `failure`, `cancellation`,
+`timeout`), `failure_reason` and `total_latency_ms`. `failure_reason` is the
+coarse §R028 demand vocabulary, empty on success; each value groups related
+causes: `all_providers_busy` covers no Mac serving the model, every Mac busy
+and any other unclassified 429 or 503; `tenant_concurrency_limited` covers the
+concurrency and request-rate limits; `quota_exhausted` covers the daily token
+quota and a spent stake allowance with overage off (SPEC-050-R007);
+`unsupported_context` covers a prompt or requested output past the model's
+limits; `unsupported_tools` covers tools and structured output;
+`upstream_provider_failure` covers coordinator and serving-Mac failures. Neither list carries prompt or output text, a request id, a provider,
+pool or routing label, or another account's rows. Relay-blind and
+privacy-class requests write no demand row and are absent. `models` and
+`recent_requests` are best-effort telemetry: a slow or failed read returns
+them empty with the quota intact, and they need not sum to the quota. Reads
+are capped per account at a burst of 30 refilling at 30 a minute (429
+`usage_rate_limited`, retryable, with `Retry-After`). A wholesale account's
+`daily_tokens_limit` is the sentinel 4611686018427387904 (2^62): no daily cap.
 
 The endpoint MUST provide enough data for the `/account` page to show usage, remaining quota, key status, and rating widget state.
 

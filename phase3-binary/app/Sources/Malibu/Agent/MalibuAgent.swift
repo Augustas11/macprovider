@@ -28,6 +28,9 @@ final class MalibuAgent: ObservableObject {
     @Published private(set) var rewardActivityLoading = false
     @Published private(set) var rewardActivityError: String?
     @Published private(set) var rewardAuditSupported = false
+    /// #2535: what the local provider is serving now, from loopback health
+    /// reads and the provider's own receipt log lines.
+    @Published private(set) var liveActivity = EarnLiveActivity()
     private var rewardActivityPendingBeforeID: String?
     private var rewardActivityRequestID: UUID?
     private var rewardActivityControl: ControlSocketClient?
@@ -56,6 +59,9 @@ final class MalibuAgent: ObservableObject {
     /// passes both the local readiness and service-identity checks.
     private var providerProjectionEligible = false
     private var lastRequestsRateSample: (total: Int, date: Date)?
+    private var lastLiveEarningsRefreshAt: Date?
+    /// A finished request asks the CLI for fresh earnings at most this often.
+    static let liveEarningsRefreshMinimumInterval: TimeInterval = 5
     /// First timestamp of the current local health/status miss streak.
     /// Cleared on a successful `/v1/status` refresh.
     private var localStatusMissStartedAt: Date?
@@ -1035,6 +1041,7 @@ final class MalibuAgent: ObservableObject {
     @discardableResult
     private func applyHealthCounters(_ health: InstalledProviderMonitor.HealthSnapshot?) -> Bool {
         guard let health else { return false }
+        updateLiveActivity { _ = $0.observe(health: health, now: Date()) }
         if let model = health.model, !model.isEmpty, !snapshot.hasFreshServeOwnedModelStatus() {
             snapshot.currentModelID = model
             snapshot.currentModelIDFromStatus = false
@@ -1215,6 +1222,51 @@ final class MalibuAgent: ObservableObject {
             }
         }
         lastRequestsRateSample = (total, now)
+    }
+
+    /// Loopback `/v1/health` reads about once a second while the main window
+    /// is open, so Earn and the sidebar follow a request starting and
+    /// finishing (#2535). Only the local provider is read; a finished request
+    /// adds one throttled earnings refresh over the control socket.
+    func runLiveActivityPolling(intervalNanoseconds: UInt64 = 1_000_000_000) async {
+        while !Task.isCancelled {
+            if !isShuttingDown, let port = ProviderConfig.readHTTPPort() {
+                let health = await InstalledProviderMonitor.fetchHealth(port: port, timeout: 1)
+                guard !Task.isCancelled else { return }
+                applyLiveHealth(health)
+            }
+            try? await Task.sleep(nanoseconds: intervalNanoseconds)
+        }
+    }
+
+    /// Applies one fast health read. Lifecycle state keeps coming from the
+    /// regular status poll; this only moves the live activity.
+    func applyLiveHealth(_ health: InstalledProviderMonitor.HealthSnapshot?, now: Date = Date()) {
+        guard let health else {
+            updateLiveActivity { $0.markUnreachable() }
+            return
+        }
+        var finished = false
+        updateLiveActivity { finished = $0.observe(health: health, now: now) }
+        if finished { requestEarningsAfterServedRequest(now: now) }
+    }
+
+    private func requestEarningsAfterServedRequest(now: Date) {
+        guard let control else { return }
+        if let last = lastLiveEarningsRefreshAt,
+           now.timeIntervalSince(last) < Self.liveEarningsRefreshMinimumInterval {
+            return
+        }
+        lastLiveEarningsRefreshAt = now
+        Task { try? await control.send(.metricsRequest) }
+    }
+
+    /// Publishes only real changes, so a once-a-second read of an idle Mac
+    /// does not redraw every screen.
+    private func updateLiveActivity(_ change: (inout EarnLiveActivity) -> Void) {
+        var next = liveActivity
+        change(&next)
+        if next != liveActivity { liveActivity = next }
     }
 
     private func startHealthPolling(port: Int) {
@@ -2049,6 +2101,7 @@ final class MalibuAgent: ObservableObject {
         now: Date = Date()
     ) {
         logLines = lines
+        updateLiveActivity { $0.ingest(logLines: lines) }
         refreshDiagnosticFindings(launchdNeedsRepair: launchdNeedsRepair, now: now)
     }
 

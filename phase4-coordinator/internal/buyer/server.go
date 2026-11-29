@@ -2775,7 +2775,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_internal_max_output_tokens", "Invalid authenticated output limit")
 		return
 	} else if ok && req.maxTokens > limit {
-		// SPEC-006 v0.9.83: the gateway clamps max_tokens into this header and
+		// SPEC-006 v0.9.84: the gateway clamps max_tokens into this header and
 		// forwards the body unchanged, so the phase classifier reads the
 		// clamped budget, not the body's.
 		req.maxTokens = limit
@@ -11180,7 +11180,7 @@ func tokenPointersFromSSE(line []byte) (*int64, *int64, *int64) {
 // streamingRequestOutputHardByteCeiling bounds a stream at 8 bytes per token
 // of the body's max_tokens. When the body sets max_tokens, the gateway's
 // authenticated output limit caps it: the gateway clamps max_tokens into that
-// header and forwards the body unchanged (SPEC-006 v0.9.83), so a body value
+// header and forwards the body unchanged (SPEC-006 v0.9.84), so a body value
 // above the limit, or too large to validate, must not loosen or disable this
 // provider over-generation tripwire. A body without max_tokens takes the
 // header limit; with neither there is no ceiling.

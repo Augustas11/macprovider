@@ -7160,7 +7160,12 @@
         "phase5-gateway/internal/router/server.go:handleUsage"
       ],
       "tests": [
-        "phase5-gateway/internal/router/server_test.go:TestUsageIncludesSPEC022SettlementDisclosure"
+        "phase5-gateway/internal/router/server_test.go:TestUsageIncludesSPEC022SettlementDisclosure",
+        "phase5-gateway/internal/router/usage_breakdown_test.go:TestUsageReportsLimitsModelsAndRecentRequestsForTheCallerOnly",
+        "phase5-gateway/internal/router/usage_breakdown_test.go:TestUsageWindowParameter",
+        "phase5-gateway/internal/router/usage_breakdown_test.go:TestUsageReportsTheWholesaleAccountsOwnLimitAndBillingClass",
+        "phase5-gateway/internal/router/usage_breakdown_test.go:TestUsageReadsAreRateLimitedPerAccount",
+        "phase5-gateway/internal/storage/sqlite/buyer_demand_usage_test.go:TestBuyerDemandUsageWindowFailuresOrderAndRecentCutoff"
       ],
       "journeys": [],
       "evidence": [],

@@ -7661,6 +7661,7 @@ func TestGatewayRetryableByCodeClassification(t *testing.T) {
 		"demo_concurrency_exceeded",
 		"relay_blind_metadata_rate_limited", "relay_blind_key_expired",
 		"relay_blind_decrypt_failed", "relay_blind_provider_unsupported",
+		"usage_rate_limited",
 		// Round-2 sweep (M-R2-3 + capacity-pause extension): wording on all
 		// three already promises the buyer this resolves with time.
 		"public_api_paused", "demo_paused", "capacity_signup_closed",
@@ -7753,7 +7754,7 @@ var gatewayEmittedErrorCodes = []string{
 	"relay_blind_ciphertext_invalid", "relay_blind_committed_failed",
 	"relay_blind_decrypt_failed", "relay_blind_disabled", "relay_blind_downgrade_rejected",
 	"relay_blind_endpoint_unsupported", "relay_blind_envelope_invalid",
-	"relay_blind_key_expired", "relay_blind_metadata_rate_limited",
+	"relay_blind_key_expired", "relay_blind_metadata_rate_limited", "usage_rate_limited",
 	"relay_blind_replay", "relay_blind_required_unavailable",
 	"relay_blind_route_reservation_invalid", "json_schema_non_strict_unsupported",
 	"quota_reservation_failed", "receipt_forbidden", "request_content_encoding_unsupported", "request_too_large",

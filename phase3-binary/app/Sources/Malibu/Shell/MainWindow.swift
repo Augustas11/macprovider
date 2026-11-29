@@ -10,6 +10,7 @@ enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
     case agents
     case tasks
     case models
+    case usage
     case earn
     case settings
     case diagnostics
@@ -24,6 +25,7 @@ enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
         case .agents: return "Agents"
         case .tasks: return "Tasks"
         case .models: return String(localized: "Models", comment: "Sidebar section")
+        case .usage: return String(localized: "Usage", comment: "Sidebar section")
         case .earn: return String(localized: "Earn", comment: "Sidebar section")
         case .settings: return String(localized: "Settings", comment: "Sidebar section")
         case .diagnostics: return String(localized: "Diagnostics", comment: "Sidebar section")
@@ -38,6 +40,7 @@ enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
         case .agents: return "person.crop.rectangle.stack"
         case .tasks: return "checklist"
         case .models: return "square.stack.3d.up"
+        case .usage: return "chart.bar.xaxis"
         case .earn: return "dollarsign.circle"
         case .settings: return "gearshape"
         case .diagnostics: return "stethoscope"
@@ -118,6 +121,14 @@ enum ShellSidebarPresentation {
         id.split(separator: "/").last.map(String.init) ?? id
     }
 
+    /// Shown only while a buyer request runs on this Mac (#2535).
+    static func footerLive(_ snapshot: AgentSnapshot, activity: EarnLiveActivity) -> String? {
+        guard case .serving(let count) = EarnLivePresentation.phase(snapshot, activity: activity) else { return nil }
+        return count == 1
+            ? String(localized: "Serving a request", comment: "Sidebar footer live request")
+            : String(localized: "Serving \(count) requests", comment: "Sidebar footer live requests")
+    }
+
     static func footerHealth(_ snapshot: AgentSnapshot) -> String? {
         var parts: [String] = []
         if let slots = snapshot.advertisedMaxConcurrency {
@@ -175,6 +186,7 @@ struct MainShellView: View {
     @StateObject private var terminalWorkspace = TerminalWorkspace()
     @StateObject private var createStore = CreateStore()
     @StateObject private var chatStore = ChatStore(historyStore: ChatHistoryStore(), settingsStore: ChatSettingsStore())
+    @StateObject private var usageStore = BuyerUsageStore()
 
     var body: some View {
         NavigationSplitView {
@@ -207,6 +219,10 @@ struct MainShellView: View {
             )
             await modelStore.startBackgroundCheckIfEligible(thermalState: agent.snapshot.thermalState)
         }
+        // #2535: follow requests about once a second while this window is open.
+        .task { await agent.runLiveActivityPolling() }
+        // #2536: buyer usage for the sidebar meter and the Usage screen.
+        .task { await usageStore.runRefreshLoop() }
     }
 
     private var sidebar: some View {
@@ -255,6 +271,27 @@ struct MainShellView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                if let live = ShellSidebarPresentation.footerLive(agent.snapshot, activity: agent.liveActivity) {
+                    HStack(spacing: 5) {
+                        LivePulseDot(active: true)
+                        Text(live)
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .accessibilityIdentifier("malibu.sidebar.footer.live")
+                }
+                if let usage = usageStore.usage {
+                    HStack(spacing: 6) {
+                        if let fraction = BuyerUsagePresentation.quotaFraction(usage) {
+                            ProgressView(value: fraction)
+                                .frame(width: 44)
+                                .controlSize(.mini)
+                        }
+                        Text(BuyerUsagePresentation.footerMeter(usage))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("malibu.sidebar.footer.usage")
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14)
@@ -288,6 +325,8 @@ struct MainShellView: View {
             TasksScreen(store: AgentTaskRuntime.shared.tasks, scheduler: AgentTaskRuntime.shared.scheduler, agents: AgentTaskRuntime.shared.agents)
         case .models:
             ModelsHubScreen(store: modelStore, agent: agent, selection: $navigation.modelsTab)
+        case .usage:
+            UsageScreen(store: usageStore, openTerminal: { navigation.show(.terminal) })
         case .settings:
             SettingsScreen(agent: agent)
         case .diagnostics:

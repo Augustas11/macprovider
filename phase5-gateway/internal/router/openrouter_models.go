@@ -459,7 +459,7 @@ func openRouterSupportedParameters(modelID string, maxTokens int, caps *openRout
 		}
 		params["tool_choice"] = openRouterParameterDescriptor{Type: "enum", Values: values}
 	}
-	// SPEC-006 v0.9.84: response_format follows the coordinator's capability
+	// SPEC-006 v0.9.85: response_format follows the coordinator's capability
 	// alone. Every provider renders structured output (SPEC-019 §4 has a
 	// generic family besides Qwen and Llama-3.3), so a family filter here hid
 	// it from every other row (#2530 5.6).

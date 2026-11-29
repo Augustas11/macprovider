@@ -147,6 +147,7 @@ type DemandTelemetryStore interface {
 	DemandRouteSummary(ctx context.Context, query DemandSummaryQuery) ([]DemandRouteSummaryRow, error)
 	DemandLatencyPercentiles(ctx context.Context, since, until time.Time) ([]DemandLatencyCell, error)
 	DemandServedPathLatencyPercentiles(ctx context.Context, since, until time.Time) ([]DemandServedPathLatencyCell, error)
+	BuyerDemandUsage(ctx context.Context, buyerHash string, since, recentSince time.Time, recentLimit int) ([]BuyerModelUsage, []BuyerRecentRequest, error)
 }
 
 type WalletSessionStore interface {

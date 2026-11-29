@@ -23,7 +23,7 @@ final class NavigationEarnTests: XCTestCase {
 
     func testAgentTaskSidebarOrderAndLabels() {
         XCTAssertEqual(MalibuSection.allCases.map(\.title),
-                       ["Chat", "Terminal", "Create", "Agents", "Tasks", "Models", "Earn", "Settings", "Diagnostics"])
+                       ["Chat", "Terminal", "Create", "Agents", "Tasks", "Models", "Usage", "Earn", "Settings", "Diagnostics"])
         XCTAssertEqual(MalibuNavigation(persistedValue: "agents").selection, .agents)
         XCTAssertEqual(MalibuNavigation(persistedValue: "tasks").selection, .tasks)
     }
@@ -76,7 +76,10 @@ final class NavigationEarnTests: XCTestCase {
             let action = try XCTUnwrap(rendered.first { $0.text.contains(actionLabel) }, diagnostic)
             XCTAssertLessThan(abs(action.bounds.midY - title.bounds.midY) * window.frame.height, 50,
                               "Pause/Resume must be rendered in the Earn header")
-            let detailLandmarks = ["Requests", "Endpoints (this Mac only)", "/v1/chat/completions",
+            // Landmarks only provider details render. "Requests" is not one:
+            // the live strip and activity panel (#2535) say "requests" outside
+            // the disclosure on purpose; "Current run" is a provider-details row.
+            let detailLandmarks = ["Current run", "Endpoints (this Mac only)", "/v1/chat/completions",
                                    "/v1/responses", "Logs and events are in Diagnostics"]
             for landmark in detailLandmarks {
                 XCTAssertFalse(normalized(diagnostic).contains(normalized(landmark)),

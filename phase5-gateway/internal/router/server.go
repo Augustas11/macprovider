@@ -72,6 +72,7 @@ type Server struct {
 	privacyRejectMetrics     *privacyRejectMetrics
 	chatStartLimits          *requestRateLimiter
 	relayBlindMetadataLimits *requestRateLimiter
+	usageReadLimits          *requestRateLimiter
 	publicStatsLimits        *publicStatsRateLimiter
 	// idlessDedupe backs the #762 id-less retry replay/coalesce cache. It is
 	// per-process and non-authoritative; see idless_dedupe.go.
@@ -138,6 +139,7 @@ type ReadStore interface {
 	ListWalletSessionUsageDetails(ctx context.Context, accountID, sessionID string, limit int, cursor string, since, until time.Time) ([]storage.WalletSessionUsageDetail, string, error)
 	GetCapacityTier(ctx context.Context) (storage.CapacityTier, error)
 	DemandLatencyPercentiles(ctx context.Context, since, until time.Time) ([]storage.DemandLatencyCell, error)
+	BuyerDemandUsage(ctx context.Context, buyerHash string, since, recentSince time.Time, recentLimit int) ([]storage.BuyerModelUsage, []storage.BuyerRecentRequest, error)
 	DemandServedPathLatencyPercentiles(ctx context.Context, since, until time.Time) ([]storage.DemandServedPathLatencyCell, error)
 }
 
@@ -209,6 +211,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		privacyRejectMetrics:     newPrivacyRejectMetrics(),
 		chatStartLimits:          newRequestRateLimiter(),
 		relayBlindMetadataLimits: newRequestRateLimiter(),
+		usageReadLimits:          newRequestRateLimiter(),
 		publicStatsLimits:        newPublicStatsRateLimiter(),
 		idlessDedupe:             newIdlessDedupeIndex(),
 		journal:                  discardSettlementJournal{},
@@ -981,7 +984,20 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	window := s.now().UTC().Format("2006-01-02")
+	// Each read scans the caller's demand rows for the window, so reads are
+	// capped per account. The Malibu app reads every 30 s and after a request.
+	if decision := s.usageReadLimits.allowPerMinute(validation.AccountID, usageReadsPerMinute, s.now()); !decision.Admitted {
+		setConcurrencyRateLimitHeaders(w, decision.Limit, decision.Remaining, decision.RetryAfterSeconds, s.now())
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "usage_rate_limited", "Usage read rate limit exceeded")
+		return
+	}
+	now := s.now().UTC()
+	usageWindow, since, ok := usageWindowStart(r.URL.Query().Get("window"), now)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_window", "window must be today, 7d, or 30d")
+		return
+	}
+	window := now.Format("2006-01-02")
 	// M2-4 / PERF-4: /v1/usage is a GET-only handler — read through
 	// the separate read-only handle so a hot explorer query can't
 	// stall a buyer-facing usage lookup.
@@ -995,25 +1011,136 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "server_error", "keys_load_failed", "Could not load API keys")
 		return
 	}
-	limit := s.effectiveAccountDailyQuota(r.Context())
+	// The buyer's own demand rows: per model over the window and the newest
+	// requests, failures included. Relay-blind and privacy-class requests
+	// write no demand row, so they are absent here too. The breakdown is
+	// telemetry: a slow or failed read leaves it empty and keeps the quota.
+	demandCtx, cancelDemand := context.WithTimeout(r.Context(), usageDemandReadTimeout)
+	models, recent, err := s.readStore().BuyerDemandUsage(demandCtx, demandBuyerHash(s.cfg.Auth.KeyHashSecret, validation.AccountID), since, now.Add(-demandTelemetryRetention), usageRecentRequestsLimit)
+	cancelDemand()
+	if err != nil {
+		slog.Warn("gateway usage demand read failed", "error", err)
+		models, recent = nil, nil
+	}
+	// The limit chat admission enforces for this account, wholesale included.
+	limit := s.dailyQuotaForAccount(r.Context(), validation.AccountID)
+	billingClass := "donation"
+	if s.isWholesaleAccount(validation.AccountID) {
+		billingClass = "wholesale_postpaid"
+	}
 	remaining := limit - used - reserved
 	if remaining < 0 {
 		remaining = 0
 	}
-	setRateLimitHeaders(w, limit, remaining, resetUnix(window))
+	reset := resetUnix(window)
+	setRateLimitHeaders(w, limit, remaining, reset)
 	tier, _ := s.readStore().GetCapacityTier(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"account_id": validation.AccountID,
+		"account_id":    validation.AccountID,
+		"billing_class": billingClass,
+		"window":        usageWindow,
+		"window_start":  since.Format(time.RFC3339),
 		"quota": map[string]any{
 			"window_date": window, "daily_tokens_used": used, "daily_tokens_reserved": reserved,
 			"daily_tokens_remaining": remaining, "daily_tokens_limit": limit,
+			"resets_at":               time.Unix(reset, 0).UTC().Format(time.RFC3339),
+			"concurrency_limit":       s.concurrencyLimitForAccount(validation.AccountID),
+			"request_rate_per_second": s.cfg.Quotas.AccountRequestRatePerSecond,
 		},
 		"settlement_disclosure": makeVerifiedModelSettlementDisclosure(s.cfg.Features.ResponsesAPIEnabled, s.cfg.Features.AnthropicMessagesEnabled),
 		"capacity":              map[string]any{"tier": tier.Tier},
-		"keys":                  keys,
-		"models":                []any{},
+		"keys":                  usageKeysJSON(keys),
+		"models":                usageModelsJSON(models),
+		"recent_requests":       usageRecentJSON(recent),
 		"rating":                nil,
 	})
+}
+
+const (
+	// usageRecentRequestsLimit is how many of the buyer's newest requests
+	// /v1/usage lists.
+	usageRecentRequestsLimit = 20
+	// usageReadsPerMinute caps /v1/usage reads per account.
+	usageReadsPerMinute = 30
+	// usageDemandReadTimeout bounds the per-model and recent-request read.
+	usageDemandReadTimeout = 2 * time.Second
+)
+
+// usageWindowStart maps the /v1/usage `window` to its start: the UTC day for
+// today (the default), else 7 or 30 days back, never earlier than the demand
+// rows the gateway keeps.
+func usageWindowStart(raw string, now time.Time) (string, time.Time, bool) {
+	var window string
+	var since time.Time
+	switch strings.TrimSpace(raw) {
+	case "", "today":
+		window = "today"
+		since = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	case "7d":
+		window, since = "7d", now.Add(-7*24*time.Hour)
+	case "30d":
+		window, since = "30d", now.Add(-30*24*time.Hour)
+	default:
+		return "", time.Time{}, false
+	}
+	if kept := now.Add(-demandTelemetryRetention); since.Before(kept) {
+		since = kept
+	}
+	return window, since, true
+}
+
+// usageKeysJSON gives the caller's keys in the SPEC-006 §5.5 shape. `prefix`
+// is the key's visible first characters, the same `key_prefix` key creation
+// returns; the key itself and its hash are never sent.
+func usageKeysJSON(keys []storage.APIKeySummary) []map[string]any {
+	out := make([]map[string]any, 0, len(keys))
+	for _, k := range keys {
+		key := map[string]any{
+			"key_id":     k.KeyID,
+			"prefix":     k.KeyHashPrefix,
+			"status":     k.Status,
+			"created_at": k.CreatedAt.UTC().Format(time.RFC3339),
+		}
+		if !k.RevokedAt.IsZero() {
+			key["revoked_at"] = k.RevokedAt.UTC().Format(time.RFC3339)
+		}
+		out = append(out, key)
+	}
+	return out
+}
+
+func usageModelsJSON(models []storage.BuyerModelUsage) []map[string]any {
+	out := make([]map[string]any, 0, len(models))
+	for _, m := range models {
+		out = append(out, map[string]any{
+			"model":                m.Model,
+			"requests":             m.Requests,
+			"failed_requests":      m.FailedRequests,
+			"prompt_tokens":        m.PromptTokens,
+			"cached_prompt_tokens": m.CachedPromptTokens,
+			"completion_tokens":    m.CompletionTokens,
+			"total_tokens":         m.PromptTokens + m.CompletionTokens,
+		})
+	}
+	return out
+}
+
+func usageRecentJSON(recent []storage.BuyerRecentRequest) []map[string]any {
+	out := make([]map[string]any, 0, len(recent))
+	for _, r := range recent {
+		out = append(out, map[string]any{
+			"created_at":           r.CreatedAt.UTC().Format(time.RFC3339),
+			"model":                r.Model,
+			"stream":               r.Stream,
+			"prompt_tokens":        r.PromptTokens,
+			"cached_prompt_tokens": r.CachedPromptTokens,
+			"completion_tokens":    r.CompletionTokens,
+			"result":               r.TerminalResult,
+			"failure_reason":       r.FailureReason,
+			"total_latency_ms":     r.TotalLatencyMs,
+		})
+	}
+	return out
 }
 
 func (s *Server) handleStickyDelete(w http.ResponseWriter, r *http.Request) {
@@ -1760,6 +1887,7 @@ var gatewayRetryableByCode = map[string]bool{
 	"wallet_session_rate_limited":       true,
 	"wallet_session_storage_conflict":   true,
 	"relay_blind_metadata_rate_limited": true,
+	"usage_rate_limited":                true,
 	"relay_blind_key_expired":           true,
 	"relay_blind_decrypt_failed":        true,
 	"relay_blind_provider_unsupported":  true,

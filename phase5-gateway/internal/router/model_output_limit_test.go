@@ -50,7 +50,7 @@ func withGLMOutputOverride(cfg *config.Config) {
 // admitted on every buyer entrypoint, with the quota reservation, forwarded
 // output budget and stream ceiling sized for 65536; above the override, and
 // on a model without one, max_tokens is clamped to the limit that applies
-// (v0.9.83). Only a negative value is refused.
+// (v0.9.84). Only a negative value is refused.
 func TestPerModelOutputLimitAdmitsAboveGatewayCap(t *testing.T) {
 	var mu sync.Mutex
 	var forwarded string
@@ -86,7 +86,7 @@ func TestPerModelOutputLimitAdmitsAboveGatewayCap(t *testing.T) {
 		{name: "anthropic messages", want: 65536, post: func() *httptest.ResponseRecorder {
 			return postAnthropicMessages(t, h, key, `{"model":"zai-org/glm-5.3-flash","max_tokens":65536,"messages":[{"role":"user","content":"hi"}]}`, nil)
 		}},
-		// SPEC-006 v0.9.83 (#2530 5.3): a max_tokens above the model's limit
+		// SPEC-006 v0.9.84 (#2530 5.3): a max_tokens above the model's limit
 		// is clamped to that limit, not refused.
 		{name: "chat above override clamps", want: 131072, post: func() *httptest.ResponseRecorder {
 			return postChat(t, h, key, `{"model":"glm-5.3-flash","max_tokens":131073,"messages":[{"role":"user","content":"hi"}]}`, nil)
@@ -216,7 +216,7 @@ func TestModelsAdvertisesMaxOutputTokens(t *testing.T) {
 	}
 }
 
-// SPEC-006 v0.9.83 (#2530 5.3): a demo caller's max_tokens above the demo cap
+// SPEC-006 v0.9.84 (#2530 5.3): a demo caller's max_tokens above the demo cap
 // is clamped to that cap, never raised past it.
 func TestDemoMaxTokensAboveDemoCapIsClamped(t *testing.T) {
 	var mu sync.Mutex

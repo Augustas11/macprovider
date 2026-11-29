@@ -360,7 +360,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		maxAllowed = modelMaxOutput
 	}
 	if chat.MaxTokens != nil {
-		// SPEC-006 v0.9.83 §5.4: a max_tokens above the model's limit is
+		// SPEC-006 v0.9.84 §5.4: a max_tokens above the model's limit is
 		// clamped to that limit, not refused (#2530 5.3). The body stays
 		// buyer-authored (receipt prompt hash); the clamped budget reaches the
 		// provider as X-MacProvider-Internal-Max-Output-Tokens, and reservation,
