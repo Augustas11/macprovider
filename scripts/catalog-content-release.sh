@@ -94,16 +94,21 @@
 #                             to be ready (unit active + /healthz) before any
 #                             SIGHUP and after a controlled restart, default 900
 #   AA_LEASE_MAX_SECONDS      lease bound; default for this lane: the larger of
-#                             2700 and 900 + READY + CANARY_RECOVERY + WATCH +
-#                             GATEWAY_CONVERGENCE + 6 x SETTLE seconds, so a
+#                             2700 and 900 + READY + feed hold + CANARY_RECOVERY
+#                             + WATCH + GATEWAY_CONVERGENCE + 6 x SETTLE s, so a
 #                             healthy activation never outlives its lease
 #   AA_LEASE_ROLLBACK_SECONDS rollback time under the lease past that bound;
-#                             default for this lane 300 + 2 x READY seconds
-#                             (the remote rollback and a controlled restart)
+#                             default for this lane 300 + 2 x READY + feed hold
+#                             seconds (the remote rollback, a controlled restart
+#                             and the canary feed-cache hold)
 #   CATALOG_GATEWAY_RATE_CARD_URL   public rate card the gateway serves
 #                             (default https://api.malibu.tech/v1/rate-card);
 #                             pricing releases poll it for convergence, alert-only
 #   CATALOG_GATEWAY_CONVERGENCE_SECONDS  that poll's deadline, default 660
+#   CATALOG_CANARY_FEED_MAX_AGE_SECONDS  the coordinator's feed Cache-Control
+#                             max-age, default 300: (c) and the rollback hold
+#                             the canary restart until max-age + 30 s past the
+#                             HUP (0: no hold)
 #
 # Secrets (the canary/operator bearer) only ever ride curl --config on stdin;
 # they are never printed, written to disk, or put in argv.
@@ -195,20 +200,24 @@ SETTLE_SECONDS="${CATALOG_EVIDENCE_SETTLE_SECONDS:-30}"
 READY_SECONDS="${CATALOG_COORDINATOR_READY_SECONDS:-900}"
 GATEWAY_RATE_CARD_URL="${CATALOG_GATEWAY_RATE_CARD_URL:-https://api.malibu.tech/v1/rate-card}"
 GATEWAY_CONVERGENCE_SECONDS="${CATALOG_GATEWAY_CONVERGENCE_SECONDS:-660}"
-for _n in "$WATCH_SECONDS" "$POLL_SECONDS" "$CANARY_RECOVERY_SECONDS" "$SETTLE_SECONDS" "$GATEWAY_CONVERGENCE_SECONDS" "$READY_SECONDS"; do
-  case "$_n" in ""|*[!0-9]*) fatal "CATALOG_EVIDENCE_*/CATALOG_CANARY_RECOVERY_SECONDS/CATALOG_GATEWAY_CONVERGENCE_SECONDS/CATALOG_COORDINATOR_READY_SECONDS must be whole seconds" ;; esac
+CANARY_FEED_MAX_AGE_SECONDS="${CATALOG_CANARY_FEED_MAX_AGE_SECONDS:-300}"
+for _n in "$WATCH_SECONDS" "$POLL_SECONDS" "$CANARY_RECOVERY_SECONDS" "$SETTLE_SECONDS" "$GATEWAY_CONVERGENCE_SECONDS" "$READY_SECONDS" "$CANARY_FEED_MAX_AGE_SECONDS"; do
+  case "$_n" in ""|*[!0-9]*) fatal "CATALOG_EVIDENCE_*/CATALOG_CANARY_RECOVERY_SECONDS/CATALOG_GATEWAY_CONVERGENCE_SECONDS/CATALOG_COORDINATOR_READY_SECONDS/CATALOG_CANARY_FEED_MAX_AGE_SECONDS must be whole seconds" ;; esac
 done
+CANARY_FEED_HOLD_SECONDS=0
+[ "$CANARY_FEED_MAX_AGE_SECONDS" -eq 0 ] || CANARY_FEED_HOLD_SECONDS=$((CANARY_FEED_MAX_AGE_SECONDS + 30))
 # The remote publish/rollback wait the same bound before any SIGHUP.
 export AA_COORDINATOR_READY_SECONDS="$READY_SECONDS"
 case "$GATEWAY_RATE_CARD_URL" in https://*|http://127.0.0.1:*) ;; *) fatal "CATALOG_GATEWAY_RATE_CARD_URL must be https (or loopback http)" ;; esac
 [ "$POLL_SECONDS" -ge 1 ] || fatal "CATALOG_EVIDENCE_POLL_SECONDS must be at least 1"
 # The lease bound covers every wait of a healthy activation (the publish's
 # ready wait, the canary model load, the (d) watch, the pricing gateway poll
-# and the settle polls) plus a margin for staging and the HUP checks.
-_lease_need=$((900 + READY_SECONDS + CANARY_RECOVERY_SECONDS + WATCH_SECONDS + GATEWAY_CONVERGENCE_SECONDS + 6 * SETTLE_SECONDS))
+# the canary feed-cache hold and the settle polls) plus a margin for staging
+# and the HUP checks.
+_lease_need=$((900 + READY_SECONDS + CANARY_FEED_HOLD_SECONDS + CANARY_RECOVERY_SECONDS + WATCH_SECONDS + GATEWAY_CONVERGENCE_SECONDS + 6 * SETTLE_SECONDS))
 [ "$_lease_need" -ge 2700 ] || _lease_need=2700
 export AA_LEASE_MAX_SECONDS="${AA_LEASE_MAX_SECONDS:-$_lease_need}"
-export AA_LEASE_ROLLBACK_SECONDS="${AA_LEASE_ROLLBACK_SECONDS:-$((300 + 2 * READY_SECONDS))}"
+export AA_LEASE_ROLLBACK_SECONDS="${AA_LEASE_ROLLBACK_SECONDS:-$((300 + 2 * READY_SECONDS + CANARY_FEED_HOLD_SECONDS))}"
 
 CATALOG_CANARY_PROVIDER_ID="${CATALOG_CANARY_PROVIDER_ID:-}"
 CATALOG_CANARY_AUTH_TOKEN="${CATALOG_CANARY_AUTH_TOKEN:-}"
@@ -271,6 +280,8 @@ CCR_PASSED_AB=0
 CCR_FAILED_STEP=""
 T_HUP=""
 T_RB=""
+T_PUBLISHED=""
+T_RB_HUP=""
 CANARY_CATALOG_KEY=""
 GATE_LANE=""
 RELEASE_DIRNAME=""
@@ -1736,6 +1747,22 @@ row_hash() {
   python3 -c 'import json,sys;r=json.load(open(sys.argv[1]))["rows"].get(sys.argv[2]) or {};print(r.get("model_sha256","") if r.get("runtime_status")=="recommendable" else "")' "$1/autotune-candidates.json" "$2"
 }
 
+# The canary reads the feeds through its URLSession cache (coordinator max-age),
+# so a restart within max-age of a HUP boots on the prior release's feeds.
+canary_feed_cache_hold() { # <Pearl epoch of the HUP>
+  local now wait
+  [ "$CANARY_FEED_HOLD_SECONDS" -gt 0 ] || return 0
+  now="$(remote_now 2>/dev/null)" || now=""
+  case "$now:${1:-}" in
+    :*|*:|*[!0-9:]*) wait="$CANARY_FEED_HOLD_SECONDS" ;; # a clock unread: hold the full window
+    *) wait=$(($1 + CANARY_FEED_HOLD_SECONDS - now)) ;;
+  esac
+  [ "$wait" -gt "$CANARY_FEED_HOLD_SECONDS" ] && wait="$CANARY_FEED_HOLD_SECONDS"
+  [ "$wait" -gt 0 ] || return 0
+  log "evidence (c): holding the canary restart ${wait}s until pre-HUP feeds leave its HTTP cache (max-age ${CANARY_FEED_MAX_AGE_SECONDS}s)"
+  sleep "$wait"
+}
+
 canary_restart() { # <apply:0|1>
   local cmd='uid=$(id -u); launchctl kickstart -k "gui/$uid/live.malibu.provider"'
   if [ "$1" = 1 ]; then
@@ -1773,6 +1800,7 @@ ev_c_canary() {
   else
     log "evidence (c): restarting canary serve onto $REL_ID (launchd drain + restart)"
   fi
+  canary_feed_cache_hold "$T_PUBLISHED"
   canary_restart "$apply" || { ev_fail c "canary restart failed"; return 1; }
   log "evidence (c): waiting up to ${CANARY_RECOVERY_SECONDS}s for the canary (a large model keeps its status silent while it loads)"
   deadline=$((SECONDS + CANARY_RECOVERY_SECONDS))
@@ -1979,6 +2007,8 @@ gateway_convergence() {
 # Runs inside aa_rollback after the remote rollback returned.
 ccr_after_rollback() {
   CCR_ROLLED_BACK=1
+  # The remote rollback has HUPed onto the prior release by now.
+  T_RB_HUP="$(remote_now 2>/dev/null || echo "$T_RB")"
   case "$AA_ROLLBACK_OUT" in
     *"pricing journal verified; candidate finalized, not rolled back"*)
       # The journal became verified before the rollback ran: terminal, the
@@ -2000,6 +2030,7 @@ ccr_after_rollback() {
     pricing_after_rollback
   elif [ "$CCR_FATAL_RC" = 4 ] && ! rollback_hup_verified; then
     log "ALERT: the rollback re-HUP was rejected or not observed; restarting $COORDINATOR_UNIT (controlled)"
+    T_RB_HUP="$(remote_now 2>/dev/null || echo "$T_RB_HUP")"
     if aa_lease_sh "systemctl restart '$COORDINATOR_UNIT' && systemctl is-active --quiet '$COORDINATOR_UNIT'" &&
        coordinator_ready_after_restart && rollback_served_verified; then
       log "coordinator restarted onto $LIVE_ID"
@@ -2010,6 +2041,7 @@ ccr_after_rollback() {
   fi
   if [ "$CCR_CANARY_TOUCHED" = 1 ]; then
     log "restarting the canary onto the prior release $LIVE_ID"
+    canary_feed_cache_hold "$T_RB_HUP"
     if ! canary_restart 0 || ! canary_back_on_live; then
       log "ALERT: canary did not return to $LIVE_ID"
       CCR_FATAL_RC=5
@@ -2045,6 +2077,7 @@ pricing_after_rollback() {
   if [ "$CCR_FATAL_RC" = 4 ] && ! pricing_prior_live "$T_RB" sighup; then
     log "ALERT: the rollback re-HUP did not prove the prior pair live; restarting $COORDINATOR_UNIT (controlled)"
     t_restart="$(remote_now 2>/dev/null || echo "$T_RB")"
+    T_RB_HUP="$t_restart"
     # E2 V8: a boot can outlast READY_SECONDS (the pre-listen startup ledger
     # scan grows with the day's traffic). Stamp the restored prior pair first,
     # so the restart's pricing closer finalizes the journal from the boot
@@ -2429,6 +2462,7 @@ log "activating releases/$RELEASE_DIRNAME ($REL_ID) over $CURRENT_TARGET"
 CCR_ACTIVATED=maybe
 aa_publish
 CCR_ACTIVATED=1
+T_PUBLISHED="$(remote_now 2>/dev/null || echo "$T_HUP")"
 # The rollback's own HUP is judged from the moment rollback begins.
 ccr_evidence_hook() {
   if ccr_evidence; then return 0; fi
