@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.82 (2026-11-21, quota refusals typed insufficient_quota)
+**Version:** 0.9.83 (2026-11-29, /v1/usage per-model breakdown and recent requests)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.83 (2026-11-29, Related: #2536):** §5.5. `GET /v1/usage` implements the `window` parameter (`today`, `7d`, `30d`; anything else is 400 `invalid_window`) and returns `window` and `window_start`; a window never starts before the gateway's kept demand rows (14 days). `quota` adds `resets_at`, `concurrency_limit` and `request_rate_per_second`. `models` is filled from the caller's own demand rows over the window, failed attempts included (`failed_requests`, `cached_prompt_tokens`). New `recent_requests`: the caller's newest 20 demand rows with time, model, stream, token counts, `result`, `failure_reason` and `total_latency_ms`. New `billing_class` (`donation` or `wholesale_postpaid`); `daily_tokens_limit` is now the limit enforced for the account, wholesale included. `keys` uses the §5.5 field names. No prompt, output, request id, provider, pool or routing label is returned. Relay-blind and privacy-class requests write no demand row and so do not appear. Reads are capped at 30 a minute per account. The Malibu app's Usage screen reads this endpoint.
 
 **Change log v0.9.82 (2026-11-21):** §7.7. The `quota_exhausted` and `allowance_exhausted` 429s carry error type `insufficient_quota` instead of `rate_limit_exceeded` (gateway) or `rate_limit_error` (coordinator). Codes, `retryable: false`, and headers are unchanged. Codex rust-v0.168.0 to v0.171.0 maps a 429 of type `insufficient_quota` to its quota error ("Quota exceeded. Check your plan and billing details."; app-server `usageLimitExceeded`). Before, these 429s already ended the turn, since they carry no `Retry-After` (v0.9.79), but Codex reported them as "exceeded retry limit, last status: 429 Too Many Requests".
 
@@ -2619,23 +2621,24 @@ Response shape:
 ```json
 {
   "account_id": "acct_public_...",
+  "billing_class": "donation",
   "window": "today",
+  "window_start": "2026-05-28T00:00:00Z",
   "quota": {
-    "daily_token_limit": 100000,
+    "window_date": "2026-05-28",
+    "daily_tokens_limit": 100000,
     "daily_tokens_used": 12000,
     "daily_tokens_reserved": 0,
     "daily_tokens_remaining": 88000,
     "resets_at": "2026-05-29T00:00:00Z",
     "concurrency_limit": 2,
-    "concurrency_in_use": 0
+    "request_rate_per_second": 2
   },
   "keys": [
     {
       "key_id": "key_...",
-      "label": "default",
-      "prefix": "mp_abcd",
+      "prefix": "mp_abcd12345",
       "created_at": "2026-05-28T00:00:00Z",
-      "last_used_at": "2026-05-28T02:00:00Z",
       "status": "active"
     }
   ],
@@ -2643,9 +2646,24 @@ Response shape:
     {
       "model": "mlx-community/Qwen2.5-7B-Instruct-4bit",
       "requests": 4,
+      "failed_requests": 1,
       "prompt_tokens": 1000,
+      "cached_prompt_tokens": 400,
       "completion_tokens": 600,
       "total_tokens": 1600
+    }
+  ],
+  "recent_requests": [
+    {
+      "created_at": "2026-05-28T02:00:00Z",
+      "model": "mlx-community/Qwen2.5-7B-Instruct-4bit",
+      "stream": true,
+      "prompt_tokens": 250,
+      "cached_prompt_tokens": 100,
+      "completion_tokens": 150,
+      "result": "success",
+      "failure_reason": "",
+      "total_latency_ms": 1800
     }
   ],
   "rating": {
@@ -2684,6 +2702,40 @@ Response shape:
 The response MUST NOT include the full API key.
 
 The response MAY include a key prefix for identification.
+
+Implemented fields (v0.9.83). `window` echoes the resolved window and
+`window_start` its RFC 3339 start: the UTC day for `today`, else 7 or 30 days
+back, clamped to the oldest demand row the gateway keeps (14 days).
+`billing_class` is `donation` for public accounts (SPEC-005 D1) and
+`wholesale_postpaid` for wholesale accounts (D1a). `quota` carries
+`daily_tokens_limit` (the limit chat admission enforces for this account),
+`daily_tokens_used`, `daily_tokens_reserved`, `daily_tokens_remaining`,
+`window_date`, `resets_at`, `concurrency_limit` and `request_rate_per_second`.
+`keys` lists each key's `key_id`, `prefix` (its visible first characters, the
+`key_prefix` key creation returns), `status`, `created_at` and, once revoked,
+`revoked_at`. `models` has one entry per requested model in the window
+(`model`, `requests`, `failed_requests` counting `failure` and `timeout` rows,
+`prompt_tokens`, `cached_prompt_tokens`, `completion_tokens`, `total_tokens`),
+from the caller's own demand rows. `recent_requests` lists the caller's newest
+20 demand rows of the last 14 days, newest first, each with `created_at`,
+`model`, `stream`, `prompt_tokens`, `cached_prompt_tokens`,
+`completion_tokens`, `result` (`success`, `failure`, `cancellation`,
+`timeout`), `failure_reason` and `total_latency_ms`. `failure_reason` is the
+coarse §R028 demand vocabulary, empty on success; each value groups related
+causes: `all_providers_busy` covers no Mac serving the model, every Mac busy
+and any other unclassified 429 or 503; `tenant_concurrency_limited` covers the
+concurrency and request-rate limits; `quota_exhausted` covers the daily token
+quota and a spent stake allowance with overage off (SPEC-050-R007);
+`unsupported_context` covers a prompt or requested output past the model's
+limits; `unsupported_tools` covers tools and structured output;
+`upstream_provider_failure` covers coordinator and serving-Mac failures. Neither list carries prompt or output text, a request id, a provider,
+pool or routing label, or another account's rows. Relay-blind and
+privacy-class requests write no demand row and are absent. `models` and
+`recent_requests` are best-effort telemetry: a slow or failed read returns
+them empty with the quota intact, and they need not sum to the quota. Reads
+are capped per account at a burst of 30 refilling at 30 a minute (429
+`usage_rate_limited`, retryable, with `Retry-After`). A wholesale account's
+`daily_tokens_limit` is the sentinel 4611686018427387904 (2^62): no daily cap.
 
 The endpoint MUST provide enough data for the `/account` page to show usage, remaining quota, key status, and rating widget state.
 

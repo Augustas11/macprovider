@@ -308,6 +308,8 @@ CREATE TABLE IF NOT EXISTS demand_events (
 CREATE INDEX IF NOT EXISTS idx_demand_created_model ON demand_events(created_at, requested_model);
 CREATE INDEX IF NOT EXISTS idx_demand_model_created ON demand_events(requested_model, created_at);
 CREATE INDEX IF NOT EXISTS idx_demand_buyer_model_created ON demand_events(buyer_hash, requested_model, created_at);
+-- /v1/usage (#2536) reads one buyer's newest rows and window by time.
+CREATE INDEX IF NOT EXISTS idx_demand_buyer_created ON demand_events(buyer_hash, created_at);
 ` + demandEventsUpdateTriggerDDL
 
 // demandEventsServingTelemetryColumns are the SPEC-006-R028 columns.

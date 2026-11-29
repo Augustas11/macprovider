@@ -313,15 +313,17 @@ final class TerminalSessionTests: XCTestCase {
             for pid in children { _ = kill(pid, SIGKILL) }
             _ = kill(-shell, SIGKILL)
         }
-        for _ in 0..<100 {
-            if FileManager.default.fileExists(atPath: backgroundFile.path),
-               FileManager.default.fileExists(atPath: foregroundFile.path) { break }
+        // `echo $$ > file` creates the file before it writes the pid, so wait
+        // (bounded) until both files hold a pid, not merely exist.
+        func recordedPid(_ file: URL) -> pid_t? {
+            (try? String(contentsOf: file, encoding: .utf8))
+                .flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        }
+        for _ in 0..<250 {
+            if recordedPid(backgroundFile) != nil, recordedPid(foregroundFile) != nil { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        children = try [backgroundFile, foregroundFile].map {
-            let value = try String(contentsOf: $0, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-            return try XCTUnwrap(pid_t(value))
-        }
+        children = try [backgroundFile, foregroundFile].map { try XCTUnwrap(recordedPid($0), "no pid in \($0.lastPathComponent)") }
         XCTAssertNotEqual(getpgid(children[0]), shell)
         XCTAssertNotEqual(getpgid(children[1]), shell)
         XCTAssertNotEqual(getpgid(children[0]), getpgid(children[1]))

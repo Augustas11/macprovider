@@ -169,8 +169,22 @@ struct ConnectedGatewayClient {
 
     /// Agents share the same fixed-origin, redirect-blocked, bounded gateway path.
     func complete(body: [String: Any], key: String) async throws -> ChatCompletion {
+        defer { NotificationCenter.default.post(name: .malibuBuyerRequestFinished, object: nil) }
         let data = try await request(path: "chat/completions", key: key, body: body)
         return try Self.chatCompletion(from: data)
+    }
+
+    /// The buyer's own usage, limits and recent requests (#2536).
+    func usage(key: String, window: BuyerUsageWindow) async throws -> BuyerUsage {
+        let data = try await request(path: "usage", key: key, body: nil, query: [URLQueryItem(name: "window", value: window.rawValue)])
+        return try BuyerUsage.decode(data)
+    }
+
+    /// The account's MALIBU stake allowance, the only buyer-side credit on
+    /// the network (SPEC-050-R011).
+    func stakeAllowance(key: String) async throws -> BuyerStakeAllowance {
+        let data = try await request(path: "stake", key: key, body: nil)
+        return try BuyerStakeAllowance.decode(data)
     }
 
     /// A length-capped reply is kept. Usage includes prompt tokens and decode time
@@ -207,7 +221,7 @@ struct ConnectedGatewayClient {
                               decodeMilliseconds: (decode ?? 0) > 0 ? decode : nil)
     }
 
-    private func request(path: String, key: String, body: [String: Any]?) async throws -> Data {
+    private func request(path: String, key: String, body: [String: Any]?, query: [URLQueryItem] = []) async throws -> Data {
         // Production metadata uses the fixed HTTPS gateway. Inference tests use
         // only the fixed loopback consumer and its local token.
         let configuration = URLSessionConfiguration.ephemeral
@@ -220,7 +234,12 @@ struct ConnectedGatewayClient {
         configuration.urlCache = nil
         let session = URLSession(configuration: configuration, delegate: ConnectedRedirectBlocker(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        var url = baseURL.appendingPathComponent(path)
+        if !query.isEmpty, var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            components.queryItems = query
+            url = components.url ?? url
+        }
+        var request = URLRequest(url: url)
         request.httpMethod = body == nil ? "GET" : "POST"
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")

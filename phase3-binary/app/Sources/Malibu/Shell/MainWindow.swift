@@ -10,6 +10,7 @@ enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
     case agents
     case tasks
     case models
+    case usage
     case earn
     case settings
     case diagnostics
@@ -24,6 +25,7 @@ enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
         case .agents: return "Agents"
         case .tasks: return "Tasks"
         case .models: return String(localized: "Models", comment: "Sidebar section")
+        case .usage: return String(localized: "Usage", comment: "Sidebar section")
         case .earn: return String(localized: "Earn", comment: "Sidebar section")
         case .settings: return String(localized: "Settings", comment: "Sidebar section")
         case .diagnostics: return String(localized: "Diagnostics", comment: "Sidebar section")
@@ -38,6 +40,7 @@ enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
         case .agents: return "person.crop.rectangle.stack"
         case .tasks: return "checklist"
         case .models: return "square.stack.3d.up"
+        case .usage: return "chart.bar.xaxis"
         case .earn: return "dollarsign.circle"
         case .settings: return "gearshape"
         case .diagnostics: return "stethoscope"
@@ -183,6 +186,7 @@ struct MainShellView: View {
     @StateObject private var terminalWorkspace = TerminalWorkspace()
     @StateObject private var createStore = CreateStore()
     @StateObject private var chatStore = ChatStore(historyStore: ChatHistoryStore(), settingsStore: ChatSettingsStore())
+    @StateObject private var usageStore = BuyerUsageStore()
 
     var body: some View {
         NavigationSplitView {
@@ -217,6 +221,8 @@ struct MainShellView: View {
         }
         // #2535: follow requests about once a second while this window is open.
         .task { await agent.runLiveActivityPolling() }
+        // #2536: buyer usage for the sidebar meter and the Usage screen.
+        .task { await usageStore.runRefreshLoop() }
     }
 
     private var sidebar: some View {
@@ -273,6 +279,19 @@ struct MainShellView: View {
                     }
                     .accessibilityIdentifier("malibu.sidebar.footer.live")
                 }
+                if let usage = usageStore.usage {
+                    HStack(spacing: 6) {
+                        if let fraction = BuyerUsagePresentation.quotaFraction(usage) {
+                            ProgressView(value: fraction)
+                                .frame(width: 44)
+                                .controlSize(.mini)
+                        }
+                        Text(BuyerUsagePresentation.footerMeter(usage))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("malibu.sidebar.footer.usage")
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14)
@@ -306,6 +325,8 @@ struct MainShellView: View {
             TasksScreen(store: AgentTaskRuntime.shared.tasks, scheduler: AgentTaskRuntime.shared.scheduler, agents: AgentTaskRuntime.shared.agents)
         case .models:
             ModelsHubScreen(store: modelStore, agent: agent, selection: $navigation.modelsTab)
+        case .usage:
+            UsageScreen(store: usageStore, openTerminal: { navigation.show(.terminal) })
         case .settings:
             SettingsScreen(agent: agent)
         case .diagnostics:
