@@ -402,19 +402,41 @@ func (c *Catalog) CanonicalModelID(modelID string) (string, bool) {
 	return "", false
 }
 
-// equivalentKeys lists the rows whose key or model_id is the same model as
-// modelID under billing.ModelsEquivalent, the equivalence routing and
-// billing use, so admission and the hello gate accept the same aliases they
-// do (#2530 5.5). Exact key and model_id matches are resolved before this.
+// equivalentKeys lists the row an alias names: the rows whose key or
+// model_id is the same model as modelID under billing.ModelsEquivalent, the
+// equivalence routing and billing use, so admission and the hello gate accept
+// the same aliases they do (#2530 5.5). Exact key and model_id matches are
+// resolved before this. An alias resolves only to a single row, and never
+// across a different quantization suffix: NormalizeModelKey strips -4bit,
+// -8bit and -mxfp4-q8, but those are different artifacts, so an -8bit id is
+// not admitted as a row pinned to the -4bit weights.
 func (c *Catalog) equivalentKeys(modelID string) []string {
 	var keys []string
+	quant := quantizationSuffix(modelID)
 	for key, row := range c.rowsByKey {
+		if quant != "" && quant != quantizationSuffix(row.ModelID) {
+			continue
+		}
 		if billing.ModelsEquivalent(key, modelID) || billing.ModelsEquivalent(row.ModelID, modelID) {
 			keys = append(keys, key)
 		}
 	}
-	sort.Strings(keys)
+	if len(keys) != 1 {
+		return nil
+	}
 	return keys
+}
+
+// quantizationSuffix is the artifact suffix NormalizeModelKey folds away,
+// after its "-free" SKU suffix, or "" when the id carries none.
+func quantizationSuffix(modelID string) string {
+	id := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(modelID)), "-free")
+	for _, suffix := range []string{"-mxfp4-q8", "-4bit", "-8bit"} {
+		if strings.HasSuffix(id, suffix) {
+			return suffix
+		}
+	}
+	return ""
 }
 
 func normalizeModelID(modelID string) string {

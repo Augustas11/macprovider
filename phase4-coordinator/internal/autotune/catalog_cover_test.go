@@ -204,7 +204,10 @@ func TestHighestClaimedTierResolvesModelAliases(t *testing.T) {
 	c := mustCatalog(t, coverCatalogJSON(`{
 		"hygaard/sage-s2.1-flash-oq4e-mtp":{"model_id":"Hygaard/Sage-S2.1-Flash-oQ4e-mtp","min_ram_gb":64},
 		"zai-org/glm-5.3-flash":{"model_id":"Jundot/GLM-5.3-Flash-oQ4e-mtp","min_ram_gb":96},
-		"other":{"model_id":"org/other","min_ram_gb":8}}`))
+		"other":{"model_id":"org/other","min_ram_gb":8},
+		"liquidai/lfm3-1.7b":{"model_id":"LiquidAI/LFM3-1.7B-MLX-4bit","min_ram_gb":4},
+		"twin-a":{"model_id":"mlx-community/Twin-7B-4bit","min_ram_gb":8},
+		"twin-b":{"model_id":"google/Twin-7B","min_ram_gb":16}}`))
 	for spelling, want := range map[string]string{
 		"sage-s2.1-flash-oq4e-mtp":     "hygaard/sage-s2.1-flash-oq4e-mtp",
 		"Hygaard/Sage-S2.1-Flash-oQ4e": "",
@@ -212,6 +215,11 @@ func TestHighestClaimedTierResolvesModelAliases(t *testing.T) {
 		"z-ai/glm-5.3-flash":           "zai-org/glm-5.3-flash",
 		"qwen/glm-5.3-flash":           "",
 		"org/otherx":                   "",
+		// A different quantization of a row's weights is another artifact.
+		"LiquidAI/LFM3-1.7B-MLX-8bit": "",
+		"liquidai/lfm3-1.7b-mlx":      "liquidai/lfm3-1.7b",
+		// An alias that names two rows resolves to neither.
+		"twin-7b": "",
 	} {
 		key, row, ok := c.HighestClaimedTier(spelling)
 		if want == "" {
