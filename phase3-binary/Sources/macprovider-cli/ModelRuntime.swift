@@ -15044,6 +15044,21 @@ maxTokens: maxTokens,
         }
     }
 
+    /// The reason a refusal found before any set is read is reported under.
+    /// With no admission set for the target, the honest reason is
+    /// `sidecar_missing`: the route only decides once a set exists (#2530
+    /// 2.6). `mode_not_auto` is the operator's choice and is kept. Either way
+    /// the load is refused; only the reported reason differs.
+    nonisolated static func nativeMTPEarlyRefusal(
+        reasonCode: String,
+        sidecarPresent: Bool
+    ) -> (reasonCode: String, artifactRole: String) {
+        guard reasonCode != "mode_not_auto", !sidecarPresent else {
+            return (reasonCode: reasonCode, artifactRole: "runtime")
+        }
+        return (reasonCode: "sidecar_missing", artifactRole: "sidecar")
+    }
+
     /// Whether the target's architecture has a serial native adapter: only
     /// Inkling 2 (`inkling2_loop`, adapter `inkling2_dspark_v1`) today.
     nonisolated static func nativeMTPTargetMayRunSerial(targetDirectory: URL) -> Bool {
@@ -15079,6 +15094,14 @@ maxTokens: maxTokens,
             rejectionObserver(reasonCode)
             return rejectNativeMTPServePath(reasonCode: reasonCode, artifactRole: artifactRole, modelID: eventModelID)
         }
+        let bundleRoot = targetDirectory.deletingLastPathComponent()
+        let bundledSidecar = bundleRoot.appendingPathComponent("native-mtp-admission.json")
+        let defaultSidecar = FileManager.default.fileExists(atPath: bundledSidecar.path)
+            ? bundledSidecar
+            : targetDirectory.appendingPathComponent("native-mtp-admission.json")
+        let sidecarURL = sidecarPath
+            .map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+            ?? defaultSidecar
         // A serial-only refusal waits for the signed adapter only for a target a
         // serial adapter can serve (SPEC-048 0.1.130); every other target keeps
         // the immediate refusal, before any sidecar is read.
@@ -15087,7 +15110,11 @@ maxTokens: maxTokens,
             route: route,
             serialAdmitted: nativeMTPTargetMayRunSerial(targetDirectory: targetDirectory)
         ) {
-            return reject(reasonCode: reasonCode, artifactRole: "runtime")
+            let early = nativeMTPEarlyRefusal(
+                reasonCode: reasonCode,
+                sidecarPresent: FileManager.default.fileExists(atPath: sidecarURL.path)
+            )
+            return reject(reasonCode: early.reasonCode, artifactRole: early.artifactRole)
         }
         guard let targetModelRevision else {
             return reject(reasonCode: "target_revision_missing", artifactRole: "target")
@@ -15098,14 +15125,6 @@ maxTokens: maxTokens,
         guard let runningBuildIdentity = injectedRunningBuildIdentity ?? nativeMTPRunningBuildIdentity() else {
             return reject(reasonCode: "running_build_identity_unavailable", artifactRole: "runtime")
         }
-        let bundleRoot = targetDirectory.deletingLastPathComponent()
-        let bundledSidecar = bundleRoot.appendingPathComponent("native-mtp-admission.json")
-        let defaultSidecar = FileManager.default.fileExists(atPath: bundledSidecar.path)
-            ? bundledSidecar
-            : targetDirectory.appendingPathComponent("native-mtp-admission.json")
-        let sidecarURL = sidecarPath
-            .map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
-            ?? defaultSidecar
         let signatureURL = signaturePath
             .map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
             ?? sidecarURL.deletingLastPathComponent().appendingPathComponent("native-mtp-admission.json.sig")
