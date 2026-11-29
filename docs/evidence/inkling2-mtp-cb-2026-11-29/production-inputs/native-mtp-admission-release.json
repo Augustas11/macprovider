@@ -2,14 +2,14 @@
   "challenge_bank_signer_key_id": "streamvc-autotune-static-v4",
   "entry": {
     "artifact_manifest_sha256": "3d0f97bd2f62f1ce129c55c6abedc8d0e25fd3e84fd9307e1402ba0da0a0041e",
-    "challenge_bank_sha256": "d721d548ee88511acd8fb566fe2d6cd04696b1fdf30c6f2eb502d6cc69ebba2b",
+    "challenge_bank_sha256": "3ca582fd8a5455349dc6c97f7f0b8a6062b8b19100213169ec2f59ff29f071c8",
     "live_executable_cdhash": "16dc2d1bc968cbf6f4114cf14303577eb65987de",
     "provider_revision": "41597f20143932dedad31de799fb0268a6d54c7a",
     "reproducible_build_sha256": "c89c876ffe6fd3d86fc404818a49f365475100ea83e33bd4ee7366f82d93cf02",
     "source_commit": "41597f20143932dedad31de799fb0268a6d54c7a"
   },
-  "expires_at": "2027-02-17T14:16:45Z",
-  "issued_at": "2026-11-29T14:16:45Z",
+  "expires_at": "2027-02-17T14:33:45Z",
+  "issued_at": "2026-11-29T14:33:45Z",
   "provider_decode_path_digest": "c0679667e6e1177ef24dcc8f37407dee62793f539d68f422cea33b9f336849fd",
   "release_id": "published-2026-11-26-sage-s21-flash-listed-v296",
   "revocation_signer_key_id": "streamvc-autotune-static-v4",

@@ -37,7 +37,7 @@ The five files are the merged signing inputs for
 ```bash
 python3 -m scripts.native_mtp_rehearsal_release --profile inkling2 \
   --mode production-inputs \
-  --facts docs/evidence/inkling2-mtp-cb-2026-11-29/production-inputs/facts.json \
+  --facts <facts.json without cb_hardware_class, then production-inputs/facts.json> \
   --identity-json docs/evidence/inkling2-mtp-cb-2026-11-29/identity-1.8.301.json \
   --decode-path-digest c0679667e6e1177ef24dcc8f37407dee62793f539d68f422cea33b9f336849fd \
   --key-id streamvc-autotune-static-v4 \
@@ -45,14 +45,27 @@ python3 -m scripts.native_mtp_rehearsal_release --profile inkling2 \
 python3 scripts/catalog-release.py native-mtp-variants
 ```
 
+Run it twice: first for the Studio CB entry, then with the first run's output
+in the catalog directory and `cb_hardware_class` set to the M5 class, which
+keeps the Studio entry and adds the M5 one. The native-MTP tuple is the
+Studio's in both runs; admission is model-keyed (SPEC-048-R013), so it admits
+the M5, and the on-device self-check qualifies it there.
+
 They are staged here, not in the catalog directory, because every committed
 catalog input must match its signed feed: `catalog-release.py verify` (and so
 `scripts/test-catalog-release.sh` in CI) fails with `generated drift` until
 the release is signed.
 
-- **CB entry:** `apple-silicon:Apple M3 Ultra:ram-256gb`, metallib
-  `72a2a2d7…`, kernel `macprovider_paged_kv_gather_v1`, `max_served_slots` 2
-  (the tool's default), rollout `canary`, `cached_turns_accepted` false.
+- **CB entries:** `apple-silicon:Apple M3 Ultra:ram-256gb` and
+  `apple-silicon:Apple M5:ram-32gb`, both metallib `72a2a2d7…`, kernel
+  `macprovider_paged_kv_gather_v1`, `max_served_slots` 2 (the tool's default
+  for the 32 GB tier), rollout `canary`, `cached_turns_accepted` false. The M5
+  entry's hardware class, metallib and weights come from
+  `identity-1.8.301-m5-32gb.json`, read on a 32 GB M5 serving the same
+  artifact (`75509c7f…`; tokenizer, chat template, MTP manifest and
+  quantization manifest equal the Studio's). Its CB evidence is the Studio
+  run: no CB run on a 32 GB Mac was made, and the on-device self-check
+  decides there.
 - **Native-MTP tuple:** `inkling2_dspark_v1`, `apple-m3-ultra`, 256 GB,
   `qualified_slots` 1, `max_native_active_rows` 1, `max_prompt_tokens` 32768,
   greedy profile, decode-path digest `c0679667…`, metallib `72a2a2d7…`.

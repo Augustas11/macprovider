@@ -58,5 +58,6 @@
     "performance_evidence_sha256": "2a604b7c150438d3bd3f8fd3026666dc5cff5935514794a4b170f3d139a58474",
     "fit_evidence_sha256": "b6da5c0c4089c54bb23ce1c809d2d330a13b8d632cf0828162baa8199802a6d7",
     "security_negative_evidence_sha256": "12a93076df2a3f0501394061a423f9e7960f5844df63ed9b5c46dbb0d7d59641"
-  }
+  },
+  "cb_hardware_class": "apple-silicon:Apple M5:ram-32gb"
 }

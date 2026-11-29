@@ -175,6 +175,31 @@
       "requires_moe": true,
       "rollout": "canary",
       "tokenizer_sha256": "d05be9ec4e1dd6d9d45f6211a9e1b0c92e438457474504328a871b807031d6a0"
+    },
+    {
+      "cache_class": "mixed",
+      "cached_turns_accepted": false,
+      "chat_template_sha256": "8bb15974dca4d92e6ebd91be06c5b0442021bada2bcb706cc06c47021ee88346",
+      "hardware_class": "apple-silicon:Apple M5:ram-32gb",
+      "kernel_identifier": "macprovider_paged_kv_gather_v1",
+      "kv_dtype": "fp16",
+      "max_served_slots": 2,
+      "metallib_sha256": "72a2a2d7b761a46ebb8cdab1a87fd29cd2447babe890f1b9d9019efeb8d7cd0f",
+      "model_id": "thinkingmachines/inkling-2-mini",
+      "model_key": "thinkingmachines/inkling-2-mini",
+      "model_sha256": "75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34",
+      "provenance": {
+        "evidence_id": "inkling2-mtp-cb-2026-11-29",
+        "live_executable_cdhash": "16dc2d1bc968cbf6f4114cf14303577eb65987de",
+        "package_manifest_sha256": "c89c876ffe6fd3d86fc404818a49f365475100ea83e33bd4ee7366f82d93cf02",
+        "provider_cli_version": "1.8.301",
+        "source": "operator_review",
+        "status": "qualified",
+        "studio_campaign_sha256": "d89171b80f0a1c3134ff9959620f2dfb9b24dd8b8f51c510b98d825930359797"
+      },
+      "requires_moe": true,
+      "rollout": "canary",
+      "tokenizer_sha256": "d05be9ec4e1dd6d9d45f6211a9e1b0c92e438457474504328a871b807031d6a0"
     }
   ],
   "schema_version": "macprovider.continuous-batching-policy-source.v1"
