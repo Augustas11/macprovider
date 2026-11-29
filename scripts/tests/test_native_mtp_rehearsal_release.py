@@ -201,8 +201,9 @@ class InklingRehearsalReleaseTests(unittest.TestCase):
                     "fit_evidence_sha256",
                 )
             }
+            facts = {**self._sample_facts(), "cb_ac26_evidence_id": "inkling2-ac26-sample"}
             summary = rehearsal.build_inkling_production_inputs(
-                self._sample_facts(),
+                facts,
                 out_dir,
                 now,
                 identity=self._sample_identity(),
@@ -228,12 +229,28 @@ class InklingRehearsalReleaseTests(unittest.TestCase):
             self.assertIn(rehearsal.INKLING_MODEL_KEY, [e["model_id"] for e in bank["entries"]])
 
             cb_src = json.loads((out_dir / "continuous-batching-policy-source.json").read_text("utf-8"))
-            inkling_cb_entries = [e for e in cb_src["entries"] if e["model_key"] == rehearsal.INKLING_MODEL_KEY]
+            inkling_cb_entries = [
+                e for e in cb_src["entries"]
+                if e["model_key"] == rehearsal.INKLING_MODEL_KEY and e["hardware_class"] == "apple-silicon:Apple M5:ram-32gb"
+            ]
             self.assertEqual(len(inkling_cb_entries), 1)
             self.assertEqual(inkling_cb_entries[0]["hardware_class"], "apple-silicon:Apple M5:ram-32gb")
             self.assertEqual(inkling_cb_entries[0]["kernel_identifier"], "macprovider_paged_kv_gather_v1")
             self.assertEqual(inkling_cb_entries[0]["max_served_slots"], 2)
+            self.assertIs(inkling_cb_entries[0]["cached_turns_accepted"], True)
+            self.assertEqual(inkling_cb_entries[0]["backend_family"], rehearsal.INKLING_BACKEND_FAMILY)
+            self.assertEqual(inkling_cb_entries[0]["provenance"]["evidence_id"], "inkling2-ac26-sample")
             self.assertEqual(summary["cb_policy_entry"]["max_served_slots"], 2)
+
+    def test_inkling_production_inputs_refuse_cached_turns_without_ac26_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit):
+                rehearsal.build_inkling_production_inputs(
+                    self._sample_facts(),
+                    Path(tmp) / "prod-inputs",
+                    datetime(2026, 11, 28, 8, 0, 0, tzinfo=timezone.utc),
+                    identity=self._sample_identity(),
+                )
 
 
 if __name__ == "__main__":

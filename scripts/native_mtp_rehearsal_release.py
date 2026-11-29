@@ -70,6 +70,8 @@ INKLING_TARGET = (
 INKLING_DEFAULT_PROMPT_TOKEN_IDS = [791, 6864, 315, 9822, 374, 220]
 INKLING_CB_DEFAULT_MAX_SERVED_SLOTS = 2
 INKLING_CB_DEFAULT_KERNEL_IDENTIFIER = "macprovider_paged_kv_gather_v1"
+# The artifact's config.json model_type, which a cached-turns grant names.
+INKLING_BACKEND_FAMILY = "inkling2_loop"
 TOKENIZER_SHA256 = "87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4"
 MTP_MANIFEST_SHA256 = "7b38a336fa246a285ee23cc990351989bf2ee6c040506a2b793ee24e463f35a7"
 FACT_KEYS = {
@@ -760,8 +762,21 @@ def inkling_cb_policy_entry(
     evidence_id: str = "inkling2-native-mtp-cb-rehearsal-test-key",
     rollout: str = "canary",
     max_served_slots: int | None = None,
+    cached_turns: bool = False,
 ) -> dict:
+    """`cached_turns`: the signed entry grants cached turns, citing the AC-26
+    proof named by `facts["cb_ac26_evidence_id"]` (the operator rule: a CB
+    entry never ships with cached turns false). The on-device AC-26 leg (a)
+    still decides on each Mac."""
     artifact_hash = _resolve_inkling_artifact_hash(facts, identity)
+    if cached_turns:
+        ac26 = facts.get("cb_ac26_evidence_id")
+        if not isinstance(ac26, str) or not catalog_release.CB_AC26_EVIDENCE_ID.search(ac26):
+            raise SystemExit(
+                "inkling production CB entry grants cached turns: facts need cb_ac26_evidence_id naming the "
+                "AC-26 proof (an 'ac26' token; docs/runbooks/continuous-batching-enable-gate.md)"
+            )
+        evidence_id = ac26
     cb_tok = facts.get("cb_tokenizer_sha256") or identity.get("cb_tokenizer_sha256") or facts.get("tokenizer_sha256")
     chat_tmpl = facts.get("chat_template_sha256") or identity.get("chat_template_sha256")
     if not isinstance(cb_tok, str) or len(cb_tok) != 64:
@@ -792,7 +807,7 @@ def inkling_cb_policy_entry(
             f"got {resolved_slots!r}"
         )
     resolved_rollout = str(facts.get("cb_rollout") or rollout)
-    return {
+    entry = {
         "model_key": INKLING_MODEL_KEY,
         "model_id": INKLING_MODEL_KEY,
         "model_sha256": artifact_hash,
@@ -806,7 +821,7 @@ def inkling_cb_policy_entry(
         "kernel_identifier": kernel_id,
         "max_served_slots": resolved_slots,
         "rollout": resolved_rollout,
-        "cached_turns_accepted": False,
+        "cached_turns_accepted": cached_turns,
         "provenance": {
             "source": "operator_review",
             "status": "qualified",
@@ -817,6 +832,9 @@ def inkling_cb_policy_entry(
             "live_executable_cdhash": str(facts["live_executable_cdhash"]),
         },
     }
+    if cached_turns:
+        entry["backend_family"] = INKLING_BACKEND_FAMILY
+    return entry
 
 
 def resolve_inkling_identity(
@@ -1114,6 +1132,7 @@ def build_inkling_production_inputs(
         evidence_id=str(facts.get("cb_evidence_id") or "inkling2-native-mtp-cb-production"),
         rollout=cb_rollout,
         max_served_slots=cb_max_served_slots,
+        cached_turns=True,
     )
     kept_cb = [
         e for e in existing_cb.get("entries", [])
