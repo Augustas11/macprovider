@@ -49,7 +49,8 @@ func withGLMOutputOverride(cfg *config.Config) {
 // SPEC-006 §5.4: a 65536-token request on a model with a 131072 override is
 // admitted on every buyer entrypoint, with the quota reservation, forwarded
 // output budget and stream ceiling sized for 65536; above the override, and
-// on a model without one, the gateway-wide cap still refuses it.
+// on a model without one, max_tokens is clamped to the limit that applies
+// (v0.9.83). Only a negative value is refused.
 func TestPerModelOutputLimitAdmitsAboveGatewayCap(t *testing.T) {
 	var mu sync.Mutex
 	var forwarded string
@@ -212,5 +213,34 @@ func TestModelsAdvertisesMaxOutputTokens(t *testing.T) {
 	}
 	if got["zai-org/glm-5.3-flash"] != 131072 || got["llama"] != 32768 {
 		t.Fatalf("max_output_tokens=%v want GLM 131072, llama 32768", got)
+	}
+}
+
+// SPEC-006 v0.9.83 (#2530 5.3): a demo caller's max_tokens above the demo cap
+// is clamped to that cap, never raised past it.
+func TestDemoMaxTokensAboveDemoCapIsClamped(t *testing.T) {
+	var mu sync.Mutex
+	var forwarded string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		forwarded = r.Header.Get(effectiveMaxOutputTokensHeader)
+		mu.Unlock()
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"id":"chatcmpl_demo_clamp","object":"chat.completion","usage":{"prompt_tokens":4,"completion_tokens":4,"total_tokens":8},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`), nil
+	})}
+	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+		cfg.Quotas.DemoDailyTokensPerIP = 100000
+		cfg.Limits.DemoMaxTokensPerRequest = 10
+	}, WithHTTPClient(client))
+	demo := issueDemoToken(t, h, "1.2.3.4")
+	resp := postChat(t, h, "", `{"model":"llama","max_tokens":5000,"messages":[{"role":"user","content":"hi"}]}`,
+		distinctRequestID(map[string]string{"X-Demo-Token": demo, "X-Real-IP": "1.2.3.4"}))
+	if resp.Code != http.StatusOK {
+		t.Fatalf("demo status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if forwarded != "10" {
+		t.Fatalf("demo forwarded output budget=%q want the demo cap 10", forwarded)
 	}
 }

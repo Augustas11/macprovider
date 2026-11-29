@@ -403,7 +403,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	demand.setRequest(chat, poolID, engineClass, maxTokens)
 	if maxTokens < 0 {
 		demand.markGatewayFailure(http.StatusBadRequest, "max_tokens_exceeded")
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens_exceeded", "max_tokens exceeds configured limit")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens_exceeded", "max_tokens must be non-negative")
 		return
 	}
 	structuredStreaming := chat.Stream && chat.hasStructuredOutput()
