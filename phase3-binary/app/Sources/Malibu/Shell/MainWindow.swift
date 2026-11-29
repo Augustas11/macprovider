@@ -118,6 +118,14 @@ enum ShellSidebarPresentation {
         id.split(separator: "/").last.map(String.init) ?? id
     }
 
+    /// Shown only while a buyer request runs on this Mac (#2535).
+    static func footerLive(_ snapshot: AgentSnapshot, activity: EarnLiveActivity) -> String? {
+        guard case .serving(let count) = EarnLivePresentation.phase(snapshot, activity: activity) else { return nil }
+        return count == 1
+            ? String(localized: "Serving a request", comment: "Sidebar footer live request")
+            : String(localized: "Serving \(count) requests", comment: "Sidebar footer live requests")
+    }
+
     static func footerHealth(_ snapshot: AgentSnapshot) -> String? {
         var parts: [String] = []
         if let slots = snapshot.advertisedMaxConcurrency {
@@ -207,6 +215,8 @@ struct MainShellView: View {
             )
             await modelStore.startBackgroundCheckIfEligible(thermalState: agent.snapshot.thermalState)
         }
+        // #2535: follow requests about once a second while this window is open.
+        .task { await agent.runLiveActivityPolling() }
     }
 
     private var sidebar: some View {
@@ -254,6 +264,14 @@ struct MainShellView: View {
                     Text(health)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                }
+                if let live = ShellSidebarPresentation.footerLive(agent.snapshot, activity: agent.liveActivity) {
+                    HStack(spacing: 5) {
+                        LivePulseDot(active: true)
+                        Text(live)
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .accessibilityIdentifier("malibu.sidebar.footer.live")
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
