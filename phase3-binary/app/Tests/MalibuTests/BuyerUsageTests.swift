@@ -70,11 +70,15 @@ final class BuyerUsageTests: XCTestCase {
                                      cachedPromptTokens: 0, completionTokens: 0, result: result,
                                      failureReason: reason, totalLatencyMs: 0)
         }
-        XCTAssertEqual(BuyerUsagePresentation.outcome(request("failure", "quota_exhausted")).text, "Refused: daily token quota used up")
+        XCTAssertEqual(BuyerUsagePresentation.outcome(request("failure", "quota_exhausted")).text, "Refused: daily token quota or stake allowance used up")
         XCTAssertEqual(BuyerUsagePresentation.outcome(request("failure", "tenant_concurrency_limited")).text, "Refused: request limit reached (at once or per second)")
-        XCTAssertEqual(BuyerUsagePresentation.outcome(request("failure", "all_providers_busy")).text, "No Mac could take it: none serving this model, or all busy")
-        XCTAssertEqual(BuyerUsagePresentation.outcome(request("failure", "unsupported_context")).text, "Prompt longer than this model's context")
+        XCTAssertEqual(BuyerUsagePresentation.outcome(request("failure", "all_providers_busy")).text, "No Mac could take it: none serving this model, all busy, or refused by the network")
+        XCTAssertEqual(BuyerUsagePresentation.outcome(request("failure", "unsupported_context")).text, "Too long for this model: the prompt or the output asked for")
         XCTAssertEqual(BuyerUsagePresentation.outcome(request("timeout", "")).text, "Timed out")
+        XCTAssertEqual(BuyerUsagePresentation.outcome(request("failure", "unsupported_tools")).text,
+                       "This model does not support the tools or structured output sent")
+        XCTAssertEqual(BuyerUsagePresentation.outcome(request("failure", "upstream_provider_failure")).text,
+                       "The network failed to serve it (coordinator or serving Mac)")
         XCTAssertFalse(BuyerUsagePresentation.outcome(request("cancellation", "buyer_cancelled")).isFailure)
         XCTAssertEqual(BuyerUsagePresentation.outcome(request("failure", "something_new")).text, "Failed")
 
@@ -96,6 +100,7 @@ final class BuyerUsageTests: XCTestCase {
                                              failureReason: "", totalLatencyMs: 0)
         XCTAssertEqual(BuyerUsagePresentation.requestLine(unknown), "Unrecognised model · 1 in · 1 out")
         XCTAssertNil(BuyerUsagePresentation.staleWindowLine(shown: .today, picked: .today))
+        XCTAssertNil(BuyerUsagePresentation.staleWindowLine(shown: nil, picked: .sevenDays), "an older gateway echoes no window")
         XCTAssertEqual(BuyerUsagePresentation.staleWindowLine(shown: .today, picked: .thirtyDays),
                        "Showing today: 30 days could not be read yet.")
     }
@@ -234,5 +239,9 @@ final class BuyerUsageTests: XCTestCase {
         for _ in 0..<5 { store.scheduleRequestRefresh(delayNanoseconds: 50_000_000) }
         try await Task.sleep(nanoseconds: 400_000_000)
         XCTAssertEqual(reads, 1)
+        // The next request soon after waits out the minimum gap.
+        store.scheduleRequestRefresh(delayNanoseconds: 50_000_000)
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(reads, 1, "request reads keep a \(Int(BuyerUsageStore.requestRefreshMinimumGap)) s gap")
     }
 }

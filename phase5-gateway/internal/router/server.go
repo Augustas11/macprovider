@@ -1887,6 +1887,7 @@ var gatewayRetryableByCode = map[string]bool{
 	"wallet_session_rate_limited":       true,
 	"wallet_session_storage_conflict":   true,
 	"relay_blind_metadata_rate_limited": true,
+	"usage_rate_limited":                true,
 	"relay_blind_key_expired":           true,
 	"relay_blind_decrypt_failed":        true,
 	"relay_blind_provider_unsupported":  true,

@@ -2721,15 +2721,21 @@ from the caller's own demand rows. `recent_requests` lists the caller's newest
 `model`, `stream`, `prompt_tokens`, `cached_prompt_tokens`,
 `completion_tokens`, `result` (`success`, `failure`, `cancellation`,
 `timeout`), `failure_reason` and `total_latency_ms`. `failure_reason` is the
-coarse §R028 demand vocabulary, empty on success; it groups related causes
-(`all_providers_busy` covers both "no Mac serving the model" and "every Mac
-busy"; `tenant_concurrency_limited` covers the concurrency and request-rate
-limits). Neither list carries prompt or output text, a request id, a provider,
+coarse §R028 demand vocabulary, empty on success; each value groups related
+causes: `all_providers_busy` covers no Mac serving the model, every Mac busy
+and any other unclassified 429 or 503; `tenant_concurrency_limited` covers the
+concurrency and request-rate limits; `quota_exhausted` covers the daily token
+quota and a spent stake allowance with overage off (SPEC-050-R007);
+`unsupported_context` covers a prompt or requested output past the model's
+limits; `unsupported_tools` covers tools and structured output;
+`upstream_provider_failure` covers coordinator and serving-Mac failures. Neither list carries prompt or output text, a request id, a provider,
 pool or routing label, or another account's rows. Relay-blind and
 privacy-class requests write no demand row and are absent. `models` and
 `recent_requests` are best-effort telemetry: a slow or failed read returns
 them empty with the quota intact, and they need not sum to the quota. Reads
-are capped at 30 a minute per account (429 `usage_rate_limited`).
+are capped per account at a burst of 30 refilling at 30 a minute (429
+`usage_rate_limited`, retryable, with `Retry-After`). A wholesale account's
+`daily_tokens_limit` is the sentinel 4611686018427387904 (2^62): no daily cap.
 
 The endpoint MUST provide enough data for the `/account` page to show usage, remaining quota, key status, and rating widget state.
 

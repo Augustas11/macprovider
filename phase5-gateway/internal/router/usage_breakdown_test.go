@@ -87,8 +87,13 @@ func TestUsageReportsLimitsModelsAndRecentRequestsForTheCallerOnly(t *testing.T)
 			t.Fatalf("recent request leaks %q: %+v", field, first)
 		}
 	}
-	if len(body.Keys) != 1 || body.Keys[0]["status"] != "active" || !strings.HasPrefix(key, body.Keys[0]["prefix"].(string)) ||
-		body.Keys[0]["key_id"] == "" || body.Keys[0]["created_at"] == "" {
+	if len(body.Keys) != 1 {
+		t.Fatalf("keys = %+v, want the one key", body.Keys)
+	}
+	prefix, _ := body.Keys[0]["prefix"].(string)
+	keyID, _ := body.Keys[0]["key_id"].(string)
+	createdAt, _ := body.Keys[0]["created_at"].(string)
+	if body.Keys[0]["status"] != "active" || prefix == "" || !strings.HasPrefix(key, prefix) || keyID == "" || createdAt == "" {
 		t.Fatalf("keys = %+v, want the one active key in the §5.5 shape", body.Keys)
 	}
 	if _, ok := body.Keys[0]["KeyHashPrefix"]; ok {
@@ -165,4 +170,15 @@ func TestUsageReadsAreRateLimitedPerAccount(t *testing.T) {
 	resp := assertStatus(t, h, http.MethodGet, "/v1/usage", key, "", "1.2.3.4", http.StatusTooManyRequests)
 	assertErrorCode(t, resp.Body.String(), "usage_rate_limited")
 	assertStatus(t, h, http.MethodGet, "/v1/usage", other, "", "1.2.3.4", http.StatusOK)
+}
+
+// The coordinator's spent-allowance refusal is the buyer's own limit, not a
+// capacity shortage, in the demand row /v1/usage shows.
+func TestAllowanceExhaustedIsABuyerLimitInDemandRows(t *testing.T) {
+	if got := normalizeDemandFailureReason(http.StatusTooManyRequests, "allowance_exhausted"); got != "quota_exhausted" {
+		t.Fatalf("allowance_exhausted -> %q, want quota_exhausted", got)
+	}
+	if got := normalizeProviderFailureReason(http.StatusTooManyRequests, "allowance_exhausted"); got != "quota_exhausted" {
+		t.Fatalf("provider path allowance_exhausted -> %q, want quota_exhausted", got)
+	}
 }

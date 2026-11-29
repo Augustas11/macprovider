@@ -67,7 +67,9 @@ struct BuyerUsage: Equatable {
         let totalLatencyMs: Int64
     }
 
-    let window: BuyerUsageWindow
+    /// The window the gateway says it read; nil from a gateway that does not
+    /// echo it, and then taken as the window asked for.
+    var window: BuyerUsageWindow?
     let windowStart: Date?
     /// True for a wholesale (D1a) account; false for donation and for a
     /// gateway that does not send `billing_class`.
@@ -123,7 +125,7 @@ struct BuyerUsage: Equatable {
             )
         }
         return BuyerUsage(
-            window: (root["window"] as? String).flatMap(BuyerUsageWindow.init(rawValue:)) ?? .today,
+            window: (root["window"] as? String).flatMap(BuyerUsageWindow.init(rawValue:)),
             windowStart: date(root["window_start"]),
             isWholesale: root["billing_class"] as? String == "wholesale_postpaid",
             quota: Quota(
@@ -233,8 +235,9 @@ enum BuyerUsagePresentation {
 
     /// Said when the per-model rows on screen are from another window than
     /// the one picked, because the new read failed.
-    static func staleWindowLine(shown: BuyerUsageWindow, picked: BuyerUsageWindow) -> String? {
-        shown == picked ? nil : "Showing \(shown.title.lowercased()): \(picked.title.lowercased()) could not be read yet."
+    static func staleWindowLine(shown: BuyerUsageWindow?, picked: BuyerUsageWindow) -> String? {
+        guard let shown, shown != picked else { return nil }
+        return "Showing \(shown.title.lowercased()): \(picked.title.lowercased()) could not be read yet."
     }
     static let retentionNote = "Per-model usage and recent requests cover the last 14 days. Private (relay-blind) requests are not listed."
 
@@ -351,14 +354,14 @@ enum BuyerUsagePresentation {
         switch request.failureReason {
         // The gateway's reasons are coarse (SPEC-006 §5.5): each line names
         // every cause its reason covers.
-        case "quota_exhausted": return ("Refused: daily token quota used up", true)
+        case "quota_exhausted": return ("Refused: daily token quota or stake allowance used up", true)
         case "tenant_concurrency_limited": return ("Refused: request limit reached (at once or per second)", true)
         case "no_provider": return ("Model not found on the network", true)
-        case "all_providers_busy": return ("No Mac could take it: none serving this model, or all busy", true)
-        case "unsupported_context": return ("Prompt longer than this model's context", true)
-        case "unsupported_tools": return ("This model does not support the tools sent", true)
+        case "all_providers_busy": return ("No Mac could take it: none serving this model, all busy, or refused by the network", true)
+        case "unsupported_context": return ("Too long for this model: the prompt or the output asked for", true)
+        case "unsupported_tools": return ("This model does not support the tools or structured output sent", true)
         case "buyer_cancelled": return ("Cancelled", false)
-        case "upstream_provider_failure": return ("The serving Mac failed", true)
+        case "upstream_provider_failure": return ("The network failed to serve it (coordinator or serving Mac)", true)
         case "gateway_rejection", "trust_routing_rejection": return ("Refused by the gateway", true)
         default: return ("Failed", true)
         }
@@ -427,6 +430,10 @@ final class BuyerUsageStore: ObservableObject {
     private var refreshAgain = false
     private var requestFinishedObserver: NSObjectProtocol?
     private var pendingRequestRefresh: Task<Void, Never>?
+    private var lastRequestRefreshAt: Date?
+    /// Request-triggered reads keep at least this gap, so a tool loop stays
+    /// well inside the gateway's 30 reads a minute.
+    static let requestRefreshMinimumGap: TimeInterval = 10
 
     init(
         hasKey: @escaping () -> Bool = { ConnectedBuyerKeychain.exists() },
@@ -487,12 +494,18 @@ final class BuyerUsageStore: ObservableObject {
 
     /// One read a second after the last of a burst of Agents requests: a
     /// tool loop finishing every few hundred ms reads once, not per step.
-    func scheduleRequestRefresh(delayNanoseconds: UInt64 = 1_000_000_000) {
+    func scheduleRequestRefresh(delayNanoseconds: UInt64 = 1_000_000_000, now: Date = Date()) {
         pendingRequestRefresh?.cancel()
+        var delay = delayNanoseconds
+        if let last = lastRequestRefreshAt {
+            let wait = Self.requestRefreshMinimumGap - now.timeIntervalSince(last)
+            if wait > 0 { delay = max(delay, UInt64(wait * 1_000_000_000)) }
+        }
         pendingRequestRefresh = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: delayNanoseconds)
-            guard !Task.isCancelled else { return }
-            await self?.refresh()
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.lastRequestRefreshAt = Date()
+            await self.refresh()
         }
     }
 
@@ -506,8 +519,9 @@ final class BuyerUsageStore: ObservableObject {
         if usage?.window != window { phase = .loading }
         let requested = window
         do {
-            let fetched = try await fetchUsage(key, requested)
+            var fetched = try await fetchUsage(key, requested)
             guard requested == window else { return }
+            if fetched.window == nil { fetched.window = requested }
             usage = fetched
             lastUpdated = Date()
             phase = .loaded
@@ -516,7 +530,8 @@ final class BuyerUsageStore: ObservableObject {
             return
         }
         // The allowance and model caps are extras: their failure keeps usage.
-        allowance = try? await fetchAllowance(key)
+        // A failed allowance read keeps the last good one.
+        if let fetchedAllowance = try? await fetchAllowance(key) { allowance = fetchedAllowance }
         if modelCaps.isEmpty, let models = try? await fetchModels(key) {
             modelCaps = Dictionary(models.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         }

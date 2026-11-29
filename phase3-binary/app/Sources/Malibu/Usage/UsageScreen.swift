@@ -167,7 +167,8 @@ struct UsageScreen: View {
             .labelsHidden()
             .frame(maxWidth: 260)
             .accessibilityIdentifier("malibu.usage.window")
-            if let stale = BuyerUsagePresentation.staleWindowLine(shown: usage.window, picked: store.window) {
+            if case .failed = store.phase,
+               let stale = BuyerUsagePresentation.staleWindowLine(shown: usage.window, picked: store.window) {
                 Text(stale)
                     .font(.caption)
                     .foregroundStyle(.secondary)
