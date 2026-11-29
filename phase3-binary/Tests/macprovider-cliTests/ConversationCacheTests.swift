@@ -671,7 +671,9 @@ final class ConversationCacheTests: XCTestCase {
                 simple.state = kv(35_000)
                 return simple
             }
-            let snapshot = ConversationCacheLayers(layers)
+            // Serial sliding-window rows publish a prompt snapshot (as
+            // ModelRuntime does); a plain ring entry is never reused.
+            let snapshot = ConversationCacheLayers(layers, promptSnapshot: true)
             let entryBytes = ConversationCacheMemoryBudget.tensorBytes(snapshot) + tokens.count * 4
             XCTAssertEqual(entryBytes, 8 * 35_000 * 4_096 + 40 * 1_024 * 4_096 + 140_000)
             XCTAssertGreaterThan(entryBytes, physical / 32, "the old 1 GiB cap evicted this turn")
