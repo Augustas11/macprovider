@@ -265,15 +265,18 @@ enum ContinuousBatchingPolicy {
     }
 
     /// Configuration-only validation used before the model and engine are
-    /// loaded. This release has no production scheduler backend, so strict mode
-    /// fails before provider readiness instead of accepting a configuration
-    /// whose every fresh request would fail at runtime.
+    /// loaded. Validates configuration-level incompatibilities (draft model
+    /// mutual exclusion, unsupported kv_bits) before loading weights; when
+    /// `schedulerBackendAvailable` is true (the production runtime bridge is
+    /// installed), local runtime and descriptor capability is verified after
+    /// the model loads instead of rejecting strict `on` pre-model.
     static func configurationCapability(
         mode: ContinuousBatchingMode,
         maxBatch: Int,
         queueLimit configuredQueueLimit: Int?,
         kvBits: Int?,
-        draftConfigured: Bool
+        draftConfigured: Bool,
+        schedulerBackendAvailable: Bool = true
     ) -> ContinuousBatchingCapability {
         makeCapability(
             mode: mode,
@@ -283,6 +286,7 @@ enum ContinuousBatchingPolicy {
             draftConfigured: draftConfigured,
             descriptor: nil,
             tuple: nil,
+            schedulerBackendAvailable: schedulerBackendAvailable,
             checkLocalCapability: false,
             pagedKVDecision: .disabled,
             // Inert on this path: `pagedKVDecision: .disabled` means the

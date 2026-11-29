@@ -1059,7 +1059,19 @@ final class ServingKnobsConfigTests: XCTestCase {
         var config = AppConfig.defaults()
         config.continuousBatching = .on
         config.maxConcurrencyOverride = 2
-        XCTAssertThrowsError(try ServeCommand.runContinuousBatchingPreflight(config))
+        XCTAssertThrowsError(try ServeCommand.runContinuousBatchingPreflight(config, schedulerBackendAvailable: false))
+        // With the production scheduler bridge installed, valid strict `on`
+        // proceeds to model load and post-load descriptor/scheduler validation,
+        // while config-level incompatibilities still fail before model load.
+        XCTAssertNoThrow(try ServeCommand.runContinuousBatchingPreflight(config))
+
+        var quantized = config
+        quantized.kvBitsOverride = 4
+        XCTAssertThrowsError(try ServeCommand.runContinuousBatchingPreflight(quantized))
+
+        var drafted = config
+        drafted.draftModel = "mlx-community/draft-model"
+        XCTAssertThrowsError(try ServeCommand.runContinuousBatchingPreflight(drafted))
     }
 
     // Lock the fail-closed strict-mode error contract (status + code), not just
@@ -2402,6 +2414,44 @@ final class ServingKnobsConfigTests: XCTestCase {
         ]))
         XCTAssertEqual(revoked.unsupportedReason, .tupleAcceptanceCoverageUnavailable)
         XCTAssertTrue(revoked.shouldUseSerialPath)
+    }
+
+    /// A withheld row count matches the running build, not the catalog key.
+    /// A stale revocation of another Metal library must not force one row.
+    func testRevocationWithholdsOnlyTheRunningBuild() {
+        let sha = String(repeating: "a", count: 64)
+        let metallib = String(repeating: "b", count: 64)
+        let other = String(repeating: "c", count: 64)
+        let selection = ContinuousBatchingPolicySelection(
+            releaseID: "r",
+            policyVersion: "v",
+            generatedAt: .distantPast,
+            expiresAt: .distantFuture,
+            candidateCatalogSHA256: "",
+            signerKeyID: "k",
+            source: "test",
+            entries: [],
+            revocations: [
+                ContinuousBatchingRevocation(
+                    modelKey: "thinkingmachines/inkling-2-mini",
+                    modelSHA256: sha,
+                    metallibSHA256: metallib,
+                    kernelIdentifier: PagedKVGatherKernel.registeredKernelName
+                ),
+            ]
+        )
+        XCTAssertTrue(selection.revokesRunningBuild(
+            modelSHA256: sha, modelFamily: "inkling2", metallibSHA256: metallib
+        ))
+        XCTAssertFalse(selection.revokesRunningBuild(
+            modelSHA256: sha, modelFamily: "inkling2", metallibSHA256: other
+        ))
+        XCTAssertFalse(selection.revokesRunningBuild(
+            modelSHA256: nil, modelFamily: "inkling2", metallibSHA256: metallib
+        ))
+        XCTAssertFalse(selection.revokesRunningBuild(
+            modelSHA256: sha, modelFamily: "deepseek_v4", metallibSHA256: metallib
+        ))
     }
 
     func testStrictOnFailsClosedOnUncoveredTuple() {

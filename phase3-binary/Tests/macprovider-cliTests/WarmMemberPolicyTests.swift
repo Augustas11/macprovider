@@ -373,6 +373,52 @@ final class WarmMemberPolicyTests: XCTestCase {
         XCTAssertEqual(calls.all.count, 1)
     }
 
+    func testASwapTargetsNativeMTPIsResolvedForItsOwnSignedRowNotTheStartupModels() async throws {
+        // The #2531 swap e2e: a Llama boot whose startup admission resolved no
+        // sidecar swapped to Inkling and rejected native MTP with
+        // sidecar_missing, so no self-check ran. The target resolves its own.
+        let inkling = ModelRuntimeTargetAuthority(
+            modelArgument: "/verified/inkling", artifactSHA256: String(repeating: "c", count: 64), catalogRevision: "r3")
+        let trust = ServeCommand.CatalogRuntimeTrust(
+            state: "trusted", releaseID: "rel-9", digest: String(repeating: "e", count: 64), signerKeyID: "k", source: "lab")
+        var config = AppConfig.defaults(configPath: "/tmp/macprovider-test.yaml")
+        config.nativeMTPMode = .auto
+        let calls = OrderLog()
+        let resolve: (ServeCommand.CatalogRuntimeTrust, String, String, String) async -> ServeCommand.NativeMTPResolvedAdmission? = { trust, key, path, sha in
+            calls.append("\(trust.releaseID)|\(key)|\(path)|\(sha)")
+            return nil
+        }
+        let none = await ServeCommand.switchTargetNativeMTPAdmission(
+            modelID: "thinkingmachines/inkling-2-mini", authorities: ["thinkingmachines/inkling-2-mini": inkling],
+            catalogKeys: ["thinkingmachines/inkling-2-mini": "thinkingmachines/inkling-2-mini"],
+            config: config, catalogTrust: trust, resolve: resolve)
+        XCTAssertNil(none, "no signed admission resolved: none is claimed")
+        XCTAssertEqual(calls.all, ["rel-9|thinkingmachines/inkling-2-mini|/verified/inkling|\(inkling.artifactSHA256)"])
+        // An unverified target is never resolved.
+        let unbound = await ServeCommand.switchTargetNativeMTPAdmission(
+            modelID: "other/model", authorities: ["thinkingmachines/inkling-2-mini": inkling], catalogKeys: [:],
+            config: config, catalogTrust: trust, resolve: resolve)
+        XCTAssertNil(unbound)
+        XCTAssertEqual(calls.all.count, 1)
+
+        // The runtime loads a target with its own inputs when they resolve,
+        // and keeps the startup model's only when they do not.
+        let startup = NativeMTPSwapAdmission(sidecarPath: "/startup/native-mtp-admission.json", artifactRoot: "/store")
+        let own = NativeMTPSwapAdmission(sidecarPath: "/feed/inkling/native-mtp-admission.json", artifactRoot: "/store")
+        let resolver: @Sendable (String) async -> NativeMTPSwapAdmission? = { target in
+            target == "thinkingmachines/inkling-2-mini" ? own : nil
+        }
+        let swapped = await ModelRuntime.nativeMTPAdmissionInputs(
+            forTarget: "thinkingmachines/inkling-2-mini", resolver: resolver, startup: startup)
+        XCTAssertEqual(swapped, own)
+        let back = await ModelRuntime.nativeMTPAdmissionInputs(
+            forTarget: "meta-llama/llama-3.2-3b-instruct", resolver: resolver, startup: startup)
+        XCTAssertEqual(back, startup)
+        let unresolved = await ModelRuntime.nativeMTPAdmissionInputs(
+            forTarget: "thinkingmachines/inkling-2-mini", resolver: nil, startup: startup)
+        XCTAssertEqual(unresolved, startup)
+    }
+
     func testOnlyAMembersServePathAdmissionEventNamesItsModel() throws {
         let member = ModelRuntime.nativeMTPServePathRejectionLogLine(
             reasonCode: "target_directory_unavailable", artifactRole: "target", modelID: "model-b")

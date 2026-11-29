@@ -273,6 +273,76 @@ extension ModelRuntime {
         familyAdapter == "qwen3_5_mtp_v1" && nativeVisionProfile == nil
     }
 
+    nonisolated static func pagedKVAttachDecisionLabel(_ decision: PagedKVAttachDecision) -> String {
+        switch decision {
+        case .disabled:
+            return "disabled"
+        case .attached:
+            return "attached"
+        case .fallback(let reason):
+            return "fallback_\(reason.rawValue)"
+        case .rejected(let reason):
+            return "rejected_\(reason.rawValue)"
+        }
+    }
+
+    nonisolated static func tupleDescriptorMismatchDetail(
+        tuple: ContinuousBatchingRequestedTuple,
+        descriptor: PagedKVDescriptor
+    ) -> String {
+        var diffs: [String] = []
+        if descriptor.modelID != tuple.modelID {
+            diffs.append("model_id(\(tuple.modelID)!=\(descriptor.modelID))")
+        }
+        if descriptor.modelSHA256 != tuple.modelSHA256 {
+            diffs.append("model_sha256")
+        }
+        if descriptor.tokenizerSHA256 != tuple.tokenizerSHA256 {
+            diffs.append("tokenizer_sha256")
+        }
+        if descriptor.chatTemplateSHA256 != tuple.chatTemplateSHA256 {
+            diffs.append("chat_template_sha256")
+        }
+        if !descriptor.allowedCacheClasses.contains(tuple.cacheClass) {
+            diffs.append("cache_class(\(tuple.cacheClass) not_in \(descriptor.allowedCacheClasses.joined(separator: ",")))")
+        }
+        if descriptor.kvDType != tuple.kvDType {
+            diffs.append("kv_dtype(\(tuple.kvDType.rawValue)!=\(descriptor.kvDType.rawValue))")
+        }
+        if tuple.requiresMoE && !descriptor.supportsMoEDispatch {
+            diffs.append("moe_dispatch_unsupported")
+        }
+        if descriptor.hardwareClass != tuple.hardwareClass {
+            diffs.append("hardware_class")
+        }
+        if descriptor.metallibSHA256 != tuple.metallibSHA256 {
+            diffs.append("metallib_sha256")
+        }
+        if descriptor.kernelIdentifier != tuple.kernelIdentifier {
+            diffs.append("kernel_identifier")
+        }
+        if descriptor.parityLabel != tuple.parityLabel {
+            diffs.append("parity_label")
+        }
+        if descriptor.poolEpoch != tuple.poolEpoch || descriptor.poolEpoch <= 0 || tuple.poolEpoch <= 0 {
+            diffs.append("pool_epoch(\(tuple.poolEpoch)!=\(descriptor.poolEpoch))")
+        }
+        return diffs.isEmpty ? "invalid_empty_field" : diffs.joined(separator: ",")
+    }
+
+    nonisolated static func logContinuousBatchSchedulerUnavailable(
+        reason: String,
+        modelID: String?,
+        detail: String? = nil
+    ) {
+        var line = "event=continuous_batch_scheduler action=unavailable reason=\(reason) model=\(modelID ?? "nil")"
+        if let detail, !detail.isEmpty {
+            line += " \(detail)"
+        }
+        line += "\n"
+        try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+    }
+
     nonisolated static func makeContinuousBatchScheduler(
         decision: PagedKVAttachDecision,
         tuple: ContinuousBatchingRequestedTuple?,
@@ -292,7 +362,8 @@ extension ModelRuntime {
         prefillGrouping: ContinuousBatchPrefillGroupingRule,
         maxDecodeRowsPerForward: Int = Int.max,
         replayAuthority: any ContinuousBatchSchedulerReplayAuthority,
-        contiguousCacheBridge: PagedKVRuntimeContiguousCacheBridge? = nil
+        contiguousCacheBridge: PagedKVRuntimeContiguousCacheBridge? = nil,
+        reclaimIdleRetainedPagedKV: ContinuousBatchScheduler.IdleRetainedPagedKVReclaimer? = nil
     ) -> ContinuousBatchScheduler? {
         // SPEC-038 FR-CB9: a serial-only process runs no scheduler, so no
         // batched row, CB self-check or native-MTP round can start in it.
@@ -300,20 +371,51 @@ extension ModelRuntime {
             FileHandle.standardError.write(Data("event=small_m_route action=scheduler_refused detail=\"\(refusal)\"\n".utf8))
             return nil
         }
-        guard case .attached(let descriptor) = decision,
-              let tuple,
-              let backend,
-              let modelID,
-              let modelSHA256,
-              tuple.isAdmitted(by: descriptor)
-        else {
+        guard case .attached(let descriptor) = decision else {
+            Self.logContinuousBatchSchedulerUnavailable(
+                reason: "paged_kv_not_attached",
+                modelID: modelID,
+                detail: "decision=\(Self.pagedKVAttachDecisionLabel(decision))"
+            )
             return nil
         }
-        guard let allocator = try? PagedKVBlockAllocator(
-            blockSizeTokens: descriptor.blockSizeTokens,
-            maxPhysicalBlocks: descriptor.maxPhysicalBlocks,
-            contiguousCacheBridge: contiguousCacheBridge
-        ) else {
+        guard let tuple else {
+            Self.logContinuousBatchSchedulerUnavailable(reason: "requested_tuple_nil", modelID: modelID)
+            return nil
+        }
+        guard let backend else {
+            Self.logContinuousBatchSchedulerUnavailable(reason: "backend_nil", modelID: modelID)
+            return nil
+        }
+        guard let modelID else {
+            Self.logContinuousBatchSchedulerUnavailable(reason: "model_id_nil", modelID: nil)
+            return nil
+        }
+        guard let modelSHA256 else {
+            Self.logContinuousBatchSchedulerUnavailable(reason: "model_sha256_nil", modelID: modelID)
+            return nil
+        }
+        guard tuple.isAdmitted(by: descriptor) else {
+            Self.logContinuousBatchSchedulerUnavailable(
+                reason: "tuple_not_admitted_by_descriptor",
+                modelID: modelID,
+                detail: "mismatch=\(Self.tupleDescriptorMismatchDetail(tuple: tuple, descriptor: descriptor))"
+            )
+            return nil
+        }
+        let allocator: PagedKVBlockAllocator
+        do {
+            allocator = try PagedKVBlockAllocator(
+                blockSizeTokens: descriptor.blockSizeTokens,
+                maxPhysicalBlocks: descriptor.maxPhysicalBlocks,
+                contiguousCacheBridge: contiguousCacheBridge
+            )
+        } catch {
+            Self.logContinuousBatchSchedulerUnavailable(
+                reason: "block_allocator_init_failed",
+                modelID: modelID,
+                detail: "block_size=\(descriptor.blockSizeTokens) max_blocks=\(descriptor.maxPhysicalBlocks) error=\(String(describing: error))"
+            )
             return nil
         }
         if let event = ContinuousBatchingPolicy.queueLimitClampEvent(configured: queueLimit, maxActiveRows: maxBatch) {
@@ -355,7 +457,8 @@ extension ModelRuntime {
             allocator: allocator,
             backend: backend,
             replayAuthority: replayAuthority,
-            contiguousCacheBridge: contiguousCacheBridge
+            contiguousCacheBridge: contiguousCacheBridge,
+            reclaimIdleRetainedPagedKV: reclaimIdleRetainedPagedKV
         )
     }
 
@@ -382,11 +485,27 @@ extension ModelRuntime {
         nativeMTPStatusSink: NativeMTPStatusSink? = nil,
         replayAuthority: any ContinuousBatchSchedulerReplayAuthority,
         cachedTurns: Bool,
-        gpuTurnParticipant: GPUTurnParticipant? = nil
+        gpuTurnParticipant: GPUTurnParticipant? = nil,
+        reclaimIdleRetainedPagedKV: ContinuousBatchScheduler.IdleRetainedPagedKVReclaimer? = nil
     ) async -> ContinuousBatchScheduler? {
+        // SPEC-048 (0.1.130): serial-only native MTP tuples (e.g.
+        // `inkling2_dspark_v1`) run on the serial iterator when idle and never
+        // ride the continuous-batch scheduler. Do not gate scheduler creation
+        // on packed-round byte capacity or attach a non-packed drafter to the
+        // shared-forward backend.
+        let serialNativeMTPAdapter = Self.nativeMTPSerialAdmitted(
+            familyAdapter: nativeMTPAdmissionCapability?.familyAdapter
+        )
+        let schedulerNativeMTPDrafterContainer = serialNativeMTPAdapter ? nil : nativeMTPDrafterContainer
+        let schedulerNativeMTPFamilyAdapter = serialNativeMTPAdapter ? nil : nativeMTPAdmissionCapability?.familyAdapter
         let nativeMTPRoundByteCapacity: Int?
-        if nativeMTPDrafterContainer != nil {
+        if schedulerNativeMTPDrafterContainer != nil {
             guard let capacity = Self.nativeMTPRoundByteCapacity(from: nativeMTPAdmissionCapability) else {
+                Self.logContinuousBatchSchedulerUnavailable(
+                    reason: "native_mtp_round_byte_capacity_unavailable",
+                    modelID: modelID,
+                    detail: "family_adapter=\(nativeMTPAdmissionCapability?.familyAdapter ?? "nil") qualified_slots=\(nativeMTPAdmissionCapability?.qualifiedSlots ?? 0) max_depth=\(nativeMTPAdmissionCapability?.maxProposalDepth ?? 0)"
+                )
                 return nil
             }
             nativeMTPRoundByteCapacity = capacity
@@ -412,20 +531,31 @@ extension ModelRuntime {
                 nativeMTPStatusSink: nativeMTPStatusSink,
                 // Test backends run no MLX kernels.
                 prefillGrouping: .unconstrained,
-                replayAuthority: replayAuthority
+                replayAuthority: replayAuthority,
+                reclaimIdleRetainedPagedKV: reclaimIdleRetainedPagedKV
             )
         }
-        guard case .attached(let descriptor) = decision,
-              let container,
-              let cacheKinds = await pagedKVCacheKinds(container: container)
-        else {
+        guard case .attached(let descriptor) = decision else {
+            Self.logContinuousBatchSchedulerUnavailable(
+                reason: "paged_kv_not_attached",
+                modelID: modelID,
+                detail: "decision=\(Self.pagedKVAttachDecisionLabel(decision))"
+            )
+            return nil
+        }
+        guard let container else {
+            Self.logContinuousBatchSchedulerUnavailable(reason: "container_nil", modelID: modelID)
+            return nil
+        }
+        guard let cacheKinds = await pagedKVCacheKinds(container: container) else {
+            Self.logContinuousBatchSchedulerUnavailable(reason: "paged_kv_cache_kinds_unavailable", modelID: modelID)
             return nil
         }
         if cacheKinds.contains(where: \.isDeepseekV4Pool) {
             return makeContinuousBatchScheduler(
                 decision: decision, tuple: tuple,
                 backend: DeepseekV4ContinuousBatchBackend(
-                    container: container, nativeMTPDrafterContainer: nativeMTPDrafterContainer,
+                    container: container, nativeMTPDrafterContainer: schedulerNativeMTPDrafterContainer,
                     gpuTurnParticipant: gpuTurnParticipant
                 ),
                 maxBatch: maxBatch, queueLimit: queueLimit, queueWaitTimeoutMS: queueWaitTimeoutMS,
@@ -434,7 +564,8 @@ extension ModelRuntime {
                 prefillStepSize: 2048, maxDecodeLockstepWindow: ContinuousBatchSchedulerConfiguration.defaultDecodeLockstepWindow,
                 nativeMTPRoundByteCapacity: nativeMTPRoundByteCapacity, nativeMTPStatusSink: nativeMTPStatusSink,
                 prefillGrouping: .unconstrained, maxDecodeRowsPerForward: min(8, continuousBatchDecodeRowBound(cacheKinds: cacheKinds)),
-                replayAuthority: replayAuthority
+                replayAuthority: replayAuthority,
+                reclaimIdleRetainedPagedKV: reclaimIdleRetainedPagedKV
             )
         }
         // A hybrid (Qwen3.6) row retains its paged KV only when cached-turn
@@ -475,8 +606,8 @@ extension ModelRuntime {
                 // with this on and are coherent with it off. Applies to
                 // hybrid (Qwen3.6) and KV-only layouts alike.
                 compiledDecode: false,
-                drafterContainer: nativeMTPDrafterContainer,
-                nativeMTPFamilyAdapter: nativeMTPAdmissionCapability?.familyAdapter,
+                drafterContainer: schedulerNativeMTPDrafterContainer,
+                nativeMTPFamilyAdapter: schedulerNativeMTPFamilyAdapter,
                 gpuTurnParticipant: gpuTurnParticipant,
                 isHybridQwenMoE: promptChunkFamilyIsHybridQwenMoE(
                     modelCapabilities: modelCapabilities, cacheKinds: cacheKinds
@@ -497,7 +628,8 @@ extension ModelRuntime {
             prefillGrouping: prefillGrouping,
             maxDecodeRowsPerForward: continuousBatchDecodeRowBound(cacheKinds: cacheKinds),
             replayAuthority: replayAuthority,
-            contiguousCacheBridge: contiguousCacheBridge
+            contiguousCacheBridge: contiguousCacheBridge,
+            reclaimIdleRetainedPagedKV: reclaimIdleRetainedPagedKV
         )
     }
 
@@ -678,6 +810,15 @@ extension ModelRuntime {
                 code: ContinuousBatchingUnsupportedReason.stableRequestIDUnavailable.apiCode
             )
         }
+        // SPEC-048 (0.1.134): a serial native family has no packed drafter.
+        // Submitting it as native MTP fails the buyer request
+        // (`native_mtp_unsupported_recurrent_layout`). The idle request takes
+        // the serial iterator; anything that still reaches this mapping
+        // decodes ordinary. A non-serial family is unchanged.
+        let stripsSerialNativeMTP = nativeMTPAdmission?.effectivePath == .nativeMTP
+            && nativeMTPSerialAdmitted(familyAdapter: nativeMTPAdmission?.familyAdapter)
+        let schedulerAdmission = stripsSerialNativeMTP ? nil : nativeMTPAdmission
+        let schedulerSmallMRoute = stripsSerialNativeMTP ? nil : smallMRoute
         return ContinuousBatchSubmission(
             requestID: requestID,
             schedulerRequest: ContinuousBatchSchedulerRequest(
@@ -705,15 +846,15 @@ extension ModelRuntime {
                 promptResumeBoundaries: promptResumeBoundaries,
                 grammarConstraint: grammarConstraint,
                 serialToolStopObserver: serialToolStopObserver,
-                decodePath: nativeMTPAdmission?.effectivePath ?? .ordinary,
-                nativeMTPMaximumProposalDepth: nativeMTPAdmission?.initialProposalDepth ?? 0,
-                nativeMTPCompleteWindowBytesByDepth: nativeMTPAdmission?.completeWindowBytesByDepth ?? [],
-                nativeMTPFamilyAdapter: nativeMTPAdmission?.familyAdapter,
-                nativeMTPMaximumActiveRows: nativeMTPAdmission?.maximumNativeActiveRows ?? 0,
-                nativeMTPTupleFence: nativeMTPAdmission?.tupleFence,
-                nativeMTPAdaptationConfig: nativeMTPAdmission?.adaptationConfig,
+                decodePath: schedulerAdmission?.effectivePath ?? .ordinary,
+                nativeMTPMaximumProposalDepth: schedulerAdmission?.initialProposalDepth ?? 0,
+                nativeMTPCompleteWindowBytesByDepth: schedulerAdmission?.completeWindowBytesByDepth ?? [],
+                nativeMTPFamilyAdapter: schedulerAdmission?.familyAdapter,
+                nativeMTPMaximumActiveRows: schedulerAdmission?.maximumNativeActiveRows ?? 0,
+                nativeMTPTupleFence: schedulerAdmission?.tupleFence,
+                nativeMTPAdaptationConfig: schedulerAdmission?.adaptationConfig,
                 ingestProvenance: request.ingestProvenance,
-                smallMRoute: smallMRoute
+                smallMRoute: schedulerSmallMRoute
             )
         )
     }
