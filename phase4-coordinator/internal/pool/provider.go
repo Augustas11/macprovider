@@ -3741,10 +3741,14 @@ func modelKnownMatch(stored, modelID, normalizedQuery string) bool {
 }
 
 type StateUpdate struct {
-	State               State
-	Reason              string
-	SlotsFree           *int
-	SlotsTotal          *int
+	State      State
+	Reason     string
+	SlotsFree  *int
+	SlotsTotal *int
+	// RaiseMaxConcurrency, when above the live MaxConcurrency, lifts it with
+	// a slots_total raise the ingest already bounded by the operator ceiling
+	// (#2530 5.7). It never lowers the cap; the next heartbeat sets it.
+	RaiseMaxConcurrency int
 	LastAutoupdateEvent json.RawMessage
 	At                  time.Time
 }
@@ -3776,6 +3780,9 @@ func (r *Registry) ApplyStateUpdate(providerID, assignedID string, update StateU
 	}
 	if update.SlotsFree != nil && !staleCapacity {
 		p.SlotsFree = *update.SlotsFree
+	}
+	if update.RaiseMaxConcurrency > p.MaxConcurrency {
+		p.MaxConcurrency = update.RaiseMaxConcurrency
 	}
 	if update.SlotsTotal != nil {
 		p.SlotsTotal = *update.SlotsTotal
