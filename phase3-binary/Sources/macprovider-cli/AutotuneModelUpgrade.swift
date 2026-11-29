@@ -723,10 +723,30 @@ enum AutotuneModelUpgrade {
     /// Whether a keep is recorded so the unattended check skips these inputs:
     /// a keep that wrote no benchmarked row (so the state stays stale), but
     /// not one caused by an admission set that could not be read, which a
-    /// later check may resolve.
-    static func recordsKeep(_ decision: Decision, wroteRow: Bool) -> Bool {
+    /// later check may resolve, and not one from a run that left a planned
+    /// row unmeasured (`measuredEveryPlannedRow`, #2530 item 1.5): that
+    /// keep may rest on a transient failure, so it is retried after
+    /// `unattendedRetrySeconds` like a failed prefetch.
+    static func recordsKeep(_ decision: Decision, wroteRow: Bool, measuredEveryPlannedRow: Bool = true) -> Bool {
         guard case let .keep(reason) = decision else { return false }
-        return !wroteRow && reason != "acceleration_admission_unverified"
+        return !wroteRow && measuredEveryPlannedRow && reason != "acceleration_admission_unverified"
+    }
+
+    /// #2530 item 1.5: whether every catalog row whose `model_id` the run
+    /// planned has a benchmark and no probe diagnostic. A row dropped by a
+    /// failed download, the run cap or the disk floor, a failed probe, and a
+    /// probe flagged for swap or thermal throttle each leave the run
+    /// incomplete.
+    static func measuredEveryPlannedRow(
+        plannedModelIDs: Set<String>,
+        catalog: CandidateCatalog,
+        benchmarks: [String: CandidateBenchmark],
+        diagnostics: [String: String]
+    ) -> Bool {
+        for (key, row) in catalog.rows where plannedModelIDs.contains(row.modelID) {
+            if benchmarks[key] == nil || diagnostics[key] != nil { return false }
+        }
+        return true
     }
 
     /// Adds a keep for `inputsKey` to the record at `url`.
