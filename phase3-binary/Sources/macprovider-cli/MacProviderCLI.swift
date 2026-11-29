@@ -1702,7 +1702,9 @@ struct ServeCommand: AsyncParsableCommand {
         } else {
             // SPEC-023 §12.5 Stage A: the release's signed admission set,
             // fetched from the static-feed origin into a private directory.
-            guard let fetched = try? await NativeMTPAdmissionFeed.fetchAndMaterialize(
+            // Without network the same release's verified set on disk is
+            // reused, so an offline restart keeps native MTP (#2530 2.2).
+            guard let fetched = await NativeMTPAdmissionFeed.fetchAndMaterializeOrReuse(
                 releaseID: releaseID,
                 signerKeyID: AutotuneStaticInputs.keyID,
                 trustedPublicKeys: staticInputs.trustedPublicKeys,
@@ -2242,6 +2244,7 @@ struct ServeCommand: AsyncParsableCommand {
         staticInputs: AutotuneStaticInputs = AutotuneStaticInputs(),
         artifactResolver: CachedModelArtifactResolver = CachedModelArtifactResolver(),
         probeRoot: URL = ServeCommand.nativeMTPAdmissionProbeRoot(),
+        startupAdmissionRoot: URL = NativeMTPAdmissionFeed.defaultRoot(),
         admissionFetcher: @escaping NativeMTPAdmissionFeed.Fetcher = NativeMTPAdmissionFeed.defaultFetch,
         resolve: ((URL) async -> NativeMTPAdmissionResolution)? = nil,
         admissionProbe: ((URL, URL?, NativeMTPAdmissionSidecar.TrustedKeyring, NativeMTPResolvedArtifactAuthority?) async -> String?)? = nil
@@ -2330,6 +2333,19 @@ struct ServeCommand: AsyncParsableCommand {
                 "event=native_mtp_admission_pickup action=probe_refused reason=\(reason)\n".utf8
             ))
             return .notActivatable
+        }
+        // This process found no set at startup, so it read none from the
+        // startup root. Leave the verified probe set there: if the restart
+        // is offline too, startup reuses it instead of staying ordinary
+        // until the next release (#2530 2.2).
+        if binding.nativeMTPAdmissionUnresolved,
+           let members = NativeMTPAdmissionFeed.materializedMembers(
+               releaseID: envelope.releaseID,
+               signerKeyID: AutotuneStaticInputs.keyID,
+               trustedPublicKeys: staticInputs.trustedPublicKeys,
+               root: probeRoot
+           ) {
+            _ = try? NativeMTPAdmissionFeed.materialize(members, releaseID: envelope.releaseID, root: startupAdmissionRoot)
         }
         return .activatable
     }

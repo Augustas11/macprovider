@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// SPEC-023 §12.5 Stage A delivery of the native-MTP admission set. The
@@ -93,6 +94,95 @@ enum NativeMTPAdmissionFeed {
         let members = try await fetchMembers(fetcher: fetcher, baseURL: baseURL)
         try precheck(members, releaseID: releaseID, signerKeyID: signerKeyID, trustedPublicKeys: trustedPublicKeys)
         return try materialize(members, releaseID: releaseID, root: root)
+    }
+
+    /// The startup fetch with a fallback for a start without network: when
+    /// the fetch fails, the set an earlier fetch materialized for the same
+    /// release under `root` is reused if it passes the same `precheck`
+    /// (signature under the required key, release and signer binding). The
+    /// serve-path loader re-verifies every byte, binding and the revocation
+    /// state as for a fetched set. Nil when neither is available.
+    static func fetchAndMaterializeOrReuse(
+        releaseID: String,
+        signerKeyID: String,
+        trustedPublicKeys: [String: String],
+        fetcher: @escaping Fetcher = defaultFetch,
+        baseURL: URL = productionBaseURL,
+        root: URL = defaultRoot()
+    ) async -> URL? {
+        if let fetched = try? await fetchAndMaterialize(
+            releaseID: releaseID,
+            signerKeyID: signerKeyID,
+            trustedPublicKeys: trustedPublicKeys,
+            fetcher: fetcher,
+            baseURL: baseURL,
+            root: root
+        ) {
+            return fetched
+        }
+        guard materializedMembers(
+            releaseID: releaseID,
+            signerKeyID: signerKeyID,
+            trustedPublicKeys: trustedPublicKeys,
+            root: root
+        ) != nil else {
+            return nil
+        }
+        return releaseDirectory(root: root, releaseID: releaseID)
+            .appendingPathComponent(sidecarFileName, isDirectory: false)
+    }
+
+    /// The members materialized for `releaseID` under `root`, or nil unless
+    /// every member is a bounded, owner-only regular file and the set passes
+    /// `precheck` for this release and signer.
+    static func materializedMembers(
+        releaseID: String,
+        signerKeyID: String,
+        trustedPublicKeys: [String: String],
+        root: URL
+    ) -> Members? {
+        let directory = releaseDirectory(root: root, releaseID: releaseID)
+        func read(_ name: String, limit: Int) -> Data? {
+            let url = directory.appendingPathComponent(name, isDirectory: false)
+            var info = stat()
+            guard lstat(url.path, &info) == 0,
+                  (info.st_mode & S_IFMT) == S_IFREG,
+                  info.st_uid == getuid(),
+                  (info.st_mode & 0o077) == 0,
+                  info.st_size > 0,
+                  info.st_size <= off_t(limit),
+                  let data = try? Data(contentsOf: url),
+                  !data.isEmpty,
+                  data.count <= limit
+            else {
+                return nil
+            }
+            return data
+        }
+        guard let sidecar = read(sidecarFileName, limit: NativeMTPAdmissionSidecar.maxSidecarBytes),
+              let signature = read(signatureFileName, limit: NativeMTPAdmissionSidecar.maxSignatureBytes),
+              let manifest = read(manifestFileName, limit: maxManifestBytes),
+              let bank = read(bankFileName, limit: NativeMTPAdmissionSidecar.maxSelfTestChallengeBankBytes),
+              let bankSignature = read(bankSignatureFileName, limit: NativeMTPAdmissionSidecar.maxSignatureBytes)
+        else {
+            return nil
+        }
+        let members = Members(
+            sidecar: sidecar,
+            signature: signature,
+            manifest: manifest,
+            bank: bank,
+            bankSignature: bankSignature
+        )
+        guard (try? precheck(
+            members,
+            releaseID: releaseID,
+            signerKeyID: signerKeyID,
+            trustedPublicKeys: trustedPublicKeys
+        )) != nil else {
+            return nil
+        }
+        return members
     }
 
     static func fetchMembers(fetch: (URL) async throws -> Data, baseURL: URL) async throws -> Members {
