@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXNN
 @testable import MacProviderCore
 @testable import macprovider_cli
 import XCTest
@@ -277,6 +278,359 @@ final class PagedKVInkling2Tests: XCTestCase {
         XCTAssertEqual(rejected, .fallback(.cacheClass))
     }
 
+    /// Regression for Studio e2e r2: exercises the real startup path for an
+    /// Inkling 2 `CacheList` model with `continuous_batching: on` and an
+    /// `inkling2_dspark_v1` native-MTP drafter configured (`native_mtp: auto`).
+    /// Proves:
+    /// 1. Pre-model `ServeCommand.runContinuousBatchingPreflight` admits strict
+    ///    `on` when the production scheduler bridge is installed;
+    /// 2. The async production `makeContinuousBatchScheduler` builds a real
+    ///    `PagedKVSharedForwardBackend` scheduler from Inkling's 48-visit
+    ///    `[CacheList]` container even with the serial-native drafter present
+    ///    (and regardless of packed-round byte capacity);
+    /// 3. `ModelRuntime` reports `schedulerBackendAvailable` (active CB,
+    ///    `unsupportedReason == nil`), passes `validateStrictStartup`, and
+    ///    passes `ServeCommand.validatePostLoadContinuousBatchingPreflight`;
+    /// 4. An unattached runtime still fails closed in post-load strict preflight.
+    func testInklingStartupPathWithCBOnAndSerialNativeDrafterPassesPreflightAndHasScheduler() async throws {
+        // Avoid probing Metal on headless CI runners without a GPU while still
+        // exercising `continuousBatchDecodeRowBound` and `PagedKVSharedForwardBackend`.
+        let previousGPUArch = getenv("MLX_METAL_GPU_ARCH").map { String(cString: $0) }
+        setenv("MLX_METAL_GPU_ARCH", "applegpu_g15d", 1)
+        defer {
+            if let previousGPUArch {
+                setenv("MLX_METAL_GPU_ARCH", previousGPUArch, 1)
+            } else {
+                unsetenv("MLX_METAL_GPU_ARCH")
+            }
+        }
+        let modelID = "thinkingmachines/inkling-2-mini"
+        let modelSHA = "75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34"
+        let metallibSHA = String(repeating: "a", count: 64)
+        let hardwareClass = "apple-silicon:Apple M3 Ultra:ram-256gb"
+        let kernelID = PagedKVGatherKernel.registeredKernelName
+        let parityLabel = "sdpa-parity-v1"
+
+        var serveConfig = AppConfig.defaults()
+        serveConfig.model = modelID
+        serveConfig.continuousBatching = .on
+        serveConfig.continuousBatchingExplicitlyConfigured = true
+        serveConfig.maxConcurrencyOverride = 2
+        serveConfig.nativeMTPMode = .auto
+        XCTAssertNoThrow(try ServeCommand.runContinuousBatchingPreflight(serveConfig))
+
+        var moeConfigObject = try miniObject()
+        var textConfig = try XCTUnwrap(moeConfigObject["text_config"] as? [String: Any])
+        textConfig["num_experts"] = 128
+        textConfig["num_experts_per_tok"] = 8
+        moeConfigObject["text_config"] = textConfig
+        let moeConfigData = try JSONSerialization.data(withJSONObject: moeConfigObject)
+
+        let model = InklingStartupFakeCacheListModel()
+        let container = ModelContainer(
+            context: ModelContext(
+                configuration: ModelConfiguration(id: modelID),
+                model: model,
+                processor: InklingStartupStubProcessor(),
+                tokenizer: InklingStartupStubTokenizer()
+            )
+        )
+        let drafter = MTPDrafterContainer(
+            context: MTPDrafterContext(
+                configuration: ModelConfiguration(id: modelID),
+                model: InklingStartupStubSerialDrafter()
+            )
+        )
+
+        let runtimeCacheClass = await ModelRuntime.pagedKVRuntimeCacheClass(
+            container: container,
+            maxContextTokens: 4096,
+            kvBitsOverride: nil,
+            prefillStepSize: 512
+        )
+        XCTAssertEqual(runtimeCacheClass, "mixed")
+
+        let capabilities = ModelRuntime.pagedKVModelCapabilities(modelID: modelID, configJSONData: moeConfigData)
+        XCTAssertEqual(capabilities.modelFamily, "inkling2")
+        XCTAssertTrue(capabilities.requiresMoEDispatch)
+        XCTAssertTrue(capabilities.hybridDecoderArchitectureVerified)
+
+        let pagedConfig = PagedKVConfig(enabled: true, blockSizeTokens: 16, maxPhysicalBlocks: 3145)
+        let proof = PagedKVHardwareSizingProof(
+            modelID: modelID,
+            modelSHA256: modelSHA,
+            tokenizerSHA256: nil,
+            chatTemplateSHA256: nil,
+            modelFamily: capabilities.modelFamily,
+            hardwareClass: hardwareClass,
+            metallibSHA256: metallibSHA,
+            kernelIdentifier: kernelID,
+            blockSizeTokens: pagedConfig.blockSizeTokens,
+            maxPhysicalBlocks: pagedConfig.maxPhysicalBlocks,
+            maxResidentTokens: pagedConfig.blockSizeTokens * pagedConfig.maxPhysicalBlocks,
+            parityLabel: parityLabel
+        )
+        let observed = PagedKVObservedRuntimeIdentity(
+            hardwareClass: hardwareClass,
+            metallibSHA256: metallibSHA,
+            kernelIdentifier: kernelID,
+            parityLabel: parityLabel,
+            moeDispatchProven: true,
+            poolEpoch: proof.poolEpoch,
+            source: .runtimeMeasurement
+        )
+        let gates = PagedKVGates(
+            identityAvailable: true,
+            observedHardwareClass: hardwareClass,
+            metallibAvailable: true,
+            kernelRegistered: true,
+            parityEstablished: true,
+            hardwareSizingProof: proof,
+            observedMetallibSHA256: metallibSHA,
+            observedKernelIdentifier: kernelID,
+            observedParityLabel: parityLabel,
+            moeDispatchProven: true,
+            engineBridgeAvailable: true,
+            observedRuntimeIdentity: observed
+        )
+        let decision = PagedKVAttachGate.decide(
+            config: pagedConfig,
+            runtimeCacheClass: runtimeCacheClass,
+            kvBits: nil,
+            modelID: modelID,
+            modelSHA256: modelSHA,
+            tokenizerSHA256: nil,
+            chatTemplateSHA256: nil,
+            modelFamily: capabilities.modelFamily,
+            requiresMoEDispatch: capabilities.requiresMoEDispatch,
+            hybridDecoderArchitectureVerified: capabilities.hybridDecoderArchitectureVerified,
+            gates: gates
+        )
+        let descriptor = try XCTUnwrap(decision.descriptor, "expected Inkling attach decision, got \(decision)")
+
+        let requestedTuple = ContinuousBatchingRequestedTuple(
+            modelID: modelID,
+            modelSHA256: modelSHA,
+            tokenizerSHA256: nil,
+            chatTemplateSHA256: nil,
+            cacheClass: runtimeCacheClass,
+            kvDType: .fp16,
+            requiresMoE: capabilities.requiresMoEDispatch,
+            hardwareClass: hardwareClass,
+            metallibSHA256: metallibSHA,
+            kernelIdentifier: kernelID,
+            parityLabel: parityLabel,
+            poolEpoch: descriptor.poolEpoch
+        )
+        let inklingAdmission = Self.makeInklingAdmissionCapability(
+            modelID: modelID,
+            modelSHA: modelSHA,
+            completeWindowBytesByDepth: [1024, 2048, 3072, 4096, 5120, 6144, 7168]
+        )
+        let inklingAdmissionEmptyWindow = Self.makeInklingAdmissionCapability(
+            modelID: modelID,
+            modelSHA: modelSHA,
+            completeWindowBytesByDepth: []
+        )
+        let replayAuthority = ContinuousBatchRuntimeReplayAuthority.inMemoryForTests(durableAvailable: true)
+
+        // Production async overload: real CacheList container + Inkling serial
+        // native drafter must build a scheduler (even when packed-round window
+        // bytes are absent, because serial-native adapters never ride CB).
+        let productionScheduler = await ModelRuntime.makeContinuousBatchScheduler(
+            decision: decision,
+            tuple: requestedTuple,
+            container: container,
+            nativeMTPDrafterContainer: drafter,
+            nativeMTPAdmissionCapability: inklingAdmissionEmptyWindow,
+            backendOverride: nil,
+            maxBatch: 2,
+            queueLimit: nil,
+            queueWaitTimeoutMS: nil,
+            prefillTokensPerIteration: nil,
+            maxContextTokens: 4096,
+            modelID: modelID,
+            modelSHA256: modelSHA,
+            modelCapabilities: capabilities,
+            weightsGeneration: 1,
+            kvBitsOverride: nil,
+            prefillStepSize: 512,
+            replayAuthority: replayAuthority,
+            cachedTurns: false
+        )
+        XCTAssertNotNil(productionScheduler)
+
+        // Contrast: a packed CB native-MTP adapter missing round byte capacity
+        // still fails closed and returns nil.
+        let packedMissingCapacity = Self.makeInklingAdmissionCapability(
+            modelID: modelID,
+            modelSHA: modelSHA,
+            familyAdapter: "qwen3_5_mtp_v1",
+            sourceLayout: "separate_artifact",
+            cacheClass: "paged_kv",
+            completeWindowBytesByDepth: []
+        )
+        let packedRefusedScheduler = await ModelRuntime.makeContinuousBatchScheduler(
+            decision: decision,
+            tuple: requestedTuple,
+            container: container,
+            nativeMTPDrafterContainer: drafter,
+            nativeMTPAdmissionCapability: packedMissingCapacity,
+            backendOverride: nil,
+            maxBatch: 2,
+            queueLimit: nil,
+            queueWaitTimeoutMS: nil,
+            prefillTokensPerIteration: nil,
+            maxContextTokens: 4096,
+            modelID: modelID,
+            modelSHA256: modelSHA,
+            modelCapabilities: capabilities,
+            weightsGeneration: 1,
+            kvBitsOverride: nil,
+            prefillStepSize: 512,
+            replayAuthority: replayAuthority,
+            cachedTurns: false
+        )
+        XCTAssertNil(packedRefusedScheduler)
+
+        let acceptedTuple = ContinuousBatchingAcceptedTuple(
+            modelID: modelID,
+            modelSHA256: modelSHA,
+            tokenizerSHA256: nil,
+            chatTemplateSHA256: nil,
+            cacheClass: "mixed",
+            kvDType: .fp16,
+            requiresMoE: true,
+            hardwareClass: hardwareClass,
+            metallibSHA256: metallibSHA,
+            kernelIdentifier: kernelID
+        )
+        let runtime = ModelRuntime(
+            modelID: modelID,
+            modelHash: modelSHA,
+            pagedKVConfig: pagedConfig,
+            maxBatch: 2,
+            continuousBatchingMode: .on,
+            continuousBatchingAcceptanceCoverage: ContinuousBatchingAcceptanceCoverage(acceptedTuples: [acceptedTuple]),
+            continuousBatchingModeExplicitlyConfigured: true,
+            continuousBatchingDurableReplayAuthorityAvailable: true,
+            nativeMTPMode: .auto,
+            nativeMTPDrafterContainer: drafter,
+            labNativeMTPAdmissionCapability: inklingAdmission,
+            nativeMTPSerialSelfCheckPassed: true,
+            warmSwapEnabled: false,
+            pagedKVObservedRuntimeIdentity: observed,
+            pagedKVHardwareSizingProof: proof,
+            pagedKVRuntimeCacheClass: runtimeCacheClass,
+            pagedKVSchedulerBackendInstalled: true,
+            pagedKVModelCapabilities: capabilities,
+            container: container,
+            continuousBatchingBackend: InklingStartupStubSchedulerBackend(),
+            loader: { _ in throw InklingStartupTestError.unexpectedLoaderCall }
+        )
+
+        let capability = await runtime.continuousBatchingCapabilityForTest()
+        XCTAssertEqual(capability.mode, .on)
+        XCTAssertNil(capability.unsupportedReason)
+        XCTAssertFalse(capability.shouldUseSerialPath)
+        XCTAssertNoThrow(try ContinuousBatchingPolicy.validateStrictStartup(capability))
+
+        let strictCapability = await runtime.continuousBatchingStrictStartupCapability()
+        XCTAssertEqual(strictCapability.mode, .on)
+        XCTAssertNil(strictCapability.unsupportedReason)
+
+        let snapshot = await runtime.currentSnapshot()
+        XCTAssertTrue(snapshot.continuousBatching.active)
+        XCTAssertEqual(snapshot.continuousBatching.pagedKVDecision, "attached")
+        XCTAssertEqual(snapshot.continuousBatching.cacheClass, "mixed")
+        XCTAssertNil(snapshot.continuousBatching.unsupportedReason)
+
+        do {
+            try await ServeCommand.validatePostLoadContinuousBatchingPreflight(serveConfig, runtime: runtime)
+        } catch {
+            XCTFail("expected post-load CB strict preflight to pass for attached Inkling runtime, got \(error)")
+        }
+
+        // Unattached runtime must still fail closed on post-load strict preflight.
+        let unattachedRuntime = ModelRuntime(
+            modelID: modelID,
+            modelHash: modelSHA,
+            pagedKVConfig: pagedConfig,
+            maxBatch: 2,
+            continuousBatchingMode: .on,
+            continuousBatchingAcceptanceCoverage: ContinuousBatchingAcceptanceCoverage(acceptedTuples: [acceptedTuple]),
+            continuousBatchingModeExplicitlyConfigured: true,
+            continuousBatchingDurableReplayAuthorityAvailable: true,
+            nativeMTPMode: .auto,
+            warmSwapEnabled: false,
+            pagedKVObservedRuntimeIdentity: nil,
+            pagedKVHardwareSizingProof: nil,
+            pagedKVRuntimeCacheClass: "CacheList",
+            pagedKVSchedulerBackendInstalled: false,
+            pagedKVModelCapabilities: capabilities,
+            container: container,
+            continuousBatchingBackend: nil,
+            loader: { _ in throw InklingStartupTestError.unexpectedLoaderCall }
+        )
+        do {
+            try await ServeCommand.validatePostLoadContinuousBatchingPreflight(serveConfig, runtime: unattachedRuntime)
+            XCTFail("expected post-load CB strict preflight to fail closed for unattached runtime")
+        } catch {
+            // Expected ExitCode(2) failure.
+        }
+    }
+
+    private static func makeInklingAdmissionCapability(
+        modelID: String,
+        modelSHA: String,
+        familyAdapter: String = NativeMTPAdmissionSidecar.inkling2DSparkFamilyAdapter,
+        sourceLayout: String = "checkpoint_mtp",
+        cacheClass: String = NativeMTPAdmissionSidecar.serialNativeCacheClass,
+        completeWindowBytesByDepth: [Int]
+    ) -> NativeMTPAdmissionCapability {
+        NativeMTPAdmissionCapability(
+            tupleSHA256: String(repeating: "1", count: 64),
+            sidecarSHA256: String(repeating: "0", count: 64),
+            modelID: modelID,
+            modelRevision: modelSHA,
+            targetArtifactSHA256: modelSHA,
+            mtpArtifactSHA256: modelSHA,
+            tokenizerSHA256: String(repeating: "3", count: 64),
+            mtpManifestSHA256: String(repeating: "4", count: 64),
+            familyAdapter: familyAdapter,
+            sourceLayout: sourceLayout,
+            predictionLayerCount: 3,
+            maxProposalDepth: 6,
+            completeWindowBytesByDepth: completeWindowBytesByDepth,
+            throughputDeltaPPM: 10_000,
+            maxPromptTokens: 32_768,
+            maxCompletionTokens: 4_096,
+            cacheClass: cacheClass,
+            stateClass: "hybrid_stageable_rewindable",
+            quantization: NativeMTPAdmissionSidecar.Quantization(target: "mlx_oq4e", mtp: "bf16"),
+            providerRevision: String(repeating: "a", count: 40),
+            upstreamMLXSwiftLMRevision: KVBuildIdentity.mlxSwiftLMRevision,
+            qualifiedSlots: 1,
+            maxNativeActiveRows: 1,
+            spec023ReleaseID: "inkling2-startup-test",
+            spec023SourceCommit: String(repeating: "a", count: 40),
+            spec023BuildDigestSHA256: String(repeating: "b", count: 64),
+            spec023LiveExecutableCDHash: String(repeating: "c", count: 40),
+            evidenceArtifactSHA256: [String(repeating: "5", count: 64)],
+            challengeBankSignerKeyID: "inkling2-test-key",
+            revocationSignerKeyID: "inkling2-test-key",
+            selfTestChallengeBank: NativeMTPSelfTestChallengeBank(
+                releaseID: "inkling2-startup-test",
+                challengeBankPath: "native-mtp-selftest-bank.json",
+                challengeBankSHA256: String(repeating: "6", count: 64),
+                signaturePath: "native-mtp-selftest-bank.json.sig",
+                signerKeyID: "inkling2-test-key",
+                signatureSHA256: String(repeating: "7", count: 64)
+            ),
+            capturedArtifacts: nil
+        )
+    }
+
     func testFourSlotTailsPackAndSyncByRow() throws {
         try requireMetal()
         try Device.withDefaultDevice(.cpu) {
@@ -417,4 +771,131 @@ final class PagedKVInkling2Tests: XCTestCase {
             rollsSlidingRing: true
         )
     }
+}
+
+private enum InklingStartupTestError: Error {
+    case unexpectedLoaderCall
+}
+
+private final class InklingStartupFakeCacheListModel: Module, LanguageModel, KVCacheDimensionProvider {
+    let kvHeads = Array(repeating: 1, count: 48)
+    private static let globalVisits: Set<Int> = [5, 11, 17, 23, 29, 35, 41, 47]
+
+    func newCache(parameters: GenerateParameters?) -> [KVCache] {
+        (0 ..< 48).map { visit in
+            let attention: KVCache = Self.globalVisits.contains(visit)
+                ? KVCacheSimple()
+                : RotatingKVCache(maxSize: 1024, keep: 0)
+            return CacheList(attention, ConvolutionTailCache(size: 4))
+        }
+    }
+
+    func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        .tokens(input.text)
+    }
+}
+
+private struct InklingStartupStubTokenizer: Tokenizer {
+    let bosToken: String? = nil
+    let eosToken: String? = nil
+    let unknownToken: String? = nil
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+    func convertTokenToId(_ token: String) -> Int? { nil }
+    func convertIdToToken(_ id: Int) -> String? { nil }
+    func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] { [] }
+}
+
+private struct InklingStartupStubProcessor: UserInputProcessor {
+    func prepare(input: UserInput) throws -> LMInput {
+        LMInput(text: .init(tokens: MLXArray([Int32]()).reshaped([1, 0])))
+    }
+}
+
+private final class InklingStartupStubSerialDrafter: Module, StatefulMTPDrafterModel {
+    let maximumBlockSize: Int? = 8
+    let requiresSharedTargetKV = false
+    let requiresPromptPrefill = true
+    let requiresGreedySampling = true
+
+    func validateCompatibility(with target: any LanguageModel) throws {}
+
+    func makeState(parameters: GenerateParameters?) -> MTPDrafterState {
+        MTPDrafterState(cache: [])
+    }
+
+    func prepareDrafterState(
+        target: any LanguageModel,
+        promptTokens: MLXArray,
+        targetHidden: MLXArray,
+        firstBonus: MLXArray,
+        positionDeltas: MLXArray?,
+        state: inout MTPDrafterState,
+        sampler: any LogitSampler
+    ) {}
+
+    func draftBlock(
+        target: any LanguageModel,
+        lastToken: MLXArray,
+        lastHidden: MLXArray,
+        sharedKV: [String: (MLXArray, MLXArray)],
+        queryOffset: Int,
+        blockSize: Int,
+        sampler: any LogitSampler
+    ) -> MLXArray {
+        MLXArray.zeros([1, max(0, blockSize - 1)], dtype: .int32)
+    }
+
+    func draftBlock(
+        target: any LanguageModel,
+        lastToken: MLXArray,
+        lastHidden: MLXArray,
+        sharedKV: [String: (MLXArray, MLXArray)],
+        positionDeltas: MLXArray?,
+        queryOffset: Int,
+        blockSize: Int,
+        state: inout MTPDrafterState,
+        sampler: any LogitSampler
+    ) -> MLXArray {
+        MLXArray.zeros([1, max(0, blockSize - 1)], dtype: .int32)
+    }
+
+    func draftBlock(
+        target: any LanguageModel,
+        lastToken: MLXArray,
+        lastHidden: MLXArray,
+        sharedKV: [String: (MLXArray, MLXArray)],
+        positionDeltas: MLXArray?,
+        queryOffset: Int,
+        blockSize: Int,
+        sampler: any LogitSampler
+    ) -> MLXArray {
+        MLXArray.zeros([1, max(0, blockSize - 1)], dtype: .int32)
+    }
+}
+
+private actor InklingStartupStubSchedulerBackend: ContinuousBatchSchedulerBackend {
+    func prefill(rows: [ContinuousBatchPrefillInput]) async throws -> [ContinuousBatchPrefillOutput] {
+        rows.map {
+            ContinuousBatchPrefillOutput(
+                requestID: $0.requestID,
+                sampledToken: $0.sampleFirstToken ? ($0.promptTokens.last ?? 0) : nil
+            )
+        }
+    }
+
+    func decode(rows: [ContinuousBatchDecodeInput]) async throws -> [ContinuousBatchDecodeOutcome] {
+        rows.map {
+            .output(ContinuousBatchDecodeOutput(requestID: $0.requestID, token: $0.currentToken))
+        }
+    }
+
+    func cancelInFlight() async {}
 }

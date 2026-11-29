@@ -1059,7 +1059,19 @@ final class ServingKnobsConfigTests: XCTestCase {
         var config = AppConfig.defaults()
         config.continuousBatching = .on
         config.maxConcurrencyOverride = 2
-        XCTAssertThrowsError(try ServeCommand.runContinuousBatchingPreflight(config))
+        XCTAssertThrowsError(try ServeCommand.runContinuousBatchingPreflight(config, schedulerBackendAvailable: false))
+        // With the production scheduler bridge installed, valid strict `on`
+        // proceeds to model load and post-load descriptor/scheduler validation,
+        // while config-level incompatibilities still fail before model load.
+        XCTAssertNoThrow(try ServeCommand.runContinuousBatchingPreflight(config))
+
+        var quantized = config
+        quantized.kvBitsOverride = 4
+        XCTAssertThrowsError(try ServeCommand.runContinuousBatchingPreflight(quantized))
+
+        var drafted = config
+        drafted.draftModel = "mlx-community/draft-model"
+        XCTAssertThrowsError(try ServeCommand.runContinuousBatchingPreflight(drafted))
     }
 
     // Lock the fail-closed strict-mode error contract (status + code), not just

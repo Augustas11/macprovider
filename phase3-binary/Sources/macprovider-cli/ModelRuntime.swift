@@ -3356,27 +3356,48 @@ actor ModelRuntime: ModelRuntimeServing {
         // Skip the real model forwards for tuples the (unchanged) attach gate will reject
         // anyway: disabled paged KV, unrecognized family, quantized KV, or a cache class
         // outside the allowlist. This avoids spending Metal work that cannot open attach.
-        guard pagedKVConfig.effectiveEnabled,
-              Self.pagedKVSkipReason(config: pagedKVConfig, nativeVision: currentNativeVisionProfile != nil) == nil,
-              kvBitsOverride == nil,
-              PagedKVAttachGate.recognizedModelFamilies.contains(modelCapabilities.modelFamily),
-              PagedKVAttachGate.supportsCacheClass(
-                  runtimeCacheClass,
-                  hybridDecoderArchitectureVerified: modelCapabilities.hybridDecoderArchitectureVerified
-              )
-        else {
+        guard pagedKVConfig.effectiveEnabled else {
+            return (nil, nil)
+        }
+        if let skipReason = Self.pagedKVSkipReason(config: pagedKVConfig, nativeVision: currentNativeVisionProfile != nil) {
+            PagedKVRuntimeDiagnostics.log("probes skipped: model=\(modelID) reason=\(skipReason)")
+            return (nil, nil)
+        }
+        guard kvBitsOverride == nil else {
+            PagedKVRuntimeDiagnostics.log("probes skipped: model=\(modelID) reason=kv_bits_override(\(kvBitsOverride!))")
+            return (nil, nil)
+        }
+        guard PagedKVAttachGate.recognizedModelFamilies.contains(modelCapabilities.modelFamily) else {
+            PagedKVRuntimeDiagnostics.log("probes skipped: model=\(modelID) reason=unrecognized_family(\(modelCapabilities.modelFamily))")
+            return (nil, nil)
+        }
+        guard PagedKVAttachGate.supportsCacheClass(
+            runtimeCacheClass,
+            hybridDecoderArchitectureVerified: modelCapabilities.hybridDecoderArchitectureVerified
+        ) else {
+            PagedKVRuntimeDiagnostics.log(
+                "probes skipped: model=\(modelID) reason=unsupported_cache_class(\(runtimeCacheClass)) hybrid_verified=\(modelCapabilities.hybridDecoderArchitectureVerified)"
+            )
             return (nil, nil)
         }
         let cacheKinds = try? await container.perform { context in
             try Self.pagedKVCacheKinds(model: context.model)
         }
-        guard let cacheKinds,
-              runtimeCacheClass != "mixed"
-                || Self.measuredMixedPagedKVTopology(
-                    cacheKinds,
-                    modelCapabilities: modelCapabilities
-                )
-        else { return (nil, nil) }
+        guard let cacheKinds else {
+            PagedKVRuntimeDiagnostics.log("probes skipped: model=\(modelID) reason=cache_kinds_unavailable")
+            return (nil, nil)
+        }
+        guard runtimeCacheClass != "mixed"
+            || Self.measuredMixedPagedKVTopology(
+                cacheKinds,
+                modelCapabilities: modelCapabilities
+            )
+        else {
+            PagedKVRuntimeDiagnostics.log(
+                "probes skipped: model=\(modelID) reason=mixed_topology_rejected family=\(modelCapabilities.modelFamily) count=\(cacheKinds.count) hybrid_verified=\(modelCapabilities.hybridDecoderArchitectureVerified)"
+            )
+            return (nil, nil)
+        }
         if modelCapabilities.modelFamily == "deepseek_v4" {
             let pairs = Self.pagedKVRuntimeIsolationProbePromptPairs
             var last: (PagedKVRuntimeParityProbeResult?, PagedKVRuntimeMoEProbeResult?) = (nil, nil)
@@ -3424,9 +3445,7 @@ actor ModelRuntime: ModelRuntimeServing {
         // cannot attach on the single-row parity probe alone and then serve a batched path
         // that was never proven. For MoE it additionally proves expert dispatch stays
         // per-row.
-        let layerCount = (try? await container.perform { context in
-            try context.model.newCache(parameters: nil).count
-        }) ?? 0
+        let layerCount = cacheKinds.count
         let pairs = Self.pagedKVRuntimeIsolationProbePromptPairs
         let prober = pagedKVRuntimeProber
         let blockSizeTokens = pagedKVConfig.blockSizeTokens
@@ -7775,30 +7794,53 @@ maxTokens: 1,
         )
     }
 
+    /// Strict startup capability evaluated after model load (SPEC-038 FR-CB10 /
+    /// AC-22): checks the loaded runtime's actual paged-KV attach decision,
+    /// descriptor admission, scheduler instance, and policy coverage under
+    /// strict `on` mode.
+    func continuousBatchingStrictStartupCapability() -> ContinuousBatchingCapability {
+        continuousBatchingCapability(
+            draftConfigured: currentDraftModelID != nil,
+            modeOverride: .on
+        )
+    }
+
     private func continuousBatchingCapability(
         draftConfigured: Bool,
         requestHasStableRequestID: Bool = true,
-        requestStateRepresentable: Bool = true
+        requestStateRepresentable: Bool = true,
+        modeOverride: ContinuousBatchingMode? = nil
     ) -> ContinuousBatchingCapability {
         let requestedTuple = continuousBatchingRequestedTuple()
-        let effectiveMode = effectiveContinuousBatchingMode(requestedTuple: requestedTuple)
-        let schedulerBackendAvailable = requestedTuple.map {
-            continuousBatchScheduler != nil
-                && pagedKVAttachDecision.descriptor?.admits(
-                    modelID: $0.modelID,
-                    modelSHA256: $0.modelSHA256,
-                    tokenizerSHA256: $0.tokenizerSHA256,
-                    chatTemplateSHA256: $0.chatTemplateSHA256,
-                    cacheClass: $0.cacheClass,
-                    kvDType: $0.kvDType,
-                    requiresMoE: $0.requiresMoE,
-                    hardwareClass: $0.hardwareClass,
-                    metallibSHA256: $0.metallibSHA256,
-                    kernelIdentifier: $0.kernelIdentifier,
-                    parityLabel: $0.parityLabel,
-                    poolEpoch: $0.poolEpoch
-                ) == true
-        } ?? false
+        let effectiveMode = modeOverride ?? effectiveContinuousBatchingMode(requestedTuple: requestedTuple)
+        let policyAdmits = continuousBatchingPolicyLoadResult.admitsContinuousBatching(
+            modelFamily: currentPagedKVModelCapabilities.modelFamily,
+            tuple: requestedTuple
+        )
+        let schedulerBackendUnavailableReason: String?
+        if let requestedTuple {
+            if continuousBatchScheduler == nil {
+                schedulerBackendUnavailableReason = "scheduler_nil"
+            } else if let descriptor = pagedKVAttachDecision.descriptor {
+                if requestedTuple.isAdmitted(by: descriptor) {
+                    schedulerBackendUnavailableReason = nil
+                } else {
+                    schedulerBackendUnavailableReason = "tuple_not_admitted_by_descriptor(\(Self.tupleDescriptorMismatchDetail(tuple: requestedTuple, descriptor: descriptor)))"
+                }
+            } else {
+                schedulerBackendUnavailableReason = "descriptor_nil(decision=\(Self.pagedKVAttachDecisionLabel(pagedKVAttachDecision)))"
+            }
+        } else {
+            schedulerBackendUnavailableReason = "requested_tuple_nil(decision=\(Self.pagedKVAttachDecisionLabel(pagedKVAttachDecision)) cache_class=\(pagedKVRuntimeCacheClass) observed_identity=\(pagedKVObservedRuntimeIdentity != nil))"
+        }
+        let schedulerBackendAvailable = schedulerBackendUnavailableReason == nil
+        if !schedulerBackendAvailable, effectiveMode != .off, let unavailableReason = schedulerBackendUnavailableReason {
+            Self.logContinuousBatchSchedulerUnavailable(
+                reason: "scheduler_backend_unavailable",
+                modelID: currentModelID,
+                detail: "mode=\(effectiveMode.rawValue) cause=\(unavailableReason)"
+            )
+        }
         return ContinuousBatchingPolicy.capability(
             mode: effectiveMode,
             maxBatch: maxBatch,
@@ -7811,7 +7853,7 @@ maxTokens: 1,
             durableReplayAuthorityAvailable: continuousBatchingDurableReplayAuthorityAvailable,
             pagedKVDecision: pagedKVAttachDecision,
             requestedTuple: requestedTuple,
-            acceptanceCoverage: continuousBatchingAcceptanceCoverage
+            acceptanceCoverage: policyAdmits ? continuousBatchingAcceptanceCoverage : .empty
         )
     }
 

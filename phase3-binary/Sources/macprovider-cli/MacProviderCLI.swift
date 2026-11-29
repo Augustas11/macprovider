@@ -1063,19 +1063,53 @@ struct ServeCommand: AsyncParsableCommand {
         }
     }
 
-    static func runContinuousBatchingPreflight(_ resolved: AppConfig) throws {
+    static func runContinuousBatchingPreflight(
+        _ resolved: AppConfig,
+        schedulerBackendAvailable: Bool = true
+    ) throws {
         let capability = ContinuousBatchingPolicy.configurationCapability(
             mode: resolved.continuousBatching,
             maxBatch: ProviderCapacity.servedSlotCount(maxConcurrencyOverride: resolved.maxConcurrencyOverride),
             queueLimit: resolved.continuousBatchQueueLimit,
             kvBits: resolved.kvBitsOverride,
-            draftConfigured: resolved.draftModel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            draftConfigured: resolved.draftModel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+            schedulerBackendAvailable: schedulerBackendAvailable
         )
         if resolved.continuousBatching == .canary {
             ContinuousBatchingPolicy.logSerialRouteIfNeeded(capability)
         }
         if let line = continuousBatchingCachedTurnsPreflightLine(resolved) {
             FileHandle.standardError.write(Data(line.utf8))
+        }
+        do {
+            try ContinuousBatchingPolicy.validateStrictStartup(capability)
+        } catch let error as APIError {
+            FileHandle.standardError.write(Data("\(error.code): \(error.message)\n".utf8))
+            throw ExitCode(2)
+        }
+    }
+
+    /// Post-load strict-mode validation (SPEC-038 FR-CB10 / AC-22): once the
+    /// model and local paged-KV engine have loaded, strict `continuous_batching:
+    /// on` fails closed before provider readiness whenever the loaded runtime
+    /// lacks a verified scheduler or tuple capability.
+    static func validatePostLoadContinuousBatchingPreflight(
+        _ resolved: AppConfig,
+        runtime: any ModelRuntimeServing
+    ) async throws {
+        guard resolved.continuousBatching == .on else { return }
+        let capability: ContinuousBatchingCapability
+        if let mlxRuntime = runtime as? ModelRuntime {
+            capability = await mlxRuntime.continuousBatchingStrictStartupCapability()
+        } else {
+            capability = ContinuousBatchingPolicy.configurationCapability(
+                mode: resolved.continuousBatching,
+                maxBatch: ProviderCapacity.servedSlotCount(maxConcurrencyOverride: resolved.maxConcurrencyOverride),
+                queueLimit: resolved.continuousBatchQueueLimit,
+                kvBits: resolved.kvBitsOverride,
+                draftConfigured: resolved.draftModel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+                schedulerBackendAvailable: false
+            )
         }
         do {
             try ContinuousBatchingPolicy.validateStrictStartup(capability)
@@ -3901,6 +3935,20 @@ struct ServeCommand: AsyncParsableCommand {
                 operationID: lifecycleOperationID
             )
             FileHandle.standardError.write(Data(("provider model load failed: \(error)\n").utf8))
+            throw error
+        }
+        do {
+            try await Self.validatePostLoadContinuousBatchingPreflight(resolved, runtime: modelRuntime)
+        } catch {
+            _ = try? lifecycleStateStore.transition(
+                to: .failed,
+                reasonCode: "continuous_batching_startup_preflight_failed",
+                writer: .serve,
+                providerID: resolved.providerID,
+                modelID: resolved.model,
+                operationID: lifecycleOperationID
+            )
+            FileHandle.standardError.write(Data(("provider startup preflight failed: \(error)\n").utf8))
             throw error
         }
         // SPEC-038-R011 (v0.3.15): set the served count before the startup
