@@ -5109,6 +5109,89 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertEqual(prober.probedModels, [artifactPath])
     }
 
+    // #2530 item 1.3: one warm sample must not decide the hard bench gate.
+    func testMissesBenchGateFlagsOnlyValidFeasibleGateMisses() throws {
+        let request = try makeRequest()
+        let row = try XCTUnwrap(request.candidateCatalog.rows["qwen3-coder-30b-a3b-instruct"])
+        let gateTTFT = Double(row.benchGate.max4KTTFTMS)
+        let gateTPS = row.benchGate.minSustainedTPS
+        XCTAssertFalse(AutotuneRecommendationBenchmarker.missesBenchGate(
+            .feasible(medianTPS: gateTPS + 1, p95TTFTMS: gateTTFT), row: row
+        ))
+        XCTAssertTrue(AutotuneRecommendationBenchmarker.missesBenchGate(
+            .feasible(medianTPS: gateTPS + 1, p95TTFTMS: gateTTFT + 0.5), row: row
+        ))
+        XCTAssertTrue(AutotuneRecommendationBenchmarker.missesBenchGate(
+            .feasible(medianTPS: gateTPS / 2, p95TTFTMS: 1), row: row
+        ))
+        XCTAssertFalse(AutotuneRecommendationBenchmarker.missesBenchGate(
+            .infeasible(reason: "HTTP 500", nErr: 1), row: row
+        ))
+        XCTAssertFalse(AutotuneRecommendationBenchmarker.missesBenchGate(
+            .feasible(medianTPS: .nan, p95TTFTMS: 1), row: row
+        ))
+    }
+
+    func testBenchmarksReMeasuresABenchGateMissBeforeRecordingIt() async throws {
+        let modelKey = "qwen3-coder-30b-a3b-instruct"
+        var request = try makeRequest(modelKey: modelKey)
+        request.benchmarks = [:]
+        let row = try XCTUnwrap(request.candidateCatalog.rows[modelKey])
+        let revision = try XCTUnwrap(row.modelRevision)
+        let hub = try tempDir()
+        let snapshot = hub
+            .appendingPathComponent("models--mlx-community--Qwen3-Coder-30B-A3B-Instruct-4bit", isDirectory: true)
+            .appendingPathComponent("snapshots", isDirectory: true)
+            .appendingPathComponent(revision, isDirectory: true)
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try Data("weights".utf8).write(to: snapshot.appendingPathComponent("weights.bin"))
+        request.candidateCatalog.rows[modelKey]?.modelSHA256 = try ModelArtifactVerifier.canonicalArtifactHash(directory: snapshot)
+        let gateTTFT = Double(row.benchGate.max4KTTFTMS)
+        let tps = row.benchGate.minSustainedTPS * 3
+        let probeRequest = request
+
+        func run(_ sequence: [Stage1ProbeResult]) async throws -> (BenchmarkOutcomes, SequencedStage1Prober) {
+            let prober = SequencedStage1Prober(results: sequence)
+            let benchmarker = AutotuneRecommendationBenchmarker(
+                artifactResolver: CachedModelArtifactResolver(hubRoot: hub),
+                runnerFactory: { try CandidateProviderRunner(providerBinaryPath: "/bin/true") },
+                prober: prober,
+                safetySampler: StaticProbeSafetySampler()
+            )
+            let outcomes = try await benchmarker.benchmarks(
+                request: probeRequest,
+                targetContext: 4_000,
+                gateTTFTMS: 0,
+                replicates: 1,
+                port: 18080
+            )
+            return (outcomes, prober)
+        }
+
+        // A miss followed by a clean sample records the clean sample.
+        let (recovered, recoveredProber) = try await run([
+            .feasible(medianTPS: tps, p95TTFTMS: gateTTFT + 183),
+            .feasible(medianTPS: tps, p95TTFTMS: gateTTFT - 100),
+        ])
+        XCTAssertEqual(recoveredProber.probeCount, 2)
+        XCTAssertEqual(recovered.benchmarks[modelKey]?.ttftMS, row.benchGate.max4KTTFTMS - 100)
+
+        // A miss whose re-measure fails keeps the first, real sample.
+        let (kept, keptProber) = try await run([
+            .feasible(medianTPS: tps, p95TTFTMS: gateTTFT + 183),
+            .infeasible(reason: "HTTP 500", nErr: 1),
+        ])
+        XCTAssertEqual(keptProber.probeCount, 2)
+        XCTAssertEqual(kept.benchmarks[modelKey]?.ttftMS, row.benchGate.max4KTTFTMS + 183)
+
+        // A sample inside the gate is not re-measured.
+        let (clean, cleanProber) = try await run([
+            .feasible(medianTPS: tps, p95TTFTMS: gateTTFT - 100),
+        ])
+        XCTAssertEqual(cleanProber.probeCount, 1)
+        XCTAssertEqual(clean.benchmarks[modelKey]?.ttftMS, row.benchGate.max4KTTFTMS - 100)
+    }
+
     func testBenchmarksEmitsPerModelProgressAndReusesDurableProbeCache() async throws {
         let modelKey = "qwen3-coder-30b-a3b-instruct"
         var request = try makeRequest(modelKey: modelKey)
@@ -7623,6 +7706,31 @@ private final class RecordingStage1Prober: Stage1Probing {
         probedArtifactBindings.append(artifactBinding)
         probedDeadlines.append(deadline)
         return results[model] ?? .infeasible(reason: "missing stub probe result", nErr: 1)
+    }
+}
+
+/// Returns `results` in order, one per probe, across every model.
+private final class SequencedStage1Prober: Stage1Probing {
+    private var results: [Stage1ProbeResult]
+    private(set) var probeCount = 0
+
+    init(results: [Stage1ProbeResult]) {
+        self.results = results
+    }
+
+    func probe(
+        model: String,
+        port: Int,
+        runner: Stage1ProviderRunning,
+        targetContext: Int,
+        gateTTFTMS: Int,
+        replicates: Int
+    ) async throws -> Stage1ProbeResult {
+        probeCount += 1
+        guard !results.isEmpty else {
+            return .infeasible(reason: "missing stub probe result", nErr: 1)
+        }
+        return results.removeFirst()
     }
 }
 

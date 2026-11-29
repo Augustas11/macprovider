@@ -1,6 +1,6 @@
 # SPEC-023 — Installer-Integrated Autotune Recommend
 
-version: v0.22.50
+version: v0.22.51
 status: LOCKED
 owner: operator (a11)
 last-locked: 2026-10-02
@@ -8,6 +8,11 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 ## Change log
 
+- **v0.22.51 (2026-11-29, Related: #2530)** — SPEC-023-R029 step 4: a
+  feasible probe that misses the step 5 bench gate is probed once more with
+  a fresh provider before it is recorded; the re-measure replaces it only
+  when it is itself feasible, so one warm sample no longer decides the hard
+  gate.
 - **v0.22.50 (2026-11-27, Related: #2530)** — SPEC-023-R018 items 5 and 9,
   SPEC-023-R009 automatic application, and AC-44: on the continuous-batching
   path, `PagedKVCache` stores every Inkling visit (paged-attention and
@@ -3444,7 +3449,10 @@ use it.
    profile for Qwen2-VL, whose per-file pins stay the gate. A probe
    request's TTFT is request start to its first streamed delta, either
    `delta.content` or `delta.reasoning_content`, as in the R009
-   calibration; a request with neither counts its whole duration.
+   calibration; a request with neither counts its whole duration. A
+   feasible probe that misses the step 5 bench gate is probed once more
+   with a fresh provider before it is recorded or cached; the re-measure
+   replaces it only when it is itself feasible (v0.22.51).
 5. **Decision.** The catalog bench gate is hard for the automatic switch:
    a row whose measured sustained TPS is below its `bench_gate.min_sustained_tps`
    (or not finite), or whose 4k TTFT exceeds `bench_gate.max_4k_ttft_ms`,
