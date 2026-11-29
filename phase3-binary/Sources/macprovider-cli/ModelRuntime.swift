@@ -2569,7 +2569,8 @@ actor ModelRuntime: ModelRuntimeServing {
     static func resolvedContinuousBatchPromptChunkOverride(prefillStepSize: Int, explicitlyConfigured: Bool) -> Int? {
         explicitlyConfigured ? max(1, prefillStepSize) : nil
     }
-    private let pagedKVConfig: PagedKVConfig
+    /// Grows on swap to cover the served model's context and rows (#2530).
+    private var pagedKVConfig: PagedKVConfig
     private var pagedKVAttachDecision: PagedKVAttachDecision
     /// SPEC-038 FR-CB9 (v0.3.56): the startup model's SPEC-039 attach probes
     /// ran and failed (`SmallMRoute.attachProbeFailed`).
@@ -7456,6 +7457,10 @@ maxTokens: 1,
         pagedKVAttachDecision
     }
 
+    func pagedKVMaxResidentTokensForTest() -> Int {
+        pagedKVConfig.maxResidentTokens
+    }
+
     func maxBatchForTest() -> Int {
         maxBatch
     }
@@ -8876,6 +8881,11 @@ maxTokens: 1,
             rows: min(maxBatchBeforePolicyCeiling, hardwareServingRowCap),
             ceiling: servedSlotsManaged ? continuousBatchingPolicyServedSlotCeiling(modelSHA256: modelHash) : nil
         )
+        // #2530: an adoption can raise the served context above the startup
+        // pool; the pool then covers it before the attach probes and the
+        // rebuilt scheduler read it.
+        pagedKVConfig = Self.pagedKVConfigCoveringServedRows(
+            pagedKVConfig, contextTokens: maxContextTokens, rows: maxBatch)
         // A managed provider serves the owner pin or one slot until the new
         // model's self-check (or its stored result) decides.
         // A serial-only process keeps its startup count and refused state:
@@ -14135,6 +14145,20 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
             bytesUsed: bytesUsed,
             maxBytes: tier.config.maxBytes
         )
+    }
+
+    /// #2530: the pool serve sizes at startup for a served context and row
+    /// count (`AutotuneModelContextCap.pagedPoolTokens`), applied on swap.
+    /// `sizedToCover` only grows the pool, never past
+    /// `PagedKVConfig.maximumPhysicalBlocks` or an explicit operator block
+    /// count; each row's memory stays gated by the MLX memory admission check.
+    nonisolated static func pagedKVConfigCoveringServedRows(
+        _ config: PagedKVConfig,
+        contextTokens: Int,
+        rows: Int
+    ) -> PagedKVConfig {
+        config.sizedToCover(
+            contextTokens: AutotuneModelContextCap.pagedPoolTokens(contextTokens: contextTokens, rows: rows))
     }
 
     private func configureConversationCacheMemoryBudget() {

@@ -1086,6 +1086,52 @@ final class ModelRuntimeSwapTests: XCTestCase {
         XCTAssertTrue(ids.isEmpty)
     }
 
+    func testPagedKVPoolCoversTheServedContextAndRowsAndOnlyGrows() {
+        let startup = PagedKVConfig(enabled: true, blockSizeTokens: 32, maxPhysicalBlocks: 64)
+        let grown = ModelRuntime.pagedKVConfigCoveringServedRows(startup, contextTokens: 32_768, rows: 3)
+        XCTAssertEqual(grown.maxResidentTokens, 32_768 + 2 * AutotuneModelContextCap.minimumServeContext)
+        XCTAssertEqual(grown.blockSizeTokens, 32)
+        // A smaller served model keeps the larger pool, as startup sizing does.
+        XCTAssertEqual(ModelRuntime.pagedKVConfigCoveringServedRows(grown, contextTokens: 4_096, rows: 1), grown)
+        // An explicit operator block count is never changed.
+        let pinned = PagedKVConfig(enabled: true, blockSizeTokens: 32, maxPhysicalBlocks: 64, maxPhysicalBlocksExplicit: true)
+        XCTAssertEqual(ModelRuntime.pagedKVConfigCoveringServedRows(pinned, contextTokens: 32_768, rows: 3), pinned)
+        // Never past the engine's block cap.
+        XCTAssertEqual(
+            ModelRuntime.pagedKVConfigCoveringServedRows(startup, contextTokens: Int.max, rows: 2).maxPhysicalBlocks,
+            PagedKVConfig.maximumPhysicalBlocks)
+    }
+
+    func testAdoptionThatRaisesTheServedContextGrowsThePagedKVPool() async throws {
+        let authority = makeAdoptionAuthority(targetMaxContext: 65_536)
+        let runtime = makeRuntime(
+            modelID: "old-model",
+            modelHash: "old-hash",
+            warmSwapEnabled: true,
+            targetAuthorities: [
+                "new-model": ModelRuntimeTargetAuthority(
+                    modelArgument: authority.targetArtifactPath,
+                    artifactSHA256: authority.targetArtifactSHA256,
+                    catalogRevision: authority.targetCatalogRevision
+                )
+            ],
+            authorizedSwitchModelIDs: ["new-model"],
+            loader: { target in (target, "new-hash") }
+        )
+        let before = await runtime.pagedKVMaxResidentTokensForTest()
+        XCTAssertLessThan(before, 65_536)
+        let prepared = await runtime.prepareModelAdoption(authority)
+        XCTAssertTrue(prepared.accepted, prepared.reason ?? "")
+        let (_, task) = try await runtime.beginPreparedModelAdoption(transactionID: authority.transactionID)
+        try await task.value
+        let servedContext = await runtime.maxContextTokensForTest()
+        let servedRows = await runtime.maxBatchForTest()
+        XCTAssertEqual(servedContext, 65_536)
+        let after = await runtime.pagedKVMaxResidentTokensForTest()
+        XCTAssertGreaterThanOrEqual(
+            after, AutotuneModelContextCap.pagedPoolTokens(contextTokens: servedContext, rows: servedRows))
+    }
+
     func testPrepareModelAdoptionRejectsIncumbentMismatch() async throws {
         let runtime = makeRuntime(
             modelID: "actual-model",
@@ -2775,7 +2821,8 @@ final class ModelRuntimeSwapTests: XCTestCase {
     private func makeAdoptionAuthority(
         transactionID: String = "d13c5d4c-3e4f-47ac-b72d-7f8f172747a0",
         expectedIncumbentModelID: String = "old-model",
-        targetMaxBatch: Int = 2
+        targetMaxBatch: Int = 2,
+        targetMaxContext: Int = 4_000
     ) -> ModelAdoptionAuthorityWire {
         ModelAdoptionAuthorityWire(
             transactionID: transactionID,
@@ -2786,12 +2833,12 @@ final class ModelRuntimeSwapTests: XCTestCase {
             targetArtifactSHA256: String(repeating: "b", count: 64),
             targetCatalogRevision: "catalog-r1",
             targetKVBits: 4,
-            targetMaxContext: 4_000,
+            targetMaxContext: targetMaxContext,
             targetMaxBatch: targetMaxBatch,
             targetDonorMode: false,
             serveKnobsSHA256: ModelAdoptionAuthorityWire.serveKnobsDigest(
                 kvBits: 4,
-                maxContext: 4_000,
+                maxContext: targetMaxContext,
                 maxBatch: targetMaxBatch,
                 donorMode: false
             ),
