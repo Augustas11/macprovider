@@ -21,7 +21,10 @@ extension AgentSnapshotPresenter {
         /// Lifetime, week, and UTC-day USDC, or why they are unavailable.
         let usdcSummary: String
         /// Lifetime USDC per model, only when more than one model has earned.
+        /// The served model comes first; the rest are earlier models.
         let modelLines: [String]
+        /// 1 when `modelLines` starts with the model served now, else 0.
+        let servingModelLineCount: Int
         /// The payout state, from a fresh earnings read only. It carries no
         /// amount: the pending figure is not net of past payouts.
         let payoutLine: String?
@@ -54,9 +57,11 @@ extension AgentSnapshotPresenter {
 
     static func earningsCard(_ s: AgentSnapshot, now: Date = Date()) -> EarningsCard {
         let verdict = rewardVerdict(s)
+        let models = modelLines(s, verdict: verdict)
         return EarningsCard(
             usdcSummary: usdcSummary(s, verdict: verdict),
-            modelLines: modelLines(s, verdict: verdict),
+            modelLines: models.lines,
+            servingModelLineCount: models.servingCount,
             payoutLine: payoutLine(s, verdict: verdict),
             malibuLines: malibuLines(s, verdict: verdict),
             trustLine: trustLine(s, verdict: verdict, now: now),
@@ -84,13 +89,25 @@ extension AgentSnapshotPresenter {
     /// coordinator uses for the USDC figures.
     private static let creditsPerUSDC = 1_000_000.0
 
-    private static func modelLines(_ s: AgentSnapshot, verdict: RewardVerdict) -> [String] {
-        guard canShowLastKnownUSDC(s, verdict: verdict), let byModel = s.earningsCreditsByModel else { return [] }
+    /// The served model first (#2535), then every other model that earned,
+    /// by lifetime USDC. Per-model figures are lifetime only: the
+    /// coordinator reports no per-model day or week.
+    private static func modelLines(_ s: AgentSnapshot, verdict: RewardVerdict) -> (lines: [String], servingCount: Int) {
+        guard canShowLastKnownUSDC(s, verdict: verdict), let byModel = s.earningsCreditsByModel else { return ([], 0) }
+        func line(_ model: String, _ credits: Int64) -> String {
+            "\(ShellText.display(model)): \(formatUSDC(Double(credits) / creditsPerUSDC)) lifetime"
+        }
         let earning = byModel.filter { $0.value > 0 }
-        guard earning.count > 1 else { return [] }
-        return earning
+        let served = s.currentModelID.flatMap { id in byModel[id].map { (id, $0) } }
+        let earlier = earning
+            .filter { $0.key != served?.0 }
             .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
-            .map { "\(ShellText.display($0.key)): \(formatUSDC(Double($0.value) / creditsPerUSDC)) lifetime" }
+            .map { line($0.key, $0.value) }
+        if let served, !earlier.isEmpty {
+            return ([line(served.0, served.1) + " · serving now"] + earlier, 1)
+        }
+        guard earning.count > 1 else { return ([], 0) }
+        return (earlier, 0)
     }
 
     private static func payoutLine(_ s: AgentSnapshot, verdict: RewardVerdict) -> String? {

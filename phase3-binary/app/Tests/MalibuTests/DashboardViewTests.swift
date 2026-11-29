@@ -122,6 +122,38 @@ final class DashboardViewTests: XCTestCase {
         XCTAssertEqual(Array(strings[(summary + 1)...(summary + 2)]), card.modelLines)
     }
 
+    func testEarnListsTheServedModelFirstAndFoldsEarlierModels() throws {
+        var snapshot = try earnSnapshot(creditsByModelJSON: #"{"model-a":250000,"model-b":1000000,"model-c":10}"#)
+        snapshot.currentModelID = "model-a"
+        let card = AgentSnapshotPresenter.earningsCard(snapshot)
+        XCTAssertEqual(card.servingModelLineCount, 1)
+        XCTAssertEqual(card.modelLines, [
+            "model-a: $0.25 lifetime · serving now",
+            "model-b: $1.00 lifetime",
+            "model-c: $0.0000 lifetime",
+        ])
+        let strings = DashboardCopy.defaultPublicStrings(snapshot)
+        let summary = try XCTUnwrap(strings.firstIndex(of: card.usdcSummary))
+        XCTAssertEqual(Array(strings[(summary + 1)...(summary + 4)]), [
+            "model-a: $0.25 lifetime · serving now",
+            DashboardCopy.earlierModelsTitle,
+            "model-b: $1.00 lifetime",
+            "model-c: $0.0000 lifetime",
+        ])
+
+        // A served model that has not earned yet still leads the list.
+        snapshot = try earnSnapshot(creditsByModelJSON: #"{"model-new":0,"model-b":1000000}"#)
+        snapshot.currentModelID = "model-new"
+        XCTAssertEqual(AgentSnapshotPresenter.earningsCard(snapshot).modelLines,
+                       ["model-new: $0.00 lifetime · serving now", "model-b: $1.00 lifetime"])
+
+        // Only the served model earned: nothing to compare, nothing listed.
+        snapshot = try earnSnapshot(creditsByModelJSON: #"{"model-a":1250000}"#)
+        snapshot.currentModelID = "model-a"
+        XCTAssertEqual(AgentSnapshotPresenter.earningsCard(snapshot).modelLines, [])
+        XCTAssertEqual(AgentSnapshotPresenter.earningsCard(snapshot).servingModelLineCount, 0)
+    }
+
     func testEarnWithOneModelIsUnchanged() throws {
         let legacy = try earnSnapshot(creditsByModelJSON: nil)
         let oneModel = try earnSnapshot(creditsByModelJSON: #"{"model-a":1250000}"#)
