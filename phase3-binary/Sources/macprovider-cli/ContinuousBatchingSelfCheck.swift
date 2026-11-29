@@ -731,7 +731,8 @@ enum ContinuousBatchingSelfCheck {
 
     /// Consecutive clear losses (best exact batch slower than serial) are
     /// counted and logged and stretch the re-measure interval; throughput
-    /// alone never lowers or removes a prior grant.
+    /// alone never lowers or removes a prior grant. On a Mac with no prior
+    /// grant, this many consecutive `no_net_gain` results settle the key.
     static let confirmedNoGainStreak = 3
     static let remeasureBaseSeconds = 3_600.0
 
@@ -747,7 +748,16 @@ enum ContinuousBatchingSelfCheck {
         measurements: [ContinuousBatchingSelfCheckMeasurement],
         previousStreak: Int
     ) -> (decision: ContinuousBatchingSelfCheckDecision, streak: Int, remeasureAfterSeconds: Double?) {
-        guard let prior = priorGrant, prior > 1 else { return (fresh, 0, nil) }
+        guard let prior = priorGrant, prior > 1 else {
+            // SPEC-038 FR-CB10 (v0.3.69): a fresh Mac's no-gain result is the
+            // full check run again after 1 h, then 2 h; only
+            // `confirmedNoGainStreak` consecutive no-gain results settle it
+            // serial, so one sample near the 1.2x bar never decides the key.
+            guard fresh.reason == "no_net_gain" else { return (fresh, 0, nil) }
+            let streak = previousStreak + 1
+            guard streak < confirmedNoGainStreak else { return (fresh, streak, nil) }
+            return (fresh, streak, remeasureBaseSeconds * pow(2, Double(streak - 1)))
+        }
         switch fresh.reason {
         case "granted":
             let kept = min(prior, fresh.verifiedSlots)

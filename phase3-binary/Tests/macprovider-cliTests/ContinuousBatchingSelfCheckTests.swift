@@ -183,6 +183,47 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         ).decision, fresh)
     }
 
+    /// Issue 2530 item 3.4: a fresh Mac's first no-gain result is re-measured
+    /// with bounded backoff; only consecutive no-gain results settle it.
+    func testFirstNoNetGainIsRemeasuredWithBoundedBackoff() {
+        // Gain 1.18x: just under the 1.2x bar.
+        let nearBar = [m(2, tps: 59), m(4, tps: 59)]
+        let fresh = ContinuousBatchingSelfCheck.decide(serialTPS: 50, measurements: nearBar)
+        XCTAssertEqual(fresh.reason, "no_net_gain")
+        var streak = 0
+        var intervals: [Double] = []
+        for round in 1..<ContinuousBatchingSelfCheck.confirmedNoGainStreak {
+            let result = ContinuousBatchingSelfCheck.reconcile(
+                fresh: fresh, priorGrant: nil, serialTPS: 50, measurements: nearBar, previousStreak: streak
+            )
+            XCTAssertEqual(result.decision, fresh, "round \(round): a fresh Mac still serves serially meanwhile")
+            XCTAssertEqual(result.streak, round)
+            intervals.append(try! XCTUnwrap(result.remeasureAfterSeconds, "round \(round) must re-measure"))
+            streak = result.streak
+        }
+        XCTAssertEqual(intervals.first, ContinuousBatchingSelfCheck.remeasureBaseSeconds)
+        XCTAssertEqual(intervals, intervals.sorted(), "the re-measure interval grows")
+        let settled = ContinuousBatchingSelfCheck.reconcile(
+            fresh: fresh, priorGrant: nil, serialTPS: 50, measurements: nearBar, previousStreak: streak
+        )
+        XCTAssertEqual(settled.decision, fresh)
+        XCTAssertNil(settled.remeasureAfterSeconds, "consecutive no-gain results settle the key")
+        // A later gain grants and resets the streak; a divergence is never re-timed.
+        let gained = [m(2, tps: 90)]
+        let grant = ContinuousBatchingSelfCheck.reconcile(
+            fresh: ContinuousBatchingSelfCheck.decide(serialTPS: 50, measurements: gained),
+            priorGrant: nil, serialTPS: 50, measurements: gained, previousStreak: 2
+        )
+        XCTAssertEqual(grant.decision.state, .granted(slots: 2))
+        XCTAssertEqual(grant.streak, 0)
+        XCTAssertNil(grant.remeasureAfterSeconds)
+        let diverged = [m(2, exact: false, tps: 90)]
+        XCTAssertNil(ContinuousBatchingSelfCheck.reconcile(
+            fresh: ContinuousBatchingSelfCheck.decide(serialTPS: 50, measurements: diverged),
+            priorGrant: nil, serialTPS: 50, measurements: diverged, previousStreak: 0
+        ).remeasureAfterSeconds)
+    }
+
     func testPriorGrantComesFromAnOlderRuntimeIdentity() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("cb-self-check-prior-\(UUID().uuidString)", isDirectory: true)

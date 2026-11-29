@@ -1,11 +1,21 @@
 # SPEC-038 — Continuous batching for concurrent provider inference
 
-Version: v0.3.68
+Version: v0.3.69
 Status: draft (normative contract; runtime enablement is default-on per Mac behind the FR-CB10 on-device self-check, v0.3.15)
 Owner: provider runtime / inference scheduler
 Decision source: `docs/research/RESEARCH_232_MULTISTREAM_BATCHING_MEMO.md` (original memo, commit `8d80f6c4`), `docs/research/RESEARCH_232_ADDENDUM_PAGED_REDECISION_2026-07-29.md`, `docs/research/SPIKE_PAGED_ATTN_PHASE0_RESULT_2026-07-29.md` (commit `e5ded571`), `docs/research/SPIKE_PAGED_ATTN_PHASE2_RESULT_2026-07-29.md` (commit `acc30b1e`), and `docs/research/SPIKE_PAGED_ATTN_PHASE3_MOE_RESULT_2026-07-29.md` (commit `da21af53`).
 Audit history: v0.2 is subject to three-lane codex SPEC audit (code / security / architect). Convergence and any carried LOW/INFO findings are recorded in the SPEC PR body and `audits/2026-07-29/SPEC-038-v0_2-rN-audit.md`.
 Depends on: SPEC-005, SPEC-010, SPEC-015, SPEC-023, SPEC-024, SPEC-028, SPEC-032, SPEC-037, SPEC-039.
+**Change log v0.3.69 (2026-11-29, FR-CB10: a first `no_net_gain` is re-measured, Related: #2530):**
+FR-CB10 item 2: on a Mac with no prior grant, a `no_net_gain` decision is no
+longer final on its first sample. It schedules a re-measurement of the full,
+unchanged check after 1 h, then 2 h, waiting for an idle window like every
+re-measurement of a stored decision. Three consecutive `no_net_gain` results
+settle the key serial (no re-measurement scheduled), which is when FR-CB9 reads
+it as a one-row verdict for the serial-only small-row route; until then the
+key counts as a pending re-check. A grant resets the count. Batching still
+serves only on a measured exact gain of at least 1.2x.
+
 **Change log v0.3.68 (2026-11-27, FR-CB1/FR-CB11/FR-CB16/FR-CB17/AC-24: paged reservation raises above full-context fit, running-build revocation, owner-pin warm swap, and suspend-plus-preempt pool pressure handling, Related: #2530):**
 FR-CB11 item 3: scheduler row capacity for an autotune-derived provider is the
 larger of the full-context `memory_fit_cap` at the served context (or the
@@ -2606,7 +2616,10 @@ buyer traffic. No extra runtime enable flag is introduced.
    width measured without a cohort; it is not adjusted for that. It grants the rung with the highest gain, preferring the lowest k
    within 3% of it (a noise band only: widths reaching selection are already
    memory-bounded by the auto-served-slots cap and verified exact), only when that gain is at least 1.2x; otherwise a fresh
-   Mac serves serially. The highest k whose rows all passed is recorded as
+   Mac serves serially. (v0.3.69) A fresh Mac's `no_net_gain` result schedules
+   a re-measurement of the full, unchanged check (1 h, then 2 h); the key
+   settles serial only after three consecutive `no_net_gain` results, and any
+   grant resets the count. The highest k whose rows all passed is recorded as
    `verified_k`.
    **Throughput noise never switches batching off.** On a Mac that already
    batches the model (a signed provisional grant, the previous result on this
