@@ -714,6 +714,27 @@ struct ServeCommand: AsyncParsableCommand {
         return inputs
     }
 
+    /// SPEC-001-R019: a switch target's own native-MTP admission inputs,
+    /// resolved as a warm member's are: its own signed catalog row and
+    /// verified artifact under the startup catalog trust. Nil when the target
+    /// has no verified binding or no signed admission resolves for it.
+    static func switchTargetNativeMTPAdmission(
+        modelID: String,
+        authorities: [String: ModelRuntimeTargetAuthority],
+        catalogKeys: [String: String],
+        config: AppConfig,
+        catalogTrust: CatalogRuntimeTrust?,
+        resolve: (_ catalogTrust: CatalogRuntimeTrust, _ modelKey: String, _ authorityPath: String, _ authoritySHA256: String) async -> NativeMTPResolvedAdmission?
+    ) async -> NativeMTPSwapAdmission? {
+        guard let binding = try? warmSetMemberBinding(
+            modelID: modelID, authorities: authorities, catalogKeys: catalogKeys, primaryVerified: true) else { return nil }
+        let inputs = await warmSetMemberNativeMTP(
+            config: config, binding: binding, catalogTrust: catalogTrust, resolve: resolve)
+        guard let authority = inputs.authority else { return nil }
+        return NativeMTPSwapAdmission(
+            sidecarPath: inputs.sidecarPath, artifactRoot: inputs.artifactRoot, authority: authority)
+    }
+
     /// SPEC-001-R016: a further warm member, built from the configuration
     /// the primary is built from and loaded from its own catalog binding:
     /// the runtime verifies the loaded artifact against the bound hash, as
@@ -3898,6 +3919,26 @@ struct ServeCommand: AsyncParsableCommand {
                     FileHandle.standardError.write(Data("mlx_max_mb_per_buffer=\(mb) family=\(family)\n".utf8))
                 }
                 ModelRuntime.logsStructuredFailurePreview = resolved.logLevel == .debug || resolved.logLevel == .trace
+                // A warm swap admits native MTP for its target only through the
+                // target's own signed admission, never the startup model's.
+                let swapNativeMTPConfig = resolved
+                let swapNativeMTPCatalogTrust = startupPreflight.catalogTrust
+                let swapNativeMTPArtifactResolver = targetResolver
+                let swapNativeMTPAdmissionResolver: @Sendable (String) async -> NativeMTPSwapAdmission? = {
+                    [targetAuthorities, memberCatalogKeys] target in
+                    await Self.switchTargetNativeMTPAdmission(
+                        modelID: target, authorities: targetAuthorities, catalogKeys: memberCatalogKeys,
+                        config: swapNativeMTPConfig, catalogTrust: swapNativeMTPCatalogTrust,
+                        resolve: { trust, key, path, sha256 in
+                            let resolution = await Self.resolveNativeMTPAdmission(
+                                config: swapNativeMTPConfig, modelKey: key,
+                                releaseID: trust.releaseID, catalogDigest: trust.digest,
+                                authorityPath: path, authoritySHA256: sha256,
+                                staticInputs: AutotuneStaticInputs(), artifactResolver: swapNativeMTPArtifactResolver)
+                            guard case .admitted(let admission) = resolution else { return nil }
+                            return admission
+                        })
+                }
                 modelRuntime = try await ModelRuntime(
                     modelID: resolved.model,
                     modelLoadPath: startupPreflight.runtimeBinding?.loadPath ?? resolved.modelArtifactPath,
@@ -3936,6 +3977,7 @@ struct ServeCommand: AsyncParsableCommand {
                     nativeMTPAdmissionSidecarPath: startupPreflight.runtimeBinding?.nativeMTPAdmissionSidecarPath,
                     nativeMTPAdmissionArtifactRoot: startupPreflight.runtimeBinding?.nativeMTPAdmissionArtifactRoot,
                     nativeMTPResolvedArtifactAuthority: startupPreflight.runtimeBinding?.nativeMTPResolvedArtifactAuthority,
+                    nativeMTPSwapAdmissionResolver: swapNativeMTPAdmissionResolver,
                     warmSwapEnabled: resolved.enableWarmSwap,
                     swapDrainTimeoutSeconds: resolved.swapDrainTimeoutSeconds,
                     catalogModelIDAlias: catalogModelIDAlias,

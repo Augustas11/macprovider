@@ -596,6 +596,51 @@ final class ConversationCacheTests: XCTestCase {
         XCTAssertGreaterThan(oldReserve + oldReserve / 20 + 256 * gib / 10 + 2 * gib, 80 * gib)
     }
 
+    // CPU metadata fixtures: lazy CPU arrays, no tensor evaluation or model load.
+    func testInklingWindowedVisitsAreNotChargedPerContextToken() {
+        let gib = 1024 * 1024 * 1024
+        // Inkling 2 Mini: 48 layer visits, 40 sliding (window 1024), eight
+        // bf16 KV heads of width 128 (4 KiB per visit per token).
+        func kv(_ tokens: Int) -> [MLXArray] {
+            (0..<2).map { _ in
+                MLXArray.arange(8 * tokens * 128, dtype: .bfloat16, stream: .cpu)
+                    .reshaped(1, 8, tokens, 128, stream: .cpu)
+            }
+        }
+        func visits(slidingAsRing: Bool) -> ConversationCacheLayers {
+            ConversationCacheLayers((0..<48).map { index in
+                let attention: KVCache
+                if slidingAsRing, index % 6 != 5 {
+                    let ring = RotatingKVCache(maxSize: 1_024, keep: 0)
+                    ring.state = kv(64)
+                    ring.metaState = ["0", "1024", "256", "64", "64"]
+                    attention = ring
+                } else {
+                    let simple = KVCacheSimple()
+                    simple.state = kv(64)
+                    attention = simple
+                }
+                return CacheList(attention, ConvolutionTailCache(size: 4))
+            })
+        }
+        func budget(_ layers: ConversationCacheLayers) -> ConversationCacheMemoryBudget {
+            let budget = ConversationCacheMemoryBudget(probe: .init(identity: "inkling-windowed") {
+                .init(availableBytes: 200 * gib, physicalBytes: 256 * gib)
+            })
+            // The swap e2e: six granted rows at the 200k RAM-tier context.
+            budget.configure(maxContextTokens: 200_000, slots: 6, residentTokens: 16_384, verifyBytes: 0)
+            budget.observe(layers: layers, tokenCount: 64)
+            return budget
+        }
+        // Old charge: all 48 visits per context token, 6 x 200k x 192 KiB
+        // = 220 GiB of serving reserve on a 256 GiB host, so no retention.
+        XCTAssertEqual(budget(visits(slidingAsRing: false)).hotByteLimit(), 0)
+        // Sliding visits hold at most their resident bound: 8 global visits x
+        // 6 x 200k x 4 KiB + 40 x 6 x 16k x 4 KiB = 52 GiB, which leaves the
+        // full hot allowance for the cached-turns probe.
+        XCTAssertEqual(budget(visits(slidingAsRing: true)).hotByteLimit(), 8 * gib)
+    }
+
     func testGLMBudgetPreservesVerifyStagingAndFreeFloorAtFullSlots() {
         let gib = 1024 * 1024 * 1024
         let layer = ConversationCacheMemoryBudget.glmGeometry(

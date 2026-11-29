@@ -274,6 +274,8 @@ final class ConversationCacheMemoryBudget: @unchecked Sendable {
     private var verifyBytes = 0
     private var bytesPerToken = 0
     private var fixedRowBytes = 0
+    private var windowedBytesPerToken = 0
+    private var windowTokens = 0
 
     init(probe: NativeMTPRoundSystemMemoryProbe = .system) {
         self.probe = probe
@@ -294,6 +296,8 @@ final class ConversationCacheMemoryBudget: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         bytesPerToken = 0
         fixedRowBytes = 0
+        windowedBytesPerToken = 0
+        windowTokens = 0
     }
 
     static func tensorBytes(_ layers: ConversationCacheLayers) -> Int {
@@ -310,6 +314,11 @@ final class ConversationCacheMemoryBudget: @unchecked Sendable {
     struct Geometry {
         var fixedRowBytes = 0
         var bytesPerToken = 0
+        /// Sliding-window attention: a serial `RotatingKVCache` row keeps at
+        /// most `windowTokens` of it; a paged row keeps its history but never
+        /// more than its resident token bound. Never charged per context token.
+        var windowedBytesPerToken = 0
+        var windowTokens = 0
     }
 
     /// GLM latent columns and pooled keys grow; raw indexer keys/gates do not.
@@ -336,13 +345,32 @@ final class ConversationCacheMemoryBudget: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         fixedRowBytes = max(fixedRowBytes, geometry.fixedRowBytes)
         bytesPerToken = max(bytesPerToken, geometry.bytesPerToken)
+        windowedBytesPerToken = max(windowedBytesPerToken, geometry.windowedBytesPerToken)
+        windowTokens = max(windowTokens, geometry.windowTokens)
+    }
+
+    /// Leaf caches: a `CacheList` (an Inkling 2 visit's attention beside its
+    /// convolution tails) is charged by its children, not as one opaque layer.
+    private static func leaves(_ layers: [KVCache]) -> [KVCache] {
+        layers.flatMap { layer -> [KVCache] in
+            guard let list = layer as? CacheList else { return [layer] }
+            var children: [KVCache] = []
+            list.mapChildren { children.append($0); return $0 }
+            return children
+        }
+    }
+
+    private static func attentionWindow(of layer: KVCache) -> Int? {
+        if let paged = layer as? PagedKVCache { return paged.attentionWindowTokens }
+        if let ring = layer as? RotatingKVCache { return ring.maxSize }
+        return nil
     }
 
     func observe(layers: ConversationCacheLayers, tokenCount: Int) {
         guard tokenCount > 0 else { return }
         var geometry = Geometry()
-        let targetAndDraft = layers.layers + (layers.nativeMTPDrafter?.cache ?? [])
-            + (layers.retainedNativeMTPDrafter?.head.cache ?? [])
+        let targetAndDraft = Self.leaves(layers.layers + (layers.nativeMTPDrafter?.cache ?? [])
+            + (layers.retainedNativeMTPDrafter?.head.cache ?? []))
         for layer in targetAndDraft {
             let backing = layer.innerState().reduce(0) { Self.saturatedAdd($0, $1.nbytes) }
             let part: Geometry
@@ -366,6 +394,14 @@ final class ConversationCacheMemoryBudget: @unchecked Sendable {
                     latentBytesPerToken: latentWidth, pooledBytesPerKey: max(pooledWidth, rawKeyWidth),
                     rawKeyBytesPerToken: rawKeyWidth, rawGateBytesPerToken: rawGateWidth,
                     kpool: glm.kpool, maxTrim: glm.maxTrim, step: glm.step)
+            } else if let window = Self.attentionWindow(of: layer), window > 0,
+                      let keys = layer.state.first, keys.ndim == 4, keys.dim(2) > 0 {
+                let logical = layer.state.reduce(0) { Self.saturatedAdd($0, $1.nbytes) }
+                let stored = keys.dim(2)
+                part = Geometry(
+                    fixedRowBytes: max(0, backing - logical),
+                    windowedBytesPerToken: logical / stored + (logical % stored == 0 ? 0 : 1),
+                    windowTokens: window)
             } else {
                 let logical = layer.state.reduce(0) { Self.saturatedAdd($0, $1.nbytes) }
                 part = Geometry(
@@ -374,6 +410,9 @@ final class ConversationCacheMemoryBudget: @unchecked Sendable {
             }
             geometry.fixedRowBytes = Self.saturatedAdd(geometry.fixedRowBytes, part.fixedRowBytes)
             geometry.bytesPerToken = Self.saturatedAdd(geometry.bytesPerToken, part.bytesPerToken)
+            geometry.windowedBytesPerToken = Self.saturatedAdd(
+                geometry.windowedBytesPerToken, part.windowedBytesPerToken)
+            geometry.windowTokens = max(geometry.windowTokens, part.windowTokens)
         }
         observe(geometry: geometry)
     }
@@ -427,9 +466,17 @@ final class ConversationCacheMemoryBudget: @unchecked Sendable {
         let poolTokens = servedTokens > 0 ? servedTokens : residentTokens
         // Before the first observed state, decline speculative allocations for a
         // configured serving runtime. Geometry seeding can establish the bound.
-        let unknown = poolTokens > 0 && bytesPerToken == 0 && fixedRowBytes == 0
+        let unknown = poolTokens > 0 && bytesPerToken == 0 && fixedRowBytes == 0 && windowedBytesPerToken == 0
+        // A windowed row holds at most its window (serial ring) or its resident
+        // bound (paged history), and never more than a full context row.
+        let windowedRowTokens = residentTokens > 0
+            ? min(contextTokens > 0 ? contextTokens : residentTokens, max(windowTokens, residentTokens))
+            : contextTokens
+        let windowedTokens = servedTokens > 0 ? Self.saturatedMultiply(windowedRowTokens, slots) : residentTokens
         let rowStateBytes = Self.saturatedAdd(
-            Self.saturatedMultiply(poolTokens, bytesPerToken), Self.saturatedMultiply(fixedRowBytes, slots))
+            Self.saturatedAdd(
+                Self.saturatedMultiply(poolTokens, bytesPerToken), Self.saturatedMultiply(fixedRowBytes, slots)),
+            Self.saturatedMultiply(windowedTokens, windowedBytesPerToken))
         // A load-time seed has only target state. The native head is strictly a
         // subset of GLM target topology; reserve another target-sized copy until
         // (and conservatively after) a complete snapshot is observed.

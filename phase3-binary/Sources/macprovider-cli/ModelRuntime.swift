@@ -1748,6 +1748,16 @@ struct GenerationConfigStopStringFilter: Sendable {
     }
 }
 
+/// SPEC-001-R019: a switch target's own signed native-MTP admission inputs,
+/// resolved for its catalog row and verified artifact as a warm member's are.
+struct NativeMTPSwapAdmission: Equatable, Sendable {
+    var sidecarPath: String?
+    var artifactRoot: String?
+    var authority: NativeMTPResolvedArtifactAuthority?
+    /// Nil reads the signature beside the sidecar, as a warm member's load does.
+    var signaturePath: String? = nil
+}
+
 actor ModelRuntime: ModelRuntimeServing {
     /// Returns "identity" when every file still matches the identity recorded
     /// when the preflight hashed it (the preflight hash then stands), else
@@ -2430,6 +2440,9 @@ actor ModelRuntime: ModelRuntimeServing {
     private let configuredNativeMTPRunningBuildIdentity: NativeMTPRunningBuildIdentity?
     private let configuredNativeMTPRevokedTupleSHA256: Set<String>?
     private let configuredNativeMTPResolvedArtifactAuthority: NativeMTPResolvedArtifactAuthority?
+    /// A switch target's own admission inputs; nil (or a nil answer) keeps the
+    /// startup model's, which admit only the startup model's tuple.
+    private let nativeMTPSwapAdmissionResolver: (@Sendable (String) async -> NativeMTPSwapAdmission?)?
     private let nativeMTPSelfTestRunner: NativeMTPSelfTestRunner
     private var currentSpecDecodeGeneration = 0 {
         didSet { nativeMTPPublishedTupleOffer.set(currentNativeMTPTupleOffer, generation: currentSpecDecodeGeneration) }
@@ -4494,6 +4507,7 @@ maxTokens: 1,
         nativeMTPRunningBuildIdentity: NativeMTPRunningBuildIdentity? = nil,
         nativeMTPRevokedTupleSHA256: Set<String>? = nil,
         nativeMTPResolvedArtifactAuthority: NativeMTPResolvedArtifactAuthority? = nil,
+        nativeMTPSwapAdmissionResolver: (@Sendable (String) async -> NativeMTPSwapAdmission?)? = nil,
         nativeMTPSelfTestRunner: NativeMTPSelfTestRunner = .unavailable,
         testNativeMTPAdmissionObserver: (@Sendable (NativeMTPRuntimeAdmission) -> Void)? = nil,
         testNativeMTPAdmissionRequestObserver: (@Sendable (String?, NativeMTPRuntimeAdmission, Int) -> Void)? = nil,
@@ -4566,6 +4580,7 @@ maxTokens: 1,
         #endif
         self.configuredNativeMTPRevokedTupleSHA256 = nativeMTPRevokedTupleSHA256
         self.configuredNativeMTPResolvedArtifactAuthority = nativeMTPResolvedArtifactAuthority
+        self.nativeMTPSwapAdmissionResolver = nativeMTPSwapAdmissionResolver
         self.nativeMTPSelfTestRunner = nativeMTPSelfTestRunner
         self.numDraftTokens = numDraftTokens
         self.speculativeCacheWrapValidated = speculativeCacheWrapValidated
@@ -5050,6 +5065,7 @@ maxTokens: 1,
         nativeMTPRunningBuildIdentity: NativeMTPRunningBuildIdentity? = nil,
         nativeMTPRevokedTupleSHA256: Set<String>? = nil,
         nativeMTPResolvedArtifactAuthority: NativeMTPResolvedArtifactAuthority? = nil,
+        nativeMTPSwapAdmissionResolver: (@Sendable (String) async -> NativeMTPSwapAdmission?)? = nil,
         nativeMTPDrafterContainer: MTPDrafterContainer? = nil,
         labNativeMTPAdmissionCapability: NativeMTPAdmissionCapability? = nil,
         nativeMTPSerialSelfCheckPassed: Bool = false,
@@ -5130,6 +5146,7 @@ maxTokens: 1,
         #endif
         self.configuredNativeMTPRevokedTupleSHA256 = nativeMTPRevokedTupleSHA256
         self.configuredNativeMTPResolvedArtifactAuthority = nativeMTPResolvedArtifactAuthority
+        self.nativeMTPSwapAdmissionResolver = nativeMTPSwapAdmissionResolver
         #if DEBUG || MACPROVIDER_LAB_HARNESS
         self.nativeMTPSelfTestRunner = nativeMTPSelfTestRunner
         #else
@@ -6749,6 +6766,7 @@ maxTokens: 1,
         }
         // A creative hold released the language model's budget before unloading.
         applyMLXCacheLimitForModelLoad(target)
+        let admission = await nativeMTPAdmissionInputs(forTarget: target)
         guard let load = await Self.loadNativeMTPDrafterIfAdmitted(
                 mode: nativeMTPMode,
                 targetModelID: target,
@@ -6758,13 +6776,13 @@ maxTokens: 1,
                 kvBitsOverride: kvBitsOverride,
                 prefillStepSize: prefillStepSize,
                 slotCount: maxBatch,
-                sidecarPath: configuredNativeMTPAdmissionSidecarPath,
-                artifactRoot: configuredNativeMTPAdmissionArtifactRoot,
-                signaturePath: configuredNativeMTPAdmissionSignaturePath,
+                sidecarPath: admission.sidecarPath,
+                artifactRoot: admission.artifactRoot,
+                signaturePath: admission.signaturePath,
                 trustedKeyring: configuredNativeMTPTrustedKeyring,
                 runningBuildIdentity: configuredNativeMTPRunningBuildIdentity,
                 revokedTupleSHA256: configuredNativeMTPRevokedTupleSHA256,
-                resolvedArtifactAuthority: configuredNativeMTPResolvedArtifactAuthority,
+                resolvedArtifactAuthority: admission.authority,
                 targetGeneration: UInt64(max(1, currentSpecDecodeGeneration + 1)),
                 selfTestRunner: nativeMTPSelfTestRunner,
                 route: smallMRoute
@@ -8626,6 +8644,27 @@ maxTokens: 1,
         return retainedNativeMTPQualification
     }
 
+    /// The admission inputs a load of `target` reads: the target's own when
+    /// they resolve, else the startup model's (a swap back to it).
+    static func nativeMTPAdmissionInputs(
+        forTarget target: String,
+        resolver: (@Sendable (String) async -> NativeMTPSwapAdmission?)?,
+        startup: NativeMTPSwapAdmission
+    ) async -> NativeMTPSwapAdmission {
+        if let resolver, let own = await resolver(target) { return own }
+        return startup
+    }
+
+    private func nativeMTPAdmissionInputs(forTarget target: String) async -> NativeMTPSwapAdmission {
+        await Self.nativeMTPAdmissionInputs(
+            forTarget: target, resolver: nativeMTPSwapAdmissionResolver,
+            startup: NativeMTPSwapAdmission(
+                sidecarPath: configuredNativeMTPAdmissionSidecarPath,
+                artifactRoot: configuredNativeMTPAdmissionArtifactRoot,
+                authority: configuredNativeMTPResolvedArtifactAuthority,
+                signaturePath: configuredNativeMTPAdmissionSignaturePath))
+    }
+
     /// Startup's admitted-drafter load, used by a serve swap. Nil means MTP
     /// stays off; the caller still installs the ordinary container.
     private func loadAdmittedNativeMTPForSwap(
@@ -8637,6 +8676,7 @@ maxTokens: 1,
     ) async -> NativeMTPRuntimeLoadResult? {
         guard nativeMTPMode == .auto, !draftConfigured, !visionSelected else { return nil }
         guard let directory = try? Self.localModelDirectory(for: modelArgument) else { return nil }
+        let admission = await nativeMTPAdmissionInputs(forTarget: modelID)
         let rejectionRecorder = NativeMTPServePathRejectionRecorder()
         return await Self.loadNativeMTPDrafterIfAdmitted(
             mode: nativeMTPMode,
@@ -8647,13 +8687,13 @@ maxTokens: 1,
             kvBitsOverride: kvBitsOverride,
             prefillStepSize: prefillStepSize,
             slotCount: maxBatch,
-            sidecarPath: configuredNativeMTPAdmissionSidecarPath,
-            artifactRoot: configuredNativeMTPAdmissionArtifactRoot,
-            signaturePath: configuredNativeMTPAdmissionSignaturePath,
+            sidecarPath: admission.sidecarPath,
+            artifactRoot: admission.artifactRoot,
+            signaturePath: admission.signaturePath,
             trustedKeyring: configuredNativeMTPTrustedKeyring,
             runningBuildIdentity: configuredNativeMTPRunningBuildIdentity,
             revokedTupleSHA256: configuredNativeMTPRevokedTupleSHA256,
-            resolvedArtifactAuthority: configuredNativeMTPResolvedArtifactAuthority,
+            resolvedArtifactAuthority: admission.authority,
             targetGeneration: UInt64(max(1, currentSpecDecodeGeneration + 1)),
             selfTestRunner: nativeMTPSelfTestRunner,
             route: smallMRoute,
