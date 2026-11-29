@@ -5520,8 +5520,11 @@ final class AutotuneRecommendTests: XCTestCase {
             revision: revision,
             sha256: try XCTUnwrap(request.candidateCatalog.rows[modelKey]?.modelSHA256)
         )
+        // A result that clears the row's bench gate: a miss is probed once
+        // more (#2530 item 1.3), which this listed-row test does not exercise.
         let prober = RecordingStage1Prober(results: [
-            durablePath: .feasible(medianTPS: 12, p95TTFTMS: 900),
+            durablePath: .feasible(medianTPS: row.benchGate.minSustainedTPS + 1,
+                                   p95TTFTMS: Double(min(900, row.benchGate.max4KTTFTMS))),
         ])
         let benchmarker = AutotuneRecommendationBenchmarker(
             artifactResolver: resolver,
