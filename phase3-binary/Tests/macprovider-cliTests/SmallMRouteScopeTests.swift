@@ -51,6 +51,23 @@ final class SmallMRouteScopeTests: XCTestCase {
         XCTAssertEqual(currentSmallMRoute(), outside)
     }
 
+    func testSerialNativeForwardsBuildOnTheRowInvariantRouteInAMixedProcess() throws {
+        // #2531 C1: the serial native iterator builds outside the scheduler,
+        // with no task route. In a `mixed` process its verify rows were built
+        // on stock order, whose 3-16-row kernel differs from the lone row in
+        // low bits, and greedy tokens left the row-invariant reference at 75.
+        let outside = currentSmallMRoute()
+        XCTAssertNil(SmallMRouteScope.current)
+        let mixed = ModelRuntime.buildingOnNativeRoute(mixed: true) { currentSmallMRoute() }
+        XCTAssertEqual(mixed, .rowInvariant)
+        XCTAssertEqual(currentSmallMRoute(), outside, "the native route never leaks past the build")
+        // Any other process already runs the native route process-wide.
+        XCTAssertEqual(ModelRuntime.buildingOnNativeRoute(mixed: false) { currentSmallMRoute() }, outside)
+        struct Failure: Error {}
+        XCTAssertThrowsError(try ModelRuntime.buildingOnNativeRoute(mixed: true) { throw Failure() })
+        XCTAssertEqual(currentSmallMRoute(), outside)
+    }
+
     func testMixedBuildWithoutARequestRouteFailsClosed() async throws {
         XCTAssertThrowsError(try SmallMRouteScope.build(mixed: true) { 1 }) { error in
             XCTAssertEqual(

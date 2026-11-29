@@ -12379,10 +12379,13 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                                    greedy: generation.parameters.temperature == 0
                                ) {
                                 do {
-                                    serialNativeIterator = try MTPSpeculativeTokenIterator(
-                                        input: iteratorInput, mainModel: generationContext.model, drafter: serialNativeDrafter,
-                                        mainCache: kvCache, parameters: generation.parameters,
-                                        blockSize: serialNativeMTP.blockSize, components: generation.components)
+                                    // The iterator's prefill and first step are native forwards too.
+                                    serialNativeIterator = try Self.buildingOnNativeRoute {
+                                        try MTPSpeculativeTokenIterator(
+                                            input: iteratorInput, mainModel: generationContext.model, drafter: serialNativeDrafter,
+                                            mainCache: kvCache, parameters: generation.parameters,
+                                            blockSize: serialNativeMTP.blockSize, components: generation.components)
+                                    }
                                     serialNativeMTP.statusSink.recordNativeMTPAdmission()
                                 } catch let error as CancellationError {
                                     throw error
@@ -13605,10 +13608,13 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                                greedy: generation.parameters.temperature == 0
                            ) {
                             do {
-                                serialNativeIterator = try MTPSpeculativeTokenIterator(
-                                    input: iteratorInput, mainModel: generationContext.model, drafter: serialNativeDrafter,
-                                    mainCache: kvCache, parameters: generation.parameters,
-                                    blockSize: serialNativeMTP.blockSize, components: generation.components)
+                                // The iterator's prefill and first step are native forwards too.
+                                serialNativeIterator = try Self.buildingOnNativeRoute {
+                                    try MTPSpeculativeTokenIterator(
+                                        input: iteratorInput, mainModel: generationContext.model, drafter: serialNativeDrafter,
+                                        mainCache: kvCache, parameters: generation.parameters,
+                                        blockSize: serialNativeMTP.blockSize, components: generation.components)
+                                }
                                 serialNativeMTP.statusSink.recordNativeMTPAdmission()
                             } catch let error as CancellationError {
                                 throw error
@@ -20325,9 +20331,27 @@ extension ModelRuntime {
             && !labHooks && !containsNonText && greedy
     }
 
+    /// SPEC-038 FR-CB9 (v0.3.61): every forward of a native request is built
+    /// on the row-invariant route, so its verify rows equal its own one-row
+    /// decode. The serial native iterator builds outside the scheduler, so in
+    /// a `mixed` process (stock order for the process) it sets the thread
+    /// scope itself; in any other process the process route already is the
+    /// native one. `body` must build synchronously (no suspension inside).
+    nonisolated static func buildingOnNativeRoute<R>(
+        mixed: Bool = SmallMRoute.processMixed, _ body: () throws -> R
+    ) rethrows -> R {
+        guard mixed else { return try body() }
+        return try withSmallMRoute(.rowInvariant) {
+            #if DEBUG
+            SmallMRouteScope.buildObserverForTest?(currentSmallMRoute())
+            #endif
+            return try body()
+        }
+    }
+
     /// Runs the serial decode loop. Ordinary decode keeps the engine's own
     /// loop unchanged; native decode runs the same loop over the native
-    /// iterator and records its rounds in the status sink.
+    /// iterator, on the native route, and records its rounds in the status sink.
     nonisolated static func runSerialDecode(
         input: LMInput,
         context: ModelContext,
@@ -20338,7 +20362,9 @@ extension ModelRuntime {
         case .ordinary(let ordinary):
             return MLXLMCommon.generate(input: input, context: context, iterator: ordinary, didGenerate: didGenerate)
         case .nativeMTP(var native, let statusSink):
-            let result = serialGenerationLoop(input: input, context: context, iterator: &native, didGenerate: didGenerate)
+            let result = buildingOnNativeRoute {
+                serialGenerationLoop(input: input, context: context, iterator: &native, didGenerate: didGenerate)
+            }
             if let statusSink {
                 recordSerialNativeMTPRounds(
                     draftCounts: native.roundDraftCounts,
@@ -20430,7 +20456,9 @@ extension ModelRuntime {
         maxContextTokens: Int,
         kvBitsOverride: Int?,
         prefillStepSize: Int,
-        repetitions: Int
+        repetitions: Int,
+        nativeRoute: Bool = true,
+        mixed: Bool = SmallMRoute.processMixed
     ) async throws -> SerialNativeMTPSelfCheckRun {
         let drafter: (any MTPDrafterModel)?
         if let drafterContainer {
@@ -20454,7 +20482,7 @@ extension ModelRuntime {
             let stopTokenIDs = Self.generationStopTokenIDs(for: context)
             var best = SerialNativeMTPSelfCheckRun(
                 tokens: [], seconds: .infinity, acceptedTokens: 0, proposedTokens: 0, rounds: 0)
-            for _ in 0..<max(1, repetitions) {
+            for _ in 0..<max(1, repetitions) { try Self.buildingOnNativeRoute(mixed: mixed && nativeRoute) { () throws -> Void in
                 let cache = try Self.serveCache(model: context.model, baseParameters: parameters, forceSimpleKV: false)
                 let input = LMInput(tokens: MLXArray(promptTokens.map { Int32($0) }))
                 let start = Date()
@@ -20491,7 +20519,7 @@ extension ModelRuntime {
                         tokens: tokens, seconds: seconds,
                         acceptedTokens: accepted, proposedTokens: proposed, rounds: rounds)
                 }
-            }
+            } }
             return best
         }
     }
@@ -20518,7 +20546,10 @@ extension ModelRuntime {
         let maxContextTokens = self.maxContextTokens
         let kvBitsOverride = self.serialKVBits
         let prefillStepSize = self.prefillStepSize
-        func run(_ prompt: [Int], _ maxOutput: Int, drafter: MTPDrafterContainer?, depth: Int) async throws -> SerialNativeMTPSelfCheckRun {
+        func run(
+            _ prompt: [Int], _ maxOutput: Int, drafter: MTPDrafterContainer?, depth: Int,
+            nativeRoute: Bool = true, repetitions: Int = NativeMTPOnDeviceSelfCheck.repetitions
+        ) async throws -> SerialNativeMTPSelfCheckRun {
             try await Self.runSerialNativeMTPSelfCheckDecode(
                 container: load.targetContainer,
                 drafterContainer: drafter,
@@ -20528,14 +20559,27 @@ extension ModelRuntime {
                 maxContextTokens: maxContextTokens,
                 kvBitsOverride: kvBitsOverride,
                 prefillStepSize: prefillStepSize,
-                repetitions: NativeMTPOnDeviceSelfCheck.repetitions
+                repetitions: repetitions,
+                nativeRoute: nativeRoute
             )
+        }
+        // SPEC-048-R016 (0.1.125): the speed reference is ordinary decode on
+        // the route an ordinary request takes; SPEC-048 R003 (0.1.121): the
+        // token reference is ordinary decode on the native route. They are
+        // one run unless the process is `mixed`.
+        func ordinaryRun(_ prompt: [Int], _ maxOutput: Int, depth: Int) async throws -> SerialNativeMTPSelfCheckRun {
+            let speed = try await run(prompt, maxOutput, drafter: nil, depth: depth, nativeRoute: false)
+            guard SmallMRoute.processMixed else { return speed }
+            let reference = try await run(prompt, maxOutput, drafter: nil, depth: depth, nativeRoute: true, repetitions: 1)
+            return SerialNativeMTPSelfCheckRun(
+                tokens: reference.tokens, seconds: speed.seconds,
+                acceptedTokens: 0, proposedTokens: 0, rounds: 0)
         }
         let native = try await run(
             challenge.promptTokenIDs, challenge.maxCompletionTokens,
             drafter: load.drafterContainer, depth: challenge.fixedProposalDepth)
-        let ordinary = try await run(
-            challenge.promptTokenIDs, challenge.maxCompletionTokens, drafter: nil, depth: challenge.fixedProposalDepth)
+        let ordinary = try await ordinaryRun(
+            challenge.promptTokenIDs, challenge.maxCompletionTokens, depth: challenge.fixedProposalDepth)
         let challengePoint = NativeMTPOnDeviceSelfCheck.PointMeasurement(
             name: "challenge",
             mtpTokens: native.tokens,
@@ -20563,7 +20607,7 @@ extension ModelRuntime {
                     continue
                 }
                 let pointNative = try await run(prompt, point.outputTokens, drafter: load.drafterContainer, depth: servedDepth)
-                let pointOrdinary = try await run(prompt, point.outputTokens, drafter: nil, depth: servedDepth)
+                let pointOrdinary = try await ordinaryRun(prompt, point.outputTokens, depth: servedDepth)
                 let measurement = NativeMTPOnDeviceSelfCheck.PointMeasurement(
                     name: point.name,
                     mtpTokens: pointNative.tokens,
