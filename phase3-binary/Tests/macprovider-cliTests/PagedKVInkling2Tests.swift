@@ -540,10 +540,11 @@ final class PagedKVInkling2Tests: XCTestCase {
         XCTAssertNil(strictCapability.unsupportedReason)
 
         let snapshot = await runtime.currentSnapshot()
-        XCTAssertTrue(snapshot.continuousBatching.active)
-        XCTAssertEqual(snapshot.continuousBatching.pagedKVDecision, "attached")
-        XCTAssertEqual(snapshot.continuousBatching.cacheClass, "mixed")
-        XCTAssertNil(snapshot.continuousBatching.unsupportedReason)
+        let cbSnapshot = try XCTUnwrap(snapshot.continuousBatching)
+        XCTAssertTrue(cbSnapshot.active)
+        XCTAssertEqual(cbSnapshot.pagedKVDecision, "attached")
+        XCTAssertEqual(cbSnapshot.cacheClass, "mixed")
+        XCTAssertNil(cbSnapshot.unsupportedReason)
 
         do {
             try await ServeCommand.validatePostLoadContinuousBatchingPreflight(serveConfig, runtime: runtime)
