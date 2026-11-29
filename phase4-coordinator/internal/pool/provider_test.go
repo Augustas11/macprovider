@@ -4336,3 +4336,32 @@ func TestStateUpdateSlotRaiseOpensSeatsWhileChatForwarded(t *testing.T) {
 	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateReady, SlotsTotal: &eight, SlotsFree: &seven, RaiseMaxConcurrency: 8})
 	assertStateSlots(t, registry, StateReady, 5, "raise with 3 forwarded")
 }
+
+// The raise never opens seats the same report says local work holds.
+func TestStateUpdateSlotRaiseBoundedByReportedFree(t *testing.T) {
+	registry := NewRegistry(nil)
+	registry.Register(&Provider{ProviderID: "p1", AssignedID: "s1", State: StateReady, SlotsTotal: 1, SlotsFree: 1, MaxConcurrency: 1, MaxContextTokens: 8192}, nil)
+	registry.ConsumeForwardedSlot("p1", "s1")
+	four, zero, one := 4, 0, 1
+	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateBusy, SlotsTotal: &four, SlotsFree: &zero, RaiseMaxConcurrency: 4})
+	if got := assertStateSlots(t, registry, StateBusy, 0, "raise reporting 0 free"); got.RoutingEligible() {
+		t.Fatalf("raise reporting 0 free: routable, want not")
+	}
+	eight := 8
+	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateReady, SlotsTotal: &eight, SlotsFree: &one, RaiseMaxConcurrency: 8})
+	assertStateSlots(t, registry, StateReady, 1, "raise reporting 1 free")
+}
+
+// A report that clears a thermal hold and raises slots_total adopts the
+// reported free count once; the raise does not add the new rows on top.
+func TestStateUpdateHoldClearWithSlotRaiseCountsSeatsOnce(t *testing.T) {
+	registry := registerWithForwarded(t, 1, 1)
+	registry.ApplyHeartbeat("p1", "s1", HeartbeatUpdate{
+		Status: StateBusy, ModelID: "model-a", MaxContextTokens: 8192, MaxConcurrency: 1,
+		SlotsFree: 0, SlotsTotal: 1, At: time.Now().UTC(),
+		SafetyTelemetry: &ProviderSafetyTelemetry{ThermallyThrottled: true},
+	})
+	four, one := 4, 1
+	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateReady, SlotsTotal: &four, SlotsFree: &one, RaiseMaxConcurrency: 4})
+	assertStateSlots(t, registry, StateReady, 1, "hold clear with raise")
+}

@@ -64,7 +64,9 @@ func TestStreamingOutputCeilingHonoursAuthenticatedLimit(t *testing.T) {
 		{"body below limit", `{"max_tokens":100}`, limited, 800},
 		{"body above limit", `{"max_tokens":131073}`, limited, 32768 * 8},
 		{"body beyond validation", `{"max_tokens":20000000}`, limited, 32768 * 8},
-		{"absent max_tokens keeps no ceiling", `{"model":"m"}`, limited, 0},
+		{"absent max_tokens takes the header", `{"model":"m"}`, limited, 32768 * 8},
+		{"null max_tokens takes the header", `{"max_tokens":null}`, limited, 32768 * 8},
+		{"neither keeps no ceiling", `{"model":"m"}`, http.Header{}, 0},
 		{"no header keeps the body", `{"max_tokens":131073}`, http.Header{}, 131073 * 8},
 	} {
 		if got := streamingRequestOutputHardByteCeiling([]byte(tc.body), tc.headers); got != tc.want {

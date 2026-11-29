@@ -207,7 +207,9 @@ func TestHighestClaimedTierResolvesModelAliases(t *testing.T) {
 		"other":{"model_id":"org/other","min_ram_gb":8},
 		"liquidai/lfm3-1.7b":{"model_id":"LiquidAI/LFM3-1.7B-MLX-4bit","min_ram_gb":4},
 		"twin-a":{"model_id":"mlx-community/Twin-7B-4bit","min_ram_gb":8},
-		"twin-b":{"model_id":"google/Twin-7B","min_ram_gb":16}}`))
+		"twin-b":{"model_id":"google/Twin-7B","min_ram_gb":16},
+		"tier-lo":{"model_id":"org/Same-Model","min_ram_gb":16},
+		"tier-hi":{"model_id":"org/Same-Model","min_ram_gb":32}}`))
 	for spelling, want := range map[string]string{
 		"sage-s2.1-flash-oq4e-mtp":     "hygaard/sage-s2.1-flash-oq4e-mtp",
 		"Hygaard/Sage-S2.1-Flash-oQ4e": "",
@@ -218,8 +220,10 @@ func TestHighestClaimedTierResolvesModelAliases(t *testing.T) {
 		// A different quantization of a row's weights is another artifact.
 		"LiquidAI/LFM3-1.7B-MLX-8bit": "",
 		"liquidai/lfm3-1.7b-mlx":      "liquidai/lfm3-1.7b",
-		// An alias that names two rows resolves to neither.
+		// An alias that names two models resolves to neither.
 		"twin-7b": "",
+		// Tier rows of one model_id are one model: the highest tier wins.
+		"org/same-model-free": "tier-hi",
 	} {
 		key, row, ok := c.HighestClaimedTier(spelling)
 		if want == "" {

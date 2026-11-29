@@ -2212,7 +2212,7 @@ verification request in flight across the re-spelling still counts.
 As built, the key's `model_id` is the model's sanction identity
 (SPEC-002-R011), not the spelling: a signed catalog row is reachable under
 its row key and under its `model_id`, and both map to the row's normalized
-`model_id`; a model alias of exactly one row (SPEC-002 v1.6.44) maps there
+`model_id`; a model alias of rows sharing one `model_id` (SPEC-002 v1.6.44) maps there
 too; an id that names no catalog row keeps its canonical form above.
 Verification keys, due times, scorer pools, tolerance keys, the matching of
 a scorer's answer to its in-flight request, the FR-25 suspension and the

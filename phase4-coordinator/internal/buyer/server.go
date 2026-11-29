@@ -11182,17 +11182,21 @@ func tokenPointersFromSSE(line []byte) (*int64, *int64, *int64) {
 // authenticated output limit caps it: the gateway clamps max_tokens into that
 // header and forwards the body unchanged (SPEC-006 v0.9.83), so a body value
 // above the limit, or too large to validate, must not loosen or disable this
-// provider over-generation tripwire. An absent max_tokens keeps no ceiling.
+// provider over-generation tripwire. A body without max_tokens takes the
+// header limit; with neither there is no ceiling.
 func streamingRequestOutputHardByteCeiling(body []byte, headers http.Header) int64 {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	var req struct {
 		MaxTokens *json.Number `json:"max_tokens"`
 	}
-	if err := dec.Decode(&req); err != nil || req.MaxTokens == nil {
+	if err := dec.Decode(&req); err != nil {
 		return 0
 	}
-	maxTokens, ok := validatedTokenCount(req.MaxTokens)
+	maxTokens, ok := int64(0), false
+	if req.MaxTokens != nil {
+		maxTokens, ok = validatedTokenCount(req.MaxTokens)
+	}
 	if limit, limited, err := effectiveMaxOutputTokens(headers); err == nil && limited && (!ok || maxTokens > int64(limit)) {
 		maxTokens, ok = int64(limit), true
 	}

@@ -3420,8 +3420,10 @@ func (p *Provider) clampFreeToForwarded() {
 // state_update says only that it is healthy again: a provider leaving
 // degraded with chats still forwarded to it returns as busy or ready from this
 // count, not from its report, so it never gains seats it does not have
-// (#2399). Only the explicit state_update does this. A heartbeat's ready does
-// not, so wake warm-up (SPEC-002 FR-P8) still waits for the provider's
+// (#2399). The explicit state_update does this, and so does a heartbeat that
+// clears a capacity hold (applyOccupancyStateAfterHoldClearLocked). Any other
+// heartbeat's ready does not, and that helper acts only on ready or busy, so
+// wake warm-up (SPEC-002 FR-P8) still waits for the provider's
 // warm_up-complete state_update or the fallback while chats are forwarded.
 // Draining is never left this way; the coordinator may have imposed it.
 func (p *Provider) coordinatorOccupancyState() State {
@@ -3806,11 +3808,17 @@ func (r *Registry) ApplyStateUpdate(providerID, assignedID string, update StateU
 	if update.SlotsTotal != nil {
 		// While the coordinator owns occupancy the reported free count is
 		// ignored, so seats a raise adds (a CB grant moving 1 row to 4,
-		// #2530 5.7) are added here; clampFreeToForwarded keeps the count
-		// within slots_total minus the chats still forwarded.
+		// #2530 5.7) are added here. The added seats never exceed the free
+		// count the same report gives, so rows the Mac says local work holds
+		// stay closed; clampFreeToForwarded keeps the count within
+		// slots_total minus the chats still forwarded.
 		if staleCapacity && !thermal && !p.capacitySafetyHold && *update.SlotsTotal > p.SlotsTotal && p.SlotsTotal >= 0 {
-			p.SlotsFree += *update.SlotsTotal - p.SlotsTotal
-			seatsRaised = true
+			raised := p.SlotsFree + *update.SlotsTotal - p.SlotsTotal
+			if update.SlotsFree != nil {
+				raised = min(raised, max(p.SlotsFree, *update.SlotsFree))
+			}
+			seatsRaised = raised > p.SlotsFree
+			p.SlotsFree = raised
 		}
 		p.SlotsTotal = *update.SlotsTotal
 		if p.SlotsTotal > 0 && p.SlotsFree > p.SlotsTotal {
