@@ -2612,6 +2612,28 @@ struct ServeCommand: AsyncParsableCommand {
         rootDirectory.appendingPathComponent("control.sock").path
     }
 
+    /// The control socket and switch-state paths of an isolated `--no-join`
+    /// lab serve. Only an unset path would resolve to the incumbent's default
+    /// (`$TMPDIR/macprovider-cli/ctl.sock`), so only an unset path moves into
+    /// the isolation root. A path the operator set (`--ctl-socket-path`,
+    /// `MACPROVIDER_CTL_SOCKET_PATH`, `ctl_socket_path`) is the lab's own and
+    /// is where `models switch --ctl-socket-path` looks; replacing it left the
+    /// lab's switch with no socket (#2531 C3). A set path that another live
+    /// serve owns still fails closed at bind (`ControlSocketServer.start`).
+    /// An autotune candidate always takes its root's paths.
+    static func isolatedNoJoinLabControlPaths(
+        configuredCtlSocketPath: String?,
+        configuredSwitchStatePath: String?,
+        rootDirectory: URL
+    ) -> (ctlSocketPath: String, switchStatePath: String) {
+        let socket = configuredCtlSocketPath.flatMap { $0.isEmpty ? nil : $0 }
+        let switchState = configuredSwitchStatePath.flatMap { $0.isEmpty ? nil : $0 }
+        return (
+            socket ?? candidateControlSocketPath(rootDirectory: rootDirectory),
+            switchState ?? candidateSwitchStatePath(rootDirectory: rootDirectory)
+        )
+    }
+
     static func candidateSwitchStatePath(
         temporaryDirectory: URL = FileManager.default.temporaryDirectory,
         processID: Int32 = getpid()
@@ -3043,8 +3065,13 @@ struct ServeCommand: AsyncParsableCommand {
             resolved.ctlSocketPath = Self.candidateControlSocketPath(rootDirectory: candidateIsolationRoot)
             resolved.switchStatePath = Self.candidateSwitchStatePath(rootDirectory: candidateIsolationRoot)
         } else if isolateNoJoinLab, let candidateIsolationRoot {
-            resolved.ctlSocketPath = Self.candidateControlSocketPath(rootDirectory: candidateIsolationRoot)
-            resolved.switchStatePath = Self.candidateSwitchStatePath(rootDirectory: candidateIsolationRoot)
+            let labPaths = Self.isolatedNoJoinLabControlPaths(
+                configuredCtlSocketPath: resolved.ctlSocketPath,
+                configuredSwitchStatePath: resolved.switchStatePath,
+                rootDirectory: candidateIsolationRoot
+            )
+            resolved.ctlSocketPath = labPaths.ctlSocketPath
+            resolved.switchStatePath = labPaths.switchStatePath
         }
 
         // Candidate / isolated-lab lifecycle, lease, and singleton-lock files

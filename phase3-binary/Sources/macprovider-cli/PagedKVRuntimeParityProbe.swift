@@ -377,7 +377,10 @@ enum PagedKVRuntimeParityProbe {
                 decodeSteps: firstSteps
             )
 
-            let firstPrefill = try await backend.prefill(rows: [rowA.prefill, rowB.prefill])
+            let reservesLastToken = ModelRuntime.schedulerSerialPrefillReservesLastToken(backend: backend)
+            let firstPrefill = try await Self.runMoEProbePrefill(
+                backend: backend, rows: [rowA, rowB], allocator: allocator, reservesLastToken: reservesLastToken
+            )
             let firstPrefillTokens = Self.sampledTokensByID(from: firstPrefill)
             guard let initialA = firstPrefillTokens["moe-probe-a"],
                   let initialB = firstPrefillTokens["moe-probe-b"]
@@ -516,7 +519,9 @@ enum PagedKVRuntimeParityProbe {
 
             backend.finish(requestID: "moe-probe-b")
             let rowBRejoin = try await Self.makeMoEProbeRow(requestID: "moe-probe-b-rejoin", prompt: promptB, allocator: allocator)
-            let rejoinPrefill = try await backend.prefill(rows: [rowBRejoin.prefill])
+            let rejoinPrefill = try await Self.runMoEProbePrefill(
+                backend: backend, rows: [rowBRejoin], allocator: allocator, reservesLastToken: reservesLastToken
+            )
             guard let rejoinInitialB = Self.sampledTokensByID(from: rejoinPrefill)["moe-probe-b-rejoin"] else {
                 return PagedKVRuntimeMoEProbeResult(
                     proven: false,
@@ -1220,8 +1225,9 @@ enum PagedKVRuntimeParityProbe {
     }
 
     private struct MoEPrefillRow {
+        let requestID: String
+        let prompt: [Int]
         let handle: PagedKVBlockTableHandle
-        let prefill: ContinuousBatchPrefillInput
     }
 
     private struct MoEDecodeRow {
@@ -1235,35 +1241,76 @@ enum PagedKVRuntimeParityProbe {
         let tokens: [String: [Int]]
     }
 
-    /// Builds the production-lifecycle prefill used by the isolation challenge. The
-    /// full prompt is committed and the first generated token is sampled from its final
-    /// position, matching the scheduler and serial `TokenIterator` partition exactly.
+    /// Allocates the block table of one isolation-challenge row; `runMoEProbePrefill`
+    /// commits its prompt.
     private static func makeMoEProbeRow(
         requestID: String,
         prompt: [Int],
         allocator: PagedKVBlockAllocator,
         decodeSteps: Int = 1
     ) async throws -> MoEPrefillRow {
-        let promptLength = prompt.count
-        let targetKVTokenCount = promptLength + max(1, decodeSteps)
+        let targetKVTokenCount = prompt.count + max(1, decodeSteps)
         let handle = try await allocator.allocate(
             conversationKey: requestID,
             maxTokens: max(targetKVTokenCount + 1, 1),
             initialTokens: 0
         )
-        _ = try await allocator.extend(handle, by: promptLength)
-        let prefillBinding = try await allocator.binding(for: handle)
-        let prefill = ContinuousBatchPrefillInput(
-            requestID: requestID,
-            promptTokens: prompt,
-            binding: prefillBinding,
-            promptTokenOffset: 0,
-            committedKVTokenCount: 0,
-            targetKVTokenCount: promptLength,
-            isFinalChunk: true,
-            sampleFirstToken: true
-        )
-        return MoEPrefillRow(handle: handle, prefill: prefill)
+        return MoEPrefillRow(requestID: requestID, prompt: prompt, handle: handle)
+    }
+
+    /// The prompt chunks the isolation challenge prefills a row in: the
+    /// partition the serve scheduler gives that row, which is the serial
+    /// `TokenIterator` partition the row is compared against. A model that
+    /// reserves the logits position in its serial `prepare` (Inkling 2,
+    /// `ModelRuntime.schedulerSerialPrefillReservesLastToken`) prefills
+    /// `prompt[..<n-1]`, then the last token alone, which samples the first
+    /// token; chunk boundaries change its floating-point result, so a whole
+    /// prompt in one forward leaves its serial greedy tokens (#2531). Every
+    /// other model prefills the whole prompt in one forward. The probe prompts
+    /// are shorter than any serial prefill stride.
+    static func moeProbePrefillChunks(promptCount: Int, reservesLastToken: Bool) -> [Range<Int>] {
+        guard promptCount > 0 else { return [] }
+        guard reservesLastToken, promptCount > 1 else { return [0 ..< promptCount] }
+        return [0 ..< promptCount - 1, promptCount - 1 ..< promptCount]
+    }
+
+    /// Prefills `rows` on `moeProbePrefillChunks`, chunk `k` of every row in
+    /// one `prefill(rows:)` call, and returns each row's final-chunk output.
+    /// A row whose earlier chunk failed reports that failure instead.
+    private static func runMoEProbePrefill(
+        backend: PagedKVSharedForwardBackend,
+        rows: [MoEPrefillRow],
+        allocator: PagedKVBlockAllocator,
+        reservesLastToken: Bool
+    ) async throws -> [ContinuousBatchPrefillOutput] {
+        let chunks = rows.map { moeProbePrefillChunks(promptCount: $0.prompt.count, reservesLastToken: reservesLastToken) }
+        var finals: [String: ContinuousBatchPrefillOutput] = [:]
+        for stage in 0 ..< (chunks.map(\.count).max() ?? 0) {
+            var inputs: [ContinuousBatchPrefillInput] = []
+            for (index, row) in rows.enumerated() where chunks[index].indices.contains(stage) && finals[row.requestID] == nil {
+                let chunk = chunks[index][stage]
+                _ = try await allocator.extend(row.handle, by: chunk.count)
+                let isFinalChunk = chunk.upperBound == row.prompt.count
+                let binding = try await allocator.binding(for: row.handle)
+                inputs.append(ContinuousBatchPrefillInput(
+                    requestID: row.requestID,
+                    promptTokens: Array(row.prompt[chunk]),
+                    binding: binding,
+                    promptTokenOffset: chunk.lowerBound,
+                    committedKVTokenCount: chunk.lowerBound,
+                    targetKVTokenCount: chunk.upperBound,
+                    isFinalChunk: isFinalChunk,
+                    sampleFirstToken: isFinalChunk
+                ))
+            }
+            guard !inputs.isEmpty else { continue }
+            let finalIDs = Set(inputs.filter(\.isFinalChunk).map(\.requestID))
+            for output in try await backend.prefill(rows: inputs)
+            where finalIDs.contains(output.requestID) || output.failureCode != nil {
+                finals[output.requestID] = output
+            }
+        }
+        return rows.compactMap { finals[$0.requestID] }
     }
 
     private static func makeMoEProbeContinuationRow(

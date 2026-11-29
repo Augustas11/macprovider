@@ -740,6 +740,152 @@ final class PagedKVInkling2Tests: XCTestCase {
         MLXArray((start ..< start + count).map(Float.init), [1, 1, count, 1])
     }
 
+    /// The batched isolation attach probe prefills on the serve rule: an
+    /// Inkling backend reserves the prompt's last token for its own forward
+    /// (`schedulerSerialPrefillReservesLastToken`), as `Inkling2Model.prepare`
+    /// does for the serial reference. A whole-prompt forward gives the conv
+    /// tails a different chunk history than serial and serve, which read as a
+    /// cross-row divergence and refused attach on the Studio.
+    func testIsolationProbePrefillsOnTheServePartitionForInkling() throws {
+        XCTAssertEqual(
+            PagedKVRuntimeParityProbe.moeProbePrefillChunks(promptCount: 13, reservesLastToken: true),
+            [0 ..< 12, 12 ..< 13]
+        )
+        XCTAssertEqual(
+            PagedKVRuntimeParityProbe.moeProbePrefillChunks(promptCount: 13, reservesLastToken: false),
+            [0 ..< 13]
+        )
+        XCTAssertEqual(
+            PagedKVRuntimeParityProbe.moeProbePrefillChunks(promptCount: 1, reservesLastToken: true),
+            [0 ..< 1]
+        )
+        let container = ModelContainer(
+            context: ModelContext(
+                configuration: ModelConfiguration(id: "thinkingmachines/inkling-2-mini"),
+                model: InklingStartupFakeCacheListModel(),
+                processor: InklingStartupStubProcessor(),
+                tokenizer: InklingStartupStubTokenizer()
+            )
+        )
+        let inkling = PagedKVSharedForwardBackend(
+            container: container,
+            blockSizeTokens: 4,
+            maxPhysicalBlocks: 8,
+            poolEpoch: 1,
+            layerCount: 2,
+            cacheKinds: [.pagedAttention, .recurrentMamba],
+            recurrentStateLayout: .inkling2ConvTailFourSlot
+        )
+        XCTAssertTrue(ModelRuntime.schedulerSerialPrefillReservesLastToken(backend: inkling))
+        let mamba = PagedKVSharedForwardBackend(
+            container: container,
+            blockSizeTokens: 4,
+            maxPhysicalBlocks: 8,
+            poolEpoch: 1,
+            layerCount: 2,
+            cacheKinds: [.pagedAttention, .recurrentMamba]
+        )
+        XCTAssertFalse(ModelRuntime.schedulerSerialPrefillReservesLastToken(backend: mamba))
+    }
+
+    /// A failed batched isolation probe is named in the attach fallback, not
+    /// read as the metallib gate `PagedKVGates.runtimeClosed` closes first.
+    func testFailedBatchedIsolationNamesTheIsolationGateInTheAttachFallback() throws {
+        let parity = PagedKVRuntimeParityProbeResult(
+            established: true, nLayers: 2, nNew: 4, gatherKernelCalls: 8, maxLogicalBlocks: 2,
+            nonIdentityPermutation: true
+        )
+        let diverged = PagedKVRuntimeMoEProbeResult(
+            proven: false, rowsDecodedInSharedForward: 2, rowFailures: 0, crossRowDivergences: 10,
+            sharedForwardParityProven: true,
+            parityTokensCompared: PagedKVRuntimeParityProbe.sharedForwardParityTokens,
+            challengeDistinguishing: true
+        )
+        let passed = PagedKVRuntimeMoEProbeResult(
+            proven: true, rowsDecodedInSharedForward: 2, rowFailures: 0, crossRowDivergences: 0,
+            sharedForwardParityProven: true,
+            parityTokensCompared: PagedKVRuntimeParityProbe.sharedForwardParityTokens,
+            challengeDistinguishing: true
+        )
+        XCTAssertNil(ModelRuntime.pagedKVFailedProbeGate(parity: nil, isolation: nil))
+        XCTAssertNil(ModelRuntime.pagedKVFailedProbeGate(parity: parity, isolation: passed))
+        XCTAssertEqual(ModelRuntime.pagedKVFailedProbeGate(parity: parity, isolation: diverged), "batched_isolation")
+        XCTAssertEqual(ModelRuntime.pagedKVFailedProbeGate(parity: parity, isolation: nil), "batched_isolation")
+        XCTAssertEqual(
+            ModelRuntime.pagedKVFailedProbeGate(parity: .failClosed(nNew: 4), isolation: passed), "parity"
+        )
+
+        let gate = ModelRuntime.pagedKVFailedProbeGate(parity: parity, isolation: diverged)
+        let named = ModelRuntime.pagedKVAttachDecisionNamingFailedProbeGate(.fallback(.metallib), gate: gate)
+        XCTAssertEqual(named, .fallback(.parity))
+        XCTAssertEqual(
+            ModelRuntime.pagedKVAttachDecisionLogLine(named, failedProbeGate: gate),
+            "event=paged_kv_attach status=fallback reason=paged_fallback_parity detail=batched_isolation"
+        )
+        // A failed single-row parity probe cannot tell a missing metallib
+        // apart, so it keeps the chain's reason; no probe failure, no rename.
+        XCTAssertEqual(
+            ModelRuntime.pagedKVAttachDecisionNamingFailedProbeGate(.fallback(.metallib), gate: "parity"),
+            .fallback(.metallib)
+        )
+        XCTAssertEqual(
+            ModelRuntime.pagedKVAttachDecisionNamingFailedProbeGate(.fallback(.metallib), gate: nil),
+            .fallback(.metallib)
+        )
+    }
+
+    /// The attach probe's 2-row batched decode on the real Inkling layout
+    /// (one `CacheList(attention, ConvolutionTailCache(4))` visit, flat in the
+    /// batch, row attention, four-slot tails packed by row) is token-exact
+    /// against each row's serial `TokenIterator` decode. The fake's tails
+    /// fold in each forward's length, as Inkling's convolutions depend on the
+    /// prompt partition, and its `prepare` reserves the last token as
+    /// `Inkling2Model.prepare` does: a probe that prefills the whole prompt in
+    /// one forward diverges from serial and fails this test.
+    func testInklingBatchedIsolationProbeIsTokenExactAgainstSerial() async throws {
+        try requireMetal()
+        let recorder = InklingPartitionRecorder()
+        let container = ModelContainer(
+            context: ModelContext(
+                configuration: ModelConfiguration(id: "thinkingmachines/inkling-2-mini"),
+                model: InklingPartitionSensitiveFakeModel(recorder: recorder),
+                processor: InklingStartupStubProcessor(),
+                tokenizer: InklingStartupStubTokenizer()
+            )
+        )
+        let result = await PagedKVRuntimeParityProbe.runMoEInputIsolationProbe(
+            container: container,
+            blockSizeTokens: 4,
+            maxPhysicalBlocks: 64,
+            poolEpoch: 1,
+            layerCount: 2,
+            promptA: [3, 9, 4, 7, 5],
+            promptB: [8, 2, 6],
+            // The shared-forward parity probe takes equal-length prompts, as
+            // the attach path passes it.
+            parityPromptA: [3, 9, 4, 7, 5],
+            parityPromptB: [8, 2, 6, 1, 4],
+            cacheKinds: [.pagedAttention, .recurrentMamba],
+            recurrentStateLayout: .inkling2ConvTailFourSlot
+        )
+        XCTAssertEqual(result.crossRowDivergences, 0, "batched rows must equal their serial decode token for token")
+        XCTAssertEqual(result.rowFailures, 0)
+        XCTAssertEqual(result.rowsDecodedInSharedForward, 2)
+        XCTAssertTrue(result.challengeDistinguishing)
+        XCTAssertTrue(result.sharedForwardParityProven)
+        XCTAssertTrue(result.proven)
+        XCTAssertNil(
+            ModelRuntime.pagedKVFailedProbeGate(
+                parity: PagedKVRuntimeParityProbeResult(
+                    established: true, nLayers: 2, nNew: 4, gatherKernelCalls: 8, maxLogicalBlocks: 2,
+                    nonIdentityPermutation: true
+                ),
+                isolation: result
+            )
+        )
+        XCTAssertGreaterThan(recorder.batchedForwards(), 0, "the probe must decode both rows in one forward")
+    }
+
     private func requireMetal() throws {
         guard MLXTestDevice.metallibAvailable else {
             throw XCTSkip("MLX default metallib is unavailable in this test host")
@@ -899,4 +1045,113 @@ private actor InklingStartupStubSchedulerBackend: ContinuousBatchSchedulerBacken
     }
 
     func cancelInFlight() async {}
+}
+
+/// Inkling-layout fake: one visit, `CacheList(KVCacheSimple,
+/// ConvolutionTailCache(4))` serially and flat `[attention, tails]` in the
+/// batch. Each forward folds its length and last token into the row's tail
+/// state, so the state (and the next token) depends on how the prompt was
+/// split into forwards, as Inkling's short convolutions do.
+private final class InklingPartitionSensitiveFakeModel: Module, LanguageModel, KVCacheDimensionProvider {
+    let kvHeads = [1]
+    private let recorder: InklingPartitionRecorder
+    private let vocabularySize = 64
+
+    init(recorder: InklingPartitionRecorder) {
+        self.recorder = recorder
+        super.init()
+    }
+
+    func newCache(parameters: GenerateParameters?) -> [KVCache] {
+        [CacheList(KVCacheSimple(), ConvolutionTailCache(size: 4))]
+    }
+
+    /// Reserves the last prompt token for the first sampled forward, as
+    /// `Inkling2Model.prepare` does.
+    func prepare(
+        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        let tokens = input.text.tokens.asArray(Int32.self)
+        guard tokens.count > 1 else { return .tokens(input.text) }
+        let head = MLXArray(Array(tokens.dropLast())).reshaped([1, tokens.count - 1])
+        _ = callAsFunction(LMInput.Text(tokens: head), cache: cache, state: state)
+        let last = MLXArray([tokens[tokens.count - 1]])
+        return .tokens(LMInput.Text(tokens: input.text.tokens.ndim == 1 ? last : last.reshaped([1, 1])))
+    }
+
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        callAsFunction(LMInput.Text(tokens: inputs), cache: cache, state: nil).logits
+    }
+
+    func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {
+        let tokens2D = input.tokens.ndim == 1 ? input.tokens.reshaped([1, -1]) : input.tokens
+        let batch = tokens2D.dim(0)
+        let length = tokens2D.dim(1)
+        let flat = tokens2D.asArray(Int32.self).map(Int.init)
+        if batch > 1 { recorder.recordBatchedForward() }
+
+        var layers = cache ?? []
+        if layers.count == 1, let list = layers[0] as? CacheList {
+            var leaves: [KVCache] = []
+            list.mapChildren { leaves.append($0); return $0 }
+            layers = leaves
+        }
+        guard layers.count == 2, let tails = layers[1] as? ArraysCache else {
+            preconditionFailure("Inkling fake expects one attention cache and its convolution tails")
+        }
+
+        let keys = MLXArray(flat.map(Float.init), [batch, 1, length, 1])
+        let values = keys + 100
+        let attended: MLXArray
+        if let rows = layers[0] as? KVCacheRowAttentionProtocol {
+            attended = rows.updateAndAttendRows(keys: keys, values: values) { _, view in
+                view.keys.sum().reshaped([1, 1, 1, 1]) * 0 + MLXArray.zeros([1, 1, length, 1])
+            }
+        } else {
+            attended = layers[0].update(keys: keys, values: values).0
+        }
+        eval(attended)
+
+        let previous: [Float]
+        if let slot = tails[0] {
+            eval(slot)
+            previous = slot.asArray(Float.self)
+        } else {
+            previous = Array(repeating: 0, count: batch)
+        }
+        let next = (0 ..< batch).map { row -> Float in
+            let s = previous.indices.contains(row) ? Int(previous[row]) : 0
+            return Float((s * 31 + length * 7 + flat[row * length + length - 1]) % 997)
+        }
+        let state = MLXArray(next, [batch, 1, 1])
+        for slot in 0 ..< 4 {
+            tails[slot] = slot == 0 ? state : MLXArray.zeros([batch, 1, 1])
+        }
+
+        var logits = Array(repeating: Float(-1_000), count: batch * length * vocabularySize)
+        for row in 0 ..< batch {
+            let token = Int(next[row]) % 60 + 2
+            for position in 0 ..< length {
+                logits[(row * length + position) * vocabularySize + token] = 1_000
+            }
+        }
+        return LMOutput(logits: MLXArray(logits, [batch, length, vocabularySize]))
+    }
+}
+
+private final class InklingPartitionRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var batched = 0
+
+    func recordBatchedForward() {
+        lock.lock()
+        batched += 1
+        lock.unlock()
+    }
+
+    func batchedForwards() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return batched
+    }
 }

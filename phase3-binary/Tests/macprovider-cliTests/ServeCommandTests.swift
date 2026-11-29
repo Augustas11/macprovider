@@ -584,6 +584,29 @@ final class ServeCommandTests: XCTestCase {
         )
     }
 
+    /// #2531 C3: an isolated `--no-join` lab serve keeps the control socket
+    /// and switch-state paths its operator set, the paths `models switch
+    /// --ctl-socket-path` looks at; only unset paths move into the isolation root.
+    func testIsolatedNoJoinLabKeepsConfiguredControlPaths() {
+        let root = URL(fileURLWithPath: "/private/tmp/macprovider-autotune-test", isDirectory: true)
+        let configured = ServeCommand.isolatedNoJoinLabControlPaths(
+            configuredCtlSocketPath: "/Users/a1/lab/swap/tmp/ctl.sock",
+            configuredSwitchStatePath: "/Users/a1/lab/swap/tmp/last-switch.ts",
+            rootDirectory: root
+        )
+        XCTAssertEqual(configured.ctlSocketPath, "/Users/a1/lab/swap/tmp/ctl.sock")
+        XCTAssertEqual(configured.switchStatePath, "/Users/a1/lab/swap/tmp/last-switch.ts")
+        for unset in [nil, ""] as [String?] {
+            let isolated = ServeCommand.isolatedNoJoinLabControlPaths(
+                configuredCtlSocketPath: unset,
+                configuredSwitchStatePath: unset,
+                rootDirectory: root
+            )
+            XCTAssertEqual(isolated.ctlSocketPath, ServeCommand.candidateControlSocketPath(rootDirectory: root))
+            XCTAssertEqual(isolated.switchStatePath, ServeCommand.candidateSwitchStatePath(rootDirectory: root))
+        }
+    }
+
     func testNoJoinProtectedFileIsolatesLabServe() {
         XCTAssertTrue(ServeCommand.isolatesNoJoinLabServe(
             noJoin: true, credentialStore: .protectedFile, autotuneCandidate: false))

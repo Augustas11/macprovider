@@ -2543,6 +2543,9 @@ actor ModelRuntime: ModelRuntimeServing {
     /// SPEC-038 FR-CB9 (v0.3.56): the startup model's SPEC-039 attach probes
     /// ran and failed (`SmallMRoute.attachProbeFailed`).
     private var startupPagedKVAttachProbeFailedValue = false
+    /// The on-device attach probe gate the loaded model failed
+    /// (`pagedKVFailedProbeGate`), named in the attach fallback event.
+    private var pagedKVFailedProbeGateValue: String?
     private var pagedKVRuntimeCacheClass: String
     private var pagedKVObservedRuntimeIdentity: PagedKVObservedRuntimeIdentity?
     private var pagedKVHardwareSizingProof: PagedKVHardwareSizingProof?
@@ -4348,15 +4351,62 @@ maxTokens: 1,
         return lower.range(of: #"(^|[-_/])a[0-9]+b($|[-_/])"#, options: .regularExpression) != nil
     }
 
-    nonisolated static func logPagedKVAttachDecision(_ decision: PagedKVAttachDecision) {
+    nonisolated static func logPagedKVAttachDecision(_ decision: PagedKVAttachDecision, failedProbeGate: String? = nil) {
+        guard let line = pagedKVAttachDecisionLogLine(decision, failedProbeGate: failedProbeGate) else { return }
+        FileHandle.standardError.write(Data((line + "\n").utf8))
+    }
+
+    nonisolated static func pagedKVAttachDecisionLogLine(
+        _ decision: PagedKVAttachDecision,
+        failedProbeGate: String? = nil
+    ) -> String? {
+        let detail = failedProbeGate.map { " detail=\($0)" } ?? ""
         switch decision {
         case .disabled, .attached:
-            return
+            return nil
         case .fallback(let reason):
-            FileHandle.standardError.write(Data(("event=paged_kv_attach status=fallback reason=\(reason.rawValue)\n").utf8))
+            return "event=paged_kv_attach status=fallback reason=\(reason.rawValue)\(detail)"
         case .rejected(let reason):
-            FileHandle.standardError.write(Data(("event=paged_kv_attach status=rejected reason=\(reason.rawValue)\n").utf8))
+            return "event=paged_kv_attach status=rejected reason=\(reason.rawValue)\(detail)"
         }
+    }
+
+    /// The on-device attach probe gate `measurePagedKVRuntime` refused, or nil
+    /// when the probes did not run or both passed: `parity` (single-row
+    /// gather parity not established) or `batched_isolation` (the batched
+    /// shared-forward isolation probe missing or not proven, the same full
+    /// check `measurePagedKVRuntime` applies).
+    nonisolated static func pagedKVFailedProbeGate(
+        parity: PagedKVRuntimeParityProbeResult?,
+        isolation: PagedKVRuntimeMoEProbeResult?
+    ) -> String? {
+        guard let parity else { return nil }
+        guard parity.established else { return "parity" }
+        guard let isolation,
+              isolation.proven,
+              isolation.sharedForwardParityProven,
+              isolation.parityTokensCompared >= PagedKVRuntimeParityProbe.sharedForwardParityTokens,
+              isolation.challengeDistinguishing,
+              isolation.rowsDecodedInSharedForward == 2,
+              isolation.rowFailures == 0,
+              isolation.crossRowDivergences == 0
+        else { return "batched_isolation" }
+        return nil
+    }
+
+    /// A failed probe closes every runtime gate (`PagedKVGates.runtimeClosed`),
+    /// so the gate chain's first refusal reads `paged_fallback_metallib`. A
+    /// failed batched isolation probe ran after single-row gather parity
+    /// passed, so the metallib loaded and worked: name the parity family of
+    /// the closed SPEC-039 reason set instead. A failed single-row parity
+    /// probe keeps the chain's reason (it cannot tell a missing metallib
+    /// apart) and only adds the gate as detail.
+    nonisolated static func pagedKVAttachDecisionNamingFailedProbeGate(
+        _ decision: PagedKVAttachDecision,
+        gate: String?
+    ) -> PagedKVAttachDecision {
+        guard gate == "batched_isolation", case .fallback(.metallib) = decision else { return decision }
+        return .fallback(.parity)
     }
 
     nonisolated static func enforcePagedKVPreflight(_ decision: PagedKVAttachDecision) throws {
@@ -4798,6 +4848,7 @@ maxTokens: 1,
             self.currentPagedKVModelCapabilities.supportsContiguousCacheMaterialization = recordable
         }
         self.startupPagedKVAttachProbeFailedValue = SmallMRoute.attachProbeFailed(parity: parityProbe, isolation: moeProbe)
+        self.pagedKVFailedProbeGateValue = Self.pagedKVFailedProbeGate(parity: parityProbe, isolation: moeProbe)
         if let measurement = Self.measurePagedKVRuntime(
             config: self.pagedKVConfig,
             modelID: modelID,
@@ -4825,6 +4876,9 @@ maxTokens: 1,
             observedRuntimeIdentity: self.pagedKVObservedRuntimeIdentity,
             hardwareSizingProof: self.pagedKVHardwareSizingProof,
             schedulerBackendInstalled: candidateSchedulerBackendInstalled
+        )
+        self.pagedKVAttachDecision = Self.pagedKVAttachDecisionNamingFailedProbeGate(
+            self.pagedKVAttachDecision, gate: self.pagedKVFailedProbeGateValue
         )
         if case .attached = self.pagedKVAttachDecision {
             self.pagedKVSchedulerBackendInstalled = true
@@ -4909,7 +4963,10 @@ maxTokens: 1,
             admissionCapability: self.currentNativeMTPAdmissionCapability,
             nativeVisionProfile: self.currentNativeVisionProfile
         )
-        Self.logPagedKVAttachDecision(self.pagedKVAttachDecision)
+        self.pagedKVAttachDecision = Self.pagedKVAttachDecisionNamingFailedProbeGate(
+            self.pagedKVAttachDecision, gate: self.pagedKVFailedProbeGateValue
+        )
+        Self.logPagedKVAttachDecision(self.pagedKVAttachDecision, failedProbeGate: self.pagedKVFailedProbeGateValue)
 
         if let draftModelID = normalizedDraftModelID {
             let (draftContainer, draftDirectory) = try await Self.loadLocalContainer(from: normalizedDraftModelLoadPath ?? draftModelID)
@@ -8725,6 +8782,7 @@ maxTokens: 1,
         if let recordable = parityProbe?.contiguousCacheRecordable {
             currentPagedKVModelCapabilities.supportsContiguousCacheMaterialization = recordable
         }
+        pagedKVFailedProbeGateValue = Self.pagedKVFailedProbeGate(parity: parityProbe, isolation: moeProbe)
         if let measurement = Self.measurePagedKVRuntime(
             config: pagedKVConfig,
             modelID: modelID,
@@ -8825,7 +8883,10 @@ maxTokens: 1,
                 schedulerBackendInstalled: false
             )
         }
-        Self.logPagedKVAttachDecision(pagedKVAttachDecision)
+        pagedKVAttachDecision = Self.pagedKVAttachDecisionNamingFailedProbeGate(
+            pagedKVAttachDecision, gate: pagedKVFailedProbeGateValue
+        )
+        Self.logPagedKVAttachDecision(pagedKVAttachDecision, failedProbeGate: pagedKVFailedProbeGateValue)
         currentDraftModelID = draftModelID
         currentDraftTargetModelID = draftModelID == nil ? nil : modelID
         currentDraftContainer = draftContainer
