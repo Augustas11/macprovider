@@ -1766,6 +1766,47 @@ extension AutotuneModelUpgradeTests {
         XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(byKey["loser"]).path))
     }
 
+    // #2530 item 1.5: a keep from a run that left a planned row unmeasured
+    // may rest on a transient failure, so it is retried, not pinned.
+    func testAKeepFromARunWithAnUnmeasuredPlannedRowIsNotRecorded() throws {
+        let request = try makeSmallDenseRequest(benchmarkTPS: [Self.threeBKey: 40, Self.llama8BKey: 30])
+        let catalog = request.candidateCatalog
+        let planned = Set([Self.threeBKey, Self.llama8BKey].compactMap { catalog.rows[$0]?.modelID })
+        XCTAssertEqual(planned.count, 2)
+        let complete = AutotuneModelUpgrade.measuredEveryPlannedRow(
+            plannedModelIDs: planned, catalog: catalog, benchmarks: request.benchmarks, diagnostics: [:]
+        )
+        XCTAssertTrue(complete)
+        // A planned row with no benchmark: dropped by a download failure,
+        // the run cap, the disk floor or a failed probe.
+        var missing = request.benchmarks
+        missing[Self.llama8BKey] = nil
+        let dropped = AutotuneModelUpgrade.measuredEveryPlannedRow(
+            plannedModelIDs: planned, catalog: catalog, benchmarks: missing, diagnostics: [:]
+        )
+        XCTAssertFalse(dropped)
+        // A probe flagged for swap or thermal throttle.
+        let flagged = AutotuneModelUpgrade.measuredEveryPlannedRow(
+            plannedModelIDs: planned,
+            catalog: catalog,
+            benchmarks: request.benchmarks,
+            diagnostics: [Self.threeBKey: "feasible but swap detected"]
+        )
+        XCTAssertFalse(flagged)
+        // A row outside the plan does not count.
+        let unplanned = AutotuneModelUpgrade.measuredEveryPlannedRow(
+            plannedModelIDs: planned,
+            catalog: catalog,
+            benchmarks: request.benchmarks,
+            diagnostics: [Self.qwen8BKey: "min_ram exceeds"]
+        )
+        XCTAssertTrue(unplanned)
+
+        XCTAssertTrue(AutotuneModelUpgrade.recordsKeep(.keep(reason: "no_eligible_candidate"), wroteRow: false, measuredEveryPlannedRow: complete))
+        XCTAssertFalse(AutotuneModelUpgrade.recordsKeep(.keep(reason: "no_eligible_candidate"), wroteRow: false, measuredEveryPlannedRow: dropped))
+        XCTAssertFalse(AutotuneModelUpgrade.recordsKeep(.keep(reason: "candidate_below_bench_gate"), wroteRow: false, measuredEveryPlannedRow: flagged))
+    }
+
     func testARecordedKeepHoldsUntilTheInputsChange() throws {
         // A pure re-stamp (generated_at and version) keeps the content
         // digest; a row change does not.
