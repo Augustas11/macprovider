@@ -1417,6 +1417,10 @@ enum NativeMTPAdmissionSidecar {
         // it is preferred, and a mismatch falls back to the model-keyed entry.
         // The MTP-16 on-device self-check at load decides whether to serve.
         var decodePathSelected: (entry: NativeMTPAdmissionReleaseEntry, raw: NativeMTPSidecarJSON)?
+        // A decode-path-bound entry whose binding differs from this build
+        // still takes the hardware, RAM and slot preference, as an unbound
+        // entry does, ahead of the first model-keyed entry (#2530 2.7).
+        var decodePathDiffers: (entry: NativeMTPAdmissionReleaseEntry, raw: NativeMTPSidecarJSON)?
         for (index, rawEntry) in rawEntries.enumerated() {
             guard case .object(let entryObject) = rawEntry else {
                 throw NativeMTPAdmissionSidecarError.wrongType("$.entries[\(index)]")
@@ -1438,11 +1442,13 @@ enum NativeMTPAdmissionSidecar {
                     throw NativeMTPAdmissionSidecarError.invalidValue("$.entries")
                 }
                 selected = (entry, rawEntry)
+            } else if entry.decodePathDigest != nil, entry.matches(context: context) {
+                if decodePathDiffers == nil { decodePathDiffers = (entry, rawEntry) }
             } else if entry.matchesModel(context: context), modelKeyed == nil {
                 modelKeyed = (entry, rawEntry)
             }
         }
-        guard let selected = decodePathSelected ?? selected ?? modelKeyed else {
+        guard let selected = decodePathSelected ?? selected ?? decodePathDiffers ?? modelKeyed else {
             throw NativeMTPAdmissionSidecarError.liveTupleMismatch("$.entries")
         }
         if selected.entry.decodePathDigest != nil, !selected.entry.matchesDecodePath(context: context) {

@@ -1303,8 +1303,12 @@ succeed.
 Native-MTP admission works the same way from SPEC-048 0.1.51. Before each cut,
 read `cli-release.sh status` fact `native_mtp_admission_decode_path`. `match`
 (the source decode path, plus the canary's self-check metallib equal to the
-entries' `metallib_sha256`) means no admission step. `mismatch` means
-requalification. `legacy` means the one final dual-field rebind after that cut
+entries' `metallib_sha256`) means no admission step. `mismatch` means no
+admission step either: since SPEC-048 0.1.81 the decode-path binding is
+provenance only, so the provider still admits the model by the model-keyed
+rule (preferring the entry for its hardware, RAM and slot count) and the
+MTP-16 on-device self-check at load decides whether native MTP serves. The
+fact never gates the cut. `legacy` means the one final dual-field rebind after that cut
 is released
 ([runbook](../runbooks/native-mtp-enablement.md#later-cli-cuts-no-admission-step-unless-the-decode-path-changed)).
 
