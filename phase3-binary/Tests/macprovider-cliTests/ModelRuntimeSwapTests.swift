@@ -446,6 +446,25 @@ final class ModelRuntimeSwapTests: XCTestCase {
         )
     }
 
+    /// #2530 2.6: a route refusal found before any set is read reports
+    /// `sidecar_missing` when the target has no admission set, and keeps the
+    /// route reason when a set exists. `mode_not_auto` is never rewritten.
+    func testEarlyRouteRefusalWithNoSetReportsSidecarMissing() {
+        for route in ["small_m_route_stock_order", "small_m_route_serial_only"] {
+            let missing = ModelRuntime.nativeMTPEarlyRefusal(reasonCode: route, sidecarPresent: false)
+            XCTAssertEqual(missing.reasonCode, "sidecar_missing", route)
+            XCTAssertEqual(missing.artifactRole, "sidecar", route)
+            let present = ModelRuntime.nativeMTPEarlyRefusal(reasonCode: route, sidecarPresent: true)
+            XCTAssertEqual(present.reasonCode, route)
+            XCTAssertEqual(present.artifactRole, "runtime", route)
+        }
+        for present in [false, true] {
+            let modeOff = ModelRuntime.nativeMTPEarlyRefusal(reasonCode: "mode_not_auto", sidecarPresent: present)
+            XCTAssertEqual(modeOff.reasonCode, "mode_not_auto")
+            XCTAssertEqual(modeOff.artifactRole, "runtime")
+        }
+    }
+
     /// The serial-only refusal waits for the signed adapter only for an
     /// Inkling 2 target; any other target is refused before its sidecar is read.
     func testSerialOnlyRefusalWaitsForTheAdapterOnlyForInklingTargets() throws {
