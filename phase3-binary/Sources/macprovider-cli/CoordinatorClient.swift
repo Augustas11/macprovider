@@ -1738,6 +1738,22 @@ actor CoordinatorClient {
                 backoffNanoseconds = reconnectInitialBackoffNanoseconds
                 failedAttempts = 0
                 consecutiveAuthProtocolFailures = 0
+            } catch is CoordinatorCatalogAdoptionReconnect {
+                // SPEC-023 §3.6: re-hello at once with the adopted catalog
+                // envelope. Not a failure: no backoff, no failure lifecycle.
+                await cleanupConnection()
+                if !operatorPaused {
+                    _ = try? recordLifecycleTransition(
+                        to: .locallyReadyConnecting,
+                        reasonCode: "coordinator_catalog_adoption_reconnect",
+                        compatibilitySetID: installedCompatibilitySetID()
+                    )
+                }
+                print("coordinator reconnect scheduled to adopt catalog release_id=\(Self.sanitizedDiagnosticText(pendingCatalogEnvelope?.releaseID ?? catalogReleaseID ?? "none", maxLength: 120))")
+                try? await Task.sleep(nanoseconds: reconnectInitialBackoffNanoseconds)
+                backoffNanoseconds = reconnectInitialBackoffNanoseconds
+                failedAttempts = 0
+                consecutiveAuthProtocolFailures = 0
             } catch is CoordinatorAuthUpgradeReconnect {
                 // FR-C9.3: tokenless bootstrap minted a bearer; reconnect immediately
                 // so the coordinator registers auth_state=bearer_validated and the
@@ -2510,7 +2526,11 @@ actor CoordinatorClient {
         try await commitKey()
         providerReceiptPublicKey = handshake.publicKey
         do {
-            try await acceptCoordinatorSession(handshake.response, reason: "coordinator rotated receipt key accepted")
+            try await acceptCoordinatorSession(
+                handshake.response,
+                reason: "coordinator rotated receipt key accepted",
+                rehelloOnCatalogAdoption: false
+            )
         } catch {
             print("WARN coordinator rotated receipt key committed but session activation failed; retrying committed receipt key publication last_error=\(error)")
             socket.cancel(with: .goingAway, reason: nil)
@@ -2589,7 +2609,7 @@ actor CoordinatorClient {
             try await send(proofMessage, to: socket)
             let response = try await receiveAuthResponse(from: socket)
             try Task.checkCancellation()
-            try await acceptAuthResponse(response, session: session)
+            try await acceptAuthResponse(response, session: session, rehelloOnCatalogAdoption: false)
             try Task.checkCancellation()
             installTier2Session(session, socket: socket)
             runTask = Task { [weak self] in
@@ -2697,6 +2717,13 @@ actor CoordinatorClient {
             runTask = nil
             print("coordinator reconnect scheduled after provisional token adoption")
             try? await Task.sleep(nanoseconds: reconnectGraceNanoseconds)
+            startReconnectTask()
+        } catch is CoordinatorCatalogAdoptionReconnect {
+            await cleanupConnection()
+            runTask = nil
+            guard !Task.isCancelled, !signalShutdownStarted else { return }
+            try? await Task.sleep(nanoseconds: reconnectInitialBackoffNanoseconds)
+            guard !Task.isCancelled, !signalShutdownStarted else { return }
             startReconnectTask()
         } catch {
             await cleanupConnection()
@@ -3065,7 +3092,12 @@ actor CoordinatorClient {
 
         switch type {
         case "hello_ack":
-            try await acceptCoordinatorSession(dict, reason: "coordinator hello_ack received")
+            // Only a session's first ack may end it for a catalog re-hello.
+            try await acceptCoordinatorSession(
+                dict,
+                reason: "coordinator hello_ack received",
+                rehelloOnCatalogAdoption: !coordinatorSessionAccepted
+            )
             // SPEC-049-R031 item 12: offer a staged identity key once the
             // session is accepted. Best effort; a revoked session never asks.
             if coordinatorRevocationNotice == nil {
@@ -4990,10 +5022,38 @@ actor CoordinatorClient {
         return try CanonicalJSON.encode(CanonicalJSON.fromJSONLike(tuple))
     }
 
-    private func acceptAuthResponse(_ response: [String: Any], session: Tier2ProviderSession) async throws {
+    private func acceptAuthResponse(
+        _ response: [String: Any],
+        session: Tier2ProviderSession,
+        rehelloOnCatalogAdoption: Bool = true
+    ) async throws {
         try validateAcceptedAuthResponse(response, session: session)
         tier2Session = session
-        try await acceptCoordinatorSession(response, reason: "coordinator auth_response accepted")
+        try await acceptCoordinatorSession(
+            response,
+            reason: "coordinator auth_response accepted",
+            rehelloOnCatalogAdoption: rehelloOnCatalogAdoption
+        )
+    }
+
+    /// How long a session accept waits for its catalog refresh before it
+    /// carries on and leaves the refresh to stage for the next hello.
+    static let catalogAdoptionRefreshBoundNanoseconds: UInt64 = 10 * 1_000_000_000
+
+    /// Whether `task` finishes within `bound`. A task still running then is
+    /// left running.
+    static func finishes(_ task: Task<Bool, Never>, withinNanoseconds bound: UInt64) async -> Bool {
+        let once = LoopbackResumeOnce()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            Task {
+                _ = await task.value
+                if once.claim() { continuation.resume(returning: true) }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: bound)
+                if once.claim() { continuation.resume(returning: false) }
+            }
+        }
     }
 
     private func validateAcceptedAuthResponse(_ response: [String: Any], session: Tier2ProviderSession) throws {
@@ -5352,7 +5412,11 @@ actor CoordinatorClient {
         return true
     }
 
-    private func acceptCoordinatorSession(_ payload: [String: Any], reason: String) async throws {
+    private func acceptCoordinatorSession(
+        _ payload: [String: Any],
+        reason: String,
+        rehelloOnCatalogAdoption: Bool = true
+    ) async throws {
         let compatibilityAdmission: (accepted: String, recommended: String, revoked: Bool)?
         do {
             compatibilityAdmission = try validateCompatibilitySetAcceptance(payload)
@@ -5365,13 +5429,14 @@ actor CoordinatorClient {
         if catalogReleaseID != nil, payload["catalog_compatible"] as? Bool != true {
             throw CoordinatorAuthError.invalidMessage("coordinator did not accept provider catalog release")
         }
+        var catalogRefresh: Task<Bool, Never>?
         if catalogReleaseID != nil,
            let currentCandidateSHA256 = payload["catalog_candidate_sha256"] as? String,
            !currentCandidateSHA256.isEmpty,
            currentCandidateSHA256 != catalogCandidateSHA256 {
-            // #1705: admitted on an older document. Refresh off the session
-            // path; an adopted envelope rides the next hello only.
-            Task { await self.refreshCatalogEnvelopeIfDue(trigger: "hello_ack") }
+            // #1705: admitted on an older document. The refresh starts now and
+            // overlaps the identity steps below.
+            catalogRefresh = Task { await self.refreshCatalogEnvelopeIfDue(trigger: "hello_ack") }
         }
         try await reconcileAdmissionIdentityIfNeeded(payload)
         // SPEC-003 v0.8.2 FR-C9.3 — single hook for both v1 (hello_ack)
@@ -5383,6 +5448,19 @@ actor CoordinatorClient {
             // The current tokenless WS session stays auth_state=self_minted and is
             // not buyer-routable until we reconnect with Authorization: Bearer.
             throw CoordinatorAuthUpgradeReconnect()
+        }
+        // SPEC-023 §3.6 (#2530): the coordinator reads the catalog envelope
+        // only from a session's first frame, and a connected session never
+        // sends another, so an envelope staged for "the next hello" waited
+        // for a disconnect. When the refresh verifies a same-row envelope in
+        // time, the session ends here, before it publishes any state or
+        // serves, and reconnects at once; that hello adopts the envelope
+        // exactly as a start does (`adoptPendingCatalogEnvelope`). A refresh
+        // still running past the bound keeps going and stages for the next hello.
+        if rehelloOnCatalogAdoption, let catalogRefresh,
+           await Self.finishes(catalogRefresh, withinNanoseconds: Self.catalogAdoptionRefreshBoundNanoseconds),
+           pendingCatalogEnvelope != nil {
+            throw CoordinatorCatalogAdoptionReconnect()
         }
         do {
             try pairingController.handlePairingMaterial(
@@ -9855,6 +9933,8 @@ actor CoordinatorClient {
     /// advertised row identity. Row identity binds the gate fields and the
     /// structured policy digest, so a policy change on the same weights still
     /// needs a restart (SPEC-023-R010). Returns whether an envelope was staged.
+    /// A hello_ack accept re-hellos at once with a staged envelope
+    /// (`acceptCoordinatorSession`); other triggers leave it for the next hello.
     @discardableResult
     private func refreshCatalogEnvelopeIfDue(trigger: String) async -> Bool {
         guard let catalogEnvelopeRefresher,
@@ -10258,6 +10338,10 @@ struct PrivacyCodeIdentityPending: Error, CustomStringConvertible {
 /// FR-C9.3 — coordinator minted a provisional bearer on a tokenless connect;
 /// reconnect with Authorization so auth_state becomes bearer_validated.
 struct CoordinatorAuthUpgradeReconnect: Error {}
+
+/// SPEC-023 §3.6 (#2530): the session accept verified a newer same-row
+/// catalog envelope; reconnect so the next hello carries it.
+struct CoordinatorCatalogAdoptionReconnect: Error {}
 
 enum CoordinatorAuthError: Error, Equatable, CustomStringConvertible {
     case invalidMessage(String)

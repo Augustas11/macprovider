@@ -2413,10 +2413,13 @@ struct ServeCommand: AsyncParsableCommand {
     /// still pins that key to the loaded model id, revision, and model_sha256.
     /// Baked bytes are a startup fallback only and never become a new envelope;
     /// a changed or absent row returns nil because new weights need a restart.
+    /// It reads the feeds past the local HTTP cache (SPEC-023 §3.8 rule 7):
+    /// it runs because the coordinator reported a newer document, which a
+    /// cached body of the release this process started on would hide.
     static func refreshCatalogEnvelope(
         config: AppConfig,
         servedModelSHA256: String,
-        staticInputs: AutotuneStaticInputs = AutotuneStaticInputs()
+        staticInputs: AutotuneStaticInputs = AutotuneStaticInputs().bypassingLocalCache()
     ) async -> CoordinatorClient.CatalogEnvelope? {
         guard let key = config.modelCatalogKey, !key.isEmpty,
               let modelID = config.modelCatalogModelID, !modelID.isEmpty,

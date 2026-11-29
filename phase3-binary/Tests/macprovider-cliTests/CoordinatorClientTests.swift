@@ -9758,27 +9758,122 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertEqual(run.refreshCalls, 1, "repeated catalog_incompatible closes must not re-fetch inside the interval")
     }
 
-    func testHelloAckOnOlderCatalogRefreshesForNextHelloWithoutDroppingSession() async throws {
+    /// SPEC-023 §3.6 (#2530): a hello ack on an older document whose
+    /// refresh verifies a same-row envelope ends the accept before the session
+    /// publishes any state, so the session re-hellos with the envelope instead
+    /// of leaving it staged for a disconnect that a live session never has.
+    /// (Before, this test asserted the accept completed and the envelope only
+    /// waited for the next hello.)
+    func testHelloAckOnOlderCatalogReHellosWithTheVerifiedEnvelope() async throws {
         let refreshCalls = ReconnectAttemptRecorder()
-        let client = try await makeCatalogRefreshClient(
-            refreshCalls: refreshCalls,
-            refreshed: Self.refreshedCatalogEnvelope()
+        let recorder = CoordinatorFrameRecorder()
+        let client = try await makeClient(
+            status: ProviderStatus(
+                modelID: "model-a",
+                modelLoaded: true,
+                capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
+            ),
+            recorder: recorder,
+            catalogReleaseID: "release-a",
+            catalogPolicyVersion: "policy-a",
+            catalogCandidateSHA256: String(repeating: "a", count: 64),
+            catalogSignerKeyID: "operator-2026-01",
+            catalogRowIdentity: String(repeating: "b", count: 64),
+            catalogModelSHA256: "model-hash",
+            catalogEnvelopeRefresher: {
+                _ = await refreshCalls.recordAttempt()
+                return CoordinatorClientTests.refreshedCatalogEnvelope()
+            }
         )
         defer { Task { await client.stop() } }
 
-        try await client.handleCoordinatorPayloadForTest([
-            "type": "hello_ack",
-            "assigned_id": "assigned-a",
-            "heartbeat_interval_s": 30,
-            "catalog_compatible": true,
-            "catalog_release_id": "release-b",
-            "catalog_candidate_sha256": String(repeating: "c", count: 64),
-        ])
-        try await Self.waitUntil { await refreshCalls.currentCount() == 1 }
+        do {
+            try await client.handleCoordinatorPayloadForTest([
+                "type": "hello_ack",
+                "assigned_id": "assigned-a",
+                "heartbeat_interval_s": 30,
+                "catalog_compatible": true,
+                "catalog_release_id": "release-b",
+                "catalog_candidate_sha256": String(repeating: "c", count: 64),
+            ])
+            XCTFail("a verified same-row envelope re-hellos the session")
+        } catch is CoordinatorCatalogAdoptionReconnect {}
+        let refreshCount = await refreshCalls.currentCount()
+        XCTAssertEqual(refreshCount, 1)
+        let frames = await recorder.frames
+        XCTAssertFalse(frames.contains { $0["type"] as? String == "state_update" }, "the old session publishes nothing")
 
         let hello = await client.helloMessage()
         XCTAssertEqual(hello["catalog_release_id"] as? String, "release-b")
         XCTAssertEqual(hello["catalog_candidate_sha256"] as? String, String(repeating: "c", count: 64))
+        XCTAssertEqual(hello["catalog_row_identity"] as? String, String(repeating: "b", count: 64))
+    }
+
+    /// A refresh with nothing to adopt (changed row, no verified document)
+    /// leaves the accept to complete on the envelope it already advertises.
+    func testHelloAckOnOlderCatalogKeepsTheSessionWhenNothingIsAdopted() async throws {
+        for refreshed in [Self.refreshedCatalogEnvelope(rowIdentity: String(repeating: "e", count: 64)), nil] {
+            let refreshCalls = ReconnectAttemptRecorder()
+            let client = try await makeCatalogRefreshClient(refreshCalls: refreshCalls, refreshed: refreshed)
+            try await client.handleCoordinatorPayloadForTest([
+                "type": "hello_ack",
+                "assigned_id": "assigned-a",
+                "heartbeat_interval_s": 30,
+                "catalog_compatible": true,
+                "catalog_release_id": "release-b",
+                "catalog_candidate_sha256": String(repeating: "c", count: 64),
+            ])
+            let refreshCount = await refreshCalls.currentCount()
+            XCTAssertEqual(refreshCount, 1)
+            let hello = await client.helloMessage()
+            XCTAssertEqual(hello["catalog_release_id"] as? String, "release-a")
+            await client.stop()
+        }
+    }
+
+    /// End to end through the reconnect loop: the first session's hello ack
+    /// reports release-b, and the very next hello, sent without a failure or
+    /// a backoff, carries the adopted release-b envelope.
+    func testHelloAckOnNewerReleaseIsAdoptedByTheNextHelloOfTheRunningClient() async throws {
+        final class Hellos: @unchecked Sendable {
+            private let lock = NSLock()
+            weak var client: CoordinatorClient?
+            private var _releases: [String] = []
+            var releases: [String] { lock.lock(); defer { lock.unlock() }; return _releases }
+            func append(_ release: String) { lock.lock(); _releases.append(release); lock.unlock() }
+        }
+        let hellos = Hellos()
+        let attempts = ReconnectAttemptRecorder()
+        let refreshCalls = ReconnectAttemptRecorder()
+        let client = try await makeCatalogRefreshClient(
+            refreshCalls: refreshCalls,
+            refreshed: Self.refreshedCatalogEnvelope(),
+            connectAndRunOverride: {
+                guard let client = hellos.client else { throw CancellationError() }
+                let hello = await client.helloMessage()
+                hellos.append(hello["catalog_release_id"] as? String ?? "none")
+                if await attempts.recordAttempt() == 1 {
+                    try await client.handleCoordinatorPayloadForTest([
+                        "type": "hello_ack",
+                        "assigned_id": "assigned-a",
+                        "heartbeat_interval_s": 30,
+                        "catalog_compatible": true,
+                        "catalog_release_id": "release-b",
+                        "catalog_candidate_sha256": String(repeating: "c", count: 64),
+                    ])
+                }
+                throw CancellationError()
+            }
+        )
+        hellos.client = client
+        await client.suppressSignedRecoveryDiscoveryForTest()
+        await client.start()
+        try await Self.waitUntil(timeoutNanoseconds: 2_000_000_000) { await attempts.currentCount() >= 2 }
+        await client.stop()
+
+        XCTAssertEqual(hellos.releases, ["release-a", "release-b"])
+        let refreshCount = await refreshCalls.currentCount()
+        XCTAssertEqual(refreshCount, 1)
     }
 
     func testHelloAckOnCurrentCatalogDoesNotRefresh() async throws {
@@ -10006,15 +10101,19 @@ final class CoordinatorClientTests: XCTestCase {
 
     /// One coordinator session accept that reports a newer catalog document,
     /// which is what makes a running provider refresh its catalog.
+    /// The accept ends in a re-hello when the refresh stages an envelope
+    /// (SPEC-023 §3.6); the pickup runs from that same refresh either way.
     private static func acceptSessionOnNewerCatalog(_ client: CoordinatorClient) async throws {
-        try await client.handleCoordinatorPayloadForTest([
-            "type": "hello_ack",
-            "assigned_id": "assigned-a",
-            "heartbeat_interval_s": 30,
-            "catalog_compatible": true,
-            "catalog_release_id": "release-b",
-            "catalog_candidate_sha256": String(repeating: "f", count: 64),
-        ])
+        do {
+            try await client.handleCoordinatorPayloadForTest([
+                "type": "hello_ack",
+                "assigned_id": "assigned-a",
+                "heartbeat_interval_s": 30,
+                "catalog_compatible": true,
+                "catalog_release_id": "release-b",
+                "catalog_candidate_sha256": String(repeating: "f", count: 64),
+            ])
+        } catch is CoordinatorCatalogAdoptionReconnect {}
     }
 
     private static func isDraining(_ frames: [[String: Any]]) -> Bool {

@@ -18,7 +18,12 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
   `update_required_empty_off_fallback` and CB stayed off until a restart.
   The cache-bypassing fetch is the one §3.8 rule 4 already uses and keeps
   the feed rate-limit retries; every signature and pairing check is
-  unchanged.
+  unchanged. §3.6 provider refresh: an accepted hello ack that reports a
+  newer catalog no longer leaves the verified same-row envelope staged for a
+  hello a connected session never sends. The accept waits up to 10 seconds
+  for the refresh and, when it adopted an envelope, re-hellos at once before
+  publishing state, so the coordinator sees the new release without a
+  restart. The refresh also reads past the local cache.
 - **v0.22.53 (2026-11-29, Related: #2530, #2542)** — SPEC-023-R018 item 9
   at serve start: when nothing set a context, the RAM-tier default is a
   generated value and gives way like one. On a 32 GB M5 serving Inkling 2
@@ -1875,6 +1880,16 @@ the row for the model it is serving has the same `catalog_row_identity` as the
 envelope it already advertises (row identity binds `model_sha256`, the gate
 fields, and the structured policy digest). It MUST NOT adopt unsigned data or a
 changed row; a changed row still needs a restart.
+**(v0.22.54)** The coordinator reads the envelope only from a session's first
+frame, and a connected session sends no further hello, so an envelope staged
+"for the next hello" after an accepted ack waited for a disconnect. On an
+accepted hello ack the provider therefore waits for that refresh (bounded at
+10 seconds) before it publishes any state or serves. When the refresh adopted
+an envelope, the provider ends that session and reconnects at once, with no
+failure backoff; the new hello carries the adopted envelope exactly as a
+start would. A refresh still running past the bound keeps running and stages
+its envelope for the next hello as before. The refresh reads the feeds past
+the local HTTP cache (§3.8 rule 7).
 Malibu MUST NOT label plain `catalog_incompatible` as a required software
 update.
 

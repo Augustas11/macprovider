@@ -15,7 +15,10 @@ earlier fetch, just after a catalog activation, paired the previous
 release's cached catalog with the new release's policy, resolved
 `update_required_empty_off_fallback`, and served with CB off. A start that
 races an activation between its two reads can still see a mismatch; the
-policy then stays off exactly as before.
+policy then stays off exactly as before, which only a restart re-resolves
+(the policy, slot plan and self-check are fixed at load). Its session still
+moves to the new catalog: the hello ack re-hellos it with the verified
+envelope (SPEC-023 §3.6).
 
 **Change log v0.3.71 (2026-11-29, FR-CB10: the exactness probe fits a lowered served context, Related: #2530):**
 FR-CB10 exactness probe items 1 and 5: on GPUs whose route boundary is 4096
