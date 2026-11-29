@@ -1081,7 +1081,9 @@ enum ModelSwitchContext: Equatable {
     /// context, except an Inkling cache whose full history does not fit, and
     /// except an Inkling row that can rise to two at a shorter context when
     /// `allowInklingRaise` is set. Nil when nothing changes, including unknown
-    /// geometry and an operator-owned value.
+    /// geometry and an operator-owned value. The RAM-tier default
+    /// (`ramTierDefaultContext`, used when nothing set a context) is generated
+    /// too, so it gives way the same way (#2530 item 3.2, #2542).
     static func pagedStartupBound(
         config: AppConfig,
         slots: Int,
@@ -1089,10 +1091,15 @@ enum ModelSwitchContext: Equatable {
         configJSONData: Data?,
         catalogMinRAMGB: Int?,
         modelWeightSizeBytes: UInt64? = nil,
-        allowInklingRaise: Bool = false
+        allowInklingRaise: Bool = false,
+        ramTierDefaultContext: Int? = nil
     ) -> (context: Int, slots: Int)? {
-        guard config.maxContextSource == .recommendationApply,
-              let configured = config.maxContextOverride,
+        let generated: Int? = config.maxContextSource == .recommendationApply
+            ? config.maxContextOverride
+            : (config.maxContextOverride == nil
+                && (config.maxContextSource == nil || config.maxContextSource == .ramTierDefault)
+                ? ramTierDefaultContext : nil)
+        guard let configured = generated, configured > 0,
               let configJSONData,
               let catalogMinRAMGB else {
             return nil

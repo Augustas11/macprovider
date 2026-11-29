@@ -1,6 +1,6 @@
 # SPEC-023 — Installer-Integrated Autotune Recommend
 
-version: v0.22.52
+version: v0.22.53
 status: LOCKED
 owner: operator (a11)
 last-locked: 2026-10-02
@@ -8,6 +8,15 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 ## Change log
 
+- **v0.22.53 (2026-11-29, Related: #2530, #2542)** — SPEC-023-R018 item 9
+  at serve start: when nothing set a context, the RAM-tier default is a
+  generated value and gives way like one. On a 32 GB M5 serving Inkling 2
+  Mini (15.7 GiB of weights) the 120,000-token default fit no paged row, so
+  serve planned one row and the self-check could only answer single_row.
+  Serve now fits the paged-KV budget at a shorter per-row context (two rows)
+  before collapsing to one, and the context stays labelled
+  `ram_tier_default`. An operator, environment, CLI or draft-clamped value is
+  never lowered this way.
 - **v0.22.52 (2026-11-29, Related: #2530)** — §3.3.1 rule 3: a rate-card
   row key that a SPEC-005 exact model-key alias folds onto another row is
   valid only at exactly that row's rates. `gemma-4-26b-a4b-it` is now an exact

@@ -1516,6 +1516,46 @@ final class AutotuneRecommendTests: XCTestCase {
     /// #2530: a 32 GB Mac cannot store two full 120k Inkling histories. The
     /// paged reservation still serves two rows, at the longest context where
     /// one row holds that context and the other holds 4,000 tokens.
+    /// #2530 item 3.2 / #2542: the operator's 32 GB M5 served Inkling 2 Mini
+    /// (15.7 GiB of weights) at the 120k RAM-tier default with one row, so the
+    /// CB self-check could only answer single_row. The RAM-tier default now
+    /// gives way like a generated context: two rows at a shorter context.
+    func testRAMTierDefaultContextGivesWayToTwoInklingRowsOnA32GBMac() throws {
+        let config = Data(Self.inklingPagedLayoutJSON.utf8)
+        let weights: UInt64 = 16_873_811_514
+        let defaults = AppConfig.defaults()
+        XCTAssertNil(defaults.maxContextOverride)
+        func bound(_ appConfig: AppConfig, raise: Bool) -> (context: Int, slots: Int)? {
+            ModelSwitchContext.pagedStartupBound(
+                config: appConfig, slots: 1, memoryGB: 32, configJSONData: config,
+                catalogMinRAMGB: 28, modelWeightSizeBytes: weights,
+                allowInklingRaise: raise, ramTierDefaultContext: 120_000)
+        }
+        let raised = try XCTUnwrap(bound(defaults, raise: true))
+        XCTAssertGreaterThanOrEqual(raised.slots, 2, "the paged budget fits two rows before collapsing to one")
+        XCTAssertLessThan(raised.context, 120_000)
+        XCTAssertGreaterThanOrEqual(raised.context, AutotuneModelContextCap.minimumServeContext)
+        let pair = AutotuneModelContextCap.pagedBoundedServePair(
+            context: raised.context, slots: raised.slots,
+            verifiedConfigJSONData: config, verifiedConfigSHA256: Self.sha256Hex(config),
+            hardwareMemoryGB: 32, catalogMinRAMGB: 28, verifiedArtifactSizeBytes: Int(weights))
+        XCTAssertEqual(pair.context, raised.context, "the raised pair fits the paged-KV budget")
+        XCTAssertEqual(pair.slots, raised.slots)
+        // Without the raise one row still gets a context the cache can hold.
+        let single = try XCTUnwrap(bound(defaults, raise: false))
+        XCTAssertEqual(single.slots, 1)
+        XCTAssertLessThan(single.context, 120_000)
+        // An operator value is never lowered.
+        var owned = defaults
+        owned.maxContextOverride = 120_000
+        owned.maxContextSource = .operatorConfig
+        XCTAssertNil(bound(owned, raise: true))
+        // No RAM-tier default handed in: nothing changes.
+        XCTAssertNil(ModelSwitchContext.pagedStartupBound(
+            config: defaults, slots: 1, memoryGB: 32, configJSONData: config,
+            catalogMinRAMGB: 28, modelWeightSizeBytes: weights, allowInklingRaise: true))
+    }
+
     func testPagedRowCountRaisesA32GBMacAboveOneSerialRow() throws {
         let artifactSizes = try Self.signedCandidateArtifactSizeBytes()
         let inklingBytes = try XCTUnwrap(artifactSizes["thinkingmachines/inkling-2-mini"])
