@@ -1892,8 +1892,9 @@ func keyHash(s string) [32]byte {
 }
 
 // The stored demand model allowlist matches the router's for GLM-5.3-Flash
-// (epic #2029): exact identities only.
-func TestValidDemandModelIDKnowsGLM53FlashIdentitiesExactly(t *testing.T) {
+// (epic #2029). Since #2530 5.4 every spelling that NormalizeModelKey
+// resolves to a listed row is known; near misses are not.
+func TestValidDemandModelIDKnowsGLM53FlashIdentities(t *testing.T) {
 	for _, model := range []string{"zai-org/glm-5.3-flash", "z-ai/glm-5.3-flash", "Jundot/GLM-5.3-Flash-oQ4e-mtp",
 		"zai-org/glm-5.3-flash-abliterated", "z-ai/glm-5.3-flash-abliterated", "grant-ai/GLM-5.3-Flash-Abliterated-MLX-4bit",
 		"zai-org/glm-5.3-flash-uncensored", "z-ai/glm-5.3-flash-uncensored", "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2",
@@ -1902,14 +1903,14 @@ func TestValidDemandModelIDKnowsGLM53FlashIdentitiesExactly(t *testing.T) {
 		"minimaxai/minimax-m3.1-flash", "minimax/minimax-m3.1-flash", "mlx-community/MiniMax-M3.1-Flash-oQ3e-mtp",
 		"minimaxai/minimax-m3.1-flash-abliterated", "minimax/minimax-m3.1-flash-abliterated", "aug11/MiniMax-M3.1-Flash-oQ3e-mtp-abliterated",
 		"deepseek/deepseek-v4-flash-abliterated", "qwen/qwen3.8-flash-next-abliterated", "latent-variable/Qwen3.8-Flash-Next-heretic-2-oQ4e-mtp",
-		"aug11/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated"} {
+		"aug11/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated",
+		"glm-5.3-flash", "jundot/glm-5.3-flash-oq4e-mtp", "latent-variable/qwen3.8-flash-next-heretic-2-oq4e-mtp", "aug11/deepseek-v4-flash-0731-mxfp4-mlx-abliterated"} {
 		if !validDemandModelID(model) || sanitizeStoredDemandModelID(model, true) != model {
 			t.Errorf("%q must be a known demand model id", model)
 		}
 	}
-	for _, model := range []string{"z-ai/glm-5.3-flashx", "zai-org/glm-5.3", "glm-5.3-flash", "jundot/glm-5.3-flash-oq4e-mtp",
-		"deepseek/deepseek-v4-flash-abliteratedx", "latent-variable/qwen3.8-flash-next-heretic-2-oq4e-mtp",
-		"aug11/deepseek-v4-flash-0731-mxfp4-mlx-abliterated"} {
+	for _, model := range []string{"z-ai/glm-5.3-flashx", "zai-org/glm-5.3",
+		"deepseek/deepseek-v4-flash-abliteratedx"} {
 		if validDemandModelID(model) {
 			t.Errorf("%q must not be a known demand model id", model)
 		}
@@ -1918,15 +1919,15 @@ func TestValidDemandModelIDKnowsGLM53FlashIdentitiesExactly(t *testing.T) {
 
 // #2467: the stored allowlist matches the router's for Inkling-2-Mini and its
 // uncensored build.
-func TestValidDemandModelIDKnowsInkling2MiniIdentitiesExactly(t *testing.T) {
+func TestValidDemandModelIDKnowsInkling2MiniIdentities(t *testing.T) {
 	for _, model := range []string{"thinkingmachines/inkling-2-mini", "mlx-community/Inkling-2-Mini-oQ4e-mtp",
-		"openuncensored/inkling-2-mini-uncensored", "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored"} {
+		"openuncensored/inkling-2-mini-uncensored", "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored",
+		"inkling-2-mini", "mlx-community/inkling-2-mini-oq4e-mtp", "ThinkingMachines/Inkling-2-Mini", "OpenUncensored/Inkling-2-Mini-Uncensored", "inkling-2-mini-uncensored", "aug11/inkling-2-mini-oq4e-mtp-uncensored"} {
 		if !validDemandModelID(model) || sanitizeStoredDemandModelID(model, true) != model {
 			t.Errorf("%q must be a known demand model id", model)
 		}
 	}
-	for _, model := range []string{"thinkingmachines/inkling-2-minix", "inkling-2-mini", "mlx-community/inkling-2-mini-oq4e-mtp", "ThinkingMachines/Inkling-2-Mini",
-		"OpenUncensored/Inkling-2-Mini-Uncensored", "inkling-2-mini-uncensored", "aug11/inkling-2-mini-oq4e-mtp-uncensored", "openuncensored/inkling-2-mini-uncensoredx"} {
+	for _, model := range []string{"thinkingmachines/inkling-2-minix", "openuncensored/inkling-2-mini-uncensoredx"} {
 		if validDemandModelID(model) {
 			t.Errorf("%q must not be a known demand model id", model)
 		}
@@ -1934,13 +1935,14 @@ func TestValidDemandModelIDKnowsInkling2MiniIdentitiesExactly(t *testing.T) {
 }
 
 // #2465: the stored allowlist matches the router's for DaisyRose-27B.
-func TestValidDemandModelIDKnowsDaisyRoseIdentitiesExactly(t *testing.T) {
-	for _, model := range []string{"radixark/daisyrose-27b", "mlx-community/DaisyRose-27B-4bit"} {
+func TestValidDemandModelIDKnowsDaisyRoseIdentities(t *testing.T) {
+	for _, model := range []string{"radixark/daisyrose-27b", "mlx-community/DaisyRose-27B-4bit",
+		"daisyrose-27b", "mlx-community/daisyrose-27b-4bit", "radixark/DaisyRose-27B"} {
 		if !validDemandModelID(model) || sanitizeStoredDemandModelID(model, true) != model {
 			t.Errorf("%q must be a known demand model id", model)
 		}
 	}
-	for _, model := range []string{"radixark/daisyrose-27bx", "daisyrose-27b", "mlx-community/daisyrose-27b-4bit", "radixark/DaisyRose-27B"} {
+	for _, model := range []string{"radixark/daisyrose-27bx"} {
 		if validDemandModelID(model) {
 			t.Errorf("%q must not be a known demand model id", model)
 		}
@@ -1948,13 +1950,14 @@ func TestValidDemandModelIDKnowsDaisyRoseIdentitiesExactly(t *testing.T) {
 }
 
 // #2466: the stored allowlist matches the router's for Sage S2.1 Flash.
-func TestValidDemandModelIDKnowsSageIdentitiesExactly(t *testing.T) {
-	for _, model := range []string{"hygaard/sage-s2.1-flash-oq4e-mtp", "Hygaard/Sage-S2.1-Flash-oQ4e-mtp"} {
+func TestValidDemandModelIDKnowsSageIdentities(t *testing.T) {
+	for _, model := range []string{"hygaard/sage-s2.1-flash-oq4e-mtp", "Hygaard/Sage-S2.1-Flash-oQ4e-mtp",
+		"sage-s2.1-flash-oq4e-mtp", "Hygaard/sage-s2.1-flash-oq4e-mtp"} {
 		if !validDemandModelID(model) || sanitizeStoredDemandModelID(model, true) != model {
 			t.Errorf("%q must be a known demand model id", model)
 		}
 	}
-	for _, model := range []string{"hygaard/sage-s2.1-flash-oq4e-mtpx", "sage-s2.1-flash-oq4e-mtp", "Hygaard/sage-s2.1-flash-oq4e-mtp"} {
+	for _, model := range []string{"hygaard/sage-s2.1-flash-oq4e-mtpx"} {
 		if validDemandModelID(model) {
 			t.Errorf("%q must not be a known demand model id", model)
 		}
@@ -1962,13 +1965,14 @@ func TestValidDemandModelIDKnowsSageIdentitiesExactly(t *testing.T) {
 }
 
 // #2236: the stored allowlist matches the router's for Nemotron 3.5 Lightning.
-func TestValidDemandModelIDKnowsNemotron35LightningIdentitiesExactly(t *testing.T) {
-	for _, model := range []string{"nvidia/nemotron-3.5-lightning-30b-a3b", "mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit"} {
+func TestValidDemandModelIDKnowsNemotron35LightningIdentities(t *testing.T) {
+	for _, model := range []string{"nvidia/nemotron-3.5-lightning-30b-a3b", "mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit",
+		"mlx-community/nvidia-nemotron-3.5-lightning-30b-a3b-4bit"} {
 		if !validDemandModelID(model) || sanitizeStoredDemandModelID(model, true) != model {
 			t.Errorf("%q must be a known demand model id", model)
 		}
 	}
-	for _, model := range []string{"nvidia/nemotron-3.5-lightning-30b-a3bx", "mlx-community/nvidia-nemotron-3.5-lightning-30b-a3b-4bit"} {
+	for _, model := range []string{"nvidia/nemotron-3.5-lightning-30b-a3bx"} {
 		if validDemandModelID(model) {
 			t.Errorf("%q must not be a known demand model id", model)
 		}
@@ -1976,13 +1980,14 @@ func TestValidDemandModelIDKnowsNemotron35LightningIdentitiesExactly(t *testing.
 }
 
 // #2329: the stored allowlist matches the router's for Nemotron 3.5 Bolt.
-func TestValidDemandModelIDKnowsNemotron35BoltIdentitiesExactly(t *testing.T) {
-	for _, model := range []string{"nvidia/nemotron-3.5-bolt-74b-a9b", "rapid-mlx/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-MLX-4bit"} {
+func TestValidDemandModelIDKnowsNemotron35BoltIdentities(t *testing.T) {
+	for _, model := range []string{"nvidia/nemotron-3.5-bolt-74b-a9b", "rapid-mlx/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-MLX-4bit",
+		"rapid-mlx/nvidia-nemotron-3.5-bolt-74b-a9b-mlx-4bit"} {
 		if !validDemandModelID(model) || sanitizeStoredDemandModelID(model, true) != model {
 			t.Errorf("%q must be a known demand model id", model)
 		}
 	}
-	for _, model := range []string{"nvidia/nemotron-3.5-bolt-74b-a9bx", "rapid-mlx/nvidia-nemotron-3.5-bolt-74b-a9b-mlx-4bit"} {
+	for _, model := range []string{"nvidia/nemotron-3.5-bolt-74b-a9bx"} {
 		if validDemandModelID(model) {
 			t.Errorf("%q must not be a known demand model id", model)
 		}
