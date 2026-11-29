@@ -14,7 +14,7 @@ MODELS_ROOT="$HOME/Library/Application Support/macprovider/models"
 GLM_DIR=${GLM_DIR:-Solstice-AI--GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2}
 GLM_KEY=${GLM_KEY:-zai-org/glm-5.3-flash-uncensored}
 if [ "${JOB_CHECK:-0}" = 1 ]; then
-  echo "JOB_CHECK ok ROWS=${ROWS:-4,8,16} OUTPUTS=${OUTPUTS:-256} CONTEXTS=${CONTEXTS:-short,4k} TRIALS=${TRIALS:-6} QUEUE_LIMIT=${QUEUE_LIMIT:-16} PASSES=${PASSES:-cb mtp} GLM=$GLM_DIR@$GLM_KEY"
+  echo "JOB_CHECK ok ROWS=${ROWS:-4} OUTPUTS=${OUTPUTS:-256} CONTEXTS=${CONTEXTS:-short,4k} TRIALS=${TRIALS:-6} QUEUE_LIMIT=${QUEUE_LIMIT:-16} PASSES=${PASSES:-cb mtp} GLM=$GLM_DIR@$GLM_KEY"
   exit 0
 fi
 export DEVELOPER_DIR="${DEVELOPER_DIR:-$HOME/Applications/Xcode.app/Contents/Developer}"

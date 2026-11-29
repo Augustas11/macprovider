@@ -7,7 +7,7 @@
 # usage: window.sh --base-bin DIR --new-bin DIR --out DIR [--trials N] name=path@catalog_key
 #   --base-bin  release build of origin/main (the current pin) with its mlx.metallib
 #   --new-bin   release build of this campaign branch with its mlx.metallib
-# env: ROWS (default 4,8,16), OUTPUTS (default 256), CONTEXTS (default short,4k),
+# env: ROWS (default 4: the GLM CB self-check grants 5 slots and live signs 4; 8- and 16-row trials queue past the client timeout, 20261129T142611Z), OUTPUTS (default 256), CONTEXTS (default short,4k),
 #      QUEUE_LIMIT (default 16: the lab serve admits up to 16 rows; live GLM is capped at
 #      max_served_slots 4, so 8 and 16 are lab cells), PASSES (default "cb mtp").
 # Each pass runs base1, new, base2 (candidate between two controls), and the mtp pass adds ref
@@ -41,7 +41,7 @@ mkdir -p "$OUT"
 shasum -a 256 "$BASE/macprovider-cli" "$NEW/macprovider-cli" "$BASE/mlx.metallib" "$NEW/mlx.metallib" | tee "$OUT/binaries.sha256"
 HW="apple-silicon:$(sysctl -n machdep.cpu.brand_string):ram-$(( $(sysctl -n hw.memsize) / 1073741824 ))gb"
 echo "hardware_class $HW"
-ROWS="${ROWS:-4,8,16}" OUTPUTS="${OUTPUTS:-256}" CONTEXTS="${CONTEXTS:-short,4k}" QL="${QUEUE_LIMIT:-16}"
+ROWS="${ROWS:-4}" OUTPUTS="${OUTPUTS:-256}" CONTEXTS="${CONTEXTS:-short,4k}" QL="${QUEUE_LIMIT:-16}"
 failed=0
 
 cb_extra() {  # KEY METALLIB_SHA FILE: the signed CB entry of KEY as an accepted tuple (exit 3: none)
