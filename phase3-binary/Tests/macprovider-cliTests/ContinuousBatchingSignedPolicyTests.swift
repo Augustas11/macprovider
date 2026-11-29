@@ -360,10 +360,10 @@ final class ContinuousBatchingSignedPolicyTests: XCTestCase {
             now: capped.now
         )
         XCTAssertEqual(selection.entries.first?.maxServedSlots, 4)
-        XCTAssertEqual(selection.servedSlotCeiling(modelSHA256: String(repeating: "b", count: 64)), 4)
-        XCTAssertEqual(selection.servedSlotCeiling(modelKeys: ["qwen/qwen3.5-27b"]), 4)
-        XCTAssertNil(selection.servedSlotCeiling(modelSHA256: String(repeating: "f", count: 64)))
-        XCTAssertNil(selection.servedSlotCeiling(modelKeys: ["other/model"]))
+        XCTAssertEqual(selection.servedSlotCeiling(modelSHA256: String(repeating: "b", count: 64), hardwareClass: nil), 4)
+        XCTAssertEqual(selection.servedSlotCeiling(modelKeys: ["qwen/qwen3.5-27b"], hardwareClass: nil), 4)
+        XCTAssertNil(selection.servedSlotCeiling(modelSHA256: String(repeating: "f", count: 64), hardwareClass: nil))
+        XCTAssertNil(selection.servedSlotCeiling(modelKeys: ["other/model"], hardwareClass: nil))
 
         let absent = try makeFixture()
         let unbounded = try ContinuousBatchingSignedPolicy.verify(
@@ -374,7 +374,7 @@ final class ContinuousBatchingSignedPolicyTests: XCTestCase {
             now: absent.now
         )
         XCTAssertNil(unbounded.entries.first?.maxServedSlots)
-        XCTAssertNil(unbounded.servedSlotCeiling(modelSHA256: String(repeating: "b", count: 64)))
+        XCTAssertNil(unbounded.servedSlotCeiling(modelSHA256: String(repeating: "b", count: 64), hardwareClass: nil))
 
         // Added after signing: the tuple digest no longer matches.
         let unsignedCeiling = try makeFixture(recomputeTuple: false, mutate: { entry in
