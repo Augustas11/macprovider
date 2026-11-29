@@ -1,11 +1,24 @@
 # SPEC-038 — Continuous batching for concurrent provider inference
 
-Version: v0.3.69
+Version: v0.3.70
 Status: draft (normative contract; runtime enablement is default-on per Mac behind the FR-CB10 on-device self-check, v0.3.15)
 Owner: provider runtime / inference scheduler
 Decision source: `docs/research/RESEARCH_232_MULTISTREAM_BATCHING_MEMO.md` (original memo, commit `8d80f6c4`), `docs/research/RESEARCH_232_ADDENDUM_PAGED_REDECISION_2026-07-29.md`, `docs/research/SPIKE_PAGED_ATTN_PHASE0_RESULT_2026-07-29.md` (commit `e5ded571`), `docs/research/SPIKE_PAGED_ATTN_PHASE2_RESULT_2026-07-29.md` (commit `acc30b1e`), and `docs/research/SPIKE_PAGED_ATTN_PHASE3_MOE_RESULT_2026-07-29.md` (commit `da21af53`).
 Audit history: v0.2 is subject to three-lane codex SPEC audit (code / security / architect). Convergence and any carried LOW/INFO findings are recorded in the SPEC PR body and `audits/2026-07-29/SPEC-038-v0_2-rN-audit.md`.
 Depends on: SPEC-005, SPEC-010, SPEC-015, SPEC-023, SPEC-024, SPEC-028, SPEC-032, SPEC-037, SPEC-039.
+**Change log v0.3.70 (2026-11-29, FR-CB11: hardware-scoped `max_served_slots`, Related: #2530):**
+FR-CB11 item 5: the signed served-slot ceiling was the lowest
+`max_served_slots` over every positive entry for the model on any hardware,
+so evidence measured on one Mac class capped every other class, the owner pin
+included (an M3 Ultra pinned to 8 served 4 for `qwen3-8b` and
+`llama-3.1-8b`, whose only capped entries are for an M3 16 GB and an M5
+32 GB). Positive entries carrying this Mac's `hardware_class` now decide the
+ceiling, and entries for other hardware do not cap it. A Mac whose hardware
+class no positive entry for the model carries keeps the previous rule (the
+lowest over every positive entry), so the ceiling is never lifted without
+signed evidence for that hardware. Rollout-off revocations, the unverified
+policy rule and every other bound are unchanged.
+
 **Change log v0.3.69 (2026-11-29, FR-CB10: a first `no_net_gain` is re-measured, Related: #2530):**
 FR-CB10 item 2: on a Mac with no prior grant, a `no_net_gain` decision is no
 longer final on its first sample. It schedules a re-measurement of the full,
@@ -2747,8 +2760,8 @@ divergence; the check is defence in depth.
    `cached_turns_accepted` grant below. The emergency `continuous_batching:
    off` override still forces serial. **(v0.3.22)** A positive entry's
    optional `max_served_slots` only lowers: it is one more ladder bound
-   (item 1) and caps every grant served for that model artifact
-   (FR-CB11 item 5).
+   (item 1) and caps every grant served for that model artifact, scoped to
+   the entry's hardware class from v0.3.70 (FR-CB11 item 5).
 
 **(v0.2.9)** An accepted-tuple entry MAY carry `cached_turns_accepted`
 (boolean, default false; any non-boolean value MUST be rejected at
@@ -3006,7 +3019,15 @@ NOT change `slots_total`.
 5. **(v0.3.22)** When the verified signed policy carries `max_served_slots`
    on a positive entry for the served model (by catalog key before load, by
    model SHA-256 once loaded; the lowest value when several entries carry
-   one), no count above it is built, measured or served. It caps the scheduler
+   one), no count above it is built, measured or served. **(v0.3.70)** The
+   ceiling is hardware-scoped: when one or more positive entries for the
+   served model carry this Mac's `hardware_class`
+   (`apple-silicon:<chip>:ram-<N>gb`, as the runtime tuple records it), only
+   those entries decide it (none of them carrying one means no ceiling), and
+   entries for other hardware do not cap this Mac. When no positive entry for
+   the served model carries this Mac's hardware class, or the hardware class
+   is unknown, the lowest value over every positive entry for the model
+   applies, as before. It caps the scheduler
    rows and the initial count at startup, an owner pin (the pin itself is kept,
    so a warm swap to another model applies that model's ceiling), the FR-CB10
    ladder bound, every stored, prior or provisional grant, and, on a warm

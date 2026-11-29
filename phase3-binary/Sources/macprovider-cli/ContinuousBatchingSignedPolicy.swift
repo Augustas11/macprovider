@@ -19,8 +19,9 @@ struct ContinuousBatchingPolicyEntry: Sendable, Equatable {
     let rollout: ContinuousBatchingMode
     let tuple: ContinuousBatchingAcceptedTuple
     let provenance: ContinuousBatchingPolicyProvenance
-    /// SPEC-038 FR-CB11 (v0.3.22): the most slots this model artifact may
-    /// serve on any Mac, from the signed evidence. Nil: no policy ceiling.
+    /// SPEC-038 FR-CB11 (v0.3.22, hardware-scoped v0.3.70): the most slots
+    /// this model artifact may serve on the entry's hardware class, from the
+    /// signed evidence. Nil: no policy ceiling.
     var maxServedSlots: Int? = nil
 }
 
@@ -85,18 +86,46 @@ struct ContinuousBatchingPolicySelection: Sendable, Equatable {
         ).covers(tuple) && !revocations.contains { $0.revokes(tuple) }
     }
 
-    /// SPEC-038 FR-CB11 (v0.3.22): the lowest `max_served_slots` among the
-    /// positive entries for this model artifact; nil when none carries one.
-    func servedSlotCeiling(modelSHA256: String) -> Int? {
-        entries.filter { $0.rollout != .off && $0.tuple.modelSHA256 == modelSHA256 }
-            .compactMap(\.maxServedSlots).min()
+    /// SPEC-038 FR-CB11 (v0.3.70): the lowest `max_served_slots` among the
+    /// positive entries for this model artifact on `hardwareClass`; nil when
+    /// none of them carries one. With no positive entry for this hardware,
+    /// the lowest over every positive entry for the artifact applies.
+    func servedSlotCeiling(modelSHA256: String, hardwareClass: String?) -> Int? {
+        Self.hardwareScopedCeiling(
+            entries.filter { $0.rollout != .off && $0.tuple.modelSHA256 == modelSHA256 },
+            hardwareClass: hardwareClass
+        )
     }
 
     /// The same ceiling by catalog model key, before the artifact is loaded.
-    func servedSlotCeiling(modelKeys: Set<String>) -> Int? {
-        entries.filter { $0.rollout != .off && modelKeys.contains($0.modelKey) }
-            .compactMap(\.maxServedSlots).min()
+    func servedSlotCeiling(modelKeys: Set<String>, hardwareClass: String?) -> Int? {
+        Self.hardwareScopedCeiling(
+            entries.filter { $0.rollout != .off && modelKeys.contains($0.modelKey) },
+            hardwareClass: hardwareClass
+        )
     }
+
+    /// Entries signed for this Mac's hardware class decide the ceiling;
+    /// entries for other hardware cap it only when none matches.
+    static func hardwareScopedCeiling(
+        _ positive: [ContinuousBatchingPolicyEntry],
+        hardwareClass: String?
+    ) -> Int? {
+        let matching = positive.filter { hardwareClass != nil && $0.tuple.hardwareClass == hardwareClass }
+        return (matching.isEmpty ? positive : matching).compactMap(\.maxServedSlots).min()
+    }
+
+    /// The hardware class a policy tuple records for a Mac, as the runtime
+    /// identity builds it: `apple-silicon:<chip>:ram-<N>gb`.
+    static func hardwareClass(chip: String, ramGB: Int) -> String {
+        "apple-silicon:\(chip.trimmingCharacters(in: .whitespacesAndNewlines)):ram-\(ramGB)gb"
+    }
+
+    /// This Mac's hardware class (fixed for the process).
+    static let thisMacHardwareClass: String = {
+        let fingerprint = MachineFingerprinter().sample()
+        return hardwareClass(chip: fingerprint.chip, ramGB: fingerprint.ramGB)
+    }()
 
     /// A rollout-off revocation of this running build. The match is the model
     /// artifact, the Metal library, and the paged-KV kernel. A catalog key

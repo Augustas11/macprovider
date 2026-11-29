@@ -7499,12 +7499,14 @@ maxTokens: 1,
         max(1, min(rows, ceiling ?? .max))
     }
 
-    /// SPEC-038 FR-CB11 (v0.3.22): the verified signed policy's
-    /// `max_served_slots` for this model artifact, or nil.
+    /// SPEC-038 FR-CB11 (v0.3.22, hardware-scoped v0.3.70): the verified
+    /// signed policy's `max_served_slots` for this model artifact, or nil.
     private func continuousBatchingPolicyServedSlotCeiling(modelSHA256: String?) -> Int? {
         guard continuousBatchingPolicyLoadResult.status == .liveVerified,
               let modelSHA256, !modelSHA256.isEmpty else { return nil }
-        return continuousBatchingPolicyLoadResult.selection.servedSlotCeiling(modelSHA256: modelSHA256)
+        return continuousBatchingPolicyLoadResult.selection.servedSlotCeiling(
+            modelSHA256: modelSHA256, hardwareClass: ContinuousBatchingPolicySelection.thisMacHardwareClass
+        )
     }
 
     /// True when the loaded tuple can batch at all; false sends `serve` to one
