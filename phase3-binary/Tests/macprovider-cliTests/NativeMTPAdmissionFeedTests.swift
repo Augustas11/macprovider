@@ -139,6 +139,63 @@ final class NativeMTPAdmissionFeedTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
     }
 
+    /// #2530 2.2: with the static-feed origin unreachable, startup reuses
+    /// the set an earlier fetch materialized for the same release, and only
+    /// one that still passes the release, signer and signature precheck.
+    func testOfflineStartReusesOnlyTheVerifiedSetOfTheSameRelease() async throws {
+        let key = Curve25519.Signing.PrivateKey()
+        let members = try signedMembers(key: key)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("native-mtp-feed-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let offline: NativeMTPAdmissionFeed.Fetcher = { _, _ in throw URLError(.notConnectedToInternet) }
+        let baseURL = URL(string: "https://feeds.example")!
+        func reuse(
+            releaseID: String = "release-1",
+            keys: [String: String]? = nil
+        ) async -> URL? {
+            await NativeMTPAdmissionFeed.fetchAndMaterializeOrReuse(
+                releaseID: releaseID,
+                signerKeyID: keyID,
+                trustedPublicKeys: keys ?? keyring(key),
+                fetcher: offline,
+                baseURL: baseURL,
+                root: root
+            )
+        }
+
+        let nothingOnDisk = await reuse()
+        XCTAssertNil(nothingOnDisk, "no set on disk: unresolved, as before")
+
+        let materialized = try NativeMTPAdmissionFeed.materialize(members, releaseID: "release-1", root: root)
+        let reused = await reuse()
+        XCTAssertEqual(reused, materialized)
+        XCTAssertEqual(
+            NativeMTPAdmissionFeed.materializedMembers(
+                releaseID: "release-1", signerKeyID: keyID, trustedPublicKeys: keyring(key), root: root
+            ),
+            members
+        )
+
+        let otherRelease = await reuse(releaseID: "release-2")
+        XCTAssertNil(otherRelease, "another release's set is never reused")
+        let foreign = Curve25519.Signing.PrivateKey()
+        let untrusted = await reuse(keys: keyring(foreign))
+        XCTAssertNil(untrusted, "a set that does not verify under the trusted key is never reused")
+
+        // A member readable by others is refused.
+        let bank = materialized.deletingLastPathComponent().appendingPathComponent(NativeMTPAdmissionFeed.bankFileName)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: bank.path)
+        let exposed = await reuse()
+        XCTAssertNil(exposed)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bank.path)
+
+        // Tampered sidecar bytes no longer match the detached signature.
+        try Data(members.sidecar.reversed()).write(to: materialized)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: materialized.path)
+        let tampered = await reuse()
+        XCTAssertNil(tampered)
+    }
+
     func testMissingMemberOrOversizedMemberWritesNothing() async throws {
         let key = Curve25519.Signing.PrivateKey()
         let members = try signedMembers(key: key)

@@ -390,6 +390,80 @@ final class NativeMTPAdmissionPickupTests: XCTestCase {
         XCTAssertEqual(probed.get(), 0)
     }
 
+    /// #2530 2.2: a process whose startup admission fetch failed leaves the
+    /// probe-verified set of an activatable release in the startup root, so
+    /// an offline restart can reuse it; a process with a startup set does not.
+    func testActivatableCheckForAnUnresolvedStartupLeavesTheVerifiedSetForTheRestart() async throws {
+        let key = Curve25519.Signing.PrivateKey()
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("native-mtp-pickup-persist-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: base) }
+        let body = Data(#"{"release_id":"release-b","signer_key_id":"\#(AutotuneStaticInputs.keyID)","entries":[{"artifact_hash":"\#(Self.digest)","model_key":"\#(Self.model)"}]}"#.utf8)
+        let signature = try key.signature(for: body).base64EncodedString()
+        let members = NativeMTPAdmissionFeed.Members(
+            sidecar: body,
+            signature: Data(#"{"key_id":"\#(AutotuneStaticInputs.keyID)","alg":"ed25519","signature":"\#(signature)"}"#.utf8),
+            manifest: Data(#"{"manifest":1}"#.utf8),
+            bank: Data(#"{"bank":1}"#.utf8),
+            bankSignature: Data(#"{"alg":"ed25519"}"#.utf8)
+        )
+        let inputs = AutotuneStaticInputs(
+            fetch: { _ in throw URLError(.cannotConnectToHost) },
+            trustedPublicKeys: [AutotuneStaticInputs.keyID: key.publicKey.rawRepresentation.base64EncodedString()]
+        )
+        var config = AppConfig.defaults(configPath: "/tmp/macprovider-test.yaml")
+        config.model = Self.model
+        config.modelCatalogKey = Self.model
+        config.modelArtifactSHA256 = Self.digest
+        config.nativeMTPMode = .auto
+        func check(unresolvedAtStartup: Bool, startupRoot: URL) async throws -> NativeMTPAdmissionPickup.Check {
+            let probeRoot = base.appendingPathComponent("probe-\(UUID().uuidString)", isDirectory: true)
+            let probeSidecar = try NativeMTPAdmissionFeed.materialize(members, releaseID: "release-b", root: probeRoot)
+            var binding = ServeCommand.VerifiedModelRuntimeBinding(
+                authorityPath: "/nonexistent/model", authoritySHA256: Self.digest,
+                loadPath: "/nonexistent/model", loadSHA256: Self.digest,
+                nativeMTPResolvedArtifactAuthority: nil
+            )
+            binding.nativeMTPAdmissionUnresolved = unresolvedAtStartup
+            let resolution = ServeCommand.NativeMTPAdmissionResolution.admitted(
+                ServeCommand.NativeMTPResolvedAdmission(authority: authority(), sidecarPath: probeSidecar.path)
+            )
+            return await ServeCommand.nativeMTPAdmissionNewlyActivatable(
+                config: config,
+                startupAdmission: .none,
+                envelope: CoordinatorClient.CatalogEnvelope(
+                    releaseID: "release-b", policyVersion: "policy-a", candidateSHA256: String(repeating: "c", count: 64),
+                    signerKeyID: "operator-2026-01", rowIdentity: String(repeating: "b", count: 64), modelSHA256: Self.digest
+                ),
+                binding: binding,
+                slotCount: 1,
+                staticInputs: inputs,
+                probeRoot: probeRoot,
+                startupAdmissionRoot: startupRoot,
+                resolve: { _ in resolution },
+                admissionProbe: { _, _, _, _ in nil }
+            )
+        }
+
+        let unresolvedRoot = base.appendingPathComponent("startup-unresolved", isDirectory: true)
+        let unresolved = try await check(unresolvedAtStartup: true, startupRoot: unresolvedRoot)
+        XCTAssertEqual(unresolved, .activatable)
+        XCTAssertEqual(
+            NativeMTPAdmissionFeed.materializedMembers(
+                releaseID: "release-b",
+                signerKeyID: AutotuneStaticInputs.keyID,
+                trustedPublicKeys: inputs.trustedPublicKeys,
+                root: unresolvedRoot
+            ),
+            members
+        )
+
+        let resolvedRoot = base.appendingPathComponent("startup-resolved", isDirectory: true)
+        let resolved = try await check(unresolvedAtStartup: false, startupRoot: resolvedRoot)
+        XCTAssertEqual(resolved, .activatable)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: resolvedRoot.path), "a startup set is never replaced by the probe")
+    }
+
     /// The set the process started on named the model: a restart helps only
     /// if that set's tuple is refused where the new set's is admitted.
     func testCheckComparesTheStartupSetAtTupleLevel() async throws {
