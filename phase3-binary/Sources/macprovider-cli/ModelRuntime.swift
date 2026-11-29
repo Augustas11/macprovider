@@ -7464,6 +7464,10 @@ maxTokens: 1,
         guard continuousBatchingPolicyLoadResult.admitsContinuousBatching(
             modelFamily: currentPagedKVModelCapabilities.modelFamily, tuple: tuple
         ) else { return nil }
+        let probeKeyBoundary = ContinuousBatchingSelfCheck.exactnessProbeKeyBoundary(
+            deviceBoundary: ContinuousBatchingSelfCheck.deviceRouteKeyBoundary,
+            maxRequestTokens: scheduler.maxRequestTokens
+        )
         return ContinuousBatchingSelfCheckTarget(
             key: ContinuousBatchingSelfCheckKey(
                 modelSHA256: tuple.modelSHA256,
@@ -7473,6 +7477,7 @@ maxTokens: 1,
                 osBuild: ContinuousBatchingSelfCheckKey.currentOSBuild,
                 runtimeBuild: Self.continuousBatchingSelfCheckRuntimeBuild(
                     forwardBound: PagedKVSharedForwardBackend.deviceVerifyTokenBound,
+                    routeKeyBoundary: probeKeyBoundary,
                     forwardTokenCap: scheduler.forwardTokenCap,
                     smallMRoute: smallMRoute,
                     promptChunkTokens: scheduler.selfCheckPromptChunkTokens
@@ -7482,7 +7487,7 @@ maxTokens: 1,
             maxRows: maxBatch,
             queueLimit: scheduler.queueLimit,
             generation: selfCheckGeneration,
-            probeKeyBoundary: ContinuousBatchingSelfCheck.deviceRouteKeyBoundary,
+            probeKeyBoundary: probeKeyBoundary,
             maxRequestTokens: scheduler.maxRequestTokens,
             poolTokens: scheduler.poolTokens,
             blockSizeTokens: scheduler.blockSizeTokens,
