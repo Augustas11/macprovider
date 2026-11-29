@@ -17,6 +17,45 @@ final class PrivacyRuntimeHardeningTests: XCTestCase {
         )
     }
 
+    /// #2537: a signature check that blocks returns no verdict within the
+    /// bound, runs once however many callers wait, and its verdict is kept.
+    func testCodeIdentityReaderBoundsABlockingCheckAndKeepsItsVerdict() {
+        let release = DispatchSemaphore(value: 0)
+        let calls = CallCounter()
+        let reader = PrivacyCodeIdentityReader(timeout: 0.2) {
+            calls.increment()
+            release.wait()
+            return greenIdentity()
+        }
+
+        let started = Date()
+        XCTAssertNil(reader.identity())
+        XCTAssertNil(reader.identity())
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+        XCTAssertEqual(calls.current, 1)
+
+        release.signal()
+        XCTAssertEqual(reader.identity(), greenIdentity())
+        XCTAssertEqual(reader.identity(), greenIdentity())
+        XCTAssertEqual(calls.current, 1)
+    }
+
+    /// #2537: no verdict means no code identity and a failed posture.
+    func testPendingCodeIdentityFailsClosed() {
+        let probe = systemProbe(readCodeIdentity: { nil })
+        XCTAssertFalse(probe.codeIdentityReady())
+        let observation = probe.observe()
+        XCTAssertTrue(observation.codeIdentityPending)
+        XCTAssertEqual(observation.failureReasons, [PrivacyHardeningCode.codeSignaturePending])
+        XCTAssertEqual(observation.codeCDHash, "")
+        XCTAssertFalse(observation.libraryValidation)
+        guard case .failure(let reasons) = PrivacyRuntimeHardening.apply(probe: probe, config: greenConfig()) else {
+            return XCTFail("pending code identity must fail hardening")
+        }
+        XCTAssertTrue(reasons.contains(PrivacyHardeningCode.codeSignaturePending))
+        XCTAssertTrue(systemProbe().codeIdentityReady())
+    }
+
     func testEachRequiredFlagFalseFailsWithReason() {
         let cases: [(String, (inout PrivacyPostureObservation) -> Void, String)] = [
             ("hardenedRuntime", { $0.hardenedRuntime = false }, PrivacyHardeningCode.missingCSRuntime),
@@ -649,7 +688,7 @@ private func greenConfig() -> AppConfig {
 private func systemProbe(
     environment: @escaping @Sendable () -> [String: String] = { [:] },
     csrCheck: @escaping @Sendable (UInt32) -> Int32? = { _ in 1 },
-    readCodeIdentity: @escaping @Sendable () -> PrivacyCodeIdentity = { greenIdentity() },
+    readCodeIdentity: @escaping @Sendable () -> PrivacyCodeIdentity? = { greenIdentity() },
     processIsTraced: @escaping @Sendable () -> Bool? = { false },
     codeSignStatus: @escaping @Sendable () -> UInt32? = { PrivacyPostureFlags.requiredStatus },
     denyAttach: @escaping @Sendable () -> Bool = { true },

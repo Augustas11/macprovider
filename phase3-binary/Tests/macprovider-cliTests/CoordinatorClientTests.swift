@@ -5213,6 +5213,114 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertEqual(try credentialStore.load(providerID: providerID), recoveredToken)
     }
 
+    /// #2537: a code-signature check that blocks in securityd must not hang
+    /// reconnect. The attempt fails within the bound, before any socket or
+    /// hello, and the next attempt after the check returns sends the hello
+    /// with privacy key records.
+    func testBlockingCodeSignatureCheckFailsReconnectAttemptClosedWithinBound() async throws {
+        let directory = try Self.makeRelayBlindSecureTemporaryDirectory(prefix: "privacy-code-identity-pending-")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let stateRoot = directory.appendingPathComponent("relay-state", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: stateRoot,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let configURL = directory.appendingPathComponent("config.yaml")
+        let providerID = "mp-11223344556677889900aabbccddeeff"
+        let token = String(repeating: "1", count: 64)
+        try Data("""
+        model: model-a
+        coordinator_url: ws://127.0.0.1:19080/v2/provider
+        provider_id: \(providerID)
+        provider_token: \(token)
+        relay_blind_enabled: true
+        privacy_class_beta: true
+        credential_store: protected_file
+        relay_blind_state_directory: \(stateRoot.path)
+        """.utf8).write(to: configURL)
+        var config = AppConfig.defaults(configPath: configURL.path)
+        config.coordinatorURL = "ws://127.0.0.1:19080/v2/provider"
+        config.providerID = providerID
+        config.model = "model-a"
+        config.providerToken = token
+        config.relayBlindEnabled = true
+        config.privacyClassBeta = true
+        config.credentialStore = .protectedFile
+        config.relayBlindStateDirectory = stateRoot.path
+        let scope = try PrivacyLabIdentityScope.validated(config: config, isolateLifecycle: true)
+
+        let release = DispatchSemaphore(value: 0)
+        let reader = PrivacyCodeIdentityReader(timeout: 0.2) {
+            release.wait()
+            return PrivacyCodeIdentity(
+                signatureValid: true,
+                cdhashHex: String(repeating: "cd", count: 20),
+                teamID: "AB12CD34EF",
+                signingIdentifier: "live.malibu.provider.cli",
+                grantedEntitlements: []
+            )
+        }
+        let probe = SystemPrivacyPostureProbe(syscalls: PrivacyPostureSyscalls(
+            disableCoreDumps: { true },
+            denyAttach: { true },
+            processIsTraced: { false },
+            codeSignStatus: { PrivacyPostureFlags.requiredStatus },
+            readCodeIdentity: { reader.identity() },
+            csrCheck: { _ in 1 },
+            environment: { [:] }
+        ))
+        let socket = FakeProviderWebSocketTask(receiveResults: [.failure(CancellationError())])
+        let spare = FakeProviderWebSocketTask(receiveResults: [.failure(CancellationError())])
+        let factory = FakeProviderWebSocketFactory(sockets: [socket, spare])
+        let status = ProviderStatus(
+            modelID: "model-a",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
+        )
+        let runtime = try await ModelRuntime(modelID: nil)
+        let client = try XCTUnwrap(CoordinatorClient(
+            config: config,
+            modelRuntime: runtime,
+            providerStatus: status,
+            attestationGenerator: StaticAttestationGenerator(token: nil),
+            privacyPostureProbeOverride: probe,
+            privacySESignerOverride: try SELivenessTestSigning.generate(),
+            webSocketFactory: { factory.makeSocket(for: $0) },
+            sleepAssertionFactory: { nil },
+            receiptIdentitySigningKey: Curve25519.Signing.PrivateKey(),
+            providerCredentialStore: InMemoryProviderCredentialStore(values: [providerID: token]),
+            privacyLabIdentityScope: scope
+        ))
+
+        let started = Date()
+        do {
+            try await client.connectAndRunOnceForTest()
+            XCTFail("an attempt without a code-signature verdict must fail")
+        } catch let error as PrivacyCodeIdentityPending {
+            XCTAssertEqual(
+                CoordinatorClient.lifecycleClassification(for: error).reasonCode,
+                "privacy_code_identity_pending"
+            )
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+        XCTAssertTrue(factory.requestsSnapshot().isEmpty, "no socket and no hello without a verdict")
+        XCTAssertTrue(socket.sentFrames().isEmpty)
+
+        release.signal()
+        do {
+            try await client.connectAndRunOnceForTest()
+        } catch is PrivacyCodeIdentityPending {
+            XCTFail("the attempt after the verdict must pass the gate")
+        } catch {
+        }
+        XCTAssertFalse(factory.requestsSnapshot().isEmpty)
+        let hello = try XCTUnwrap(socket.sentFrames().first)
+        XCTAssertNotNil(hello["privacy_key_records"])
+    }
+
     func testPrivacyOffLabScopeDoesNotRequireOrDefaultLoadSigningInjections() async throws {
         let directory = try Self.makeRelayBlindSecureTemporaryDirectory(prefix: "privacy-off-lab-scope-")
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -54,6 +54,8 @@ enum PrivacyHardeningCode {
     static let getTaskAllow = "get_task_allow"
     static let libraryValidation = "library_validation"
     static let codeSignatureInvalid = "code_signature_invalid"
+    /// #2537: the signature check did not finish within its bound.
+    static let codeSignaturePending = "code_signature_pending"
     static let cdhashInvalid = "cdhash_invalid"
     static let teamIDMissing = "team_id_missing"
     static let signingIdentifierMissing = "signing_identifier_missing"
@@ -129,12 +131,23 @@ struct PrivacyPostureObservation: Equatable, Sendable {
     var signingIdentifier: String
     var binaryVersion: String
     var failureReasons: [String]
+    /// #2537: the code-signature check has not finished yet. The observation
+    /// then carries `code_signature_pending` and no code identity, so it can
+    /// never be attested; the responder skips it without latching.
+    var codeIdentityPending: Bool = false
 }
 
 protocol PrivacyPostureProbe: Sendable {
     func observe() -> PrivacyPostureObservation
     /// Read-only P_TRACED and CS_DEBUGGED. Must not call ptrace or setrlimit.
     func isTracedOrDebugged() -> Bool
+    /// #2537: true once the code-signature check has a verdict. Bounded: a
+    /// check that has not finished returns false rather than blocking.
+    func codeIdentityReady() -> Bool
+}
+
+extension PrivacyPostureProbe {
+    func codeIdentityReady() -> Bool { true }
 }
 
 struct PrivacyPostureSyscalls: Sendable {
@@ -142,7 +155,8 @@ struct PrivacyPostureSyscalls: Sendable {
     var denyAttach: @Sendable () -> Bool
     var processIsTraced: @Sendable () -> Bool?
     var codeSignStatus: @Sendable () -> UInt32?
-    var readCodeIdentity: @Sendable () -> PrivacyCodeIdentity
+    /// `nil` means the check did not finish within its bound (#2537).
+    var readCodeIdentity: @Sendable () -> PrivacyCodeIdentity?
     /// `nil` means `csr_check` is missing. Otherwise the raw `csr_check` result
     /// for the mask the probe passes (`CSR_ALLOW_UNRESTRICTED_FS`).
     var csrCheck: @Sendable (UInt32) -> Int32?
@@ -155,7 +169,7 @@ struct PrivacyPostureSyscalls: Sendable {
         denyAttach: PrivacyPostureLiveSyscalls.ptraceDenyAttach,
         processIsTraced: PrivacyPostureLiveSyscalls.processIsTraced,
         codeSignStatus: PrivacyPostureLiveSyscalls.codeSignStatus,
-        readCodeIdentity: PrivacyCodeSignature.readSelf,
+        readCodeIdentity: { PrivacyCodeIdentityReader.live.identity() },
         csrCheck: PrivacyPostureLiveSyscalls.csrCheck,
         environment: { ProcessInfo.processInfo.environment }
     )
@@ -181,7 +195,8 @@ struct SystemPrivacyPostureProbe: PrivacyPostureProbe {
         let ptDenyAttachApplied = syscalls.denyAttach()
         let tracedRead = syscalls.processIsTraced()
         let status = syscalls.codeSignStatus()
-        let identity = syscalls.readCodeIdentity()
+        let identityRead = syscalls.readCodeIdentity()
+        let identity = identityRead ?? .unavailable
         let sipResult = syscalls.csrCheck(PrivacyPostureFlags.csrAllowUnrestrictedFS)
         let envCodes = PrivacyRuntimeHardening.refusedEnvironmentCodes(syscalls.environment())
 
@@ -215,7 +230,11 @@ struct SystemPrivacyPostureProbe: PrivacyPostureProbe {
             reasons.append(PrivacyHardeningCode.csopsUnreadable)
         }
 
-        if !identity.signatureValid { reasons.append(PrivacyHardeningCode.codeSignatureInvalid) }
+        if identityRead == nil {
+            reasons.append(PrivacyHardeningCode.codeSignaturePending)
+        } else if !identity.signatureValid {
+            reasons.append(PrivacyHardeningCode.codeSignatureInvalid)
+        }
         let entitlements = identity.grantedEntitlements
         if entitlements.contains(PrivacyEntitlement.getTaskAllow) {
             reasons.append(PrivacyHardeningCode.entitlementGetTaskAllow)
@@ -245,8 +264,13 @@ struct SystemPrivacyPostureProbe: PrivacyPostureProbe {
             teamID: identity.teamID,
             signingIdentifier: identity.signingIdentifier,
             binaryVersion: CoordinatorClient.binaryVersion,
-            failureReasons: reasons
+            failureReasons: reasons,
+            codeIdentityPending: identityRead == nil
         )
+    }
+
+    func codeIdentityReady() -> Bool {
+        syscalls.readCodeIdentity() != nil
     }
 
     func isTracedOrDebugged() -> Bool {
@@ -471,6 +495,63 @@ enum PrivacyRuntimeHardening {
         let bytes = Array(value.utf8)
         guard (1...256).contains(bytes.count) else { return false }
         return bytes.allSatisfy { byte in byte >= 0x21 && byte <= 0x7e }
+    }
+}
+
+/// #2537: `SecCodeCheckValidity` can block without bound in a synchronous
+/// securityd call while it evaluates the signature's timestamp, which hung
+/// provider reconnect after a network drop. This runs the check on its own
+/// thread, at most one at a time, and waits only up to `timeout`; `nil` means
+/// no verdict yet and the caller must not claim one.
+///
+/// A finished verdict is kept for the process. The code a process runs is
+/// fixed at exec (its CDHash cannot change), the kernel kills it on an
+/// invalid page (CS_HARD | CS_KILL), and every posture observation still
+/// re-reads CS_VALID through `csops`. A failed verdict is kept too, which is
+/// the fail-closed direction.
+final class PrivacyCodeIdentityReader: @unchecked Sendable {
+    static let liveTimeout: TimeInterval = 20
+    static let live = PrivacyCodeIdentityReader(timeout: liveTimeout, read: PrivacyCodeSignature.readSelf)
+
+    private let read: @Sendable () -> PrivacyCodeIdentity
+    private let timeout: TimeInterval
+    private let lock = NSLock()
+    private var verdict: PrivacyCodeIdentity?
+    private var inFlight: DispatchGroup?
+
+    init(timeout: TimeInterval, read: @escaping @Sendable () -> PrivacyCodeIdentity) {
+        self.timeout = timeout
+        self.read = read
+    }
+
+    func identity() -> PrivacyCodeIdentity? {
+        lock.lock()
+        if let verdict {
+            lock.unlock()
+            return verdict
+        }
+        let group: DispatchGroup
+        if let inFlight {
+            group = inFlight
+        } else {
+            group = DispatchGroup()
+            group.enter()
+            inFlight = group
+            let read = self.read
+            DispatchQueue.global(qos: .utility).async { [self] in
+                let result = read()
+                lock.lock()
+                verdict = result
+                inFlight = nil
+                lock.unlock()
+                group.leave()
+            }
+        }
+        lock.unlock()
+        guard group.wait(timeout: .now() + timeout) == .success else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return verdict
     }
 }
 
