@@ -28,6 +28,8 @@ enum InstalledProviderMonitor {
         let uptimeSeconds: Int?
         let restartCount: Int?
         var restartCount7d: Int? = nil
+        /// Network requests running now (#2535 live Earn strip).
+        var requestsInFlight: Int? = nil
     }
 
     struct StatusSnapshot: Equatable {
@@ -709,7 +711,8 @@ enum InstalledProviderMonitor {
                 outputTokensAllTime: outputTokensAllTime,
                 uptimeSeconds: uptimeSeconds,
                 restartCount: restartCount,
-                restartCount7d: (object["restart_count_7d"] as? Int).map { max(0, $0) }
+                restartCount7d: (object["restart_count_7d"] as? Int).map { max(0, $0) },
+                requestsInFlight: (object["requests_in_flight"] as? Int).map { max(0, $0) }
             )
         } catch {
             return nil

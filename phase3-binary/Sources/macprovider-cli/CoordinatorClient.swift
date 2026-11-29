@@ -2020,6 +2020,12 @@ actor CoordinatorClient {
             }
         }
 
+        if error is PrivacyCodeIdentityPending {
+            return ConnectionLifecycleClassification(
+                state: .coordinatorUnavailable,
+                reasonCode: "privacy_code_identity_pending"
+            )
+        }
         guard let authError = error as? CoordinatorAuthError else {
             return ConnectionLifecycleClassification(
                 state: .coordinatorUnavailable,
@@ -2150,6 +2156,7 @@ actor CoordinatorClient {
                 "catalog model changed without a model-specific signed row; restart with a fresh catalog recommendation"
             )
         }
+        try await requirePrivacyCodeIdentityVerdict()
         if let connectAndRunOverride {
             try await connectAndRunOverride()
             return
@@ -2236,6 +2243,29 @@ actor CoordinatorClient {
         }
         await recoveryClient.stop()
         return false
+    }
+
+    /// #2537: the hello builds privacy key records from a posture probe whose
+    /// code-signature check can block in securityd. Wait for its verdict off
+    /// the actor, bounded by the probe; without one, fail this attempt so the
+    /// reconnect loop backs off, logs and retries instead of hanging, and no
+    /// hello is sent.
+    private func requirePrivacyCodeIdentityVerdict() async throws {
+        guard appConfig.privacyClassBeta,
+              let privacyPostureProbe,
+              let privacyPostureResponder,
+              !privacyPostureResponder.isAdvertisingDisabled else {
+            return
+        }
+        let ready = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: privacyPostureProbe.codeIdentityReady())
+            }
+        }
+        guard ready else {
+            print("WARN privacy_code_identity_pending: code signature check has no verdict; hello not sent, retrying with backoff")
+            throw PrivacyCodeIdentityPending()
+        }
     }
 
     func connectAndRunOnceForTest() async throws {
@@ -10218,6 +10248,12 @@ extension CoordinatorClient: ReceiptKeyRotatingCoordinatorClient {}
 /// Signals "coordinator asked us to drain, handle complete, reconnect later
 /// after a grace period." Caught by runReconnectLoop.
 struct CoordinatorDrainComplete: Error {}
+
+/// #2537: the code-signature check had no verdict within its bound, so the
+/// attempt ends before a hello that would carry privacy key records.
+struct PrivacyCodeIdentityPending: Error, CustomStringConvertible {
+    var description: String { "privacy_code_identity_pending" }
+}
 
 /// FR-C9.3 — coordinator minted a provisional bearer on a tokenless connect;
 /// reconnect with Authorization so auth_state becomes bearer_validated.

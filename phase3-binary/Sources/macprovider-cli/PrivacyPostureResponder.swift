@@ -339,6 +339,9 @@ final class PrivacyPostureResponder: @unchecked Sendable {
         noteDecryptRecheckLocked()
         if advertisingDisabled { return nil }
         let observation = probe.observe()
+        // #2537: no signature verdict yet. Claim nothing, and do not latch:
+        // the check is still running and a later observation gets its verdict.
+        if observation.codeIdentityPending { return nil }
         if !postureAcceptable(observation) || probe.isTracedOrDebugged() {
             advertisingDisabled = true
             return nil

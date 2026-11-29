@@ -14,6 +14,7 @@ enum DashboardCopy {
     static let resetProviderConfirmDetail = "Repairs the background service and keeps your provider identity and downloaded models. Use this if setup is stuck or the provider will not start."
     static let resetProviderConfirmButton = "Reset provider service"
     static let resetProviderCancelButton = "Cancel"
+    static let earlierModelsTitle = "Earlier models"
     static let openModels = String(localized: "Models", comment: "Dashboard link to the Models section")
     static let compareInDiscover = String(localized: "Browse models", comment: "Dashboard link to the Discover section")
     static let openDiagnostics = String(localized: "Diagnostics", comment: "Dashboard link to the Diagnostics section")
@@ -110,7 +111,9 @@ enum DashboardCopy {
         }
         strings.append(earningsTitle)
         strings.append(card.usdcSummary)
-        strings.append(contentsOf: card.modelLines)
+        strings.append(contentsOf: card.modelLines.prefix(card.servingModelLineCount))
+        if card.servingModelLineCount > 0 { strings.append(earlierModelsTitle) }
+        strings.append(contentsOf: card.modelLines.dropFirst(card.servingModelLineCount))
         if let payout = card.payoutLine { strings.append(payout) }
         if let address = snapshot.payoutRegisteredAddress {
             strings.append("Payout wallet \(PayoutWalletFlow.truncateAddress(address))")
@@ -148,6 +151,7 @@ struct DashboardView: View {
     @State var providerDetailsExpanded = false
     @State private var showAddWalletSheet = false
     @State private var rewardActivityExpanded = false
+    @State private var earlierModelsExpanded = false
     @ObservedObject private var modelStore = ModelManagementStore.shared
 
     var body: some View {
@@ -155,11 +159,17 @@ struct DashboardView: View {
         VStack(alignment: .leading, spacing: 16) {
             header
 
+            EarnLiveStrip(agent: agent)
+
             if DashboardCopy.showsStatusNotice(agent.snapshot) {
                 statusNotice
             }
 
             earningsPanel
+
+            if EarnLivePresentation.showsActivityPanel(agent.snapshot, activity: agent.liveActivity) {
+                EarnActivityPanel(agent: agent)
+            }
 
             HStack(alignment: .top, spacing: 16) {
                 yourModelPanel
@@ -309,11 +319,33 @@ struct DashboardView: View {
             Text(card.usdcSummary)
                 .font(.title3.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true)
-            ForEach(Array(card.modelLines.enumerated()), id: \.offset) { _, line in
+            ForEach(Array(card.modelLines.prefix(card.servingModelLineCount).enumerated()), id: \.offset) { _, line in
                 Text(line)
                     .font(.callout)
-                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("malibu.earn.serving-model")
+            }
+            if card.servingModelLineCount > 0 {
+                DisclosureGroup(DashboardCopy.earlierModelsTitle, isExpanded: $earlierModelsExpanded) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(card.modelLines.dropFirst(card.servingModelLineCount).enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.callout)
+                .accessibilityIdentifier("malibu.earn.earlier-models")
+            } else {
+                ForEach(Array(card.modelLines.enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             if let payout = card.payoutLine {
                 Text(payout)
