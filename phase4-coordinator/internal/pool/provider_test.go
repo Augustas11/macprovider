@@ -225,8 +225,8 @@ func TestThermalHoldClearsOnReadyFreeHeartbeatWhileChatsInFlight(t *testing.T) {
 	}
 	hb(StateReady, 4, false)
 	got, _ := registry.Resolve("p1", "s1")
-	if !got.RoutingEligible() || got.SlotsFree != 3 {
-		t.Fatalf("ready/free heartbeat with 1 in flight: routing=%v slots_free=%d, want true/3", got.RoutingEligible(), got.SlotsFree)
+	if !got.RoutingEligible() || got.SlotsFree != 3 || got.State != StateReady {
+		t.Fatalf("ready/free heartbeat with 1 in flight: routing=%v state=%q slots_free=%d, want true/ready/3", got.RoutingEligible(), got.State, got.SlotsFree)
 	}
 	hb(StateBusy, 0, true)
 	if got, _ := registry.Resolve("p1", "s1"); got.RoutingEligible() || got.SlotsFree != 0 {
@@ -4315,4 +4315,24 @@ func TestEntryViewsMatchEntrySnapshot(t *testing.T) {
 	if _, ok := legacy.EntryMember(); ok {
 		t.Fatal("a provider without a warm set has no member")
 	}
+}
+
+// #2530 5.7: a state_update raising slots while a chat is forwarded opens the
+// added seats at once; the ignored free count cannot open them.
+func TestStateUpdateSlotRaiseOpensSeatsWhileChatForwarded(t *testing.T) {
+	registry := NewRegistry(nil)
+	registry.Register(&Provider{ProviderID: "p1", AssignedID: "s1", State: StateReady, SlotsTotal: 1, SlotsFree: 1, MaxConcurrency: 1, MaxContextTokens: 8192}, nil)
+	registry.ConsumeForwardedSlot("p1", "s1")
+	four, three := 4, 3
+	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateReady, SlotsTotal: &four, SlotsFree: &three, RaiseMaxConcurrency: 4})
+	got := assertStateSlots(t, registry, StateReady, 3, "raise with 1 forwarded")
+	if got.MaxConcurrency != 4 || !got.RoutingEligible() {
+		t.Fatalf("raise with 1 forwarded: max=%d routing=%v, want 4/true", got.MaxConcurrency, got.RoutingEligible())
+	}
+	// The raise never opens more than slots_total minus the forwarded chats.
+	registry.ConsumeForwardedSlot("p1", "s1")
+	registry.ConsumeForwardedSlot("p1", "s1")
+	eight, seven := 8, 7
+	registry.ApplyStateUpdate("p1", "s1", StateUpdate{State: StateReady, SlotsTotal: &eight, SlotsFree: &seven, RaiseMaxConcurrency: 8})
+	assertStateSlots(t, registry, StateReady, 5, "raise with 3 forwarded")
 }

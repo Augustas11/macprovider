@@ -259,3 +259,17 @@ func TestZeroCeilingDisablesClampAndTripwire(t *testing.T) {
 		t.Fatalf("hello tripwire with ceiling 0 = %v, want 0", got)
 	}
 }
+
+// #2530 5.7: with the ceiling disabled a heartbeat's max_concurrency is
+// unbounded, so a state_update raise is too; it still lifts MaxConcurrency
+// with slots_total so relay admission matches the advertised seats.
+func TestStateUpdateSlotRaiseWithCeilingDisabled(t *testing.T) {
+	t.Parallel()
+	registry := pool.NewRegistry(nil)
+	server := NewServer(capacityTestConfig(0), registry, zerolog.Nop())
+	registerCapacityTestProvider(t, server, registry, 1)
+	server.handleStateUpdate("provider-a", "assigned-a", []byte(`{"type":"state_update","state":"ready","metrics_snapshot":{"slots_free":12,"slots_total":12}}`))
+	if snap := registry.Snapshot(); snap[0].SlotsTotal != 12 || snap[0].MaxConcurrency != 12 {
+		t.Fatalf("state_update raise with ceiling 0 = (total %d, max %d), want (12, 12)", snap[0].SlotsTotal, snap[0].MaxConcurrency)
+	}
+}
