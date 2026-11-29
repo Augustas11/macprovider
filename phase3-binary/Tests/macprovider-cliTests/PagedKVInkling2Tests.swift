@@ -342,12 +342,12 @@ final class PagedKVInkling2Tests: XCTestCase {
             )
         )
 
-        let runtimeCacheClass = await ModelRuntime.pagedKVRuntimeCacheClass(
-            container: container,
-            maxContextTokens: 4096,
-            kvBitsOverride: nil,
-            prefillStepSize: 512
-        )
+        let runtimeCacheClass = try await container.perform { context in
+            try ModelRuntime.pagedKVRuntimeCacheClass(
+                model: context.model,
+                baseParameters: GenerateParameters()
+            )
+        }
         XCTAssertEqual(runtimeCacheClass, "mixed")
 
         let capabilities = ModelRuntime.pagedKVModelCapabilities(modelID: modelID, configJSONData: moeConfigData)
@@ -530,13 +530,13 @@ final class PagedKVInkling2Tests: XCTestCase {
         )
 
         let capability = await runtime.continuousBatchingCapabilityForTest()
-        XCTAssertEqual(capability.mode, .on)
+        XCTAssertEqual(capability.mode, ContinuousBatchingMode.on)
         XCTAssertNil(capability.unsupportedReason)
         XCTAssertFalse(capability.shouldUseSerialPath)
         XCTAssertNoThrow(try ContinuousBatchingPolicy.validateStrictStartup(capability))
 
         let strictCapability = await runtime.continuousBatchingStrictStartupCapability()
-        XCTAssertEqual(strictCapability.mode, .on)
+        XCTAssertEqual(strictCapability.mode, ContinuousBatchingMode.on)
         XCTAssertNil(strictCapability.unsupportedReason)
 
         let snapshot = await runtime.currentSnapshot()
