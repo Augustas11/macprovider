@@ -3327,6 +3327,9 @@ struct ServeCommand: AsyncParsableCommand {
         let startupProviderID = resolved.providerID
         let allowStartupHandoff = consumerUpdaterLifecycleAllowed
         var acquiredStartupLease: ProviderLifecycleLeaseRecord?
+        // SPEC-023 §3.8 rule 7: every feed this start reads (catalog, demand,
+        // rate card, artifact feed, CB policy) skips the local HTTP cache.
+        let serveStartStaticInputs = AutotuneStaticInputs().bypassingLocalCache()
         do {
             startupPreflight = try await Self.runServeStartupPreflights(
                 &resolved,
@@ -3349,7 +3352,8 @@ struct ServeCommand: AsyncParsableCommand {
                         allowStartupHandoff: allowStartupHandoff,
                         allowAdoptedHandoffRecovery: startupReloadFenceAuthorized
                     )
-                }
+                },
+                staticInputs: serveStartStaticInputs
             )
         } catch {
             let lifecycleState: ProviderLifecycleState
@@ -3395,7 +3399,8 @@ struct ServeCommand: AsyncParsableCommand {
         let verifiedDraftModelLoadPath = startupPreflight.verifiedDraftModelLoadPath
 
         let continuousBatchingPolicy = await Self.loadContinuousBatchingPolicy(
-            catalogTrust: startupPreflight.catalogTrust
+            catalogTrust: startupPreflight.catalogTrust,
+            staticInputs: serveStartStaticInputs
         )
         let policyEntries = continuousBatchingPolicy.selection.entries
         let currentPolicyKeys = Set([resolved.modelCatalogKey, resolved.model].compactMap { $0 })
@@ -3565,7 +3570,7 @@ struct ServeCommand: AsyncParsableCommand {
         // #2530: switch and adoption targets resolve against the same
         // signature-verified catalog the adoption check reads, so a row
         // added live between CLI cuts is a target too.
-        let switchTargetCatalog = await AutotuneStaticInputs().loadCandidateCatalog().value
+        let switchTargetCatalog = await serveStartStaticInputs.loadCandidateCatalog().value
         let targetAuthorities = Self.localRuntimeTargetAuthorities(
             supportedModels: resolved.supportedModels,
             catalog: switchTargetCatalog,
