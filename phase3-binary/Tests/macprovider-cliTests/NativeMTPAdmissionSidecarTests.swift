@@ -1574,8 +1574,10 @@ final class NativeMTPAdmissionSidecarTests: XCTestCase {
     }
 
     /// An entry matching this build's decode path is preferred over an
-    /// old-format entry for the same model; with the decode path changed, the
-    /// first entry for the model is used instead of refusing.
+    /// old-format entry for the same model. With the decode path changed, the
+    /// entry measured on this hardware, RAM and slot count is still preferred
+    /// (#2530 2.7); with none, the first entry for the model is used instead
+    /// of refusing.
     func testDecodePathEntryIsPreferredAndFallsBackToTheModelKeyedEntry() throws {
         let fixture = try makeReleaseEnvelopeFixture(
             entryEdit: { entry in
@@ -1598,9 +1600,53 @@ final class NativeMTPAdmissionSidecarTests: XCTestCase {
                 fixture,
                 context: decodePathContext(fixture.context, decodePathDigest: String(repeating: "e", count: 64))
             ).qualifiedSlots,
-            4
+            8
         )
         XCTAssertEqual(try loadRelease(fixture, context: decodePathContext(fixture.context, slotCount: 4)).qualifiedSlots, 4)
+        XCTAssertEqual(
+            try loadRelease(
+                fixture,
+                context: decodePathContext(fixture.context, decodePathDigest: String(repeating: "e", count: 64), slotCount: 2)
+            ).qualifiedSlots,
+            4
+        )
+    }
+
+    /// #2530 2.7: two decode-path-bound entries for one model on different
+    /// hardware. Under a decode-path mismatch the entry for this Mac's
+    /// hardware is selected, not the first entry in sort order.
+    func testDecodePathMismatchStillPrefersTheEntryForThisHardware() throws {
+        let fixture = try makeReleaseEnvelopeFixture(
+            entryEdit: { entry in
+                entry["decode_path_digest"] = DecodePathIdentity.digest
+                entry["metallib_sha256"] = Self.decodePathMetallib
+            },
+            precedingEntryEdits: [{ other in
+                // "m1-max" sorts before the fixture's "m2-ultra".
+                other["hardware_class"] = "m1-max"
+                other["throughput_delta_ppm"] = 41_000
+                other["decode_path_digest"] = DecodePathIdentity.digest
+                other["metallib_sha256"] = Self.decodePathMetallib
+            }]
+        )
+        defer { try? FileManager.default.removeItem(at: fixture.base.root) }
+        let otherDigest = String(repeating: "e", count: 64)
+
+        let m2 = try loadRelease(fixture, context: decodePathContext(fixture.context, decodePathDigest: otherDigest))
+        XCTAssertEqual(m2.throughputDeltaPPM, 42_000, "the M2 Ultra entry, not the first in sort order")
+        let m1 = try loadRelease(
+            fixture,
+            context: decodePathContext(fixture.context, decodePathDigest: otherDigest, hardwareChip: "M1 Max")
+        )
+        XCTAssertEqual(m1.throughputDeltaPPM, 41_000)
+        // Matched decode path: unchanged.
+        XCTAssertEqual(try loadRelease(fixture, context: decodePathContext(fixture.context)).throughputDeltaPPM, 42_000)
+        // No entry for this hardware: the first entry for the model, never a refusal.
+        let m3 = try loadRelease(
+            fixture,
+            context: decodePathContext(fixture.context, decodePathDigest: otherDigest, hardwareChip: "M3 Ultra")
+        )
+        XCTAssertEqual(m3.throughputDeltaPPM, 41_000)
     }
 
     private func onDeviceSelfCheckReceipt(tokens: [Int]) -> NativeMTPSelfTestReceipt {
