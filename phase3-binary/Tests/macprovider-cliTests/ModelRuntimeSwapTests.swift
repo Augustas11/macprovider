@@ -994,6 +994,98 @@ final class ModelRuntimeSwapTests: XCTestCase {
         }
     }
 
+    func testPrepareModelAdoptionResolvesATargetVerifiedAfterStartup() async throws {
+        let authority = makeAdoptionAuthority()
+        let verified = ModelRuntimeTargetAuthority(
+            modelArgument: authority.targetArtifactPath,
+            artifactSHA256: authority.targetArtifactSHA256,
+            catalogRevision: authority.targetCatalogRevision
+        )
+        let runtime = makeRuntime(
+            modelID: "old-model",
+            modelHash: "old-hash",
+            warmSwapEnabled: true,
+            targetAuthorities: [
+                "other-model": ModelRuntimeTargetAuthority(
+                    modelArgument: "/verified/other-model",
+                    artifactSHA256: String(repeating: "e", count: 64),
+                    catalogRevision: "catalog-r1"
+                )
+            ],
+            authorizedSwitchModelIDs: ["other-model"],
+            loader: { target in (target, "new-hash") }
+        )
+        // Not verified at startup and no late resolver: refused.
+        let refused = await runtime.prepareModelAdoption(authority)
+        XCTAssertFalse(refused.accepted)
+        XCTAssertEqual(refused.reason, ModelRuntimeAdoptionError.unsupportedTarget.description)
+
+        // A resolver result that does not name the target admits nothing.
+        await runtime.setLateSwitchTargetResolver { _ in ["unrelated-model": verified] }
+        let unrelated = await runtime.prepareModelAdoption(authority)
+        XCTAssertFalse(unrelated.accepted)
+        XCTAssertEqual(unrelated.reason, ModelRuntimeAdoptionError.unsupportedTarget.description)
+        let unrelatedIDs = await runtime.authorizedSwitchModelIDList()
+        XCTAssertEqual(unrelatedIDs, ["other-model"])
+
+        // Verified after startup: the same authority checks then apply.
+        await runtime.setLateSwitchTargetResolver { target in
+            target == "new-model" ? ["new-model": verified] : [:]
+        }
+        let prepared = await runtime.prepareModelAdoption(authority)
+        XCTAssertTrue(prepared.accepted, prepared.reason ?? "")
+        let ids = await runtime.authorizedSwitchModelIDList()
+        XCTAssertEqual(ids, ["other-model", "new-model"])
+    }
+
+    func testLateTargetAuthorityMustMatchTheAdoptionRequest() async throws {
+        let authority = makeAdoptionAuthority()
+        let runtime = makeRuntime(
+            modelID: "old-model",
+            modelHash: "old-hash",
+            warmSwapEnabled: true,
+            loader: { target in (target, "new-hash") }
+        )
+        await runtime.setLateSwitchTargetResolver { _ in
+            ["new-model": ModelRuntimeTargetAuthority(
+                modelArgument: authority.targetArtifactPath,
+                artifactSHA256: String(repeating: "c", count: 64),
+                catalogRevision: authority.targetCatalogRevision
+            )]
+        }
+        let result = await runtime.prepareModelAdoption(authority)
+        XCTAssertFalse(result.accepted)
+        XCTAssertEqual(result.reason, ModelRuntimeAdoptionError.authorityMismatch.description)
+    }
+
+    func testPlainSwitchUnderAGeneratedContextDoesNotResolveALateTarget() async throws {
+        let calls = LateResolverCallCounter()
+        let runtime = ModelRuntime(
+            modelID: "old-model",
+            modelHash: "old-hash",
+            warmSwapEnabled: true,
+            switchMaxContextByTarget: ["old-model": 8_192],
+            loader: { _ in throw TestError.unexpectedContainerLoader },
+            testLoader: { target in (target, "\(target)-hash") }
+        )
+        await runtime.setLateSwitchTargetResolver { _ in
+            await calls.increment()
+            return ["late-model": ModelRuntimeTargetAuthority(
+                modelArgument: "/verified/late-model",
+                artifactSHA256: String(repeating: "b", count: 64),
+                catalogRevision: "catalog-r1"
+            )]
+        }
+        // The per-target context is computed at startup only, so a plain
+        // switch (no serve knobs) never resolves a late target here.
+        let task = try await runtime.beginSwap(targetModelID: "late-model")
+        try await task.value
+        let count = await calls.count
+        XCTAssertEqual(count, 0)
+        let ids = await runtime.authorizedSwitchModelIDList()
+        XCTAssertTrue(ids.isEmpty)
+    }
+
     func testPrepareModelAdoptionRejectsIncumbentMismatch() async throws {
         let runtime = makeRuntime(
             modelID: "actual-model",
@@ -3000,4 +3092,9 @@ private func waitUntil(
         try await Task.sleep(nanoseconds: 10_000_000)
     }
     XCTFail("Timed out waiting for condition")
+}
+
+private actor LateResolverCallCounter {
+    private(set) var count = 0
+    func increment() { count += 1 }
 }
