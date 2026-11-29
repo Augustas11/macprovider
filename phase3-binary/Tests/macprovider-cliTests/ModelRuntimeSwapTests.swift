@@ -97,6 +97,35 @@ final class ModelRuntimeSwapTests: XCTestCase {
         ))
     }
 
+    /// #2537: a strict signature check that blocks returns within the bound
+    /// and yields no live identity, so native MTP is not admitted; a finished
+    /// verdict then serves the CDHash, and a failed one never does.
+    func testNativeMTPLiveCodeIdentityBoundsABlockingCheckAndFailsClosed() {
+        let release = DispatchSemaphore(value: 0)
+        let cdHash = String(repeating: "c", count: 40)
+        var valid = PrivacyCodeIdentity.unavailable
+        valid.signatureValid = true
+        valid.cdhashHex = cdHash
+        let verdict = valid
+        let reader = PrivacyCodeIdentityReader(timeout: 0.2) {
+            release.wait()
+            return verdict
+        }
+
+        let started = Date()
+        XCTAssertNil(ModelRuntime.nativeMTPLiveProcessCDHashForTest(reader: reader))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+
+        release.signal()
+        XCTAssertEqual(ModelRuntime.nativeMTPLiveProcessCDHashForTest(reader: reader), cdHash)
+
+        var invalid = valid
+        invalid.signatureValid = false
+        let invalidVerdict = invalid
+        let failed = PrivacyCodeIdentityReader(timeout: 5) { invalidVerdict }
+        XCTAssertNil(ModelRuntime.nativeMTPLiveProcessCDHashForTest(reader: failed))
+    }
+
     func testNativeMTPCapabilityRejectsSignedFieldMismatches() {
         let modelCapabilities = PagedKVRuntimeModelCapabilities(
             modelFamily: "qwen",

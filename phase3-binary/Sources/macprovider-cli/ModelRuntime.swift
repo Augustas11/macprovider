@@ -15054,7 +15054,32 @@ maxTokens: maxTokens,
         return hexString(hasher.finalize())
     }
 
-    private static func nativeMTPLiveProcessCodeIdentity() -> NativeMTPLiveProcessCodeIdentity? {
+    /// #2537: `SecCodeCheckValidity` can block without bound, so the strict
+    /// check runs through the same bounded, once-per-process reader as the
+    /// hello path. A pending verdict reads as no identity: native MTP is not
+    /// admitted and serving keeps ordinary decode.
+    static let nativeMTPCodeIdentityReader = PrivacyCodeIdentityReader(
+        timeout: PrivacyCodeIdentityReader.liveTimeout,
+        read: { ModelRuntime.nativeMTPStrictCodeIdentity() }
+    )
+
+    private static func nativeMTPLiveProcessCodeIdentity(
+        reader: PrivacyCodeIdentityReader = nativeMTPCodeIdentityReader
+    ) -> NativeMTPLiveProcessCodeIdentity? {
+        guard let identity = reader.identity(),
+              identity.signatureValid,
+              identity.cdhashHex.range(of: #"^[0-9a-f]{40}$"#, options: .regularExpression) != nil
+        else {
+            return nil
+        }
+        return NativeMTPLiveProcessCodeIdentity(cdHash: identity.cdhashHex)
+    }
+
+    static func nativeMTPLiveProcessCDHashForTest(reader: PrivacyCodeIdentityReader) -> String? {
+        nativeMTPLiveProcessCodeIdentity(reader: reader)?.cdHash
+    }
+
+    private static func nativeMTPStrictCodeIdentity() -> PrivacyCodeIdentity {
         var currentCode: SecCode?
         guard SecCodeCopySelf([], &currentCode) == errSecSuccess,
               let currentCode,
@@ -15064,13 +15089,13 @@ maxTokens: maxTokens,
                 nil
               ) == errSecSuccess
         else {
-            return nil
+            return .unavailable
         }
         var staticCode: SecStaticCode?
         guard SecCodeCopyStaticCode(currentCode, [], &staticCode) == errSecSuccess,
               let staticCode
         else {
-            return nil
+            return .unavailable
         }
         var signingInfo: CFDictionary?
         guard SecCodeCopySigningInformation(
@@ -15082,15 +15107,12 @@ maxTokens: maxTokens,
               let cdHash = info[kSecCodeInfoUnique as NSString as String] as? Data,
               !cdHash.isEmpty
         else {
-            return nil
+            return .unavailable
         }
-        let cdHashHex = hexString(cdHash)
-        guard cdHashHex.range(of: #"^[0-9a-f]{40}$"#, options: .regularExpression) != nil else {
-            return nil
-        }
-        return NativeMTPLiveProcessCodeIdentity(
-            cdHash: cdHashHex
-        )
+        var identity = PrivacyCodeIdentity.unavailable
+        identity.signatureValid = true
+        identity.cdhashHex = hexString(cdHash)
+        return identity
     }
 
     /// SPEC-038 FR-CB9 (v0.3.56): whether the startup model's SPEC-039
