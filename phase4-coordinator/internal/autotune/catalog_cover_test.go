@@ -195,3 +195,38 @@ func TestIsPermanentlyRejectedReleaseID(t *testing.T) {
 		t.Error("unrelated id rejected")
 	}
 }
+
+// #2530 5.5: admission and the hello gate resolve the aliases routing and
+// billing accept (billing.ModelsEquivalent), and CanonicalModelID resolves
+// them to the same row so a per-model sanction cannot be dodged by an alias.
+func TestHighestClaimedTierResolvesModelAliases(t *testing.T) {
+	t.Parallel()
+	c := mustCatalog(t, coverCatalogJSON(`{
+		"hygaard/sage-s2.1-flash-oq4e-mtp":{"model_id":"Hygaard/Sage-S2.1-Flash-oQ4e-mtp","min_ram_gb":64},
+		"zai-org/glm-5.3-flash":{"model_id":"Jundot/GLM-5.3-Flash-oQ4e-mtp","min_ram_gb":96},
+		"other":{"model_id":"org/other","min_ram_gb":8}}`))
+	for spelling, want := range map[string]string{
+		"sage-s2.1-flash-oq4e-mtp":     "hygaard/sage-s2.1-flash-oq4e-mtp",
+		"Hygaard/Sage-S2.1-Flash-oQ4e": "",
+		"glm-5.3-flash":                "zai-org/glm-5.3-flash",
+		"z-ai/glm-5.3-flash":           "zai-org/glm-5.3-flash",
+		"qwen/glm-5.3-flash":           "",
+		"org/otherx":                   "",
+	} {
+		key, row, ok := c.HighestClaimedTier(spelling)
+		if want == "" {
+			if ok {
+				t.Errorf("HighestClaimedTier(%q) = %q, want a miss", spelling, key)
+			}
+			continue
+		}
+		if !ok || key != want {
+			t.Errorf("HighestClaimedTier(%q) = %q %v, want %q", spelling, key, ok, want)
+			continue
+		}
+		canonical, ok := c.CanonicalModelID(spelling)
+		if !ok || canonical != autotune.NormalizeModelID(row.ModelID) {
+			t.Errorf("CanonicalModelID(%q) = %q %v, want %q", spelling, canonical, ok, autotune.NormalizeModelID(row.ModelID))
+		}
+	}
+}

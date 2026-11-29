@@ -359,6 +359,9 @@ func (c *Catalog) HighestClaimedTier(modelID string) (key string, row Row, ok bo
 	}
 	keys := c.keysByModel[normalized]
 	if len(keys) == 0 {
+		keys = c.equivalentKeys(modelID)
+	}
+	if len(keys) == 0 {
 		return "", Row{}, false
 	}
 	bestKey := keys[0]
@@ -391,7 +394,27 @@ func (c *Catalog) CanonicalModelID(modelID string) (string, bool) {
 	if row, ok := c.rowsByKey[normalized]; ok {
 		return normalizeModelID(row.ModelID), true
 	}
+	// An alias resolves to the row HighestClaimedTier admits it as, so a
+	// sanction on a model cannot be dodged by advertising its alias.
+	if _, row, ok := c.HighestClaimedTier(modelID); ok {
+		return normalizeModelID(row.ModelID), true
+	}
 	return "", false
+}
+
+// equivalentKeys lists the rows whose key or model_id is the same model as
+// modelID under billing.ModelsEquivalent, the equivalence routing and
+// billing use, so admission and the hello gate accept the same aliases they
+// do (#2530 5.5). Exact key and model_id matches are resolved before this.
+func (c *Catalog) equivalentKeys(modelID string) []string {
+	var keys []string
+	for key, row := range c.rowsByKey {
+		if billing.ModelsEquivalent(key, modelID) || billing.ModelsEquivalent(row.ModelID, modelID) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func normalizeModelID(modelID string) string {
