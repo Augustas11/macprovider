@@ -839,15 +839,18 @@ struct ServeCommand: AsyncParsableCommand {
     /// switch target also needs a signed catalog row and a locally verified
     /// artifact snapshot. Keeping this map at serve startup prevents the list
     /// command and the runtime from disagreeing about what Ready means.
+    /// `catalog` is a signature-verified candidate catalog
+    /// (`AutotuneStaticInputs.loadCandidateCatalog()`); nil reads the baked one.
     static func localRuntimeTargetAuthorities(
         supportedModels: [String]?,
+        catalog verifiedCatalog: CandidateCatalog? = nil,
         artifactResolver: CachedModelArtifactResolver = CachedModelArtifactResolver(),
         onVerifiedTarget: ((_ ids: [String], _ row: CandidateCatalog.Row, _ artifact: VerifiedModelArtifact) -> Void)? = nil
     ) -> [String: ModelRuntimeTargetAuthority] {
         guard let supportedModels, !supportedModels.isEmpty,
-              let catalog = try? AutotuneStaticInputs.decodeSignedStaticCandidateCatalog(
+              let catalog = verifiedCatalog ?? (try? AutotuneStaticInputs.decodeSignedStaticCandidateCatalog(
                   Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8)
-              ) else { return [:] }
+              )) else { return [:] }
 
         var authorities: [String: ModelRuntimeTargetAuthority] = [:]
         for target in supportedModels {
@@ -903,6 +906,28 @@ struct ServeCommand: AsyncParsableCommand {
                 : directory.appendingPathComponent(NativeMTPAdmissionFeed.sidecarFileName)
         }
         return SmallMRoute.nativeMTPAdmission(sidecarURL: sidecarURL, modelID: modelID, modelRevision: modelArtifactSHA256)
+    }
+
+    /// #2530: a switch or adoption target verified after startup (its
+    /// artifact downloaded later, or its row added to the live catalog
+    /// between CLI cuts). The startup rules apply unchanged: a configured
+    /// supported model, a row in the signature-verified candidate catalog
+    /// (the one `models adopt-recommendation` checks; the baked signed
+    /// catalog when the live feed does not verify), and a locally verified
+    /// artifact for that row.
+    static func lateSwitchTargetAuthorities(
+        target: String,
+        supportedModels: [String]?,
+        artifactResolver: CachedModelArtifactResolver,
+        loadCatalog: () async -> CandidateCatalog = { await AutotuneStaticInputs().loadCandidateCatalog().value }
+    ) async -> [String: ModelRuntimeTargetAuthority] {
+        let key = target.lowercased(with: nil)
+        guard let configured = supportedModels?.first(where: { $0.lowercased(with: nil) == key }) else { return [:] }
+        return localRuntimeTargetAuthorities(
+            supportedModels: [configured],
+            catalog: await loadCatalog(),
+            artifactResolver: artifactResolver
+        )
     }
 
     static func localRuntimeTargetModelIDs(
@@ -3521,8 +3546,13 @@ struct ServeCommand: AsyncParsableCommand {
         // model's signed ceiling does not travel with the switch (SPEC-038
         // FR-CB11 v0.3.22). One row keeps that target's context; further rows
         // reserve the 4,000-token floor.
+        // #2530: switch and adoption targets resolve against the same
+        // signature-verified catalog the adoption check reads, so a row
+        // added live between CLI cuts is a target too.
+        let switchTargetCatalog = await AutotuneStaticInputs().loadCandidateCatalog().value
         let targetAuthorities = Self.localRuntimeTargetAuthorities(
             supportedModels: resolved.supportedModels,
+            catalog: switchTargetCatalog,
             artifactResolver: targetResolver,
             onVerifiedTarget: { ids, row, artifact in
                 if let key = ids.last {
@@ -4240,6 +4270,15 @@ struct ServeCommand: AsyncParsableCommand {
             await providerStatus.setState(.unavailable, reason: "operator_pause_restored")
         }
         await modelRuntime.setProviderStatus(providerStatus)
+        if let mlxRuntime = modelRuntime as? ModelRuntime {
+            // #2530: a target verified after startup resolves on demand.
+            let lateSupportedModels = resolved.supportedModels
+            let lateArtifactResolver = targetResolver
+            await mlxRuntime.setLateSwitchTargetResolver { target in
+                await Self.lateSwitchTargetAuthorities(
+                    target: target, supportedModels: lateSupportedModels, artifactResolver: lateArtifactResolver)
+            }
+        }
         // SPEC-001-R016/R017: an MLX primary heads a warm set (a set of one
         // without `warm_models`). Only the primary has the provider status,
         // the KV disk tier and the idle prewarmer; a further member is built
