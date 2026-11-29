@@ -176,8 +176,13 @@ extension PrivacyRuntimeHardening {
         } else {
             add(PrivacyHardeningCode.csopsUnreadable)
         }
-        let identity = syscalls.readCodeIdentity()
-        if !identity.signatureValid { add(PrivacyHardeningCode.codeSignatureInvalid) }
+        let identityRead = syscalls.readCodeIdentity()
+        let identity = identityRead ?? .unavailable
+        if identityRead == nil {
+            add(PrivacyHardeningCode.codeSignaturePending)
+        } else if !identity.signatureValid {
+            add(PrivacyHardeningCode.codeSignatureInvalid)
+        }
         if !isCodeCDHash(identity.cdhashHex) { add(PrivacyHardeningCode.cdhashInvalid) }
         if !isTeamID(identity.teamID) { add(PrivacyHardeningCode.teamIDMissing) }
         if !isSigningIdentifier(identity.signingIdentifier) { add(PrivacyHardeningCode.signingIdentifierMissing) }

@@ -51,6 +51,27 @@ final class PrivacyPostureResponderTests: XCTestCase {
         XCTAssertTrue(responder.isAdvertisingDisabled)
     }
 
+    /// #2537: a code-signature check with no verdict yet claims nothing and
+    /// does not latch, so the next observation with a verdict advertises.
+    func testPendingCodeIdentityClaimsNothingAndDoesNotLatch() throws {
+        let root = try makeStateRoot()
+        let runtime = try makeRuntime(directory: root, models: ["model-a"])
+        var pending = greenPrivacyObservation()
+        pending.codeIdentityPending = true
+        pending.codeCDHash = ""
+        pending.failureReasons = [PrivacyHardeningCode.codeSignaturePending]
+        let probe = MutablePrivacyPostureProbe(pending)
+        let responder = makeResponder(runtime: runtime, signer: try SELivenessTestSigning.generate(), probe: probe)
+
+        XCTAssertNil(responder.privacyKeyRecords())
+        XCTAssertNil(try responder.respond(to: postureChallenge(), assignedSession: "session-1"))
+        XCTAssertFalse(responder.isAdvertisingDisabled)
+
+        probe.observation = greenPrivacyObservation()
+        let records = try XCTUnwrap(responder.privacyKeyRecords())
+        XCTAssertFalse(records.isEmpty)
+    }
+
     func testProbeFailureDisablesAdvertisingPermanently() throws {
         defer { PrivacyRuntimeHardening.resetDecryptRecheckForTest() }
         let root = try makeStateRoot()
