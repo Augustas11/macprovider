@@ -7665,7 +7665,7 @@ maxTokens: 1,
             ]
             let turn1 = try await complete(request(first, id: "1", key: warmKey))
             let second = first + [
-                ["role": "assistant", "content": turn1.content],
+                Self.cachedTurnsProbeAssistantMessage(turn1),
                 ["role": "user", "content": "Repeat your answer in one short sentence."],
             ]
             let warm = try await complete(request(second, id: "2w", key: warmKey))
@@ -7685,6 +7685,18 @@ maxTokens: 1,
             await conversationCache.purgeHot(conversationKey: coldKey)
             throw error
         }
+    }
+
+    /// SPEC-018-R011: the warm key would restore turn 1's reasoning into its
+    /// own history and the new cold key would not, so the two turn-2 prompts
+    /// differed. Turn 1's reasoning is sent on the assistant turn instead:
+    /// both keys then render the same prompt, and nothing is restored.
+    nonisolated static func cachedTurnsProbeAssistantMessage(_ turn: CompletionResult) -> [String: String] {
+        var message = ["role": "assistant", "content": turn.content]
+        if let reasoning = turn.reasoningContent, !reasoning.isEmpty {
+            message["reasoning_content"] = reasoning
+        }
+        return message
     }
 
     func setContinuousBatchingSelfCheckReport(_ report: ContinuousBatchingSelfCheckReport?) {

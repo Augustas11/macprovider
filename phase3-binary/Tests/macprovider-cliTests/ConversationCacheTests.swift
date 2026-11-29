@@ -728,6 +728,67 @@ final class ConversationCacheTests: XCTestCase {
         }
     }
 
+    /// #2542 / #2530 AC-26 window 20261129T163843Z: 1.8.301 on the 256 GB
+    /// Studio served Inkling 2 Mini under CB at 6 rows x the 200k RAM-tier
+    /// context, with the paged pool sized to cover them (200k + 5 x 4k). Every
+    /// committed entry was evicted at once (lru_byte_limit, hot_byte_limit 0):
+    /// each row's 40 sliding visits were charged their full 200k history, about
+    /// 220 GiB in all. Rows that share the pool are bounded by it together.
+    func testCBInklingRowsSharingTheirPoolLeaveRetentionOn256GB() {
+        let gib = 1024 * 1024 * 1024
+        let physical = 256 * gib
+        let available = 242_000_000_000
+        let pool = 200_000 + 5 * 4_000
+        let geometry = ConversationCacheMemoryBudget.Geometry(
+            fixedRowBytes: 0, bytesPerToken: 8 * 4_096,
+            windowedBytesPerToken: 40 * 4_096, windowTokens: 1_024)
+        let budget = ConversationCacheMemoryBudget(probe: .init(identity: "studio-inkling-cb") {
+            .init(availableBytes: available, physicalBytes: physical)
+        })
+        budget.configure(maxContextTokens: 200_000, slots: 6, residentTokens: pool, verifyBytes: 0)
+        budget.observe(geometry: geometry)
+        XCTAssertEqual(budget.hotByteLimit(), 8 * gib)
+        // The old charge: six full rows of global and sliding history.
+        let oldServing = 6 * 200_000 * (8 + 40) * 4_096
+        XCTAssertGreaterThan((physical + 9) / 10 + oldServing + oldServing / 20, available)
+        // The pool bound is exactly the pool's tokens at full density.
+        let serving = pool * (8 + 40) * 4_096
+        let tight = ConversationCacheMemoryBudget(probe: .init(identity: "studio-inkling-cb-tight") {
+            .init(availableBytes: (physical + 9) / 10 + serving + serving / 20 + 2 * gib + 4_096,
+                  physicalBytes: physical)
+        })
+        tight.configure(maxContextTokens: 200_000, slots: 6, residentTokens: pool, verifyBytes: 0)
+        tight.observe(geometry: geometry)
+        XCTAssertEqual(tight.hotByteLimit(), 4_096, "serving rows and the floor are still reserved first")
+        // A pool smaller than one row keeps every slot at full context.
+        let small = ConversationCacheMemoryBudget(probe: .init(identity: "studio-inkling-cb-small-pool") {
+            .init(availableBytes: available, physicalBytes: physical)
+        })
+        small.configure(maxContextTokens: 200_000, slots: 6, residentTokens: 16_384, verifyBytes: 0)
+        small.observe(geometry: geometry)
+        let smallServing = 6 * 200_000 * 8 * 4_096 + 6 * 16_384 * 40 * 4_096
+        XCTAssertEqual(small.hotByteLimit(),
+                       min(8 * gib, available - (physical + 9) / 10 - smallServing - smallServing / 20 - 2 * gib))
+    }
+
+    /// AC-26 leg (a): turn 1's reasoning travels on the assistant turn, so the
+    /// warm key (which would restore it by key) and the new cold key render
+    /// the same turn-2 prompt.
+    func testCachedTurnsProbeSendsTurnOneReasoningOnTheAssistantTurn() throws {
+        let reasoned = CompletionResult(content: "Paris.", finishReason: "stop", promptTokens: 10,
+                                        completionTokens: 4, settlementDisposition: .eligibleOwner,
+                                        reasoningContent: "The capital is Paris.")
+        let message = ModelRuntime.cachedTurnsProbeAssistantMessage(reasoned)
+        XCTAssertEqual(message, ["role": "assistant", "content": "Paris.",
+                                 "reasoning_content": "The capital is Paris."])
+        let body: [String: Any] = ["model": "m", "messages": [["role": "user", "content": "Capital?"], message]]
+        let parsed = try ChatCompletionRequest.parse(data: JSONSerialization.data(withJSONObject: body))
+        XCTAssertEqual(parsed.messages.last?.reasoningContent, "The capital is Paris.")
+        let plain = CompletionResult(content: "Paris.", finishReason: "stop", promptTokens: 10, completionTokens: 1,
+                                     settlementDisposition: .eligibleOwner)
+        XCTAssertEqual(ModelRuntime.cachedTurnsProbeAssistantMessage(plain), ["role": "assistant", "content": "Paris."])
+    }
+
     func testGLMBudgetPreservesVerifyStagingAndFreeFloorAtFullSlots() {
         let gib = 1024 * 1024 * 1024
         let layer = ConversationCacheMemoryBudget.glmGeometry(
