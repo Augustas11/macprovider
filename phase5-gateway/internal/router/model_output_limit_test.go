@@ -85,6 +85,23 @@ func TestPerModelOutputLimitAdmitsAboveGatewayCap(t *testing.T) {
 		{name: "anthropic messages", want: 65536, post: func() *httptest.ResponseRecorder {
 			return postAnthropicMessages(t, h, key, `{"model":"zai-org/glm-5.3-flash","max_tokens":65536,"messages":[{"role":"user","content":"hi"}]}`, nil)
 		}},
+		// SPEC-006 v0.9.83 (#2530 5.3): a max_tokens above the model's limit
+		// is clamped to that limit, not refused.
+		{name: "chat above override clamps", want: 131072, post: func() *httptest.ResponseRecorder {
+			return postChat(t, h, key, `{"model":"glm-5.3-flash","max_tokens":131073,"messages":[{"role":"user","content":"hi"}]}`, nil)
+		}},
+		{name: "chat model without override clamps to gateway cap", want: 32768, post: func() *httptest.ResponseRecorder {
+			return postChat(t, h, key, `{"model":"llama","max_tokens":65536,"messages":[{"role":"user","content":"hi"}]}`, nil)
+		}},
+		{name: "chat sibling model without override clamps to gateway cap", want: 32768, post: func() *httptest.ResponseRecorder {
+			return postChat(t, h, key, `{"model":"zai-org/glm-5.3-flash-abliterated","max_tokens":65536,"messages":[{"role":"user","content":"hi"}]}`, nil)
+		}},
+		{name: "responses above override clamps", want: 131072, post: func() *httptest.ResponseRecorder {
+			return postResponses(t, h, key, `{"model":"zai-org/glm-5.3-flash","input":"hi","max_output_tokens":131073,"store":false}`, nil)
+		}},
+		{name: "anthropic above override clamps", want: 131072, post: func() *httptest.ResponseRecorder {
+			return postAnthropicMessages(t, h, key, `{"model":"zai-org/glm-5.3-flash","max_tokens":131073,"messages":[{"role":"user","content":"hi"}]}`, nil)
+		}},
 	}
 	for _, tc := range admitted {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,20 +127,8 @@ func TestPerModelOutputLimitAdmitsAboveGatewayCap(t *testing.T) {
 		name string
 		post func() *httptest.ResponseRecorder
 	}{
-		{name: "chat above override", post: func() *httptest.ResponseRecorder {
-			return postChat(t, h, key, `{"model":"glm-5.3-flash","max_tokens":131073,"messages":[{"role":"user","content":"hi"}]}`, nil)
-		}},
-		{name: "chat model without override", post: func() *httptest.ResponseRecorder {
-			return postChat(t, h, key, `{"model":"llama","max_tokens":65536,"messages":[{"role":"user","content":"hi"}]}`, nil)
-		}},
-		{name: "chat sibling model without override", post: func() *httptest.ResponseRecorder {
-			return postChat(t, h, key, `{"model":"zai-org/glm-5.3-flash-abliterated","max_tokens":65536,"messages":[{"role":"user","content":"hi"}]}`, nil)
-		}},
-		{name: "responses above override", post: func() *httptest.ResponseRecorder {
-			return postResponses(t, h, key, `{"model":"zai-org/glm-5.3-flash","input":"hi","max_output_tokens":131073,"store":false}`, nil)
-		}},
-		{name: "anthropic above override", post: func() *httptest.ResponseRecorder {
-			return postAnthropicMessages(t, h, key, `{"model":"zai-org/glm-5.3-flash","max_tokens":131073,"messages":[{"role":"user","content":"hi"}]}`, nil)
+		{name: "chat negative", post: func() *httptest.ResponseRecorder {
+			return postChat(t, h, key, `{"model":"glm-5.3-flash","max_tokens":-1,"messages":[{"role":"user","content":"hi"}]}`, nil)
 		}},
 	}
 	for _, tc := range refused {

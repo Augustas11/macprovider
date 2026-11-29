@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.82 (2026-11-21, quota refusals typed insufficient_quota)
+**Version:** 0.9.83 (2026-11-29, max_tokens above the model limit is clamped)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.83 (2026-11-29, Related: #2530):** §5.4. An authenticated or demo request whose Chat Completions `max_tokens`, Responses `max_output_tokens` or `/v1/messages` `max_tokens` exceeds the model's output limit (`limits.model_max_output_tokens`, else `limits.max_tokens_per_request`, never above the demo cap for a demo caller) is clamped to that limit instead of answered `400 max_tokens_exceeded`. A 64,000-token request was refused on the 1M-context rows without a raised limit (Sage S2.1 Flash, DeepSeek-V4-Flash, MiniMax-M3.1, Inkling 2 Mini). The body stays buyer-authored (it is in the receipt prompt hash); the clamped budget is what the gateway reserves, forwards as `X-MacProvider-Internal-Max-Output-Tokens`, derives the stream ceiling from, and bounds usage by, so the provider never generates past it and billing never exceeds it. A negative value is still refused with `400 max_tokens_exceeded`.
 
 **Change log v0.9.82 (2026-11-21):** §7.7. The `quota_exhausted` and `allowance_exhausted` 429s carry error type `insufficient_quota` instead of `rate_limit_exceeded` (gateway) or `rate_limit_error` (coordinator). Codes, `retryable: false`, and headers are unchanged. Codex rust-v0.168.0 to v0.171.0 maps a 429 of type `insufficient_quota` to its quota error ("Quota exceeded. Check your plan and billing details."; app-server `usageLimitExceeded`). Before, these 429s already ended the turn, since they carry no `Retry-After` (v0.9.79), but Codex reported them as "exceeded retry limit, last status: 429 Too Many Requests".
 
@@ -2078,7 +2080,7 @@ Gateway request caps:
 - `max_tokens` MUST be capped at `limits.max_tokens_per_request`, default 32768. The cap bounds generated output tokens only (prompt plus output stays bounded by the provider context window); reasoning models spend part of the budget before the visible answer, so 4096 truncated real work.
 - (v0.9.73) A model with a `limits.model_max_output_tokens` entry MUST be capped at that value instead, on Chat Completions `max_tokens`, Responses `max_output_tokens` and `/v1/messages` `max_tokens` alike. Entry keys MUST match request model ids by the coordinator's model equivalence (`NormalizeModelKey`), so the catalog id, its OpenRouter slug and its served artifact id resolve to one entry; values MUST be 1..262144, and two keys naming one model MUST fail config validation. A model without an entry MUST keep `limits.max_tokens_per_request`. When `max_tokens` is omitted the resolved budget (reservation, forwarded `X-MacProvider-Internal-Max-Output-Tokens`, stream ceiling) MUST stay `limits.max_tokens_per_request`, or the model limit when lower. The quota reservation and the #760 stream ceiling MUST be derived from the accepted `max_tokens`, so a larger accepted value reserves and allows proportionally more, up to `timeouts.stream_ceiling_max_seconds`.
 - Demo `max_tokens` SHOULD be further capped by `demo.max_tokens_per_request`, default 512.
-- Requests exceeding configured caps MUST receive `400` or be clamped only if the clamping behavior is documented. v1 SHOULD reject rather than silently clamp authenticated API requests.
+- (v0.9.83) A `max_tokens` (Responses `max_output_tokens`) above the cap that applies to the request MUST be clamped to that cap, not refused. The clamped value is the accepted `max_tokens` for the reservation, the forwarded `X-MacProvider-Internal-Max-Output-Tokens`, the #760 stream ceiling and the usage bounds; the request body is forwarded unchanged. A negative value MUST receive `400` `max_tokens_exceeded`.
 
 The gateway MUST match model IDs ASCII case-insensitively when interpreting coordinator availability.
 
