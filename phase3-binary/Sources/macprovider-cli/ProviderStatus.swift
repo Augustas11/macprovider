@@ -1549,6 +1549,9 @@ actor ProviderStatus {
         requestsInFlight > 0 || !localLeases.isEmpty
     }
 
+    /// Buyer requests completed since start (#2530 item 2.4 re-measure trigger).
+    func servedRequestsTotal() -> Int { requestsTotal }
+
     /// Buyers plus every admitted local request not yet preempted, over the
     /// served slots. Leases already scheduled for preemption still occupy
     /// their slots until their window ends.

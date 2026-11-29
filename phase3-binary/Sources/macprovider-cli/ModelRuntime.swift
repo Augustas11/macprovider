@@ -2372,6 +2372,18 @@ actor ModelRuntime: ModelRuntimeServing {
     /// SPEC-048 (0.1.130): a serial native tuple passed its in-process
     /// self-check on this load, so its requests may decode native serially.
     private var currentNativeMTPSerialSelfCheckPassed = false
+    /// #2530 item 2.4: the load whose self-check missed only the speed bar,
+    /// kept for a later re-measure (`NativeMTPOnDeviceSelfCheck.Remeasure`).
+    /// Cleared by every qualification, swap and unload.
+    private var pendingNativeMTPRemeasure: (
+        load: NativeMTPRuntimeLoadResult, modelID: String?, schedule: NativeMTPOnDeviceSelfCheck.Remeasure
+    )?
+    /// The current scheduler was built with the native-MTP drafter, so a
+    /// paged re-measure needs no scheduler rebuild.
+    private var continuousBatchSchedulerCarriesNativeMTPDrafter = false
+    /// Bumped by every unload and swap: a re-measure that was suspended
+    /// across one publishes nothing.
+    private var nativeMTPRemeasureEpoch: UInt64 = 0
     private struct RetainedNativeMTPQualification {
         let drafter: MTPDrafterContainer?
         let capability: NativeMTPCapability
@@ -4919,6 +4931,7 @@ maxTokens: 1,
             reasonIfDisabled: candidateNativeMTPDisabledReason
         )
         let idleRetainedCache = self.conversationCache
+        self.continuousBatchSchedulerCarriesNativeMTPDrafter = self.currentNativeMTPDrafterContainer != nil
         self.continuousBatchScheduler = await Self.makeContinuousBatchScheduler(
             decision: self.pagedKVAttachDecision,
             tuple: self.continuousBatchingRequestedTuple(),
@@ -6553,6 +6566,7 @@ maxTokens: 1,
         currentNativeMTPDrafterContainer = nil
         currentNativeMTPCapability = nil
         currentNativeMTPAdmissionCapability = nil
+        clearNativeMTPRemeasure()
         publishNativeMTPStatusSink(capability: nil, admissionCapability: nil)
         currentDraftContainer = nil
         currentContainer = nil
@@ -6610,6 +6624,7 @@ maxTokens: 1,
                         container: load.targetContainer, admissionCapability: currentNativeMTPAdmissionCapability,
                         nativeVisionProfile: nil)
                     if currentNativeMTPCapability == nil {
+                        pendingNativeMTPRemeasure = nil
                         // Startup fences a failed native self-check but keeps the
                         // verified target available for ordinary batching.
                         await rebuildContinuousBatchScheduler(container: currentContainer)
@@ -6715,6 +6730,7 @@ maxTokens: 1,
         currentNativeMTPDrafterContainer = nil
         currentNativeMTPCapability = nil
         currentNativeMTPAdmissionCapability = nil
+        clearNativeMTPRemeasure()
         publishNativeMTPStatusSink(capability: nil, admissionCapability: nil)
         currentDraftContainer = nil
         currentContainer = nil
@@ -6740,6 +6756,7 @@ maxTokens: 1,
         currentNativeMTPDrafterContainer = nil
         currentNativeMTPCapability = nil
         currentNativeMTPAdmissionCapability = nil
+        clearNativeMTPRemeasure()
         publishNativeMTPStatusSink(capability: nil, admissionCapability: nil)
         currentDraftContainer = nil
         currentContainer = nil
@@ -8175,9 +8192,15 @@ maxTokens: 1,
     }
 
     /// Startup and creative restoration share the same on-device admission gate.
-    private func qualifyAndPublishNativeMTP(_ nativeMTPLoad: NativeMTPRuntimeLoadResult) async {
+    private func qualifyAndPublishNativeMTP(
+        _ nativeMTPLoad: NativeMTPRuntimeLoadResult,
+        remeasureOf previousSchedule: NativeMTPOnDeviceSelfCheck.Remeasure? = nil
+    ) async {
         let selfTestReceipt: NativeMTPSelfTestReceipt?
         var promptCeiling: Int?
+        var rejection: String?
+        pendingNativeMTPRemeasure = nil
+        let remeasureEpoch = nativeMTPRemeasureEpoch
         #if DEBUG || MACPROVIDER_LAB_HARNESS
         let injectedReceipt = nativeMTPQualificationReceiptForTest
             ?? (creativeRestoreTarget == nil ? nil : creativeNativeSelfCheckForTest)
@@ -8196,6 +8219,7 @@ maxTokens: 1,
                 let qualified = try await qualifySerialNativeMTP(nativeMTPLoad)
                 selfTestReceipt = qualified.receipt
                 promptCeiling = qualified.promptCeiling
+                rejection = qualified.rejection
             } catch {
                 FileHandle.standardError.write(Data(
                     "event=native_mtp_self_check route=serial result=execution_failed error=\(String(describing: error))\n".utf8
@@ -8272,6 +8296,7 @@ maxTokens: 1,
                     }
                     selfTestReceipt = receipt
                 } else {
+                    rejection = "selftest_\(verdict.reason)"
                     selfTestReceipt = Self.rejectNativeMTPSelfTest(reasonCode: "selftest_\(verdict.reason)")
                 }
             } catch {
@@ -8282,6 +8307,10 @@ maxTokens: 1,
             }
         } else {
             selfTestReceipt = Self.rejectNativeMTPSelfTest(reasonCode: "selftest_scheduler_unavailable")
+        }
+        if previousSchedule != nil, remeasureEpoch != nativeMTPRemeasureEpoch {
+            FileHandle.standardError.write(Data("event=native_mtp_self_check action=remeasure_superseded\n".utf8))
+            return
         }
         if let receipt = selfTestReceipt {
             currentNativeMTPSerialSelfCheckPassed = serialAdmitted
@@ -8313,7 +8342,52 @@ maxTokens: 1,
                 admissionCapability: nil,
                 reasonIfDisabled: .tupleNotAdmitted
             )
+            // #2530 item 2.4: a speed-only miss is measured again later.
+            if let rejection, NativeMTPOnDeviceSelfCheck.Remeasure.isRetryable(rejection: rejection),
+               serialAdmitted || continuousBatchSchedulerCarriesNativeMTPDrafter {
+                let now = Date()
+                let requests = await providerStatus?.servedRequestsTotal() ?? 0
+                let schedule = previousSchedule?.afterMiss(at: now, requestsTotal: requests)
+                    ?? NativeMTPOnDeviceSelfCheck.Remeasure(attempt: 0, failedAt: now, requestsAtFailure: requests)
+                pendingNativeMTPRemeasure = (nativeMTPLoad, currentModelID, schedule)
+                FileHandle.standardError.write(Data(
+                    "event=native_mtp_self_check action=remeasure_scheduled attempt=\(schedule.attempt) after_s=\(Int(schedule.waitSeconds)) or_requests=\(schedule.requestThreshold)\n".utf8
+                ))
+            }
         }
+    }
+
+    private func clearNativeMTPRemeasure() {
+        pendingNativeMTPRemeasure = nil
+        nativeMTPRemeasureEpoch &+= 1
+    }
+
+    /// #2530 item 2.4: a speed-only self-check miss is due to be measured again.
+    func nativeMTPRemeasureDue(now: Date = Date()) async -> Bool {
+        guard let pending = pendingNativeMTPRemeasure else { return false }
+        let requests = await providerStatus?.servedRequestsTotal() ?? 0
+        return pending.schedule.isDue(now: now, requestsTotal: requests)
+    }
+
+    /// #2530 item 2.4: runs the full self-check again on the kept load. It
+    /// serves native MTP only if every probe point passes, as at load.
+    func remeasureNativeMTP() async {
+        guard let pending = pendingNativeMTPRemeasure else { return }
+        let serialAdmitted = Self.nativeMTPSerialAdmitted(familyAdapter: pending.load.admissionCapability.familyAdapter)
+        guard state == .ready, currentNativeMTPCapability == nil, pending.modelID == currentModelID,
+              serialAdmitted || (continuousBatchScheduler != nil && continuousBatchSchedulerCarriesNativeMTPDrafter)
+        else {
+            pendingNativeMTPRemeasure = nil
+            FileHandle.standardError.write(Data("event=native_mtp_self_check action=remeasure_dropped\n".utf8))
+            return
+        }
+        FileHandle.standardError.write(Data(
+            "event=native_mtp_self_check action=remeasure attempt=\(pending.schedule.attempt)\n".utf8
+        ))
+        currentNativeMTPDrafterContainer = pending.load.drafterContainer
+        currentNativeMTPAdmissionCapability = pending.load.admissionCapability
+        currentNativeMTPSelfTestInput = pending.load.selfTestInput
+        await qualifyAndPublishNativeMTP(pending.load, remeasureOf: pending.schedule)
     }
 
     private func rebuildContinuousBatchScheduler(container: ModelContainer?) async {
@@ -8325,6 +8399,7 @@ maxTokens: 1,
             capability: currentNativeMTPCapability,
             admissionCapability: currentNativeMTPAdmissionCapability
         )
+        continuousBatchSchedulerCarriesNativeMTPDrafter = currentNativeMTPDrafterContainer != nil
         continuousBatchScheduler = await Self.makeContinuousBatchScheduler(
             decision: pagedKVAttachDecision,
             tuple: continuousBatchingRequestedTuple(),
@@ -8864,6 +8939,7 @@ maxTokens: 1,
         parkedNativeMTPTuple = nil
         currentNativeMTPSelfTestInput = nil
         currentNativeMTPSerialSelfCheckPassed = false
+        clearNativeMTPRemeasure()
         currentSpecDecodeGeneration += 1
         let swapAdmission = Self.nativeMTPSwapAdmissionAction(
             reload: nativeMTPSwapReload,
@@ -8899,6 +8975,7 @@ maxTokens: 1,
             await qualifyAndPublishNativeMTP(pendingNativeMTPLoad)
             // A failed self-check must not leave the drafter on the scheduler.
             if currentNativeMTPCapability == nil {
+                pendingNativeMTPRemeasure = nil
                 await rebuildContinuousBatchScheduler(container: container)
                 publishNativeMTPStatusSink(
                     capability: nil,
@@ -20531,7 +20608,7 @@ extension ModelRuntime {
     /// ceiling as on the paged path. Returns the receipt when native serves.
     func qualifySerialNativeMTP(
         _ load: NativeMTPRuntimeLoadResult
-    ) async throws -> (receipt: NativeMTPSelfTestReceipt?, promptCeiling: Int?) {
+    ) async throws -> (receipt: NativeMTPSelfTestReceipt?, promptCeiling: Int?, rejection: String?) {
         guard let challenge = load.selfTestInput.selectedChallenge,
               let servedSnapshot = load.selfTestInput.servedSnapshot else {
             throw NativeMTPSelfTestError.failed("missing_challenge_record")
@@ -20666,12 +20743,12 @@ extension ModelRuntime {
             fallbackUsed: false
         )
         guard Self.nativeMTPSelfCheckServes(verdict: verdict, receipt: receipt) else {
-            return (Self.rejectNativeMTPSelfTest(reasonCode: "selftest_\(verdict.reason)"), nil)
+            return (Self.rejectNativeMTPSelfTest(reasonCode: "selftest_\(verdict.reason)"), nil, "selftest_\(verdict.reason)")
         }
         if let line = Self.nativeMTPSelfCheckRecordLogLine(receipt) {
             FileHandle.standardError.write(Data(line.utf8))
         }
-        return (receipt, promptCeiling)
+        return (receipt, promptCeiling, nil)
     }
 }
 

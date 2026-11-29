@@ -4420,6 +4420,21 @@ struct ServeCommand: AsyncParsableCommand {
             return Task { await driver.run() }
         }()
         defer { cbSelfCheckTask?.cancel() }
+        // #2530 item 2.4: a native-MTP self-check that missed only the speed
+        // bar is measured again later, while idle, under the same turn.
+        let nativeMTPRemeasureTask: Task<Void, Never>? = (modelRuntime as? ModelRuntime).map { mlxRuntime in
+            let driver = NativeMTPRemeasureDriver(
+                turn: cbSelfCheckTurn,
+                idle: {
+                    guard await !providerStatus.hasInferenceWork() else { return false }
+                    return await providerStatus.secondsSinceLastActivityOrPrewarm() >= 10
+                },
+                due: { now in await mlxRuntime.nativeMTPRemeasureDue(now: now) },
+                remeasure: { await mlxRuntime.remeasureNativeMTP() }
+            )
+            return Task { await driver.run() }
+        }
+        defer { nativeMTPRemeasureTask?.cancel() }
         let receiptKeyStore = ProviderCredentialStoreFactory.receiptKeyStore(for: resolved)
         let admissionIdentitySigningKeyCandidates: [Curve25519.Signing.PrivateKey]
         let persistAdmissionIdentitySigningKey: (@Sendable (Curve25519.Signing.PrivateKey) throws -> Void)?
