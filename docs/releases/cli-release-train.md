@@ -154,6 +154,7 @@ The exploratory goal matrix does not constitute admission qualification.
 
 ## Next CLI release — after 1.8.301 (tracked from 2026-11-29)
 
+- [PR 2540](https://github.com/Augustas11/macprovider/pull/2540) (Related: #2535), merged 2026-11-29 as `cf9292d64`: Malibu Earn shows serving activity live: a status strip (idle, serving N requests with run time and tokens out in the last minute, paused, not serving), a ticker for today's USDC, Hour and 24 h activity bars with the newest 20 finished requests, the model currently serving listed first, and a "Serving a request" sidebar line. Reads the provider's local `/v1/health`, the log tail and the existing earnings metrics; no backend change. Live step: the next signed CLI/Malibu cut (`scripts/ops/cli-release.sh status`, then `next --run`).
 - [PR 2539](https://github.com/Augustas11/macprovider/pull/2539) (Related: #2537), merged 2026-11-29 as `0c6166d9f`: the provider no longer hangs silently in reconnect when the code-signature check stalls. `SecCodeCheckValidity` runs once per process on a bounded reader (20 s); a pending verdict claims no privacy posture and skips the hello, so the reconnect loop backs off and retries with diagnostic `privacy_code_identity_pending`. Provider CLI only. Live step: cut the next CLI (`scripts/ops/cli-release.sh status`, then `next --run`). Live = a provider survives a network flap and reconnects.
 
 ## Next CLI release — after 1.8.300 (tracked from 2026-11-25)
