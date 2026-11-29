@@ -3951,6 +3951,76 @@ func (s *Store) DemandSummary(ctx context.Context, query storage.DemandSummaryQu
 	return out, rows.Err()
 }
 
+// buyerModelUsageLimit bounds the per-model rows one /v1/usage read returns.
+const buyerModelUsageLimit = 100
+
+// BuyerDemandUsage reads one buyer's own demand rows: per requested model
+// since `since`, and the newest `recentLimit` rows. buyerHash is the
+// gateway's keyed account hash; an empty hash matches nothing.
+func (s *Store) BuyerDemandUsage(ctx context.Context, buyerHash string, since time.Time, recentLimit int) ([]storage.BuyerModelUsage, []storage.BuyerRecentRequest, error) {
+	if buyerHash == "" {
+		return []storage.BuyerModelUsage{}, []storage.BuyerRecentRequest{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT requested_model,
+			COUNT(*),
+			SUM(CASE WHEN terminal_result = 'success' THEN 0 ELSE 1 END),
+			SUM(prompt_tokens), SUM(cached_prompt_tokens), SUM(completion_tokens)
+		FROM demand_events
+		WHERE buyer_hash = ? AND created_at >= ?
+		GROUP BY requested_model
+		ORDER BY SUM(prompt_tokens + completion_tokens) DESC, requested_model
+		LIMIT ?`, buyerHash, encodeTime(since.UTC()), buyerModelUsageLimit)
+	if err != nil {
+		return nil, nil, err
+	}
+	models := []storage.BuyerModelUsage{}
+	for rows.Next() {
+		var m storage.BuyerModelUsage
+		if err := rows.Scan(&m.Model, &m.Requests, &m.FailedRequests, &m.PromptTokens, &m.CachedPromptTokens, &m.CompletionTokens); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		models = append(models, m)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, err
+	}
+	rows.Close()
+	recent := []storage.BuyerRecentRequest{}
+	if recentLimit <= 0 {
+		return models, recent, nil
+	}
+	rows, err = s.db.QueryContext(ctx, `
+		SELECT created_at, requested_model, stream, prompt_tokens, cached_prompt_tokens,
+			completion_tokens, terminal_result, failure_reason, total_latency_ms
+		FROM demand_events
+		WHERE buyer_hash = ?
+		ORDER BY created_at DESC, event_id DESC
+		LIMIT ?`, buyerHash, recentLimit)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r storage.BuyerRecentRequest
+		var createdAt string
+		var stream int
+		if err := rows.Scan(&createdAt, &r.Model, &stream, &r.PromptTokens, &r.CachedPromptTokens,
+			&r.CompletionTokens, &r.TerminalResult, &r.FailureReason, &r.TotalLatencyMs); err != nil {
+			return nil, nil, err
+		}
+		r.CreatedAt = decodeTime(createdAt)
+		r.Stream = stream == 1
+		recent = append(recent, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return models, recent, nil
+}
+
 // demandLatencyQuantityColumns are the SPEC-006-R028 quantities, in the
 // order DemandLatencyPercentiles fills a cell. Fixed names, never input.
 var demandLatencyQuantityColumns = []string{"gw_first_reasoning_ms", "gw_first_answer_ms", "gw_output_tps_millitokens"}

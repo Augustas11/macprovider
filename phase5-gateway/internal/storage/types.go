@@ -224,6 +224,32 @@ type DemandServedPathLatencyCell struct {
 	OutputTPSMilliTokens DemandLatencyQuantity
 }
 
+// BuyerModelUsage is one buyer's demand rows for one requested model
+// (SPEC-006 §5.5 `models`). Failed attempts are counted, not hidden.
+type BuyerModelUsage struct {
+	Model              string
+	Requests           int64
+	FailedRequests     int64
+	PromptTokens       int64
+	CachedPromptTokens int64
+	CompletionTokens   int64
+}
+
+// BuyerRecentRequest is one of a buyer's own demand rows, newest first
+// (SPEC-006 §5.5 `recent_requests`). It carries no prompt, output, request
+// id, provider or routing detail.
+type BuyerRecentRequest struct {
+	CreatedAt          time.Time
+	Model              string
+	Stream             bool
+	PromptTokens       int64
+	CachedPromptTokens int64
+	CompletionTokens   int64
+	TerminalResult     string
+	FailureReason      string
+	TotalLatencyMs     int64
+}
+
 type DemandSummaryQuery struct {
 	Since        time.Time
 	Until        time.Time

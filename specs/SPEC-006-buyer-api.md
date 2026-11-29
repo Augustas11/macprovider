@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.82 (2026-11-21, quota refusals typed insufficient_quota)
+**Version:** 0.9.83 (2026-11-29, /v1/usage per-model breakdown and recent requests)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.83 (2026-11-29, Related: #2536):** §5.5. `GET /v1/usage` implements the `window` parameter (`today`, `7d`, `30d`; anything else is 400 `invalid_window`) and returns `window` and `window_start`; a window never starts before the gateway's kept demand rows (14 days). `quota` adds `resets_at`, `concurrency_limit` and `request_rate_per_second`. `models` is filled from the caller's own demand rows over the window, failed attempts included (`failed_requests`, `cached_prompt_tokens`). New `recent_requests`: the caller's newest 20 demand rows with time, model, stream, token counts, `result`, `failure_reason` and `total_latency_ms`. No prompt, output, request id, provider, pool or routing label is returned. Relay-blind and privacy-class requests write no demand row and so do not appear. The Malibu app's Usage screen reads this endpoint.
 
 **Change log v0.9.82 (2026-11-21):** §7.7. The `quota_exhausted` and `allowance_exhausted` 429s carry error type `insufficient_quota` instead of `rate_limit_exceeded` (gateway) or `rate_limit_error` (coordinator). Codes, `retryable: false`, and headers are unchanged. Codex rust-v0.168.0 to v0.171.0 maps a 429 of type `insufficient_quota` to its quota error ("Quota exceeded. Check your plan and billing details."; app-server `usageLimitExceeded`). Before, these 429s already ended the turn, since they carry no `Retry-After` (v0.9.79), but Codex reported them as "exceeded retry limit, last status: 429 Too Many Requests".
 
@@ -2684,6 +2686,23 @@ Response shape:
 The response MUST NOT include the full API key.
 
 The response MAY include a key prefix for identification.
+
+Implemented fields (v0.9.83). `window` echoes the resolved window and
+`window_start` its RFC 3339 start: the UTC day for `today`, else 7 or 30 days
+back, clamped to the oldest demand row the gateway keeps. `quota` carries
+`daily_tokens_limit`, `daily_tokens_used`, `daily_tokens_reserved`,
+`daily_tokens_remaining`, `window_date`, `resets_at`, `concurrency_limit` and
+`request_rate_per_second`. `models` has one entry per requested model in the
+window (`model`, `requests`, `failed_requests`, `prompt_tokens`,
+`cached_prompt_tokens`, `completion_tokens`, `total_tokens`), from the
+caller's own demand rows. `recent_requests` lists the caller's newest 20
+demand rows, newest first, each with `created_at`, `model`, `stream`,
+`prompt_tokens`, `cached_prompt_tokens`, `completion_tokens`, `result`
+(`success`, `failure`, `cancellation`, `timeout`), `failure_reason` (the
+§R028 demand vocabulary, empty on success) and `total_latency_ms`. Neither list
+carries prompt or output text, a request id, a provider, pool or routing
+label, or another account's rows. Relay-blind and privacy-class requests write
+no demand row and are absent.
 
 The endpoint MUST provide enough data for the `/account` page to show usage, remaining quota, key status, and rating widget state.
 
