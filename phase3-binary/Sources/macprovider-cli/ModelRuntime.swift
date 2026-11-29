@@ -14168,7 +14168,8 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
             maxContextTokens: maxContextTokens,
             slots: servedSlotLimit,
             residentTokens: overflow ? Int.max : poolTokens,
-            verifyBytes: Self.nativeMTPRoundByteCapacity(from: currentNativeMTPAdmissionCapability) ?? 0)
+            verifyBytes: Self.nativeMTPRoundByteCapacity(from: currentNativeMTPAdmissionCapability) ?? 0,
+            pagedRows: continuousBatchScheduler != nil)
     }
 
     func attachKVDiskTier(_ tier: KVDiskTier) async {

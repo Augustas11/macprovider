@@ -1,8 +1,18 @@
 # SPEC-024 - Prefix-cache billing and provider-local cache isolation
 
-**Version:** 0.2.18 (2026-11-19, serial hybrid model-stop keeps prefill checkpoints)
+**Version:** 0.2.19 (2026-11-29, hot retention sized from reachable rows)
 **Status:** **Billing arithmetic (§4 ledger / §5 rate card / §6 formula) MOVED to SPEC-005 v0.6** (canonical). SPEC-024 **retains** the `cached_prompt_tokens` **wire field** (§3, a SPEC-002 addendum), the **buyer-visible** mirror field (§8, a SPEC-006 addendum), the fraud model (§7), and the provider-local cache-**isolation** baseline (§11–§16) — none of which SPEC-005 **re-owns** (SPEC-005 §5.3.1 does fold in the §14 coordinator cross-check *gates* as billing-eligibility rules, but SPEC-024 remains their canonical home).
 **Depends on:** SPEC-002 v1.5.2 (coordinator-provider wire), SPEC-004 v0.3.2 (sticky affinity; FR-SR-2 provider-visibility carve-out), SPEC-005 v0.6.10 (billing — the canonical owner of prefix-cache billing arithmetic, formula, ledger columns, and rate-card keys), SPEC-006 v0.9.39 (buyer API; §1.3 conversation-key derivation + survivability (b) carve-out + OpenAI nested usage), SPEC-008 v0.4.1 (Tier-2 trust; §2.2 invariant (b) carve-out permitting the provider-visible derived conversation_key), SPEC-018 v0.2.4 (tool calling)
+
+**Change log v0.2.19 (2026-11-29, Related: #2542, #2530):**
+- **FR-CI4 hot residency.** The cap is min(8 GiB, 1/8 of physical memory),
+  not 1/32: a 32 GB Mac serving Inkling 2 Mini kept no agent turn under the
+  1 GiB cap. The serving reserve counts the rows the runtime can reach: with
+  no continuous-batching scheduler attached, rows are serial and a
+  sliding-window ring holds at most its window; several paged rows whose pool
+  covers a full row are bounded by that pool together. The idle disk-staging
+  allowance is 512 MiB below 64 GiB of physical memory (twice the 256 MiB
+  per-direction staging tier cap), else 2 GiB.
 
 **Change log v0.2.18 (2026-11-19, Related: #2430):**
 - **FR-CI2 hybrid models.** A serial natural-EOS/model-stop completion on a
@@ -651,8 +661,9 @@ separate coordinator-side decision (§3 layering / FR-CI11).
 default 259,200 s, and LRU eviction on per-provider caps of 64 conversations and 2,000,000
 tokens, plus actual tensor-byte and available-memory limits). Hit access refreshes recency;
 on equal recency the shorter prefix is evicted first. Hot tensor residency MUST stay below
-min(8 GiB, 1/32 of physical memory) and below available memory after reserving the full configured CB
-pool/slots, complete native-MTP verify windows, bounded disk staging, conservative slack and
+min(8 GiB, 1/8 of physical memory) and below available memory after reserving every serving row
+the runtime can reach (serial sliding-window rings at their window; paged rows that share a pool
+covering a full row at that pool; otherwise every configured slot at the full context), complete native-MTP verify windows, bounded disk staging, conservative slack and
 the SPEC-048-R012 10% physical-memory floor. Unknown or insufficient headroom declines cache
 residency or promotion; it MUST NOT reduce CB slots or native-MTP capacity.
 The shipped TTL sweep is **lazy** — it runs only on the next `begin()`, so an idle process MAY

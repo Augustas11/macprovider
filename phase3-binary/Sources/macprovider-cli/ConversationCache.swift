@@ -276,17 +276,37 @@ final class ConversationCacheMemoryBudget: @unchecked Sendable {
     private var fixedRowBytes = 0
     private var windowedBytesPerToken = 0
     private var windowTokens = 0
+    private var pagedRows = true
 
     init(probe: NativeMTPRoundSystemMemoryProbe = .system) {
         self.probe = probe
     }
 
-    func configure(maxContextTokens: Int, slots: Int, residentTokens: Int, verifyBytes: Int) {
+    /// `pagedRows` is false only when no continuous-batching scheduler is
+    /// attached: every row is then a serial cache whose sliding-window visits
+    /// are rings that never hold more than their window.
+    func configure(maxContextTokens: Int, slots: Int, residentTokens: Int, verifyBytes: Int,
+                   pagedRows: Bool = true) {
         lock.lock(); defer { lock.unlock() }
         self.contextTokens = max(0, maxContextTokens)
         self.slots = max(0, slots)
         self.residentTokens = max(0, residentTokens)
         self.verifyBytes = max(0, verifyBytes)
+        self.pagedRows = pagedRows
+    }
+
+    /// Hot residency never exceeds an eighth of physical memory (8 GiB at
+    /// most). A thirty-second (1 GiB on 32 GB) evicted every agent-sized
+    /// Inkling 2 Mini turn (#2542); headroom below still bounds it.
+    static func retentionCap(physicalBytes: Int) -> Int {
+        min(8 * 1024 * 1024 * 1024, max(0, physicalBytes) / 8)
+    }
+
+    /// Idle disk-staging allowance kept free beside hot residency: twice the
+    /// per-direction staging tier cap below 64 GiB (256 MiB each), else the
+    /// 1 GiB-per-direction baseline.
+    static func idleStagingAllowance(physicalBytes: Int) -> Int {
+        physicalBytes < 64 * 1024 * 1024 * 1024 ? 512 * 1024 * 1024 : 2 * 1024 * 1024 * 1024
     }
 
     /// Call only after the previous model's requests have drained and its hot
@@ -417,16 +437,16 @@ final class ConversationCacheMemoryBudget: @unchecked Sendable {
         observe(geometry: geometry)
     }
 
-    /// Preserve the baseline 1 GiB allowance per disk direction while idle.
-    /// Larger adaptive staging separately protects the full hot allowance before
-    /// admitting a copy, using the current measured headroom below.
+    /// Preserve the idle disk-staging allowance while idle. Larger adaptive
+    /// staging separately protects the full hot allowance before admitting a
+    /// copy, using the current measured headroom below.
     func hotByteLimit() -> Int {
-        availableRetentionBytes(additionalBytes: 2 * 1024 * 1024 * 1024)
+        availableRetentionBytes(stagingBytes: 0)
     }
 
     func admitsStaging(bytes: Int) -> Bool {
         guard bytes >= 0 else { return false }
-        return availableRetentionBytes(additionalBytes: max(2 * 1024 * 1024 * 1024, bytes)) > 0
+        return availableRetentionBytes(stagingBytes: bytes) > 0
     }
 
     /// Per-direction disk staging headroom. Protect the full hot allowance as
@@ -440,16 +460,18 @@ final class ConversationCacheMemoryBudget: @unchecked Sendable {
         guard let measured = measuredHeadroom() else { return 0 }
         let headroom = (physical: measured.physical,
                         bytes: Self.saturatedAdd(measured.bytes, max(0, creditingBytes)))
-        let hotAllowance = min(8 * 1024 * 1024 * 1024, headroom.physical / 32)
+        let hotAllowance = Self.retentionCap(physicalBytes: headroom.physical)
         guard headroom.bytes > hotAllowance else { return 0 }
         let tierCap = headroom.physical < 64 * 1024 * 1024 * 1024
             ? 256 * 1024 * 1024 : 4 * 1024 * 1024 * 1024
         return min(tierCap, headroom.physical / 32, (headroom.bytes - hotAllowance) / 2)
     }
 
-    private func availableRetentionBytes(additionalBytes: Int) -> Int {
-        guard let headroom = measuredHeadroom(), headroom.bytes > additionalBytes else { return 0 }
-        return min(8 * 1024 * 1024 * 1024, headroom.physical / 32, headroom.bytes - additionalBytes)
+    private func availableRetentionBytes(stagingBytes: Int) -> Int {
+        guard let headroom = measuredHeadroom() else { return 0 }
+        let additionalBytes = max(Self.idleStagingAllowance(physicalBytes: headroom.physical), stagingBytes)
+        guard headroom.bytes > additionalBytes else { return 0 }
+        return min(Self.retentionCap(physicalBytes: headroom.physical), headroom.bytes - additionalBytes)
     }
 
     /// Free-memory measurement after the system floor and all reachable rows,
@@ -462,17 +484,27 @@ final class ConversationCacheMemoryBudget: @unchecked Sendable {
         // pool cannot create extra rows; retained entries are charged separately.
         // Keep full-row capacity even for a smaller pool (contiguous fallback),
         // and retain the pool bound when serving dimensions are not configured.
-        let servedTokens = Self.saturatedMultiply(contextTokens, slots)
+        let slotTokens = Self.saturatedMultiply(contextTokens, slots)
+        // Rows that share a paged pool covering a full row are bounded by the
+        // pool together; no row needs a contiguous fallback then (#2542).
+        let poolBoundsRows = pagedRows && slots > 1 && contextTokens > 0 && residentTokens >= contextTokens
+        let servedTokens = poolBoundsRows ? min(slotTokens, residentTokens) : slotTokens
         let poolTokens = servedTokens > 0 ? servedTokens : residentTokens
         // Before the first observed state, decline speculative allocations for a
         // configured serving runtime. Geometry seeding can establish the bound.
         let unknown = poolTokens > 0 && bytesPerToken == 0 && fixedRowBytes == 0 && windowedBytesPerToken == 0
         // A windowed row holds at most its window (serial ring) or its resident
         // bound (paged history), and never more than a full context row.
-        let windowedRowTokens = residentTokens > 0
-            ? min(contextTokens > 0 ? contextTokens : residentTokens, max(windowTokens, residentTokens))
-            : contextTokens
-        let windowedTokens = servedTokens > 0 ? Self.saturatedMultiply(windowedRowTokens, slots) : residentTokens
+        // Without a scheduler every row is serial, so a ring holds its window.
+        let windowedRowTokens = !pagedRows && windowTokens > 0
+            ? min(contextTokens > 0 ? contextTokens : windowTokens, windowTokens)
+            : (residentTokens > 0
+                ? min(contextTokens > 0 ? contextTokens : residentTokens, max(windowTokens, residentTokens))
+                : contextTokens)
+        let windowedSlotTokens = Self.saturatedMultiply(windowedRowTokens, slots)
+        let windowedTokens = servedTokens > 0
+            ? (poolBoundsRows ? min(windowedSlotTokens, residentTokens) : windowedSlotTokens)
+            : residentTokens
         let rowStateBytes = Self.saturatedAdd(
             Self.saturatedAdd(
                 Self.saturatedMultiply(poolTokens, bytesPerToken), Self.saturatedMultiply(fixedRowBytes, slots)),
