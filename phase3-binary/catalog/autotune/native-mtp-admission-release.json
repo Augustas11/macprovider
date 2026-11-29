@@ -1,17 +1,17 @@
 {
   "challenge_bank_signer_key_id": "streamvc-autotune-static-v4",
   "entry": {
-    "artifact_manifest_sha256": "48400638712395ca0fda55d9f2c7d2050374f46f9634a8b1b17acc7eff29ee6e",
-    "challenge_bank_sha256": "fc62053988e6d9f7acb8c77569990c44b7b24b6de0a42a08f5b298233f9de335",
-    "live_executable_cdhash": "06e8b09ccc79ee9cae9498663d9728c5186b7050",
-    "provider_revision": "ec252246fbf91fbef8d218213e7bb465c0100771",
-    "reproducible_build_sha256": "bebe98347993c33a42aa574253f93f7b05ee15fd8aef306743c9107d26309de5",
-    "source_commit": "ec252246fbf91fbef8d218213e7bb465c0100771"
+    "artifact_manifest_sha256": "3d0f97bd2f62f1ce129c55c6abedc8d0e25fd3e84fd9307e1402ba0da0a0041e",
+    "challenge_bank_sha256": "47d6ba252e7904a77c2c97bbbac1429e2e2979b4628aca38efd63cb1a7e442ea",
+    "live_executable_cdhash": "16dc2d1bc968cbf6f4114cf14303577eb65987de",
+    "provider_revision": "41597f20143932dedad31de799fb0268a6d54c7a",
+    "reproducible_build_sha256": "c89c876ffe6fd3d86fc404818a49f365475100ea83e33bd4ee7366f82d93cf02",
+    "source_commit": "41597f20143932dedad31de799fb0268a6d54c7a"
   },
-  "expires_at": "2027-02-22T23:35:00Z",
-  "issued_at": "2026-11-25T23:35:00Z",
-  "provider_decode_path_digest": "940e25419bb1f7d90ed122e98969874587f7e327376fdb3b0e72fb7dc3e9a95d",
-  "release_id": "published-2026-11-26-sage-s21-flash-listed-v296",
+  "expires_at": "2027-02-26T16:00:00Z",
+  "issued_at": "2026-11-29T16:00:00Z",
+  "provider_decode_path_digest": "c0679667e6e1177ef24dcc8f37407dee62793f539d68f422cea33b9f336849fd",
+  "release_id": "published-2026-11-29-inkling2-native-mtp-v297",
   "revocation_signer_key_id": "streamvc-autotune-static-v4",
   "schema_version": "macprovider.native-mtp-admission-release-input.v1",
   "signer_key_id": "streamvc-autotune-static-v4"

@@ -253,5 +253,27 @@ class InklingRehearsalReleaseTests(unittest.TestCase):
                 )
 
 
+    def test_inkling_production_inputs_omit_cb_entry_keeps_tuple_and_drops_inkling_cb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "prod-inputs"
+            summary = rehearsal.build_inkling_production_inputs(
+                self._sample_facts(),
+                out_dir,
+                datetime(2026, 11, 28, 8, 0, 0, tzinfo=timezone.utc),
+                identity=self._sample_identity(),
+                omit_cb_entry=True,
+            )
+            self.assertIsNone(summary["cb_policy_entry"])
+            tuples = json.loads((out_dir / "native-mtp-admission-tuple.json").read_text("utf-8"))
+            self.assertIn(rehearsal.INKLING_MODEL_KEY, [t["entry"]["model_key"] for t in tuples])
+            cb_src = json.loads((out_dir / "continuous-batching-policy-source.json").read_text("utf-8"))
+            committed = json.loads((rehearsal.CATALOG / "continuous-batching-policy-source.json").read_text("utf-8"))
+            self.assertNotIn(rehearsal.INKLING_MODEL_KEY, [e["model_key"] for e in cb_src["entries"]])
+            self.assertEqual(
+                cb_src["entries"],
+                [e for e in committed["entries"] if e["model_key"] != rehearsal.INKLING_MODEL_KEY],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

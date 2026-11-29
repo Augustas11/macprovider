@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "72604674fcbc539beb44592a745034f472492d300e9204f4694eb6caa90e5973",
-  "generated_at": "2026-11-25T23:35:00Z",
+  "autotune_candidates_sha256": "5fc9dd540f3d74921d951dd1a51ffaecf1a2afae8173e17a8bd2cb52b3a032d1",
+  "generated_at": "2026-11-29T16:00:00Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -228,6 +228,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-11-26-sage-s21-flash-listed-v296",
+  "release_id": "published-2026-11-29-inkling2-native-mtp-v297",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }

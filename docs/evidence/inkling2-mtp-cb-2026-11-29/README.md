@@ -86,3 +86,17 @@ Two tests read the committed state and need updating in that commit:
 
 CLI 1.8.300 and older parse `qualified_slots` only in 2..8, so they refuse a
 sidecar that holds this tuple (`qualified_slots` 1) as a whole.
+
+## Signed cut `published-2026-11-29-inkling2-native-mtp-v297`
+
+The signed release carries the `inkling2_dspark_v1` tuple, the self-test bank
+record and the 1.8.301 bound build, and **no Inkling CB entry** on either
+hardware class. The CB entries above wait for the AC-26 leg (a) proof that
+`cached_turns_accepted: true` requires (no AC-26 evidence for the
+`inkling2_loop` family exists yet). Inputs were regenerated with
+`--omit-cb-entry`, which drops every Inkling entry from the CB source, then
+copied in, expanded with `native-mtp-variants`, restamped, and signed with
+`streamvc-autotune-static-v4` through `scripts/resign-autotune-static.sh`
+against the live previous release. The release adds no listed row and
+promotes none, so `intake-decision.json` is removed (null intake digest,
+checked with `verify --previous-release-dir`).
