@@ -42,6 +42,29 @@ final class DeepseekV4ContinuousBatchTests: XCTestCase {
         XCTAssertNil(Kind.recognized(from: CacheList(RotatingKVCache(maxSize: 128), DeepseekV4PoolCache(ratio: 128), DeepseekV4PoolCache(ratio: 128))))
     }
 
+    func testDeepseekV4AbliteratedRowGetsTheBaseVerifiedLayoutAndNearMissIdsDoNot() throws {
+        let base = ModelRuntime.pagedKVModelCapabilities(
+            modelID: "deepseek/deepseek-v4-flash", configJSONData: Self.config())
+        let abliterated = ModelRuntime.pagedKVModelCapabilities(
+            modelID: "deepseek/deepseek-v4-flash-abliterated", configJSONData: Self.config())
+        XCTAssertEqual(abliterated.modelFamily, "deepseek_v4")
+        XCTAssertTrue(abliterated.hybridDecoderArchitectureVerified)
+        let layout = try XCTUnwrap(abliterated.deepseekV4Pool)
+        XCTAssertEqual(layout.expectedCacheKinds, try XCTUnwrap(base.deepseekV4Pool).expectedCacheKinds)
+        // The variant passes the same exact config checks as the base row.
+        let wrongTopology = ModelRuntime.pagedKVModelCapabilities(
+            modelID: "deepseek/deepseek-v4-flash-abliterated", configJSONData: Self.config(["sliding_window": 256]))
+        XCTAssertNil(wrongTopology.deepseekV4Pool)
+        XCTAssertFalse(wrongTopology.hybridDecoderArchitectureVerified)
+        // Only the exact listed variant is admitted, never a prefix match.
+        for id in ["deepseek/deepseek-v4-flash-abliterated-v2", "deepseek/deepseek-v4-flash-uncensored",
+                   "someone/deepseek-v4-flash-abliterated"] {
+            let caps = ModelRuntime.pagedKVModelCapabilities(modelID: id, configJSONData: Self.config())
+            XCTAssertNil(caps.deepseekV4Pool, id)
+            XCTAssertFalse(caps.hybridDecoderArchitectureVerified, id)
+        }
+    }
+
     func testDeepseekV4AdmissionRejectsUnverifiedIdentityAndTopology() {
         for (id, data) in [
             ("TensorFold/DeepSeek-V4-Flash-0731-MXFP4-MLX", Self.config()),
