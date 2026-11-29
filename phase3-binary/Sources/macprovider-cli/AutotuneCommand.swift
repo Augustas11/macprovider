@@ -1405,7 +1405,8 @@ struct AutotuneCommand: AsyncParsableCommand {
                 incumbentKey: upgradeIncumbentKey,
                 benchmarks: request.benchmarks,
                 catalog: catalog.value,
-                acceleration: acceleration
+                acceleration: acceleration,
+                rateCard: rateCard.value
             )
             if case .switchModel = decision {
                 upgradeSwitching = true

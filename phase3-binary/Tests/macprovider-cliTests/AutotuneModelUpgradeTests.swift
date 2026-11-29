@@ -45,6 +45,45 @@ final class AutotuneModelUpgradeTests: XCTestCase {
         )
     }
 
+    // #2530 item 1.7: a row priced only by the rate card's `default` tier is
+    // scored at a placeholder price, so an automatic switch never moves to
+    // it and the plan never downloads it.
+    func testAChallengerPricedByTheDefaultTierIsNeitherPlannedNorSwitchedTo() throws {
+        var request = try makeSmallDenseRequest(benchmarkTPS: Self.defaultTPS)
+        XCTAssertFalse(AutotuneModelUpgrade.pricedByDefaultTier(modelKey: Self.llama8BKey, rateCard: request.rateCard))
+        XCTAssertNotNil(request.rateCard.rows["default"])
+        request.rateCard.rows[Self.llama8BKey] = nil
+        XCTAssertTrue(AutotuneModelUpgrade.pricedByDefaultTier(modelKey: Self.llama8BKey, rateCard: request.rateCard))
+        XCTAssertFalse(AutotuneModelUpgrade.pricedByDefaultTier(modelKey: Self.qwen8BKey, rateCard: request.rateCard))
+        let result = AutotuneRecommendEngine().recommend(request)
+        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.llama8BKey)
+
+        let decision = AutotuneModelUpgrade.decide(
+            result: result,
+            incumbentKey: Self.qwen8BKey,
+            benchmarks: request.benchmarks,
+            catalog: request.candidateCatalog,
+            acceleration: .init(),
+            rateCard: request.rateCard
+        )
+        XCTAssertNotEqual(decision, .switchModel(from: Self.qwen8BKey, to: Self.llama8BKey, reason: "strictly_higher_expected_earnings"))
+        if case let .switchModel(_, to, _) = decision {
+            XCTAssertNotEqual(to, Self.llama8BKey)
+        }
+
+        let plan = AutotuneModelUpgrade.candidateModelIDs(
+            catalog: request.candidateCatalog,
+            demandRank: request.demandRank,
+            rateCard: request.rateCard,
+            hardware: request.hardware,
+            incumbentKey: Self.qwen8BKey
+        )
+        let llama = try XCTUnwrap(request.candidateCatalog.rows[Self.llama8BKey])
+        let qwen = try XCTUnwrap(request.candidateCatalog.rows[Self.qwen8BKey])
+        XCTAssertFalse(plan.contains(llama.modelID))
+        XCTAssertTrue(plan.contains(qwen.modelID))
+    }
+
     func testPolicyDemotedIncumbentSwitchesEvenThoughItOutscores() throws {
         let request = try makeSmallDenseRequest(benchmarkTPS: Self.defaultTPS)
         let result = AutotuneRecommendEngine().recommend(request)
