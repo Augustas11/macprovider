@@ -3258,8 +3258,40 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertEqual(BandwidthTier.derive(chip: "Apple M4 Ultra"), .s)
         XCTAssertEqual(BandwidthTier.derive(chip: "Apple M3 Max"), .a)
         XCTAssertEqual(BandwidthTier.derive(chip: "Apple M5 Max"), .a)
-        XCTAssertEqual(BandwidthTier.derive(chip: "Apple M2 Max"), .b)
+        XCTAssertEqual(BandwidthTier.derive(chip: "Apple M2 Max"), .a)
         XCTAssertEqual(BandwidthTier.derive(chip: "Apple M2 Pro"), .b)
+    }
+
+    /// Epic #2548 item 6: non-Ultra chips are tiered by published bandwidth,
+    /// so M1/M2 Max (400 GB/s) and M4/M5 Pro rank with M3 Max (300 GB/s).
+    func testBandwidthTierFollowsPublishedBandwidth() {
+        let expected: [(String, BandwidthTier)] = [
+            ("Apple M1", .c), ("Apple M2", .c), ("Apple M3", .c), ("Apple M4", .c),
+            ("Apple M5", .b),
+            ("Apple M1 Pro", .b), ("Apple M2 Pro", .b), ("Apple M3 Pro", .b),
+            ("Apple M4 Pro", .a), ("Apple M5 Pro", .a),
+            ("Apple M1 Max", .a), ("Apple M2 Max", .a), ("Apple M3 Max", .a), ("Apple M4 Max", .a), ("Apple M5 Max", .a),
+            // Ultra keeps its rule; unknown generations keep the name rule.
+            ("Apple M1 Ultra", .a), ("Apple M2 Ultra", .a), ("Apple M3 Ultra", .s),
+            ("Apple M9 Max", .a), ("Apple M9 Pro", .b), ("Apple M9", .c),
+        ]
+        for (chip, tier) in expected {
+            XCTAssertEqual(BandwidthTier.derive(chip: chip), tier, chip)
+        }
+        XCTAssertEqual(BandwidthTier.publishedBandwidthGBps("apple m4 pro"), 273)
+        XCTAssertNil(BandwidthTier.publishedBandwidthGBps("apple m3 ultra"))
+    }
+
+    func testSixtyFourGBM1MaxAndM4ProPassTierAGatesForQwenCoder32B() throws {
+        let catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
+        let row = try XCTUnwrap(catalog.rows["qwen2.5-coder-32b-instruct"])
+        XCTAssertEqual(row.minBandwidthTier, .a)
+        for chip in ["Apple M1 Max", "Apple M2 Max", "Apple M4 Pro"] {
+            let hardware = Self.hardware(chip: chip, memoryGB: 64, bandwidthTier: BandwidthTier.derive(chip: chip))
+            XCTAssertTrue(hardware.bandwidthTier.satisfies(minimum: row.minBandwidthTier), chip)
+            XCTAssertLessThanOrEqual(row.minRAMGB, hardware.memoryGB - AutotuneRecommendEngine.safetyMarginGB, chip)
+        }
+        XCTAssertFalse(BandwidthTier.derive(chip: "Apple M3 Pro").satisfies(minimum: row.minBandwidthTier))
     }
 
     func testRecommendedMaxBatchKeepsBaseAndProSingleSlot() {

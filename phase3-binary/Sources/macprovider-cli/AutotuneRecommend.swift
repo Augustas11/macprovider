@@ -137,16 +137,49 @@ enum BandwidthTier: String, Codable, CaseIterable, Comparable {
             }
             return .s
         }
+        // Non-Ultra chips are tiered by Apple's published memory bandwidth:
+        // decode speed follows bandwidth, not the chip's name. A chip missing
+        // from the table keeps the name rule.
+        if let bandwidth = publishedBandwidthGBps(normalized) {
+            if bandwidth >= tierAMinimumBandwidthGBps { return .a }
+            if bandwidth >= tierBMinimumBandwidthGBps { return .b }
+            return .c
+        }
         if normalized.contains("max") {
-            if let generation = appleSiliconGeneration(normalized) {
-                return generation >= 3 ? .a : .b
-            }
             return .a
         }
         if normalized.contains("pro") {
             return .b
         }
         return .c
+    }
+
+    /// The slowest tier-A chip: M4 Pro (273 GB/s), just below the binned
+    /// M3 Max (300 GB/s) that has always been tier A.
+    static let tierAMinimumBandwidthGBps = 273
+    /// The slowest tier-B chip: M3 Pro (150 GB/s).
+    static let tierBMinimumBandwidthGBps = 150
+
+    /// Apple's published unified-memory bandwidth (GB/s) for each non-Ultra
+    /// chip, at its lowest configuration (a binned Max is slower than the
+    /// full part).
+    static let publishedBandwidthTableGBps: [String: Int] = [
+        "m1": 68, "m1 pro": 200, "m1 max": 400,
+        "m2": 100, "m2 pro": 200, "m2 max": 400,
+        "m3": 100, "m3 pro": 150, "m3 max": 300,
+        "m4": 120, "m4 pro": 273, "m4 max": 410,
+        "m5": 153, "m5 pro": 307, "m5 max": 460,
+    ]
+
+    /// The published bandwidth for a lowercased chip name such as
+    /// `apple m4 pro`, or nil for an Ultra, an unknown generation or an
+    /// unrecognised name.
+    static func publishedBandwidthGBps(_ normalizedChip: String) -> Int? {
+        guard !normalizedChip.contains("ultra"),
+              let generation = appleSiliconGeneration(normalizedChip)
+        else { return nil }
+        let variant = normalizedChip.contains("max") ? " max" : (normalizedChip.contains("pro") ? " pro" : "")
+        return publishedBandwidthTableGBps["m\(generation)\(variant)"]
     }
 
     private static func appleSiliconGeneration(_ normalizedChip: String) -> Int? {
