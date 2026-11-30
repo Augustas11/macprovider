@@ -13225,7 +13225,7 @@ autoupdate_recovery_supported() {
 # (running or not); KeepAlive owns a loaded service.
 provider_service_loaded() {
   launchctl_bin="${MACPROVIDER_LAUNCHCTL:-launchctl}"
-  "$launchctl_bin" print "gui/$(id -u)/$LABEL" >/dev/null 2>&1
+  "$launchctl_bin" print "$LAUNCHD_DOMAIN/$LABEL" >/dev/null 2>&1
 }
 
 # #2530: an intentional stop the watchdog must leave alone, printed as a
@@ -13234,7 +13234,7 @@ provider_service_loaded() {
 # stops and restores the provider itself) is in progress.
 provider_unloaded_on_purpose() {
   launchctl_bin="${MACPROVIDER_LAUNCHCTL:-launchctl}"
-  if "$launchctl_bin" print-disabled "gui/$(id -u)" 2>/dev/null \
+  if "$launchctl_bin" print-disabled "$LAUNCHD_DOMAIN" 2>/dev/null \
       | grep -E "\"$LABEL\"[[:space:]]*=>[[:space:]]*(disabled|true)" >/dev/null 2>&1; then
     printf "launchd_disabled"
     return 0
@@ -13308,7 +13308,7 @@ bootstrap_unloaded_provider() {
   fi
   printf "%s" "$now" > "$LAST_BOOTSTRAP_FILE" 2>/dev/null || true
   launchctl_bin="${MACPROVIDER_LAUNCHCTL:-launchctl}"
-  "$launchctl_bin" bootstrap "gui/$(id -u)" "$PROVIDER_PLIST_PATH" >/dev/null 2>&1 7<&- 8<&- 9<&- &
+  "$launchctl_bin" bootstrap "$LAUNCHD_DOMAIN" "$PROVIDER_PLIST_PATH" >/dev/null 2>&1 7<&- 8<&- 9<&- &
   boot_pid=$!
   boot_wait=0
   boot_limit=$((RESTART_GATE_SECONDS * 60))
