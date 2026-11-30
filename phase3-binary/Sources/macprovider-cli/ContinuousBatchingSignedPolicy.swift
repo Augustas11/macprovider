@@ -19,9 +19,9 @@ struct ContinuousBatchingPolicyEntry: Sendable, Equatable {
     let rollout: ContinuousBatchingMode
     let tuple: ContinuousBatchingAcceptedTuple
     let provenance: ContinuousBatchingPolicyProvenance
-    /// SPEC-038 FR-CB11 (v0.3.22, hardware-scoped v0.3.70): the most slots
+    /// SPEC-038 FR-CB11 (v0.3.22, hardware-scoped v0.3.73): the most slots
     /// this model artifact may serve on the entry's hardware class, from the
-    /// signed evidence. Nil: no policy ceiling.
+    /// signed evidence; it binds only that hardware class. Nil: no ceiling.
     var maxServedSlots: Int? = nil
 }
 
@@ -86,10 +86,12 @@ struct ContinuousBatchingPolicySelection: Sendable, Equatable {
         ).covers(tuple) && !revocations.contains { $0.revokes(tuple) }
     }
 
-    /// SPEC-038 FR-CB11 (v0.3.70): the lowest `max_served_slots` among the
-    /// positive entries for this model artifact on `hardwareClass`; nil when
-    /// none of them carries one. With no positive entry for this hardware,
-    /// the lowest over every positive entry for the artifact applies.
+    /// SPEC-038 FR-CB11 (v0.3.73): the lowest `max_served_slots` among the
+    /// positive entries for this model artifact signed for `hardwareClass`;
+    /// nil when none of them carries one, when no positive entry matches this
+    /// hardware, or when the hardware class is unknown. Entries signed for
+    /// other hardware never cap this Mac: the on-device self-check and the
+    /// memory fit bound its rows.
     func servedSlotCeiling(modelSHA256: String, hardwareClass: String?) -> Int? {
         Self.hardwareScopedCeiling(
             entries.filter { $0.rollout != .off && $0.tuple.modelSHA256 == modelSHA256 },
@@ -97,7 +99,8 @@ struct ContinuousBatchingPolicySelection: Sendable, Equatable {
         )
     }
 
-    /// The same ceiling by catalog model key, before the artifact is loaded.
+    /// The same ceiling by catalog model key, before the artifact is loaded;
+    /// only entries signed for `hardwareClass` count.
     func servedSlotCeiling(modelKeys: Set<String>, hardwareClass: String?) -> Int? {
         Self.hardwareScopedCeiling(
             entries.filter { $0.rollout != .off && modelKeys.contains($0.modelKey) },
@@ -105,14 +108,18 @@ struct ContinuousBatchingPolicySelection: Sendable, Equatable {
         )
     }
 
-    /// Entries signed for this Mac's hardware class decide the ceiling;
-    /// entries for other hardware cap it only when none matches.
+    /// Only entries signed for this Mac's hardware class carry a ceiling. With
+    /// no match, or an unknown hardware class, there is none: a ceiling signed
+    /// for other hardware is not evidence about this Mac.
     static func hardwareScopedCeiling(
         _ positive: [ContinuousBatchingPolicyEntry],
         hardwareClass: String?
     ) -> Int? {
-        let matching = positive.filter { hardwareClass != nil && $0.tuple.hardwareClass == hardwareClass }
-        return (matching.isEmpty ? positive : matching).compactMap(\.maxServedSlots).min()
+        guard let hardwareClass else { return nil }
+        return positive
+            .filter { $0.tuple.hardwareClass == hardwareClass }
+            .compactMap(\.maxServedSlots)
+            .min()
     }
 
     /// The hardware class a policy tuple records for a Mac, as the runtime

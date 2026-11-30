@@ -1786,21 +1786,30 @@ struct CandidateCatalog: Decodable, Equatable {
         var minSustainedTPS: Double
         var max4KTTFTMS: Int
         var provenance: Provenance
+        /// SPEC-023 v0.22.55 (#2530 1.4): an optional signed measured
+        /// sustained decode TPS for the row. It only orders the R029 step 2
+        /// download plan for rows with no cached probe on this Mac; it is
+        /// never a gate, and it is not part of the row identity. Absent, the
+        /// order uses `min_sustained_tps` as before.
+        var measuredSustainedTPS: Double?
 
         init(
             minSustainedTPS: Double,
             max4KTTFTMS: Int,
-            provenance: Provenance = Provenance(source: "legacy_unverified")
+            provenance: Provenance = Provenance(source: "legacy_unverified"),
+            measuredSustainedTPS: Double? = nil
         ) {
             self.minSustainedTPS = minSustainedTPS
             self.max4KTTFTMS = max4KTTFTMS
             self.provenance = provenance
+            self.measuredSustainedTPS = measuredSustainedTPS
         }
 
         enum CodingKeys: String, CodingKey {
             case minSustainedTPS = "min_sustained_tps"
             case max4KTTFTMS = "max_4k_ttft_ms"
             case provenance
+            case measuredSustainedTPS = "measured_sustained_tps"
         }
 
         init(from decoder: Decoder) throws {
@@ -1808,6 +1817,10 @@ struct CandidateCatalog: Decodable, Equatable {
             minSustainedTPS = try c.decode(Double.self, forKey: .minSustainedTPS)
             max4KTTFTMS = try c.decode(Int.self, forKey: .max4KTTFTMS)
             provenance = try c.decode(Provenance.self, forKey: .provenance)
+            // Present means a number: an explicit null is a schema error.
+            measuredSustainedTPS = c.contains(.measuredSustainedTPS)
+                ? try c.decode(Double.self, forKey: .measuredSustainedTPS)
+                : nil
         }
     }
 
@@ -2036,6 +2049,9 @@ struct CandidateCatalog: Decodable, Equatable {
                   Self.nonEmptyIfPresent(row.benchGate.provenance.notes)
             else {
                 throw AutotuneRecommendError.invalidStaticJSON("negative gate for \(key)")
+            }
+            if let measured = row.benchGate.measuredSustainedTPS, !(measured.isFinite && measured > 0) {
+                throw AutotuneRecommendError.invalidStaticJSON("measured_sustained_tps for \(key)")
             }
             if row.runtimeStatus != "blocked" {
                 guard let revision = row.modelRevision, Self.isHex(revision, count: 40) else {

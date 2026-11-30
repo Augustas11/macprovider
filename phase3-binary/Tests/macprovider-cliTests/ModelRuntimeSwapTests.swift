@@ -1680,7 +1680,8 @@ final class ModelRuntimeSwapTests: XCTestCase {
                 rollout: .on,
                 tuple: ContinuousBatchingAcceptedTuple(
                     modelID: modelKey, modelSHA256: modelSHA256, cacheClass: "", kvDType: .fp16,
-                    requiresMoE: false, hardwareClass: "", metallibSHA256: "", kernelIdentifier: ""
+                    requiresMoE: false, hardwareClass: ContinuousBatchingPolicySelection.thisMacHardwareClass,
+                    metallibSHA256: "", kernelIdentifier: ""
                 ),
                 provenance: ContinuousBatchingPolicyProvenance(
                     source: "", status: "", evidenceID: "", packageManifestSHA256: "",

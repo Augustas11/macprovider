@@ -12202,6 +12202,16 @@ LAST_KICK_FILE="$STATE_DIR/last_kick"
 # a wedge, even if that process still owns its listener (for example SIGSTOP).
 STATUS_NO_ANSWER_TICK_LIMIT=3
 STATUS_NO_ANSWER_FILE="$STATE_DIR/status_no_answer"
+# #2530: a provider LaunchAgent that is not loaded in launchd (a failed
+# `launchctl bootstrap` after an autotune stop) cannot be restarted by
+# KeepAlive. Past this many seconds unloaded, with its plist installed and no
+# intentional stop recorded, the watchdog bootstraps it, at most once per
+# cooldown.
+UNLOADED_SINCE_FILE="$STATE_DIR/provider_unloaded_since"
+LAST_BOOTSTRAP_FILE="$STATE_DIR/last_bootstrap"
+UNLOADED_BOOTSTRAP_SECONDS="${MACPROVIDER_WATCHDOG_UNLOADED_BOOTSTRAP_SECONDS:-600}"
+BOOTSTRAP_COOLDOWN_SECONDS="${MACPROVIDER_WATCHDOG_BOOTSTRAP_COOLDOWN_SECONDS:-300}"
+PROVIDER_PLIST_PATH="${MACPROVIDER_PROVIDER_PLIST_PATH:-$HOME/Library/LaunchAgents/$LABEL.plist}"
 # SPEC-025 §5.4 / RFC-001 F5 supervisor-telemetry beacon. The beacon file is the
 # single overwrite-OK artifact the CLI reads (hardened) and projects onto its
 # heartbeat as last_supervisor_event; observability-only, no restart/update
@@ -13211,6 +13221,122 @@ autoupdate_recovery_supported() {
   return 0
 }
 
+# #2530: exit 0 when the provider service is loaded in launchd at all
+# (running or not); KeepAlive owns a loaded service.
+provider_service_loaded() {
+  launchctl_bin="${MACPROVIDER_LAUNCHCTL:-launchctl}"
+  "$launchctl_bin" print "$LAUNCHD_DOMAIN/$LABEL" >/dev/null 2>&1
+}
+
+# #2530: an intentional stop the watchdog must leave alone, printed as a
+# reason: the operator disabled the job in launchd, paused the provider, an
+# update transaction is pending, or a CLI autotune/update/uninstall run (which
+# stops and restores the provider itself) is in progress.
+provider_unloaded_on_purpose() {
+  launchctl_bin="${MACPROVIDER_LAUNCHCTL:-launchctl}"
+  if "$launchctl_bin" print-disabled "$LAUNCHD_DOMAIN" 2>/dev/null \
+      | grep -E "\"$LABEL\"[[:space:]]*=>[[:space:]]*(disabled|true)" >/dev/null 2>&1; then
+    printf "launchd_disabled"
+    return 0
+  fi
+  if operator_pause_recorded; then
+    printf "operator_paused"
+    return 0
+  fi
+  state_root="${MACPROVIDER_AUTOUPDATE_STATE_ROOT:-$HOME/.local/share/macprovider/autoupdate}"
+  if [ -e "$state_root/pending.json" ] || [ -L "$state_root/pending.json" ]; then
+    printf "autoupdate_pending"
+    return 0
+  fi
+  if pgrep -f "macprovider-cli[^ ]* (autotune|update|self-update|recover-update|uninstall)( |$)" >/dev/null 2>&1; then
+    printf "cli_transaction_running"
+    return 0
+  fi
+  return 1
+}
+
+# #2530: bootstrap the provider LaunchAgent when launchd lost it. Returns 1
+# when the service is loaded or not installed (KeepAlive owns it, or there is
+# nothing to start), else 0 after logging what it did. Bounded:
+# only after UNLOADED_BOOTSTRAP_SECONDS unloaded, at most once per
+# BOOTSTRAP_COOLDOWN_SECONDS, each launchctl call capped at RESTART_GATE_SECONDS
+# x 6, under the restart gate with the vetoes re-checked.
+bootstrap_unloaded_provider() {
+  if provider_service_loaded; then
+    rm -f "$UNLOADED_SINCE_FILE"
+    return 1
+  fi
+  if [ ! -f "$PROVIDER_PLIST_PATH" ]; then
+    rm -f "$UNLOADED_SINCE_FILE"
+    return 1
+  fi
+  if ! autoupdate_recovery_supported; then
+    return 1
+  fi
+  if purpose="$(provider_unloaded_on_purpose)"; then
+    rm -f "$UNLOADED_SINCE_FILE"
+    log "provider service $LABEL is not loaded on purpose (${purpose}); watchdog does not bootstrap"
+    return 0
+  fi
+  now="$(now_epoch)"
+  since="$(cat "$UNLOADED_SINCE_FILE" 2>/dev/null || true)"
+  case "$since" in
+    ''|*[!0-9]*)
+      printf "%s" "$now" > "$UNLOADED_SINCE_FILE" 2>/dev/null || true
+      since="$now"
+      ;;
+  esac
+  unloaded_for=$((now - since))
+  if [ "$unloaded_for" -lt "$UNLOADED_BOOTSTRAP_SECONDS" ]; then
+    log "provider service $LABEL is not loaded in launchd for ${unloaded_for}s; watchdog bootstraps it after ${UNLOADED_BOOTSTRAP_SECONDS}s"
+    return 0
+  fi
+  last="$(cat "$LAST_BOOTSTRAP_FILE" 2>/dev/null || printf 0)"
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  if [ $((now - last)) -lt "$BOOTSTRAP_COOLDOWN_SECONDS" ]; then
+    log "provider service $LABEL still not loaded after ${unloaded_for}s; next watchdog bootstrap after the ${BOOTSTRAP_COOLDOWN_SECONDS}s cooldown"
+    return 0
+  fi
+  if ! restart_gate_acquire; then
+    log "provider service $LABEL not loaded for ${unloaded_for}s; restart gate unavailable, watchdog defers the bootstrap"
+    return 0
+  fi
+  if provider_service_loaded || purpose="$(provider_unloaded_on_purpose)"; then
+    restart_gate_release
+    rm -f "$UNLOADED_SINCE_FILE"
+    return 0
+  fi
+  printf "%s" "$now" > "$LAST_BOOTSTRAP_FILE" 2>/dev/null || true
+  launchctl_bin="${MACPROVIDER_LAUNCHCTL:-launchctl}"
+  "$launchctl_bin" bootstrap "$LAUNCHD_DOMAIN" "$PROVIDER_PLIST_PATH" >/dev/null 2>&1 7<&- 8<&- 9<&- &
+  boot_pid=$!
+  boot_wait=0
+  boot_limit=$((RESTART_GATE_SECONDS * 60))
+  while [ "$boot_wait" -lt "$boot_limit" ] && kill -0 "$boot_pid" 2>/dev/null; do
+    sleep 0.1
+    boot_wait=$((boot_wait + 1))
+  done
+  boot_status=0
+  if kill -0 "$boot_pid" 2>/dev/null; then
+    kill -KILL "$boot_pid" >/dev/null 2>&1 || true
+    wait "$boot_pid" 2>/dev/null || true
+    boot_status=124
+  else
+    wait "$boot_pid" || boot_status=$?
+  fi
+  restart_gate_release
+  if [ "$boot_status" -eq 0 ] || provider_service_loaded; then
+    rm -f "$UNLOADED_SINCE_FILE"
+    log "provider service $LABEL was not loaded in launchd for ${unloaded_for}s; watchdog bootstrapped $PROVIDER_PLIST_PATH reason=service_not_loaded"
+    TICK_RESTART=1
+    TICK_COOLDOWN=cooldown_active
+  else
+    log "provider service $LABEL bootstrap by watchdog failed exit_status=${boot_status}; retry after ${BOOTSTRAP_COOLDOWN_SECONDS}s"
+  fi
+  return 0
+}
+
+
 run_tick() {
   if autoupdate_recovery_supported; then
     autoupdate_recovery_tick
@@ -13233,9 +13359,13 @@ run_tick() {
     # the second, mutable exit-restart authority behind #1189. launchd restarts
     # a crashed/nonzero exit, and an unsolicited clean exit now exits nonzero
     # (SPEC-001 FR-12) so KeepAlive relaunches it — the watchdog only observes.
+    if bootstrap_unloaded_provider; then
+      return 0
+    fi
     log "provider process not running: launchd service $LABEL has no validated PID at $BINARY_PATH; exit-restart owned by launchd KeepAlive (watchdog does not kick)"
     return 0
   fi
+  rm -f "$UNLOADED_SINCE_FILE"
   boot_id="$(current_boot_id)"
   # Fail-closed: never proceed through the arming/restart gate with an empty
   # boot id (a failed sysctl). The arming check compares against boot_id, so an

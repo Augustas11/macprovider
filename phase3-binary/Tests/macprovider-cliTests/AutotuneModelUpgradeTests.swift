@@ -387,6 +387,62 @@ final class AutotuneModelUpgradeTests: XCTestCase {
         XCTAssertEqual(Array(promoted.prefix(2)), [Self.qwen8BKey, lastKey])
     }
 
+    /// #2530 1.4: an unprobed row is ordered by its signed
+    /// `measured_sustained_tps` when the catalog carries one, else by its
+    /// floor. A MoE row with higher measured TPS goes ahead of a dense 27B
+    /// row with a higher floor; without the field the floor order stands.
+    func testPrefetchOrderPrefersSignedMeasuredTPSOverTheFloorForUnprobedRows() throws {
+        let moeKey = "qwen/qwen3.5-35b-a3b"
+        let denseKey = "qwen/qwen3.6-27b"
+        var request = try makeSmallDenseRequest(benchmarkTPS: [:], keep: [Self.qwen8BKey, moeKey, denseKey], memoryGB: 64)
+        XCTAssertNotNil(request.candidateCatalog.rows[moeKey])
+        XCTAssertNotNil(request.candidateCatalog.rows[denseKey])
+        request.candidateCatalog.rows[denseKey]?.benchGate.minSustainedTPS = 1_000
+        request.candidateCatalog.rows[moeKey]?.benchGate.minSustainedTPS = 1
+
+        let byFloor = AutotuneModelUpgrade.prefetchOrder(request: request, incumbentKey: Self.qwen8BKey, cachedBenchmarks: [:])
+        XCTAssertEqual(byFloor, [Self.qwen8BKey, denseKey, moeKey], "no measured field: the floor orders, as before")
+
+        request.candidateCatalog.rows[moeKey]?.benchGate.measuredSustainedTPS = 100_000
+        let byMeasured = AutotuneModelUpgrade.prefetchOrder(request: request, incumbentKey: Self.qwen8BKey, cachedBenchmarks: [:])
+        XCTAssertEqual(byMeasured, [Self.qwen8BKey, moeKey, denseKey])
+
+        // A cached probe on this Mac still wins over the signed measurement.
+        let denseRow = try XCTUnwrap(request.candidateCatalog.rows[denseKey])
+        let probed = AutotuneModelUpgrade.prefetchOrder(
+            request: request,
+            incumbentKey: Self.qwen8BKey,
+            cachedBenchmarks: [denseKey: Self.benchmark(key: denseKey, row: denseRow, tps: 10_000_000)]
+        )
+        XCTAssertEqual(probed, [Self.qwen8BKey, denseKey, moeKey])
+    }
+
+    /// #2530 1.4: the field is optional and checked; an old feed without it
+    /// decodes unchanged, and it is not part of the row identity.
+    func testMeasuredSustainedTPSIsOptionalValidatedAndOutsideTheRowIdentity() throws {
+        let baked = Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8)
+        let original = try AutotuneStaticInputs.decodeCandidateCatalog(baked)
+        let key = "qwen/qwen3.5-35b-a3b"
+        XCTAssertNil(original.rows[key]?.benchGate.measuredSustainedTPS)
+        func withMeasured(_ value: Any?) throws -> Data {
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: baked) as? [String: Any])
+            var rows = try XCTUnwrap(object["rows"] as? [String: Any])
+            var row = try XCTUnwrap(rows[key] as? [String: Any])
+            var gate = try XCTUnwrap(row["bench_gate"] as? [String: Any])
+            gate["measured_sustained_tps"] = value ?? NSNull()
+            row["bench_gate"] = gate
+            rows[key] = row
+            object["rows"] = rows
+            return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        }
+        let measured = try AutotuneStaticInputs.decodeCandidateCatalog(withMeasured(61.5))
+        XCTAssertEqual(measured.rows[key]?.benchGate.measuredSustainedTPS, 61.5)
+        XCTAssertEqual(measured.rowIdentity(for: key), original.rowIdentity(for: key))
+        for invalid: Any? in [nil, 0, -3, "61.5", true] {
+            XCTAssertThrowsError(try AutotuneStaticInputs.decodeCandidateCatalog(withMeasured(invalid)), "\(String(describing: invalid))")
+        }
+    }
+
     func testPrefetchFollowsTheOrderRecordsRunDownloadsAndCleanupRemovesOnlyUnselected() async throws {
         let fixture = try PrefetchFixture()
         let fetched = FetchLog()
@@ -706,16 +762,19 @@ final class AutotuneModelUpgradeTests: XCTestCase {
 
     // MARK: helpers
 
-    private func makeSmallDenseRequest(benchmarkTPS: [String: Double]) throws -> AutotuneRecommendRequest {
+    private func makeSmallDenseRequest(
+        benchmarkTPS: [String: Double],
+        keep: Set<String> = [AutotuneModelUpgradeTests.threeBKey, AutotuneModelUpgradeTests.llama8BKey, AutotuneModelUpgradeTests.qwen8BKey],
+        memoryGB: Int = 16
+    ) throws -> AutotuneRecommendRequest {
         var demand = try AutotuneStaticInputs.decodeDemandRank(Data(AutotuneStaticInputs.bakedDemandRankJSON.utf8))
         var catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
         let rateCard = try AutotuneStaticInputs.decodeRateCard(Data(AutotuneStaticInputs.bakedRateCardJSON.utf8))
-        let keep: Set<String> = [Self.threeBKey, Self.llama8BKey, Self.qwen8BKey]
         demand.rows = demand.rows.filter { keep.contains($0.key) }
         catalog.rows = catalog.rows.filter { keep.contains($0.key) }
         let catalogSHA = AutotuneStaticInputs.candidateCatalogSHA256(bytes: Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
         let generatedAt = ISO8601DateFormatter.autotuneInternet.date(from: "2026-11-05T00:00:00Z")!
-        let hardware = Self.hardware(memoryGB: 16)
+        let hardware = Self.hardware(memoryGB: memoryGB)
         var benchmarks: [String: CandidateBenchmark] = [:]
         for (key, tps) in benchmarkTPS {
             guard let candidate = catalog.rows[key] else { continue }

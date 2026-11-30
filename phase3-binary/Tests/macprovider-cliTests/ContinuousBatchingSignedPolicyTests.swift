@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import MacProviderCore
 import XCTest
 @testable import macprovider_cli
 
@@ -360,10 +361,15 @@ final class ContinuousBatchingSignedPolicyTests: XCTestCase {
             now: capped.now
         )
         XCTAssertEqual(selection.entries.first?.maxServedSlots, 4)
-        XCTAssertEqual(selection.servedSlotCeiling(modelSHA256: String(repeating: "b", count: 64), hardwareClass: nil), 4)
-        XCTAssertEqual(selection.servedSlotCeiling(modelKeys: ["qwen/qwen3.5-27b"], hardwareClass: nil), 4)
-        XCTAssertNil(selection.servedSlotCeiling(modelSHA256: String(repeating: "f", count: 64), hardwareClass: nil))
-        XCTAssertNil(selection.servedSlotCeiling(modelKeys: ["other/model"], hardwareClass: nil))
+        let signedFor = "apple-silicon:m4-max:ram-64gb"
+        XCTAssertEqual(selection.servedSlotCeiling(modelSHA256: String(repeating: "b", count: 64), hardwareClass: signedFor), 4)
+        XCTAssertEqual(selection.servedSlotCeiling(modelKeys: ["qwen/qwen3.5-27b"], hardwareClass: signedFor), 4)
+        XCTAssertNil(selection.servedSlotCeiling(modelSHA256: String(repeating: "f", count: 64), hardwareClass: signedFor))
+        XCTAssertNil(selection.servedSlotCeiling(modelKeys: ["other/model"], hardwareClass: signedFor))
+        // SPEC-038 FR-CB11 (v0.3.73): no inheritance by other or unknown hardware.
+        XCTAssertNil(selection.servedSlotCeiling(modelSHA256: String(repeating: "b", count: 64), hardwareClass: nil))
+        XCTAssertNil(selection.servedSlotCeiling(modelKeys: ["qwen/qwen3.5-27b"], hardwareClass: nil))
+        XCTAssertNil(selection.servedSlotCeiling(modelKeys: ["qwen/qwen3.5-27b"], hardwareClass: "apple-silicon:m4-max:ram-128gb"))
 
         let absent = try makeFixture()
         let unbounded = try ContinuousBatchingSignedPolicy.verify(
@@ -374,7 +380,7 @@ final class ContinuousBatchingSignedPolicyTests: XCTestCase {
             now: absent.now
         )
         XCTAssertNil(unbounded.entries.first?.maxServedSlots)
-        XCTAssertNil(unbounded.servedSlotCeiling(modelSHA256: String(repeating: "b", count: 64), hardwareClass: nil))
+        XCTAssertNil(unbounded.servedSlotCeiling(modelSHA256: String(repeating: "b", count: 64), hardwareClass: "apple-silicon:m4-max:ram-64gb"))
 
         // Added after signing: the tuple digest no longer matches.
         let unsignedCeiling = try makeFixture(recomputeTuple: false, mutate: { entry in
@@ -389,6 +395,39 @@ final class ContinuousBatchingSignedPolicyTests: XCTestCase {
         )) { error in
             XCTAssertEqual(error as? ContinuousBatchingSignedPolicyError, .invalidValue("$.entries[0].tuple_sha256"))
         }
+    }
+
+    /// SPEC-038 FR-CB11 (v0.3.73), issue 2530: a ceiling signed for the
+    /// M3 Ultra (256 GB) does not cap an M5 Ultra or a Mac of unknown class.
+    func testServedSlotCeilingBindsOnlyItsOwnHardwareClass() {
+        let m3Ultra = "apple-silicon:Apple M3 Ultra:ram-256gb"
+        let m5Ultra = "apple-silicon:Apple M5 Ultra:ram-512gb"
+        let modelSHA256 = String(repeating: "9", count: 64)
+        let entry = ContinuousBatchingPolicyEntry(
+            tupleSHA256: String(repeating: "a", count: 64),
+            modelKey: "zai-org/glm-5.3-flash",
+            rollout: .on,
+            tuple: ContinuousBatchingAcceptedTuple(
+                modelID: "zai-org/glm-5.3-flash", modelSHA256: modelSHA256, cacheClass: "", kvDType: .fp16,
+                requiresMoE: true, hardwareClass: m3Ultra, metallibSHA256: "", kernelIdentifier: ""
+            ),
+            provenance: ContinuousBatchingPolicyProvenance(
+                source: "", status: "", evidenceID: "", packageManifestSHA256: "",
+                studioCampaignSHA256: "", providerCLIVersion: "", liveExecutableCDHash: ""
+            ),
+            maxServedSlots: 4
+        )
+        let selection = ContinuousBatchingPolicySelection(
+            releaseID: "r", policyVersion: "v", generatedAt: .distantPast, expiresAt: .distantFuture,
+            candidateCatalogSHA256: "", signerKeyID: "k", source: "coordinator", entries: [entry]
+        )
+        let keys: Set<String> = ["zai-org/glm-5.3-flash"]
+        XCTAssertEqual(selection.servedSlotCeiling(modelSHA256: modelSHA256, hardwareClass: m3Ultra), 4)
+        XCTAssertEqual(selection.servedSlotCeiling(modelKeys: keys, hardwareClass: m3Ultra), 4)
+        XCTAssertNil(selection.servedSlotCeiling(modelSHA256: modelSHA256, hardwareClass: m5Ultra))
+        XCTAssertNil(selection.servedSlotCeiling(modelKeys: keys, hardwareClass: m5Ultra))
+        XCTAssertNil(selection.servedSlotCeiling(modelSHA256: modelSHA256, hardwareClass: nil))
+        XCTAssertNil(selection.servedSlotCeiling(modelKeys: keys, hardwareClass: nil))
     }
 
     /// The same tuple identity scripts/catalog-release.py and the coordinator

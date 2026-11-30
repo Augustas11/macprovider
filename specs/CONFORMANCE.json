@@ -12228,7 +12228,9 @@
         "phase3-binary/Tests/macprovider-cliTests/NativeMTPStatusTests.swift:testCounterSaturationDisablesNativeTupleUntilNewSinkGeneration",
         "phase3-binary/Tests/macprovider-cliTests/NativeMTPStatusTests.swift:testLocalStatusPublishesCapabilityAndExactlyOneNativeMTPObject",
         "phase3-binary/Tests/macprovider-cliTests/ModelRuntimeSwapTests.swift:testNativeMTPSwapReloadsOnlyTheAdmittedModelID",
-        "phase3-binary/Tests/macprovider-cliTests/PagedKVRuntimeBridgeTests.swift:testCompleteSwapToInklingPublishesCapabilityAndDropsTheDrafterAfterAFailedSelfCheck"
+        "phase3-binary/Tests/macprovider-cliTests/PagedKVRuntimeBridgeTests.swift:testCompleteSwapToInklingPublishesCapabilityAndDropsTheDrafterAfterAFailedSelfCheck",
+        "phase3-binary/Tests/macprovider-cliTests/WarmMemberPolicyTests.swift:testASwapToALiveCatalogOnlyTargetResolvesItsOwnNativeMTPAdmission",
+        "phase3-binary/Tests/macprovider-cliTests/ServeLateSwitchTargetTests.swift:testLateTargetNativeMTPBindingFollowsTheSameRulesAndBindsItsSelection"
       ],
       "journeys": [
         "JOURNEY-NATIVE-MTP-SERVING"
@@ -12313,7 +12315,11 @@
         "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift:testAdmissionPickupIsAbandonedWhenAWarmMemberIsPromotedDuringItsDelay",
         "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift:testAdmissionPickupChecksThePrimaryAgainBeforeItsExit",
         "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift:testAdmissionPickupWithAnUnpromotedWarmSetRestartsAsBefore",
-        "scripts/tests/test_catalog_native_mtp_admission.py:NativeMTPAdmissionReleaseTest"
+        "scripts/tests/test_catalog_native_mtp_admission.py:NativeMTPAdmissionReleaseTest",
+        "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift:testAdmissionPickupOutlivesAnOperatorPauseLongerThanItsCap",
+        "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift:testAdmissionPickupKeepsRetryingAnUnavailableReleaseAtACappedBackoff",
+        "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift:testAdmissionPickupRetriesTheStartupReleaseWithBackoffAcrossOfflineBoots",
+        "phase3-binary/Tests/macprovider-cliTests/NativeMTPAdmissionPickupTests.swift:testRetryBackoffDoublesToAnHourAndStartupRetryKeysPerAttempt"
       ],
       "journeys": [
         "JOURNEY-NATIVE-MTP-SERVING"
@@ -13704,7 +13710,9 @@
         "phase3-binary/Tests/macprovider-cliTests/CandidateProviderRunnerTests.swift::testCandidateConfigCarriesTheRowCatalogModelID",
         "scripts/test-install-autotune-recommend-config.sh::run_upgrade_prefetch_case",
         "scripts/test-install-autotune-recommend-config.sh::run_upgrade_prefetch_legacy_cli_case",
-        "scripts/test-install-autotune-recommend-config.sh::run_upgrade_ignores_fresh_bounds_case"
+        "scripts/test-install-autotune-recommend-config.sh::run_upgrade_ignores_fresh_bounds_case",
+        "phase3-binary/Tests/macprovider-cliTests/AutotuneModelUpgradeTests.swift:testPrefetchOrderPrefersSignedMeasuredTPSOverTheFloorForUnprobedRows",
+        "phase3-binary/Tests/macprovider-cliTests/AutotuneModelUpgradeTests.swift:testMeasuredSustainedTPSIsOptionalValidatedAndOutsideTheRowIdentity"
       ],
       "journeys": [],
       "evidence": [],

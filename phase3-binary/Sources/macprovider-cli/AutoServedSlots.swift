@@ -127,9 +127,10 @@ enum AutoServedSlots {
         }
     }
 
-    /// SPEC-038 FR-CB11 (v0.3.22, hardware-scoped v0.3.70): the signed
-    /// `max_served_slots` for the served model key on this Mac's hardware
-    /// class; nil without a verified policy or without one.
+    /// SPEC-038 FR-CB11 (v0.3.22, hardware-scoped v0.3.73): the signed
+    /// `max_served_slots` for the served model key from entries signed for
+    /// this Mac's hardware class; nil without a verified policy, without a
+    /// matching entry, or without a ceiling on one.
     static func policyServedSlotCeiling(
         _ policy: ContinuousBatchingPolicyLoadResult,
         modelKeys: Set<String>,

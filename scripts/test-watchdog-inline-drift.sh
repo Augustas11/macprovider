@@ -72,6 +72,12 @@ replace_once(
     '}\n\n',
     '',
 )
+for old, new in (
+    ('"$launchctl_bin" print "$LAUNCHD_DOMAIN/$LABEL"', '"$launchctl_bin" print "gui/$(id -u)/$LABEL"'),
+    ('"$launchctl_bin" print-disabled "$LAUNCHD_DOMAIN"', '"$launchctl_bin" print-disabled "gui/$(id -u)"'),
+    ('"$launchctl_bin" bootstrap "$LAUNCHD_DOMAIN" "$PROVIDER_PLIST_PATH"', '"$launchctl_bin" bootstrap "gui/$(id -u)" "$PROVIDER_PLIST_PATH"'),
+):
+    replace_once(old, new)
 replace_once(
     '  service_target="$(launchd_service_target)"\n'
     '  if ! service_output="$(launchctl_run print "$service_target" 2>/dev/null)"; then',

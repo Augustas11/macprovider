@@ -1,6 +1,6 @@
 # SPEC-020 - Provider autoupdate
 
-Version: v0.1.31
+Version: v0.1.32
 Status: Normative; coordinator-independent recovery is reconciled and
 implementation remains nonconformant under issue #610. The production path ran
 the 2026-07-10 incident-recovery
@@ -1115,6 +1115,23 @@ message is registration-only and never causes process exit, so it is not a stop
 intent. This leaves no accidental clean-exit gap when the watchdog exit-restart is
 removed.
 
+`KeepAlive` acts only while launchd has the provider service loaded. When the
+`consumer_user` provider service is **not loaded** in the GUI domain at all (for
+example a `launchctl bootstrap` that failed after an autotune stop), the watchdog
+MAY bootstrap it (v0.1.32), and only when all of these hold: the provider plist
+is installed; the service has been continuously not loaded for at least 600
+seconds (`MACPROVIDER_WATCHDOG_UNLOADED_BOOTSTRAP_SECONDS`); no intentional stop
+is recorded (launchd `disabled` flag for the label, the persisted operator-pause
+fence, a pending autoupdate marker, or a running CLI `autotune`, `update`,
+`self-update`, `recover-update` or `uninstall`); at most one attempt per 300
+seconds (`MACPROVIDER_WATCHDOG_BOOTSTRAP_COOLDOWN_SECONDS`); and under the
+restart gate with the vetoes re-checked. Every wait, deferral, attempt and
+failure is logged. A loaded service, running or not, stays with `KeepAlive`, and
+the watchdog never kickstarts on a missing PID. The CLI's own restore after a
+drain (autotune, recommend, model upgrade) retries a failed bootstrap waiting
+5 seconds doubling to 300 seconds for at least 30 minutes, and treats a service
+launchd already has loaded as restored.
+
 The watchdog's only permitted mutating action is its existing bounded,
 current-boot-gated **wedge** restart (unchanged by this version): a
 `launchctl kickstart` only after current-boot local health has been observed, a
@@ -1803,6 +1820,14 @@ Deferred to v0.3.0 or later:
 
 ## Change log
 
+- v0.1.32 (2026-11-30, Related: #2530): R-4.14: a provider service that
+  launchd no longer has loaded is bootstrapped by the watchdog after 600
+  seconds unloaded, with its plist installed and no intentional stop recorded,
+  at most once per 300 seconds. The CLI restore after a drain retries a failed
+  bootstrap with bounded backoff for at least 30 minutes and treats an
+  already-loaded service as restored. A field 8 GB M1 stayed down 5 days after
+  one `Bootstrap failed: 5` following an unattended upgrade probe: nothing
+  retried, and `KeepAlive` cannot restart an unloaded job.
 - v0.1.31 (2026-10-29): Prepared-handoff rollback accepts same-provider
   reconnect observations within the handoff window for the transaction's
   previous or target set. Consumer watchdog ticks delegate abandoned-handoff

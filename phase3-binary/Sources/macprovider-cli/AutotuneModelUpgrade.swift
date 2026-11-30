@@ -93,8 +93,9 @@ enum AutotuneModelUpgrade {
     /// R029 step 2 download order: the incumbent first, then every other row
     /// by its estimated expected-earnings score, so the likely winners are
     /// fetched before the disk reserve runs out. The estimate is the engine's
-    /// own score with each row's cached probe TPS on this Mac, or its catalog
-    /// `min_sustained_tps` when no probe is cached.
+    /// own score with each row's cached probe TPS on this Mac, else its signed
+    /// `measured_sustained_tps` when the catalog carries one, else its catalog
+    /// `min_sustained_tps` (SPEC-023 v0.22.55, #2530 1.4).
     static func prefetchOrder(
         request: AutotuneRecommendRequest,
         incumbentKey: String,
@@ -104,7 +105,7 @@ enum AutotuneModelUpgrade {
         estimate.benchmarks = Dictionary(uniqueKeysWithValues: request.candidateCatalog.rows.map { key, row in
             (key, cachedBenchmarks[key] ?? CandidateBenchmark(
                 modelKey: key,
-                sustainedTPS: row.benchGate.minSustainedTPS,
+                sustainedTPS: row.benchGate.measuredSustainedTPS ?? row.benchGate.minSustainedTPS,
                 ttftMS: row.benchGate.max4KTTFTMS,
                 swapDetected: false,
                 thermalThrottleDetected: false,

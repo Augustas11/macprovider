@@ -1,12 +1,12 @@
 # SPEC-048 — Native Multi-Token Prediction Serving
 
-**Version:** 0.1.136
+**Version:** 0.1.139
 
 ```json
 {
   "spec_id": "SPEC-048",
   "title": "Native Multi-Token Prediction Serving",
-  "version": "0.1.136",
+  "version": "0.1.139",
   "path": "specs/SPEC-048-native-mtp-serving.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -2173,7 +2173,11 @@ A warm swap to a different model id clears native MTP. A warm swap onto a
 model with an admitted tuple loads that drafter and runs the same self-check
 as startup; a failed admission or self-check leaves native MTP off and does
 not fail the swap. A lab replay republishes the in-process qualification only
-when the published id is that admission's model id.
+when the published id is that admission's model id. A swap or adoption target
+verified after startup (its artifact downloaded later, or its row signed in the
+live catalog between CLI cuts) resolves its own admission the same way, against
+the release and digest of the verified catalog it was resolved from, not the
+startup model's set (0.1.139).
 
 The SPEC-001 v1.9.26 amendment admits this object only to local `/v1/status`.
 Heartbeat and state-update payloads MUST omit every native-MTP field until a
@@ -2497,15 +2501,23 @@ route (R003):
    artifact identity or no admission entry for the model, a projected target
    that is not the served artifact, a refused tuple) is final for that
    release in that process. Inputs that cannot be fetched or do not carry the
-   release yet are checked again at later refreshes, at most 6 checks per
-   release per process; after the sixth the provider reports phase
-   `check_exhausted` and leaves that release alone. A release costs at most one restart per provider
-   across process starts, recorded durably before the delay starts; if the
-   record cannot be written the provider does not restart and reports
-   `restart_required`. A process does not restart for the release it started
-   on, with one exception: when its startup admission resolve failed on such
-   unresolved inputs, that release is checked too and may cost one restart
-   under its own durable record.
+   release yet are checked again after a backoff of 60 seconds doubling per
+   check up to 3600 seconds, without waiting for a refresh or the next
+   release (0.1.138); after the sixth unresolved check the provider reports
+   phase `check_exhausted` and keeps checking, the waits growing to the
+   3600-second cap. A newer release is still checked while one waits, and
+   its check cancels the older release's waiting retry. A release costs at most
+   one restart per provider across process starts, recorded durably before
+   the delay starts; if the record cannot be written the provider does not
+   restart and reports `restart_required`. A process does not restart for the
+   release it started on, with one exception: when its startup admission
+   resolve failed on such unresolved inputs, that release is checked too and
+   may cost up to 6 restarts across process starts, each under its own
+   durable record (attempt 1 keeps the record earlier builds wrote). Attempt
+   k (k ≥ 2) adds the k-th backoff (120, 240, ... seconds) to its random
+   delay before the drain,
+   so a second offline start on the same release recovers once the network
+   returns instead of stopping at `claim_refused` (0.1.138).
 3. The restart waits a random delay, uniform over 60 to 1800 seconds per
    provider, while serving normally. It never drains or exits while an update
    is in flight or not yet finalized, or while an operator pause is requested
@@ -2519,10 +2531,16 @@ route (R003):
    unsolicited-termination path (SPEC-001 FR-12), which the provider
    LaunchAgent restarts; the next start decides the route and loads the
    drafter as any start does. If more than 2 hours pass after the delay
-   without reaching that exit (a request that never ends, a long pause), the
-   provider abandons the restart without cutting anything, serves again and
-   reports `restart_required`; the next release or the next process start
-   picks the admission up. The pickup is computed for the boot model (the
+   without reaching that exit (a request that never ends, an update that
+   never finalizes), the provider abandons the restart without cutting
+   anything, serves again and reports `restart_required`; the next release
+   or the next process start picks the admission up. Time under an operator
+   pause (requested or in effect) does not count toward the 2 hours: the
+   operator, not the pickup, holds a paused provider out of routing. The
+   2 hours start again when the pause ends, so a pause of any length never
+   spends the release, and the provider restarts into the admission after
+   the operator resumes (0.1.137). A pause that begins during the wait for
+   requests in flight is waited out the same way. The pickup is computed for the boot model (the
    configured `model`), which a restart brings back as the primary. On a
    provider with a warm set (SPEC-001 §6.16), once a warm member other than
    the boot model's runtime has been promoted to primary (SPEC-011
@@ -3393,6 +3411,28 @@ requests.
 
 ## 9. Changelog and history
 
+- **0.1.139 (2026-11-30, Related: #2530)** — MTP-10: a swap or adoption
+  target resolved after startup from the verified live catalog loads its own
+  native-MTP admission, bound to that catalog's release and digest, as a
+  startup target does. Before, the swap admission resolver read only the
+  startup authority map, fell back to the startup model's set, and a late
+  target served with native MTP off until a restart.
+- **0.1.138 (2026-11-30, Related: #2530)** — R013 pickup item 2: an
+  unresolved admission check (fetch or transport failure) is checked again
+  after 60 seconds doubling to 3600 seconds, by the pickup itself, and is
+  no longer dropped after 6 checks; `check_exhausted` is reported after the
+  sixth and the checks go on at the cap. The startup-release retry may cost
+  up to 6 restarts across process starts, one durable record per attempt,
+  attempt k waiting at least the k-th backoff. Before, a second offline start
+  on one release reached `claim_refused` and native MTP stayed off until the
+  next release.
+- **0.1.137 (2026-11-30, Related: #2530)** — R013 pickup item 3: operator
+  pause time no longer counts toward the 2-hour wait cap, which restarts
+  when the pause ends. A release that added the loaded model's tuple during
+  a pause longer than 2 hours was claimed, abandoned and never picked up
+  after resume; the pickup now waits the pause out and restarts into the
+  admission once the operator resumes. An update that never finalizes and a
+  request that never ends are still capped at 2 hours.
 - **0.1.136 (2026-11-27, Related: #2530)** — MTP-10: a warm swap onto a
   model with an admitted tuple loads that drafter and runs the startup
   self-check. Failure leaves native MTP off and does not fail the swap. A

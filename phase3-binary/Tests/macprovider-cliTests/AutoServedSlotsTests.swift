@@ -202,13 +202,14 @@ final class AutoServedSlotsTests: XCTestCase {
     }
 
     func testPolicyServedSlotCeilingIsTheLowestForTheServedModel() {
-        var capped = Self.entry(modelKey: "zai-org/glm-5.3-flash", rollout: .on)
+        let thisMac = ContinuousBatchingPolicySelection.thisMacHardwareClass
+        var capped = Self.entry(modelKey: "zai-org/glm-5.3-flash", rollout: .on, hardwareClass: thisMac)
         capped.maxServedSlots = 4
-        var tighter = Self.entry(modelKey: "zai-org/glm-5.3-flash", rollout: .canary)
+        var tighter = Self.entry(modelKey: "zai-org/glm-5.3-flash", rollout: .canary, hardwareClass: thisMac)
         tighter.maxServedSlots = 2
-        var revoked = Self.entry(modelKey: "zai-org/glm-5.3-flash", rollout: .off)
+        var revoked = Self.entry(modelKey: "zai-org/glm-5.3-flash", rollout: .off, hardwareClass: thisMac)
         revoked.maxServedSlots = 1
-        let unbounded = Self.entry(modelKey: "zai-org/glm-5.3-flash", rollout: .on)
+        let unbounded = Self.entry(modelKey: "zai-org/glm-5.3-flash", rollout: .on, hardwareClass: thisMac)
         func load(_ entries: [ContinuousBatchingPolicyEntry], status: ContinuousBatchingPolicyLoadStatus = .liveVerified) -> ContinuousBatchingPolicyLoadResult {
             ContinuousBatchingPolicyLoadResult(
                 selection: ContinuousBatchingPolicySelection(
@@ -228,9 +229,9 @@ final class AutoServedSlotsTests: XCTestCase {
         XCTAssertNil(AutoServedSlots.policyServedSlotCeiling(load([capped]), modelKeys: ["qwen/qwen3.6-35b-a3b"]))
     }
 
-    /// Issue 2530 item 3.5: a ceiling signed for other hardware does not cap
-    /// this Mac when an entry for its own hardware class exists; with none for
-    /// this hardware the lowest over every entry still applies.
+    /// Issue 2530 item 3.5 (SPEC-038 FR-CB11 v0.3.73): a ceiling signed for
+    /// other hardware never caps this Mac; with no entry for this hardware,
+    /// or unknown hardware, there is no ceiling.
     func testPolicyServedSlotCeilingIsScopedToThisMacsHardwareClass() {
         let ultra = ContinuousBatchingPolicySelection.hardwareClass(chip: " Apple M3 Ultra\n", ramGB: 256)
         XCTAssertEqual(ultra, "apple-silicon:Apple M3 Ultra:ram-256gb")
@@ -259,11 +260,12 @@ final class AutoServedSlotsTests: XCTestCase {
         XCTAssertNil(ceiling([smallMac, ultraUnbounded], on: ultra))
         XCTAssertEqual(ceiling([smallMac, ultraCapped], on: ultra), 12)
         XCTAssertEqual(ceiling([smallMac, ultraCapped], on: m3), 4)
-        // A rollout-off entry is not a positive entry for this hardware.
-        XCTAssertEqual(ceiling([smallMac, ultraRevoked], on: ultra), 4)
-        // No entry for this hardware (or unknown hardware): conservative.
-        XCTAssertEqual(ceiling([smallMac, ultraCapped], on: "apple-silicon:Apple M5:ram-32gb"), 4)
-        XCTAssertEqual(ceiling([smallMac, ultraCapped], on: nil), 4)
+        // A rollout-off entry is not a positive entry for this hardware, and
+        // the M3's ceiling does not reach the Ultra through it.
+        XCTAssertNil(ceiling([smallMac, ultraRevoked], on: ultra))
+        // No entry for this hardware (or unknown hardware): no ceiling.
+        XCTAssertNil(ceiling([smallMac, ultraCapped], on: "apple-silicon:Apple M5:ram-32gb"))
+        XCTAssertNil(ceiling([smallMac, ultraCapped], on: nil))
         // The owner pin follows the scoped ceiling.
         let pinned = AutoServedSlots.plan(
             configuredSlots: 8, source: .owner, draftConfigured: false, emergencyOff: false,

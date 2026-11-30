@@ -30,19 +30,37 @@ enum NativeMTPAdmissionPickup {
     /// providers started together (a fleet update) do not refresh in step.
     static let refreshJitterFactor: ClosedRange<Double> = 0.8...1.2
     /// How long a provider may stay out of routing for one pickup, from the
-    /// end of its delay: waiting out an update or an operator pause plus the
-    /// wait for requests in flight. Past it the pickup is abandoned without
-    /// cutting anything and the provider serves again.
+    /// end of its delay: waiting out an update plus the wait for requests in
+    /// flight. Past it the pickup is abandoned without cutting anything and
+    /// the provider serves again. Operator-pause time does not count: the
+    /// cap restarts when the pause ends (#2530 2.3).
     static let maxWaitSeconds: Double = 7200
-    /// How often one release is checked again while its inputs cannot be
-    /// resolved (fetch or transport failures).
+    /// After this many checks whose inputs could not be resolved (fetch or
+    /// transport failures) the release is reported `check_exhausted`. It is
+    /// still checked again, at the capped backoff (#2530 2.2).
     static let maxUnavailableChecks = 6
+    /// An unresolved check, or a startup-retry restart, waits 1 minute
+    /// doubling per attempt up to 1 hour (#2530 2.2).
+    static let retryBackoffBaseSeconds: Double = 60
+    static let retryBackoffCapSeconds: Double = 3600
+    /// The restarts one release may cost a provider whose startup admission
+    /// resolve failed on unresolved inputs, across process starts.
+    static let maxStartupRetryRestarts = 6
+
+    /// The wait before retry `attempt` (1-based): 60 s, 120 s, ... capped at
+    /// 3600 s. Any attempt below 1 is treated as 1.
+    static func retryBackoffSeconds(attempt: Int) -> Double {
+        let exponent = min(max(attempt, 1) - 1, 16)
+        return min(retryBackoffCapSeconds, retryBackoffBaseSeconds * Double(1 << exponent))
+    }
 
     /// The durable record key of a restart. A retry for the release a
     /// process started on (its startup admission fetch failed) has its own
-    /// key, so it is also spent at most once.
-    static func claimKey(releaseID: String, startupRetry: Bool) -> String {
-        startupRetry ? "startup-retry\n\(releaseID)" : releaseID
+    /// keys, one per attempt, so it costs at most `maxStartupRetryRestarts`
+    /// restarts. Attempt 1 keeps the key earlier builds wrote.
+    static func claimKey(releaseID: String, startupRetry: Bool, attempt: Int = 1) -> String {
+        guard startupRetry else { return releaseID }
+        return attempt <= 1 ? "startup-retry\n\(releaseID)" : "startup-retry-\(attempt)\n\(releaseID)"
     }
 
     /// What the check found for one release.
@@ -74,11 +92,16 @@ enum NativeMTPAdmissionPickup {
         /// Whether a nonzero exit of this process is restarted.
         var supervised: @Sendable () -> Bool
         /// The startup admission fetch of this process failed, so the release
-        /// it started on is checked too (once, under its own record key).
+        /// it started on is checked too (up to `maxStartupRetryRestarts`
+        /// restarts, one record key per attempt).
         var retryStartupRelease = false
         var maxWaitSeconds: Double = NativeMTPAdmissionPickup.maxWaitSeconds
         var randomUnit: @Sendable () -> Double = { Double.random(in: 0...1) }
         var sleep: @Sendable (_ seconds: Double) async -> Void = { seconds in
+            try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+        }
+        /// The backoff wait before an unresolved release is checked again.
+        var retrySleep: @Sendable (_ seconds: Double) async -> Void = { seconds in
             try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
         }
         /// Ends the process through the signal path: the same cleanup and
@@ -180,7 +203,8 @@ struct NativeMTPAdmissionPendingStatus: Sendable, Equatable {
         case waitingForIdle = "waiting_for_idle"
         /// Not supervised: the admission needs a manual restart.
         case restartRequired = "restart_required"
-        /// The release's inputs stayed unresolved through every check.
+        /// The release's inputs stayed unresolved through
+        /// `maxUnavailableChecks` checks; it is still checked hourly.
         case checkExhausted = "check_exhausted"
     }
 

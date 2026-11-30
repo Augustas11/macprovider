@@ -1,6 +1,6 @@
 # SPEC-023 — Installer-Integrated Autotune Recommend
 
-version: v0.22.54
+version: v0.22.55
 status: LOCKED
 owner: operator (a11)
 last-locked: 2026-10-02
@@ -8,6 +8,15 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 ## Change log
 
+- **v0.22.55 (2026-11-30, Related: #2530)** — SPEC-023-R029 step 2 and
+  the candidate-catalog field rules: optional signed
+  `bench_gate.measured_sustained_tps` orders unprobed rows in the download
+  plan ahead of the floor `min_sustained_tps`. A dense 27B row with a high
+  floor sorted ahead of a faster MoE row, and the run cap then dropped the
+  MoE row. The field is never a gate and stays out of the row identity; an
+  old catalog orders as before. CLIs before this version reject the field,
+  so publishing it waits for a CLI floor that reads it, and the release
+  tool still refuses it.
 - **v0.22.54 (2026-11-30, Related: #2530)** — §3.8 rule 7: a `serve` start
   reads every static feed (candidate catalog, demand rank, rate card,
   artifact feed, CB policy) past the local HTTP cache. The feeds are served
@@ -1428,6 +1437,7 @@ Field rules:
 - SPEC-010 §3.7 owns the name `macprovider.snapshot-manifest.v1`, provider/coordinator wire fields, and comparison authority for this digest. This section defines the canonical manifest bytes only and MUST NOT be used as a second admission authority.
 - Every downloadable row (`candidate`, `listed`, or `recommendable`) MUST include both `model_revision` and `model_sha256`. If either is absent, the row is ineligible before download or benchmark, including donor mode.
 - `min_ram_gb` and `min_bandwidth_tier` are authoritative for §5. `bench_gate.min_sustained_tps` and `bench_gate.max_4k_ttft_ms` are advisory drift targets only; they do not veto paid or donor selection.
+- `bench_gate.measured_sustained_tps` (v0.22.55) is OPTIONAL. When present it MUST be a finite JSON number greater than 0 (null, strings, booleans, zero and negatives are a catalog-integrity failure at CLI decode). It is a signed measured sustained decode TPS for the row and is read only by the SPEC-023-R029 step 2 download order; it is never a gate, it does not change §4 scoring of probed rows, and it is not part of the row identity or the admission-subset digest. A catalog without it decodes and orders exactly as before. CLIs before v0.22.55 reject any unknown `bench_gate` field and fall back to the baked catalog, so a signed release MUST NOT carry the field until every supported CLI reads it; until then `scripts/catalog-release.py` keeps refusing it.
 - `bench_gate.provenance.source` is one of `measured_single_host`, `runtime_validated_only`, `policy`, `no_throughput_bench`, `never_benched`, `legacy_unverified`, `omlx_seeded`, or `verified_provider_matrix`. Optional `hardware`, `measured_at`, and `notes` explain where the advisory gate came from. Provenance is support/operator metadata and does not by itself admit or reject cached benchmarks. Newly generated catalog releases, direct CLI catalog decoding, and current coordinator feed loading MUST fail closed when `bench_gate.provenance` is absent. During A4 feed activation only, implementations MAY accept the exact `published-2026-07-10-catalog-recovery-v1` candidate catalog with SHA-256 `776182f6230eff098345b188322dba0c7fce47a6da46447432991ffdc37eabda` as a signed live fetch or `previous-target` rollback input; every other missing-provenance candidate catalog remains an integrity failure.
 - `verified_provider_matrix` is the canonical provenance value denoting a gate recomputed solely from `N` verified provider autotune measurements on eligible hardware (§12 promotion). It is the required value a row promoted away from `omlx_seeded` MUST carry (§5, §12). Unlike `measured_single_host` (one host) or `runtime_validated_only` (no trusted throughput gate), it denotes the verified-provider matrix that is the sole promotion/admission authority for a formerly provisional row. It is RESERVED and inert in Stage 1: any newly created or modified row carrying `verified_provider_matrix` MUST be rejected at catalog authoring, lint, and signing until the Stage-2 evidence binding ships (§12.4, AC-OMLX-12).
 - `bench_gate.gate_seed` is REQUIRED when `bench_gate.provenance.source == "omlx_seeded"` and MUST be absent for every other provenance source. The requirement is symmetric: a row with `bench_gate.provenance.source == "omlx_seeded"` and a missing, malformed, or incomplete `gate_seed` is a catalog-integrity failure at the SAME boundaries as the forbidden-seed-on-non-oMLX-row case — it MUST fail closed at catalog authoring, lint, and signing, and at CLI catalog decode (and is likewise ineligible before download or benchmark). A row whose `bench_gate.provenance.source != "omlx_seeded"` that nonetheless carries a `bench_gate.gate_seed` is equally a catalog-integrity failure that MUST fail closed at catalog authoring, lint, and signing, and at CLI catalog decode (it MUST NOT be treated as a benign extra field — carrying seed identity on a non-provisional row is exactly the provenance-laundering this rule closes). `gate_seed` records the oMLX snapshot and derivation inputs used to produce the provisional advisory `min_sustained_tps`; it is not runtime evidence and does not admit or promote a provider.
@@ -3449,8 +3459,9 @@ use it.
 2. **Prefetch.** Every planned row is downloaded and hash-verified against
    its signed row while the incumbent keeps serving. Rows are fetched in
    order: the incumbent first, then the rest by estimated §4 ordering score
-   (the row's cached probe TPS on this Mac, else its catalog
-   `min_sustained_tps`), so the likely winners are fetched first. Every
+   (the row's cached probe TPS on this Mac, else its signed
+   `bench_gate.measured_sustained_tps` when present (v0.22.55), else its
+   catalog `min_sustained_tps`), so the likely winners are fetched first. Every
    download MUST leave the advertised artifact size plus the upgrade's
    free-space floor, `max(memory_gb, 16)` GiB, available on its volumes, or
    it is refused before any byte is written. The floor is one memory's worth
