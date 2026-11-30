@@ -123,36 +123,31 @@ final class DeepseekV4ContinuousBatchTests: XCTestCase {
         XCTAssertFalse(selection.admitsDeepseekV4Pool(tuple))
     }
 
-    /// Mode, self-check and served-slot sizing share one gate: DeepSeek V4
-    /// needs a live-verified policy covering the exact tuple; a model-key match
-    /// on another runtime tuple never admits it. Other families pass through.
-    func testDeepseekV4BatchingGateNeedsLiveVerifiedExactTuple() {
+    /// SPEC-038 v0.3.75 (#2548 item 8): DeepSeek V4 is admitted to
+    /// continuous batching like every other family, whatever the signed
+    /// policy holds or whether it verified; the self-check then decides the
+    /// width, and a signed revocation still switches the tuple off through
+    /// the default-on coverage.
+    func testDeepseekV4BatchingIsDefaultOnLikeEveryFamily() {
         let tuple = Self.tuple()
-        let accepted = ContinuousBatchingAcceptedTuple(
-            modelID: tuple.modelID, modelSHA256: tuple.modelSHA256, cacheClass: tuple.cacheClass,
-            kvDType: tuple.kvDType, requiresMoE: tuple.requiresMoE, hardwareClass: tuple.hardwareClass,
-            metallibSHA256: tuple.metallibSHA256, kernelIdentifier: tuple.kernelIdentifier)
-        let provenance = ContinuousBatchingPolicyProvenance(source: "test", status: "test", evidenceID: "test",
-            packageManifestSHA256: "test", studioCampaignSHA256: "test", providerCLIVersion: "test", liveExecutableCDHash: "test")
-        let selection = ContinuousBatchingPolicySelection(releaseID: "test", policyVersion: "test",
-            generatedAt: .distantPast, expiresAt: .distantFuture, candidateCatalogSHA256: "test",
-            signerKeyID: "test", source: "test",
-            entries: [.init(tupleSHA256: "test", modelKey: tuple.modelID, rollout: .canary, tuple: accepted, provenance: provenance)])
         func load(_ status: ContinuousBatchingPolicyLoadStatus, _ selection: ContinuousBatchingPolicySelection)
             -> ContinuousBatchingPolicyLoadResult {
             .init(selection: selection, status: status, policySHA256: nil, signerKeyID: nil)
         }
-        let live = load(.liveVerified, selection)
-        XCTAssertTrue(live.admitsContinuousBatching(modelFamily: "deepseek_v4", tuple: tuple))
-        XCTAssertFalse(live.admitsContinuousBatching(modelFamily: "deepseek_v4",
-            tuple: Self.tuple(kernel: "different-runtime")), "model-key match, other runtime tuple")
-        XCTAssertFalse(live.admitsContinuousBatching(modelFamily: "deepseek_v4", tuple: nil))
-        XCTAssertFalse(load(.absentFallback, selection).admitsContinuousBatching(modelFamily: "deepseek_v4", tuple: tuple))
-        XCTAssertFalse(load(.integrityFailureFallback, selection)
-            .admitsContinuousBatching(modelFamily: "deepseek_v4", tuple: tuple))
-        XCTAssertFalse(load(.liveVerified, .emptyOff).admitsContinuousBatching(modelFamily: "deepseek_v4", tuple: tuple))
-        XCTAssertTrue(load(.liveVerified, .emptyOff).admitsContinuousBatching(modelFamily: "glm5_next", tuple: tuple))
-        XCTAssertTrue(load(.liveVerified, .emptyOff).admitsContinuousBatching(modelFamily: nil, tuple: nil))
+        for status in [ContinuousBatchingPolicyLoadStatus.liveVerified, .absentFallback, .integrityFailureFallback, .updateRequiredFallback] {
+            let result = load(status, .emptyOff)
+            XCTAssertTrue(result.admitsContinuousBatching(modelFamily: "deepseek_v4", tuple: tuple), status.rawValue)
+            XCTAssertTrue(result.admitsContinuousBatching(modelFamily: "deepseek_v4", tuple: Self.tuple(kernel: "new-hardware")))
+            XCTAssertTrue(result.admitsContinuousBatching(modelFamily: "deepseek_v4", tuple: nil))
+            XCTAssertTrue(result.admitsContinuousBatching(modelFamily: "qwen3", tuple: nil))
+        }
+        var coverage = ContinuousBatchingAcceptanceCoverage.defaultOn(revocations: [
+            .init(modelKey: tuple.modelID, modelSHA256: tuple.modelSHA256,
+                  metallibSHA256: tuple.metallibSHA256, kernelIdentifier: tuple.kernelIdentifier)
+        ], acceptedTuples: [])
+        XCTAssertTrue(coverage.isRevoked(tuple))
+        coverage = ContinuousBatchingAcceptanceCoverage.defaultOn(revocations: [], acceptedTuples: [])
+        XCTAssertFalse(coverage.isRevoked(tuple))
     }
 
     private static func tuple(modelSHA: String = "model", kernel: String = "deepseek-v4-row-pool-decode-v1") -> ContinuousBatchingRequestedTuple {
