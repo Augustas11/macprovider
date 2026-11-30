@@ -21,8 +21,9 @@ import Foundation
 ///   order small-row route a width from three rows compares each row with
 ///   its prompt run three times together instead of alone
 ///   (`usesSameOrderReference`);
-/// - throughput: the batch's aggregate tokens/s must beat stock serial decode
-///   by `minimumAggregateGain`.
+/// - throughput: the batch's aggregate decode tokens/s (a cohort decoding
+///   `throughputDecodeTokens` tokens per row, prefill not timed) must beat
+///   stock serial decode tokens/s by `minimumAggregateGain`.
 ///
 /// It runs only while the provider is idle, yields to real requests, and its
 /// result is stored per (model, Metal library, kernel, hardware, macOS build,
@@ -103,10 +104,10 @@ struct ContinuousBatchingSelfCheckTarget: Sendable, Equatable {
     var poolTokens: Int = .max
     /// The pool's block size: each probe row reserves whole blocks.
     var blockSizeTokens: Int = 16
-    /// SPEC-038 FR-CB10 v0.3.21, `glm5_next` only: the throughput gain
-    /// compares decode rates (cohort decode span vs stock serial tokens after
-    /// the first), because its slow prefill dominates the short-prompt
-    /// passes. False keeps the end-to-end measurement every other family has.
+    /// Set for `glm5_next` (ModelRuntime). Since cb-probe-v4 every family's
+    /// throughput gain compares decode rates (#2548 item 1), so this no
+    /// longer selects the measurement; it is kept only because the runtime
+    /// still sets it.
     var decodeOnlyGain: Bool = false
     /// SPEC-038 FR-CB11 (v0.3.22): the signed policy's `max_served_slots` for
     /// this model artifact. Nil: no policy ceiling.
@@ -137,9 +138,9 @@ struct ContinuousBatchingSelfCheckBatchRun: Sendable, Equatable, Codable {
     var cohortDecodeSeconds: [Double] = []
 }
 
-/// The stock serial baseline over the self-check prompts: end-to-end
-/// tokens/s (the gain denominator) and decode-only tokens/s (the denominator
-/// for a `decodeOnlyGain` target, SPEC-038 v0.3.21).
+/// The stock serial baseline over the self-check prompts: decode-only
+/// tokens/s (the gain denominator for every family since cb-probe-v4) and
+/// end-to-end tokens/s (logged only).
 struct ContinuousBatchingSelfCheckSerialRate: Sendable, Equatable, Codable {
     let decodeTPS: Double
     let endToEndTPS: Double
@@ -152,8 +153,8 @@ struct ContinuousBatchingSelfCheckMeasurement: Sendable, Equatable, Codable {
     let conformant: Bool
     /// Rows that differed only at a near-tie.
     var nearTieRows: Int = 0
-    /// Batched aggregate tokens/s (for a `decodeOnlyGain` target, v0.3.21:
-    /// the cohort's decode tokens over the common span all rows decoded in).
+    /// Batched aggregate decode tokens/s: the cohort's decode tokens over the
+    /// common span all rows decoded in (every family since cb-probe-v4).
     let aggregateTPS: Double
     /// Median over repeats of batched aggregate / stock serial tokens/s,
     /// each repeat measured back to back on the same prompts. 0
@@ -259,7 +260,18 @@ enum ContinuousBatchingSelfCheck {
     /// 0.4-0.6%, and the measured 2/3/4-row steps differ by 9-12%; the
     /// calibrator's own 0.15 tie band is unchanged for its other uses.
     static let widthSelectionNoiseBand = 0.03
+    /// The exactness probe's completion floor (`exactnessOutputTokens`).
     static let maxOutputTokens = 48
+    /// #2548 item 1: decode tokens each throughput row is timed over, as
+    /// msb-throughput times its rows (256 decode tokens after an untimed
+    /// first token). A 48-token pass read low: the cohort's span was too short
+    /// to amortise step overhead.
+    static let throughputDecodeTokens = 256
+    /// Completion length of the throughput passes, their lone and same-order
+    /// references and the isolation-only widths: the first token comes from
+    /// prefill, then `throughputDecodeTokens` decode tokens. Stored lone
+    /// outputs of another length are discarded and re-run.
+    static let throughputOutputTokens = max(maxOutputTokens, throughputDecodeTokens + 1)
     static let serialBaselinePrompts = 4
 
     /// SPEC-038 FR-CB10 (v0.3.19): the widest logit gap at which a batched
@@ -274,12 +286,11 @@ enum ContinuousBatchingSelfCheck {
     /// Probe definition stamped into the stored key
     /// (`ModelRuntime.continuousBatchingSelfCheckRuntimeBuild`): a result
     /// measured by an older probe re-runs, and its grant carries the Mac
-    /// through the re-run.
-    static let probeVersion = "cb-probe-v2"
-    /// `glm5_next` targets only (SPEC-038 v0.3.21, `decodeOnlyGain`): their
-    /// gain compares decode rates, so their key carries this version instead.
-    /// Every other family keeps `probeVersion` and its stored results.
-    static let glm5NextProbeVersion = "cb-probe-v3"
+    /// through the re-run. v4 (#2548 item 1): every family measures a
+    /// decode-only gain over `throughputDecodeTokens`; it replaces v2 (every
+    /// family but glm5_next, 48-token end-to-end) and v3 (glm5_next,
+    /// 48-token decode-only).
+    static let probeVersion = "cb-probe-v4"
     /// Decode tokens every exactness-probe row must generate while its whole
     /// cohort decodes (at least one serve window).
     static let minimumCohortDecodeTokens = 16
@@ -1809,7 +1820,7 @@ actor ContinuousBatchingSelfCheckDriver {
         let stepStartedAt = Date()
         do {
             try Task.checkCancellation()
-            let tokens = ContinuousBatchingSelfCheck.maxOutputTokens
+            let tokens = ContinuousBatchingSelfCheck.throughputOutputTokens
             // Scheduler request ids are idempotency keys; never reuse one.
             let attempt = UUID().uuidString.prefix(8).lowercased()
             let prompts = try await yieldingToRequests {
@@ -1946,17 +1957,17 @@ actor ContinuousBatchingSelfCheckDriver {
                     route: target.smallMRoute, slots: slots, lone: record.aloneOutputs, sameOrder: batchSameOrder
                 )
                 // Rungs: repeats of stock serial then batched, back to back on
-                // the same prompts; the gain is the median ratio. For a
-                // `decodeOnlyGain` target (glm5_next, v0.3.21) both are decode
-                // rates: serial tokens after each first token over their time,
-                // batched cohort decode tokens over the span all rows decoded
-                // together (the batch runs as a cohort, so no row decodes while
-                // another prefills). On stock order from three rows every
-                // batch also runs as a cohort, so each row keeps one forward
-                // and one kernel order (`cohortRowsRanInOneOrder`); its gain
-                // stays end-to-end but no longer credits prefill overlapping
-                // another row's decode. Other widths: one batch for isolation
-                // only. A width whose probe already diverged runs neither.
+                // the same prompts; the gain is the median ratio. Both are
+                // decode rates for every family (cb-probe-v4, #2548 item 1, as
+                // msb-throughput): serial tokens after each first token over
+                // their time, batched cohort decode tokens over the span all
+                // rows decoded together (the batch runs as a cohort, so no row
+                // decodes while another prefills and prefill is not charged to
+                // the batch). On stock order from three rows each row must
+                // also keep one forward and one kernel order
+                // (`cohortRowsRanInOneOrder`). Other widths: one batch for
+                // isolation only. A width whose probe already diverged runs
+                // neither.
                 let isRung = rungs.contains(slots)
                 let batchPrompts = Array(prompts.prefix(slots))
                 let serialPrompts = Array(batchPrompts.prefix(ContinuousBatchingSelfCheck.serialBaselinePrompts))
@@ -1976,12 +1987,11 @@ actor ContinuousBatchingSelfCheckDriver {
                                 try await runtime.continuousBatchingSelfCheckSerialTPS(prompts: serialPrompts, maxTokens: tokens)
                             }
                         }
-                        let decodeOnly = target.decodeOnlyGain
                         do {
                             batch = try await yieldingToRequests {
                                 try await runtime.runContinuousBatchingSelfCheckBatch(
                                     prompts: batchPrompts, maxOutputTokens: tokens, idPrefix: "cb-self-check-\(attempt)-k\(slots)-p\(pass)",
-                                    cohort: decodeOnly || sameOrder
+                                    cohort: true
                                 )
                             }
                         } catch where sameOrder && (error as? ContinuousBatchSchedulerError) == .queueWaitTimedOut {
@@ -2007,22 +2017,19 @@ actor ContinuousBatchingSelfCheckDriver {
                         log("event=cb_self_check action=probe_shape_unmet slots=\(slots) reason=pass_mixed_order pass=\(pass) cohort_decode_tokens=\(batch.cohortDecodeTokens.map(String.init).joined(separator: ","))")
                         throw StepError.probeShapeUnmet(slots: slots)
                     }
-                    let decodeOnly = target.decodeOnlyGain
-                    let serial = decodeOnly ? serialRate.decodeTPS : serialRate.endToEndTPS
+                    let serial = serialRate.decodeTPS
                     passes.append(batch.outputs)
                     let generated = batch.outputs.reduce(0) { $0 + $1.count }
                     let endToEnd = batch.seconds > 0 ? Double(generated) / batch.seconds : 0
-                    let aggregate = decodeOnly
-                        ? ContinuousBatchingSelfCheck.cohortDecodeTPS(
-                            tokens: batch.cohortDecodeTokens, seconds: batch.cohortDecodeSeconds
-                        )
-                        : endToEnd
+                    let aggregate = ContinuousBatchingSelfCheck.cohortDecodeTPS(
+                        tokens: batch.cohortDecodeTokens, seconds: batch.cohortDecodeSeconds
+                    )
                     aggregates.append(aggregate)
-                    if serial > 0, !decodeOnly || aggregate > 0 {
+                    if serial > 0, aggregate > 0 {
                         serials.append(serial)
                         ratios.append(aggregate / serial)
                     }
-                    if decodeOnly {
+                    if isRung {
                         log("event=cb_self_check action=pass slots=\(slots) pass=\(pass) serial_decode_tps=\(String(format: "%.1f", serial)) serial_e2e_tps=\(String(format: "%.1f", serialRate.endToEndTPS)) batch_decode_tps=\(String(format: "%.1f", aggregate)) batch_e2e_tps=\(String(format: "%.1f", endToEnd)) batch_wall_s=\(String(format: "%.3f", batch.seconds)) cohort_decode_s=\(String(format: "%.3f", batch.cohortDecodeSeconds.max() ?? 0)) cohort_decode_tokens=\(batch.cohortDecodeTokens.reduce(0, +))")
                     }
                 }

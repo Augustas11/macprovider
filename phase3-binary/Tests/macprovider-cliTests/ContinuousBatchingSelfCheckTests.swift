@@ -912,20 +912,24 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         XCTAssertEqual(ContinuousBatchingSelfCheck.cohortDecodeTPS(tokens: [16, 16], seconds: [.nan, 0.5]), 64, accuracy: 1e-9)
     }
 
-    /// SPEC-038 v0.3.21 is scoped to glm5_next: a Qwen3.6 tuple (no
-    /// flattened-token cap) keeps origin/main's key byte for byte, so its
-    /// stored grant still matches and never re-measures; only the capped
-    /// glm5_next key moves to the decode-only probe version.
-    func testDecodeOnlyGainLeavesTheQwenSelfCheckKeyUnchanged() {
+    /// #2548 item 1: every family moves to the one decode-only probe
+    /// version, so a key stored by cb-probe-v2 (every family but glm5_next)
+    /// or cb-probe-v3 (glm5_next) matches no live key and re-measures, while
+    /// its grant carries the Mac through the re-run (`priorGrant`).
+    func testEveryFamilyMovesToTheDecodeOnlyProbeVersion() {
         let base = ContinuousBatchingSelfCheckKey.currentRuntimeBuild
+        XCTAssertEqual(ContinuousBatchingSelfCheck.probeVersion, "cb-probe-v4")
         XCTAssertEqual(
             ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 1024),
-            "\(base)+cb-isolation-v1/decode11/verify11+cb-probe-v2/route1024"
+            "\(base)+cb-isolation-v1/decode11/verify11+cb-probe-v4/route1024"
         )
         XCTAssertEqual(
             ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 4096),
-            "\(base)+cb-isolation-v1/decode11/verify11+cb-probe-v2/route4096"
+            "\(base)+cb-isolation-v1/decode11/verify11+cb-probe-v4/route4096"
         )
+        XCTAssertTrue(ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(
+            forwardBound: 11, routeKeyBoundary: 1024, forwardTokenCap: 8
+        ).hasSuffix("+cb-probe-v4/route1024+flat8"))
         let qwen = ContinuousBatchingSelfCheckKey(
             modelSHA256: "3fed776d41b6883888541d19f71a3866acc3bc6e628402066b67e5ac0a676ff1",
             metallibSHA256: "16f1000b756e66caaee9ed0340f617e232aab36aa820e014012f0002c183214e",
@@ -935,16 +939,38 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
             runtimeBuild: ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 1024),
             decodeWindow: 16
         )
-        let stored = ContinuousBatchingSelfCheckKey(
-            modelSHA256: qwen.modelSHA256, metallibSHA256: qwen.metallibSHA256,
-            kernelIdentifier: qwen.kernelIdentifier, hardwareClass: qwen.hardwareClass, osBuild: qwen.osBuild,
-            runtimeBuild: "\(base)+cb-isolation-v1/decode11/verify11+cb-probe-v2/route1024", decodeWindow: 16
+        for old in ["cb-probe-v2/route1024", "cb-probe-v3/route1024"] {
+            let stored = ContinuousBatchingSelfCheckKey(
+                modelSHA256: qwen.modelSHA256, metallibSHA256: qwen.metallibSHA256,
+                kernelIdentifier: qwen.kernelIdentifier, hardwareClass: qwen.hardwareClass, osBuild: qwen.osBuild,
+                runtimeBuild: "\(base)+cb-isolation-v1/decode11/verify11+\(old)", decodeWindow: 16
+            )
+            XCTAssertNotEqual(qwen, stored, "a key stored by \(old) re-measures")
+        }
+    }
+
+    /// #2548 item 1: the throughput rows decode a 256-token window after the
+    /// first (prefill) token, as msb-throughput times its rows; the
+    /// exactness probe keeps its own completion length unchanged.
+    func testThroughputPassesDecodeAWindowOf256Tokens() {
+        XCTAssertEqual(ContinuousBatchingSelfCheck.throughputDecodeTokens, 256)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.throughputOutputTokens, 257)
+        XCTAssertGreaterThanOrEqual(
+            ContinuousBatchingSelfCheck.throughputOutputTokens,
+            ContinuousBatchingSelfCheck.throughputDecodeTokens + 1
         )
-        XCTAssertEqual(qwen, stored, "a Qwen3.6 key stored before this change still matches")
-        XCTAssertTrue(ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(
-            forwardBound: 11, routeKeyBoundary: 1024, forwardTokenCap: 8
-        ).hasSuffix("+cb-probe-v3/route1024+flat8"))
-        XCTAssertFalse(ContinuousBatchingSelfCheckTarget(key: qwen, maxRows: 8).decodeOnlyGain)
+        // The exactness probe is unchanged: max(48, required cohort tokens + 1).
+        XCTAssertEqual(ContinuousBatchingSelfCheck.maxOutputTokens, 48)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.exactnessOutputTokens(decodeWindow: 1), 48)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.exactnessOutputTokens(decodeWindow: 16), 48)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.exactnessOutputTokens(decodeWindow: 64), 65)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.minimumAggregateGain, 1.2)
+        // 256 decode tokens per row over a 2 s common span is 256 tok/s for
+        // two rows: the rate counts decode tokens only, not the wall time
+        // that included prefill.
+        XCTAssertEqual(
+            ContinuousBatchingSelfCheck.cohortDecodeTPS(tokens: [256, 256], seconds: [2.0, 1.9]), 256, accuracy: 1e-9
+        )
     }
 
     /// #2402 (SPEC-038 v0.3.59): a hybrid Qwen MoE scheduler prefilling above
@@ -954,7 +980,7 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
     func testHybridQwenMoEChunkKeysTheSelfCheckAndLeavesEveryOtherKeyUnchanged() throws {
         let base = ContinuousBatchingSelfCheckKey.currentRuntimeBuild
         let plain = ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 1024)
-        XCTAssertEqual(plain, "\(base)+cb-isolation-v1/decode11/verify11+cb-probe-v2/route1024")
+        XCTAssertEqual(plain, "\(base)+cb-isolation-v1/decode11/verify11+cb-probe-v4/route1024")
         XCTAssertEqual(
             ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 1024, promptChunkTokens: 2_048),
             plain + "+chunk2048"
@@ -967,7 +993,7 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         )
         XCTAssertEqual(
             ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 1024, forwardTokenCap: 8),
-            "\(base)+cb-isolation-v1/decode8/verify8+cb-probe-v3/route1024+flat8"
+            "\(base)+cb-isolation-v1/decode8/verify8+cb-probe-v4/route1024+flat8"
         )
         let runtime = try String(
             contentsOf: URL(fileURLWithPath: #filePath)
@@ -988,11 +1014,11 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         ))
     }
 
-    /// The throughput passes time decode only on both sides for a
-    /// `decodeOnlyGain` (glm5_next) target (v0.3.21): the batch runs as a
-    /// cohort and its rate comes from the cohort span, the serial side from
-    /// the stock decode rate. Every other target keeps the end-to-end rates;
-    /// on stock order from three rows its batch also runs as a cohort.
+    /// #2548 item 1: the throughput passes time decode only on both sides
+    /// for every family: the batch always runs as a cohort and its rate
+    /// comes from the cohort span, the serial side from the stock decode
+    /// rate; `decodeOnlyGain` no longer selects the measurement. The lone
+    /// and same-order references use the throughput completion length.
     func testThroughputPassesCompareDecodeRatesOnly() throws {
         let source = try String(
             contentsOf: URL(fileURLWithPath: #filePath)
@@ -1002,16 +1028,15 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         )
         // Check the cohort argument independently of nesting/indentation.
         let normalizedSource = source.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        XCTAssertTrue(normalizedSource.contains("idPrefix: \"cb-self-check-\\(attempt)-k\\(slots)-p\\(pass)\", cohort: decodeOnly || sameOrder"))
-        XCTAssertTrue(source.contains("let serial = decodeOnly ? serialRate.decodeTPS : serialRate.endToEndTPS"))
-        XCTAssertTrue(source.contains("let aggregate = decodeOnly\n                        ? ContinuousBatchingSelfCheck.cohortDecodeTPS("))
-        let runtime = try String(
-            contentsOf: URL(fileURLWithPath: #filePath)
-                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-                .appendingPathComponent("Sources/macprovider-cli/ModelRuntime.swift"),
-            encoding: .utf8
-        )
-        XCTAssertTrue(runtime.contains("decodeOnlyGain: scheduler.forwardTokenCap != nil"))
+        XCTAssertTrue(normalizedSource.contains("idPrefix: \"cb-self-check-\\(attempt)-k\\(slots)-p\\(pass)\", cohort: true"))
+        XCTAssertTrue(normalizedSource.contains("let serial = serialRate.decodeTPS"))
+        XCTAssertTrue(normalizedSource.contains(
+            "let aggregate = ContinuousBatchingSelfCheck.cohortDecodeTPS( tokens: batch.cohortDecodeTokens, seconds: batch.cohortDecodeSeconds )"
+        ))
+        XCTAssertTrue(normalizedSource.contains("let tokens = ContinuousBatchingSelfCheck.throughputOutputTokens"))
+        XCTAssertTrue(normalizedSource.contains("if record.aloneOutputs.contains(where: { $0.count != tokens }) { record.aloneOutputs = [] }"))
+        XCTAssertFalse(source.contains("target.decodeOnlyGain"))
+        XCTAssertFalse(source.contains("serialRate.endToEndTPS :"))
     }
 
     /// Changing the probe changes what a stored result means: the key moves,
@@ -1021,11 +1046,11 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         let live = ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 1024)
         XCTAssertTrue(live.hasSuffix("+\(ContinuousBatchingSelfCheck.probeVersion)/route1024"), live)
         XCTAssertNotEqual(live, ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 4096))
-        XCTAssertEqual(ContinuousBatchingSelfCheck.probeVersion, "cb-probe-v2")
+        XCTAssertEqual(ContinuousBatchingSelfCheck.probeVersion, "cb-probe-v4")
         let v1 = "\(ContinuousBatchingSelfCheckKey.currentRuntimeBuild)+cb-isolation-v1/decode11/verify11"
         XCTAssertNotEqual(live, v1)
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cb-probe-v2-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("cb-probe-v4-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = ContinuousBatchingSelfCheckStore(configPath: directory.appendingPathComponent("config.yaml").path)
         var before = ContinuousBatchingSelfCheckKey(
