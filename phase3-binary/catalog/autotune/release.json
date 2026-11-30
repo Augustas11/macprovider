@@ -2,37 +2,37 @@
   "feeds": {
     "autotune-artifacts.json": {
       "bytes": 32951,
-      "sha256": "7df1d6dea699972a2db7af35cec9ffc3be55852fd3a92ec123102d26775fd4dc",
+      "sha256": "dc0517989776e8d174d5b08c8adc33d4413f7dbd4bc607f9ebfdee22600bd5b2",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-29-inkling2-native-mtp-v297"
+      "version": "published-2026-11-30-inkling2-native-mtp-v298"
     },
     "autotune-candidates.json": {
       "bytes": 39267,
-      "sha256": "5fc9dd540f3d74921d951dd1a51ffaecf1a2afae8173e17a8bd2cb52b3a032d1",
+      "sha256": "da511b5972a9147884a07b47f5594617b460d68bc856ca00cf3b07b77afbad57",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-29-inkling2-native-mtp-v297"
+      "version": "published-2026-11-30-inkling2-native-mtp-v298"
     },
     "continuous-batching-policy.json": {
       "bytes": 7294,
-      "sha256": "4e0b6e4b7b6e7343b22b7822907f70c28dad667404f814b57b11834f7d4a844c",
+      "sha256": "11c4243350b6918d78ee4eedba2a57b5fd03d5893be100e53208065d2a602d41",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-29-inkling2-native-mtp-v297"
+      "version": "published-2026-11-30-inkling2-native-mtp-v298"
     },
     "demand-rank.json": {
       "bytes": 3704,
-      "sha256": "647d7e17848ddfae3d99e7446fe34118bd6dd9a5acf870ae9c960018ec39ef5f",
+      "sha256": "81f13c390bdce9a9b71b4e883ff80985080f27ac9668378a6c34ede276168666",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-29-inkling2-native-mtp-v297"
+      "version": "published-2026-11-30-inkling2-native-mtp-v298"
     },
     "native-mtp-admission.json": {
       "bytes": 94746,
-      "sha256": "ea3a4b2a734653d00c3014a6f8e7eabbf2733c6e2752fc746f32b1575571ec66",
+      "sha256": "7ca67ec9422b9c0f108f33552558a7f7b8e7d19c41a201dd4556add8f137627e",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-29-inkling2-native-mtp-v297"
+      "version": "published-2026-11-30-inkling2-native-mtp-v298"
     },
     "rate-card.json": {
       "bytes": 6581,
-      "sha256": "43b7fe52f0d2fa09b0190fd3e889c6ad2c41b3de4ebffa004da95142ed979ea3",
+      "sha256": "5302a7769219ea4a5d197cb39c593f983c087bce16e3a495a28bd44bb2250a13",
       "signer_key_id": "streamvc-autotune-static-v4",
       "version": "720bb89c5c5bbe62869b9f889a08b9ed7fd05cdd15f98ed040f25508799d2262"
     },
@@ -43,8 +43,8 @@
       "version": "macprovider-tier2-model-catalog-2026-11-26-sage-s21-flash-v1"
     }
   },
-  "generated_at": "2026-11-29T16:00:00Z",
+  "generated_at": "2026-11-29T17:00:00Z",
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-11-29-inkling2-native-mtp-v297",
+  "release_id": "published-2026-11-30-inkling2-native-mtp-v298",
   "schema_version": "macprovider.autotune-release.v1"
 }
