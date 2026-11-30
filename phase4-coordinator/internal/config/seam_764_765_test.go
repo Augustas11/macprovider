@@ -17,8 +17,8 @@ func seamValidatableConfig() config.Config {
 // The ceiling default must be a real number, not the Go zero value — a 0
 // default would ship the clamp disabled and silently reproduce issue #764.
 func TestDefaultMaxConcurrencyCeilingIsSet(t *testing.T) {
-	if got := config.Default().Pool.MaxConcurrencyCeiling; got != 8 {
-		t.Fatalf("Default().Pool.MaxConcurrencyCeiling = %d, want 8", got)
+	if got := config.Default().Pool.MaxConcurrencyCeiling; got != 32 {
+		t.Fatalf("Default().Pool.MaxConcurrencyCeiling = %d, want 32", got)
 	}
 }
 

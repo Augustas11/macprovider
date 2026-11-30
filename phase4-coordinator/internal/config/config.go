@@ -914,17 +914,13 @@ type PoolConfig struct {
 	// reporting 9999 is granted 9999 admission slots and out-ranks the honest
 	// fleet.
 	//
-	// The default 8 is the LARGEST value the honest fleet can produce: the
-	// provider CLI derives max_concurrency from the RAM tier and its top tier
-	// (64GB+) is exactly 8 (phase3-binary/.../ProviderStatus.swift `defaults(
-	// forPhysicalMemoryGB:)` — 8GB→1, 16GB→2, 32GB→4, 64GB+→8). The autotune
-	// recommender is stricter still, refusing to publish a
-	// `max_concurrency_override` above 1 (internal/buyer/autotune_feeds.go),
-	// because these are Macs running MLX where a generation saturates
-	// unified-memory bandwidth and requests effectively serialize. So 8 clamps
-	// nothing a current honest provider reports while making a 9999 claim
-	// inert. Raise it only alongside a provider-side tier that legitimately
-	// exceeds it.
+	// The default 32 is the provider CLI's own row ceiling
+	// (phase3-binary/.../ProviderStatus.swift `maxConcurrencyOverrideLimit`).
+	// Default-on continuous batching (SPEC-038) grants a Mac as many rows as
+	// its CB self-check verifies exact and faster, up to that ceiling, so a
+	// lower clamp here hid measured capacity from routing (#2548 item 7: an
+	// M3/M5 Ultra verifies 16 rows on small models). 32 still makes a 9999
+	// claim inert. Raise it only alongside a CLI that raises its own ceiling.
 	//
 	// An over-claiming provider is NOT rejected (it may simply be running an
 	// old or misconfigured build) — it is clamped and counted by the permanent
@@ -1953,7 +1949,7 @@ func Default() Config {
 			HeartbeatIntervalS:      30,
 			DisconnectGracePeriodS:  30,
 			HeartbeatMissThresholdS: 90,
-			MaxConcurrencyCeiling:   8,
+			MaxConcurrencyCeiling:   32,
 			WakeGapThresholdS:       120,
 			WarmupFallbackS:         60,
 			WarmupGateEnabled:       true,
