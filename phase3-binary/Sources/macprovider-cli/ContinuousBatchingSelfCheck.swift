@@ -661,6 +661,49 @@ enum ContinuousBatchingSelfCheck {
         return min(configured, exactnessProbeBound(target: target, maxCount: configured))
     }
 
+    /// #2548 item 12: a width's first crash is retried once after this
+    /// backoff; only a repeat crash at that width or below bans it on the key.
+    static let crashRetryBackoffSeconds = remeasureBaseSeconds
+
+    /// What a crashed step at `slots` records. A crash at or below the width
+    /// whose first crash is pending a retry (`firstCrashSlots`) is the
+    /// repeat: it bans `slots` and every wider count on this key. Any other
+    /// crash is a first crash: it bounds the ladder below `slots` until the
+    /// retry is due (`crashLadderBound`) and keeps any ban already stored.
+    static func crashRecord(
+        at slots: Int,
+        crashedSlots: Int?,
+        firstCrashSlots: Int?
+    ) -> (crashedSlots: Int?, firstCrashSlots: Int?, retryAfterSeconds: Double?) {
+        if let first = firstCrashSlots, slots <= first {
+            return (min(crashedSlots ?? slots, slots), nil, nil)
+        }
+        return (crashedSlots, slots, crashRetryBackoffSeconds)
+    }
+
+    /// The crash bound the ladder applies (`ladderUpperBound`'s
+    /// `crashedSlots`): a banned width, and a first-crashed width until its
+    /// retry is due. A first crash with no readable retry time is due.
+    static func crashLadderBound(
+        crashedSlots: Int?,
+        firstCrashSlots: Int?,
+        retryAfter: Date?,
+        now: Date
+    ) -> Int? {
+        guard let first = firstCrashSlots, let retryAfter, now < retryAfter else { return crashedSlots }
+        return min(crashedSlots ?? first, first)
+    }
+
+    /// A finished ladder that verified the first-crashed width (or wider)
+    /// clears its pending retry: the crash did not repeat there.
+    static func firstCrashCleared(
+        firstCrashSlots: Int?,
+        measurements: [ContinuousBatchingSelfCheckMeasurement]
+    ) -> Bool {
+        guard let first = firstCrashSlots else { return false }
+        return measurements.prefix { $0.conformant }.contains { $0.slots >= first }
+    }
+
     enum BackpressureOutcome: Equatable {
         /// Nothing verified yet: an ordinary deferral.
         case deferStep
@@ -711,7 +754,9 @@ enum ContinuousBatchingSelfCheck {
 
     /// `measurements` ascend by slots and stop after the first inexact one.
     /// `crashedAt` is a slot count whose step never finished (the process
-    /// died, e.g. a Metal OOM); it is never measured again on this key.
+    /// died, e.g. a Metal OOM); it is retried once after
+    /// `crashRetryBackoffSeconds` and banned on this key on a repeat
+    /// (`crashRecord`).
     /// `probeShapeUnmetAt` is a width whose exactness probe could not run its
     /// full shape (its rows never all decoded together for the required
     /// tokens); it and every wider count stay unverified.
@@ -1215,9 +1260,15 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
         var noGainStreak: Int = 0
         /// Kept prior grant: re-measure after this time (RFC 3339).
         var remeasureAfter: String?
-        /// Lowest width that crashed the process on this key; it and every
-        /// wider count are never measured again on this key.
+        /// Lowest width that crashed the process twice on this key; it and
+        /// every wider count are never measured again on this key.
         var crashedSlots: Int?
+        /// #2548 item 12: a width that crashed once. The ladder stays below it
+        /// until `crashRetryAfter` (RFC 3339), then tries it once more; a
+        /// repeat crash at it or below sets `crashedSlots`. Records written
+        /// before the field decode it as nil, so a stored ban stays a ban.
+        var firstCrashSlots: Int?
+        var crashRetryAfter: String?
         /// A re-measurement of a kept grant is under way (resumable).
         var remeasureInProgress: Bool?
         /// The ladder bound the decision was measured under
@@ -1242,6 +1293,17 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
         var probeSameOrderOutputs: [[Int]]?
         var probeSameOrderPromptSHA256s: [String]?
 
+        /// The crash bound the ladder applies at `now`
+        /// (`ContinuousBatchingSelfCheck.crashLadderBound`).
+        func crashLadderBound(now: Date = Date()) -> Int? {
+            ContinuousBatchingSelfCheck.crashLadderBound(
+                crashedSlots: crashedSlots,
+                firstCrashSlots: firstCrashSlots,
+                retryAfter: crashRetryAfter.flatMap { ISO8601DateFormatter().date(from: $0) },
+                now: now
+            )
+        }
+
         mutating func prepareWidth(slots: Int, prompts: [[Int]], probePrompts: [[Int]]) {
             let promptDigests = prompts.prefix(slots).map(ContinuousBatchingSelfCheck.promptSHA256)
             let probeDigests = probePrompts.prefix(slots).map(ContinuousBatchingSelfCheck.promptSHA256)
@@ -1265,6 +1327,8 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
             case noGainStreak = "no_gain_streak"
             case remeasureAfter = "remeasure_after"
             case crashedSlots = "crashed_slots"
+            case firstCrashSlots = "first_crash_slots"
+            case crashRetryAfter = "crash_retry_after"
             case remeasureInProgress = "remeasure_in_progress"
             case ladderBound = "ladder_bound"
             case probeAloneOutputs = "probe_alone_outputs"
@@ -1524,7 +1588,8 @@ actor ContinuousBatchingSelfCheckDriver {
             let record = store.record(for: target.key)
             if let record, let crashed = record.inProgressSlots {
                 // The previous process died inside this step (including a
-                // re-measurement of a kept grant): never retry that width.
+                // re-measurement of a kept grant): a first crash retries that
+                // width once after a backoff, a repeat bans it.
                 log("event=cb_self_check action=crash_recovered slots=\(crashed)")
                 await inTurn { await finish(record, crashedAt: crashed, target: target) }
                 continue
@@ -1544,7 +1609,7 @@ actor ContinuousBatchingSelfCheckDriver {
                     }
                 }
                 let bound = ContinuousBatchingSelfCheck.ladderUpperBound(
-                    target: target, ownerPinned: ownerPinnedSlots, crashedSlots: record.crashedSlots
+                    target: target, ownerPinned: ownerPinnedSlots, crashedSlots: record.crashLadderBound()
                 )
                 let due = record.remeasureAfter.flatMap(Self.parseDate).map { Date() >= $0 } ?? false
                 if due || ContinuousBatchingSelfCheck.ladderBoundGrew(record: record, currentBound: bound),
@@ -1750,7 +1815,7 @@ actor ContinuousBatchingSelfCheckDriver {
     ) async {
         guard !Task.isCancelled else { return }
         let runtime = runtime
-        let crashedSlots = (previous ?? store.record(for: target.key))?.crashedSlots
+        let crashedSlots = (previous ?? store.record(for: target.key))?.crashLadderBound()
         let configuredSlots = ContinuousBatchingSelfCheck.ladderUpperBound(
             maxRows: target.maxRows,
             ownerPinned: ownerPinnedSlots,
@@ -2320,12 +2385,28 @@ actor ContinuousBatchingSelfCheckDriver {
         var final = record
         final.decision = reconciled.decision
         final.noGainStreak = reconciled.streak
-        let remeasureAfterSeconds = [reconciled.remeasureAfterSeconds, incompleteRemeasureSeconds].compactMap { $0 }.min()
+        var crashRetrySeconds: Double?
+        if let crashedAt {
+            let crash = ContinuousBatchingSelfCheck.crashRecord(
+                at: crashedAt, crashedSlots: record.crashedSlots, firstCrashSlots: record.firstCrashSlots
+            )
+            final.crashedSlots = crash.crashedSlots
+            final.firstCrashSlots = crash.firstCrashSlots
+            final.crashRetryAfter = crash.retryAfterSeconds.map {
+                ISO8601DateFormatter().string(from: Date().addingTimeInterval($0))
+            }
+            crashRetrySeconds = crash.retryAfterSeconds
+            log("event=cb_self_check action=crash_recorded slots=\(crashedAt) banned_slots=\(crash.crashedSlots.map(String.init) ?? "none") retry_after_s=\(crash.retryAfterSeconds.map { String(Int($0)) } ?? "none")")
+        } else if ContinuousBatchingSelfCheck.firstCrashCleared(
+            firstCrashSlots: record.firstCrashSlots, measurements: record.measurements
+        ) {
+            final.firstCrashSlots = nil
+            final.crashRetryAfter = nil
+        }
+        let remeasureAfterSeconds = [reconciled.remeasureAfterSeconds, incompleteRemeasureSeconds, crashRetrySeconds]
+            .compactMap { $0 }.min()
         final.remeasureAfter = remeasureAfterSeconds.map {
             ISO8601DateFormatter().string(from: Date().addingTimeInterval($0))
-        }
-        if let crashedAt {
-            final.crashedSlots = min(record.crashedSlots ?? crashedAt, crashedAt)
         }
         final.inProgressSlots = nil
         final.widthProgress = nil

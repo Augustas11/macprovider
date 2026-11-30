@@ -107,6 +107,131 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         XCTAssertEqual(none, .init(slots: 1, reason: "crashed_at_2", verifiedSlots: 1))
     }
 
+    /// #2548 item 12: a width's first crash bounds the ladder below it only
+    /// until the retry backoff ends; then the ladder may try it once more.
+    func testFirstCrashRetriesTheWidthAfterTheBackoff() {
+        let first = ContinuousBatchingSelfCheck.crashRecord(at: 8, crashedSlots: nil, firstCrashSlots: nil)
+        XCTAssertNil(first.crashedSlots, "a first crash bans nothing")
+        XCTAssertEqual(first.firstCrashSlots, 8)
+        XCTAssertEqual(first.retryAfterSeconds, ContinuousBatchingSelfCheck.crashRetryBackoffSeconds)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.crashRetryBackoffSeconds, 3_600)
+        let crashedAt = Date(timeIntervalSince1970: 1_000_000)
+        let retryAt = crashedAt.addingTimeInterval(first.retryAfterSeconds ?? 0)
+        let during = ContinuousBatchingSelfCheck.crashLadderBound(
+            crashedSlots: first.crashedSlots, firstCrashSlots: first.firstCrashSlots,
+            retryAfter: retryAt, now: crashedAt.addingTimeInterval(60)
+        )
+        XCTAssertEqual(during, 8)
+        XCTAssertEqual(
+            ContinuousBatchingSelfCheck.ladderUpperBound(maxRows: 16, ownerPinned: nil, crashedSlots: during, queueLimit: 16), 7,
+            "during the backoff the ladder stays at the crashed width minus one"
+        )
+        let after = ContinuousBatchingSelfCheck.crashLadderBound(
+            crashedSlots: first.crashedSlots, firstCrashSlots: first.firstCrashSlots,
+            retryAfter: retryAt, now: retryAt
+        )
+        XCTAssertNil(after)
+        XCTAssertEqual(
+            ContinuousBatchingSelfCheck.ladderUpperBound(maxRows: 16, ownerPinned: nil, crashedSlots: after, queueLimit: 16), 16,
+            "after the backoff the ladder may try the crashed width again"
+        )
+        // A first crash keeps the widths verified below it, so a prior grant
+        // is kept down to the crashed width minus one meanwhile.
+        let fresh = ContinuousBatchingSelfCheck.decide(
+            serialTPS: 50, measurements: (2...7).map { m($0, tps: 50 * 1.3) }, crashedAt: 8
+        )
+        let kept = ContinuousBatchingSelfCheck.reconcile(
+            fresh: fresh, priorGrant: 12, serialTPS: 50, measurements: (2...7).map { m($0, tps: 50 * 1.3) }, previousStreak: 0
+        )
+        XCTAssertEqual(kept.decision.slots, 7)
+        // A retry that verifies the width clears the pending first crash.
+        XCTAssertTrue(ContinuousBatchingSelfCheck.firstCrashCleared(
+            firstCrashSlots: 8, measurements: (2...8).map { m($0, tps: 60) }
+        ))
+        XCTAssertFalse(ContinuousBatchingSelfCheck.firstCrashCleared(
+            firstCrashSlots: 8, measurements: (2...7).map { m($0, tps: 60) }
+        ))
+        XCTAssertFalse(ContinuousBatchingSelfCheck.firstCrashCleared(
+            firstCrashSlots: 8, measurements: [m(2, tps: 60), m(3, exact: false, tps: 60), m(8, tps: 60)]
+        ))
+        // A record with a pending first crash and an unreadable retry time is due.
+        var record = ContinuousBatchingSelfCheckStore.Record(
+            key: .init(modelSHA256: "m", metallibSHA256: "x", kernelIdentifier: "k", hardwareClass: "h", osBuild: "o"),
+            decision: nil, serialTPS: 0, measurements: [], aloneOutputs: [], inProgressSlots: nil, decidedAt: nil
+        )
+        record.firstCrashSlots = 8
+        record.crashRetryAfter = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_600))
+        XCTAssertEqual(record.crashLadderBound(), 8)
+        XCTAssertNil(record.crashLadderBound(now: Date().addingTimeInterval(7_200)))
+        record.crashRetryAfter = "not-a-date"
+        XCTAssertNil(record.crashLadderBound())
+    }
+
+    /// #2548 item 12: a repeat crash at the first-crashed width, or below it,
+    /// bans that width on the key; a crash above it is a new first crash.
+    func testSecondCrashAtTheSameOrLowerWidthBansIt() {
+        let repeatSame = ContinuousBatchingSelfCheck.crashRecord(at: 8, crashedSlots: nil, firstCrashSlots: 8)
+        XCTAssertEqual(repeatSame.crashedSlots, 8)
+        XCTAssertNil(repeatSame.firstCrashSlots)
+        XCTAssertNil(repeatSame.retryAfterSeconds)
+        let farFuture = Date().addingTimeInterval(1_000_000)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.crashLadderBound(
+            crashedSlots: repeatSame.crashedSlots, firstCrashSlots: repeatSame.firstCrashSlots,
+            retryAfter: nil, now: farFuture
+        ), 8, "a ban never expires")
+        let repeatLower = ContinuousBatchingSelfCheck.crashRecord(at: 5, crashedSlots: nil, firstCrashSlots: 8)
+        XCTAssertEqual(repeatLower.crashedSlots, 5)
+        XCTAssertNil(repeatLower.firstCrashSlots)
+        // The lowest ban is kept.
+        XCTAssertEqual(ContinuousBatchingSelfCheck.crashRecord(at: 6, crashedSlots: 4, firstCrashSlots: 6).crashedSlots, 4)
+        // A crash wider than the first-crashed width (which passed its retry)
+        // is a new first crash and keeps any stored ban.
+        let wider = ContinuousBatchingSelfCheck.crashRecord(at: 12, crashedSlots: 14, firstCrashSlots: 8)
+        XCTAssertEqual(wider.crashedSlots, 14)
+        XCTAssertEqual(wider.firstCrashSlots, 12)
+        XCTAssertEqual(wider.retryAfterSeconds, ContinuousBatchingSelfCheck.crashRetryBackoffSeconds)
+    }
+
+    /// #2548 item 12: a record stored before the retry fields carries only
+    /// `crashed_slots`; it decodes with no pending first crash, so the width
+    /// stays banned.
+    func testOldRecordWithCrashedSlotsStaysBanned() throws {
+        let json = """
+        {
+          "key": {
+            "model_sha256": "m", "metallib_sha256": "x", "kernel_identifier": "k",
+            "hardware_class": "h", "os_build": "o", "runtime_build": "r", "decode_window": 16
+          },
+          "decision": {"slots": 3, "reason": "granted", "verified_slots": 3},
+          "serial_tps": 40,
+          "measurements": [],
+          "alone_outputs": [],
+          "no_gain_streak": 0,
+          "crashed_slots": 4
+        }
+        """
+        let record = try JSONDecoder().decode(ContinuousBatchingSelfCheckStore.Record.self, from: Data(json.utf8))
+        XCTAssertEqual(record.crashedSlots, 4)
+        XCTAssertNil(record.firstCrashSlots)
+        XCTAssertNil(record.crashRetryAfter)
+        XCTAssertEqual(record.crashLadderBound(now: Date().addingTimeInterval(1_000_000)), 4)
+        XCTAssertEqual(
+            ContinuousBatchingSelfCheck.ladderUpperBound(
+                maxRows: 16, ownerPinned: nil, crashedSlots: record.crashLadderBound(), queueLimit: 16
+            ),
+            3
+        )
+        // The new fields round-trip under their snake_case keys.
+        var updated = record
+        updated.firstCrashSlots = 8
+        updated.crashRetryAfter = "2026-12-01T00:00:00Z"
+        let encoded = try JSONEncoder().encode(updated)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(object["first_crash_slots"] as? Int, 8)
+        XCTAssertEqual(object["crash_retry_after"] as? String, "2026-12-01T00:00:00Z")
+        XCTAssertEqual(try JSONDecoder().decode(ContinuousBatchingSelfCheckStore.Record.self, from: encoded), updated)
+    }
+
     // MARK: - Throughput noise never switches a batching Mac off
 
     func testProvisionalEightWithNoisyNoGainKeepsEight() {
