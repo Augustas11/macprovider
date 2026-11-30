@@ -166,6 +166,7 @@ Pearl runtime `v1.8.209` was applied through the runtime-only updater on
 
 | Change | Status | Gate |
 |---|---|---|
+| #2548 item 4: `openai/gpt-oss-20b` `min_ram_gb` 24 to 20 in both `autotune-candidates.json` and the primary artifact in `autotune-artifacts-source.json` (`catalog-release.py` requires them equal), so 24 GB Macs are offered it (20 + the 4 GB safety margin). Measured peak 13.3 GiB at 1 row and 15.0 GiB at 4 rows (`docs/evidence/gptoss20b-cb-m5-32gb-2026-11-06/README.md`); no 24 GB Mac was reachable for a fit run, and the runtime memory guard and CB self-check still bound rows on the Mac. Qwen3.6-27B stays at 24. | pending | The next signed catalog release after v299, through `scripts/ops/catalog-activate.sh`. |
 | #1805 pins the OpenRouter-listed Qwen3.6 row behind operator-reviewed advisory market holds: `47,500` prompt, `11,875` cache-hit, and `665,000` completion credits per million tokens. Market evidence may hold the row but must not auto-lower the operator pin. | merged source policy `92d840c3` 2026-09-30; no signed catalog/rate-card rollout yet | **Hold until #1807 completes.** Do not sign or deploy this pricing rollout before the 8 GB / 16 GB fleet demand and catalog-migration issue has completed its acceptance criteria. |
 
 ## Rollout rule for #1805
