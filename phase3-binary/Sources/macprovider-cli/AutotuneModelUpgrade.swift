@@ -15,9 +15,9 @@ enum AutotuneModelUpgrade {
     static let idleWaitCeilingSeconds = 600
 
     /// §4.1 policy demotions. A demoted incumbent loses to an undemoted
-    /// selected row by policy, not by score.
+    /// selected row by policy, not by score. Only the 8 GB tier preference
+    /// remains; 16 GB+ Macs rank rows by score alone (#2548 item 10).
     static let policyDemotionReasons: Set<String> = [
-        "deprioritized_ram_class_onboarding_sku",
         "deprioritized_8gb_model_tier_preference",
     ]
 
