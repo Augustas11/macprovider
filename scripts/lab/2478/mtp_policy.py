@@ -6,6 +6,7 @@ scripts/lab/ablit-perf/job-qwen-mtp-cap.sh writes them.
       --qualified-slots N --prompts 1536,4096[,CAP] --outputs 128,512 --blocks B --seed S
       --commit C --fork F --hw H --os-build O --xcode X --swift W
       [--formal] [--exclusion none|single_token_identical_pair] [--shape plain_text]
+      [--temperature T --top-p P]  (sampled rows; written only when not greedy, #2530 item 2.5)
   mtp_policy.py fix OUT ERROR_TEXT
       Sets the one environment key the bench validator names (`<key> mismatch: frozen=..
       observed=..`) to the observed value; exit 1 when the error names no such key.
@@ -48,6 +49,8 @@ def write(a):
         "sustained_cell_id": f"s1-p{max(prompts)}-o{max(outputs)}", "memory_safety_margin_bytes": 8589934592,
         "thresholds": THRESHOLDS,
     }
+    if a.temperature != 0 or a.top_p != 1:
+        p.update({"temperature": a.temperature, "top_p": a.top_p})
     if a.formal:
         p.update({"schema": "macprovider.native-mtp-r015-policy.v1",
                   "gated_cells": [f"s{n}-p1536-o512" for n in sorted({2, qs})],
@@ -80,6 +83,8 @@ def main():
     w.add_argument("--formal", action="store_true")
     w.add_argument("--exclusion", default="none", choices=("none", "single_token_identical_pair"))
     w.add_argument("--shape", default="plain_text", choices=("plain_text", "tools_history_reasoning"))
+    w.add_argument("--temperature", type=float, default=0.0)
+    w.add_argument("--top-p", type=float, default=1.0)
     f = sub.add_parser("fix")
     f.add_argument("out")
     f.add_argument("error")
