@@ -188,6 +188,33 @@ struct ProviderDrainer {
 
     static let launchctlPath = "/bin/launchctl"
     static let launchdLabel = ProviderConflictDetector.launchdLabel
+    /// #2530: a failed `launchctl bootstrap` on restore is retried, waiting
+    /// 5 s doubling to 5 min, until at least 30 min of waiting have passed.
+    /// A field M1 stayed down 5 days after one `Bootstrap failed: 5` with no
+    /// retry; the same bootstrap worked when run by hand.
+    static let restoreRetryInitialSeconds: TimeInterval = 5
+    static let restoreRetryMaxSeconds: TimeInterval = 300
+    static let restoreRetryBudgetSeconds: TimeInterval = 1800
+
+    /// The waits between restore attempts: 5, 10, 20, ... capped at 300, until
+    /// their sum reaches the budget.
+    static func restoreRetryDelays(
+        initial: TimeInterval = restoreRetryInitialSeconds,
+        maximum: TimeInterval = restoreRetryMaxSeconds,
+        budget: TimeInterval = restoreRetryBudgetSeconds
+    ) -> [TimeInterval] {
+        guard initial > 0, maximum > 0 else { return [] }
+        var delays: [TimeInterval] = []
+        var next = initial
+        var total: TimeInterval = 0
+        while total < budget {
+            let delay = min(next, maximum)
+            delays.append(delay)
+            total += delay
+            next = delay * 2
+        }
+        return delays
+    }
 
     private let uid: uid_t
     private let plistURL: URL
@@ -198,6 +225,7 @@ struct ProviderDrainer {
     private let foregroundRestarter: ForegroundRestarter
     private let launchdRestoreGuardStarter: LaunchdRestoreGuardStarter
     private let warningWriter: (String) -> Void
+    private let restoreSleeper: (TimeInterval) -> Void
 
     init(
         uid: uid_t = getuid(),
@@ -209,7 +237,8 @@ struct ProviderDrainer {
         portIsOpen: @escaping PortProbe = MacProviderPortProbe.isOpen,
         foregroundRestarter: @escaping ForegroundRestarter = ProviderDrainer.defaultForegroundRestarter,
         launchdRestoreGuardStarter: @escaping LaunchdRestoreGuardStarter = ProviderLaunchdRestoreGuard.start,
-        warningWriter: @escaping (String) -> Void = ProviderDrainer.defaultWarningWriter
+        warningWriter: @escaping (String) -> Void = ProviderDrainer.defaultWarningWriter,
+        restoreSleeper: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
     ) {
         self.uid = uid
         self.plistURL = plistURL
@@ -220,6 +249,7 @@ struct ProviderDrainer {
         self.foregroundRestarter = foregroundRestarter
         self.launchdRestoreGuardStarter = launchdRestoreGuardStarter
         self.warningWriter = warningWriter
+        self.restoreSleeper = restoreSleeper
     }
 
     func drain(_ conflict: ProviderConflict, port: Int, graceSeconds: TimeInterval) throws -> ProviderDrainResult {
@@ -246,7 +276,7 @@ struct ProviderDrainer {
         case .none:
             return .skipped
         case .launchdManaged:
-            try launchctlRunner(Self.launchctlPath, ["bootstrap", launchdDomain, plistURL.path])
+            try bootstrapWithRetry()
             return .restored
         case .foreground(_, let argv):
             guard restartForeground else {
@@ -254,6 +284,31 @@ struct ProviderDrainer {
             }
             try foregroundRestarter(argv)
             return .restored
+        }
+    }
+
+    /// #2530: bootstraps the provider LaunchAgent, treating a service launchd
+    /// already has loaded as restored, and retries a failure on the bounded
+    /// backoff. Throws the last bootstrap error once the budget is spent.
+    private func bootstrapWithRetry() throws {
+        var delays = Self.restoreRetryDelays()[...]
+        var attempt = 1
+        while true {
+            do {
+                try launchctlRunner(Self.launchctlPath, ["bootstrap", launchdDomain, plistURL.path])
+                return
+            } catch {
+                // `bootstrap` also fails when the job is already loaded (a
+                // restore guard or the watchdog got there first).
+                if (try? launchctlRunner(Self.launchctlPath, ["print", launchdServiceTarget])) != nil {
+                    warningWriter("autotune: provider service already loaded after bootstrap attempt \(attempt) (\(error)); restored")
+                    return
+                }
+                guard let delay = delays.popFirst() else { throw error }
+                warningWriter("autotune: provider bootstrap attempt \(attempt) failed (\(error)); retrying in \(Int(delay))s")
+                restoreSleeper(delay)
+                attempt += 1
+            }
         }
     }
 

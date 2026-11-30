@@ -173,6 +173,87 @@ final class ProviderDrainerTests: XCTestCase {
         XCTAssertEqual(calls[0].1, ["bootstrap", "gui/502", plistURL.path])
     }
 
+    /// #2530: a field 8 GB M1 stayed down 5 days after one failed bootstrap
+    /// (`Bootstrap failed: 5: Input/output error`) on the restore after an
+    /// unattended upgrade probe. A failed bootstrap is retried on a bounded
+    /// backoff, and a service launchd already has loaded counts as restored.
+    func testLaunchdRestoreRetriesAFailedBootstrapWithBoundedBackoff() throws {
+        let plistURL = URL(fileURLWithPath: "/Users/provider/Library/LaunchAgents/live.malibu.provider.plist")
+        let ioError = NSError(domain: "macprovider.provider-drainer", code: 5)
+        var calls: [[String]] = []
+        var sleeps: [TimeInterval] = []
+        var failuresLeft = 3
+        let drainer = ProviderDrainer(
+            uid: 502,
+            plistURL: plistURL,
+            launchctlRunner: { _, arguments in
+                calls.append(arguments)
+                switch arguments.first {
+                case "bootstrap":
+                    if failuresLeft > 0 { failuresLeft -= 1; throw ioError }
+                case "print":
+                    throw NSError(domain: "macprovider.provider-drainer", code: 113)
+                default:
+                    break
+                }
+            },
+            warningWriter: { _ in },
+            restoreSleeper: { sleeps.append($0) }
+        )
+
+        XCTAssertEqual(try drainer.restore(.launchdManaged(pid: nil)), .restored)
+        XCTAssertEqual(sleeps, [5, 10, 20])
+        XCTAssertEqual(calls.filter { $0.first == "bootstrap" }.count, 4)
+        XCTAssertEqual(calls.last, ["bootstrap", "gui/502", plistURL.path])
+    }
+
+    func testLaunchdRestoreTreatsAnAlreadyLoadedServiceAsRestored() throws {
+        let plistURL = URL(fileURLWithPath: "/Users/provider/Library/LaunchAgents/live.malibu.provider.plist")
+        var calls: [[String]] = []
+        var sleeps: [TimeInterval] = []
+        let drainer = ProviderDrainer(
+            uid: 502,
+            plistURL: plistURL,
+            launchctlRunner: { _, arguments in
+                calls.append(arguments)
+                if arguments.first == "bootstrap" {
+                    throw NSError(domain: "macprovider.provider-drainer", code: 5)
+                }
+            },
+            warningWriter: { _ in },
+            restoreSleeper: { sleeps.append($0) }
+        )
+
+        XCTAssertEqual(try drainer.restore(.launchdManaged(pid: nil)), .restored)
+        XCTAssertEqual(calls, [["bootstrap", "gui/502", plistURL.path], ["print", "gui/502/live.malibu.provider"]])
+        XCTAssertEqual(sleeps, [])
+    }
+
+    func testLaunchdRestoreGivesUpAfterAtLeastThirtyMinutesOfRetries() throws {
+        let plistURL = URL(fileURLWithPath: "/Users/provider/Library/LaunchAgents/live.malibu.provider.plist")
+        var bootstraps = 0
+        var sleeps: [TimeInterval] = []
+        let drainer = ProviderDrainer(
+            uid: 502,
+            plistURL: plistURL,
+            launchctlRunner: { _, arguments in
+                if arguments.first == "bootstrap" { bootstraps += 1 }
+                throw NSError(domain: "macprovider.provider-drainer", code: 5)
+            },
+            warningWriter: { _ in },
+            restoreSleeper: { sleeps.append($0) }
+        )
+
+        XCTAssertThrowsError(try drainer.restore(.launchdManaged(pid: nil))) { error in
+            XCTAssertEqual((error as NSError).code, 5)
+        }
+        XCTAssertEqual(sleeps, ProviderDrainer.restoreRetryDelays())
+        XCTAssertEqual(sleeps, [5, 10, 20, 40, 80, 160, 300, 300, 300, 300, 300])
+        XCTAssertGreaterThanOrEqual(sleeps.reduce(0, +), 1800)
+        XCTAssertEqual(sleeps.max(), 300)
+        XCTAssertEqual(bootstraps, sleeps.count + 1)
+    }
+
     func testLaunchdCrashRestoreGuardStartsOnlyForLaunchdManagedConflict() throws {
         let plistURL = URL(fileURLWithPath: "/Users/provider/Library/LaunchAgents/live.malibu.provider.plist")
         var starts: [(String, String)] = []
