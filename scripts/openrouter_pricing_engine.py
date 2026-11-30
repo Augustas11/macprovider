@@ -37,9 +37,20 @@ MODELS_URL = "https://openrouter.ai/api/v1/models"
 ENDPOINTS_URL = "https://openrouter.ai/api/v1/models/{model_id}/endpoints"
 PRODUCTION_CATALOG_PATH = Path(__file__).resolve().parents[1] / "phase3-binary" / "catalog" / "autotune" / "autotune-candidates.json"
 RECOMMENDABLE_CATALOG_PATH = PRODUCTION_CATALOG_PATH
-SNAPSHOT_SCHEMA_VERSION = 6
+# Schema 7 (SPEC-023 v0.22.55): a mapped key outside the top-N demand cohort is
+# still priced from its endpoints. Its snapshot row carries this identity
+# resolution, demand rank null and token volume "0", and fetch_metadata names
+# every mapped key with no OpenRouter listing, so a snapshot that dropped a
+# mapped key cannot pass for a complete one. Schema 6 predates both and is no
+# longer accepted.
+SNAPSHOT_SCHEMA_VERSION = 7
+OUTSIDE_COHORT_RESOLUTION = "policy_mapped_outside_cohort"
+UNLISTED_MAPPED_MODELS_KEY = "mapped_models_not_listed"
 LEGACY_SNAPSHOT_SCHEMA_VERSION = 5
-PROPOSAL_SCHEMA_VERSION = 2
+# Proposal schema 3 adds the `held` bucket (current snapshots only); a schema-5
+# snapshot still yields the schema-2 proposal it was archived with.
+PROPOSAL_SCHEMA_VERSION = 3
+LEGACY_PROPOSAL_SCHEMA_VERSION = 2
 TOOL_VERSION = "openrouter-pricing-engine-v1"
 DEFAULT_POLICY_PATH = Path(__file__).with_name("openrouter_pricing_policy.json")
 CURRENT_POLICY_KEYS = frozenset({
@@ -66,6 +77,10 @@ LISTING_ENTRY_KEYS = frozenset({"provider_name", "endpoint_model_id", "prompt_us
 # keys cover the recommendable catalog exactly, disjointly.
 CLASS_PRICED_POLICY_KEY = "class_priced_models"
 CLASS_PRICED_ENTRY_KEYS = frozenset({"canonical_model_id", "catalog_key", "rate_class", "reason"})
+# A derived rate row (a variant or exact alias of a mapped model) is priced at
+# its base model's proposed rates, so a market move on the base carries to it.
+DERIVED_RATE_ROWS_POLICY_KEY = "derived_rate_rows"
+DERIVED_RATE_ROW_ENTRY_KEYS = frozenset({"model_id", "base_model_id", "reason"})
 # Mirror of catalog-release.py RATE_CLASSES (SPEC-023 §3.3.1 rule 1).
 RATE_CLASSES = frozenset({
     "class-3b", "class-8b", "class-20b-moe", "class-30b-moe",
@@ -80,7 +95,7 @@ DECIMAL_MAX_ADJUSTED = 12
 
 
 def is_current_policy_keys(keys: set[str] | frozenset[str]) -> bool:
-    return CURRENT_POLICY_KEYS <= keys <= CURRENT_POLICY_KEYS | {LISTING_POLICY_KEY, CLASS_PRICED_POLICY_KEY}
+    return CURRENT_POLICY_KEYS <= keys <= CURRENT_POLICY_KEYS | {LISTING_POLICY_KEY, CLASS_PRICED_POLICY_KEY, DERIVED_RATE_ROWS_POLICY_KEY}
 
 
 def listing_excluded_provider_names(policy: Mapping[str, Any]) -> list[str]:
@@ -88,7 +103,8 @@ def listing_excluded_provider_names(policy: Mapping[str, Any]) -> list[str]:
     if not isinstance(block, dict):
         return []
     return sorted(block["excluded_provider_names"])
-MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._~:-]+/[A-Za-z0-9._~:-]+$")
+# Neither segment may be "." or "..": the id is quoted into an endpoint URL path.
+MODEL_ID_RE = re.compile(r"^(?!\.{1,2}/)[A-Za-z0-9._~:-]+/(?!\.{1,2}$)[A-Za-z0-9._~:-]+$")
 # OpenRouter's explicit provider variants (for example `model:free`) are
 # valid snapshot identities even when policy leaves them unmapped/blocked.
 CANONICAL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._/:-]*$")
@@ -97,7 +113,7 @@ MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 RANKING_TOP_LEVEL_KEYS = frozenset({"data", "meta"})
 RANKING_ROW_KEYS = frozenset({"date", "model_permaslug", "total_tokens"})
 RANKING_META_KEYS = frozenset({"as_of", "end_date", "start_date", "version"})
-CATALOG_ROW_KEYS = frozenset({"alias_target", "architecture", "benchmarks", "canonical_slug", "context_length", "created", "default_parameters", "description", "expiration_date", "hugging_face_id", "id", "knowledge_cutoff", "links", "name", "per_request_limits", "pricing", "reasoning", "supported_parameters", "supported_voices", "top_provider"})
+CATALOG_ROW_KEYS = frozenset({"alias_target", "architecture", "benchmarks", "canonical_slug", "context_length", "created", "default_parameters", "description", "endpoints", "expiration_date", "hugging_face_id", "id", "knowledge_cutoff", "links", "name", "per_request_limits", "pricing", "reasoning", "supported_parameters", "supported_voices", "top_provider"})
 CATALOG_TOP_LEVEL_KEYS = frozenset({"data", "links", "total_count"})
 ENDPOINT_DATA_KEYS = frozenset({"architecture", "created", "description", "endpoints", "id", "name"})
 ENDPOINT_ROW_KEYS = frozenset({"completion_tokens_last_30d", "context_length", "latency_last_30m", "max_completion_tokens", "max_prompt_tokens", "model_id", "model_name", "name", "native_tools", "perf_last_30m_by_workload", "pricing", "provider_name", "quantization", "service_tier", "status", "supported_parameters", "supports_diarization", "supports_image_reference", "supports_implicit_caching", "supports_multiple_audio_references", "supports_tool_choice", "supports_voice_cloning", "tag", "throughput_last_30m", "uptime_last_1d", "uptime_last_30d", "uptime_last_30m", "uptime_last_5m"})
@@ -976,7 +992,7 @@ def validate_snapshot(snapshot: Mapping[str, Any]) -> None:
     if schema_version == SNAPSHOT_SCHEMA_VERSION:
         # Current snapshots record every :free row dropped from the requested
         # top-N so the observed shortfall is auditable, not merely trusted.
-        required_fetch_metadata = required_fetch_metadata | {"skipped_free_ranked_models"}
+        required_fetch_metadata = required_fetch_metadata | {"skipped_free_ranked_models", UNLISTED_MAPPED_MODELS_KEY}
     if not isinstance(fetch_metadata, dict) or set(fetch_metadata) != required_fetch_metadata:
         raise SchemaError("snapshot fetch_metadata has missing or unexpected fields")
     if schema_version == SNAPSHOT_SCHEMA_VERSION:
@@ -1024,8 +1040,26 @@ def validate_snapshot(snapshot: Mapping[str, Any]) -> None:
     end = parse_ranking_date(fetch_metadata["ranking_window_end_date"], "snapshot fetch_metadata.ranking_window_end_date")
     if start > end or (end - start).days + 1 != fetch_metadata["demand_window_days"]:
         raise SchemaError("snapshot fetch_metadata has invalid ranking window")
-    if fetch_metadata["observed_model_count"] != len(rows):
+    outside_cohort = [
+        isinstance(row, dict)
+        and isinstance(row.get("source_metadata"), dict)
+        and row["source_metadata"].get("identity_resolution") == OUTSIDE_COHORT_RESOLUTION
+        for row in rows
+    ]
+    if any(outside_cohort) and schema_version != SNAPSHOT_SCHEMA_VERSION:
+        raise SchemaError("only a current snapshot may carry outside-cohort rows")
+    if fetch_metadata["observed_model_count"] != len(rows) - sum(outside_cohort):
         raise SchemaError("snapshot fetch_metadata counts do not match rows")
+    if schema_version == SNAPSHOT_SCHEMA_VERSION:
+        unlisted = fetch_metadata[UNLISTED_MAPPED_MODELS_KEY]
+        if (
+            not isinstance(unlisted, list)
+            or not all(isinstance(model_id, str) and MODEL_ID_RE.fullmatch(model_id) for model_id in unlisted)
+            or unlisted != sorted(set(unlisted))
+        ):
+            raise SchemaError(f"snapshot fetch_metadata.{UNLISTED_MAPPED_MODELS_KEY} must be a sorted unique list of model ids")
+        if set(unlisted) & {row.get("source_model_id") for row in rows if isinstance(row, dict)}:
+            raise SchemaError(f"snapshot fetch_metadata.{UNLISTED_MAPPED_MODELS_KEY} overlaps the snapshot rows")
     seen: set[str] = set()
     seen_source_ids: set[str] = set()
     seen_ranking_slugs: set[str] = set()
@@ -1051,13 +1085,26 @@ def validate_snapshot(snapshot: Mapping[str, Any]) -> None:
         expected_demand_keys = {"source_model_id", "rank", "total_token_volume", "ranking_date", "ranking_model_permaslug"}
         if not isinstance(demand, dict) or set(demand) != expected_demand_keys:
             raise SchemaError(f"snapshot.rows[{index}] has invalid demand")
-        if demand["source_model_id"] != source_id or not isinstance(demand.get("rank"), int) or demand["rank"] < 1 or not isinstance(demand.get("total_token_volume"), str) or not demand["total_token_volume"].isdigit() or int(demand["total_token_volume"]) <= 0 or not isinstance(demand.get("ranking_model_permaslug"), str) or not MODEL_ID_RE.fullmatch(demand["ranking_model_permaslug"]):
+        if outside_cohort[index]:
+            # A mapped key priced outside the demand cohort: no rank, no volume,
+            # dated to the ranking window end, identity exactly its own id.
+            if (
+                demand["source_model_id"] != source_id
+                or demand.get("rank") is not None
+                or demand.get("total_token_volume") != "0"
+                or demand.get("ranking_date") != fetch_metadata["ranking_window_end_date"]
+                or demand.get("ranking_model_permaslug") != source_id
+                or row.get("mapping_status") not in {"exact", "alias"}
+            ):
+                raise SchemaError(f"snapshot.rows[{index}] has invalid outside-cohort demand")
+        elif demand["source_model_id"] != source_id or isinstance(demand.get("rank"), bool) or not isinstance(demand.get("rank"), int) or demand["rank"] < 1 or not isinstance(demand.get("total_token_volume"), str) or not demand["total_token_volume"].isdigit() or int(demand["total_token_volume"]) <= 0 or not isinstance(demand.get("ranking_model_permaslug"), str) or not MODEL_ID_RE.fullmatch(demand["ranking_model_permaslug"]):
             raise SchemaError(f"snapshot.rows[{index}] has invalid demand")
         parse_ranking_date(demand.get("ranking_date"), f"snapshot.rows[{index}].demand.ranking_date")
         if demand["ranking_model_permaslug"] in seen_ranking_slugs:
             raise SchemaError(f"snapshot has duplicate ranking model permaslug {demand['ranking_model_permaslug']!r}")
         seen_ranking_slugs.add(demand["ranking_model_permaslug"])
-        ranks.add(demand["rank"])
+        if not outside_cohort[index]:
+            ranks.add(demand["rank"])
         if pricing_status not in {"active_priced", "no_active_priced_endpoint", "no_provider_endpoints"}:
             raise SchemaError(f"snapshot.rows[{index}] has invalid pricing status")
         if pricing_status in {"no_active_priced_endpoint", "no_provider_endpoints"}:
@@ -1168,6 +1215,7 @@ def validate_snapshot(snapshot: Mapping[str, Any]) -> None:
             "catalog_paid_variant",
             "endpoint_alias_fallback",
             "endpoint_confirmed_catalog_candidate",
+            OUTSIDE_COHORT_RESOLUTION,
         }:
             raise SchemaError(f"snapshot.rows[{index}] has invalid identity resolution")
         confirmation = source_metadata["endpoint_set_confirmation"]
@@ -1182,7 +1230,7 @@ def validate_snapshot(snapshot: Mapping[str, Any]) -> None:
         if pricing_status == "active_priced":
             parse_decimal(pricing.get("input_per_mtok"), f"snapshot.rows[{index}].pricing.input_per_mtok")
             parse_decimal(pricing.get("completion_per_mtok"), f"snapshot.rows[{index}].pricing.completion_per_mtok")
-    if ranks != set(range(1, len(rows) + 1)):
+    if ranks != set(range(1, len(rows) - sum(outside_cohort) + 1)):
         raise SchemaError("snapshot ranks must be contiguous from 1 through row count")
     confirmation_count = sum(
         row["source_metadata"]["endpoint_set_confirmation"] != "not_required" for row in rows
@@ -1201,7 +1249,9 @@ def build_snapshot(
     top_n: int,
     demand_window_days: int | None = None,
     endpoint_confirmations: Mapping[str, str] | None = None,
+    outside_cohort_endpoints: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    outside_cohort_endpoints = dict(outside_cohort_endpoints or {})
     rankings = normalize_rankings(rankings_document, top_n)
     ranking_meta = rankings_metadata(rankings_document)
     observed_window_days = (parse_ranking_date(ranking_meta["end_date"], "rankings response: meta.end_date") - parse_ranking_date(ranking_meta["start_date"], "rankings response: meta.start_date")).days + 1
@@ -1214,7 +1264,7 @@ def build_snapshot(
     if set(endpoints_documents) != requested_endpoint_ids:
         raise SchemaError("endpoints response set does not exactly match selected ranking models")
     confirmations = dict(endpoint_confirmations or {})
-    if not set(confirmations).issubset(requested_endpoint_ids):
+    if not set(confirmations).issubset(requested_endpoint_ids | set(outside_cohort_endpoints)):
         raise SchemaError("endpoint confirmation set contains an unrequested model")
     if any(value not in {"confirmed_empty_second_fetch", "recovered_nonempty_on_confirmation"} for value in confirmations.values()):
         raise SchemaError("endpoint confirmation provenance is invalid")
@@ -1303,6 +1353,75 @@ def build_snapshot(
             }
         )
     normalized_rows.sort(key=lambda row: (row["demand"]["rank"], row["source_model_id"]))
+    cohort_row_count = len(normalized_rows)
+    # SPEC-023 §3.3.2 rule 3: ranking must not drop a mapped key. Every mapped
+    # source outside the cohort that the /models catalog lists is priced from
+    # its own endpoints with the same liquidity filter; one the catalog does not
+    # list (or a :free id) has no paid market and is held by compute at its
+    # current rate.
+    cohort_source_ids = {row["source_model_id"] for row in normalized_rows}
+    expected_outside = {
+        source_model_id
+        for source_model_id in policy_models
+        if source_model_id not in cohort_source_ids and source_model_id in catalog and not is_free_variant(source_model_id)
+    }
+    unlisted_mapped = sorted(
+        source_model_id
+        for source_model_id in policy_models
+        if source_model_id not in cohort_source_ids and source_model_id not in expected_outside
+    )
+    if set(outside_cohort_endpoints) != expected_outside:
+        raise SchemaError(
+            "outside-cohort endpoints set does not exactly match the mapped catalog models outside the demand cohort: "
+            f"missing {sorted(expected_outside - set(outside_cohort_endpoints))}, "
+            f"unexpected {sorted(set(outside_cohort_endpoints) - expected_outside)}"
+        )
+    for source_model_id in sorted(expected_outside):
+        endpoint_document = outside_cohort_endpoints[source_model_id]
+        endpoint_pricing = cheapest_endpoint_pricing(
+            endpoint_document,
+            source_model_id,
+            min_request_count_30m=min_request_count_30m,
+            min_distinct_providers=min_distinct_providers,
+            excluded_listing_providers=listing_excluded_provider_names(policy),
+        )
+        confirmation = confirmations.get(source_model_id, "not_required")
+        empty_provider_set = endpoint_set_is_empty(endpoint_document, source_model_id)
+        if empty_provider_set and confirmation != "confirmed_empty_second_fetch":
+            raise SchemaError(f"endpoints response for {source_model_id}: empty provider set was not confirmed")
+        if not empty_provider_set and confirmation == "confirmed_empty_second_fetch":
+            raise SchemaError(f"endpoints response for {source_model_id}: confirmation provenance contradicts provider set")
+        metadata = policy_models[source_model_id]
+        catalog_row = catalog[source_model_id]
+        normalized_rows.append(
+            {
+                "source_model_id": source_model_id,
+                "canonical_model_id": metadata["canonical_model_id"],
+                "mapping_status": "exact" if metadata["canonical_model_id"] == source_model_id else "alias",
+                "demand": {
+                    "source_model_id": source_model_id,
+                    "rank": None,
+                    "total_token_volume": "0",
+                    "ranking_date": ranking_meta["end_date"],
+                    "ranking_model_permaslug": source_model_id,
+                },
+                "pricing": endpoint_pricing,
+                "pricing_status": (
+                    "no_provider_endpoints"
+                    if empty_provider_set
+                    else "active_priced"
+                    if endpoint_pricing
+                    else "no_active_priced_endpoint"
+                ),
+                "source_metadata": {
+                    "ranking_model_permaslug": source_model_id,
+                    "catalog_canonical_slug": catalog_row["canonical_slug"],
+                    "catalog_name": catalog_row.get("name"),
+                    "identity_resolution": OUTSIDE_COHORT_RESOLUTION,
+                    "endpoint_set_confirmation": confirmation,
+                },
+            }
+        )
     snapshot: dict[str, Any] = {
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "snapshot_type": "openrouter-pricing",
@@ -1313,14 +1432,15 @@ def build_snapshot(
             "observed_schema_version_or_fingerprint": SCHEMA_CONTRACT_FINGERPRINT,
             "generator_version": TOOL_VERSION,
             "fetch_metadata": {
-                "successful_source_count": 2 + len(endpoints_documents) + len(confirmations),
-                "observed_model_count": len(normalized_rows),
+                "successful_source_count": 2 + len(endpoints_documents) + len(outside_cohort_endpoints) + len(confirmations),
+                "observed_model_count": cohort_row_count,
                 "requested_top_n": top_n,
                 "demand_window_days": resolved_window_days,
                 "ranking_window_start_date": ranking_meta["start_date"],
                 "ranking_window_end_date": ranking_meta["end_date"],
                 "demand_metric": "aggregated_daily_total_tokens",
                 "skipped_free_ranked_models": skipped_free_ranked_models,
+                UNLISTED_MAPPED_MODELS_KEY: unlisted_mapped,
             },
         },
         "rows": normalized_rows,
@@ -1440,6 +1560,41 @@ def class_priced_index(policy: Mapping[str, Any]) -> dict[str, Mapping[str, Any]
     return result
 
 
+def derived_rate_row_index(policy: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """Validate `derived_rate_rows` and index it by rate-card row.
+
+    A derived row is a variant or exact alias of a mapped model that has no
+    market of its own; it is priced at its base model's proposed rates."""
+    entries = policy.get(DERIVED_RATE_ROWS_POLICY_KEY, [])
+    if not isinstance(entries, list):
+        raise SchemaError("policy.derived_rate_rows must be a list")
+    mapped = {model["canonical_model_id"] for model in policy_model_index(policy).values()}
+    class_priced = class_priced_index(policy)
+    class_keys = set(class_priced) | {entry["canonical_model_id"] for entry in class_priced.values()}
+    result: dict[str, Mapping[str, Any]] = {}
+    for index, entry in enumerate(entries):
+        label = f"policy.derived_rate_rows[{index}]"
+        if not isinstance(entry, dict) or set(entry) != DERIVED_RATE_ROW_ENTRY_KEYS:
+            raise SchemaError(f"{label} must have exactly {sorted(DERIVED_RATE_ROW_ENTRY_KEYS)}")
+        model_id = entry["model_id"]
+        base_id = entry["base_model_id"]
+        for field, value in (("model_id", model_id), ("base_model_id", base_id)):
+            if not isinstance(value, str) or not CANONICAL_ID_RE.fullmatch(value) or value == "default":
+                raise SchemaError(f"{label}.{field} is invalid")
+        if base_id not in mapped:
+            raise SchemaError(f"{label}.base_model_id must be a mapped model's canonical_model_id")
+        # A mapped id prices the rate-card row it normalizes to, so a derived
+        # row may not name that row either.
+        if model_id in mapped or model_id in class_keys or model_id in {normalize_model_key(key) for key in mapped}:
+            raise SchemaError(f"{label} is also mapped or class-priced; a row is market-pegged, class-priced or derived, not two")
+        if model_id in result:
+            raise SchemaError(f"{label} duplicates a derived rate row")
+        if not isinstance(entry["reason"], str) or not entry["reason"].strip():
+            raise SchemaError(f"{label}.reason must be non-empty")
+        result[model_id] = entry
+    return result
+
+
 def validate_policy(policy: Mapping[str, Any]) -> None:
     if set(policy) != LEGACY_POLICY_KEYS and not is_current_policy_keys(set(policy)):
         raise SchemaError("policy has missing or unexpected fields")
@@ -1488,6 +1643,7 @@ def validate_policy(policy: Mapping[str, Any]) -> None:
         raise SchemaError("policy min_distinct_providers must be an integer of at least 1")
     models = policy_model_index(policy)
     class_priced_index(policy)
+    derived_rate_row_index(policy)
     listing = policy.get(LISTING_POLICY_KEY)
     if listing is not None:
         if not isinstance(listing, dict) or set(listing) != LISTING_POLICY_KEYS:
@@ -1707,6 +1863,20 @@ def eligibility(model: Mapping[str, Any], row: Mapping[str, Any], policy: Mappin
     return not reasons, reasons, completion
 
 
+class IlliquidMarketError(SchemaError):
+    """A mapped key has no liquid paid market (SPEC-023 §3.3.2 rule 4). Compute
+    holds the key at its current rate; every other key is still priced. Only
+    this type is held: any other SchemaError still fails closed."""
+
+
+# SPEC-023 §3.3.2 rule 4 (v0.22.57): a key outside the demand cohort has a
+# thin market, and with two providers the lower median is the cheaper quote, so
+# one provider would set the price. It is repriced only on at least this many
+# distinct liquid providers; below it the key is held. Cohort keys keep the
+# policy quorum.
+OUTSIDE_COHORT_MIN_DISTINCT_PROVIDERS = 3
+
+
 def market_peg_eligibility(model: Mapping[str, Any], row: Mapping[str, Any]) -> tuple[bool, list[str], Decimal]:
     """v0.12 market-peg pricing treats policy mappings as prior intake output."""
     static_reasons = static_policy_block_reasons(model)
@@ -1716,13 +1886,27 @@ def market_peg_eligibility(model: Mapping[str, Any], row: Mapping[str, Any]) -> 
             + "; ".join(static_reasons)
         )
     pricing = row.get("pricing")
-    if row.get("pricing_status") == "no_provider_endpoints":
-        raise SchemaError("OpenRouter reports no provider endpoints after bounded confirmation")
-    if row.get("pricing_status") != "active_priced" or not isinstance(pricing, dict):
-        raise SchemaError("no active priced OpenRouter endpoint is available")
+    status = row.get("pricing_status")
+    if status == "no_provider_endpoints":
+        raise IlliquidMarketError("OpenRouter reports no provider endpoints after bounded confirmation")
+    if status == "no_active_priced_endpoint" and pricing is None:
+        raise IlliquidMarketError("no active priced OpenRouter endpoint is available")
+    if status != "active_priced" or not isinstance(pricing, dict):
+        raise SchemaError(f"snapshot row has inconsistent pricing_status {status!r} and pricing")
     completion = parse_decimal(pricing.get("completion_per_mtok"), "snapshot completion price")
     if completion == 0:
-        raise SchemaError("cheapest active completion endpoint is free; no paid-market undercut can be computed")
+        raise IlliquidMarketError("cheapest active completion endpoint is free; no paid-market undercut can be computed")
+    if row.get("source_metadata", {}).get("identity_resolution") == OUTSIDE_COHORT_RESOLUTION:
+        liquidity = pricing.get("liquidity_filter")
+        endpoints = liquidity.get("eligible_endpoint_liquidity") if isinstance(liquidity, Mapping) else None
+        if not isinstance(endpoints, list) or not all(isinstance(entry, Mapping) for entry in endpoints):
+            raise SchemaError("outside-cohort snapshot row has no liquidity_filter.eligible_endpoint_liquidity")
+        providers = {entry.get("provider_name") for entry in endpoints}
+        if len(providers) < OUTSIDE_COHORT_MIN_DISTINCT_PROVIDERS:
+            raise IlliquidMarketError(
+                f"outside the demand cohort with {len(providers)} distinct liquid providers; "
+                f"at least {OUTSIDE_COHORT_MIN_DISTINCT_PROVIDERS} are required to reprice it"
+            )
     return True, [], completion
 
 
@@ -1741,6 +1925,24 @@ def validate_market_peg_snapshot_requirements(snapshot: Mapping[str, Any], polic
         raise SchemaError("snapshot does not contain the policy-required top-demand coverage")
     if snapshot.get("schema_version") == LEGACY_SNAPSHOT_SCHEMA_VERSION:
         return
+    # Rule 3 completeness against THIS policy: every mapped source is a snapshot
+    # row or a recorded unlisted model, every outside-cohort row and every
+    # unlisted id is a mapped source, so a snapshot cannot drop a mapped key or
+    # relabel a ranked model as outside the cohort.
+    mapped_sources = set(policy_model_index(policy))
+    unlisted = set(coverage[UNLISTED_MAPPED_MODELS_KEY])
+    row_sources = {row["source_model_id"] for row in snapshot["rows"]}
+    outside_sources = {
+        row["source_model_id"] for row in snapshot["rows"]
+        if row["source_metadata"]["identity_resolution"] == OUTSIDE_COHORT_RESOLUTION
+    }
+    if not unlisted <= mapped_sources:
+        raise SchemaError(f"snapshot {UNLISTED_MAPPED_MODELS_KEY} names models the policy does not map: {sorted(unlisted - mapped_sources)}")
+    if not outside_sources <= mapped_sources:
+        raise SchemaError(f"snapshot outside-cohort rows are not policy-mapped: {sorted(outside_sources - mapped_sources)}")
+    missing = mapped_sources - row_sources - unlisted
+    if missing:
+        raise SchemaError(f"snapshot does not cover policy-mapped models (neither a row nor recorded as unlisted): {sorted(missing)}")
     # Coverage on the requested cohort is only trustworthy because the snapshot
     # is proven complete (validate_snapshot enforces observed + skipped == requested).
     # Assert it explicitly here too: the OBSERVED cohort plus the recorded free
@@ -1949,6 +2151,8 @@ def build_proposal(
     buckets = ("added", "changed", "dropped", "blocked", "unchanged")
     if legacy_snapshot:
         buckets = (*buckets[:3], "retained", *buckets[3:])
+    else:
+        buckets = (*buckets, "held")
     result: dict[str, list[dict[str, Any]]] = {key: [] for key in buckets}
     assessed_current_ids: set[str] = set()
     # Class-priced rows are priced by their rate class, not by this proposal:
@@ -2003,66 +2207,106 @@ def build_proposal(
                 }
             )
 
+    def current_row_key(model_id: str) -> str | None:
+        # Schema-5 replays keep exact lookup; current proposals resolve the row
+        # the same way billing does (exact key, then NormalizeModelKey).
+        return rate_row_key(rate_rows, model_id, allow_normalized=not legacy_snapshot)
+
+    def hold(base: dict[str, Any], current_key: str, reasons: list[str]) -> None:
+        # SPEC-023 §3.3.2 rule 1: a held key is carried at its exact current
+        # rate, as an explicit proposed rate, so named ingest can verify it.
+        current = current_rates(rate_rows, current_key)
+        base.update({
+            "action": "held",
+            "reasons": reasons,
+            "current_completion_rate": current,
+            "proposed_rates": {
+                "prompt_rate_per_mtok": current["rate_card_prompt_rate_per_mtok"],
+                "prompt_cache_hit_rate_per_mtok": current["rate_card_prompt_cache_hit_rate_per_mtok"],
+                "completion_rate_per_mtok": current["rate_card_completion_rate_per_mtok"],
+                "formula_reasons": [f"held at the current rate of rate-card row {current_key}"],
+            },
+        })
+        result["held"].append(base)
+
     for source_model_id, model in sorted(policy_models.items()):
         canonical_id = model["canonical_model_id"]
-        if canonical_id in rate_rows:
-            assessed_current_ids.add(canonical_id)
+        current_key = current_row_key(canonical_id)
+        if current_key is not None:
+            assessed_current_ids.add(current_key)
         row = rows_by_source.get(source_model_id)
         if row is None:
+            # Legacy (schema 5) wording is kept so archived proposals replay exactly.
             absent_reason = (
                 "absent from the documented daily top-50 demand cohort; no demand signal to reprice, "
                 "and absence is not evidence to delist a served model"
+                if legacy_snapshot
+                else "not listed in the OpenRouter models catalog (recorded in the snapshot as "
+                f"{UNLISTED_MAPPED_MODELS_KEY}); no market to reprice, and absence is not evidence "
+                "to delist a served model"
             )
-            if legacy_snapshot:
-                static_blockers = static_policy_block_reasons(model)
-                if canonical_id in rate_rows and canonical_id != "default" and not static_blockers:
-                    result["retained"].append(
-                        {
-                            "model_id": canonical_id,
-                            "source_model_id": source_model_id,
-                            "action": "retained",
-                            "current_completion_rate": current_rates(rate_rows, canonical_id, legacy=legacy_snapshot),
-                            "eligibility": {"eligible": False, "reasons": [absent_reason]},
-                            "market": market_unavailable(),
-                            "policy_evidence": policy_evidence(model),
-                            "reasons": [absent_reason],
-                        }
-                    )
-                elif canonical_id in rate_rows and canonical_id != "default":
-                    blocked_reasons = static_blockers + [absent_reason]
-                    result["blocked"].append(
-                        {
-                            "model_id": canonical_id,
-                            "source_model_id": source_model_id,
-                            "action": "blocked",
-                            "current_completion_rate": current_rates(rate_rows, canonical_id, legacy=legacy_snapshot),
-                            "eligibility": {"eligible": False, "reasons": blocked_reasons},
-                            "market": market_unavailable(),
-                            "policy_evidence": policy_evidence(model),
-                            "reasons": blocked_reasons,
-                        }
-                    )
-                else:
-                    result["blocked"].append(
-                        {
-                            "model_id": canonical_id,
-                            "source_model_id": source_model_id,
-                            "action": "blocked",
-                            "market": market_unavailable(),
-                            "eligibility": {"eligible": False, "reasons": [absent_reason]},
-                            "policy_evidence": policy_evidence(model),
-                            "reasons": [absent_reason],
-                        }
-                    )
-                continue
-            raise SchemaError(
-                "mapped recommendable model is absent from the documented daily top-50 demand cohort; "
-                "market-pegged compute emits no proposals"
-            )
+            static_blockers = static_policy_block_reasons(model)
+            if legacy_snapshot and canonical_id in rate_rows and canonical_id != "default" and not static_blockers:
+                result["retained"].append(
+                    {
+                        "model_id": canonical_id,
+                        "source_model_id": source_model_id,
+                        "action": "retained",
+                        "current_completion_rate": current_rates(rate_rows, canonical_id, legacy=True),
+                        "eligibility": {"eligible": False, "reasons": [absent_reason]},
+                        "market": market_unavailable(),
+                        "policy_evidence": policy_evidence(model),
+                        "reasons": [absent_reason],
+                    }
+                )
+            elif not legacy_snapshot and current_key is not None and not static_blockers:
+                hold(
+                    {
+                        "model_id": canonical_id,
+                        "source_model_id": source_model_id,
+                        "eligibility": {"eligible": False, "reasons": [absent_reason]},
+                        "market": market_unavailable(),
+                        "policy_evidence": policy_evidence(model),
+                    },
+                    current_key,
+                    [absent_reason],
+                )
+            elif current_key is not None:
+                blocked_reasons = static_blockers + [absent_reason]
+                result["blocked"].append(
+                    {
+                        "model_id": canonical_id,
+                        "source_model_id": source_model_id,
+                        "action": "blocked",
+                        "current_completion_rate": current_rates(rate_rows, current_key, legacy=legacy_snapshot),
+                        "eligibility": {"eligible": False, "reasons": blocked_reasons},
+                        "market": market_unavailable(),
+                        "policy_evidence": policy_evidence(model),
+                        "reasons": blocked_reasons,
+                    }
+                )
+            else:
+                result["blocked"].append(
+                    {
+                        "model_id": canonical_id,
+                        "source_model_id": source_model_id,
+                        "action": "blocked",
+                        "market": market_unavailable(),
+                        "eligibility": {"eligible": False, "reasons": [absent_reason]},
+                        "policy_evidence": policy_evidence(model),
+                        "reasons": [absent_reason],
+                    }
+                )
+            continue
+        illiquid = False
         if legacy_snapshot:
             allowed, reasons, market_completion = eligibility(model, row, policy)
         else:
-            allowed, reasons, market_completion = market_peg_eligibility(model, row)
+            try:
+                allowed, reasons, market_completion = market_peg_eligibility(model, row)
+            except IlliquidMarketError as error:
+                illiquid = True
+                allowed, reasons, market_completion = False, [str(error)], Decimal(0)
         base = {
             "model_id": canonical_id,
             "source_model_id": source_model_id,
@@ -2070,6 +2314,9 @@ def build_proposal(
             "eligibility": {"eligible": allowed, "reasons": reasons},
             "policy_evidence": policy_evidence(model),
         }
+        if illiquid and current_key is not None:
+            hold(base, current_key, reasons)
+            continue
         if not allowed:
             block_reasons = {
                 "MLX/GGUF serving path is not verified",
@@ -2078,10 +2325,6 @@ def build_proposal(
                 "OpenRouter reports no provider endpoints after bounded confirmation",
                 "cheapest active completion endpoint is free; no paid-market undercut can be computed",
             }
-            if not legacy_snapshot and any(reason in block_reasons for reason in reasons):
-                illiquid_reasons = block_reasons - {"MLX/GGUF serving path is not verified", "commercial license is not verified as permitted"}
-                if any(reason in illiquid_reasons for reason in reasons):
-                    raise SchemaError("; ".join(reasons))
             action = (
                 "blocked"
                 if any(reason in block_reasons for reason in reasons)
@@ -2090,8 +2333,8 @@ def build_proposal(
                 else "blocked"
             )
             base.update({"action": action, "reasons": reasons})
-            if canonical_id in rate_rows:
-                base["current_completion_rate"] = current_rates(rate_rows, canonical_id, legacy=legacy_snapshot)
+            if current_key is not None:
+                base["current_completion_rate"] = current_rates(rate_rows, current_key, legacy=legacy_snapshot)
             result[base["action"]].append(base)
             continue
         try:
@@ -2109,12 +2352,13 @@ def build_proposal(
                     enforce_coding_floor=False,
                 )
         except ListingHold as error:
-            # Row-scoped: this listed row is not priced, every other row is.
-            base.update({"action": "blocked", "reasons": [str(error)]})
-            held_current = current_rates(rate_rows, canonical_id, legacy=legacy_snapshot)
-            if held_current is not None:
-                base["current_completion_rate"] = held_current
-            result["blocked"].append(base)
+            # Row-scoped: this listed row is held at its current rate for
+            # operator review of its pin; every other row is priced.
+            if current_key is not None:
+                hold(base, current_key, [str(error)])
+            else:
+                base.update({"action": "blocked", "reasons": [str(error)]})
+                result["blocked"].append(base)
             continue
         except SchemaError as error:
             if not legacy_snapshot:
@@ -2168,6 +2412,44 @@ def build_proposal(
             base["action"] = "changed"
             result["changed"].append(base)
 
+    # A derived row follows its base: it is proposed at the base's proposed (or
+    # held) rates and compared with its own current row. A base with no proposed
+    # rate blocks the derived row too.
+    if not legacy_snapshot:
+        proposed_by_model = {
+            entry["model_id"]: entry["proposed_rates"]
+            for bucket in ("added", "changed", "unchanged", "held")
+            for entry in result[bucket]
+        }
+        for model_id, entry in sorted(derived_rate_row_index(policy).items()):
+            if model_id not in rate_rows:
+                raise SchemaError(f"derived rate row {model_id!r} has no exact rate-card row")
+            assessed_current_ids.add(model_id)
+            current = current_rates(rate_rows, model_id)
+            derived = {
+                "model_id": model_id,
+                "derived_from": entry["base_model_id"],
+                "current_completion_rate": current,
+                "market": market_unavailable(),
+                "policy_evidence": policy_evidence(None),
+            }
+            base_rates = proposed_by_model.get(entry["base_model_id"])
+            if base_rates is None:
+                reason = f"derived from {entry['base_model_id']!r}, which has no proposed rate"
+                derived.update({"action": "blocked", "eligibility": {"eligible": False, "reasons": [reason]}, "reasons": [reason]})
+                result["blocked"].append(derived)
+                continue
+            proposed = {
+                field: base_rates[field]
+                for field in ("prompt_rate_per_mtok", "prompt_cache_hit_rate_per_mtok", "completion_rate_per_mtok")
+            }
+            proposed["formula_reasons"] = [f"derived rate row: the proposed rates of {entry['base_model_id']}"]
+            derived["proposed_rates"] = proposed
+            derived["eligibility"] = {"eligible": True, "reasons": []}
+            same = all(current[f"rate_card_{field}"] == proposed[field] for field in ("prompt_rate_per_mtok", "prompt_cache_hit_rate_per_mtok", "completion_rate_per_mtok"))
+            derived["action"] = "unchanged" if same else "changed"
+            result[derived["action"]].append(derived)
+
     for model_id in sorted(rate_rows):
         if model_id == "default" or model_id in assessed_current_ids:
             continue
@@ -2186,7 +2468,7 @@ def build_proposal(
     summary = {"eligible": len(result["added"]) + len(result["changed"]) + len(result["unchanged"])}
     summary.update({key: len(result[key]) for key in result})
     return {
-        "schema_version": PROPOSAL_SCHEMA_VERSION,
+        "schema_version": LEGACY_PROPOSAL_SCHEMA_VERSION if legacy_snapshot else PROPOSAL_SCHEMA_VERSION,
         "proposal_type": "openrouter-rate-card-proposal",
         "generated_at": rfc3339(now),
         "snapshot_digest": snapshot["content_digest"],
@@ -2206,6 +2488,7 @@ def build_demand_proposal(
     catalog_path: Path | None = None,
     recommendable_catalog: Mapping[str, Any] | None = None,
     now: datetime | None = None,
+    current_demand: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     validate_snapshot(snapshot)
     validate_policy(policy)
@@ -2221,26 +2504,28 @@ def build_demand_proposal(
     recommendable_keys = {key for key, row in catalog["rows"].items() if row.get("runtime_status") == "recommendable"}
     expected_target_keys = set(models_by_canonical)
     class_priced_keys = set(class_priced_index(policy))
-    if expected_target_keys | class_priced_keys != recommendable_keys:
-        raise SchemaError("policy mappings must exactly cover the recommendable candidate catalog (mapped market keys plus class_priced_models)")
+    derived_keys = set(derived_rate_row_index(policy))
+    if expected_target_keys | class_priced_keys | (derived_keys & recommendable_keys) != recommendable_keys:
+        raise SchemaError("policy mappings must exactly cover the recommendable candidate catalog (mapped market keys plus class_priced_models and derived_rate_rows)")
     if not isinstance(min_provider_targets, dict) or any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in min_provider_targets.values()):
         raise SchemaError("minimum provider targets must exactly cover mapped canonical model IDs with non-negative integers")
-    # A class-priced key keeps its operator-set demand row; it gets no proposal.
-    min_provider_targets = {key: value for key, value in min_provider_targets.items() if key not in class_priced_keys}
+    # A class-priced or derived key keeps its operator-set demand row; it gets no proposal.
+    min_provider_targets = {key: value for key, value in min_provider_targets.items() if key not in class_priced_keys | derived_keys}
     if set(min_provider_targets) != expected_target_keys:
         raise SchemaError("minimum provider targets must exactly cover mapped canonical model IDs with non-negative integers")
     models_by_source = {model["source_model_id"]: model for model in policy["models"]}
     rows_by_source = {row["source_model_id"]: row for row in snapshot["rows"]}
-    if snapshot.get("schema_version") != LEGACY_SNAPSHOT_SCHEMA_VERSION:
+    legacy_snapshot = snapshot.get("schema_version") == LEGACY_SNAPSHOT_SCHEMA_VERSION
+    if not legacy_snapshot:
         validate_market_peg_snapshot_requirements(snapshot, policy, now=utc_now() if now is None else now)
-        missing_sources = sorted(source_id for source_id in models_by_source if source_id not in rows_by_source)
-        if missing_sources:
-            raise SchemaError(
-                "mapped recommendable model is absent from the documented daily top-50 demand cohort; "
-                "market-pegged compute emits no proposals"
-            )
+        # A row with no liquid market is held by build_proposal; any other
+        # eligibility failure still fails closed.
         for source_id, model in sorted(models_by_source.items()):
-            market_peg_eligibility(model, rows_by_source[source_id])
+            if source_id in rows_by_source:
+                try:
+                    market_peg_eligibility(model, rows_by_source[source_id])
+                except IlliquidMarketError:
+                    pass
     tokens = {
         model["canonical_model_id"]: int(rows_by_source[source_id]["demand"]["total_token_volume"])
         for source_id, model in models_by_source.items()
@@ -2248,6 +2533,7 @@ def build_demand_proposal(
     }
     tokens.update({canonical_id: 0 for canonical_id in expected_target_keys if canonical_id not in tokens})
     max_tokens = max(tokens.values(), default=0)
+    current_rows = current_demand.get("rows") if isinstance(current_demand, Mapping) else None
     rows: dict[str, dict[str, Any]] = {}
     for canonical_id in sorted(tokens):
         model = models_by_canonical[canonical_id]
@@ -2261,6 +2547,33 @@ def build_demand_proposal(
             "or_completion_tokens_30d": int(demand["total_token_volume"]),
             "or_requests_30d": 0,
         }
+    if not legacy_snapshot:
+        # SPEC-023 §3.3.2 rule 1 (v0.22.57): a recommendable key with no demand
+        # signal (outside the ranked cohort, unlisted, or a derived row) is held
+        # on the cohort's scale: min(current weight, the weight of the
+        # lowest-ranked cohort key), with rank null. It never outranks a key
+        # with measured demand.
+        held_keys = [key for key, entry in rows.items() if entry["rank"] is None]
+        held_keys += sorted(derived_keys & recommendable_keys)
+        if held_keys and not isinstance(current_rows, Mapping):
+            raise SchemaError(f"{held_keys[0]!r} has no demand signal and no current demand-rank rows were given to hold it")
+        ceiling = demand_hold_ceiling(rows) if held_keys else 0
+        for canonical_id in held_keys:
+            held = current_rows.get(canonical_id)
+            if not isinstance(held, Mapping) or isinstance(held.get("demand_weight"), bool) or not isinstance(held.get("demand_weight"), (int, float)):
+                raise SchemaError(f"current demand-rank has no demand_weight to hold for {canonical_id!r}")
+            if canonical_id not in rows:
+                target = held.get("min_provider_target")
+                if isinstance(target, bool) or not isinstance(target, int) or target < 0:
+                    raise SchemaError(f"current demand-rank has no min_provider_target for derived row {canonical_id!r}")
+                rows[canonical_id] = {
+                    "demand_weight": 0, "rank": None, "recommendable": True,
+                    "min_provider_target": target, "or_completion_tokens_30d": 0, "or_requests_30d": 0,
+                }
+            rows[canonical_id]["demand_weight"] = min(held["demand_weight"], ceiling)
+            rows[canonical_id]["rank"] = None
+        rows = dict(sorted(rows.items()))
+    require_unique_demand_ranks(rows, "demand-rank proposal")
     return {
         "schema_version": 1,
         "proposal_type": "openrouter-demand-rank-proposal",
@@ -2273,6 +2586,36 @@ def build_demand_proposal(
         "diversification_band": 0.85,
         "rows": rows,
     }
+
+def demand_hold_ceiling(rows: Mapping[str, Mapping[str, Any]]) -> float:
+    """The weight of the lowest-ranked (largest rank number) cohort key."""
+    ranked = [entry for entry in rows.values() if entry.get("rank") is not None]
+    if not ranked:
+        raise SchemaError("no mapped key has a demand rank; there is no cohort scale to hold the other keys on")
+    return max(ranked, key=lambda entry: entry["rank"])["demand_weight"]
+
+
+def require_unique_demand_ranks(rows: Mapping[str, Mapping[str, Any]], label: str) -> None:
+    seen: dict[int, str] = {}
+    for key, entry in sorted(rows.items()):
+        rank = entry.get("rank")
+        if rank is None:
+            continue
+        if rank in seen:
+            raise SchemaError(f"{label}: rank {rank} is shared by {seen[rank]!r} and {key!r}")
+        seen[rank] = key
+
+
+def snapshot_demand_rank(snapshot: Mapping[str, Any], policy: Mapping[str, Any], canonical_id: str) -> int | None:
+    """The cohort demand rank of a mapped key in a snapshot, or None when it has no demand signal."""
+    for model in policy.get("models", []):
+        if model.get("canonical_model_id") == canonical_id:
+            for row in snapshot.get("rows", []):
+                if row.get("source_model_id") == model["source_model_id"]:
+                    return row["demand"]["rank"]
+            return None
+    return None
+
 
 def normalize_min_provider_targets(document: Mapping[str, Any]) -> dict[str, int]:
     if "rows" in document:
@@ -2468,29 +2811,50 @@ def fetch_live_snapshot(
             f"{entry['ranking_model_permaslug']!r} ({entry['reason']})",
             file=sys.stderr,
         )
-    endpoints: dict[str, Mapping[str, Any]] = {}
     endpoint_confirmations: dict[str, str] = {}
-    for demand in ranking_rows:
-        model_id = demand["source_model_id"]
+
+    def fetch_endpoints(model_id: str) -> Mapping[str, Any]:
         # The documented endpoint is /models/{provider}/{model}/endpoints; the
         # one validated provider/model slash must remain a path separator.
         url = ENDPOINTS_URL.format(model_id=quote(model_id, safe="/"))
         first_document = fetch_json(client, url, f"endpoints {model_id}", retries=retries, timeout_seconds=timeout_seconds, sleeper=sleeper, deadline=deadline, clock=clock)
-        if endpoint_set_is_empty(first_document, model_id):
-            first_response_id = endpoint_response_model_id(first_document, model_id)
-            confirmation_document = fetch_json(client, url, f"endpoints {model_id} empty-set confirmation", retries=retries, timeout_seconds=timeout_seconds, sleeper=sleeper, deadline=deadline, clock=clock)
-            confirmation_response_id = endpoint_response_model_id(confirmation_document, model_id)
-            if confirmation_response_id != first_response_id:
-                raise SchemaError(f"endpoints response for {model_id}: empty-set confirmation id mismatch")
-            if endpoint_set_is_empty(confirmation_document, model_id):
-                endpoint_confirmations[model_id] = "confirmed_empty_second_fetch"
-            else:
-                endpoint_confirmations[model_id] = "recovered_nonempty_on_confirmation"
-            endpoints[model_id] = confirmation_document
+        if not endpoint_set_is_empty(first_document, model_id):
+            return first_document
+        first_response_id = endpoint_response_model_id(first_document, model_id)
+        confirmation_document = fetch_json(client, url, f"endpoints {model_id} empty-set confirmation", retries=retries, timeout_seconds=timeout_seconds, sleeper=sleeper, deadline=deadline, clock=clock)
+        confirmation_response_id = endpoint_response_model_id(confirmation_document, model_id)
+        if confirmation_response_id != first_response_id:
+            raise SchemaError(f"endpoints response for {model_id}: empty-set confirmation id mismatch")
+        if endpoint_set_is_empty(confirmation_document, model_id):
+            endpoint_confirmations[model_id] = "confirmed_empty_second_fetch"
         else:
-            endpoints[model_id] = first_document
+            endpoint_confirmations[model_id] = "recovered_nonempty_on_confirmation"
+        return confirmation_document
+
+    endpoints: dict[str, Mapping[str, Any]] = {}
+    for demand in ranking_rows:
+        endpoints[demand["source_model_id"]] = fetch_endpoints(demand["source_model_id"])
+    # SPEC-023 §3.3.2 rule 3: mapped keys outside the cohort are priced too.
+    # Cohort identity is final only after endpoint alias resolution, exactly as
+    # build_snapshot resolves it (a dated permaslug resolves to its current id).
+    cohort_source_ids = {
+        demand["source_model_id"]
+        for demand in resolve_rankings_to_catalog(normalize_rankings(rankings, top_n), catalog_index, endpoints, skipped_sink=[])
+    }
+    outside_cohort_endpoints: dict[str, Mapping[str, Any]] = {}
+    for source_model_id in sorted(policy_model_index(policy)):
+        if source_model_id in cohort_source_ids or is_free_variant(source_model_id):
+            continue
+        if source_model_id not in catalog_index:
+            print(
+                "openrouter pricing engine: mapped model outside the demand cohort is not in the "
+                f"OpenRouter models catalog; no market to price {source_model_id!r}",
+                file=sys.stderr,
+            )
+            continue
+        outside_cohort_endpoints[source_model_id] = fetch_endpoints(source_model_id)
     fetched_at = now()
-    snapshot = build_snapshot(rankings, catalog, endpoints, policy, now=fetched_at, top_n=top_n, demand_window_days=demand_window_days, endpoint_confirmations=endpoint_confirmations)
+    snapshot = build_snapshot(rankings, catalog, endpoints, policy, now=fetched_at, top_n=top_n, demand_window_days=demand_window_days, endpoint_confirmations=endpoint_confirmations, outside_cohort_endpoints=outside_cohort_endpoints)
     target = output_dir / snapshot_filename(fetched_at, snapshot)
     atomic_write_json(target, snapshot)
     return target
@@ -2509,9 +2873,10 @@ def command_compute(args: argparse.Namespace) -> int:
     policy = load_json_file(Path(args.policy), "policy")
     rate_card = load_json_file(Path(args.rate_card), "rate card")
     candidate_catalog = Path(args.candidate_catalog)
-    min_provider_targets = normalize_min_provider_targets(
-        load_json_file(Path(args.min_provider_targets), "minimum provider targets")
-    )
+    # The min-provider-target document is the current demand-rank feed; its
+    # rows also supply the held weight of a key with no demand signal.
+    current_demand = load_json_file(Path(args.min_provider_targets), "minimum provider targets")
+    min_provider_targets = normalize_min_provider_targets(current_demand)
     now = utc_now()
     rate_card_proposal = build_proposal(snapshot, policy, rate_card, now=now)
     demand_proposal = build_demand_proposal(
@@ -2520,6 +2885,7 @@ def command_compute(args: argparse.Namespace) -> int:
         min_provider_targets=min_provider_targets,
         catalog_path=candidate_catalog,
         now=now,
+        current_demand=current_demand,
     )
     output_dir = Path(args.output_dir)
     rate_card_name = rate_card_proposal_filename(now, rate_card_proposal)

@@ -5,10 +5,12 @@ import XCTest
 /// #2111: promoting deepseek/deepseek-v4-flash to recommendable must not move a
 /// 256 GB Mac serving zai-org/glm-5.3-flash (the Studio) off GLM in a fresh
 /// `autotune --recommend`. DeepSeek serves serially (one slot, no continuous
-/// batching), so the signed demand rank curates it at the cold-start floor
-/// (0.15) against GLM's 0.25. The score is payout x tps x demand x shortage,
-/// so DeepSeek ranks first only when its single-stream tps exceeds GLM's by
-/// (87525 x 0.25) / (137250 x 0.15) = 1.063x.
+/// batching). The 2026-11-30 market-pegged release (operator-approved market
+/// reprice 2026-11-30) weights GLM at 1.0 (OpenRouter rank 4) and DeepSeek at
+/// 0.1692 (rank 20), and prices GLM at 96000/320000 and DeepSeek at
+/// 96000/220000 credits per Mtok prompt/completion. The score is payout x tps
+/// x demand x shortage, so DeepSeek ranks first only when its single-stream tps
+/// exceeds GLM's by (331200 x 1.0) / (241200 x 0.1692368) = 8.114x.
 final class AutotuneRecommendDeepSeekNoChurnTests: XCTestCase {
     private static let glm = "zai-org/glm-5.3-flash"
     private static let deepseek = "deepseek/deepseek-v4-flash"
@@ -39,24 +41,29 @@ final class AutotuneRecommendDeepSeekNoChurnTests: XCTestCase {
         XCTAssertEqual(result.allCandidates.first { $0.catalogKey == Self.deepseek }?.rank, 2)
     }
 
-    /// The boundary is the measured throughput ratio: a Mac where DeepSeek
-    /// decodes more than 1.063x faster than GLM ranks DeepSeek first.
+    /// The boundary is the throughput ratio: a Mac where DeepSeek decodes more
+    /// than 8.114x faster than GLM ranks DeepSeek first.
     func testDeepSeekRanksFirstOnlyAboveTheThroughputRatio() async throws {
-        let below = try await recommend(memoryGB: 512, tps: [Self.glm: 40.0, Self.deepseek: 42.4])
+        let below = try await recommend(memoryGB: 512, tps: [Self.glm: 10.0, Self.deepseek: 81.0])
         XCTAssertEqual(below.selectedCandidate?.catalogKey, Self.glm)
-        let above = try await recommend(memoryGB: 512, tps: [Self.glm: 40.0, Self.deepseek: 42.6])
+        let above = try await recommend(memoryGB: 512, tps: [Self.glm: 10.0, Self.deepseek: 81.3])
         XCTAssertEqual(above.selectedCandidate?.catalogKey, Self.deepseek)
     }
 
     /// The signed release carries the inputs these tests rely on.
-    func testBakedReleasePromotesDeepSeekAtTheColdStartFloor() throws {
+    func testBakedReleaseRanksDeepSeekBelowGLM() throws {
         let catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
         XCTAssertEqual(catalog.rows[Self.deepseek]?.runtimeStatus, "recommendable")
         XCTAssertEqual(catalog.rows[Self.glm]?.runtimeStatus, "recommendable")
         let demand = try JSONDecoder().decode(DemandRank.self, from: Data(AutotuneStaticInputs.bakedDemandRankJSON.utf8))
         XCTAssertEqual(demand.rows[Self.deepseek]?.recommendable, true)
-        XCTAssertEqual(demand.rows[Self.deepseek]?.demandWeight, 0.15)
-        XCTAssertEqual(demand.rows[Self.glm]?.demandWeight, 0.25)
+        XCTAssertEqual(demand.rows[Self.deepseek]?.demandWeight, 0.1692368342590158)
+        XCTAssertEqual(demand.rows[Self.deepseek]?.rank, 20)
+        XCTAssertEqual(demand.rows[Self.glm]?.demandWeight, 1.0)
+        XCTAssertEqual(demand.rows[Self.glm]?.rank, 4)
+        let rateCard = try AutotuneStaticInputs.decodeRateCard(Data(AutotuneStaticInputs.bakedRateCardJSON.utf8))
+        XCTAssertEqual(rateCard.rows[Self.glm]?.completionRatePerMtok, 320_000)
+        XCTAssertEqual(rateCard.rows[Self.deepseek]?.completionRatePerMtok, 220_000)
     }
 
     private func recommend(memoryGB: Int, tps: [String: Double]) async throws -> AutotuneRecommendResult {

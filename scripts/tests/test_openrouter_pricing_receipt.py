@@ -130,7 +130,8 @@ class ReceiptTests(unittest.TestCase):
                 existing_ranked.add(source_id)
             # Pad the cohort past the documented top 50 with unmapped models;
             # each mapped policy model above takes one of those slots.
-            for index in range(16, 44):
+            ranked_ids = {row["model_permaslug"] for row in rankings["data"]}
+            for index in range(16, 16 + 50 - len(ranked_ids)):
                 model_id = f"unknown/model-{index}"
                 rankings["data"].append({"date": "2026-08-03", "model_permaslug": model_id, "total_tokens": str(9000 - index)})
                 models["data"].append({"id": model_id, "canonical_slug": model_id, "name": f"Unknown {index}", "pricing": None})
@@ -162,6 +163,7 @@ class ReceiptTests(unittest.TestCase):
                     "default": dict(rate_row),
                     **{item["canonical_model_id"]: dict(rate_row) for item in policy_document["models"]},
                     **{item["canonical_model_id"]: dict(rate_row) for item in policy_document.get("class_priced_models", [])},
+                    **{item["model_id"]: dict(rate_row) for item in policy_document.get("derived_rate_rows", [])},
                 },
             }
             min_targets = receipt.engine.normalize_min_provider_targets(

@@ -1333,6 +1333,15 @@ func recoveryRateContractMatches(input HotPathInput, promptRate, completionRate 
 // followed at 05:21Z.
 var recoveryLegacyDefaultRateCutoffUTC = time.Date(2026, 8, 5, 5, 21, 11, 0, time.UTC)
 
+// The `default` rate those pre-cutoff rows were billed at. It is fixed here
+// because the live `default` row moves with later releases (the 2026-11-30
+// market reprice set it to the rule-8 minimum), and a pre-cutoff receipt must
+// keep matching the rate it was actually billed at.
+const (
+	recoveryLegacyDefaultPromptCreditsPerMtok     int64 = 500000
+	recoveryLegacyDefaultCompletionCreditsPerMtok int64 = 1000000
+)
+
 func recoveryLegacyDefaultRateMatches(input HotPathInput, promptRate, completionRate int64) bool {
 	if input.RateCard == nil {
 		return false
@@ -1356,8 +1365,8 @@ func recoveryLegacyDefaultRateMatches(input HotPathInput, promptRate, completion
 			return false
 		}
 	}
-	entry, ok := input.RateCard["default"]
-	return ok && rateEntryMatches(entry, promptRate, completionRate)
+	return promptRate == recoveryLegacyDefaultPromptCreditsPerMtok &&
+		completionRate == recoveryLegacyDefaultCompletionCreditsPerMtok
 }
 
 func legacyServedAliasDefaultFallbackModel(model string) bool {

@@ -114,12 +114,28 @@ listings), keeps active (`status == 0`) paid endpoints with at least
 `min_endpoint_request_count_30m` 30-minute text requests, collapses them to one
 quote per provider, and records the UNWEIGHTED lower median of prompt and of
 completion (SPEC-023 §3.3.2 rule 4). The cheapest listing is never a price;
-it only feeds the rule 5a advisory hold below. Decimal strings—not binary
+it only feeds the rule 5a advisory hold below.
+
+Every policy-mapped model the cohort does not contain is fetched too
+(SPEC-023 §3.3.2 rule 3, v0.22.55) when the `/models` catalog lists it, and is
+normalised the same way. Its row has `identity_resolution:
+"policy_mapped_outside_cohort"`, demand rank `null` and token volume `"0"`.
+A mapped model with no liquid paid market is held by `compute` in `held` at
+its exact current rate; every other model is priced. A mapped model outside the
+cohort needs at least 3 distinct liquid providers to be repriced, whatever the
+policy quorum; with fewer it is held (v0.22.57). A mapped model the
+`/models` catalog does not list is recorded in
+`source.fetch_metadata.mapped_models_not_listed` and held the same way (v0.22.56). A
+snapshot that neither carries a mapped model as a row nor names it there fails
+validation, so a model cannot drop out by being removed from the snapshot.
+
+Decimal strings—not binary
 floats—are used for stored money and all calculations, and money strings with
 extreme exponents or more than 64 characters are rejected before arithmetic.
 
-The current snapshot schema is version `6`. It is the version `5` shape below
-plus `fetch_metadata.skipped_free_ranked_models`, `pricing.liquidity_filter`
+The current snapshot schema is version `7`. It is the version `5` shape below
+plus `fetch_metadata.mapped_models_not_listed` (required, sorted, unique),
+`fetch_metadata.skipped_free_ranked_models`, `pricing.liquidity_filter`
 (the retained liquid cohort and median provenance), and
 `pricing.listing_evidence` (every retained active non-own listing, liquid or
 not, used only by the rule 5a advisory check). Version `5`:
@@ -237,8 +253,17 @@ residency, and projected TPS. Unknown snapshot models remain visible as
 A recommendable key with no OpenRouter market goes in `class_priced_models`
 (`{canonical_model_id, catalog_key, rate_class, reason}`) instead of `models`
 (SPEC-023 §3.3.2 rule 3). Compute skips it; `catalog-release` requires its rate
-row to equal its class rates. `models` plus `class_priced_models` must cover the
-recommendable catalog exactly, with no key in both.
+row to equal its class rates.
+
+A variant or exact alias of a mapped model with no market of its own goes in
+`derived_rate_rows` (`{model_id, base_model_id, reason}`, SPEC-023 §3.3.2
+rule 3, v0.22.56). It bills at its base's proposed rates: for example the
+uncensored GLM and Sage S2.1 rows follow `zai-org/glm-5.3-flash`. A different
+model in the same lane is not a variant: it stays mapped and is held while it
+has no market (as `qwen/qwen3-8b` is). `catalog-release` requires the
+published row to equal those rates. `models`, `class_priced_models` and the
+recommendable `derived_rate_rows` must cover the recommendable catalog exactly,
+with no key in two of them.
 
 Candidates must be in a complete snapshot covering the mandatory documented
 daily top-50 demand cohort (aggregated total tokens over the fetch window), have a
@@ -262,9 +287,10 @@ operator pin: the three credit rates plus an `evidence` note, set by hand after
 reviewing the OpenRouter endpoints. Compute only checks the pin. If the pin is
 not strictly below every active non-own listing on prompt or completion (liquid
 or not, `$0` included), or exceeds the rule-4/5 mint, that row alone is held:
-the proposal lists it under `blocked` naming the listing or the mint, every
-other row is proposed, and the release cannot ship until the operator
-re-reviews and edits the pin (or removes `openrouter_listed`). Compute never
+the proposal lists it under `held` at its exact current rate, naming the
+listing or the mint, and every other row is proposed. The release ships with
+the row at its current rate; the operator re-reviews and edits the pin (or
+removes `openrouter_listed`) to move it. Compute never
 lowers or raises a pin. When Malibu's OpenRouter provider name is assigned,
 confirm it is in `openrouter_listing.excluded_provider_names` before the next
 fetch.
@@ -291,11 +317,13 @@ reason.
 
 ## Proposal contract
 
-The proposal schema is version `2` and contains:
+The proposal schema is version `3` for a schema-7 snapshot (version `2` for a
+legacy schema-5 snapshot) and contains:
 
 - source snapshot digest, policy version, and rate-card reference digest;
 - summary counts;
-- `added`, `changed`, `dropped`, `retained`, `blocked`, and `unchanged` arrays;
+- `added`, `changed`, `dropped`, `retained`, `blocked`, `unchanged` and (v3)
+  `held` arrays;
 - per-row demand/market inputs (or explicit `null` values when market data is
   unavailable), eligibility reasons, policy-evidence availability and URLs,
   and a computed completion-rate proposal where eligible.
@@ -311,6 +339,19 @@ engine does not derive from demand data; it is empty in practice. A served model
 is never placed in `dropped` merely for being absent from the OpenRouter demand
 cohort (that was the schema-v1 defect this contract fixes).
 
+`held` (schema v3) is an explicit entry at the key's exact current rate:
+`proposed_rates` equals its current rate-card row and `formula_reasons` says
+why (no liquid market, not listed, or a rule 5a advisory hold). Its demand row,
+and the demand row of every derived key, gets rank `null` and weight
+`min(current weight, weight of the lowest-ranked cohort key)` (v0.22.57), so a
+key with no demand signal never outweighs a ranked one. `compute` therefore
+needs the current demand feed (`--min-provider-targets`) whenever it holds a
+key. `catalog-release` accepts a held row only when the published row equals
+that rate and, given `--previous-release-dir`, the previous release's row and
+`min(previous weight, lowest cohort weight)`. Published non-null demand ranks
+must be unique. Derived rows land in `changed` or
+`unchanged` with `derived_from` naming the base.
+
 `blocked` records missing policy evidence, an unresolved license, failed
 eligibility, free-only market pricing, missing economics, an existing rate-card
 row with no verified policy mapping, or an absent served row whose serving path
@@ -319,6 +360,50 @@ surfaced for review rather than retained).
 
 Schema v1 proposals (five buckets, no `retained`) are not forward-compatible
 with a v2 consumer; regenerate any archived v1 proposal evidence under v2.
+
+## Cutting a market-pegged release
+
+Rule 2 named ingest replays the proposals against the release's own rate card,
+so the proposals passed to `generate` are computed against the post-apply
+card. The 2026-11-30 cut shows the full flow, with its inputs archived under
+`docs/research/openrouter-snapshots/published-2026-11-30-openrouter-reprice/`:
+
+1. Copy the receipted proposal's rates into `rate-card-source.json` rows,
+   held and derived rows included; set `default` to the rule-8 minimum.
+2. `restamp`, then `native-mtp-variants`, then paste
+   `emit-coordinator-rate-card --from-source` rows into `coordinator.yaml`
+   with provenance comments.
+3. Recompute the proposals against the expanded card and check they price
+   every key as the receipted proposal did.
+4. Archive the four market inputs (`openrouter-rate-card-proposal.json`,
+   `openrouter-demand-rank-proposal.json`, `openrouter-pricing-snapshot.json`,
+   `openrouter_pricing_policy.json`) and `market-peg-bind.json` under
+   `docs/research/openrouter-snapshots/<release_id>/`. Copy the bind sidecar to
+   `phase3-binary/catalog/autotune/market-peg-bind.json` for `generate` only,
+   then delete it (it must never be committed there). `generate` refuses a
+   market-pegged cut without `--previous-release-dir` once an artifact-bound
+   release exists:
+
+   ```bash
+   python3 scripts/catalog-release.py generate --signer-key-id streamvc-autotune-static-v4 \
+     --previous-release-dir <previous signed release> --market-pegged \
+     --market-rate-proposal <rate proposal> --market-demand-proposal <demand proposal> \
+     --market-snapshot <snapshot> --market-policy scripts/openrouter_pricing_policy.json
+   ```
+
+5. Sign with `AUTOTUNE_PREVIOUS_RELEASE_DIR=<previous> bash scripts/resign-autotune-static.sh`,
+   then replay the peg against the previous release:
+
+   ```bash
+   python3 scripts/catalog-release.py verify --previous-release-dir <previous> \
+     --market-peg-dir docs/research/openrouter-snapshots/<release_id>
+   ```
+
+   It prints `verified market peg for <release> against <previous>`. Without
+   `--previous-release-dir` it prints a NOTICE that held rates and weights were
+   not checked. This command is also the durable proof after a squash merge,
+   when the receipt's `engine_commit` is no longer reachable from `main`.
+6. Activate through `scripts/ops/catalog-activate.sh status`, then `next --run`.
 
 ## Offline verification
 

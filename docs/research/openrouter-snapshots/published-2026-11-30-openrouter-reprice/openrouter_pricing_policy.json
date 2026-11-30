@@ -1,0 +1,426 @@
+{
+  "policy_version": "openrouter-market-feeds-v0.22.58",
+  "demand_top_n": 50,
+  "undercut_fraction": "0.20",
+  "min_endpoint_request_count_30m": 30,
+  "min_distinct_providers": 2,
+  "models": [
+    {
+      "source_model_id": "openai/gpt-oss-20b",
+      "canonical_model_id": "openai/gpt-oss-20b",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/gpt-oss-20b-MXFP4-Q4"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/openai/gpt-oss-20b",
+        "verification_note": "Apache-2.0 model-card license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "3.6",
+        "residency_gb": "10.41",
+        "projected_tps": "52"
+      }
+    },
+    {
+      "source_model_id": "google/gemma-4-26b-a4b-it",
+      "canonical_model_id": "google-gemma-4-26b-a4b-it",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/gemma-4-26b-a4b-it-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://ai.google.dev/gemma/docs/core/model_card_4",
+        "verification_note": "Google Gemma 4 model card identifies the model license as Apache 2.0."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "4",
+        "residency_gb": "14.54",
+        "projected_tps": "50"
+      }
+    },
+    {
+      "source_model_id": "nvidia/nemotron-3-nano-30b-a3b",
+      "canonical_model_id": "nvidia/nemotron-3-nano-30b-a3b",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16/blob/f303f4dd6fc8f7202071617038e9962b26a21c03/README.md",
+        "verification_note": "Pinned NVIDIA model card identifies the governing NVIDIA Nemotron Open Model License and describes commercial readiness subject to those terms."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "3",
+        "residency_gb": "16.55",
+        "projected_tps": "55"
+      }
+    },
+    {
+      "source_model_id": "qwen/qwen2.5-coder-32b-instruct",
+      "canonical_model_id": "qwen2.5-coder-32b-instruct",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/Qwen2.5-Coder-32B-Instruct-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct",
+        "verification_note": "Apache-2.0 model-card license."
+      },
+      "coding_specialist": true,
+      "profile": {
+        "kind": "coding_dense",
+        "active_params_b": "32",
+        "residency_gb": "17.17",
+        "projected_tps": "30"
+      }
+    },
+    {
+      "source_model_id": "meta-llama/llama-3.2-3b-instruct",
+      "canonical_model_id": "meta-llama/llama-3.2-3b-instruct",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/Llama-3.2-3B-Instruct-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct",
+        "verification_note": "Llama 3.2 model card identifies the governing Llama 3.2 license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "3",
+        "residency_gb": "5.5",
+        "projected_tps": "70"
+      }
+    },
+    {
+      "source_model_id": "meta-llama/llama-3.1-8b-instruct",
+      "canonical_model_id": "meta-llama/llama-3.1-8b-instruct",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/Meta-Llama-3.1-8B-Instruct-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct",
+        "verification_note": "Llama 3.1 model card identifies the governing Llama 3.1 license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "8",
+        "residency_gb": "8.6",
+        "projected_tps": "40"
+      }
+    },
+    {
+      "source_model_id": "qwen/qwen3-8b",
+      "canonical_model_id": "qwen3-8b",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/Qwen3-8B-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/Qwen/Qwen3-8B",
+        "verification_note": "Qwen3 model card identifies the governing Apache-2.0 license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "8",
+        "residency_gb": "8.6",
+        "projected_tps": "40"
+      }
+    },
+    {
+      "source_model_id": "openai/gpt-oss-120b",
+      "canonical_model_id": "openai/gpt-oss-120b",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/gpt-oss-120b-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/openai/gpt-oss-120b",
+        "verification_note": "GPT-OSS model card identifies the governing Apache-2.0 license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "5.1",
+        "residency_gb": "62",
+        "projected_tps": "35"
+      }
+    },
+    {
+      "source_model_id": "qwen/qwen3-32b",
+      "canonical_model_id": "qwen3-32b",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/Qwen3-32B-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/Qwen/Qwen3-32B",
+        "verification_note": "Qwen3 model card identifies the governing Apache-2.0 license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "32",
+        "residency_gb": "20.5",
+        "projected_tps": "25"
+      }
+    },
+    {
+      "source_model_id": "qwen/qwen3-coder-30b-a3b-instruct",
+      "canonical_model_id": "qwen3-coder-30b-a3b-instruct",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct",
+        "verification_note": "Qwen3-Coder model card identifies the governing Apache-2.0 license."
+      },
+      "coding_specialist": true,
+      "profile": {
+        "kind": "coding_dense",
+        "active_params_b": "30.5",
+        "residency_gb": "18.9",
+        "projected_tps": "35"
+      }
+    },
+    {
+      "source_model_id": "qwen/qwen3.8-27b",
+      "canonical_model_id": "qwen/qwen3.8-27b",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/Qwen3.8-27B-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/Qwen/Qwen3.8-27B",
+        "verification_note": "Qwen3 model card identifies the governing Apache-2.0 license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "27",
+        "residency_gb": "20.9",
+        "projected_tps": "25"
+      }
+    },
+    {
+      "source_model_id": "qwen/qwen3.5-27b",
+      "canonical_model_id": "qwen/qwen3.5-27b",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/Qwen3.5-27B-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/Qwen/Qwen3.5-27B",
+        "verification_note": "Qwen3 model card identifies the governing Apache-2.0 license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "27",
+        "residency_gb": "20.9",
+        "projected_tps": "25"
+      }
+    },
+    {
+      "source_model_id": "qwen/qwen3.6-27b",
+      "canonical_model_id": "qwen/qwen3.6-27b",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/Qwen3.6-27B-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/Qwen/Qwen3.6-27B",
+        "verification_note": "Qwen3 model card identifies the governing Apache-2.0 license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "27",
+        "residency_gb": "20.9",
+        "projected_tps": "25"
+      }
+    },
+    {
+      "source_model_id": "qwen/qwen3.6-35b-a3b",
+      "canonical_model_id": "qwen/qwen3.6-35b-a3b",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/Qwen/Qwen3.6-35B-A3B",
+        "verification_note": "Qwen3 model card identifies the governing Apache-2.0 license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "3",
+        "residency_gb": "26.5",
+        "projected_tps": "35"
+      },
+      "openrouter_listed": {
+        "prompt_rate_per_mtok": 47500,
+        "completion_rate_per_mtok": 665000,
+        "prompt_cache_hit_rate_per_mtok": 11875,
+        "evidence": "2026-09-30 OpenRouter endpoints: cheapest listing Darkbloom fp4 $0.05/M prompt, $0.70/M completion, $0.025/M cache read; pin is 5% below on each axis"
+      }
+    },
+    {
+      "source_model_id": "qwen/qwen3.5-35b-a3b",
+      "canonical_model_id": "qwen/qwen3.5-35b-a3b",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/Qwen3.5-35B-A3B-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/Qwen/Qwen3.5-35B-A3B",
+        "verification_note": "Qwen3 model card identifies the governing Apache-2.0 license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "3",
+        "residency_gb": "26.5",
+        "projected_tps": "35"
+      }
+    },
+    {
+      "source_model_id": "qwen/qwen3-30b-a3b-instruct-2507",
+      "canonical_model_id": "qwen/qwen3-30b-a3b-instruct-2507",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/Qwen/Qwen3-30B-A3B-Instruct-2507",
+        "verification_note": "Qwen3 model card identifies the governing Apache-2.0 license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "3",
+        "residency_gb": "22.3",
+        "projected_tps": "35"
+      }
+    },
+    {
+      "source_model_id": "z-ai/glm-4.5-air",
+      "canonical_model_id": "z-ai/glm-4.5-air",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/mlx-community/GLM-4.5-Air-4bit"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/zai-org/GLM-4.5-Air",
+        "verification_note": "GLM-4.5-Air model card identifies the governing MIT license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "12",
+        "residency_gb": "78.2",
+        "projected_tps": "35"
+      }
+    },
+    {
+      "source_model_id": "z-ai/glm-5.3-flash",
+      "canonical_model_id": "zai-org/glm-5.3-flash",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/Jundot/GLM-5.3-Flash-oQ4e-mtp"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/zai-org/GLM-5.3-Flash",
+        "verification_note": "GLM-5.3-Flash model card and the pinned artifact's LICENSE identify the governing MIT license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "18",
+        "residency_gb": "186",
+        "projected_tps": "40"
+      }
+    },
+    {
+      "source_model_id": "deepseek/deepseek-v4-flash",
+      "canonical_model_id": "deepseek/deepseek-v4-flash",
+      "serving_path": {
+        "verification_status": "verified",
+        "reference": "https://huggingface.co/TensorFold/DeepSeek-V4-Flash-0731-MXFP4-MLX"
+      },
+      "license": {
+        "commercial_permitted": true,
+        "source_url": "https://huggingface.co/TensorFold/DeepSeek-V4-Flash-0731-MXFP4-MLX",
+        "verification_note": "The pinned artifact's LICENSE and model card (revision d6be051a) identify the governing MIT license."
+      },
+      "profile": {
+        "kind": "broad_fleet",
+        "active_params_b": "13",
+        "residency_gb": "167",
+        "projected_tps": "33"
+      }
+    }
+  ],
+  "cache_hit_fraction": "0.25",
+  "openrouter_listing": {
+    "excluded_provider_names": [
+      "Malibu"
+    ]
+  },
+  "class_priced_models": [
+    {
+      "canonical_model_id": "qwen2-vl-2b-instruct",
+      "catalog_key": "mlx-community/qwen2-vl-2b-instruct-4bit",
+      "rate_class": "class-3b",
+      "reason": "#2016 native image input (qwen2vl-inline-v1); OpenRouter lists no Qwen2-VL-2B market, so it is priced by its SPEC-023 section 3.3.1 rate class."
+    },
+    {
+      "canonical_model_id": "minimaxai/minimax-m3.1-flash",
+      "catalog_key": "minimaxai/minimax-m3.1-flash",
+      "rate_class": "class-120b-moe",
+      "reason": "#2189 MiniMax M3.1-Flash (native minimax_m3 engine, oQ3e build); the catalog prices it at its SPEC-023 section 3.3.1 rate class with no row override, so it is not market-pegged."
+    },
+    {
+      "canonical_model_id": "thinkingmachines/inkling-2-mini",
+      "catalog_key": "thinkingmachines/inkling-2-mini",
+      "rate_class": "class-30b-moe",
+      "reason": "#2467 Inkling-2-Mini (inkling2 port, oQ4e-mtp build); priced by its own class-30b-moe catalog row at the google-gemma-4-26b-a4b-it rates set when it was listed, so it is not market-pegged."
+    }
+  ],
+  "derived_rate_rows": [
+    {
+      "model_id": "deepseek/deepseek-v4-flash-abliterated",
+      "base_model_id": "deepseek/deepseek-v4-flash",
+      "reason": "Abliterated DeepSeek-V4-Flash build (MIT, aug11/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated); OpenRouter lists no market for it, so it is priced at the deepseek/deepseek-v4-flash rates."
+    },
+    {
+      "model_id": "gemma-4-26b-a4b-it",
+      "base_model_id": "google-gemma-4-26b-a4b-it",
+      "reason": "Exact alias row of google-gemma-4-26b-a4b-it; catalog-release requires an alias row to carry its target's rates."
+    },
+    {
+      "model_id": "hygaard/sage-s2.1-flash-oq4e-mtp",
+      "base_model_id": "zai-org/glm-5.3-flash",
+      "reason": "Sage S2.1 Flash, a GLM-5.3-Flash fine-tune (oQ4e-MTP build); OpenRouter lists no market for it, so it is priced at the zai-org/glm-5.3-flash rates."
+    },
+    {
+      "model_id": "zai-org/glm-5.3-flash-uncensored",
+      "base_model_id": "zai-org/glm-5.3-flash",
+      "reason": "Uncensored GLM-5.3-Flash build (MIT, Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2); OpenRouter lists no market for it, so it is priced at the zai-org/glm-5.3-flash rates."
+    }
+  ]
+}

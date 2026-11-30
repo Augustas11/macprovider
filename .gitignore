@@ -90,3 +90,8 @@ scratchpad/615-audit/
 
 # SwiftPM state a language server creates when started at the repo root
 /.build/
+
+# resign-autotune-static.sh writes the release manifest signature locally; it is
+# published as a release asset, never committed (HermeticReleaseTest copies the
+# catalog directory and must not pick it up).
+phase3-binary/catalog/autotune/release.json.sig

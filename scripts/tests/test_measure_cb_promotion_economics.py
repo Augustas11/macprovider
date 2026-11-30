@@ -125,9 +125,12 @@ class PromotionEconomicsTests(unittest.TestCase):
             by_key[(512, "batched", 8)]["modeled_earnings_hour_ratio_vs_serial"],
             "1.381107",
         )
+        # Priced at the qwen3.6-27b row of the live card: 256000/2560000 since
+        # the operator-approved market reprice 2026-11-30 (0.281282 at the
+        # earlier 240000/2160000).
         self.assertEqual(
             by_key[(1536, "batched", 8)]["modeled_provider_usd_per_wall_hour"],
-            "0.281282",
+            "0.313645",
         )
         self.assertEqual(
             by_key[(4096, "batched", 8)]["worst_ttft_ratio_vs_serial"],

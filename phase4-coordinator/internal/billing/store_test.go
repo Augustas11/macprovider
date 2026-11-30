@@ -2005,6 +2005,42 @@ func TestRecoverLedger_QuarantinesPersistedMultiplierShareDrift(t *testing.T) {
 	}
 }
 
+// A pre-cutoff served-alias row was billed at the then-live default
+// 500000/1000000. It must keep matching after a later release moves the live
+// `default` row (the 2026-11-30 reprice set it to 13500/27000), and the new
+// live default must not match it.
+func TestRecoveryLegacyDefaultRateMatchesTheHistoricalDefaultOnly(t *testing.T) {
+	input := HotPathInput{
+		Model: "mlx-community/Llama-3.2-3B-Instruct-4bit",
+		TSUtc: recoveryLegacyDefaultRateCutoffUTC.Add(-time.Minute),
+		RateCard: map[string]RateCardEntry{
+			"default": {PromptCreditsPerMtok: 13500, CompletionCreditsPerMtok: 27000},
+		},
+	}
+	if !recoveryLegacyDefaultRateMatches(input, 500000, 1000000) {
+		t.Fatal("pre-cutoff row at the historical default 500000/1000000 must match")
+	}
+	if recoveryLegacyDefaultRateMatches(input, 13500, 27000) {
+		t.Fatal("pre-cutoff row at the current live default must not match the legacy carve-out")
+	}
+	if recoveryLegacyDefaultRateMatches(input, 500000, 27000) {
+		t.Fatal("a half-matching rate must not match")
+	}
+	late := input
+	late.TSUtc = recoveryLegacyDefaultRateCutoffUTC
+	if recoveryLegacyDefaultRateMatches(late, 500000, 1000000) {
+		t.Fatal("a row at or after the cutoff must not use the legacy carve-out")
+	}
+	priced := input
+	priced.RateCard = map[string]RateCardEntry{
+		"default":                          {PromptCreditsPerMtok: 13500, CompletionCreditsPerMtok: 27000},
+		"meta-llama/llama-3.2-3b-instruct": {PromptCreditsPerMtok: 13500, CompletionCreditsPerMtok: 27000},
+	}
+	if recoveryLegacyDefaultRateMatches(priced, 500000, 1000000) {
+		t.Fatal("a model that resolves to its own rate row must not use the legacy carve-out")
+	}
+}
+
 func TestRecoverLedger_QuarantinesPostCutoffDefaultRateTamper(t *testing.T) {
 	reqStore, store := newRequestAndBillingStores(t)
 	cfg := testRewards()

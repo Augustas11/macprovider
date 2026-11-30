@@ -409,14 +409,14 @@ def validate_receipt(receipt_path: Path, repo: Path) -> None:
         if not legacy_compute_receipt:
             assert candidate_catalog_path is not None
             assert min_provider_targets_path is not None
+            current_demand = read_object(min_provider_targets_path, "minimum provider targets")
             replay_demand = engine.build_demand_proposal(
                 snapshot,
                 read_object(policy_path, "policy"),
-                min_provider_targets=engine.normalize_min_provider_targets(
-                    read_object(min_provider_targets_path, "minimum provider targets")
-                ),
+                min_provider_targets=engine.normalize_min_provider_targets(current_demand),
                 catalog_path=candidate_catalog_path,
                 now=generated_at,
+                current_demand=current_demand,
             )
     except engine.EngineError as error:
         raise ReceiptError(f"proposal replay failed: {error}") from error

@@ -302,8 +302,8 @@ func TestJourneyWarmSetTwoModelsOneSession(t *testing.T) {
 	if primaryCredit.PromptRatePerMtok != buyerPaidPathPromptRate || primaryCredit.CompletionRatePerMtok != buyerPaidPathCompletionRate {
 		t.Fatalf("primary credit rates %d/%d, want the llama rate-card row", primaryCredit.PromptRatePerMtok, primaryCredit.CompletionRatePerMtok)
 	}
-	if memberCredit.PromptRatePerMtok != 50000 || memberCredit.CompletionRatePerMtok != 100000 {
-		t.Fatalf("member credit rates %d/%d, want the %s rate-card row 50000/100000", memberCredit.PromptRatePerMtok, memberCredit.CompletionRatePerMtok, warmMemberAutotuneKey)
+	if memberCredit.PromptRatePerMtok != 24000 || memberCredit.CompletionRatePerMtok != 112000 {
+		t.Fatalf("member credit rates %d/%d, want the %s rate-card row 24000/112000", memberCredit.PromptRatePerMtok, memberCredit.CompletionRatePerMtok, warmMemberAutotuneKey)
 	}
 
 	// Eviction: the warm provider drops the member before the coordinator
@@ -353,7 +353,7 @@ func TestJourneyWarmSetTwoModelsOneSession(t *testing.T) {
 		if snap.ModelID != memberModel || snap.ReportedHash != memberHash || snap.ServedModelDispatch != 0 {
 			t.Fatalf("fallback route snapshot = %+v, want served_model_dispatch 0 without a passing verification", snap)
 		}
-		if c := creditFor(t, credits, snap); c.PromptRatePerMtok != 50000 || c.CompletionRatePerMtok != 100000 {
+		if c := creditFor(t, credits, snap); c.PromptRatePerMtok != 24000 || c.CompletionRatePerMtok != 112000 {
 			t.Fatalf("fallback credit rates %d/%d, want the member's", c.PromptRatePerMtok, c.CompletionRatePerMtok)
 		}
 	}

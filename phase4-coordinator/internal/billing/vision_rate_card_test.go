@@ -28,9 +28,10 @@ func TestRateFor_Qwen2VLResolvesShippedRow(t *testing.T) {
 	if !ok {
 		t.Fatal("dist/coordinator.yaml rewards.rate_card lacks qwen2-vl-2b-instruct")
 	}
-	if want == card["default"] {
-		t.Fatal("qwen2-vl-2b-instruct row must not equal the default row")
-	}
+	// The SPEC-023 rule-8 default can carry the same credits as this small-dense
+	// row, so resolve against a sentinel default to prove the row, not
+	// `default`, is what prices these ids.
+	card["default"] = RateCardEntry{PromptCreditsPerMtok: want.PromptCreditsPerMtok + 1, PromptCacheHitCreditsPerMtok: want.PromptCacheHitCreditsPerMtok + 1, CompletionCreditsPerMtok: want.CompletionCreditsPerMtok + 1}
 	for _, model := range []string{
 		"mlx-community/Qwen2-VL-2B-Instruct-4bit",
 		"mlx-community/qwen2-vl-2b-instruct-4bit",
