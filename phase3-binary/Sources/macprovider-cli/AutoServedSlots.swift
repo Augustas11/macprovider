@@ -14,12 +14,6 @@ import MacProviderCore
 /// the owner pin included; the physical-memory tier also bounds every branch.
 /// Neither bound raises a count.
 enum AutoServedSlots {
-    /// MLX's quantized matmul switches from the vector kernel (qmv) to the
-    /// matrix kernel (qmm) above 5 rows. On M1/M2 GPUs (Ultra excepted) rows
-    /// 6-8 pay that switch without an aggregate gain, so auto slots stop at 5
-    /// there. An owner pin may still go higher.
-    static let appleM1M2NonUltraRowCap = 5
-
     struct Plan: Equatable {
         /// Scheduler rows built at load: the most the self-check may grant.
         let rows: Int
@@ -82,7 +76,11 @@ enum AutoServedSlots {
     /// The autotune recommendation for this Mac and model: the memory-fit
     /// depth at the served context when the model geometry is known, else the
     /// conservative chip/RAM tier constant (as `autotune --calibrate-concurrency`
-    /// bounds its sweep), capped for M1/M2 and at the served hard cap.
+    /// bounds its sweep), capped at the served hard cap. No chip-family row cap
+    /// (#2548 item 13): on M1/M2 non-Ultra the scheduler's decode row bound
+    /// (SPEC-038 FR-CB2, 5 rows per forward there) already keeps every
+    /// quantized forward on the vector kernel, and the self-check measures
+    /// the wider widths like on any other chip.
     static func recommendedSlots(chip: String, memoryGB: Int, memoryFitCap: Int?) -> Int {
         let tierConstant = AutotuneRecommendHardware(
             machine: nil,
@@ -94,10 +92,7 @@ enum AutoServedSlots {
             diversificationID: "",
             hardwareIdentityHash: ""
         ).recommendedMaxBatch
-        var slots = memoryFitCap ?? tierConstant
-        if isAppleM1M2NonUltra(chip: chip) {
-            slots = min(slots, appleM1M2NonUltraRowCap)
-        }
+        let slots = memoryFitCap ?? tierConstant
         // Convert only representable positive GiB values; unknown/overflowing
         // memory preserves the ordinary hard cap rather than wrapping to 8 GiB.
         let memoryBytes = UInt64(exactly: memoryGB).flatMap { gib -> UInt64? in
@@ -105,12 +100,6 @@ enum AutoServedSlots {
             return bytes.overflow ? nil : bytes.partialValue
         } ?? 0
         return ProviderCapacity.boundedServingRows(slots, physicalMemoryBytes: memoryBytes)
-    }
-
-    static func isAppleM1M2NonUltra(chip: String) -> Bool {
-        let normalized = chip.lowercased()
-        guard !normalized.contains("ultra") else { return false }
-        return normalized.range(of: #"\bm[12]\b"#, options: .regularExpression) != nil
     }
 
     /// Provisional grant: the verified signed policy carries an enabled entry
