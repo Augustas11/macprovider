@@ -48,17 +48,33 @@ final class AutotuneRecommendTests: XCTestCase {
     /// Builds a request over the three baked small-dense rows (Llama 3.2 3B,
     /// Llama 3.1 8B, Qwen3-8B) with per-model benchmarks reproducing the
     /// #1483 clean `admin` M3 16 GB run (3B ~2× the TPS of the dense 8B rows,
-    /// all at the $0.027/M small-dense parity, no hard-gate trips).
+    /// all pinned to one explicit $0.027/M small-dense parity row, no
+    /// hard-gate trips).
     private func makeSmallDenseRequest(
         memoryGB: Int,
         benchmarkTPS: [String: Double]
     ) throws -> AutotuneRecommendRequest {
         var demand = try AutotuneStaticInputs.decodeDemandRank(Data(AutotuneStaticInputs.bakedDemandRankJSON.utf8))
         var catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
-        let rateCard = try AutotuneStaticInputs.decodeRateCard(Data(AutotuneStaticInputs.bakedRateCardJSON.utf8))
+        var rateCard = try AutotuneStaticInputs.decodeRateCard(Data(AutotuneStaticInputs.bakedRateCardJSON.utf8))
         let keep: Set<String> = [Self.threeBKey, Self.eightBKey, Self.qwen8BKey]
         demand.rows = demand.rows.filter { keep.contains($0.key) }
         catalog.rows = catalog.rows.filter { keep.contains($0.key) }
+        // The rule under test is RAM-class selection, not price. Pin all three
+        // rows to one explicit small-dense parity rate ($0.0135/$0.027 per
+        // Mtok) so the baked market rates (the 2026-11-30 reprice moved the
+        // 8B rows above the 3B row) cannot decide the ordering.
+        let threeBRow = try XCTUnwrap(rateCard.rows[Self.threeBKey])
+        let parity = RateCardProjection.Row(
+            promptRatePerMtok: 13_500,
+            promptCacheHitRatePerMtok: 3_375,
+            completionRatePerMtok: 27_000,
+            providerShareBPS: threeBRow.providerShareBPS,
+            globalMultiplierPPM: threeBRow.globalMultiplierPPM
+        )
+        for key in keep {
+            rateCard.rows[key] = parity
+        }
 
         let catalogSHA = AutotuneStaticInputs.candidateCatalogSHA256(bytes: Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
         let generatedAt = Self.date("2026-09-11T00:00:00Z")
@@ -285,8 +301,10 @@ final class AutotuneRecommendTests: XCTestCase {
 
         let demandRow = try XCTUnwrap(demand.rows[modelKey])
         XCTAssertTrue(demandRow.recommendable)
-        XCTAssertEqual(demandRow.rank, 68)
-        XCTAssertEqual(demandRow.demandWeight, 0.30)
+        // The 2026-11-30 market-pegged release holds Nemotron (no liquid
+        // market) at rank null and min(0.30, lowest cohort weight).
+        XCTAssertNil(demandRow.rank)
+        XCTAssertEqual(demandRow.demandWeight, 0.03982046601652783)
         XCTAssertEqual(demandRow.minProviderTarget, 20)
 
         let catalogRow = try XCTUnwrap(catalog.rows[modelKey])
@@ -370,8 +388,10 @@ final class AutotuneRecommendTests: XCTestCase {
 
         let demandRow = try XCTUnwrap(demand.rows[modelKey])
         XCTAssertTrue(demandRow.recommendable)
-        XCTAssertEqual(demandRow.rank, 68)
-        XCTAssertEqual(demandRow.demandWeight, 0.30)
+        // The 2026-11-30 market-pegged release holds Nemotron (no liquid
+        // market) at rank null and min(0.30, lowest cohort weight).
+        XCTAssertNil(demandRow.rank)
+        XCTAssertEqual(demandRow.demandWeight, 0.03982046601652783)
         XCTAssertEqual(demandRow.minProviderTarget, 20)
 
         let catalogRow = try XCTUnwrap(catalog.rows[modelKey])

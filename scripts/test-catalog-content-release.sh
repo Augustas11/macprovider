@@ -852,7 +852,7 @@ def rate_table_sha(rows):
     return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
 PY
 # Pricing commits on top of COMMIT (same release id, rate-card rows changed):
-#   PRICE_COMMIT   qwen3-32b completion 220000 -> 230000 (card + tracked yaml)
+#   PRICE_COMMIT   qwen3-32b completion C -> C + 10000 (card + tracked yaml)
 #   BADBLOCK_COMMIT the card changes but the tracked yaml block does not
 #   MOVE_COMMIT    adds row foo-model (its own key needs no acknowledgement)
 price_commit() { # <label> <mode>
@@ -864,16 +864,22 @@ yaml_p = r / "phase4-coordinator/dist/coordinator.yaml"
 card = json.loads(card_p.read_bytes())
 yaml = yaml_p.read_text()
 if mode in ("price", "badblock"):
-    card["rows"]["qwen3-32b"]["completion_rate_per_mtok"] = 230000
+    # Bump whatever the committed card charges, so a later reprice of the
+    # row does not break the fixture.
+    old = card["rows"]["qwen3-32b"]["completion_rate_per_mtok"]
+    card["rows"]["qwen3-32b"]["completion_rate_per_mtok"] = old + 10000
     if mode == "price":
-        head, _, tail = yaml.partition("    qwen3-32b:\n")
-        assert tail and "completion_credits_per_mtok: 220000" in tail
-        yaml = head + "    qwen3-32b:\n" + tail.replace("completion_credits_per_mtok: 220000", "completion_credits_per_mtok: 230000", 1)
+        head, sep, tail = yaml.partition("\n    qwen3-32b:")
+        assert sep and f"completion_credits_per_mtok: {old}" in tail
+        yaml = head + sep + tail.replace(f"completion_credits_per_mtok: {old}", f"completion_credits_per_mtok: {old + 10000}", 1)
 elif mode == "move":
     row = dict(card["rows"]["default"], prompt_rate_per_mtok=70000, prompt_cache_hit_rate_per_mtok=17500, completion_rate_per_mtok=140000)
     card["rows"]["foo-model"] = row
-    yaml = yaml.replace("    default:\n", "    foo-model:\n      prompt_credits_per_mtok: 70000\n"
-                        "      prompt_cache_hit_credits_per_mtok: 17500\n      completion_credits_per_mtok: 140000\n    default:\n", 1)
+    # The `default:` key line may carry a provenance comment.
+    head, sep, tail = yaml.partition("\n    default:")
+    assert sep
+    yaml = (head + "\n    foo-model:\n      prompt_credits_per_mtok: 70000\n"
+            "      prompt_cache_hit_credits_per_mtok: 17500\n      completion_credits_per_mtok: 140000" + sep + tail)
     # SPEC-023-R019 rule 2 (v0.18.1): an added row capturing exactly its own
     # key from `default` needs no acknowledgement (no self-ack entry here).
     ack_p = r / "phase3-binary/catalog/autotune/acknowledged-pricing-moves.json"
@@ -1630,7 +1636,8 @@ assert all(r["old"]["row_key"] == r["new"]["row_key"] for r in p["model_resoluti
 assert [r["name"] for r in p["model_resolutions"]] == p["unresolved_names"], p["model_resolutions"]
 PY
 grep -q 'acknowledge with --pricing-diff-sha256' "$T/err" || fail "pricing preflight must show the price table: $(tail -n 20 "$T/err")"
-grep -q 'qwen3-32b: 110000 / 27500 / 220000 -> 110000 / 27500 / 230000' "$T/err" || fail "price table must show the qwen3-32b change"
+QWEN32_RATES="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["rows"]["qwen3-32b"]; p, h, c = r["prompt_rate_per_mtok"], r["prompt_cache_hit_rate_per_mtok"], r["completion_rate_per_mtok"]; print(f"{p} / {h} / {c} -> {p} / {h} / {c + 10000}")' "$root/phase3-binary/dist/static/rate-card.json")"
+grep -qF "qwen3-32b: $QWEN32_RATES" "$T/err" || fail "price table must show the qwen3-32b change"
 PDIFF="$(pricing_field pricing_diff_sha256)"
 cp "$T/out" "$T/pricing-verdict.json"
 prior_pair "pricing preflight"
@@ -1653,7 +1660,8 @@ runc "$PRICE_COMMIT" --preflight
 [ "$RC" -eq 0 ] || fail "pricing preflight with a Go-resolved price change (rc=$RC): $(tail -n 20 "$T/err")"
 SKEW_PDIFF="$(pricing_field pricing_diff_sha256)"
 [ -n "$SKEW_PDIFF" ] && [ "$SKEW_PDIFF" != "$PDIFF" ] || fail "a Go-resolved price change must change the acknowledged digest ($SKEW_PDIFF vs $PDIFF)"
-grep -qF 'weird name\x01with control (resolved by the live binary): 500000 / 125000 / 1000000 -> 500000 / 125000 / 1000001' "$T/err" || fail "price table must show the Go-resolved name's old/new rates: $(tail -n 20 "$T/err")"
+DEFAULT_SKEW="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["rows"]["default"]; p, h, c = r["prompt_rate_per_mtok"], r["prompt_cache_hit_rate_per_mtok"], r["completion_rate_per_mtok"]; print(f"{p} / {h} / {c} -> {p} / {h} / {c + 1}")' "$root/phase3-binary/dist/static/rate-card.json")"
+grep -qF "weird name\x01with control (resolved by the live binary): $DEFAULT_SKEW" "$T/err" || fail "price table must show the Go-resolved name's old/new rates: $(tail -n 20 "$T/err")"
 runc "$PRICE_COMMIT" --deploy --pricing-diff-sha256 "$PDIFF"
 [ "$RC" -eq 3 ] && grep -q 'does not match this preflight' "$T/out" || fail "the pre-skew ack must not deploy a Go-resolved price change (rc=$RC)"
 prior_pair "Go-resolved price change"

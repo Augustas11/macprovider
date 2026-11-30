@@ -1,7 +1,16 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.27 (2026-11-16, provider earnings per model: rows without a model)
+**Version:** 0.6.28 (2026-11-30, the shipped `default` row follows the market-pegged rule-8 minimum)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.28 (2026-11-30):** §5.4 and §13 separate the code
+default for `rewards.rate_card.default` (500000/1000000, used only when the
+yaml omits it) from the shipped yaml row, which a market-pegged release sets
+to the SPEC-023 §3.3.2 rule-8 minimum (13500/3375/27000 from release
+`published-2026-11-30-openrouter-reprice`, an operator-approved market
+reprice 2026-11-30). Recovery's served-alias carve-out for rows before
+2026-08-05T05:21:11Z compares against the historical default 500000/1000000
+those rows were billed at, not the live `default` row.
 
 **Change log v0.6.27 (2026-11-16, Related: #2338):** §11.4 states the
 `credits_by_model` sum exactly: its values sum to `total_credits` minus the
@@ -1601,7 +1610,7 @@ analogous provider-favorable direction).
 - 200 with 1000 prompt and 2000 completion tokens on 7B rates: gross=5000, provider=4500, operator=500.
 - 502 prompt-only with 1000 prompt tokens on 7B rates: gross=1000, provider=900, operator=100.
 - Null usage error path: gross=0, provider=0, operator=0.
-- Unknown model: default rates 500000 prompt and 1000000 completion are snapshotted.
+- Unknown model: the configured `default` rates are snapshotted (the code default 500000 prompt and 1000000 completion applies only when `coordinator.yaml` omits the row; the shipped yaml carries the SPEC-023 §3.3.2 rule-8 minimum, 13500/27000 since 2026-11-30). Recovery's pre-2026-08-05T05:21:11Z served-alias carve-out matches only the historical 500000/1000000 those rows were billed at.
 - global_multiplier 0.5: parse to 500000 PPM before the formula.
 - **Cache split (no configured cache-hit rate):** 1000 prompt of which 400 `cached_prompt_tokens`, 7B rates, no `prompt_cache_hit_credits_per_mtok`. Cached tokens default to the full prompt rate, so `prompt_numerator = 600*1_000_000 + 400*1_000_000 = 1000*1_000_000` — identical to no cache split. Cache accounting is a no-op on cost until a discount rate is configured.
 - **Cache split (discount configured):** same row with `prompt_cache_hit_credits_per_mtok = 250000`. `prompt_numerator = 600*1_000_000 + 400*250_000 = 700_000_000` — the 400 cached tokens billed at ¼ the prompt rate.
@@ -2913,8 +2922,8 @@ Config changes affect only new request-credit rows.
 |---|---|---|---|
 | `rewards.global_multiplier` | number | `1.0` | operator volume knob; parse to PPM |
 | `rewards.provider_share` | number | `0.90` | parse to provider_share_bps=9000 |
-| `rewards.rate_card.default.prompt_credits_per_mtok` | integer | `500000` | default prompt rate |
-| `rewards.rate_card.default.completion_credits_per_mtok` | integer | `1000000` | default completion rate |
+| `rewards.rate_card.default.prompt_credits_per_mtok` | integer | `500000` | default prompt rate; code default when the yaml omits it. The shipped yaml sets the SPEC-023 §3.3.2 rule-8 minimum (13500 since 2026-11-30) |
+| `rewards.rate_card.default.completion_credits_per_mtok` | integer | `1000000` | default completion rate; code default when the yaml omits it. The shipped yaml sets the rule-8 minimum (27000 since 2026-11-30) |
 | `rewards.rate_card.default.prompt_cache_hit_credits_per_mtok` | integer | *unset* → prompt rate | default cache-hit rate for prefix-cache-reused prompt tokens (SPEC-024); **when unset, cached tokens bill at the full prompt rate — no discount** (§5.3, §5.5). Config load enforces `0 <= value <= prompt_credits_per_mtok` (§5.3.1); a value above the prompt rate or negative fails startup. |
 | `rewards.rate_card.<model>.prompt_credits_per_mtok` | integer | `model-specific` | enumerated model prompt rate |
 | `rewards.rate_card.<model>.completion_credits_per_mtok` | integer | `model-specific` | enumerated model completion rate |

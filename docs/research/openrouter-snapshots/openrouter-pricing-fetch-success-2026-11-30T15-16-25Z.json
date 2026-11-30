@@ -1,0 +1,54 @@
+{
+  "schema_version": 2,
+  "receipt_type": "openrouter-pricing-fetch-success",
+  "started_at": "2026-11-30T15:16:25Z",
+  "finished_at": "2026-11-30T15:17:38Z",
+  "engine_commit": "1dde278f584ee61e140376e97c75137b5a02f86b",
+  "execution": {
+    "worktree_clean": true
+  },
+  "command": [
+    "python",
+    "scripts/openrouter_pricing_engine.py",
+    "fetch",
+    "--policy",
+    "scripts/openrouter_pricing_policy.json",
+    "--output-dir",
+    "<temporary-artifact-directory>",
+    "--top-n",
+    "50",
+    "--demand-window-days",
+    "30",
+    "--retries",
+    "3",
+    "--timeout-seconds",
+    "20.0",
+    "--generation-timeout-seconds",
+    "900.0"
+  ],
+  "source": {
+    "rankings_url": "https://openrouter.ai/api/v1/datasets/rankings-daily",
+    "ranking_window_start_date": "2026-10-31",
+    "ranking_window_end_date": "2026-11-29",
+    "openrouter_api_key_configured": true,
+    "confirmed_empty_model_ids": [
+      "meta/muse-spark-1.3-contributor",
+      "stealth/crouton-alpha"
+    ],
+    "confirmation_request_count": 2,
+    "successful_source_count": 62,
+    "policy_path": "scripts/openrouter_pricing_policy.json",
+    "policy_file_sha256": "sha256:55ffa2ee59e65de6d4ac14cc4fec0ac2ec63ae8ef8232efe355f1bab9bd30e7c"
+  },
+  "exit_status": 0,
+  "stdout": "<temporary-artifact-directory>/fetch/openrouter-pricing-snapshot-2026-11-30T15-17-37Z-2b7ac883d7e4917b.json",
+  "stderr": "openrouter pricing engine: skipped free-only ranked model 'nvidia/nemotron-3-ultra-550b-a55b-20260604:free' (dropped_free_variant)\nopenrouter pricing engine: skipped free-only ranked model 'nvidia/nemotron-3.5-super-vl-20261015:free' (dropped_free_variant)\nopenrouter pricing engine: skipped free-only ranked model 'baidu/ernie-5.5-flash-preview-20261110:free' (dropped_free_variant)\nopenrouter pricing engine: skipped free-only ranked model 'nvidia/nemotron-3.5-lightning-20260807:free' (dropped_free_variant)\nopenrouter pricing engine: skipped free-only ranked model 'dots-studio/dots-3-note-preview-20260813:free' (dropped_free_variant)\nopenrouter pricing engine: mapped model outside the demand cohort is not in the OpenRouter models catalog; no market to price 'qwen/qwen2.5-coder-32b-instruct'\nopenrouter pricing engine: mapped model outside the demand cohort is not in the OpenRouter models catalog; no market to price 'qwen/qwen3-8b'",
+  "output_directory_listing": [
+    {
+      "filename": "openrouter-pricing-snapshot-2026-11-30T15-17-37Z-2b7ac883d7e4917b.json",
+      "bytes": 250327,
+      "sha256": "sha256:436b9ea1b0abfa0cc8c01589761095fb13992b9eba65d278bc8a662bd2cdf157"
+    }
+  ],
+  "evidence_digest": "sha256:3fc3b0f5693a47996288bf596f9d8287055a9f5c69e3ca580907dc7308f4e2cc"
+}

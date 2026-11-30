@@ -84,7 +84,8 @@ class SpliceBoundaryTests(unittest.TestCase):
     def test_tracked_boundary_keeps_settlement_comments_outside(self) -> None:
         start, end = cr.coordinator_rate_card_block_span(TRACKED, "tracked")
         self.assertTrue(TRACKED[start:].startswith(b"  rate_card:\n    # Wave 1 subset"))
-        self.assertTrue(TRACKED[:end].endswith(b"completion_credits_per_mtok: 88000     # $0.088/M\n"))
+        last_line = TRACKED[:end].splitlines(keepends=True)[-1]
+        self.assertRegex(last_line, rb"^      completion_credits_per_mtok: \d+ +# \$[0-9.]+/M\n$")
         self.assertTrue(TRACKED[end:].startswith(SETTLEMENT_TAIL))
 
     def test_identity_splice_is_byte_identical(self) -> None:

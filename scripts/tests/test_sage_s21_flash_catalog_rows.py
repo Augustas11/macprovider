@@ -111,7 +111,11 @@ class SageCatalogRowTests(unittest.TestCase):
         rates = load("rate-card-source.json")["rows"]
         self.assertEqual(rates[KEY], rates[GLM])
         demand = load("demand-rank.json")["rows"]
-        self.assertEqual(demand[KEY], {**demand["zai-org/glm-5.3-flash-uncensored"], "recommendable": False})
+        # A listed row keeps its cold-start demand row; the market-pegged
+        # release holds the recommendable uncensored row at no more than it.
+        uncensored = demand["zai-org/glm-5.3-flash-uncensored"]
+        self.assertEqual(demand[KEY], {**uncensored, "demand_weight": 0.15, "recommendable": False})
+        self.assertLessEqual(uncensored["demand_weight"], demand[KEY]["demand_weight"])
 
     def test_served_id_resolves_to_its_own_rate_row(self):
         for model in (SERVED, KEY):

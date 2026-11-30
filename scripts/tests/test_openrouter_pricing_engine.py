@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -220,6 +222,31 @@ def qwen36_live_endpoints_2026_09_30():
     ]
 
 
+def assert_held_at_current_rate(case, proposal, model_id, reasons, card):
+    """A held key is an explicit `held` entry whose proposed rate is its exact current rate."""
+    held = [row for row in proposal["held"] if row["model_id"] == model_id]
+    case.assertEqual(len(held), 1)
+    case.assertEqual(held[0]["action"], "held")
+    case.assertEqual(held[0]["reasons"], reasons)
+    current = engine.current_rates(card["rows"], model_id)
+    case.assertIsNotNone(current)
+    case.assertEqual(held[0]["current_completion_rate"], current)
+    case.assertEqual(
+        {field: value for field, value in held[0]["proposed_rates"].items() if field != "formula_reasons"},
+        {field: current[f"rate_card_{field}"] for field in ("prompt_rate_per_mtok", "prompt_cache_hit_rate_per_mtok", "completion_rate_per_mtok")},
+    )
+    for bucket in ("added", "changed", "unchanged", "blocked"):
+        case.assertNotIn(model_id, {row["model_id"] for row in proposal[bucket]})
+
+
+def unlist(snapshot, *source_ids):
+    """Record mapped source ids as unlisted by OpenRouter and re-digest."""
+    metadata = snapshot["source"]["fetch_metadata"]
+    metadata[engine.UNLISTED_MAPPED_MODELS_KEY] = sorted(set(metadata[engine.UNLISTED_MAPPED_MODELS_KEY]) | set(source_ids))
+    snapshot["content_digest"] = engine.sha256_prefixed(engine.snapshot_digest_payload(snapshot))
+    return snapshot
+
+
 def proposal_row(proposal, model_id):
     return next(row for bucket in ("added", "changed", "unchanged") for row in proposal[bucket] if row["model_id"] == model_id)
 
@@ -288,10 +315,12 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
         }
         mapped = {model["canonical_model_id"] for model in policy_document["models"]}
         class_priced = {entry["catalog_key"] for entry in policy_document["class_priced_models"]}
-        # SPEC-023 v0.22.25: market-mapped plus class-priced keys cover the
-        # recommendable catalog exactly and disjointly.
+        derived = {entry["model_id"] for entry in policy_document["derived_rate_rows"]}
+        # SPEC-023 v0.22.25/v0.22.55: market-mapped, class-priced and derived
+        # keys cover the recommendable catalog exactly and disjointly.
         self.assertFalse(mapped & class_priced)
-        self.assertEqual(recommendable, mapped | class_priced)
+        self.assertFalse(derived & (mapped | class_priced))
+        self.assertEqual(recommendable, mapped | class_priced | (derived & recommendable))
         self.assertIn("mlx-community/qwen2-vl-2b-instruct-4bit", class_priced)
 
     def test_v6_market_peg_prices_every_mapped_recommendable_key_from_real_policy(self):
@@ -319,7 +348,7 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
             any("provider net hourly USD" in reason for reason in qwen_coder["proposed_rates"]["formula_reasons"])
         )
 
-    def test_v6_market_peg_illiquid_mapped_key_writes_no_artifacts(self):
+    def test_v6_market_peg_illiquid_mapped_key_is_held_and_others_are_priced(self):
         snapshot = synthetic_production_market_snapshot(illiquid_source="qwen/qwen3-32b")
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -339,10 +368,13 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
                 "--min-provider-targets", str(ROOT / "phase3-binary" / "catalog" / "autotune" / "demand-rank.json"),
                 "--output-dir", str(output_dir),
             ])
-            with patch.object(engine, "utc_now", return_value=NOW):
-                with self.assertRaisesRegex(engine.SchemaError, "no active priced OpenRouter endpoint"):
-                    args.handler(args)
-            self.assertFalse(output_dir.exists())
+            with patch.object(engine, "utc_now", return_value=NOW), redirect_stdout(io.StringIO()):
+                self.assertEqual(args.handler(args), 0)
+            proposal = json.loads(next(output_dir.glob("openrouter-rate-card-proposal-*.json")).read_text(encoding="utf-8"))
+        assert_held_at_current_rate(self, proposal, "qwen3-32b", ["no active priced OpenRouter endpoint is available"], production_rate_card())
+        priced = {row["model_id"] for bucket in ("added", "changed", "unchanged") for row in proposal[bucket]}
+        self.assertIn("openai/gpt-oss-120b", priced)
+        self.assertNotIn("qwen3-32b", priced)
 
     def test_v5_legacy_coding_dense_pricing_uses_baseline_premium_cap(self):
         legacy_policy = fixture("legacy-policy-2026-08-10.json")
@@ -352,6 +384,7 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
         snapshot["schema_version"] = engine.LEGACY_SNAPSHOT_SCHEMA_VERSION
         snapshot["source"]["observed_schema_version_or_fingerprint"] = engine.LEGACY_SCHEMA_CONTRACT_FINGERPRINT
         snapshot["source"]["fetch_metadata"].pop("skipped_free_ranked_models", None)
+        snapshot["source"]["fetch_metadata"].pop(engine.UNLISTED_MAPPED_MODELS_KEY, None)
         qwen_row = next(row for row in snapshot["rows"] if row["source_model_id"] == "qwen/qwen2.5-coder-32b-instruct")
         qwen_row["pricing"]["completion_per_token"] = "0.00000025"
         qwen_row["pricing"]["completion_per_mtok"] = "0.25"
@@ -391,6 +424,7 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
         snapshot["schema_version"] = engine.LEGACY_SNAPSHOT_SCHEMA_VERSION
         snapshot["source"]["observed_schema_version_or_fingerprint"] = engine.LEGACY_SCHEMA_CONTRACT_FINGERPRINT
         snapshot["source"]["fetch_metadata"].pop("skipped_free_ranked_models", None)
+        snapshot["source"]["fetch_metadata"].pop(engine.UNLISTED_MAPPED_MODELS_KEY, None)
         for row in snapshot["rows"]:
             if isinstance(row.get("pricing"), dict):
                 row["pricing"].pop("liquidity_filter", None)
@@ -406,6 +440,7 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
         snapshot["schema_version"] = engine.LEGACY_SNAPSHOT_SCHEMA_VERSION
         snapshot["source"]["observed_schema_version_or_fingerprint"] = engine.LEGACY_SCHEMA_CONTRACT_FINGERPRINT
         snapshot["source"]["fetch_metadata"].pop("skipped_free_ranked_models", None)
+        snapshot["source"]["fetch_metadata"].pop(engine.UNLISTED_MAPPED_MODELS_KEY, None)
         for row in snapshot["rows"]:
             if isinstance(row.get("pricing"), dict):
                 row["pricing"].pop("liquidity_filter", None)
@@ -421,16 +456,17 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
         self.assertEqual(gpt_oss_change["proposed_completion_rate"]["rate_card_completion_rate_per_mtok"], 52000)
         self.assertEqual(gpt_oss_change["rate_card_economics"]["global_multiplier_ppm"], "2000000")
 
-    def test_demand_proposal_fails_illiquid_mapped_key(self):
+    def test_demand_proposal_keeps_illiquid_mapped_key(self):
         snapshot = synthetic_production_market_snapshot(illiquid_source="qwen/qwen3-32b")
         min_targets = production_min_provider_targets()
-        with self.assertRaisesRegex(engine.SchemaError, "no active priced OpenRouter endpoint"):
-            engine.build_demand_proposal(
-                snapshot,
-                production_policy(),
-                min_provider_targets=min_targets,
-                now=NOW,
-            )
+        proposal = engine.build_demand_proposal(
+            snapshot,
+            production_policy(),
+            min_provider_targets=min_targets,
+            now=NOW,
+            current_demand=json.loads((engine.PRODUCTION_CATALOG_PATH.parent / "demand-rank.json").read_text(encoding="utf-8")),
+        )
+        self.assertIn("qwen3-32b", proposal["rows"])
 
     def setUp(self):
         self.rankings = fixture("rankings.json")
@@ -450,6 +486,11 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
             endpoint["data"]["id"] = model_id
             endpoints[model_id] = endpoint
         return rankings, models, endpoints
+
+    def outside_endpoints(self, cohort_ids, policy_document=None):
+        """Endpoint documents of the mapped fixture models outside a cohort."""
+        mapped = {item["source_model_id"] for item in (policy_document or policy())["models"]}
+        return {model_id: self.endpoints[model_id] for model_id in mapped - set(cohort_ids) if model_id in self.endpoints}
 
     def snapshot(self, policy_document=None):
         rankings, models, endpoints = self.expanded_inputs()
@@ -472,6 +513,17 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
         self.assertEqual(first["rows"][0]["pricing"]["completion_per_mtok"], "0.13")
         self.assertEqual(first["rows"][2]["canonical_model_id"], "google-gemma-4-26b-a4b-it")
         engine.validate_snapshot(first)
+
+    def test_models_row_with_endpoints_field_is_accepted(self):
+        rankings, models, endpoints = self.expanded_inputs()
+        for row in models["data"]:
+            row["endpoints"] = []
+        snapshot = engine.build_snapshot(rankings, models, endpoints, policy(), now=NOW, top_n=50)
+        engine.validate_snapshot(snapshot)
+        self.assertEqual(snapshot["rows"], self.snapshot()["rows"])
+        models["data"][0]["unexpected_field"] = True
+        with self.assertRaisesRegex(engine.SchemaError, "unexpected"):
+            engine.build_snapshot(rankings, models, endpoints, policy(), now=NOW, top_n=50)
 
     def test_prompt_and_completion_are_independent_unweighted_medians(self):
         rankings, models, endpoints = self.expanded_inputs()
@@ -668,15 +720,21 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
         self.assertEqual(snapshot["rows"][0]["source_metadata"]["identity_resolution"], "endpoint_alias_fallback")
         self.assertIsNone(snapshot["rows"][0]["source_metadata"]["catalog_name"])
 
-    def test_no_active_priced_endpoint_is_snapshotted_but_fails_compute(self):
+    def test_no_active_priced_endpoint_is_snapshotted_and_held_by_compute(self):
         rankings, models, endpoints = self.expanded_inputs()
         endpoints["openai/gpt-oss-20b"]["data"]["endpoints"][0]["status"] = -2
         snapshot = engine.build_snapshot(rankings, models, endpoints, policy(), now=NOW, top_n=50)
         row = next(item for item in snapshot["rows"] if item["source_model_id"] == "openai/gpt-oss-20b")
         self.assertEqual(row["pricing_status"], "no_active_priced_endpoint")
         self.assertIsNone(row["pricing"])
-        with self.assertRaisesRegex(engine.SchemaError, "no active priced OpenRouter endpoint"):
-            engine.build_proposal(snapshot, policy(), reference_rate_card(), now=NOW)
+        self.assert_held(
+            engine.build_proposal(snapshot, policy(), reference_rate_card(), now=NOW),
+            "openai/gpt-oss-20b",
+            "no active priced OpenRouter endpoint is available",
+        )
+
+    def assert_held(self, proposal, model_id, reason, card=None):
+        assert_held_at_current_rate(self, proposal, model_id, [reason], card or reference_rate_card())
 
     def test_malformed_inactive_endpoint_rows_abort_snapshot_generation(self):
         mutations = {
@@ -800,6 +858,7 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
             now=NOW,
             top_n=4,
             endpoint_confirmations={"openai/gpt-oss-20b": "confirmed_empty_second_fetch"},
+            outside_cohort_endpoints=self.outside_endpoints(selected_ids),
         )
         empty_row = next(row for row in confirmed_empty_snapshot["rows"] if row["source_model_id"] == "openai/gpt-oss-20b")
         self.assertEqual(empty_row["pricing_status"], "no_provider_endpoints")
@@ -906,10 +965,11 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
                 now=datetime(2026, 8, 5, 0, 0, 0, tzinfo=timezone.utc),
             )
 
-    def test_absent_served_row_fails_the_whole_compute(self):
+    def test_absent_served_row_keeps_its_rate_and_others_are_still_priced(self):
         QWEN = "unmapped-kept"  # absent-from-cohort helper
 
-        base_snapshot = self.snapshot()
+        baseline = engine.build_proposal(self.snapshot(), policy(), reference_rate_card(), now=NOW)
+        base_snapshot = unlist(self.snapshot(), "example/absent")
 
         def proposal_for(mutate):
             pol = policy()
@@ -918,25 +978,37 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
             pol["models"].append(absent)
             card = reference_rate_card()
             card["rows"][QWEN] = card["rows"]["default"].copy()
-            return engine.build_proposal(base_snapshot, pol, card, now=NOW)
+            return engine.build_proposal(base_snapshot, pol, card, now=NOW), card
 
-        def ids(prop, bucket):
-            return {r["model_id"] for r in prop[bucket]}
-
-        for mutate in (
-            lambda model: None,
-            lambda model: model["license"].__setitem__("commercial_permitted", False),
-            lambda model: model["serving_path"].__setitem__("verification_status", "unverified"),
+        for label, mutate, extra_reason in (
+            ("verified", lambda model: None, None),
+            ("license", lambda model: model["license"].__setitem__("commercial_permitted", False), "commercial license is not verified as permitted"),
+            ("serving", lambda model: model["serving_path"].__setitem__("verification_status", "unverified"), "MLX/GGUF serving path is not verified"),
         ):
-            with self.assertRaises(engine.SchemaError) as caught:
-                proposal_for(mutate)
-            self.assertIn("market-pegged compute emits no proposals", str(caught.exception))
+            with self.subTest(label):
+                proposal, card = proposal_for(mutate)
+                self.assertNotIn("retained", proposal)
+                if extra_reason is None:
+                    # A verified mapping with no OpenRouter listing is held at its current rate.
+                    held = [row for row in proposal["held"] if row["model_id"] == QWEN]
+                    assert_held_at_current_rate(self, proposal, QWEN, held[0]["reasons"], card)
+                else:
+                    # A static policy blocker is never held: the key stays blocked.
+                    held = [row for row in proposal["blocked"] if row["model_id"] == QWEN]
+                    self.assertEqual(len(held), 1)
+                    self.assertNotIn("proposed_rates", held[0])
+                    self.assertEqual(held[0]["current_completion_rate"], engine.current_rates(card["rows"], QWEN))
+                    self.assertIn(extra_reason, held[0]["reasons"])
+                self.assertTrue(any("not listed in the OpenRouter models catalog" in reason for reason in held[0]["reasons"]))
+                for bucket in ("added", "changed", "unchanged"):
+                    self.assertNotIn(QWEN, {row["model_id"] for row in proposal[bucket]})
+                    self.assertEqual(proposal[bucket], baseline[bucket])
 
-    def test_proposal_schema_is_v2_without_retain_on_absence(self):
+    def test_proposal_schema_is_v3_with_held_and_without_retain_on_absence(self):
         proposal = engine.build_proposal(self.snapshot(), policy(), reference_rate_card(), now=NOW)
-        self.assertEqual(engine.PROPOSAL_SCHEMA_VERSION, 2)
-        self.assertEqual(proposal["schema_version"], 2)
-        for bucket in ("added", "changed", "dropped", "blocked", "unchanged"):
+        self.assertEqual(engine.PROPOSAL_SCHEMA_VERSION, 3)
+        self.assertEqual(proposal["schema_version"], 3)
+        for bucket in ("added", "changed", "dropped", "blocked", "held", "unchanged"):
             self.assertIn(bucket, proposal)
             self.assertIn(bucket, proposal["summary"])
         self.assertNotIn("retained", proposal)
@@ -1026,7 +1098,10 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
 
     def test_compute_rejects_snapshot_without_policy_required_top_demand_coverage(self):
         partial_endpoints = {"openai/gpt-oss-20b": self.endpoints["openai/gpt-oss-20b"]}
-        partial_snapshot = engine.build_snapshot(self.rankings, self.models, partial_endpoints, policy(), now=NOW, top_n=1)
+        partial_snapshot = engine.build_snapshot(
+            self.rankings, self.models, partial_endpoints, policy(), now=NOW, top_n=1,
+            outside_cohort_endpoints=self.outside_endpoints(partial_endpoints),
+        )
         with self.assertRaises(engine.SchemaError):
             engine.build_proposal(partial_snapshot, policy(), reference_rate_card(), now=NOW)
 
@@ -1194,7 +1269,7 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
             self.assertEqual(list(Path(temporary).iterdir()), [])
         self.assertIn(endpoint_url, client.requested_urls)
 
-    def test_confirmed_empty_endpoint_set_is_snapshotted_but_fails_compute(self):
+    def test_confirmed_empty_endpoint_set_is_snapshotted_and_held_by_compute(self):
         rankings, models, endpoints = self.expanded_inputs()
         endpoints["openai/gpt-oss-20b"]["data"]["endpoints"] = []
         snapshot = engine.build_snapshot(
@@ -1210,8 +1285,412 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
         self.assertEqual(row["pricing_status"], "no_provider_endpoints")
         self.assertIsNone(row["pricing"])
         self.assertEqual(snapshot["source"]["fetch_metadata"]["successful_source_count"], 53)
-        with self.assertRaisesRegex(engine.SchemaError, "OpenRouter reports no provider endpoints"):
-            engine.build_proposal(snapshot, policy(), reference_rate_card(), now=NOW)
+        self.assert_held(
+            engine.build_proposal(snapshot, policy(), reference_rate_card(), now=NOW),
+            "openai/gpt-oss-20b",
+            "OpenRouter reports no provider endpoints after bounded confirmation",
+        )
+
+    @staticmethod
+    def with_providers(endpoints, count):
+        """`count` distinct liquid providers cloned from the first endpoint, each
+        a little dearer than the last."""
+        template = endpoints[0]
+        clones = []
+        for index in range(count):
+            clone = copy.deepcopy(template)
+            clone["provider_name"] = f"{template['provider_name']}-{index}"
+            clone["pricing"] = {
+                "prompt": str(engine.Decimal(template["pricing"]["prompt"]) * (index + 1)),
+                "completion": str(engine.Decimal(template["pricing"]["completion"]) * (index + 1)),
+            }
+            clones.append(clone)
+        return clones
+
+    def outside_cohort_snapshot(self, providers=engine.OUTSIDE_COHORT_MIN_DISTINCT_PROVIDERS):
+        """Full 50-model cohort in which the mapped qwen2.5-coder is not ranked."""
+        coder = "qwen/qwen2.5-coder-32b-instruct"
+        rankings, models, endpoints = self.expanded_inputs()
+        replacement = "unknown/model-99"
+        for row in rankings["data"]:
+            if row["model_permaslug"] == coder:
+                row["model_permaslug"] = replacement
+        models["data"].append({"id": replacement, "canonical_slug": replacement, "name": "Unknown 99", "pricing": None})
+        endpoints[replacement] = copy.deepcopy(endpoints["example/new-model"])
+        endpoints[replacement]["data"]["id"] = replacement
+        outside = {coder: endpoints.pop(coder)}
+        outside[coder]["data"]["endpoints"] = self.with_providers(outside[coder]["data"]["endpoints"], providers)
+        snapshot = engine.build_snapshot(rankings, models, endpoints, policy(), now=NOW, top_n=50, outside_cohort_endpoints=outside)
+        return snapshot, list(endpoints)
+
+    def test_mapped_key_outside_cohort_is_priced_from_its_endpoints(self):
+        snapshot, cohort_ids = self.outside_cohort_snapshot()
+        engine.validate_snapshot(snapshot)
+        metadata = snapshot["source"]["fetch_metadata"]
+        outside = [row for row in snapshot["rows"] if row["source_metadata"]["identity_resolution"] == engine.OUTSIDE_COHORT_RESOLUTION]
+        self.assertEqual(metadata["observed_model_count"], len(cohort_ids))
+        self.assertEqual(metadata["successful_source_count"], 2 + len(snapshot["rows"]))
+        self.assertEqual({row["source_model_id"] for row in outside}, {"qwen/qwen2.5-coder-32b-instruct"})
+        self.assertIn("qwen/qwen2.5-coder-32b-instruct", {row["source_model_id"] for row in outside})
+        for row in outside:
+            self.assertIsNone(row["demand"]["rank"])
+            self.assertEqual(row["demand"]["total_token_volume"], "0")
+            self.assertEqual(row["demand"]["ranking_date"], metadata["ranking_window_end_date"])
+            self.assertEqual(row["pricing_status"], "active_priced")
+            # Same normalisation as a cohort row: the lower median of the liquid quotes.
+            document = copy.deepcopy(self.endpoints[row["source_model_id"]])
+            document["data"]["endpoints"] = self.with_providers(document["data"]["endpoints"], engine.OUTSIDE_COHORT_MIN_DISTINCT_PROVIDERS)
+            expected = engine.cheapest_endpoint_pricing(
+                document, row["source_model_id"],
+                min_request_count_30m=1, min_distinct_providers=1,
+            )
+            self.assertEqual(row["pricing"], expected)
+        compute_policy = policy()
+        proposal = engine.build_proposal(snapshot, compute_policy, reference_rate_card(), now=NOW)
+        priced = {row["model_id"] for bucket in ("added", "changed", "unchanged") for row in proposal[bucket]}
+        self.assertIn("qwen2.5-coder-32b-instruct", priced)
+        coder = next(row for bucket in ("added", "changed", "unchanged") for row in proposal[bucket] if row["model_id"] == "qwen2.5-coder-32b-instruct")
+        self.assertIsNone(coder["market"]["demand_rank"])
+        targets = {item["canonical_model_id"]: 15 for item in policy()["models"]}
+        catalog = json.loads((FIXTURES / "recommendable-catalog.json").read_text(encoding="utf-8"))
+        current_demand = {"rows": {"qwen2.5-coder-32b-instruct": {"demand_weight": 0.35, "rank": 6, "min_provider_target": 15}}}
+        demand = engine.build_demand_proposal(
+            snapshot, compute_policy, min_provider_targets=targets, recommendable_catalog=catalog, now=NOW,
+            current_demand=current_demand,
+        )
+        # Priced from its endpoints, but with no demand signal it is held on the
+        # cohort's scale: min(current weight, lowest-ranked cohort weight), rank null.
+        ceiling = engine.demand_hold_ceiling({k: v for k, v in demand["rows"].items() if v["rank"] is not None})
+        self.assertIsNone(demand["rows"]["qwen2.5-coder-32b-instruct"]["rank"])
+        self.assertEqual(demand["rows"]["qwen2.5-coder-32b-instruct"]["demand_weight"], min(0.35, ceiling))
+
+    def test_outside_cohort_key_below_three_providers_is_held_cohort_key_is_not(self):
+        # Decision: a thin market outside the cohort (two providers, where the
+        # lower median is the cheaper quote) is held, never repriced.
+        self.assertEqual(engine.OUTSIDE_COHORT_MIN_DISTINCT_PROVIDERS, 3)
+        for providers in (1, 2):
+            with self.subTest(providers=providers):
+                snapshot, _ = self.outside_cohort_snapshot(providers=providers)
+                proposal = engine.build_proposal(snapshot, policy(), reference_rate_card(), now=NOW)
+                self.assert_held(
+                    proposal, "qwen2.5-coder-32b-instruct",
+                    f"outside the demand cohort with {providers} distinct liquid providers; at least 3 are required to reprice it",
+                )
+        snapshot, _ = self.outside_cohort_snapshot(providers=3)
+        proposal = engine.build_proposal(snapshot, policy(), reference_rate_card(), now=NOW)
+        self.assertIn("qwen2.5-coder-32b-instruct", {row["model_id"] for bucket in ("added", "changed", "unchanged") for row in proposal[bucket]})
+        # A cohort key keeps the policy quorum: the fixture cohort rows are
+        # single-provider markets under the fixture policy and are still priced.
+        self.assertEqual(policy()["min_distinct_providers"], 1)
+        cohort_priced = {
+            row["model_id"] for bucket in ("added", "changed", "unchanged") for row in proposal[bucket]
+            if row["market"]["demand_rank"] is not None
+        }
+        self.assertIn("openai/gpt-oss-20b", cohort_priced)
+
+    def test_outside_cohort_endpoints_must_cover_exactly_the_mapped_catalog_keys(self):
+        cohort_ids = [row["source_model_id"] for row in engine.normalize_rankings(self.rankings, 4)]
+        cohort = {model_id: self.endpoints[model_id] for model_id in cohort_ids}
+        outside = self.outside_endpoints(cohort_ids)
+        missing = dict(outside)
+        missing.pop("qwen/qwen2.5-coder-32b-instruct")
+        extra = dict(outside)
+        extra["example/unmapped"] = self.endpoints["example/new-model"]
+        for documents in ({}, missing, extra):
+            with self.subTest(count=len(documents)), self.assertRaisesRegex(engine.SchemaError, "outside-cohort endpoints"):
+                engine.build_snapshot(self.rankings, self.models, cohort, policy(), now=NOW, top_n=4, outside_cohort_endpoints=documents)
+        # A mapped key the /models catalog does not list is not fetched; compute holds it.
+        models = copy.deepcopy(self.models)
+        models["data"] = [row for row in models["data"] if row["id"] != "qwen/qwen2.5-coder-32b-instruct"]
+        snapshot = engine.build_snapshot(self.rankings, models, cohort, policy(), now=NOW, top_n=4, outside_cohort_endpoints=missing)
+        self.assertNotIn("qwen/qwen2.5-coder-32b-instruct", {row["source_model_id"] for row in snapshot["rows"]})
+
+    def test_outside_cohort_row_tampering_is_rejected(self):
+        snapshot, _ = self.outside_cohort_snapshot()
+        index = next(i for i, row in enumerate(snapshot["rows"]) if row["source_model_id"] == "qwen/qwen2.5-coder-32b-instruct")
+        for path, value in (
+            (("demand", "rank"), 99),
+            (("demand", "total_token_volume"), "5"),
+            (("demand", "ranking_date"), "2026-08-01"),
+            (("demand", "ranking_model_permaslug"), "qwen/other"),
+            (("mapping_status",), "unmapped"),
+        ):
+            with self.subTest(path=path):
+                tampered = copy.deepcopy(snapshot)
+                target = tampered["rows"][index]
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                tampered["content_digest"] = engine.sha256_prefixed(engine.snapshot_digest_payload(tampered))
+                with self.assertRaises(engine.SchemaError):
+                    engine.validate_snapshot(tampered)
+        # A cohort row cannot drop its rank.
+        tampered = copy.deepcopy(snapshot)
+        tampered["rows"][0]["demand"]["rank"] = None
+        tampered["content_digest"] = engine.sha256_prefixed(engine.snapshot_digest_payload(tampered))
+        with self.assertRaises(engine.SchemaError):
+            engine.validate_snapshot(tampered)
+
+    def test_snapshot_records_unlisted_mapped_models_and_compute_requires_full_coverage(self):
+        snapshot, _ = self.outside_cohort_snapshot()
+        self.assertEqual(snapshot["schema_version"], 7)
+        self.assertEqual(snapshot["source"]["fetch_metadata"][engine.UNLISTED_MAPPED_MODELS_KEY], [])
+        # Dropping an outside-cohort row (the shape of a pre-v0.22.55 snapshot)
+        # passes the policy-free structural check but fails compute closed.
+        stripped = copy.deepcopy(snapshot)
+        stripped["rows"] = [row for row in stripped["rows"] if row["source_metadata"]["identity_resolution"] != engine.OUTSIDE_COHORT_RESOLUTION]
+        stripped["source"]["fetch_metadata"]["successful_source_count"] -= 1
+        stripped["content_digest"] = engine.sha256_prefixed(engine.snapshot_digest_payload(stripped))
+        engine.validate_snapshot(stripped)
+        with self.assertRaisesRegex(engine.SchemaError, "does not cover policy-mapped models"):
+            engine.build_proposal(stripped, policy(), reference_rate_card(), now=NOW)
+        # Recording it as unlisted instead is accepted, and the key is held.
+        unlisted = unlist(copy.deepcopy(stripped), "qwen/qwen2.5-coder-32b-instruct")
+        proposal = engine.build_proposal(unlisted, policy(), reference_rate_card(), now=NOW)
+        held = next(row for row in proposal["held"] if row["model_id"] == "qwen2.5-coder-32b-instruct")
+        assert_held_at_current_rate(self, proposal, "qwen2.5-coder-32b-instruct", held["reasons"], reference_rate_card())
+
+    def test_snapshot_coverage_tampering_is_rejected(self):
+        snapshot, _ = self.outside_cohort_snapshot()
+        cases = {
+            "unlisted id the policy does not map": lambda s: unlist(s, "unknown/not-mapped"),
+            "ranked model relabelled outside the cohort": lambda s: s["rows"][0]["source_metadata"].__setitem__("identity_resolution", engine.OUTSIDE_COHORT_RESOLUTION),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label):
+                tampered = copy.deepcopy(snapshot)
+                mutate(tampered)
+                tampered["content_digest"] = engine.sha256_prefixed(engine.snapshot_digest_payload(tampered))
+                with self.assertRaises(engine.SchemaError):
+                    engine.validate_snapshot(tampered)
+                    engine.build_proposal(tampered, policy(), reference_rate_card(), now=NOW)
+        structural = {
+            "unlisted id that is also a row": lambda s: unlist(s, "qwen/qwen2.5-coder-32b-instruct"),
+            "unsorted unlisted list": lambda s: s["source"]["fetch_metadata"].__setitem__(engine.UNLISTED_MAPPED_MODELS_KEY, ["z/b", "a/b"]),
+            "missing unlisted list": lambda s: s["source"]["fetch_metadata"].pop(engine.UNLISTED_MAPPED_MODELS_KEY),
+            "schema 6": lambda s: s.__setitem__("schema_version", 6),
+        }
+        for label, mutate in structural.items():
+            with self.subTest(label):
+                tampered = copy.deepcopy(snapshot)
+                mutate(tampered)
+                tampered["content_digest"] = engine.sha256_prefixed(engine.snapshot_digest_payload(tampered))
+                with self.assertRaises(engine.SchemaError):
+                    engine.validate_snapshot(tampered)
+
+    def outside_cohort_snapshot_with(self, coder_endpoints, confirmations):
+        coder = "qwen/qwen2.5-coder-32b-instruct"
+        rankings, models, endpoints = self.expanded_inputs()
+        replacement = "unknown/model-99"
+        for row in rankings["data"]:
+            if row["model_permaslug"] == coder:
+                row["model_permaslug"] = replacement
+        models["data"].append({"id": replacement, "canonical_slug": replacement, "name": "Unknown 99", "pricing": None})
+        endpoints[replacement] = copy.deepcopy(endpoints["example/new-model"])
+        endpoints[replacement]["data"]["id"] = replacement
+        document = endpoints.pop(coder)
+        document["data"]["endpoints"] = coder_endpoints(document["data"]["endpoints"])
+        return engine.build_snapshot(
+            rankings, models, endpoints, policy(), now=NOW, top_n=50,
+            outside_cohort_endpoints={coder: document}, endpoint_confirmations=confirmations,
+        )
+
+    def test_outside_cohort_confirmed_empty_endpoint_set_is_held(self):
+        coder = "qwen/qwen2.5-coder-32b-instruct"
+        snapshot = self.outside_cohort_snapshot_with(lambda _: [], {coder: "confirmed_empty_second_fetch"})
+        row = next(row for row in snapshot["rows"] if row["source_model_id"] == coder)
+        self.assertEqual(row["pricing_status"], "no_provider_endpoints")
+        self.assert_held(
+            engine.build_proposal(snapshot, policy(), reference_rate_card(), now=NOW),
+            "qwen2.5-coder-32b-instruct",
+            "OpenRouter reports no provider endpoints after bounded confirmation",
+        )
+        with self.assertRaisesRegex(engine.SchemaError, "empty provider set was not confirmed"):
+            self.outside_cohort_snapshot_with(lambda _: [], {})
+
+    def test_outside_cohort_endpoint_set_recovered_on_confirmation_is_priced(self):
+        coder = "qwen/qwen2.5-coder-32b-instruct"
+        snapshot = self.outside_cohort_snapshot_with(lambda current: self.with_providers(current, 3), {coder: "recovered_nonempty_on_confirmation"})
+        row = next(row for row in snapshot["rows"] if row["source_model_id"] == coder)
+        self.assertEqual(row["pricing_status"], "active_priced")
+        self.assertEqual(row["source_metadata"]["endpoint_set_confirmation"], "recovered_nonempty_on_confirmation")
+        proposal = engine.build_proposal(snapshot, policy(), reference_rate_card(), now=NOW)
+        self.assertIn("qwen2.5-coder-32b-instruct", {row["model_id"] for bucket in ("added", "changed", "unchanged") for row in proposal[bucket]})
+
+    def test_held_row_resolves_its_normalized_rate_card_key(self):
+        # The policy names nvidia/nemotron-3-nano-30b-a3b; the rate card row is
+        # the NormalizeModelKey form nemotron-3-nano-30b-a3b, as in production.
+        card = reference_rate_card()
+        card["rows"]["nemotron-3-nano-30b-a3b"] = card["rows"].pop("nvidia/nemotron-3-nano-30b-a3b")
+        rankings, models, endpoints = self.expanded_inputs()
+        endpoints["nvidia/nemotron-3-nano-30b-a3b"]["data"]["endpoints"][0]["status"] = -2
+        for endpoint in endpoints["nvidia/nemotron-3-nano-30b-a3b"]["data"]["endpoints"]:
+            endpoint["status"] = -2
+        snapshot = engine.build_snapshot(rankings, models, endpoints, policy(), now=NOW, top_n=50)
+        proposal = engine.build_proposal(snapshot, policy(), card, now=NOW)
+        held = next(row for row in proposal["held"] if row["model_id"] == "nvidia/nemotron-3-nano-30b-a3b")
+        self.assertEqual(held["current_completion_rate"]["rate_card_completion_rate_per_mtok"], 160000)
+        self.assertEqual(held["proposed_rates"]["completion_rate_per_mtok"], 160000)
+        # Its rate-card row is assessed, not reported as unmapped.
+        self.assertNotIn("nemotron-3-nano-30b-a3b", {row["model_id"] for row in proposal["blocked"]})
+
+    def test_non_illiquid_schema_error_is_not_held(self):
+        snapshot = self.snapshot()
+        row = next(row for row in snapshot["rows"] if row["source_model_id"] == "openai/gpt-oss-20b")
+        with self.assertRaisesRegex(engine.SchemaError, "inconsistent pricing_status"):
+            engine.market_peg_eligibility(model("openai/gpt-oss-20b", "openai/gpt-oss-20b"), {**row, "pricing_status": "no_active_priced_endpoint"})
+        self.assertFalse(issubclass(engine.SchemaError, engine.IlliquidMarketError))
+
+    def derived_policy(self, *entries):
+        document = policy()
+        document["derived_rate_rows"] = [
+            {"model_id": model_id, "base_model_id": base, "reason": "unit-test variant"} for model_id, base in entries
+        ]
+        return document
+
+    def test_derived_row_follows_its_base_priced_or_held(self):
+        card = reference_rate_card()
+        card["rows"]["openai/gpt-oss-20b-variant"] = dict(card["rows"]["default"])
+        document = self.derived_policy(("openai/gpt-oss-20b-variant", "openai/gpt-oss-20b"))
+        proposal = engine.build_proposal(self.snapshot(), document, card, now=NOW)
+        base = proposal_row(proposal, "openai/gpt-oss-20b")["proposed_rates"]
+        derived = next(row for row in proposal["changed"] if row["model_id"] == "openai/gpt-oss-20b-variant")
+        self.assertEqual(derived["derived_from"], "openai/gpt-oss-20b")
+        for field in ("prompt_rate_per_mtok", "prompt_cache_hit_rate_per_mtok", "completion_rate_per_mtok"):
+            self.assertEqual(derived["proposed_rates"][field], base[field])
+        self.assertNotIn("openai/gpt-oss-20b-variant", {row["model_id"] for row in proposal["blocked"]})
+        # A held base carries its held (current) rate to the derived row.
+        rankings, models, endpoints = self.expanded_inputs()
+        for endpoint in endpoints["openai/gpt-oss-20b"]["data"]["endpoints"]:
+            endpoint["status"] = -2
+        held_snapshot = engine.build_snapshot(rankings, models, endpoints, policy(), now=NOW, top_n=50)
+        proposal = engine.build_proposal(held_snapshot, document, card, now=NOW)
+        derived = next(row for bucket in ("changed", "unchanged") for row in proposal[bucket] if row["model_id"] == "openai/gpt-oss-20b-variant")
+        self.assertEqual(derived["proposed_rates"]["completion_rate_per_mtok"], card["rows"]["openai/gpt-oss-20b"]["completion_rate_per_mtok"])
+
+    def test_derived_row_of_an_unpriced_base_is_blocked(self):
+        card = reference_rate_card()
+        card["rows"]["example/new-model-variant"] = dict(card["rows"]["default"])
+        document = self.derived_policy(("example/new-model-variant", "example/new-model"))
+        rankings, models, endpoints = self.expanded_inputs()
+        for endpoint in endpoints["example/new-model"]["data"]["endpoints"]:
+            endpoint["status"] = -2
+        snapshot = engine.build_snapshot(rankings, models, endpoints, policy(), now=NOW, top_n=50)
+        # example/new-model has no current row, so it cannot be held: blocked, and so is its derived row.
+        proposal = engine.build_proposal(snapshot, document, card, now=NOW)
+        derived = next(row for row in proposal["blocked"] if row["model_id"] == "example/new-model-variant")
+        self.assertNotIn("proposed_rates", derived)
+
+    def test_derived_rate_rows_policy_is_validated(self):
+        cases = {
+            "base not mapped": [("x-variant", "not/mapped")],
+            "derived row is mapped": [("openai/gpt-oss-20b", "google-gemma-4-26b-a4b-it")],
+            "duplicate": [("x-variant", "openai/gpt-oss-20b"), ("x-variant", "openai/gpt-oss-20b")],
+            # The rate-card row a mapped id normalizes to is already market-pegged.
+            "derived row is a mapped id's normalized row": [("nemotron-3-nano-30b-a3b", "openai/gpt-oss-20b")],
+        }
+        for label, entries in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(engine.SchemaError):
+                    engine.validate_policy(self.derived_policy(*entries))
+        document = self.derived_policy(("x-variant", "openai/gpt-oss-20b"))
+        document["derived_rate_rows"][0]["extra"] = 1
+        with self.assertRaises(engine.SchemaError):
+            engine.validate_policy(document)
+        # A derived row needs an exact rate-card row.
+        with self.assertRaisesRegex(engine.SchemaError, "no exact rate-card row"):
+            engine.build_proposal(self.snapshot(), self.derived_policy(("x-variant", "openai/gpt-oss-20b")), reference_rate_card(), now=NOW)
+
+    def test_demand_ranks_must_be_unique_and_holding_needs_a_ranked_cohort(self):
+        rows = {
+            "a": {"rank": 4, "demand_weight": 1.0},
+            "b": {"rank": 4, "demand_weight": 0.5},
+            "c": {"rank": None, "demand_weight": 0.1},
+        }
+        with self.assertRaisesRegex(engine.SchemaError, "rank 4 is shared by 'a' and 'b'"):
+            engine.require_unique_demand_ranks(rows, "t")
+        rows["b"]["rank"] = 9
+        engine.require_unique_demand_ranks(rows, "t")
+        self.assertEqual(engine.demand_hold_ceiling(rows), 0.5)
+        with self.assertRaisesRegex(engine.SchemaError, "no mapped key has a demand rank"):
+            engine.demand_hold_ceiling({"c": {"rank": None, "demand_weight": 0.1}})
+
+    def test_model_ids_with_dot_path_segments_are_rejected(self):
+        for model_id in ("../b", "a/..", "./b", "a/."):
+            self.assertIsNone(engine.MODEL_ID_RE.fullmatch(model_id))
+        for model_id in ("a/.b", "z-ai/glm-5.3-flash", "openai/gpt-oss-20b:free"):
+            self.assertIsNotNone(engine.MODEL_ID_RE.fullmatch(model_id))
+
+    def test_fetch_prices_mapped_keys_outside_the_cohort(self):
+        rankings_url = engine.daily_rankings_url(NOW, 30)
+        ranked, mapped, unlisted = "example/model", "qwen/qwen3-32b", "qwen/qwen3-8b"
+        rankings = {
+            "data": [{"date": "2026-08-04", "model_permaslug": ranked, "total_tokens": "10"}],
+            "meta": {"as_of": "2026-08-05T02:00:00Z", "start_date": "2026-07-06", "end_date": "2026-08-04", "version": "v1"},
+        }
+        catalog = {"data": [
+            {"id": ranked, "canonical_slug": ranked, "name": "Example", "pricing": None},
+            {"id": mapped, "canonical_slug": mapped, "name": "Qwen3 32B", "pricing": None, "endpoints": []},
+        ]}
+        ranked_document = copy.deepcopy(self.endpoints["example/new-model"])
+        ranked_document["data"]["id"] = ranked
+        client = FakeHTTPClient({
+            rankings_url: [engine.HTTPResponse(200, json.dumps(rankings).encode(), {})],
+            engine.MODELS_URL: [engine.HTTPResponse(200, json.dumps(catalog).encode(), {})],
+            engine.ENDPOINTS_URL.format(model_id=ranked): [engine.HTTPResponse(200, json.dumps(ranked_document).encode(), {})],
+            engine.ENDPOINTS_URL.format(model_id=mapped): [engine.HTTPResponse(200, json.dumps(self.endpoints[mapped]).encode(), {})],
+        })
+        policy_document = policy()
+        policy_document["models"] = [model(mapped, "qwen3-32b"), model(unlisted, "qwen3-8b")]
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()) as stderr:
+            target = engine.fetch_live_snapshot(
+                policy_document,
+                output_dir=Path(temporary),
+                top_n=1,
+                retries=0,
+                timeout_seconds=1,
+                client=client,
+                now=lambda: NOW,
+                sleeper=lambda _: None,
+            )
+            snapshot = json.loads(target.read_text())
+        self.assertNotIn(engine.ENDPOINTS_URL.format(model_id=unlisted), client.requested_urls)
+        self.assertIn(unlisted, stderr.getvalue())
+        rows = {row["source_model_id"]: row for row in snapshot["rows"]}
+        self.assertEqual(set(rows), {ranked, mapped})
+        self.assertEqual(rows[ranked]["demand"]["rank"], 1)
+        self.assertIsNone(rows[mapped]["demand"]["rank"])
+        self.assertEqual(rows[mapped]["source_metadata"]["identity_resolution"], engine.OUTSIDE_COHORT_RESOLUTION)
+        self.assertEqual(rows[mapped]["pricing_status"], "active_priced")
+        self.assertEqual(snapshot["source"]["fetch_metadata"]["observed_model_count"], 1)
+
+    def test_fetch_does_not_refetch_a_mapped_key_ranked_under_a_dated_alias(self):
+        # The cohort ranks a dated permaslug the catalog no longer lists; its
+        # endpoint response resolves it to the mapped current id. That key is in
+        # the cohort, so it must not also be fetched as an outside-cohort key.
+        rankings_url = engine.daily_rankings_url(NOW, 30)
+        dated, mapped = "qwen/qwen3-32b-20261101", "qwen/qwen3-32b"
+        rankings = {
+            "data": [{"date": "2026-08-04", "model_permaslug": dated, "total_tokens": "10"}],
+            "meta": {"as_of": "2026-08-05T02:00:00Z", "start_date": "2026-07-06", "end_date": "2026-08-04", "version": "v1"},
+        }
+        catalog = {"data": [{"id": mapped, "canonical_slug": mapped, "name": "Qwen3 32B", "pricing": None}]}
+        client = FakeHTTPClient({
+            rankings_url: [engine.HTTPResponse(200, json.dumps(rankings).encode(), {})],
+            engine.MODELS_URL: [engine.HTTPResponse(200, json.dumps(catalog).encode(), {})],
+            engine.ENDPOINTS_URL.format(model_id=dated): [engine.HTTPResponse(200, json.dumps(self.endpoints[mapped]).encode(), {})],
+        })
+        policy_document = policy()
+        policy_document["models"] = [model(mapped, "qwen3-32b")]
+        with tempfile.TemporaryDirectory() as temporary:
+            target = engine.fetch_live_snapshot(
+                policy_document, output_dir=Path(temporary), top_n=1, retries=0, timeout_seconds=1,
+                client=client, now=lambda: NOW, sleeper=lambda _: None,
+            )
+            snapshot = json.loads(target.read_text())
+        self.assertNotIn(engine.ENDPOINTS_URL.format(model_id=mapped), client.requested_urls)
+        self.assertEqual([row["source_model_id"] for row in snapshot["rows"]], [mapped])
+        self.assertEqual(snapshot["rows"][0]["source_metadata"]["identity_resolution"], "endpoint_alias_fallback")
 
     def test_fetch_confirms_empty_endpoint_set_and_records_provenance(self):
         rankings_url = engine.daily_rankings_url(NOW, 30)
@@ -1477,6 +1956,7 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
                     for i in range(1, skipped_count + 1)
                 ],
                 "ranking_window_end_date": "2026-08-04",
+                engine.UNLISTED_MAPPED_MODELS_KEY: sorted(item["source_model_id"] for item in policy()["models"]),
             }},
         }
 
@@ -1497,7 +1977,7 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
     def test_market_peg_rejects_snapshot_priced_under_a_different_floor(self):
         # A row priced under request-count floor 999 cannot be computed under a
         # policy whose floor is 1: the pricing basis is bound to the compute policy.
-        row = {"pricing_status": "active_priced",
+        row = {"source_model_id": "unknown/model-1", "source_metadata": {"identity_resolution": "catalog"}, "pricing_status": "active_priced",
                "pricing": {"liquidity_filter": {"minimum_request_count_last_30m": 999, "min_distinct_providers": 1}}}
         snap = self._coverage_snapshot(50, 0, rows=[row])
         with self.assertRaisesRegex(engine.SchemaError, "request-count floor"):
@@ -1507,7 +1987,7 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
         # A row priced under a 1-provider quorum cannot be computed under a policy
         # that requires 2 distinct providers -- the Sybil quorum is policy-bound
         # exactly like the request-count floor.
-        row = {"pricing_status": "active_priced",
+        row = {"source_model_id": "unknown/model-1", "source_metadata": {"identity_resolution": "catalog"}, "pricing_status": "active_priced",
                "pricing": {"liquidity_filter": {"minimum_request_count_last_30m": 1, "min_distinct_providers": 1}}}
         snap = self._coverage_snapshot(50, 0, rows=[row])
         quorum_policy = policy()
@@ -1521,27 +2001,42 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
         with self.assertRaises(engine.SchemaError):
             engine.build_demand_proposal(self.snapshot(), policy(), min_provider_targets={})
 
-    def test_demand_proposal_fails_absent_recommendable_mapping(self):
+    def test_demand_proposal_holds_unranked_recommendable_mapping_at_its_current_weight(self):
         policy_document = policy()
         absent = model("example/absent", "example/absent")
         policy_document["models"].append(absent)
         targets = {model["canonical_model_id"]: 15 for model in policy_document["models"]}
         catalog = json.loads((FIXTURES / "recommendable-catalog.json").read_text(encoding="utf-8"))
-        original_catalog = json.dumps(catalog)
         catalog["rows"]["example/absent"] = {"runtime_status": "recommendable"}
-        fixture_path = FIXTURES / "recommendable-catalog.json"
-        fixture_path.write_text(json.dumps(catalog))
-        try:
-            with self.assertRaisesRegex(engine.SchemaError, "market-pegged compute emits no proposals"):
-                engine.build_demand_proposal(
-                    self.snapshot(),
-                    policy_document,
-                    min_provider_targets=targets,
-                    catalog_path=fixture_path,
-                    now=NOW,
-                )
-        finally:
-            fixture_path.write_text(original_catalog)
+        snapshot = unlist(self.snapshot(), "example/absent")
+        current_demand = {"rows": {"example/absent": {"demand_weight": 0.35, "rank": 6, "min_provider_target": 15}}}
+        proposal = engine.build_demand_proposal(
+            snapshot,
+            policy_document,
+            min_provider_targets=targets,
+            recommendable_catalog=catalog,
+            now=NOW,
+            current_demand=current_demand,
+        )
+        row = proposal["rows"]["example/absent"]
+        ranked = {key: other for key, other in proposal["rows"].items() if other["rank"] is not None}
+        lowest = max(ranked.values(), key=lambda other: other["rank"])
+        # Held on the cohort's scale: never above the lowest-ranked cohort key,
+        # and its stale operator rank 6 is dropped so ranks stay unique.
+        self.assertIsNone(row["rank"])
+        self.assertEqual(row["demand_weight"], min(0.35, lowest["demand_weight"]))
+        self.assertLessEqual(row["demand_weight"], lowest["demand_weight"])
+        self.assertEqual(row["or_completion_tokens_30d"], 0)
+        # A current weight below the ceiling is kept as is.
+        current_demand["rows"]["example/absent"]["demand_weight"] = lowest["demand_weight"] / 2
+        lower = engine.build_demand_proposal(
+            snapshot, policy_document, min_provider_targets=targets, recommendable_catalog=catalog, now=NOW,
+            current_demand=current_demand,
+        )
+        self.assertEqual(lower["rows"]["example/absent"]["demand_weight"], lowest["demand_weight"] / 2)
+        # Without the current demand-rank rows an unranked key cannot be held: fail closed.
+        with self.assertRaisesRegex(engine.SchemaError, "no demand signal"):
+            engine.build_demand_proposal(snapshot, policy_document, min_provider_targets=targets, recommendable_catalog=catalog, now=NOW)
 
     # SPEC-023 v0.22.25 class-priced recommendable keys.
     CLASS_PRICED_KEY = "mlx-community/qwen2-vl-2b-instruct-4bit"
@@ -1666,15 +2161,25 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
     def test_demand_proposal_defaults_to_real_production_catalog(self):
         production_policy = json.loads((SCRIPTS / "openrouter_pricing_policy.json").read_text(encoding="utf-8"))
         min_targets = production_min_provider_targets()
+        production_demand = json.loads((engine.PRODUCTION_CATALOG_PATH.parent / "demand-rank.json").read_text(encoding="utf-8"))
         proposal = engine.build_demand_proposal(
             synthetic_production_market_snapshot(),
             production_policy,
             min_provider_targets=min_targets,
             now=NOW,
+            current_demand=production_demand,
         )
         class_priced = {entry["catalog_key"] for entry in production_policy["class_priced_models"]}
+        derived = {entry["model_id"] for entry in production_policy["derived_rate_rows"]}
+        catalog = json.loads(engine.PRODUCTION_CATALOG_PATH.read_text(encoding="utf-8"))
+        recommendable = {key for key, row in catalog["rows"].items() if row.get("runtime_status") == "recommendable"}
         self.assertTrue(class_priced <= set(min_targets))
+        # Class-priced keys keep their operator-set demand rows; a recommendable
+        # derived key has no market demand and is held like a key with no signal.
         self.assertEqual(set(proposal["rows"]), set(min_targets) - class_priced)
+        for key in derived & recommendable:
+            self.assertIsNone(proposal["rows"][key]["rank"])
+        engine.require_unique_demand_ranks(proposal["rows"], "production")
         self.assertNotIn("example/new-model", proposal["rows"])
         self.assertTrue(engine.PRODUCTION_CATALOG_PATH.exists())
 
@@ -1709,7 +2214,9 @@ class OpenRouterListingPinTests(unittest.TestCase):
         if priced:
             rates = priced[0]["proposed_rates"]
             return "priced", (rates["prompt_rate_per_mtok"], rates["completion_rate_per_mtok"], rates["prompt_cache_hit_rate_per_mtok"])
-        held = next(row for row in proposal["blocked"] if row["model_id"] == QWEN36)
+        held = next(row for row in proposal["held"] if row["model_id"] == QWEN36)
+        # A rule 5a hold keeps the row's exact current rate as its proposed rate.
+        assert_held_at_current_rate(self, proposal, QWEN36, held["reasons"], production_rate_card())
         # Row-scoped: every other mapped row is still priced.
         self.assertIn("qwen3-32b", {row["model_id"] for bucket in ("added", "changed", "unchanged") for row in proposal[bucket]})
         return "held", held["reasons"][0]
@@ -1792,8 +2299,9 @@ class OpenRouterListingPinTests(unittest.TestCase):
             with self.subTest(own_price=own_price):
                 _, proposal = self.compute({"qwen/qwen3-32b": competitors + [or_endpoint("Malibu", *own_price, request_count=5000)]})
                 self.assertEqual(proposal_row(proposal, "qwen3-32b")["proposed_rates"], expected)
-        with self.assertRaisesRegex(engine.SchemaError, "no active priced OpenRouter endpoint"):
-            self.compute({"qwen/qwen3-32b": competitors[:1] + [or_endpoint("Malibu", "0.00000001", "0.0000001", request_count=5000)]})
+        # Without Malibu only one provider remains: below the quorum, so held.
+        _, proposal = self.compute({"qwen/qwen3-32b": competitors[:1] + [or_endpoint("Malibu", "0.00000001", "0.0000001", request_count=5000)]})
+        assert_held_at_current_rate(self, proposal, "qwen3-32b", ["no active priced OpenRouter endpoint is available"], production_rate_card())
 
     def test_own_listing_never_enters_the_median_in_propose(self):
         model_id = "qwen/qwen3-32b"

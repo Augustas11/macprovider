@@ -552,6 +552,12 @@ def validate_demand(data: bytes) -> dict:
         dwell = row.get("min_dwell_hours")
         if dwell is not None and (not isinstance(dwell, int) or isinstance(dwell, bool) or not 0 <= dwell <= 720):
             fail(f"demand row {key}: min_dwell_hours must be in [0,720]")
+    ranked: dict[int, str] = {}
+    for key, row in sorted(rows.items()):
+        if row["rank"] is not None:
+            if row["rank"] in ranked:
+                fail(f"demand-rank: rank {row['rank']} is shared by {ranked[row['rank']]!r} and {key!r}")
+            ranked[row["rank"]] = key
     return value
 
 
@@ -989,10 +995,12 @@ def validate_market_peg(
     *,
     enforce_wall_clock_freshness: bool = True,
     rate_classes: dict[str, str] | None = None,
+    previous_release: dict | None = None,
+    bind_path: pathlib.Path | None = None,
 ) -> None:
     snapshot_bytes = snapshot_path.read_bytes()
     policy_bytes = policy_path.read_bytes()
-    bind = validate_market_peg_bind(MARKET_PEG_BIND_PATH.read_bytes())
+    bind = validate_market_peg_bind((MARKET_PEG_BIND_PATH if bind_path is None else bind_path).read_bytes())
     engine_sha256 = sha256(OPENROUTER_PRICING_ENGINE_PATH.read_bytes())
     if engine_sha256 != OPENROUTER_PRICING_ENGINE_SHA256:
         fail("market-peg-bind: executed engine source changed after catalog-release loaded")
@@ -1031,43 +1039,80 @@ def validate_market_peg(
             min_provider_targets=min_targets,
             recommendable_catalog=candidate_obj,
             now=datetime.fromisoformat(rate_proposal["generated_at"].replace("Z", "+00:00")).astimezone(timezone.utc),
+            current_demand=demand_obj,
         )
+        derived = openrouter_pricing_engine.derived_rate_row_index(policy)
     except (openrouter_pricing_engine.EngineError, KeyError, TypeError, ValueError) as error:
         fail(f"market-peg replay failed: {error}")
     if canonical_sorted_bytes(rate_proposal) != canonical_sorted_bytes(replayed_rate):
         fail("market-peg: rate-card proposal does not equal the engine replay")
     if canonical_sorted_bytes(demand_proposal) != canonical_sorted_bytes(replayed_demand):
         fail("market-peg: demand-rank proposal does not equal the engine replay")
+    # SPEC-023 §3.3.2 rules 1-2: a held key (no liquid market, unlisted, or a
+    # rule 5a pin under review) carries its exact current rate as its proposed
+    # rate, and a derived row carries its base's; both are checked like any
+    # priced row below.
     rates_by_model = {
         row["model_id"]: row["proposed_rates"]
-        for bucket in ("added", "changed", "unchanged")
+        for bucket in ("added", "changed", "unchanged", "held")
         for row in replayed_rate[bucket]
     }
+    held_models = {row["model_id"] for row in replayed_rate["held"]}
     recommendable = {key for key, row in candidate_obj["rows"].items() if row.get("runtime_status") == "recommendable"}
     class_priced = openrouter_pricing_engine.class_priced_index(policy)
     validate_market_peg_class_priced(class_priced, rate_card_obj, rate_classes)
+
+    def require_published_equals(key: str, published: dict | None, proposal_rates: dict) -> None:
+        if published is None:
+            fail(f"market-peg: row {key!r} has no published rate row")
+        for field in RATE_CREDIT_FIELDS:
+            if published[field] != proposal_rates[field]:
+                fail(f"market-peg: rate-card row {key!r}.{field} does not match the proposal")
+
     for key in sorted(recommendable - set(class_priced)):
         proposal_rates = rates_by_model.get(key)
         if proposal_rates is None:
             fail(f"market-peg: recommendable row {key!r} has no replayed proposal rate")
-        published = resolved_rate_row(rate_card_obj["rows"], key)
-        if published is None:
-            fail(f"market-peg: recommendable row {key!r} has no published rate row")
-        for published_field, proposal_field in (
-            ("prompt_rate_per_mtok", "prompt_rate_per_mtok"),
-            ("prompt_cache_hit_rate_per_mtok", "prompt_cache_hit_rate_per_mtok"),
-            ("completion_rate_per_mtok", "completion_rate_per_mtok"),
-        ):
-            if published[published_field] != proposal_rates[proposal_field]:
-                fail(f"market-peg: rate-card row {key!r}.{published_field} does not match the proposal")
-        if demand_obj["rows"][key]["demand_weight"] != replayed_demand["rows"][key]["demand_weight"]:
-            fail(f"market-peg: demand-rank row {key!r}.demand_weight does not match the proposal")
+        require_published_equals(key, resolved_rate_row(rate_card_obj["rows"], key), proposal_rates)
+        replayed_row = replayed_demand["rows"].get(key)
+        if replayed_row is None:
+            fail(f"market-peg: recommendable row {key!r} has no replayed demand-rank row")
+        for field in ("demand_weight", "rank"):
+            if demand_obj["rows"][key][field] != replayed_row[field]:
+                fail(f"market-peg: demand-rank row {key!r}.{field} does not match the proposal")
+    for key in sorted(derived):
+        proposal_rates = rates_by_model.get(key)
+        if proposal_rates is None:
+            fail(f"market-peg: derived rate row {key!r} has no replayed proposal rate (its base {derived[key]['base_model_id']!r} has none)")
+        require_published_equals(key, rate_card_obj["rows"].get(key), proposal_rates)
+    if previous_release is not None:
+        # The replay runs against the release's own rate card, so a held rate
+        # equals itself there; the authenticated previous release proves it is
+        # the rate that was already live.
+        previous_rates = previous_release["rate_card_obj"]["rows"]
+        previous_demand = previous_release["demand_obj"]["rows"]
+        for key in sorted(held_models):
+            previous = resolved_rate_row(previous_rates, key)
+            if previous is None:
+                fail(f"market-peg: held row {key!r} has no rate row in the previous release")
+            require_published_equals(key, resolved_rate_row(rate_card_obj["rows"], key), previous)
+        # A key with no demand signal is held at min(previous weight, the
+        # lowest-ranked cohort key's weight), rank null (rule 1).
+        ceiling = openrouter_pricing_engine.demand_hold_ceiling(replayed_demand["rows"])
+        for key in sorted(replayed_demand["rows"]):
+            if openrouter_pricing_engine.snapshot_demand_rank(snapshot, policy, key) is None:
+                previous = previous_demand.get(key)
+                if previous is None or demand_obj["rows"][key]["demand_weight"] != min(previous["demand_weight"], ceiling):
+                    fail(f"market-peg: demand-rank row {key!r} has no demand signal but its demand_weight is not min(previous release weight, lowest cohort weight)")
     if demand_obj.get("source") != replayed_demand.get("source"):
         fail("market-peg: demand-rank source does not match the OpenRouter proposal")
-    if not rates_by_model:
+    # Rule 8: `default` follows the minimum-completion MAPPED row; a derived row
+    # repeats its base's rates and is not a candidate.
+    mapped_rates = {key: rates for key, rates in rates_by_model.items() if key not in derived}
+    if not mapped_rates:
         fail("market-peg: replay produced no proposal rates")
-    minimum_key = min(rates_by_model, key=lambda key: rates_by_model[key]["completion_rate_per_mtok"])
-    minimum_rates = rates_by_model[minimum_key]
+    minimum_key = min(mapped_rates, key=lambda key: mapped_rates[key]["completion_rate_per_mtok"])
+    minimum_rates = mapped_rates[minimum_key]
     for field in ("prompt_rate_per_mtok", "prompt_cache_hit_rate_per_mtok", "completion_rate_per_mtok"):
         if rate_card_obj["rows"]["default"][field] != minimum_rates[field]:
             fail(f"market-peg: rate-card default.{field} does not match the minimum-completion mapped row")
@@ -2731,6 +2776,9 @@ def load_previous_release(
         "feed_obj": previous_feed_obj,
         "candidate_obj": previous_candidate_obj,
         "record": record,
+        # Authenticated above; a market-pegged cut proves held rows against them.
+        "rate_card_obj": validate_rate_card(bodies[RATE_CARD_FEED_NAME]),
+        "demand_obj": validate_demand(bodies["demand-rank.json"]),
     }
 
 
@@ -6065,8 +6113,20 @@ def generate(
     rate_card_obj = validate_rate_card(rate_card)
     if market_peg is None and market_pegged:
         fail("generate: market-pegged releases require all four named --market-* paths")
+    previous_release = None
+    if artifact_obj is not None and previous_release_dir is not None:
+        previous_release = load_previous_release(previous_release_dir, release_history(ledger_before, candidate_obj["version"]))
     if market_peg is not None:
-        validate_market_peg(*market_peg, candidate_obj, demand_obj, rate_card_obj, rate_classes=rate_classes if artifact_obj is not None else None)
+        # Held rates and held demand weights are proved only against the
+        # previous signed release; the replay against the release's own feeds
+        # cannot tell a held rate from an edited one.
+        if previous_release is None and latest_artifact_bound_release(release_history(ledger_before, candidate_obj["version"])) is not None:
+            fail("generate: a market-pegged release needs --previous-release-dir so held rows are checked against the previous signed release")
+        validate_market_peg(
+            *market_peg, candidate_obj, demand_obj, rate_card_obj,
+            rate_classes=rate_classes if artifact_obj is not None else None,
+            previous_release=previous_release,
+        )
     if state == "activation":
         require_rate_card_unchanged_at_activation(rate_card_obj, release_history(ledger_before, candidate_obj["version"]))
     validate_release_inputs(candidate_obj, demand_obj, rate_card_obj)
@@ -6091,9 +6151,6 @@ def generate(
     intake_digest = intake_decision_digest()
     if artifact_obj is not None:
         history = release_history(ledger_before, candidate_obj["version"])
-        previous_release = None
-        if previous_release_dir is not None:
-            previous_release = load_previous_release(previous_release_dir, history)
         require_no_artifact_rebinding(artifact_obj, history, previous_release)
         previous_tiers = previous_candidate_admission(candidate_obj, history, previous_release)
         require_intake_decision(
@@ -6265,7 +6322,20 @@ def bootstrap(release_id: str, generated_at: str, policy_version: str) -> None:
     migrate_swift_source()
 
 
-def verify(previous_release_dir: pathlib.Path | None = None, intake_audit_dir: pathlib.Path | None = None) -> None:
+MARKET_PEG_INPUT_NAMES = (
+    "openrouter-rate-card-proposal.json",
+    "openrouter-demand-rank-proposal.json",
+    "openrouter-pricing-snapshot.json",
+    "openrouter_pricing_policy.json",
+)
+MARKET_PEG_EVIDENCE_ROOT = ROOT / "docs" / "research" / "openrouter-snapshots"
+
+
+def verify(
+    previous_release_dir: pathlib.Path | None = None,
+    intake_audit_dir: pathlib.Path | None = None,
+    market_peg_dir: pathlib.Path | None = None,
+) -> None:
     candidate_path = CATALOG_DIR / "autotune-candidates.json"
     demand_path = CATALOG_DIR / "demand-rank.json"
     rate_card_path = CATALOG_DIR / RATE_CARD_FEED_NAME
@@ -6278,23 +6348,20 @@ def verify(previous_release_dir: pathlib.Path | None = None, intake_audit_dir: p
     demand_obj = validate_demand(demand)
     rate_card_obj = validate_rate_card(rate_card)
     cb_policy_obj = validate_cb_policy(cb_policy, candidate, candidate_obj)
-    if MARKET_PEG_BIND_PATH.exists():
-        missing = [name for name in ("openrouter-rate-card-proposal.json", "openrouter-demand-rank-proposal.json", "openrouter-pricing-snapshot.json", "openrouter_pricing_policy.json") if not (ROOT / name).exists()]
+    # The market-peg replay inputs: the archived evidence directory named by
+    # --market-peg-dir (bind plus the four named inputs), or the legacy layout
+    # of a bind in the catalog directory with the inputs at the repo root.
+    market_peg_inputs: tuple[tuple[pathlib.Path, ...], pathlib.Path] | None = None
+    if market_peg_dir is not None:
+        missing = [name for name in (*MARKET_PEG_INPUT_NAMES, MARKET_PEG_BIND_PATH.name) if not (market_peg_dir / name).exists()]
+        if missing:
+            fail(f"--market-peg-dir {market_peg_dir}: missing " + ", ".join(missing))
+        market_peg_inputs = (tuple(market_peg_dir / name for name in MARKET_PEG_INPUT_NAMES), market_peg_dir / MARKET_PEG_BIND_PATH.name)
+    elif MARKET_PEG_BIND_PATH.exists():
+        missing = [name for name in MARKET_PEG_INPUT_NAMES if not (ROOT / name).exists()]
         if missing:
             fail("market-peg-bind: named proposal/snapshot/policy inputs are missing: " + ", ".join(missing))
-        validate_market_peg(
-            ROOT / "openrouter-rate-card-proposal.json",
-            ROOT / "openrouter-demand-rank-proposal.json",
-            ROOT / "openrouter-pricing-snapshot.json",
-            ROOT / "openrouter_pricing_policy.json",
-            candidate_obj,
-            demand_obj,
-            rate_card_obj,
-            # generate() enforces the 48-hour release-time freshness window.
-            # verify() audits already-committed historical releases, so replay
-            # must not start failing solely because wall-clock time advanced.
-            enforce_wall_clock_freshness=False,
-        )
+        market_peg_inputs = (tuple(ROOT / name for name in MARKET_PEG_INPUT_NAMES), MARKET_PEG_BIND_PATH)
     validate_release_inputs(candidate_obj, demand_obj, rate_card_obj)
     if candidate != canonical_bytes(candidate_obj) or demand != canonical_bytes(demand_obj) or rate_card != canonical_bytes(rate_card_obj) or cb_policy != canonical_sorted_bytes(cb_policy_obj):
         fail("canonical feed files must use deterministic compact JSON with no trailing newline")
@@ -6377,6 +6444,38 @@ def verify(previous_release_dir: pathlib.Path | None = None, intake_audit_dir: p
     verify_history = release_history(ledger, candidate_obj["version"])
     if artifact_obj is not None and not any(artifact_bound_row(row) for row in verify_history.values()):
         require_rate_card_unchanged_at_activation(rate_card_obj, verify_history)
+    previous_release = None
+    if artifact_obj is not None and previous_release_dir is not None:
+        previous_release = load_previous_release(previous_release_dir, verify_history)
+    if market_peg_inputs is not None:
+        market_paths, bind_path = market_peg_inputs
+        validate_market_peg(
+            *market_paths,
+            candidate_obj,
+            demand_obj,
+            rate_card_obj,
+            # generate() enforces the 48-hour release-time freshness window.
+            # verify() audits already-committed historical releases, so replay
+            # must not start failing solely because wall-clock time advanced.
+            enforce_wall_clock_freshness=False,
+            rate_classes=rate_classes if artifact_obj is not None else None,
+            previous_release=previous_release,
+            bind_path=bind_path,
+        )
+        if previous_release is None:
+            print(
+                f"verify: NOTICE: release {candidate_obj['version']} replayed its market peg, but held "
+                "rates and held demand weights were NOT checked against the previous release; "
+                "pass --previous-release-dir <previous signed release directory> to check them"
+            )
+        else:
+            print(f"verified market peg for {candidate_obj['version']} against {previous_release['release_id']}")
+    elif (MARKET_PEG_EVIDENCE_ROOT / candidate_obj["version"] / MARKET_PEG_BIND_PATH.name).exists():
+        print(
+            f"verify: NOTICE: release {candidate_obj['version']} is market-pegged and its market peg was "
+            f"NOT replayed; pass --market-peg-dir docs/research/openrouter-snapshots/{candidate_obj['version']} "
+            "and --previous-release-dir to replay it"
+        )
     release_id, record = release_record(
         expected_manifest,
         artifact_bindings(artifact_obj) if artifact_obj is not None else None,
@@ -6404,8 +6503,7 @@ def verify(previous_release_dir: pathlib.Path | None = None, intake_audit_dir: p
     # recording `null` is exactly what a silent pass would bless.
     if artifact_obj is not None:
         history = release_history(ledger, release_id)
-        if previous_release_dir is not None:
-            previous_release = load_previous_release(previous_release_dir, history)
+        if previous_release is not None:
             previous_tiers = previous_candidate_admission(candidate_obj, history, previous_release)
             require_intake_decision(
                 candidate_obj,
@@ -8146,6 +8244,17 @@ def main() -> int:
             "rule was not re-derived"
         ),
     )
+    verify_parser.add_argument(
+        "--market-peg-dir",
+        type=pathlib.Path,
+        help=(
+            "archived market-peg evidence directory (market-peg-bind.json plus the rate-card and "
+            "demand-rank proposals, snapshot and policy under their named-input file names). "
+            "verify replays the SPEC-023 §3.3.2 rule 2 market peg from it; with "
+            "--previous-release-dir it also checks held rates and held demand weights against "
+            "the previous release. Needs the engine bytes the bind names"
+        ),
+    )
     bind_parser = sub.add_parser(
         "bind-native-mtp-self-check-record",
         help="SPEC-048 MTP-16: bind a variant's captured self-check output into native-mtp-variants.json "
@@ -8433,7 +8542,7 @@ def main() -> int:
                 market_args = None
             generate(args.signer_key_id, args.previous_release_dir, args.activate_artifact_feed, args.intake_audit_dir, market_args, market_pegged=args.market_pegged)
         elif args.command == "verify":
-            verify(args.previous_release_dir, args.intake_audit_dir)
+            verify(args.previous_release_dir, args.intake_audit_dir, args.market_peg_dir)
         elif args.command == "status":
             cmd_status()
         elif args.command == "intake-pool-proven-value":

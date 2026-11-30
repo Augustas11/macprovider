@@ -1,40 +1,40 @@
 {
   "feeds": {
     "autotune-artifacts.json": {
-      "bytes": 32951,
-      "sha256": "dc0517989776e8d174d5b08c8adc33d4413f7dbd4bc607f9ebfdee22600bd5b2",
+      "bytes": 32939,
+      "sha256": "94f21b67a6ce0b24d84d24c1fb254d3360a0172f6e4df380edc5ddc8b568eaee",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-30-inkling2-native-mtp-v298"
+      "version": "published-2026-11-30-openrouter-reprice"
     },
     "autotune-candidates.json": {
-      "bytes": 39267,
-      "sha256": "da511b5972a9147884a07b47f5594617b460d68bc856ca00cf3b07b77afbad57",
+      "bytes": 39261,
+      "sha256": "413311656b8c19e21d00ef35e07476b1c9060b25a5d446c88467060b2500f0ed",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-30-inkling2-native-mtp-v298"
+      "version": "published-2026-11-30-openrouter-reprice"
     },
     "continuous-batching-policy.json": {
-      "bytes": 7294,
-      "sha256": "11c4243350b6918d78ee4eedba2a57b5fd03d5893be100e53208065d2a602d41",
+      "bytes": 7288,
+      "sha256": "85a8904b3931d09cd061db1c0f05eeddf4a08a94bd419f88696e01790586cffc",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-30-inkling2-native-mtp-v298"
+      "version": "published-2026-11-30-openrouter-reprice"
     },
     "demand-rank.json": {
-      "bytes": 3704,
-      "sha256": "81f13c390bdce9a9b71b4e883ff80985080f27ac9668378a6c34ede276168666",
+      "bytes": 4035,
+      "sha256": "0597b15dcb346d9d44d9972b1c81e91b319fd4c223a194fc644fa0a9da0e99ab",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-30-inkling2-native-mtp-v298"
+      "version": "published-2026-11-30-openrouter-reprice"
     },
     "native-mtp-admission.json": {
-      "bytes": 94746,
-      "sha256": "7ca67ec9422b9c0f108f33552558a7f7b8e7d19c41a201dd4556add8f137627e",
+      "bytes": 94740,
+      "sha256": "00a047ff2ea9ef2893b64a9c1831dd715ba90b33855f2aa4e71d3301aa29fb99",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-30-inkling2-native-mtp-v298"
+      "version": "published-2026-11-30-openrouter-reprice"
     },
     "rate-card.json": {
-      "bytes": 6581,
-      "sha256": "5302a7769219ea4a5d197cb39c593f983c087bce16e3a495a28bd44bb2250a13",
+      "bytes": 6584,
+      "sha256": "935914e54451bbd91652c5f14d7d80e58854d8d07af6ca63a98ecc134c7a663a",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "720bb89c5c5bbe62869b9f889a08b9ed7fd05cdd15f98ed040f25508799d2262"
+      "version": "382d3064340d2a032d6aece96267d95f41f891e72f46c8a9a79ce8fefa484d84"
     },
     "tier2-catalog.json": {
       "bytes": 14029,
@@ -43,8 +43,8 @@
       "version": "macprovider-tier2-model-catalog-2026-11-26-sage-s21-flash-v1"
     }
   },
-  "generated_at": "2026-11-29T17:00:00Z",
+  "generated_at": "2026-11-30T15:30:00Z",
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-11-30-inkling2-native-mtp-v298",
+  "release_id": "published-2026-11-30-openrouter-reprice",
   "schema_version": "macprovider.autotune-release.v1"
 }

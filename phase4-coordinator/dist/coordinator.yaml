@@ -131,7 +131,7 @@ routing:
   # coordinator deploy does not revert to 0. Code/example default stays 0.
   min_provider_throughput_tps: 1.0
   # PR #302 (2026-07-01) — sticky conversation affinity via X-MacProvider-Conversation.
-  # StickyTTLS + StickyMaxEntries defaults live in code (1800s / 10000 entries).
+  # StickyTTLS + StickyMaxEntries defaults live in code (1800s TTL, 10k entries).
   # Enabled on Pearl directly after #302 landed; restored here 2026-07-02 after
   # ALLOW_CONFIG_DRIFT=1 SPEC-023 deploy stripped the live-only value.
   sticky_enabled: true
@@ -372,30 +372,30 @@ rewards:
     # `default` row preserved for fall-through on unmatched buyer strings.
     # Prefix-cache hit pricing is shown at 25% of prompt pricing.
     # Omitted prompt_cache_hit_credits_per_mtok values default to prompt_credits_per_mtok.
-    deepseek/deepseek-v4-flash:            # campaign #2111 listed cut — explicit row below every OpenRouter deepseek-v4-flash endpoint and DeepSeek's off-peak price (2026-10-23), operator-approved 2026-10-23
-      prompt_credits_per_mtok: 45000         # $0.045/M
-      prompt_cache_hit_credits_per_mtok: 2500 # $0.0025/M prefix-cache hit
-      completion_credits_per_mtok: 130000    # $0.13/M
-    deepseek/deepseek-v4-flash-abliterated: # #2452 abliterated DeepSeek V4-Flash build — own labelled row at the deepseek/deepseek-v4-flash price, operator-approved
-      prompt_credits_per_mtok: 45000         # $0.045/M
-      prompt_cache_hit_credits_per_mtok: 2500 # $0.0025/M prefix-cache hit
-      completion_credits_per_mtok: 130000    # $0.13/M
-    default:
-      prompt_credits_per_mtok: 500000        # $0.50/M (preserved code default)
-      prompt_cache_hit_credits_per_mtok: 125000 # $0.125/M prefix-cache hit
-      completion_credits_per_mtok: 1000000   # $1.00/M (preserved code default)
-    qwen3-32b:
-      prompt_credits_per_mtok: 110000        # $0.110/M
-      prompt_cache_hit_credits_per_mtok: 27500 # $0.0275/M prefix-cache hit
-      completion_credits_per_mtok: 220000    # $0.220/M (Entry 92 v2 target, 21% undercut vs $0.28/M market)
-    openai/gpt-oss-20b:
-      prompt_credits_per_mtok: 50000         # $0.050/M
-      prompt_cache_hit_credits_per_mtok: 12500 # $0.0125/M prefix-cache hit
-      completion_credits_per_mtok: 100000    # $0.100/M (Entry 92 v2 target, 23% undercut vs $0.13/M WandB)
-    openai/gpt-oss-120b:                      # 2026-09-02 — 128GB-class flagship MoE (needs 96GB+ RAM); 20% undercut vs $0.17/M OpenRouter
-      prompt_credits_per_mtok: 68000         # $0.068/M
-      prompt_cache_hit_credits_per_mtok: 17000 # $0.017/M prefix-cache hit
-      completion_credits_per_mtok: 136000    # $0.136/M
+    deepseek/deepseek-v4-flash:            # operator-approved market reprice 2026-11-30 — 20% undercut vs $0.12/$0.275 per Mtok prompt/completion liquid median (snapshot 2b7ac883d7e4917b)
+      prompt_credits_per_mtok: 96000         # $0.096/M
+      prompt_cache_hit_credits_per_mtok: 24000 # $0.024/M prefix-cache hit
+      completion_credits_per_mtok: 220000    # $0.22/M
+    deepseek/deepseek-v4-flash-abliterated: # derived rate row, follows deepseek/deepseek-v4-flash (policy derived_rate_rows); operator-approved market reprice 2026-11-30
+      prompt_credits_per_mtok: 96000         # $0.096/M
+      prompt_cache_hit_credits_per_mtok: 24000 # $0.024/M prefix-cache hit
+      completion_credits_per_mtok: 220000    # $0.22/M
+    default:                                # 2026-11-30 SPEC-023 section 3.3.2 rule 8 - minimum-completion mapped row of the market-pegged cut
+      prompt_credits_per_mtok: 13500        # $0.0135/M
+      prompt_cache_hit_credits_per_mtok: 3375 # $0.003375/M prefix-cache hit
+      completion_credits_per_mtok: 27000   # $0.027/M
+    qwen3-32b: # operator-approved market reprice 2026-11-30 — 20% undercut vs $0.14/$0.4 per Mtok prompt/completion liquid median (snapshot 2b7ac883d7e4917b)
+      prompt_credits_per_mtok: 112000        # $0.112/M
+      prompt_cache_hit_credits_per_mtok: 28000 # $0.028/M prefix-cache hit
+      completion_credits_per_mtok: 320000    # $0.32/M
+    openai/gpt-oss-20b: # operator-approved market reprice 2026-11-30 — 20% undercut vs $0.03/$0.14 per Mtok prompt/completion liquid median (snapshot 2b7ac883d7e4917b)
+      prompt_credits_per_mtok: 24000         # $0.024/M
+      prompt_cache_hit_credits_per_mtok: 6000 # $0.006/M prefix-cache hit
+      completion_credits_per_mtok: 112000    # $0.112/M
+    openai/gpt-oss-120b:                      # operator-approved market reprice 2026-11-30 — 20% undercut vs $0.1/$0.5 per Mtok prompt/completion liquid median (snapshot 2b7ac883d7e4917b)
+      prompt_credits_per_mtok: 80000         # $0.08/M
+      prompt_cache_hit_credits_per_mtok: 20000 # $0.02/M prefix-cache hit
+      completion_credits_per_mtok: 400000    # $0.4/M
     qwen3-coder-30b-a3b-instruct:            # v3 expansion 2026-07-01 (Entry 97) — developer coding MoE lane
       prompt_credits_per_mtok: 117500        # $0.1175/M
       prompt_cache_hit_credits_per_mtok: 29375 # $0.029375/M prefix-cache hit
@@ -412,23 +412,23 @@ rewards:
       prompt_credits_per_mtok: 68000         # $0.068/M
       prompt_cache_hit_credits_per_mtok: 17000 # $0.017/M prefix-cache hit
       completion_credits_per_mtok: 136000    # $0.136/M
-    google-gemma-4-26b-a4b-it:               # P1-02 — Gemma-4 MoE broad-fleet lane (RESEARCH_227 rank ~20)
-      prompt_credits_per_mtok: 60000         # $0.060/M
-      prompt_cache_hit_credits_per_mtok: 15000 # $0.015/M prefix-cache hit
+    google-gemma-4-26b-a4b-it:               # operator-approved market reprice 2026-11-30 — 20% undercut vs $0.09/$0.3 per Mtok prompt/completion liquid median (snapshot 2b7ac883d7e4917b)
+      prompt_credits_per_mtok: 72000         # $0.072/M
+      prompt_cache_hit_credits_per_mtok: 18000 # $0.018/M prefix-cache hit
       completion_credits_per_mtok: 240000    # $0.240/M (20% undercut vs $0.300/M OpenRouter)
-    gemma-4-26b-a4b-it:                      # P1-02 alias — mlx-community/google/ buyer strings normalize here
-      prompt_credits_per_mtok: 60000         # $0.060/M
-      prompt_cache_hit_credits_per_mtok: 15000 # $0.015/M prefix-cache hit
+    gemma-4-26b-a4b-it:                      # derived rate row, follows google-gemma-4-26b-a4b-it (policy derived_rate_rows); operator-approved market reprice 2026-11-30
+      prompt_credits_per_mtok: 72000         # $0.072/M
+      prompt_cache_hit_credits_per_mtok: 18000 # $0.018/M prefix-cache hit
       completion_credits_per_mtok: 240000    # $0.240/M (same credits as google-gemma-4-26b-a4b-it)
-    thinkingmachines/inkling-2-mini:   # #2467 Inkling-2-Mini catalog key (its served mlx-community id aliases here) - class-30b-moe, gemma-4-26b-a4b-it price
+    thinkingmachines/inkling-2-mini:   # #2467 Inkling-2-Mini catalog key (its served mlx-community id aliases here) - class-30b-moe rates (the gemma-4-26b-a4b-it price when it was listed)
       prompt_credits_per_mtok: 60000         # $0.06/M
       prompt_cache_hit_credits_per_mtok: 15000 # $0.015/M prefix-cache hit
       completion_credits_per_mtok: 240000     # $0.24/M
-    meta-llama/llama-3.1-8b-instruct:        # v3 expansion — low-tier / broad-compatibility row
-      prompt_credits_per_mtok: 13500         # $0.0135/M
-      prompt_cache_hit_credits_per_mtok: 3375 # $0.003375/M prefix-cache hit
-      completion_credits_per_mtok: 27000     # $0.027/M (RESEARCH_227 target, cheapest publicly-served 8B)
-    qwen3-8b:                                # P2-02 — small-dense lane (matches Llama 3.1 8B pricing)
+    meta-llama/llama-3.1-8b-instruct:        # operator-approved market reprice 2026-11-30 — 20% undercut vs $0.05/$0.08 per Mtok prompt/completion liquid median (snapshot 2b7ac883d7e4917b)
+      prompt_credits_per_mtok: 40000         # $0.04/M
+      prompt_cache_hit_credits_per_mtok: 10000 # $0.01/M prefix-cache hit
+      completion_credits_per_mtok: 64000     # $0.064/M
+    qwen3-8b:                                # P2-02 small-dense lane; held at its v298 rate (qwen/qwen3-8b is not listed on OpenRouter, 2026-11-30)
       prompt_credits_per_mtok: 13500         # $0.0135/M
       prompt_cache_hit_credits_per_mtok: 3375 # $0.003375/M prefix-cache hit
       completion_credits_per_mtok: 27000     # $0.027/M
@@ -472,19 +472,19 @@ rewards:
       prompt_credits_per_mtok: 120000        # $0.12/M
       prompt_cache_hit_credits_per_mtok: 30000 # $0.03/M prefix-cache hit
       completion_credits_per_mtok: 800000    # $0.8/M
-    qwen3.6-27b:                      # 2026-09-19 OpenRouter priced cut — class-32b; 20% undercut vs $2.7/Mtok completion
-      prompt_credits_per_mtok: 240000        # $0.24/M
-      prompt_cache_hit_credits_per_mtok: 60000 # $0.06/M prefix-cache hit
-      completion_credits_per_mtok: 2160000    # $2.16/M
+    qwen3.6-27b:                      # operator-approved market reprice 2026-11-30 — 20% undercut vs $0.32/$3.2 per Mtok prompt/completion liquid median (snapshot 2b7ac883d7e4917b)
+      prompt_credits_per_mtok: 256000        # $0.256/M
+      prompt_cache_hit_credits_per_mtok: 64000 # $0.064/M prefix-cache hit
+      completion_credits_per_mtok: 2560000    # $2.56/M
     qwen3.6-35b-a3b:                      # 2026-11-11 OpenRouter priced cut — class-30b-moe; 20% undercut vs $0.90/Mtok completion (provider median)
       prompt_credits_per_mtok: 80000        # $0.08/M
       prompt_cache_hit_credits_per_mtok: 20000 # $0.02/M prefix-cache hit
       completion_credits_per_mtok: 720000    # $0.72/M
-    qwen3.8-27b:                      # 2026-11-11 OpenRouter priced cut — class-32b; 20% undercut vs $1.98/Mtok completion (provider median)
+    qwen3.8-27b:                      # operator-approved market reprice 2026-11-30 — 20% undercut vs $0.15/$2 per Mtok prompt/completion liquid median (snapshot 2b7ac883d7e4917b)
       prompt_credits_per_mtok: 120000        # $0.12/M
       prompt_cache_hit_credits_per_mtok: 30000 # $0.03/M prefix-cache hit
-      completion_credits_per_mtok: 1584000    # $1.584/M
-    radixark/daisyrose-27b:           # #2465 DaisyRose-27B catalog key (its served mlx-community id aliases here) — same price as qwen3.8-27b
+      completion_credits_per_mtok: 1600000    # $1.6/M
+    radixark/daisyrose-27b:           # #2465 DaisyRose-27B catalog key (its served mlx-community id aliases here) — the 2026-11-11 qwen3.8-27b price; a listed row, not market-pegged
       prompt_credits_per_mtok: 120000        # $0.12/M
       prompt_cache_hit_credits_per_mtok: 30000 # $0.03/M prefix-cache hit
       completion_credits_per_mtok: 1584000    # $1.584/M
@@ -496,18 +496,18 @@ rewards:
       prompt_credits_per_mtok: 112000        # $0.112/M
       prompt_cache_hit_credits_per_mtok: 28000 # $0.028/M prefix-cache hit
       completion_credits_per_mtok: 688000    # $0.688/M
-    zai-org/glm-5.3-flash:                 # epic #2029 recommendable cut — class-120b-moe explicit row; best-in-market against trusted competing sellers, operator-approved 2026-10-18
-      prompt_credits_per_mtok: 18500         # $0.0185/M
-      prompt_cache_hit_credits_per_mtok: 5500 # $0.0055/M prefix-cache hit
-      completion_credits_per_mtok: 88000     # $0.088/M
-    zai-org/glm-5.3-flash-uncensored:      # #2244 uncensored GLM-5.3-Flash build — own labelled row at the zai-org/glm-5.3-flash price
-      prompt_credits_per_mtok: 18500         # $0.0185/M
-      prompt_cache_hit_credits_per_mtok: 5500 # $0.0055/M prefix-cache hit
-      completion_credits_per_mtok: 88000     # $0.088/M
-    hygaard/sage-s2.1-flash-oq4e-mtp:      # #2466 Sage S2.1 Flash (GLM-5.3-Flash fine-tune) — own labelled row at the zai-org/glm-5.3-flash price
-      prompt_credits_per_mtok: 18500         # $0.0185/M
-      prompt_cache_hit_credits_per_mtok: 5500 # $0.0055/M prefix-cache hit
-      completion_credits_per_mtok: 88000     # $0.088/M
+    zai-org/glm-5.3-flash:                 # operator-approved market reprice 2026-11-30 — 20% undercut vs $0.12/$0.4 per Mtok prompt/completion liquid median (snapshot 2b7ac883d7e4917b)
+      prompt_credits_per_mtok: 96000         # $0.096/M
+      prompt_cache_hit_credits_per_mtok: 24000 # $0.024/M prefix-cache hit
+      completion_credits_per_mtok: 320000     # $0.32/M
+    zai-org/glm-5.3-flash-uncensored:      # derived rate row, follows zai-org/glm-5.3-flash (policy derived_rate_rows); operator-approved market reprice 2026-11-30
+      prompt_credits_per_mtok: 96000         # $0.096/M
+      prompt_cache_hit_credits_per_mtok: 24000 # $0.024/M prefix-cache hit
+      completion_credits_per_mtok: 320000     # $0.32/M
+    hygaard/sage-s2.1-flash-oq4e-mtp:      # derived rate row, follows zai-org/glm-5.3-flash (policy derived_rate_rows); operator-approved market reprice 2026-11-30
+      prompt_credits_per_mtok: 96000         # $0.096/M
+      prompt_cache_hit_credits_per_mtok: 24000 # $0.024/M prefix-cache hit
+      completion_credits_per_mtok: 320000     # $0.32/M
 
 # SPEC-015 / SPEC-022 settlement policy.
 #

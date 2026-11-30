@@ -769,9 +769,23 @@ final class AutotuneModelUpgradeTests: XCTestCase {
     ) throws -> AutotuneRecommendRequest {
         var demand = try AutotuneStaticInputs.decodeDemandRank(Data(AutotuneStaticInputs.bakedDemandRankJSON.utf8))
         var catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
-        let rateCard = try AutotuneStaticInputs.decodeRateCard(Data(AutotuneStaticInputs.bakedRateCardJSON.utf8))
+        var rateCard = try AutotuneStaticInputs.decodeRateCard(Data(AutotuneStaticInputs.bakedRateCardJSON.utf8))
         demand.rows = demand.rows.filter { keep.contains($0.key) }
         catalog.rows = catalog.rows.filter { keep.contains($0.key) }
+        // These tests check upgrade decisions, not prices. Pin the three rows
+        // and `default` to one explicit small-dense parity row so throughput
+        // decides the ordering and a market reprice of the baked card cannot.
+        let threeBRow = try XCTUnwrap(rateCard.rows[Self.threeBKey])
+        let parity = RateCardProjection.Row(
+            promptRatePerMtok: 13_500,
+            promptCacheHitRatePerMtok: 3_375,
+            completionRatePerMtok: 27_000,
+            providerShareBPS: threeBRow.providerShareBPS,
+            globalMultiplierPPM: threeBRow.globalMultiplierPPM
+        )
+        for key in keep.union(["default"]) {
+            rateCard.rows[key] = parity
+        }
         let catalogSHA = AutotuneStaticInputs.candidateCatalogSHA256(bytes: Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
         let generatedAt = ISO8601DateFormatter.autotuneInternet.date(from: "2026-11-05T00:00:00Z")!
         let hardware = Self.hardware(memoryGB: memoryGB)

@@ -439,9 +439,12 @@ The generator expands `rate-card-source.json` into the published `rate-card.json
 - The first class-expanded release must publish a `rows` map byte-identical to
   the preceding release's. The seeded source does exactly that: every current key
   has an explicit row, so nothing reprices.
-- `class-30b-moe`, `class-32b`, and `class-70b` are deliberately unseeded. The
-  current rows in those classes price away from each other, and reconciling them
-  is a separate reviewed pricing release (§13 Q15).
+- `class-32b` and `class-70b` are deliberately unseeded. The current rows in
+  those classes price away from each other, and reconciling them is a separate
+  reviewed pricing release (§13 Q15). `class-30b-moe` is seeded since
+  `published-2026-11-30-openrouter-reprice` at the Inkling 2 Mini row's rates
+  (60000 / 15000 / 240000), so a class-30b-moe key with no explicit row bills
+  there instead of failing the release.
 
 To change or add a coordinator fallback row:
 

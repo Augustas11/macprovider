@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "da511b5972a9147884a07b47f5594617b460d68bc856ca00cf3b07b77afbad57",
-  "generated_at": "2026-11-29T17:00:00Z",
+  "autotune_candidates_sha256": "413311656b8c19e21d00ef35e07476b1c9060b25a5d446c88467060b2500f0ed",
+  "generated_at": "2026-11-30T15:30:00Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -228,6 +228,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-11-30-inkling2-native-mtp-v298",
+  "release_id": "published-2026-11-30-openrouter-reprice",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }

@@ -3243,9 +3243,10 @@ struct AutotuneRecommendEngine {
     // SPEC-023 §4.1 RAM-class recommendation rule (#1483). On a Mac at or above
     // `ramClassRuleMinMemoryGB`, the raw-score pick must not hand back an 8 GB
     // onboarding SKU when a RAM-class-matched dense row is still eligible: the
-    // score is `payout × tps × demand × supply-deficit`, both the 3 GB and 8 GB
-    // rows pay the same $0.027/M small-dense parity (Entry 116 / P2-02), so the
-    // ~2× faster 3 GB row would otherwise win on throughput alone. A row that
+    // score is `payout × tps × demand × supply-deficit`, and the ~2× faster
+    // 3 GB row can out-score the 8 GB rows on throughput. The rule holds even
+    // when the 3 GB row has the higher raw_score, whatever the signed rate
+    // card prices each row at. A row that
     // fails a HARD eligibility gate (swap, thermal, buyer-TTFT ceiling) is not
     // eligible and thus never a RAM-class-matched row, so the carve-out — fall
     // back to the onboarding SKU only when every RAM-class row failed a hard

@@ -9,7 +9,8 @@ import (
 
 // Epic #2029 recommendable cut: the catalog key, its OpenRouter slug, the bare
 // name and the served artifact id all bill on the shipped zai-org/glm-5.3-flash
-// row at the operator-approved 2026-10-18 price, never on `default`.
+// row at the 2026-11-30 OpenRouter market price (operator-approved market
+// reprice 2026-11-30), never on `default`.
 func TestRateFor_GLM53FlashResolvesShippedRow(t *testing.T) {
 	raw, err := os.ReadFile("../../dist/coordinator.yaml")
 	if err != nil {
@@ -28,8 +29,8 @@ func TestRateFor_GLM53FlashResolvesShippedRow(t *testing.T) {
 	if !ok {
 		t.Fatal("dist/coordinator.yaml rewards.rate_card lacks zai-org/glm-5.3-flash")
 	}
-	if want.PromptCreditsPerMtok != 18500 || want.PromptCacheHitCreditsPerMtok != 5500 || want.CompletionCreditsPerMtok != 88000 {
-		t.Fatalf("zai-org/glm-5.3-flash row = %+v, want 18500 prompt / 5500 cache-hit / 88000 completion credits per Mtok", want)
+	if want.PromptCreditsPerMtok != 96000 || want.PromptCacheHitCreditsPerMtok != 24000 || want.CompletionCreditsPerMtok != 320000 {
+		t.Fatalf("zai-org/glm-5.3-flash row = %+v, want 96000 prompt / 24000 cache-hit / 320000 completion credits per Mtok", want)
 	}
 	for _, model := range []string{
 		"zai-org/glm-5.3-flash",

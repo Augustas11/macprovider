@@ -10,6 +10,11 @@
       "prompt_cache_hit_rate_per_mtok": 12500,
       "prompt_rate_per_mtok": 50000
     },
+    "class-30b-moe": {
+      "completion_rate_per_mtok": 240000,
+      "prompt_cache_hit_rate_per_mtok": 15000,
+      "prompt_rate_per_mtok": 60000
+    },
     "class-3b": {
       "completion_rate_per_mtok": 27000,
       "prompt_cache_hit_rate_per_mtok": 3375,
@@ -21,45 +26,45 @@
       "prompt_rate_per_mtok": 13500
     }
   },
-  "generated_at": "2026-11-29T17:00:00Z",
+  "generated_at": "2026-11-30T15:30:00Z",
   "global_multiplier_ppm": 1000000,
   "policy_version": "autotune-policy-v1",
   "provider_share_bps": 9000,
   "rows": {
     "deepseek/deepseek-v4-flash": {
-      "completion_rate_per_mtok": 130000,
-      "prompt_cache_hit_rate_per_mtok": 2500,
-      "prompt_rate_per_mtok": 45000
+      "completion_rate_per_mtok": 220000,
+      "prompt_cache_hit_rate_per_mtok": 24000,
+      "prompt_rate_per_mtok": 96000
     },
     "deepseek/deepseek-v4-flash-abliterated": {
-      "completion_rate_per_mtok": 130000,
-      "prompt_cache_hit_rate_per_mtok": 2500,
-      "prompt_rate_per_mtok": 45000
+      "completion_rate_per_mtok": 220000,
+      "prompt_cache_hit_rate_per_mtok": 24000,
+      "prompt_rate_per_mtok": 96000
     },
     "default": {
-      "completion_rate_per_mtok": 1000000,
-      "prompt_cache_hit_rate_per_mtok": 125000,
-      "prompt_rate_per_mtok": 500000
-    },
-    "gemma-4-26b-a4b-it": {
-      "completion_rate_per_mtok": 240000,
-      "prompt_cache_hit_rate_per_mtok": 15000,
-      "prompt_rate_per_mtok": 60000
-    },
-    "google-gemma-4-26b-a4b-it": {
-      "completion_rate_per_mtok": 240000,
-      "prompt_cache_hit_rate_per_mtok": 15000,
-      "prompt_rate_per_mtok": 60000
-    },
-    "hygaard/sage-s2.1-flash-oq4e-mtp": {
-      "completion_rate_per_mtok": 88000,
-      "prompt_cache_hit_rate_per_mtok": 5500,
-      "prompt_rate_per_mtok": 18500
-    },
-    "meta-llama/llama-3.1-8b-instruct": {
       "completion_rate_per_mtok": 27000,
       "prompt_cache_hit_rate_per_mtok": 3375,
       "prompt_rate_per_mtok": 13500
+    },
+    "gemma-4-26b-a4b-it": {
+      "completion_rate_per_mtok": 240000,
+      "prompt_cache_hit_rate_per_mtok": 18000,
+      "prompt_rate_per_mtok": 72000
+    },
+    "google-gemma-4-26b-a4b-it": {
+      "completion_rate_per_mtok": 240000,
+      "prompt_cache_hit_rate_per_mtok": 18000,
+      "prompt_rate_per_mtok": 72000
+    },
+    "hygaard/sage-s2.1-flash-oq4e-mtp": {
+      "completion_rate_per_mtok": 320000,
+      "prompt_cache_hit_rate_per_mtok": 24000,
+      "prompt_rate_per_mtok": 96000
+    },
+    "meta-llama/llama-3.1-8b-instruct": {
+      "completion_rate_per_mtok": 64000,
+      "prompt_cache_hit_rate_per_mtok": 10000,
+      "prompt_rate_per_mtok": 40000
     },
     "meta-llama/llama-3.2-3b-instruct": {
       "completion_rate_per_mtok": 27000,
@@ -77,14 +82,14 @@
       "prompt_rate_per_mtok": 80000
     },
     "openai/gpt-oss-120b": {
-      "completion_rate_per_mtok": 136000,
-      "prompt_cache_hit_rate_per_mtok": 17000,
-      "prompt_rate_per_mtok": 68000
+      "completion_rate_per_mtok": 400000,
+      "prompt_cache_hit_rate_per_mtok": 20000,
+      "prompt_rate_per_mtok": 80000
     },
     "openai/gpt-oss-20b": {
-      "completion_rate_per_mtok": 100000,
-      "prompt_cache_hit_rate_per_mtok": 12500,
-      "prompt_rate_per_mtok": 50000
+      "completion_rate_per_mtok": 112000,
+      "prompt_cache_hit_rate_per_mtok": 6000,
+      "prompt_rate_per_mtok": 24000
     },
     "qwen2-vl-2b-instruct": {
       "completion_rate_per_mtok": 27000,
@@ -102,9 +107,9 @@
       "prompt_rate_per_mtok": 72000
     },
     "qwen3-32b": {
-      "completion_rate_per_mtok": 220000,
-      "prompt_cache_hit_rate_per_mtok": 27500,
-      "prompt_rate_per_mtok": 110000
+      "completion_rate_per_mtok": 320000,
+      "prompt_cache_hit_rate_per_mtok": 28000,
+      "prompt_rate_per_mtok": 112000
     },
     "qwen3-8b": {
       "completion_rate_per_mtok": 27000,
@@ -127,9 +132,9 @@
       "prompt_rate_per_mtok": 120000
     },
     "qwen3.6-27b": {
-      "completion_rate_per_mtok": 2160000,
-      "prompt_cache_hit_rate_per_mtok": 60000,
-      "prompt_rate_per_mtok": 240000
+      "completion_rate_per_mtok": 2560000,
+      "prompt_cache_hit_rate_per_mtok": 64000,
+      "prompt_rate_per_mtok": 256000
     },
     "qwen3.6-35b-a3b": {
       "completion_rate_per_mtok": 720000,
@@ -137,7 +142,7 @@
       "prompt_rate_per_mtok": 80000
     },
     "qwen3.8-27b": {
-      "completion_rate_per_mtok": 1584000,
+      "completion_rate_per_mtok": 1600000,
       "prompt_cache_hit_rate_per_mtok": 30000,
       "prompt_rate_per_mtok": 120000
     },
@@ -157,14 +162,14 @@
       "prompt_rate_per_mtok": 112000
     },
     "zai-org/glm-5.3-flash": {
-      "completion_rate_per_mtok": 88000,
-      "prompt_cache_hit_rate_per_mtok": 5500,
-      "prompt_rate_per_mtok": 18500
+      "completion_rate_per_mtok": 320000,
+      "prompt_cache_hit_rate_per_mtok": 24000,
+      "prompt_rate_per_mtok": 96000
     },
     "zai-org/glm-5.3-flash-uncensored": {
-      "completion_rate_per_mtok": 88000,
-      "prompt_cache_hit_rate_per_mtok": 5500,
-      "prompt_rate_per_mtok": 18500
+      "completion_rate_per_mtok": 320000,
+      "prompt_cache_hit_rate_per_mtok": 24000,
+      "prompt_rate_per_mtok": 96000
     }
   },
   "schema_version": "macprovider.rate-card-source.v1",

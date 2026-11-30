@@ -703,19 +703,28 @@ class RateCardSourceTest(unittest.TestCase):
         # stays at the cold-start floor and it never outranks the base row.
         self.assertLess(demand["zai-org/glm-5.3-flash-uncensored"]["demand_weight"],
                         demand["zai-org/glm-5.3-flash"]["demand_weight"])
-        # #2452: the abliterated DeepSeek V4-Flash build is recommendable at the
-        # cold-start floor, so it never outranks the base row.
+        # #2452: the abliterated DeepSeek V4-Flash build is recommendable. It is
+        # a derived market row with no demand signal of its own, so the
+        # market-pegged release holds it at rank null and
+        # min(previous weight 0.15, lowest cohort weight); it never outranks
+        # the base row.
         self.assertIn("deepseek/deepseek-v4-flash-abliterated", recommendable)
-        self.assertEqual(demand["deepseek/deepseek-v4-flash-abliterated"]["demand_weight"], 0.15)
+        self.assertIsNone(demand["deepseek/deepseek-v4-flash-abliterated"]["rank"])
+        market_demand = json.loads((ROOT / "docs/research/openrouter-snapshots"
+                                    / CANDIDATE_OBJ["version"] / "openrouter-demand-rank-proposal.json").read_text())
+        self.assertEqual(demand["deepseek/deepseek-v4-flash-abliterated"]["demand_weight"],
+                         min(0.15, openrouter_pricing_engine.demand_hold_ceiling(market_demand["rows"])))
         self.assertLessEqual(demand["deepseek/deepseek-v4-flash-abliterated"]["demand_weight"],
                              demand["deepseek/deepseek-v4-flash"]["demand_weight"])
         # #2467: Inkling-2-Mini is recommendable on its own class-30b-moe row
-        # at the gemma-4-26b-a4b-it rates, demand weight at the cold-start floor.
+        # at the pre-2026-11-30 gemma-4-26b-a4b-it rates (class-priced, so the
+        # OpenRouter reprice of gemma does not move it), demand weight at the
+        # cold-start floor.
         self.assertIn("thinkingmachines/inkling-2-mini", recommendable)
         self.assertEqual(classes["thinkingmachines/inkling-2-mini"], "class-30b-moe")
         self.assertEqual(demand["thinkingmachines/inkling-2-mini"]["demand_weight"], 0.15)
         self.assertEqual(json.loads(RATE_CARD_SOURCE_BYTES)["rows"]["thinkingmachines/inkling-2-mini"],
-                         json.loads(RATE_CARD_SOURCE_BYTES)["rows"]["google-gemma-4-26b-a4b-it"])
+                         {"prompt_rate_per_mtok": 60000, "prompt_cache_hit_rate_per_mtok": 15000, "completion_rate_per_mtok": 240000})
         # #2189: MiniMax M3.1-Flash is recommendable at its class-120b-moe
         # class rate, with its demand weight at the cold-start floor.
         for key, rate_class in CLASS_ONLY_RECOMMENDABLE.items():
@@ -732,11 +741,11 @@ class RateCardSourceTest(unittest.TestCase):
     def test_every_committed_key_resolves_a_rate_row_through_its_declared_class(self):
         """AC-CAT-10 / §3.3.1 rules 5+7: each recommendable key resolves to a
         concrete published row, by exact key or by `NormalizeModelKey`, even where
-        its declared class carries no rates (`class-30b-moe`, `class-32b`)."""
+        its declared class carries no rates (`class-32b`)."""
         classes = catalog_release.artifact_rate_classes(json.loads(ARTIFACT_SOURCE_BYTES))
         rows = json.loads(RATE_CARD_BYTES)["rows"]
         unseeded = set(classes.values()) - set(json.loads(RATE_CARD_SOURCE_BYTES)["classes"])
-        self.assertEqual(unseeded, {"class-30b-moe", "class-32b"})
+        self.assertEqual(unseeded, {"class-32b"})
         for key in sorted(classes):
             with self.subTest(key):
                 normalized = catalog_release.normalize_model_key(key)
@@ -761,6 +770,7 @@ class RateCardSourceTest(unittest.TestCase):
         row nor class rates still fails the release closed."""
         source = json.loads(RATE_CARD_SOURCE_BYTES)
         del source["rows"]["nemotron-3-nano-30b-a3b"]
+        source["classes"].pop("class-30b-moe", None)
         source = catalog_release.validate_rate_card_source(canonical(source))
         with self.assertRaises(catalog_release.CatalogError) as caught:
             catalog_release.expand_rate_card(
@@ -820,7 +830,10 @@ class RateCardSourceTest(unittest.TestCase):
             CANDIDATE_OBJ,
         ))["rows"]
         self.assertNotIn("mlx-community/qwen3-8b-4bit", expanded)
-        self.assertEqual(expanded["qwen3-8b"], json.loads(RATE_CARD_BYTES)["rows"]["qwen3-8b"])
+        self.assertEqual(
+            {field: expanded["qwen3-8b"][field] for field in catalog_release.RATE_CREDIT_FIELDS},
+            source["classes"]["class-8b"],
+        )
 
     def test_global_multiplier_ppm_is_bounded_to_the_coordinator_int64_domain(self):
         """The coordinator parses `rewards.global_multiplier` into an int64 ppm;
@@ -863,7 +876,10 @@ class RateCardSourceTest(unittest.TestCase):
         expanded = json.loads(catalog_release.expand_rate_card(
             source, {**CLASS_ONLY_RECOMMENDABLE, "qwen3-8b": "class-8b"}, CANDIDATE_OBJ
         ))
-        self.assertEqual(expanded["rows"]["qwen3-8b"], json.loads(RATE_CARD_BYTES)["rows"]["qwen3-8b"])
+        self.assertEqual(
+            {field: expanded["rows"]["qwen3-8b"][field] for field in catalog_release.RATE_CREDIT_FIELDS},
+            source["classes"]["class-8b"],
+        )
 
     def test_explicit_row_beats_class_expansion(self):
         """AC-CAT-9 precedence: the explicit row publishes verbatim."""
@@ -871,11 +887,20 @@ class RateCardSourceTest(unittest.TestCase):
         source["classes"]["class-8b"] = {
             "completion_rate_per_mtok": 1, "prompt_cache_hit_rate_per_mtok": 1, "prompt_rate_per_mtok": 1,
         }
+        # A sentinel explicit row no class or production row carries, so the
+        # assertion cannot pass by coincidence with a class or market rate.
+        sentinel = {
+            "completion_rate_per_mtok": 777001, "prompt_cache_hit_rate_per_mtok": 77701, "prompt_rate_per_mtok": 777003,
+        }
+        source["rows"]["qwen3-8b"] = sentinel
         source = catalog_release.validate_rate_card_source(canonical(source))
         expanded = json.loads(catalog_release.expand_rate_card(
             source, {**CLASS_ONLY_RECOMMENDABLE, "qwen3-8b": "class-8b"}, CANDIDATE_OBJ
         ))
-        self.assertEqual(expanded["rows"]["qwen3-8b"]["completion_rate_per_mtok"], 27000)
+        self.assertEqual(
+            {field: expanded["rows"]["qwen3-8b"][field] for field in sentinel},
+            sentinel,
+        )
 
     def test_missing_class_rates_fail_the_release_closed(self):
         source = json.loads(RATE_CARD_SOURCE_BYTES)
@@ -1028,6 +1053,24 @@ class CoordinatorParityTest(unittest.TestCase):
     def test_committed_release_is_in_parity(self):
         catalog_release.check_rate_card_parity(self.rate_card, self.coordinator)
 
+    def test_derived_rate_rows_carry_their_base_rates_on_both_sides(self):
+        """SPEC-023 §3.3.2 rule 1: every policy `derived_rate_rows` entry bills at
+        its base model's rates, in the published rate card and in the coordinator
+        fallback rows."""
+        policy = json.loads(openrouter_pricing_engine.DEFAULT_POLICY_PATH.read_text())
+        derived = openrouter_pricing_engine.derived_rate_row_index(policy)
+        self.assertTrue(derived)
+        published = self.rate_card["rows"]
+        _, _, coordinator_rows = catalog_release.parse_coordinator_rewards(self.coordinator)
+        for key, entry in derived.items():
+            base_key = openrouter_pricing_engine.rate_row_key(published, entry["base_model_id"])
+            self.assertIsNotNone(base_key, entry["base_model_id"])
+            self.assertNotEqual(base_key, key)
+            self.assertIn(key, published)
+            for field in catalog_release.RATE_CREDIT_FIELDS:
+                self.assertEqual(published[key][field], published[base_key][field], (key, field))
+            self.assertEqual(coordinator_rows[key], coordinator_rows[base_key], key)
+
     def test_changed_credit_value_on_either_side_fails_closed(self):
         published = copy.deepcopy(self.rate_card)
         published["rows"]["qwen3-8b"]["completion_rate_per_mtok"] += 1
@@ -1035,10 +1078,11 @@ class CoordinatorParityTest(unittest.TestCase):
             catalog_release.check_rate_card_parity(published, self.coordinator)
         self.assertIn("disagrees with coordinator", str(caught.exception))
 
+        header = next(line for line in self.coordinator.splitlines() if line.startswith("    qwen3-8b:"))
+        prompt = self.rate_card["rows"]["qwen3-8b"]["prompt_rate_per_mtok"]
         mutated = self.coordinator.replace(
-            "    qwen3-8b:                                # P2-02 — small-dense lane (matches Llama 3.1 8B pricing)\n"
-            "      prompt_credits_per_mtok: 13500",
-            "    qwen3-8b:\n      prompt_credits_per_mtok: 13501",
+            f"{header}\n      prompt_credits_per_mtok: {prompt}",
+            f"    qwen3-8b:\n      prompt_credits_per_mtok: {prompt + 1}",
         )
         self.assertNotEqual(mutated, self.coordinator)
         with self.assertRaises(catalog_release.CatalogError):
@@ -1058,10 +1102,9 @@ class CoordinatorParityTest(unittest.TestCase):
         self.assertIn("extra rows", str(caught.exception))
 
     def test_per_row_share_in_the_coordinator_config_fails_closed(self):
-        mutated = self.coordinator.replace(
-            "    qwen3-8b:                                # P2-02 — small-dense lane (matches Llama 3.1 8B pricing)",
-            "    qwen3-8b:\n      provider_share_bps: 9000",
-        )
+        header = next(line for line in self.coordinator.splitlines() if line.startswith("    qwen3-8b:"))
+        mutated = self.coordinator.replace(header, "    qwen3-8b:\n      provider_share_bps: 9000")
+        self.assertNotEqual(mutated, self.coordinator)
         with self.assertRaises(catalog_release.CatalogError) as caught:
             catalog_release.check_rate_card_parity(self.rate_card, mutated)
         self.assertIn("not a credit field", str(caught.exception))
@@ -1980,10 +2023,24 @@ def market_replay_inputs(
     target_total_tokens: int = 10_000_000,
     target_endpoint_tokens: tuple[int, ...] = (1_000_000,),
     class_priced: dict | None = None,
+    held_model: str | None = None,
+    derived_row: tuple[str, str, dict] | None = None,
 ) -> dict:
     generated_at = datetime.fromisoformat(ranking_date + "T12:00:00+00:00")
     policy = market_policy_fixture(model_id)
     rate_card = market_rate_card_fixture(model_id, published_model_id=published_rate_key)
+    current_demand = {"rows": {}}
+    if held_model is not None:
+        # A mapped recommendable key OpenRouter does not list: held at its
+        # current rate and its current demand weight.
+        policy["models"].append({**copy.deepcopy(policy["models"][0]), "source_model_id": held_model, "canonical_model_id": held_model})
+        rate_card["rows"][held_model] = {**rate_card["rows"]["default"], "completion_rate_per_mtok": 170000}
+        current_demand["rows"][held_model] = {"demand_weight": 0.4, "rank": None, "min_provider_target": 1}
+    if derived_row is not None:
+        derived_id, base_id, published = derived_row
+        policy["derived_rate_rows"] = [{"model_id": derived_id, "base_model_id": base_id, "reason": "unit-test variant"}]
+        current_demand["rows"][derived_id] = {"demand_weight": 0.4, "rank": 7, "min_provider_target": 1}
+        rate_card["rows"][derived_id] = {**rate_card["rows"]["default"], **published}
     if class_priced is not None:
         # SPEC-023 v0.22.25: a recommendable key with no OpenRouter market,
         # priced by its rate class and published under its normalized row.
@@ -2043,6 +2100,11 @@ def market_replay_inputs(
     if class_priced is not None:
         candidate_obj["rows"][class_priced["entry"]["catalog_key"]] = {"runtime_status": "recommendable"}
         min_targets[class_priced["entry"]["catalog_key"]] = 1
+    if held_model is not None:
+        candidate_obj["rows"][held_model] = {"runtime_status": "recommendable"}
+        min_targets[held_model] = 1
+    if derived_row is not None:
+        candidate_obj["rows"][derived_row[0]] = {"runtime_status": "recommendable"}
     candidate_path = directory / "autotune-candidates.json"
     candidate_path.write_text(json.dumps(candidate_obj), encoding="utf-8")
     snapshot = openrouter_pricing_engine.build_snapshot(rankings, catalog, endpoints, policy, now=generated_at, top_n=50)
@@ -2053,6 +2115,7 @@ def market_replay_inputs(
         min_provider_targets=min_targets,
         recommendable_catalog=candidate_obj,
         now=generated_at,
+        current_demand=current_demand,
     )
     paths = {
         "rate_proposal": directory / "openrouter-rate-card-proposal.json",
@@ -2084,7 +2147,7 @@ def market_replay_inputs(
     }
 
 
-def validate_market_fixture(inputs: dict, *, enforce_wall_clock_freshness: bool = True) -> None:
+def validate_market_fixture(inputs: dict, *, enforce_wall_clock_freshness: bool = True, previous_release: dict | None = None) -> None:
     paths = inputs["paths"]
     with patch.object(catalog_release, "MARKET_PEG_BIND_PATH", paths["bind"]):
         catalog_release.validate_market_peg(
@@ -2096,6 +2159,7 @@ def validate_market_fixture(inputs: dict, *, enforce_wall_clock_freshness: bool 
             inputs["demand_obj"],
             inputs["rate_card_obj"],
             enforce_wall_clock_freshness=enforce_wall_clock_freshness,
+            previous_release=previous_release,
         )
 
 
@@ -2158,6 +2222,75 @@ class MarketPegReplayTest(unittest.TestCase):
             )
             self.assertNotIn("nvidia/nemotron-3-nano-30b-a3b", inputs["rate_card_obj"]["rows"])
             validate_market_fixture(inputs)
+
+    HELD = "example/unlisted-model"
+
+    def test_market_peg_accepts_a_held_key_at_its_exact_current_rate(self):
+        with tempfile.TemporaryDirectory() as raw:
+            today = datetime.now(timezone.utc).date().isoformat()
+            inputs = market_replay_inputs(pathlib.Path(raw), today, held_model=self.HELD)
+            proposal = json.loads(inputs["paths"]["rate_proposal"].read_text(encoding="utf-8"))
+            held = next(row for row in proposal["held"] if row["model_id"] == self.HELD)
+            self.assertEqual(held["proposed_rates"]["completion_rate_per_mtok"], 170000)
+            self.assertEqual(inputs["demand_obj"]["rows"][self.HELD]["demand_weight"], 0.4)
+            validate_market_fixture(inputs)
+            # Against the authenticated previous release the held row and weight must be unchanged.
+            previous = {"rate_card_obj": copy.deepcopy(inputs["rate_card_obj"]), "demand_obj": copy.deepcopy(inputs["demand_obj"])}
+            validate_market_fixture(inputs, previous_release=previous)
+            moved = copy.deepcopy(previous)
+            moved["rate_card_obj"]["rows"][self.HELD]["completion_rate_per_mtok"] = 150000
+            with self.assertRaisesRegex(catalog_release.CatalogError, rf"rate-card row '{self.HELD}'.completion_rate_per_mtok does not match"):
+                validate_market_fixture(inputs, previous_release=moved)
+            reweighted = copy.deepcopy(previous)
+            reweighted["demand_obj"]["rows"][self.HELD]["demand_weight"] = 0.2
+            with self.assertRaisesRegex(catalog_release.CatalogError, r"no demand signal but its demand_weight is not min\(previous release weight, lowest cohort weight\)"):
+                validate_market_fixture(inputs, previous_release=reweighted)
+
+    def test_market_peg_holds_unranked_weights_on_the_cohort_scale(self):
+        with tempfile.TemporaryDirectory() as raw:
+            today = datetime.now(timezone.utc).date().isoformat()
+            inputs = market_replay_inputs(pathlib.Path(raw), today, held_model=self.HELD)
+            rows = inputs["demand_obj"]["rows"]
+            ceiling = openrouter_pricing_engine.demand_hold_ceiling(rows)
+            self.assertIsNone(rows[self.HELD]["rank"])
+            self.assertLessEqual(rows[self.HELD]["demand_weight"], ceiling)
+            # A feed that keeps the stale operator weight above the cohort scale,
+            # or a stale operator rank, does not match the replay.
+            for field, value in (("demand_weight", 0.99), ("rank", 6)):
+                edited = copy.deepcopy(inputs)
+                edited["demand_obj"]["rows"][self.HELD][field] = value
+                with self.subTest(field=field), self.assertRaisesRegex(catalog_release.CatalogError, rf"demand-rank (row '{self.HELD}'.{field} does not match the proposal|proposal does not equal the engine replay)"):
+                    validate_market_fixture(edited)
+
+    def test_demand_feed_ranks_must_be_unique(self):
+        demand = json.loads(DEMAND_BYTES)
+        ranked = [key for key, row in demand["rows"].items() if row["rank"] is not None]
+        demand["rows"][ranked[1]]["rank"] = demand["rows"][ranked[0]]["rank"]
+        with self.assertRaisesRegex(catalog_release.CatalogError, "demand-rank: rank .* is shared by"):
+            catalog_release.validate_demand(canonical(demand))
+
+    def test_market_peg_rejects_a_hand_edited_held_row(self):
+        with tempfile.TemporaryDirectory() as raw:
+            today = datetime.now(timezone.utc).date().isoformat()
+            inputs = market_replay_inputs(pathlib.Path(raw), today, held_model=self.HELD)
+            inputs["rate_card_obj"]["rows"][self.HELD]["completion_rate_per_mtok"] = 175000
+            with self.assertRaisesRegex(catalog_release.CatalogError, "rate-card proposal does not equal the engine replay"):
+                validate_market_fixture(inputs)
+
+    def test_market_peg_requires_a_derived_row_at_its_base_rates(self):
+        base_rates = {"prompt_rate_per_mtok": 80000, "prompt_cache_hit_rate_per_mtok": 20000, "completion_rate_per_mtok": 160000}
+        with tempfile.TemporaryDirectory() as raw:
+            today = datetime.now(timezone.utc).date().isoformat()
+            inputs = market_replay_inputs(pathlib.Path(raw), today, derived_row=("example/new-model-variant", "example/new-model", base_rates))
+            validate_market_fixture(inputs)
+        with tempfile.TemporaryDirectory() as raw:
+            today = datetime.now(timezone.utc).date().isoformat()
+            inputs = market_replay_inputs(
+                pathlib.Path(raw), today,
+                derived_row=("example/new-model-variant", "example/new-model", {**base_rates, "completion_rate_per_mtok": 88000}),
+            )
+            with self.assertRaisesRegex(catalog_release.CatalogError, "rate-card row 'example/new-model-variant'.completion_rate_per_mtok does not match the proposal"):
+                validate_market_fixture(inputs)
 
     CLASS_3B = {"prompt_rate_per_mtok": 13500, "prompt_cache_hit_rate_per_mtok": 3375, "completion_rate_per_mtok": 27000}
 
@@ -2440,6 +2573,46 @@ PRE_ACTIVATION_REPRICED_ROWS = {
     "qwen3.5-35b-a3b": {"prompt_rate_per_mtok": 130000, "prompt_cache_hit_rate_per_mtok": 32500, "completion_rate_per_mtok": 1000000},
     "qwen3.6-35b-a3b": {"prompt_rate_per_mtok": 148800, "prompt_cache_hit_rate_per_mtok": 37200, "completion_rate_per_mtok": 800000},
     "qwen3.8-27b": {"prompt_rate_per_mtok": 192000, "prompt_cache_hit_rate_per_mtok": 48000, "completion_rate_per_mtok": 2000000},
+    # published-2026-11-30-openrouter-reprice (OpenRouter median - 20%, mapped keys outside the cohort)
+    "google-gemma-4-26b-a4b-it": {"prompt_rate_per_mtok": 60000, "prompt_cache_hit_rate_per_mtok": 15000, "completion_rate_per_mtok": 240000},
+    "gemma-4-26b-a4b-it": {"prompt_rate_per_mtok": 60000, "prompt_cache_hit_rate_per_mtok": 15000, "completion_rate_per_mtok": 240000},
+    "meta-llama/llama-3.1-8b-instruct": {"prompt_rate_per_mtok": 13500, "prompt_cache_hit_rate_per_mtok": 3375, "completion_rate_per_mtok": 27000},
+    "openai/gpt-oss-120b": {"prompt_rate_per_mtok": 68000, "prompt_cache_hit_rate_per_mtok": 17000, "completion_rate_per_mtok": 136000},
+    "openai/gpt-oss-20b": {"prompt_rate_per_mtok": 50000, "prompt_cache_hit_rate_per_mtok": 12500, "completion_rate_per_mtok": 100000},
+    "qwen3-32b": {"prompt_rate_per_mtok": 110000, "prompt_cache_hit_rate_per_mtok": 27500, "completion_rate_per_mtok": 220000},
+    "qwen3.6-27b": {"prompt_rate_per_mtok": 240000, "prompt_cache_hit_rate_per_mtok": 60000, "completion_rate_per_mtok": 2160000},
+    # The rule 8 `default`.
+    "default": {"prompt_rate_per_mtok": 500000, "prompt_cache_hit_rate_per_mtok": 125000, "completion_rate_per_mtok": 1000000},
+}
+# Demand rows a market-pegged release reweighted after activation (SPEC-023
+# §3.3.2 rule 2 binds Score-A demand_weight to the proposal), at the weight and
+# rank the pre-activation release published. Rows admitted later are dropped
+# by the rewind before this applies.
+PRE_ACTIVATION_REWEIGHTED_DEMAND_ROWS = {
+    # published-2026-11-30-openrouter-reprice: cohort keys take the proposal
+    # weight and rank; held and derived keys drop to rank null at
+    # min(previous weight, lowest cohort weight).
+    "deepseek/deepseek-v4-flash": {"demand_weight": 0.15, "rank": None},
+    "deepseek/deepseek-v4-flash-abliterated": {"demand_weight": 0.15, "rank": None},
+    "google-gemma-4-26b-a4b-it": {"demand_weight": 0.55, "rank": 22},
+    "meta-llama/llama-3.1-8b-instruct": {"demand_weight": 0.45, "rank": 3},
+    "meta-llama/llama-3.2-3b-instruct": {"demand_weight": 0.42, "rank": 4},
+    "nvidia/nemotron-3-nano-30b-a3b": {"demand_weight": 0.3, "rank": 68},
+    "openai/gpt-oss-120b": {"demand_weight": 0.5, "rank": 27},
+    "openai/gpt-oss-20b": {"demand_weight": 0.6, "rank": 2},
+    "qwen/qwen3-30b-a3b-instruct-2507": {"demand_weight": 0.42, "rank": 29},
+    "qwen/qwen3.5-27b": {"demand_weight": 0.32, "rank": 31},
+    "qwen/qwen3.5-35b-a3b": {"demand_weight": 0.3, "rank": 32},
+    "qwen/qwen3.6-27b": {"demand_weight": 0.25, "rank": 34},
+    "qwen/qwen3.6-35b-a3b": {"demand_weight": 0.45, "rank": 28},
+    "qwen/qwen3.8-27b": {"demand_weight": 0.4, "rank": 30},
+    "qwen2.5-coder-32b-instruct": {"demand_weight": 0.35, "rank": 6},
+    "qwen3-32b": {"demand_weight": 0.4, "rank": 5},
+    "qwen3-8b": {"demand_weight": 0.38, "rank": 18},
+    "qwen3-coder-30b-a3b-instruct": {"demand_weight": 0.8, "rank": 1},
+    "z-ai/glm-4.5-air": {"demand_weight": 0.25, "rank": 33},
+    "zai-org/glm-5.3-flash": {"demand_weight": 0.25, "rank": None},
+    "zai-org/glm-5.3-flash-uncensored": {"demand_weight": 0.15, "rank": None},
 }
 
 
@@ -2670,6 +2843,12 @@ class HermeticRelease:
         card["version"] = catalog_release.rate_card_projection_hash(card)
         card_path.write_bytes(catalog_release.canonical_bytes(card))
         yaml_path.write_text(yaml_text)
+        demand_path = self.catalog / "demand-rank.json"
+        demand = json.loads(demand_path.read_text())
+        for key, fields in PRE_ACTIVATION_REWEIGHTED_DEMAND_ROWS.items():
+            if key in demand["rows"]:
+                demand["rows"][key].update(fields)
+        demand_path.write_bytes(catalog_release.canonical_bytes(demand))
 
     def strip_promoted_rate_rows(self, admitted: set[str]) -> None:
         """Drop the rate rows an admission introduced: the rows keyed by the
@@ -3007,6 +3186,66 @@ class HermeticReleaseTest(unittest.TestCase):
         harness.bump(release_id, "2026-09-26T00:00:00Z")
         harness.cut(activate_artifact_feed=True)
         return release_id
+
+    def market_evidence_dir(self, harness) -> pathlib.Path:
+        """An archived market-peg evidence directory; its contents are not read
+        because the tests below stub the replay itself."""
+        directory = harness.root / "market-evidence"
+        directory.mkdir()
+        for name in (*catalog_release.MARKET_PEG_INPUT_NAMES, "market-peg-bind.json"):
+            (directory / name).write_text("{}\n", encoding="utf-8")
+        return directory
+
+    def test_verify_replays_the_market_peg_from_an_evidence_dir_with_the_previous_release(self):
+        """SPEC-023 §3.3.2 rule 2: `verify --market-peg-dir` replays the archived
+        market peg, and with `--previous-release-dir` hands the authenticated
+        previous release to it so held rates are proved against what was live."""
+        with self.harness() as harness:
+            self.activate(harness)
+            previous = harness.stage(harness.root / "previous")
+            harness.bump("published-2026-09-26-next-v1", "2026-09-26T00:00:00Z")
+            harness.cut(previous_release_dir=previous)
+            evidence = self.market_evidence_dir(harness)
+            replay = Mock()
+            with patch.object(catalog_release, "validate_market_peg", replay):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    catalog_release.verify(previous_release_dir=previous, market_peg_dir=evidence)
+                replay.assert_called_once()
+                args, kwargs = replay.call_args
+                self.assertEqual(args[:4], tuple(evidence / name for name in catalog_release.MARKET_PEG_INPUT_NAMES))
+                self.assertEqual(kwargs["bind_path"], evidence / "market-peg-bind.json")
+                self.assertFalse(kwargs["enforce_wall_clock_freshness"])
+                self.assertEqual(kwargs["previous_release"]["release_id"], "published-2026-09-26-activation-v1")
+                self.assertIn("verified market peg for published-2026-09-26-next-v1", output.getvalue())
+
+                # Without the previous release the replay still runs, and verify
+                # says held rows were not checked instead of passing silently.
+                replay.reset_mock()
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    catalog_release.verify(market_peg_dir=evidence)
+                self.assertIsNone(replay.call_args.kwargs["previous_release"])
+                self.assertIn("NOTICE", output.getvalue())
+                self.assertIn("held rates and held demand weights were NOT checked", output.getvalue())
+            (evidence / "openrouter-pricing-snapshot.json").unlink()
+            with self.assertRaisesRegex(catalog_release.CatalogError, "missing openrouter-pricing-snapshot.json"):
+                catalog_release.verify(market_peg_dir=evidence)
+
+    def test_market_pegged_generate_after_activation_needs_the_previous_release(self):
+        with self.harness() as harness:
+            self.activate(harness)
+            previous = harness.stage(harness.root / "previous")
+            harness.bump("published-2026-09-26-market-v1", "2026-09-26T00:00:00Z")
+            evidence = self.market_evidence_dir(harness)
+            market_paths = tuple(evidence / name for name in catalog_release.MARKET_PEG_INPUT_NAMES)
+            replay = Mock()
+            with patch.object(catalog_release, "validate_market_peg", replay):
+                with self.assertRaisesRegex(catalog_release.CatalogError, "needs --previous-release-dir so held rows are checked"):
+                    catalog_release.generate(harness.KEY_ID, market_peg=market_paths)
+                replay.assert_not_called()
+                catalog_release.generate(harness.KEY_ID, previous_release_dir=previous, market_peg=market_paths)
+                self.assertEqual(replay.call_args.kwargs["previous_release"]["release_id"], "published-2026-09-26-activation-v1")
 
     def test_activation_bakes_the_published_feed_and_its_signer_into_the_cli_snapshot(self):
         """The compiled-in fallback is the exact signed bytes of the published
@@ -4475,6 +4714,11 @@ class IntakeDecisionManifestTest(unittest.TestCase):
         self.rejects(self.manifest([entry]), "fleet_fit_absent_reason must be non-null exactly when")
 
     def test_unavailable_sources_need_no_retained_file(self):
+        # The demand_rank clause needs a ranked key. The production feed holds
+        # qwen3-8b at rank null (held: not listed on OpenRouter), so this
+        # fixture ranks it.
+        self.demand_obj = copy.deepcopy(self.demand_obj)
+        self.demand_obj["rows"][self.KEY]["rank"] = 18
         rank = self.demand_obj["rows"][self.KEY]["rank"]
         self.assertIsNotNone(rank)
         self.assertLessEqual(rank, 100)
