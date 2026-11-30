@@ -3365,27 +3365,6 @@ struct AutotuneRecommendEngine {
     // and present, but conservatively weighted at zero pending a measured
     // cache-hit-rate signal, so effective_prompt_rate == prompt_rate today.
     static let payoutPromptCacheHitFraction = 0.0
-    // SPEC-023 §4.1 RAM-class recommendation rule (#1483). On a Mac at or above
-    // `ramClassRuleMinMemoryGB`, the raw-score pick must not hand back an 8 GB
-    // onboarding SKU when a RAM-class-matched dense row is still eligible: the
-    // score is `payout × tps × demand × supply-deficit`, and the ~2× faster
-    // 3 GB row can out-score the 8 GB rows on throughput. The rule holds even
-    // when the 3 GB row has the higher raw_score, whatever the signed rate
-    // card prices each row at. A row that
-    // fails a HARD eligibility gate (swap, thermal, buyer-TTFT ceiling) is not
-    // eligible and thus never a RAM-class-matched row, so the carve-out — fall
-    // back to the onboarding SKU only when every RAM-class row failed a hard
-    // gate — falls out of the `eligible` filter. Advisory TPS/TTFT drift never
-    // vetoes eligibility and therefore never sends a 16 GB Mac back to 3 GB.
-    static let ramClassRuleMinMemoryGB = 16
-    // A RAM-class-matched row consumes essentially the whole 16 GB class: its
-    // `min_ram_gb` sits at the fit ceiling (`16 - safetyMargin = 12`). Llama 3.1
-    // 8B and Qwen3-8B are 12; the Llama 3.2 3B onboarding SKU is 4.
-    static let ramClassMatchedFloorGB = 16 - safetyMarginGB
-    // The 8 GB onboarding SKU floor: `8 - safetyMargin = 4`. Keeps Llama 3.2 3B
-    // the 8 GB default (Entry 116 / SPEC-003) while excluding it as the 16 GB
-    // paid default when a RAM-class row is eligible.
-    static let ramClassOnboardingCeilingGB = 8 - safetyMarginGB
 
     /// The throughput multiplier a stored CB grant gives a row's score. A
     /// missing, non-finite or sub-1.0 gain is 1.0: that row serves one stream.
@@ -3394,13 +3373,6 @@ struct AutotuneRecommendEngine {
         return gain
     }
 
-    static func isRAMClassMatched(minRAMGB: Int) -> Bool {
-        minRAMGB >= ramClassMatchedFloorGB
-    }
-
-    static func isRAMClassOnboardingSKU(minRAMGB: Int) -> Bool {
-        minRAMGB <= ramClassOnboardingCeilingGB
-    }
     /// Integrity / update-required warnings that fail closed before paid
     /// recommend / prefetch. Baked-catalog transport fallback stays out of this
     /// set so SPEC-023 local diagnostics remain available offline (#582).
@@ -3614,27 +3586,6 @@ struct AutotuneRecommendEngine {
                 )
             )
         }
-        // SPEC-023 §4.1 RAM-class rule (#1483). Look up a scored row's catalog
-        // `min_ram_gb`; unknown rows are treated as neither matched nor an
-        // onboarding SKU so the rule only ever demotes a positively-identified
-        // small SKU.
-        func minRAMGB(of score: AutotuneCandidateScore) -> Int? {
-            request.candidateCatalog.rows[score.catalogKey]?.minRAMGB
-        }
-        // The rule is active only when this Mac is in the 16 GB+ class AND at
-        // least one RAM-class-matched row is eligible (i.e. not every such row
-        // failed a hard gate).
-        let ramClassRuleActive = request.hardware.memoryGB >= Self.ramClassRuleMinMemoryGB
-            && scoredUnsorted.contains { score in
-                score.eligible && (minRAMGB(of: score).map(Self.isRAMClassMatched) ?? false)
-            }
-        // An eligible onboarding SKU is demoted below every RAM-class-matched
-        // eligible row while the rule is active.
-        func ramClassDemoted(_ score: AutotuneCandidateScore) -> Bool {
-            ramClassRuleActive
-                && score.eligible
-                && (minRAMGB(of: score).map(Self.isRAMClassOnboardingSKU) ?? false)
-        }
         // SPEC-023 §4.1: eligibility remains authoritative; this exact
         // catalog identity is preferred only on the 8 GB tier.
         func preferred8GBModel(_ score: AutotuneCandidateScore) -> Bool {
@@ -3663,12 +3614,6 @@ struct AutotuneRecommendEngine {
             let preferA = preferred8GBModel(a)
             let preferB = preferred8GBModel(b)
             if preferA != preferB { return preferA }
-            // RAM-class-matched rows outrank the demoted onboarding SKU
-            // regardless of raw score. Both policy overrides use stable
-            // per-row keys so the sort stays transitive.
-            let demoteA = ramClassDemoted(a)
-            let demoteB = ramClassDemoted(b)
-            if demoteA != demoteB { return !demoteA }
             return rawScoreOrdering(a, b)
         }
         .enumerated()
@@ -3689,9 +3634,6 @@ struct AutotuneRecommendEngine {
                         next.explanation.summary = "Eligible, but the 8 GB policy prefers Bonsai-2 2B on this Mac."
                     }
                     next.why = next.explanation.summary
-                } else if ramClassDemoted(next) {
-                    next.explanation.lostReason = "deprioritized_ram_class_onboarding_sku"
-                    next.explanation.summary = "Eligible, but reserved as the 8 GB onboarding model; this Mac has memory for a RAM-class model."
                 } else if offset == 0 {
                     next.explanation.lostReason = "selected_best_expected_earning_potential"
                     next.explanation.summary = "Selected for the best estimated earning potential on this Mac."

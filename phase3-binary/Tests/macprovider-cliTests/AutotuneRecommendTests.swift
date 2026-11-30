@@ -39,7 +39,7 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(result.candidates.first?.rawScore), 0)
     }
 
-    // MARK: SPEC-023 §4.1 RAM-class recommendation rule (#1483)
+    // MARK: SPEC-023 §4.1 small dense rows rank by score (#2548 item 10)
 
     private static let threeBKey = "meta-llama/llama-3.2-3b-instruct"
     private static let eightBKey = "meta-llama/llama-3.1-8b-instruct"
@@ -60,7 +60,7 @@ final class AutotuneRecommendTests: XCTestCase {
         let keep: Set<String> = [Self.threeBKey, Self.eightBKey, Self.qwen8BKey]
         demand.rows = demand.rows.filter { keep.contains($0.key) }
         catalog.rows = catalog.rows.filter { keep.contains($0.key) }
-        // The rule under test is RAM-class selection, not price. Pin all three
+        // The ranking under test is throughput, not price. Pin all three
         // rows to one explicit small-dense parity rate ($0.0135/$0.027 per
         // Mtok) so the baked market rates (the 2026-11-30 reprice moved the
         // 8B rows above the 3B row) cannot decide the ordering.
@@ -116,7 +116,9 @@ final class AutotuneRecommendTests: XCTestCase {
         )
     }
 
-    func test16GBPrefersLlama8BOverOnboarding3BWhenEligible() throws {
+    /// #2548 item 10: no RAM-class demotion. At one price the 3B row, about
+    /// 2x faster, out-earns the 8B rows on a 16 GB Mac and is selected.
+    func test16GBRanksSmallDenseRowsByScoreAlone() throws {
         let request = try makeSmallDenseRequest(
             memoryGB: 16,
             benchmarkTPS: [Self.threeBKey: 38.5, Self.eightBKey: 17.2, Self.qwen8BKey: 8.45]
@@ -124,29 +126,31 @@ final class AutotuneRecommendTests: XCTestCase {
 
         let result = AutotuneRecommendEngine().recommend(request)
 
-        // Pick is the RAM-class dense 8B row, not the 8 GB onboarding SKU.
-        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.eightBKey)
+        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.threeBKey)
         XCTAssertEqual(result.recommendedModel, result.selectedCandidate?.model)
-        XCTAssertEqual(result.defaultModel, result.selectedCandidate?.model)
-
         let threeB = try XCTUnwrap(result.allCandidates.first { $0.catalogKey == Self.threeBKey })
         let eightB = try XCTUnwrap(result.allCandidates.first { $0.catalogKey == Self.eightBKey })
-
-        // 3B is still eligible (payout parity, no hard-gate trip) but demoted.
-        XCTAssertTrue(threeB.eligible)
-        XCTAssertEqual(threeB.explanation.lostReason, "deprioritized_ram_class_onboarding_sku")
-        XCTAssertGreaterThan(threeB.rank, eightB.rank)
-
-        // Proof it is a policy override, not a scoring outcome: 3B out-scores 8B.
-        XCTAssertGreaterThan(threeB.rawScore, eightB.rawScore)
-        // The selected row keeps the stable slug (Malibu validates against it);
-        // the RAM-class policy is surfaced on the demoted 3B row above.
-        XCTAssertEqual(eightB.explanation.lostReason, "selected_best_expected_earning_potential")
-
-        // Qwen3-8B is eligible but not forced ahead of Llama 8B on M3.
         let qwen = try XCTUnwrap(result.allCandidates.first { $0.catalogKey == Self.qwen8BKey })
-        XCTAssertTrue(qwen.eligible)
-        XCTAssertGreaterThan(qwen.rank, eightB.rank)
+        XCTAssertGreaterThan(threeB.rawScore, eightB.rawScore)
+        XCTAssertEqual(threeB.explanation.lostReason, "selected_best_expected_earning_potential")
+        XCTAssertEqual(eightB.explanation.lostReason, "lower_expected_earning_potential")
+        XCTAssertLessThan(threeB.rank, eightB.rank)
+        XCTAssertLessThan(eightB.rank, qwen.rank)
+        XCTAssertFalse(result.allCandidates.contains { $0.explanation.lostReason == "deprioritized_ram_class_onboarding_sku" })
+    }
+
+    /// The batching gain (item 2) can still put an 8B row first: the score
+    /// decides, with no class rule on either side.
+    func test16GBBatchingGainCanRankAn8BRowAboveThe3BRow() throws {
+        var request = try makeSmallDenseRequest(
+            memoryGB: 16,
+            benchmarkTPS: [Self.threeBKey: 38.5, Self.eightBKey: 17.2]
+        )
+        request.continuousBatchingGains = [Self.eightBKey: 2.5]
+
+        let result = AutotuneRecommendEngine().recommend(request)
+
+        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.eightBKey)
     }
 
     func test16GBFallsBackTo3BWhenEveryRAMClassRowFailsHardGate() throws {
@@ -164,16 +168,16 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.threeBKey)
         let threeB = try XCTUnwrap(result.allCandidates.first { $0.catalogKey == Self.threeBKey })
         XCTAssertTrue(threeB.eligible)
-        // Rule inert (no eligible RAM-class row): 3B keeps the ordinary reason.
+        // 3B carries the ordinary reason.
         XCTAssertEqual(threeB.explanation.lostReason, "selected_best_expected_earning_potential")
     }
 
-    func test16GBAdvisoryTTFTDoesNotSendBackTo3B() throws {
+    func test16GBAdvisoryTTFTDoesNotVetoThe8BRow() throws {
         // 8B carries an advisory-high TTFT (default buyer ceiling = 0 → no hard
         // veto); it must stay eligible and remain the pick.
         let request = try makeSmallDenseRequest(
             memoryGB: 16,
-            benchmarkTPS: [Self.threeBKey: 38.5, Self.eightBKey: 17.2]
+            benchmarkTPS: [Self.eightBKey: 17.2, Self.qwen8BKey: 8.45]
         )
 
         let result = AutotuneRecommendEngine().recommend(request)
@@ -379,15 +383,14 @@ final class AutotuneRecommendTests: XCTestCase {
         }
     }
 
-    func test16GBKeepsRAMClassPolicyEvenWithFasterEligibleBonsai() throws {
+    func test16GBSelectsAFasterEligibleBonsaiByScore() throws {
         var request = try makeBonsaiPreferenceRequest(memoryGB: 16)
         request.benchmarks[Self.bonsai2BKey]?.sustainedTPS = 1_000
         let result = AutotuneRecommendEngine().recommend(request)
-        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.eightBKey)
+        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.bonsai2BKey)
         let bonsai = try XCTUnwrap(result.allCandidates.first { $0.catalogKey == Self.bonsai2BKey })
         XCTAssertTrue(bonsai.eligible)
-        XCTAssertGreaterThan(bonsai.rawScore, try XCTUnwrap(result.selectedCandidate).rawScore)
-        XCTAssertEqual(bonsai.explanation.lostReason, "deprioritized_ram_class_onboarding_sku")
+        XCTAssertEqual(bonsai.explanation.lostReason, "selected_best_expected_earning_potential")
         let twelveGB = try makeBonsaiPreferenceRequest(memoryGB: 12)
         XCTAssertEqual(AutotuneRecommendEngine().recommend(twelveGB).selectedCandidate?.catalogKey, Self.threeBKey)
     }
@@ -849,11 +852,8 @@ final class AutotuneRecommendTests: XCTestCase {
             XCTAssertFalse(explanationPayload.contains(forbiddenField), "\(forbiddenField) leaked into explanation payload")
         }
         XCTAssertFalse(alternatives.isEmpty)
-        // SPEC-023 §4.1 (#1483): on this 16 GB+ Mac the Llama 3.2 3B onboarding
-        // SKU (min_ram_gb=4) is demoted below the eligible RAM-class-matched
-        // Qwen3-Coder-30B row (min_ram_gb=28), so the alternative now carries
-        // the RAM-class reason rather than the plain earning-potential one.
-        XCTAssertEqual(alternatives.first?["lost_reason"] as? String, "deprioritized_ram_class_onboarding_sku")
+        // #2548 item 10: no RAM-class demotion; the 3B alternative lost on score.
+        XCTAssertEqual(alternatives.first?["lost_reason"] as? String, "lower_expected_earning_potential")
     }
 
     func testInstalledOnlyRecommendationUsesOnlyExistingVerifiedArtifacts() throws {

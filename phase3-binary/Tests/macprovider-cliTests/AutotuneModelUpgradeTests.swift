@@ -84,15 +84,17 @@ final class AutotuneModelUpgradeTests: XCTestCase {
         XCTAssertTrue(plan.contains(qwen.modelID))
     }
 
-    func testPolicyDemotedIncumbentSwitchesEvenThoughItOutscores() throws {
-        let request = try makeSmallDenseRequest(benchmarkTPS: Self.defaultTPS)
+    // #2548 item 10: no RAM-class demotion. A 16 GB Mac serving the 3B row
+    // keeps it when it earns more than the 8B rows at the same price.
+    func testHigherScoring3BIncumbentIsKeptOnSixteenGB() throws {
+        var request = try makeSmallDenseRequest(benchmarkTPS: Self.defaultTPS)
+        request.rateCard.rows[Self.threeBKey] = request.rateCard.rows[Self.qwen8BKey]
         let result = AutotuneRecommendEngine().recommend(request)
-        let incumbent = try XCTUnwrap(result.allCandidates.first { $0.catalogKey == Self.threeBKey })
-        XCTAssertGreaterThan(incumbent.orderingScore, try XCTUnwrap(result.selectedCandidate).orderingScore)
+        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.threeBKey)
 
         XCTAssertEqual(
             AutotuneModelUpgrade.decide(result: result, incumbentKey: Self.threeBKey, benchmarks: request.benchmarks, catalog: request.candidateCatalog, acceleration: .init()),
-            .switchModel(from: Self.threeBKey, to: Self.llama8BKey, reason: "incumbent_policy_demoted")
+            .keep(reason: "incumbent_selected")
         )
     }
 
@@ -762,6 +764,16 @@ final class AutotuneModelUpgradeTests: XCTestCase {
 
     // MARK: helpers
 
+    private static func cheapThreeBRow(_ parity: RateCardProjection.Row) -> RateCardProjection.Row {
+        RateCardProjection.Row(
+            promptRatePerMtok: 500,
+            promptCacheHitRatePerMtok: 125,
+            completionRatePerMtok: 1_000,
+            providerShareBPS: parity.providerShareBPS,
+            globalMultiplierPPM: parity.globalMultiplierPPM
+        )
+    }
+
     private func makeSmallDenseRequest(
         benchmarkTPS: [String: Double],
         keep: Set<String> = [AutotuneModelUpgradeTests.threeBKey, AutotuneModelUpgradeTests.llama8BKey, AutotuneModelUpgradeTests.qwen8BKey],
@@ -785,6 +797,13 @@ final class AutotuneModelUpgradeTests: XCTestCase {
         )
         for key in keep.union(["default"]) {
             rateCard.rows[key] = parity
+        }
+        // The 3B row is priced far below the 8B rows so it ranks last by
+        // score (38.5 x 1,250 < 2.0 x 33,750, the slowest 8B fixture), the
+        // order these upgrade fixtures were written for. The score alone
+        // ranks rows (#2548 item 10).
+        if keep.contains(Self.threeBKey) {
+            rateCard.rows[Self.threeBKey] = Self.cheapThreeBRow(parity)
         }
         let catalogSHA = AutotuneStaticInputs.candidateCatalogSHA256(bytes: Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
         let generatedAt = ISO8601DateFormatter.autotuneInternet.date(from: "2026-11-05T00:00:00Z")!
