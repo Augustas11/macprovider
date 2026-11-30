@@ -199,6 +199,105 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertFalse(eightB.eligible)
     }
 
+    // MARK: Epic #2548 item 2: the score counts on-device batching
+
+    func testStoredContinuousBatchingGainMultipliesTheEarningsScore() throws {
+        var request = try makeSmallDenseRequest(
+            memoryGB: 16,
+            benchmarkTPS: [Self.eightBKey: 17.2, Self.qwen8BKey: 8.45]
+        )
+        let serial = AutotuneRecommendEngine().recommend(request)
+        XCTAssertEqual(serial.selectedCandidate?.catalogKey, Self.eightBKey)
+        let qwenSerial = try XCTUnwrap(serial.allCandidates.first { $0.catalogKey == Self.qwen8BKey })
+
+        // 8.45 x 2.5 = 21.1 single-stream-equivalent tok/s beats 17.2 x 1.0.
+        request.continuousBatchingGains = [Self.qwen8BKey: 2.5]
+        let batched = AutotuneRecommendEngine().recommend(request)
+
+        XCTAssertEqual(batched.selectedCandidate?.catalogKey, Self.qwen8BKey)
+        let qwenBatched = try XCTUnwrap(batched.allCandidates.first { $0.catalogKey == Self.qwen8BKey })
+        XCTAssertGreaterThan(qwenSerial.orderingScore, 0)
+        XCTAssertEqual(qwenBatched.orderingScore / qwenSerial.orderingScore, 2.5, accuracy: 1e-12)
+        // The reported single-stream throughput is unchanged.
+        XCTAssertEqual(qwenBatched.tokensPerSecond, qwenSerial.tokensPerSecond)
+        let eightB = try XCTUnwrap(batched.allCandidates.first { $0.catalogKey == Self.eightBKey })
+        let eightBSerial = try XCTUnwrap(serial.allCandidates.first { $0.catalogKey == Self.eightBKey })
+        XCTAssertEqual(eightB.orderingScore, eightBSerial.orderingScore)
+    }
+
+    func testContinuousBatchingGainMultiplierIsOneWithoutAUsableGrant() {
+        for gain in [nil, 0, 0.8, 1.0, -2, Double.nan, Double.infinity] as [Double?] {
+            XCTAssertEqual(AutotuneRecommendEngine.continuousBatchingGainMultiplier(gain), 1, "\(String(describing: gain))")
+        }
+        XCTAssertEqual(AutotuneRecommendEngine.continuousBatchingGainMultiplier(1.6), 1.6)
+    }
+
+    func testContinuousBatchingGainReadsGrantsForThisHardwareClassOnly() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cb-gain-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let configPath = directory.appendingPathComponent("config.yaml").path
+        let store = ContinuousBatchingSelfCheckStore(configPath: configPath)
+        var catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
+        let eightSHA = String(repeating: "a", count: 64)
+        let qwenSHA = String(repeating: "b", count: 64)
+        let threeSHA = String(repeating: "c", count: 64)
+        catalog.rows[Self.eightBKey]?.modelSHA256 = eightSHA
+        catalog.rows[Self.qwen8BKey]?.modelSHA256 = qwenSHA
+        catalog.rows[Self.threeBKey]?.modelSHA256 = threeSHA
+        let hardware = Self.hardware(chip: "Apple M3", memoryGB: 16, bandwidthTier: .c)
+        let thisMac = ContinuousBatchingPolicySelection.hardwareClass(chip: "Apple M3", ramGB: 16)
+        func key(_ sha: String, _ hardwareClass: String, metallib: String = "l") -> ContinuousBatchingSelfCheckKey {
+            ContinuousBatchingSelfCheckKey(
+                modelSHA256: sha, metallibSHA256: metallib, kernelIdentifier: "k", hardwareClass: hardwareClass, osBuild: "o"
+            )
+        }
+        // A grant at 4 rows: the stored median gain at the granted width.
+        try store.store(.init(
+            key: key(eightSHA, thisMac), decision: .init(slots: 4, reason: "granted", verifiedSlots: 4), serialTPS: 20,
+            measurements: [
+                .init(slots: 2, conformant: true, aggregateTPS: 30, gain: 1.5),
+                .init(slots: 4, conformant: true, aggregateTPS: 38, gain: 1.9),
+            ],
+            aloneOutputs: [], inProgressSlots: nil, decidedAt: "2026-12-01T00:00:00Z"
+        ))
+        // No stored median: aggregate over the record's serial baseline.
+        try store.store(.init(
+            key: key(qwenSHA, thisMac), decision: .init(slots: 2, reason: "granted", verifiedSlots: 2), serialTPS: 10,
+            measurements: [.init(slots: 2, conformant: true, aggregateTPS: 14)],
+            aloneOutputs: [], inProgressSlots: nil, decidedAt: "2026-12-01T00:00:00Z"
+        ))
+        // Another Mac's grant and this Mac's refusal give no gain.
+        try store.store(.init(
+            key: key(threeSHA, "apple-silicon:Apple M5:ram-32gb"), decision: .init(slots: 4, reason: "granted", verifiedSlots: 4),
+            serialTPS: 40, measurements: [.init(slots: 4, conformant: true, aggregateTPS: 120, gain: 3)],
+            aloneOutputs: [], inProgressSlots: nil, decidedAt: "2026-12-01T00:00:00Z"
+        ))
+        try store.store(.init(
+            key: key(threeSHA, thisMac), decision: .init(slots: 1, reason: "no_net_gain", verifiedSlots: 4), serialTPS: 40,
+            measurements: [.init(slots: 2, conformant: true, aggregateTPS: 44, gain: 1.1)],
+            aloneOutputs: [], inProgressSlots: nil, decidedAt: "2026-12-01T00:00:00Z"
+        ))
+
+        let gains = AutotuneContinuousBatchingGain.load(configPath: configPath, hardware: hardware, catalog: catalog)
+
+        XCTAssertEqual(try XCTUnwrap(gains[Self.eightBKey]), 1.9, accuracy: 1e-12)
+        XCTAssertEqual(try XCTUnwrap(gains[Self.qwen8BKey]), 1.4, accuracy: 1e-12)
+        XCTAssertNil(gains[Self.threeBKey])
+        XCTAssertEqual(gains.count, 2)
+
+        // A step still running reads as no grant.
+        try store.store(.init(
+            key: key(eightSHA, thisMac), decision: .init(slots: 4, reason: "granted", verifiedSlots: 4), serialTPS: 20,
+            measurements: [.init(slots: 4, conformant: true, aggregateTPS: 38, gain: 1.9)],
+            aloneOutputs: [], inProgressSlots: 8, decidedAt: "2026-12-01T00:00:00Z"
+        ))
+        XCTAssertNil(AutotuneContinuousBatchingGain.load(configPath: configPath, hardware: hardware, catalog: catalog)[Self.eightBKey])
+        // No store reads as no gains.
+        let empty = directory.appendingPathComponent("none/config.yaml").path
+        XCTAssertTrue(AutotuneContinuousBatchingGain.load(configPath: empty, hardware: hardware, catalog: catalog).isEmpty)
+    }
+
     private static let bonsai2BKey = "prism-ml/ternary-bonsai-2-2b-mlx-2bit"
 
     private func makeBonsaiPreferenceRequest(

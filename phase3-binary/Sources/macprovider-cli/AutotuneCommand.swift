@@ -1291,7 +1291,8 @@ struct AutotuneCommand: AsyncParsableCommand {
             warnings: warnings,
             generatedAt: now,
             donorMode: donorMode,
-            buyerTTFTCeilingMS: buyerTTFTCeilingMS
+            buyerTTFTCeilingMS: buyerTTFTCeilingMS,
+            continuousBatchingGains: AutotuneContinuousBatchingGain.load(configPath: resolvedConfig?.configPath, hardware: hardware, catalog: catalog.value)
         )
         let outcomes: BenchmarkOutcomes
         do {
@@ -1913,7 +1914,8 @@ struct AutotuneCommand: AsyncParsableCommand {
                 warnings: warnings,
                 generatedAt: Date(),
                 donorMode: donorMode,
-                buyerTTFTCeilingMS: buyerTTFTCeilingMS
+                buyerTTFTCeilingMS: buyerTTFTCeilingMS,
+                continuousBatchingGains: AutotuneContinuousBatchingGain.load(configPath: resolvedConfig?.configPath, hardware: hardware, catalog: catalog.value)
             )
             let outcomes: BenchmarkOutcomes
             let artifactResolver = CachedModelArtifactResolver.forConfig(resolvedConfig)
@@ -2402,7 +2404,8 @@ struct AutotuneCommand: AsyncParsableCommand {
             warnings: [],
             generatedAt: Date(),
             donorMode: false,
-            buyerTTFTCeilingMS: 0
+            buyerTTFTCeilingMS: 0,
+            continuousBatchingGains: AutotuneContinuousBatchingGain.load(configPath: configPath ?? resolvedConfig?.configPath, hardware: hardware, catalog: catalog.value)
         )
         let cachedBenchmarks = probeCache.loadIdentityMatched(request: planning)
         let modelIDs: Set<String>

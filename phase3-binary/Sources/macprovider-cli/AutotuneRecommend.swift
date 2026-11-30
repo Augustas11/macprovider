@@ -3134,6 +3134,98 @@ struct AutotuneRecommendRequest {
     var generatedAt: Date
     var donorMode: Bool
     var buyerTTFTCeilingMS: Int
+    /// The on-device continuous-batching gain granted for each catalog key on
+    /// this Mac's hardware class (`AutotuneContinuousBatchingGain`). A key
+    /// without a stored grant scores at 1.0.
+    var continuousBatchingGains: [String: Double] = [:]
+}
+
+/// Read-only view of the CB self-check store (`ContinuousBatchingSelfCheckStore`)
+/// for recommendation ranking: the measured aggregate gain of each stored
+/// grant, keyed by catalog row. Never writes the store.
+enum AutotuneContinuousBatchingGain {
+    private struct Document: Decodable {
+        let schemaVersion: String
+        let records: [ContinuousBatchingSelfCheckStore.Record]
+
+        enum CodingKeys: String, CodingKey {
+            case schemaVersion = "schema_version"
+            case records
+        }
+    }
+
+    /// The gain measured at a finished grant's slot count: the stored median
+    /// gain, else aggregate over the record's serial baseline. Nil for a
+    /// refusal, an unfinished step, or a grant without a throughput
+    /// measurement at its slot count.
+    static func grantedGain(_ record: ContinuousBatchingSelfCheckStore.Record) -> Double? {
+        guard let decision = record.decision, decision.slots > 1, record.inProgressSlots == nil,
+              let measurement = record.measurements.last(where: {
+                  $0.slots == decision.slots && $0.throughputMeasured && $0.conformant
+              })
+        else { return nil }
+        let gain = measurement.gain > 0
+            ? measurement.gain
+            : (record.serialTPS > 0 ? measurement.aggregateTPS / record.serialTPS : 0)
+        guard gain.isFinite, gain > 1 else { return nil }
+        return gain
+    }
+
+    /// Catalog key -> granted gain for records on `hardwareClass`, matched by
+    /// the row's signed model artifact digest. The store appends newer
+    /// records last, so the latest grant for a model wins.
+    static func gains(
+        records: [ContinuousBatchingSelfCheckStore.Record],
+        hardwareClass: String,
+        catalog: CandidateCatalog
+    ) -> [String: Double] {
+        var byModel: [String: Double] = [:]
+        for record in records where record.key.hardwareClass == hardwareClass {
+            if let gain = grantedGain(record) {
+                byModel[record.key.modelSHA256] = gain
+            }
+        }
+        var gains: [String: Double] = [:]
+        for (key, row) in catalog.rows {
+            if let sha = row.modelSHA256, !sha.isEmpty, let gain = byModel[sha] {
+                gains[key] = gain
+            }
+        }
+        return gains
+    }
+
+    /// The stored records, read under the store's own file rules (regular,
+    /// owner-only, no symlink, size-bounded); any failure reads as none.
+    static func readRecords(url: URL) -> [ContinuousBatchingSelfCheckStore.Record] {
+        let fd = url.path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) }
+        guard fd >= 0 else { return [] }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == getuid(),
+              (st.st_mode & 0o077) == 0,
+              st.st_size <= ContinuousBatchingSelfCheckStore.maxFileBytes,
+              let data = try? handle.readToEnd(),
+              let document = try? JSONDecoder().decode(Document.self, from: data),
+              ContinuousBatchingSelfCheckStore.readableSchemaVersions.contains(document.schemaVersion)
+        else { return [] }
+        return document.records
+    }
+
+    /// The gains for this Mac from the store next to `configPath`.
+    static func load(
+        configPath: String?,
+        hardware: AutotuneRecommendHardware,
+        catalog: CandidateCatalog
+    ) -> [String: Double] {
+        let store = ContinuousBatchingSelfCheckStore(configPath: configPath ?? AppConfig.defaultConfigPath)
+        return gains(
+            records: readRecords(url: store.url),
+            hardwareClass: ContinuousBatchingPolicySelection.hardwareClass(chip: hardware.chip, ramGB: hardware.memoryGB),
+            catalog: catalog
+        )
+    }
 }
 
 struct AutotuneCandidateScore: Equatable {
@@ -3261,6 +3353,13 @@ struct AutotuneRecommendEngine {
     // the 8 GB default (Entry 116 / SPEC-003) while excluding it as the 16 GB
     // paid default when a RAM-class row is eligible.
     static let ramClassOnboardingCeilingGB = 8 - safetyMarginGB
+
+    /// The throughput multiplier a stored CB grant gives a row's score. A
+    /// missing, non-finite or sub-1.0 gain is 1.0: that row serves one stream.
+    static func continuousBatchingGainMultiplier(_ gain: Double?) -> Double {
+        guard let gain, gain.isFinite, gain > 1 else { return 1 }
+        return gain
+    }
 
     static func isRAMClassMatched(minRAMGB: Int) -> Bool {
         minRAMGB >= ramClassMatchedFloorGB
@@ -3393,7 +3492,10 @@ struct AutotuneRecommendEngine {
                 * providerShare
             let demandScore = demandAvailable ? max(demand.demandWeight, request.demandRank.coldStartFloor) : 0
             let shortageScore = demandAvailable ? demand.effectiveSupplyDeficitMultiplier : 0
-            let expectedEarningsScore = payoutScore * max(tps, 0) * demandScore * shortageScore
+            // Sessions served at once: the stored on-device CB gain for this
+            // model and hardware class, else 1.0 (one stream).
+            let batchingGain = Self.continuousBatchingGainMultiplier(request.continuousBatchingGains[modelKey])
+            let expectedEarningsScore = payoutScore * max(tps, 0) * batchingGain * demandScore * shortageScore
             let headroom = Double(request.hardware.memoryGB - Self.safetyMarginGB - candidate.minRAMGB)
             let servedModel = rateMatch.map {
                 request.rateCard.servedModelKey(modelKey: modelKey, rateCardKey: $0.key)
