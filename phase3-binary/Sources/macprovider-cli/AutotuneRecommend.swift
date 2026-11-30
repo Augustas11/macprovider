@@ -900,16 +900,56 @@ enum AutotuneModelContextCap {
         )
     }
 
-    /// Tokens the paged pool must cover for the rows the planner promises:
-    /// one row at `contextTokens`, every other row at the 4,000-token floor.
-    static func pagedPoolTokens(contextTokens: Int, rows: Int) -> Int {
+    /// Tokens the paged pool covers for the rows the planner promises: at
+    /// least one row at `contextTokens` and every other row at the
+    /// 4,000-token floor, raised to `memoryBudgetTokens` (what this Mac's
+    /// KV memory envelope holds, `memoryBudgetPoolTokens`) when that is
+    /// larger. The pool is a logical admission cap; KV buffers grow on
+    /// demand and the scheduler's MLX memory admission check still defers
+    /// a row that memory cannot hold, so concurrent long rows are bounded
+    /// by memory, not by the 4,000-token floor.
+    static func pagedPoolTokens(contextTokens: Int, rows: Int, memoryBudgetTokens: Int? = nil) -> Int {
         let context = max(0, contextTokens)
-        guard rows > 1 else { return context }
-        let floor = min(context, minimumServeContext)
-        let (extra, extraOverflow) = floor.multipliedReportingOverflow(by: rows - 1)
-        let (total, totalOverflow) = context.addingReportingOverflow(extraOverflow ? Int.max : extra)
-        if extraOverflow || totalOverflow { return Int.max }
-        return total
+        let promised: Int
+        if rows > 1 {
+            let floor = min(context, minimumServeContext)
+            let (extra, extraOverflow) = floor.multipliedReportingOverflow(by: rows - 1)
+            let (total, totalOverflow) = context.addingReportingOverflow(extraOverflow ? Int.max : extra)
+            promised = extraOverflow || totalOverflow ? Int.max : total
+        } else {
+            promised = context
+        }
+        return max(promised, memoryBudgetTokens ?? 0)
+    }
+
+    /// Tokens of KV this Mac's memory envelope holds for the model: the
+    /// shared KV budget (`usableKVBytes`, 3/4 of RAM after weights and the
+    /// safety margin) less each row's fixed state, over the per-token KV
+    /// bytes. Nil when the config does not hash to `verifiedConfigSHA256`,
+    /// its geometry is unreadable, or it keeps no per-token KV.
+    static func memoryBudgetPoolTokens(
+        configData: Data,
+        verifiedConfigSHA256: String,
+        hardwareMemoryGB: Int,
+        catalogMinRAMGB: Int,
+        rows: Int,
+        verifiedArtifactSizeBytes: Int? = nil
+    ) -> Int? {
+        guard Data(SHA256.hash(data: configData)).hexLower == verifiedConfigSHA256,
+              let root = strictConfigRoot(configData),
+              let bytesPerToken = kvCacheBytesPerToken(in: root),
+              bytesPerToken > 0,
+              let fixed = checkedProduct([UInt64(max(1, rows)), UInt64(recurrentStateBytesPerSequence(in: root))])
+        else {
+            return nil
+        }
+        let budget = usableKVBytes(
+            hardwareMemoryGB: hardwareMemoryGB,
+            catalogMinRAMGB: catalogMinRAMGB,
+            verifiedArtifactSizeBytes: verifiedArtifactSizeBytes
+        )
+        guard budget > fixed else { return 0 }
+        return Int(min((budget - fixed) / UInt64(bytesPerToken), UInt64(Int.max)))
     }
 
     private static func honestSingleRowContext(

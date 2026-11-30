@@ -1298,6 +1298,61 @@ final class AutotuneRecommendTests: XCTestCase {
         )
     }
 
+    // MARK: #2548 item 9: the paged pool follows the memory budget
+
+    func testPagedPoolTokensRiseToTheMemoryBudgetAndNeverFallBelowThePromise() {
+        // Today's promise: one 32K row and three rows at the 4,000 floor.
+        let promised = 32_768 + 3 * 4_000
+        XCTAssertEqual(AutotuneModelContextCap.pagedPoolTokens(contextTokens: 32_768, rows: 4), promised)
+        XCTAssertEqual(AutotuneModelContextCap.pagedPoolTokens(contextTokens: 32_768, rows: 4, memoryBudgetTokens: nil), promised)
+        XCTAssertEqual(AutotuneModelContextCap.pagedPoolTokens(contextTokens: 32_768, rows: 4, memoryBudgetTokens: 1_000), promised)
+        XCTAssertEqual(AutotuneModelContextCap.pagedPoolTokens(contextTokens: 32_768, rows: 4, memoryBudgetTokens: 500_000), 500_000)
+        XCTAssertEqual(AutotuneModelContextCap.pagedPoolTokens(contextTokens: 8_192, rows: 1, memoryBudgetTokens: 0), 8_192)
+        XCTAssertEqual(AutotuneModelContextCap.pagedPoolTokens(contextTokens: 8_192, rows: 1, memoryBudgetTokens: 64_000), 64_000)
+    }
+
+    func testMemoryBudgetPoolTokensDividesTheKVEnvelopeByPerTokenBytes() throws {
+        let configData = Data(#"""
+        {"num_hidden_layers": 2, "hidden_size": 256, "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 128}
+        """#.utf8)
+        let sha = Self.sha256Hex(configData)
+        let bytesPerToken = try XCTUnwrap(AutotuneModelContextCap.kvCacheBytesPerToken(configData: configData))
+        XCTAssertEqual(bytesPerToken, 2 * 2 * 128 * 2 * 2)
+        let budget = AutotuneModelContextCap.usableKVBytes(
+            hardwareMemoryGB: 32, catalogMinRAMGB: 8, verifiedArtifactSizeBytes: nil
+        )
+        let tokens = try XCTUnwrap(AutotuneModelContextCap.memoryBudgetPoolTokens(
+            configData: configData, verifiedConfigSHA256: sha, hardwareMemoryGB: 32, catalogMinRAMGB: 8, rows: 4
+        ))
+        XCTAssertEqual(tokens, Int(budget / UInt64(bytesPerToken)))
+        // 3/4 of (32 - 8 - 4) GiB at 2,048 bytes a token: far above 32K + 3 x 4K.
+        XCTAssertEqual(tokens, 7_864_320)
+        XCTAssertGreaterThan(
+            AutotuneModelContextCap.pagedPoolTokens(contextTokens: 32_768, rows: 4, memoryBudgetTokens: tokens),
+            AutotuneModelContextCap.pagedPoolTokens(contextTokens: 32_768, rows: 4)
+        )
+        // Verified weight bytes replace the catalog estimate.
+        let withWeights = try XCTUnwrap(AutotuneModelContextCap.memoryBudgetPoolTokens(
+            configData: configData, verifiedConfigSHA256: sha, hardwareMemoryGB: 32, catalogMinRAMGB: 8, rows: 4,
+            verifiedArtifactSizeBytes: 16 * 1_073_741_824
+        ))
+        // 3/4 of (32 - 16 - 4) GiB = 9 GiB.
+        XCTAssertEqual(withWeights, 9 * 1_073_741_824 / 2_048)
+        // No room after weights: zero, so the promise stands.
+        XCTAssertEqual(AutotuneModelContextCap.memoryBudgetPoolTokens(
+            configData: configData, verifiedConfigSHA256: sha, hardwareMemoryGB: 8, catalogMinRAMGB: 8, rows: 4
+        ), 0)
+        // A wrong digest or unreadable geometry: unknown.
+        XCTAssertNil(AutotuneModelContextCap.memoryBudgetPoolTokens(
+            configData: configData, verifiedConfigSHA256: String(repeating: "0", count: 64),
+            hardwareMemoryGB: 32, catalogMinRAMGB: 8, rows: 4
+        ))
+        let bare = Data(#"{"model_type": "x"}"#.utf8)
+        XCTAssertNil(AutotuneModelContextCap.memoryBudgetPoolTokens(
+            configData: bare, verifiedConfigSHA256: Self.sha256Hex(bare), hardwareMemoryGB: 32, catalogMinRAMGB: 8, rows: 4
+        ))
+    }
+
     func testRecommendApplyServeConfigUsesRAMTierAndModelBoundForDuplicateNestedConfigKeys() throws {
         let configData = Data(#"""
         {
