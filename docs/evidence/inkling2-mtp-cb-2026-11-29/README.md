@@ -100,3 +100,33 @@ copied in, expanded with `native-mtp-variants`, restamped, and signed with
 against the live previous release. The release adds no listed row and
 promotes none, so `intake-decision.json` is removed (null intake digest,
 checked with `verify --previous-release-dir`).
+
+## Signed cut `published-2026-11-30-inkling2-native-mtp-v298`
+
+v297 was activated and rolled back by the canary feed-cache race that PR 2543
+and PR 2544 fixed; its release directory stays on Pearl, so the same release
+cannot be activated again. v298 carries v297's content unchanged under a new
+release ID: `restamp`, `native-mtp-variants` (no tuple change), then
+`scripts/resign-autotune-static.sh` with `streamvc-autotune-static-v4` against
+v297 as the previous release (`verify --previous-release-dir` passes).
+
+`generated_at` is `2026-11-29T17:00:00Z`: after v297's `16:00`, and before
+the `20:00` fixture in `testServeStartFetchesTheCatalogPastTheCacheAndResolvesCBLive`.
+That test needs its fetched catalogs to be newer than the baked one, because a
+provider never takes a fetched catalog older than its baked catalog.
+
+The Inkling tuple keeps its 1.8.301/1.8.302 decode-path binding `c0679667`.
+A second entry bound to main's digest `22a98d4c` (1.8.303 and later) cannot be
+added: the SPEC-023 §12.5 sort key (model, artifact, hardware, RAM, slots,
+depth, quantization) excludes the digest, so two entries that differ only in
+digest fail `must be unique and sorted` in `native_mtp_admission_sidecar.py`
+and in every CLI's parser, which would refuse the whole sidecar. The digest is
+provenance (SPEC-048 0.1.81): a 1.8.303+ provider takes the entry through the
+`decode_path=provenance_differs` path and runs the MTP-16 self-check, as the
+six other tuples (bound `940e2541`) already do on 1.8.301.
+
+The digest moved from `c0679667` to `22a98d4c` in PR 2538 only
+(`ConversationCache.swift` retention cap, `ModelRuntime.swift` and
+`NativeMTP.swift` speed-only self-check re-measure); PR 2544 touched no
+decode-path file. Neither changes how a tuple drafts, verifies or commits
+tokens, so the qualification evidence in this directory still applies.
