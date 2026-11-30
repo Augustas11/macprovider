@@ -9,6 +9,17 @@ import XCTest
 /// The trigger, no-duplicate, no-loop and drain cases are in
 /// `CoordinatorClientTests`.
 final class NativeMTPAdmissionPickupTests: XCTestCase {
+    /// #2530 2.2: retries wait 1 minute doubling to 1 hour; startup retries
+    /// keep the earlier key for attempt 1 and get one key per later attempt.
+    func testRetryBackoffDoublesToAnHourAndStartupRetryKeysPerAttempt() {
+        let waits = (0...9).map { NativeMTPAdmissionPickup.retryBackoffSeconds(attempt: $0) }
+        XCTAssertEqual(waits, [60, 60, 120, 240, 480, 960, 1920, 3600, 3600, 3600])
+        XCTAssertEqual(NativeMTPAdmissionPickup.retryBackoffSeconds(attempt: Int.max), 3600)
+        XCTAssertEqual(NativeMTPAdmissionPickup.claimKey(releaseID: "r", startupRetry: false, attempt: 3), "r")
+        XCTAssertEqual(NativeMTPAdmissionPickup.claimKey(releaseID: "r", startupRetry: true), "startup-retry\nr")
+        XCTAssertEqual(NativeMTPAdmissionPickup.claimKey(releaseID: "r", startupRetry: true, attempt: 2), "startup-retry-2\nr")
+    }
+
     func testJitterStaysInsideItsBoundForAnySample() {
         let range = NativeMTPAdmissionPickup.jitterRangeSeconds
         XCTAssertEqual(range.lowerBound, 60)

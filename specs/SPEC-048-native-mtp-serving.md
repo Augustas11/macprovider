@@ -1,12 +1,12 @@
 # SPEC-048 — Native Multi-Token Prediction Serving
 
-**Version:** 0.1.137
+**Version:** 0.1.138
 
 ```json
 {
   "spec_id": "SPEC-048",
   "title": "Native Multi-Token Prediction Serving",
-  "version": "0.1.137",
+  "version": "0.1.138",
   "path": "specs/SPEC-048-native-mtp-serving.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -2497,15 +2497,21 @@ route (R003):
    artifact identity or no admission entry for the model, a projected target
    that is not the served artifact, a refused tuple) is final for that
    release in that process. Inputs that cannot be fetched or do not carry the
-   release yet are checked again at later refreshes, at most 6 checks per
-   release per process; after the sixth the provider reports phase
-   `check_exhausted` and leaves that release alone. A release costs at most one restart per provider
-   across process starts, recorded durably before the delay starts; if the
-   record cannot be written the provider does not restart and reports
-   `restart_required`. A process does not restart for the release it started
-   on, with one exception: when its startup admission resolve failed on such
-   unresolved inputs, that release is checked too and may cost one restart
-   under its own durable record.
+   release yet are checked again after a backoff of 60 seconds doubling per
+   check up to 3600 seconds, without waiting for a refresh or the next
+   release (0.1.138); after the sixth unresolved check the provider reports
+   phase `check_exhausted` and keeps checking at the 3600-second cap. A
+   newer release is still checked while one waits. A release costs at most
+   one restart per provider across process starts, recorded durably before
+   the delay starts; if the record cannot be written the provider does not
+   restart and reports `restart_required`. A process does not restart for the
+   release it started on, with one exception: when its startup admission
+   resolve failed on such unresolved inputs, that release is checked too and
+   may cost up to 6 restarts across process starts, each under its own
+   durable record (attempt 1 keeps the record earlier builds wrote). Attempt
+   k waits at least the k-th backoff (60, 120, ... seconds) before its drain,
+   so a second offline start on the same release recovers once the network
+   returns instead of stopping at `claim_refused` (0.1.138).
 3. The restart waits a random delay, uniform over 60 to 1800 seconds per
    provider, while serving normally. It never drains or exits while an update
    is in flight or not yet finalized, or while an operator pause is requested
@@ -3398,6 +3404,15 @@ requests.
 
 ## 9. Changelog and history
 
+- **0.1.138 (2026-11-30, Related: #2530)** — R013 pickup item 2: an
+  unresolved admission check (fetch or transport failure) is checked again
+  after 60 seconds doubling to 3600 seconds, by the pickup itself, and is
+  no longer dropped after 6 checks; `check_exhausted` is reported after the
+  sixth and the checks go on at the cap. The startup-release retry may cost
+  up to 6 restarts across process starts, one durable record per attempt,
+  attempt k waiting at least the k-th backoff. Before, a second offline start
+  on one release reached `claim_refused` and native MTP stayed off until the
+  next release.
 - **0.1.137 (2026-11-30, Related: #2530)** — R013 pickup item 3: operator
   pause time no longer counts toward the 2-hour wait cap, which restarts
   when the pause ends. A release that added the loaded model's tuple during

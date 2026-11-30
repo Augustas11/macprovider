@@ -12313,7 +12313,11 @@
         "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift:testAdmissionPickupIsAbandonedWhenAWarmMemberIsPromotedDuringItsDelay",
         "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift:testAdmissionPickupChecksThePrimaryAgainBeforeItsExit",
         "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift:testAdmissionPickupWithAnUnpromotedWarmSetRestartsAsBefore",
-        "scripts/tests/test_catalog_native_mtp_admission.py:NativeMTPAdmissionReleaseTest"
+        "scripts/tests/test_catalog_native_mtp_admission.py:NativeMTPAdmissionReleaseTest",
+        "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift:testAdmissionPickupOutlivesAnOperatorPauseLongerThanItsCap",
+        "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift:testAdmissionPickupKeepsRetryingAnUnavailableReleaseAtACappedBackoff",
+        "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift:testAdmissionPickupRetriesTheStartupReleaseWithBackoffAcrossOfflineBoots",
+        "phase3-binary/Tests/macprovider-cliTests/NativeMTPAdmissionPickupTests.swift:testRetryBackoffDoublesToAnHourAndStartupRetryKeysPerAttempt"
       ],
       "journeys": [
         "JOURNEY-NATIVE-MTP-SERVING"

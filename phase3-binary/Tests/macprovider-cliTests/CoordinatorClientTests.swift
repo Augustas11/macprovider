@@ -9962,6 +9962,7 @@ final class CoordinatorClientTests: XCTestCase {
         private let lock = NSLock()
         private var _checks: [String] = []
         private var _sleeps: [Double] = []
+        private var _retrySleeps: [Double] = []
         private var _exits = 0
         private var _claimed: Set<String> = []
         private var sleepGate: AsyncStream<Void>.Continuation?
@@ -9982,6 +9983,7 @@ final class CoordinatorClientTests: XCTestCase {
 
         var checks: [String] { locked { _checks } }
         var sleeps: [Double] { locked { _sleeps } }
+        var retrySleeps: [Double] { locked { _retrySleeps } }
         var exits: Int { locked { _exits } }
         var claimed: Set<String> { locked { _claimed } }
 
@@ -10001,7 +10003,7 @@ final class CoordinatorClientTests: XCTestCase {
         }
 
         private func makeHooks() -> NativeMTPAdmissionPickup.Hooks {
-            NativeMTPAdmissionPickup.Hooks(
+            var hooks = NativeMTPAdmissionPickup.Hooks(
                 newlyActivatable: { envelope in
                     self.locked { self._checks.append(envelope.releaseID) }
                     return await self.activatable(envelope)
@@ -10026,6 +10028,13 @@ final class CoordinatorClientTests: XCTestCase {
                 },
                 requestExit: { self.locked { self._exits += 1 } }
             )
+            hooks.retrySleep = { seconds in
+                // Records the backoff and waits only a moment, so a release
+                // that stays unresolved is retried without a hot loop.
+                self.locked { self._retrySleeps.append(seconds) }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            return hooks
         }
     }
 
@@ -10576,6 +10585,8 @@ final class CoordinatorClientTests: XCTestCase {
         try await Self.waitUntil { probe.exits == 1 }
         XCTAssertEqual(probe.checks, ["release-b", "release-b", "release-b"])
         XCTAssertEqual(probe.claimed, ["release-b"])
+        // #2530 2.2: the pickup retries on its own backoff, 1 minute doubling.
+        XCTAssertEqual(probe.retrySleeps, [60, 120])
     }
 
     /// A creative-hold release or a finished swap publishes `ready` straight
@@ -10605,25 +10616,26 @@ final class CoordinatorClientTests: XCTestCase {
         try await Self.waitUntil { probe.exits == 1 }
     }
 
-    /// A fetch or transport failure is retried a bounded number of times.
-    func testAdmissionPickupStopsCheckingAReleaseThatStaysUnavailable() async throws {
+    /// #2530 2.2: a fetch or transport failure is retried with a backoff of
+    /// 1 minute doubling to 1 hour, without waiting for the next release.
+    /// After `maxUnavailableChecks` checks the release is reported, and it is
+    /// still retried at the cap.
+    func testAdmissionPickupKeepsRetryingAnUnavailableReleaseAtACappedBackoff() async throws {
         let probe = NativeMTPAdmissionPickupProbe()
         probe.activatable = { _ in .unavailable }
         let status = Self.admissionPickupStatus()
         let client = try await makeAdmissionPickupClient(
             probe: probe,
             status: status,
-            recorder: CoordinatorFrameRecorder(),
-            refreshIntervalSeconds: 0.02
+            recorder: CoordinatorFrameRecorder()
         )
         defer { Task { await client.stop() } }
 
-        await client.startNativeMTPAdmissionRefreshForTest()
-        try await Self.waitUntil(timeoutNanoseconds: 5_000_000_000) {
-            probe.checks.count == NativeMTPAdmissionPickup.maxUnavailableChecks
-        }
-        try await Task.sleep(nanoseconds: 300_000_000)
-        XCTAssertEqual(probe.checks.count, NativeMTPAdmissionPickup.maxUnavailableChecks)
+        try await Self.acceptSessionOnNewerCatalog(client)
+        let checks = NativeMTPAdmissionPickup.maxUnavailableChecks + 2
+        try await Self.waitUntil(timeoutNanoseconds: 5_000_000_000) { probe.checks.count >= checks }
+        XCTAssertEqual(Array(probe.retrySleeps.prefix(7)), [60, 120, 240, 480, 960, 1920, 3600])
+        XCTAssertTrue(probe.checks.allSatisfy { $0 == "release-b" })
         XCTAssertEqual(probe.exits, 0)
         XCTAssertEqual(probe.claimed, [])
         // The unresolved release is reported, not dropped silently.
@@ -10744,17 +10756,30 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertEqual(probe.checks, ["release-b"])
     }
 
-    /// A process whose startup admission fetch failed checks the release it
-    /// started on as well, and that retry is also spent at most once.
-    func testAdmissionPickupRetriesTheStartupReleaseOnceAfterAFailedStartupFetch() async throws {
+    /// #2530 2.2: a process whose startup admission fetch failed checks the
+    /// release it started on as well. Two offline boots on one release each
+    /// recover once the network returns (the second used to stop at
+    /// claim_refused), each later retry waits a longer backoff, and the
+    /// retries stop after `maxStartupRetryRestarts`.
+    func testAdmissionPickupRetriesTheStartupReleaseWithBackoffAcrossOfflineBoots() async throws {
         let storeURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("native-mtp-admission-pickup-\(UUID().uuidString).json")
         addTeardownBlock { try? FileManager.default.removeItem(at: storeURL) }
         var exits: [Int] = []
-        for _ in 1...2 {
+        var delays: [Double] = []
+        for _ in 1...(NativeMTPAdmissionPickup.maxStartupRetryRestarts + 1) {
             let probe = NativeMTPAdmissionPickupProbe()
             probe.retryStartupRelease = true
+            probe.unit = 0
             probe.store = NativeMTPAdmissionPickupStore(url: storeURL)
+            // Offline at first: the release's inputs cannot be fetched; then
+            // the network returns.
+            let attempts = LockedBox(0)
+            probe.activatable = { _ in
+                var attempt = 0
+                attempts.update { $0 += 1; attempt = $0 }
+                return attempt < 2 ? .unavailable : .activatable
+            }
             let client = try await makeAdmissionPickupClient(
                 probe: probe,
                 status: Self.admissionPickupStatus(),
@@ -10762,14 +10787,18 @@ final class CoordinatorClientTests: XCTestCase {
                 refreshed: { CoordinatorClientTests.refreshedCatalogEnvelope(releaseID: "release-a") }
             )
             try await Self.acceptSessionOnNewerCatalog(client)
-            try await Self.waitUntil { probe.checks == ["release-a"] }
+            try await Self.waitUntil { probe.checks == ["release-a", "release-a"] }
             try await Task.sleep(nanoseconds: 300_000_000)
             exits.append(probe.exits)
+            delays.append(contentsOf: probe.sleeps)
             await client.stop()
         }
-        XCTAssertEqual(exits, [1, 0])
+        XCTAssertEqual(exits, Array(repeating: 1, count: NativeMTPAdmissionPickup.maxStartupRetryRestarts) + [0])
+        // Attempt 1 waits the plain jitter (60 s at unit 0), later attempts the backoff.
+        XCTAssertEqual(delays, [60, 120, 240, 480, 960, 1920])
         let store = NativeMTPAdmissionPickupStore(url: storeURL)
         XCTAssertTrue(store.contains(NativeMTPAdmissionPickup.claimKey(releaseID: "release-a", startupRetry: true)))
+        XCTAssertTrue(store.contains(NativeMTPAdmissionPickup.claimKey(releaseID: "release-a", startupRetry: true, attempt: 2)))
         XCTAssertFalse(store.contains("release-a"), "the ordinary record of that release is not spent")
     }
 

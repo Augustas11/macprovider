@@ -897,6 +897,8 @@ actor CoordinatorClient {
     private var nativeMTPAdmissionPickupTask: Task<Void, Never>?
     private var nativeMTPAdmissionRefreshTask: Task<Void, Never>?
     private var nativeMTPAdmissionUnavailableChecks: [String: Int] = [:]
+    /// #2530 2.2: the backoff wait before an unresolved release is checked again.
+    private var nativeMTPAdmissionRetryTask: Task<Void, Never>?
     /// True from an operator pause request until it is confirmed or rejected.
     private var operatorPauseInProgress = false
     private let nativeMTPAdmissionRefreshIntervalSeconds: Double
@@ -1416,6 +1418,7 @@ actor CoordinatorClient {
         stopped = true
         runTask?.cancel()
         nativeMTPAdmissionPickupTask?.cancel()
+        nativeMTPAdmissionRetryTask?.cancel()
         nativeMTPAdmissionRefreshTask?.cancel()
         stopNativeMTPServedBankPoll()
         stopNativeMTPTupleOfferRetry()
@@ -10066,22 +10069,28 @@ actor CoordinatorClient {
         let check = await hooks.newlyActivatable(envelope)
         guard check == .activatable else {
             log(check.rawValue)
+            nativeMTPAdmissionPickupTask = nil
             if check == .unavailable {
-                // Fetch or transport failures are checked again at a later
-                // refresh, a bounded number of times.
+                // #2530 2.2: fetch or transport failures are checked again
+                // after a backoff of 1 minute doubling to 1 hour, so a release
+                // whose feeds come back is picked up without waiting for the
+                // next release. Past `maxUnavailableChecks` the release is
+                // reported, and still retried at the cap.
                 let attempts = (nativeMTPAdmissionUnavailableChecks[releaseID] ?? 0) + 1
                 nativeMTPAdmissionUnavailableChecks[releaseID] = attempts
-                if attempts < NativeMTPAdmissionPickup.maxUnavailableChecks {
-                    nativeMTPAdmissionPickupReleases.remove(releaseID)
-                } else {
-                    // Not dropped silently: the release was never resolved.
+                if attempts == NativeMTPAdmissionPickup.maxUnavailableChecks {
+                    // Not dropped silently: the release is still unresolved.
                     await providerStatus.setNativeMTPAdmissionPending(NativeMTPAdmissionPendingStatus(
                         releaseID: releaseID, phase: .checkExhausted, drainNotBefore: nil, modelID: loadedModelID
                     ))
                     log("check_exhausted")
                 }
+                scheduleNativeMTPAdmissionRetry(
+                    envelope,
+                    after: NativeMTPAdmissionPickup.retryBackoffSeconds(attempt: attempts),
+                    hooks: hooks
+                )
             }
-            nativeMTPAdmissionPickupTask = nil
             return
         }
         if await abandonIfPrimaryPromoted() { return }
@@ -10092,17 +10101,32 @@ actor CoordinatorClient {
             nativeMTPAdmissionPickupTask = nil
             return
         }
-        let claimKey = NativeMTPAdmissionPickup.claimKey(
-            releaseID: releaseID, startupRetry: releaseID == startupCatalogReleaseID
-        )
-        guard hooks.claim(claimKey) else {
+        // #2530 2.2: a retry of the release this process started on may be
+        // spent once per attempt, up to `maxStartupRetryRestarts` across
+        // process starts; attempt k waits at least the k-th backoff, so a
+        // start that keeps failing its admission fetch restarts ever less
+        // often and then stops. Any other release costs one restart.
+        let startupRetry = releaseID == startupCatalogReleaseID
+        var claimedAttempt: Int?
+        for attempt in 1...(startupRetry ? NativeMTPAdmissionPickup.maxStartupRetryRestarts : 1) {
+            if hooks.claim(NativeMTPAdmissionPickup.claimKey(
+                releaseID: releaseID, startupRetry: startupRetry, attempt: attempt
+            )) {
+                claimedAttempt = attempt
+                break
+            }
+        }
+        guard let claimedAttempt else {
             // Already spent on this release, or the record cannot be written.
             await reportRestartRequired()
             log("claim_refused")
             nativeMTPAdmissionPickupTask = nil
             return
         }
-        let delay = NativeMTPAdmissionPickup.jitterSeconds(unit: hooks.randomUnit())
+        var delay = NativeMTPAdmissionPickup.jitterSeconds(unit: hooks.randomUnit())
+        if startupRetry, claimedAttempt > 1 {
+            delay = max(delay, NativeMTPAdmissionPickup.retryBackoffSeconds(attempt: claimedAttempt))
+        }
         await providerStatus.setNativeMTPAdmissionPending(NativeMTPAdmissionPendingStatus(
             releaseID: releaseID, phase: .scheduled, drainNotBefore: Date().addingTimeInterval(delay), modelID: loadedModelID
         ))
@@ -10164,6 +10188,30 @@ actor CoordinatorClient {
         if await abandonIfPrimaryPromoted() { return }
         log("restarting")
         hooks.requestExit()
+    }
+
+    /// #2530 2.2: checks an unresolved release again after `seconds`. The
+    /// release stays marked as checked while it waits, so a refresh does not
+    /// start a second check of it; a newer release is still checked.
+    private func scheduleNativeMTPAdmissionRetry(
+        _ envelope: CatalogEnvelope,
+        after seconds: Double,
+        hooks: NativeMTPAdmissionPickup.Hooks
+    ) {
+        nativeMTPAdmissionRetryTask?.cancel()
+        print("event=native_mtp_admission_pickup outcome=retry_scheduled release_id=\(Self.sanitizedDiagnosticText(envelope.releaseID, maxLength: 120)) delay_s=\(Int(seconds))")
+        nativeMTPAdmissionRetryTask = Task { [weak self] in
+            await hooks.retrySleep(seconds)
+            guard !Task.isCancelled, let self else { return }
+            await self.retryNativeMTPAdmissionPickup(envelope)
+        }
+    }
+
+    private func retryNativeMTPAdmissionPickup(_ envelope: CatalogEnvelope) {
+        nativeMTPAdmissionRetryTask = nil
+        guard !stopped else { return }
+        nativeMTPAdmissionPickupReleases.remove(envelope.releaseID)
+        considerNativeMTPAdmissionPickup(envelope)
     }
 
     /// SPEC-001-R016: a warm member other than the runtime this process
