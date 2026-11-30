@@ -1353,6 +1353,63 @@ final class AutotuneRecommendTests: XCTestCase {
         ))
     }
 
+    // MARK: #2548 item 11: unknown geometry plans rows from min_ram_gb
+
+    func testUnknownGeometryRowsOpenWhenTheCatalogMinRAMLeavesKVRoom() {
+        let tier = { (chip: String, memoryGB: Int) in AutotuneRecommendHardware.tierBatch(chip: chip, memoryGB: memoryGB) }
+        // Base, Pro, Max under 48 GB and Ultra under 96 GB: tier constant 1.
+        XCTAssertEqual(tier("Apple M4", 32), 1)
+        XCTAssertEqual(tier("Apple M4 Pro", 48), 1)
+        XCTAssertEqual(tier("Apple M3 Max", 36), 1)
+        XCTAssertEqual(tier("Apple M2 Ultra", 64), 1)
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 32, catalogMinRAMGB: 12), 8)
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 48, catalogMinRAMGB: 28), 8)
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 64, catalogMinRAMGB: 48), 8)
+        // The 8 GB memory tier keeps its three-row cap.
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 8, catalogMinRAMGB: 3), 3)
+        // No KV room after min_ram_gb and the 4 GB margin: the tier constant.
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 16, catalogMinRAMGB: 12), 1)
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 64, catalogMinRAMGB: 64), 1)
+        // No catalog row: the tier constant.
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 64, catalogMinRAMGB: nil), 1)
+        // Never below a larger tier constant.
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 8, hardwareMemoryGB: 256, catalogMinRAMGB: 90), 8)
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 2, hardwareMemoryGB: 48, catalogMinRAMGB: 48), 2)
+    }
+
+    func testPlannedRowCountUsesUnknownGeometryRowsOnlyWhenBothFitsAreUnknown() {
+        // Unknown geometry with memory: rows open to the estimate.
+        XCTAssertEqual(AutotuneModelContextCap.plannedRowCount(
+            tierConstant: 1, pagedFit: nil, fullContextFit: nil, hardwareMemoryGB: 48, catalogMinRAMGB: 28
+        ), 8)
+        // Callers that pass no memory keep the tier constant.
+        XCTAssertEqual(AutotuneModelContextCap.plannedRowCount(tierConstant: 1, pagedFit: nil), 1)
+        // A known fit still decides.
+        XCTAssertEqual(AutotuneModelContextCap.plannedRowCount(
+            tierConstant: 1, pagedFit: 3, fullContextFit: 1, hardwareMemoryGB: 48, catalogMinRAMGB: 28
+        ), 3)
+        XCTAssertEqual(AutotuneModelContextCap.plannedRowCount(
+            tierConstant: 1, pagedFit: nil, fullContextFit: 2, hardwareMemoryGB: 48, catalogMinRAMGB: 28
+        ), 2)
+        // The policy ceiling and a withheld build still bound it.
+        XCTAssertEqual(AutotuneModelContextCap.plannedRowCount(
+            tierConstant: 1, pagedFit: nil, policyCeiling: 2, hardwareMemoryGB: 48, catalogMinRAMGB: 28
+        ), 2)
+        XCTAssertEqual(AutotuneModelContextCap.plannedRowCount(
+            tierConstant: 1, pagedFit: nil, withheld: true, hardwareMemoryGB: 48, catalogMinRAMGB: 28
+        ), 1)
+    }
+
+    /// Every signed catalog row prices per-token KV from its pinned config,
+    /// so the unknown-geometry plan is reached only without verified config
+    /// bytes (or for an uncatalogued model).
+    func testEverySignedCatalogRowHasKnownKVGeometry() throws {
+        for (key, geometry) in Self.signedCandidateConfigGeometry.sorted(by: { $0.key < $1.key }) {
+            let bytes = try XCTUnwrap(AutotuneModelContextCap.kvCacheBytesPerToken(configData: Data(geometry.json.utf8)), key)
+            XCTAssertGreaterThan(bytes, 0, key)
+        }
+    }
+
     func testRecommendApplyServeConfigUsesRAMTierAndModelBoundForDuplicateNestedConfigKeys() throws {
         let configData = Data(#"""
         {

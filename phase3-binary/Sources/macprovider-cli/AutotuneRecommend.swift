@@ -697,25 +697,65 @@ enum AutotuneModelContextCap {
     /// fit, or the chip/RAM tier constant when that fit is unknown. The paged
     /// reservation may only raise the count. A positive policy ceiling only
     /// caps. `withheld` (a rollout-off revocation of this build) forces 1.
-    /// Unknown geometry (`fullContextFit` and `pagedFit` both nil) keeps the
-    /// tier constant.
+    /// Unknown geometry (`fullContextFit` and `pagedFit` both nil) takes
+    /// `unknownGeometryRows` when the caller passes this Mac's memory and the
+    /// catalog `min_ram_gb`, else the tier constant.
     static func plannedRowCount(
         tierConstant: Int,
         pagedFit: Int?,
         fullContextFit: Int? = nil,
         policyCeiling: Int? = nil,
-        withheld: Bool = false
+        withheld: Bool = false,
+        hardwareMemoryGB: Int? = nil,
+        catalogMinRAMGB: Int? = nil
     ) -> Int {
         if withheld {
             return 1
         }
         let limit = ProviderCapacity.maxConcurrencyOverrideLimit
-        let baseline = min(limit, max(1, fullContextFit ?? tierConstant))
+        var unknownGeometryBaseline = tierConstant
+        if fullContextFit == nil, pagedFit == nil, let hardwareMemoryGB {
+            unknownGeometryBaseline = unknownGeometryRows(
+                tierConstant: tierConstant,
+                hardwareMemoryGB: hardwareMemoryGB,
+                catalogMinRAMGB: catalogMinRAMGB
+            )
+        }
+        let baseline = min(limit, max(1, fullContextFit ?? unknownGeometryBaseline))
         let paged = pagedFit.map { min(limit, max(1, $0)) } ?? baseline
         let raised = max(baseline, paged)
         let capped = (policyCeiling ?? 0) > 0 ? min(raised, policyCeiling ?? raised) : raised
         return max(1, min(capped, limit))
     }
+
+    /// The row bound planned when the model's KV geometry is unknown (no
+    /// verified config, or one whose attention geometry cannot be read). If
+    /// the signed catalog `min_ram_gb` plus the safety margin leaves KV room
+    /// on this Mac, rows open to `unknownGeometryRowCeiling` (within the
+    /// 8 GB memory-tier cap) and the CB self-check and the runtime MLX
+    /// memory admission check decide the rows served; paged KV grows on
+    /// demand, so a planned row reserves no memory. Otherwise, or without a
+    /// catalog row, the chip/RAM tier constant stands. Never below it.
+    static func unknownGeometryRows(tierConstant: Int, hardwareMemoryGB: Int, catalogMinRAMGB: Int?) -> Int {
+        let tier = max(1, tierConstant)
+        guard let catalogMinRAMGB, catalogMinRAMGB > 0,
+              usableKVBytes(
+                hardwareMemoryGB: hardwareMemoryGB,
+                catalogMinRAMGB: catalogMinRAMGB,
+                verifiedArtifactSizeBytes: nil
+              ) > 0,
+              let memoryBytes = checkedProduct([UInt64(max(hardwareMemoryGB, 0)), bytesPerGB])
+        else {
+            return tier
+        }
+        let rows = ProviderCapacity.boundedServingRows(unknownGeometryRowCeiling, physicalMemoryBytes: memoryBytes)
+        return max(tier, rows)
+    }
+
+    /// The most rows an unknown-geometry plan opens to: the tier and
+    /// autotune bound of SPEC-023-R009 (`ProviderCapacity`), not a measured
+    /// per-model number. The self-check ladder measures within it.
+    static let unknownGeometryRowCeiling = 8
 
     /// The served pair when rows are paged: one row at `context`, every other
     /// row at `minimumServeContext`, plus fixed window bytes per row. The
@@ -825,7 +865,9 @@ enum AutotuneModelContextCap {
             pagedFit: pagedFit,
             fullContextFit: fullContextFit,
             policyCeiling: policyCeiling,
-            withheld: withheld
+            withheld: withheld,
+            hardwareMemoryGB: hardwareMemoryGB,
+            catalogMinRAMGB: catalogMinRAMGB
         )
         return pagedServedContext(
             context: context,
