@@ -2504,8 +2504,9 @@ route (R003):
    release yet are checked again after a backoff of 60 seconds doubling per
    check up to 3600 seconds, without waiting for a refresh or the next
    release (0.1.138); after the sixth unresolved check the provider reports
-   phase `check_exhausted` and keeps checking at the 3600-second cap. A
-   newer release is still checked while one waits. A release costs at most
+   phase `check_exhausted` and keeps checking, the waits growing to the
+   3600-second cap. A newer release is still checked while one waits, and
+   its check cancels the older release's waiting retry. A release costs at most
    one restart per provider across process starts, recorded durably before
    the delay starts; if the record cannot be written the provider does not
    restart and reports `restart_required`. A process does not restart for the
@@ -2513,7 +2514,8 @@ route (R003):
    resolve failed on such unresolved inputs, that release is checked too and
    may cost up to 6 restarts across process starts, each under its own
    durable record (attempt 1 keeps the record earlier builds wrote). Attempt
-   k waits at least the k-th backoff (60, 120, ... seconds) before its drain,
+   k (k ≥ 2) adds the k-th backoff (120, 240, ... seconds) to its random
+   delay before the drain,
    so a second offline start on the same release recovers once the network
    returns instead of stopping at `claim_refused` (0.1.138).
 3. The restart waits a random delay, uniform over 60 to 1800 seconds per
@@ -2537,7 +2539,8 @@ route (R003):
    operator, not the pickup, holds a paused provider out of routing. The
    2 hours start again when the pause ends, so a pause of any length never
    spends the release, and the provider restarts into the admission after
-   the operator resumes (0.1.137). The pickup is computed for the boot model (the
+   the operator resumes (0.1.137). A pause that begins during the wait for
+   requests in flight is waited out the same way. The pickup is computed for the boot model (the
    configured `model`), which a restart brings back as the primary. On a
    provider with a warm set (SPEC-001 §6.16), once a warm member other than
    the boot model's runtime has been promoted to primary (SPEC-011

@@ -10728,7 +10728,7 @@ final class CoordinatorClientTests: XCTestCase {
     /// operator resumes.
     func testAdmissionPickupOutlivesAnOperatorPauseLongerThanItsCap() async throws {
         let probe = NativeMTPAdmissionPickupProbe()
-        probe.maxWaitSeconds = 0.4
+        probe.maxWaitSeconds = 2
         let status = Self.admissionPickupStatus()
         let client = try await makeAdmissionPickupClient(probe: probe, status: status, recorder: CoordinatorFrameRecorder())
         defer { Task { await client.stop() } }
@@ -10744,8 +10744,8 @@ final class CoordinatorClientTests: XCTestCase {
         await status.finishRequest(startedAt: startedAt, completion: nil, failed: false)
         let pauseResult = await pause.value
         XCTAssertEqual(pauseResult, .accepted)
-        // Paused for three times the cap.
-        try await Task.sleep(nanoseconds: 1_200_000_000)
+        // Paused for more than twice the cap.
+        try await Task.sleep(nanoseconds: 4_500_000_000)
         XCTAssertEqual(probe.exits, 0, "no restart while paused")
         let pausedSnapshot = await status.snapshot()
         XCTAssertNotEqual(pausedSnapshot.nativeMTPAdmissionPending?.phase, .restartRequired, "the pause did not abandon the pickup")
@@ -10794,8 +10794,9 @@ final class CoordinatorClientTests: XCTestCase {
             await client.stop()
         }
         XCTAssertEqual(exits, Array(repeating: 1, count: NativeMTPAdmissionPickup.maxStartupRetryRestarts) + [0])
-        // Attempt 1 waits the plain jitter (60 s at unit 0), later attempts the backoff.
-        XCTAssertEqual(delays, [60, 120, 240, 480, 960, 1920])
+        // Attempt 1 waits the plain jitter (60 s at unit 0); a later attempt
+        // adds its backoff to the jitter.
+        XCTAssertEqual(delays, [60, 180, 300, 540, 1020, 1980])
         let store = NativeMTPAdmissionPickupStore(url: storeURL)
         XCTAssertTrue(store.contains(NativeMTPAdmissionPickup.claimKey(releaseID: "release-a", startupRetry: true)))
         XCTAssertTrue(store.contains(NativeMTPAdmissionPickup.claimKey(releaseID: "release-a", startupRetry: true, attempt: 2)))

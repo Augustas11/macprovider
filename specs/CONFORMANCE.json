@@ -12229,7 +12229,8 @@
         "phase3-binary/Tests/macprovider-cliTests/NativeMTPStatusTests.swift:testLocalStatusPublishesCapabilityAndExactlyOneNativeMTPObject",
         "phase3-binary/Tests/macprovider-cliTests/ModelRuntimeSwapTests.swift:testNativeMTPSwapReloadsOnlyTheAdmittedModelID",
         "phase3-binary/Tests/macprovider-cliTests/PagedKVRuntimeBridgeTests.swift:testCompleteSwapToInklingPublishesCapabilityAndDropsTheDrafterAfterAFailedSelfCheck",
-        "phase3-binary/Tests/macprovider-cliTests/WarmMemberPolicyTests.swift:testASwapToALiveCatalogOnlyTargetResolvesItsOwnNativeMTPAdmission"
+        "phase3-binary/Tests/macprovider-cliTests/WarmMemberPolicyTests.swift:testASwapToALiveCatalogOnlyTargetResolvesItsOwnNativeMTPAdmission",
+        "phase3-binary/Tests/macprovider-cliTests/ServeLateSwitchTargetTests.swift:testLateTargetNativeMTPBindingFollowsTheSameRulesAndBindsItsSelection"
       ],
       "journeys": [
         "JOURNEY-NATIVE-MTP-SERVING"

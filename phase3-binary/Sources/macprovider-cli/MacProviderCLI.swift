@@ -751,13 +751,21 @@ struct ServeCommand: AsyncParsableCommand {
         return LateSwitchTargetBinding(
             authorities: authorities,
             catalogKeys: catalogKeys,
-            catalogTrust: CatalogRuntimeTrust(
-                state: "trusted",
-                releaseID: selection.value.version,
-                digest: AutotuneStaticInputs.candidateCatalogSHA256(bytes: selection.selectedBytes),
-                signerKeyID: selection.signerKeyID,
-                source: selection.usedFallback ? "baked" : "live"
-            )
+            catalogTrust: lateSwitchTargetCatalogTrust(selection)
+        )
+    }
+
+    /// The trust a late target's admission resolve binds to: the release and
+    /// candidate-catalog digest of the verified selection it was resolved
+    /// from, labelled as serve start labels its catalog.
+    static func lateSwitchTargetCatalogTrust(_ selection: AutotuneStaticSelection<CandidateCatalog>) -> CatalogRuntimeTrust {
+        CatalogRuntimeTrust(
+            state: selection.usedFallback ? "safe_offline_fallback" : "live_verified",
+            releaseID: selection.value.version,
+            digest: AutotuneStaticInputs.candidateCatalogSHA256(bytes: selection.selectedBytes),
+            signerKeyID: selection.signerKeyID,
+            source: selection.usedFallback ? "baked" : "coordinator",
+            policyVersion: selection.value.policyVersion
         )
     }
 

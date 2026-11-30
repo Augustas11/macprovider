@@ -92,7 +92,8 @@ enum NativeMTPAdmissionPickup {
         /// Whether a nonzero exit of this process is restarted.
         var supervised: @Sendable () -> Bool
         /// The startup admission fetch of this process failed, so the release
-        /// it started on is checked too (once, under its own record key).
+        /// it started on is checked too (up to `maxStartupRetryRestarts`
+        /// restarts, one record key per attempt).
         var retryStartupRelease = false
         var maxWaitSeconds: Double = NativeMTPAdmissionPickup.maxWaitSeconds
         var randomUnit: @Sendable () -> Double = { Double.random(in: 0...1) }
