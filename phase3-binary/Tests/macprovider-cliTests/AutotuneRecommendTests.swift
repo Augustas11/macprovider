@@ -700,7 +700,9 @@ final class AutotuneRecommendTests: XCTestCase {
         let row = try XCTUnwrap(request.candidateCatalog.rows[selected.catalogKey])
 
         // Opt-out: without --calibrate-concurrency the field is absent and the
-        // serve config carries the blind chip/RAM tier constant.
+        // serve config carries the rows planned for unknown geometry (#2548
+        // item 11): this request binds no config, so the catalog min_ram_gb
+        // decides whether rows open past the chip/RAM tier constant.
         let tierCore = AutotuneCommand.recommendationCoreForConfig(
             selected: selected,
             selectedBenchmark: benchmark,
@@ -715,7 +717,14 @@ final class AutotuneRecommendTests: XCTestCase {
         )
         XCTAssertFalse(baselineRoot.keys.contains("concurrency_calibration"))
         let baselineServe = try XCTUnwrap(baselineRoot["serve_config"] as? [String: Any])
-        XCTAssertEqual(baselineServe["max_concurrency_override"] as? Int, request.hardware.recommendedMaxBatch)
+        XCTAssertEqual(
+            baselineServe["max_concurrency_override"] as? Int,
+            AutotuneModelContextCap.unknownGeometryRows(
+                tierConstant: request.hardware.recommendedMaxBatch,
+                hardwareMemoryGB: request.hardware.memoryGB,
+                catalogMinRAMGB: row.minRAMGB
+            )
+        )
 
         // Opt-in: a successful calibration attaches the field and overrides the
         // emitted/applied max_concurrency_override with the measured depth.

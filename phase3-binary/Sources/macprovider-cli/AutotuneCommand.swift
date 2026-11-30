@@ -2619,7 +2619,9 @@ struct AutotuneCommand: AsyncParsableCommand {
             maxBatch = AutotuneModelContextCap.plannedRowCount(
                 tierConstant: hardware.recommendedMaxBatch,
                 pagedFit: pagedFit,
-                fullContextFit: fullFit
+                fullContextFit: fullFit,
+                hardwareMemoryGB: hardware.memoryGB,
+                catalogMinRAMGB: selectedRow.minRAMGB
             )
         }
         return RecommendationCore(

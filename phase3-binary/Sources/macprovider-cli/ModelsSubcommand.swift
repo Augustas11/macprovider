@@ -2703,8 +2703,17 @@ extension ModelsAdoptRecommendationCommand {
             guard knobs.maxBatch <= fit else {
                 throw ValidationError("recommendation max_concurrency \(knobs.maxBatch) exceeds the memory-fit cap \(fit) at context \(knobs.maxContext)")
             }
-        } else if knobs.maxBatch > hardware.recommendedMaxBatch {
-            throw ValidationError("recommendation max_concurrency \(knobs.maxBatch) exceeds the chip/RAM tier cap \(hardware.recommendedMaxBatch); memory fit is unknown for this model")
+        } else {
+            // #2548 item 11: the row bound `autotune --recommend` plans for
+            // unknown geometry (`AutotuneModelContextCap.plannedRowCount`).
+            let unknownGeometryCap = AutotuneModelContextCap.unknownGeometryRows(
+                tierConstant: hardware.recommendedMaxBatch,
+                hardwareMemoryGB: hardware.memoryGB,
+                catalogMinRAMGB: row.minRAMGB
+            )
+            guard knobs.maxBatch <= unknownGeometryCap else {
+                throw ValidationError("recommendation max_concurrency \(knobs.maxBatch) exceeds the unknown-geometry row cap \(unknownGeometryCap) (chip/RAM tier \(hardware.recommendedMaxBatch), catalog min_ram_gb \(row.minRAMGB)); memory fit is unknown for this model")
+            }
         }
     }
 

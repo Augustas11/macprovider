@@ -1170,7 +1170,9 @@ enum ModelSwitchContext: Equatable {
             pagedFit: paged,
             fullContextFit: fullFit,
             policyCeiling: policyCeiling,
-            withheld: withheld || emergencyOff
+            withheld: withheld || emergencyOff,
+            hardwareMemoryGB: memoryGB,
+            catalogMinRAMGB: catalogMinRAMGB
         )
         let slots = AutoServedSlots.recommendedSlots(
             chip: chip, memoryGB: memoryGB, memoryFitCap: planned

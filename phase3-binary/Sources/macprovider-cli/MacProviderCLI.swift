@@ -3616,7 +3616,9 @@ struct ServeCommand: AsyncParsableCommand {
                 tierConstant: AutotuneRecommendHardware.tierBatch(chip: chip, memoryGB: memoryGB),
                 pagedFit: pagedFit,
                 fullContextFit: fullContextFit,
-                withheld: withheld
+                withheld: withheld,
+                hardwareMemoryGB: memoryGB,
+                catalogMinRAMGB: servedCatalogMinRAMGB
             )
             let policyCeiling = AutoServedSlots.policyServedSlotCeiling(
                 continuousBatchingPolicy,
