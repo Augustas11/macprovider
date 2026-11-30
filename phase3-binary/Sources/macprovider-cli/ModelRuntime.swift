@@ -9582,6 +9582,16 @@ maxTokens: 1,
             decode: { tokenizer.decode(tokenIds: $0) })
     }
 
+    /// Whether a keyed CB row of this model holds recurrent state, read on the
+    /// flat layout the paged backend keeps (`PagedKVInkling2Layout.flattened`,
+    /// as `pagedKVCacheKinds` does). Inkling 2 wraps each visit's convolution
+    /// tails in a `CacheList`, which a flat scan misses: its rows then took no
+    /// reply-end checkpoint and committed a retained entry the next turn could
+    /// not install (SPEC-038 AC-26).
+    nonisolated static func continuousBatchModelHasRecurrentLayers(_ caches: [KVCache]) -> Bool {
+        ConversationCacheLayers.hasRecurrentLayers(PagedKVInkling2Layout.flattened(caches))
+    }
+
     private nonisolated static func prepareContinuousBatchRequest(
         _ request: ChatCompletionRequest,
         snapshot: RuntimeSnapshot,
@@ -9626,7 +9636,7 @@ maxTokens: 1,
             let tokenizer = context.tokenizer
             // Only keyed requests can hold or reuse conversation state.
             let hybrid = try Self.nonEmpty(request.conversationKey) != nil
-                && ConversationCacheLayers.hasRecurrentLayers(context.model.newCache(parameters: nil))
+                && Self.continuousBatchModelHasRecurrentLayers(context.model.newCache(parameters: nil))
             let snapshotPolicy = Self.continuousBatchPromptSnapshotPolicy(
                 Self.conversationPromptSnapshotPolicy(model: context.model, tokenizer: tokenizer),
                 cachedTurnsAttachable: promptSnapshotCachedTurnsAttachable)

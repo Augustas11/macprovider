@@ -2958,6 +2958,9 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
     ) async throws -> ContinuousBatchSerialConversationCache? {
         guard cacheKinds.contains(.recurrentMamba),
               !cacheKinds.contains(where: \.isPagedMLA),
+              // Inkling 2's serial cache is a per-visit `CacheList` with ring
+              // windows; the flat paged history is not that layout.
+              recurrentStateLayout != .inkling2ConvTailFourSlot,
               !recurrentCheckpoints.isEmpty
         else { return nil }
         guard beginOperation() else {

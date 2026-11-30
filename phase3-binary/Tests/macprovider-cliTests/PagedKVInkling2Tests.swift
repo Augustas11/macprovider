@@ -96,6 +96,73 @@ final class PagedKVInkling2Tests: XCTestCase {
         )
     }
 
+    /// SPEC-038 AC-26: a keyed Inkling row is hybrid. Its per-visit
+    /// `CacheList` hides the convolution tails from a flat scan, so before the
+    /// fix the row took no reply-end checkpoint, committed a checkpoint-less
+    /// retained entry, and the next turn failed admission with
+    /// `continuous_batching_retained_hybrid_cache_unavailable` (HTTP 503).
+    func testInklingVisitCachesAreRecurrentForContinuousBatchingCachedTurns() {
+        let visits: [KVCache] = [
+            CacheList(RotatingKVCache(maxSize: 1024, keep: 0), ConvolutionTailCache(size: 4)),
+            CacheList(KVCacheSimple(), ConvolutionTailCache(size: 4)),
+        ]
+        // The pre-fix expression misses the tails.
+        XCTAssertFalse(ConversationCacheLayers.hasRecurrentLayers(visits))
+        let hybrid = ModelRuntime.continuousBatchModelHasRecurrentLayers(visits)
+        XCTAssertTrue(hybrid)
+        XCTAssertFalse(ModelRuntime.continuousBatchModelHasRecurrentLayers([KVCacheSimple(), KVCacheSimple()]))
+        XCTAssertTrue(
+            ModelRuntime.continuousBatchModelHasRecurrentLayers([KVCacheSimple(), MambaCache()]),
+            "flat hybrids keep their answer")
+        // The AC-26 lab hit: a retained sequence at 243 tokens, no checkpoint.
+        XCTAssertFalse(ModelRuntime.hasUsableRetainedHandoff(
+            retainedPagedKV: true, retainedCheckpointTokens: nil,
+            cachedPromptTokens: 243, modelHasRecurrentLayers: hybrid))
+        XCTAssertEqual(
+            ModelRuntime.cachedHitFenceReason(
+                mode: .on, cachedPromptTokens: 243, hasRetainedPagedKVHandoff: false,
+                cachedTurnsEnabled: true, cachedTurnsAccepted: true),
+            .stickyCacheHandoffUnavailable,
+            "a checkpoint-less hybrid hit re-prefills cold instead of entering admission")
+        // With the reply-end checkpoint at the cached length the handoff is usable.
+        XCTAssertTrue(ModelRuntime.hasUsableRetainedHandoff(
+            retainedPagedKV: true, retainedCheckpointTokens: 243,
+            cachedPromptTokens: 243, modelHasRecurrentLayers: hybrid))
+    }
+
+    /// The corrected hybrid flag must not open the serial-format handback for
+    /// Inkling: the flat paged history (full-history sliding visits) is not the
+    /// serial per-visit `CacheList` ring layout, so it hands back nothing.
+    func testInklingBackendHandsBackNoSerialFormatCache() async throws {
+        let container = ModelContainer(
+            context: ModelContext(
+                configuration: ModelConfiguration(id: "thinkingmachines/inkling-2-mini"),
+                model: InklingStartupFakeCacheListModel(),
+                processor: InklingStartupStubProcessor(),
+                tokenizer: InklingStartupStubTokenizer()
+            )
+        )
+        let inkling = PagedKVSharedForwardBackend(
+            container: container,
+            blockSizeTokens: 4,
+            maxPhysicalBlocks: 8,
+            poolEpoch: 1,
+            layerCount: 2,
+            cacheKinds: [.pagedAttention, .recurrentMamba],
+            recurrentStateLayout: .inkling2ConvTailFourSlot
+        )
+        let allocator = try PagedKVBlockAllocator(blockSizeTokens: 4, maxPhysicalBlocks: 8)
+        let handle = try await allocator.allocate(conversationKey: "row-a", maxTokens: 8)
+        _ = try await allocator.extend(handle, by: 4)
+        let serial = try await inkling.materializeSerialConversationCache(
+            requestID: "row-a",
+            binding: try await allocator.binding(for: handle),
+            tokenCount: 4,
+            recurrentCheckpoints: [RecurrentStateCheckpoint(tokenCount: 4, states: [:])]
+        )
+        XCTAssertNil(serial)
+    }
+
     func testAllowlistedIdentityIsAVerifiedPagedFamily() throws {
         let data = Data(Self.miniConfig.utf8)
         let capabilities = ModelRuntime.pagedKVModelCapabilities(
