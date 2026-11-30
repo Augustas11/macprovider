@@ -1,38 +1,38 @@
 {
   "feeds": {
     "autotune-artifacts.json": {
-      "bytes": 32939,
-      "sha256": "94f21b67a6ce0b24d84d24c1fb254d3360a0172f6e4df380edc5ddc8b568eaee",
+      "bytes": 32957,
+      "sha256": "3ecde1e6710c516b3d127dd8cb71ee2a30b10478692bb0b0496744039cf1682b",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-30-openrouter-reprice"
+      "version": "published-2026-11-30-glm53-sampled-uncapped-v299"
     },
     "autotune-candidates.json": {
-      "bytes": 39261,
-      "sha256": "413311656b8c19e21d00ef35e07476b1c9060b25a5d446c88467060b2500f0ed",
+      "bytes": 39270,
+      "sha256": "d4b188363b7bdedbfe6ee452fb3f1cbddc91c81f78517e86f59987c30571df2e",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-30-openrouter-reprice"
+      "version": "published-2026-11-30-glm53-sampled-uncapped-v299"
     },
     "continuous-batching-policy.json": {
-      "bytes": 7288,
-      "sha256": "85a8904b3931d09cd061db1c0f05eeddf4a08a94bd419f88696e01790586cffc",
+      "bytes": 7255,
+      "sha256": "23023f8309a0c8ef28eff4374df071df530ee5db711e774e904b4828f9cb43f1",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-30-openrouter-reprice"
+      "version": "published-2026-11-30-glm53-sampled-uncapped-v299"
     },
     "demand-rank.json": {
-      "bytes": 4035,
-      "sha256": "0597b15dcb346d9d44d9972b1c81e91b319fd4c223a194fc644fa0a9da0e99ab",
+      "bytes": 4044,
+      "sha256": "6bad502703def1d75b82359ca63086d9a7f7c25e624cec8adb9a230b447f4e6b",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-30-openrouter-reprice"
+      "version": "published-2026-11-30-glm53-sampled-uncapped-v299"
     },
     "native-mtp-admission.json": {
-      "bytes": 94740,
-      "sha256": "00a047ff2ea9ef2893b64a9c1831dd715ba90b33855f2aa4e71d3301aa29fb99",
+      "bytes": 94751,
+      "sha256": "6218dfcd0585a2b6a2ebc7279a4612b7442ed37cd3f799a1cf648dd76563a84f",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-11-30-openrouter-reprice"
+      "version": "published-2026-11-30-glm53-sampled-uncapped-v299"
     },
     "rate-card.json": {
       "bytes": 6584,
-      "sha256": "935914e54451bbd91652c5f14d7d80e58854d8d07af6ca63a98ecc134c7a663a",
+      "sha256": "24d402e134989d21fb5cf0d2317631de690ecd29f39ce8863c3f8912a8af43a7",
       "signer_key_id": "streamvc-autotune-static-v4",
       "version": "382d3064340d2a032d6aece96267d95f41f891e72f46c8a9a79ce8fefa484d84"
     },
@@ -43,8 +43,8 @@
       "version": "macprovider-tier2-model-catalog-2026-11-26-sage-s21-flash-v1"
     }
   },
-  "generated_at": "2026-11-30T15:30:00Z",
+  "generated_at": "2026-11-30T23:00:00Z",
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-11-30-openrouter-reprice",
+  "release_id": "published-2026-11-30-glm53-sampled-uncapped-v299",
   "schema_version": "macprovider.autotune-release.v1"
 }

@@ -1,0 +1,10 @@
+model: "thinkingmachines/inkling-2-mini"
+model_artifact_path: "<path>"
+model_artifact_sha256: 75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34
+port: 18541
+ctl_socket_path: "<path>"
+credential_store: protected_file
+native_mtp_mode: off
+continuous_batching: on
+continuous_batching_cached_turns: true
+continuous_batching_accepted_tuples: [{"cache_class":"mixed","cached_turns_accepted":true,"chat_template_sha256":"8bb15974dca4d92e6ebd91be06c5b0442021bada2bcb706cc06c47021ee88346","hardware_class":"apple-silicon:Apple M3 Ultra:ram-256gb","kernel_identifier":"macprovider_paged_kv_gather_v1","kv_dtype":"fp16","metallib_sha256":"72a2a2d7b761a46ebb8cdab1a87fd29cd2447babe890f1b9d9019efeb8d7cd0f","model_id":"thinkingmachines/inkling-2-mini","model_sha256":"75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34","requires_moe":true,"tokenizer_sha256":"d05be9ec4e1dd6d9d45f6211a9e1b0c92e438457474504328a871b807031d6a0"}]

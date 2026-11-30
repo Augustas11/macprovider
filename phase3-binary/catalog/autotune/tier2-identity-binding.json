@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "413311656b8c19e21d00ef35e07476b1c9060b25a5d446c88467060b2500f0ed",
-  "generated_at": "2026-11-30T15:30:00Z",
+  "autotune_candidates_sha256": "d4b188363b7bdedbfe6ee452fb3f1cbddc91c81f78517e86f59987c30571df2e",
+  "generated_at": "2026-11-30T23:00:00Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -228,6 +228,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-11-30-openrouter-reprice",
+  "release_id": "published-2026-11-30-glm53-sampled-uncapped-v299",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }

@@ -1021,7 +1021,7 @@
         "unquantized_exceptions": []
       },
       "ram_bytes": 274877906944,
-      "request_feature_profile": "native_mtp_greedy_text_v1",
+      "request_feature_profile": "native_mtp_sampled_text_v1",
       "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322",
       "security_negative_evidence_sha256": "62cc8eb1037174fc410da1e00ad064b3a05c27ef6a3453450b39719298a8ef40",
       "state_rollback_evidence_sha256": "fef89c32109269893db2450900140dba4d982f64db165d7514a5f3c6d7ea4d1a",
@@ -1630,7 +1630,7 @@
         "unquantized_exceptions": []
       },
       "ram_bytes": 274877906944,
-      "request_feature_profile": "native_mtp_greedy_text_v1",
+      "request_feature_profile": "native_mtp_sampled_text_v1",
       "runtime_revision": "e9146798dc4e0e73639e193113187752fdc8e322",
       "security_negative_evidence_sha256": "62cc8eb1037174fc410da1e00ad064b3a05c27ef6a3453450b39719298a8ef40",
       "state_rollback_evidence_sha256": "fef89c32109269893db2450900140dba4d982f64db165d7514a5f3c6d7ea4d1a",
