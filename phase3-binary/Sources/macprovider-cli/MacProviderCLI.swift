@@ -714,18 +714,79 @@ struct ServeCommand: AsyncParsableCommand {
         return inputs
     }
 
+    /// #2530 4.2: a switch target verified after startup, with what its own
+    /// native-MTP admission needs: its authorities and signed catalog keys,
+    /// and the trust of the verified catalog it was resolved against (the
+    /// live catalog may be a later release than the one serve started on).
+    struct LateSwitchTargetBinding: Sendable {
+        let authorities: [String: ModelRuntimeTargetAuthority]
+        let catalogKeys: [String: String]
+        let catalogTrust: CatalogRuntimeTrust
+    }
+
+    /// #2530 4.2: resolves a late target as `lateSwitchTargetAuthorities`
+    /// does (same rules, same verified catalog selection) and records the
+    /// selection's release and digest, which the admission resolve binds to.
+    static func lateSwitchTargetBinding(
+        target: String,
+        supportedModels: [String]?,
+        artifactResolver: CachedModelArtifactResolver,
+        loadSelection: () async -> AutotuneStaticSelection<CandidateCatalog> = { await AutotuneStaticInputs().loadCandidateCatalog() }
+    ) async -> LateSwitchTargetBinding? {
+        let key = target.lowercased(with: nil)
+        guard let configured = supportedModels?.first(where: { $0.lowercased(with: nil) == key }) else { return nil }
+        let selection = await loadSelection()
+        var catalogKeys: [String: String] = [:]
+        let authorities = localRuntimeTargetAuthorities(
+            supportedModels: [configured],
+            catalog: selection.value,
+            artifactResolver: artifactResolver,
+            onVerifiedTarget: { ids, _, _ in
+                if let rowKey = ids.last {
+                    for id in ids { catalogKeys[id] = rowKey; catalogKeys[id.lowercased(with: nil)] = rowKey }
+                }
+            }
+        )
+        guard authorities[target] ?? authorities[key] != nil else { return nil }
+        return LateSwitchTargetBinding(
+            authorities: authorities,
+            catalogKeys: catalogKeys,
+            catalogTrust: CatalogRuntimeTrust(
+                state: "trusted",
+                releaseID: selection.value.version,
+                digest: AutotuneStaticInputs.candidateCatalogSHA256(bytes: selection.selectedBytes),
+                signerKeyID: selection.signerKeyID,
+                source: selection.usedFallback ? "baked" : "live"
+            )
+        )
+    }
+
     /// SPEC-001-R019: a switch target's own native-MTP admission inputs,
     /// resolved as a warm member's are: its own signed catalog row and
     /// verified artifact under the startup catalog trust. Nil when the target
     /// has no verified binding or no signed admission resolves for it.
+    /// #2530 4.2: a target with no startup authority (verified after startup,
+    /// or a row only the live catalog carries) resolves through `late`, under
+    /// the trust of the catalog it was verified against.
     static func switchTargetNativeMTPAdmission(
         modelID: String,
         authorities: [String: ModelRuntimeTargetAuthority],
         catalogKeys: [String: String],
         config: AppConfig,
         catalogTrust: CatalogRuntimeTrust?,
+        late: ((String) async -> LateSwitchTargetBinding?)? = nil,
         resolve: (_ catalogTrust: CatalogRuntimeTrust, _ modelKey: String, _ authorityPath: String, _ authoritySHA256: String) async -> NativeMTPResolvedAdmission?
     ) async -> NativeMTPSwapAdmission? {
+        var authorities = authorities
+        var catalogKeys = catalogKeys
+        var catalogTrust = catalogTrust
+        if config.nativeMTPMode == .auto,
+           authorities[modelID] ?? authorities[modelID.lowercased(with: nil)] == nil,
+           let late, let binding = await late(modelID) {
+            authorities = binding.authorities
+            catalogKeys = binding.catalogKeys
+            catalogTrust = binding.catalogTrust
+        }
         guard let binding = try? warmSetMemberBinding(
             modelID: modelID, authorities: authorities, catalogKeys: catalogKeys, primaryVerified: true) else { return nil }
         let inputs = await warmSetMemberNativeMTP(
@@ -3988,11 +4049,19 @@ struct ServeCommand: AsyncParsableCommand {
                 let swapNativeMTPConfig = resolved
                 let swapNativeMTPCatalogTrust = startupPreflight.catalogTrust
                 let swapNativeMTPArtifactResolver = targetResolver
+                let swapNativeMTPSupportedModels = resolved.supportedModels
                 let swapNativeMTPAdmissionResolver: @Sendable (String) async -> NativeMTPSwapAdmission? = {
                     [targetAuthorities, memberCatalogKeys] target in
                     await Self.switchTargetNativeMTPAdmission(
                         modelID: target, authorities: targetAuthorities, catalogKeys: memberCatalogKeys,
                         config: swapNativeMTPConfig, catalogTrust: swapNativeMTPCatalogTrust,
+                        // #2530 4.2: a target resolved after startup (the
+                        // runtime's late switch target) gets its own admission.
+                        late: { late in
+                            await Self.lateSwitchTargetBinding(
+                                target: late, supportedModels: swapNativeMTPSupportedModels,
+                                artifactResolver: swapNativeMTPArtifactResolver)
+                        },
                         resolve: { trust, key, path, sha256 in
                             let resolution = await Self.resolveNativeMTPAdmission(
                                 config: swapNativeMTPConfig, modelKey: key,

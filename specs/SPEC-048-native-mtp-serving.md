@@ -1,12 +1,12 @@
 # SPEC-048 — Native Multi-Token Prediction Serving
 
-**Version:** 0.1.138
+**Version:** 0.1.139
 
 ```json
 {
   "spec_id": "SPEC-048",
   "title": "Native Multi-Token Prediction Serving",
-  "version": "0.1.138",
+  "version": "0.1.139",
   "path": "specs/SPEC-048-native-mtp-serving.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -2173,7 +2173,11 @@ A warm swap to a different model id clears native MTP. A warm swap onto a
 model with an admitted tuple loads that drafter and runs the same self-check
 as startup; a failed admission or self-check leaves native MTP off and does
 not fail the swap. A lab replay republishes the in-process qualification only
-when the published id is that admission's model id.
+when the published id is that admission's model id. A swap or adoption target
+verified after startup (its artifact downloaded later, or its row signed in the
+live catalog between CLI cuts) resolves its own admission the same way, against
+the release and digest of the verified catalog it was resolved from, not the
+startup model's set (0.1.139).
 
 The SPEC-001 v1.9.26 amendment admits this object only to local `/v1/status`.
 Heartbeat and state-update payloads MUST omit every native-MTP field until a
@@ -3404,6 +3408,12 @@ requests.
 
 ## 9. Changelog and history
 
+- **0.1.139 (2026-11-30, Related: #2530)** — MTP-10: a swap or adoption
+  target resolved after startup from the verified live catalog loads its own
+  native-MTP admission, bound to that catalog's release and digest, as a
+  startup target does. Before, the swap admission resolver read only the
+  startup authority map, fell back to the startup model's set, and a late
+  target served with native MTP off until a restart.
 - **0.1.138 (2026-11-30, Related: #2530)** — R013 pickup item 2: an
   unresolved admission check (fetch or transport failure) is checked again
   after 60 seconds doubling to 3600 seconds, by the pickup itself, and is

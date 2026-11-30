@@ -419,6 +419,73 @@ final class WarmMemberPolicyTests: XCTestCase {
         XCTAssertEqual(unresolved, startup)
     }
 
+    /// #2530 4.2: a swap to a row only the live catalog carries (resolved
+    /// after startup, so not in the startup authority map) gets its own
+    /// signed admission, bound to that catalog's release, and the runtime
+    /// then loads the target with those inputs instead of the startup
+    /// model's, which no other model's tuple can pass.
+    func testASwapToALiveCatalogOnlyTargetResolvesItsOwnNativeMTPAdmission() async throws {
+        let sage = "hygaard/sage-s2.1-flash-oq4e-mtp"
+        let sageAuthority = ModelRuntimeTargetAuthority(
+            modelArgument: "/verified/sage", artifactSHA256: String(repeating: "d", count: 64), catalogRevision: "r7")
+        let startupTrust = ServeCommand.CatalogRuntimeTrust(
+            state: "trusted", releaseID: "rel-9", digest: String(repeating: "e", count: 64), signerKeyID: "k", source: "baked")
+        let liveTrust = ServeCommand.CatalogRuntimeTrust(
+            state: "trusted", releaseID: "rel-10", digest: String(repeating: "a", count: 64), signerKeyID: "k", source: "live")
+        var config = AppConfig.defaults(configPath: "/tmp/macprovider-test.yaml")
+        config.nativeMTPMode = .auto
+        let lateCalls = OrderLog()
+        let late: (String) async -> ServeCommand.LateSwitchTargetBinding? = { target in
+            lateCalls.append(target)
+            guard target == sage else { return nil }
+            return ServeCommand.LateSwitchTargetBinding(
+                authorities: [sage: sageAuthority], catalogKeys: [sage: sage], catalogTrust: liveTrust)
+        }
+        let resolveCalls = OrderLog()
+        let authority = NativeMTPResolvedArtifactAuthority.uncheckedForTesting(
+            releaseID: "rel-10", signerKeyID: AutotuneStaticInputs.keyID, feedSHA256: String(repeating: "f", count: 64),
+            modelKey: sage, artifactID: "artifact", hashAlgorithm: NativeMTPResolvedArtifactAuthority.nativeMTPHashAlgorithm,
+            hash: sageAuthority.artifactSHA256, verificationStatus: "verified", targetURLPath: "/verified/sage",
+            targetSHA256: sageAuthority.artifactSHA256)
+        let resolve: (ServeCommand.CatalogRuntimeTrust, String, String, String) async -> ServeCommand.NativeMTPResolvedAdmission? = { trust, key, path, sha in
+            resolveCalls.append("\(trust.releaseID)|\(key)|\(path)|\(sha)")
+            return ServeCommand.NativeMTPResolvedAdmission(
+                authority: authority, sidecarPath: "/feed/sage/native-mtp-admission.json", artifactRoot: "/store")
+        }
+
+        let admission = await ServeCommand.switchTargetNativeMTPAdmission(
+            modelID: sage, authorities: [:], catalogKeys: [:],
+            config: config, catalogTrust: startupTrust, late: late, resolve: resolve)
+        let own = try XCTUnwrap(admission, "a late target with an admitted tuple gets its own admission")
+        XCTAssertEqual(own.sidecarPath, "/feed/sage/native-mtp-admission.json")
+        XCTAssertEqual(own.artifactRoot, "/store")
+        XCTAssertEqual(own.authority, authority)
+        XCTAssertEqual(lateCalls.all, [sage])
+        XCTAssertEqual(resolveCalls.all, ["rel-10|\(sage)|/verified/sage|\(sageAuthority.artifactSHA256)"],
+                       "bound to the live catalog the target was verified against")
+
+        // The runtime's swap load reads the target's own inputs.
+        let startup = NativeMTPSwapAdmission(sidecarPath: "/startup/native-mtp-admission.json", artifactRoot: "/store")
+        let loaded = await ModelRuntime.nativeMTPAdmissionInputs(
+            forTarget: sage, resolver: { _ in admission }, startup: startup)
+        XCTAssertEqual(loaded, own)
+
+        // A startup target never reaches the late path; with native MTP not
+        // in auto mode nothing is resolved late either.
+        let startupOnly = await ServeCommand.switchTargetNativeMTPAdmission(
+            modelID: sage, authorities: [sage: sageAuthority], catalogKeys: [sage: sage],
+            config: config, catalogTrust: startupTrust, late: late, resolve: resolve)
+        XCTAssertNotNil(startupOnly)
+        XCTAssertEqual(lateCalls.all, [sage])
+        var off = config
+        off.nativeMTPMode = .off
+        let offAdmission = await ServeCommand.switchTargetNativeMTPAdmission(
+            modelID: sage, authorities: [:], catalogKeys: [:],
+            config: off, catalogTrust: startupTrust, late: late, resolve: resolve)
+        XCTAssertNil(offAdmission)
+        XCTAssertEqual(lateCalls.all, [sage])
+    }
+
     func testOnlyAMembersServePathAdmissionEventNamesItsModel() throws {
         let member = ModelRuntime.nativeMTPServePathRejectionLogLine(
             reasonCode: "target_directory_unavailable", artifactRole: "target", modelID: "model-b")
