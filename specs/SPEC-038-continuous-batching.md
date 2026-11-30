@@ -1,11 +1,27 @@
 # SPEC-038 — Continuous batching for concurrent provider inference
 
-Version: v0.3.74
+Version: v0.3.75
 Status: draft (normative contract; runtime enablement is default-on per Mac behind the FR-CB10 on-device self-check, v0.3.15)
 Owner: provider runtime / inference scheduler
 Decision source: `docs/research/RESEARCH_232_MULTISTREAM_BATCHING_MEMO.md` (original memo, commit `8d80f6c4`), `docs/research/RESEARCH_232_ADDENDUM_PAGED_REDECISION_2026-07-29.md`, `docs/research/SPIKE_PAGED_ATTN_PHASE0_RESULT_2026-07-29.md` (commit `e5ded571`), `docs/research/SPIKE_PAGED_ATTN_PHASE2_RESULT_2026-07-29.md` (commit `acc30b1e`), and `docs/research/SPIKE_PAGED_ATTN_PHASE3_MOE_RESULT_2026-07-29.md` (commit `da21af53`).
 Audit history: v0.2 is subject to three-lane codex SPEC audit (code / security / architect). Convergence and any carried LOW/INFO findings are recorded in the SPEC PR body and `audits/2026-07-29/SPEC-038-v0_2-rN-audit.md`.
 Depends on: SPEC-005, SPEC-010, SPEC-015, SPEC-023, SPEC-024, SPEC-028, SPEC-032, SPEC-037, SPEC-039.
+**Change log v0.3.75 (2026-12-01, every Mac serves its measured best, Related: #2548):**
+FR-CB10: (1) the self-check's throughput gain is decode-only for every
+family, measured like `msb-throughput`: a 256-token decode window per row
+after the first token, the batch as a cohort, prefill not charged to the
+batch. The 48-token end-to-end probe read 1.27-1.32x where `msb-throughput`
+measured 1.52-1.91x (Llama-3.1-8B, M5 32 GB) and kept gpt-oss-20b serial at
+1.06-1.08x against 1.18-1.33x. The exactness probe and the 1.2x bar are
+unchanged. Every key moves to probe version `cb-probe-v4` (v2 and v3
+retire), so stored results re-measure and a prior grant carries the Mac
+through. (2) A width's first crash is retried once after 1 h; only a repeat
+crash bans it on the key. FR-CB11: the 5-row cap on Apple M1/M2 GPUs other
+than Ultra is removed; it had only a synthetic test, and the FR-CB2 per-forward
+row bound already splits wider decode. FR-CB10 DeepSeek V4: default-on
+admission like every family; a signed positive tuple entry is no longer
+required (row-pool CB parity at 1, 2, 4 and 8 rows and 1.96x at 4 rows, #2151).
+
 **Change log v0.3.74 (2026-12-01, FR-CB10 item 7: the leg (a) cold turn runs the warm row's forward shapes, Related: #2530):**
 The cold turn of AC-26 leg (a) now ends a prefill chunk at every position the
 warm row fed one token at a time: from turn 1's last prompt token (a family
@@ -2610,15 +2626,13 @@ identity-mismatched policy is equivalent to no acceptance coverage.
 **(v0.3.15) Default-on with on-device qualification.** The two paragraphs
 above are superseded where they conflict:
 
-**DeepSeek V4 admission (v0.3.29).** For `deepseek_v4`, a valid positive
-signed SPEC-023 policy entry covering the exact model/runtime tuple MUST
-admit batching before a coordinator-joined provider can use this family.
-Absence of that entry keeps this family serial, even if its local descriptor
-and self-check pass. The revocation-only default below does not broaden this
-family's admission. Policy authorization does not replace load-time exactness,
-row-isolation or on-device qualification, and a signed revocation still wins.
-Isolated lab/test entry points MAY exercise the adapter without authorizing
-buyer traffic. No extra runtime enable flag is introduced.
+**DeepSeek V4 admission (v0.3.29, superseded v0.3.74).** `deepseek_v4` takes
+the revocation-only default below like every other family: its local
+descriptor, load-time exactness, row isolation and this Mac's self-check
+decide batching, and a signed revocation still wins. A signed positive entry
+for the exact tuple is no longer required (it made the family fail closed on
+every hardware class no entry named). Isolated lab entry points keep their
+exact signed-tuple check.
 
 1. Acceptance coverage for a coordinator-joined provider is every tuple the
    local SPEC-039 descriptor admits, minus signed revocations. A signed policy
@@ -2675,18 +2689,15 @@ buyer traffic. No extra runtime enable flag is introduced.
    decode. On the SPEC-023-R009 ladder rungs each k runs three repeats of
    stock serial decode then the batch, back to back on the same prompts; the
    gain is the median batch/serial ratio (widths between rungs are verified
-   for isolation but not picked). (v0.3.21) For `glm5_next` only, both
-   rates are decode rates: the serial rate is each prompt's tokens after its
-   first over the time from that first token to its last, summed over the
-   prompts; the batch runs as a cohort, held until every row has prefilled,
-   and its rate is the cohort's decode tokens over the common wall-clock
-   span in which every row decoded together. (v0.3.56) On the FR-CB9
-   `stock_order` route, from three rows, the batch also runs as a cohort
-   (exactness probe item 3). The batch rate keeps its definition (every
-   generated token over the time from submission to the last row's end),
-   but no row decodes while another prefills, so the number no longer
-   credits prefill overlapping decode and can read lower than the same
-   width measured without a cohort; it is not adjusted for that. It grants the rung with the highest gain, preferring the lowest k
+   for isolation but not picked). (v0.3.74) For every family both rates are
+   decode rates, measured as `msb-throughput` measures them: each throughput
+   row completes 257 tokens (one prefill token, then a 256-token decode
+   window). The serial rate is each prompt's tokens after its first over the
+   time from that first token to its last, summed over the prompts. The
+   batch runs as a cohort, held until every row has prefilled, and its rate
+   is the cohort's decode tokens over the common wall-clock span in which
+   every row decoded together, so prefill is not charged to the batch. Lone
+   and same-order references use the same completion length. It grants the rung with the highest gain, preferring the lowest k
    within 3% of it (a noise band only: widths reaching selection are already
    memory-bounded by the auto-served-slots cap and verified exact), only when that gain is at least 1.2x; otherwise a fresh
    Mac serves serially. (v0.3.69) A fresh Mac's `no_net_gain` result schedules
@@ -2785,10 +2796,12 @@ buyer traffic. No extra runtime enable flag is introduced.
    is journaled before any inference for it runs (its alone runs included),
    and a width whose journal write fails is not run: a step found unfinished
    on restart (the process died, e.g. a Metal OOM at a high k), including
-   during a re-measurement of a kept grant, is never retried on that key, and
-   the decision uses the widths that passed below it (`crashed_at_<k>` when
-   none); the lowest crashed width is stored with the key and neither it nor
-   any wider count is measured again on that key. Self-check serial runs stop
+   during a re-measurement of a kept grant, makes the decision use the widths
+   that passed below it (`crashed_at_<k>` when none). (v0.3.74) A width's
+   first crash bounds the ladder below it for 1 h, then the ladder may
+   measure it once more; a repeat crash at that width or a lower one stores
+   the lowest crashed width with the key, and neither it nor any wider count
+   is measured again on that key. Self-check serial runs stop
    generating as soon as a request arrives.
    Until it decides, the provider serves one slot serially, except that a
    signed positive entry for the served model artifact is a provisional grant
@@ -3004,7 +3017,8 @@ from 2 runs an exactness probe through the production scheduler:
    shape is the result even before a serial baseline exists, so it never
    reads as `serial_baseline_unavailable`, which keeps a prior grant.
 5. Key. The stored key carries the probe version and the route boundary
-   (`cb-probe-v2/route<B>`, with B as item 1 chose it for the served
+   (`cb-probe-v4/route<B>`, one version for every family since v0.3.74,
+   with B as item 1 chose it for the served
    context, v0.3.71). With the decode window already in the key, they fix
    the probe prompts and completion length (a shortened first long row also
    follows the served context). Each stored lone
@@ -3051,9 +3065,10 @@ NOT change `slots_total`.
    constant when that fit is unknown) and the paged-reservation fit (one row
    at the served context plus `N − 1` rows at 4,000 tokens, with Inkling CB
    priced at full history across every visit), so the paged plan only raises
-   and never serves fewer rows than the full-context fit; at most 5 on Apple
-   M1/M2 GPUs other than Ultra (MLX quantized matmul switches from the vector
-   to the matrix kernel above 5 rows); at most a positive signed
+   and never serves fewer rows than the full-context fit (v0.3.74: no
+   per-chip row cap; on Apple M1/M2 the FR-CB2 per-forward row bound splits
+   wider decode into forwards, and the self-check measures each width); at
+   most a positive signed
    `max_served_slots` (item 5); and at most `max_concurrency_override_limit`
    (32). A rollout-off revocation withholds one row only when the loaded model
    SHA-256, Metal library SHA-256, and paged-KV kernel identifier all match
