@@ -12425,7 +12425,7 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                             cacheOnly: request.conversationCacheOnly,
                             leaseAllowed: conversationCacheAllowed,
                             lease: lease,
-                            modelHasRecurrentLayers: try ConversationCacheLayers.hasRecurrentLayers(context.model.newCache(parameters: nil))
+                            modelHasRecurrentLayers: try Self.continuousBatchModelHasRecurrentLayers(context.model.newCache(parameters: nil))
                         ))
                     }
                         do {
@@ -13624,7 +13624,7 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                             cacheOnly: request.conversationCacheOnly,
                             leaseAllowed: conversationCacheAllowed,
                             lease: lease,
-                            modelHasRecurrentLayers: try ConversationCacheLayers.hasRecurrentLayers(generationContext.model.newCache(parameters: nil))
+                            modelHasRecurrentLayers: try Self.continuousBatchModelHasRecurrentLayers(generationContext.model.newCache(parameters: nil))
                         ))
                     }
                     // A cancel or failure during prefill (snapshot, checkpoint,
