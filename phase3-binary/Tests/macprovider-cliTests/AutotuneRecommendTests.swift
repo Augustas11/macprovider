@@ -1353,6 +1353,37 @@ final class AutotuneRecommendTests: XCTestCase {
         ))
     }
 
+    func testServePagedPoolTokensUsesTheBudgetOnlyWhenTheServedFactsAreKnown() {
+        let configData = Data(#"""
+        {"num_hidden_layers": 2, "hidden_size": 256, "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 128}
+        """#.utf8)
+        let promise = AutotuneModelContextCap.pagedPoolTokens(contextTokens: 32_768, rows: 4)
+        let pool = { (data: Data?, sha: String?, minRAM: Int?, weights: UInt64?, verified: Bool) in
+            AutotuneModelContextCap.servePagedPoolTokens(
+                contextTokens: 32_768, rows: 4, configJSONData: data, verifiedConfigSHA256: sha,
+                hardwareMemoryGB: 32, catalogMinRAMGB: minRAM, weightsBytes: weights, verifiedArtifactBinding: verified
+            )
+        }
+        // Config bytes and the catalog min_ram_gb: the budget sizes the pool.
+        XCTAssertEqual(pool(configData, nil, 8, nil, false), 7_864_320)
+        XCTAssertEqual(pool(configData, Self.sha256Hex(configData), 8, nil, false), 7_864_320)
+        // A verified binding's weight bytes stand in for a missing min_ram_gb.
+        XCTAssertEqual(pool(configData, nil, nil, 16 * 1_073_741_824, true), 9 * 1_073_741_824 / 2_048)
+        // Any missing input, or a config that is not the verified one: today's promise.
+        XCTAssertEqual(pool(nil, nil, 8, nil, false), promise)
+        XCTAssertEqual(pool(configData, nil, nil, nil, true), promise)
+        XCTAssertEqual(pool(configData, nil, nil, 16 * 1_073_741_824, false), promise)
+        XCTAssertEqual(pool(configData, String(repeating: "0", count: 64), 8, nil, false), promise)
+        // A budget below the promise never shrinks the pool.
+        XCTAssertEqual(
+            AutotuneModelContextCap.servePagedPoolTokens(
+                contextTokens: 32_768, rows: 4, configJSONData: configData,
+                hardwareMemoryGB: 8, catalogMinRAMGB: 8, weightsBytes: nil, verifiedArtifactBinding: false
+            ),
+            promise
+        )
+    }
+
     // MARK: #2548 item 11: unknown geometry plans rows from min_ram_gb
 
     func testUnknownGeometryRowsOpenWhenTheCatalogMinRAMLeavesKVRoom() {

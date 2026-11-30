@@ -994,6 +994,40 @@ enum AutotuneModelContextCap {
         return Int(min((budget - fixed) / UInt64(bytesPerToken), UInt64(Int.max)))
     }
 
+    /// The paged pool a serve builds its runtime with: `pagedPoolTokens`
+    /// raised to the memory budget when the served model's facts are known.
+    /// `verifiedConfigSHA256` is the bound artifact's config hash; without
+    /// one the bytes are hashed as read, as `AutoServedSlots.pagedFitSlots`
+    /// does. The budget needs the config bytes and a catalog min_ram_gb, or
+    /// a verified artifact binding with its size; otherwise the pool is
+    /// today's promise.
+    static func servePagedPoolTokens(
+        contextTokens: Int,
+        rows: Int,
+        configJSONData: Data?,
+        verifiedConfigSHA256: String? = nil,
+        hardwareMemoryGB: Int,
+        catalogMinRAMGB: Int?,
+        weightsBytes: UInt64?,
+        verifiedArtifactBinding: Bool
+    ) -> Int {
+        let artifactBytes = weightsBytes.flatMap { $0 > 0 && $0 <= UInt64(Int.max) ? Int($0) : nil }
+        var budget: Int?
+        if let configJSONData,
+           hardwareMemoryGB > 0,
+           catalogMinRAMGB != nil || (verifiedArtifactBinding && artifactBytes != nil) {
+            budget = memoryBudgetPoolTokens(
+                configData: configJSONData,
+                verifiedConfigSHA256: verifiedConfigSHA256 ?? Data(SHA256.hash(data: configJSONData)).hexLower,
+                hardwareMemoryGB: hardwareMemoryGB,
+                catalogMinRAMGB: catalogMinRAMGB ?? 1,
+                rows: rows,
+                verifiedArtifactSizeBytes: artifactBytes
+            )
+        }
+        return pagedPoolTokens(contextTokens: contextTokens, rows: rows, memoryBudgetTokens: budget)
+    }
+
     private static func honestSingleRowContext(
         context: Int,
         verifiedConfigJSONData: Data?,
