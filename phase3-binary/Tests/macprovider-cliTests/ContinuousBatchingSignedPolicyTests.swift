@@ -590,14 +590,15 @@ final class ContinuousBatchingSignedPolicyTests: XCTestCase {
     /// the serve-start inputs fetch every feed past the cache and resolve
     /// the new release's policy live.
     func testServeStartFetchesTheCatalogPastTheCacheAndResolvesCBLive() async throws {
-        let fresh = try makeFixture(generatedAt: "2026-11-30T00:00:00Z", expiresAt: "2026-12-30T00:00:00Z")
-        let previous = try makeFixture(generatedAt: "2026-11-29T20:00:00Z", expiresAt: "2026-12-29T20:00:00Z")
+        // Far-future dates: the baked catalog of any real cut must stay older than both fixtures.
+        let fresh = try makeFixture(generatedAt: "2099-01-01T04:00:00Z", expiresAt: "2099-02-01T04:00:00Z")
+        let previous = try makeFixture(generatedAt: "2099-01-01T00:00:00Z", expiresAt: "2099-02-01T00:00:00Z")
         let cachedCatalog = previous.catalog.selectedBytes
         let cachedCatalogSignature = signatureData(payload: cachedCatalog, signer: fresh.signer, keyID: fresh.keyID)
         let freshCatalog = fresh.catalog.selectedBytes
         let freshCatalogSignature = signatureData(payload: freshCatalog, signer: fresh.signer, keyID: fresh.keyID)
         XCTAssertNotEqual(cachedCatalog, freshCatalog)
-        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-30T01:00:00Z"))
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2099-01-01T05:00:00Z"))
         func serve(_ url: URL, catalog: Data, catalogSignature: Data) throws -> Data {
             // The feed origin is `StaticFeedOrigin.base`; match the route only.
             let path = url.path
