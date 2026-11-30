@@ -258,6 +258,22 @@ cd ../macprovider-<topic>
 Use one branch per task. Before pushing or opening a PR, verify
 `git log origin/main..HEAD` contains only the current task.
 
+**One CI run at a time.** Only the PR that merges next may have a CI run
+in progress. GitHub gives this repo a fixed pool of macOS runners, and every
+run needs seven macOS jobs, so a second run makes the merging PR's Swift and
+app tests queue for a runner.
+- Keep a merge order. Other branches commit locally and push only when they
+  are next. Tell fix agents to commit locally and not push.
+- Do not push to `main` (docs or tests) while a PR waits on CI. Batch those
+  pushes for right after the merge. A `main` push also makes the PR behind,
+  which restarts its CI.
+- Update one PR branch at a time (`gh pr update-branch`), not several.
+- Cancel any run that starts out of turn (`gh run cancel <id>`), including
+  `main`-push runs, which gate nothing.
+- Why: 2026-11-01, five runs at once left the merging PR waiting on macOS
+  runners; 2026-11-30, two branch updates and two `main` pushes at once made a
+  catalog PR's macOS jobs wait 11 minutes for a runner.
+
 A **hardware campaign** (Studio / real-Mac e2e) is one task: one draft PR,
 local `swift build -c release` on the box, isolated loopback, iterate by
 commit, audit once at freeze, merge once, then one signed CLI cut. Do not
