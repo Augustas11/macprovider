@@ -52,10 +52,22 @@ enum AutotuneStrictJSON {
             }
             try exactKeys(
                 gate,
-                allowed: ["min_sustained_tps", "max_4k_ttft_ms", "provenance"],
+                // `measured_sustained_tps` is optional (SPEC-023 v0.22.55).
+                // CLIs before this reader reject it, so no release may publish it
+                // until the fleet floor reads it; catalog-release.py still
+                // refuses it.
+                allowed: ["min_sustained_tps", "max_4k_ttft_ms", "provenance", "measured_sustained_tps"],
                 required: ["min_sustained_tps", "max_4k_ttft_ms", "provenance"],
                 label: "candidate row \(key) bench_gate"
             )
+            if gate.keys.contains("measured_sustained_tps") {
+                guard let measured = gate["measured_sustained_tps"] as? NSNumber,
+                      CFGetTypeID(measured) != CFBooleanGetTypeID(),
+                      measured.doubleValue.isFinite, measured.doubleValue > 0
+                else {
+                    throw AutotuneRecommendError.invalidStaticJSON("candidate row \(key) bench_gate measured_sustained_tps")
+                }
+            }
             guard let rawProvenance = gate["provenance"] else {
                 throw AutotuneRecommendError.invalidStaticJSON("candidate row \(key) bench_gate provenance")
             }

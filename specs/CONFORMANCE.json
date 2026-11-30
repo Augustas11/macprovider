@@ -13709,7 +13709,9 @@
         "phase3-binary/Tests/macprovider-cliTests/CandidateProviderRunnerTests.swift::testCandidateConfigCarriesTheRowCatalogModelID",
         "scripts/test-install-autotune-recommend-config.sh::run_upgrade_prefetch_case",
         "scripts/test-install-autotune-recommend-config.sh::run_upgrade_prefetch_legacy_cli_case",
-        "scripts/test-install-autotune-recommend-config.sh::run_upgrade_ignores_fresh_bounds_case"
+        "scripts/test-install-autotune-recommend-config.sh::run_upgrade_ignores_fresh_bounds_case",
+        "phase3-binary/Tests/macprovider-cliTests/AutotuneModelUpgradeTests.swift:testPrefetchOrderPrefersSignedMeasuredTPSOverTheFloorForUnprobedRows",
+        "phase3-binary/Tests/macprovider-cliTests/AutotuneModelUpgradeTests.swift:testMeasuredSustainedTPSIsOptionalValidatedAndOutsideTheRowIdentity"
       ],
       "journeys": [],
       "evidence": [],
