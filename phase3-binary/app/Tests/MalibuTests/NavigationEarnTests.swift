@@ -96,8 +96,14 @@ final class NavigationEarnTests: XCTestCase {
                     context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
                 window.sendEvent(event)
             }
-            settle(window)
-            let expanded = try renderedTextAcrossScroll(window)
+            // Vision text recognition can miss a line on one pass (seen in CI on
+            // "Logs and events are in Diagnostics"); render again before judging.
+            var expanded = ""
+            for _ in 0..<5 {
+                settle(window)
+                expanded = try renderedTextAcrossScroll(window)
+                if detailLandmarks.allSatisfy({ normalized(expanded).contains(normalized($0)) }) { break }
+            }
             for expected in detailLandmarks {
                 XCTAssertTrue(normalized(expanded).contains(normalized(expected)),
                               "Expanded Earn details must render R007 content: \(expected)\n\(expanded)")
