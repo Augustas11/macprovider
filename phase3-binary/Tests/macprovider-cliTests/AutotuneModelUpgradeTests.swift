@@ -1855,19 +1855,23 @@ extension AutotuneModelUpgradeTests {
             switched
         )
 
-        // DeepSeek V4 batches only on an exact signed tuple; V4.1 is another model.
-        XCTAssertTrue(AutotuneModelUpgrade.isSignedTupleOnlyCBFamily(modelID: "TensorFold/DeepSeek-V4-Flash-0731-MXFP4-MLX"))
-        XCTAssertTrue(AutotuneModelUpgrade.isSignedTupleOnlyCBFamily(modelID: "aug11/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated"))
-        XCTAssertFalse(AutotuneModelUpgrade.isSignedTupleOnlyCBFamily(modelID: "deepseek-ai/DeepSeek-V4.1-Flash"))
-        XCTAssertFalse(AutotuneModelUpgrade.isSignedTupleOnlyCBFamily(modelID: "Qwen/Qwen3-8B"))
-
-        // A signed revocation for the row's artifact turns its default off.
+        // A signed revocation for the row's artifact turns its default off;
+        // the family does not (DeepSeek V4 is default-on, SPEC-038 v0.3.75).
         let row = try XCTUnwrap(request.candidateCatalog.rows[Self.llama8BKey])
         func policy(_ revocations: [ContinuousBatchingRevocation]) -> ContinuousBatchingPolicyLoadResult {
             var selection = ContinuousBatchingPolicySelection.emptyOff
             selection.revocations = revocations
             return ContinuousBatchingPolicyLoadResult(selection: selection, status: .liveVerified, policySHA256: nil, signerKeyID: nil)
         }
+        // A DeepSeek V4 challenger against a signed-CB incumbent may switch.
+        var deepseekCatalog = request.candidateCatalog
+        deepseekCatalog.rows[Self.llama8BKey]?.modelID = "TensorFold/DeepSeek-V4-Flash-0731-MXFP4-MLX"
+        let deepseekNotDefaultOn = AutotuneModelUpgrade.continuousBatchingNotDefaultOnKeys(policy([]), catalog: deepseekCatalog)
+        XCTAssertEqual(deepseekNotDefaultOn, [])
+        XCTAssertEqual(
+            decide(.init(continuousBatching: [Self.qwen8BKey], continuousBatchingNotDefaultOn: deepseekNotDefaultOn)),
+            switched
+        )
         XCTAssertEqual(
             AutotuneModelUpgrade.continuousBatchingNotDefaultOnKeys(policy([]), catalog: request.candidateCatalog),
             []
@@ -1878,9 +1882,14 @@ extension AutotuneModelUpgradeTests {
             metallibSHA256: String(repeating: "a", count: 64),
             kernelIdentifier: "kernel"
         )
+        let revokedNotDefaultOn = AutotuneModelUpgrade.continuousBatchingNotDefaultOnKeys(
+            policy([revocation]), catalog: request.candidateCatalog
+        )
+        XCTAssertEqual(revokedNotDefaultOn, [Self.llama8BKey])
+        // A revoked challenger against a signed-CB incumbent stays guarded.
         XCTAssertEqual(
-            AutotuneModelUpgrade.continuousBatchingNotDefaultOnKeys(policy([revocation]), catalog: request.candidateCatalog),
-            [Self.llama8BKey]
+            decide(.init(continuousBatching: [Self.qwen8BKey], continuousBatchingNotDefaultOn: revokedNotDefaultOn)),
+            keep
         )
     }
 

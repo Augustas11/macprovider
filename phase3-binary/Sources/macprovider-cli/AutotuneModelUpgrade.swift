@@ -232,9 +232,9 @@ enum AutotuneModelUpgrade {
     /// switch must keep: a positive, unrevoked continuous-batching policy
     /// entry, or an entry in the release's signed native-MTP admission set.
     /// `continuousBatchingNotDefaultOn` names rows whose CB is not on by
-    /// default (SPEC-038 v0.3.15): a family that batches only on an exact
-    /// signed tuple (DeepSeek V4), or an artifact a signed revocation names.
-    /// Every other row is engine-admitted and default-on, so a signed CB entry
+    /// default (SPEC-038 v0.3.15, every family since v0.3.75): rows whose
+    /// artifact a signed revocation names. Every other row is engine-admitted
+    /// and default-on, so a signed CB entry
     /// on the incumbent gives it nothing the challenger lacks.
     /// `unverified` names each set that could not be established (a CB policy
     /// that is not live-verified, or no signed native-MTP set from the feed or
@@ -262,10 +262,8 @@ enum AutotuneModelUpgrade {
         }
     }
 
-    /// Rows whose CB is not default-on: DeepSeek V4 rows (CB only under an
-    /// exact live-verified signed tuple, `admitsContinuousBatching`) and rows
-    /// whose artifact a signed revocation names. The family is read from the
-    /// model id; `deepseek-v4.1` is a different model and does not match.
+    /// Rows whose CB is not default-on: rows whose artifact a signed
+    /// revocation names.
     static func continuousBatchingNotDefaultOnKeys(
         _ policy: ContinuousBatchingPolicyLoadResult,
         catalog: CandidateCatalog
@@ -274,20 +272,8 @@ enum AutotuneModelUpgrade {
             let revoked = policy.selection.revocations.contains {
                 $0.modelKey == key && (row.modelSHA256 == nil || $0.modelSHA256 == row.modelSHA256)
             }
-            return revoked || isSignedTupleOnlyCBFamily(modelID: row.modelID) ? key : nil
+            return revoked ? key : nil
         })
-    }
-
-    static func isSignedTupleOnlyCBFamily(modelID: String) -> Bool {
-        let normalized = Array(modelID.lowercased().filter { $0.isLetter || $0.isNumber })
-        let marker = Array("deepseekv4")
-        guard normalized.count >= marker.count else { return false }
-        for start in 0...(normalized.count - marker.count)
-        where Array(normalized[start..<(start + marker.count)]) == marker {
-            let next = start + marker.count
-            if next == normalized.count || !normalized[next].isNumber { return true }
-        }
-        return false
     }
 
     /// Rows with a positive (`rollout` canary or on) signed CB policy entry
