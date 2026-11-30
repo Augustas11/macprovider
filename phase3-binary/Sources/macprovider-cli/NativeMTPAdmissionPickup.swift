@@ -30,9 +30,10 @@ enum NativeMTPAdmissionPickup {
     /// providers started together (a fleet update) do not refresh in step.
     static let refreshJitterFactor: ClosedRange<Double> = 0.8...1.2
     /// How long a provider may stay out of routing for one pickup, from the
-    /// end of its delay: waiting out an update or an operator pause plus the
-    /// wait for requests in flight. Past it the pickup is abandoned without
-    /// cutting anything and the provider serves again.
+    /// end of its delay: waiting out an update plus the wait for requests in
+    /// flight. Past it the pickup is abandoned without cutting anything and
+    /// the provider serves again. Operator-pause time does not count: the
+    /// cap restarts when the pause ends (#2530 2.3).
     static let maxWaitSeconds: Double = 7200
     /// How often one release is checked again while its inputs cannot be
     /// resolved (fetch or transport failures).

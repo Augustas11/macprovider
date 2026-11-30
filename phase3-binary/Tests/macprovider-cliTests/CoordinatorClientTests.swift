@@ -10710,6 +10710,40 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertNotEqual(snapshot.status, .ready)
     }
 
+    /// #2530 2.3: a pause longer than the wait cap does not spend the
+    /// release. Pause time does not count toward the cap, so the pickup is
+    /// not abandoned and the provider restarts into the admission after the
+    /// operator resumes.
+    func testAdmissionPickupOutlivesAnOperatorPauseLongerThanItsCap() async throws {
+        let probe = NativeMTPAdmissionPickupProbe()
+        probe.maxWaitSeconds = 0.4
+        let status = Self.admissionPickupStatus()
+        let client = try await makeAdmissionPickupClient(probe: probe, status: status, recorder: CoordinatorFrameRecorder())
+        defer { Task { await client.stop() } }
+        let startedAt = await status.beginRequest(requestID: "long-request")
+
+        try await Self.acceptSessionOnNewerCatalog(client)
+        try await Self.waitUntil {
+            let snapshot = await status.snapshot()
+            return snapshot.nativeMTPAdmissionPending?.phase == .waitingForIdle
+        }
+        let pause = Task { await client.pauseByOperator() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        await status.finishRequest(startedAt: startedAt, completion: nil, failed: false)
+        let pauseResult = await pause.value
+        XCTAssertEqual(pauseResult, .accepted)
+        // Paused for three times the cap.
+        try await Task.sleep(nanoseconds: 1_200_000_000)
+        XCTAssertEqual(probe.exits, 0, "no restart while paused")
+        let pausedSnapshot = await status.snapshot()
+        XCTAssertNotEqual(pausedSnapshot.nativeMTPAdmissionPending?.phase, .restartRequired, "the pause did not abandon the pickup")
+
+        let resumeResult = await client.resumeByOperator()
+        XCTAssertEqual(resumeResult, .accepted)
+        try await Self.waitUntil { probe.exits == 1 }
+        XCTAssertEqual(probe.checks, ["release-b"])
+    }
+
     /// A process whose startup admission fetch failed checks the release it
     /// started on as well, and that retry is also spent at most once.
     func testAdmissionPickupRetriesTheStartupReleaseOnceAfterAFailedStartupFetch() async throws {

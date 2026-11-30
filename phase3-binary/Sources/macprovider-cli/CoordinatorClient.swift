@@ -10109,7 +10109,7 @@ actor CoordinatorClient {
         log("scheduled", " delay_s=\(Int(delay))")
         await hooks.sleep(delay)
         if await abandonIfPrimaryPromoted() { return }
-        let deadline = Date().addingTimeInterval(hooks.maxWaitSeconds)
+        var deadline = Date().addingTimeInterval(hooks.maxWaitSeconds)
         while true {
             // An update in flight replaces the process itself, and a pause
             // (requested or confirmed) is the operator's: never drain or exit
@@ -10117,6 +10117,13 @@ actor CoordinatorClient {
             while autoupdateInFlightOrPending() || operatorPaused || operatorPauseInProgress {
                 if await abandonIfPrimaryPromoted() { return }
                 guard !Task.isCancelled, !signalShutdownStarted else { return }
+                // #2530 2.3: the operator, not the pickup, holds a paused
+                // provider out of routing, so pause time does not count
+                // toward the cap. The cap restarts when the pause ends;
+                // a pause longer than the cap no longer spends the release.
+                if operatorPaused || operatorPauseInProgress {
+                    deadline = Date().addingTimeInterval(hooks.maxWaitSeconds)
+                }
                 if Date() >= deadline {
                     await abandonNativeMTPAdmissionRestart(releaseID: releaseID)
                     log("abandoned_wait_expired")

@@ -1,12 +1,12 @@
 # SPEC-048 — Native Multi-Token Prediction Serving
 
-**Version:** 0.1.136
+**Version:** 0.1.137
 
 ```json
 {
   "spec_id": "SPEC-048",
   "title": "Native Multi-Token Prediction Serving",
-  "version": "0.1.136",
+  "version": "0.1.137",
   "path": "specs/SPEC-048-native-mtp-serving.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -2519,10 +2519,15 @@ route (R003):
    unsolicited-termination path (SPEC-001 FR-12), which the provider
    LaunchAgent restarts; the next start decides the route and loads the
    drafter as any start does. If more than 2 hours pass after the delay
-   without reaching that exit (a request that never ends, a long pause), the
-   provider abandons the restart without cutting anything, serves again and
-   reports `restart_required`; the next release or the next process start
-   picks the admission up. The pickup is computed for the boot model (the
+   without reaching that exit (a request that never ends, an update that
+   never finalizes), the provider abandons the restart without cutting
+   anything, serves again and reports `restart_required`; the next release
+   or the next process start picks the admission up. Time under an operator
+   pause (requested or in effect) does not count toward the 2 hours: the
+   operator, not the pickup, holds a paused provider out of routing. The
+   2 hours start again when the pause ends, so a pause of any length never
+   spends the release, and the provider restarts into the admission after
+   the operator resumes (0.1.137). The pickup is computed for the boot model (the
    configured `model`), which a restart brings back as the primary. On a
    provider with a warm set (SPEC-001 §6.16), once a warm member other than
    the boot model's runtime has been promoted to primary (SPEC-011
@@ -3393,6 +3398,13 @@ requests.
 
 ## 9. Changelog and history
 
+- **0.1.137 (2026-11-30, Related: #2530)** — R013 pickup item 3: operator
+  pause time no longer counts toward the 2-hour wait cap, which restarts
+  when the pause ends. A release that added the loaded model's tuple during
+  a pause longer than 2 hours was claimed, abandoned and never picked up
+  after resume; the pickup now waits the pause out and restarts into the
+  admission once the operator resumes. An update that never finalizes and a
+  request that never ends are still capped at 2 hours.
 - **0.1.136 (2026-11-27, Related: #2530)** — MTP-10: a warm swap onto a
   model with an admitted tuple loads that drafter and runs the startup
   self-check. Failure leaves native MTP off and does not fail the swap. A
