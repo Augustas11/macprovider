@@ -1,11 +1,25 @@
 # SPEC-038 — Continuous batching for concurrent provider inference
 
-Version: v0.3.71
+Version: v0.3.72
 Status: draft (normative contract; runtime enablement is default-on per Mac behind the FR-CB10 on-device self-check, v0.3.15)
 Owner: provider runtime / inference scheduler
 Decision source: `docs/research/RESEARCH_232_MULTISTREAM_BATCHING_MEMO.md` (original memo, commit `8d80f6c4`), `docs/research/RESEARCH_232_ADDENDUM_PAGED_REDECISION_2026-07-29.md`, `docs/research/SPIKE_PAGED_ATTN_PHASE0_RESULT_2026-07-29.md` (commit `e5ded571`), `docs/research/SPIKE_PAGED_ATTN_PHASE2_RESULT_2026-07-29.md` (commit `acc30b1e`), and `docs/research/SPIKE_PAGED_ATTN_PHASE3_MOE_RESULT_2026-07-29.md` (commit `da21af53`).
 Audit history: v0.2 is subject to three-lane codex SPEC audit (code / security / architect). Convergence and any carried LOW/INFO findings are recorded in the SPEC PR body and `audits/2026-07-29/SPEC-038-v0_2-rN-audit.md`.
 Depends on: SPEC-005, SPEC-010, SPEC-015, SPEC-023, SPEC-024, SPEC-028, SPEC-032, SPEC-037, SPEC-039.
+**Change log v0.3.72 (2026-11-30, signed policy load pairs a fresh catalog at serve start, Related: #2530):**
+A catalog-mismatched policy is still equivalent to no acceptance coverage.
+What changed is where the catalog comes from: a `serve` start now reads the
+candidate catalog and the CB policy past the local HTTP cache (SPEC-023
+v0.22.54 §3.8 rule 7). Before, a start within the feeds' `max-age` of an
+earlier fetch, just after a catalog activation, paired the previous
+release's cached catalog with the new release's policy, resolved
+`update_required_empty_off_fallback`, and served with CB off. A start that
+races an activation between its two reads can still see a mismatch; the
+policy then stays off exactly as before, which only a restart re-resolves
+(the policy, slot plan and self-check are fixed at load). Its session still
+moves to the new catalog: the hello ack re-hellos it with the verified
+envelope (SPEC-023 §3.6).
+
 **Change log v0.3.71 (2026-11-29, FR-CB10: the exactness probe fits a lowered served context, Related: #2530):**
 FR-CB10 exactness probe items 1 and 5: on GPUs whose route boundary is 4096
 keys, the long probe row needs 4,616 prompt tokens plus its completion, so a

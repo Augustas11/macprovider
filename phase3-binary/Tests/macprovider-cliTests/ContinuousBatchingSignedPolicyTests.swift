@@ -581,6 +581,75 @@ final class ContinuousBatchingSignedPolicyTests: XCTestCase {
         }
     }
 
+    /// SPEC-023 §3.8 rule 7 (#2530): a serve start within the feeds'
+    /// `max-age` of an earlier fetch, just after a catalog activation. The
+    /// local HTTP cache still holds the previous release's candidate catalog
+    /// while the CB policy of the new release is fetched fresh, and no
+    /// release manifest rescues the pair. Through the cached fetch the boot
+    /// pairs the two and resolves CB `update_required_empty_off_fallback`;
+    /// the serve-start inputs fetch every feed past the cache and resolve
+    /// the new release's policy live.
+    func testServeStartFetchesTheCatalogPastTheCacheAndResolvesCBLive() async throws {
+        let fresh = try makeFixture(generatedAt: "2026-11-30T00:00:00Z", expiresAt: "2026-12-30T00:00:00Z")
+        let previous = try makeFixture(generatedAt: "2026-11-29T20:00:00Z", expiresAt: "2026-12-29T20:00:00Z")
+        let cachedCatalog = previous.catalog.selectedBytes
+        let cachedCatalogSignature = signatureData(payload: cachedCatalog, signer: fresh.signer, keyID: fresh.keyID)
+        let freshCatalog = fresh.catalog.selectedBytes
+        let freshCatalogSignature = signatureData(payload: freshCatalog, signer: fresh.signer, keyID: fresh.keyID)
+        XCTAssertNotEqual(cachedCatalog, freshCatalog)
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-11-30T01:00:00Z"))
+        func serve(_ url: URL, catalog: Data, catalogSignature: Data) throws -> Data {
+            // The feed origin is `StaticFeedOrigin.base`; match the route only.
+            let path = url.path
+            if path.hasSuffix("/v1/autotune-candidates") { return catalog }
+            if path.hasSuffix("/v1/autotune-candidates.sig") { return catalogSignature }
+            if path.hasSuffix("/v1/continuous-batching-policy") { return fresh.policyData }
+            if path.hasSuffix("/v1/continuous-batching-policy.sig") { return fresh.signatureData }
+            throw URLError(.fileDoesNotExist)
+        }
+        var inputs = AutotuneStaticInputs(
+            fetch: { url in try serve(url, catalog: cachedCatalog, catalogSignature: cachedCatalogSignature) },
+            trustedPublicKeys: fresh.trustedKeyring.publicKeysByKeyID,
+            now: { now }
+        )
+        inputs.fetchIgnoringCache = { url in try serve(url, catalog: freshCatalog, catalogSignature: freshCatalogSignature) }
+
+        func bootPolicy(_ inputs: AutotuneStaticInputs) async -> (catalog: Data, policy: ContinuousBatchingPolicyLoadResult) {
+            let catalog = await inputs.loadCandidateCatalog()
+            let trust = ServeCommand.CatalogRuntimeTrust(
+                state: "live_verified",
+                releaseID: catalog.value.version,
+                digest: AutotuneStaticInputs.candidateCatalogSHA256(bytes: catalog.selectedBytes),
+                signerKeyID: catalog.signerKeyID,
+                source: "coordinator"
+            )
+            let policy = await ServeCommand.loadContinuousBatchingPolicy(catalogTrust: trust, staticInputs: inputs)
+            return (catalog.selectedBytes, policy)
+        }
+
+        // The cached pair is the defect: the previous catalog beside the new policy.
+        let cached = await bootPolicy(inputs)
+        XCTAssertEqual(cached.catalog, cachedCatalog)
+        XCTAssertEqual(cached.policy.status, .updateRequiredFallback)
+
+        let boot = await bootPolicy(inputs.bypassingLocalCache())
+        XCTAssertEqual(boot.catalog, freshCatalog)
+        XCTAssertEqual(boot.policy.status, .liveVerified)
+        XCTAssertEqual(boot.policy.signerKeyID, fresh.keyID)
+        XCTAssertTrue(boot.policy.selection.acceptanceCoverage.covers(fresh.requestedTuple))
+    }
+
+    func testBypassingLocalCacheKeepsCompanionsAndLeavesInjectedFetchAlone() async throws {
+        let defaults = AutotuneStaticInputs().bypassingLocalCache()
+        XCTAssertNotNil(defaults.fetchIgnoringCache)
+        XCTAssertNotNil(defaults.releaseManifestFetch)
+        // Without a cache-bypassing fetch there is nothing to switch to.
+        let injected = AutotuneStaticInputs(fetch: { _ in Data("injected".utf8) }).bypassingLocalCache()
+        XCTAssertNil(injected.fetchIgnoringCache)
+        let body = try await injected.fetch(URL(string: "https://example.invalid/v1/demand-rank")!)
+        XCTAssertEqual(body, Data("injected".utf8))
+    }
+
     private struct Fixture {
         let now: Date
         let signer: Curve25519.Signing.PrivateKey

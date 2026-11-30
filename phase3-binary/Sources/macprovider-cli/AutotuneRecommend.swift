@@ -2631,6 +2631,23 @@ struct AutotuneStaticInputs {
         self.now = now
     }
 
+    /// SPEC-023 §3.8 rule 7: the inputs a serve start reads its feeds
+    /// through. Every feed body and sidecar is fetched past the local HTTP
+    /// cache, so a start just after a catalog activation never pairs the
+    /// previous release's cached candidate catalog with a freshly fetched CB
+    /// policy. The fetch still honours the feed rate limit. Inputs without
+    /// the cache-bypassing fetch (an injected `fetch`) are returned as they are.
+    func bypassingLocalCache() -> AutotuneStaticInputs {
+        guard let fetchIgnoringCache else { return self }
+        var inputs = self
+        let releaseManifestFetch = inputs.releaseManifestFetch
+        // Assigning `fetch` clears both companions (its `didSet`); keep them.
+        inputs.fetch = fetchIgnoringCache
+        inputs.fetchIgnoringCache = fetchIgnoringCache
+        inputs.releaseManifestFetch = releaseManifestFetch
+        return inputs
+    }
+
     /// Every static feed shares the coordinator's per-client feed limiter
     /// (10 requests/s, burst 10). A serve start fetches more than ten feeds
     /// back to back (catalog, demand, rate card, artifact feed, CB policy,

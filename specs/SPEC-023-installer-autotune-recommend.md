@@ -1,6 +1,6 @@
 # SPEC-023 — Installer-Integrated Autotune Recommend
 
-version: v0.22.53
+version: v0.22.54
 status: LOCKED
 owner: operator (a11)
 last-locked: 2026-10-02
@@ -8,6 +8,22 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 ## Change log
 
+- **v0.22.54 (2026-11-30, Related: #2530)** — §3.8 rule 7: a `serve` start
+  reads every static feed (candidate catalog, demand rank, rate card,
+  artifact feed, CB policy) past the local HTTP cache. The feeds are served
+  `max-age=300`, so a provider that started within five minutes of its last
+  fetch, just after a catalog activation, loaded the previous release's
+  cached candidate catalog beside a fresh CB policy for the new release. With
+  no release manifest binding the pair, SPEC-038 resolved the policy
+  `update_required_empty_off_fallback` and CB stayed off until a restart.
+  The cache-bypassing fetch is the one §3.8 rule 4 already uses and keeps
+  the feed rate-limit retries; every signature and pairing check is
+  unchanged. §3.6 provider refresh: an accepted hello ack that reports a
+  newer catalog no longer leaves the verified same-row envelope staged for a
+  hello a connected session never sends. The accept waits up to 10 seconds
+  for the refresh and, when it adopted an envelope, re-hellos at once before
+  publishing state, so the coordinator sees the new release without a
+  restart. The refresh also reads past the local cache.
 - **v0.22.53 (2026-11-29, Related: #2530, #2542)** — SPEC-023-R018 item 9
   at serve start: when nothing set a context, the RAM-tier default is a
   generated value and gives way like one. On a 32 GB M5 serving Inkling 2
@@ -1864,6 +1880,16 @@ the row for the model it is serving has the same `catalog_row_identity` as the
 envelope it already advertises (row identity binds `model_sha256`, the gate
 fields, and the structured policy digest). It MUST NOT adopt unsigned data or a
 changed row; a changed row still needs a restart.
+**(v0.22.54)** The coordinator reads the envelope only from a session's first
+frame, and a connected session sends no further hello, so an envelope staged
+"for the next hello" after an accepted ack waited for a disconnect. On an
+accepted hello ack the provider therefore waits for that refresh (bounded at
+10 seconds) before it publishes any state or serves. When the refresh adopted
+an envelope, the provider ends that session and reconnects at once, with no
+failure backoff; the new hello carries the adopted envelope exactly as a
+start would. A refresh still running past the bound keeps running and stages
+its envelope for the next hello as before. The refresh reads the feeds past
+the local HTTP cache (§3.8 rule 7).
 Malibu MUST NOT label plain `catalog_incompatible` as a required software
 update.
 
@@ -2666,6 +2692,15 @@ cache-bypassing refetch (rule 4).
 6. **Compatibility-set manifest.** `release.json.sig` MUST NOT join the
    provider payload's exact nine-name `components.catalog.files` map, for
    the §3.7.8 Stage A reason.
+7. **Serve start reads past the local cache (v0.22.54).** The feeds are
+   served cacheable (`max-age`), and rule 4 repairs a cached body only for a
+   feed a served manifest binds. A `serve` start therefore fetches every
+   feed body and sidecar it reads past its local HTTP cache, with the same
+   rate-limit retries as any feed fetch, so it never pairs a cached
+   candidate catalog of one release with a fresh CB policy of the next. The
+   in-session catalog refresh (§3.6 provider refresh) fetches the same way.
+   Every check of §3.5, §3.7, §12.6 and rule 4 applies unchanged to the
+   fetched bytes.
 
 AC-CAT-29 (`SPEC-023-R028`, signed release manifest): The generator's
 `verify-directory` rejects a release directory whose `release.json.sig` is

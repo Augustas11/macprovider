@@ -3285,7 +3285,9 @@
         "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift::testCatalogIncompatibleRefreshKeepsEnvelopeWhenRowChangedOrUnverified",
         "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift::testCatalogIncompatibleRefreshAdoptsSameBytesUnderNewSigner",
         "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift::testCatalogIncompatibleRefreshIsRateLimited",
-        "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift::testHelloAckOnOlderCatalogRefreshesForNextHelloWithoutDroppingSession",
+        "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift::testHelloAckOnOlderCatalogReHellosWithTheVerifiedEnvelope",
+        "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift::testHelloAckOnOlderCatalogKeepsTheSessionWhenNothingIsAdopted",
+        "phase3-binary/Tests/macprovider-cliTests/CoordinatorClientTests.swift::testHelloAckOnNewerReleaseIsAdoptedByTheNextHelloOfTheRunningClient",
         "phase3-binary/Tests/macprovider-cliTests/ServeCommandTests.swift::testCatalogEnvelopeRefreshRejectsChangedRowUnsignedOrBakedCatalog"
       ],
       "journeys": [],
@@ -13656,7 +13658,8 @@
         "phase4-coordinator/internal/buyer/release_manifest_feed_test.go::TestReleaseManifestServedWhenSignedAndBindingServedFeeds",
         "phase4-coordinator/internal/buyer/release_manifest_feed_test.go::TestReleaseManifestFailsClosed",
         "phase3-binary/Tests/macprovider-cliTests/CatalogReleaseManifestTests.swift:final class CatalogReleaseManifestTests",
-        "phase3-binary/Tests/macprovider-cliTests/ContinuousBatchingSignedPolicyTests.swift::testLoaderUsesVerifiedReleaseManifestInsteadOfSidecar"
+        "phase3-binary/Tests/macprovider-cliTests/ContinuousBatchingSignedPolicyTests.swift::testLoaderUsesVerifiedReleaseManifestInsteadOfSidecar",
+        "phase3-binary/Tests/macprovider-cliTests/ContinuousBatchingSignedPolicyTests.swift::testServeStartFetchesTheCatalogPastTheCacheAndResolvesCBLive"
       ],
       "journeys": [],
       "evidence": [],
