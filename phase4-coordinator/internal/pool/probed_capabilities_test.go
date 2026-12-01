@@ -90,4 +90,29 @@ func TestProbedCapabilities_NormalizeAndRouteSupport(t *testing.T) {
 	if res.Provider.SupportsProbedParam("qwen/qwen3.5-27b", ProbedParamTools) {
 		t.Fatal("expected withdrawn probed capabilities to fail closed, not upgrade to allow-all")
 	}
+
+	// Custom verification tier cannot be self-promoted to verified on heartbeat.
+	pCustom := &Provider{
+		ProviderID:       "p-custom",
+		AssignedID:       "s-custom",
+		ModelID:          "custom/finetune",
+		State:            StateReady,
+		MaxConcurrency:   1,
+		SlotsFree:        1,
+		SlotsTotal:       1,
+		VerificationTier: VerificationTierCustom,
+	}
+	r.Register(pCustom, nil)
+	resCustom := r.ApplyHeartbeatDetailed("p-custom", "s-custom", HeartbeatUpdate{
+		Status:           StateReady,
+		ModelID:          "custom/finetune",
+		MaxConcurrency:   1,
+		SlotsFree:        1,
+		SlotsTotal:       1,
+		At:               time.Now(),
+		VerificationTier: VerificationTierVerified,
+	})
+	if !resCustom.OK || !resCustom.Provider.IsCustomVerificationTier() {
+		t.Fatalf("custom verification tier must not self-promote on heartbeat: %+v", resCustom.Provider.VerificationTier)
+	}
 }

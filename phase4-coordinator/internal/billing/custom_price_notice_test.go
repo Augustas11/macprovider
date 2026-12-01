@@ -56,9 +56,21 @@ func TestEvaluateCustomPriceChange_AsymmetricNotice(t *testing.T) {
 		t.Fatalf("at-24h price = %+v, want %+v", got, higher)
 	}
 
-	// 3. Negative price rejected.
+	// 3. Negative price, excessive price, and zero timestamp rejected.
 	bad := CustomPriceQuote{PromptPerMillionMicros: -1}
 	if _, err := EvaluateCustomPriceChange(base, bad, now); !errors.Is(err, ErrNegativeCustomPrice) {
 		t.Fatalf("expected ErrNegativeCustomPrice, got %v", err)
+	}
+	huge := CustomPriceQuote{PromptPerMillionMicros: MaxCustomPricePerMillionMicros + 1}
+	if _, err := EvaluateCustomPriceChange(base, huge, now); !errors.Is(err, ErrCustomPriceExceedsMax) {
+		t.Fatalf("expected ErrCustomPriceExceedsMax, got %v", err)
+	}
+	if _, err := EvaluateCustomPriceChange(base, higher, time.Time{}); !errors.Is(err, ErrInvalidPriceTimestamp) {
+		t.Fatalf("expected ErrInvalidPriceTimestamp, got %v", err)
+	}
+	// Zero EffectiveAt fails closed (never promotes Pending).
+	malformedSched := CustomPriceSchedule{Active: base, Pending: &higher}
+	if got := malformedSched.ResolveActivePrice(now); got != base {
+		t.Fatalf("zero EffectiveAt promoted Pending: got %+v, want %+v", got, base)
 	}
 }

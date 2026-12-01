@@ -5994,10 +5994,14 @@ struct SelfTestCommand: AsyncParsableCommand {
         print("self-test passed: throughput_tps=\(throughput)")
         if live {
             let trimmedBase = gatewayURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            guard let statusURL = URL(string: "\(trimmedBase)/v1/status") else {
-                throw ValidationError("Invalid gateway URL: \(gatewayURL)")
+            guard let statusURL = URL(string: "\(trimmedBase)/v1/status"),
+                  let scheme = statusURL.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http" else {
+                throw ValidationError("Invalid gateway URL (must use http or https): \(gatewayURL)")
             }
-            let (data, response) = try await URLSession.shared.data(from: statusURL)
+            var statusRequest = URLRequest(url: statusURL)
+            statusRequest.timeoutInterval = 15
+            let (data, response) = try await URLSession.shared.data(for: statusRequest)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 throw ValidationError("Live gateway status check failed at \(statusURL.absoluteString)")
             }

@@ -3286,6 +3286,7 @@ type HeartbeatUpdate struct {
 	ToolSelectionCapabilities []ToolSelectionCapability
 	VisionRuntimeCapabilities []VisionRuntimeCapability
 	ProbedCapabilities        []ProbedCapability
+	ProbedCapabilitiesPresent bool
 	VerificationTier          string
 
 	Status                  State
@@ -3484,12 +3485,14 @@ func (r *Registry) applyHeartbeatLocked(providerID, assignedID string, hb Heartb
 	p.ToolSelectionCapabilities = hb.ToolSelectionCapabilities
 	p.VisionRuntimeCapabilities = hb.VisionRuntimeCapabilities
 	normalizedProbed := NormalizeProbedCapabilities(hb.ProbedCapabilities)
-	if len(normalizedProbed) > 0 || len(p.ProbedCapabilities) > 0 {
+	if hb.ProbedCapabilitiesPresent || len(normalizedProbed) > 0 || len(p.ProbedCapabilities) > 0 {
 		p.ProbedCapabilitiesReported = true
 	}
 	p.ProbedCapabilities = normalizedProbed
-	if strings.TrimSpace(hb.VerificationTier) != "" {
-		p.VerificationTier = NormalizeVerificationTier(hb.VerificationTier)
+	// Related: #2560 Track 1 — a provider may downgrade itself to custom, but
+	// a client heartbeat can NEVER self-promote a custom provider to verified.
+	if strings.EqualFold(strings.TrimSpace(hb.VerificationTier), VerificationTierCustom) {
+		p.VerificationTier = VerificationTierCustom
 	}
 
 	modelIDChanged := !strings.EqualFold(priorModelID, hb.ModelID)

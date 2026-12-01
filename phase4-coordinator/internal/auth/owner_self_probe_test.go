@@ -148,4 +148,47 @@ func TestOwnerSelfProbeHandler_HTTP(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
 		t.Fatalf("rate-limited status=%d retry-after=%q body=%s", rec.Code, rec.Header().Get("Retry-After"), rec.Body.String())
 	}
+
+	// 5. Legacy mp_session cookie MUST be rejected (SPEC-014 v0.11).
+	h2 := auth.NewOwnerSelfProbeHandler(store, auth.NewOwnerSelfProbeGate(5, time.Hour))
+	req = httptest.NewRequest(http.MethodPost, "/v1/providers/owner-self-probe", strings.NewReader(`{"provider_id":"studio-1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: "mp_session", Value: ownerSess})
+	rec = httptest.NewRecorder()
+	h2.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("legacy mp_session cookie must be rejected with 401, got %d", rec.Code)
+	}
+
+	// 6. __Host-mp_session cookie without JSON Content-Type -> 415 (CSRF guard).
+	req = httptest.NewRequest(http.MethodPost, "/v1/providers/owner-self-probe", strings.NewReader(`{"provider_id":"studio-1"}`))
+	req.Header.Set("Content-Type", "text/plain")
+	req.AddCookie(&http.Cookie{Name: "__Host-mp_session", Value: ownerSess})
+	rec = httptest.NewRecorder()
+	h2.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("cookie POST with text/plain must be rejected with 415, got %d", rec.Code)
+	}
+
+	// 7. __Host-mp_session cookie with cross-site Sec-Fetch-Site -> 403 (CSRF guard).
+	req = httptest.NewRequest(http.MethodPost, "/v1/providers/owner-self-probe", strings.NewReader(`{"provider_id":"studio-1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	req.AddCookie(&http.Cookie{Name: "__Host-mp_session", Value: ownerSess})
+	rec = httptest.NewRecorder()
+	h2.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site cookie POST must be rejected with 403, got %d", rec.Code)
+	}
+
+	// 8. Valid __Host-mp_session cookie with application/json + same-origin -> 200 OK.
+	req = httptest.NewRequest(http.MethodPost, "/v1/providers/owner-self-probe", strings.NewReader(`{"provider_id":"studio-1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.AddCookie(&http.Cookie{Name: "__Host-mp_session", Value: ownerSess})
+	rec = httptest.NewRecorder()
+	h2.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid __Host-mp_session cookie POST status=%d want 200 body=%s", rec.Code, rec.Body.String())
+	}
 }

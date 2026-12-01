@@ -3805,7 +3805,7 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 		ToolSelectionCapabilities:  hello.ToolSelectionCapabilities,
 		VisionRuntimeCapabilities:  hello.VisionRuntimeCapabilities,
 		ProbedCapabilities:         hello.ProbedCapabilities,
-		ProbedCapabilitiesReported: len(hello.ProbedCapabilities) > 0,
+		ProbedCapabilitiesReported: hello.ProbedCapabilitiesPresent || len(hello.ProbedCapabilities) > 0,
 		VerificationTier:           pool.NormalizeVerificationTier(hello.VerificationTier),
 
 		ModelParamsB:           hello.ModelParamsB,
@@ -6881,6 +6881,7 @@ func (s *Server) handleHeartbeat(conn net.Conn, providerID, assignedID string, p
 			ToolSelectionCapabilities: hb.ToolSelectionCapabilities,
 			VisionRuntimeCapabilities: hb.VisionRuntimeCapabilities,
 			ProbedCapabilities:        hb.ProbedCapabilities,
+			ProbedCapabilitiesPresent: hb.ProbedCapabilitiesPresent,
 			VerificationTier:          hb.VerificationTier,
 
 			ModelID:                   hb.ModelID,

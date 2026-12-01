@@ -18,7 +18,11 @@ struct PrefixCacheShareConfig: Equatable, Sendable {
         maxTrackedPrefixes: Int = 4096
     ) {
         self.shareAfterDistinctBuyers = max(2, shareAfterDistinctBuyers)
-        self.sharedPoolIDs = sharedPoolIDs
+        self.sharedPoolIDs = Set(
+            sharedPoolIDs
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
         self.maxTrackedPrefixes = max(64, maxTrackedPrefixes)
     }
 }
@@ -63,17 +67,23 @@ final class PrefixCacheShareTracker: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        if buyersByPrefix[normalizedPrefix] == nil {
-            if buyersByPrefix.count >= config.maxTrackedPrefixes, let evicted = insertionOrder.first {
-                insertionOrder.removeFirst()
-                buyersByPrefix.removeValue(forKey: evicted)
+        if var buyers = buyersByPrefix[normalizedPrefix] {
+            // Once promoted, stop inserting new buyer hashes so popular
+            // prefixes never accumulate unbounded per-prefix memory.
+            if buyers.count >= config.shareAfterDistinctBuyers {
+                return true
             }
-            buyersByPrefix[normalizedPrefix] = [normalizedBuyer]
-            insertionOrder.append(normalizedPrefix)
-        } else {
-            buyersByPrefix[normalizedPrefix]?.insert(normalizedBuyer)
+            buyers.insert(normalizedBuyer)
+            buyersByPrefix[normalizedPrefix] = buyers
+            return buyers.count >= config.shareAfterDistinctBuyers
         }
 
-        return (buyersByPrefix[normalizedPrefix]?.count ?? 0) >= config.shareAfterDistinctBuyers
+        if buyersByPrefix.count >= config.maxTrackedPrefixes, let evicted = insertionOrder.first {
+            insertionOrder.removeFirst()
+            buyersByPrefix.removeValue(forKey: evicted)
+        }
+        buyersByPrefix[normalizedPrefix] = [normalizedBuyer]
+        insertionOrder.append(normalizedPrefix)
+        return 1 >= config.shareAfterDistinctBuyers
     }
 }

@@ -67,23 +67,22 @@ enum CapabilityProbeEvaluator {
 extension CoordinatorClient {
     /// Builds the `probed_capabilities` wire array for provider hello,
     /// auth_request, and heartbeat payloads (Related: #2560 Track 2).
+    ///
+    /// Returns `nil` unless an actual live `ProbedCapabilityReport` was
+    /// executed for the loaded model so unprobed or external loopback runtimes
+    /// are never statically locked out.
     static func probedCapabilitiesWire(
         wireModelID: String?,
-        runtimeSource: String?
+        runtimeSource: String?,
+        report: ProbedCapabilityReport? = nil
     ) -> [[String: Any]]? {
+        _ = runtimeSource
         guard let wireModelID = wireModelID?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !wireModelID.isEmpty else {
+              !wireModelID.isEmpty,
+              let report,
+              report.modelID.caseInsensitiveCompare(wireModelID) == .orderedSame else {
             return nil
         }
-        let isNativeMLX = runtimeSource == nil || runtimeSource == "mlx_cache"
-        let report = CapabilityProbeEvaluator.buildReport(
-            modelID: wireModelID,
-            supportsTools: isNativeMLX,
-            supportsJSONObject: isNativeMLX,
-            supportsJSONSchema: isNativeMLX,
-            supportsLogprobs: false,
-            supportsReasoning: isNativeMLX
-        )
         return [report.wireDictionary()]
     }
 }

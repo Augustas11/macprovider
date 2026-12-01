@@ -2486,6 +2486,11 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		if !s.byomDefaultPaidRoutingEligible(p) {
 			continue
 		}
+		// Related: #2560 Track 1 — custom-tier BYOM providers are pinned-only
+		// and must never advertise global pool availability in /v1/models.
+		if p.IsCustomVerificationTier() {
+			continue
+		}
 		listed = append(listed, p)
 		excluded := tier2Active && s.tier2ProviderExcludedForConfig(p, cfg)
 		entry := models[p.ModelID]
@@ -8584,9 +8589,6 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				if !providerSupportsToolSelection(p, req.toolSelection) {
 					return pool.Provider{}, unsupportedToolChoiceRouteError()
 				}
-				if reqParams := requiredProbedParams(req); len(reqParams) > 0 && !p.SupportsAllProbedParams(p.ModelID, reqParams) {
-					return pool.Provider{}, unsupportedProbedCapabilityRouteError()
-				}
 				if req.hasVision && !s.providerSupportsVision(p) {
 					return pool.Provider{}, visionCapacityUnavailableRouteError()
 				}
@@ -8596,6 +8598,9 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				provider, routeErr := s.validatePinnedProviderForRequestWithState(p, req.Model, estimatedTokens, "Pinned session not available", class, poolRequiresSettlementEnforce, admissionCtx, state)
 				if routeErr != nil {
 					return provider, routeErr
+				}
+				if reqParams := requiredProbedParams(req); len(reqParams) > 0 && !provider.SupportsAllProbedParams(provider.ModelID, reqParams) {
+					return pool.Provider{}, unsupportedProbedCapabilityRouteError()
 				}
 				if !s.checkQuota(provider) {
 					return pool.Provider{}, &routeError{status: http.StatusTooManyRequests, code: "provisional_quota_exceeded", message: "Pinned metered provider is over request quota"}
@@ -8639,9 +8644,6 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				if !providerSupportsToolSelection(p, req.toolSelection) {
 					return pool.Provider{}, unsupportedToolChoiceRouteError()
 				}
-				if reqParams := requiredProbedParams(req); len(reqParams) > 0 && !p.SupportsAllProbedParams(p.ModelID, reqParams) {
-					return pool.Provider{}, unsupportedProbedCapabilityRouteError()
-				}
 				if req.hasVision && !s.providerSupportsVision(p) {
 					return pool.Provider{}, visionCapacityUnavailableRouteError()
 				}
@@ -8651,6 +8653,9 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				provider, routeErr := s.validatePinnedProviderForRequestWithState(p, req.Model, estimatedTokens, "Pinned provider not available", class, poolRequiresSettlementEnforce, admissionCtx, state)
 				if routeErr != nil {
 					return provider, routeErr
+				}
+				if reqParams := requiredProbedParams(req); len(reqParams) > 0 && !provider.SupportsAllProbedParams(provider.ModelID, reqParams) {
+					return pool.Provider{}, unsupportedProbedCapabilityRouteError()
 				}
 				if !s.checkQuota(provider) {
 					return pool.Provider{}, &routeError{status: http.StatusTooManyRequests, code: "provisional_quota_exceeded", message: "Pinned metered provider is over request quota"}
@@ -8719,7 +8724,9 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 		}
 		providers = compatible
 	}
-	if compatible, rejected := filterProbedCapabilityCandidates(providers, req); rejected {
+	if compatible, rejected := filterProbedCapabilityCandidatesForModel(providers, req, func(p pool.Provider) bool {
+		return s.providerMatchesRequest(p, req.Model, class)
+	}); rejected {
 		return pool.Provider{}, unsupportedProbedCapabilityRouteError()
 	} else {
 		providers = compatible
@@ -10154,6 +10161,9 @@ func (s *Server) pollQueuedProviderWithContext(ctx context.Context, waiter *slot
 			return pool.Provider{}, queuedProviderPoolSettlementUnsatisfied
 		}
 		if !s.providerMatchesRequest(provider, model, class) {
+			return pool.Provider{}, queuedProviderTerminal
+		}
+		if provider.IsCustomVerificationTier() {
 			return pool.Provider{}, queuedProviderTerminal
 		}
 		// SPEC-042-R005 site (2): the same pool-scoped sandbox view the

@@ -8,10 +8,19 @@ import (
 // CustomPriceNoticeDelay is the mandatory advance notice window before a
 // host-set price increase takes effect (Related: #2560 Track 4b).
 // Price decreases always take effect immediately.
-const CustomPriceNoticeDelay = 24 * time.Hour
+const (
+	CustomPriceNoticeDelay         = 24 * time.Hour
+	MaxCustomPricePerMillionMicros = 1_000_000_000_000 // $1,000,000 per 1M tokens safety cap
+)
 
 // ErrNegativeCustomPrice is returned when any token price component is negative.
 var ErrNegativeCustomPrice = errors.New("custom price components must be non-negative")
+
+// ErrCustomPriceExceedsMax is returned when any token price component exceeds MaxCustomPricePerMillionMicros.
+var ErrCustomPriceExceedsMax = errors.New("custom price component exceeds maximum bound")
+
+// ErrInvalidPriceTimestamp is returned when a zero timestamp is supplied to EvaluateCustomPriceChange.
+var ErrInvalidPriceTimestamp = errors.New("price evaluation timestamp must be non-zero")
 
 // CustomPriceQuote represents per-1M-token USD micro-unit prices for a custom
 // or host-priced model listing.
@@ -31,10 +40,15 @@ type CustomPriceSchedule struct {
 	NoticeRequired     bool              `json:"notice_required"`
 }
 
-// Validate checks that all price components are non-negative.
+// Validate checks that all price components are non-negative and within bounds.
 func (q CustomPriceQuote) Validate() error {
 	if q.PromptPerMillionMicros < 0 || q.CachedPerMillionMicros < 0 || q.CompletionPerMillionMicros < 0 {
 		return ErrNegativeCustomPrice
+	}
+	if q.PromptPerMillionMicros > MaxCustomPricePerMillionMicros ||
+		q.CachedPerMillionMicros > MaxCustomPricePerMillionMicros ||
+		q.CompletionPerMillionMicros > MaxCustomPricePerMillionMicros {
+		return ErrCustomPriceExceedsMax
 	}
 	return nil
 }
@@ -46,6 +60,9 @@ func (q CustomPriceQuote) Validate() error {
 //     active and schedules next at now + CustomPriceNoticeDelay (24h) with
 //     NoticeRequired=true.
 func EvaluateCustomPriceChange(current, next CustomPriceQuote, now time.Time) (CustomPriceSchedule, error) {
+	if now.IsZero() {
+		return CustomPriceSchedule{}, ErrInvalidPriceTimestamp
+	}
 	if err := current.Validate(); err != nil {
 		return CustomPriceSchedule{}, err
 	}
@@ -75,9 +92,10 @@ func EvaluateCustomPriceChange(current, next CustomPriceQuote, now time.Time) (C
 }
 
 // ResolveActivePrice returns the price in effect at now, promoting Pending once
-// now reaches or passes EffectiveAt.
+// now reaches or passes EffectiveAt. Fails closed (keeps Active) if EffectiveAt
+// or now is zero.
 func (s CustomPriceSchedule) ResolveActivePrice(now time.Time) CustomPriceQuote {
-	if s.Pending != nil && !now.UTC().Before(s.EffectiveAt.UTC()) {
+	if s.Pending != nil && !s.EffectiveAt.IsZero() && !now.IsZero() && !now.UTC().Before(s.EffectiveAt.UTC()) {
 		return *s.Pending
 	}
 	return s.Active
