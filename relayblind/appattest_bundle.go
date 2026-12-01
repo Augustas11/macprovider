@@ -23,6 +23,16 @@ const (
 
 	PrivacyAppAttestBundleVersion = "privacy-app-attest-bundle-v1"
 
+	// MaxAppAttestLeafLifetime bounds the enrollment leaf certificate validity
+	// window (Apple issues 72-hour App Attest leaf certs; cap at 7 days).
+	MaxAppAttestLeafLifetime = 7 * 24 * time.Hour
+
+	// DefaultBuyerPostureMaxAgeSeconds is the default freshness bound for
+	// CodeBoundStatement.CheckedAtUnix and PostureStatement.IssuedAtUnix on the
+	// buyer side (150s posture max age + 30s clock skew).
+	DefaultBuyerPostureMaxAgeSeconds = int64(180)
+	BuyerPostureFutureSkewSeconds    = int64(30)
+
 	// §4.13 code-signing flag masks.
 	// CS_VALID | CS_HARD | CS_KILL | CS_RUNTIME
 	CodeBoundRequiredCSFlags uint64 = 0x0001_0301
@@ -143,6 +153,7 @@ type PrivacyAppAttestBundle struct {
 	Version            string             `json:"version"`
 	AttestationObject  string             `json:"attestation_object"`
 	ClientDataHash     string             `json:"client_data_hash"`
+	EnrolledAtUnix     int64              `json:"enrolled_at_unix"`
 	AppID              string             `json:"app_id"`
 	KeyID              string             `json:"key_id"`
 	CodeBoundStatement CodeBoundStatement `json:"code_bound_statement"`
@@ -154,6 +165,9 @@ type PrivacyAppAttestBundle struct {
 func (b PrivacyAppAttestBundle) Validate() error {
 	if b.Version != PrivacyAppAttestBundleVersion {
 		return fmt.Errorf("%w: version", ErrInvalidAppAttestBundle)
+	}
+	if b.EnrolledAtUnix <= 0 {
+		return fmt.Errorf("%w: enrolled_at_unix", ErrInvalidAppAttestBundle)
 	}
 	teamID, bundleID, ok := splitAppID(b.AppID)
 	if !ok || !validTeamID(teamID) || !visibleASCII(bundleID, MaxIdentifierBytes) {
@@ -193,16 +207,21 @@ func splitAppID(appID string) (teamID, bundleID string, ok bool) {
 // BuyerAppAttestVerifyInput specifies the buyer-pinned trust anchors and
 // reservation bindings checked against a PrivacyAppAttestBundle.
 type BuyerAppAttestVerifyInput struct {
-	ExpectedIdentityPublicKey string
-	ExpectedKeyRecordDigest   string
-	ExpectedCodeCDHash        string
-	ExpectedBinaryVersion     string
+	ExpectedIdentityPublicKey      string
+	ExpectedSEPublicKeyFingerprint string
+	ExpectedKeyRecordDigest        string
+	ExpectedCodeCDHash             string
+	ExpectedBinaryVersion          string
 	// ExpectedTeamID, ExpectedBundleID, and ExpectedAppID constrain the Apple
-	// App ID (<team_id>.<bundle_id>). If ExpectedAppID is empty, ExpectedBundleID
-	// defaults to "tech.malibu.app".
+	// App ID (<team_id>.<bundle_id>). An explicit Team ID (via ExpectedTeamID
+	// or ExpectedAppID) is REQUIRED; wildcard team IDs are rejected.
+	// If ExpectedAppID is empty, ExpectedBundleID defaults to "tech.malibu.app".
 	ExpectedTeamID   string
 	ExpectedBundleID string
 	ExpectedAppID    string
+	// MaxPostureAgeSeconds bounds the age of CheckedAtUnix and IssuedAtUnix
+	// against Now; zero defaults to DefaultBuyerPostureMaxAgeSeconds (180s).
+	MaxPostureAgeSeconds int64
 	// ApprovedCDHashes, when non-nil, requires the attested runtime
 	// (team_id, signing_identifier, code_cdhash, binary_version) to appear in
 	// the offline-signed approved cdhash list.
@@ -214,9 +233,10 @@ type BuyerAppAttestVerifyInput struct {
 }
 
 // VerifyPrivacyAppAttestBundle performs full buyer-side verification of the
-// provider's Apple App Attest certificate chain, nonce/identity binding, App ID,
-// code-bound assertion, posture statement, and optional offline-signed approved
-// cdhash list (SPEC-049-R016 v0.9.0).
+// provider's Apple App Attest certificate chain (at enrolled_at_unix, handling
+// Apple's 72-hour leaf cert lifetime), nonce/identity/SE-key binding, pinned
+// Team ID & App ID, code-bound assertion, posture freshness against now, and
+// optional offline-signed approved cdhash list (SPEC-049-R016 v0.9.0).
 func VerifyPrivacyAppAttestBundle(bundle PrivacyAppAttestBundle, in BuyerAppAttestVerifyInput) error {
 	if err := bundle.Validate(); err != nil {
 		return err
@@ -226,10 +246,17 @@ func VerifyPrivacyAppAttestBundle(bundle PrivacyAppAttestBundle, in BuyerAppAtte
 		return fmt.Errorf("%w: app_id", ErrInvalidAppAttestBundle)
 	}
 	if in.ExpectedAppID != "" {
+		expTeam, _, expOK := splitAppID(in.ExpectedAppID)
+		if !expOK || !validTeamID(expTeam) {
+			return fmt.Errorf("%w: expected_app_id invalid", ErrInvalidAppAttestBundle)
+		}
 		if bundle.AppID != in.ExpectedAppID {
 			return fmt.Errorf("%w: app_id mismatch", ErrInvalidAppAttestBundle)
 		}
 	} else {
+		if !validTeamID(in.ExpectedTeamID) {
+			return fmt.Errorf("%w: pinned team_id required", ErrInvalidAppAttestBundle)
+		}
 		wantBundle := in.ExpectedBundleID
 		if wantBundle == "" {
 			wantBundle = PrivacyAttestorBundleIdentifier
@@ -237,7 +264,7 @@ func VerifyPrivacyAppAttestBundle(bundle PrivacyAppAttestBundle, in BuyerAppAtte
 		if bundleID != wantBundle {
 			return fmt.Errorf("%w: bundle_id mismatch", ErrInvalidAppAttestBundle)
 		}
-		if in.ExpectedTeamID != "" && teamID != in.ExpectedTeamID {
+		if teamID != in.ExpectedTeamID {
 			return fmt.Errorf("%w: team_id mismatch", ErrInvalidAppAttestBundle)
 		}
 	}
@@ -254,6 +281,10 @@ func VerifyPrivacyAppAttestBundle(bundle PrivacyAppAttestBundle, in BuyerAppAtte
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	if bundle.EnrolledAtUnix > now.Unix()+BuyerPostureFutureSkewSeconds {
+		return fmt.Errorf("%w: enrolled_at_unix in the future", ErrInvalidAppAttestBundle)
+	}
+	enrolledAt := time.Unix(bundle.EnrolledAtUnix, 0).UTC()
 
 	attestationRaw, _ := decodeBase64URL(bundle.AttestationObject)
 	clientDataHash, _ := decodeBase64URLFixed(bundle.ClientDataHash, sha256.Size)
@@ -261,22 +292,35 @@ func VerifyPrivacyAppAttestBundle(bundle PrivacyAppAttestBundle, in BuyerAppAtte
 	assertionRaw, _ := decodeBase64URL(bundle.Assertion)
 
 	// 1. Verify Apple App Attest X.509 certificate chain against Apple Root CA
-	// (or test root), nonce extension, rpIdHash (App ID), production AAGUID,
-	// keyId == SHA-256(leaf key), and SIP + Full Security ACL.
+	// (or test root) at enrolled_at_unix (Apple leaf certs expire after 72h),
+	// nonce extension, rpIdHash (App ID), production AAGUID, keyId == SHA-256(leaf key),
+	// and SIP + Full Security ACL.
 	attestedKey, err := appattest.VerifyAttestation(appattest.AttestationInput{
 		Attestation:    attestationRaw,
 		KeyID:          keyIDRaw,
 		ClientDataHash: clientDataHash,
 		AppID:          bundle.AppID,
-		Now:            now,
+		Now:            enrolledAt,
 		Root:           root,
 	})
 	if err != nil {
 		return fmt.Errorf("%w: attestation verification failed: %v", ErrInvalidAppAttestBundle, err)
 	}
+	if attestedKey.LeafNotAfter.Before(attestedKey.LeafNotBefore) ||
+		attestedKey.LeafNotAfter.Sub(attestedKey.LeafNotBefore) > MaxAppAttestLeafLifetime ||
+		enrolledAt.Before(attestedKey.LeafNotBefore) || enrolledAt.After(attestedKey.LeafNotAfter) {
+		return fmt.Errorf("%w: leaf certificate validity window invalid", ErrInvalidAppAttestBundle)
+	}
 
-	// 2. Verify posture statement required hardening flags and reservation bindings.
+	// 2. Verify posture statement required hardening flags, freshness, and reservation bindings.
 	posture := bundle.PostureStatement
+	maxAge := in.MaxPostureAgeSeconds
+	if maxAge <= 0 {
+		maxAge = DefaultBuyerPostureMaxAgeSeconds
+	}
+	if posture.IssuedAtUnix > now.Unix()+BuyerPostureFutureSkewSeconds || now.Unix()-posture.IssuedAtUnix > maxAge {
+		return fmt.Errorf("%w: posture issued_at_unix stale or future", ErrInvalidAppAttestBundle)
+	}
 	if !posture.HardenedRuntime || !posture.LibraryValidation || posture.GetTaskAllow ||
 		posture.CSDebugged || posture.PTraced || !posture.PTDenyAttachApplied ||
 		!posture.CoreDumpsDisabled || !posture.SIPEnabled || !posture.DiagnosticEnvClear ||
@@ -297,13 +341,16 @@ func VerifyPrivacyAppAttestBundle(bundle PrivacyAppAttestBundle, in BuyerAppAtte
 	}
 
 	// 3. Verify CodeBoundStatement binds posture digest, nonce, identity key,
-	// runtime team/signing_identifier/cdhash, and required CS flags.
+	// SE public key, runtime team/signing_identifier/cdhash, freshness, and required CS flags.
 	postureFraming, err := posture.Framing()
 	if err != nil {
 		return fmt.Errorf("%w: posture framing: %v", ErrInvalidAppAttestBundle, err)
 	}
 	postureDigest := sha256.Sum256(postureFraming)
 	cb := bundle.CodeBoundStatement
+	if cb.CheckedAtUnix > now.Unix()+BuyerPostureFutureSkewSeconds || now.Unix()-cb.CheckedAtUnix > maxAge {
+		return fmt.Errorf("%w: code-bound checked_at_unix stale or future", ErrInvalidAppAttestBundle)
+	}
 	if cb.ProviderID != posture.ProviderID || cb.AssignedSession != posture.AssignedSession || cb.Nonce != posture.Nonce {
 		return fmt.Errorf("%w: code-bound session or nonce mismatch", ErrInvalidAppAttestBundle)
 	}
@@ -312,6 +359,15 @@ func VerifyPrivacyAppAttestBundle(bundle PrivacyAppAttestBundle, in BuyerAppAtte
 	}
 	if in.ExpectedIdentityPublicKey != "" && subtle.ConstantTimeCompare([]byte(cb.IdentityPublicKey), []byte(in.ExpectedIdentityPublicKey)) != 1 {
 		return fmt.Errorf("%w: code-bound identity_public_key mismatch", ErrInvalidAppAttestBundle)
+	}
+	if in.ExpectedSEPublicKeyFingerprint != "" {
+		seRaw, err := DecodeSEPublicKey(cb.SEPublicKey)
+		if err != nil {
+			return fmt.Errorf("%w: code-bound se_public_key invalid", ErrInvalidAppAttestBundle)
+		}
+		if subtle.ConstantTimeCompare([]byte(PublicKeyFingerprint(seRaw)), []byte(in.ExpectedSEPublicKeyFingerprint)) != 1 {
+			return fmt.Errorf("%w: code-bound se_public_key fingerprint mismatch", ErrInvalidAppAttestBundle)
+		}
 	}
 	if subtle.ConstantTimeCompare([]byte(cb.AppAttestKeyID), []byte(bundle.KeyID)) != 1 {
 		return fmt.Errorf("%w: code-bound app_attest_key_id mismatch", ErrInvalidAppAttestBundle)

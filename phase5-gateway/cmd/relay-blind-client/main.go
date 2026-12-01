@@ -330,10 +330,17 @@ func run(ctx context.Context, opts options, stdin io.Reader, stdout, stderr io.W
 	if reservation.ExpiresAtUnix <= verificationTime.Unix() {
 		return errors.New("route reservation is expired")
 	}
+	var expectedSEFingerprint string
 	if useDirectory {
 		pin, err = directory.PinForRecord(reservation.KeyRecord, opts.model)
 		if err != nil {
 			return fmt.Errorf("provider identity rejected: %w", err)
+		}
+		for _, entry := range directory.Entries {
+			if entry.Fingerprint == reservation.KeyRecord.IdentityFingerprint && !entry.Revoked {
+				expectedSEFingerprint = entry.SEPublicKeyFingerprint
+				break
+			}
 		}
 	}
 	if err := pin.VerifyRecord(reservation.KeyRecord, verificationTime); err != nil {
@@ -344,7 +351,7 @@ func run(ctx context.Context, opts options, stdin io.Reader, stdout, stderr io.W
 		if teamID == "" {
 			teamID = strings.TrimSpace(getenv(privacyAppAttestTeamIDEnv))
 		}
-		if err := requirePrivacyReservation(reservation, pin, assurance, approvedCDHashes, teamID, opts.appAttestRoot, verificationTime); err != nil {
+		if err := requirePrivacyReservation(reservation, pin, expectedSEFingerprint, assurance, approvedCDHashes, teamID, opts.appAttestRoot, verificationTime); err != nil {
 			return err
 		}
 		// SPEC-049-R032 item 4: the reservation is bound to the selected
@@ -522,7 +529,7 @@ func copyVerifiedResponse(response *http.Response, stream bool, stdout io.Writer
 // requirePrivacyReservation checks the reservation before encryption:
 // label, key attestation, optional offline-signed approved cdhash list, and
 // Apple App Attest trust bundle (SPEC-049-R016, SPEC-049-R034).
-func requirePrivacyReservation(reservation relayblind.ReservationResponse, pin relayblind.IdentityPin, assurance string, approvedCDHashes *relayblind.ApprovedCDHashList, expectedTeamID string, appAttestRoot *x509.Certificate, now time.Time) error {
+func requirePrivacyReservation(reservation relayblind.ReservationResponse, pin relayblind.IdentityPin, expectedSEFingerprint, assurance string, approvedCDHashes *relayblind.ApprovedCDHashList, expectedTeamID string, appAttestRoot *x509.Certificate, now time.Time) error {
 	if reservation.Version != relayblind.PrivacyReservationVersion {
 		return errors.New("privacy class reservation rejected")
 	}
@@ -538,18 +545,19 @@ func requirePrivacyReservation(reservation relayblind.ReservationResponse, pin r
 	}
 	if reservation.PrivacyAppAttestBundle != nil {
 		if err := relayblind.VerifyPrivacyAppAttestBundle(*reservation.PrivacyAppAttestBundle, relayblind.BuyerAppAttestVerifyInput{
-			ExpectedIdentityPublicKey: pin.IdentityPublicKey,
-			ExpectedKeyRecordDigest:   reservation.KeyRecordDigest,
-			ExpectedCodeCDHash:        attestation.CodeCDHash,
-			ExpectedBinaryVersion:     attestation.BinaryVersion,
-			ExpectedTeamID:            expectedTeamID,
-			ApprovedCDHashes:          approvedCDHashes,
-			Root:                      appAttestRoot,
-			Now:                       now,
+			ExpectedIdentityPublicKey:      pin.IdentityPublicKey,
+			ExpectedSEPublicKeyFingerprint: expectedSEFingerprint,
+			ExpectedKeyRecordDigest:        reservation.KeyRecordDigest,
+			ExpectedCodeCDHash:             attestation.CodeCDHash,
+			ExpectedBinaryVersion:          attestation.BinaryVersion,
+			ExpectedTeamID:                 expectedTeamID,
+			ApprovedCDHashes:               approvedCDHashes,
+			Root:                           appAttestRoot,
+			Now:                            now,
 		}); err != nil {
 			return fmt.Errorf("privacy app attest bundle rejected: %w", err)
 		}
-	} else if expectedTeamID != "" || appAttestRoot != nil {
+	} else if assurance == relayblind.PrivacyAssuranceCodeBound || expectedTeamID != "" || appAttestRoot != nil {
 		return errors.New("privacy app attest bundle missing from reservation")
 	}
 	return nil
@@ -1077,10 +1085,10 @@ func fetchPrivacyDirectoryRaw(ctx context.Context, base *url.URL, bearer string,
 	return dir, raw, response.Header.Clone(), nil
 }
 
-// fetchAndVerifyPrivacyDirectory fetches the online-signed directory and, when
-// the transparency log is advertised or a local log-state checkpoint is
-// configured, fetches GET /v1/privacy-class/directory/log and verifies Merkle
-// inclusion and monotonic consistency (SPEC-049-R028 v0.9.0).
+// fetchAndVerifyPrivacyDirectory fetches the online-signed directory and ALWAYS
+// fetches GET /v1/privacy-class/directory/log to verify the Signed Tree Head,
+// Merkle inclusion, optional directory response headers, and monotonic
+// consistency (SPEC-049-R028 v0.9.0).
 func fetchAndVerifyPrivacyDirectory(ctx context.Context, base *url.URL, bearer string, publicKey ed25519.PublicKey, opts options, getenv func(string) string) (relayblind.IdentityDirectory, error) {
 	dir, raw, headers, err := fetchPrivacyDirectoryRaw(ctx, base, bearer, publicKey)
 	if err != nil {
@@ -1089,10 +1097,6 @@ func fetchAndVerifyPrivacyDirectory(ctx context.Context, base *url.URL, bearer s
 	statePath := strings.TrimSpace(opts.directoryLogState)
 	if statePath == "" {
 		statePath = strings.TrimSpace(getenv(privacyDirectoryLogStateEnv))
-	}
-	logAdvertised := headers.Get(relayblind.DirectoryLogRootHashHeader) != "" || headers.Get(relayblind.DirectoryLogIndexHeader) != ""
-	if !logAdvertised && statePath == "" {
-		return dir, nil
 	}
 	var prevHead *relayblind.DirectoryLogHead
 	if statePath != "" {
@@ -1109,9 +1113,29 @@ func fetchAndVerifyPrivacyDirectory(ctx context.Context, base *url.URL, bearer s
 			return relayblind.IdentityDirectory{}, fmt.Errorf("read directory log state: %w", readErr)
 		}
 	}
-	logPath := privacyDirectoryLogPath
+	hdrIndex := strings.TrimSpace(headers.Get(relayblind.DirectoryLogIndexHeader))
+	hdrRoot := strings.TrimSpace(headers.Get(relayblind.DirectoryLogRootHashHeader))
+	hdrEntry := strings.TrimSpace(headers.Get(relayblind.DirectoryLogEntryHashHeader))
+	var parsedHdrIndex uint64
+	hasHdrIndex := false
+	if hdrIndex != "" {
+		v, err := strconv.ParseUint(hdrIndex, 10, 64)
+		if err != nil {
+			return relayblind.IdentityDirectory{}, errors.New("invalid directory log index header")
+		}
+		parsedHdrIndex = v
+		hasHdrIndex = true
+	}
+	query := url.Values{}
 	if prevHead != nil {
-		logPath += "?from_size=" + strconv.FormatUint(prevHead.TreeSize, 10)
+		query.Set("from_size", strconv.FormatUint(prevHead.TreeSize, 10))
+	}
+	if hasHdrIndex {
+		query.Set("log_index", strconv.FormatUint(parsedHdrIndex, 10))
+	}
+	logPath := privacyDirectoryLogPath
+	if encodedQuery := query.Encode(); encodedQuery != "" {
+		logPath += "?" + encodedQuery
 	}
 	requestID, err := newRequestID()
 	if err != nil {
@@ -1133,23 +1157,81 @@ func fetchAndVerifyPrivacyDirectory(ctx context.Context, base *url.URL, bearer s
 	if logResp.StatusCode != http.StatusOK {
 		return relayblind.IdentityDirectory{}, fmt.Errorf("directory transparency log HTTP %d", logResp.StatusCode)
 	}
-	newHead, err := relayblind.VerifyDirectoryLogResponse(logBody, raw, prevHead)
+	newHead, err := relayblind.VerifyDirectoryLogResponse(logBody, raw, publicKey, prevHead)
 	if err != nil {
 		return relayblind.IdentityDirectory{}, fmt.Errorf("directory transparency log verification failed: %w", err)
 	}
-	if hdrRoot := headers.Get(relayblind.DirectoryLogRootHashHeader); hdrRoot != "" && hdrRoot != newHead.RootHash {
-		return relayblind.IdentityDirectory{}, errors.New("directory transparency log root header mismatch")
+	if hasHdrIndex || hdrRoot != "" || hdrEntry != "" {
+		parsedLog, err := relayblind.ParseDirectoryLogResponse(logBody)
+		if err != nil {
+			return relayblind.IdentityDirectory{}, fmt.Errorf("directory transparency log parse failed: %w", err)
+		}
+		expectedSHA := relayblind.DigestBytesHex(raw)
+		var matched *relayblind.DirectoryLogEntry
+		for i := len(parsedLog.Entries) - 1; i >= 0; i-- {
+			if parsedLog.Entries[i].DirectorySHA256 == expectedSHA {
+				e := parsedLog.Entries[i]
+				matched = &e
+				break
+			}
+		}
+		if matched == nil {
+			return relayblind.IdentityDirectory{}, errors.New("directory transparency log missing matched entry")
+		}
+		if hasHdrIndex && matched.LogIndex != parsedHdrIndex {
+			return relayblind.IdentityDirectory{}, errors.New("directory transparency log index header mismatch")
+		}
+		if hdrEntry != "" && matched.EntryHash != hdrEntry {
+			return relayblind.IdentityDirectory{}, errors.New("directory transparency log entry hash header mismatch")
+		}
+		if hdrRoot != "" && matched.RootHash != hdrRoot {
+			return relayblind.IdentityDirectory{}, errors.New("directory transparency log root header mismatch")
+		}
 	}
 	if statePath != "" {
 		encoded, err := relayblind.MarshalDirectoryLogHead(newHead)
 		if err != nil {
 			return relayblind.IdentityDirectory{}, err
 		}
-		if err := os.WriteFile(statePath, encoded, 0o600); err != nil {
+		if err := writeFileAtomic(statePath, encoded, 0o600); err != nil {
 			return relayblind.IdentityDirectory{}, fmt.Errorf("persist directory log state: %w", err)
 		}
 	}
 	return dir, nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".directory-log-state-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func loadBuyerApprovedCDHashList(opts options, getenv func(string) string) (*relayblind.ApprovedCDHashList, error) {

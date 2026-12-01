@@ -399,7 +399,9 @@ func TestEnrollmentFencedForStaleSessionAndRevokedKeys(t *testing.T) {
 		if _, err := f.store.ReenrollPrivacyProvider(context.Background(), f.providerID, "operator", f.now, 5*time.Minute); err != nil {
 			t.Fatal(err)
 		}
-		mustReject(t, f.auth.VerifyPosture(context.Background(), f.providerID, f.session, nonce, f.response(f.statement(nonce, 0, issued)), nil, f.now), "posture_keys_stale")
+		stmt := f.statement(nonce, 0, issued)
+		_, err = f.auth.VerifyPostureWithEvidence(context.Background(), f.providerID, f.session, nonce, f.response(stmt), f.buildCodeBoundEvidence(stmt), nil, f.now)
+		mustReject(t, err, "posture_keys_stale")
 		if _, ok := activeEnrollment(t, f); ok {
 			t.Fatal("in-flight posture enrolled keys a reenroll revoked")
 		}
@@ -1027,7 +1029,8 @@ func TestReleaseDerivedApprovalAndOverrides(t *testing.T) {
 		}
 		statement := f.statement(nonce, 0, issued)
 		statement.BinaryVersion = version
-		return f.auth.VerifyPosture(context.Background(), f.providerID, f.session, nonce, f.response(statement), nil, f.now)
+		_, err = f.auth.VerifyPostureWithEvidence(context.Background(), f.providerID, f.session, nonce, f.response(statement), f.buildCodeBoundEvidence(statement), nil, f.now)
+		return err
 	}
 
 	t.Run("signed release approves without config", func(t *testing.T) {

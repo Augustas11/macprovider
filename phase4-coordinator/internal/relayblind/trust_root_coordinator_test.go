@@ -22,7 +22,7 @@ func TestDirectoryTransparencyLogPersistenceAndConsistency(t *testing.T) {
 	if err := f.posture(1); err != nil {
 		t.Fatal(err)
 	}
-	_, dirPriv, err := ed25519.GenerateKey(rand.Reader)
+	dirPub, dirPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,9 +43,20 @@ func TestDirectoryTransparencyLogPersistenceAndConsistency(t *testing.T) {
 		t.Fatalf("DirectoryLog 0: %v", err)
 	}
 	rawLog0, _ := json.Marshal(log0)
-	head0, err := VerifyDirectoryLogResponse(rawLog0, env0, nil)
+	head0, err := VerifyDirectoryLogResponse(rawLog0, env0, dirPub, nil)
 	if err != nil {
 		t.Fatalf("VerifyDirectoryLogResponse 0: %v", err)
+	}
+
+	// Read-only guarantee: calling DirectoryLog after cache TTL without calling
+	// EnvelopeWithLogEntry does NOT append a new entry.
+	afterTTL := f.now.Add(20 * time.Second)
+	logReadOnly, err := svc.DirectoryLog(context.Background(), afterTTL, 0, 10, 0)
+	if err != nil {
+		t.Fatalf("DirectoryLog read-only: %v", err)
+	}
+	if logReadOnly.TreeSize != 1 {
+		t.Fatalf("expected DirectoryLog to be read-only (tree_size=1), got %d", logReadOnly.TreeSize)
 	}
 
 	// Advance past cache TTL so a new directory version is signed and logged.
@@ -62,12 +73,78 @@ func TestDirectoryTransparencyLogPersistenceAndConsistency(t *testing.T) {
 		t.Fatalf("DirectoryLog 1: %v", err)
 	}
 	rawLog1, _ := json.Marshal(log1)
-	head1, err := VerifyDirectoryLogResponse(rawLog1, env1, &head0)
+	head1, err := VerifyDirectoryLogResponse(rawLog1, env1, dirPub, &head0)
 	if err != nil {
 		t.Fatalf("VerifyDirectoryLogResponse 0->1: %v", err)
 	}
 	if head1.TreeSize != 2 || head1.LogIndex != 1 {
 		t.Fatalf("unexpected head1: %+v", head1)
+	}
+
+	// 15s cache rollover: proving inclusion of env0 (log_index=0) in tree_size=2.
+	logRollover, err := svc.DirectoryLog(context.Background(), later, 0, 10, head0.TreeSize, 0)
+	if err != nil {
+		t.Fatalf("DirectoryLog rollover: %v", err)
+	}
+	rawRollover, _ := json.Marshal(logRollover)
+	if _, err := VerifyDirectoryLogResponse(rawRollover, env0, dirPub, &head0); err != nil {
+		t.Fatalf("VerifyDirectoryLogResponse rollover env0 in tree 2: %v", err)
+	}
+}
+
+func TestStoreDirectoryLogPaginationOver256Entries(t *testing.T) {
+	f := newPrivacyFixture(t, nil)
+	dirPub, dirPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lastEnv []byte
+	for i := 0; i < 260; i++ {
+		env := []byte(`{"version":"dir","seq":` + time.Unix(1_800_000_000+int64(i), 0).UTC().Format("20060102150405") + `}`)
+		if _, err := f.store.AppendDirectoryLog(context.Background(), env, 1_800_000_000+int64(i), f.now.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatalf("AppendDirectoryLog(%d): %v", i, err)
+		}
+		lastEnv = env
+	}
+	logResp, err := f.store.DirectoryLog(context.Background(), 0, MaxDirectoryLogPageEntries, 0)
+	if err != nil {
+		t.Fatalf("Store.DirectoryLog(260): %v", err)
+	}
+	if logResp.TreeSize != 260 || len(logResp.Entries) != MaxDirectoryLogPageEntries {
+		t.Fatalf("tree_size=%d entries=%d, want 260 / %d", logResp.TreeSize, len(logResp.Entries), MaxDirectoryLogPageEntries)
+	}
+	if logResp.Entries[0].LogIndex != 4 || logResp.Entries[len(logResp.Entries)-1].LogIndex != 259 {
+		t.Fatalf("page range = [%d..%d], want [4..259]", logResp.Entries[0].LogIndex, logResp.Entries[len(logResp.Entries)-1].LogIndex)
+	}
+	if err := SignDirectoryLogResponse(&logResp, dirPriv); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(logResp)
+	head, err := VerifyDirectoryLogResponse(raw, lastEnv, dirPub, nil)
+	if err != nil {
+		t.Fatalf("VerifyDirectoryLogResponse(260) failed: %v", err)
+	}
+	if head.TreeSize != 260 || head.LogIndex != 259 {
+		t.Fatalf("unexpected head: %+v", head)
+	}
+}
+
+func TestUnattestedEnrollmentDoesNotCommit(t *testing.T) {
+	f := newEnrollmentFixture(t, nil)
+	if err := f.acceptClaim(); err != nil {
+		t.Fatal(err)
+	}
+	nonce, issued, err := f.auth.BeginChallenge(f.providerID, f.session, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt := f.statement(nonce, 1, issued)
+	// No code-bound evidence: must reject and NOT commit durable enrollment.
+	if err := f.auth.VerifyPosture(context.Background(), f.providerID, f.session, nonce, f.response(stmt), nil, f.now); err == nil {
+		t.Fatal("expected unattested enrollment to be rejected")
+	}
+	if _, ok := activeEnrollment(t, f); ok {
+		t.Fatal("unattested posture must not commit durable enrollment")
 	}
 }
 

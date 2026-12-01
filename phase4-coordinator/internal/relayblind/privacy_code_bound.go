@@ -106,9 +106,10 @@ func ParseCodeBoundEvidence(raw []byte) (CodeBoundEvidence, error) {
 type AppAttestKeyLookup func(ctx context.Context, providerID string) (keyID, publicKey []byte, ok bool, err error)
 
 // AppAttestAttestationLookup optionally reads a provider's recorded Apple App
-// Attest attestation object (CBOR containing x5c cert chain) and client_data_hash
-// so reservations can include the buyer-verifiable trust bundle (SPEC-049-R016).
-type AppAttestAttestationLookup func(ctx context.Context, providerID string) (attestationObject, clientDataHash []byte, ok bool, err error)
+// Attest attestation object (CBOR containing x5c cert chain), client_data_hash,
+// and enrolled_at_unix so reservations can include the buyer-verifiable trust
+// bundle (SPEC-049-R016).
+type AppAttestAttestationLookup func(ctx context.Context, providerID string) (attestationObject, clientDataHash []byte, enrolledAtUnix int64, ok bool, err error)
 
 // CodeBoundConfig wires SPEC-049-R033: the SPEC-033 record reader and the
 // App Attest team and bundle the coordinator already pins for SPEC-033.
@@ -280,11 +281,12 @@ func (a *PrivacyAuthority) evaluateCodeBound(ctx context.Context, providerID, se
 	}
 	var bundle *PrivacyAppAttestBundle
 	if verifier.attestationLookup != nil {
-		if attObj, attClientHash, attOK, attErr := verifier.attestationLookup(ctx, providerID); attErr == nil && attOK && len(attObj) > 0 && len(attClientHash) == 32 {
+		if attObj, attClientHash, enrolledAtUnix, attOK, attErr := verifier.attestationLookup(ctx, providerID); attErr == nil && attOK && len(attObj) > 0 && len(attClientHash) == 32 && enrolledAtUnix > 0 {
 			b := PrivacyAppAttestBundle{
 				Version:            PrivacyAppAttestBundleVersion,
 				AttestationObject:  encodeBase64URL(attObj),
 				ClientDataHash:     encodeBase64URL(attClientHash),
+				EnrolledAtUnix:     enrolledAtUnix,
 				AppID:              verifier.appID,
 				KeyID:              cb.AppAttestKeyID,
 				CodeBoundStatement: cb,

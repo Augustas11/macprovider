@@ -88,7 +88,9 @@ type AttestationInput struct {
 // AttestedKey is the verified credential. PublicKey is the 65-byte
 // uncompressed P-256 point, which is public material.
 type AttestedKey struct {
-	PublicKey []byte
+	PublicKey     []byte
+	LeafNotBefore time.Time
+	LeafNotAfter  time.Time
 }
 
 // attestPolicy relaxes the two SPEC-033 §5.7.2 policy checks that Apple's own
@@ -241,7 +243,11 @@ func verifyAttestation(in AttestationInput, policy attestPolicy) (AttestedKey, e
 			return AttestedKey{}, fmt.Errorf("%w: value", ErrACLMismatch)
 		}
 	}
-	return AttestedKey{PublicKey: point}, nil
+	return AttestedKey{
+		PublicKey:     point,
+		LeafNotBefore: leaf.NotBefore,
+		LeafNotAfter:  leaf.NotAfter,
+	}, nil
 }
 
 func verifyChain(leaf *x509.Certificate, intermediates []*x509.Certificate, root *x509.Certificate, now time.Time) error {

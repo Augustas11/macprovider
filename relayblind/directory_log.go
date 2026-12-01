@@ -2,7 +2,9 @@ package relayblind
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +18,7 @@ import (
 const (
 	DirectoryLogResponseVersion = "privacy-directory-log-v1"
 	DirectoryLogEntryDomain     = "macprovider/spec049/directory-log-entry/v1"
+	DirectorySTHDomain          = "macprovider/spec049/directory-sth/v1"
 	GenesisPrevEntryHash        = "0000000000000000000000000000000000000000000000000000000000000000"
 
 	DirectoryLogIndexHeader     = "X-MacProvider-Privacy-Directory-Log-Index"
@@ -53,9 +56,68 @@ type DirectoryLogResponse struct {
 	Version          string              `json:"version"`
 	TreeSize         uint64              `json:"tree_size"`
 	RootHash         string              `json:"root_hash"`
+	KeyID            string              `json:"key_id"`
+	STHSignature     string              `json:"sth_signature"`
 	Entries          []DirectoryLogEntry `json:"entries"`
 	InclusionProof   []string            `json:"inclusion_proof"`
 	ConsistencyProof []string            `json:"consistency_proof,omitempty"`
+}
+
+// DirectorySTHFraming builds the canonical Ed25519 signing payload for the
+// Signed Tree Head (version, tree_size, root_hash).
+func DirectorySTHFraming(version string, treeSize uint64, rootHash string) ([]byte, error) {
+	if version != DirectoryLogResponseVersion || treeSize == 0 || !validHexSHA256(rootHash) {
+		return nil, ErrInvalidDirectoryLog
+	}
+	var buf bytes.Buffer
+	if err := writeFrame(&buf, []byte(DirectorySTHDomain)); err != nil {
+		return nil, err
+	}
+	if err := writeFrame(&buf, []byte(version)); err != nil {
+		return nil, err
+	}
+	writeU64(&buf, treeSize)
+	if err := writeFrame(&buf, []byte(rootHash)); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// SignDirectoryLogResponse signs resp's tree head with the pinned directory Ed25519 key.
+func SignDirectoryLogResponse(resp *DirectoryLogResponse, key ed25519.PrivateKey) error {
+	if resp == nil || len(key) != ed25519.PrivateKeySize {
+		return ErrInvalidDirectoryLog
+	}
+	framing, err := DirectorySTHFraming(resp.Version, resp.TreeSize, resp.RootHash)
+	if err != nil {
+		return err
+	}
+	pub := key.Public().(ed25519.PublicKey)
+	resp.KeyID = PublicKeyFingerprint(pub)
+	resp.STHSignature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, framing))
+	return nil
+}
+
+// VerifyDirectorySTH verifies resp's Signed Tree Head under the pinned directory public key.
+func VerifyDirectorySTH(resp DirectoryLogResponse, directoryPublicKey ed25519.PublicKey) error {
+	if len(directoryPublicKey) != ed25519.PublicKeySize {
+		return fmt.Errorf("%w: directory public key", ErrInvalidDirectoryLog)
+	}
+	if resp.KeyID != PublicKeyFingerprint(directoryPublicKey) {
+		return fmt.Errorf("%w: sth key_id mismatch", ErrInvalidDirectoryLog)
+	}
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(resp.STHSignature)
+	if err != nil || len(sig) != ed25519.SignatureSize || base64.RawURLEncoding.EncodeToString(sig) != resp.STHSignature {
+		return fmt.Errorf("%w: sth signature encoding", ErrInvalidDirectoryLog)
+	}
+	framing, err := DirectorySTHFraming(resp.Version, resp.TreeSize, resp.RootHash)
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(directoryPublicKey, framing, sig) {
+		return fmt.Errorf("%w: sth signature invalid", ErrInvalidDirectoryLog)
+	}
+	return nil
 }
 
 func validHexSHA256(s string) bool {
@@ -372,10 +434,10 @@ func ParseDirectoryLogResponse(raw []byte) (DirectoryLogResponse, error) {
 		return DirectoryLogResponse{}, fmt.Errorf("%w: size", ErrInvalidDirectoryLog)
 	}
 	var resp DirectoryLogResponse
-	if err := decodeClosedOptional(raw, &resp, []string{"version", "tree_size", "root_hash", "entries", "inclusion_proof"}, "consistency_proof"); err != nil {
+	if err := decodeClosedOptional(raw, &resp, []string{"version", "tree_size", "root_hash", "key_id", "sth_signature", "entries", "inclusion_proof"}, "consistency_proof"); err != nil {
 		return DirectoryLogResponse{}, fmt.Errorf("%w: %v", ErrInvalidDirectoryLog, err)
 	}
-	if resp.Version != DirectoryLogResponseVersion || resp.TreeSize == 0 || !validHexSHA256(resp.RootHash) {
+	if resp.Version != DirectoryLogResponseVersion || resp.TreeSize == 0 || !validHexSHA256(resp.RootHash) || resp.KeyID == "" || resp.STHSignature == "" {
 		return DirectoryLogResponse{}, fmt.Errorf("%w: header", ErrInvalidDirectoryLog)
 	}
 	if len(resp.Entries) == 0 || len(resp.Entries) > MaxDirectoryLogPageEntries {
@@ -398,13 +460,18 @@ func ParseDirectoryLogResponse(raw []byte) (DirectoryLogResponse, error) {
 	return resp, nil
 }
 
-// VerifyDirectoryLogResponse verifies that expectedEnvelopeBytes is committed
-// in the transparency log response with a valid Merkle inclusion proof, and
-// (when prevHead is non-nil) that the log grew monotonically without rollback
-// or equivocation.
-func VerifyDirectoryLogResponse(raw []byte, expectedEnvelopeBytes []byte, prevHead *DirectoryLogHead) (DirectoryLogHead, error) {
+// VerifyDirectoryLogResponse verifies the Signed Tree Head under
+// directoryPublicKey, verifies that expectedEnvelopeBytes is committed in the
+// transparency log response with a valid Merkle inclusion proof (handling
+// 15s cache rollovers between /directory and /directory/log), and (when
+// prevHead is non-nil) verifies that the log grew monotonically without
+// rollback or equivocation.
+func VerifyDirectoryLogResponse(raw []byte, expectedEnvelopeBytes []byte, directoryPublicKey ed25519.PublicKey, prevHead *DirectoryLogHead) (DirectoryLogHead, error) {
 	resp, err := ParseDirectoryLogResponse(raw)
 	if err != nil {
+		return DirectoryLogHead{}, err
+	}
+	if err := VerifyDirectorySTH(resp, directoryPublicKey); err != nil {
 		return DirectoryLogHead{}, err
 	}
 	expectedSHA := DigestBytesHex(expectedEnvelopeBytes)
@@ -415,11 +482,26 @@ func VerifyDirectoryLogResponse(raw []byte, expectedEnvelopeBytes []byte, prevHe
 	if latest.RootHash != resp.RootHash {
 		return DirectoryLogHead{}, fmt.Errorf("%w: latest root_hash mismatch", ErrInvalidDirectoryLog)
 	}
-	if latest.DirectorySHA256 != expectedSHA {
-		return DirectoryLogHead{}, fmt.Errorf("%w: directory_sha256 not committed at log head", ErrInvalidDirectoryLog)
+	matchedIdx := -1
+	for i := len(resp.Entries) - 1; i >= 0; i-- {
+		if resp.Entries[i].DirectorySHA256 == expectedSHA {
+			matchedIdx = i
+			break
+		}
 	}
-	if err := VerifyDirectoryLogInclusion(latest.LogIndex, resp.TreeSize, latest.EntryHash, resp.RootHash, resp.InclusionProof); err != nil {
-		return DirectoryLogHead{}, fmt.Errorf("%w: inclusion proof failed", ErrInvalidDirectoryLog)
+	if matchedIdx < 0 {
+		return DirectoryLogHead{}, fmt.Errorf("%w: directory_sha256 not committed in transparency log", ErrInvalidDirectoryLog)
+	}
+	matched := resp.Entries[matchedIdx]
+	if err := VerifyDirectoryLogInclusion(matched.LogIndex, resp.TreeSize, matched.EntryHash, resp.RootHash, resp.InclusionProof); err != nil {
+		// If the server returned an inclusion proof for the head entry while
+		// expectedEnvelopeBytes is an earlier entry in the same contiguous
+		// hash-chained page (e.g. a 15s cache rollover), the hash chain from
+		// matched to latest plus latest's Merkle inclusion proof binds matched
+		// into the signed root.
+		if matched.LogIndex == latest.LogIndex || VerifyDirectoryLogInclusion(latest.LogIndex, resp.TreeSize, latest.EntryHash, resp.RootHash, resp.InclusionProof) != nil {
+			return DirectoryLogHead{}, fmt.Errorf("%w: inclusion proof failed", ErrInvalidDirectoryLog)
+		}
 	}
 	if prevHead != nil {
 		if resp.TreeSize < prevHead.TreeSize {

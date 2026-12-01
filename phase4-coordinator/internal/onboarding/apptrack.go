@@ -151,6 +151,10 @@ type Handler struct {
 	AppAttestChallenges          *AppAttestChallengeStore
 	AppAttestIPRateLimiter       IPRateLimiter
 	AppAttestProviderRateLimiter IPRateLimiter
+	// AppAttestAttestationSink optionally persists the raw verified Apple App
+	// Attest attestation object, client_data_hash, and enrollment timestamp
+	// for SPEC-049 buyer-side trust bundle verification.
+	AppAttestAttestationSink func(ctx context.Context, providerID, keyID string, attestationObject, clientDataHash []byte, enrolledAt time.Time) error
 
 	// Metrics
 	Metrics Metrics

@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -118,7 +119,11 @@ func TestDirectoryTransparencyLogMerkleAndConsistency(t *testing.T) {
 		}
 	}
 
-	// End-to-end VerifyDirectoryLogResponse with monotonic progression
+	// End-to-end VerifyDirectoryLogResponse with Signed Tree Head and monotonic progression
+	dirPub, dirPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	inc2, _ := ComputeDirectoryLogInclusionProof(2, entryHashes[:3])
 	resp3 := DirectoryLogResponse{
 		Version:        DirectoryLogResponseVersion,
@@ -127,10 +132,18 @@ func TestDirectoryTransparencyLogMerkleAndConsistency(t *testing.T) {
 		Entries:        entries[:3],
 		InclusionProof: inc2,
 	}
+	if err := SignDirectoryLogResponse(&resp3, dirPriv); err != nil {
+		t.Fatal(err)
+	}
 	raw3, _ := json.Marshal(resp3)
-	head3, err := VerifyDirectoryLogResponse(raw3, envelopes[2], nil)
+	head3, err := VerifyDirectoryLogResponse(raw3, envelopes[2], dirPub, nil)
 	if err != nil {
 		t.Fatalf("VerifyDirectoryLogResponse(3): %v", err)
+	}
+	// Wrong directory public key must fail STH check
+	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	if _, err := VerifyDirectoryLogResponse(raw3, envelopes[2], otherPub, nil); err == nil {
+		t.Fatal("expected wrong directory key to fail STH verification")
 	}
 
 	// Advance from 3 to 7
@@ -144,21 +157,29 @@ func TestDirectoryTransparencyLogMerkleAndConsistency(t *testing.T) {
 		InclusionProof:   inc6,
 		ConsistencyProof: cons3to7,
 	}
+	if err := SignDirectoryLogResponse(&resp7, dirPriv); err != nil {
+		t.Fatal(err)
+	}
 	raw7, _ := json.Marshal(resp7)
-	head7, err := VerifyDirectoryLogResponse(raw7, envelopes[6], &head3)
+	head7, err := VerifyDirectoryLogResponse(raw7, envelopes[6], dirPub, &head3)
 	if err != nil {
 		t.Fatalf("VerifyDirectoryLogResponse(3->7): %v", err)
 	}
 
+	// 15s cache rollover: envelope[5] verified against tree_size 7 (entries[2:7] is contiguous)
+	if _, err := VerifyDirectoryLogResponse(raw7, envelopes[5], dirPub, &head3); err != nil {
+		t.Fatalf("expected 15s cache rollover envelope[5] in tree 7 to verify: %v", err)
+	}
+
 	// Rollback from 7 to 3 must fail
-	if _, err := VerifyDirectoryLogResponse(raw3, envelopes[2], &head7); err == nil {
+	if _, err := VerifyDirectoryLogResponse(raw3, envelopes[2], dirPub, &head7); err == nil {
 		t.Fatal("expected rollback from tree_size 7 to 3 to fail")
 	}
 
 	// Equivocation at same tree_size 7 must fail
 	badHead := head7
 	badHead.RootHash = roots[5]
-	if _, err := VerifyDirectoryLogResponse(raw7, envelopes[6], &badHead); err == nil {
+	if _, err := VerifyDirectoryLogResponse(raw7, envelopes[6], dirPub, &badHead); err == nil {
 		t.Fatal("expected equivocation at tree_size 7 to fail")
 	}
 }
@@ -258,6 +279,7 @@ func TestVerifyPrivacyAppAttestBundle(t *testing.T) {
 		Version:            PrivacyAppAttestBundleVersion,
 		AttestationObject:  encodeBase64URL(attestObj),
 		ClientDataHash:     encodeBase64URL(attestClientDataHash[:]),
+		EnrolledAtUnix:     now.Unix(),
 		AppID:              appID,
 		KeyID:              keyIDB64,
 		CodeBoundStatement: cb,
@@ -275,18 +297,68 @@ func TestVerifyPrivacyAppAttestBundle(t *testing.T) {
 		},
 	}
 
+	seFingerprint := PublicKeyFingerprint(sePoint[1:])
 	in := BuyerAppAttestVerifyInput{
-		ExpectedIdentityPublicKey: idB64,
-		ExpectedKeyRecordDigest:   keyDigestB64,
-		ExpectedCodeCDHash:        cdhash,
-		ExpectedBinaryVersion:     "1.8.305",
-		ExpectedTeamID:            teamID,
-		ApprovedCDHashes:          &approved,
-		Root:                      fx.Root,
-		Now:                       now,
+		ExpectedIdentityPublicKey:      idB64,
+		ExpectedSEPublicKeyFingerprint: seFingerprint,
+		ExpectedKeyRecordDigest:        keyDigestB64,
+		ExpectedCodeCDHash:             cdhash,
+		ExpectedBinaryVersion:          "1.8.305",
+		ExpectedTeamID:                 teamID,
+		ApprovedCDHashes:               &approved,
+		Root:                           fx.Root,
+		Now:                            now,
 	}
 	if err := VerifyPrivacyAppAttestBundle(bundle, in); err != nil {
 		t.Fatalf("VerifyPrivacyAppAttestBundle valid failed: %v", err)
+	}
+
+	// 72h+ after enrollment: leaf cert has expired relative to now, but
+	// enrollment cert chain verifies at enrolled_at_unix while posture &
+	// assertion are fresh at laterNow!
+	laterNow := now.Add(10 * 24 * time.Hour)
+	laterPosture := posture
+	laterPosture.IssuedAtUnix = laterNow.Unix()
+	laterPostureFraming, _ := laterPosture.Framing()
+	laterPostureDigest := sha256.Sum256(laterPostureFraming)
+	laterCB := cb
+	laterCB.PostureDigest = encodeBase64URL(laterPostureDigest[:])
+	laterCB.CheckedAtUnix = laterNow.Unix()
+	laterCBFraming, _ := laterCB.Framing()
+	laterCBHash := sha256.Sum256(laterCBFraming)
+	laterAssertion, err := appattesttest.Assert(leafKey, appID, 2, laterCBHash[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	laterBundle := bundle
+	laterBundle.PostureStatement = laterPosture
+	laterBundle.CodeBoundStatement = laterCB
+	laterBundle.Assertion = encodeBase64URL(laterAssertion)
+	inLater := in
+	inLater.Now = laterNow
+	if err := VerifyPrivacyAppAttestBundle(laterBundle, inLater); err != nil {
+		t.Fatalf("expected bundle to verify 10 days after enrollment (72h leaf cert): %v", err)
+	}
+
+	// Stale posture/checked_at_unix must fail
+	inStale := in
+	inStale.Now = now.Add(10 * time.Minute)
+	if err := VerifyPrivacyAppAttestBundle(bundle, inStale); err == nil {
+		t.Fatal("expected stale posture/checked_at_unix to fail")
+	}
+
+	// Empty/wildcard team ID must fail
+	inNoTeam := in
+	inNoTeam.ExpectedTeamID = ""
+	if err := VerifyPrivacyAppAttestBundle(bundle, inNoTeam); err == nil {
+		t.Fatal("expected empty team_id to fail")
+	}
+
+	// Wrong SE public key fingerprint must fail
+	inWrongSE := in
+	inWrongSE.ExpectedSEPublicKeyFingerprint = strings.Repeat("a", 64)
+	if err := VerifyPrivacyAppAttestBundle(bundle, inWrongSE); err == nil {
+		t.Fatal("expected wrong SE public key fingerprint to fail")
 	}
 
 	// Wrong root CA (real Apple root instead of test root) must fail

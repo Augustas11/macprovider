@@ -193,12 +193,21 @@ func (s *Server) handlePrivacyDirectory(w http.ResponseWriter, r *http.Request) 
 // append-only hash-chained entries, Merkle inclusion proof, and optional
 // RFC 6962 consistency proof (SPEC-049-R028 v0.9.0).
 func (s *Server) handlePrivacyDirectoryLog(w http.ResponseWriter, r *http.Request) {
-	directory := s.privacyAuthority.IdentityDirectory()
-	if directory == nil || s.privacyDisabledNow(r.Context()) {
+	if s == nil || s.privacyAuthority == nil {
+		if s.privacyFailSoftUnavailable() {
+			writePrivacyClassError(w, privacyClassUnavailable, "")
+			return
+		}
 		writePrivacyClassError(w, privacyClassDisabled, "")
 		return
 	}
+	directory := s.privacyAuthority.IdentityDirectory()
+	if directory == nil || s.privacyDisabledNow(r.Context()) {
+		writePrivacyClassError(w, s.privacyGateUnavailableCode(s.privacyDisabledReason(r.Context())), "")
+		return
+	}
 	var fromIndex, fromSize uint64
+	var targetIndex []uint64
 	limit := relayblind.MaxDirectoryLogPageEntries
 	q := r.URL.Query()
 	if raw := strings.TrimSpace(q.Get("from_index")); raw != "" {
@@ -225,7 +234,15 @@ func (s *Server) handlePrivacyDirectoryLog(w http.ResponseWriter, r *http.Reques
 		}
 		fromSize = v
 	}
-	logResp, err := directory.DirectoryLog(r.Context(), s.now(), fromIndex, limit, fromSize)
+	if raw := strings.TrimSpace(q.Get("log_index")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writePrivacyClassError(w, privacyClassDowngrade, "Invalid log_index parameter")
+			return
+		}
+		targetIndex = []uint64{v}
+	}
+	logResp, err := directory.DirectoryLog(r.Context(), s.now(), fromIndex, limit, fromSize, targetIndex...)
 	if err != nil {
 		s.log.Warn().Err(err).Msg("privacy identity directory log unavailable")
 		writePrivacyClassError(w, privacyClassUnavailable, "")

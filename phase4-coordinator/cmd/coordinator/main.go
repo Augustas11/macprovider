@@ -1605,6 +1605,9 @@ func runCoordinator() (exitCode int) {
 			TeamID:            cfg.Onboarding.AppleTeamID,
 		},
 	}
+	if relayBlindStore != nil {
+		registerHandler.AppAttestAttestationSink = relayBlindStore.RecordAppAttestAttestation
+	}
 	// Pending cross-store referral mints must converge even when operators
 	// disable the admission route or referral enforcement after a crash.
 	startAppTrackReferralMintReconciler(shutdownCtx, registerHandler, logger)

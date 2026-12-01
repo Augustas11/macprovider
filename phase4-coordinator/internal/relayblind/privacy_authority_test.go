@@ -394,7 +394,7 @@ type privacyFixture struct {
 	identity   ed25519.PrivateKey
 	se         *ecdsa.PrivateKey
 	seRaw      []byte
-	appKey     *ecdsa.PrivateKey
+	appKeys    map[string]*ecdsa.PrivateKey
 	cbCounter  uint32
 	cbWiredFor *PrivacyAuthority
 
@@ -474,26 +474,40 @@ func (f *privacyFixture) accept() {
 	}
 }
 
-func (f *privacyFixture) ensureCodeBound() {
+func (f *privacyFixture) appKeyFor(providerID string) *ecdsa.PrivateKey {
 	f.t.Helper()
-	if f.appKey == nil {
-		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			f.t.Fatal(err)
-		}
-		f.appKey = k
+	if f.appKeys == nil {
+		f.appKeys = make(map[string]*ecdsa.PrivateKey)
 	}
-	if f.cbWiredFor == f.auth {
-		return
+	if k, ok := f.appKeys[providerID]; ok {
+		return k
 	}
-	pub, err := f.appKey.PublicKey.ECDH()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	keyID := sha256.Sum256(pub.Bytes())
+	f.appKeys[providerID] = k
+	return k
+}
+
+func (f *privacyFixture) ensureCodeBound() {
+	f.t.Helper()
+	f.appKeyFor(f.providerID)
+	if f.cbWiredFor == f.auth {
+		return
+	}
 	if err := f.auth.UseCodeBound(CodeBoundConfig{
 		Lookup: func(_ context.Context, pid string) ([]byte, []byte, bool, error) {
-			return keyID[:], pub.Bytes(), pid == f.providerID, nil
+			k, ok := f.appKeys[pid]
+			if !ok {
+				return nil, nil, false, nil
+			}
+			pub, err := k.PublicKey.ECDH()
+			if err != nil {
+				return nil, nil, false, err
+			}
+			keyID := sha256.Sum256(pub.Bytes())
+			return keyID[:], pub.Bytes(), true, nil
 		},
 		TeamID:   fixtureTeamID,
 		BundleID: "tech.malibu.app",
@@ -506,12 +520,13 @@ func (f *privacyFixture) ensureCodeBound() {
 func (f *privacyFixture) buildCodeBoundEvidence(statement PostureStatement) []byte {
 	f.t.Helper()
 	f.ensureCodeBound()
+	appKey := f.appKeyFor(statement.ProviderID)
 	framing, err := statement.Framing()
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	sum := sha256.Sum256(framing)
-	pub, err := f.appKey.PublicKey.ECDH()
+	pub, err := appKey.PublicKey.ECDH()
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -538,7 +553,7 @@ func (f *privacyFixture) buildCodeBoundEvidence(statement PostureStatement) []by
 	}
 	cbHash := sha256.Sum256(cbFraming)
 	f.cbCounter++
-	assertion, err := appattesttest.Assert(f.appKey, fixtureTeamID+".tech.malibu.app", f.cbCounter, cbHash[:])
+	assertion, err := appattesttest.Assert(appKey, fixtureTeamID+".tech.malibu.app", f.cbCounter, cbHash[:])
 	if err != nil {
 		f.t.Fatal(err)
 	}

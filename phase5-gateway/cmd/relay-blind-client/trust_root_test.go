@@ -124,6 +124,7 @@ func TestBuyerTrustRootVerification(t *testing.T) {
 		Version:            relayblind.PrivacyAppAttestBundleVersion,
 		AttestationObject:  relayblind.EncodeBase64URL(att.Object),
 		ClientDataHash:     relayblind.EncodeBase64URL(attClientHash[:]),
+		EnrolledAtUnix:     now.Unix(),
 		AppID:              appID,
 		KeyID:              relayblind.EncodeBase64URL(att.KeyID),
 		CodeBoundStatement: cb,
@@ -180,18 +181,22 @@ func TestBuyerTrustRootVerification(t *testing.T) {
 		t.Fatalf("loadBuyerApprovedCDHashList: %v", err)
 	}
 
+	seFingerprint := relayblind.PublicKeyFingerprint(sePoint[1:])
 	// Valid bundle + approved cdhash list + test root passes
-	if err := requirePrivacyReservation(res, pin, relayblind.PrivacyAssuranceCodeBound, loadedList, teamID, fx.Root, now); err != nil {
+	if err := requirePrivacyReservation(res, pin, seFingerprint, relayblind.PrivacyAssuranceCodeBound, loadedList, teamID, fx.Root, now); err != nil {
 		t.Fatalf("requirePrivacyReservation valid failed: %v", err)
 	}
 	// Wrong root (real Apple root) fails
-	if err := requirePrivacyReservation(res, pin, relayblind.PrivacyAssuranceCodeBound, loadedList, teamID, nil, now); err == nil {
+	if err := requirePrivacyReservation(res, pin, seFingerprint, relayblind.PrivacyAssuranceCodeBound, loadedList, teamID, nil, now); err == nil {
 		t.Fatal("expected real Apple root to reject test-signed bundle")
 	}
-	// Missing bundle when teamID is pinned fails
+	// Missing bundle for code_bound_attested ALWAYS fails (even without teamID/root)
 	resNoBundle := res
 	resNoBundle.PrivacyAppAttestBundle = nil
-	if err := requirePrivacyReservation(resNoBundle, pin, relayblind.PrivacyAssuranceCodeBound, loadedList, teamID, fx.Root, now); err == nil {
+	if err := requirePrivacyReservation(resNoBundle, pin, seFingerprint, relayblind.PrivacyAssuranceCodeBound, loadedList, "", nil, now); err == nil {
+		t.Fatal("expected missing bundle to fail for code_bound_attested")
+	}
+	if err := requirePrivacyReservation(resNoBundle, pin, seFingerprint, relayblind.PrivacyAssuranceCodeBound, loadedList, teamID, fx.Root, now); err == nil {
 		t.Fatal("expected missing bundle to fail when teamID is pinned")
 	}
 }
@@ -258,10 +263,12 @@ func TestFetchAndVerifyPrivacyDirectoryTransparencyLog(t *testing.T) {
 				if inc == nil {
 					inc = []string{}
 				}
-				_ = json.NewEncoder(w).Encode(relayblind.DirectoryLogResponse{
+				resp := relayblind.DirectoryLogResponse{
 					Version: relayblind.DirectoryLogResponseVersion, TreeSize: 1, RootHash: root0,
 					Entries: []relayblind.DirectoryLogEntry{entry0}, InclusionProof: inc,
-				})
+				}
+				_ = relayblind.SignDirectoryLogResponse(&resp, dirPriv)
+				_ = json.NewEncoder(w).Encode(resp)
 			} else {
 				inc, _ := relayblind.ComputeDirectoryLogInclusionProof(1, []string{eh0, eh1})
 				var cons []string
@@ -269,10 +276,12 @@ func TestFetchAndVerifyPrivacyDirectoryTransparencyLog(t *testing.T) {
 					n, _ := strconv.ParseUint(fs, 10, 64)
 					cons, _ = relayblind.ComputeDirectoryLogConsistencyProof(n, []string{eh0, eh1})
 				}
-				_ = json.NewEncoder(w).Encode(relayblind.DirectoryLogResponse{
+				resp := relayblind.DirectoryLogResponse{
 					Version: relayblind.DirectoryLogResponseVersion, TreeSize: 2, RootHash: root1,
 					Entries: []relayblind.DirectoryLogEntry{entry0, entry1}, InclusionProof: inc, ConsistencyProof: cons,
-				})
+				}
+				_ = relayblind.SignDirectoryLogResponse(&resp, dirPriv)
+				_ = json.NewEncoder(w).Encode(resp)
 			}
 		default:
 			w.WriteHeader(http.StatusNotFound)

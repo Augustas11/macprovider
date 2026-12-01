@@ -751,7 +751,15 @@ func (a *PrivacyAuthority) verifyPosture(ctx context.Context, providerID, sessio
 		a.NoteChallengeTimeout(providerID, session)
 		return ErrPrivacyQuarantined
 	}
+	// SPEC-049-R033 / SPEC-049-R004 v0.9.0: evaluate code-bound evidence before
+	// committing durable enrollment so an unattested posture never writes to
+	// privacy_enrollments or enters the identity directory.
+	*outcome = a.evaluateCodeBound(ctx, providerID, session, statement, framing, sePin, idPub, evidence, now)
 	if keys.needsEnrollment() {
+		if outcome.Assurance != PrivacyAssuranceCodeBound {
+			a.NoteChallengeTimeout(providerID, session)
+			return a.reject("posture_code_bound_required")
+		}
 		// SPEC-049-R025: only a still-current session whose listed keys are
 		// still fresh may enroll. A replaced session, or one whose keys a
 		// concurrent reenroll revoked, cannot write an enrollment.
@@ -788,8 +796,6 @@ func (a *PrivacyAuthority) verifyPosture(ctx context.Context, providerID, sessio
 			return err
 		}
 	}
-	// SPEC-049-R033: the label of a posture that passed every check above.
-	*outcome = a.evaluateCodeBound(ctx, providerID, session, statement, framing, sePin, idPub, evidence, now)
 	if !a.commitPosture(id, snap, statement, outcome.Assurance, outcome.Bundle, now) {
 		return a.reject("posture_closed")
 	}

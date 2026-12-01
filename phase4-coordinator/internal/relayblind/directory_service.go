@@ -88,17 +88,28 @@ func (s *IdentityDirectoryService) EnvelopeWithLogEntry(ctx context.Context, now
 	return append([]byte(nil), raw...), entry, nil
 }
 
-// DirectoryLog returns the transparency log page with inclusion proof and
-// optional RFC 6962 consistency proof from fromSize (SPEC-049-R028 v0.9.0).
-func (s *IdentityDirectoryService) DirectoryLog(ctx context.Context, now time.Time, fromIndex uint64, limit int, fromSize uint64) (DirectoryLogResponse, error) {
+// DirectoryLog returns the signed transparency log page with inclusion proof
+// and optional RFC 6962 consistency proof from fromSize (SPEC-049-R028 v0.9.0).
+// When the log is already non-empty, this call is strictly read-only so a 15s
+// cache rollover between /directory and /directory/log never appends a new entry.
+func (s *IdentityDirectoryService) DirectoryLog(ctx context.Context, now time.Time, fromIndex uint64, limit int, fromSize uint64, targetIndex ...uint64) (DirectoryLogResponse, error) {
 	if s == nil || s.authority == nil || s.authority.store == nil {
 		return DirectoryLogResponse{}, ErrStoreUnavailable
 	}
-	// Ensure at least one directory version is logged before serving the log.
-	if _, _, err := s.EnvelopeWithLogEntry(ctx, now); err != nil {
+	resp, err := s.authority.store.DirectoryLog(ctx, fromIndex, limit, fromSize, targetIndex...)
+	if errors.Is(err, ErrDirectoryLogEmpty) {
+		if _, _, err := s.EnvelopeWithLogEntry(ctx, now); err != nil {
+			return DirectoryLogResponse{}, err
+		}
+		resp, err = s.authority.store.DirectoryLog(ctx, fromIndex, limit, fromSize, targetIndex...)
+	}
+	if err != nil {
 		return DirectoryLogResponse{}, err
 	}
-	return s.authority.store.DirectoryLog(ctx, fromIndex, limit, fromSize)
+	if err := SignDirectoryLogResponse(&resp, s.key); err != nil {
+		return DirectoryLogResponse{}, err
+	}
+	return resp, nil
 }
 
 type directoryCandidate struct {

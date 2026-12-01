@@ -106,11 +106,7 @@ func (s *Server) handlePrivacyDirectoryLog(w http.ResponseWriter, r *http.Reques
 		writePrivacyClassError(w, privacyClassDisabled, "")
 		return
 	}
-	upstreamPath := privacyDirectoryLogRoute
-	if r.URL.RawQuery != "" {
-		upstreamPath += "?" + r.URL.RawQuery
-	}
-	resp, err := s.relayBlindUpstream(r, http.MethodGet, upstreamPath, accountID, "", nil, false, "", false)
+	resp, err := s.relayBlindUpstream(r, http.MethodGet, privacyDirectoryLogRoute, accountID, "", nil, false, "", false)
 	if err != nil {
 		writePrivacyClassError(w, privacyClassUnavailable, "")
 		return

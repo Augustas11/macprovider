@@ -57,7 +57,7 @@ func TestPrivacyDirectoryRoute(t *testing.T) {
 	if logResp.Code != http.StatusOK || logResp.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("directory log = %d %s", logResp.Code, logResp.Body.String())
 	}
-	head0, err := relayblind.VerifyDirectoryLogResponse(logResp.Body.Bytes(), response.Body.Bytes(), nil)
+	head0, err := relayblind.VerifyDirectoryLogResponse(logResp.Body.Bytes(), response.Body.Bytes(), signer.Public().(ed25519.PublicKey), nil)
 	if err != nil {
 		t.Fatalf("VerifyDirectoryLogResponse failed: %v", err)
 	}
