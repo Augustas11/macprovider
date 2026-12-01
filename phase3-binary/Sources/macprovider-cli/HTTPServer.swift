@@ -742,7 +742,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 guard Self.isLoopbackPeer(context.remoteAddress) else {
                     throw APIError(status: 403, message: "Local-only mode accepts only loopback connections.", code: "local_only_loopback_required")
                 }
-                try Self.validateLoopbackHostHeader(requestHead.headers)
+                try Self.validateLoopbackHostHeader(requestHead.headers, requireHostHeader: true)
                 try Self.validateBrowserRequestHeaders(requestHead.headers)
                 let isUnauthenticatedProbe = requestHead.method == .GET
                     && (requestPath == "/v1/health" || requestPath == "/v1/status" || requestPath == "/v1/capabilities")
@@ -2427,8 +2427,19 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
     /// header (with optional strict numeric port) on local inference requests
     /// so a remote website rebinding its domain to 127.0.0.1 cannot reach the
     /// local API.
-    static func validateLoopbackHostHeader(_ headers: HTTPHeaders) throws {
+    static func validateLoopbackHostHeader(_ headers: HTTPHeaders, requireHostHeader: Bool = false) throws {
         let hostHeaders = headers["Host"]
+        if hostHeaders.isEmpty {
+            if requireHostHeader {
+                throw APIError(
+                    status: 403,
+                    message: "DNS rebinding protection: local inference endpoint requires a single loopback Host header.",
+                    code: "host_header_forbidden",
+                    param: "Host"
+                )
+            }
+            return
+        }
         guard hostHeaders.count == 1 else {
             throw APIError(
                 status: 403,

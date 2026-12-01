@@ -88,8 +88,8 @@ final class LocalOnlyHTTPServerTests: XCTestCase {
             XCTAssertThrowsError(try RouterHandler.validateLoopbackHostHeader(headers), "Expected \(blocked) to be rejected")
         }
 
-        // Missing Host header and duplicate Host headers must be rejected.
-        XCTAssertThrowsError(try RouterHandler.validateLoopbackHostHeader(HTTPHeaders()))
+        // Missing Host header is rejected when required (HTTP/1.1 local-only), and duplicate Host headers are always rejected.
+        XCTAssertThrowsError(try RouterHandler.validateLoopbackHostHeader(HTTPHeaders(), requireHostHeader: true))
         var dup = HTTPHeaders()
         dup.add(name: "Host", value: "127.0.0.1:8080")
         dup.add(name: "Host", value: "evil.com:8080")
