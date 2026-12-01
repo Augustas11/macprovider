@@ -8291,9 +8291,9 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
         let cbRequest = request.withRequestID("req-cb")
         _ = try await cbRuntime.complete(cbRequest)
         let cbPrefillCalls = await cbBackend.prefillCallCount()
-        let cbNativeVerifyCalls = await cbBackend.nativeVerifyCallCount()
+        let cbNativeFinalizeCalls = await cbBackend.nativeFinalizeInputs().count
         XCTAssertGreaterThan(cbPrefillCalls, 0)
-        XCTAssertGreaterThan(cbNativeVerifyCalls, 0)
+        XCTAssertGreaterThan(cbNativeFinalizeCalls, 0)
     }
 
     /// A warm swap to Inkling runs the real swap. A passing self-check publishes

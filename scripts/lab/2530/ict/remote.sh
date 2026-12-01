@@ -198,6 +198,7 @@ start_serve() {  # start_serve TAG NATIVE(auto|off)
   {
     printf 'model: "%s"\nmodel_artifact_path: "%s"\nmodel_artifact_sha256: %s\n' "$INK_KEY" "$INK" "$INK_SHA"
     printf 'port: %s\nctl_socket_path: "%s/tmp/ctl.sock"\ncredential_store: protected_file\nnative_mtp_mode: %s\n' "$PORT" "$d" "$native"
+    [ "$native" = off ] && printf 'small_m_route: row_invariant\n'
     printf '%s\n' "$CB_YAML"
     [ "$native" = auto ] && printf '%s\n' "$CATALOG_YAML"
   } > "$d/config.yaml"
