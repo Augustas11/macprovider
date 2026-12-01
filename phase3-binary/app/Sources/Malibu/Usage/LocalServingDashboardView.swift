@@ -1,13 +1,16 @@
+import AppKit
 import SwiftUI
 
 /// oMLX-inspired local serving stats, speed averages, per-model breakdown,
-/// day-by-hour token heatmap, and active model memory footer.
+/// day-by-hour token heatmap, and active model footer.
+/// Polished under Impeccable Operate mode + Craft Floor + better-ui.
 struct LocalServingDashboardView: View {
     @ObservedObject var store: LocalServingStatsStore
     let agent: MalibuAgent?
+    @State private var copiedModelID: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 20) {
             servingStatsSection
             averageSpeedSection
             usageHistorySection
@@ -18,6 +21,11 @@ struct LocalServingDashboardView: View {
         }
         .task(id: "\(store.windowDays)-\(store.selectedModel)-\(store.scopeFilter.rawValue)") {
             await store.refresh()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                if Task.isCancelled { break }
+                await store.refresh()
+            }
         }
         .accessibilityIdentifier("malibu.local-serving-dashboard")
     }
@@ -25,27 +33,46 @@ struct LocalServingDashboardView: View {
     private var servingStatsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("DASHBOARD")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Text("Serving Stats")
-                        .font(.title3.weight(.semibold))
-                }
+                Text("Serving Stats")
+                    .font(.title2.weight(.semibold))
                 Spacer()
+                if let updated = store.lastUpdated {
+                    Text("Updated \(updated.formatted(date: .omitted, time: .shortened))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Button {
+                    Task { await store.refresh() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .disabled(store.isLoading)
+                .help("Refresh local serving stats")
+                .accessibilityLabel("Refresh local serving stats")
+            }
+
+            // Compact filter toolbar that fits cleanly at 820px minimum window width.
+            HStack(spacing: 10) {
                 Picker("Range", selection: $store.statsRange) {
                     ForEach(LocalServingStatsStore.StatsRange.allCases) { range in
                         Text(range.rawValue).tag(range)
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 170)
+                .frame(width: 164)
 
-                Button("Clear") {
+                Button {
                     Task { await store.clearSession() }
+                } label: {
+                    Label("Clear Session", systemImage: "arrow.counterclockwise")
                 }
-                .buttonStyle(.borderless)
-                .font(.caption)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled((store.snapshot?.session.requests ?? 0) == 0 || store.isLoading)
+                .help("Reset current session counters (keeps persisted 400-day history)")
+
+                Spacer()
 
                 Picker("Scope", selection: $store.scopeFilter) {
                     ForEach(LocalServingStatsStore.ScopeFilter.allCases) { scope in
@@ -53,7 +80,7 @@ struct LocalServingDashboardView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 130)
+                .frame(width: 128)
 
                 Picker("Model", selection: $store.selectedModel) {
                     Text("All Models").tag("")
@@ -62,30 +89,58 @@ struct LocalServingDashboardView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 180)
+                .frame(width: 176)
             }
 
-            if let error = store.errorMessage, store.snapshot == nil {
-                ShellPanel {
-                    Text(error)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+            if store.isLoading && store.snapshot == nil {
+                HStack(spacing: 12) {
+                    ForEach(0..<4, id: \.self) { _ in
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(Color.secondary.opacity(0.10))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 68)
+                    }
                 }
-            }
+                .accessibilityLabel("Loading local serving stats")
+            } else if let error = store.errorMessage, store.snapshot == nil {
+                ShellPanel {
+                    HStack(spacing: 10) {
+                        Image(systemName: "bolt.slash")
+                            .foregroundStyle(.secondary)
+                        Text(error)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } else {
+                let totals = store.activeTotals
+                HStack(spacing: 12) {
+                    kpiCard(title: "Requests", value: LocalServingStatsFormatter.integerWithCommas(totals.requests))
+                    kpiCard(title: "Total Prefill Tokens", value: LocalServingStatsFormatter.compactCount(totals.promptTokens))
+                    kpiCard(title: "Cached Tokens", value: LocalServingStatsFormatter.compactCount(totals.cachedTokens))
+                    kpiCard(
+                        title: "Cache Efficiency",
+                        value: LocalServingStatsFormatter.percent(totals.cacheEfficiencyPct),
+                        accent: totals.cacheEfficiencyPct >= 80 ? .green : nil
+                    )
+                }
 
-            let totals = store.activeTotals
-            HStack(spacing: 12) {
-                kpiCard(title: "Requests", value: LocalServingStatsFormatter.integerWithCommas(totals.requests))
-                kpiCard(title: "Total Prefill Tokens", value: LocalServingStatsFormatter.compactCount(totals.promptTokens))
-                kpiCard(title: "Cached Tokens", value: LocalServingStatsFormatter.compactCount(totals.cachedTokens))
-                kpiCard(title: "Cache Efficiency", value: LocalServingStatsFormatter.percent(totals.cacheEfficiencyPct))
+                if totals.requests == 0 {
+                    ShellPanel {
+                        Text("No local requests recorded yet. Start a message in Chat or connect Claude Code / Codex in Terminal → Other apps to measure live prefill and decode speeds.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
         }
     }
 
     private var averageSpeedSection: some View {
         let totals = store.activeTotals
-        return ShellPanel("AVERAGE SPEED") {
+        return ShellPanel("Average Speed") {
             HStack(spacing: 24) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Prompt Processing (excl. cached)")
@@ -118,7 +173,7 @@ struct LocalServingDashboardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Usage History")
                         .font(.headline)
-                    Text("Local aggregates · server local time · \(retention)-day retention")
+                    Text("Local aggregates · server local time · updated every 15s · \(retention)-day retention")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -129,7 +184,7 @@ struct LocalServingDashboardView: View {
                     Text("All Time").tag(retention)
                 }
                 .labelsHidden()
-                .frame(width: 110)
+                .frame(width: 112)
             }
 
             HStack(spacing: 10) {
@@ -150,7 +205,7 @@ struct LocalServingDashboardView: View {
                             Text("Output").frame(width: 72, alignment: .trailing)
                             Text("Cached").frame(width: 72, alignment: .trailing)
                             Text("Total").frame(width: 72, alignment: .trailing)
-                            Text("tok/s").frame(width: 58, alignment: .trailing)
+                            Text("Output tok/s").frame(width: 74, alignment: .trailing)
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -158,18 +213,31 @@ struct LocalServingDashboardView: View {
                         Divider()
 
                         ForEach(rows) { row in
-                            HStack {
-                                Text(ShellSidebarPresentation.shortModelName(row.model))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .help(row.model)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            HStack(spacing: 6) {
+                                HStack(spacing: 6) {
+                                    Text(ShellSidebarPresentation.shortModelName(row.model))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .help(row.model)
+                                    Button {
+                                        copyModel(row.model)
+                                    } label: {
+                                        Image(systemName: copiedModelID == row.model ? "checkmark" : "doc.on.doc")
+                                            .font(.caption2)
+                                            .foregroundStyle(copiedModelID == row.model ? .green : .secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Copy model ID")
+                                    .accessibilityLabel("Copy \(row.model)")
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
                                 Text(LocalServingStatsFormatter.compactCount(row.requests)).frame(width: 68, alignment: .trailing)
                                 Text(LocalServingStatsFormatter.compactCount(row.promptTokens)).frame(width: 72, alignment: .trailing)
                                 Text(LocalServingStatsFormatter.compactCount(row.outputTokens)).frame(width: 72, alignment: .trailing)
                                 Text(LocalServingStatsFormatter.compactCount(row.cachedTokens)).frame(width: 72, alignment: .trailing)
                                 Text(LocalServingStatsFormatter.compactCount(row.totalTokens)).frame(width: 72, alignment: .trailing)
-                                Text(LocalServingStatsFormatter.shortRate(row.outputTokPerSec)).frame(width: 58, alignment: .trailing)
+                                Text(LocalServingStatsFormatter.shortRate(row.outputTokPerSec)).frame(width: 74, alignment: .trailing)
                             }
                             .font(.caption.monospacedDigit())
                         }
@@ -188,18 +256,18 @@ struct LocalServingDashboardView: View {
         return ShellPanel("Token Usage by Day and Hour") {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("00–23 hours · more vivid green means more tokens")
+                    Text("00–23 hours · darker green means more tokens")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer()
                     if let peak = trend.max(), peak > 0 {
-                        Text(LocalServingStatsFormatter.integerWithCommas(peak))
+                        Text("Peak hour: \(LocalServingStatsFormatter.integerWithCommas(peak))")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                // Hourly trend bar chart
+                // 24-hour trend bars
                 HStack(alignment: .bottom, spacing: 3) {
                     Spacer().frame(width: 78)
                     ForEach(0..<24, id: \.self) { hour in
@@ -223,7 +291,6 @@ struct LocalServingDashboardView: View {
                     }
                 }
 
-                // Day x Hour heatmap rows (up to 7 most recent days)
                 ForEach(rows.prefix(7)) { row in
                     HStack(spacing: 3) {
                         Text(row.day)
@@ -232,7 +299,7 @@ struct LocalServingDashboardView: View {
                             .frame(width: 78, alignment: .leading)
                         ForEach(0..<min(24, row.hours.count), id: \.self) { hour in
                             let val = row.hours[hour]
-                            let intensity = val > 0 ? max(0.22, Double(val) / Double(maxCell)) : 0.0
+                            let intensity = val > 0 ? max(0.24, Double(val) / Double(maxCell)) : 0.0
                             RoundedRectangle(cornerRadius: 2)
                                 .fill(val > 0 ? Color.green.opacity(intensity) : Color.secondary.opacity(0.12))
                                 .frame(maxWidth: .infinity)
@@ -251,7 +318,7 @@ struct LocalServingDashboardView: View {
         let totalRAMGB = Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
         let health = ShellSidebarPresentation.footerHealth(snapshot)
 
-        return ShellPanel("ACTIVE MODELS") {
+        return ShellPanel("Active Model") {
             HStack(spacing: 12) {
                 Circle()
                     .fill(loaded ? Color.green : Color.secondary.opacity(0.4))
@@ -274,13 +341,17 @@ struct LocalServingDashboardView: View {
         }
     }
 
-    private func kpiCard(title: String, value: String) -> some View {
+    private func kpiCard(title: String, value: String, accent: Color? = nil) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             Text(value)
                 .font(.title3.weight(.semibold).monospacedDigit())
+                .foregroundStyle(accent ?? .primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -289,5 +360,17 @@ struct LocalServingDashboardView: View {
             RoundedRectangle(cornerRadius: 10)
                 .stroke(Color.primary.opacity(0.08), lineWidth: 1)
         )
+    }
+
+    private func copyModel(_ model: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(model, forType: .string)
+        copiedModelID = model
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if copiedModelID == model {
+                copiedModelID = nil
+            }
+        }
     }
 }

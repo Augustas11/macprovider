@@ -152,6 +152,7 @@ final class LocalServingStatsStore: ObservableObject {
     @Published var selectedModel: String = ""
     @Published var scopeFilter: ScopeFilter = .all
     @Published private(set) var snapshot: LocalServingSnapshot?
+    @Published private(set) var isLoading = false
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var errorMessage: String?
 
@@ -196,6 +197,8 @@ final class LocalServingStatsStore: ObservableObject {
     }
 
     func refresh() async {
+        isLoading = true
+        defer { isLoading = false }
         do {
             let modelArg = selectedModel.isEmpty ? nil : selectedModel
             let next = try await fetcher(windowDays, modelArg, scopeFilter.queryValue)
@@ -203,7 +206,7 @@ final class LocalServingStatsStore: ObservableObject {
             lastUpdated = Date()
             errorMessage = nil
         } catch {
-            errorMessage = "Start a local model to view serving stats on this Mac."
+            errorMessage = "Local engine is not running on this Mac. Start a model in Chat or Models to view live serving stats."
         }
     }
 

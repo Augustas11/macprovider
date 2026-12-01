@@ -124,24 +124,61 @@ private struct OnboardingRootView: View {
                     ) {
                         VStack(alignment: .leading, spacing: 10) {
                             let ramGB = LocalStarterModel.currentMacRAMGB()
-                            Picker("Starter model", selection: $selectedLocalModelID) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 ForEach(LocalStarterModel.catalog) { model in
                                     let fit = model.fit(forRAMGB: ramGB)
-                                    Text("\(model.displayName) — \(model.tierLabel) (\(fit.label))")
-                                        .tag(model.id)
+                                    let isSelected = selectedLocalModelID == model.id
+                                    Button {
+                                        selectedLocalModelID = model.id
+                                    } label: {
+                                        HStack(alignment: .top, spacing: 10) {
+                                            Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                                                .foregroundStyle(isSelected ? MalibuBrand.coral : .secondary)
+                                                .padding(.top, 2)
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                HStack(spacing: 6) {
+                                                    Text(model.displayName)
+                                                        .font(.callout.weight(.semibold))
+                                                        .foregroundStyle(.primary)
+                                                    if model.uncensored {
+                                                        Text("Uncensored")
+                                                            .font(.caption2.weight(.semibold))
+                                                            .padding(.horizontal, 6)
+                                                            .padding(.vertical, 2)
+                                                            .background(MalibuBrand.coral.opacity(0.14), in: Capsule())
+                                                            .foregroundStyle(MalibuBrand.coral)
+                                                    }
+                                                    Spacer()
+                                                    Text(fit.label)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(fit == .fits ? .green : (fit == .tight ? .orange : .secondary))
+                                                }
+                                                Text(model.summary)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                        }
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(
+                                            isSelected ? MalibuBrand.coral.opacity(0.07) : Color(nsColor: .controlBackgroundColor),
+                                            in: RoundedRectangle(cornerRadius: 8)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .stroke(isSelected ? MalibuBrand.coral.opacity(0.6) : Color.primary.opacity(0.08), lineWidth: 1)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
                                 }
-                            }
-                            .labelsHidden()
-                            if let chosen = LocalStarterModel.catalog.first(where: { $0.id == selectedLocalModelID }) {
-                                Text(chosen.summary)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
                             }
                             Button("Start Local AI") {
                                 Task { await controller.launchLocalOnly(model: selectedLocalModelID) }
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(MalibuBrand.coral)
+                            .keyboardShortcut(.defaultAction)
                         }
                     }
 

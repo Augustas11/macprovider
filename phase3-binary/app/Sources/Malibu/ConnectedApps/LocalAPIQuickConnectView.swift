@@ -3,12 +3,14 @@ import SwiftUI
 
 /// Quick-connect panel for pointing local coding tools (Claude Code, Codex,
 /// OpenCode, Pi, Hermes, Cursor) directly at this Mac's loopback API.
+/// Polished under Impeccable Operate mode + better-ui.
 struct LocalAPIQuickConnectView: View {
     @State private var selectedHarness: LocalAPIHarness = .claudeCode
     @State private var selectedSnippet: LocalAPISnippetKind = .curl
     @State private var revealKey = false
     @State private var capabilities: LocalAPICapabilities?
     @State private var localKey: String? = LocalAPIKeyReader.readLocalKey()
+    @State private var copiedTarget: String?
 
     private var port: Int { ProviderConfig.readHTTPPort() ?? 8080 }
     private var baseURL: String { "http://127.0.0.1:\(port)" }
@@ -18,24 +20,24 @@ struct LocalAPIQuickConnectView: View {
 
     var body: some View {
         ShellPanel("This Mac — Local API (no buyer key required)") {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Base URL:")
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Text("Base URL")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 68, alignment: .leading)
                     Text("\(baseURL)/v1")
                         .font(.caption.monospaced())
                         .textSelection(.enabled)
                     Spacer()
-                    Button("Copy URL") { copy("\(baseURL)/v1") }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
+                    copyButton(id: "url", label: "Copy URL", text: "\(baseURL)/v1")
                 }
 
-                HStack {
-                    Text("Local Key:")
+                HStack(spacing: 8) {
+                    Text("Local Key")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 68, alignment: .leading)
                     if let localKey {
                         Text(revealKey ? localKey : String(repeating: "•", count: 18))
                             .font(.caption.monospaced())
@@ -45,14 +47,24 @@ struct LocalAPIQuickConnectView: View {
                         Button(revealKey ? "Hide" : "Reveal") { revealKey.toggle() }
                             .buttonStyle(.borderless)
                             .font(.caption)
-                        Button("Copy Key") { copy(localKey) }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
+                        copyButton(id: "key", label: "Copy Key", text: localKey)
                     } else {
                         Text("Generated automatically when local-only engine starts (~/.config/macprovider/local-api.key)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                // Live wire-protocol capability chips
+                HStack(spacing: 8) {
+                    Text("Endpoints")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 68, alignment: .leading)
+                    capabilityChip("Chat", available: capabilities?.supportsChat ?? false)
+                    capabilityChip("Responses", available: capabilities?.supportsResponses ?? false)
+                    capabilityChip("Messages", available: capabilities?.supportsMessages ?? false)
+                    Spacer()
                 }
 
                 Divider()
@@ -81,8 +93,14 @@ struct LocalAPIQuickConnectView: View {
                     Text(spec.shellOneLiner)
                         .font(.system(.caption2, design: .monospaced))
                         .textSelection(.enabled)
+                        .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Button("Copy") { copy(spec.shellOneLiner) }
+                        .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                        )
+                    copyButton(id: "harness", label: "Copy", text: spec.shellOneLiner)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                 }
@@ -105,8 +123,14 @@ struct LocalAPIQuickConnectView: View {
                         Text(snippet)
                             .font(.system(.caption2, design: .monospaced))
                             .textSelection(.enabled)
+                            .padding(8)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        Button("Copy snippet") { copy(snippet) }
+                            .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                            )
+                        copyButton(id: "snippet", label: "Copy snippet", text: snippet)
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                     }
@@ -122,6 +146,32 @@ struct LocalAPIQuickConnectView: View {
         .accessibilityIdentifier("malibu.local-api-quick-connect")
     }
 
+    private func capabilityChip(_ name: String, available: Bool) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(available ? Color.green : Color.secondary.opacity(0.35))
+                .frame(width: 6, height: 6)
+            Text(name)
+                .font(.caption2)
+                .foregroundStyle(available ? .primary : .secondary)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Color.secondary.opacity(0.10), in: Capsule())
+    }
+
+    private func copyButton(id: String, label: String, text: String) -> some View {
+        let isCopied = copiedTarget == id
+        return Button {
+            copy(id: id, text: text)
+        } label: {
+            Label(isCopied ? "Copied" : label, systemImage: isCopied ? "checkmark" : "doc.on.doc")
+        }
+        .buttonStyle(.borderless)
+        .font(.caption)
+        .foregroundStyle(isCopied ? .green : .accentColor)
+    }
+
     private func probeCapabilities() async {
         guard let url = URL(string: "\(baseURL)/v1/capabilities") else { return }
         var req = URLRequest(url: url)
@@ -132,8 +182,15 @@ struct LocalAPIQuickConnectView: View {
         }
     }
 
-    private func copy(_ text: String) {
+    private func copy(id: String, text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+        copiedTarget = id
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if copiedTarget == id {
+                copiedTarget = nil
+            }
+        }
     }
 }
