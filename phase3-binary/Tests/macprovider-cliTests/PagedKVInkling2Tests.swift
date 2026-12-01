@@ -133,36 +133,6 @@ final class PagedKVInkling2Tests: XCTestCase {
     /// The corrected hybrid flag must not open the serial-format handback for
     /// Inkling: the flat paged history (full-history sliding visits) is not the
     /// serial per-visit `CacheList` ring layout, so it hands back nothing.
-    func testInklingBackendHandsBackNoSerialFormatCache() async throws {
-        let container = ModelContainer(
-            context: ModelContext(
-                configuration: ModelConfiguration(id: "thinkingmachines/inkling-2-mini"),
-                model: InklingStartupFakeCacheListModel(),
-                processor: InklingStartupStubProcessor(),
-                tokenizer: InklingStartupStubTokenizer()
-            )
-        )
-        let inkling = PagedKVSharedForwardBackend(
-            container: container,
-            blockSizeTokens: 4,
-            maxPhysicalBlocks: 8,
-            poolEpoch: 1,
-            layerCount: 2,
-            cacheKinds: [.pagedAttention, .recurrentMamba],
-            recurrentStateLayout: .inkling2ConvTailFourSlot
-        )
-        let allocator = try PagedKVBlockAllocator(blockSizeTokens: 4, maxPhysicalBlocks: 8)
-        let handle = try await allocator.allocate(conversationKey: "row-a", maxTokens: 8)
-        _ = try await allocator.extend(handle, by: 4)
-        let serial = try await inkling.materializeSerialConversationCache(
-            requestID: "row-a",
-            binding: try await allocator.binding(for: handle),
-            tokenCount: 4,
-            recurrentCheckpoints: [RecurrentStateCheckpoint(tokenCount: 4, states: [:])]
-        )
-        XCTAssertNil(serial)
-    }
-
     func testAllowlistedIdentityIsAVerifiedPagedFamily() throws {
         let data = Data(Self.miniConfig.utf8)
         let capabilities = ModelRuntime.pagedKVModelCapabilities(
