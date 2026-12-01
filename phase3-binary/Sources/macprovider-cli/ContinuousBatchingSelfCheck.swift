@@ -354,6 +354,12 @@ enum ContinuousBatchingSelfCheck {
         return outputs.allSatisfy { $0.count == tokens } ? outputs : []
     }
 
+    /// #2548: each row cut to the first `tokens` tokens, the span the
+    /// throughput passes are checked for exactness over.
+    static func exactnessPrefix(_ rows: [[Int]], tokens: Int) -> [[Int]] {
+        rows.map { Array($0.prefix(max(0, tokens))) }
+    }
+
     static func requiredCohortDecodeTokens(decodeWindow: Int) -> Int {
         max(minimumCohortDecodeTokens, min(decodeWindow, 4_096))
     }
@@ -2189,9 +2195,16 @@ actor ContinuousBatchingSelfCheckDriver {
                     }
                 }
                 if !passes.isEmpty {
+                    // #2548: the throughput rows run 257 tokens for timing;
+                    // exactness compares the probe's length, as the
+                    // 48-token passes that granted existing widths did.
                     let passCheck = try await checkRows(
-                        passes: passes, alone: batchReferences, prompts: prompts, label: "batch",
-                        exactAlternates: sameOrder ? Array(record.aloneOutputs.prefix(slots)) : []
+                        passes: passes.map { ContinuousBatchingSelfCheck.exactnessPrefix($0, tokens: probeTokens) },
+                        alone: ContinuousBatchingSelfCheck.exactnessPrefix(batchReferences, tokens: probeTokens),
+                        prompts: prompts, label: "batch",
+                        exactAlternates: sameOrder
+                            ? ContinuousBatchingSelfCheck.exactnessPrefix(Array(record.aloneOutputs.prefix(slots)), tokens: probeTokens)
+                            : []
                     )
                     conformant = passCheck.conformant
                     nearTieRows += passCheck.nearTieRows

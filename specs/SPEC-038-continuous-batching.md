@@ -13,7 +13,8 @@ after the first token, the batch as a cohort, prefill not charged to the
 batch. The 48-token end-to-end probe read 1.27-1.32x where `msb-throughput`
 measured 1.52-1.91x (Llama-3.1-8B, M5 32 GB) and kept gpt-oss-20b serial at
 1.06-1.08x against 1.18-1.33x. The exactness probe and the 1.2x bar are
-unchanged. Both sides decode exactly 256 tokens per row past any stop
+unchanged; the throughput passes are checked for exactness over that probe
+length only. Both sides decode exactly 256 tokens per row past any stop
 token, and a pass with a shorter cohort window gives no result. Every key
 moves to probe version `cb-probe-v4` (v2 and v3
 retire), so stored results re-measure and a prior grant carries the Mac
@@ -2705,7 +2706,10 @@ exact signed-tuple check.
    is the cohort's decode tokens over the common wall-clock span in which
    every row decoded together, so prefill is not charged to the batch. A
    pass in which any row decoded fewer than 256 tokens beside the full
-   cohort is not stored and ends the width as `probe_shape_unmet`. Lone
+   cohort is not stored and ends the width as `probe_shape_unmet`. The
+   throughput passes are checked for exactness over their first
+   exactness-probe completion length (48 tokens at the default window), the
+   span the earlier 48-token passes covered. Lone
    and same-order references use the same completion length; stored lone
    outputs record the length they were requested at and are re-run only
    when it differs. It grants the rung with the highest gain, preferring the lowest k

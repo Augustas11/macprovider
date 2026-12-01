@@ -1260,6 +1260,34 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         XCTAssertEqual(stopped.count, 3)
     }
 
+    /// #2548 L2: throughput passes are checked for exactness over the probe
+    /// length only, so a late flip past it in a 257-token row does not
+    /// revoke a width the 48-token passes granted.
+    func testThroughputExactnessComparesTheProbeLengthOnly() {
+        let probe = ContinuousBatchingSelfCheck.exactnessOutputTokens(decodeWindow: 16)
+        XCTAssertEqual(probe, ContinuousBatchingSelfCheck.maxOutputTokens)
+        let reference = Array(0..<ContinuousBatchingSelfCheck.throughputOutputTokens)
+        var lateFlip = reference
+        lateFlip[200] = -1
+        var earlyFlip = reference
+        earlyFlip[10] = -1
+        let cut = ContinuousBatchingSelfCheck.exactnessPrefix([reference, lateFlip, earlyFlip], tokens: probe)
+        XCTAssertEqual(cut.map(\.count), [probe, probe, probe])
+        XCTAssertEqual(cut[0], cut[1], "a flip past the probe length is not compared")
+        XCTAssertNotEqual(cut[0], cut[2], "a flip within it still is")
+        XCTAssertEqual(ContinuousBatchingSelfCheck.exactnessPrefix([[1, 2]], tokens: probe), [[1, 2]])
+        let source = (try? String(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("Sources/macprovider-cli/ContinuousBatchingSelfCheck.swift"),
+            encoding: .utf8
+        )) ?? ""
+        let normalized = source.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        XCTAssertTrue(normalized.contains(
+            "passes: passes.map { ContinuousBatchingSelfCheck.exactnessPrefix($0, tokens: probeTokens) }, alone: ContinuousBatchingSelfCheck.exactnessPrefix(batchReferences, tokens: probeTokens), prompts: prompts, label: \"batch\","
+        ))
+    }
+
     /// #2548: a throughput pass counts only when every row decoded the whole
     /// window beside the full cohort.
     func testThroughputPassNeedsEveryRowToDecodeTheWholeWindow() {
