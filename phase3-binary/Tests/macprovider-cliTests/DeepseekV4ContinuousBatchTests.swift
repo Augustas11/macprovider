@@ -123,7 +123,7 @@ final class DeepseekV4ContinuousBatchTests: XCTestCase {
         XCTAssertFalse(selection.admitsDeepseekV4Pool(tuple))
     }
 
-    /// SPEC-038 v0.3.74 (#2548 item 8): DeepSeek V4 is admitted to
+    /// SPEC-038 v0.3.75 (#2548 item 8): DeepSeek V4 is admitted to
     /// continuous batching like every other family, whatever the signed
     /// policy holds or whether it verified; the self-check then decides the
     /// width, and a signed revocation still switches the tuple off through

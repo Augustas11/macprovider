@@ -2631,7 +2631,7 @@ identity-mismatched policy is equivalent to no acceptance coverage.
 **(v0.3.15) Default-on with on-device qualification.** The two paragraphs
 above are superseded where they conflict:
 
-**DeepSeek V4 admission (v0.3.29, superseded v0.3.74).** `deepseek_v4` takes
+**DeepSeek V4 admission (v0.3.29, superseded v0.3.75).** `deepseek_v4` takes
 the revocation-only default below like every other family: its local
 descriptor, load-time exactness, row isolation and this Mac's self-check
 decide batching, and a signed revocation still wins. A signed positive entry
@@ -2694,7 +2694,7 @@ exact signed-tuple check.
    decode. On the SPEC-023-R009 ladder rungs each k runs three repeats of
    stock serial decode then the batch, back to back on the same prompts; the
    gain is the median batch/serial ratio (widths between rungs are verified
-   for isolation but not picked). (v0.3.74) For every family both rates are
+   for isolation but not picked). (v0.3.75) For every family both rates are
    decode rates, measured as `msb-throughput` measures them: each throughput
    row completes 257 tokens (one prefill token, then a 256-token decode
    window). Neither side stops on a model stop token: the serial run drives
@@ -2812,7 +2812,7 @@ exact signed-tuple check.
    and a width whose journal write fails is not run: a step found unfinished
    on restart (the process died, e.g. a Metal OOM at a high k), including
    during a re-measurement of a kept grant, makes the decision use the widths
-   that passed below it (`crashed_at_<k>` when none). (v0.3.74) A width's
+   that passed below it (`crashed_at_<k>` when none). (v0.3.75) A width's
    first crash bounds the ladder below it for 1 h, then the ladder may
    measure it once more; a repeat crash at exactly that width stores it
    with the key (the lowest banned width is kept), and neither it nor any
@@ -3039,7 +3039,7 @@ from 2 runs an exactness probe through the production scheduler:
    shape is the result even before a serial baseline exists, so it never
    reads as `serial_baseline_unavailable`, which keeps a prior grant.
 5. Key. The stored key carries the probe version and the route boundary
-   (`cb-probe-v4/route<B>`, one version for every family since v0.3.74,
+   (`cb-probe-v4/route<B>`, one version for every family since v0.3.75,
    with B as item 1 chose it for the served
    context, v0.3.71). With the decode window already in the key, they fix
    the probe prompts and completion length (a shortened first long row also
@@ -3087,7 +3087,7 @@ NOT change `slots_total`.
    constant when that fit is unknown) and the paged-reservation fit (one row
    at the served context plus `N − 1` rows at 4,000 tokens, with Inkling CB
    priced at full history across every visit), so the paged plan only raises
-   and never serves fewer rows than the full-context fit (v0.3.74: no
+   and never serves fewer rows than the full-context fit (v0.3.75: no
    per-chip row cap; on Apple M1/M2 the FR-CB2 per-forward row bound splits
    wider decode into forwards, and the self-check measures each width); at
    most a positive signed

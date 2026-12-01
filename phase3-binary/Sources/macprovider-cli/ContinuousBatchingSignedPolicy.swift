@@ -79,7 +79,7 @@ struct ContinuousBatchingPolicySelection: Sendable, Equatable {
     }
 
     /// Whether a positive, unrevoked signed entry names this exact DeepSeek V4
-    /// tuple. Since SPEC-038 v0.3.74 only the lab harness's signed-policy
+    /// tuple. Since SPEC-038 v0.3.75 only the lab harness's signed-policy
     /// check requires it; serve admission does not (`admitsContinuousBatching`).
     func admitsDeepseekV4Pool(_ tuple: ContinuousBatchingRequestedTuple) -> Bool {
         ContinuousBatchingAcceptanceCoverage(
@@ -173,7 +173,7 @@ struct ContinuousBatchingPolicyLoadResult: Sendable, Equatable {
     let policySHA256: String?
     let signerKeyID: String?
 
-    /// SPEC-038 v0.3.74: every family, DeepSeek V4 included, is admitted
+    /// SPEC-038 v0.3.75: every family, DeepSeek V4 included, is admitted
     /// to continuous batching by default (v0.3.15); the on-device self-check
     /// verifies exactness and gain per width, and a signed revocation still
     /// switches a tuple off (`ContinuousBatchingAcceptanceCoverage.defaultOn`). DeepSeek

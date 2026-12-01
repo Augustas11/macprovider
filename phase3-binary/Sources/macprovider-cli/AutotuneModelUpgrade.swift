@@ -232,7 +232,7 @@ enum AutotuneModelUpgrade {
     /// switch must keep: a positive, unrevoked continuous-batching policy
     /// entry, or an entry in the release's signed native-MTP admission set.
     /// `continuousBatchingNotDefaultOn` names rows whose CB is not on by
-    /// default (SPEC-038 v0.3.15, every family since v0.3.74): rows whose
+    /// default (SPEC-038 v0.3.15, every family since v0.3.75): rows whose
     /// artifact a signed revocation names. Every other row is engine-admitted
     /// and default-on, so a signed CB entry
     /// on the incumbent gives it nothing the challenger lacks.

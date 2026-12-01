@@ -21,7 +21,7 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
   decides. R009/R018 planned rows: with unknown KV geometry the rows open to
   one per 512 MiB of `usable_kv_bytes` (from `min_ram_gb` plus the safety
   margin), at least 1 and at most 8 (3 on 8 GB), when that leaves room, the
-  M1/M2 non-Ultra 5-row cap is removed (SPEC-038 v0.3.74), and the paged-KV
+  M1/M2 non-Ultra 5-row cap is removed (SPEC-038 v0.3.75), and the paged-KV
   pool covers `max(context + (rows − 1) × min(context, 4000), usable_kv_bytes
   / kv_bytes_per_token)`; the MLX memory admission check bounds concurrent
   rows. A warm member's `usable_kv_bytes` is what is left after its own and
@@ -3622,7 +3622,7 @@ use it.
    release's signed native-MTP admission set (matched by served model and
    artifact hash) and S does not, or when I holds a positive, unrevoked
    entry in the live-verified continuous-batching policy, S's CB is not
-   default-on (SPEC-038 v0.3.15 and v0.3.74: a row whose artifact a signed
+   default-on (SPEC-038 v0.3.15 and v0.3.75: a row whose artifact a signed
    revocation names) and S holds no such entry (keep reason
    `challenger_lacks_incumbent_acceleration`). When the native-MTP set
    cannot be read from the feed or this Mac's materialized copy, no switch
