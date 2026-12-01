@@ -66,15 +66,19 @@ def main():
     for n in rows:
         t = load(out / f"tput-r{n}.json")
         ours = leaf(t, r"aggregate_?tps_?p50") if t else None
+        decode_runs = t.get("schedulerBackendAggregateTPSRuns") if isinstance(t, dict) else None
+        ours_decode = sorted(decode_runs)[len(decode_runs) // 2] if decode_runs else None
         serial = leaf(t, r"production_?serial_?tps_?p50") if t else None
         ref = vlm_cells.get(n, {}).get("aggregate_tps")
         ratio = ours / ref if ours and ref else None
+        decode_ratio = ours_decode / ref if ours_decode and ref else None
         if n == max(rows):
             best_gap = ratio
         fc = fork_cells.get(("compiled", n), {})
         print(
-            f"T2533_CELL rows={n} ours_cb_tps={fmt(ours)} ours_serial_tps={fmt(serial)} "
-            f"vlm_batch_tps={fmt(ref)} ours_vs_vlm={fmt(ratio, 3)} "
+            f"T2533_CELL rows={n} ours_cb_tps={fmt(ours)} ours_cb_decode_tps={fmt(ours_decode)} "
+            f"ours_serial_tps={fmt(serial)} vlm_batch_tps={fmt(ref)} "
+            f"ours_vs_vlm={fmt(ratio, 3)} ours_decode_vs_vlm={fmt(decode_ratio, 3)} "
             f"fork_tps={fmt(fc.get('aggregateTokensPerSecond'))} "
             f"build_ms={fmt(fc.get('buildMillisecondsPerStep'))} eval_ms={fmt(fc.get('evalMillisecondsPerStep'))}"
         )
