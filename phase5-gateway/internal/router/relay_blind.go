@@ -123,6 +123,15 @@ func (s *Server) handleRelayBlindRouteReservations(w http.ResponseWriter, r *htt
 		writePrivacyClassError(w, privacyClassDowngrade, "")
 		return
 	}
+	accountPrivacyRequired, privacyLookupErr := s.isAccountPrivacyRequired(r.Context(), authn)
+	if privacyLookupErr != nil {
+		writeError(w, http.StatusServiceUnavailable, "api_error", "storage_unavailable", "Could not check account privacy policy")
+		return
+	}
+	if accountPrivacyRequired && (!present || !valid) {
+		writePrivacyClassError(w, privacyClassDowngrade, "Account requires SPEC-049 privacy class; plain relay-blind without response encryption is refused")
+		return
+	}
 	if present && !s.privacyClassEnabled() {
 		writePrivacyClassError(w, privacyClassDisabled, "")
 		return

@@ -404,7 +404,7 @@ func (s *Server) handlePrivacyClassReservation(w http.ResponseWriter, r *http.Re
 	// Wall time: writePoolUnavailable measures the timing floor with time.Since.
 	startedAt := time.Now()
 	if reason := s.privacyDisabledReason(r.Context()); reason != "" {
-		s.writePrivacyRouteError(w, r, phase, privacyClassDisabled, reason)
+		s.writePrivacyRouteError(w, r, phase, s.privacyGateUnavailableCode(reason), reason)
 		return
 	}
 	if !s.relayBlindAvailable() {
@@ -513,12 +513,15 @@ func (s *Server) privacyClassConflict(ctx context.Context, held relayblind.Reser
 	if present && !valid {
 		return privacyClassDowngrade, heldOK
 	}
+	if !present && (s.privacyAuthority != nil || s.privacyClassEnabled) {
+		return privacyClassDowngrade, heldOK
+	}
 	if heldOK && present != held.PrivacyClass {
 		return privacyClassDowngrade, true
 	}
 	privacyRow := heldOK && held.PrivacyClass
 	if present && valid && s.privacyDisabledNow(ctx) && (!heldOK || privacyRow) {
-		return privacyClassDisabled, privacyRow
+		return s.privacyGateUnavailableCode(s.privacyDisabledReason(ctx)), privacyRow
 	}
 	return "", false
 }

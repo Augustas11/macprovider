@@ -1849,6 +1849,52 @@ func TestAPIKeyHashIndexExists(t *testing.T) {
 	}
 }
 
+func TestAccountPrivacyRequiredMigrationAndCRUD(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-accounts.db")
+	// Simulate pre-PR-1a accounts table without privacy_required column.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE accounts (account_id TEXT PRIMARY KEY, status TEXT NOT NULL, quota_class TEXT NOT NULL, concurrency_class TEXT NOT NULL, created_at TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO accounts VALUES ('acct-legacy', 'active', 'default', 'default', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open/Migrate legacy accounts: %v", err)
+	}
+	defer store.Close()
+
+	acct, err := store.LookupAccount(ctx, "acct-legacy")
+	if err != nil || acct.PrivacyRequired {
+		t.Fatalf("legacy account = %+v err=%v, want PrivacyRequired=false", acct, err)
+	}
+	if err := store.SetAccountPrivacyRequired(ctx, "acct-legacy", true); err != nil {
+		t.Fatalf("SetAccountPrivacyRequired(true): %v", err)
+	}
+	acct, err = store.LookupAccount(ctx, "acct-legacy")
+	if err != nil || !acct.PrivacyRequired {
+		t.Fatalf("updated account = %+v err=%v, want PrivacyRequired=true", acct, err)
+	}
+	hash := sha256.Sum256([]byte("mp_test_privacy_required"))
+	if err := store.CreateAPIKey(ctx, storage.APIKey{KeyID: "key_pr", AccountID: "acct-legacy", KeyHash: hash[:], KeyHashPrefix: "mp_test", Status: "active", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	val, err := store.ValidateAPIKeyHash(ctx, hash[:])
+	if err != nil || !val.PrivacyRequired {
+		t.Fatalf("ValidateAPIKeyHash = %+v err=%v, want PrivacyRequired=true", val, err)
+	}
+	if err := store.SetAccountPrivacyRequired(ctx, "acct-missing", true); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("missing account err=%v, want ErrNotFound", err)
+	}
+}
+
 func newTestStore(tb testing.TB) *Store {
 	tb.Helper()
 	store, err := Open(context.Background(), filepath.Join(tb.TempDir(), "gateway.db"))

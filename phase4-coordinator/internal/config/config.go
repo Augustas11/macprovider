@@ -2303,6 +2303,25 @@ type SourceDigests struct {
 	OverlaySHA256 string
 }
 
+func yamlHasPrivacyClassEnabled(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var doc struct {
+		PrivacyClass struct {
+			Enabled *bool `yaml:"enabled"`
+		} `yaml:"privacy_class"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return false
+	}
+	return doc.PrivacyClass.Enabled != nil
+}
+
 // LoadWithOverlayDigests is LoadWithOverlay plus the SourceDigests of the
 // bytes it decoded.
 func LoadWithOverlayDigests(basePath, overlayPath string) (Config, SourceDigests, error) {
@@ -2316,6 +2335,12 @@ func LoadWithOverlayDigests(basePath, overlayPath string) (Config, SourceDigests
 		if digests.OverlaySHA256, err = unmarshalYAMLFile(overlayPath, &cfg); err != nil {
 			return Config{}, SourceDigests{}, fmt.Errorf("overlay config %s: %w", overlayPath, err)
 		}
+	}
+	// Existing configs (including dist/coordinator.yaml) that explicitly set
+	// relay_blind.enabled: false without mentioning privacy_class.enabled must
+	// not fail validation because of the new default-on PrivacyClass.Enabled.
+	if !cfg.RelayBlind.Enabled && !yamlHasPrivacyClassEnabled(basePath) && !yamlHasPrivacyClassEnabled(overlayPath) {
+		cfg.PrivacyClass.Enabled = false
 	}
 	if err := finalizeLoadedConfig(&cfg); err != nil {
 		return Config{}, SourceDigests{}, err
@@ -3083,7 +3108,7 @@ func (c Config) Validate() error {
 		// directory signing key, code identities) are absent, answering
 		// privacy requests with privacy_class_unavailable instead of refusing
 		// to boot. Malformed pins and contradictory flags still fail validation.
-		if strings.TrimSpace(c.RelayBlind.SQLitePath) != "" {
+		if strings.TrimSpace(c.RelayBlind.SQLitePath) != "" && !c.PrivacyClass.Enabled {
 			if !c.Coordinator.RequireGatewayContext {
 				return fmt.Errorf("relay_blind.enabled requires coordinator.require_gateway_context=true")
 			}
@@ -3092,9 +3117,7 @@ func (c Config) Validate() error {
 			if c.Settlement.VerifiedModelSettlementMode == "enforce" && c.RelayBlind.EnforceSettlementProfile != RelayBlindSettlementProfileV1 {
 				return fmt.Errorf("relay_blind.enabled under settlement.verified_model_settlement_mode=enforce requires relay_blind.enforce_settlement_profile=%s", RelayBlindSettlementProfileV1)
 			}
-			// SPEC-049-R025: with the privacy class on, providers enroll
-			// automatically, so operator identity pins are optional overrides.
-			if len(c.RelayBlind.IdentityPublicKeys) == 0 && !c.PrivacyClass.Enabled {
+			if len(c.RelayBlind.IdentityPublicKeys) == 0 {
 				return fmt.Errorf("relay_blind.identity_public_keys must contain at least one provider pin when enabled")
 			}
 		}
@@ -4779,6 +4802,9 @@ func (c Config) PrivacyClassRuntimeReady() bool {
 		return false
 	}
 	if !c.Coordinator.RequireGatewayContext {
+		return false
+	}
+	if c.Settlement.VerifiedModelSettlementMode == "enforce" && c.RelayBlind.EnforceSettlementProfile != RelayBlindSettlementProfileV1 {
 		return false
 	}
 	if len(c.PrivacyClass.ApprovedCodeIdentities) == 0 && !c.PrivacyClass.ReleaseCodeIdentities.Configured() {

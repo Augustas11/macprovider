@@ -728,8 +728,9 @@ func TestPrivacyHeaderInjectedOnRelayBlindIsDowngrade(t *testing.T) {
 
 func TestPrivacyClassFailSoftUnavailable(t *testing.T) {
 	// SPEC-049-R001 v0.9.0: enabled by default without runtime prerequisites
-	// boots cleanly and answers privacy requests with privacy_class_unavailable.
-	s := NewServer(nil, zerolog.Nop(), time.Now().UTC(), WithPrivacyClassEnabled(true))
+	// boots cleanly and answers privacy requests with privacy_class_unavailable,
+	// while still retiring plain SPEC-041 reservations.
+	s := NewServer(nil, zerolog.Nop(), time.Now().UTC(), WithPrivacyClassEnabled(true), WithGatewayServiceToken("gateway-token"), WithRequireGatewayContext(true))
 	dirReq := httptest.NewRequest(http.MethodGet, "/v1/privacy-class/directory", nil)
 	dirResp := httptest.NewRecorder()
 	s.handlePrivacyDirectory(dirResp, dirReq)
@@ -738,6 +739,34 @@ func TestPrivacyClassFailSoftUnavailable(t *testing.T) {
 	}
 	if got := s.privacyGateUnavailableCode(relayblind.PrivacyRejectClassNotConfigured); got != privacyClassUnavailable {
 		t.Fatalf("privacyGateUnavailableCode=%q want %q", got, privacyClassUnavailable)
+	}
+	// Reservation with privacy-class header on fail-soft coordinator returns privacy_class_unavailable.
+	resBody, _ := json.Marshal(relayblind.ReservationRequest{EndpointFamily: relayblind.EndpointChatCompletions, Model: "model-a", MaxOutputTokens: 32, InputTokenUpperBound: 96, EncryptedRequestBytes: 256})
+	privRes := httptest.NewRequest(http.MethodPost, "/v1/relay-blind/route-reservations", bytes.NewReader(resBody))
+	privRes.RemoteAddr = "127.0.0.1:43210"
+	privRes.Header.Set("Authorization", "Bearer gateway-token")
+	privRes.Header.Set("X-MacProvider-Account", "acct-failsoft")
+	privRes.Header.Set(privacyClassHeader, relayblind.PrivacyClassV1)
+	privRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(privRec, privRes)
+	if privRec.Code != http.StatusServiceUnavailable || !strings.Contains(privRec.Body.String(), `"code":"privacy_class_unavailable"`) {
+		t.Fatalf("fail-soft reservation status=%d body=%s", privRec.Code, privRec.Body.String())
+	}
+	// Plain SPEC-041 reservation without privacy-class header on fail-soft coordinator is still retired.
+	plainRec := relayBlindRequest(t, s, http.MethodPost, "/v1/relay-blind/route-reservations", resBody, "")
+	if plainRec.Code != http.StatusBadRequest || !strings.Contains(plainRec.Body.String(), `"code":"privacy_class_downgrade_rejected"`) {
+		t.Fatalf("fail-soft plain SPEC-041 status=%d body=%s", plainRec.Code, plainRec.Body.String())
+	}
+	// Consume with privacy-class header on fail-soft coordinator returns privacy_class_unavailable.
+	consReq := httptest.NewRequest(http.MethodPost, "/v1/relay-blind/consume", bytes.NewReader([]byte(`{}`)))
+	consReq.RemoteAddr = "127.0.0.1:43210"
+	consReq.Header.Set("Authorization", "Bearer gateway-token")
+	consReq.Header.Set("X-MacProvider-Account", "acct-failsoft")
+	consReq.Header.Set(privacyClassHeader, relayblind.PrivacyClassV1)
+	consRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(consRec, consReq)
+	if consRec.Code != http.StatusServiceUnavailable || !strings.Contains(consRec.Body.String(), `"code":"privacy_class_unavailable"`) {
+		t.Fatalf("fail-soft consume status=%d body=%s", consRec.Code, consRec.Body.String())
 	}
 }
 

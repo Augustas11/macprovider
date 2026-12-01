@@ -548,6 +548,26 @@ func Load(path string) (Config, error) {
 	if err := yaml.Unmarshal(b, &cfg); err != nil {
 		return Config{}, err
 	}
+	var explicit struct {
+		Features struct {
+			PrivacyClass struct {
+				Enabled *bool `yaml:"enabled"`
+			} `yaml:"privacy_class"`
+			RelayBlindRequests struct {
+				MaxEncryptedRequestBytes *int64 `yaml:"max_encrypted_request_bytes"`
+			} `yaml:"relay_blind_requests"`
+		} `yaml:"features"`
+	}
+	if err := yaml.Unmarshal(b, &explicit); err == nil {
+		if !cfg.Features.RelayBlindRequests.Enabled && explicit.Features.PrivacyClass.Enabled == nil {
+			cfg.Features.PrivacyClass.Enabled = false
+		}
+		if explicit.Features.RelayBlindRequests.MaxEncryptedRequestBytes == nil &&
+			cfg.Limits.RequestBodyBytes > 0 &&
+			cfg.Features.RelayBlindRequests.MaxEncryptedRequestBytes > cfg.Limits.RequestBodyBytes {
+			cfg.Features.RelayBlindRequests.MaxEncryptedRequestBytes = cfg.Limits.RequestBodyBytes
+		}
+	}
 	if err := cfg.resolveEnv(); err != nil {
 		return Config{}, err
 	}

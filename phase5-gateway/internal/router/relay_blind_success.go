@@ -227,7 +227,7 @@ func (s *Server) reserveRelayBlindRoute(w http.ResponseWriter, r *http.Request, 
 		writeError(w, 503, "api_error", "relay_blind_required_unavailable", "Relay-blind reservation evidence is invalid")
 		return
 	}
-	if privacy != (reservation.Version == relayblind.PrivacyReservationVersion) || reservation.PoolID != poolID {
+	if privacy != (reservation.Version == relayblind.PrivacyReservationVersion) || reservation.PoolID != poolID || (privacy && reservation.PrivacyAssurance != privacyAssuranceCodeBound) {
 		writePrivacyClassError(w, privacyClassUnavailable, "")
 		return
 	}

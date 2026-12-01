@@ -34,7 +34,7 @@ func TestPrivacyEligibilityReasonPreservesTheFailClosedGate(t *testing.T) {
 		name, reason string
 		mutate       func(*testing.T, *privacyFixture)
 	}{
-		{"eligible", PrivacyRejectAssuranceUnavailable, func(t *testing.T, f *privacyFixture) {}},
+		{"eligible", "", func(t *testing.T, f *privacyFixture) {}},
 		{"stale", "posture_expired", func(t *testing.T, f *privacyFixture) { f.now = f.now.Add(time.Duration(f.auth.maxAge+1) * time.Second) }},
 		{"disabled", "kill_switch_disabled", func(t *testing.T, f *privacyFixture) {
 			if err := f.store.SetPrivacyDisabled(context.Background(), true, "test", f.now); err != nil {
@@ -96,7 +96,10 @@ func (f *privacyFixture) posture(seq uint64) error {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return f.auth.VerifyPosture(context.Background(), f.providerID, f.session, nonce, f.response(f.statement(nonce, seq, issued)), nil, f.now)
+	stmt := f.statement(nonce, seq, issued)
+	evidence := f.buildCodeBoundEvidence(stmt)
+	_, err = f.auth.VerifyPostureWithEvidence(context.Background(), f.providerID, f.session, nonce, f.response(stmt), evidence, nil, f.now)
+	return err
 }
 
 // rekey replaces the fixture's identity, Secure Enclave key, and privacy key

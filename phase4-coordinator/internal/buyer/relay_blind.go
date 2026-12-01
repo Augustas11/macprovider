@@ -465,7 +465,7 @@ func (s *Server) handleRelayBlindReservation(w http.ResponseWriter, r *http.Requ
 		s.handlePrivacyClassReservation(w, r, account.ID(), walletSession, poolID, assurance)
 		return
 	}
-	if s.privacyAuthority != nil {
+	if s.privacyAuthority != nil || s.privacyClassEnabled {
 		s.writePrivacyRouteErrorMessage(w, r, relayblind.PrivacyRejectPhaseReservation, privacyClassDowngrade, relayblind.PrivacyRejectMarkerMismatch, "Plain SPEC-041 relay-blind without SPEC-049 privacy class is retired; responses would be visible to relays")
 		return
 	}
@@ -589,7 +589,7 @@ func (s *Server) relayBlindPredispatchFailure(ctx context.Context, reservation r
 	sessionLost := expired || !live || provider.AssignedID != reservation.AssignedSession || !relayBlindSessionUsable(provider) || !provider.IsWSTunneled() || keyErr != nil || s.relayBlindSettlementPrerequisite(provider) != ""
 	if reservation.PrivacyClass {
 		if reason := s.privacyDisabledReason(ctx); reason != "" {
-			return privacyClassDisabled, true, reason
+			return s.privacyGateUnavailableCode(reason), true, reason
 		}
 		if !s.relayBlindAvailable() {
 			return privacyClassStale, true, relayblind.PrivacyRejectRelayBlindUnavailable
@@ -839,7 +839,7 @@ func (s *Server) handleRelayBlindConsume(w http.ResponseWriter, r *http.Request)
 				s.writePrivacyRouteError(w, r, relayblind.PrivacyRejectPhaseConsume, privacyClassDowngrade, relayblind.PrivacyRejectMarkerMismatch)
 				return
 			}
-			s.writePrivacyRouteError(w, r, relayblind.PrivacyRejectPhaseConsume, privacyClassDisabled, relayblind.PrivacyRejectClassNotConfigured)
+			s.writePrivacyRouteError(w, r, relayblind.PrivacyRejectPhaseConsume, s.privacyGateUnavailableCode(relayblind.PrivacyRejectClassNotConfigured), relayblind.PrivacyRejectClassNotConfigured)
 			return
 		}
 		writeRelayBlindError(w, "relay_blind_disabled", "Relay-blind requests are disabled")
@@ -984,7 +984,7 @@ func (s *Server) handleRelayBlindChat(w http.ResponseWriter, r *http.Request, re
 				s.writePrivacyRouteError(w, r, relayblind.PrivacyRejectPhaseDispatch, privacyClassDowngrade, relayblind.PrivacyRejectMarkerMismatch)
 				return
 			}
-			s.writePrivacyRouteError(w, r, relayblind.PrivacyRejectPhaseDispatch, privacyClassDisabled, relayblind.PrivacyRejectClassNotConfigured)
+			s.writePrivacyRouteError(w, r, relayblind.PrivacyRejectPhaseDispatch, s.privacyGateUnavailableCode(relayblind.PrivacyRejectClassNotConfigured), relayblind.PrivacyRejectClassNotConfigured)
 			return
 		}
 		writeRelayBlindError(w, "relay_blind_disabled", "Relay-blind execution is disabled")
@@ -1039,7 +1039,7 @@ func (s *Server) handleRelayBlindChat(w http.ResponseWriter, r *http.Request, re
 		if errors.Is(err, relayblind.ErrReplay) {
 			if peeked, peekErr := s.relayBlind.store.PeekAuthorization(r.Context(), account.ID(), walletSession, authorization); peekErr == nil && peeked.PrivacyClass {
 				if reason := s.privacyDisabledReason(r.Context()); reason != "" {
-					s.writePrivacyRouteError(w, r, relayblind.PrivacyRejectPhaseDispatch, privacyClassDisabled, reason)
+					s.writePrivacyRouteError(w, r, relayblind.PrivacyRejectPhaseDispatch, s.privacyGateUnavailableCode(reason), reason)
 					return
 				}
 			}
@@ -1059,8 +1059,9 @@ func (s *Server) handleRelayBlindChat(w http.ResponseWriter, r *http.Request, re
 	_, keyErr := s.relayBlind.store.LookupKeyRecord(r.Context(), reservation.ProviderID, reservation.AssignedSession, reservation.KID, reservation.KeyRecordDigest, s.now())
 	if reservation.PrivacyClass {
 		if reason := s.privacyDisabledReason(r.Context()); reason != "" {
-			_ = s.relayBlind.store.RejectPredispatch(r.Context(), reservation.ProviderBinding, privacyClassDisabled, s.now())
-			s.writePrivacyRouteError(w, r, relayblind.PrivacyRejectPhaseDispatch, privacyClassDisabled, reason)
+			code := s.privacyGateUnavailableCode(reason)
+			_ = s.relayBlind.store.RejectPredispatch(r.Context(), reservation.ProviderBinding, code, s.now())
+			s.writePrivacyRouteError(w, r, relayblind.PrivacyRejectPhaseDispatch, code, reason)
 			return
 		}
 		if !s.relayBlindAvailable() || !live || !relayBlindSessionUsable(provider) || !provider.IsWSTunneled() || keyErr != nil || s.relayBlindSettlementPrerequisite(provider) != "" {

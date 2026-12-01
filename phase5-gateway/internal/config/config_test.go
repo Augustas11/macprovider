@@ -877,3 +877,31 @@ func TestLoadIgnoresLegacyStreamingCancelMS(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadRelayBlindExplicitFalseDisablesDefaultPrivacyClass(t *testing.T) {
+	raw := `
+auth:
+  key_hash_secret: "0123456789abcdef0123456789abcdef"
+  demo:
+    signing_secret: "fedcba9876543210fedcba9876543210"
+  oauth:
+    github:
+      client_id: "id"
+      client_secret: "secret"
+coordinator:
+  operator_key: "operator-key-0123456789abcdef"
+  service_token: "service-token-0123456789abcdef"
+limits:
+  request_body_bytes: 524288
+features:
+  relay_blind_requests:
+    enabled: false
+`
+	cfg, err := Load(writeTempConfig(t, raw))
+	if err != nil {
+		t.Fatalf("Load() rejected legacy relay_blind_requests.enabled=false YAML: %v", err)
+	}
+	if cfg.Features.RelayBlindRequests.Enabled || cfg.Features.PrivacyClass.Enabled {
+		t.Fatalf("expected both disabled, got relay_blind=%v privacy_class=%v", cfg.Features.RelayBlindRequests.Enabled, cfg.Features.PrivacyClass.Enabled)
+	}
+}

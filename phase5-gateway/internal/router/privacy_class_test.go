@@ -57,7 +57,7 @@ func privacyReservationFixture(t *testing.T, stream bool, families ...string) re
 		EndpointFamily: family, Model: "test-model", ProviderModel: "test-model", Stream: stream,
 		MaxEncryptedRequestBytes: 4096, MaxOutputTokens: 8, InputTokenUpperBound: 16, ReservationTokenCap: 24,
 		ExpiresAtUnix: fixedNow().Add(30 * time.Second).Unix(), CachePolicy: "no-store", FailoverPolicy: "disabled",
-		PrivacyClass: relayblind.PrivacyClassV1, PrivacyAssurance: relayblind.PrivacyAssurance,
+		PrivacyClass: relayblind.PrivacyClassV1, PrivacyAssurance: relayblind.PrivacyAssuranceCodeBound,
 		PrivacyKeyAttestation: &relayblind.PrivacyKeyAttestation{
 			Version: relayblind.PrivacyKeyAttestationVersion, KeyRecordDigest: record.KeyRecordDigest,
 			PrivacyClass: relayblind.PrivacyClassV1, Assurance: relayblind.PrivacyAssurance,
@@ -335,10 +335,10 @@ func TestPrivacyModelsDisclosureCounts(t *testing.T) {
 	if got == nil {
 		t.Fatalf("missing disclosure: %s", resp.Body.String())
 	}
-	if got.Version != privacyDisclosureVersion || got.Class != privacyClassV1 || got.Assurance != privacyAssuranceV1 || got.Scope != privacyScope {
+	if got.Version != privacyDisclosureVersion || got.Class != privacyClassV1 || got.Assurance != privacyAssuranceCodeBound || got.Scope != privacyCodeBoundScope {
 		t.Fatalf("disclosure identity: %+v", got)
 	}
-	if !reflect.DeepEqual(got.Protects, privacyProtects) || !reflect.DeepEqual(got.DoesNotProtect, privacyDoesNotProtect) || !reflect.DeepEqual(got.ResidualRisks, privacyResidualRisks) {
+	if !reflect.DeepEqual(got.Protects, privacyCodeBoundProtects) || !reflect.DeepEqual(got.DoesNotProtect, privacyCodeBoundDoesNotProtect) || !reflect.DeepEqual(got.ResidualRisks, privacyCodeBoundResidualRisks) {
 		t.Fatal("disclosure lists drifted")
 	}
 	if len(got.Models) != 1 || got.Models["test-model"].CapableProviderCount != 3 || got.Models["test-model"].IncapableProviderCount != 2 {
