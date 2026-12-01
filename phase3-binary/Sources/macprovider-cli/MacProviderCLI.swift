@@ -5132,6 +5132,7 @@ struct ServeCommand: AsyncParsableCommand {
             ? .operatorCommand
             : .serve
         let warmBootModels = resolved.warmModels
+        let localUsageStore: LocalUsageStore? = autotuneCandidate ? nil : (try? LocalUsageStore())
         let server = HTTPServer(
             config: resolved,
             modelRuntime: modelRuntime,
@@ -5147,6 +5148,7 @@ struct ServeCommand: AsyncParsableCommand {
             lifecycleStateStore: lifecycleStateStore,
             lifecycleLeaseStore: lifecycleLeaseStore,
             localAPIKey: localAPIKey,
+            localUsageStore: localUsageStore,
             onListening: {
                 _ = try lifecycleStateStore.transition(
                     to: lifecycleReadyState,

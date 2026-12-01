@@ -4,14 +4,49 @@ import SwiftUI
 /// model and key, cost and allowance, and recent requests with why any
 /// failed.
 struct UsageScreen: View {
+    enum Surface: String, CaseIterable, Identifiable {
+        case thisMac = "This Mac"
+        case network = "Malibu Network"
+        var id: String { rawValue }
+    }
+
     @ObservedObject var store: BuyerUsageStore
+    let agent: MalibuAgent?
     let openTerminal: () -> Void
+    @StateObject private var localStats = LocalServingStatsStore()
+    @State private var surface: Surface
+
+    init(
+        store: BuyerUsageStore,
+        agent: MalibuAgent? = nil,
+        openTerminal: @escaping () -> Void
+    ) {
+        self.store = store
+        self.agent = agent
+        self.openTerminal = openTerminal
+        let initial: Surface = (agent != nil && store.phase == .noKey) ? .thisMac : .network
+        _surface = State(initialValue: initial)
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                header
-                content
+                if agent != nil {
+                    Picker("Usage source", selection: $surface) {
+                        ForEach(Surface.allCases) { tab in
+                            Text(tab.rawValue).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 280)
+                    .accessibilityIdentifier("malibu.usage.surface-picker")
+                }
+                if surface == .thisMac, agent != nil {
+                    LocalServingDashboardView(store: localStats, agent: agent)
+                } else {
+                    header
+                    content
+                }
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)

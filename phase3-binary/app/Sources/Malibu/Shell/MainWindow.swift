@@ -326,7 +326,7 @@ struct MainShellView: View {
         case .models:
             ModelsHubScreen(store: modelStore, agent: agent, selection: $navigation.modelsTab)
         case .usage:
-            UsageScreen(store: usageStore, openTerminal: { navigation.show(.terminal) })
+            UsageScreen(store: usageStore, agent: agent, openTerminal: { navigation.show(.terminal) })
         case .settings:
             SettingsScreen(agent: agent)
         case .diagnostics:

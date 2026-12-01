@@ -305,6 +305,7 @@ struct HTTPServer: Sendable {
     let lifecycleStateStore: ProviderLifecycleStateStore
     let lifecycleLeaseStore: ProviderLifecycleLeaseStore
     let localAPIKey: String?
+    let localUsageStore: LocalUsageStore?
     let images: LocalImageGeneration?
     let onListening: @Sendable () throws -> Void
 
@@ -324,6 +325,7 @@ struct HTTPServer: Sendable {
         lifecycleStateStore: ProviderLifecycleStateStore = ProviderLifecycleStateStore(),
         lifecycleLeaseStore: ProviderLifecycleLeaseStore = ProviderLifecycleLeaseStore(),
         localAPIKey: String? = nil,
+        localUsageStore: LocalUsageStore? = nil,
         onListening: @escaping @Sendable () throws -> Void = {}
     ) {
         if let mlx = modelRuntime as? ModelRuntime {
@@ -360,6 +362,7 @@ struct HTTPServer: Sendable {
         self.lifecycleStateStore = lifecycleStateStore
         self.lifecycleLeaseStore = lifecycleLeaseStore
         self.localAPIKey = localAPIKey
+        self.localUsageStore = localUsageStore
         self.onListening = onListening
         self.catalogStatus = ProviderCatalogStatusContext(
             trust: catalogTrust,
@@ -408,7 +411,8 @@ struct HTTPServer: Sendable {
                             continuousBatchQueueWaitTimeoutMS: config.continuousBatchQueueWaitTimeoutMS,
                             images: images,
                             localOnlyMode: config.localOnly,
-                            localAPIKey: localAPIKey
+                            localAPIKey: localAPIKey,
+                            localUsageStore: localUsageStore
                         )
                     )
                 }
@@ -573,6 +577,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
     private let lifecycleLeaseStore: ProviderLifecycleLeaseStore
     private let localOnlyMode: Bool
     private let localAPIKey: String?
+    private let localUsageStore: LocalUsageStore?
     private var requestHead: HTTPRequestHead?
     private var bodyBuffer: ByteBuffer?
     private var bodyTooLarge = false
@@ -620,7 +625,8 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         continuousBatchQueueWaitTimeoutMS: Int? = nil,
         images: LocalImageGeneration? = nil,
         localOnlyMode: Bool = false,
-        localAPIKey: String? = nil
+        localAPIKey: String? = nil,
+        localUsageStore: LocalUsageStore? = nil
     ) {
         self.images = images
         self.queueWaitRetryAfterSeconds = Self.queueWaitRetryAfterSeconds(continuousBatchQueueWaitTimeoutMS)
@@ -643,6 +649,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         self.lifecycleLeaseStore = lifecycleLeaseStore
         self.localOnlyMode = localOnlyMode
         self.localAPIKey = localAPIKey
+        self.localUsageStore = localUsageStore
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
@@ -740,6 +747,14 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             handleLocalCapabilities(context: context)
         case (_, "/v1/capabilities"):
             writeError(context: context, status: .methodNotAllowed, message: "method not allowed", code: "invalid_request")
+        case (.GET, "/v1/local/usage"):
+            handleLocalUsage(context: context, uri: requestHead.uri)
+        case (_, "/v1/local/usage"):
+            writeError(context: context, status: .methodNotAllowed, message: "method not allowed", code: "invalid_request", extraHeaders: [("Allow", "GET")])
+        case (.POST, "/v1/local/usage/clear-session"):
+            handleLocalUsageClearSession(context: context)
+        case (_, "/v1/local/usage/clear-session"):
+            writeError(context: context, status: .methodNotAllowed, message: "method not allowed", code: "invalid_request", extraHeaders: [("Allow", "POST")])
         case (.POST, "/v1/tokenize"):
             handleTokenUtility(context: context, operation: .tokenize)
         case (.POST, "/v1/detokenize"):
@@ -868,6 +883,93 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             disconnect.onDisconnect { task.cancel() }
         } catch let error as APIError { writeAPIError(context: context, error) }
         catch { writeAPIError(context: context, APIError(status: 400, message: "Invalid image request.", code: "invalid_image_request")) }
+    }
+
+    static func recordLocalUsage(
+        into store: LocalUsageStore?,
+        model: String,
+        origin: RequestOrigin,
+        completion: CompletionResult
+    ) {
+        guard let store else { return }
+        let timeline = completion.timeline?.snapshot()
+        let prefillMS: Int? = timeline?.firstTokenMs.map { first in
+            Int(max(Int64(1), first - (timeline?.queueMs ?? 0)))
+        }
+        let decodeMS: Int? = (timeline?.decodeMs).map(Int.init) ?? completion.generationMilliseconds.map(Int.init)
+        let outputTokens = completion.generatedCompletionTokens > 0
+            ? completion.generatedCompletionTokens
+            : completion.completionTokens
+        store.record(
+            model: model,
+            scope: origin == .local ? .local : .networkServed,
+            promptTokens: completion.promptTokens,
+            cachedTokens: completion.cachedPromptTokens,
+            outputTokens: outputTokens,
+            prefillMS: prefillMS,
+            decodeMS: decodeMS
+        )
+    }
+
+    private func handleLocalUsage(context: ChannelHandlerContext, uri: String) {
+        do {
+            guard Self.isLoopbackPeer(context.remoteAddress) else {
+                throw APIError(status: 403, message: "Local usage is only available on loopback.", code: "local_usage_forbidden")
+            }
+            let headers = requestHead?.headers ?? HTTPHeaders()
+            try Self.validateLoopbackHostHeader(headers)
+            try Self.validateBrowserRequestHeaders(headers)
+            guard let store = localUsageStore else {
+                throw APIError(status: 503, message: "Local usage store is unavailable.", code: "local_usage_unavailable")
+            }
+            var days = 7
+            var modelFilter: String? = nil
+            var scopeFilter: LocalUsageScope? = nil
+            if let comps = URLComponents(string: "http://127.0.0.1" + uri), let items = comps.queryItems {
+                for item in items {
+                    switch item.name {
+                    case "days":
+                        if let raw = item.value, let parsed = Int(raw) {
+                            days = parsed
+                        }
+                    case "model":
+                        if let raw = item.value, !raw.isEmpty {
+                            modelFilter = raw
+                        }
+                    case "scope":
+                        if let raw = item.value, let parsed = LocalUsageScope(rawValue: raw) {
+                            scopeFilter = parsed
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+            let snapshot = store.snapshot(days: days, model: modelFilter, scope: scopeFilter)
+            let data = try JSONEncoder().encode(snapshot)
+            writeRawJSON(context: context, status: .ok, data: data)
+        } catch let apiErr as APIError {
+            writeAPIError(context: context, apiErr)
+        } catch {
+            writeAPIError(context: context, APIError(status: 500, message: "Failed to read local usage.", code: "local_usage_error"))
+        }
+    }
+
+    private func handleLocalUsageClearSession(context: ChannelHandlerContext) {
+        do {
+            guard Self.isLoopbackPeer(context.remoteAddress) else {
+                throw APIError(status: 403, message: "Local usage is only available on loopback.", code: "local_usage_forbidden")
+            }
+            let headers = requestHead?.headers ?? HTTPHeaders()
+            try Self.validateLoopbackHostHeader(headers)
+            try Self.validateBrowserRequestHeaders(headers)
+            localUsageStore?.clearSession()
+            writeJSON(context: context, status: .ok, body: ["cleared": true])
+        } catch let apiErr as APIError {
+            writeAPIError(context: context, apiErr)
+        } catch {
+            writeAPIError(context: context, APIError(status: 500, message: "Failed to clear session usage.", code: "local_usage_error"))
+        }
     }
 
     private func handleLocalCapabilities(context: ChannelHandlerContext) {
@@ -1313,6 +1415,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     requestID: auditRequestID,
                     settlementMetadata: settlementMetadata,
                     localLease: localLease,
+                    origin: origin,
                     idlePrewarmer: idlePrewarmer
                 )
                 return
@@ -1320,6 +1423,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
 
             let providerStatus = providerStatus
             let idlePrewarmer = idlePrewarmer
+            let localUsageStore = localUsageStore
             let task = Task.detached { @Sendable [modelRuntime = servingRuntime, servingLease, providerStatus, request, writer, warmSwapEnabled, receiptBuilder, providerID, auditRequestID, logRequestID, settlementMetadata, idlePrewarmer, requestAcceptedAt, disconnect, localLease] in
                 defer { servingLease?.release() }
                 let warmMember = servingLease?.memberKey
@@ -1412,6 +1516,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     )
                     let unixTsSeconds = Int64(Date().timeIntervalSince1970)
                     await providerStatus.finishRequest(startedAt: startedAt, completion: completion, failed: false, localLease: localLease, warmMember: warmMember)
+                    Self.recordLocalUsage(into: localUsageStore, model: request.model, origin: origin, completion: completion)
                     KVCacheTelemetry.emitRequestCompleted(
                         providerID: providerID,
                         requestID: logRequestID,
@@ -1742,14 +1847,16 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         requestID: String,
         settlementMetadata: SettlementReceiptMetadata?,
         localLease: LocalPreemptionLease?,
+        origin: RequestOrigin,
         idlePrewarmer: IdlePrewarmer?
     ) {
         let created = Int(Date().timeIntervalSince1970)
         let id = "chatcmpl-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
 
         let providerStatus = providerStatus
+        let localUsageStore = localUsageStore
         let logRequestID = Self.logRequestID(requestID, localLease: localLease)
-        let task = Task.detached { @Sendable [modelRuntime, servingLease, providerStatus, request, writer, warmSwapEnabled, receiptBuilder, providerID, requestID, logRequestID, settlementMetadata, idlePrewarmer, disconnect, localLease] in
+        let task = Task.detached { @Sendable [modelRuntime, servingLease, providerStatus, localUsageStore, request, writer, warmSwapEnabled, receiptBuilder, providerID, requestID, logRequestID, settlementMetadata, idlePrewarmer, disconnect, localLease, origin] in
             defer { servingLease?.release() }
             let warmMember = servingLease?.memberKey
             var startedAt = Date()
@@ -1874,6 +1981,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 }
                 completion.timeline = requestTimeline
                 await providerStatus.finishRequest(startedAt: startedAt, completion: completion, failed: false, localLease: localLease, warmMember: warmMember)
+                Self.recordLocalUsage(into: localUsageStore, model: request.model, origin: origin, completion: completion)
                 // The buyer left after generation finished: the relay's
                 // cancelled-after-completion case. The tokens were generated,
                 // but nothing (usage, [DONE], receipt) can reach the buyer, so
