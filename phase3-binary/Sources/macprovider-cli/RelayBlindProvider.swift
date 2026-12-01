@@ -571,7 +571,9 @@ final class RelayBlindProviderRuntime: @unchecked Sendable {
             )
             var plaintext = Data()
             do {
-                plaintext = try AES.GCM.open(sealed, using: requestCipher.key, authenticating: envelope.aad)
+                var decrypted = try AES.GCM.open(sealed, using: requestCipher.key, authenticating: envelope.aad)
+                defer { decrypted.resetBytes(in: 0..<decrypted.count) }
+                plaintext = try PrivacyPayloadPadding.unpadRequest(decrypted)
             } catch {
                 throw RelayBlindProviderError.ciphertextInvalid
             }
@@ -594,21 +596,26 @@ final class RelayBlindProviderRuntime: @unchecked Sendable {
             let parsed = privacyClass && parsedBody.maxTokens == nil
                 ? parsedBody.withMaxTokensLimit(Int(envelope.maxOutputTokens))
                 : parsedBody
-            // Encrypted envelopes do not negotiate the native image profile.
-            // Reject before preparing input, including on a vision-capable host;
-            // expose only the opaque relay-blind error vocabulary.
-            guard !parsed.containsNonTextMessageContentPart else {
-                throw RelayBlindProviderError.providerUnsupported
-            }
-            // The visible envelope has no negotiated capability for selection
-            // guarantees. Reject after decryption using the opaque relay-blind
-            // error vocabulary, without exposing the requested function.
-            do {
-                guard try ToolSelectionPolicy.selection(parsed.promptSource.toolChoice) == .auto else {
+            // SPEC-049 v0.9.0 (Related: #2552): privacy-class requests support
+            // multimodal images and all valid tool_choice values (auto, none,
+            // required, named) so turning privacy on costs buyers no features.
+            if !privacyClass {
+                guard !parsed.containsNonTextMessageContentPart else {
                     throw RelayBlindProviderError.providerUnsupported
                 }
-            } catch {
-                throw RelayBlindProviderError.providerUnsupported
+                do {
+                    guard try ToolSelectionPolicy.selection(parsed.promptSource.toolChoice) == .auto else {
+                        throw RelayBlindProviderError.providerUnsupported
+                    }
+                } catch {
+                    throw RelayBlindProviderError.providerUnsupported
+                }
+            } else {
+                do {
+                    _ = try ToolSelectionPolicy.selection(parsed.promptSource.toolChoice)
+                } catch {
+                    throw RelayBlindProviderError.ciphertextInvalid
+                }
             }
             // SPEC-049-R010: privacy work is not a conversation-cache key and is
             // not the direct-HTTP disk-tier provenance. Swift Strings cannot be zeroed.

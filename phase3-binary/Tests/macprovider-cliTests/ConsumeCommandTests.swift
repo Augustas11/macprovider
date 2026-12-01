@@ -493,7 +493,7 @@ final class ConsumeCommandTests: XCTestCase {
     func testRunCommandStartsThenStopsWithRedactedSetupOutput() async throws {
         let home = try makeTemporaryDirectory()
         let port = try nextLoopbackPort()
-        var command = try ConsumeRunCommand.parse(["--port", "\(port)", "--allow-model", "llama-test"])
+        var command = try ConsumeRunCommand.parse(["--no-privacy-class", "--port", "\(port)", "--allow-model", "llama-test"])
         command.environmentForTesting = [:]
         command.homeDirectoryForTesting = home
 
@@ -517,7 +517,7 @@ final class ConsumeCommandTests: XCTestCase {
     func testRunCommandPortCollisionUsesRedactedBindError() async throws {
         let reserved = try reserveLoopbackPort()
         defer { close(reserved.fd) }
-        var command = try ConsumeRunCommand.parse(["--port", "\(reserved.port)"])
+        var command = try ConsumeRunCommand.parse(["--no-privacy-class", "--port", "\(reserved.port)"])
         command.environmentForTesting = [:]
         command.homeDirectoryForTesting = try makeTemporaryDirectory()
 
@@ -1287,6 +1287,7 @@ final class ConsumeCommandTests: XCTestCase {
         let home = try makeTemporaryDirectory()
         let port = try nextLoopbackPort()
         var command = try ConsumeRunCommand.parse([
+            "--no-privacy-class",
             "--port", "\(port)",
             "--allow-model", "llama-test",
             "--budget-usd", "1.25",

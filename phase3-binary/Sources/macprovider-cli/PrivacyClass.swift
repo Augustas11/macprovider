@@ -103,11 +103,26 @@ struct PrivacyResponseSealer: Sendable {
         return framed
     }
 
+    /// SPEC-041-R003 v0.8.0 / SPEC-049-R014 v0.9.0 (H1): canonical request
+    /// power-of-two bucket padding and response 256-byte bucket padding.
+    static let requestPaddingMinBucketBytes = 256
+    static let responsePaddingBucketBytes = 256
+    static let responseFlushTickNanoseconds: UInt64 = 100_000_000 // 100 ms (TTFT added delay <= 100 ms)
+
     /// Seals one frame and zeroes `plaintext` before returning, including on failure.
+    /// When `padded` is true (SPEC-049-R014 v0.9.0), the plaintext is wrapped in
+    /// canonical 256-byte bucket `MPR1` padding before encryption.
     /// `resetBytes` zeroes the buffer when this `Data` is uniquely referenced.
-    mutating func seal(_ plaintext: inout Data, final: Bool) throws -> [String: Any] {
+    mutating func seal(_ plaintext: inout Data, final: Bool, padded: Bool = false) throws -> [String: Any] {
         defer { plaintext.resetBytes(in: 0..<plaintext.count) }
-        guard plaintext.count <= RelayBlindEnvelope.maxCiphertextBytes else {
+        var body: Data
+        if padded {
+            body = try PrivacyPayloadPadding.padResponse(plaintext, maxBytes: RelayBlindEnvelope.maxCiphertextBytes)
+        } else {
+            body = plaintext
+        }
+        defer { body.resetBytes(in: 0..<body.count) }
+        guard body.count <= RelayBlindEnvelope.maxCiphertextBytes else {
             throw PrivacyClassError.invalidMaterial
         }
         guard nextSeq < (UInt64(1) << 32) else { throw PrivacyClassError.invalidMaterial }
@@ -121,7 +136,7 @@ struct PrivacyResponseSealer: Sendable {
         do {
             nonce = try AES.GCM.Nonce(data: nonceBytes)
             box = try AES.GCM.seal(
-                plaintext,
+                body,
                 using: key,
                 nonce: nonce,
                 authenticating: Self.frameAAD(
@@ -414,4 +429,87 @@ private func validPrivacyDigestSet(_ values: [String]) -> Bool {
         if index > 0 && value <= values[index - 1] { return false }
     }
     return true
+}
+
+/// SPEC-041-R003 v0.8.0 / SPEC-049-R014 v0.9.0 (H1): canonical payload padding
+/// shared byte-for-byte with Go `relayblind/padding.go`.
+/// - Requests: `"MPD1"` || u32be(len) || plaintext || 0x00* padded to power-of-two bucket (min 256 B).
+/// - Responses: `"MPR1"` || u32be(len) || plaintext || 0x00* padded to 256-byte bucket (min 256 B).
+enum PrivacyPayloadPadding {
+    private static let requestMagic = Data([0x4d, 0x50, 0x44, 0x31])  // "MPD1"
+    private static let responseMagic = Data([0x4d, 0x50, 0x52, 0x31]) // "MPR1"
+    private static let headerBytes = 8
+
+    static func padRequest(_ plaintext: Data, maxBytes: Int = RelayBlindEnvelope.maxCiphertextBytes) throws -> Data {
+        let needed = headerBytes + plaintext.count
+        guard needed <= maxBytes else { throw PrivacyClassError.invalidMaterial }
+        var bucket = PrivacyResponseSealer.requestPaddingMinBucketBytes
+        while bucket < needed {
+            let next = bucket &<< 1
+            if next <= 0 || next > maxBytes {
+                bucket = maxBytes
+                break
+            }
+            bucket = next
+        }
+        if bucket > maxBytes { bucket = maxBytes }
+        return encodeCanonical(magic: requestMagic, plaintext: plaintext, targetLength: bucket)
+    }
+
+    static func unpadRequest(_ padded: Data) throws -> Data {
+        guard padded.count >= 4, padded.prefix(4) == requestMagic else {
+            return padded
+        }
+        return try decodeCanonical(padded, magic: requestMagic)
+    }
+
+    static func padResponse(_ plaintext: Data, maxBytes: Int = RelayBlindEnvelope.maxCiphertextBytes) throws -> Data {
+        let needed = headerBytes + plaintext.count
+        guard needed <= maxBytes else { throw PrivacyClassError.invalidMaterial }
+        let step = PrivacyResponseSealer.responsePaddingBucketBytes
+        var bucket = ((needed + step - 1) / step) * step
+        if bucket < step { bucket = step }
+        if bucket > maxBytes { bucket = maxBytes }
+        return encodeCanonical(magic: responseMagic, plaintext: plaintext, targetLength: bucket)
+    }
+
+    static func unpadResponse(_ padded: Data) throws -> Data {
+        guard padded.count >= 4, padded.prefix(4) == responseMagic else {
+            return padded
+        }
+        return try decodeCanonical(padded, magic: responseMagic)
+    }
+
+    private static func encodeCanonical(magic: Data, plaintext: Data, targetLength: Int) -> Data {
+        var out = Data(capacity: targetLength)
+        out.append(magic)
+        var lenBE = UInt32(plaintext.count).bigEndian
+        withUnsafeBytes(of: &lenBE) { out.append(contentsOf: $0) }
+        out.append(plaintext)
+        if targetLength > out.count {
+            out.append(Data(repeating: 0, count: targetLength - out.count))
+        }
+        return out
+    }
+
+    private static func decodeCanonical(_ padded: Data, magic: Data) throws -> Data {
+        guard padded.count >= headerBytes, padded.prefix(4) == magic else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        let b0 = UInt32(padded[padded.startIndex + 4]) << 24
+        let b1 = UInt32(padded[padded.startIndex + 5]) << 16
+        let b2 = UInt32(padded[padded.startIndex + 6]) << 8
+        let b3 = UInt32(padded[padded.startIndex + 7])
+        let len = Int(b0 | b1 | b2 | b3)
+        guard len >= 0, headerBytes + len <= padded.count else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        let padStart = padded.startIndex + headerBytes + len
+        for idx in padStart..<padded.endIndex {
+            if padded[idx] != 0 {
+                throw PrivacyClassError.invalidMaterial
+            }
+        }
+        return Data(padded[(padded.startIndex + headerBytes)..<padStart])
+    }
 }

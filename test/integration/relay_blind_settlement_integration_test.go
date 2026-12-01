@@ -214,6 +214,8 @@ func (st *relayBlindSettlementStack) tryClient(t *testing.T, prompt string, stre
 	}
 	if privacy {
 		args = append(args, "--privacy-class")
+	} else {
+		args = append(args, "--privacy-class=false")
 	}
 	if st.pool != "" {
 		args = append(args, "--pool", st.pool)

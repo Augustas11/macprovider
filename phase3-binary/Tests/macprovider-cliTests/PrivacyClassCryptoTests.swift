@@ -274,6 +274,75 @@ final class PrivacyClassCryptoTests: XCTestCase {
         XCTAssertNil(plain.responseSealer)
     }
 
+    func testPaddingMatchesSharedGoVectors() throws {
+        let doc = try fixture("privacy-padding-v1.json")
+        XCTAssertEqual(try string(doc, "version"), "privacy-padding-v1")
+
+        let requestVectors = try XCTUnwrap(doc["request_vectors"] as? [[String: Any]])
+        XCTAssertFalse(requestVectors.isEmpty)
+        for item in requestVectors {
+            let name = try string(item, "name")
+            let plain = Data((try string(item, "plaintext_utf8")).utf8)
+            let expectedHex = try string(item, "padded_hex")
+            let bucketBytes = Int(try integer(item["bucket_bytes"]))
+            let padded = try PrivacyPayloadPadding.padRequest(plain)
+            XCTAssertEqual(padded.count, bucketBytes, "request \(name)")
+            XCTAssertEqual(padded.hex, expectedHex, "request \(name)")
+            let unpadded = try PrivacyPayloadPadding.unpadRequest(padded)
+            XCTAssertEqual(unpadded, plain, "request \(name)")
+        }
+
+        let responseVectors = try XCTUnwrap(doc["response_vectors"] as? [[String: Any]])
+        XCTAssertFalse(responseVectors.isEmpty)
+        for item in responseVectors {
+            let name = try string(item, "name")
+            let plain = Data((try string(item, "plaintext_utf8")).utf8)
+            let expectedHex = try string(item, "padded_hex")
+            let bucketBytes = Int(try integer(item["bucket_bytes"]))
+            let padded = try PrivacyPayloadPadding.padResponse(plain)
+            XCTAssertEqual(padded.count, bucketBytes, "response \(name)")
+            XCTAssertEqual(padded.hex, expectedHex, "response \(name)")
+            let unpadded = try PrivacyPayloadPadding.unpadResponse(padded)
+            XCTAssertEqual(unpadded, plain, "response \(name)")
+        }
+
+        let invalidVectors = try XCTUnwrap(doc["invalid_vectors"] as? [[String: Any]])
+        XCTAssertFalse(invalidVectors.isEmpty)
+        for item in invalidVectors {
+            let name = try string(item, "name")
+            let kind = try string(item, "kind")
+            let raw = try decodeHex(try string(item, "padded_hex"))
+            if kind == "request" {
+                XCTAssertThrowsError(try PrivacyPayloadPadding.unpadRequest(raw), "invalid \(name)")
+            } else {
+                XCTAssertThrowsError(try PrivacyPayloadPadding.unpadResponse(raw), "invalid \(name)")
+            }
+        }
+    }
+
+    private func decodeHex(_ hex: String) throws -> Data {
+        let chars = Array(hex.utf8)
+        guard chars.count % 2 == 0 else { throw PrivacyClassError.invalidMaterial }
+        var out = Data(capacity: chars.count / 2)
+        var i = 0
+        while i < chars.count {
+            let hi = try hexNibble(chars[i])
+            let lo = try hexNibble(chars[i + 1])
+            out.append((hi << 4) | lo)
+            i += 2
+        }
+        return out
+    }
+
+    private func hexNibble(_ byte: UInt8) throws -> UInt8 {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x61...0x66: return byte - 0x61 + 10
+        case 0x41...0x46: return byte - 0x41 + 10
+        default: throw PrivacyClassError.invalidMaterial
+        }
+    }
+
     private func assertRoundTrip(
         ciphertext: String,
         key: SymmetricKey,
