@@ -1,0 +1,252 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-relayblind"
+)
+
+func TestMalibuPrivacyProxyStreamsFramesIncrementally(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	dirPub, dirPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idPub, idPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provX25519, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyRec, err := relayblind.NewSignedKeyRecord(
+		provX25519.PublicKey().Bytes(),
+		idPriv,
+		[]string{"test-model"},
+		uint64(relayblind.MaxEncryptedRequestBytes),
+		now.Add(-60*time.Second),
+		now.Add(1800*time.Second),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	att := relayblind.PrivacyKeyAttestation{
+		Version:         relayblind.PrivacyKeyAttestationVersion,
+		KeyRecordDigest: keyRec.KeyRecordDigest,
+		PrivacyClass:    relayblind.PrivacyClassV1,
+		Assurance:       relayblind.PrivacyAssurance,
+		BinaryVersion:   "1.8.304",
+		CodeCDHash:      strings.Repeat("a", 40),
+		NotBeforeUnix:   keyRec.NotBeforeUnix,
+		ExpiresAtUnix:   keyRec.ExpiresAtUnix,
+	}
+	attFraming, err := att.Framing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	attSig := base64.RawURLEncoding.EncodeToString(ed25519.Sign(idPriv, attFraming))
+	seFP := sha256.Sum256([]byte("se-pub"))
+	dirBytes, err := relayblind.SignIdentityDirectory(relayblind.IdentityDirectory{
+		Version:       relayblind.IdentityDirectoryVersion,
+		PrivacyClass:  relayblind.PrivacyClassV1,
+		IssuedAtUnix:  now.Unix() - 10,
+		ExpiresAtUnix: now.Unix() + 300,
+		Entries: []relayblind.IdentityDirectoryEntry{{
+			IdentityPublicKey:      base64.RawURLEncoding.EncodeToString(idPub),
+			Fingerprint:            relayblind.PublicKeyFingerprint(idPub),
+			SEPublicKeyFingerprint: base64.RawURLEncoding.EncodeToString(seFP[:]),
+			Source:                 relayblind.IdentityDirectorySourceEnrolled,
+			EnrolledAtUnix:         now.Unix() - 60,
+		}},
+	}, dirPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Gate channel proves frame 0 is released to caller BEFORE frame 1 is sent by upstream!
+	releaseSecondFrame := make(chan struct{})
+	var seenPaddedBytes int64
+	var seenDecryptedPrompt string
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/privacy-class/directory":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(dirBytes)
+		case "/v1/relay-blind/route-reservations":
+			if r.Header.Get(relayblind.PrivacyAssuranceRequiredHeader) != relayblind.PrivacyAssuranceCodeBound {
+				t.Errorf("missing code_bound_attested requirement header")
+			}
+			body, _ := io.ReadAll(r.Body)
+			req, err := relayblind.ParseReservationRequest(body)
+			if err != nil {
+				t.Errorf("ParseReservationRequest: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			seenPaddedBytes = req.EncryptedRequestBytes
+			provBind := make([]byte, 32)
+			buyerBind := make([]byte, 32)
+			_, _ = rand.Read(provBind)
+			_, _ = rand.Read(buyerBind)
+			res := relayblind.ReservationResponse{
+				Version:                        relayblind.PrivacyReservationVersion,
+				ProviderBinding:                base64.RawURLEncoding.EncodeToString(provBind),
+				BuyerBinding:                   base64.RawURLEncoding.EncodeToString(buyerBind),
+				KeyRecordDigest:                keyRec.KeyRecordDigest,
+				KeyRecord:                      keyRec,
+				KID:                            keyRec.KID,
+				EndpointFamily:                 req.EndpointFamily,
+				Model:                          req.Model,
+				ProviderModel:                  req.Model,
+				Stream:                         req.Stream,
+				MaxEncryptedRequestBytes:       relayblind.MaxEncryptedRequestBytes,
+				MaxOutputTokens:                req.MaxOutputTokens,
+				InputTokenUpperBound:           req.InputTokenUpperBound,
+				ReservationTokenCap:            req.InputTokenUpperBound + req.MaxOutputTokens,
+				ExpiresAtUnix:                  now.Unix() + 30,
+				CachePolicy:                    "no-store",
+				FailoverPolicy:                 "disabled",
+				PrivacyClass:                   relayblind.PrivacyClassV1,
+				PrivacyAssurance:               relayblind.PrivacyAssuranceCodeBound,
+				PrivacyKeyAttestation:          &att,
+				PrivacyKeyAttestationSignature: attSig,
+				PrivacyPostureVerifiedAtUnix:   now.Unix() - 5,
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(res)
+		case "/v1/chat/completions":
+			rawEnv, _ := io.ReadAll(r.Body)
+			env, err := relayblind.ParseEnvelope(rawEnv)
+			if err != nil {
+				t.Errorf("ParseEnvelope: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			plainReq, err := env.Decrypt(provX25519.Bytes())
+			if err != nil {
+				t.Errorf("Decrypt: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			seenDecryptedPrompt = string(plainReq)
+			digestSum := sha256.Sum256(rawEnv)
+			envDigest := base64.RawURLEncoding.EncodeToString(digestSum[:])
+			buyerPubBytes, _ := base64.RawURLEncoding.DecodeString(env.BuyerEphemeralPublicKey)
+			buyerPub, _ := ecdh.X25519().NewPublicKey(buyerPubBytes)
+			shared, _ := provX25519.ECDH(buyerPub)
+			aad, _ := env.AAD()
+			respKeys, err := relayblind.DeriveResponseKeys(shared, aad)
+			if err != nil {
+				t.Errorf("DeriveProviderResponseKeys: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set(privacyClassHeader, relayblind.PrivacyClassV1)
+			w.Header().Set(privacyAssuranceHeader, relayblind.PrivacyAssuranceCodeBound)
+			w.Header().Set(privacyResponseEncryptionHeader, relayblind.PrivacyResponseEncryption)
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+
+			// Emit padded frame 0 immediately.
+			p0, _ := relayblind.PadResponsePayload([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"), relayblind.MaxEncryptedRequestBytes)
+			f0, _ := relayblind.SealFrame(respKeys, envDigest, env.KID, env.RequestID, true, 0, false, p0)
+			b0, _ := json.Marshal(f0)
+			_, _ = w.Write([]byte("data: " + string(b0) + "\n\n"))
+			flusher.Flush()
+
+			// Wait until caller confirms it already received frame 0!
+			<-releaseSecondFrame
+
+			p1, _ := relayblind.PadResponsePayload([]byte("data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n"), relayblind.MaxEncryptedRequestBytes)
+			f1, _ := relayblind.SealFrame(respKeys, envDigest, env.KID, env.RequestID, true, 1, false, p1)
+			b1, _ := json.Marshal(f1)
+			_, _ = w.Write([]byte("data: " + string(b1) + "\n\n"))
+			flusher.Flush()
+
+			finalPlain, _ := json.Marshal(relayblind.PrivacyFinal{
+				Version:          relayblind.PrivacyFinalVersion,
+				Status:           "complete",
+				PromptTokens:     5,
+				CompletionTokens: 2,
+			})
+			pf, _ := relayblind.PadResponsePayload(finalPlain, relayblind.MaxEncryptedRequestBytes)
+			ff, _ := relayblind.SealFrame(respKeys, envDigest, env.KID, env.RequestID, true, 2, true, pf)
+			bf, _ := json.Marshal(ff)
+			_, _ = w.Write([]byte("data: " + string(bf) + "\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			flusher.Flush()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	proxy, err := newPrivacyProxy(proxyConfig{
+		UpstreamBaseURL:    upstream.URL,
+		APIKey:             "mp_test_key",
+		DirectoryPublicKey: dirPub,
+		Now:                func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidecar := httptest.NewServer(proxy.Handler())
+	defer sidecar.Close()
+
+	reqBody := `{"model":"test-model","stream":true,"messages":[{"role":"user","content":"secret canary"}]}`
+	resp, err := http.Post(sidecar.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status=%d body=%s", resp.StatusCode, string(b))
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	var firstLine string
+	for scanner.Scan() {
+		if line := scanner.Text(); strings.HasPrefix(line, "data:") {
+			firstLine = line
+			break
+		}
+	}
+	if !strings.Contains(firstLine, "Hello") {
+		t.Fatalf("expected frame 0 immediately before upstream finished, got %q", firstLine)
+	}
+	// Now unblock frame 1 and final frame!
+	close(releaseSecondFrame)
+
+	var rest bytes.Buffer
+	for scanner.Scan() {
+		rest.WriteString(scanner.Text())
+		rest.WriteByte('\n')
+	}
+	if !strings.Contains(rest.String(), " world") || !strings.Contains(rest.String(), "[DONE]") {
+		t.Fatalf("expected second frame and [DONE], got %q", rest.String())
+	}
+	// Verify request was padded to a power-of-two bucket (256 bytes) and decrypted cleanly.
+	if seenPaddedBytes != 256 {
+		t.Fatalf("encrypted_request_bytes=%d, want 256 (power-of-two bucket)", seenPaddedBytes)
+	}
+	if seenDecryptedPrompt != reqBody {
+		t.Fatalf("decrypted prompt=%q want %q", seenDecryptedPrompt, reqBody)
+	}
+}

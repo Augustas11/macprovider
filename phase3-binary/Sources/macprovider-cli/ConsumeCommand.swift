@@ -36,14 +36,14 @@ struct ConsumeRunCommand: AsyncParsableCommand {
     @Option(name: .customLong("upstream-gateway-url"), help: "HTTPS gateway origin. Default https://api.malibu.tech.")
     var upstreamGatewayURL: String = ConsumeEndpointDefaults.upstreamGatewayOrigin
 
-    @Flag(name: .customLong("privacy-class"), help: "Encrypt request and response content to one enrolled privacy provider; never fall back to plaintext.")
-    var privacyClass: Bool = false
+    @Flag(name: .customLong("privacy-class"), inversion: .prefixedNo, help: "Encrypt request and response content to one enrolled code-bound privacy provider; never fall back to plaintext.")
+    var privacyClass: Bool = true
 
     @Option(name: .customLong("privacy-directory-public-key"), help: "Pinned base64url Ed25519 privacy directory public key.")
     var privacyDirectoryPublicKey: String?
 
-    @Option(name: .customLong("privacy-assurance-required"), help: "Require code_bound_attested; a weaker provider is rejected.")
-    var privacyAssuranceRequired: String?
+    @Option(name: .customLong("privacy-assurance-required"), help: "Require code_bound_attested (default); a weaker provider is rejected.")
+    var privacyAssuranceRequired: String? = "code_bound_attested"
 
     @Option(name: .customLong("allow-model"), parsing: .upToNextOption, help: "Allowed model id. Repeat for multiple models.")
     var allowedModels: [String] = []

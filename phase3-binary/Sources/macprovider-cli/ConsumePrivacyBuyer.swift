@@ -16,9 +16,9 @@ enum ConsumePrivacyBuyerError: Error, Equatable {
 struct ConsumePrivacyBuyer: Sendable {
     static let maximumResponseBytes = 2 << 20
     let directoryPublicKey: String
-    var requiredAssurance: String? = nil
+    var requiredAssurance: String? = "code_bound_attested"
 
-    private var assurance: String { requiredAssurance ?? PrivacyClassConstants.assurance }
+    private var assurance: String { requiredAssurance ?? "code_bound_attested" }
 
     func forward(_ request: ConsumeUpstreamRequest, family: String) async throws -> ConsumeUpstreamResponse {
         var attemptedInference = false
@@ -49,10 +49,12 @@ struct ConsumePrivacyBuyer: Sendable {
             )
             guard directoryResponse.response.statusCode == 200 else { throw invalid("local_privacy_directory_unavailable") }
             let directory = try Self.verifyDirectory(directoryResponse.data, publicKey: pinnedKey, now: Date())
+            var paddedRequest = try PrivacyPayloadPadding.padRequest(request.body, maxBytes: RelayBlindEnvelope.maxCiphertextBytes)
+            defer { paddedRequest.resetBytes(in: 0..<paddedRequest.count) }
             var reservationBody: [String: Any] = [
                 "endpoint_family": family, "model": input.model, "stream": request.streaming,
                 "max_output_tokens": input.outputCap, "input_token_upper_bound": input.inputCap,
-                "encrypted_request_bytes": request.body.count,
+                "encrypted_request_bytes": paddedRequest.count,
             ]
             if !input.requires.isEmpty { reservationBody["requires"] = input.requires }
             var reservationHeaders = Self.privacyHeaders
@@ -103,7 +105,7 @@ struct ConsumePrivacyBuyer: Sendable {
             let requestCipher = try parsed.requestCipher(sharedSecret: secret)
             var nonce = requestCipher.nonce
             defer { nonce.resetBytes(in: 0..<nonce.count) }
-            let sealed = try AES.GCM.seal(request.body, using: requestCipher.key, nonce: AES.GCM.Nonce(data: nonce), authenticating: aad)
+            let sealed = try AES.GCM.seal(paddedRequest, using: requestCipher.key, nonce: AES.GCM.Nonce(data: nonce), authenticating: aad)
             envelope["ciphertext"] = RelayBlindBase64URL.encode(sealed.ciphertext)
             envelope["tag"] = RelayBlindBase64URL.encode(sealed.tag)
             let encryptedBody = try Self.encode(envelope)
@@ -405,8 +407,10 @@ struct ConsumePrivacyBuyer: Sendable {
                 guard ciphertext.count >= 16, ciphertext.count <= RelayBlindEnvelope.maxCiphertextBytes + 16 else { throw PrivacyClassError.invalidMaterial }
                 var nonce = noncePrefix; nonce.appendUnsigned64(UInt64(index))
                 let sealed = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: nonce), ciphertext: ciphertext.dropLast(16), tag: ciphertext.suffix(16))
-                var opened = try AES.GCM.open(sealed, using: responseKey, authenticating: PrivacyResponseSealer.frameAAD(
+                var rawOpened = try AES.GCM.open(sealed, using: responseKey, authenticating: PrivacyResponseSealer.frameAAD(
                     envelopeDigest: digest, kid: kid, requestID: requestID, stream: streaming, seq: UInt64(index), final: final))
+                defer { rawOpened.resetBytes(in: 0..<rawOpened.count) }
+                var opened = try PrivacyPayloadPadding.unpadResponse(rawOpened)
                 defer { opened.resetBytes(in: 0..<opened.count) }
                 guard plaintext.count <= maximumResponseBytes - raw.count - opened.count else { throw PrivacyClassError.invalidMaterial }
                 if final { finalPayload = opened } else { plaintext.append(opened) }

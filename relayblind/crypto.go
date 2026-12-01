@@ -347,7 +347,11 @@ func (e Envelope) Decrypt(providerPrivateKey []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: authentication failed", ErrInvalidEnvelope)
 	}
-	return plaintext, nil
+	unpadded, err := UnpadRequestPayload(plaintext)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidEnvelope, err)
+	}
+	return unpadded, nil
 }
 
 func transcriptDigest(aad []byte) [32]byte {

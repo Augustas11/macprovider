@@ -694,11 +694,15 @@ func runPrivacyClient(t *testing.T, spec privacyClientSpec) (string, string, int
 		if got := r.Header.Get("X-MacProvider-Pool-Select"); got != spec.pool {
 			t.Errorf("pool select=%q want %q path=%s", got, spec.pool, r.URL.Path)
 		}
+		wantAssurance := spec.assurance
+		if wantAssurance == "" {
+			wantAssurance = relayblind.PrivacyAssuranceCodeBound
+		}
 		wantRequired := 0
-		if spec.assurance != "" && r.URL.Path == "/v1/relay-blind/route-reservations" {
+		if r.URL.Path == "/v1/relay-blind/route-reservations" {
 			wantRequired = 1
 		}
-		if got := r.Header.Values(relayblind.PrivacyAssuranceRequiredHeader); len(got) != wantRequired || (wantRequired == 1 && got[0] != spec.assurance) {
+		if got := r.Header.Values(relayblind.PrivacyAssuranceRequiredHeader); len(got) != wantRequired || (wantRequired == 1 && got[0] != wantAssurance) {
 			t.Errorf("assurance requirement=%v path=%s", got, r.URL.Path)
 		}
 		switch r.URL.Path {
@@ -1005,7 +1009,7 @@ func (s privacyClientSpec) servedLabel() string {
 	if s.assurance != "" {
 		return s.assurance
 	}
-	return relayblind.PrivacyAssurance
+	return relayblind.PrivacyAssuranceCodeBound
 }
 
 func privacyObject(usage map[string]any) map[string]any {
@@ -1046,12 +1050,12 @@ func tamperCiphertext(t *testing.T, ciphertext string) string {
 
 func assertPrivacyStderr(t *testing.T, stderr string) {
 	t.Helper()
-	for _, part := range []string{relayblind.PrivacyClassV1, relayblind.PrivacyAssurance, privacyScope} {
+	for _, part := range []string{relayblind.PrivacyClassV1, relayblind.PrivacyAssuranceCodeBound, privacyCodeBoundScope} {
 		if !strings.Contains(stderr, part) {
 			t.Fatalf("stderr missing %q in %q", part, stderr)
 		}
 	}
-	for _, risk := range privacyResidualRisks {
+	for _, risk := range privacyCodeBoundResidualRisks {
 		if !strings.Contains(stderr, risk) {
 			t.Fatalf("stderr missing residual %q", risk)
 		}
@@ -1081,7 +1085,7 @@ func int64Ptr(v int64) *int64 { return &v }
 func poolScopedUsage(pool string) func(map[string]any) map[string]any {
 	return func(usage map[string]any) map[string]any {
 		object := privacyObject(usage)
-		object["does_not_protect"] = privacyDoesNotProtect[:5]
+		object["does_not_protect"] = privacyCodeBoundDoesNotProtect[:len(privacyCodeBoundDoesNotProtect)-1]
 		object["pool"] = map[string]any{
 			"pool_id": pool, "scope": privacyPoolScope,
 			"pool_operator_sees": privacyPoolOperatorSees, "pool_operator_does_not_see": privacyPoolOperatorDoesNotSee,
@@ -1194,8 +1198,8 @@ func TestPrivacyClientCodeBoundRequirement(t *testing.T) {
 
 func TestPrivacyClientRejectsAnotherLabelBeforeSend(t *testing.T) {
 	for name, spec := range map[string]privacyClientSpec{
-		"device-bound when code-bound was required": {assurance: relayblind.PrivacyAssuranceCodeBound, served: relayblind.PrivacyAssurance},
-		"code-bound when nothing was required":      {served: relayblind.PrivacyAssuranceCodeBound},
+		"device-bound when code-bound was required":     {assurance: relayblind.PrivacyAssuranceCodeBound, served: relayblind.PrivacyAssurance},
+		"device-bound when default assurance is active": {served: relayblind.PrivacyAssurance},
 	} {
 		t.Run(name, func(t *testing.T) {
 			spec.content = privacyContent(false)
