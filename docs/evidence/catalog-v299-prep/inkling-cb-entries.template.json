@@ -1,0 +1,56 @@
+{
+  "entries": [
+    {
+      "backend_family": "inkling2_loop",
+      "cache_class": "mixed",
+      "cached_turns_accepted": true,
+      "chat_template_sha256": "8bb15974dca4d92e6ebd91be06c5b0442021bada2bcb706cc06c47021ee88346",
+      "hardware_class": "apple-silicon:Apple M3 Ultra:ram-256gb",
+      "kernel_identifier": "macprovider_paged_kv_gather_v1",
+      "kv_dtype": "fp16",
+      "metallib_sha256": "FILL_METALLIB_SHA256_CLI_1_8_304",
+      "model_id": "thinkingmachines/inkling-2-mini",
+      "model_key": "thinkingmachines/inkling-2-mini",
+      "model_sha256": "75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34",
+      "provenance": {
+        "evidence_id": "FILL_AC26_EVIDENCE_ID",
+        "live_executable_cdhash": "DERIVED_FROM_V1_8_304_PEARL_RELEASE_JSON",
+        "package_manifest_sha256": "DERIVED_FROM_V1_8_304_PEARL_RELEASE_JSON",
+        "provider_cli_version": "1.8.304",
+        "source": "operator_review",
+        "status": "qualified",
+        "studio_campaign_sha256": "DERIVED_SHA256_OF_AC26_EVIDENCE_ID"
+      },
+      "requires_moe": true,
+      "rollout": "canary",
+      "tokenizer_sha256": "d05be9ec4e1dd6d9d45f6211a9e1b0c92e438457474504328a871b807031d6a0"
+    },
+    {
+      "backend_family": "inkling2_loop",
+      "cache_class": "mixed",
+      "cached_turns_accepted": true,
+      "chat_template_sha256": "8bb15974dca4d92e6ebd91be06c5b0442021bada2bcb706cc06c47021ee88346",
+      "hardware_class": "apple-silicon:Apple M5:ram-32gb",
+      "kernel_identifier": "macprovider_paged_kv_gather_v1",
+      "kv_dtype": "fp16",
+      "max_served_slots": 2,
+      "metallib_sha256": "FILL_METALLIB_SHA256_CLI_1_8_304",
+      "model_id": "thinkingmachines/inkling-2-mini",
+      "model_key": "thinkingmachines/inkling-2-mini",
+      "model_sha256": "75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34",
+      "provenance": {
+        "evidence_id": "FILL_AC26_EVIDENCE_ID",
+        "live_executable_cdhash": "DERIVED_FROM_V1_8_304_PEARL_RELEASE_JSON",
+        "package_manifest_sha256": "DERIVED_FROM_V1_8_304_PEARL_RELEASE_JSON",
+        "provider_cli_version": "1.8.304",
+        "source": "operator_review",
+        "status": "qualified",
+        "studio_campaign_sha256": "DERIVED_SHA256_OF_AC26_EVIDENCE_ID"
+      },
+      "requires_moe": true,
+      "rollout": "canary",
+      "tokenizer_sha256": "d05be9ec4e1dd6d9d45f6211a9e1b0c92e438457474504328a871b807031d6a0"
+    }
+  ],
+  "schema_version": "macprovider.catalog-v299-inkling-cb-template.v1"
+}

@@ -2,16 +2,16 @@
   "challenge_bank_signer_key_id": "streamvc-autotune-static-v4",
   "entry": {
     "artifact_manifest_sha256": "3d0f97bd2f62f1ce129c55c6abedc8d0e25fd3e84fd9307e1402ba0da0a0041e",
-    "challenge_bank_sha256": "d1736188f43cd768e0b2fa5970cf1b243f819cc8f2de5b1cf8c0d653454add99",
+    "challenge_bank_sha256": "9b13a2aae4896d1105d76426158b9b3d26039467e70d378445a2cbe607b18bfd",
     "live_executable_cdhash": "16dc2d1bc968cbf6f4114cf14303577eb65987de",
     "provider_revision": "41597f20143932dedad31de799fb0268a6d54c7a",
     "reproducible_build_sha256": "c89c876ffe6fd3d86fc404818a49f365475100ea83e33bd4ee7366f82d93cf02",
     "source_commit": "41597f20143932dedad31de799fb0268a6d54c7a"
   },
-  "expires_at": "2027-02-27T15:30:00Z",
-  "issued_at": "2026-11-30T15:30:00Z",
+  "expires_at": "2027-02-27T23:00:00Z",
+  "issued_at": "2026-11-30T23:00:00Z",
   "provider_decode_path_digest": "c0679667e6e1177ef24dcc8f37407dee62793f539d68f422cea33b9f336849fd",
-  "release_id": "published-2026-11-30-openrouter-reprice",
+  "release_id": "published-2026-11-30-glm53-sampled-uncapped-v299",
   "revocation_signer_key_id": "streamvc-autotune-static-v4",
   "schema_version": "macprovider.native-mtp-admission-release-input.v1",
   "signer_key_id": "streamvc-autotune-static-v4"

@@ -1,0 +1,6 @@
+09:42:34 JOB_START run=20261130T174232Z cli=<path> port=18541 rows="1 2" turns=4 max_tokens=128
+09:42:34 DISK free_gb=302 mem_free_inactive_gb=243 ram_bytes=274877906944
+09:42:34 BINARY version="1.8.304" sha256=d07321a87523e6b3 cdhash=1e11b5851ea272165b6ffad7c790184414d38d53
+09:42:37 IDENTITY artifact=75509c7fcd864d10 metallib=72a2a2d7b761a46e digest=22a98d4c6a330f2d cb_hardware_class='apple-silicon:Apple M3 Ultra:ram-256gb'
+09:42:37 SERVE_START pid=23785
+<path> line 73: 34428 Terminated: 15          sleep 5

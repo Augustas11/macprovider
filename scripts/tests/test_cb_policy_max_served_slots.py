@@ -73,12 +73,16 @@ class MaxServedSlotsGeneratorTest(unittest.TestCase):
         self.policy = catalog_release.validate_cb_policy(CB_POLICY_BYTES, CANDIDATE_BYTES, CANDIDATE_OBJ)
         self.assertTrue(self.policy["entries"], "committed policy has entries to extend")
 
-    def test_committed_policy_caps_qualified_glm_builds_qwen8_and_llama8b_at_four(self):
+    def test_committed_policy_caps_qwen8_and_llama8b_at_four_and_leaves_glm_uncapped(self):
         ceilings = {entry["model_key"]: entry.get("max_served_slots") for entry in self.policy["entries"]}
-        self.assertEqual(ceilings.pop(GLM_KEY), 4)
+        # v299 drops the GLM ceiling: the Studio self-check on CLI 1.8.304
+        # measured 1.75x at 6 rows, so the on-device self-check sets the width.
+        self.assertIn(GLM_KEY, ceilings)
+        self.assertIsNone(ceilings[GLM_KEY])
+        self.assertIn("zai-org/glm-5.3-flash-uncensored", ceilings)
+        self.assertIsNone(ceilings["zai-org/glm-5.3-flash-uncensored"])
         # The abliterated GLM-5.3-Flash build is retired: no CB entry remains.
         self.assertNotIn("zai-org/glm-5.3-flash-abliterated", ceilings)
-        self.assertEqual(ceilings.pop("zai-org/glm-5.3-flash-uncensored"), 4)
         self.assertEqual(ceilings.pop("qwen3-8b"), 4)
         self.assertEqual(ceilings.pop("meta-llama/llama-3.1-8b-instruct"), 4)
         self.assertTrue(ceilings, "committed policy keeps its uncapped entries")
