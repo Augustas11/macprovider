@@ -129,9 +129,12 @@ type ReservationResponse struct {
 	FailoverPolicy                 string                 `json:"failover_policy"`
 	PrivacyClass                   string                 `json:"privacy_class,omitempty"`
 	PrivacyAssurance               string                 `json:"privacy_assurance,omitempty"`
-	PrivacyKeyAttestation          *PrivacyKeyAttestation `json:"privacy_key_attestation,omitempty"`
-	PrivacyKeyAttestationSignature string                 `json:"privacy_key_attestation_signature,omitempty"`
-	PrivacyPostureVerifiedAtUnix   int64                  `json:"privacy_posture_verified_at_unix,omitempty"`
+	PrivacyKeyAttestation          *PrivacyKeyAttestation  `json:"privacy_key_attestation,omitempty"`
+	PrivacyKeyAttestationSignature string                  `json:"privacy_key_attestation_signature,omitempty"`
+	PrivacyPostureVerifiedAtUnix   int64                   `json:"privacy_posture_verified_at_unix,omitempty"`
+	// SPEC-049-R016 v0.9.0: buyer-verifiable Apple App Attest trust bundle
+	// (attestation statement + x5c cert chain + code-bound assertion + posture).
+	PrivacyAppAttestBundle *PrivacyAppAttestBundle `json:"privacy_app_attest_bundle,omitempty"`
 	// SPEC-049-R032: present, all three, only on a pool-scoped privacy-class
 	// reservation; a global reservation never carries them.
 	PoolID                 string `json:"pool_id,omitempty"`
@@ -220,6 +223,9 @@ func ParseReservationResponse(raw []byte) (ReservationResponse, error) {
 	case ReservationVersion:
 	case PrivacyReservationVersion:
 		fields = append(append([]string{}, fields...), "privacy_class", "privacy_assurance", "privacy_key_attestation", "privacy_key_attestation_signature", "privacy_posture_verified_at_unix")
+		if closedObjectHasField(raw, "privacy_app_attest_bundle") {
+			fields = append(fields, "privacy_app_attest_bundle")
+		}
 		if closedObjectHasField(raw, "pool_id") {
 			pooled = true
 			fields = append(fields, "pool_id", "pool_manifest_version", "pool_manifest_core_digest")

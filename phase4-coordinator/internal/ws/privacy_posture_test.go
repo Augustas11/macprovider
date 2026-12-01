@@ -464,7 +464,6 @@ func openWSPrivacyAuthority(t *testing.T, now time.Time, identity ed25519.Privat
 	se.Y.FillBytes(seRaw[32:])
 	cfg := config.PrivacyClassConfig{
 		Enabled:                         true,
-		ProviderSEPublicKeys:            map[string]string{"provider-a": base64.StdEncoding.EncodeToString(seRaw)},
 		ApprovedCodeIdentities:          []config.ApprovedCodeIdentity{wsApproved("0123456789abcdef0123456789abcdef01234567")},
 		AllowedSEKeyBackends:            []string{"file", "keychain"},
 		PostureChallengeIntervalSeconds: 60,
@@ -478,7 +477,21 @@ func openWSPrivacyAuthority(t *testing.T, now time.Time, identity ed25519.Privat
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	public := identity.Public().(ed25519.PublicKey)
-	auth, err := relayblind.NewPrivacyAuthority(store, cfg, map[string]string{"provider-a": base64.RawURLEncoding.EncodeToString(public)}, 8, 5*time.Minute)
+	if err := store.EnrollPrivacyIdentity(context.Background(), relayblind.PrivacyEnrollment{
+		ProviderID:          "provider-a",
+		IdentityPublicKey:   base64.RawURLEncoding.EncodeToString(public),
+		IdentityFingerprint: relayblind.PublicKeyFingerprint(public),
+		SEPublicKey:         base64.StdEncoding.EncodeToString(seRaw),
+		SEFingerprint:       relayblind.PublicKeyFingerprint(seRaw),
+		TeamID:              "AB12CD34EF",
+		SigningIdentifier:   "live.malibu.provider.cli",
+		CodeCDHash:          "0123456789abcdef0123456789abcdef01234567",
+		BinaryVersion:       "0.1.0",
+		EnrolledAtUnix:      1_800_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := relayblind.NewPrivacyAuthority(store, cfg, nil, 8, 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,7 +510,6 @@ func newWSPrivacyMaterial(t *testing.T, now time.Time) wsPrivacyMaterial {
 	se.Y.FillBytes(seRaw[32:])
 	cfg := config.PrivacyClassConfig{
 		Enabled:                         true,
-		ProviderSEPublicKeys:            map[string]string{"provider-a": base64.StdEncoding.EncodeToString(seRaw)},
 		ApprovedCodeIdentities:          []config.ApprovedCodeIdentity{wsApproved("0123456789abcdef0123456789abcdef01234567")},
 		AllowedSEKeyBackends:            []string{"file", "keychain"},
 		PostureChallengeIntervalSeconds: 60,
@@ -511,7 +523,21 @@ func newWSPrivacyMaterial(t *testing.T, now time.Time) wsPrivacyMaterial {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	public := identity.Public().(ed25519.PublicKey)
-	auth, err := relayblind.NewPrivacyAuthority(store, cfg, map[string]string{"provider-a": base64.RawURLEncoding.EncodeToString(public)}, 8, 5*time.Minute)
+	if err := store.EnrollPrivacyIdentity(context.Background(), relayblind.PrivacyEnrollment{
+		ProviderID:          "provider-a",
+		IdentityPublicKey:   base64.RawURLEncoding.EncodeToString(public),
+		IdentityFingerprint: relayblind.PublicKeyFingerprint(public),
+		SEPublicKey:         base64.StdEncoding.EncodeToString(seRaw),
+		SEFingerprint:       relayblind.PublicKeyFingerprint(seRaw),
+		TeamID:              "AB12CD34EF",
+		SigningIdentifier:   "live.malibu.provider.cli",
+		CodeCDHash:          "0123456789abcdef0123456789abcdef01234567",
+		BinaryVersion:       "0.1.0",
+		EnrolledAtUnix:      1_800_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := relayblind.NewPrivacyAuthority(store, cfg, nil, 8, 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

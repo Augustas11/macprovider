@@ -47,8 +47,22 @@ func TestPrivacyDirectoryRoute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("served directory does not verify: %v", err)
 	}
-	if len(directory.Entries) != 1 || directory.Entries[0].Source != relayblind.IdentityDirectorySourceOperatorPin || directory.Entries[0].Revoked {
+	if len(directory.Entries) != 1 || directory.Entries[0].Source != relayblind.IdentityDirectorySourceEnrolled || directory.Entries[0].Revoked {
 		t.Fatalf("directory entries = %+v", directory.Entries)
+	}
+	if response.Header().Get(relayblind.DirectoryLogIndexHeader) != "0" || response.Header().Get(relayblind.DirectoryLogRootHashHeader) == "" || response.Header().Get(relayblind.DirectoryLogEntryHashHeader) == "" {
+		t.Fatalf("missing transparency log headers: %v", response.Header())
+	}
+	logResp := h.privacyRequest(t, http.MethodGet, "/v1/privacy-class/directory/log", nil, "", nil)
+	if logResp.Code != http.StatusOK || logResp.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("directory log = %d %s", logResp.Code, logResp.Body.String())
+	}
+	head0, err := relayblind.VerifyDirectoryLogResponse(logResp.Body.Bytes(), response.Body.Bytes(), signer.Public().(ed25519.PublicKey), nil)
+	if err != nil {
+		t.Fatalf("VerifyDirectoryLogResponse failed: %v", err)
+	}
+	if head0.TreeSize != 1 || head0.LogIndex != 0 {
+		t.Fatalf("unexpected head0: %+v", head0)
 	}
 	if _, err := h.authority.BuildIdentityDirectory(context.Background(), h.clock.Now(), 300*time.Second); err != nil {
 		t.Fatal(err)

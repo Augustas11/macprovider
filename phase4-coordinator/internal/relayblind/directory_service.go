@@ -29,9 +29,10 @@ type IdentityDirectoryService struct {
 	key       ed25519.PrivateKey
 	ttl       time.Duration
 
-	mu       sync.Mutex
-	cached   []byte
-	cachedAt time.Time
+	mu          sync.Mutex
+	cached      []byte
+	cachedEntry DirectoryLogEntry
+	cachedAt    time.Time
 }
 
 func NewIdentityDirectoryService(authority *PrivacyAuthority, key ed25519.PrivateKey, ttl time.Duration) (*IdentityDirectoryService, error) {
@@ -53,26 +54,62 @@ func (s *IdentityDirectoryService) KeyID() string {
 }
 
 // Envelope returns signed directory bytes, reusing one envelope for at most
-// identityDirectoryCacheTTL. A build or signing error is never cached.
+// identityDirectoryCacheTTL. Every newly published directory is appended to
+// the persistent transparency log before being returned.
 func (s *IdentityDirectoryService) Envelope(ctx context.Context, now time.Time) ([]byte, error) {
+	raw, _, err := s.EnvelopeWithLogEntry(ctx, now)
+	return raw, err
+}
+
+// EnvelopeWithLogEntry returns the signed directory bytes and the corresponding
+// append-only transparency log entry (SPEC-049-R028 v0.9.0).
+func (s *IdentityDirectoryService) EnvelopeWithLogEntry(ctx context.Context, now time.Time) ([]byte, DirectoryLogEntry, error) {
 	if s == nil {
-		return nil, ErrStoreUnavailable
+		return nil, DirectoryLogEntry{}, ErrStoreUnavailable
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.cached != nil && !now.Before(s.cachedAt) && now.Sub(s.cachedAt) < identityDirectoryCacheTTL {
-		return append([]byte(nil), s.cached...), nil
+		return append([]byte(nil), s.cached...), s.cachedEntry, nil
 	}
 	directory, err := s.authority.BuildIdentityDirectory(ctx, now, s.ttl)
 	if err != nil {
-		return nil, err
+		return nil, DirectoryLogEntry{}, err
 	}
 	raw, err := SignIdentityDirectory(directory, s.key)
 	if err != nil {
-		return nil, err
+		return nil, DirectoryLogEntry{}, err
 	}
-	s.cached, s.cachedAt = raw, now
-	return append([]byte(nil), raw...), nil
+	entry, err := s.authority.store.AppendDirectoryLog(ctx, raw, directory.IssuedAtUnix, now)
+	if err != nil {
+		return nil, DirectoryLogEntry{}, err
+	}
+	s.cached, s.cachedEntry, s.cachedAt = raw, entry, now
+	return append([]byte(nil), raw...), entry, nil
+}
+
+// DirectoryLog returns the signed transparency log page with inclusion proof
+// and optional RFC 6962 consistency proof from fromSize (SPEC-049-R028 v0.9.0).
+// When the log is already non-empty, this call is strictly read-only so a 15s
+// cache rollover between /directory and /directory/log never appends a new entry.
+func (s *IdentityDirectoryService) DirectoryLog(ctx context.Context, now time.Time, fromIndex uint64, limit int, fromSize uint64, targetIndex ...uint64) (DirectoryLogResponse, error) {
+	if s == nil || s.authority == nil || s.authority.store == nil {
+		return DirectoryLogResponse{}, ErrStoreUnavailable
+	}
+	resp, err := s.authority.store.DirectoryLog(ctx, fromIndex, limit, fromSize, targetIndex...)
+	if errors.Is(err, ErrDirectoryLogEmpty) {
+		if _, _, err := s.EnvelopeWithLogEntry(ctx, now); err != nil {
+			return DirectoryLogResponse{}, err
+		}
+		resp, err = s.authority.store.DirectoryLog(ctx, fromIndex, limit, fromSize, targetIndex...)
+	}
+	if err != nil {
+		return DirectoryLogResponse{}, err
+	}
+	if err := SignDirectoryLogResponse(&resp, s.key); err != nil {
+		return DirectoryLogResponse{}, err
+	}
+	return resp, nil
 }
 
 type directoryCandidate struct {
@@ -124,20 +161,6 @@ func (a *PrivacyAuthority) BuildIdentityDirectory(ctx context.Context, now time.
 			candidates[entry.Fingerprint] = existing
 		}
 	}
-	for providerID, se := range a.sePins {
-		identity, ok := a.identity[providerID]
-		if !ok {
-			continue
-		}
-		_, isQuarantined := quarantined[providerID]
-		add(providerID, IdentityDirectoryEntry{
-			IdentityPublicKey:      encodeBase64URL(identity),
-			Fingerprint:            PublicKeyFingerprint(identity),
-			SEPublicKeyFingerprint: PublicKeyFingerprint(se),
-			Source:                 IdentityDirectorySourceOperatorPin,
-			Revoked:                isQuarantined,
-		}, true)
-	}
 	rotatedKept := make(map[string]int)
 	skip := make(map[int]bool)
 	for i := len(enrollments) - 1; i >= 0; i-- {
@@ -166,15 +189,7 @@ func (a *PrivacyAuthority) BuildIdentityDirectory(ctx context.Context, now time.
 			}, false)
 			continue
 		}
-		_, idPinned := a.identity[enrollment.ProviderID]
-		_, sePinned := a.sePins[enrollment.ProviderID]
-		if idPinned && sePinned {
-			continue
-		}
 		identityKey := enrollment.IdentityPublicKey
-		if idPinned {
-			identityKey = encodeBase64URL(a.identity[enrollment.ProviderID])
-		}
 		identity, err := decodeBase64URLFixed(identityKey, ed25519.PublicKeySize)
 		if err != nil {
 			return IdentityDirectory{}, fmt.Errorf("%w: stored enrollment identity", ErrStoreUnavailable)

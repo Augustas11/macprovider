@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -157,7 +158,8 @@ func (s *Server) logPrivacyGateRejection(reason string) {
 }
 
 // handlePrivacyDirectory serves the SPEC-049-R028 signed identity
-// directory. A build or signing failure fails closed; it is never partial.
+// directory. A build, signing, or transparency-log failure fails closed; it is
+// never partial.
 func (s *Server) handlePrivacyDirectory(w http.ResponseWriter, r *http.Request) {
 	if s == nil || s.privacyAuthority == nil {
 		if s.privacyFailSoftUnavailable() {
@@ -172,16 +174,84 @@ func (s *Server) handlePrivacyDirectory(w http.ResponseWriter, r *http.Request) 
 		writePrivacyClassError(w, s.privacyGateUnavailableCode(s.privacyDisabledReason(r.Context())), "")
 		return
 	}
-	raw, err := directory.Envelope(r.Context(), s.now())
+	raw, entry, err := directory.EnvelopeWithLogEntry(r.Context(), s.now())
 	if err != nil {
 		s.log.Warn().Err(err).Msg("privacy identity directory unavailable")
 		writePrivacyClassError(w, privacyClassUnavailable, "")
 		return
 	}
 	setRelayBlindNoStore(w)
+	w.Header().Set(relayblind.DirectoryLogIndexHeader, strconv.FormatUint(entry.LogIndex, 10))
+	w.Header().Set(relayblind.DirectoryLogRootHashHeader, entry.RootHash)
+	w.Header().Set(relayblind.DirectoryLogEntryHashHeader, entry.EntryHash)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
+}
+
+// handlePrivacyDirectoryLog serves GET /v1/privacy-class/directory/log with
+// append-only hash-chained entries, Merkle inclusion proof, and optional
+// RFC 6962 consistency proof (SPEC-049-R028 v0.9.0).
+func (s *Server) handlePrivacyDirectoryLog(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.privacyAuthority == nil {
+		if s.privacyFailSoftUnavailable() {
+			writePrivacyClassError(w, privacyClassUnavailable, "")
+			return
+		}
+		writePrivacyClassError(w, privacyClassDisabled, "")
+		return
+	}
+	directory := s.privacyAuthority.IdentityDirectory()
+	if directory == nil || s.privacyDisabledNow(r.Context()) {
+		writePrivacyClassError(w, s.privacyGateUnavailableCode(s.privacyDisabledReason(r.Context())), "")
+		return
+	}
+	var fromIndex, fromSize uint64
+	var targetIndex []uint64
+	limit := relayblind.MaxDirectoryLogPageEntries
+	q := r.URL.Query()
+	if raw := strings.TrimSpace(q.Get("from_index")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writePrivacyClassError(w, privacyClassDowngrade, "Invalid from_index parameter")
+			return
+		}
+		fromIndex = v
+	}
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 || v > relayblind.MaxDirectoryLogPageEntries {
+			writePrivacyClassError(w, privacyClassDowngrade, "Invalid limit parameter")
+			return
+		}
+		limit = v
+	}
+	if raw := strings.TrimSpace(q.Get("from_size")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writePrivacyClassError(w, privacyClassDowngrade, "Invalid from_size parameter")
+			return
+		}
+		fromSize = v
+	}
+	if raw := strings.TrimSpace(q.Get("log_index")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writePrivacyClassError(w, privacyClassDowngrade, "Invalid log_index parameter")
+			return
+		}
+		targetIndex = []uint64{v}
+	}
+	logResp, err := directory.DirectoryLog(r.Context(), s.now(), fromIndex, limit, fromSize, targetIndex...)
+	if err != nil {
+		s.log.Warn().Err(err).Msg("privacy identity directory log unavailable")
+		writePrivacyClassError(w, privacyClassUnavailable, "")
+		return
+	}
+	setRelayBlindNoStore(w)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(logResp)
 }
 
 // privacyObservedCode keeps disabled stable. Every other gate failure is
@@ -501,7 +571,8 @@ func (s *Server) handlePrivacyClassReservation(w http.ResponseWriter, r *http.Re
 		CachePolicy: relayblind.CachePolicyNoStore, FailoverPolicy: relayblind.FailoverPolicyDisabled,
 		PrivacyClass: relayblind.PrivacyClassV1, PrivacyAssurance: assurance,
 		PrivacyKeyAttestation: &attestation, PrivacyKeyAttestationSignature: signature, PrivacyPostureVerifiedAtUnix: verifiedAt.Unix(),
-		PoolID: reservation.PoolID, PoolManifestVersion: reservation.PoolManifestVersion, PoolManifestCoreDigest: reservation.PoolManifestCoreDigest,
+		PrivacyAppAttestBundle: s.privacyAuthority.AppAttestBundleFor(selected.provider.ProviderID, selected.provider.AssignedID, selected.key.KeyRecordDigest),
+		PoolID:                 reservation.PoolID, PoolManifestVersion: reservation.PoolManifestVersion, PoolManifestCoreDigest: reservation.PoolManifestCoreDigest,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(response)

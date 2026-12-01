@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -22,6 +26,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-relayblind"
+	"github.com/augstar/macprovider-relayblind/appattest/appattesttest"
 )
 
 func TestRunAPIKeyAndWalletSession(t *testing.T) {
@@ -667,6 +672,65 @@ func runPrivacyClient(t *testing.T, spec privacyClientSpec) (string, string, int
 		walletPrivate = ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x77}, ed25519.SeedSize))
 		walletPublic = walletPrivate.Public().(ed25519.PublicKey)
 	}
+	var testAppAttestRoot *x509.Certificate
+	var testAppAttestTeamID string
+	var testSEPubFingerprint string
+	var testBundle *relayblind.PrivacyAppAttestBundle
+	if spec.servedLabel() == relayblind.PrivacyAssuranceCodeBound {
+		fx, err := appattesttest.NewFixtureAt(now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testAppAttestRoot = fx.Root
+		testAppAttestTeamID = "TEAM123456"
+		appID := testAppAttestTeamID + "." + relayblind.PrivacyAttestorBundleIdentifier
+		attClientHash := sha256.Sum256([]byte("cli-test-client-data"))
+		att, err := fx.Attest(appattesttest.AttestOptions{AppID: appID, ClientDataHash: attClientHash[:]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		sePoint, _ := seKey.PublicKey.Bytes()
+		seB64 := base64.StdEncoding.EncodeToString(sePoint[1:])
+		testSEPubFingerprint = relayblind.PublicKeyFingerprint(sePoint[1:])
+		nonce := make([]byte, 32)
+		_, _ = rand.Read(nonce)
+		cdhash := "0123456789abcdef0123456789abcdef01234567"
+		posture := relayblind.PostureStatement{
+			Version: relayblind.PrivacyPostureVersion, PrivacyClass: relayblind.PrivacyClassV1,
+			ProviderID: "provider-a", AssignedSession: "sess-a", Nonce: relayblind.EncodeBase64URL(nonce),
+			Sequence: 1, IssuedAtUnix: now.Unix(), BinaryVersion: "0.0.0-fixture", CodeCDHash: cdhash,
+			TeamID: testAppAttestTeamID, SigningIdentifier: relayblind.PrivacyCodeBoundRuntimeIdentifier,
+			HardenedRuntime: true, LibraryValidation: true, PTDenyAttachApplied: true, CoreDumpsDisabled: true,
+			SIPEnabled: true, RuntimeSource: relayblind.PrivacyRuntimeSource, DiagnosticEnvClear: true,
+			KVDiskTierDisabled: true, SEKeyBackend: relayblind.PrivacySEBackendKeychain,
+			PrivacyKeyRecordDigests: []string{record.KeyRecordDigest},
+		}
+		postureFraming, _ := posture.Framing()
+		postureDigest := sha256.Sum256(postureFraming)
+		cb := relayblind.CodeBoundStatement{
+			Version: relayblind.PrivacyCodeBoundVersion, PrivacyClass: relayblind.PrivacyClassV1,
+			ProviderID: "provider-a", AssignedSession: "sess-a", Nonce: posture.Nonce,
+			PostureDigest: relayblind.EncodeBase64URL(postureDigest[:]), SEPublicKey: seB64,
+			IdentityPublicKey: pin.IdentityPublicKey, AppAttestKeyID: relayblind.EncodeBase64URL(att.KeyID),
+			RuntimeTeamID: testAppAttestTeamID, RuntimeSigningIdentifier: relayblind.PrivacyCodeBoundRuntimeIdentifier,
+			RuntimeCDHash: cdhash, RuntimeCSFlags: relayblind.CodeBoundRequiredCSFlags, CheckedAtUnix: now.Unix(),
+		}
+		cbFraming, _ := cb.Framing()
+		cbHash := sha256.Sum256(cbFraming)
+		assertion, err := appattesttest.Assert(att.Key, appID, 1, cbHash[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		testBundle = &relayblind.PrivacyAppAttestBundle{
+			Version: relayblind.PrivacyAppAttestBundleVersion, AttestationObject: relayblind.EncodeBase64URL(att.Object),
+			ClientDataHash: relayblind.EncodeBase64URL(attClientHash[:]), EnrolledAtUnix: now.Unix(),
+			AppID: appID, KeyID: relayblind.EncodeBase64URL(att.KeyID), CodeBoundStatement: cb,
+			Assertion: relayblind.EncodeBase64URL(assertion), PostureStatement: posture,
+		}
+	}
+	var lastDirRaw []byte
+	var lastDirSigner ed25519.PrivateKey
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		body, _ := io.ReadAll(r.Body)
@@ -681,11 +745,37 @@ func runPrivacyClient(t *testing.T, spec privacyClientSpec) (string, string, int
 			if signer == nil {
 				signer = cliDirectoryKey
 			}
-			raw := cliDirectory(t, identity, now, signer, spec.directoryEdit)
+			raw := cliDirectory(t, identity, now, signer, func(d *relayblind.IdentityDirectory) {
+				if testSEPubFingerprint != "" && len(d.Entries) > 0 {
+					d.Entries[0].SEPublicKeyFingerprint = testSEPubFingerprint
+				}
+				if spec.directoryEdit != nil {
+					spec.directoryEdit(d)
+				}
+			})
 			if spec.directoryBytes != nil {
 				raw = spec.directoryBytes(raw)
 			}
+			lastDirRaw = raw
+			lastDirSigner = signer
 			_, _ = w.Write(raw)
+			return
+		}
+		if r.URL.Path == privacyDirectoryLogPath {
+			dirSHA := relayblind.DigestBytesHex(lastDirRaw)
+			eh, _ := relayblind.ComputeDirectoryLogEntryHash(0, relayblind.GenesisPrevEntryHash, dirSHA, now.Unix())
+			root, _ := relayblind.ComputeDirectoryLogRoot([]string{eh})
+			inc, _ := relayblind.ComputeDirectoryLogInclusionProof(0, []string{eh})
+			if inc == nil {
+				inc = []string{}
+			}
+			resp := relayblind.DirectoryLogResponse{
+				Version: relayblind.DirectoryLogResponseVersion, TreeSize: 1, RootHash: root,
+				Entries:        []relayblind.DirectoryLogEntry{{LogIndex: 0, PrevEntryHash: relayblind.GenesisPrevEntryHash, DirectorySHA256: dirSHA, IssuedAtUnix: now.Unix(), EntryHash: eh, RootHash: root}},
+				InclusionProof: inc,
+			}
+			_ = relayblind.SignDirectoryLogResponse(&resp, lastDirSigner)
+			_ = json.NewEncoder(w).Encode(resp)
 			return
 		}
 		if got := r.Header.Values("X-MacProvider-Privacy-Class"); len(got) != 1 || got[0] != relayblind.PrivacyClassV1 {
@@ -718,6 +808,9 @@ func runPrivacyClient(t *testing.T, spec privacyClientSpec) (string, string, int
 				response.PoolID, response.PoolManifestVersion, response.PoolManifestCoreDigest = spec.pool, 3, strings.Repeat("c", 64)
 			}
 			response.PrivacyAssurance = spec.servedLabel()
+			if testBundle != nil {
+				response.PrivacyAppAttestBundle = testBundle
+			}
 			if spec.reservation != nil {
 				response = spec.reservation(response)
 			}
@@ -734,6 +827,8 @@ func runPrivacyClient(t *testing.T, spec privacyClientSpec) (string, string, int
 		maxOutputTokens: 32, inputTokenUpperBound: 96, stream: spec.stream, privacyClass: true,
 		apiKeyEnv: "TEST_API_KEY", walletSessionKeyEnv: "TEST_WALLET_KEY", timeout: time.Minute, pool: spec.pool,
 		privacyAssuranceRequired: spec.assurance,
+		appAttestTeamID:          testAppAttestTeamID,
+		appAttestRoot:            testAppAttestRoot,
 	}
 	if spec.wallet {
 		opts.walletSessionID = "wallet-session-fixture"

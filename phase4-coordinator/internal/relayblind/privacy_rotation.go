@@ -194,9 +194,6 @@ func (a *PrivacyAuthority) BeginRotationChallenge(ctx context.Context, providerI
 	} else if quarantined {
 		return "", 0, RotationQuarantined
 	}
-	if _, pinned := a.identity[providerID]; pinned {
-		return "", 0, RotationIdentityPinned
-	}
 	enrollment, enrolled, err := a.store.ActivePrivacyEnrollment(ctx, providerID)
 	switch {
 	case err != nil:
@@ -303,9 +300,6 @@ func (a *PrivacyAuthority) VerifyRotation(ctx context.Context, providerID, sessi
 	if err != nil || subtle.ConstantTimeCompare([]byte(digest), []byte(statement.PostureDigest)) != 1 {
 		return a.rotationReject(RotationInvalid)
 	}
-	if _, pinned := a.identity[providerID]; pinned {
-		return a.rotationReject(RotationIdentityPinned)
-	}
 	enrollment, enrolled, err := a.store.ActivePrivacyEnrollment(ctx, providerID)
 	if err != nil {
 		return a.rotationReject(RotationStoreUnavailable)
@@ -313,11 +307,9 @@ func (a *PrivacyAuthority) VerifyRotation(ctx context.Context, providerID, sessi
 	if !enrolled {
 		return a.rotationReject(RotationNotEnrolled)
 	}
-	sePin := a.sePins[providerID]
-	if sePin == nil {
-		if sePin, err = DecodeSEPublicKey(enrollment.SEPublicKey); err != nil {
-			return a.rotationReject(RotationStoreUnavailable)
-		}
+	sePin, err := DecodeSEPublicKey(enrollment.SEPublicKey)
+	if err != nil {
+		return a.rotationReject(RotationStoreUnavailable)
 	}
 	previous, _ := decodeBase64URLFixed(statement.PreviousIdentityPublicKey, ed25519.PublicKeySize)
 	next, _ := decodeBase64URLFixed(statement.IdentityPublicKey, ed25519.PublicKeySize)

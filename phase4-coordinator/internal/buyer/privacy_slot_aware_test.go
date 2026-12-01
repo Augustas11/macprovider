@@ -67,16 +67,30 @@ func newPrivacyFleet(t *testing.T, members []privacyFleetMember) *privacyFleet {
 		material[member.id] = keys{identity: private, se: se, seRaw: seRaw}
 		sePublic[member.id] = base64.StdEncoding.EncodeToString(seRaw)
 		identityPublic[member.id] = base64.RawURLEncoding.EncodeToString(public)
+		if err := store.EnrollPrivacyIdentity(context.Background(), relayblind.PrivacyEnrollment{
+			ProviderID:          member.id,
+			IdentityPublicKey:   identityPublic[member.id],
+			IdentityFingerprint: relayblind.PublicKeyFingerprint(public),
+			SEPublicKey:         sePublic[member.id],
+			SEFingerprint:       relayblind.PublicKeyFingerprint(seRaw),
+			TeamID:              privacyTestTeamID,
+			SigningIdentifier:   privacyTestSigning,
+			CodeCDHash:          privacyTestCDHash,
+			BinaryVersion:       privacyTestBinary,
+			EnrolledAtUnix:      now.Unix(),
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	privacyCfg := config.PrivacyClassConfig{
-		Enabled: true, ProviderSEPublicKeys: sePublic,
+		Enabled: true,
 		ApprovedCodeIdentities: []config.ApprovedCodeIdentity{{
 			TeamID: privacyTestTeamID, SigningIdentifier: privacyTestSigning, CDHash: privacyTestCDHash, BinaryVersion: privacyTestBinary,
 		}},
 		AllowedSEKeyBackends:            []string{relayblind.PrivacySEBackendFile, relayblind.PrivacySEBackendKeychain},
 		PostureChallengeIntervalSeconds: 60, PostureMaxAgeSeconds: 150, PostureResponseTimeoutSeconds: 10, QuarantineSeconds: 86400,
 	}
-	authority, err := relayblind.NewPrivacyAuthority(store, privacyCfg, identityPublic, 8, 5*time.Minute)
+	authority, err := relayblind.NewPrivacyAuthority(store, privacyCfg, nil, 8, 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

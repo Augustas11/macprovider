@@ -66,6 +66,24 @@ func newRotationRig(t *testing.T) *rotationTestRig {
 	if err != nil {
 		t.Fatal(err)
 	}
+	appKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appPub, err := appKey.PublicKey.ECDH()
+	if err != nil {
+		t.Fatal(err)
+	}
+	appKeyID := sha256.Sum256(appPub.Bytes())
+	if err := auth.UseCodeBound(relayblind.CodeBoundConfig{
+		Lookup: func(_ context.Context, pid string) ([]byte, []byte, bool, error) {
+			return appKeyID[:], appPub.Bytes(), pid == "provider-a", nil
+		},
+		TeamID:   "AB12CD34EF",
+		BundleID: "tech.malibu.app",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	claim := &relayblind.PrivacyEnrollmentClaim{
 		Version: relayblind.PrivacyEnrollmentVersion, IdentityPublicKey: base64.RawURLEncoding.EncodeToString(identity.Public().(ed25519.PublicKey)),
 		SEPublicKey: base64.StdEncoding.EncodeToString(seRaw),
@@ -78,7 +96,9 @@ func newRotationRig(t *testing.T) *rotationTestRig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.VerifyPosture(context.Background(), "provider-a", "session-a", nonce, material.responseSeq(t, nonce, issued, 1), seRaw, enrolledAt); err != nil {
+	resp := material.responseSeq(t, nonce, issued, 1)
+	evidence := codeBoundEvidenceFor(t, material, appKey, resp, 1, enrolledAt)
+	if _, err := auth.VerifyPostureWithEvidence(context.Background(), "provider-a", "session-a", nonce, resp, evidence, seRaw, enrolledAt); err != nil {
 		t.Fatalf("enrolling posture: %v", err)
 	}
 	reg := pool.NewRegistry(nil)

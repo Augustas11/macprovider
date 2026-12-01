@@ -317,6 +317,14 @@ func (h *Handler) HandleAppAttestSubmit(w http.ResponseWriter, r *http.Request) 
 	}
 	switch outcome {
 	case AppAttestRecorded:
+		if h.AppAttestAttestationSink != nil {
+			sinkCtx, cancelSink := context.WithTimeout(context.Background(), appAttestStoreTimeout)
+			clientHash := sha256.Sum256(clientData)
+			if sinkErr := h.AppAttestAttestationSink(sinkCtx, providerID, base64.RawURLEncoding.EncodeToString(keyID), attestation, clientHash[:], h.appAttestNow()); sinkErr != nil {
+				fmt.Printf("app_attest_bundle_record_failed provider_id=%s\n", providerID)
+			}
+			cancelSink()
+		}
 		writeJSON(w, http.StatusOK, appAttestChallengeResponse{Status: "recorded", ProviderID: providerID, KeyID: base64.StdEncoding.EncodeToString(keyID)})
 	case AppAttestAlreadyRecorded:
 		// First key wins: answer with the key that is recorded, which is

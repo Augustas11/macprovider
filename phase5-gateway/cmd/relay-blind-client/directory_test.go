@@ -37,8 +37,8 @@ func TestPrivacyClientAutoPinsFromSignedDirectory(t *testing.T) {
 			if !strings.Contains(stderr, "identity_pin_source: signed_directory directory_key_id="+relayblind.PublicKeyFingerprint(cliDirectoryKey.Public().(ed25519.PublicKey))) {
 				t.Fatalf("stderr does not name the directory pin source: %q", stderr)
 			}
-			if calls != 3 {
-				t.Fatalf("calls=%d, want directory + reservation + chat", calls)
+			if calls != 4 {
+				t.Fatalf("calls=%d, want directory + directory/log + reservation + chat", calls)
 			}
 		})
 	}
@@ -62,10 +62,10 @@ func TestPrivacyClientDirectoryRejections(t *testing.T) {
 		}}, wantCalls: 1, want: "privacy identity directory rejected"},
 		{name: "identity revoked", spec: privacyClientSpec{directory: true, directoryEdit: func(d *relayblind.IdentityDirectory) {
 			d.Entries[0].Revoked = true
-		}}, wantCalls: 2, want: "provider identity rejected"},
+		}}, wantCalls: 3, want: "provider identity rejected"},
 		{name: "identity absent", spec: privacyClientSpec{directory: true, directoryEdit: func(d *relayblind.IdentityDirectory) {
 			d.Entries = []relayblind.IdentityDirectoryEntry{}
-		}}, wantCalls: 2, want: "provider identity rejected"},
+		}}, wantCalls: 3, want: "provider identity rejected"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stdout, _, calls, err := runPrivacyClient(t, tc.spec)

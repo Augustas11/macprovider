@@ -1,7 +1,6 @@
 package relayblind
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -19,11 +18,6 @@ import (
 
 // SPEC-049 §4.13 / SPEC-049-R033 code-bound posture evidence.
 const (
-	PrivacyCodeBoundVersion = "privacy-code-bound-v1"
-	PrivacyCodeBoundDomain  = "macprovider/spec049/code-bound/v1"
-	// PrivacyCodeBoundRuntimeIdentifier is the only runtime signing
-	// identifier a code-bound statement may name.
-	PrivacyCodeBoundRuntimeIdentifier = "live.malibu.provider.cli"
 	// MaxPrivacyCodeBoundEvidenceBytes caps one encoded evidence message.
 	MaxPrivacyCodeBoundEvidenceBytes = 8192
 
@@ -64,108 +58,6 @@ func CodeBoundRejectReasons() []string {
 		CodeBoundRejectKeyMismatch, CodeBoundRejectAssertionInvalid, CodeBoundRejectCounterNotIncreasing,
 		CodeBoundRejectStoreUnavailable,
 	}
-}
-
-// CodeBoundStatement is the closed privacy-code-bound-v1 statement (§4.13).
-type CodeBoundStatement struct {
-	Version                  string `json:"version"`
-	PrivacyClass             string `json:"privacy_class"`
-	ProviderID               string `json:"provider_id"`
-	AssignedSession          string `json:"assigned_session"`
-	Nonce                    string `json:"nonce"`
-	PostureDigest            string `json:"posture_digest"`
-	SEPublicKey              string `json:"se_public_key"`
-	IdentityPublicKey        string `json:"identity_public_key"`
-	AppAttestKeyID           string `json:"app_attest_key_id"`
-	RuntimeTeamID            string `json:"runtime_team_id"`
-	RuntimeSigningIdentifier string `json:"runtime_signing_identifier"`
-	RuntimeCDHash            string `json:"runtime_cdhash"`
-	RuntimeCSFlags           uint64 `json:"runtime_cs_flags"`
-	CheckedAtUnix            int64  `json:"checked_at_unix"`
-}
-
-var codeBoundStatementFields = []string{
-	"version", "privacy_class", "provider_id", "assigned_session", "nonce", "posture_digest", "se_public_key",
-	"identity_public_key", "app_attest_key_id", "runtime_team_id", "runtime_signing_identifier", "runtime_cdhash",
-	"runtime_cs_flags", "checked_at_unix",
-}
-
-func (s CodeBoundStatement) validate() error {
-	if s.Version != PrivacyCodeBoundVersion || s.PrivacyClass != PrivacyClassV1 {
-		return fmt.Errorf("%w: code-bound identity", ErrInvalidPrivacy)
-	}
-	if !visibleASCII(s.ProviderID, MaxIdentifierBytes) || !visibleASCII(s.AssignedSession, MaxIdentifierBytes) {
-		return fmt.Errorf("%w: code-bound session", ErrInvalidPrivacy)
-	}
-	for _, value := range []string{s.Nonce, s.PostureDigest, s.AppAttestKeyID} {
-		if _, err := decodeBase64URLFixed(value, 32); err != nil {
-			return fmt.Errorf("%w: code-bound digest", ErrInvalidPrivacy)
-		}
-	}
-	if _, err := DecodeSEPublicKey(s.SEPublicKey); err != nil {
-		return fmt.Errorf("%w: code-bound secure enclave key", ErrInvalidPrivacy)
-	}
-	if _, err := decodeBase64URLFixed(s.IdentityPublicKey, ed25519.PublicKeySize); err != nil {
-		return fmt.Errorf("%w: code-bound identity key", ErrInvalidPrivacy)
-	}
-	if !validTeamID(s.RuntimeTeamID) || !visibleASCII(s.RuntimeSigningIdentifier, MaxIdentifierBytes) || !validCDHash(s.RuntimeCDHash) {
-		return fmt.Errorf("%w: code-bound runtime identity", ErrInvalidPrivacy)
-	}
-	if s.RuntimeCSFlags > 0xffff_ffff {
-		return fmt.Errorf("%w: code-bound runtime flags", ErrInvalidPrivacy)
-	}
-	return nil
-}
-
-// Framing is the domain followed by every §4.13 field in order: strings as
-// u32-framed strings, the nonce, posture digest and key id as their raw 32
-// bytes, the flags as u64 and the time as i64.
-func (s CodeBoundStatement) Framing() ([]byte, error) {
-	if err := s.validate(); err != nil {
-		return nil, err
-	}
-	nonce, _ := decodeBase64URLFixed(s.Nonce, 32)
-	postureDigest, _ := decodeBase64URLFixed(s.PostureDigest, 32)
-	keyID, _ := decodeBase64URLFixed(s.AppAttestKeyID, 32)
-	var framed bytes.Buffer
-	for _, value := range []string{PrivacyCodeBoundDomain, s.Version, s.PrivacyClass, s.ProviderID, s.AssignedSession} {
-		if err := writeFrame(&framed, []byte(value)); err != nil {
-			return nil, err
-		}
-	}
-	for _, value := range [][]byte{nonce, postureDigest} {
-		if err := writeFrame(&framed, value); err != nil {
-			return nil, err
-		}
-	}
-	for _, value := range []string{s.SEPublicKey, s.IdentityPublicKey} {
-		if err := writeFrame(&framed, []byte(value)); err != nil {
-			return nil, err
-		}
-	}
-	if err := writeFrame(&framed, keyID); err != nil {
-		return nil, err
-	}
-	for _, value := range []string{s.RuntimeTeamID, s.RuntimeSigningIdentifier, s.RuntimeCDHash} {
-		if err := writeFrame(&framed, []byte(value)); err != nil {
-			return nil, err
-		}
-	}
-	writeU64(&framed, s.RuntimeCSFlags)
-	writeI64(&framed, s.CheckedAtUnix)
-	return framed.Bytes(), nil
-}
-
-// ParseCodeBoundStatement decodes the closed statement.
-func ParseCodeBoundStatement(raw []byte) (CodeBoundStatement, error) {
-	var value CodeBoundStatement
-	if err := decodeClosed(raw, &value, codeBoundStatementFields); err != nil {
-		return CodeBoundStatement{}, fmt.Errorf("%w: %v", ErrInvalidPrivacy, err)
-	}
-	if err := value.validate(); err != nil {
-		return CodeBoundStatement{}, err
-	}
-	return value, nil
 }
 
 // CodeBoundEvidence is one parsed privacy_code_bound_evidence message.
@@ -213,18 +105,26 @@ func ParseCodeBoundEvidence(raw []byte) (CodeBoundEvidence, error) {
 // recorded before SPEC-033 v0.9.0). ok is false when the provider has none.
 type AppAttestKeyLookup func(ctx context.Context, providerID string) (keyID, publicKey []byte, ok bool, err error)
 
+// AppAttestAttestationLookup optionally reads a provider's recorded Apple App
+// Attest attestation object (CBOR containing x5c cert chain), client_data_hash,
+// and enrolled_at_unix so reservations can include the buyer-verifiable trust
+// bundle (SPEC-049-R016).
+type AppAttestAttestationLookup func(ctx context.Context, providerID string) (attestationObject, clientDataHash []byte, enrolledAtUnix int64, ok bool, err error)
+
 // CodeBoundConfig wires SPEC-049-R033: the SPEC-033 record reader and the
 // App Attest team and bundle the coordinator already pins for SPEC-033.
 type CodeBoundConfig struct {
-	Lookup   AppAttestKeyLookup
-	TeamID   string
-	BundleID string
+	Lookup            AppAttestKeyLookup
+	AttestationLookup AppAttestAttestationLookup
+	TeamID            string
+	BundleID          string
 }
 
 type codeBoundVerifier struct {
-	lookup AppAttestKeyLookup
-	teamID string
-	appID  string
+	lookup            AppAttestKeyLookup
+	attestationLookup AppAttestAttestationLookup
+	teamID            string
+	appID             string
 
 	// SPEC-033 records are insert-only and never change, so a complete
 	// record is cached for the life of the process; a missing or older
@@ -279,7 +179,17 @@ func (a *PrivacyAuthority) UseCodeBound(cfg CodeBoundConfig) error {
 	if cfg.Lookup == nil || !validTeamID(teamID) || bundleID == "" {
 		return errors.New("relayblind: code-bound privacy needs the App Attest record reader, team id, and bundle id")
 	}
-	a.codeBound.Store(&codeBoundVerifier{lookup: cfg.Lookup, teamID: teamID, appID: teamID + "." + bundleID, cache: make(map[string]recordedAppAttestKey)})
+	attLookup := cfg.AttestationLookup
+	if attLookup == nil && a.store != nil {
+		attLookup = a.store.LookupAppAttestAttestation
+	}
+	a.codeBound.Store(&codeBoundVerifier{
+		lookup:            cfg.Lookup,
+		attestationLookup: attLookup,
+		teamID:            teamID,
+		appID:             teamID + "." + bundleID,
+		cache:             make(map[string]recordedAppAttestKey),
+	})
 	return nil
 }
 
@@ -288,6 +198,7 @@ func (a *PrivacyAuthority) UseCodeBound(cfg CodeBoundConfig) error {
 type CodeBoundOutcome struct {
 	Assurance string
 	Reason    string
+	Bundle    *PrivacyAppAttestBundle
 }
 
 // evaluateCodeBound applies SPEC-049-R033 to evidence held for a posture
@@ -368,7 +279,26 @@ func (a *PrivacyAuthority) evaluateCodeBound(ctx context.Context, providerID, se
 	case !advanced:
 		return deviceBound(CodeBoundRejectCounterNotIncreasing)
 	}
-	return CodeBoundOutcome{Assurance: PrivacyAssuranceCodeBound}
+	var bundle *PrivacyAppAttestBundle
+	if verifier.attestationLookup != nil {
+		if attObj, attClientHash, enrolledAtUnix, attOK, attErr := verifier.attestationLookup(ctx, providerID); attErr == nil && attOK && len(attObj) > 0 && len(attClientHash) == 32 && enrolledAtUnix > 0 {
+			b := PrivacyAppAttestBundle{
+				Version:            PrivacyAppAttestBundleVersion,
+				AttestationObject:  encodeBase64URL(attObj),
+				ClientDataHash:     encodeBase64URL(attClientHash),
+				EnrolledAtUnix:     enrolledAtUnix,
+				AppID:              verifier.appID,
+				KeyID:              cb.AppAttestKeyID,
+				CodeBoundStatement: cb,
+				Assertion:          encodeBase64URL(evidence.Assertion),
+				PostureStatement:   statement,
+			}
+			if b.Validate() == nil {
+				bundle = &b
+			}
+		}
+	}
+	return CodeBoundOutcome{Assurance: PrivacyAssuranceCodeBound, Bundle: bundle}
 }
 
 // AdvanceAppAttestCounter durably records counter as the last App Attest

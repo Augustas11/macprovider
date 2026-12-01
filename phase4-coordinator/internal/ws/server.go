@@ -4573,6 +4573,7 @@ func privacyClassEqual(left, right config.PrivacyClassConfig) bool {
 		sameSlice(left.ApprovedCodeIdentities, right.ApprovedCodeIdentities) &&
 		sameSlice(left.DeniedCodeCDHashes, right.DeniedCodeCDHashes) &&
 		left.ReleaseCodeIdentities == right.ReleaseCodeIdentities &&
+		left.ApprovedCDHashList == right.ApprovedCDHashList &&
 		left.Directory == right.Directory &&
 		sameSlice(left.AllowedSEKeyBackends, right.AllowedSEKeyBackends) &&
 		left.PostureChallengeIntervalSeconds == right.PostureChallengeIntervalSeconds &&
