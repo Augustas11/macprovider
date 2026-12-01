@@ -1,11 +1,29 @@
 # SPEC-038 — Continuous batching for concurrent provider inference
 
-Version: v0.3.73
+Version: v0.3.74
 Status: draft (normative contract; runtime enablement is default-on per Mac behind the FR-CB10 on-device self-check, v0.3.15)
 Owner: provider runtime / inference scheduler
 Decision source: `docs/research/RESEARCH_232_MULTISTREAM_BATCHING_MEMO.md` (original memo, commit `8d80f6c4`), `docs/research/RESEARCH_232_ADDENDUM_PAGED_REDECISION_2026-07-29.md`, `docs/research/SPIKE_PAGED_ATTN_PHASE0_RESULT_2026-07-29.md` (commit `e5ded571`), `docs/research/SPIKE_PAGED_ATTN_PHASE2_RESULT_2026-07-29.md` (commit `acc30b1e`), and `docs/research/SPIKE_PAGED_ATTN_PHASE3_MOE_RESULT_2026-07-29.md` (commit `da21af53`).
 Audit history: v0.2 is subject to three-lane codex SPEC audit (code / security / architect). Convergence and any carried LOW/INFO findings are recorded in the SPEC PR body and `audits/2026-07-29/SPEC-038-v0_2-rN-audit.md`.
 Depends on: SPEC-005, SPEC-010, SPEC-015, SPEC-023, SPEC-024, SPEC-028, SPEC-032, SPEC-037, SPEC-039.
+**Change log v0.3.74 (2026-12-01, FR-CB10 item 7: the leg (a) cold turn runs the warm row's forward shapes, Related: #2530):**
+The cold turn of AC-26 leg (a) now ends a prefill chunk at every position the
+warm row fed one token at a time: from turn 1's last prompt token (a family
+that prefills the last prompt token alone, Inkling 2) or its first generated
+token (every other family) up to the warm turn's `cached_prompt_tokens`, and
+then resumes the warm row's chunk plan. Before, the cold turn prefilled the
+whole prompt in its normal chunks, so a hybrid family whose tokens depend on
+the chunk partition failed leg (a) with a correct restore (Inkling 2 Mini,
+Studio run 20261130T234536Z: warm and cold prompts equal, 243 cached tokens,
+greedy reasoning tokens differing at output 5). Both turns must also report
+the same prompt token count. A stale or wrong restored state still fails: a
+checkpoint below the cached length is no usable handoff, and a wrong state
+changes the warm output. A hit inside turn 1's prompt splits the cold turn at
+the hit only. Lab builds only (`DEBUG` or `MACPROVIDER_LAB_HARNESS`) let an HTTP
+leg (a) cold request name the same chunk ends in its conversation key
+(`~labsplit:`); release builds do not compile it, so no buyer key splits a
+prefill. Every other rule of item 7 is unchanged.
+
 **Change log v0.3.73 (2026-11-30, FR-CB11: a signed slot ceiling binds only its own hardware class, Related: #2530):**
 FR-CB11 item 5: a Mac whose hardware class no positive entry for the served
 model carries no longer inherits the lowest `max_served_slots` over every
@@ -2820,7 +2838,12 @@ self-check key through the serving path: a keyed two-turn conversation (one
 prompt of about 200 tokens, 16 greedy output tokens per turn) whose later
 turn MUST resume the earlier turn's cache inside a CB row (positive
 `cached_prompt_tokens`, no serial route) and MUST produce the same output as
-the same turn sent cold under a new key. Both keys are coordinator-invisible
+the same turn sent cold under a new key. **(v0.3.74)** The cold turn ends a prefill
+chunk at each position the warm row fed alone (turn 1's last prompt token on a
+family that prefills it alone, else its first generated token, through the
+warm `cached_prompt_tokens`), so both turns run the same forward shapes and
+only the restored state can make them differ; both MUST report the same
+prompt token count. Both keys are coordinator-invisible
 (no receipt, usage or billing) and purged afterwards. The result is stored
 with the decision and applied at every load of that key. Passed: cached turns
 resume in the batch. Failed: they re-prefill cold inside the batch (FR-CB4).

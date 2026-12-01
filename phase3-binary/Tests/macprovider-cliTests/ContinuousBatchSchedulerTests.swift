@@ -511,6 +511,47 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
         XCTAssertEqual(prefillTokenCounts, [512, 512, 475, 1])
     }
 
+    /// SPEC-038 FR-CB10 item 7 (v0.3.74): the AC-26 leg (a) cold row runs the
+    /// forward shapes of the warm row. Warm (run 20261130T234536Z): turn 1
+    /// prefilled 227 + 1 of a 228-token prompt, decoded 15 tokens one at a
+    /// time, retained 243, and turn 2 resumed there with 12 + 1 of 256. The
+    /// cold row splits the same way instead of 255 + 1.
+    func testCachedTurnsProbeColdRowRunsTheWarmRowsForwardShapes() async throws {
+        let boundaries = ModelRuntime.cachedTurnsProbeColdResumeBoundaries(
+            turnOnePromptTokens: 228, cachedTokens: 243, reservesLastPromptToken: true)
+        func prefillCounts(id: String, resumeBoundaries: [Int]) async throws -> [Int] {
+            let backend = ScriptedBackend(scripts: [id: [101]])
+            let descriptor = Self.descriptor(blockSizeTokens: 32, maxPhysicalBlocks: 128)
+            let allocator = try PagedKVBlockAllocator(blockSizeTokens: 32, maxPhysicalBlocks: 128)
+            let scheduler = try await makeScheduler(
+                descriptor: descriptor,
+                tuple: Self.tuple(),
+                maxActiveRows: 1,
+                maxPromptChunkTokens: 512,
+                serialPrefillStride: true,
+                serialPrefillReservesLastToken: true,
+                backend: backend,
+                allocator: allocator
+            )
+            XCTAssertTrue(scheduler.serialPrefillReservesLastToken)
+            let result = try await scheduler.submit(.init(
+                id: id,
+                conversationKey: "conv:\(id)",
+                promptTokens: Array(1...256),
+                maxOutputTokens: 1,
+                temperature: 0.0,
+                topP: 1.0,
+                promptResumeBoundaries: resumeBoundaries
+            ))
+            XCTAssertEqual(result.outputTokens, [101], id)
+            return await backend.prefillTokenCountsByCall()
+        }
+        let cold = try await prefillCounts(id: "cold", resumeBoundaries: boundaries)
+        XCTAssertEqual(cold, [227] + Array(repeating: 1, count: 16) + [12, 1])
+        let unsplit = try await prefillCounts(id: "unsplit", resumeBoundaries: [])
+        XCTAssertEqual(unsplit, [255, 1], "the cold row before v0.3.74")
+    }
+
     func testReservingTheLastTokenNeedsTheSerialStride() throws {
         let config = ContinuousBatchSchedulerConfiguration(
             descriptor: Self.descriptor(blockSizeTokens: 32, maxPhysicalBlocks: 128),

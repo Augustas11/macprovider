@@ -8233,8 +8233,9 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
         XCTAssertEqual(after.continuousBatching?.mode, before.continuousBatching?.mode)
     }
 
-    /// A lone greedy Inkling request stays on the serial iterator. The
-    /// attached scheduler would prefill if that guard missed.
+    /// A lone greedy Inkling request enters continuous batching when CB is
+    /// active (running native MTP on the CB row), and stays on the serial
+    /// iterator when CB is off.
     func testLoneInklingNativeMTPRequestStaysOnTheSerialIterator() async throws {
         try requireMetal()
         let modelID = "mlx-community/Inkling-2-Mini-oQ4e-mtp"
@@ -8245,9 +8246,10 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
         let drafter = MTPDrafterContainer(context: MTPDrafterContext(
             configuration: ModelConfiguration(id: "inkling-drafter"),
             model: RuntimeBridgeRecordingMTPDrafter()))
-        let runtime = Self.inklingRuntime(
+        // CB off: lone greedy Inkling request takes the serial native iterator.
+        let serialRuntime = Self.inklingRuntime(
             modelID: modelID, hash: hash, admission: admission, capability: capability,
-            drafter: drafter, backend: backend,
+            drafter: drafter, backend: backend, continuousBatchingMode: .off,
             testCompletion: { _, _ in
                 CompletionResult(
                     content: "serial", finishReason: "stop",
@@ -8256,16 +8258,42 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
                 )
             }
         )
-        let before = await runtime.currentSnapshot()
-        XCTAssertEqual(before.continuousBatching?.active, true)
-        XCTAssertTrue(before.schedulerSupportsNativeMTP)
+        let serialBefore = await serialRuntime.currentSnapshot()
+        XCTAssertEqual(serialBefore.continuousBatching?.active, false)
         let request = try ChatCompletionRequest.parse(data: Data("""
         {"model":"\(modelID)","messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":8}
         """.utf8))
-        let result = try await runtime.complete(request)
-        XCTAssertEqual(result.content, "serial")
-        let prefillCalls = await backend.prefillCallCount()
-        XCTAssertEqual(prefillCalls, 0)
+        let serialResult = try await serialRuntime.complete(request)
+        XCTAssertEqual(serialResult.content, "serial")
+        let serialPrefillCalls = await backend.prefillCallCount()
+        XCTAssertEqual(serialPrefillCalls, 0)
+
+        // CB on + attached: lone greedy Inkling request enters the CB scheduler
+        // and runs native MTP on the CB row.
+        let cbBackend = RuntimeBridgeScriptedBackend(
+            scripts: ["req-cb": [4, 5]],
+            nativeProposalScripts: ["req-cb": [[5]]]
+        )
+        let cbRuntime = Self.inklingRuntime(
+            modelID: modelID, hash: hash, admission: admission, capability: capability,
+            drafter: drafter, backend: cbBackend, attachesPagedKV: true,
+            testCompletion: { _, _ in
+                CompletionResult(
+                    content: "serial", finishReason: "stop",
+                    promptTokens: 1, completionTokens: 1,
+                    settlementDisposition: .eligibleOwner
+                )
+            }
+        )
+        let cbBefore = await cbRuntime.currentSnapshot()
+        XCTAssertEqual(cbBefore.continuousBatching?.active, true)
+        XCTAssertTrue(cbBefore.schedulerSupportsNativeMTP)
+        let cbRequest = request.withRequestID("req-cb")
+        _ = try await cbRuntime.complete(cbRequest)
+        let cbPrefillCalls = await cbBackend.prefillCallCount()
+        let cbNativeFinalizeCalls = await cbBackend.nativeFinalizeInputs().count
+        XCTAssertGreaterThan(cbPrefillCalls, 0)
+        XCTAssertGreaterThan(cbNativeFinalizeCalls, 0)
     }
 
     /// A warm swap to Inkling runs the real swap. A passing self-check publishes
@@ -8320,13 +8348,28 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
         capability: NativeMTPCapability,
         drafter: MTPDrafterContainer,
         backend: RuntimeBridgeScriptedBackend,
+        attachesPagedKV: Bool = false,
+        continuousBatchingMode: ContinuousBatchingMode = .on,
         testCompletion: (@Sendable (RuntimeSnapshot, ChatCompletionRequest) async throws -> CompletionResult)? = nil
     ) -> ModelRuntime {
-        let proof = sizingProof(modelID: modelID, modelSHA: hash)
+        // Without an Inkling family the attach gate refuses the identity
+        // (`paged_fallback_identity`) and continuous batching never starts, so
+        // a test that needs CB active binds proof and capabilities to `inkling2`.
+        let qwenProof = sizingProof(modelID: modelID, modelSHA: hash)
+        let proof = attachesPagedKV ? PagedKVHardwareSizingProof(
+            modelID: modelID, modelSHA256: hash, tokenizerSHA256: nil, chatTemplateSHA256: nil,
+            modelFamily: "inkling2", hardwareClass: qwenProof.hardwareClass,
+            metallibSHA256: qwenProof.metallibSHA256, kernelIdentifier: qwenProof.kernelIdentifier,
+            blockSizeTokens: qwenProof.blockSizeTokens, maxPhysicalBlocks: qwenProof.maxPhysicalBlocks,
+            maxResidentTokens: qwenProof.maxResidentTokens, parityLabel: qwenProof.parityLabel
+        ) : qwenProof
+        let capabilities = attachesPagedKV
+            ? PagedKVRuntimeModelCapabilities(modelFamily: "inkling2", requiresMoEDispatch: false)
+            : nil
         return ModelRuntime(
             modelID: modelID, modelHash: hash,
             pagedKVConfig: PagedKVConfig(enabled: true, blockSizeTokens: 32, maxPhysicalBlocks: 64),
-            maxBatch: 2, continuousBatchingMode: .on,
+            maxBatch: 2, continuousBatchingMode: continuousBatchingMode,
             continuousBatchingDurableReplayAuthorityAvailable: true,
             nativeMTPMode: .auto, nativeMTPCapability: capability, nativeMTPSchedulerSupported: true,
             nativeMTPDrafterContainer: drafter, labNativeMTPAdmissionCapability: admission,
@@ -8335,6 +8378,7 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
             pagedKVObservedRuntimeIdentity: observedIdentity(from: proof),
             pagedKVHardwareSizingProof: proof, pagedKVRuntimeCacheClass: "KVCacheSimple",
             pagedKVSchedulerBackendInstalled: true,
+            pagedKVModelCapabilities: capabilities,
             container: ModelContainer(context: ModelContext(
                 configuration: ModelConfiguration(id: modelID),
                 model: RuntimeBridgeFakeModel(nextTokenByInput: [:]),

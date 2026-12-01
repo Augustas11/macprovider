@@ -2671,6 +2671,9 @@ actor ModelRuntime: ModelRuntimeServing {
     private var continuousBatchingCachedTurnsProbeKeys: Set<String> = []
     /// Positive-cached rows of probe keys that entered the scheduler.
     private var continuousBatchingCachedTurnsProbeBatchedHits = 0
+    /// The leg (a) cold key's extra prefill chunk ends
+    /// (`cachedTurnsProbeColdResumeBoundaries`), set only while its turn runs.
+    private var continuousBatchingCachedTurnsProbeColdBoundaries: [String: [Int]] = [:]
     // Only real native runtimes select this; preloaded/test runtimes leave it nil.
     private(set) var mlxCacheLimitMBForLoading: Int? = nil
     private var mlxCacheLimitBeforeLFM25: Int?
@@ -7669,15 +7672,22 @@ maxTokens: 1,
                 ["role": "user", "content": "Repeat your answer in one short sentence."],
             ]
             let warm = try await complete(request(second, id: "2w", key: warmKey))
+            // The cold turn feeds every position on the forward shape the warm
+            // row used, so only the restored state can make them differ.
+            let coldBoundaries = Self.cachedTurnsProbeColdResumeBoundaries(
+                turnOnePromptTokens: turn1.promptTokens,
+                cachedTokens: warm.cachedPromptTokens,
+                reservesLastPromptToken: continuousBatchScheduler?.serialPrefillReservesLastToken ?? false
+            )
+            continuousBatchingCachedTurnsProbeColdBoundaries[coldKey] = coldBoundaries
+            defer { continuousBatchingCachedTurnsProbeColdBoundaries[coldKey] = nil }
             let cold = try await complete(request(second, id: "2c", key: coldKey))
             await conversationCache.purgeHot(conversationKey: warmKey)
             await conversationCache.purgeHot(conversationKey: coldKey)
             let batched = continuousBatchingCachedTurnsProbeBatchedHits > hitsBefore
-            let passed = warm.cachedPromptTokens > 0 && batched && cold.cachedPromptTokens == 0
-                && warm.content == cold.content && warm.reasoningContent == cold.reasoningContent
-                && warm.finishReason == cold.finishReason
+            let passed = Self.cachedTurnsProbePassed(warm: warm, cold: cold, batched: batched)
             FileHandle.standardError.write(Data(
-                "event=cb_self_check action=cached_turns_probe result=\(passed ? "passed" : "failed") cached_tokens=\(warm.cachedPromptTokens) batched=\(batched) parity=\(warm.content == cold.content)\n".utf8
+                "event=cb_self_check action=cached_turns_probe result=\(passed ? "passed" : "failed") cached_tokens=\(warm.cachedPromptTokens) batched=\(batched) parity=\(warm.content == cold.content) reasoning_parity=\(warm.reasoningContent == cold.reasoningContent) prompt_tokens=\(warm.promptTokens)/\(cold.promptTokens) cold_split=\(coldBoundaries.first ?? 0)-\(coldBoundaries.last ?? 0)\n".utf8
             ))
             return passed
         } catch {
@@ -7685,6 +7695,56 @@ maxTokens: 1,
             await conversationCache.purgeHot(conversationKey: coldKey)
             throw error
         }
+    }
+
+    /// SPEC-038 FR-CB10 item 7 (v0.3.74): the prefill chunk ends of the leg (a)
+    /// cold turn. The warm row fed turn 1's prompt in prefill chunks, each
+    /// position from the last prompt token (or the first generated token when
+    /// the prompt is not reserved) to `cachedTokens` alone, then resumed at
+    /// `cachedTokens`. A cold row that ends a chunk at each of these positions
+    /// runs the same forward shapes, so a different output means the restored
+    /// state is wrong, not that the cold row chunked differently (Inkling 2
+    /// diverged at output 5 on one 256-token cold chunk, run 20261130T234536Z).
+    /// A hit inside turn 1's prompt only splits at `cachedTokens`.
+    nonisolated static func cachedTurnsProbeColdResumeBoundaries(
+        turnOnePromptTokens: Int,
+        cachedTokens: Int,
+        reservesLastPromptToken: Bool
+    ) -> [Int] {
+        guard cachedTokens > 0 else { return [] }
+        let firstSingle = max(1, reservesLastPromptToken ? turnOnePromptTokens - 1 : turnOnePromptTokens)
+        guard firstSingle < cachedTokens else { return [cachedTokens] }
+        return Array(firstSingle...cachedTokens)
+    }
+
+    /// Leg (a) verdict: a batched resume with positive cached tokens, a cold
+    /// turn with none on the same prompt, and the same greedy output.
+    nonisolated static func cachedTurnsProbePassed(
+        warm: CompletionResult, cold: CompletionResult, batched: Bool
+    ) -> Bool {
+        warm.cachedPromptTokens > 0 && batched && cold.cachedPromptTokens == 0
+            && warm.promptTokens == cold.promptTokens
+            && warm.content == cold.content && warm.reasoningContent == cold.reasoningContent
+            && warm.finishReason == cold.finishReason
+    }
+
+    /// The leg (a) cold key's extra chunk ends; empty for every other key.
+    /// Lab builds also honour an HTTP leg (a) cold key's `~labsplit:` marker
+    /// (`LabColdPrefillSplit`); release builds never do.
+    private func cachedTurnsProbeColdBoundaries(for conversationKey: String?) -> [Int] {
+        guard let conversationKey else { return [] }
+        if let boundaries = continuousBatchingCachedTurnsProbeColdBoundaries[conversationKey] {
+            return boundaries
+        }
+        #if DEBUG || MACPROVIDER_LAB_HARNESS
+        if let boundaries = LabColdPrefillSplit.boundaries(conversationKey: conversationKey) {
+            FileHandle.standardError.write(Data(
+                "event=lab_cold_prefill_split boundaries=\(boundaries.count) first=\(boundaries.first ?? 0) last=\(boundaries.last ?? 0)\n".utf8
+            ))
+            return boundaries
+        }
+        #endif
+        return []
     }
 
     /// SPEC-018-R011: the warm key would restore turn 1's reasoning into its
@@ -8292,9 +8352,11 @@ maxTokens: 1,
         if let injectedReceipt {
             selfTestReceipt = injectedReceipt.actualDecodePath == .nativeMTP && !injectedReceipt.fallbackUsed
                 ? injectedReceipt : nil
-        } else if serialAdmitted {
-            // SPEC-048 (0.1.130): a serial native tuple qualifies against
-            // serial ordinary decode in this process, never on a scheduler.
+        } else if serialAdmitted && self.continuousBatchScheduler == nil {
+            // SPEC-048 (0.1.130/0.1.140): when CB is off, a serial native
+            // tuple qualifies against serial ordinary decode in this process.
+            // When CB is active, fall through to the CB scheduler self-check
+            // below so qualification exercises the served CB native-MTP path.
             do {
                 let qualified = try await qualifySerialNativeMTP(nativeMTPLoad)
                 selfTestReceipt = qualified.receipt
@@ -9582,6 +9644,16 @@ maxTokens: 1,
             decode: { tokenizer.decode(tokenIds: $0) })
     }
 
+    /// Whether a keyed CB row of this model holds recurrent state, read on the
+    /// flat layout the paged backend keeps (`PagedKVInkling2Layout.flattened`,
+    /// as `pagedKVCacheKinds` does). Inkling 2 wraps each visit's convolution
+    /// tails in a `CacheList`, which a flat scan misses: its rows then took no
+    /// reply-end checkpoint and committed a retained entry the next turn could
+    /// not install (SPEC-038 AC-26).
+    nonisolated static func continuousBatchModelHasRecurrentLayers(_ caches: [KVCache]) -> Bool {
+        ConversationCacheLayers.hasRecurrentLayers(PagedKVInkling2Layout.flattened(caches))
+    }
+
     private nonisolated static func prepareContinuousBatchRequest(
         _ request: ChatCompletionRequest,
         snapshot: RuntimeSnapshot,
@@ -9626,7 +9698,7 @@ maxTokens: 1,
             let tokenizer = context.tokenizer
             // Only keyed requests can hold or reuse conversation state.
             let hybrid = try Self.nonEmpty(request.conversationKey) != nil
-                && ConversationCacheLayers.hasRecurrentLayers(context.model.newCache(parameters: nil))
+                && Self.continuousBatchModelHasRecurrentLayers(context.model.newCache(parameters: nil))
             let snapshotPolicy = Self.continuousBatchPromptSnapshotPolicy(
                 Self.conversationPromptSnapshotPolicy(model: context.model, tokenizer: tokenizer),
                 cachedTurnsAttachable: promptSnapshotCachedTurnsAttachable)
@@ -11001,7 +11073,7 @@ maxTokens: 1,
             retainedNativeMTPDrafter: nativeMTPAdmission.usesNativeMTP ? retainedNativeMTPDrafter : nil,
             promptSnapshotHandoff: promptSnapshotHandoff,
             publishesPromptSnapshotOnly: prepared.promptSnapshotAttachesToContinuousBatchRow,
-            promptResumeBoundaries: prepared.promptResumeBoundaries,
+            promptResumeBoundaries: prepared.promptResumeBoundaries + cachedTurnsProbeColdBoundaries(for: request.conversationKey),
             serialToolStopObserver: serialToolStop,
             grammarConstraint: prepared.grammarConstraint,
             nativeMTPAdmission: nativeMTPAdmission,
@@ -11644,7 +11716,7 @@ maxTokens: 1,
             retainedNativeMTPDrafter: nativeMTPAdmission.usesNativeMTP ? retainedNativeMTPDrafter : nil,
             promptSnapshotHandoff: promptSnapshotHandoff,
             publishesPromptSnapshotOnly: prepared.promptSnapshotAttachesToContinuousBatchRow,
-            promptResumeBoundaries: prepared.promptResumeBoundaries,
+            promptResumeBoundaries: prepared.promptResumeBoundaries + cachedTurnsProbeColdBoundaries(for: request.conversationKey),
             serialToolStopObserver: serialToolStop,
             grammarConstraint: prepared.grammarConstraint,
             nativeMTPAdmission: nativeMTPAdmission,
@@ -12124,10 +12196,10 @@ maxTokens: boundedMaxTokens,
         // SPEC-038 FR-CB9 (v0.3.63): a request decided native here counts as
         // row-invariant in flight from now, so an ordinary request that
         // reaches admission first still joins row-invariant.
-        // SPEC-048 (0.1.134): an idle serial native tuple takes the serial
-        // iterator below. It must not enter the scheduler as native MTP.
-        // When other rows are active the load gate has already selected
-        // ordinary decode, so the route is nil and continuous batching runs.
+        // SPEC-048 (0.1.140): when CB is active, `inkling2_dspark_v1` rides the
+        // continuous-batch scheduler as native MTP (up to `max_native_active_rows`
+        // 1). When CB is off (`continuousBatchScheduler == nil`), it takes the
+        // serial native iterator below.
         let serialNativeMTP = serialNativeMTPRoute(for: nativeMTPAdmission)
         let smallMRouteReservation = nativeMTPAdmission.usesNativeMTP
             ? SmallMRouteRequestCounter.shared.reserveNative() : nil
@@ -12137,7 +12209,7 @@ maxTokens: boundedMaxTokens,
         }
         try drainCancelled.check()
         CBTrace.log(request.requestID, "rt_complete_enter")
-        if serialNativeMTP == nil,
+        if (serialNativeMTP == nil || continuousBatchScheduler != nil),
            !request.containsNonTextMessageContentPart,
            let completion = try await attachedContinuousBatchCompletion(
             request: request,
@@ -12415,7 +12487,7 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                             cacheOnly: request.conversationCacheOnly,
                             leaseAllowed: conversationCacheAllowed,
                             lease: lease,
-                            modelHasRecurrentLayers: try ConversationCacheLayers.hasRecurrentLayers(context.model.newCache(parameters: nil))
+                            modelHasRecurrentLayers: try Self.continuousBatchModelHasRecurrentLayers(context.model.newCache(parameters: nil))
                         ))
                     }
                         do {
@@ -13193,10 +13265,10 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
         // SPEC-038 FR-CB9 (v0.3.63): a request decided native here counts as
         // row-invariant in flight from now, so an ordinary request that
         // reaches admission first still joins row-invariant.
-        // SPEC-048 (0.1.134): an idle serial native tuple takes the serial
-        // iterator below. It must not enter the scheduler as native MTP.
-        // When other rows are active the load gate has already selected
-        // ordinary decode, so the route is nil and continuous batching runs.
+        // SPEC-048 (0.1.140): when CB is active, `inkling2_dspark_v1` rides the
+        // continuous-batch scheduler as native MTP (up to `max_native_active_rows`
+        // 1). When CB is off (`continuousBatchScheduler == nil`), it takes the
+        // serial native iterator below.
         let serialNativeMTP = serialNativeMTPRoute(for: nativeMTPAdmission)
         let smallMRouteReservation = nativeMTPAdmission.usesNativeMTP
             ? SmallMRouteRequestCounter.shared.reserveNative() : nil
@@ -13214,7 +13286,7 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
         let batchedIdleState = StructuredStreamingIdleState(enabled: Self.requiresStructuredValidation(request.responseFormat))
         let batchedCompletionStartedAt = Date()
         let batchedCompletion: CompletionResult?
-        if serialNativeMTP != nil {
+        if serialNativeMTP != nil && continuousBatchScheduler == nil {
             batchedCompletion = nil
         } else {
             batchedCompletion = try await Self.withStructuredStreamingIdleTimeout(
@@ -13614,7 +13686,7 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                             cacheOnly: request.conversationCacheOnly,
                             leaseAllowed: conversationCacheAllowed,
                             lease: lease,
-                            modelHasRecurrentLayers: try ConversationCacheLayers.hasRecurrentLayers(generationContext.model.newCache(parameters: nil))
+                            modelHasRecurrentLayers: try Self.continuousBatchModelHasRecurrentLayers(generationContext.model.newCache(parameters: nil))
                         ))
                     }
                     // A cancel or failure during prefill (snapshot, checkpoint,

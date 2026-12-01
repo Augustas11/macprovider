@@ -30,6 +30,9 @@ LAB_BUILD_SURFACES = {
     # Dense qmm tile windows (#2451): build lab binaries on the Studio for TTFT A/B
     # cells; never a release or signing path.
     ROOT / "scripts" / "lab" / "2451" / "ship-job.sh",
+    # Inkling 2 CB cached-turns + native-MTP lab window (#2530): loopback Studio
+    # verification script; never a release or signing path.
+    ROOT / "scripts" / "lab" / "2530" / "ict" / "remote.sh",
 }
 LAB_ROOT = ROOT / "scripts" / "lab"
 

@@ -96,6 +96,40 @@ final class PagedKVInkling2Tests: XCTestCase {
         )
     }
 
+    /// SPEC-038 AC-26: a keyed Inkling row is hybrid. Its per-visit
+    /// `CacheList` hides the convolution tails from a flat scan, so before the
+    /// fix the row took no reply-end checkpoint, committed a checkpoint-less
+    /// retained entry, and the next turn failed admission with
+    /// `continuous_batching_retained_hybrid_cache_unavailable` (HTTP 503).
+    func testInklingVisitCachesAreRecurrentForContinuousBatchingCachedTurns() {
+        let visits: [KVCache] = [
+            CacheList(RotatingKVCache(maxSize: 1024, keep: 0), ConvolutionTailCache(size: 4)),
+            CacheList(KVCacheSimple(), ConvolutionTailCache(size: 4)),
+        ]
+        // The pre-fix expression misses the tails.
+        XCTAssertFalse(ConversationCacheLayers.hasRecurrentLayers(visits))
+        let hybrid = ModelRuntime.continuousBatchModelHasRecurrentLayers(visits)
+        XCTAssertTrue(hybrid)
+        XCTAssertFalse(ModelRuntime.continuousBatchModelHasRecurrentLayers([KVCacheSimple(), KVCacheSimple()]))
+        XCTAssertTrue(
+            ModelRuntime.continuousBatchModelHasRecurrentLayers([KVCacheSimple(), MambaCache()]),
+            "flat hybrids keep their answer")
+        // The AC-26 lab hit: a retained sequence at 243 tokens, no checkpoint.
+        XCTAssertFalse(ModelRuntime.hasUsableRetainedHandoff(
+            retainedPagedKV: true, retainedCheckpointTokens: nil,
+            cachedPromptTokens: 243, modelHasRecurrentLayers: hybrid))
+        XCTAssertEqual(
+            ModelRuntime.cachedHitFenceReason(
+                mode: .on, cachedPromptTokens: 243, hasRetainedPagedKVHandoff: false,
+                cachedTurnsEnabled: true, cachedTurnsAccepted: true),
+            .stickyCacheHandoffUnavailable,
+            "a checkpoint-less hybrid hit re-prefills cold instead of entering admission")
+        // With the reply-end checkpoint at the cached length the handoff is usable.
+        XCTAssertTrue(ModelRuntime.hasUsableRetainedHandoff(
+            retainedPagedKV: true, retainedCheckpointTokens: 243,
+            cachedPromptTokens: 243, modelHasRecurrentLayers: hybrid))
+    }
+
     func testAllowlistedIdentityIsAVerifiedPagedFamily() throws {
         let data = Data(Self.miniConfig.utf8)
         let capabilities = ModelRuntime.pagedKVModelCapabilities(
@@ -434,10 +468,33 @@ final class PagedKVInkling2Tests: XCTestCase {
         )
         let replayAuthority = ContinuousBatchRuntimeReplayAuthority.inMemoryForTests(durableAvailable: true)
 
-        // Production async overload: real CacheList container + Inkling serial
-        // native drafter must build a scheduler (even when packed-round window
-        // bytes are absent, because serial-native adapters never ride CB).
+        // Production async overload: real CacheList container + Inkling native
+        // drafter with valid signed round-byte capacity builds a scheduler.
         let productionScheduler = await ModelRuntime.makeContinuousBatchScheduler(
+            decision: decision,
+            tuple: requestedTuple,
+            container: container,
+            nativeMTPDrafterContainer: drafter,
+            nativeMTPAdmissionCapability: inklingAdmission,
+            backendOverride: nil,
+            maxBatch: 2,
+            queueLimit: nil,
+            queueWaitTimeoutMS: nil,
+            prefillTokensPerIteration: nil,
+            maxContextTokens: 4096,
+            modelID: modelID,
+            modelSHA256: modelSHA,
+            modelCapabilities: capabilities,
+            weightsGeneration: 1,
+            kvBitsOverride: nil,
+            prefillStepSize: 512,
+            replayAuthority: replayAuthority,
+            cachedTurns: false
+        )
+        XCTAssertNotNil(productionScheduler)
+
+        // Missing signed round-byte capacity fails closed for Inkling too.
+        let inklingMissingCapacityScheduler = await ModelRuntime.makeContinuousBatchScheduler(
             decision: decision,
             tuple: requestedTuple,
             container: container,
@@ -458,7 +515,7 @@ final class PagedKVInkling2Tests: XCTestCase {
             replayAuthority: replayAuthority,
             cachedTurns: false
         )
-        XCTAssertNotNil(productionScheduler)
+        XCTAssertNil(inklingMissingCapacityScheduler)
 
         // Contrast: a packed CB native-MTP adapter missing round byte capacity
         // still fails closed and returns nil.
@@ -639,7 +696,7 @@ final class PagedKVInkling2Tests: XCTestCase {
             XCTAssertEqual(layout.slotCount(layer: 7), 4)
             let rows = (0 ..< 3).map { row -> ArraysCache in
                 let cache = layout.makeRecurrentCache(layer: 1)
-                XCTAssertTrue(type(of: cache) == ArraysCache.self)
+                XCTAssertTrue(cache is ConvolutionTailCache)
                 for slot in 0 ..< 4 {
                     cache[slot] = MLXArray.full([1, 3, 2 + slot], values: MLXArray(Float(10 * row + slot)))
                 }

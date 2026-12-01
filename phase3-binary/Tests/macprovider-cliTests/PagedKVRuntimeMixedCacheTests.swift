@@ -542,6 +542,25 @@ final class PagedKVRuntimeMixedCacheTests: XCTestCase {
         XCTAssertEqual(seededRecurrent.offset, 0, "the captured offset stays the placeholder's")
         XCTAssertEqual((seeded.layers[1] as? KVCacheSimple)?.offset, 3)
 
+        // The same row under the Inkling 2 layout hands back nothing: its serial
+        // cache is a per-visit `CacheList` with ring windows, not this flat history.
+        let inklingLayout = PagedKVSharedForwardBackend(
+            container: container,
+            blockSizeTokens: 4,
+            maxPhysicalBlocks: 16,
+            poolEpoch: 1,
+            layerCount: 2,
+            cacheKinds: [.recurrentMamba, .pagedAttention],
+            recurrentStateLayout: .inkling2ConvTailFourSlot
+        )
+        let rowPaged = backend.rowPagedCachesForTest(requestID: "row-a")
+        XCTAssertEqual(rowPaged.count, 1)
+        try inklingLayout.installRowStateForTest(
+            caches: [MambaCache() as KVCache] + rowPaged.map { $0 as KVCache }, requestID: "row-a", binding: binding)
+        let inklingSerial = try await inklingLayout.materializeSerialConversationCache(
+            requestID: "row-a", binding: binding, tokenCount: 3, recurrentCheckpoints: [checkpoint])
+        XCTAssertNil(inklingSerial)
+
         let pagedOnly = PagedKVSharedForwardBackend(
             container: container,
             blockSizeTokens: 4,

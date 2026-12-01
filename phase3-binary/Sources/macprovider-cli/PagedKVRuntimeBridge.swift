@@ -603,7 +603,12 @@ enum PagedKVRecurrentStateLayout: Equatable, Sendable {
 
     /// An empty recurrent cache of the class the model builds for `layer`.
     func makeRecurrentCache(layer: Int) -> ArraysCache {
-        slotCount(layer: layer) == 4 ? ArraysCache(size: 4) : MambaCache()
+        switch self {
+        case .inkling2ConvTailFourSlot:
+            ConvolutionTailCache(size: 4)
+        default:
+            slotCount(layer: layer) == 4 ? ArraysCache(size: 4) : MambaCache()
+        }
     }
 
     /// Whether `slot` of `layer` may be installed: rank >= 2, one row,
@@ -899,12 +904,38 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
         var compiledStep: CompiledDecodeStep?
     }
 
+    private struct NativeMTPPendingTargetState {
+        let lastHidden: MLXArray
+        let sharedKV: [String: (MLXArray, MLXArray)]
+        let queryOffset: Int
+        let positionDeltas: MLXArray?
+
+        init(_ state: MTPPackedVerificationRowState) {
+            self.lastHidden = state.lastHidden
+            self.sharedKV = state.sharedKV
+            self.queryOffset = state.queryOffset
+            self.positionDeltas = state.positionDeltas
+        }
+
+        init(
+            lastHidden: MLXArray,
+            sharedKV: [String: (MLXArray, MLXArray)] = [:],
+            queryOffset: Int,
+            positionDeltas: MLXArray? = nil
+        ) {
+            self.lastHidden = lastHidden
+            self.sharedKV = sharedKV
+            self.queryOffset = queryOffset
+            self.positionDeltas = positionDeltas
+        }
+    }
+
     private struct NativeMTPPendingTransaction {
         let proposalTokenCount: Int
         /// Target token already sampled from the fully committed prompt and
         /// evaluated as the first column of this verification round.
         let currentToken: Int
-        let targetState: MTPPackedVerificationRowState
+        let targetState: NativeMTPPendingTargetState
         /// Proposal IDs verified this round; the accepted prefix advances the
         /// drafter at finalize.
         let proposalTokens: [Int]
@@ -1016,6 +1047,40 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
     /// terminal-token forward (`commitTerminalKV`), an owned `[1, 1, hidden]`
     /// copy at `position`, for the retained head (`snapshotNativeMTPDrafter`).
     private var nativeMTPTerminalHidden: [String: (position: Int, hidden: MLXArray)] = [:]
+    /// Target visit indices a DSpark drafter (`Inkling2DSparkDraftModel`) asks
+    /// the target to tap when `mtpEmitFlagKey` is set. Resolved once from
+    /// `drafterContainer` and cached under `lock`.
+    private var cachedNativeMTPTargetLayerIDs: [Int]?
+    private var nativeMTPTargetLayerIDsResolved = false
+
+    private func resolvedNativeMTPTargetLayerIDs() async -> [Int]? {
+        lock.lock()
+        let alreadyResolved = nativeMTPTargetLayerIDsResolved
+        let cached = cachedNativeMTPTargetLayerIDs
+        lock.unlock()
+        if alreadyResolved { return cached }
+        guard let drafterContainer else {
+            lock.lock()
+            nativeMTPTargetLayerIDsResolved = true
+            cachedNativeMTPTargetLayerIDs = nil
+            lock.unlock()
+            return nil
+        }
+        let ids = await drafterContainer.perform { context in
+            (context.model as? Inkling2DSparkDraftModel)?.targetLayerIds
+        }
+        lock.lock()
+        cachedNativeMTPTargetLayerIDs = ids
+        nativeMTPTargetLayerIDsResolved = true
+        lock.unlock()
+        return ids
+    }
+
+    private func currentNativeMTPTargetLayerIDs() -> [Int]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedNativeMTPTargetLayerIDs
+    }
     /// Far above the R015 cells' 512-token completions, so the cap never
     /// fires in a measured gated cell; it bounds the buffer's memory, which
     /// the paged-KV accounting does not see, for long held completions.
@@ -1289,6 +1354,9 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
             throw ContinuousBatchSchedulerError.unsupported("continuous_batching_backend_cancelled")
         }
         defer { endOperation() }
+        let targetLayerIDs = inputs.contains(where: \.nativeMTPPromptPrefill)
+            ? await resolvedNativeMTPTargetLayerIDs()
+            : nil
         CBTrace.logPreparation(
             nil,
             "prefill_group_begin rows=\(inputs.count) ids=\(inputs.map(\.requestID).joined(separator: ",")) offsets=\(inputs.map(\.promptTokenOffset).map(String.init).joined(separator: ",")) chunks=\(inputs.map { $0.promptTokens.count }.map(String.init).joined(separator: ","))"
@@ -1342,6 +1410,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                     if hasNativeRows {
                         var emit = LMOutput.State()
                         emit[mtpEmitFlagKey] = true
+                        if let targetLayerIDs { emit[mtpTargetLayerIdsKey] = targetLayerIDs }
                         sharedState = emit
                     }
                     let output = try withPreparedCache(cachesAsKV, lengths: text.sequenceLengths) {
@@ -1467,6 +1536,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                         if input.nativeMTPPromptPrefill {
                             modelState = modelState ?? LMOutput.State()
                             modelState?[mtpEmitFlagKey] = true
+                            if let targetLayerIDs { modelState?[mtpTargetLayerIdsKey] = targetLayerIDs }
                         }
                         // Wide prefill (#2451): the row's balanced chunks as
                         // exact slices of this one forward.
@@ -1806,6 +1876,18 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
     /// rows, whose kernel and reduction order can differ from serial prefill.
     var prefillsRowsAlone: Bool { recurrentStateLayout == .inkling2ConvTailFourSlot }
 
+    /// SPEC-048 (0.1.140) / `MTPExactVerifyLimitModel`: Inkling 2's sliding-window
+    /// visits read the ring in rotated slot order past `slidingWindow` (1024),
+    /// while speculative verify presents chronological K/V. Stop native verify
+    /// before the first wrap so greedy decode remains bit-identical.
+    var nativeMTPExactVerifyPositionLimit: Int? {
+        guard recurrentStateLayout == .inkling2ConvTailFourSlot else { return nil }
+        return cacheKinds.compactMap {
+            if case .slidingWindow(let window) = $0 { return window }
+            return nil
+        }.min()
+    }
+
     static func hasRaggedPromptOffsets(_ inputs: [ContinuousBatchPrefillInput]) -> Bool {
         Set(inputs.map(\.promptTokenOffset)).count > 1
     }
@@ -1832,6 +1914,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
             return inputs.map { .rowFailure(requestID: $0.requestID) }
         }
 
+        _ = await resolvedNativeMTPTargetLayerIDs()
         let decoded: [ContinuousBatchDecodeOutcome] = try await container.perform(nonSendable: supportedInputs) { context, supportedInputs in
             self.enterTargetLock(); defer { self.exitTargetLock() }
             let (decodable, capFailures) = await self.catchingUpNativeMTPDrafterColumnsAtCap(
@@ -1889,6 +1972,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
         guard !supportedInputs.isEmpty else {
             return inputs.map { .rowFailure(requestID: $0.requestID) }
         }
+        _ = await resolvedNativeMTPTargetLayerIDs()
         let decoded: [ContinuousBatchDecodeOutcome] = try await container.perform(nonSendable: supportedInputs) { context, supportedInputs in
             self.enterTargetLock(); defer { self.exitTargetLock() }
             let (decodable, capFailures) = await self.catchingUpNativeMTPDrafterColumnsAtCap(
@@ -1937,12 +2021,17 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
 
         // The drafter already proposed each row's next token in the round
         // that last advanced it (prefill or finalize), so proposal is a host
-        // lookup. The drafter is consulted only to bound the depth.
-        let maximumBlockSize = try await drafterContainer.perform { context -> Int? in
+        // lookup for packed drafters. Stateful DSpark drafters
+        // (`Inkling2DSparkDraftModel`) draft the requested block on demand
+        // without mutating their committed cache state.
+        let (isInkling2DSpark, maximumBlockSize) = try await drafterContainer.perform { context -> (Bool, Int?) in
+            if context.model is Inkling2DSparkDraftModel {
+                return (true, context.model.maximumBlockSize)
+            }
             guard context.model is any MTPPackedStatefulDrafterModel else {
                 throw ContinuousBatchSchedulerError.unsupported("native_mtp_packed_drafter_required")
             }
-            return context.model.maximumBlockSize
+            return (false, context.model.maximumBlockSize)
         }
         // A row returning from load-gate depth zero first catches its drafter
         // up on the columns it committed through the ordinary forward, so
@@ -1962,6 +2051,73 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                     minimumColumns: 1
                 )
             }
+        }
+        if isInkling2DSpark {
+            let activeInputs = inputs.filter { $0.maximumProposalDepth > 0 }
+            var proposals: [String: [Int]] = Dictionary(
+                uniqueKeysWithValues: inputs.filter { $0.maximumProposalDepth == 0 }.map { ($0.requestID, []) }
+            )
+            guard !activeInputs.isEmpty else { return proposals }
+            for input in activeInputs {
+                guard NativeMTPProposalBounds.fits(
+                    maximumProposalDepth: input.maximumProposalDepth,
+                    maximumBlockSize: maximumBlockSize
+                ) else {
+                    throw ContinuousBatchSchedulerError.unsupported("native_mtp_proposal_depth_exceeds_drafter")
+                }
+            }
+            let drafted: [String: [Int]] = try await container.perform(nonSendable: activeInputs) { context, activeInputs in
+                self.enterTargetLock(); defer { self.exitTargetLock() }
+                self.releaseRetiredDecodeSessions()
+                let gpuTurnHeld = self.gpuTurnParticipant?.beginTurn(.decodeStep(rows: activeInputs.count)) ?? false
+                defer { if gpuTurnHeld { self.gpuTurnParticipant?.endTurn() } }
+                let rowStates: [(ContinuousBatchNativeMTPProposalInput, MTPDrafterState)] = try activeInputs.map { input in
+                    guard let state = self.nativeMTPDrafterState(for: input.requestID),
+                          state.seedHidden != nil
+                    else {
+                        throw ContinuousBatchSchedulerError.unsupported("native_mtp_missing_drafter_state")
+                    }
+                    return (input, state)
+                }
+                return try await drafterContainer.perform(
+                    nonSendable: (context.model, rowStates)
+                ) { drafterContext, values in
+                    let (targetModel, rowStates) = values
+                    guard let dspark = drafterContext.model as? Inkling2DSparkDraftModel else {
+                        throw ContinuousBatchSchedulerError.unsupported("native_mtp_packed_drafter_required")
+                    }
+                    let sampler = GenerateParameters(temperature: 0).sampler()
+                    var arrays: [MLXArray] = []
+                    arrays.reserveCapacity(rowStates.count)
+                    for (input, existingState) in rowStates {
+                        var state = existingState
+                        let block = try SmallMRouteScope.build {
+                            dspark.draftBlock(
+                                target: targetModel,
+                                lastToken: MLXArray([Int32(input.currentToken)], [1, 1]),
+                                lastHidden: MLXArray.zeros([1, 1, 1]),
+                                sharedKV: [:],
+                                positionDeltas: nil,
+                                queryOffset: state.nextPosition,
+                                blockSize: input.maximumProposalDepth + 1,
+                                state: &state,
+                                sampler: sampler
+                            )
+                        }
+                        arrays.append(block.asType(.int32))
+                    }
+                    eval(arrays)
+                    var out: [String: [Int]] = [:]
+                    for (index, (input, _)) in rowStates.enumerated() {
+                        out[input.requestID] = arrays[index].asArray(Int32.self).map(Int.init)
+                    }
+                    return out
+                }
+            }
+            for (requestID, tokens) in drafted {
+                proposals[requestID] = tokens
+            }
+            return proposals
         }
         var proposals: [String: [Int]] = [:]
         for input in inputs {
@@ -2009,7 +2165,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
         let ordered = inputs.sorted { $0.packedRowIndex < $1.packedRowIndex }
         let groups = Self.packedVerifyGroups(
             widths: ordered.map(\.verifiedInputTokenCount),
-            maxTokens: serializesPaddedRows ? 1 : maxVerifyTokensPerForward
+            maxTokens: (serializesPaddedRows || recurrentStateLayout == .inkling2ConvTailFourSlot) ? 1 : maxVerifyTokensPerForward
         )
         guard groups.count > 1 else {
             return try await verifyNativeMTPPackedGroup(rows: ordered)
@@ -2056,6 +2212,9 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
     private func verifyNativeMTPPackedGroup(
         rows inputs: [ContinuousBatchNativeMTPVerifyInput]
     ) async throws -> [NativeMTPVerifiedRow] {
+        let targetLayerIDs = recurrentStateLayout == .inkling2ConvTailFourSlot
+            ? await resolvedNativeMTPTargetLayerIDs()
+            : nil
         let verified: [NativeMTPVerifiedRow] = try await container.perform(nonSendable: inputs) { context, inputs in
             self.enterTargetLock(); defer { self.exitTargetLock() }
             // SPEC-001-R018: one GPU turn per packed verify round.
@@ -2070,6 +2229,184 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                     binding: $0.binding,
                     initialOffset: $0.committedKVTokenCount
                 )
+            }
+            if self.recurrentStateLayout == .inkling2ConvTailFourSlot {
+                guard inputs.count == 1 else {
+                    throw ContinuousBatchSchedulerError.unsupported("native_mtp_unsupported_recurrent_layout")
+                }
+                let input = inputs[0]
+                let rowState = rowStates[0]
+                let width = input.verifiedInputTokenCount
+                if let exactLimit = self.nativeMTPExactVerifyPositionLimit,
+                   input.committedKVTokenCount + width > exactLimit {
+                    throw ContinuousBatchSchedulerError.unsupported("native_mtp_sliding_window_verify_limit_exceeded")
+                }
+                guard rowState.caches.count == self.cacheKinds.count,
+                      self.cacheKinds.count > 0,
+                      self.cacheKinds.count.isMultiple(of: 2)
+                else {
+                    throw ContinuousBatchSchedulerError.unsupported("continuous_batching_invalid_cache_layout")
+                }
+                let visitCount = self.cacheKinds.count / 2
+                var pagedCaches: [PagedKVCache] = []
+                var convTails: [ConvolutionTailCache] = []
+                pagedCaches.reserveCapacity(visitCount)
+                convTails.reserveCapacity(visitCount)
+                for visit in 0 ..< visitCount {
+                    guard let paged = rowState.caches[2 * visit] as? PagedKVCache,
+                          let conv = rowState.caches[2 * visit + 1] as? ConvolutionTailCache
+                    else {
+                        throw ContinuousBatchSchedulerError.unsupported("continuous_batching_invalid_cache_layout")
+                    }
+                    pagedCaches.append(paged)
+                    convTails.append(conv)
+                }
+                let convStorage = try MTPKVCacheStorage(
+                    cache: convTails.map { CacheList(KVCacheSimple(), $0) }
+                )
+                guard let convTransaction = convStorage.beginTransaction(maximumPositions: width) else {
+                    throw ContinuousBatchSchedulerError.unsupported("native_mtp_unsupported_recurrent_layout")
+                }
+                var committedToPending = false
+                defer {
+                    if !committedToPending {
+                        _ = try? convTransaction.rollback()
+                    }
+                }
+                var stagedAttention: [Inkling2StagedAttentionCache] = []
+                var dummyAttention: [KVCache] = []
+                var visitCaches: [KVCache] = []
+                stagedAttention.reserveCapacity(visitCount)
+                dummyAttention.reserveCapacity(visitCount)
+                visitCaches.reserveCapacity(visitCount)
+                for visit in 0 ..< visitCount {
+                    guard let stagedList = convTransaction.cache[visit] as? CacheList else {
+                        throw ContinuousBatchSchedulerError.unsupported("continuous_batching_invalid_cache_layout")
+                    }
+                    var children: [KVCache] = []
+                    stagedList.mapChildren { children.append($0); return $0 }
+                    guard children.count == 2 else {
+                        throw ContinuousBatchSchedulerError.unsupported("continuous_batching_invalid_cache_layout")
+                    }
+                    let attention = Inkling2StagedAttentionCache(
+                        rowCache: pagedCaches[visit],
+                        inputTokenCount: width,
+                        proposalTokenCount: input.proposalTokens.count
+                    )
+                    stagedAttention.append(attention)
+                    dummyAttention.append(children[0])
+                    visitCaches.append(CacheList(attention, children[1]))
+                }
+                let valid = [input.currentToken] + input.proposalTokens
+                let tokens = MLXArray(valid.map(Int32.init), [1, width])
+                var targetState = LMOutput.State()
+                targetState[mtpEmitFlagKey] = true
+                if let targetLayerIDs {
+                    targetState[mtpTargetLayerIdsKey] = targetLayerIDs
+                }
+                let modelOutput = try SmallMRouteScope.build {
+                    context.model(LMInput.Text(tokens: tokens), cache: visitCaches, state: targetState)
+                }
+                guard modelOutput.logits.ndim == 3,
+                      modelOutput.logits.dim(0) == 1,
+                      modelOutput.logits.dim(1) == width,
+                      let hidden = modelOutput.state?[mtpLastHiddenStatesKey],
+                      hidden.ndim == 3,
+                      hidden.dim(0) == 1,
+                      hidden.dim(1) >= width
+                else {
+                    throw ContinuousBatchSchedulerError.unsupported("native_mtp_missing_continuation_state")
+                }
+                let attentionResolutions = try stagedAttention.map { cache -> NativeMTPPendingLayerResolution in
+                    guard let resolution = cache.pendingResolution else {
+                        throw ContinuousBatchSchedulerError.unsupported("native_mtp_packed_cache_missing_staged_state")
+                    }
+                    return .pagedAttention(resolution)
+                }
+                let convTailTransaction = Inkling2ConvTailTransaction(
+                    storage: convStorage,
+                    transaction: convTransaction,
+                    dummyAttentionCaches: dummyAttention,
+                    liveConvTails: convTails,
+                    inputCount: width,
+                    proposalCount: input.proposalTokens.count
+                )
+                let continuation = NativeMTPPendingTargetState(
+                    lastHidden: hidden[0 ..< 1, 0 ..< width, 0...],
+                    queryOffset: input.committedKVTokenCount + width
+                )
+                let transaction = NativeMTPPendingTransaction(
+                    proposalTokenCount: input.proposalTokens.count,
+                    currentToken: input.currentToken,
+                    targetState: continuation,
+                    proposalTokens: input.proposalTokens,
+                    layers: attentionResolutions + [.inkling2ConvTails(convTailTransaction)],
+                    stagedBinding: input.binding,
+                    committedKVTokenCount: input.committedKVTokenCount
+                )
+                try self.throwIfCancelRequested()
+                self.replaceNativeMTPPendingTransactions(
+                    requestIDs: [input.requestID],
+                    transactions: [input.requestID: transaction]
+                )
+                committedToPending = true
+                #if DEBUG || MACPROVIDER_LAB_HARNESS
+                try self.recordNativeMTPStateDigest(
+                    phase: .afterVerify,
+                    requestIDs: [input.requestID],
+                    transactions: [input.requestID: transaction]
+                )
+                #endif
+                try self.setRowState(
+                    rowState,
+                    for: input.requestID,
+                    binding: input.binding,
+                    recordContiguousCache: false
+                )
+                let proposalLogits = width > 1
+                    ? modelOutput.logits[0, 0 ..< (width - 1), 0...]
+                    : MLXArray.zeros([0, modelOutput.logits.dim(2)], dtype: modelOutput.logits.dtype)
+                let bonusLogits = modelOutput.logits[0, (width - 1) ..< width, 0...]
+                let topTokenIDs = Self.packedTargetTokenIDs(
+                    rows: [(proposalLogits, bonusLogits)],
+                    samplers: [ContinuousBatchRowSampler.Row(
+                        temperature: input.temperature,
+                        topP: input.topP,
+                        samplerSeed: input.samplerSeed,
+                        samplerStep: input.samplerStep
+                    )]
+                )[0]
+                self.lock.lock()
+                let binding = self.labNativeMTPNumericalOracle
+                self.lock.unlock()
+                if binding?.oracle.wantsCapture(requestID: input.requestID, position: input.samplerStep) == true {
+                    self.labCaptureTargetLogits(
+                        requestID: input.requestID, position: input.samplerStep, tokenIDs: topTokenIDs,
+                        logits: concatenated([proposalLogits, bonusLogits], axis: 0), speculative: true)
+                }
+                #if DEBUG || MACPROVIDER_LAB_HARNESS
+                if NativeMTPLabTokenTrace.enabled, input.samplerStep < NativeMTPLabTokenTrace.limit {
+                    let columns = proposalLogits.ndim == 2 && proposalLogits.dim(0) > 0
+                        ? concatenated([proposalLogits, bonusLogits], axis: 0)
+                        : bonusLogits
+                    NativeMTPLabTokenTrace.write(
+                        requestID: input.requestID, path: "verify",
+                        NativeMTPLabTokenTrace.verifyEntries(
+                            samplerStep: input.samplerStep,
+                            proposals: input.proposalTokens,
+                            targets: topTokenIDs,
+                            tops: NativeMTPLabTokenTrace.topTwo(columns),
+                            kvBefore: input.committedKVTokenCount
+                        )
+                    )
+                }
+                #endif
+                return [NativeMTPVerifiedRow(
+                    schedulerRowID: input.requestID,
+                    packedRowIndex: input.packedRowIndex,
+                    proposedTokenIDs: input.proposalTokens,
+                    targetTopTokenIDs: topTokenIDs
+                )]
             }
             let batchedCaches = try self.makeBatchedCaches(
                 from: rowStates.map(\.caches),
@@ -2207,6 +2544,11 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                     try self.validateNativeMTPFinalizeInputs(
                         presentInputs,
                         transactions: transactions)
+                    for transaction in transactions.values {
+                        for layer in transaction.layers {
+                            layer.rollback()
+                        }
+                    }
                 }
                 #if DEBUG || MACPROVIDER_LAB_HARNESS
                 try self.recordNativeMTPStateDigest(
@@ -2230,6 +2572,16 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                 return
             }
             let transactions = try self.consumeNativeMTPPendingTransactions(for: inputs)
+            var finalizeCommitted = false
+            defer {
+                if !finalizeCommitted {
+                    for transaction in transactions.values {
+                        for layer in transaction.layers {
+                            layer.rollback()
+                        }
+                    }
+                }
+            }
             try self.validateNativeMTPFinalizeInputs(inputs, transactions: transactions)
             #if DEBUG || MACPROVIDER_LAB_HARNESS
             let labRounds = self.labBeginNativeMTPCommittedRound(
@@ -2244,6 +2596,13 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
             #endif
             let committing = inputs.filter(\.shouldCommit).compactMap { input in
                 transactions[input.requestID].map { (input, $0) }
+            }
+            for input in inputs where !input.shouldCommit {
+                if let transaction = transactions[input.requestID] {
+                    for layer in transaction.layers {
+                        layer.rollback()
+                    }
+                }
             }
             // Advance every committing row's drafter with one packed forward
             // that also proposes each row's next token. It validates every
@@ -2263,19 +2622,43 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
             }
             // Convert the seeds inside the same evaluation so the host
             // readback below is a plain copy, not a second GPU submit and wait.
-            let seedTokens = advance?.proposals.asType(.int32)
-            if let advance, let seedTokens {
-                staged += advance.states.flatMap { $0.cache.flatMap(\.state) }
-                staged.append(seedTokens)
+            let seedTokens: MLXArray?
+            switch advance {
+            case .packed(let packed):
+                let seeds = packed.proposals.asType(.int32)
+                seedTokens = seeds
+                staged += packed.states.flatMap { $0.cache.flatMap(\.state) }
+                staged.append(seeds)
+            case .stateful(let states):
+                seedTokens = nil
+                staged += states.flatMap { state in
+                    state.cache.flatMap(\.state) + (state.seedHidden.map { [$0] } ?? [])
+                }
+            case nil:
+                seedTokens = nil
             }
             eval(staged)
-            if let advance, let seedTokens {
-                let seeds = seedTokens.asArray(Int32.self).map(Int.init)
+            finalizeCommitted = true
+            switch advance {
+            case .packed(let packed):
+                if let seedTokens {
+                    let seeds = seedTokens.asArray(Int32.self).map(Int.init)
+                    self.storeNativeMTPDrafterAdvance(
+                        requestIDs: committing.map(\.0.requestID),
+                        states: packed.states,
+                        seedTokens: seeds
+                    )
+                }
+            case .stateful(let states):
                 self.storeNativeMTPDrafterAdvance(
                     requestIDs: committing.map(\.0.requestID),
-                    states: advance.states,
-                    seedTokens: seeds
+                    states: states,
+                    seedTokens: Array(repeating: nil, count: states.count)
                 )
+            case nil:
+                break
+            }
+            if advance != nil {
                 #if DEBUG || MACPROVIDER_LAB_HARNESS
                 for (input, transaction) in committing {
                     let committedProposalTokens = Array(transaction.proposalTokens.prefix(input.committedProposalTokenCount))
@@ -2514,6 +2897,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
             throw ContinuousBatchSchedulerError.unsupported("continuous_batching_backend_cancelled")
         }
         defer { endOperation() }
+        let targetLayerIDs = await resolvedNativeMTPTargetLayerIDs()
         try await container.perform(nonSendable: input) { context, input in
             self.enterTargetLock(); defer { self.exitTargetLock() }
             self.releaseRetiredDecodeSessions()
@@ -2534,6 +2918,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
             if emitHidden {
                 modelState = modelState ?? LMOutput.State()
                 modelState?[mtpEmitFlagKey] = true
+                if let targetLayerIDs { modelState?[mtpTargetLayerIdsKey] = targetLayerIDs }
             }
             let output = try withPreparedCache(state.caches, lengths: text.sequenceLengths) {
                 try SmallMRouteScope.build { context.model(text, cache: state.caches, state: modelState) }
@@ -2772,7 +3157,9 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                   state.nextPosition > 0,
                   committedTokens.indices.contains(state.nextPosition),
                   !state.cache.isEmpty,
-                  state.cache.allSatisfy({ $0.offset == state.nextPosition })
+                  self.recurrentStateLayout == .inkling2ConvTailFourSlot
+                    ? state.cache.allSatisfy({ $0.offset > 0 && $0.offset <= state.nextPosition })
+                    : state.cache.allSatisfy({ $0.offset == state.nextPosition })
             else { return nil }
             // SPEC-048-R009 (0.1.119): the terminal hidden joins the head only
             // at the head's own position (entry `nextPosition` pairs it with
@@ -2826,7 +3213,9 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
         guard let drafterContainer,
               cacheOffset > 0,
               !snapshot.cache.isEmpty,
-              snapshot.cache.allSatisfy({ $0.offset == cacheOffset })
+              recurrentStateLayout == .inkling2ConvTailFourSlot
+                ? snapshot.cache.allSatisfy({ $0.offset > 0 && $0.offset <= cacheOffset })
+                : snapshot.cache.allSatisfy({ $0.offset == cacheOffset })
         else { throw unavailable }
         guard beginOperation() else {
             throw ContinuousBatchSchedulerError.unsupported("continuous_batching_backend_cancelled")
@@ -2862,8 +3251,28 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
             )
             let folded = try await drafterContainer.perform(
                 nonSendable: (row, context.model)
-            ) { drafterContext, values -> (state: MTPDrafterState, seed: Int) in
+            ) { drafterContext, values -> (state: MTPDrafterState, seed: Int?) in
                 let (row, targetModel) = values
+                if let dspark = drafterContext.model as? Inkling2DSparkDraftModel {
+                    #if DEBUG
+                    try self.nativeMTPBoundaryFoldHookForTest?()
+                    #endif
+                    var state = row.state
+                    try SmallMRouteScope.build {
+                        dspark.commitDrafterState(
+                            target: targetModel,
+                            targetHidden: row.targetHidden,
+                            draftTokens: MLXArray.zeros([1, 0], dtype: .int32),
+                            acceptedCount: 0,
+                            finalToken: MLXArray([Int32(row.finalToken)], [1, 1]),
+                            positionDeltas: nil,
+                            state: &state,
+                            sampler: GenerateParameters(temperature: 0).sampler()
+                        )
+                    }
+                    eval(state.cache.flatMap(\.state) + (state.seedHidden.map { [$0] } ?? []))
+                    return (state, nil)
+                }
                 guard let drafter = drafterContext.model as? any MTPPackedStatefulDrafterModel,
                       drafter.requiresPromptPrefill, !drafter.requiresSharedTargetKV
                 else { throw unavailable }
@@ -2884,7 +3293,9 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
             }
             guard folded.state.nextPosition == snapshot.nextPosition,
                   folded.state.proposalAppended == 0,
-                  folded.state.cache.allSatisfy({ $0.offset == snapshot.nextPosition })
+                  self.recurrentStateLayout == .inkling2ConvTailFourSlot
+                    ? folded.state.cache.allSatisfy({ $0.offset > 0 && $0.offset <= snapshot.nextPosition })
+                    : folded.state.cache.allSatisfy({ $0.offset == snapshot.nextPosition })
             else { throw unavailable }
             self.storeNativeMTPDrafterAdvance(
                 requestIDs: [requestID],
@@ -2958,6 +3369,9 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
     ) async throws -> ContinuousBatchSerialConversationCache? {
         guard cacheKinds.contains(.recurrentMamba),
               !cacheKinds.contains(where: \.isPagedMLA),
+              // Inkling 2's serial cache is a per-visit `CacheList` with ring
+              // windows; the flat paged history is not that layout.
+              recurrentStateLayout != .inkling2ConvTailFourSlot,
               !recurrentCheckpoints.isEmpty
         else { return nil }
         guard beginOperation() else {
@@ -3014,6 +3428,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
             retiredDecodeSessions.removeAll()
             let handlesToDiscard = rows.compactMap { Self.storageHandle(in: $0.value.caches) }
             rows.removeAll()
+            let discardedTransactions = Array(nativeMTPPendingTransactions.values)
             nativeMTPPendingTransactions.removeAll()
             nativeMTPDrafterStates.removeAll()
             nativeMTPDrafterSeedTokens.removeAll()
@@ -3032,11 +3447,13 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                 // Cancellation is a barrier, not a terminal backend state.
                 cancelRequested = false
                 lock.unlock()
+                discardedTransactions.forEach { $0.layers.forEach { $0.rollback() } }
                 handlesToDiscard.forEach { contiguousCacheBridge?.discardContiguousCache(handle: $0) }
                 continuation.resume()
             } else {
                 cancellationWaiters.append(continuation)
                 lock.unlock()
+                discardedTransactions.forEach { $0.layers.forEach { $0.rollback() } }
                 handlesToDiscard.forEach { contiguousCacheBridge?.discardContiguousCache(handle: $0) }
             }
         }
@@ -3546,6 +3963,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                 } else {
                     var emit = LMOutput.State()
                     emit[mtpEmitFlagKey] = true
+                    if let ids = currentNativeMTPTargetLayerIDs() { emit[mtpTargetLayerIdsKey] = ids }
                     stepState = emit
                 }
                 let stateBefore = checkpointStops && pipelined && stepIndex == 0
@@ -4025,7 +4443,9 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                     sampler: GenerateParameters(temperature: 0).sampler()
                 )
             }
-            eval(state.cache.flatMap(\.state) + (state.seedToken.map { [$0] } ?? []))
+            eval(state.cache.flatMap(\.state)
+                 + (state.seedToken.map { [$0] } ?? [])
+                 + (state.seedHidden.map { [$0] } ?? []))
             return (
                 state: state,
                 seed: state.seedToken?.asType(.int32).asArray(Int32.self).first.map(Int.init)
@@ -4121,7 +4541,9 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                     sampler: sampler
                 )
             }
-            eval(state.cache.flatMap(\.state) + (state.seedToken.map { [$0] } ?? []))
+            eval(state.cache.flatMap(\.state)
+                 + (state.seedToken.map { [$0] } ?? [])
+                 + (state.seedHidden.map { [$0] } ?? []))
             return (
                 state: state,
                 seed: state.seedToken?.asType(.int32).asArray(Int32.self).first.map(Int.init),
@@ -4219,8 +4641,29 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
         )
         let advanced = try await drafterContainer.perform(
             nonSendable: (targetModel, row, priorState)
-        ) { drafterContext, values in
+        ) { drafterContext, values -> (state: MTPDrafterState, seed: Int?) in
             let (targetModel, row, priorState) = values
+            if let dspark = drafterContext.model as? Inkling2DSparkDraftModel {
+                var state = priorState ?? dspark.makeState(parameters: nil)
+                let hiddenCount = row.hidden.dim(1)
+                guard hiddenCount > 0 else {
+                    throw ContinuousBatchSchedulerError.unsupported("native_mtp_invalid_prompt_hidden_state")
+                }
+                try SmallMRouteScope.build {
+                    dspark.commitDrafterState(
+                        target: targetModel,
+                        targetHidden: row.hidden,
+                        draftTokens: MLXArray.zeros([1, 0], dtype: .int32),
+                        acceptedCount: hiddenCount - 1,
+                        finalToken: MLXArray([Int32(tailToken)], [1, 1]),
+                        positionDeltas: row.positionDeltas,
+                        state: &state,
+                        sampler: GenerateParameters(temperature: 0).sampler()
+                    )
+                }
+                eval(state.cache.flatMap(\.state) + (state.seedHidden.map { [$0] } ?? []))
+                return (state: state, seed: nil)
+            }
             guard let drafter = drafterContext.model as? any MTPPackedStatefulDrafterModel else {
                 throw ContinuousBatchSchedulerError.unsupported("native_mtp_packed_drafter_required")
             }
@@ -4418,8 +4861,35 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
         #endif
         let advanced = try await drafterContainer.perform(
             nonSendable: (advanceRows, targetModel)
-        ) { drafterContext, values in
+        ) { drafterContext, values -> (states: [MTPDrafterState], seeds: [Int?]) in
             let (advanceRows, targetModel) = values
+            if let dspark = drafterContext.model as? Inkling2DSparkDraftModel {
+                let sampler = GenerateParameters(temperature: 0).sampler()
+                var states: [MTPDrafterState] = []
+                states.reserveCapacity(advanceRows.count)
+                for row in advanceRows {
+                    let hiddenCount = row.targetHidden.dim(1)
+                    guard hiddenCount > 0 else {
+                        throw ContinuousBatchSchedulerError.unsupported("native_mtp_missing_drafter_column")
+                    }
+                    var state = row.state
+                    try SmallMRouteScope.build {
+                        dspark.commitDrafterState(
+                            target: targetModel,
+                            targetHidden: row.targetHidden,
+                            draftTokens: MLXArray.zeros([1, 0], dtype: .int32),
+                            acceptedCount: hiddenCount - 1,
+                            finalToken: MLXArray([Int32(row.finalToken)], [1, 1]),
+                            positionDeltas: row.positionDeltas,
+                            state: &state,
+                            sampler: sampler
+                        )
+                    }
+                    states.append(state)
+                }
+                eval(states.flatMap { $0.cache.flatMap(\.state) + ($0.seedHidden.map { [$0] } ?? []) })
+                return (states: states, seeds: Array(repeating: nil, count: states.count))
+            }
             guard let drafter = drafterContext.model as? any MTPPackedStatefulDrafterModel else {
                 throw ContinuousBatchSchedulerError.unsupported("native_mtp_packed_drafter_required")
             }
@@ -4433,7 +4903,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
             eval(result.states.flatMap { $0.cache.flatMap(\.state) } + [result.proposals])
             return (
                 states: result.states,
-                seeds: result.proposals.asType(.int32).asArray(Int32.self).map(Int.init)
+                seeds: result.proposals.asType(.int32).asArray(Int32.self).map { Int($0) }
             )
         }
         guard advanced.states.count == flushIDs.count, advanced.seeds.count == flushIDs.count else {
@@ -4493,15 +4963,24 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
     private func storeFlushedNativeMTPDrafterColumns(
         requestIDs: [String],
         states: [MTPDrafterState],
-        seedTokens: [Int]
+        seedTokens: [Int?]
     ) {
         lock.lock()
         for (index, requestID) in requestIDs.enumerated() {
             nativeMTPDrafterStates[requestID] = states[index]
-            nativeMTPDrafterSeedTokens[requestID] = seedTokens[index]
+            if let seed = seedTokens[index] {
+                nativeMTPDrafterSeedTokens[requestID] = seed
+            } else {
+                nativeMTPDrafterSeedTokens.removeValue(forKey: requestID)
+            }
             nativeMTPPendingDrafterColumns.removeValue(forKey: requestID)
         }
         lock.unlock()
+    }
+
+    private enum NativeMTPDrafterAdvance {
+        case packed(MTPPackedDrafterAdvanceResult)
+        case stateful([MTPDrafterState])
     }
 
     /// One packed drafter forward for every committing row. Returns `nil`
@@ -4510,7 +4989,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
     private func advanceNativeMTPDrafters(
         targetModel: any LanguageModel,
         rows: [(ContinuousBatchNativeMTPFinalizeInput, NativeMTPPendingTransaction)]
-    ) async throws -> MTPPackedDrafterAdvanceResult? {
+    ) async throws -> NativeMTPDrafterAdvance? {
         try requireTargetLockHeld("advance_drafters")
         guard let drafterContainer, !rows.isEmpty else { return nil }
         let advanceRows = try rows.map { input, transaction -> MTPPackedDrafterAdvanceRow in
@@ -4534,18 +5013,40 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
         }
         return try await drafterContainer.perform(
             nonSendable: (advanceRows, targetModel)
-        ) { drafterContext, values in
+        ) { drafterContext, values -> NativeMTPDrafterAdvance in
             let (advanceRows, targetModel) = values
+            if let dspark = drafterContext.model as? Inkling2DSparkDraftModel {
+                let sampler = GenerateParameters(temperature: 0).sampler()
+                var states: [MTPDrafterState] = []
+                states.reserveCapacity(advanceRows.count)
+                for row in advanceRows {
+                    var state = row.state
+                    try SmallMRouteScope.build {
+                        dspark.commitDrafterState(
+                            target: targetModel,
+                            targetHidden: row.targetHidden,
+                            draftTokens: MLXArray.zeros([1, 0], dtype: .int32),
+                            acceptedCount: row.acceptedTokens.count,
+                            finalToken: MLXArray([Int32(row.finalToken)], [1, 1]),
+                            positionDeltas: row.positionDeltas,
+                            state: &state,
+                            sampler: sampler
+                        )
+                    }
+                    states.append(state)
+                }
+                return .stateful(states)
+            }
             guard let drafter = drafterContext.model as? any MTPPackedStatefulDrafterModel else {
                 throw ContinuousBatchSchedulerError.unsupported("native_mtp_packed_drafter_required")
             }
-            return try SmallMRouteScope.build {
+            return .packed(try SmallMRouteScope.build {
                 try drafter.advanceAndProposePacked(
                     target: targetModel,
                     rows: advanceRows,
                     sampler: GenerateParameters(temperature: 0).sampler()
                 )
-            }
+            })
         }
     }
 
@@ -4577,7 +5078,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                 NativeMTPPendingTransaction(
                     proposalTokenCount: input.proposalTokens.count,
                     currentToken: input.currentToken,
-                    targetState: continuationState,
+                    targetState: NativeMTPPendingTargetState(continuationState),
                     proposalTokens: input.proposalTokens,
                     layers: layers,
                     stagedBinding: input.binding,
@@ -4592,10 +5093,19 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
         transactions: [String: NativeMTPPendingTransaction]
     ) {
         lock.lock()
+        var replaced: [NativeMTPPendingTransaction] = []
         for requestID in requestIDs {
+            if let old = nativeMTPPendingTransactions[requestID] {
+                replaced.append(old)
+            }
             nativeMTPPendingTransactions[requestID] = transactions[requestID]
         }
         lock.unlock()
+        for old in replaced {
+            for layer in old.layers {
+                layer.rollback()
+            }
+        }
     }
 
     private func consumeNativeMTPPendingTransactions(
@@ -4658,8 +5168,13 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
 
     private func removeNativeMTPPendingTransaction(for requestID: String) {
         lock.lock()
-        nativeMTPPendingTransactions.removeValue(forKey: requestID)
+        let removed = nativeMTPPendingTransactions.removeValue(forKey: requestID)
         lock.unlock()
+        if let removed {
+            for layer in removed.layers {
+                layer.rollback()
+            }
+        }
     }
 
     private func removeNativeMTPRowState(for requestID: String) {
@@ -6628,16 +7143,156 @@ enum PagedKVRowAttention {
     }
 }
 
+/// Stages one Inkling 2 attention visit's K/V during a single-row native-MTP
+/// verify round without mutating `rowCache` until finalize. Intentionally does
+/// not conform to `KVCacheRowAttentionProtocol` so `Inkling2Model` calls
+/// `update(keys:values:)` directly for both multi-token verify (`verify == true`)
+/// and depth-0 single-token verify (`width == 1`), receiving chronological K/V.
+private final class Inkling2StagedAttentionCache: KVCache, @unchecked Sendable {
+    private let rowCache: PagedKVCache
+    private let inputTokenCount: Int
+    private let proposalTokenCount: Int
+    var offset: Int
+    private(set) var pendingResolution: PagedKVBatchLayerCache.PendingMTPResolution?
+
+    init(rowCache: PagedKVCache, inputTokenCount: Int, proposalTokenCount: Int) {
+        self.rowCache = rowCache
+        self.inputTokenCount = inputTokenCount
+        self.proposalTokenCount = proposalTokenCount
+        self.offset = rowCache.offset
+    }
+
+    var maxSize: Int? { rowCache.maxSize }
+    var state: [MLXArray] {
+        get { rowCache.state }
+        set { _ = newValue }
+    }
+    var metaState: [String] {
+        get { [] }
+        set { _ = newValue }
+    }
+    var isTrimmable: Bool { false }
+    func innerState() -> [MLXArray] { [] }
+    func trim(_ n: Int) -> Int { 0 }
+    func makeMask(
+        n: Int,
+        windowSize: Int?,
+        returnArray: Bool
+    ) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        rowCache.makeMask(n: n, windowSize: windowSize, returnArray: returnArray)
+    }
+    func copy() -> any KVCache {
+        Inkling2StagedAttentionCache(
+            rowCache: rowCache,
+            inputTokenCount: inputTokenCount,
+            proposalTokenCount: proposalTokenCount
+        )
+    }
+
+    func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+        let resolvedKeys: MLXArray
+        let resolvedValues: MLXArray
+        if let staged = rowCache.stageUncommitted(keys: keys, values: values) {
+            resolvedKeys = staged.0
+            resolvedValues = staged.1
+        } else if case let state = rowCache.state, state.count == 2 {
+            resolvedKeys = concatenated([state[0], keys], axis: 2)
+            resolvedValues = concatenated([state[1], values], axis: 2)
+        } else if rowCache.storedTokens == 0 {
+            resolvedKeys = keys
+            resolvedValues = values
+        } else {
+            return (keys, values)
+        }
+        offset += keys.dim(2)
+        pendingResolution = PagedKVBatchLayerCache.PendingMTPResolution(
+            rowCache: rowCache,
+            inputTokenCount: inputTokenCount,
+            proposalTokenCount: proposalTokenCount,
+            inputKeys: keys,
+            inputValues: values,
+            keepsRingAnchor: true
+        )
+        if let window = rowCache.attentionWindowTokens, window > 0 {
+            let maxPresented = window + keys.dim(2) - 1
+            if resolvedKeys.dim(2) > maxPresented {
+                let start = resolvedKeys.dim(2) - maxPresented
+                return (
+                    resolvedKeys[0..., 0..., start..., 0...],
+                    resolvedValues[0..., 0..., start..., 0...]
+                )
+            }
+        }
+        return (resolvedKeys, resolvedValues)
+    }
+}
+
+/// Owns the staged `MTPKVCacheTransaction` over an Inkling 2 row's 48
+/// `ConvolutionTailCache` visits for one native-MTP verify round. Each visit
+/// pairs a dummy `KVCacheSimple` (satisfied at commit with a minimal zero
+/// tensor of length `inputCount`) with the row's live `ConvolutionTailCache`
+/// so `KVCacheRound` records and cuts every short-convolution tail exactly as
+/// the serial native path does.
+private final class Inkling2ConvTailTransaction {
+    let inputCount: Int
+    let proposalCount: Int
+    private let storage: MTPKVCacheStorage
+    private let transaction: MTPKVCacheTransaction
+    private let dummyAttentionCaches: [KVCache]
+    private let liveConvTails: [ConvolutionTailCache]
+    private var resolved = false
+
+    init(
+        storage: MTPKVCacheStorage,
+        transaction: MTPKVCacheTransaction,
+        dummyAttentionCaches: [KVCache],
+        liveConvTails: [ConvolutionTailCache],
+        inputCount: Int,
+        proposalCount: Int
+    ) {
+        self.storage = storage
+        self.transaction = transaction
+        self.dummyAttentionCaches = dummyAttentionCaches
+        self.liveConvTails = liveConvTails
+        self.inputCount = inputCount
+        self.proposalCount = proposalCount
+    }
+
+    func stageCommit(retaining: Int) throws -> [MLXArray] {
+        guard !resolved else {
+            throw ContinuousBatchSchedulerError.unsupported("native_mtp_duplicate_finalize_row")
+        }
+        guard retaining > 0, retaining <= inputCount else {
+            throw ContinuousBatchSchedulerError.unsupported("native_mtp_finalize_input_count_mismatch")
+        }
+        let dummy = MLXArray.zeros([1, 1, inputCount, 1], dtype: .float16)
+        for cache in dummyAttentionCaches {
+            _ = cache.update(keys: dummy, values: dummy)
+        }
+        _ = try transaction.commit(retaining: retaining)
+        resolved = true
+        return liveConvTails.flatMap(\.state)
+    }
+
+    func rollback() {
+        guard !resolved else { return }
+        _ = try? transaction.rollback()
+        resolved = true
+    }
+}
+
 private enum NativeMTPPendingLayerResolution {
     case pagedAttention(PagedKVBatchLayerCache.PendingMTPResolution)
     case pagedMLA(PagedMLABatchLayerCache.PendingMTPResolution)
     case recurrent(MTPPackedMambaRowTransaction)
+    case inkling2ConvTails(Inkling2ConvTailTransaction)
 
     var inputTokenCount: Int {
         switch self {
         case .pagedAttention(let resolution): resolution.inputTokenCount
         case .pagedMLA(let resolution): resolution.inputTokenCount
         case .recurrent(let resolution): resolution.inputCount
+        case .inkling2ConvTails(let resolution): resolution.inputCount
         }
     }
 
@@ -6646,6 +7301,7 @@ private enum NativeMTPPendingLayerResolution {
         case .pagedAttention(let resolution): resolution.proposalTokenCount
         case .pagedMLA(let resolution): resolution.proposalTokenCount
         case .recurrent(let resolution): resolution.proposalCount
+        case .inkling2ConvTails(let resolution): resolution.proposalCount
         }
     }
 
@@ -6659,6 +7315,14 @@ private enum NativeMTPPendingLayerResolution {
             try resolution.stageCommit(inputCount: inputCount)
         case .recurrent(let resolution):
             try resolution.stageCommit(retaining: inputCount)
+        case .inkling2ConvTails(let resolution):
+            try resolution.stageCommit(retaining: inputCount)
+        }
+    }
+
+    func rollback() {
+        if case .inkling2ConvTails(let resolution) = self {
+            resolution.rollback()
         }
     }
 }
