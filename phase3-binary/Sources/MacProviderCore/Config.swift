@@ -445,6 +445,14 @@ public struct AppConfig: Equatable, Sendable {
     // small-row route on the row-invariant route; batching stays on.
     public var smallMRouteRowInvariant: Bool = false
 
+    /// Local-only mode: serve models on loopback for this Mac without joining
+    /// the coordinator or requiring provider registration/invite.
+    /// Triple-exposed: yaml `local_only`, env `MACPROVIDER_LOCAL_ONLY`, CLI `--local-only`.
+    public var localOnly: Bool = false
+    /// Optional path to the 0600 bearer key file for third-party local tools.
+    /// Triple-exposed: yaml `local_api_key_path`, env `MACPROVIDER_LOCAL_API_KEY_PATH`, CLI `--local-api-key-file`.
+    public var localAPIKeyPath: String? = nil
+
     public static let defaultConfigPath = "~/.config/macprovider/config.yaml"
 
     public static func defaults(configPath: String = defaultConfigPath) -> AppConfig {
@@ -574,6 +582,8 @@ public struct CLIOverrides: Equatable, Sendable {
     public var kvDiskCache: KVDiskCacheCLIOverrides
     // SPEC-039 FR-PKV14: paged KV CLI flags (`--paged-kv-*`).
     public var pagedKV: PagedKVCLIOverrides
+    public var localOnly: Bool?
+    public var localAPIKeyPath: String?
 
     public init(
         port: Int? = nil,
@@ -622,7 +632,9 @@ public struct CLIOverrides: Equatable, Sendable {
         continuousBatchQueueWaitTimeoutMS: Int? = nil,
         continuousBatchPrefillTokensPerIteration: Int? = nil,
         continuousBatchingCachedTurns: Bool? = nil,
-        pagedKV: PagedKVCLIOverrides = PagedKVCLIOverrides()
+        pagedKV: PagedKVCLIOverrides = PagedKVCLIOverrides(),
+        localOnly: Bool? = nil,
+        localAPIKeyPath: String? = nil
     ) {
         self.port = port
         self.model = model
@@ -671,6 +683,8 @@ public struct CLIOverrides: Equatable, Sendable {
         self.continuousBatchingCachedTurns = continuousBatchingCachedTurns
         self.kvDiskCache = kvDiskCache
         self.pagedKV = pagedKV
+        self.localOnly = localOnly
+        self.localAPIKeyPath = localAPIKeyPath
     }
 }
 
@@ -892,6 +906,8 @@ public enum ConfigLoader {
         try assign(&config.draftModelArtifactSHA256, from: dict, key: "draft_model_artifact_sha256", expected: "string")
         try assign(&config.numDraftTokens, from: dict, key: "num_draft_tokens", expected: "integer")
         try assign(&config.publishesSpecDecodeTelemetry, from: dict, key: "publishes_spec_decode_telemetry", expected: "boolean")
+        try assign(&config.localOnly, from: dict, key: "local_only", expected: "boolean")
+        try assign(&config.localAPIKeyPath, from: dict, key: "local_api_key_path", expected: "string")
         if dict["native_mtp_mode"] != nil {
             guard let rawMode = rawNode?["native_mtp_mode"]?.scalar?.string,
                   let mode = NativeMTPMode(rawValue: rawMode.lowercased()) else {
@@ -1282,6 +1298,8 @@ public enum ConfigLoader {
         try assign(&config.mlxCacheLimitMB, from: environment, env: "MACPROVIDER_MLX_CACHE_LIMIT_MB", expected: "integer >= 0")
         try assign(&config.localReservedBuyerSlots, from: environment, env: "MACPROVIDER_LOCAL_RESERVED_BUYER_SLOTS", expected: "integer >= 0")
         try assign(&config.localPreemptionWindowMS, from: environment, env: "MACPROVIDER_LOCAL_PREEMPTION_WINDOW_MS", expected: "integer >= 0")
+        try assign(&config.localOnly, from: environment, env: "MACPROVIDER_LOCAL_ONLY", expected: "boolean")
+        try assign(&config.localAPIKeyPath, from: environment, env: "MACPROVIDER_LOCAL_API_KEY_PATH", expected: "string")
         return config
     }
 
@@ -1350,6 +1368,12 @@ public enum ConfigLoader {
         }
         if let publishesSpecDecodeTelemetry = cli.publishesSpecDecodeTelemetry {
             config.publishesSpecDecodeTelemetry = publishesSpecDecodeTelemetry
+        }
+        if let localOnly = cli.localOnly {
+            config.localOnly = localOnly
+        }
+        if let localAPIKeyPath = cli.localAPIKeyPath {
+            config.localAPIKeyPath = localAPIKeyPath
         }
         if let nativeMTPMode = cli.nativeMTPMode {
             guard let mode = NativeMTPMode(rawValue: nativeMTPMode.lowercased()) else {
