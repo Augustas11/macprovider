@@ -904,12 +904,38 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
         var compiledStep: CompiledDecodeStep?
     }
 
+    private struct NativeMTPPendingTargetState {
+        let lastHidden: MLXArray
+        let sharedKV: [String: (MLXArray, MLXArray)]
+        let queryOffset: Int
+        let positionDeltas: MLXArray?
+
+        init(_ state: MTPPackedVerificationRowState) {
+            self.lastHidden = state.lastHidden
+            self.sharedKV = state.sharedKV
+            self.queryOffset = state.queryOffset
+            self.positionDeltas = state.positionDeltas
+        }
+
+        init(
+            lastHidden: MLXArray,
+            sharedKV: [String: (MLXArray, MLXArray)] = [:],
+            queryOffset: Int,
+            positionDeltas: MLXArray? = nil
+        ) {
+            self.lastHidden = lastHidden
+            self.sharedKV = sharedKV
+            self.queryOffset = queryOffset
+            self.positionDeltas = positionDeltas
+        }
+    }
+
     private struct NativeMTPPendingTransaction {
         let proposalTokenCount: Int
         /// Target token already sampled from the fully committed prompt and
         /// evaluated as the first column of this verification round.
         let currentToken: Int
-        let targetState: MTPPackedVerificationRowState
+        let targetState: NativeMTPPendingTargetState
         /// Proposal IDs verified this round; the accepted prefix advances the
         /// drafter at finalize.
         let proposalTokens: [Int]
@@ -2287,13 +2313,9 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                     inputCount: width,
                     proposalCount: input.proposalTokens.count
                 )
-                let continuation = MTPPackedVerificationRowState(
+                let continuation = NativeMTPPendingTargetState(
                     lastHidden: hidden[0 ..< 1, 0 ..< width, 0...],
-                    sharedKV: [:],
-                    sharedKVSourceIndices: [:],
-                    sharedKVOffsets: [:],
-                    queryOffset: input.committedKVTokenCount + width,
-                    positionDeltas: nil
+                    queryOffset: input.committedKVTokenCount + width
                 )
                 let transaction = NativeMTPPendingTransaction(
                     proposalTokenCount: input.proposalTokens.count,
@@ -5024,7 +5046,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                 NativeMTPPendingTransaction(
                     proposalTokenCount: input.proposalTokens.count,
                     currentToken: input.currentToken,
-                    targetState: continuationState,
+                    targetState: NativeMTPPendingTargetState(continuationState),
                     proposalTokens: input.proposalTokens,
                     layers: layers,
                     stagedBinding: input.binding,
