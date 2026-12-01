@@ -556,7 +556,7 @@ final class PagedKVRuntimeMixedCacheTests: XCTestCase {
         let rowPaged = backend.rowPagedCachesForTest(requestID: "row-a")
         XCTAssertEqual(rowPaged.count, 1)
         try inklingLayout.installRowStateForTest(
-            caches: [MambaCache()] + rowPaged, requestID: "row-a", binding: binding)
+            caches: [MambaCache() as KVCache] + rowPaged.map { $0 as KVCache }, requestID: "row-a", binding: binding)
         let inklingSerial = try await inklingLayout.materializeSerialConversationCache(
             requestID: "row-a", binding: binding, tokenCount: 3, recurrentCheckpoints: [checkpoint])
         XCTAssertNil(inklingSerial)

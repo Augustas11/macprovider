@@ -130,9 +130,6 @@ final class PagedKVInkling2Tests: XCTestCase {
             cachedPromptTokens: 243, modelHasRecurrentLayers: hybrid))
     }
 
-    /// The corrected hybrid flag must not open the serial-format handback for
-    /// Inkling: the flat paged history (full-history sliding visits) is not the
-    /// serial per-visit `CacheList` ring layout, so it hands back nothing.
     func testAllowlistedIdentityIsAVerifiedPagedFamily() throws {
         let data = Data(Self.miniConfig.utf8)
         let capabilities = ModelRuntime.pagedKVModelCapabilities(
