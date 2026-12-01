@@ -253,7 +253,12 @@ func (b *billingRecorder) recordPoolModelRouteSnapshot(ctx context.Context, prov
 	if bounds == nil || !bounds.Contains(entry.Pricing) {
 		return nil, fmt.Errorf("pool model attempt requires configured pricing bounds")
 	}
-	promptHash, err := coordinatorPromptHash(providerBody)
+	rawPromptHash, err := coordinatorPromptHash(providerBody)
+	if err != nil {
+		return nil, err
+	}
+	accountScope := accountScopeForSettlement(b.accountID)
+	promptHash, err := store.KeyPromptHash(ctx, accountScope, rawPromptHash)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +270,7 @@ func (b *billingRecorder) recordPoolModelRouteSnapshot(ctx context.Context, prov
 		return nil, fmt.Errorf("pool model attempt requires a committed config snapshot")
 	}
 	snapshot := billing.RouteSnapshot{
-		AccountScope:             accountScopeForSettlement(b.accountID),
+		AccountScope:             accountScope,
 		RequestID:                b.requestID,
 		AttemptN:                 int64(attemptN),
 		ProviderID:               provider.ProviderID,

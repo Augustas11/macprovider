@@ -129,6 +129,7 @@ type settlementEvidence struct {
 	route                   RouteSnapshot
 	routeHash               string
 	attempt                 settlementAttemptEvidence
+	outputHashKey           []byte
 	deadlineMS              int64
 	computeIntegrityCapture *computeintegrity.Capture
 }
@@ -180,6 +181,7 @@ func (s *Store) IngestSettlementReceipt(ctx context.Context, input SettlementRec
 			TerminalState:            evidence.attempt.TerminalState,
 			TerminalStateTSUnixMS:    evidence.attempt.TerminalStateTSUnixMS,
 			OutputHash:               evidence.attempt.OutputHash,
+			OutputHashKey:            evidence.outputHashKey,
 			OutputPrefixStartByte:    evidence.attempt.OutputPrefixStartByte,
 			OutputPrefixEndByte:      evidence.attempt.OutputPrefixEndByte,
 			ExpectedUsage:            evidence.attempt.Usage,
@@ -240,6 +242,7 @@ func (s *Store) IngestPoolSettlementReceipt(ctx context.Context, input Settlemen
 			TerminalState:            evidence.attempt.TerminalState,
 			TerminalStateTSUnixMS:    evidence.attempt.TerminalStateTSUnixMS,
 			OutputHash:               evidence.attempt.OutputHash,
+			OutputHashKey:            evidence.outputHashKey,
 			OutputPrefixStartByte:    evidence.attempt.OutputPrefixStartByte,
 			OutputPrefixEndByte:      evidence.attempt.OutputPrefixEndByte,
 			ExpectedUsage:            evidence.attempt.Usage,
@@ -338,6 +341,7 @@ func (s *Store) RecordMissingSettlementReceipt(ctx context.Context, input Settle
 			TerminalState:            evidence.attempt.TerminalState,
 			TerminalStateTSUnixMS:    evidence.attempt.TerminalStateTSUnixMS,
 			OutputHash:               evidence.attempt.OutputHash,
+			OutputHashKey:            evidence.outputHashKey,
 			OutputPrefixStartByte:    evidence.attempt.OutputPrefixStartByte,
 			OutputPrefixEndByte:      evidence.attempt.OutputPrefixEndByte,
 			ExpectedUsage:            evidence.attempt.Usage,
@@ -1144,10 +1148,18 @@ func loadSettlementEvidenceConn(ctx context.Context, conn *sql.Conn, id Settleme
 	if err != nil {
 		return settlementEvidence{}, err
 	}
+	var outputHashKey []byte
+	if !RelayBlindSnapshot(route) {
+		outputHashKey, err = loadAccountContentHashKeyConn(ctx, conn, id.AccountScope)
+		if err != nil {
+			return settlementEvidence{}, err
+		}
+	}
 	return settlementEvidence{
 		route:                   route,
 		routeHash:               routeHash,
 		attempt:                 attempt,
+		outputHashKey:           outputHashKey,
 		deadlineMS:              attempt.TerminalStateTSUnixMS + route.PendingDeadlineSeconds*1000,
 		computeIntegrityCapture: computeIntegrityCapture,
 	}, nil

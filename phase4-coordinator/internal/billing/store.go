@@ -470,6 +470,12 @@ BEGIN
     SELECT RAISE(ABORT, 'settlement compute integrity capture is immutable');
 END;
 
+CREATE TABLE IF NOT EXISTS account_content_hash_keys (
+    account_scope TEXT PRIMARY KEY,
+    key_bytes BLOB NOT NULL CHECK(length(key_bytes) = 32),
+    created_at_utc TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS settlement_attempt_outputs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_scope TEXT NOT NULL,

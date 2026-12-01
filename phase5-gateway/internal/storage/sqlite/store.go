@@ -2,6 +2,9 @@ package sqlite
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
@@ -197,6 +200,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, walletSessionDDL); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, accountContentHashKeysDDL); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, relayBlindReplayDDL); err != nil {
@@ -3004,7 +3010,7 @@ func (s *Store) AdmitWalletSessionInference(ctx context.Context, req storage.Wal
 	if req.RequestedTokens > session.PerRequestTokenCap {
 		return storage.WalletSessionAdmissionDecision{}, storage.ErrWalletSessionPerRequestCap
 	}
-	if existing, matched, err := walletReplayMaterialMatchTx(ctx, tx, req.Replay); err != nil {
+	if existing, matched, err := walletReplayMaterialMatchTx(ctx, tx, req.Replay, now); err != nil {
 		return storage.WalletSessionAdmissionDecision{}, err
 	} else if existing {
 		if matched {
@@ -3111,7 +3117,7 @@ func (s *Store) AdmitWalletSessionMetadata(ctx context.Context, req storage.Wall
 	if _, _, err := activeWalletSessionTx(ctx, tx, req.AccountID, req.SessionID, now); err != nil {
 		return err
 	}
-	if existing, matched, err := walletReplayMaterialMatchTx(ctx, tx, req.Replay); err != nil {
+	if existing, matched, err := walletReplayMaterialMatchTx(ctx, tx, req.Replay, now); err != nil {
 		return err
 	} else if existing {
 		if matched {
@@ -4943,8 +4949,55 @@ func walletSessionAllowsModel(allowlistJSON, modelID string) bool {
 	return false
 }
 
+const (
+	walletReplayBodyHashDomain = "macprovider/content-hash/wallet-replay-body/v1"
+	accountContentHashKeyLen   = 32
+)
+
+func getOrCreateAccountContentHashKeyTx(ctx context.Context, tx *immediateTx, accountID string, now time.Time) ([]byte, error) {
+	var key []byte
+	err := tx.QueryRowContext(ctx, `SELECT key_bytes FROM account_content_hash_keys WHERE account_id = ?`, accountID).Scan(&key)
+	if err == nil && len(key) == accountContentHashKeyLen {
+		return key, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	newKey := make([]byte, accountContentHashKeyLen)
+	if _, err := rand.Read(newKey); err != nil {
+		return nil, fmt.Errorf("generate account content hash key: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO account_content_hash_keys(account_id, key_bytes, created_at)
+		VALUES(?, ?, ?)`, accountID, newKey, encodeTime(now.UTC())); err != nil {
+		return nil, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT key_bytes FROM account_content_hash_keys WHERE account_id = ?`, accountID).Scan(&key); err != nil {
+		return nil, err
+	}
+	if len(key) != accountContentHashKeyLen {
+		return nil, fmt.Errorf("invalid account content hash key length %d", len(key))
+	}
+	return key, nil
+}
+
+func keyWalletReplayBodyHashTx(ctx context.Context, tx *immediateTx, accountID string, rawBodyHash []byte, now time.Time) ([]byte, error) {
+	if len(rawBodyHash) == 0 {
+		return []byte{}, nil
+	}
+	key, err := getOrCreateAccountContentHashKeyTx(ctx, tx, accountID, now)
+	if err != nil {
+		return nil, err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(walletReplayBodyHashDomain))
+	mac.Write([]byte{0})
+	mac.Write(rawBodyHash)
+	return mac.Sum(nil), nil
+}
+
 func insertWalletReplayTx(ctx context.Context, tx *immediateTx, replay storage.WalletSessionReplayMaterial, state string, now time.Time) error {
-	if existing, matched, err := walletReplayMaterialMatchTx(ctx, tx, replay); err != nil {
+	if existing, matched, err := walletReplayMaterialMatchTx(ctx, tx, replay, now); err != nil {
 		return err
 	} else if existing {
 		if matched {
@@ -4952,13 +5005,19 @@ func insertWalletReplayTx(ctx context.Context, tx *immediateTx, replay storage.W
 		}
 		return storage.ErrWalletSessionReplayMismatch
 	}
-	_, err := tx.ExecContext(ctx, `
+	// SPEC-040 v0.1.11 / SPEC-049-R011: never persist unsalted SHA-256 of
+	// request bodies in durable replay rows; store per-account keyed HMAC.
+	storedBodyHash, err := keyWalletReplayBodyHashTx(ctx, tx, replay.AccountID, replay.RawBodyHash, now)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO wallet_session_replays(
 			session_id, account_id, request_id, method, canonical_route, semantic_headers_hash, raw_body_hash,
 			body_bytes, metadata_client_ip, state, created_at, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		replay.SessionID, replay.AccountID, replay.RequestID, replay.Method, replay.CanonicalRoute, replay.SemanticHeadersHash,
-		replay.RawBodyHash, replay.BodyBytes, replay.MetadataClientIP, state, encodeTime(now.UTC()), encodeTime(now.UTC()))
+		storedBodyHash, replay.BodyBytes, replay.MetadataClientIP, state, encodeTime(now.UTC()), encodeTime(now.UTC()))
 	if isUniqueConstraintError(err) {
 		return storage.ErrWalletSessionReplayDuplicate
 	}
@@ -4993,7 +5052,7 @@ func walletMetadataReplayRateLimitedTx(ctx context.Context, tx *immediateTx, acc
 	return false, nil
 }
 
-func walletReplayMaterialMatchTx(ctx context.Context, tx *immediateTx, replay storage.WalletSessionReplayMaterial) (bool, bool, error) {
+func walletReplayMaterialMatchTx(ctx context.Context, tx *immediateTx, replay storage.WalletSessionReplayMaterial, now time.Time) (bool, bool, error) {
 	var method, route, metadataClientIP string
 	var semanticHash, rawBodyHash []byte
 	var bodyBytes int64
@@ -5008,9 +5067,13 @@ func walletReplayMaterialMatchTx(ctx context.Context, tx *immediateTx, replay st
 	if err != nil {
 		return false, false, err
 	}
+	expectedBodyHash, err := keyWalletReplayBodyHashTx(ctx, tx, replay.AccountID, replay.RawBodyHash, now)
+	if err != nil {
+		return false, false, err
+	}
 	matched := method == replay.Method && route == replay.CanonicalRoute &&
 		bytesEqual(semanticHash, replay.SemanticHeadersHash) &&
-		bytesEqual(rawBodyHash, replay.RawBodyHash) &&
+		bytesEqual(rawBodyHash, expectedBodyHash) &&
 		bodyBytes == replay.BodyBytes && metadataClientIP == replay.MetadataClientIP
 	return true, matched, nil
 }

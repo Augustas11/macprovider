@@ -499,7 +499,7 @@ type preparedSettlementAttemptOutput struct {
 	payloadHash     string
 }
 
-func prepareSettlementAttemptOutput(attempt SettlementAttemptOutput) (preparedSettlementAttemptOutput, error) {
+func prepareSettlementAttemptOutput(attempt SettlementAttemptOutput, accountHashKey []byte) (preparedSettlementAttemptOutput, error) {
 	if err := attempt.Validate(); err != nil {
 		return preparedSettlementAttemptOutput{}, err
 	}
@@ -511,6 +511,12 @@ func prepareSettlementAttemptOutput(attempt SettlementAttemptOutput) (preparedSe
 		outputHash, canonical, err = attempt.Output.Digest()
 		if err != nil {
 			return preparedSettlementAttemptOutput{}, err
+		}
+		// SPEC-015 v0.4.20 / SPEC-022 v0.4.17 / SPEC-049-R011: replace unsalted
+		// plaintext output_hash with a per-account keyed HMAC-SHA256 before
+		// durable storage. Relay-blind attempts already carry ciphertext hashes.
+		if attempt.Output.RelayBlindResponseSHA256 == "" && len(accountHashKey) > 0 {
+			outputHash = KeyedContentHashHex(accountHashKey, ContentHashDomainOutput, outputHash)
 		}
 		outputCanonical = sql.NullString{String: string(canonical), Valid: canonical != nil}
 	}
@@ -548,22 +554,38 @@ func prepareSettlementAttemptOutput(attempt SettlementAttemptOutput) (preparedSe
 }
 
 func (s *Store) InsertSettlementAttemptOutput(ctx context.Context, attempt SettlementAttemptOutput) (string, error) {
-	prepared, err := prepareSettlementAttemptOutput(attempt)
-	if err != nil {
+	if err := attempt.Validate(); err != nil {
 		return "", err
 	}
+	var persistedHash string
 	// BEGIN IMMEDIATE (the money-path pattern): the overlap read and the
 	// insert share one write lock taken up front, so a writer on another
 	// handle to this file (routeSnapshotDB) waits in busy_timeout instead of
 	// failing the deferred read-to-write upgrade with SQLITE_BUSY_SNAPSHOT.
-	err = sqliteutil.TransactObserved(ctx, s.db, "settlement_attempt_output", s.sqliteMetric, func(ctx context.Context, conn *sql.Conn) error {
-		_, err := insertSettlementAttemptOutputConn(ctx, conn, prepared, false, s.nowUTC())
-		return err
+	err := sqliteutil.TransactObserved(ctx, s.db, "settlement_attempt_output", s.sqliteMetric, func(ctx context.Context, conn *sql.Conn) error {
+		now := s.nowUTC()
+		var accountKey []byte
+		if attempt.OutputAvailable && attempt.Output.RelayBlindResponseSHA256 == "" {
+			var err error
+			accountKey, err = getOrCreateAccountContentHashKeyConn(ctx, conn, attempt.AccountScope, now)
+			if err != nil {
+				return err
+			}
+		}
+		prepared, err := prepareSettlementAttemptOutput(attempt, accountKey)
+		if err != nil {
+			return err
+		}
+		if _, err := insertSettlementAttemptOutputConn(ctx, conn, prepared, false, now); err != nil {
+			return err
+		}
+		persistedHash = prepared.outputHash
+		return nil
 	})
 	if err != nil {
 		return "", err
 	}
-	return prepared.outputHash, nil
+	return persistedHash, nil
 }
 
 func insertSettlementAttemptOutputConn(ctx context.Context, conn *sql.Conn, prepared preparedSettlementAttemptOutput, persistOutputCanonical bool, now time.Time) (bool, error) {
@@ -722,11 +744,20 @@ func (s *Store) JournalSettlementAttemptOutputConn(ctx context.Context, conn *sq
 	if conn == nil {
 		return fmt.Errorf("settlement attempt output journal connection is required")
 	}
-	prepared, err := prepareSettlementAttemptOutput(attempt)
+	nowTime := s.nowUTC()
+	var accountKey []byte
+	if attempt.OutputAvailable && attempt.Output.RelayBlindResponseSHA256 == "" {
+		var err error
+		accountKey, err = getOrCreateAccountContentHashKeyConn(ctx, conn, attempt.AccountScope, nowTime)
+		if err != nil {
+			return err
+		}
+	}
+	prepared, err := prepareSettlementAttemptOutput(attempt, accountKey)
 	if err != nil {
 		return err
 	}
-	now := s.nowUTC().Format(time.RFC3339Nano)
+	now := nowTime.Format(time.RFC3339Nano)
 	res, err := conn.ExecContext(ctx, `
 	INSERT INTO settlement_attempt_output_journal (
     account_scope, request_id, attempt_n, provider_id, terminal_state, terminal_state_ts_unix_ms,

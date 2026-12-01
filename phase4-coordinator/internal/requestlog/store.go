@@ -2,12 +2,17 @@ package requestlog
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
@@ -264,6 +269,12 @@ CREATE INDEX IF NOT EXISTS idx_request_log_request_id_id
 -- composite index on (account_id, external_request_id) is also built
 -- by MigrateIndexes.
 
+CREATE TABLE IF NOT EXISTS account_idempotency_hash_keys (
+    account_id     TEXT PRIMARY KEY,
+    key_bytes      BLOB NOT NULL CHECK(length(key_bytes) = 32),
+    created_at_utc TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS request_idempotency_keys (
     account_id      TEXT NOT NULL DEFAULT '',
     idempotency_key TEXT NOT NULL,
@@ -310,6 +321,47 @@ func (s *Store) InsertForAccount(ctx context.Context, account AuthenticatedAccou
 	return s.Insert(ctx, row)
 }
 
+const (
+	idempotencyBodyHashDomain = "macprovider/content-hash/idempotency-body/v1"
+	idempotencyBodyHashPrefix = "hmacv1:"
+	idempotencyHashKeyLen     = 32
+)
+
+func getOrCreateIdempotencyHashKeyTx(ctx context.Context, tx *sql.Tx, accountID string, now time.Time) ([]byte, error) {
+	var key []byte
+	err := tx.QueryRowContext(ctx, `SELECT key_bytes FROM account_idempotency_hash_keys WHERE account_id = ?`, accountID).Scan(&key)
+	if err == nil && len(key) == idempotencyHashKeyLen {
+		return key, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	newKey := make([]byte, idempotencyHashKeyLen)
+	if _, err := rand.Read(newKey); err != nil {
+		return nil, fmt.Errorf("generate idempotency hash key: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT OR IGNORE INTO account_idempotency_hash_keys (account_id, key_bytes, created_at_utc)
+VALUES (?, ?, ?)`, accountID, newKey, now.UTC().Format(time.RFC3339Nano)); err != nil {
+		return nil, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT key_bytes FROM account_idempotency_hash_keys WHERE account_id = ?`, accountID).Scan(&key); err != nil {
+		return nil, err
+	}
+	if len(key) != idempotencyHashKeyLen {
+		return nil, fmt.Errorf("invalid idempotency hash key length %d", len(key))
+	}
+	return key, nil
+}
+
+func keyedIdempotencyBodyHashHex(key []byte, rawBodyHash string) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(idempotencyBodyHashDomain))
+	mac.Write([]byte{0})
+	mac.Write([]byte(rawBodyHash))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 func (s *Store) ReserveIdempotencyKey(ctx context.Context, accountID, key, bodySHA256, requestID string, now time.Time) (string, bool, error) {
 	if s == nil || s.db == nil {
 		return "", false, fmt.Errorf("store is closed")
@@ -324,11 +376,31 @@ func (s *Store) ReserveIdempotencyKey(ctx context.Context, accountID, key, bodyS
 			_ = tx.Rollback()
 		}
 	}()
+	// SPEC-022 v0.4.17 / SPEC-049-R011: never persist unsalted SHA-256 of
+	// request bodies. Key the digest with a per-account secret before storage.
+	storedBodyHash := bodySHA256
+	if storedBodyHash != "" {
+		acctKey, err := getOrCreateIdempotencyHashKeyTx(ctx, tx, accountID, now)
+		if err != nil {
+			return "", false, err
+		}
+		storedBodyHash = idempotencyBodyHashPrefix + keyedIdempotencyBodyHashHex(acctKey, bodySHA256)
+	}
 	var existingHash, existingRequestID string
 	err = tx.QueryRowContext(ctx, `SELECT body_sha256, request_id FROM request_idempotency_keys WHERE account_id = ? AND idempotency_key = ?`, accountID, key).Scan(&existingHash, &existingRequestID)
 	if err == nil {
-		if existingHash != bodySHA256 {
-			return "", false, ErrIdempotencyConflict
+		if strings.HasPrefix(existingHash, idempotencyBodyHashPrefix) || storedBodyHash == "" {
+			if existingHash != storedBodyHash {
+				return "", false, ErrIdempotencyConflict
+			}
+		} else {
+			// Legacy pre-migration row with unsalted hash: verify once and upgrade in place.
+			if existingHash != bodySHA256 {
+				return "", false, ErrIdempotencyConflict
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE request_idempotency_keys SET body_sha256 = ? WHERE account_id = ? AND idempotency_key = ?`, storedBodyHash, accountID, key); err != nil {
+				return "", false, err
+			}
 		}
 		if err := tx.Commit(); err != nil {
 			return "", false, err
@@ -342,7 +414,7 @@ func (s *Store) ReserveIdempotencyKey(ctx context.Context, accountID, key, bodyS
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO request_idempotency_keys (account_id, idempotency_key, body_sha256, request_id, created_at_utc)
 VALUES (?, ?, ?, ?, ?)`,
-		accountID, key, bodySHA256, requestID, now.UTC().Format(time.RFC3339Nano),
+		accountID, key, storedBodyHash, requestID, now.UTC().Format(time.RFC3339Nano),
 	); err != nil {
 		return "", false, err
 	}

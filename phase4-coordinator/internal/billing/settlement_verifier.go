@@ -63,6 +63,7 @@ type SettlementVerifyInput struct {
 	TerminalState              string
 	TerminalStateTSUnixMS      int64
 	OutputHash                 string
+	OutputHashKey              []byte
 	OutputPrefixStartByte      int64
 	OutputPrefixEndByte        int64
 	ExpectedUsage              SettlementUsage
@@ -172,7 +173,7 @@ func verifySettlementReceiptSPEC022(input SettlementVerifyInput) SettlementVerif
 	if parseResult.Reason != "" {
 		return parseResult
 	}
-	facts := settlementFacts(tuple, raw)
+	facts := settlementFacts(tuple, raw, input.OutputHashKey)
 	if !bytes.Equal(raw, tuple.CanonicalBytes) {
 		return settlementInvalidWithFacts("non_canonical_tuple", tuple.ReceiptVersion, facts, checks)
 	}
@@ -290,7 +291,11 @@ func tupleMatchesSettlementContext(tuple settlementTupleV04, input SettlementVer
 		return "prompt_hash_mismatch"
 	}
 	checks.PromptHashMatched = true
-	if tuple.OutputHash != input.OutputHash {
+	expectedTupleOutputHash := tuple.OutputHash
+	if len(input.OutputHashKey) > 0 {
+		expectedTupleOutputHash = KeyedContentHashHex(input.OutputHashKey, ContentHashDomainOutput, tuple.OutputHash)
+	}
+	if expectedTupleOutputHash != input.OutputHash {
 		return "output_hash_mismatch"
 	}
 	if tuple.OutputPrefixStartByte != input.OutputPrefixStartByte || tuple.OutputPrefixEndByte != input.OutputPrefixEndByte {
@@ -556,7 +561,7 @@ func sameSettlementStringSet(got, want []string) bool {
 	return true
 }
 
-func settlementFacts(tuple settlementTupleV04, _ []byte) *SettlementReceiptFacts {
+func settlementFacts(tuple settlementTupleV04, _ []byte, outputHashKey []byte) *SettlementReceiptFacts {
 	sum := sha256.Sum256(tuple.CanonicalBytes)
 	usageDigest, _, _ := CanonicalSHA256Hex(map[string]any{
 		"billable_input_tokens":  tuple.Usage.BillableInputTokens,
@@ -565,6 +570,10 @@ func settlementFacts(tuple settlementTupleV04, _ []byte) *SettlementReceiptFacts
 		"observed_input_tokens":  tuple.Usage.ObservedInputTokens,
 		"observed_output_tokens": tuple.Usage.ObservedOutputTokens,
 	})
+	persistedOutputHash := tuple.OutputHash
+	if len(outputHashKey) > 0 {
+		persistedOutputHash = KeyedContentHashHex(outputHashKey, ContentHashDomainOutput, tuple.OutputHash)
+	}
 	return &SettlementReceiptFacts{
 		AccountScope:               tuple.AccountScope,
 		RequestID:                  tuple.RequestID,
@@ -578,7 +587,7 @@ func settlementFacts(tuple settlementTupleV04, _ []byte) *SettlementReceiptFacts
 		CatalogID:                  tuple.CatalogID,
 		CatalogBodyDigest:          tuple.CatalogBodyDigest,
 		PromptHash:                 tuple.PromptHash,
-		OutputHash:                 tuple.OutputHash,
+		OutputHash:                 persistedOutputHash,
 		OutputPrefixStartByte:      tuple.OutputPrefixStartByte,
 		OutputPrefixEndByte:        tuple.OutputPrefixEndByte,
 		RouteSnapshotDigest:        tuple.RouteSnapshotDigest,
