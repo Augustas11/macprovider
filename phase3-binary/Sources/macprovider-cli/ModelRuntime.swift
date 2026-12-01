@@ -14575,7 +14575,7 @@ maxTokens: 1,
             for prompt in prompts {
                 try Task.checkCancellation()
                 let start = Date()
-                let result: BlockingGenerateResult = try await container.perform { context in
+                let result: ContinuousBatchingSelfCheckSerialDecode = try await container.perform { context in
                     let lmInput = LMInput(text: LMInput.Text(tokens: MLXArray(prompt.map(Int32.init))))
                     var parameters = try Self.makeServeGenerateParameters(
                         model: context.model,
@@ -14597,22 +14597,32 @@ maxTokens: 1,
                     return try await blockingInferenceExecutor.run { [parameters] cancellation in
                         gpuTurn.begin(.prefillChunk(tokens: min(prefillStepSize, prompt.count)))
                         defer { gpuTurn.end() }
-                        // Yield to a buyer at once: the driver cancels this
-                        // task when a request arrives.
-                        return BlockingGenerateResult(try generate(input: lmInput, parameters: parameters, context: context) { (_: [Int]) in
+                        // #2548 M1: the iterator `generate` builds, run to its
+                        // max-token bound without the model stop set, so the
+                        // serial side decodes the same tokens as a batched
+                        // row (which carries no stop set). Yield to a buyer
+                        // at once: the driver cancels this task when a
+                        // request arrives.
+                        var iterator = try TokenIterator(input: lmInput, model: context.model, parameters: parameters)
+                        let run = ContinuousBatchingSelfCheck.drainSerialDecode(&iterator, shouldContinue: {
                             gpuTurn.end()
-                            let disposition = cancellation.isCancelled ? GenerateDisposition.stop : GenerateDisposition.more
-                            if disposition == .more { gpuTurn.begin(.decodeStep(rows: 1)) }
-                            return disposition
+                            let more = !cancellation.isCancelled
+                            if more { gpuTurn.begin(.decodeStep(rows: 1)) }
+                            return more
                         })
+                        MLX.Stream.defaultStream.synchronize()
+                        return run
                     }
                 }
                 try Task.checkCancellation()
                 seconds += Date().timeIntervalSince(start)
-                tokens += result.generationTokenCount
-                if result.generationTokenCount > 1, result.generateTime > 0 {
-                    decodeTokens += result.generationTokenCount - 1
-                    decodeSeconds += result.generateTime
+                tokens += result.count
+                if result.count > 1, let firstTokenAt = result.firstTokenAt {
+                    let elapsed = result.endedAt.timeIntervalSince(firstTokenAt)
+                    if elapsed > 0 {
+                        decodeTokens += result.count - 1
+                        decodeSeconds += elapsed
+                    }
                 }
             }
             return ContinuousBatchingSelfCheckSerialRate(

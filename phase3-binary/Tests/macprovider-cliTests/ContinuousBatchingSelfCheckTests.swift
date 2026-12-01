@@ -1159,9 +1159,78 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
             "let aggregate = ContinuousBatchingSelfCheck.cohortDecodeTPS( tokens: batch.cohortDecodeTokens, seconds: batch.cohortDecodeSeconds )"
         ))
         XCTAssertTrue(normalizedSource.contains("let tokens = ContinuousBatchingSelfCheck.throughputOutputTokens"))
-        XCTAssertTrue(normalizedSource.contains("if record.aloneOutputs.contains(where: { $0.count != tokens }) { record.aloneOutputs = [] }"))
+        XCTAssertTrue(normalizedSource.contains(
+            "record.aloneOutputs = ContinuousBatchingSelfCheck.reusableAloneOutputs( record.aloneOutputs, storedTokens: record.aloneOutputTokens, tokens: tokens )"
+        ))
+        XCTAssertTrue(normalizedSource.contains(
+            "if !ContinuousBatchingSelfCheck.cohortRanFullThroughputWindow(batch.cohortDecodeTokens) {"
+        ))
         XCTAssertFalse(source.contains("target.decodeOnlyGain"))
         XCTAssertFalse(source.contains("serialRate.endToEndTPS :"))
+        // The serial baseline runs its iterator to the max-token bound, not
+        // through `generate`, which stops on the model stop set.
+        let runtime = try String(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("Sources/macprovider-cli/ModelRuntime.swift"),
+            encoding: .utf8
+        )
+        let serialStart = try XCTUnwrap(runtime.range(of: "func continuousBatchingSelfCheckSerialTPS("))
+        let serialEnd = try XCTUnwrap(runtime.range(of: "func measureStartupThroughput(", range: serialStart.upperBound..<runtime.endIndex))
+        let serialBody = String(runtime[serialStart.upperBound..<serialEnd.lowerBound])
+        XCTAssertTrue(serialBody.contains("ContinuousBatchingSelfCheck.drainSerialDecode(&iterator"))
+        XCTAssertFalse(serialBody.contains("generate(input:"))
+    }
+
+    /// #2548 M1: the serial baseline decodes exactly `throughputDecodeTokens`
+    /// after its first token per prompt, past any stop token, as a batched
+    /// throughput row does; a buyer request still ends it at once.
+    func testSerialBaselineDecodesTheWholeThroughputWindowPastStopTokens() {
+        let eos = 2
+        var tokens = (0..<ContinuousBatchingSelfCheck.throughputOutputTokens)
+            .map { $0 % 30 == 29 ? eos : 100 + $0 }.makeIterator()
+        var ticks = 0.0
+        let run = ContinuousBatchingSelfCheck.drainSerialDecode(&tokens, clock: {
+            ticks += 1
+            return Date(timeIntervalSince1970: ticks)
+        }, shouldContinue: { true })
+        XCTAssertEqual(run.count, ContinuousBatchingSelfCheck.throughputOutputTokens)
+        XCTAssertEqual(run.count - 1, ContinuousBatchingSelfCheck.throughputDecodeTokens)
+        XCTAssertEqual(run.firstTokenAt, Date(timeIntervalSince1970: 1))
+        XCTAssertEqual(run.endedAt, Date(timeIntervalSince1970: 2))
+
+        var yielded = Array(repeating: eos, count: 300).makeIterator()
+        var calls = 0
+        let stopped = ContinuousBatchingSelfCheck.drainSerialDecode(&yielded, shouldContinue: {
+            calls += 1
+            return calls < 3
+        })
+        XCTAssertEqual(stopped.count, 3)
+    }
+
+    /// #2548: a throughput pass counts only when every row decoded the whole
+    /// window beside the full cohort.
+    func testThroughputPassNeedsEveryRowToDecodeTheWholeWindow() {
+        let window = ContinuousBatchingSelfCheck.throughputDecodeTokens
+        XCTAssertTrue(ContinuousBatchingSelfCheck.cohortRanFullThroughputWindow([window, window, window]))
+        XCTAssertFalse(ContinuousBatchingSelfCheck.cohortRanFullThroughputWindow([window, 20, window]))
+        XCTAssertFalse(ContinuousBatchingSelfCheck.cohortRanFullThroughputWindow([0, 0]))
+        XCTAssertFalse(ContinuousBatchingSelfCheck.cohortRanFullThroughputWindow([]))
+    }
+
+    /// #2548: stored lone outputs are discarded only when the length they
+    /// were requested at differs, not because a row ended early.
+    func testStoredLoneOutputsAreKeptWhenARowEndedEarlyAtTheSameLength() {
+        let tokens = ContinuousBatchingSelfCheck.throughputOutputTokens
+        let early = [Array(repeating: 1, count: tokens), Array(repeating: 2, count: 30)]
+        XCTAssertEqual(
+            ContinuousBatchingSelfCheck.reusableAloneOutputs(early, storedTokens: tokens, tokens: tokens), early)
+        XCTAssertEqual(
+            ContinuousBatchingSelfCheck.reusableAloneOutputs(early, storedTokens: 48, tokens: tokens), [])
+        // Records written before the stored length keep the earlier rule.
+        XCTAssertEqual(ContinuousBatchingSelfCheck.reusableAloneOutputs(early, storedTokens: nil, tokens: tokens), [])
+        let full = [Array(repeating: 1, count: tokens)]
+        XCTAssertEqual(ContinuousBatchingSelfCheck.reusableAloneOutputs(full, storedTokens: nil, tokens: tokens), full)
     }
 
     /// Changing the probe changes what a stored result means: the key moves,

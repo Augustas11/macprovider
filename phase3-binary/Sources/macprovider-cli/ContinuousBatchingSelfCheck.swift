@@ -141,6 +141,13 @@ struct ContinuousBatchingSelfCheckBatchRun: Sendable, Equatable, Codable {
 /// The stock serial baseline over the self-check prompts: decode-only
 /// tokens/s (the gain denominator for every family since cb-probe-v4) and
 /// end-to-end tokens/s (logged only).
+/// One serial baseline run (`ContinuousBatchingSelfCheck.drainSerialDecode`).
+struct ContinuousBatchingSelfCheckSerialDecode: Sendable, Equatable {
+    let count: Int
+    let firstTokenAt: Date?
+    let endedAt: Date
+}
+
 struct ContinuousBatchingSelfCheckSerialRate: Sendable, Equatable, Codable {
     let decodeTPS: Double
     let endToEndTPS: Double
@@ -307,6 +314,44 @@ enum ContinuousBatchingSelfCheck {
         let span = seconds.filter(\.isFinite).max() ?? 0
         guard total > 0, span > 0 else { return 0 }
         return Double(total) / span
+    }
+
+    /// #2548 M1: the serial baseline's token loop. It runs `tokens` to its
+    /// own end (the iterator's max-token bound) and never stops on a model
+    /// stop token, as the batched throughput rows (which carry no stop set)
+    /// do, so both sides time the same `throughputDecodeTokens` decode
+    /// tokens per prompt. `shouldContinue` runs after each token; false ends
+    /// the loop (a buyer request yields the GPU). Returns the token count and
+    /// the clock at the first token and at the end.
+    static func drainSerialDecode<Tokens: IteratorProtocol>(
+        _ tokens: inout Tokens,
+        clock: () -> Date = { Date() },
+        shouldContinue: () -> Bool
+    ) -> ContinuousBatchingSelfCheckSerialDecode where Tokens.Element == Int {
+        var count = 0
+        var firstTokenAt: Date?
+        while tokens.next() != nil {
+            count += 1
+            if firstTokenAt == nil { firstTokenAt = clock() }
+            if !shouldContinue() { break }
+        }
+        return ContinuousBatchingSelfCheckSerialDecode(count: count, firstTokenAt: firstTokenAt, endedAt: clock())
+    }
+
+    /// #2548: a throughput pass counts only when every row decoded the
+    /// whole `throughputDecodeTokens` window beside the full cohort.
+    static func cohortRanFullThroughputWindow(_ cohortDecodeTokens: [Int]) -> Bool {
+        guard let shortest = cohortDecodeTokens.min() else { return false }
+        return shortest >= throughputDecodeTokens
+    }
+
+    /// #2548: stored lone throughput outputs are reused when they were
+    /// requested at `tokens`, whatever length each row reached. Records
+    /// without the stored length keep the earlier rule (every row exactly
+    /// `tokens` long).
+    static func reusableAloneOutputs(_ outputs: [[Int]], storedTokens: Int?, tokens: Int) -> [[Int]] {
+        if let storedTokens { return storedTokens == tokens ? outputs : [] }
+        return outputs.allSatisfy { $0.count == tokens } ? outputs : []
     }
 
     static func requiredCohortDecodeTokens(decodeWindow: Int) -> Int {
@@ -1292,6 +1337,11 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
         var sameOrderPromptSHA256s: [String]?
         var probeSameOrderOutputs: [[Int]]?
         var probeSameOrderPromptSHA256s: [String]?
+        /// #2548: the completion length `aloneOutputs` were requested at. A
+        /// lone row may end early, so its token count is not that length;
+        /// the stored outputs are discarded only when this differs. Nil in
+        /// records written before the field.
+        var aloneOutputTokens: Int?
 
         /// The crash bound the ladder applies at `now`
         /// (`ContinuousBatchingSelfCheck.crashLadderBound`).
@@ -1339,6 +1389,7 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
             case sameOrderPromptSHA256s = "same_order_prompt_sha256s"
             case probeSameOrderOutputs = "probe_same_order_outputs"
             case probeSameOrderPromptSHA256s = "probe_same_order_prompt_sha256s"
+            case aloneOutputTokens = "alone_output_tokens"
         }
     }
 
@@ -1995,7 +2046,10 @@ actor ContinuousBatchingSelfCheckDriver {
                     log("event=cb_self_check action=probe_shape_unmet slots=\(slots) cohort_decode_tokens=\(cohortTokens) required=\(requiredCohortTokens)")
                     throw StepError.probeShapeUnmet(slots: slots)
                 }
-                if record.aloneOutputs.contains(where: { $0.count != tokens }) { record.aloneOutputs = [] }
+                record.aloneOutputs = ContinuousBatchingSelfCheck.reusableAloneOutputs(
+                    record.aloneOutputs, storedTokens: record.aloneOutputTokens, tokens: tokens
+                )
+                record.aloneOutputTokens = tokens
                 while conformant, record.aloneOutputs.count < slots {
                     let index = record.aloneOutputs.count
                     let row = try await yieldingToRequests {
@@ -2060,6 +2114,13 @@ actor ContinuousBatchingSelfCheckDriver {
                                 )
                             }
                         } catch where sameOrder && (error as? ContinuousBatchSchedulerError) == .queueWaitTimedOut {
+                            throw StepError.probeShapeUnmet(slots: slots)
+                        }
+                        if !ContinuousBatchingSelfCheck.cohortRanFullThroughputWindow(batch.cohortDecodeTokens) {
+                            // #2548: every row must decode the whole timed
+                            // window beside the full cohort; a short window
+                            // is not stored and gives no result either way.
+                            log("event=cb_self_check action=probe_shape_unmet slots=\(slots) reason=pass_short_window pass=\(pass) cohort_decode_tokens=\(batch.cohortDecodeTokens.map(String.init).joined(separator: ",")) required=\(ContinuousBatchingSelfCheck.throughputDecodeTokens)")
                             throw StepError.probeShapeUnmet(slots: slots)
                         }
                         if !sameOrder || ContinuousBatchingSelfCheck.cohortRowsRanInOneOrder(

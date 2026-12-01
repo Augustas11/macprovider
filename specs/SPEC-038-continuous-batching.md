@@ -13,7 +13,9 @@ after the first token, the batch as a cohort, prefill not charged to the
 batch. The 48-token end-to-end probe read 1.27-1.32x where `msb-throughput`
 measured 1.52-1.91x (Llama-3.1-8B, M5 32 GB) and kept gpt-oss-20b serial at
 1.06-1.08x against 1.18-1.33x. The exactness probe and the 1.2x bar are
-unchanged. Every key moves to probe version `cb-probe-v4` (v2 and v3
+unchanged. Both sides decode exactly 256 tokens per row past any stop
+token, and a pass with a shorter cohort window gives no result. Every key
+moves to probe version `cb-probe-v4` (v2 and v3
 retire), so stored results re-measure and a prior grant carries the Mac
 through. (2) A width's first crash is retried once after 1 h; only a repeat
 crash bans it on the key. FR-CB11: the 5-row cap on Apple M1/M2 GPUs other
@@ -2692,12 +2694,19 @@ exact signed-tuple check.
    for isolation but not picked). (v0.3.74) For every family both rates are
    decode rates, measured as `msb-throughput` measures them: each throughput
    row completes 257 tokens (one prefill token, then a 256-token decode
-   window). The serial rate is each prompt's tokens after its first over the
+   window). Neither side stops on a model stop token: the serial run drives
+   its token iterator to the 257-token bound and the batched rows carry no
+   stop set, so both time the same 256 decode tokens per prompt. The serial
+   rate is each prompt's tokens after its first over the
    time from that first token to its last, summed over the prompts. The
    batch runs as a cohort, held until every row has prefilled, and its rate
    is the cohort's decode tokens over the common wall-clock span in which
-   every row decoded together, so prefill is not charged to the batch. Lone
-   and same-order references use the same completion length. It grants the rung with the highest gain, preferring the lowest k
+   every row decoded together, so prefill is not charged to the batch. A
+   pass in which any row decoded fewer than 256 tokens beside the full
+   cohort is not stored and ends the width as `probe_shape_unmet`. Lone
+   and same-order references use the same completion length; stored lone
+   outputs record the length they were requested at and are re-run only
+   when it differs. It grants the rung with the highest gain, preferring the lowest k
    within 3% of it (a noise band only: widths reaching selection are already
    memory-bounded by the auto-served-slots cap and verified exact), only when that gain is at least 1.2x; otherwise a fresh
    Mac serves serially. (v0.3.69) A fresh Mac's `no_net_gain` result schedules
