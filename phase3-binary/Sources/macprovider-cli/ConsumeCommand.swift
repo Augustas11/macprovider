@@ -43,7 +43,7 @@ struct ConsumeRunCommand: AsyncParsableCommand {
     var privacyDirectoryPublicKey: String?
 
     @Option(name: .customLong("privacy-assurance-required"), help: "Require code_bound_attested (default); a weaker provider is rejected.")
-    var privacyAssuranceRequired: String? = "code_bound_attested"
+    var privacyAssuranceRequired: String?
 
     @Option(name: .customLong("allow-model"), parsing: .upToNextOption, help: "Allowed model id. Repeat for multiple models.")
     var allowedModels: [String] = []

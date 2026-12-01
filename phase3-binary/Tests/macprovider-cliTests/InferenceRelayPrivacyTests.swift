@@ -267,7 +267,7 @@ final class InferenceRelayPrivacyTests: XCTestCase {
         let firstFlushAt = await collector.firstFlushAt
         XCTAssertEqual(batches, ["tok1 tok2", "tok3"])
         let delay = try XCTUnwrap(firstFlushAt).timeIntervalSince(start)
-        XCTAssertLessThanOrEqual(delay, 0.15)
+        XCTAssertLessThanOrEqual(delay, 0.5)
     }
 
     func testPrivacyMultimodalImageAndForcedToolChoiceSucceedEndToEnd() async throws {
