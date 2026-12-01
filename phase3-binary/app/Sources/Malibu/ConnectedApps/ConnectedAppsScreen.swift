@@ -401,6 +401,7 @@ struct ConnectedAppsScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Connected apps").font(.title2.weight(.semibold))
+                LocalAPIQuickConnectView()
                 Text("Private endpoint: \(ManagedPrivacyEndpoint.baseURL.absoluteString)").font(.caption)
                 Text(privacy.assuranceSummary).font(.caption).accessibilityIdentifier("connected-apps-privacy-assurance")
                 Text(ConnectedAppConfiguration.privacyScope).font(.caption).foregroundStyle(.secondary)
