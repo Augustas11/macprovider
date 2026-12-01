@@ -488,19 +488,24 @@ extension ModelRuntime {
         gpuTurnParticipant: GPUTurnParticipant? = nil,
         reclaimIdleRetainedPagedKV: ContinuousBatchScheduler.IdleRetainedPagedKVReclaimer? = nil
     ) async -> ContinuousBatchScheduler? {
-        // SPEC-048 (0.1.130): serial-only native MTP tuples (e.g.
-        // `inkling2_dspark_v1`) run on the serial iterator when idle and never
-        // ride the continuous-batch scheduler. Do not gate scheduler creation
-        // on packed-round byte capacity or attach a non-packed drafter to the
-        // shared-forward backend.
+        // SPEC-048: `inkling2_dspark_v1` serves native MTP both on the serial
+        // iterator (when CB is off) and on continuous-batch rows (when CB is
+        // on). Attach its drafter to the shared-forward backend; only require
+        // packed-round byte capacity when the adapter is not serial-admitted
+        // (so synthetic startup tests without an admission capability still
+        // build the scheduler).
         let serialNativeMTPAdapter = Self.nativeMTPSerialAdmitted(
             familyAdapter: nativeMTPAdmissionCapability?.familyAdapter
         )
-        let schedulerNativeMTPDrafterContainer = serialNativeMTPAdapter ? nil : nativeMTPDrafterContainer
-        let schedulerNativeMTPFamilyAdapter = serialNativeMTPAdapter ? nil : nativeMTPAdmissionCapability?.familyAdapter
+        let schedulerNativeMTPDrafterContainer = nativeMTPDrafterContainer
+        let schedulerNativeMTPFamilyAdapter = nativeMTPAdmissionCapability?.familyAdapter
         let nativeMTPRoundByteCapacity: Int?
         if schedulerNativeMTPDrafterContainer != nil {
-            guard let capacity = Self.nativeMTPRoundByteCapacity(from: nativeMTPAdmissionCapability) else {
+            if let capacity = Self.nativeMTPRoundByteCapacity(from: nativeMTPAdmissionCapability) {
+                nativeMTPRoundByteCapacity = capacity
+            } else if serialNativeMTPAdapter {
+                nativeMTPRoundByteCapacity = nil
+            } else {
                 Self.logContinuousBatchSchedulerUnavailable(
                     reason: "native_mtp_round_byte_capacity_unavailable",
                     modelID: modelID,
@@ -508,7 +513,6 @@ extension ModelRuntime {
                 )
                 return nil
             }
-            nativeMTPRoundByteCapacity = capacity
         } else {
             nativeMTPRoundByteCapacity = nil
         }
@@ -810,15 +814,8 @@ extension ModelRuntime {
                 code: ContinuousBatchingUnsupportedReason.stableRequestIDUnavailable.apiCode
             )
         }
-        // SPEC-048 (0.1.134): a serial native family has no packed drafter.
-        // Submitting it as native MTP fails the buyer request
-        // (`native_mtp_unsupported_recurrent_layout`). The idle request takes
-        // the serial iterator; anything that still reaches this mapping
-        // decodes ordinary. A non-serial family is unchanged.
-        let stripsSerialNativeMTP = nativeMTPAdmission?.effectivePath == .nativeMTP
-            && nativeMTPSerialAdmitted(familyAdapter: nativeMTPAdmission?.familyAdapter)
-        let schedulerAdmission = stripsSerialNativeMTP ? nil : nativeMTPAdmission
-        let schedulerSmallMRoute = stripsSerialNativeMTP ? nil : smallMRoute
+        let schedulerAdmission = nativeMTPAdmission
+        let schedulerSmallMRoute = smallMRoute
         return ContinuousBatchSubmission(
             requestID: requestID,
             schedulerRequest: ContinuousBatchSchedulerRequest(

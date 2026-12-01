@@ -1043,8 +1043,8 @@ final class NativeMTPSelectorTests: XCTestCase {
         XCTAssertEqual(submission.schedulerRequest.nativeMTPTupleFence, fence)
     }
 
-    /// #2530 item 2.1: Inkling's serial native tuple plus a CB submission must
-    /// not reach the scheduler as native MTP. A packed family still does.
+    /// #2530: Inkling's `inkling2_dspark_v1` submits native MTP to the
+    /// continuous-batch scheduler alongside packed families.
     func testSerialNativeFamilySubmitsOrdinaryDecodeToTheScheduler() throws {
         let fence = NativeMTPTupleFence(
             admissionTupleSHA256: String(repeating: "b", count: 64),
@@ -1061,9 +1061,6 @@ final class NativeMTPSelectorTests: XCTestCase {
             schedulerSupportsNativeMTP: true
         ).binding(to: fence)
         let request = try makeRequest().withRequestID("inkling-serial-cb")
-        // A nil route is filled by requestRoute(nativeAdmitted:), which is
-        // rowInvariant on a process that is not mixed. Pass a different route
-        // so the assertion sees the caller route dropped.
         let ordinaryRoute = SmallMRoute.requestRoute(nativeAdmitted: false)
         let callerRoute: SmallMRoute = ordinaryRoute == .stockOrder ? .rowInvariant : .stockOrder
         let submission = try ModelRuntime.continuousBatchSubmission(
@@ -1075,12 +1072,10 @@ final class NativeMTPSelectorTests: XCTestCase {
         )
         XCTAssertEqual(inkling.effectivePath, .nativeMTP)
         XCTAssertTrue(ModelRuntime.nativeMTPSerialAdmitted(familyAdapter: inkling.familyAdapter))
-        XCTAssertEqual(submission.schedulerRequest.decodePath, .ordinary)
-        XCTAssertEqual(submission.schedulerRequest.nativeMTPMaximumProposalDepth, 0)
-        XCTAssertNil(submission.schedulerRequest.nativeMTPTupleFence)
-        XCTAssertNil(submission.schedulerRequest.nativeMTPAdaptationConfig)
-        XCTAssertEqual(submission.schedulerRequest.smallMRoute, ordinaryRoute)
-        XCTAssertNotEqual(submission.schedulerRequest.smallMRoute, callerRoute)
+        XCTAssertEqual(submission.schedulerRequest.decodePath, .nativeMTP)
+        XCTAssertEqual(submission.schedulerRequest.nativeMTPMaximumProposalDepth, 7)
+        XCTAssertEqual(submission.schedulerRequest.nativeMTPTupleFence, fence)
+        XCTAssertEqual(submission.schedulerRequest.smallMRoute, callerRoute)
 
         let packed = NativeMTPRuntimeAdmission.resolve(
             selection: DecodePathSelection(path: .nativeMTP, nativeMTPReason: .eligible),

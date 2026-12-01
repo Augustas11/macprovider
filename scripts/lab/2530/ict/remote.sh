@@ -326,13 +326,14 @@ if [ $? != 0 ]; then
 else
   cp "$BIN/mlx.metallib" "$SRC/phase3-binary/.build-test/debug/mlx.metallib" 2>/dev/null
   for b in "$SRC/phase3-binary/.build-test/debug/"*PackageTests.xctest; do [ -d "$b" ] && cp "$BIN/mlx.metallib" "$b/Contents/MacOS/mlx.metallib"; done
+  [ -e "$SRC/phase3-binary/.build" ] || ln -s .build-test "$SRC/phase3-binary/.build"
   log "UNIT_TESTS_START filter=$TEST_FILTER"
   (cd "$SRC/phase3-binary" && xc swift test --skip-build --build-path .build-test --filter "$TEST_FILTER") > "$RES/unit-tests.log" 2>&1
   rc=$?
   p=$(grep -cE "Test Case '-\[[^ ]* test[A-Za-z0-9_]+\]' passed" "$RES/unit-tests.log")
   f=$(grep -cE "Test Case '-\[[^ ]* test[A-Za-z0-9_]+\]' failed" "$RES/unit-tests.log")
   s=$(grep -cE "Test Case '-\[[^ ]* test[A-Za-z0-9_]+\]' skipped" "$RES/unit-tests.log")
-  new=$(grep -cE "PagedKVInkling2Tests (testInklingVisitCachesAreRecurrentForContinuousBatchingCachedTurns|testInklingBackendHandsBackNoSerialFormatCache)\]' passed" "$RES/unit-tests.log")
+  new=$(grep -cE "PagedKVInkling2Tests (testInklingVisitCachesAreRecurrentForContinuousBatchingCachedTurns|testInklingRealCacheListClassifiesAsMixedAttachesPagedKVAndEnablesCB)\]' passed" "$RES/unit-tests.log")
   grep -E "error: |' failed" "$RES/unit-tests.log" | head -n 30 | cut -c1-300 | sed 's/^/UNIT_CASE /'
   log "ICT_SUMMARY UNIT $([ "$rc" = 0 ] && [ "$f" = 0 ] && [ "$new" = 2 ] && echo PASS || echo FAIL) rc=$rc passed=$p failed=$f skipped=$s new_tests_passed=$new/2"
   [ "$rc" = 0 ] && [ "$f" = 0 ] && [ "$new" = 2 ] || blocker "unit tests failed ($RES/unit-tests.log)"

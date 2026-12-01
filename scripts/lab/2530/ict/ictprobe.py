@@ -58,7 +58,7 @@ def status(port):
         conn.close()
 
 
-def request(port, model, messages, key, rid, max_tokens, stream, timeout=1800):
+def request(port, model, messages, key, rid, max_tokens, stream, timeout=1800, cache_only=False):
     body = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0, "top_p": 1,
             "stream": stream}
     if stream:
@@ -69,9 +69,12 @@ def request(port, model, messages, key, rid, max_tokens, stream, timeout=1800):
     chunks = 0
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
+        headers = {"Content-Type": "application/json", "X-Request-ID": rid,
+                   "X-MacProvider-Provider-Conversation": key}
+        if cache_only:
+            headers["X-MacProvider-Provider-Conversation-Cache-Only"] = "1"
         conn.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(),
-                     headers={"Content-Type": "application/json", "X-Request-ID": rid,
-                              "X-MacProvider-Provider-Conversation": key})
+                     headers=headers)
         resp = conn.getresponse()
         if resp.status != 200:
             out["error"] = f"http {resp.status}: {resp.read(2000).decode('utf-8', 'replace')}"
@@ -175,7 +178,7 @@ def cmd_conv(a):
             history.append({"role": "user", "content": f"{SHORT[t % len(SHORT)]} (log {c})"})
             name = f"conv{c}-turn{t}"
             before = status(a.port)
-            r = request(a.port, a.model, history, key, f"{a.tag}-{name}", a.max_tokens, True)
+            r = request(a.port, a.model, history, key, f"{a.tag}-{name}", a.max_tokens, True, cache_only=True)
             after = status(a.port)
             r["name"] = name
             r["native_mtp"] = nm_delta(before, after)
