@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import MacProviderCore
 import XCTest
@@ -518,6 +519,154 @@ final class InferenceRelayPrivacyTests: XCTestCase {
         try assertBoundRejection(await harness.frames.values, code: PrivacyClassConstants.postureStale)
         await assertCompletionCount(harness.runtime, 0)
         try assertNoJournalClaims(harness.journalDirectory)
+    }
+
+    func testPrivacyNoPlaintextAtRestAcrossStateJournalCacheTempAndNoRequestIDOnStderr() async throws {
+        let uniqueSuffix = UUID().uuidString
+        let uniquePrompt = "PRIVACY-AT-REST-PROMPT-\(uniqueSuffix)"
+        let uniqueCompletion = "PRIVACY-AT-REST-RESPONSE-\(uniqueSuffix)"
+        let streamRequestID = "privacy-at-rest-stream-\(uniqueSuffix)"
+        let nonStreamRequestID = "privacy-at-rest-json-\(uniqueSuffix)"
+
+        let harness = try await Harness(
+            model: model,
+            session: session,
+            content: uniqueCompletion,
+            inputTokens: 4
+        )
+        defer { try? FileManager.default.removeItem(at: harness.root) }
+
+        let cacheDirectory = harness.root.appendingPathComponent("kv-cache", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        let tempRoot = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let beforeTempEntries = Set(
+            (try? FileManager.default.contentsOfDirectory(atPath: tempRoot.path)) ?? []
+        )
+
+        let savedStderr = dup(STDERR_FILENO)
+        XCTAssertGreaterThanOrEqual(savedStderr, 0)
+        var pipeFDs: [Int32] = [0, 0]
+        XCTAssertEqual(pipe(&pipeFDs), 0)
+        XCTAssertGreaterThanOrEqual(dup2(pipeFDs[1], STDERR_FILENO), 0)
+        close(pipeFDs[1])
+        var restored = false
+        defer {
+            if !restored {
+                _ = dup2(savedStderr, STDERR_FILENO)
+                close(savedStderr)
+                close(pipeFDs[0])
+            }
+        }
+
+        let relay = harness.relay(privacyMode: true, probe: ScriptedDecryptProbe(traced: false))
+        let streamMessage = try harness.message(
+            requestID: streamRequestID,
+            stream: true,
+            privacy: true,
+            prompt: uniquePrompt,
+            buyerPrivateKey: try goldenBuyerPrivateKey()
+        )
+        try await relay.handleInferenceRequest(streamMessage)
+        await assertIdle(relay)
+        let streamFrames = await harness.frames.values
+        XCTAssertEqual(streamFrames.last?["status"] as? String, "complete")
+
+        await harness.frames.removeAll()
+        let jsonMessage = try harness.message(
+            requestID: nonStreamRequestID,
+            stream: false,
+            privacy: true,
+            prompt: uniquePrompt,
+            buyerPrivateKey: try goldenBuyerPrivateKey()
+        )
+        try await relay.handleInferenceRequest(jsonMessage)
+        await assertIdle(relay)
+        let jsonFrames = await harness.frames.values
+        XCTAssertEqual(jsonFrames.last?["status"] as? String, "complete")
+
+        // Also exercise the queue-pressure error end-frame path in privacy mode.
+        let pressureError = try XCTUnwrap(ContinuousBatchSchedulerError.backpressure.asAPIError())
+        let pressureFrame = InferenceRelay.errorEndFrame(
+            requestID: streamRequestID,
+            error: pressureError,
+            chunksSent: 0,
+            privacyClass: true
+        )
+        XCTAssertEqual(pressureFrame["status"] as? String, "error_queue_full")
+
+        _ = dup2(savedStderr, STDERR_FILENO)
+        close(savedStderr)
+        restored = true
+        var stderrBytes = Data()
+        var readBuffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = read(pipeFDs[0], &readBuffer, readBuffer.count)
+            if count > 0 {
+                stderrBytes.append(contentsOf: readBuffer[0..<count])
+            } else {
+                break
+            }
+        }
+        close(pipeFDs[0])
+        let stderrText = String(decoding: stderrBytes, as: UTF8.self)
+        XCTAssertFalse(stderrText.contains(streamRequestID))
+        XCTAssertFalse(stderrText.contains(nonStreamRequestID))
+        XCTAssertFalse(stderrText.contains(uniquePrompt))
+        XCTAssertFalse(stderrText.contains(uniqueCompletion))
+
+        // Verify the KV disk-cache gate rejects privacy provenance and leaves
+        // cacheDirectory untouched.
+        XCTAssertFalse(KVDiskCacheGate.persists(conversationKey: uniquePrompt, provenance: .privacy))
+        let cacheContents = try FileManager.default.contentsOfDirectory(atPath: cacheDirectory.path)
+        XCTAssertTrue(cacheContents.isEmpty)
+
+        // Scan every file in state, journal, cache, and any new temp entries
+        // for raw or base64/base64url encodings of the prompt/response canaries.
+        let promptBytes = Data(uniquePrompt.utf8)
+        let completionBytes = Data(uniqueCompletion.utf8)
+        let forbiddenNeedles: [Data] = [
+            promptBytes,
+            completionBytes,
+            Data(promptBytes.base64EncodedString().utf8),
+            Data(completionBytes.base64EncodedString().utf8),
+            Data(RelayBlindBase64URL.encode(promptBytes).utf8),
+            Data(RelayBlindBase64URL.encode(completionBytes).utf8),
+        ]
+
+        let afterTempEntries = Set(
+            (try? FileManager.default.contentsOfDirectory(atPath: tempRoot.path)) ?? []
+        )
+        var scanRoots: [URL] = [harness.root, harness.journalDirectory, cacheDirectory]
+        for newName in afterTempEntries.subtracting(beforeTempEntries) {
+            scanRoots.append(tempRoot.appendingPathComponent(newName))
+        }
+
+        let fileManager = FileManager.default
+        for root in scanRoots {
+            var isDirectory: ObjCBool = false
+            guard fileManager.fileExists(atPath: root.path, isDirectory: &isDirectory) else { continue }
+            if !isDirectory.boolValue {
+                let bytes = (try? Data(contentsOf: root)) ?? Data()
+                for needle in forbiddenNeedles {
+                    XCTAssertNil(bytes.range(of: needle), "canary leaked to \(root.path)")
+                }
+                continue
+            }
+            if let enumerator = fileManager.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: []
+            ) {
+                for case let fileURL as URL in enumerator {
+                    let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
+                    guard values?.isRegularFile == true else { continue }
+                    let bytes = (try? Data(contentsOf: fileURL)) ?? Data()
+                    for needle in forbiddenNeedles {
+                        XCTAssertNil(bytes.range(of: needle), "canary leaked to \(fileURL.path)")
+                    }
+                }
+            }
+        }
     }
 
     func testCancelEmitsAuthenticatedCancelledFinal() async throws {

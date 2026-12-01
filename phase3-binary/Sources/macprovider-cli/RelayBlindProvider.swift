@@ -309,7 +309,7 @@ final class RelayBlindEndpointAdapter: @unchecked Sendable {
     func clearRequestBody() {
         lock.lock()
         defer { lock.unlock() }
-        chatRequestBody.resetBytes(in: 0..<chatRequestBody.count)
+        PrivacyLockedBuffer.secureZero(&chatRequestBody)
         chatRequestBody.removeAll(keepingCapacity: false)
         responses?.clearTranslatedRequestBody()
         messages?.clearTranslatedRequestBody()
@@ -556,40 +556,43 @@ final class RelayBlindProviderRuntime: @unchecked Sendable {
             }
             let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: envelope.buyerEphemeralPublicKey)
             let secret = try active.privateKey.sharedSecretFromKeyAgreement(with: peer)
-            // SPEC-049-R011: zero the shared-secret and nonce copies. The CryptoKit
-            // secret itself is zeroed on deallocation. Parsed Swift Strings cannot be zeroed.
+            // SPEC-049-R011: zero the shared-secret and nonce copies with memset_s
+            // and keep decrypted plaintext in a best-effort mlock'd buffer. The
+            // CryptoKit secret itself is zeroed on deallocation. Parsed Swift
+            // Strings cannot be zeroed.
             var shared = secret.withUnsafeBytes { Data($0) }
-            defer { shared.resetBytes(in: 0..<shared.count) }
+            defer { PrivacyLockedBuffer.secureZero(&shared) }
             guard shared.count == 32, shared.contains(where: { $0 != 0 }) else {
                 throw RelayBlindProviderError.ciphertextInvalid
             }
             let requestCipher = try envelope.requestCipher(sharedSecret: secret)
             var nonceData = requestCipher.nonce
-            defer { nonceData.resetBytes(in: 0..<nonceData.count) }
+            defer { PrivacyLockedBuffer.secureZero(&nonceData) }
             let sealed = try AES.GCM.SealedBox(
                 nonce: AES.GCM.Nonce(data: nonceData), ciphertext: envelope.ciphertext, tag: envelope.tag
             )
-            var plaintext = Data()
+            var decrypted: Data
             do {
-                var decrypted = try AES.GCM.open(sealed, using: requestCipher.key, authenticating: envelope.aad)
-                defer { decrypted.resetBytes(in: 0..<decrypted.count) }
-                plaintext = try PrivacyPayloadPadding.unpadRequest(decrypted)
+                var rawDecrypted = try AES.GCM.open(sealed, using: requestCipher.key, authenticating: envelope.aad)
+                defer { PrivacyLockedBuffer.secureZero(&rawDecrypted) }
+                decrypted = try PrivacyPayloadPadding.unpadRequest(rawDecrypted)
             } catch {
                 throw RelayBlindProviderError.ciphertextInvalid
             }
-            defer { plaintext.resetBytes(in: 0..<plaintext.count) }
-            guard plaintext.count <= active.record.maxEncryptedRequestBytes else {
+            let lockedPlaintext = PrivacyLockedBuffer(consuming: &decrypted)
+            defer { lockedPlaintext.zeroAndRelease() }
+            guard lockedPlaintext.count <= active.record.maxEncryptedRequestBytes else {
                 throw RelayBlindProviderError.ciphertextInvalid
             }
             // Endpoint conversion stays inside the approved process, after authentication.
             // No decrypted bytes are sent through the ordinary local HTTP listener.
-            let endpointAdapter = try RelayBlindEndpointAdapter.make(
-                family: envelope.endpointFamilyValue, body: plaintext, privacyClass: privacyClass
-            )
-            let parsedBody: ChatCompletionRequest
-            do {
-                defer { endpointAdapter?.clearRequestBody() }
-                parsedBody = try ChatCompletionRequest.parse(data: endpointAdapter?.chatRequestBody ?? plaintext)
+            let (endpointAdapter, parsedBody): (RelayBlindEndpointAdapter?, ChatCompletionRequest) = try lockedPlaintext.withBorrowedData { plaintext in
+                let adapter = try RelayBlindEndpointAdapter.make(
+                    family: envelope.endpointFamilyValue, body: plaintext, privacyClass: privacyClass
+                )
+                defer { adapter?.clearRequestBody() }
+                let parsed = try ChatCompletionRequest.parse(data: adapter?.chatRequestBody ?? plaintext)
+                return (adapter, parsed)
             }
             // Agents may omit an output cap. The clear, authenticated reservation
             // still bounds generation without rewriting the original buyer payload.

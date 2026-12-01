@@ -283,6 +283,7 @@ codesign --force \
   "$cli_work/macprovider-cli"
 codesign --verify --strict --verbose=2 "$cli_work/macprovider-cli"
 "$root/scripts/require-cli-se-entitlements.sh" "$cli_work/macprovider-cli"
+"$root/scripts/check-hardened-runtime.sh" "$cli_work/macprovider-cli"
 cli_requirement="$(codesign -d -r- "$cli_work/macprovider-cli" 2>&1)"
 grep -F 'identifier "live.malibu.provider.cli"' <<<"$cli_requirement" >/dev/null ||
   die "signed CLI lacks the stable designated requirement"
@@ -370,6 +371,7 @@ python3 "$root/scripts/prepare-malibu-app-attest-signing.py" verify \
 [[ "$(shasum -a 256 "$app/Contents/MacOS/macprovider-cli" | awk '{print $1}')" == "$embedded_cli_sha256" ]] ||
   die "outer Malibu signing changed the already-signed embedded CLI"
 "$root/scripts/require-cli-se-entitlements.sh" "$app/Contents/MacOS/macprovider-cli"
+"$root/scripts/check-hardened-runtime.sh" "$app"
 codesign --verify --strict --verbose=2 --deep "$app"
 app_notary="$signing_tmp/Malibu-notary.zip"
 /usr/bin/ditto -c -k --keepParent "$app" "$app_notary"
