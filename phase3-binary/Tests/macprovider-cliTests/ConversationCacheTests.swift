@@ -804,6 +804,23 @@ final class ConversationCacheTests: XCTestCase {
             turnOnePromptTokens: 228, cachedTokens: 0, reservesLastPromptToken: true), [])
     }
 
+    #if DEBUG || MACPROVIDER_LAB_HARNESS
+    /// Lab-only HTTP leg (a): a cold key names its warm twin's chunk ends;
+    /// anything malformed names none, so the row prefills unsplit and parity
+    /// fails rather than passing on a misread split.
+    func testCachedTurnsProbeLabColdSplitMarker() {
+        XCTAssertEqual(LabColdPrefillSplit.boundaries(conversationKey: "conv:run-cold-0-1~labsplit:226-229,300"),
+                       [226, 227, 228, 229, 300])
+        XCTAssertEqual(LabColdPrefillSplit.boundaries(conversationKey: "conv:run-cold-0-2~labsplit:243,1059-1060"),
+                       [243, 1059, 1060])
+        XCTAssertNil(LabColdPrefillSplit.boundaries(conversationKey: "conv:run-warm-0"))
+        for bad in ["~labsplit:", "~labsplit:5-3", "~labsplit:01", "~labsplit:1,,2", "~labsplit:-4",
+                    "~labsplit:1-2-3", "~labsplit:x", "~labsplit:0-9000", "~labsplit:99999999"] {
+            XCTAssertNil(LabColdPrefillSplit.boundaries(conversationKey: "conv:k" + bad), bad)
+        }
+    }
+    #endif
+
     /// AC-26 leg (a) still fails a wrong restore. A stale checkpoint (one
     /// below the cached length) is no usable handoff, so the hit never
     /// resumes; a restored state that is wrong changes the warm output, which

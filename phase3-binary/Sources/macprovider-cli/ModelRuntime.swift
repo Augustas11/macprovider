@@ -7729,9 +7729,22 @@ maxTokens: 1,
     }
 
     /// The leg (a) cold key's extra chunk ends; empty for every other key.
+    /// Lab builds also honour an HTTP leg (a) cold key's `~labsplit:` marker
+    /// (`LabColdPrefillSplit`); release builds never do.
     private func cachedTurnsProbeColdBoundaries(for conversationKey: String?) -> [Int] {
         guard let conversationKey else { return [] }
-        return continuousBatchingCachedTurnsProbeColdBoundaries[conversationKey] ?? []
+        if let boundaries = continuousBatchingCachedTurnsProbeColdBoundaries[conversationKey] {
+            return boundaries
+        }
+        #if DEBUG || MACPROVIDER_LAB_HARNESS
+        if let boundaries = LabColdPrefillSplit.boundaries(conversationKey: conversationKey) {
+            FileHandle.standardError.write(Data(
+                "event=lab_cold_prefill_split boundaries=\(boundaries.count) first=\(boundaries.first ?? 0) last=\(boundaries.last ?? 0)\n".utf8
+            ))
+            return boundaries
+        }
+        #endif
+        return []
     }
 
     /// SPEC-018-R011: the warm key would restore turn 1's reasoning into its

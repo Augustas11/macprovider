@@ -19,7 +19,10 @@ greedy reasoning tokens differing at output 5). Both turns must also report
 the same prompt token count. A stale or wrong restored state still fails: a
 checkpoint below the cached length is no usable handoff, and a wrong state
 changes the warm output. A hit inside turn 1's prompt splits the cold turn at
-the hit only. Every other rule of item 7 is unchanged.
+the hit only. Lab builds only (`DEBUG` or `MACPROVIDER_LAB_HARNESS`) let an HTTP
+leg (a) cold request name the same chunk ends in its conversation key
+(`~labsplit:`); release builds do not compile it, so no buyer key splits a
+prefill. Every other rule of item 7 is unchanged.
 
 **Change log v0.3.73 (2026-11-30, FR-CB11: a signed slot ceiling binds only its own hardware class, Related: #2530):**
 FR-CB11 item 5: a Mac whose hardware class no positive entry for the served
