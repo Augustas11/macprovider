@@ -179,7 +179,8 @@ struct ContinuousBatchingPolicyLoadResult: Sendable, Equatable {
     /// switches a tuple off (`ContinuousBatchingAcceptanceCoverage.defaultOn`). DeepSeek
     /// V4 no longer fails closed on hardware no signed entry names: its row
     /// pool passed CB parity at 1, 2, 4 and 8 rows and measured 1.96x at 4
-    /// rows (#2151).
+    /// rows (#2151). It always admits now; it is kept as the seam its
+    /// callers (capability and admission checks) already route through.
     func admitsContinuousBatching(modelFamily: String?, tuple: ContinuousBatchingRequestedTuple?) -> Bool {
         true
     }
