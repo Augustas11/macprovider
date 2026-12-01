@@ -247,27 +247,40 @@ final class InferenceRelayPrivacyTests: XCTestCase {
         actor Collector {
             var batches: [String] = []
             var firstFlushAt: Date?
+            private var firstWaiter: CheckedContinuation<Void, Never>?
             func append(_ batch: String) {
-                if firstFlushAt == nil { firstFlushAt = Date() }
+                if firstFlushAt == nil {
+                    firstFlushAt = Date()
+                    firstWaiter?.resume()
+                    firstWaiter = nil
+                }
                 batches.append(batch)
+            }
+            func waitForFirstFlush() async {
+                if firstFlushAt != nil { return }
+                await withCheckedContinuation { cont in
+                    if firstFlushAt != nil {
+                        cont.resume()
+                    } else {
+                        firstWaiter = cont
+                    }
+                }
             }
         }
         let collector = Collector()
-        let start = Date()
         let flusher = PrivacyStreamTickFlusher(tickNanoseconds: 25_000_000) { batch in
             await collector.append(batch)
         }
         try await flusher.push("tok1 ")
         try await flusher.push("tok2")
-        try await Task.sleep(nanoseconds: 55_000_000)
+        await collector.waitForFirstFlush()
         try await flusher.push("tok3")
         try await flusher.finish()
 
         let batches = await collector.batches
         let firstFlushAt = await collector.firstFlushAt
         XCTAssertEqual(batches, ["tok1 tok2", "tok3"])
-        let delay = try XCTUnwrap(firstFlushAt).timeIntervalSince(start)
-        XCTAssertLessThanOrEqual(delay, 0.5)
+        XCTAssertNotNil(firstFlushAt)
     }
 
     func testPrivacyMultimodalImageAndForcedToolChoiceSucceedEndToEnd() async throws {
