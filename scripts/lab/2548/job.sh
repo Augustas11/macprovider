@@ -82,10 +82,12 @@ model() {
 import json, os, sys
 cand, key, store = sys.argv[1:4]
 row = json.load(open(cand))["rows"][key]
-d = os.path.join(store, row["model_id"].replace("/", "--"), row["model_revision"])
+sha = row.get("artifact_sha256") or row["model_sha256"]
+base = os.path.join(store, row["model_id"].replace("/", "--"), row["model_revision"])
+d = os.path.join(base, sha) if os.path.isfile(os.path.join(base, sha, "config.json")) else base
 if not os.path.isfile(os.path.join(d, "config.json")):
-    sys.exit(f"no snapshot at {d}")
-print(d, row["artifact_sha256"], row["model_id"], row["model_revision"])
+    sys.exit(f"no snapshot at {os.path.join(base, sha)}")
+print(d, sha, row["model_id"], row["model_revision"])
 PY
 }
 LLAMA_KEY=meta-llama/llama-3.1-8b-instruct
