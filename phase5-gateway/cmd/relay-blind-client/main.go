@@ -172,7 +172,7 @@ func main() {
 	flag.Int64Var(&opts.inputTokenUpperBound, "input-token-upper-bound", 0, "declared input token upper bound")
 	flag.BoolVar(&opts.stream, "stream", false, "request streaming response")
 	flag.BoolVar(&opts.privacyClass, "privacy-class", true, "request operator_constrained_beta_v1 and decrypt the provider response")
-	flag.StringVar(&opts.privacyAssuranceRequired, "privacy-assurance-required", relayblind.PrivacyAssuranceCodeBound, "with --privacy-class: require the code_bound_attested label (SPEC-049-R034 v0.9.0)")
+	flag.StringVar(&opts.privacyAssuranceRequired, "privacy-assurance-required", "", "with --privacy-class: require the code_bound_attested label (default when --privacy-class is enabled, SPEC-049-R034 v0.9.0)")
 	flag.StringVar(&opts.pool, "pool", "", "with --privacy-class and an API key: scope the request to this authorized Trusted Pool (SPEC-049-R032)")
 	flag.StringVar(&opts.apiKeyEnv, "api-key-env", "MACPROVIDER_API_KEY", "environment variable containing the bearer credential")
 	flag.StringVar(&opts.walletSessionID, "wallet-session-id", "", "optional SPEC-040 wallet session ID")
