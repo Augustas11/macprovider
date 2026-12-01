@@ -673,7 +673,7 @@ final class PagedKVInkling2Tests: XCTestCase {
             XCTAssertEqual(layout.slotCount(layer: 7), 4)
             let rows = (0 ..< 3).map { row -> ArraysCache in
                 let cache = layout.makeRecurrentCache(layer: 1)
-                XCTAssertTrue(type(of: cache) == ArraysCache.self)
+                XCTAssertTrue(cache is ConvolutionTailCache)
                 for slot in 0 ..< 4 {
                     cache[slot] = MLXArray.full([1, 3, 2 + slot], values: MLXArray(Float(10 * row + slot)))
                 }
