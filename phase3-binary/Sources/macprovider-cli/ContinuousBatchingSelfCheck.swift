@@ -746,18 +746,16 @@ enum ContinuousBatchingSelfCheck {
         return min(crashedSlots ?? first, first)
     }
 
-    /// A finished ladder that verified the first-crashed width (or wider)
-    /// clears its pending retry: the crash did not repeat there. So does a
-    /// ladder that ended without a crash under a bound that let it try that
-    /// width (`ladderBound`, the retry was due): its retry was spent.
+    /// A finished ladder that ran the first-crashed width (or wider) without
+    /// a crash clears its pending retry, conformant or not: the retry was
+    /// spent there. A ladder that broke below that width (a divergence)
+    /// never retried it, so the retry stays pending.
     static func firstCrashCleared(
         firstCrashSlots: Int?,
-        measurements: [ContinuousBatchingSelfCheckMeasurement],
-        ladderBound: Int? = nil
+        measurements: [ContinuousBatchingSelfCheckMeasurement]
     ) -> Bool {
         guard let first = firstCrashSlots else { return false }
-        if let ladderBound, ladderBound >= first { return true }
-        return measurements.prefix { $0.conformant }.contains { $0.slots >= first }
+        return measurements.contains { $0.slots >= first }
     }
 
     enum BackpressureOutcome: Equatable {
@@ -2229,7 +2227,7 @@ actor ContinuousBatchingSelfCheckDriver {
             nextAttemptAt = .distantPast
             backpressureRefusal = nil
             record.ladderBound = ladderBound
-            await finish(record, crashedAt: nil, target: target, measuredLadderBound: ladderBound)
+            await finish(record, crashedAt: nil, target: target)
         } catch {
             // Yielded to a real request, a transient failure, or a journal
             // write failure: completed widths are kept, the interrupted one
@@ -2466,8 +2464,7 @@ actor ContinuousBatchingSelfCheckDriver {
         crashedAt: Int?,
         target: ContinuousBatchingSelfCheckTarget,
         incompleteRemeasureSeconds: Double? = nil,
-        probeShapeUnmetAt: Int? = nil,
-        measuredLadderBound: Int? = nil
+        probeShapeUnmetAt: Int? = nil
     ) async {
         // A swap during the measurement changes the target; drop the result.
         guard !Task.isCancelled,
@@ -2502,8 +2499,7 @@ actor ContinuousBatchingSelfCheckDriver {
             crashRetrySeconds = crash.retryAfterSeconds
             log("event=cb_self_check action=crash_recorded slots=\(crashedAt) banned_slots=\(crash.crashedSlots.map(String.init) ?? "none") retry_after_s=\(crash.retryAfterSeconds.map { String(Int($0)) } ?? "none")")
         } else if ContinuousBatchingSelfCheck.firstCrashCleared(
-            firstCrashSlots: record.firstCrashSlots, measurements: record.measurements,
-            ladderBound: measuredLadderBound
+            firstCrashSlots: record.firstCrashSlots, measurements: record.measurements
         ) {
             final.firstCrashSlots = nil
             final.crashRetryAfter = nil

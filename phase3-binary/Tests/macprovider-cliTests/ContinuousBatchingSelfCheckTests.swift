@@ -151,16 +151,21 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         XCTAssertFalse(ContinuousBatchingSelfCheck.firstCrashCleared(
             firstCrashSlots: 8, measurements: (2...7).map { m($0, tps: 60) }
         ))
-        XCTAssertFalse(ContinuousBatchingSelfCheck.firstCrashCleared(
+        // A width at or above the first crash that ran without a crash spent
+        // the retry, conformant or not.
+        XCTAssertTrue(ContinuousBatchingSelfCheck.firstCrashCleared(
             firstCrashSlots: 8, measurements: [m(2, tps: 60), m(3, exact: false, tps: 60), m(8, tps: 60)]
         ))
-        // A ladder that ended without a crash under a bound that let it try
-        // the width spent its retry; one still bounded below it did not.
         XCTAssertTrue(ContinuousBatchingSelfCheck.firstCrashCleared(
-            firstCrashSlots: 8, measurements: [m(2, tps: 60), m(3, exact: false, tps: 60)], ladderBound: 8
+            firstCrashSlots: 8, measurements: (2...7).map { m($0, tps: 60) } + [m(8, exact: false, tps: 60)]
+        ))
+        // A ladder that broke below the first-crashed width never retried
+        // it, even when its bound would have let it: the retry stays pending.
+        XCTAssertFalse(ContinuousBatchingSelfCheck.firstCrashCleared(
+            firstCrashSlots: 8, measurements: [m(2, tps: 60), m(3, exact: false, tps: 60)]
         ))
         XCTAssertFalse(ContinuousBatchingSelfCheck.firstCrashCleared(
-            firstCrashSlots: 8, measurements: (2...7).map { m($0, tps: 60) }, ladderBound: 7
+            firstCrashSlots: 6, measurements: [m(2, tps: 60), m(3, exact: false, tps: 60)]
         ))
         // A record with a pending first crash and an unreadable retry time is due.
         var record = ContinuousBatchingSelfCheckStore.Record(
