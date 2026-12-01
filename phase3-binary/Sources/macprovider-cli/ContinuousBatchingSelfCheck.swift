@@ -138,9 +138,6 @@ struct ContinuousBatchingSelfCheckBatchRun: Sendable, Equatable, Codable {
     var cohortDecodeSeconds: [Double] = []
 }
 
-/// The stock serial baseline over the self-check prompts: decode-only
-/// tokens/s (the gain denominator for every family since cb-probe-v4) and
-/// end-to-end tokens/s (logged only).
 /// One serial baseline run (`ContinuousBatchingSelfCheck.drainSerialDecode`).
 struct ContinuousBatchingSelfCheckSerialDecode: Sendable, Equatable {
     let count: Int
@@ -148,6 +145,9 @@ struct ContinuousBatchingSelfCheckSerialDecode: Sendable, Equatable {
     let endedAt: Date
 }
 
+/// The stock serial baseline over the self-check prompts: decode-only
+/// tokens/s (the gain denominator for every family since cb-probe-v4) and
+/// end-to-end tokens/s (logged only).
 struct ContinuousBatchingSelfCheckSerialRate: Sendable, Equatable, Codable {
     let decodeTPS: Double
     let endToEndTPS: Double
@@ -713,7 +713,7 @@ enum ContinuousBatchingSelfCheck {
     }
 
     /// #2548 item 12: a width's first crash is retried once after this
-    /// backoff; only a repeat crash at that width or below bans it on the key.
+    /// backoff; only a repeat crash at exactly that width bans it on the key.
     static let crashRetryBackoffSeconds = remeasureBaseSeconds
 
     /// What a crashed step at `slots` records. A crash at exactly the width
@@ -1319,7 +1319,7 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
         var crashedSlots: Int?
         /// #2548 item 12: a width that crashed once. The ladder stays below it
         /// until `crashRetryAfter` (RFC 3339), then tries it once more; a
-        /// repeat crash at it or below sets `crashedSlots`. Records written
+        /// repeat crash at exactly it sets `crashedSlots`. Records written
         /// before the field decode it as nil, so a stored ban stays a ban.
         var firstCrashSlots: Int?
         var crashRetryAfter: String?
@@ -1443,18 +1443,35 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
         }.compactMap(\.crashedSlots).min()
     }
 
+    /// The lowest first crash still pending a retry for this model on this
+    /// hardware under any other key, with its stored retry time.
+    func priorFirstCrash(for key: ContinuousBatchingSelfCheckKey) -> (slots: Int, retryAfter: String?)? {
+        read().filter {
+            $0.key != key && $0.key.modelSHA256 == key.modelSHA256 && $0.key.hardwareClass == key.hardwareClass
+        }.compactMap { record in record.firstCrashSlots.map { ($0, record.crashRetryAfter) } }
+            .min { $0.0 < $1.0 }
+            .map { (slots: $0.0, retryAfter: $0.1) }
+    }
+
     /// The stored record for `key`, else a fresh one. A fresh record carries
-    /// `priorCrashedSlots` as a first crash: the ladder stays below that
-    /// width until the retry is due, and a repeat crash there bans it.
+    /// the lowest of `priorCrashedSlots` and `priorFirstCrash` as a first
+    /// crash: the ladder stays below that width until the retry is due (a
+    /// carried first crash keeps its retry time, else a fresh backoff), and
+    /// a repeat crash there bans it.
     func recordOrSeeded(for key: ContinuousBatchingSelfCheckKey, now: Date = Date()) -> Record {
         if let stored = record(for: key) { return stored }
         var fresh = Record(
             key: key, decision: nil, serialTPS: 0, measurements: [], aloneOutputs: [], inProgressSlots: nil, decidedAt: nil
         )
-        if let banned = priorCrashedSlots(for: key) {
+        let freshRetry = ISO8601DateFormatter().string(
+            from: now.addingTimeInterval(ContinuousBatchingSelfCheck.crashRetryBackoffSeconds))
+        let banned = priorCrashedSlots(for: key)
+        if let pending = priorFirstCrash(for: key), banned.map({ pending.slots < $0 }) ?? true {
+            fresh.firstCrashSlots = pending.slots
+            fresh.crashRetryAfter = pending.retryAfter ?? freshRetry
+        } else if let banned {
             fresh.firstCrashSlots = banned
-            fresh.crashRetryAfter = ISO8601DateFormatter().string(
-                from: now.addingTimeInterval(ContinuousBatchingSelfCheck.crashRetryBackoffSeconds))
+            fresh.crashRetryAfter = freshRetry
         }
         return fresh
     }

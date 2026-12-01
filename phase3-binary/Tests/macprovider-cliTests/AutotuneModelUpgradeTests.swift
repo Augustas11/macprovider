@@ -2152,6 +2152,15 @@ extension AutotuneModelUpgradeTests {
             catalog: Data(feed.utf8), rateCard: Data(), demandRank: Data(), acceleration: admissions,
             continuousBatchingGains: ["a": 1.5, "b": 2.5]
         ))
+        // Gains are digested in 0.05 steps: noise within a step keeps the key.
+        XCTAssertEqual(gained, AutotuneModelUpgrade.upgradeInputDigests(
+            catalog: Data(feed.utf8), rateCard: Data(), demandRank: Data(), acceleration: admissions,
+            continuousBatchingGains: ["a": 1.51, "b": 1.99]
+        ))
+        XCTAssertNotEqual(gained, AutotuneModelUpgrade.upgradeInputDigests(
+            catalog: Data(feed.utf8), rateCard: Data(), demandRank: Data(), acceleration: admissions,
+            continuousBatchingGains: ["a": 1.55, "b": 2.0]
+        ))
 
         // A record written before keeps existed still decodes.
         let legacy = #"{"binary_version":"1.2.3","attempts":[]}"#

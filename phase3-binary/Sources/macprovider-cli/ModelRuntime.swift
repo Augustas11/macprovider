@@ -14611,7 +14611,9 @@ maxTokens: 1,
                             return more
                         })
                         MLX.Stream.defaultStream.synchronize()
-                        return run
+                        // The decode span ends when the GPU work has.
+                        return ContinuousBatchingSelfCheckSerialDecode(
+                            count: run.count, firstTokenAt: run.firstTokenAt, endedAt: Date())
                     }
                 }
                 try Task.checkCancellation()

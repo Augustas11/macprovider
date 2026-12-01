@@ -423,6 +423,51 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         XCTAssertNil(store.recordOrSeeded(for: otherMac, now: now).firstCrashSlots)
     }
 
+    /// #2548 L3: a first crash still pending under an older key is carried
+    /// too, with its stored retry time (a fresh backoff when it has none),
+    /// and the lower of a carried ban and a carried first crash wins.
+    func testPendingFirstCrashCarriesToANewKey() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cb-self-check-first-crash-carry-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ContinuousBatchingSelfCheckStore(configPath: directory.appendingPathComponent("config.yaml").path)
+        func key(_ probe: String, hardware: String = "h") -> ContinuousBatchingSelfCheckKey {
+            .init(modelSHA256: "m", metallibSHA256: "x", kernelIdentifier: "k", hardwareClass: hardware, osBuild: "o",
+                  runtimeBuild: "r+\(probe)/route4096")
+        }
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let storedRetry = ISO8601DateFormatter().string(from: now.addingTimeInterval(600))
+        var old = ContinuousBatchingSelfCheckStore.Record(
+            key: key("cb-probe-v3"), decision: .init(slots: 5, reason: "granted", verifiedSlots: 5), serialTPS: 50,
+            measurements: [], aloneOutputs: [], inProgressSlots: nil, decidedAt: "2026-10-10T00:00:00Z"
+        )
+        old.firstCrashSlots = 6
+        old.crashRetryAfter = storedRetry
+        try store.store(old)
+        let seeded = store.recordOrSeeded(for: key("cb-probe-v4"), now: now)
+        XCTAssertNil(seeded.crashedSlots)
+        XCTAssertEqual(seeded.firstCrashSlots, 6)
+        XCTAssertEqual(seeded.crashRetryAfter, storedRetry, "the stored retry time is kept")
+        XCTAssertNil(store.recordOrSeeded(for: key("cb-probe-v4", hardware: "z"), now: now).firstCrashSlots)
+
+        // Without a stored retry time the carried first crash gets a fresh backoff.
+        old.crashRetryAfter = nil
+        try store.store(old)
+        XCTAssertEqual(
+            store.recordOrSeeded(for: key("cb-probe-v4"), now: now).crashRetryAfter,
+            ISO8601DateFormatter().string(from: now.addingTimeInterval(ContinuousBatchingSelfCheck.crashRetryBackoffSeconds))
+        )
+
+        // A lower ban under another key wins over the pending first crash.
+        var banned = ContinuousBatchingSelfCheckStore.Record(
+            key: key("cb-probe-v2"), decision: .init(slots: 3, reason: "granted", verifiedSlots: 3), serialTPS: 50,
+            measurements: [], aloneOutputs: [], inProgressSlots: nil, decidedAt: "2026-10-10T00:00:00Z"
+        )
+        banned.crashedSlots = 4
+        try store.store(banned)
+        XCTAssertEqual(store.recordOrSeeded(for: key("cb-probe-v4"), now: now).firstCrashSlots, 4)
+    }
+
     /// SPEC-038 FR-CB11 (v0.3.22): a signed `max_served_slots` bounds the
     /// ladder and every grant served on the target, the owner pin included,
     /// and never raises a lower bound.

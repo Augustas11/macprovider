@@ -765,9 +765,11 @@ enum AutotuneModelUpgrade {
             SHA256.hash(data: Data(set.sorted().joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
         }
         // #2548: the score multiplies by each row's CB gain, so a changed
-        // gain is a new input; formatted to fixed precision so a re-read of
-        // the same store keeps the key.
-        let gainLines = Set(continuousBatchingGains.map { key, gain in "\(key)=\(String(format: "%.6f", gain))" })
+        // gain is a new input; quantized to 0.05 steps so re-measurement
+        // noise on the same store does not make a new key.
+        let gainLines = Set(continuousBatchingGains.map { key, gain in
+            "\(key)=\(String(format: "%.2f", (gain * 20).rounded() / 20))"
+        })
         return [
             "candidate_catalog=" + contentDigest(catalog),
             "rate_card=" + contentDigest(rateCard),
