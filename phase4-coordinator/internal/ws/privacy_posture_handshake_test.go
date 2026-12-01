@@ -170,8 +170,7 @@ func handshakePrivacyAuthority(t *testing.T, fixture handshakePrivacyFixture) *r
 	se.X.FillBytes(seRaw[:32])
 	se.Y.FillBytes(seRaw[32:])
 	cfg := config.PrivacyClassConfig{
-		Enabled:              true,
-		ProviderSEPublicKeys: map[string]string{"m4-anon": base64.StdEncoding.EncodeToString(seRaw)},
+		Enabled: true,
 		ApprovedCodeIdentities: []config.ApprovedCodeIdentity{{
 			TeamID: "AB12CD34EF", SigningIdentifier: "live.malibu.provider.cli", CDHash: "0123456789abcdef0123456789abcdef01234567",
 			BinaryVersion: "0.1.0",
@@ -188,7 +187,21 @@ func handshakePrivacyAuthority(t *testing.T, fixture handshakePrivacyFixture) *r
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	public := fixture.identity.Public().(ed25519.PublicKey)
-	auth, err := relayblind.NewPrivacyAuthority(store, cfg, map[string]string{"m4-anon": base64.RawURLEncoding.EncodeToString(public)}, 8, 5*time.Minute)
+	if err := store.EnrollPrivacyIdentity(context.Background(), relayblind.PrivacyEnrollment{
+		ProviderID:          "m4-anon",
+		IdentityPublicKey:   base64.RawURLEncoding.EncodeToString(public),
+		IdentityFingerprint: relayblind.PublicKeyFingerprint(public),
+		SEPublicKey:         base64.StdEncoding.EncodeToString(seRaw),
+		SEFingerprint:       relayblind.PublicKeyFingerprint(seRaw),
+		TeamID:              "AB12CD34EF",
+		SigningIdentifier:   "live.malibu.provider.cli",
+		CodeCDHash:          "0123456789abcdef0123456789abcdef01234567",
+		BinaryVersion:       "0.1.0",
+		EnrolledAtUnix:      1_800_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := relayblind.NewPrivacyAuthority(store, cfg, nil, 8, 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

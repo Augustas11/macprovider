@@ -1021,7 +1021,10 @@ CREATE TABLE IF NOT EXISTS privacy_app_attest_counters (
 	if err != nil {
 		return fmt.Errorf("%w: migrate privacy class: %v", ErrStoreUnavailable, err)
 	}
-	return s.ensureEnrollmentSchema(ctx)
+	if err := s.ensureEnrollmentSchema(ctx); err != nil {
+		return err
+	}
+	return s.ensureDirectoryLogSchema(ctx)
 }
 
 func (s *Store) addColumnIfMissing(ctx context.Context, table, column, alter string) error {

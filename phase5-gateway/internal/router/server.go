@@ -269,6 +269,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/stake/", s.handleStakeProxy)
 	mux.Handle("/v1/relay-blind/route-reservations", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleRelayBlindRouteReservations)))
 	mux.Handle(privacyDirectoryRoute, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePrivacyDirectory)))
+	mux.Handle(privacyDirectoryLogRoute, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePrivacyDirectoryLog)))
 	if s.cfg.Features.ResponsesAPIEnabled {
 		mux.Handle("/v1/responses", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleResponses)))
 	} else {

@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import MacProviderCore
+import Security
 
 /// No predispatch error permits falling back to plaintext. Once the encrypted
 /// inference POST is attempted, uncertainty must never cause resubmission.
@@ -17,6 +18,11 @@ struct ConsumePrivacyBuyer: Sendable {
     static let maximumResponseBytes = 2 << 20
     let directoryPublicKey: String
     var requiredAssurance: String? = "code_bound_attested"
+    var approvedCDHashList: ApprovedCDHashList? = nil
+    var expectedAppAttestTeamID: String? = nil
+    /// Overrides the compiled Apple App Attestation Root CA DER in unit tests.
+    var appAttestRootDER: Data? = nil
+    var directoryLogStatePath: String? = nil
 
     private var assurance: String { requiredAssurance ?? "code_bound_attested" }
 
@@ -49,6 +55,33 @@ struct ConsumePrivacyBuyer: Sendable {
             )
             guard directoryResponse.response.statusCode == 200 else { throw invalid("local_privacy_directory_unavailable") }
             let directory = try Self.verifyDirectory(directoryResponse.data, publicKey: pinnedKey, now: Date())
+            let logRootHeader = directoryResponse.response.value(forHTTPHeaderField: "X-MacProvider-Privacy-Directory-Root-Hash")
+            let logIndexHeader = directoryResponse.response.value(forHTTPHeaderField: "X-MacProvider-Privacy-Directory-Log-Index")
+            if logRootHeader != nil || logIndexHeader != nil || directoryLogStatePath != nil {
+                var previousHead: DirectoryLogHead? = nil
+                if let statePath = directoryLogStatePath, FileManager.default.fileExists(atPath: statePath) {
+                    let prevData = try Data(contentsOf: URL(fileURLWithPath: statePath))
+                    previousHead = try Self.parseDirectoryLogHead(prevData)
+                }
+                var logURL = base.appendingPathComponent("v1/privacy-class/directory/log")
+                if let previousHead, var comps = URLComponents(url: logURL, resolvingAgainstBaseURL: false) {
+                    comps.queryItems = [URLQueryItem(name: "from_size", value: String(previousHead.treeSize))]
+                    if let resolved = comps.url { logURL = resolved }
+                }
+                let logResponse = try await network.exchange(
+                    url: logURL, method: "GET", bearer: request.bearerToken, body: nil, headers: [:],
+                    cancellation: request.cancellation, limit: 2 << 20
+                )
+                guard logResponse.response.statusCode == 200 else { throw invalid("local_privacy_directory_log_unavailable") }
+                let newHead = try Self.verifyDirectoryLog(logResponse.data, envelopeBytes: directoryResponse.data, previousHead: previousHead)
+                if let logRootHeader, !logRootHeader.isEmpty, logRootHeader != newHead.rootHash {
+                    throw invalid("local_privacy_directory_log_root_mismatch")
+                }
+                if let statePath = directoryLogStatePath {
+                    let encodedHead = try Self.encodeDirectoryLogHead(newHead)
+                    try encodedHead.write(to: URL(fileURLWithPath: statePath), options: .atomic)
+                }
+            }
             var paddedRequest = try PrivacyPayloadPadding.padRequest(request.body, maxBytes: RelayBlindEnvelope.maxCiphertextBytes)
             defer { paddedRequest.resetBytes(in: 0..<paddedRequest.count) }
             var reservationBody: [String: Any] = [
@@ -67,7 +100,9 @@ struct ConsumePrivacyBuyer: Sendable {
             guard reserved.response.statusCode == 200 else { throw invalid("local_privacy_reservation_unavailable") }
             let reservation = try Self.verifyReservation(
                 reserved.data, input: input, family: family, stream: request.streaming,
-                assurance: assurance, directory: directory, now: Date()
+                assurance: assurance, directory: directory, now: Date(),
+                approvedCDHashes: approvedCDHashList, expectedAppAttestTeamID: expectedAppAttestTeamID,
+                appAttestRootDER: appAttestRootDER
             )
             let privateKey = Curve25519.KeyAgreement.PrivateKey()
             let secret = try privateKey.sharedSecretFromKeyAgreement(
@@ -247,7 +282,7 @@ struct ConsumePrivacyBuyer: Sendable {
             let current = try string(entry, "fingerprint")
             _ = try RelayBlindBase64URL.decode(string(entry, "se_public_key_fingerprint"), exactCount: 32)
             guard current == fingerprint(identity), current > previous,
-                  ["enrolled", "operator_pin"].contains(try string(entry, "source")),
+                  try string(entry, "source") == "enrolled",
                   try signed(entry, "enrolled_at_unix") >= 0,
                   let flag = entry["revoked"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { throw PrivacyClassError.invalidMaterial }
             previous = current
@@ -263,12 +298,20 @@ struct ConsumePrivacyBuyer: Sendable {
     }
 
     static func verifyReservation(_ raw: Data, input: RequestMetadata, family: String, stream: Bool,
-                                          assurance: String, directory: Directory, now: Date) throws -> Reservation {
-        let expected: Set<String> = ["version", "provider_binding", "buyer_binding", "key_record_digest", "key_record", "kid",
+                                  assurance: String, directory: Directory, now: Date,
+                                  approvedCDHashes: ApprovedCDHashList? = nil,
+                                  expectedAppAttestTeamID: String? = nil,
+                                  appAttestRootDER: Data? = nil) throws -> Reservation {
+        let baseExpected: Set<String> = ["version", "provider_binding", "buyer_binding", "key_record_digest", "key_record", "kid",
             "endpoint_family", "model", "provider_model", "stream", "max_encrypted_request_bytes", "max_output_tokens",
             "input_token_upper_bound", "reservation_token_cap", "expires_at_unix", "cache_policy", "failover_policy",
             "privacy_class", "privacy_assurance", "privacy_key_attestation", "privacy_key_attestation_signature", "privacy_posture_verified_at_unix"]
-        let reservation = try object(raw, keys: expected)
+        let reservation = try object(raw)
+        var expected = baseExpected
+        if reservation["privacy_app_attest_bundle"] != nil {
+            expected.insert("privacy_app_attest_bundle")
+        }
+        try exact(reservation, expected)
         let clock = Int64(now.timeIntervalSince1970)
         guard try string(reservation, "version") == PrivacyClassConstants.reservationVersion,
               try string(reservation, "endpoint_family") == family,
@@ -330,6 +373,24 @@ struct ConsumePrivacyBuyer: Sendable {
         guard attestation.privacyClass == PrivacyClassConstants.v1, attestation.assurance == PrivacyClassConstants.assurance,
               attestation.keyRecordDigest == key.keyRecordDigest, attestation.notBeforeUnix == notBefore, attestation.expiresAtUnix == expires,
               identity.isValidSignature(signature, for: try attestation.framing()) else { throw PrivacyClassError.invalidMaterial }
+        if let approvedCDHashes, !approvedCDHashes.containsCDHash(attestation.codeCDHash, binaryVersion: attestation.binaryVersion) {
+            throw PrivacyClassError.invalidMaterial
+        }
+        if let bundleObject = reservation["privacy_app_attest_bundle"] as? [String: Any] {
+            try Self.verifyAppAttestBundle(
+                bundleObject,
+                expectedIdentityPublicKey: try string(entry, "identity_public_key"),
+                expectedKeyRecordDigest: key.keyRecordDigest,
+                expectedCodeCDHash: attestation.codeCDHash,
+                expectedBinaryVersion: attestation.binaryVersion,
+                expectedTeamID: expectedAppAttestTeamID,
+                approvedCDHashes: approvedCDHashes,
+                rootDER: appAttestRootDER,
+                now: now
+            )
+        } else if expectedAppAttestTeamID != nil || appAttestRootDER != nil {
+            throw PrivacyClassError.invalidMaterial
+        }
         let providerBinding = try string(reservation, "provider_binding"), buyerBinding = try string(reservation, "buyer_binding")
         _ = try RelayBlindBase64URL.decode(providerBinding, exactCount: 32)
         _ = try RelayBlindBase64URL.decode(buyerBinding, exactCount: 32)
@@ -585,5 +646,722 @@ struct ConsumePrivacyDisclosure {
             "apple_is_root_of_trust_for_app_attest", "sip_and_full_security_attested_when_app_attest_key_was_attested",
             "label_verified_by_coordinator_not_by_buyer"] + tail }
         return ["modified_binary_can_forge_posture_se_key_device_bound_not_code_bound", "root_sip_bypass_kernel_or_firmware_compromise"] + common + tail
+    }
+}
+
+
+// MARK: - SPEC-049 v0.9.0 Buyer-Side Trust Root (App Attest, Transparency Log, Offline-Signed CDHash List)
+
+extension ConsumePrivacyBuyer {
+    struct ApprovedCDHashEntry: Sendable, Equatable {
+        let teamID: String
+        let signingIdentifier: String
+        let codeCDHash: String
+        let binaryVersion: String
+    }
+
+    struct ApprovedCDHashList: Sendable, Equatable {
+        let sequence: UInt64
+        let issuedAtUnix: Int64
+        let entries: [ApprovedCDHashEntry]
+
+        func contains(teamID: String, signingIdentifier: String, codeCDHash: String, binaryVersion: String) -> Bool {
+            entries.contains {
+                $0.teamID == teamID &&
+                $0.signingIdentifier == signingIdentifier &&
+                $0.codeCDHash == codeCDHash &&
+                $0.binaryVersion == binaryVersion
+            }
+        }
+
+        func containsCDHash(_ codeCDHash: String, binaryVersion: String) -> Bool {
+            entries.contains { $0.codeCDHash == codeCDHash && $0.binaryVersion == binaryVersion }
+        }
+    }
+
+    struct DirectoryLogEntry: Sendable, Equatable {
+        let logIndex: UInt64
+        let prevEntryHash: String
+        let directorySHA256: String
+        let issuedAtUnix: Int64
+        let entryHash: String
+        let rootHash: String
+    }
+
+    struct DirectoryLogHead: Sendable, Equatable {
+        let treeSize: UInt64
+        let logIndex: UInt64
+        let entryHash: String
+        let rootHash: String
+        let directorySHA256: String
+    }
+
+    /// Compiled Apple App Attestation Root CA DER (SPEC-033 §5.7.2 / SPEC-049-R016).
+    private static let appleAppAttestRootDERBase64 =
+        "MIICITCCAaegAwIBAgIQC/O+DvHN0uD7jG5yH2IXmDAKBggqhkjOPQQDAzBSMSYw" +
+        "JAYDVQQDDB1BcHBsZSBBcHAgQXR0ZXN0YXRpb24gUm9vdCBDQTETMBEGA1UECgwK" +
+        "QXBwbGUgSW5jLjETMBEGA1UECAwKQ2FsaWZvcm5pYTAeFw0yMDAzMTgxODMyNTNa" +
+        "Fw00NTAzMTUwMDAwMDBaMFIxJjAkBgNVBAMMHUFwcGxlIEFwcCBBdHRlc3RhdGlv" +
+        "biBSb290IENBMRMwEQYDVQQKDApBcHBsZSBJbmMuMRMwEQYDVQQIDApDYWxpZm9y" +
+        "bmlhMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAERTHhmLW07ATaFQIEVwTtT4dyctdh" +
+        "NbJhFs/Ii2FdCgAHGbpphY3+d8qjuDngIN3WVhQUBHAoMeQ/cLiP1sOUtgjqK9au" +
+        "Yen1mMEvRq9Sk3Jm5X8U62H+xTD3FE9TgS41o0IwQDAPBgNVHRMBAf8EBTADAQH/" +
+        "MB0GA1UdDgQWBBSskRBTM72+aEH/pwyp5frq5eWKoTAOBgNVHQ8BAf8EBAMCAQYw" +
+        "CgYIKoZIzj0EAwMDaAAwZQIwQgFGnByvsiVbpTKwSga0kP0e8EeDS4+sQmTvb7vn" +
+        "53O5+FRXgeLhpJ06ysC5PrOyAjEAp5U4xDgEgllF7En3VcE3iexZZtKeYnpqtijV" +
+        "oyFraWVIyd/dganmrduC1bmTBGwD"
+    private static let appleAppAttestRootFingerprint =
+        "1cb9823ba28ba6ad2d33a006941de2ae4f513ef1d4e831b9f7e0fa7b6242c932"
+    private static let appleAppAttestRequiredACLBase64 =
+        "MEAMAjExMDowCQwCb2uhAwEB/zAJDAJvYaEDAQH/MAsMBG9kZWyhAwEB/zAVDARvc2duoAYMBHJzZWMwBaYDAgEB"
+    private static let genesisPrevEntryHash =
+        "0000000000000000000000000000000000000000000000000000000000000000"
+
+    static func verifyApprovedCDHashList(_ raw: Data, publicKey: Curve25519.Signing.PublicKey) throws -> ApprovedCDHashList {
+        guard !raw.isEmpty, raw.count <= 1 << 20 else { throw PrivacyClassError.invalidMaterial }
+        let envelope = try object(raw, keys: ["version", "key_id", "payload", "signature"])
+        guard try string(envelope, "version") == "privacy-approved-cdhashes-envelope-v1",
+              try string(envelope, "key_id") == fingerprint(publicKey.rawRepresentation) else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        let payload = try RelayBlindBase64URL.decode(string(envelope, "payload"))
+        let signature = try RelayBlindBase64URL.decode(string(envelope, "signature"), exactCount: 64)
+        var framed = Data()
+        framed.appendFramed(Data("macprovider/spec049/approved-cdhashes/v1".utf8))
+        framed.appendFramed(payload)
+        guard publicKey.isValidSignature(signature, for: framed) else { throw PrivacyClassError.invalidMaterial }
+        let body = try object(payload, keys: ["version", "privacy_class", "sequence", "issued_at_unix", "entries"])
+        let sequence = try unsigned(body, "sequence")
+        let issued = try signed(body, "issued_at_unix")
+        guard try string(body, "version") == "privacy-approved-cdhashes-v1",
+              try string(body, "privacy_class") == PrivacyClassConstants.v1,
+              sequence >= 1, issued >= 0,
+              let rawEntries = body["entries"] as? [[String: Any]], rawEntries.count <= 4096 else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        var entries: [ApprovedCDHashEntry] = []
+        entries.reserveCapacity(rawEntries.count)
+        for item in rawEntries {
+            try exact(item, ["team_id", "signing_identifier", "code_cdhash", "binary_version"])
+            let entry = ApprovedCDHashEntry(
+                teamID: try string(item, "team_id"),
+                signingIdentifier: try string(item, "signing_identifier"),
+                codeCDHash: try string(item, "code_cdhash"),
+                binaryVersion: try string(item, "binary_version")
+            )
+            guard Self.isValidTeamID(entry.teamID),
+                  Self.isValidCDHash(entry.codeCDHash),
+                  !entry.signingIdentifier.isEmpty, entry.signingIdentifier.utf8.count <= 128,
+                  !entry.binaryVersion.isEmpty, entry.binaryVersion.utf8.count <= 128 else {
+                throw PrivacyClassError.invalidMaterial
+            }
+            if let prev = entries.last {
+                let ordered = (prev.codeCDHash, prev.binaryVersion, prev.teamID, prev.signingIdentifier) <
+                              (entry.codeCDHash, entry.binaryVersion, entry.teamID, entry.signingIdentifier)
+                guard ordered else { throw PrivacyClassError.invalidMaterial }
+            }
+            entries.append(entry)
+        }
+        return ApprovedCDHashList(sequence: sequence, issuedAtUnix: issued, entries: entries)
+    }
+
+    static func encodeDirectoryLogHead(_ head: DirectoryLogHead) throws -> Data {
+        try encode([
+            "tree_size": head.treeSize,
+            "log_index": head.logIndex,
+            "entry_hash": head.entryHash,
+            "root_hash": head.rootHash,
+            "directory_sha256": head.directorySHA256,
+        ])
+    }
+
+    static func parseDirectoryLogHead(_ raw: Data) throws -> DirectoryLogHead {
+        let obj = try object(raw, keys: ["tree_size", "log_index", "entry_hash", "root_hash", "directory_sha256"])
+        let treeSize = try unsigned(obj, "tree_size")
+        let logIndex = try unsigned(obj, "log_index")
+        let entryHash = try string(obj, "entry_hash")
+        let rootHash = try string(obj, "root_hash")
+        let dirSHA = try string(obj, "directory_sha256")
+        guard treeSize > 0, logIndex == treeSize - 1,
+              Self.decodeHexSHA256(entryHash) != nil,
+              Self.decodeHexSHA256(rootHash) != nil,
+              Self.decodeHexSHA256(dirSHA) != nil else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        return DirectoryLogHead(treeSize: treeSize, logIndex: logIndex, entryHash: entryHash, rootHash: rootHash, directorySHA256: dirSHA)
+    }
+
+    static func verifyDirectoryLog(_ raw: Data, envelopeBytes: Data, previousHead: DirectoryLogHead?) throws -> DirectoryLogHead {
+        guard !raw.isEmpty, raw.count <= 2 << 20 else { throw PrivacyClassError.invalidMaterial }
+        let body = try object(raw)
+        var allowed: Set<String> = ["version", "tree_size", "root_hash", "entries", "inclusion_proof"]
+        if body["consistency_proof"] != nil { allowed.insert("consistency_proof") }
+        try exact(body, allowed)
+        let treeSize = try unsigned(body, "tree_size")
+        let rootHash = try string(body, "root_hash")
+        guard try string(body, "version") == "privacy-directory-log-v1",
+              treeSize > 0, Self.decodeHexSHA256(rootHash) != nil,
+              let rawEntries = body["entries"] as? [[String: Any]], !rawEntries.isEmpty, rawEntries.count <= 256,
+              let inclusionProof = body["inclusion_proof"] as? [String], inclusionProof.count <= 64 else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        var entries: [DirectoryLogEntry] = []
+        entries.reserveCapacity(rawEntries.count)
+        for item in rawEntries {
+            try exact(item, ["log_index", "prev_entry_hash", "directory_sha256", "issued_at_unix", "entry_hash", "root_hash"])
+            let entry = DirectoryLogEntry(
+                logIndex: try unsigned(item, "log_index"),
+                prevEntryHash: try string(item, "prev_entry_hash"),
+                directorySHA256: try string(item, "directory_sha256"),
+                issuedAtUnix: try signed(item, "issued_at_unix"),
+                entryHash: try string(item, "entry_hash"),
+                rootHash: try string(item, "root_hash")
+            )
+            guard entry.logIndex < treeSize, entry.issuedAtUnix >= 0,
+                  Self.decodeHexSHA256(entry.prevEntryHash) != nil,
+                  Self.decodeHexSHA256(entry.directorySHA256) != nil,
+                  Self.decodeHexSHA256(entry.entryHash) != nil,
+                  Self.decodeHexSHA256(entry.rootHash) != nil else {
+                throw PrivacyClassError.invalidMaterial
+            }
+            if entry.logIndex == 0 {
+                guard entry.prevEntryHash == Self.genesisPrevEntryHash else { throw PrivacyClassError.invalidMaterial }
+            }
+            let expectedHash = Self.computeDirectoryLogEntryHash(
+                logIndex: entry.logIndex, prevEntryHash: entry.prevEntryHash,
+                directorySHA256: entry.directorySHA256, issuedAtUnix: entry.issuedAtUnix
+            )
+            guard expectedHash == entry.entryHash else { throw PrivacyClassError.invalidMaterial }
+            if let prev = entries.last {
+                guard entry.logIndex == prev.logIndex + 1, entry.prevEntryHash == prev.entryHash else {
+                    throw PrivacyClassError.invalidMaterial
+                }
+            }
+            entries.append(entry)
+        }
+        let latest = entries[entries.count - 1]
+        let expectedDirSHA = Self.hexSHA256(envelopeBytes)
+        guard latest.logIndex == treeSize - 1,
+              latest.rootHash == rootHash,
+              latest.directorySHA256 == expectedDirSHA else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        try Self.verifyMerkleInclusion(logIndex: latest.logIndex, treeSize: treeSize, entryHashHex: latest.entryHash, rootHashHex: rootHash, auditPath: inclusionProof)
+        if let prevHead = previousHead {
+            guard treeSize >= prevHead.treeSize else { throw PrivacyClassError.invalidMaterial }
+            if treeSize == prevHead.treeSize {
+                guard rootHash == prevHead.rootHash,
+                      latest.entryHash == prevHead.entryHash,
+                      latest.directorySHA256 == prevHead.directorySHA256 else {
+                    throw PrivacyClassError.invalidMaterial
+                }
+            } else {
+                guard let consistencyProof = body["consistency_proof"] as? [String], consistencyProof.count <= 64 else {
+                    throw PrivacyClassError.invalidMaterial
+                }
+                try Self.verifyMerkleConsistency(oldSize: prevHead.treeSize, oldRootHex: prevHead.rootHash, newSize: treeSize, newRootHex: rootHash, proof: consistencyProof)
+            }
+        }
+        return DirectoryLogHead(
+            treeSize: treeSize, logIndex: latest.logIndex,
+            entryHash: latest.entryHash, rootHash: rootHash, directorySHA256: latest.directorySHA256
+        )
+    }
+
+    static func verifyAppAttestBundle(
+        _ bundle: [String: Any],
+        expectedIdentityPublicKey: String,
+        expectedKeyRecordDigest: String,
+        expectedCodeCDHash: String,
+        expectedBinaryVersion: String,
+        expectedTeamID: String?,
+        approvedCDHashes: ApprovedCDHashList?,
+        rootDER: Data?,
+        now: Date
+    ) throws {
+        try exact(bundle, [
+            "version", "attestation_object", "client_data_hash", "app_id",
+            "key_id", "code_bound_statement", "assertion", "posture_statement",
+        ])
+        guard try string(bundle, "version") == "privacy-app-attest-bundle-v1" else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        let appID = try string(bundle, "app_id")
+        guard let dotIndex = appID.firstIndex(of: ".") else { throw PrivacyClassError.invalidMaterial }
+        let teamID = String(appID[..<dotIndex])
+        let bundleID = String(appID[appID.index(after: dotIndex)...])
+        guard Self.isValidTeamID(teamID), bundleID == "tech.malibu.app" else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        if let expectedTeamID, teamID != expectedTeamID {
+            throw PrivacyClassError.invalidMaterial
+        }
+        let attestationRaw = try RelayBlindBase64URL.decode(string(bundle, "attestation_object"))
+        let clientDataHash = try RelayBlindBase64URL.decode(string(bundle, "client_data_hash"), exactCount: 32)
+        let keyIDRaw = try RelayBlindBase64URL.decode(string(bundle, "key_id"), exactCount: 32)
+        let keyIDB64 = try string(bundle, "key_id")
+        let assertionRaw = try RelayBlindBase64URL.decode(string(bundle, "assertion"))
+        guard !attestationRaw.isEmpty, attestationRaw.count <= 16384,
+              !assertionRaw.isEmpty, assertionRaw.count <= 2048 else {
+            throw PrivacyClassError.invalidMaterial
+        }
+
+        // 1. Resolve trust anchor: compiled Apple App Attestation Root CA (pinned SHA-256) or test root.
+        let anchorDER: Data
+        if let rootDER {
+            anchorDER = rootDER
+        } else {
+            guard let compiled = Data(base64Encoded: Self.appleAppAttestRootDERBase64),
+                  Self.hexSHA256(compiled) == Self.appleAppAttestRootFingerprint else {
+                throw PrivacyClassError.invalidMaterial
+            }
+            anchorDER = compiled
+        }
+        guard let anchorCert = SecCertificateCreateWithData(nil, anchorDER as CFData) else {
+            throw PrivacyClassError.invalidMaterial
+        }
+
+        // 2. Parse CBOR attestation object {fmt, attStmt: {x5c, receipt}, authData}.
+        let attCBOR = try ConsumePrivacyCBOR.decode(attestationRaw)
+        guard case .map(let attMap) = attCBOR, attMap.count == 3,
+              case .text("apple-appattest") = attMap["fmt"],
+              case .bytes(let authData) = attMap["authData"],
+              case .map(let attStmt) = attMap["attStmt"], attStmt.count == 2,
+              case .array(let x5cItems) = attStmt["x5c"], x5cItems.count >= 2,
+              case .bytes(let receipt) = attStmt["receipt"], !receipt.isEmpty else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        var certChain: [SecCertificate] = []
+        var leafDER = Data()
+        for (idx, item) in x5cItems.enumerated() {
+            guard case .bytes(let der) = item, let cert = SecCertificateCreateWithData(nil, der as CFData) else {
+                throw PrivacyClassError.invalidMaterial
+            }
+            if idx == 0 { leafDER = der }
+            certChain.append(cert)
+        }
+
+        // 3. Verify X.509 certificate chain against Apple App Attestation Root CA (or injected test root).
+        var trustRef: SecTrust?
+        let status = SecTrustCreateWithCertificates(certChain as CFArray, SecPolicyCreateBasicX509(), &trustRef)
+        guard status == errSecSuccess, let trust = trustRef,
+              SecTrustSetAnchorCertificates(trust, [anchorCert] as CFArray) == errSecSuccess,
+              SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
+              SecTrustSetVerifyDate(trust, now as CFDate) == errSecSuccess,
+              SecTrustEvaluateWithError(trust, nil) else {
+            throw PrivacyClassError.invalidMaterial
+        }
+
+        // 4. Extract leaf P-256 uncompressed public key and verify keyId == SHA-256(leafPub).
+        guard let secKey = SecCertificateCopyKey(certChain[0]),
+              let leafPubData = SecKeyCopyExternalRepresentation(secKey, nil) as Data?,
+              leafPubData.count == 65, leafPubData[0] == 0x04,
+              Data(SHA256.hash(data: leafPubData)) == keyIDRaw else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        let leafP256Key = try P256.Signing.PublicKey(x963Representation: leafPubData)
+
+        // 5. Verify authData: rpIdHash == SHA-256(appID), AT flag, counter == 0, production AAGUID, credentialId == keyId.
+        guard authData.count >= 55 + 32 else { throw PrivacyClassError.invalidMaterial }
+        let rpIdHash = Data(SHA256.hash(data: Data(appID.utf8)))
+        guard authData.prefix(32) == rpIdHash else { throw PrivacyClassError.invalidMaterial }
+        let flags = authData[32]
+        let signCount = (UInt32(authData[33]) << 24) | (UInt32(authData[34]) << 16) | (UInt32(authData[35]) << 8) | UInt32(authData[36])
+        let productionAAGUID = Data("appattest".utf8) + Data(repeating: 0, count: 7)
+        let aaguid = authData.subdata(in: 37..<53)
+        let credLen = (UInt16(authData[53]) << 8) | UInt16(authData[54])
+        guard (flags & 0x40) != 0, signCount == 0, aaguid == productionAAGUID, credLen == 32 else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        let credID = authData.subdata(in: 55..<87)
+        guard credID == keyIDRaw else { throw PrivacyClassError.invalidMaterial }
+
+        // 6. Verify Apple nonce extension (1.2.840.113635.100.8.2) and SIP + Full Security ACL (1.2.840.113635.100.8.6).
+        let expectedNonce = Data(SHA256.hash(data: authData + clientDataHash))
+        guard let requiredACL = Data(base64Encoded: Self.appleAppAttestRequiredACLBase64),
+              ConsumePrivacyDER.leafContainsNonce(leafDER, expectedNonce: expectedNonce),
+              ConsumePrivacyDER.leafContainsACL(leafDER, requiredACL: requiredACL) else {
+            throw PrivacyClassError.invalidMaterial
+        }
+
+        // 7. Parse and verify PostureStatement and CodeBoundStatement bindings.
+        guard let postureObj = bundle["posture_statement"] as? [String: Any],
+              let cbObj = bundle["code_bound_statement"] as? [String: Any] else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        let posture = try Self.parsePostureStatement(postureObj)
+        guard posture.hardenedRuntime, posture.libraryValidation, !posture.getTaskAllow,
+              !posture.csDebugged, !posture.pTraced, posture.ptDenyAttachApplied,
+              posture.coreDumpsDisabled, posture.sipEnabled, posture.diagnosticEnvClear,
+              posture.kvDiskTierDisabled, posture.runtimeSource == PrivacyClassConstants.runtimeSource,
+              posture.teamID == teamID,
+              posture.signingIdentifier == PrivacyCodeBoundConstants.runtimeSigningIdentifier,
+              posture.codeCDHash == expectedCodeCDHash,
+              posture.binaryVersion == expectedBinaryVersion,
+              posture.privacyKeyRecordDigests.contains(expectedKeyRecordDigest) else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        let postureFraming = try posture.framing()
+        let postureDigestB64 = RelayBlindBase64URL.encode(Data(SHA256.hash(data: postureFraming)))
+        let cb = try PrivacyCodeBoundStatement(object: cbObj)
+        guard cb.providerID == posture.providerID,
+              cb.assignedSession == posture.assignedSession,
+              cb.nonce == posture.nonce,
+              cb.postureDigest == postureDigestB64,
+              cb.identityPublicKey == expectedIdentityPublicKey,
+              cb.appAttestKeyID == keyIDB64,
+              cb.runtimeTeamID == teamID,
+              cb.runtimeSigningIdentifier == PrivacyCodeBoundConstants.runtimeSigningIdentifier,
+              cb.runtimeCDHash == posture.codeCDHash,
+              PrivacyCodeBoundConstants.csFlagsAcceptable(cb.runtimeCSFlags) else {
+            throw PrivacyClassError.invalidMaterial
+        }
+
+        // 8. Verify App Attest assertion signature over SHA-256(authenticatorData || SHA-256(cb.framing())).
+        let assertCBOR = try ConsumePrivacyCBOR.decode(assertionRaw)
+        guard case .map(let assertMap) = assertCBOR, assertMap.count == 2,
+              case .bytes(let sigDER) = assertMap["signature"], !sigDER.isEmpty, sigDER.count <= 72,
+              case .bytes(let assertAuthData) = assertMap["authenticatorData"], assertAuthData.count >= 37, assertAuthData.count <= 512,
+              assertAuthData.prefix(32) == rpIdHash else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        let assertCounter = (UInt32(assertAuthData[33]) << 24) | (UInt32(assertAuthData[34]) << 16) | (UInt32(assertAuthData[35]) << 8) | UInt32(assertAuthData[36])
+        guard assertCounter > 0 else { throw PrivacyClassError.invalidMaterial }
+        let cbClientDataHash = Data(SHA256.hash(data: try cb.framing()))
+        let assertNonce = Data(SHA256.hash(data: assertAuthData + cbClientDataHash))
+        let ecdsaSig = try P256.Signing.ECDSASignature(derRepresentation: sigDER)
+        guard leafP256Key.isValidSignature(ecdsaSig, for: assertNonce) else {
+            throw PrivacyClassError.invalidMaterial
+        }
+
+        // 9. Verify attested code_cdhash against offline-signed approved cdhash list when present.
+        if let approvedCDHashes {
+            guard approvedCDHashes.contains(
+                teamID: posture.teamID, signingIdentifier: posture.signingIdentifier,
+                codeCDHash: posture.codeCDHash, binaryVersion: posture.binaryVersion
+            ) else {
+                throw PrivacyClassError.invalidMaterial
+            }
+        }
+    }
+
+    private static func parsePostureStatement(_ obj: [String: Any]) throws -> PrivacyPostureStatement {
+        try exact(obj, [
+            "version", "privacy_class", "provider_id", "assigned_session", "nonce", "sequence",
+            "issued_at_unix", "binary_version", "code_cdhash", "team_id", "signing_identifier",
+            "hardened_runtime", "library_validation", "get_task_allow", "cs_debugged", "p_traced",
+            "pt_deny_attach_applied", "core_dumps_disabled", "sip_enabled", "runtime_source",
+            "diagnostic_env_clear", "kv_disk_tier_disabled", "se_key_backend", "privacy_key_record_digests",
+        ])
+        guard let digests = obj["privacy_key_record_digests"] as? [String] else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        return PrivacyPostureStatement(
+            version: try string(obj, "version"),
+            privacyClass: try string(obj, "privacy_class"),
+            providerID: try string(obj, "provider_id"),
+            assignedSession: try string(obj, "assigned_session"),
+            nonce: try string(obj, "nonce"),
+            sequence: try unsigned(obj, "sequence"),
+            issuedAtUnix: try signed(obj, "issued_at_unix"),
+            binaryVersion: try string(obj, "binary_version"),
+            codeCDHash: try string(obj, "code_cdhash"),
+            teamID: try string(obj, "team_id"),
+            signingIdentifier: try string(obj, "signing_identifier"),
+            hardenedRuntime: try boolean(obj, "hardened_runtime"),
+            libraryValidation: try boolean(obj, "library_validation"),
+            getTaskAllow: try boolean(obj, "get_task_allow"),
+            csDebugged: try boolean(obj, "cs_debugged"),
+            pTraced: try boolean(obj, "p_traced"),
+            ptDenyAttachApplied: try boolean(obj, "pt_deny_attach_applied"),
+            coreDumpsDisabled: try boolean(obj, "core_dumps_disabled"),
+            sipEnabled: try boolean(obj, "sip_enabled"),
+            runtimeSource: try string(obj, "runtime_source"),
+            diagnosticEnvClear: try boolean(obj, "diagnostic_env_clear"),
+            kvDiskTierDisabled: try boolean(obj, "kv_disk_tier_disabled"),
+            seKeyBackend: try string(obj, "se_key_backend"),
+            privacyKeyRecordDigests: digests
+        )
+    }
+
+    private static func isValidTeamID(_ value: String) -> Bool {
+        let utf8 = Array(value.utf8)
+        guard utf8.count == 10 else { return false }
+        return utf8.allSatisfy { ($0 >= 65 && $0 <= 90) || ($0 >= 48 && $0 <= 57) }
+    }
+
+    private static func isValidCDHash(_ value: String) -> Bool {
+        let utf8 = Array(value.utf8)
+        guard utf8.count == 40 else { return false }
+        return utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+    }
+
+    private static func hexSHA256(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func decodeHexSHA256(_ hex: String) -> Data? {
+        let bytes = Array(hex.utf8)
+        guard bytes.count == 64 else { return nil }
+        var out = Data(capacity: 32)
+        var i = 0
+        while i < 64 {
+            guard let hi = hexNibble(bytes[i]), let lo = hexNibble(bytes[i + 1]) else { return nil }
+            out.append((hi << 4) | lo)
+            i += 2
+        }
+        return out
+    }
+
+    private static func hexNibble(_ c: UInt8) -> UInt8? {
+        if c >= 48 && c <= 57 { return c - 48 }
+        if c >= 97 && c <= 102 { return c - 87 }
+        return nil
+    }
+
+    private static func computeDirectoryLogEntryHash(logIndex: UInt64, prevEntryHash: String, directorySHA256: String, issuedAtUnix: Int64) -> String {
+        var buf = Data()
+        buf.appendFramed(Data("macprovider/spec049/directory-log-entry/v1".utf8))
+        buf.appendUnsigned64(logIndex)
+        buf.appendFramed(Data(prevEntryHash.utf8))
+        buf.appendFramed(Data(directorySHA256.utf8))
+        buf.appendSigned64(issuedAtUnix)
+        return hexSHA256(buf)
+    }
+
+    private static func merkleLeafHash(_ entryHash: Data) -> Data {
+        var buf = Data([0x00])
+        buf.append(entryHash)
+        return Data(SHA256.hash(data: buf))
+    }
+
+    private static func merkleNodeHash(_ left: Data, _ right: Data) -> Data {
+        var buf = Data([0x01])
+        buf.append(left)
+        buf.append(right)
+        return Data(SHA256.hash(data: buf))
+    }
+
+    private static func verifyMerkleInclusion(logIndex: UInt64, treeSize: UInt64, entryHashHex: String, rootHashHex: String, auditPath: [String]) throws {
+        guard treeSize > 0, logIndex < treeSize,
+              let rawEntry = decodeHexSHA256(entryHashHex),
+              let expectedRoot = decodeHexSHA256(rootHashHex) else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        var fn = logIndex
+        var sn = treeSize - 1
+        var r = merkleLeafHash(rawEntry)
+        for pHex in auditPath {
+            guard sn != 0, let p = decodeHexSHA256(pHex) else { throw PrivacyClassError.invalidMaterial }
+            if (fn & 1) == 1 || fn == sn {
+                r = merkleNodeHash(p, r)
+                while fn != 0 && (fn & 1) == 0 {
+                    fn >>= 1
+                    sn >>= 1
+                }
+            } else {
+                r = merkleNodeHash(r, p)
+            }
+            fn >>= 1
+            sn >>= 1
+        }
+        guard sn == 0, r == expectedRoot else { throw PrivacyClassError.invalidMaterial }
+    }
+
+    private static func verifyMerkleConsistency(oldSize: UInt64, oldRootHex: String, newSize: UInt64, newRootHex: String, proof: [String]) throws {
+        guard oldSize > 0, oldSize <= newSize,
+              let first = decodeHexSHA256(oldRootHex),
+              let second = decodeHexSHA256(newRootHex) else {
+            throw PrivacyClassError.invalidMaterial
+        }
+        if oldSize == newSize {
+            guard proof.isEmpty, first == second else { throw PrivacyClassError.invalidMaterial }
+            return
+        }
+        guard !proof.isEmpty else { throw PrivacyClassError.invalidMaterial }
+        let nodes = try proof.map { hex -> Data in
+            guard let d = decodeHexSHA256(hex) else { throw PrivacyClassError.invalidMaterial }
+            return d
+        }
+        var fn = oldSize - 1
+        var sn = newSize - 1
+        var fr: Data
+        var sr: Data
+        var idx = 0
+        if (oldSize & (oldSize - 1)) == 0 {
+            fr = first
+            sr = first
+        } else {
+            fr = nodes[0]
+            sr = nodes[0]
+            idx = 1
+        }
+        while (fn & 1) == 1 {
+            fn >>= 1
+            sn >>= 1
+        }
+        while idx < nodes.count {
+            guard sn != 0 else { throw PrivacyClassError.invalidMaterial }
+            let c = nodes[idx]
+            if (fn & 1) == 1 || fn == sn {
+                fr = merkleNodeHash(c, fr)
+                sr = merkleNodeHash(c, sr)
+                while fn != 0 && (fn & 1) == 0 {
+                    fn >>= 1
+                    sn >>= 1
+                }
+            } else {
+                sr = merkleNodeHash(sr, c)
+            }
+            fn >>= 1
+            sn >>= 1
+            idx += 1
+        }
+        guard sn == 0, fr == first, sr == second else { throw PrivacyClassError.invalidMaterial }
+    }
+}
+
+/// Minimal strict definite-length CBOR decoder for Apple App Attest objects.
+private enum ConsumePrivacyCBOR {
+    indirect enum Value {
+        case uint(UInt64)
+        case neg(Int64)
+        case bytes(Data)
+        case text(String)
+        case array([Value])
+        case map([String: Value])
+    }
+
+    static func decode(_ data: Data) throws -> Value {
+        var offset = 0
+        let value = try readValue(data, offset: &offset, depth: 0)
+        guard offset == data.count else { throw PrivacyClassError.invalidMaterial }
+        return value
+    }
+
+    private static func readUint(_ data: Data, offset: inout Int, additional: UInt8) throws -> UInt64 {
+        if additional < 24 { return UInt64(additional) }
+        let count: Int
+        switch additional {
+        case 24: count = 1
+        case 25: count = 2
+        case 26: count = 4
+        case 27: count = 8
+        default: throw PrivacyClassError.invalidMaterial
+        }
+        guard offset + count <= data.count else { throw PrivacyClassError.invalidMaterial }
+        var v: UInt64 = 0
+        for i in 0..<count {
+            v = (v << 8) | UInt64(data[offset + i])
+        }
+        offset += count
+        return v
+    }
+
+    private static func readValue(_ data: Data, offset: inout Int, depth: Int) throws -> Value {
+        guard depth < 8, offset < data.count else { throw PrivacyClassError.invalidMaterial }
+        let initial = data[offset]
+        offset += 1
+        let major = initial >> 5
+        let add = initial & 0x1f
+        let arg = try readUint(data, offset: &offset, additional: add)
+        switch major {
+        case 0:
+            return .uint(arg)
+        case 1:
+            guard arg <= UInt64(Int64.max) else { throw PrivacyClassError.invalidMaterial }
+            return .neg(-1 - Int64(arg))
+        case 2:
+            guard arg <= 65536, offset + Int(arg) <= data.count else { throw PrivacyClassError.invalidMaterial }
+            let slice = data.subdata(in: offset..<(offset + Int(arg)))
+            offset += Int(arg)
+            return .bytes(slice)
+        case 3:
+            guard arg <= 65536, offset + Int(arg) <= data.count else { throw PrivacyClassError.invalidMaterial }
+            let slice = data.subdata(in: offset..<(offset + Int(arg)))
+            offset += Int(arg)
+            guard let text = String(data: slice, encoding: .utf8) else { throw PrivacyClassError.invalidMaterial }
+            return .text(text)
+        case 4:
+            guard arg <= 64 else { throw PrivacyClassError.invalidMaterial }
+            var items: [Value] = []
+            for _ in 0..<Int(arg) {
+                items.append(try readValue(data, offset: &offset, depth: depth + 1))
+            }
+            return .array(items)
+        case 5:
+            guard arg <= 64 else { throw PrivacyClassError.invalidMaterial }
+            var dict: [String: Value] = [:]
+            for _ in 0..<Int(arg) {
+                guard case .text(let k) = try readValue(data, offset: &offset, depth: depth + 1),
+                      dict[k] == nil else {
+                    throw PrivacyClassError.invalidMaterial
+                }
+                dict[k] = try readValue(data, offset: &offset, depth: depth + 1)
+            }
+            return .map(dict)
+        default:
+            throw PrivacyClassError.invalidMaterial
+        }
+    }
+}
+
+/// Minimal DER scanner for Apple App Attest X.509 leaf certificate extensions
+/// (OID 1.2.840.113635.100.8.2 nonce and OID 1.2.840.113635.100.8.6 ACL).
+private enum ConsumePrivacyDER {
+    // DER-encoded OID 1.2.840.113635.100.8.2: 06 09 2a 86 48 86 f7 63 64 08 02
+    private static let nonceOIDBytes = Data([0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x08, 0x02])
+    // DER-encoded OID 1.2.840.113635.100.8.6: 06 09 2a 86 48 86 f7 63 64 08 06
+    private static let aclOIDBytes = Data([0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x08, 0x06])
+
+    static func leafContainsNonce(_ certDER: Data, expectedNonce: Data) -> Bool {
+        guard let extnValue = extractExtensionValue(certDER, oidDER: nonceOIDBytes) else { return false }
+        // Apple encodes nonce as SEQUENCE { [1] EXPLICIT OCTET STRING(32) }
+        return extnValue.range(of: Data([0x04, 0x20]) + expectedNonce) != nil
+    }
+
+    static func leafContainsACL(_ certDER: Data, requiredACL: Data) -> Bool {
+        guard let extnValue = extractExtensionValue(certDER, oidDER: aclOIDBytes) else { return false }
+        return extnValue.range(of: requiredACL) != nil
+    }
+
+    private static func extractExtensionValue(_ certDER: Data, oidDER: Data) -> Data? {
+        guard let oidRange = certDER.range(of: oidDER) else { return nil }
+        var offset = oidRange.upperBound
+        // Optional critical BOOLEAN (tag 0x01)
+        if offset < certDER.count && certDER[offset] == 0x01 {
+            guard let next = skipTLV(certDER, offset: offset) else { return nil }
+            offset = next
+        }
+        // extnValue OCTET STRING (tag 0x04)
+        guard offset < certDER.count, certDER[offset] == 0x04 else { return nil }
+        return readTLVContent(certDER, offset: offset)
+    }
+
+    private static func readLength(_ data: Data, offset: inout Int) -> Int? {
+        guard offset < data.count else { return nil }
+        let first = data[offset]
+        offset += 1
+        if first < 0x80 { return Int(first) }
+        let numBytes = Int(first & 0x7f)
+        guard numBytes >= 1, numBytes <= 3, offset + numBytes <= data.count else { return nil }
+        var length = 0
+        for i in 0..<numBytes {
+            length = (length << 8) | Int(data[offset + i])
+        }
+        offset += numBytes
+        return length
+    }
+
+    private static func skipTLV(_ data: Data, offset: Int) -> Int? {
+        var idx = offset + 1
+        guard let len = readLength(data, offset: &idx), idx + len <= data.count else { return nil }
+        return idx + len
+    }
+
+    private static func readTLVContent(_ data: Data, offset: Int) -> Data? {
+        var idx = offset + 1
+        guard let len = readLength(data, offset: &idx), idx + len <= data.count else { return nil }
+        return data.subdata(in: idx..<(idx + len))
     }
 }

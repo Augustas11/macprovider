@@ -420,7 +420,6 @@ func newPrivacyFixture(t *testing.T, mutate func(*config.PrivacyClassConfig)) *p
 	se.Y.FillBytes(seRaw[32:])
 	cfg := config.PrivacyClassConfig{
 		Enabled:                         true,
-		ProviderSEPublicKeys:            map[string]string{"provider-a": base64.StdEncoding.EncodeToString(seRaw)},
 		ApprovedCodeIdentities:          []config.ApprovedCodeIdentity{approvedIdentity(fixtureCDHash)},
 		AllowedSEKeyBackends:            []string{PrivacySEBackendFile, PrivacySEBackendKeychain},
 		PostureChallengeIntervalSeconds: 60,
@@ -437,7 +436,21 @@ func newPrivacyFixture(t *testing.T, mutate func(*config.PrivacyClassConfig)) *p
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	public := identity.Public().(ed25519.PublicKey)
-	auth, err := NewPrivacyAuthority(store, cfg, map[string]string{"provider-a": base64.RawURLEncoding.EncodeToString(public)}, 8, 5*time.Minute)
+	if err := store.EnrollPrivacyIdentity(context.Background(), PrivacyEnrollment{
+		ProviderID:          "provider-a",
+		IdentityPublicKey:   encodeBase64URL(public),
+		IdentityFingerprint: PublicKeyFingerprint(public),
+		SEPublicKey:         base64.StdEncoding.EncodeToString(seRaw),
+		SEFingerprint:       PublicKeyFingerprint(seRaw),
+		TeamID:              fixtureTeamID,
+		SigningIdentifier:   "live.malibu.provider.cli",
+		CodeCDHash:          fixtureCDHash,
+		BinaryVersion:       fixtureBinary,
+		EnrolledAtUnix:      now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := NewPrivacyAuthority(store, cfg, nil, 8, 5*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

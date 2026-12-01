@@ -325,12 +325,6 @@ func TestRotationRejectsWithoutQuarantine(t *testing.T) {
 			t.Fatalf("rotation back = %q, %v", reason, err)
 		}
 	})
-	t.Run("operator-pinned identity", func(t *testing.T) {
-		f := newPrivacyFixture(t, nil)
-		if _, _, reason := f.auth.BeginRotationChallenge(context.Background(), f.providerID, f.session, f.now); reason != RotationIdentityPinned {
-			t.Fatalf("pinned identity challenge reason = %q", reason)
-		}
-	})
 	t.Run("not enrolled", func(t *testing.T) {
 		f := newEnrollmentFixture(t, nil)
 		if _, _, reason := f.auth.BeginRotationChallenge(context.Background(), f.providerID, f.session, f.now); reason != RotationNotEnrolled {

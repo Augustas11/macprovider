@@ -2,7 +2,6 @@ package config
 
 import (
 	"crypto/ed25519"
-	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -10,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"math/big"
 	"net/netip"
 	"net/url"
 	"os"
@@ -1214,6 +1212,9 @@ type PrivacyClassConfig struct {
 	// ReleaseCodeIdentities approves every signed pearl-release.json
 	// provider_code_identity in MetadataDir (SPEC-049-R027).
 	ReleaseCodeIdentities PrivacyReleaseCodeIdentitiesConfig `yaml:"release_code_identities"`
+	// ApprovedCDHashList verifies an offline-signed Ed25519 manifest of
+	// approved reproducible provider runtime cdhashes (SPEC-049-R028 v0.9.0).
+	ApprovedCDHashList PrivacyApprovedCDHashListConfig `yaml:"approved_cdhash_list"`
 	// Directory signs the buyer identity directory (SPEC-049-R028).
 	Directory                       PrivacyDirectoryConfig `yaml:"directory"`
 	AllowedSEKeyBackends            []string               `yaml:"allowed_se_key_backends"`
@@ -1233,6 +1234,19 @@ type PrivacyReleaseCodeIdentitiesConfig struct {
 // Configured reports whether release-derived approval is on.
 func (c PrivacyReleaseCodeIdentitiesConfig) Configured() bool {
 	return strings.TrimSpace(c.MetadataDir) != "" || strings.TrimSpace(c.PublicKeyPath) != ""
+}
+
+// PrivacyApprovedCDHashListConfig points to the offline-signed approved cdhash
+// manifest and the pinned canonical base64url 32-byte Ed25519 public key
+// (SPEC-049-R028 v0.9.0). Entries carry no expiry date.
+type PrivacyApprovedCDHashListConfig struct {
+	ManifestPath string `yaml:"manifest_path"`
+	PublicKey    string `yaml:"public_key"`
+}
+
+// Configured reports whether the offline-signed approved cdhash list is set.
+func (c PrivacyApprovedCDHashListConfig) Configured() bool {
+	return strings.TrimSpace(c.ManifestPath) != "" || strings.TrimSpace(c.PublicKey) != ""
 }
 
 // PrivacyDirectoryConfig is the online identity-directory signing key file
@@ -4727,22 +4741,8 @@ func (c Config) validatePrivacyClass() error {
 			seenBackend[backend] = struct{}{}
 		}
 	}
-	for providerID, encoded := range pc.ProviderSEPublicKeys {
-		if err := ValidateProviderID(providerID); err != nil {
-			return fmt.Errorf("privacy_class.provider_se_public_keys: %w", err)
-		}
-		if _, ok := c.RelayBlind.IdentityPublicKeys[providerID]; !ok {
-			return fmt.Errorf("privacy_class.provider_se_public_keys.%s requires relay_blind.identity_public_keys.%s", providerID, providerID)
-		}
-		decoded, err := base64.StdEncoding.Strict().DecodeString(encoded)
-		if err != nil || base64.StdEncoding.EncodeToString(decoded) != encoded || len(decoded) != 64 {
-			return fmt.Errorf("privacy_class.provider_se_public_keys.%s must be canonical standard base64 of a 64-byte P-256 point", providerID)
-		}
-		x := new(big.Int).SetBytes(decoded[:32])
-		y := new(big.Int).SetBytes(decoded[32:])
-		if !elliptic.P256().IsOnCurve(x, y) {
-			return fmt.Errorf("privacy_class.provider_se_public_keys.%s must be a P-256 point", providerID)
-		}
+	if len(pc.ProviderSEPublicKeys) > 0 {
+		return fmt.Errorf("privacy_class.provider_se_public_keys is removed (SPEC-049-R004): configuration pins must not override enrolled privacy records")
 	}
 	for i, identity := range pc.ApprovedCodeIdentities {
 		field := fmt.Sprintf("privacy_class.approved_code_identities[%d]", i)
@@ -4773,6 +4773,15 @@ func (c Config) validatePrivacyClass() error {
 	if release.Configured() {
 		if !filepath.IsAbs(strings.TrimSpace(release.MetadataDir)) || !filepath.IsAbs(strings.TrimSpace(release.PublicKeyPath)) {
 			return fmt.Errorf("privacy_class.release_code_identities.metadata_dir and public_key_path must both be absolute paths")
+		}
+	}
+	if pc.ApprovedCDHashList.Configured() {
+		if !filepath.IsAbs(strings.TrimSpace(pc.ApprovedCDHashList.ManifestPath)) {
+			return fmt.Errorf("privacy_class.approved_cdhash_list.manifest_path must be an absolute path")
+		}
+		pubRaw, err := base64.RawURLEncoding.Strict().DecodeString(strings.TrimSpace(pc.ApprovedCDHashList.PublicKey))
+		if err != nil || len(pubRaw) != 32 || base64.RawURLEncoding.EncodeToString(pubRaw) != strings.TrimSpace(pc.ApprovedCDHashList.PublicKey) {
+			return fmt.Errorf("privacy_class.approved_cdhash_list.public_key must be canonical base64url of a 32-byte Ed25519 public key")
 		}
 	}
 	if pc.Directory.TTLSeconds < 60 || pc.Directory.TTLSeconds > 3600 {
@@ -4807,7 +4816,7 @@ func (c Config) PrivacyClassRuntimeReady() bool {
 	if c.Settlement.VerifiedModelSettlementMode == "enforce" && c.RelayBlind.EnforceSettlementProfile != RelayBlindSettlementProfileV1 {
 		return false
 	}
-	if len(c.PrivacyClass.ApprovedCodeIdentities) == 0 && !c.PrivacyClass.ReleaseCodeIdentities.Configured() {
+	if len(c.PrivacyClass.ApprovedCodeIdentities) == 0 && !c.PrivacyClass.ReleaseCodeIdentities.Configured() && !c.PrivacyClass.ApprovedCDHashList.Configured() {
 		return false
 	}
 	if strings.TrimSpace(c.PrivacyClass.Directory.SigningKeyPath) == "" {

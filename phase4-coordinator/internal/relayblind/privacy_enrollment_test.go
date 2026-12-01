@@ -65,16 +65,21 @@ func newEnrollmentFixture(t *testing.T, mutate func(*config.PrivacyClassConfig))
 	t.Helper()
 	var captured config.PrivacyClassConfig
 	f := newPrivacyFixture(t, func(cfg *config.PrivacyClassConfig) {
-		cfg.ProviderSEPublicKeys = map[string]string{}
 		if mutate != nil {
 			mutate(cfg)
 		}
 		captured = *cfg
 	})
-	auth, err := NewPrivacyAuthority(f.store, captured, nil, 8, 5*time.Minute)
+	freshStore, err := OpenStore(filepath.Join(t.TempDir(), "enrollment.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = freshStore.Close() })
+	auth, err := NewPrivacyAuthority(freshStore, captured, nil, 8, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store = freshStore
 	f.auth = auth
 	return f
 }
@@ -842,20 +847,43 @@ func TestReenrollAllowsNewKeys(t *testing.T) {
 	}
 }
 
-func TestOperatorPinsOverrideEnrollment(t *testing.T) {
-	f := newPrivacyFixture(t, nil)
-	// Configured pins: a claim naming other keys is ignored, never enrolled,
-	// and never quarantines; the pins keep verifying.
-	other := f.claim()
-	other.SEPublicKey = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x02}, 64))
-	if err := f.auth.AcceptPrivacyKeysWithClaim(context.Background(), f.providerID, f.session, []PrivacyKeyRecord{f.record}, other, f.now); err != nil {
+func TestOperatorPinsDoNotOverrideEnrollment(t *testing.T) {
+	f := newEnrollmentFixture(t, nil)
+	if err := f.acceptClaim(); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.posture(0); err != nil {
+	if err := f.posture(1); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := activeEnrollment(t, f); ok {
-		t.Fatal("a fully pinned provider was enrolled")
+	enrolled, ok := activeEnrollment(t, f)
+	if !ok {
+		t.Fatal("expected durable enrollment")
+	}
+	// Passing identityPins to NewPrivacyAuthority must not override the
+	// durable enrollment (SPEC-049-R004 v0.9.0).
+	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	cfg := config.PrivacyClassConfig{
+		Enabled:                         true,
+		ApprovedCodeIdentities:          []config.ApprovedCodeIdentity{approvedIdentity(fixtureCDHash)},
+		AllowedSEKeyBackends:            []string{PrivacySEBackendFile, PrivacySEBackendKeychain},
+		PostureChallengeIntervalSeconds: 60,
+		PostureMaxAgeSeconds:            150,
+		PostureResponseTimeoutSeconds:   10,
+		QuarantineSeconds:               86400,
+	}
+	authWithPin, err := NewPrivacyAuthority(f.store, cfg, map[string]string{f.providerID: encodeBase64URL(otherPub)}, 8, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := authWithPin.BuildIdentityDirectory(context.Background(), f.now, 300*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found := dir.Lookup(PublicKeyFingerprint(otherPub)); found {
+		t.Fatal("operator pin must not appear in identity directory")
+	}
+	if entry, found := dir.Lookup(enrolled.IdentityFingerprint); !found || entry.Source != IdentityDirectorySourceEnrolled {
+		t.Fatalf("enrolled identity missing or wrong source: %+v %v", entry, found)
 	}
 }
 
@@ -1106,15 +1134,23 @@ func TestIdentityDirectoryBuildPublishesEnrollmentAndRevocation(t *testing.T) {
 	}
 }
 
-func TestIdentityDirectoryIncludesOperatorPins(t *testing.T) {
+func TestIdentityDirectoryExcludesOperatorPins(t *testing.T) {
 	f := newPrivacyFixture(t, nil)
 	directory, err := f.auth.BuildIdentityDirectory(context.Background(), f.now, 300*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	entry, ok := directory.Lookup(PublicKeyFingerprint(f.identity.Public().(ed25519.PublicKey)))
-	if !ok || entry.Source != IdentityDirectorySourceOperatorPin || entry.Revoked {
-		t.Fatalf("operator pin entry = %+v %v", entry, ok)
+	if !ok || entry.Source != IdentityDirectorySourceEnrolled || entry.Revoked {
+		t.Fatalf("enrolled directory entry = %+v %v", entry, ok)
+	}
+	// Config pins are refused by NewPrivacyAuthority (SPEC-049-R004 v0.9.0).
+	cfg := config.PrivacyClassConfig{
+		Enabled:              true,
+		ProviderSEPublicKeys: map[string]string{"provider-a": base64.StdEncoding.EncodeToString(f.seRaw)},
+	}
+	if _, err := NewPrivacyAuthority(f.store, cfg, nil, 8, 5*time.Minute); err == nil {
+		t.Fatal("expected NewPrivacyAuthority to reject provider_se_public_keys")
 	}
 }
 
