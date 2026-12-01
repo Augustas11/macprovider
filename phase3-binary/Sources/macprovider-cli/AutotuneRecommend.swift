@@ -977,13 +977,18 @@ enum AutotuneModelContextCap {
     /// safety margin) less each row's fixed state, over the per-token KV
     /// bytes. Nil when the config does not hash to `verifiedConfigSHA256`,
     /// its geometry is unreadable, or it keeps no per-token KV.
+    /// `otherResidentSizesBytes` (#2548): the weights of the other models
+    /// resident beside this one (a warm set); the envelope is then what is
+    /// left after all of them, this model counted at its verified size or
+    /// else its `min_ram_gb`.
     static func memoryBudgetPoolTokens(
         configData: Data,
         verifiedConfigSHA256: String,
         hardwareMemoryGB: Int,
         catalogMinRAMGB: Int,
         rows: Int,
-        verifiedArtifactSizeBytes: Int? = nil
+        verifiedArtifactSizeBytes: Int? = nil,
+        otherResidentSizesBytes: [Int] = []
     ) -> Int? {
         guard Data(SHA256.hash(data: configData)).hexLower == verifiedConfigSHA256,
               let root = strictConfigRoot(configData),
@@ -993,11 +998,23 @@ enum AutotuneModelContextCap {
         else {
             return nil
         }
-        let budget = usableKVBytes(
-            hardwareMemoryGB: hardwareMemoryGB,
-            catalogMinRAMGB: catalogMinRAMGB,
-            verifiedArtifactSizeBytes: verifiedArtifactSizeBytes
-        )
+        let budget: UInt64
+        if otherResidentSizesBytes.isEmpty {
+            budget = usableKVBytes(
+                hardwareMemoryGB: hardwareMemoryGB,
+                catalogMinRAMGB: catalogMinRAMGB,
+                verifiedArtifactSizeBytes: verifiedArtifactSizeBytes
+            )
+        } else {
+            let catalogBytes = max(catalogMinRAMGB, 1).multipliedReportingOverflow(by: 1_073_741_824)
+            let own = verifiedArtifactSizeBytes.flatMap { $0 > 0 ? $0 : nil }
+                ?? (catalogBytes.overflow ? Int.max : catalogBytes.partialValue)
+            budget = usableKVBytes(
+                hardwareMemoryGB: hardwareMemoryGB,
+                catalogMinRAMGB: catalogMinRAMGB,
+                verifiedArtifactSizesBytes: [own] + otherResidentSizesBytes
+            )
+        }
         guard budget > fixed else { return 0 }
         return Int(min((budget - fixed) / UInt64(bytesPerToken), UInt64(Int.max)))
     }
@@ -1008,7 +1025,9 @@ enum AutotuneModelContextCap {
     /// one the bytes are hashed as read, as `AutoServedSlots.pagedFitSlots`
     /// does. The budget needs the config bytes and a catalog min_ram_gb, or
     /// a verified artifact binding with its size; otherwise the pool is
-    /// today's promise.
+    /// today's promise. `otherResidentWeightsBytes` (#2548): the weights of
+    /// the other models resident beside this one (a warm member counts the
+    /// boot model's); an unknown (0) size there keeps today's promise.
     static func servePagedPoolTokens(
         contextTokens: Int,
         rows: Int,
@@ -1017,12 +1036,15 @@ enum AutotuneModelContextCap {
         hardwareMemoryGB: Int,
         catalogMinRAMGB: Int?,
         weightsBytes: UInt64?,
-        verifiedArtifactBinding: Bool
+        verifiedArtifactBinding: Bool,
+        otherResidentWeightsBytes: [UInt64] = []
     ) -> Int {
         let artifactBytes = weightsBytes.flatMap { $0 > 0 && $0 <= UInt64(Int.max) ? Int($0) : nil }
+        let others = otherResidentWeightsBytes.compactMap { $0 > 0 && $0 <= UInt64(Int.max) ? Int($0) : nil }
         var budget: Int?
         if let configJSONData,
            hardwareMemoryGB > 0,
+           others.count == otherResidentWeightsBytes.count,
            catalogMinRAMGB != nil || (verifiedArtifactBinding && artifactBytes != nil) {
             budget = memoryBudgetPoolTokens(
                 configData: configJSONData,
@@ -1030,7 +1052,8 @@ enum AutotuneModelContextCap {
                 hardwareMemoryGB: hardwareMemoryGB,
                 catalogMinRAMGB: catalogMinRAMGB ?? 1,
                 rows: rows,
-                verifiedArtifactSizeBytes: artifactBytes
+                verifiedArtifactSizeBytes: artifactBytes,
+                otherResidentSizesBytes: others
             )
         }
         return pagedPoolTokens(contextTokens: contextTokens, rows: rows, memoryBudgetTokens: budget)

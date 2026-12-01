@@ -848,7 +848,8 @@ struct ServeCommand: AsyncParsableCommand {
         emergencyOffOverride: Bool,
         autotuneCandidate: Bool,
         switchTargets: WarmSetSwitchTargets,
-        nativeMTP: WarmSetMemberNativeMTP
+        nativeMTP: WarmSetMemberNativeMTP,
+        otherResidentWeightsBytes: [UInt64] = []
     ) async throws -> ModelRuntime {
         let capacity = warmSetMemberCapacity(config: config, limits: limits)
         let context = capacity.contextTokens
@@ -875,7 +876,8 @@ struct ServeCommand: AsyncParsableCommand {
             hardwareMemoryGB: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: nil).ramGB,
             catalogMinRAMGB: memberCatalogMinRAMGB,
             weightsBytes: ProviderContextWorkflow.liveModelFacts(artifactPath: binding.loadPath).weightsBytes,
-            verifiedArtifactBinding: binding.artifactSHA256 != nil
+            verifiedArtifactBinding: binding.artifactSHA256 != nil,
+            otherResidentWeightsBytes: otherResidentWeightsBytes
         )
         return try await ModelRuntime(
             modelID: modelID,
@@ -4499,6 +4501,7 @@ struct ServeCommand: AsyncParsableCommand {
             let memberStore = cbSelfCheckStore
             let memberSerialOnly = appliedSmallMRoute == .serialOnly
             let memberTurn = cbSelfCheckTurn
+            let primaryWeightsBytes = servedWeightsBytes
             let drainSeconds = resolved.drainTimeoutSeconds
             let boot = WarmSetBoot(
                 table: table,
@@ -4520,7 +4523,10 @@ struct ServeCommand: AsyncParsableCommand {
                         config: config, limits: spec.limits,
                         acceptedTuples: acceptedTuples, policy: policy,
                         emergencyOffOverride: emergencyOffOverride, autotuneCandidate: autotuneCandidate,
-                        switchTargets: switchTargets, nativeMTP: nativeMTP)
+                        switchTargets: switchTargets, nativeMTP: nativeMTP,
+                        // #2548: the boot model stays resident beside the
+                        // member; an unknown size (0) keeps the row promise.
+                        otherResidentWeightsBytes: [primaryWeightsBytes ?? 0])
                     let memberID = runtime.memoryBudgetMemberID
                     // SPEC-001-R018: the member's solo rate from the probe the
                     // boot model runs at start, before it serves; a sibling

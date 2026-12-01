@@ -1467,6 +1467,21 @@ final class AutotuneRecommendTests: XCTestCase {
             ),
             promise
         )
+        // #2548: a warm member counts the models resident beside it. 32 GiB,
+        // this model at its 8 GB min_ram_gb and an 8 GiB boot model: 3/4 of
+        // (32 - 8 - 8 - 4) GiB = 9 GiB.
+        let member = { (others: [UInt64]) in
+            AutotuneModelContextCap.servePagedPoolTokens(
+                contextTokens: 32_768, rows: 4, configJSONData: configData,
+                hardwareMemoryGB: 32, catalogMinRAMGB: 8, weightsBytes: nil, verifiedArtifactBinding: false,
+                otherResidentWeightsBytes: others
+            )
+        }
+        XCTAssertEqual(member([8 * 1_073_741_824]), 9 * 1_073_741_824 / 2_048)
+        XCTAssertLessThan(member([8 * 1_073_741_824]), member([]))
+        // An unknown resident size keeps the promise.
+        XCTAssertEqual(member([0]), promise)
+        XCTAssertEqual(member([8 * 1_073_741_824, 0]), promise)
     }
 
     // MARK: #2548 item 11: unknown geometry plans rows from min_ram_gb
