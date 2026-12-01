@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -322,16 +323,53 @@ func (s *Store) InsertForAccount(ctx context.Context, account AuthenticatedAccou
 }
 
 const (
-	idempotencyBodyHashDomain = "macprovider/content-hash/idempotency-body/v1"
-	idempotencyBodyHashPrefix = "hmacv1:"
-	idempotencyHashKeyLen     = 32
+	idempotencyBodyHashDomain    = "macprovider/content-hash/idempotency-body/v1"
+	idempotencyBodyHashPrefix    = "hmacv1:"
+	idempotencyHashKeyLen        = 32
+	idempotencyMasterKeyEnv      = "MACPROVIDER_CONTENT_HASH_MASTER_KEY"
+	minIdempotencyMasterKeyBytes = 16
+	legacyDirectIdempotencyScope = "legacy_direct"
 )
 
-func getOrCreateIdempotencyHashKeyTx(ctx context.Context, tx *sql.Tx, accountID string, now time.Time) ([]byte, error) {
+func parseIdempotencyMasterKey(raw string) ([]byte, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if len(raw)%2 == 0 {
+		if decoded, err := hex.DecodeString(raw); err == nil && len(decoded) >= minIdempotencyMasterKeyBytes {
+			return decoded, nil
+		}
+	}
+	if len(raw) < minIdempotencyMasterKeyBytes {
+		return nil, fmt.Errorf("%s must be at least %d bytes", idempotencyMasterKeyEnv, minIdempotencyMasterKeyBytes)
+	}
+	return []byte(raw), nil
+}
+
+func deriveEffectiveIdempotencyHashKey(dbKeyBytes []byte) ([]byte, error) {
+	masterKey, err := parseIdempotencyMasterKey(os.Getenv(idempotencyMasterKeyEnv))
+	if err != nil {
+		return nil, err
+	}
+	if len(masterKey) == 0 {
+		out := make([]byte, len(dbKeyBytes))
+		copy(out, dbKeyBytes)
+		return out, nil
+	}
+	mac := hmac.New(sha256.New, masterKey)
+	mac.Write(dbKeyBytes)
+	return mac.Sum(nil), nil
+}
+
+func getOrCreateIdempotencyHashKeyTx(ctx context.Context, q execer, accountID string, now time.Time) ([]byte, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return nil, fmt.Errorf("account_id is required for idempotency hash key")
+	}
 	var key []byte
-	err := tx.QueryRowContext(ctx, `SELECT key_bytes FROM account_idempotency_hash_keys WHERE account_id = ?`, accountID).Scan(&key)
+	err := q.QueryRowContext(ctx, `SELECT key_bytes FROM account_idempotency_hash_keys WHERE account_id = ?`, accountID).Scan(&key)
 	if err == nil && len(key) == idempotencyHashKeyLen {
-		return key, nil
+		return deriveEffectiveIdempotencyHashKey(key)
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -340,18 +378,18 @@ func getOrCreateIdempotencyHashKeyTx(ctx context.Context, tx *sql.Tx, accountID 
 	if _, err := rand.Read(newKey); err != nil {
 		return nil, fmt.Errorf("generate idempotency hash key: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `
+	if _, err := q.ExecContext(ctx, `
 INSERT OR IGNORE INTO account_idempotency_hash_keys (account_id, key_bytes, created_at_utc)
 VALUES (?, ?, ?)`, accountID, newKey, now.UTC().Format(time.RFC3339Nano)); err != nil {
 		return nil, err
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT key_bytes FROM account_idempotency_hash_keys WHERE account_id = ?`, accountID).Scan(&key); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT key_bytes FROM account_idempotency_hash_keys WHERE account_id = ?`, accountID).Scan(&key); err != nil {
 		return nil, err
 	}
 	if len(key) != idempotencyHashKeyLen {
 		return nil, fmt.Errorf("invalid idempotency hash key length %d", len(key))
 	}
-	return key, nil
+	return deriveEffectiveIdempotencyHashKey(key)
 }
 
 func keyedIdempotencyBodyHashHex(key []byte, rawBodyHash string) string {
@@ -366,63 +404,61 @@ func (s *Store) ReserveIdempotencyKey(ctx context.Context, accountID, key, bodyS
 	if s == nil || s.db == nil {
 		return "", false, fmt.Errorf("store is closed")
 	}
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{})
+	var outRequestID string
+	var outReplay bool
+	err := sqliteutil.Transact(ctx, s.db, func(ctx context.Context, conn *sql.Conn) error {
+		// SPEC-022 v0.4.17 / SPEC-049-R011: never persist unsalted SHA-256 of
+		// request bodies. Key the digest with a per-account secret before storage.
+		storedBodyHash := bodySHA256
+		if storedBodyHash != "" {
+			keyAccountID := accountID
+			if strings.TrimSpace(keyAccountID) == "" {
+				keyAccountID = legacyDirectIdempotencyScope
+			}
+			acctKey, err := getOrCreateIdempotencyHashKeyTx(ctx, conn, keyAccountID, now)
+			if err != nil {
+				return err
+			}
+			storedBodyHash = idempotencyBodyHashPrefix + keyedIdempotencyBodyHashHex(acctKey, bodySHA256)
+		}
+		var existingHash, existingRequestID string
+		err := conn.QueryRowContext(ctx, `SELECT body_sha256, request_id FROM request_idempotency_keys WHERE account_id = ? AND idempotency_key = ?`, accountID, key).Scan(&existingHash, &existingRequestID)
+		if err == nil {
+			if strings.HasPrefix(existingHash, idempotencyBodyHashPrefix) || storedBodyHash == "" {
+				if subtle.ConstantTimeCompare([]byte(existingHash), []byte(storedBodyHash)) != 1 {
+					return ErrIdempotencyConflict
+				}
+			} else {
+				// Legacy pre-migration row with unsalted hash: verify once and upgrade in place.
+				if subtle.ConstantTimeCompare([]byte(existingHash), []byte(bodySHA256)) != 1 {
+					return ErrIdempotencyConflict
+				}
+				if _, err := conn.ExecContext(ctx, `UPDATE request_idempotency_keys SET body_sha256 = ? WHERE account_id = ? AND idempotency_key = ?`, storedBodyHash, accountID, key); err != nil {
+					return err
+				}
+			}
+			outRequestID = existingRequestID
+			outReplay = true
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO request_idempotency_keys (account_id, idempotency_key, body_sha256, request_id, created_at_utc)
+VALUES (?, ?, ?, ?, ?)`,
+			accountID, key, storedBodyHash, requestID, now.UTC().Format(time.RFC3339Nano),
+		); err != nil {
+			return err
+		}
+		outRequestID = requestID
+		outReplay = false
+		return nil
+	})
 	if err != nil {
 		return "", false, err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
-	// SPEC-022 v0.4.17 / SPEC-049-R011: never persist unsalted SHA-256 of
-	// request bodies. Key the digest with a per-account secret before storage.
-	storedBodyHash := bodySHA256
-	if storedBodyHash != "" {
-		acctKey, err := getOrCreateIdempotencyHashKeyTx(ctx, tx, accountID, now)
-		if err != nil {
-			return "", false, err
-		}
-		storedBodyHash = idempotencyBodyHashPrefix + keyedIdempotencyBodyHashHex(acctKey, bodySHA256)
-	}
-	var existingHash, existingRequestID string
-	err = tx.QueryRowContext(ctx, `SELECT body_sha256, request_id FROM request_idempotency_keys WHERE account_id = ? AND idempotency_key = ?`, accountID, key).Scan(&existingHash, &existingRequestID)
-	if err == nil {
-		if strings.HasPrefix(existingHash, idempotencyBodyHashPrefix) || storedBodyHash == "" {
-			if existingHash != storedBodyHash {
-				return "", false, ErrIdempotencyConflict
-			}
-		} else {
-			// Legacy pre-migration row with unsalted hash: verify once and upgrade in place.
-			if existingHash != bodySHA256 {
-				return "", false, ErrIdempotencyConflict
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE request_idempotency_keys SET body_sha256 = ? WHERE account_id = ? AND idempotency_key = ?`, storedBodyHash, accountID, key); err != nil {
-				return "", false, err
-			}
-		}
-		if err := tx.Commit(); err != nil {
-			return "", false, err
-		}
-		committed = true
-		return existingRequestID, true, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return "", false, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-INSERT INTO request_idempotency_keys (account_id, idempotency_key, body_sha256, request_id, created_at_utc)
-VALUES (?, ?, ?, ?, ?)`,
-		accountID, key, storedBodyHash, requestID, now.UTC().Format(time.RFC3339Nano),
-	); err != nil {
-		return "", false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return "", false, err
-	}
-	committed = true
-	return requestID, false, nil
+	return outRequestID, outReplay, nil
 }
 
 func (s *Store) ReserveIdempotencyKeyForAccount(ctx context.Context, account AuthenticatedAccount, key, bodySHA256, requestID string, now time.Time) (string, bool, error) {

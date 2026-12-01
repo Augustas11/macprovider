@@ -493,6 +493,7 @@ SELECT
 type preparedSettlementAttemptOutput struct {
 	attempt         SettlementAttemptOutput
 	outputHash      string
+	outputHashKeyed bool
 	outputCanonical sql.NullString
 	usageHash       string
 	usageCanonical  string
@@ -504,6 +505,7 @@ func prepareSettlementAttemptOutput(attempt SettlementAttemptOutput, accountHash
 		return preparedSettlementAttemptOutput{}, err
 	}
 	outputHash := ""
+	outputHashKeyed := false
 	var outputCanonical sql.NullString
 	var err error
 	if attempt.OutputAvailable {
@@ -517,6 +519,7 @@ func prepareSettlementAttemptOutput(attempt SettlementAttemptOutput, accountHash
 		// durable storage. Relay-blind attempts already carry ciphertext hashes.
 		if attempt.Output.RelayBlindResponseSHA256 == "" && len(accountHashKey) > 0 {
 			outputHash = KeyedContentHashHex(accountHashKey, ContentHashDomainOutput, outputHash)
+			outputHashKeyed = true
 		}
 		outputCanonical = sql.NullString{String: string(canonical), Valid: canonical != nil}
 	}
@@ -546,6 +549,7 @@ func prepareSettlementAttemptOutput(attempt SettlementAttemptOutput, accountHash
 	return preparedSettlementAttemptOutput{
 		attempt:         attempt,
 		outputHash:      outputHash,
+		outputHashKeyed: outputHashKeyed,
 		outputCanonical: outputCanonical,
 		usageHash:       usageHash,
 		usageCanonical:  string(usageCanonical),
@@ -620,10 +624,10 @@ WHERE account_scope = ?
 	res, err := conn.ExecContext(ctx, `
 INSERT INTO settlement_attempt_outputs (
     account_scope, request_id, attempt_n, provider_id, terminal_state, terminal_state_ts_unix_ms, output_available,
-    output_prefix_start_byte, output_prefix_end_byte, output_hash,
+    output_prefix_start_byte, output_prefix_end_byte, output_hash, output_hash_keyed,
     settlement_output_canonical_json, usage_hash, usage_canonical_json,
     usage_source, overlapping_or_duplicate, created_at_utc
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(account_scope, request_id, attempt_n, provider_id) DO NOTHING`,
 		attempt.AccountScope,
 		attempt.RequestID,
@@ -635,6 +639,7 @@ ON CONFLICT(account_scope, request_id, attempt_n, provider_id) DO NOTHING`,
 		attempt.Output.OutputPrefixStartByte,
 		attempt.Output.OutputPrefixEndByte,
 		nullableOutputString(prepared.outputHash, attempt.OutputAvailable),
+		boolInt(prepared.outputHashKeyed),
 		outputCanonical,
 		prepared.usageHash,
 		prepared.usageCanonical,
@@ -690,6 +695,7 @@ WHERE account_scope = ?
 		Start                 int64
 		End                   int64
 		OutputHash            sql.NullString
+		OutputHashKeyed       int
 		UsageHash             string
 		UsageCanonical        string
 		UsageSource           string
@@ -697,7 +703,7 @@ WHERE account_scope = ?
 	}
 	err = conn.QueryRowContext(ctx, `
 SELECT terminal_state, terminal_state_ts_unix_ms, output_available, output_prefix_start_byte,
-       output_prefix_end_byte, output_hash,
+       output_prefix_end_byte, output_hash, output_hash_keyed,
        usage_hash, usage_canonical_json, usage_source, overlapping_or_duplicate
 FROM settlement_attempt_outputs
 WHERE account_scope = ? AND request_id = ? AND attempt_n = ? AND provider_id = ?`,
@@ -709,6 +715,7 @@ WHERE account_scope = ? AND request_id = ? AND attempt_n = ? AND provider_id = ?
 		&existing.Start,
 		&existing.End,
 		&existing.OutputHash,
+		&existing.OutputHashKeyed,
 		&existing.UsageHash,
 		&existing.UsageCanonical,
 		&existing.UsageSource,
@@ -728,6 +735,7 @@ WHERE account_scope = ? AND request_id = ? AND attempt_n = ? AND provider_id = ?
 		existing.End != attempt.Output.OutputPrefixEndByte ||
 		existing.OutputHash.Valid != attempt.OutputAvailable ||
 		existing.OutputHash.String != prepared.outputHash ||
+		existing.OutputHashKeyed != boolInt(prepared.outputHashKeyed) ||
 		existing.UsageHash != prepared.usageHash ||
 		existing.UsageCanonical != prepared.usageCanonical ||
 		existing.UsageSource != attempt.UsageSource ||
@@ -761,9 +769,9 @@ func (s *Store) JournalSettlementAttemptOutputConn(ctx context.Context, conn *sq
 	res, err := conn.ExecContext(ctx, `
 	INSERT INTO settlement_attempt_output_journal (
     account_scope, request_id, attempt_n, provider_id, terminal_state, terminal_state_ts_unix_ms,
-    output_available, output_prefix_start_byte, output_prefix_end_byte, output_hash,
+    output_available, output_prefix_start_byte, output_prefix_end_byte, output_hash, output_hash_keyed,
     usage_hash, usage_canonical_json, usage_source, overlapping_or_duplicate, payload_hash, created_at_utc
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(account_scope, request_id, attempt_n, provider_id) DO NOTHING`,
 		attempt.AccountScope,
 		attempt.RequestID,
@@ -775,6 +783,7 @@ ON CONFLICT(account_scope, request_id, attempt_n, provider_id) DO NOTHING`,
 		attempt.Output.OutputPrefixStartByte,
 		attempt.Output.OutputPrefixEndByte,
 		nullableOutputString(prepared.outputHash, attempt.OutputAvailable),
+		boolInt(prepared.outputHashKeyed),
 		prepared.usageHash,
 		prepared.usageCanonical,
 		attempt.UsageSource,
@@ -1074,7 +1083,7 @@ func loadSettlementAttemptOutputJournalConn(ctx context.Context, conn *sql.Conn,
 	var outputHash sql.NullString
 	var materializedAt sql.NullString
 	var poisonedAt sql.NullString
-	var outputAvailable, overlap int
+	var outputAvailable, outputHashKeyed, overlap int
 	var prepared preparedSettlementAttemptOutput
 	attempt := SettlementAttemptOutput{
 		AccountScope: id.AccountScope,
@@ -1084,7 +1093,7 @@ func loadSettlementAttemptOutputJournalConn(ctx context.Context, conn *sql.Conn,
 	}
 	err := conn.QueryRowContext(ctx, `
 SELECT terminal_state, terminal_state_ts_unix_ms, output_available,
-       output_prefix_start_byte, output_prefix_end_byte, output_hash,
+       output_prefix_start_byte, output_prefix_end_byte, output_hash, output_hash_keyed,
        usage_hash, usage_canonical_json, usage_source,
        overlapping_or_duplicate, payload_hash,
        materialized_at_utc, poisoned_at_utc
@@ -1098,6 +1107,7 @@ SELECT terminal_state, terminal_state_ts_unix_ms, output_available,
 		&attempt.Output.OutputPrefixStartByte,
 		&attempt.Output.OutputPrefixEndByte,
 		&outputHash,
+		&outputHashKeyed,
 		&prepared.usageHash,
 		&prepared.usageCanonical,
 		&attempt.UsageSource,
@@ -1114,6 +1124,7 @@ SELECT terminal_state, terminal_state_ts_unix_ms, output_available,
 	}
 	attempt.OutputAvailable = outputAvailable == 1
 	attempt.OverlappingOrDuplicate = overlap == 1
+	prepared.outputHashKeyed = outputHashKeyed == 1
 	if outputHash.Valid {
 		prepared.outputHash = outputHash.String
 	}

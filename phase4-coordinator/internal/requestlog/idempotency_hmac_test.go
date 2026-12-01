@@ -66,3 +66,41 @@ func TestIdempotencyBodyHashKeyedPerAccount(t *testing.T) {
 		t.Fatalf("privacy-class omitted body hash should store empty string, got %q", storedPriv)
 	}
 }
+
+func TestIdempotencyMasterKeyAndEmptyAccountRejected(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "requestlog.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	// Empty accountID must be rejected by getOrCreateIdempotencyHashKeyTx.
+	if _, err := getOrCreateIdempotencyHashKeyTx(ctx, store.db, "", now); err == nil {
+		t.Fatalf("expected error for empty accountID in getOrCreateIdempotencyHashKeyTx")
+	}
+
+	t.Setenv(idempotencyMasterKeyEnv, "")
+	keyNoMaster, err := getOrCreateIdempotencyHashKeyTx(ctx, store.db, "acct_master", now)
+	if err != nil {
+		t.Fatalf("getOrCreateIdempotencyHashKeyTx(no master): %v", err)
+	}
+	digestNoMaster := keyedIdempotencyBodyHashHex(keyNoMaster, "raw-body-digest")
+
+	t.Setenv(idempotencyMasterKeyEnv, "master-secret-at-least-16-bytes")
+	keyWithMaster, err := getOrCreateIdempotencyHashKeyTx(ctx, store.db, "acct_master", now)
+	if err != nil {
+		t.Fatalf("getOrCreateIdempotencyHashKeyTx(with master): %v", err)
+	}
+	digestWithMaster := keyedIdempotencyBodyHashHex(keyWithMaster, "raw-body-digest")
+	if digestWithMaster == digestNoMaster {
+		t.Fatalf("expected master key to change derived idempotency digest")
+	}
+
+	t.Setenv(idempotencyMasterKeyEnv, "short")
+	if _, err := getOrCreateIdempotencyHashKeyTx(ctx, store.db, "acct_master", now); err == nil {
+		t.Fatalf("expected error for master key shorter than 16 bytes")
+	}
+}

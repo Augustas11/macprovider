@@ -137,7 +137,7 @@ func (b *billingRecorder) recordRouteSnapshot(providerBody []byte, provider pool
 	snapshot := b.routeSnapshotFor(provider, prereq, routeMode, attemptN, settlementCfg.PendingDeadlineSeconds)
 	promptHash, err := store.KeyPromptHash(ctx, snapshot.AccountScope, rawPromptHash)
 	if err != nil {
-		return nil, err
+		return nil, wrapRouteSnapshotGuardPressure(err)
 	}
 	snapshot.PaidEntrypoint = billing.PaidEntrypointCoordinatorBuyerChat
 	snapshot.PromptHashBasis = promptHashBasisCoordinatorV1

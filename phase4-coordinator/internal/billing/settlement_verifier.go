@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -287,7 +288,7 @@ func tupleMatchesSettlementContext(tuple settlementTupleV04, input SettlementVer
 		return "catalog_snapshot_mismatch"
 	}
 	checks.RouteSnapshotMatched = true
-	if tuple.PromptHash != input.RouteSnapshot.PromptHash {
+	if subtle.ConstantTimeCompare([]byte(tuple.PromptHash), []byte(input.RouteSnapshot.PromptHash)) != 1 {
 		return "prompt_hash_mismatch"
 	}
 	checks.PromptHashMatched = true
@@ -295,7 +296,7 @@ func tupleMatchesSettlementContext(tuple settlementTupleV04, input SettlementVer
 	if len(input.OutputHashKey) > 0 {
 		expectedTupleOutputHash = KeyedContentHashHex(input.OutputHashKey, ContentHashDomainOutput, tuple.OutputHash)
 	}
-	if expectedTupleOutputHash != input.OutputHash {
+	if subtle.ConstantTimeCompare([]byte(expectedTupleOutputHash), []byte(input.OutputHash)) != 1 {
 		return "output_hash_mismatch"
 	}
 	if tuple.OutputPrefixStartByte != input.OutputPrefixStartByte || tuple.OutputPrefixEndByte != input.OutputPrefixEndByte {

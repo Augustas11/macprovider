@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -451,7 +452,7 @@ func tupleMatchesRouteAndLedger(tuple v04SettlementTuple, input SettlementVerify
 		return "catalog_snapshot_mismatch"
 	}
 	checks.RouteSnapshotMatched = true
-	if tuple.PromptHash != input.RouteSnapshot.PromptHash {
+	if subtle.ConstantTimeCompare([]byte(tuple.PromptHash), []byte(input.RouteSnapshot.PromptHash)) != 1 {
 		return "prompt_hash_mismatch"
 	}
 	checks.PromptHashMatched = true
@@ -459,7 +460,7 @@ func tupleMatchesRouteAndLedger(tuple v04SettlementTuple, input SettlementVerify
 	if len(input.OutputHashKey) > 0 {
 		expectedTupleOutputHash = KeyedContentHashHex(input.OutputHashKey, ContentHashDomainOutput, tuple.OutputHash)
 	}
-	if expectedTupleOutputHash != input.OutputHash {
+	if subtle.ConstantTimeCompare([]byte(expectedTupleOutputHash), []byte(input.OutputHash)) != 1 {
 		return "output_hash_mismatch"
 	}
 	if tuple.OutputPrefixStartByte != input.OutputPrefixStartByte || tuple.OutputPrefixEndByte != input.OutputPrefixEndByte {

@@ -260,7 +260,7 @@ func (b *billingRecorder) recordPoolModelRouteSnapshot(ctx context.Context, prov
 	accountScope := accountScopeForSettlement(b.accountID)
 	promptHash, err := store.KeyPromptHash(ctx, accountScope, rawPromptHash)
 	if err != nil {
-		return nil, err
+		return nil, wrapRouteSnapshotGuardPressure(err)
 	}
 	// SPEC-005-R015: freeze the default-row multiplier and provider share
 	// with the config generation that supplied them at dispatch; settlement

@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -8,10 +9,12 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -3014,6 +3017,9 @@ func (s *Store) AdmitWalletSessionInference(ctx context.Context, req storage.Wal
 		return storage.WalletSessionAdmissionDecision{}, err
 	} else if existing {
 		if matched {
+			if err := tx.Commit(); err != nil {
+				return storage.WalletSessionAdmissionDecision{}, err
+			}
 			return storage.WalletSessionAdmissionDecision{}, storage.ErrWalletSessionReplayDuplicate
 		}
 		return storage.WalletSessionAdmissionDecision{}, storage.ErrWalletSessionReplayMismatch
@@ -3121,6 +3127,9 @@ func (s *Store) AdmitWalletSessionMetadata(ctx context.Context, req storage.Wall
 		return err
 	} else if existing {
 		if matched {
+			if err := tx.Commit(); err != nil {
+				return err
+			}
 			return storage.ErrWalletSessionReplayDuplicate
 		}
 		return storage.ErrWalletSessionReplayMismatch
@@ -4952,13 +4961,51 @@ func walletSessionAllowsModel(allowlistJSON, modelID string) bool {
 const (
 	walletReplayBodyHashDomain = "macprovider/content-hash/wallet-replay-body/v1"
 	accountContentHashKeyLen   = 32
+	contentHashMasterKeyEnv    = "MACPROVIDER_CONTENT_HASH_MASTER_KEY"
+	minContentHashMasterKeyLen = 16
 )
 
+var walletReplayBodyHashPrefix = []byte("hmacv1:")
+
+func parseContentHashMasterKey(raw string) ([]byte, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if len(raw)%2 == 0 {
+		if decoded, err := hex.DecodeString(raw); err == nil && len(decoded) >= minContentHashMasterKeyLen {
+			return decoded, nil
+		}
+	}
+	if len(raw) < minContentHashMasterKeyLen {
+		return nil, fmt.Errorf("%s must be at least %d bytes", contentHashMasterKeyEnv, minContentHashMasterKeyLen)
+	}
+	return []byte(raw), nil
+}
+
+func deriveEffectiveContentHashKey(dbKeyBytes []byte) ([]byte, error) {
+	masterKey, err := parseContentHashMasterKey(os.Getenv(contentHashMasterKeyEnv))
+	if err != nil {
+		return nil, err
+	}
+	if len(masterKey) == 0 {
+		out := make([]byte, len(dbKeyBytes))
+		copy(out, dbKeyBytes)
+		return out, nil
+	}
+	mac := hmac.New(sha256.New, masterKey)
+	mac.Write(dbKeyBytes)
+	return mac.Sum(nil), nil
+}
+
 func getOrCreateAccountContentHashKeyTx(ctx context.Context, tx *immediateTx, accountID string, now time.Time) ([]byte, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return nil, fmt.Errorf("account_id is required for account content hash key")
+	}
 	var key []byte
 	err := tx.QueryRowContext(ctx, `SELECT key_bytes FROM account_content_hash_keys WHERE account_id = ?`, accountID).Scan(&key)
 	if err == nil && len(key) == accountContentHashKeyLen {
-		return key, nil
+		return deriveEffectiveContentHashKey(key)
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -4978,7 +5025,7 @@ func getOrCreateAccountContentHashKeyTx(ctx context.Context, tx *immediateTx, ac
 	if len(key) != accountContentHashKeyLen {
 		return nil, fmt.Errorf("invalid account content hash key length %d", len(key))
 	}
-	return key, nil
+	return deriveEffectiveContentHashKey(key)
 }
 
 func keyWalletReplayBodyHashTx(ctx context.Context, tx *immediateTx, accountID string, rawBodyHash []byte, now time.Time) ([]byte, error) {
@@ -4993,7 +5040,10 @@ func keyWalletReplayBodyHashTx(ctx context.Context, tx *immediateTx, accountID s
 	mac.Write([]byte(walletReplayBodyHashDomain))
 	mac.Write([]byte{0})
 	mac.Write(rawBodyHash)
-	return mac.Sum(nil), nil
+	out := make([]byte, 0, len(walletReplayBodyHashPrefix)+sha256.Size)
+	out = append(out, walletReplayBodyHashPrefix...)
+	out = mac.Sum(out)
+	return out, nil
 }
 
 func insertWalletReplayTx(ctx context.Context, tx *immediateTx, replay storage.WalletSessionReplayMaterial, state string, now time.Time) error {
@@ -5071,10 +5121,32 @@ func walletReplayMaterialMatchTx(ctx context.Context, tx *immediateTx, replay st
 	if err != nil {
 		return false, false, err
 	}
-	matched := method == replay.Method && route == replay.CanonicalRoute &&
-		bytesEqual(semanticHash, replay.SemanticHeadersHash) &&
-		bytesEqual(rawBodyHash, expectedBodyHash) &&
+	baseMatched := method == replay.Method && route == replay.CanonicalRoute &&
+		hmac.Equal(semanticHash, replay.SemanticHeadersHash) &&
 		bodyBytes == replay.BodyBytes && metadataClientIP == replay.MetadataClientIP
+	var bodyMatched bool
+	upgradeLegacy := false
+	switch {
+	case len(rawBodyHash) == 0 && len(expectedBodyHash) == 0:
+		bodyMatched = true
+	case bytes.HasPrefix(rawBodyHash, walletReplayBodyHashPrefix):
+		bodyMatched = hmac.Equal(rawBodyHash, expectedBodyHash)
+	default:
+		// Legacy pre-migration row with unsalted 32-byte SHA-256: verify
+		// constant-time against raw digest and upgrade in place on full match.
+		bodyMatched = len(replay.RawBodyHash) > 0 && hmac.Equal(rawBodyHash, replay.RawBodyHash)
+		upgradeLegacy = true
+	}
+	matched := baseMatched && bodyMatched
+	if matched && upgradeLegacy {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE wallet_session_replays
+			   SET raw_body_hash = ?, updated_at = ?
+			 WHERE session_id = ? AND request_id = ?`,
+			expectedBodyHash, encodeTime(now.UTC()), replay.SessionID, replay.RequestID); err != nil {
+			return false, false, err
+		}
+	}
 	return true, matched, nil
 }
 

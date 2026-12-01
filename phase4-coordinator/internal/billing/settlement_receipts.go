@@ -141,6 +141,7 @@ type settlementAttemptEvidence struct {
 	OutputPrefixStartByte  int64
 	OutputPrefixEndByte    int64
 	OutputHash             string
+	OutputHashKeyed        bool
 	UsageHash              string
 	Usage                  SettlementUsage
 	UsageSource            string
@@ -1149,7 +1150,7 @@ func loadSettlementEvidenceConn(ctx context.Context, conn *sql.Conn, id Settleme
 		return settlementEvidence{}, err
 	}
 	var outputHashKey []byte
-	if !RelayBlindSnapshot(route) {
+	if !RelayBlindSnapshot(route) && attempt.OutputHashKeyed {
 		outputHashKey, err = loadAccountContentHashKeyConn(ctx, conn, id.AccountScope)
 		if err != nil {
 			return settlementEvidence{}, err
@@ -1309,18 +1310,18 @@ WHERE account_scope = ? AND request_id = ? AND attempt_n = ? AND provider_id = ?
 func loadSettlementAttemptOutputConn(ctx context.Context, conn *sql.Conn, id SettlementReceiptIdentity) (settlementAttemptEvidence, error) {
 	var outputHash sql.NullString
 	var usageJSON string
-	var outputAvailable, overlap int
+	var outputAvailable, outputHashKeyed, overlap int
 	var attempt settlementAttemptEvidence
 	err := conn.QueryRowContext(ctx, `
 SELECT terminal_state, terminal_state_ts_unix_ms, output_available,
-       output_prefix_start_byte, output_prefix_end_byte, output_hash,
+       output_prefix_start_byte, output_prefix_end_byte, output_hash, output_hash_keyed,
        usage_hash, usage_canonical_json, usage_source, overlapping_or_duplicate
 FROM settlement_attempt_outputs
 WHERE account_scope = ? AND request_id = ? AND attempt_n = ? AND provider_id = ?`,
 		id.AccountScope, id.RequestID, id.AttemptN, id.ProviderID,
 	).Scan(
 		&attempt.TerminalState, &attempt.TerminalStateTSUnixMS, &outputAvailable,
-		&attempt.OutputPrefixStartByte, &attempt.OutputPrefixEndByte, &outputHash,
+		&attempt.OutputPrefixStartByte, &attempt.OutputPrefixEndByte, &outputHash, &outputHashKeyed,
 		&attempt.UsageHash, &usageJSON, &attempt.UsageSource, &overlap,
 	)
 	if err != nil {
@@ -1334,6 +1335,7 @@ WHERE account_scope = ? AND request_id = ? AND attempt_n = ? AND provider_id = ?
 		return settlementAttemptEvidence{}, fmt.Errorf("decode settlement usage: %w", err)
 	}
 	attempt.OutputAvailable = outputAvailable == 1
+	attempt.OutputHashKeyed = outputHashKeyed == 1
 	if outputHash.Valid {
 		attempt.OutputHash = outputHash.String
 	}
