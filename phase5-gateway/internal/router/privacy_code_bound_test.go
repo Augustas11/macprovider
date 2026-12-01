@@ -74,6 +74,7 @@ func assuranceCoordinator(t *testing.T, res relayblind.ReservationResponse, raw 
 		case "/v1/chat/completions":
 			w.Header().Set(relayBlindValidatedHeader, digestText)
 			setPrivacyChatEcho(w, privacyCoordinatorVerifiedAt)
+			w.Header().Del(privacyAssuranceHeader)
 			for _, value := range echo {
 				w.Header().Add(privacyAssuranceHeader, value)
 			}
@@ -154,8 +155,8 @@ func TestPrivacyChatDisclosureFollowsTheEchoedLabel(t *testing.T) {
 		label string
 	}{
 		{name: "code-bound", echo: []string{privacyAssuranceCodeBound}, label: privacyAssuranceCodeBound},
-		{name: "device-bound", echo: []string{privacyAssuranceV1}, label: privacyAssuranceV1},
-		{name: "older coordinator", label: privacyAssuranceV1},
+		{name: "device-bound", echo: []string{privacyAssuranceV1}},
+		{name: "older coordinator"},
 		{name: "unknown", echo: []string{"tee_attested"}},
 		{name: "repeated", echo: []string{privacyAssuranceCodeBound, privacyAssuranceCodeBound}},
 	} {

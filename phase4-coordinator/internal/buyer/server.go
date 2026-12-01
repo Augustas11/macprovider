@@ -375,6 +375,7 @@ type Server struct {
 	terminalObserver                 func(*requestTerminal)
 	relayBlind                       *relayBlindService
 	privacyAuthority                 *relayblind.PrivacyAuthority
+	privacyClassEnabled              bool
 	settlementReceiptRecoveryMu      sync.Mutex
 	settlementReceiptRecoveryPending []settlementReceiptRecoveryItem
 	settlementReceiptRecoveryKeys    map[string]struct{}

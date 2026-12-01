@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/appattest/appattesttest"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 	"github.com/augstar/macprovider-coordinator/internal/relayblind"
@@ -130,6 +131,8 @@ type privacyHarnessConfig struct {
 	// model is the provider's loaded model and its keys' model (default
 	// model-a).
 	model string
+	// deviceBoundOnly skips code-bound App Attest setup for negative tests.
+	deviceBoundOnly bool
 }
 
 func newPrivacyHarness(t *testing.T, cfg privacyHarnessConfig) *privacyHarness {
@@ -188,8 +191,14 @@ func newPrivacyHarness(t *testing.T, cfg privacyHarnessConfig) *privacyHarness {
 			if err := h.authority.AcceptPrivacyKeys(context.Background(), "provider-a", "session-a", []relayblind.PrivacyKeyRecord{record}, now); err != nil {
 				t.Fatal(err)
 			}
-			if err := privacyVerifyPosture(t, h.authority, identityPrivate, seKey, seRaw, h.privacyKey.KeyRecordDigest, now); err != nil {
-				t.Fatal(err)
+			if cfg.deviceBoundOnly {
+				if err := privacyVerifyPostureDeviceBound(t, h.authority, "provider-a", "session-a", identityPrivate, seKey, seRaw, h.privacyKey.KeyRecordDigest, now); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := privacyVerifyPosture(t, h.authority, identityPrivate, seKey, seRaw, h.privacyKey.KeyRecordDigest, now); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 	}
@@ -296,7 +305,141 @@ func privacyVerifyPosture(t *testing.T, authority *relayblind.PrivacyAuthority, 
 	return privacyVerifyPostureFor(t, authority, "provider-a", "session-a", identity, se, seRaw, digest, now)
 }
 
+var (
+	privacyTestCodeBoundMu   sync.Mutex
+	privacyTestCodeBoundKeys = map[*relayblind.PrivacyAuthority]map[string]*ecdsa.PrivateKey{}
+)
+
+func ensureTestCodeBoundKey(t *testing.T, authority *relayblind.PrivacyAuthority, providerID string) *ecdsa.PrivateKey {
+	t.Helper()
+	privacyTestCodeBoundMu.Lock()
+	defer privacyTestCodeBoundMu.Unlock()
+	byProvider, ok := privacyTestCodeBoundKeys[authority]
+	if !ok {
+		byProvider = map[string]*ecdsa.PrivateKey{}
+		privacyTestCodeBoundKeys[authority] = byProvider
+		t.Cleanup(func() {
+			privacyTestCodeBoundMu.Lock()
+			delete(privacyTestCodeBoundKeys, authority)
+			privacyTestCodeBoundMu.Unlock()
+		})
+		if err := authority.UseCodeBound(relayblind.CodeBoundConfig{
+			Lookup: func(_ context.Context, pid string) ([]byte, []byte, bool, error) {
+				privacyTestCodeBoundMu.Lock()
+				k := privacyTestCodeBoundKeys[authority][pid]
+				privacyTestCodeBoundMu.Unlock()
+				if k == nil {
+					return nil, nil, false, nil
+				}
+				pub, err := k.PublicKey.ECDH()
+				if err != nil {
+					return nil, nil, false, err
+				}
+				id := sha256.Sum256(pub.Bytes())
+				return id[:], pub.Bytes(), true, nil
+			},
+			TeamID:   privacyTestTeamID,
+			BundleID: "tech.malibu.app",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if k := byProvider[providerID]; k != nil {
+		return k
+	}
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byProvider[providerID] = k
+	return k
+}
+
 func privacyVerifyPostureFor(t *testing.T, authority *relayblind.PrivacyAuthority, providerID, session string, identity ed25519.PrivateKey, se *ecdsa.PrivateKey, seRaw []byte, digest string, now time.Time) error {
+	t.Helper()
+	appKey := ensureTestCodeBoundKey(t, authority, providerID)
+	nonce, issued, err := authority.BeginChallenge(providerID, session, now)
+	if err != nil {
+		return err
+	}
+	statement := relayblind.PostureStatement{
+		Version: relayblind.PrivacyPostureVersion, PrivacyClass: relayblind.PrivacyClassV1, ProviderID: providerID,
+		AssignedSession: session, Nonce: nonce, Sequence: 1, IssuedAtUnix: issued, BinaryVersion: privacyTestBinary,
+		CodeCDHash: privacyTestCDHash, TeamID: privacyTestTeamID, SigningIdentifier: privacyTestSigning,
+		HardenedRuntime: true, LibraryValidation: true, GetTaskAllow: false, CSDebugged: false, PTraced: false,
+		PTDenyAttachApplied: true, CoreDumpsDisabled: true, SIPEnabled: true, RuntimeSource: relayblind.PrivacyRuntimeSource,
+		DiagnosticEnvClear: true, KVDiskTierDisabled: true, SEKeyBackend: relayblind.PrivacySEBackendFile,
+		PrivacyKeyRecordDigests: []string{digest},
+	}
+	rawStatement, err := json.Marshal(statement)
+	if err != nil {
+		return err
+	}
+	framing, err := statement.Framing()
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(framing)
+	seSig, err := ecdsa.SignASN1(rand.Reader, se, sum[:])
+	if err != nil {
+		return err
+	}
+	wire, err := json.Marshal(struct {
+		Type              string          `json:"type"`
+		Version           int             `json:"version"`
+		Statement         json.RawMessage `json:"statement"`
+		SESignature       string          `json:"se_signature"`
+		IdentitySignature string          `json:"identity_signature"`
+	}{
+		Type: "privacy_posture_response", Version: 1, Statement: rawStatement,
+		SESignature:       base64.RawURLEncoding.EncodeToString(seSig),
+		IdentitySignature: base64.RawURLEncoding.EncodeToString(ed25519.Sign(identity, framing)),
+	})
+	if err != nil {
+		return err
+	}
+	pub, err := appKey.PublicKey.ECDH()
+	if err != nil {
+		return err
+	}
+	keyID := sha256.Sum256(pub.Bytes())
+	cb := relayblind.CodeBoundStatement{
+		Version:                  relayblind.PrivacyCodeBoundVersion,
+		PrivacyClass:             relayblind.PrivacyClassV1,
+		ProviderID:               providerID,
+		AssignedSession:          session,
+		Nonce:                    nonce,
+		PostureDigest:            base64.RawURLEncoding.EncodeToString(sum[:]),
+		SEPublicKey:              base64.StdEncoding.EncodeToString(seRaw),
+		IdentityPublicKey:        base64.RawURLEncoding.EncodeToString(identity.Public().(ed25519.PublicKey)),
+		AppAttestKeyID:           base64.RawURLEncoding.EncodeToString(keyID[:]),
+		RuntimeTeamID:            privacyTestTeamID,
+		RuntimeSigningIdentifier: privacyTestSigning,
+		RuntimeCDHash:            privacyTestCDHash,
+		RuntimeCSFlags:           0x0001_0301,
+		CheckedAtUnix:            now.Unix(),
+	}
+	cbFraming, err := cb.Framing()
+	if err != nil {
+		return err
+	}
+	cbHash := sha256.Sum256(cbFraming)
+	assertion, err := appattesttest.Assert(appKey, privacyTestTeamID+".tech.malibu.app", 1, cbHash[:])
+	if err != nil {
+		return err
+	}
+	rawCB, _ := json.Marshal(cb)
+	evidence, _ := json.Marshal(map[string]any{
+		"type":      "privacy_code_bound_evidence",
+		"version":   1,
+		"statement": json.RawMessage(rawCB),
+		"assertion": base64.RawURLEncoding.EncodeToString(assertion),
+	})
+	_, err = authority.VerifyPostureWithEvidence(context.Background(), providerID, session, nonce, wire, evidence, seRaw, now)
+	return err
+}
+
+func privacyVerifyPostureDeviceBound(t *testing.T, authority *relayblind.PrivacyAuthority, providerID, session string, identity ed25519.PrivateKey, se *ecdsa.PrivateKey, seRaw []byte, digest string, now time.Time) error {
 	t.Helper()
 	nonce, issued, err := authority.BeginChallenge(providerID, session, now)
 	if err != nil {
@@ -438,15 +581,18 @@ func TestPrivacyReservationRequiresEligibleProvider(t *testing.T) {
 	var dispatches atomic.Int32
 	h := newPrivacyHarness(t, privacyHarnessConfig{privacyKey: true, relayKey: true, relay: privacySuccessRelay(body, &gotClass, &dispatches)})
 	reservation := h.reserve(t, true)
-	if reservation.Version != relayblind.PrivacyReservationVersion || reservation.KeyRecordDigest != h.privacyKey.KeyRecordDigest || reservation.PrivacyClass != relayblind.PrivacyClassV1 || reservation.PrivacyAssurance != relayblind.PrivacyAssurance || reservation.PrivacyKeyAttestation == nil || reservation.PrivacyKeyAttestationSignature == "" || reservation.PrivacyPostureVerifiedAtUnix <= 0 {
+	if reservation.Version != relayblind.PrivacyReservationVersion || reservation.KeyRecordDigest != h.privacyKey.KeyRecordDigest || reservation.PrivacyClass != relayblind.PrivacyClassV1 || reservation.PrivacyAssurance != relayblind.PrivacyAssuranceCodeBound || reservation.PrivacyKeyAttestation == nil || reservation.PrivacyKeyAttestationSignature == "" || reservation.PrivacyPostureVerifiedAtUnix <= 0 {
 		t.Fatalf("reservation=%+v", reservation)
 	}
 	if reservation.KeyRecordDigest == h.relayKey.KeyRecordDigest {
 		t.Fatal("privacy reservation selected the relay-blind key")
 	}
-	plain := h.reserve(t, false)
-	if plain.Version != relayblind.ReservationVersion || plain.KeyRecordDigest != h.relayKey.KeyRecordDigest || plain.PrivacyClass != "" {
-		t.Fatalf("relay reservation=%+v", plain)
+	// SPEC-041 v0.8.0 / SPEC-049 v0.9.0: plain SPEC-041 without the privacy-class
+	// marker is retired once privacy class is enabled.
+	plainReq, _ := json.Marshal(relayblind.ReservationRequest{EndpointFamily: relayblind.EndpointChatCompletions, Model: "model-a", MaxOutputTokens: 32, InputTokenUpperBound: 96, EncryptedRequestBytes: 2048})
+	plainResp := relayBlindRequest(t, h.server, http.MethodPost, "/v1/relay-blind/route-reservations", plainReq, "")
+	if plainResp.Code != http.StatusBadRequest || !strings.Contains(plainResp.Body.String(), `"code":"privacy_class_downgrade_rejected"`) {
+		t.Fatalf("plain SPEC-041 reservation should be retired: status=%d body=%s", plainResp.Code, plainResp.Body.String())
 	}
 	raw := h.seal(t, reservation, "privacy-request-a", h.privacyPrivate)
 	response := h.privacyRequest(t, http.MethodPost, "/v1/relay-blind/consume", raw, "", nil)
@@ -519,7 +665,7 @@ func TestRelayBlindReservationNeverSelectsPrivacyKey(t *testing.T) {
 	h := newPrivacyHarness(t, privacyHarnessConfig{privacyKey: true, relayKey: false, relay: privacyCountingRelay(&dispatches)})
 	raw, _ := json.Marshal(relayblind.ReservationRequest{EndpointFamily: relayblind.EndpointChatCompletions, Model: "model-a", MaxOutputTokens: 32, InputTokenUpperBound: 96, EncryptedRequestBytes: 2048})
 	response := relayBlindRequest(t, h.server, http.MethodPost, "/v1/relay-blind/route-reservations", raw, "")
-	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), `"code":"relay_blind_provider_unsupported"`) || strings.Contains(response.Body.String(), h.privacyKey.KeyRecordDigest) {
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), `"code":"privacy_class_downgrade_rejected"`) || strings.Contains(response.Body.String(), h.privacyKey.KeyRecordDigest) {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
 	if dispatches.Load() != 0 {
@@ -570,16 +716,57 @@ func TestPrivacyHeaderStrippedAtConsumeIsDowngrade(t *testing.T) {
 }
 
 func TestPrivacyHeaderInjectedOnRelayBlindIsDowngrade(t *testing.T) {
+	// Plain SPEC-041 reservations without privacy class are retired once
+	// privacy class is enabled, so even reservation fails closed as downgrade.
 	h := newPrivacyHarness(t, privacyHarnessConfig{privacyKey: true, relayKey: true})
-	reservation := h.reserve(t, false)
-	raw := h.seal(t, reservation, "relay-inject", h.relayPrivate)
-	response := h.privacyRequest(t, http.MethodPost, "/v1/relay-blind/consume", raw, "", nil)
-	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), `"code":"privacy_class_downgrade_rejected"`) {
-		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	rawReq, _ := json.Marshal(relayblind.ReservationRequest{EndpointFamily: relayblind.EndpointChatCompletions, Model: "model-a", MaxOutputTokens: 32, InputTokenUpperBound: 96, EncryptedRequestBytes: 2048})
+	resResp := relayBlindRequest(t, h.server, http.MethodPost, "/v1/relay-blind/route-reservations", rawReq, "")
+	if resResp.Code != http.StatusBadRequest || !strings.Contains(resResp.Body.String(), `"code":"privacy_class_downgrade_rejected"`) {
+		t.Fatalf("plain reservation status=%d body=%s", resResp.Code, resResp.Body.String())
 	}
-	row, err := h.store.LookupReservation(context.Background(), reservation.ProviderBinding)
-	if err != nil || row.State != relayblind.ReservationStateRejected || row.PrivacyClass {
-		t.Fatalf("row=%#v err=%v", row, err)
+}
+
+func TestPrivacyClassFailSoftUnavailable(t *testing.T) {
+	// SPEC-049-R001 v0.9.0: enabled by default without runtime prerequisites
+	// boots cleanly and answers privacy requests with privacy_class_unavailable,
+	// while still retiring plain SPEC-041 reservations.
+	s := NewServer(nil, zerolog.Nop(), time.Now().UTC(), WithPrivacyClassEnabled(true), WithGatewayServiceToken("gateway-token"), WithRequireGatewayContext(true))
+	dirReq := httptest.NewRequest(http.MethodGet, "/v1/privacy-class/directory", nil)
+	dirResp := httptest.NewRecorder()
+	s.handlePrivacyDirectory(dirResp, dirReq)
+	if dirResp.Code != http.StatusServiceUnavailable || !strings.Contains(dirResp.Body.String(), `"code":"privacy_class_unavailable"`) {
+		t.Fatalf("fail-soft directory status=%d body=%s", dirResp.Code, dirResp.Body.String())
+	}
+	if got := s.privacyGateUnavailableCode(relayblind.PrivacyRejectClassNotConfigured); got != privacyClassUnavailable {
+		t.Fatalf("privacyGateUnavailableCode=%q want %q", got, privacyClassUnavailable)
+	}
+	// Reservation with privacy-class header on fail-soft coordinator returns privacy_class_unavailable.
+	resBody, _ := json.Marshal(relayblind.ReservationRequest{EndpointFamily: relayblind.EndpointChatCompletions, Model: "model-a", MaxOutputTokens: 32, InputTokenUpperBound: 96, EncryptedRequestBytes: 256})
+	privRes := httptest.NewRequest(http.MethodPost, "/v1/relay-blind/route-reservations", bytes.NewReader(resBody))
+	privRes.RemoteAddr = "127.0.0.1:43210"
+	privRes.Header.Set("Authorization", "Bearer gateway-token")
+	privRes.Header.Set("X-MacProvider-Account", "acct-failsoft")
+	privRes.Header.Set(privacyClassHeader, relayblind.PrivacyClassV1)
+	privRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(privRec, privRes)
+	if privRec.Code != http.StatusServiceUnavailable || !strings.Contains(privRec.Body.String(), `"code":"privacy_class_unavailable"`) {
+		t.Fatalf("fail-soft reservation status=%d body=%s", privRec.Code, privRec.Body.String())
+	}
+	// Plain SPEC-041 reservation without privacy-class header on fail-soft coordinator is still retired.
+	plainRec := relayBlindRequest(t, s, http.MethodPost, "/v1/relay-blind/route-reservations", resBody, "")
+	if plainRec.Code != http.StatusBadRequest || !strings.Contains(plainRec.Body.String(), `"code":"privacy_class_downgrade_rejected"`) {
+		t.Fatalf("fail-soft plain SPEC-041 status=%d body=%s", plainRec.Code, plainRec.Body.String())
+	}
+	// Consume with privacy-class header on fail-soft coordinator returns privacy_class_unavailable.
+	consReq := httptest.NewRequest(http.MethodPost, "/v1/relay-blind/consume", bytes.NewReader([]byte(`{}`)))
+	consReq.RemoteAddr = "127.0.0.1:43210"
+	consReq.Header.Set("Authorization", "Bearer gateway-token")
+	consReq.Header.Set("X-MacProvider-Account", "acct-failsoft")
+	consReq.Header.Set(privacyClassHeader, relayblind.PrivacyClassV1)
+	consRec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(consRec, consReq)
+	if consRec.Code != http.StatusServiceUnavailable || !strings.Contains(consRec.Body.String(), `"code":"privacy_class_unavailable"`) {
+		t.Fatalf("fail-soft consume status=%d body=%s", consRec.Code, consRec.Body.String())
 	}
 }
 
@@ -701,9 +888,10 @@ func TestKillSwitchBlocksAllPhases(t *testing.T) {
 	if err != nil || firstRow.State != relayblind.ReservationStateRejected {
 		t.Fatalf("A row=%#v err=%v", firstRow, err)
 	}
+	// Plain SPEC-041 is retired when privacy class is enabled (SPEC-041 v0.8.0).
 	plain := relayBlindRequest(t, h.server, http.MethodPost, "/v1/relay-blind/route-reservations", raw, "")
-	if plain.Code != http.StatusOK || !strings.Contains(plain.Body.String(), `"version":"relay-blind-reservation-v1"`) {
-		t.Fatalf("relay reservation status=%d body=%s", plain.Code, plain.Body.String())
+	if plain.Code != http.StatusBadRequest || !strings.Contains(plain.Body.String(), `"code":"privacy_class_downgrade_rejected"`) {
+		t.Fatalf("plain relay reservation status=%d body=%s, want privacy_class_downgrade_rejected", plain.Code, plain.Body.String())
 	}
 	if dispatches.Load() != 0 {
 		t.Fatalf("dispatches=%d", dispatches.Load())

@@ -169,21 +169,22 @@ func TestPrivacyCodeBoundEvidenceRoundTrip(t *testing.T) {
 	if _, held := s.privacyCodeBoundEvidence.Load(sessionKey(provider.ProviderID, provider.AssignedID)); held {
 		t.Fatal("evidence outlived its challenge")
 	}
-	// A posture without evidence is device-bound and still eligible.
+	// SPEC-049 v0.9.0: device_bound_self_attested_beta is retired; a posture
+	// without code-bound evidence is not eligible.
 	probe(2, 0, false)
-	if got := wsSessionAssurance(material, clock); got != relayblind.PrivacyAssurance {
-		t.Fatalf("assurance = %q, want device-bound", got)
+	if got := wsSessionAssurance(material, clock); got != "" {
+		t.Fatalf("assurance = %q, want empty (device-bound retired)", got)
 	}
-	if _, ok := material.auth.Eligible(provider.ProviderID, provider.AssignedID, material.digest, clock); !ok {
-		t.Fatal("device-bound posture is not eligible")
+	if _, ok := material.auth.Eligible(provider.ProviderID, provider.AssignedID, material.digest, clock); ok {
+		t.Fatal("posture without code-bound evidence must not be eligible")
 	}
-	// A replayed counter withholds the label only.
+	// A replayed counter withholds code-bound assurance and makes the posture ineligible.
 	probe(3, 1, true)
-	if got := wsSessionAssurance(material, clock); got != relayblind.PrivacyAssurance {
-		t.Fatalf("assurance after a replayed counter = %q", got)
+	if got := wsSessionAssurance(material, clock); got != "" {
+		t.Fatalf("assurance after a replayed counter = %q, want empty", got)
 	}
-	if _, ok := material.auth.Eligible(provider.ProviderID, provider.AssignedID, material.digest, clock); !ok {
-		t.Fatal("a replayed counter made the posture ineligible")
+	if _, ok := material.auth.Eligible(provider.ProviderID, provider.AssignedID, material.digest, clock); ok {
+		t.Fatal("a replayed counter must not leave the posture eligible")
 	}
 }
 

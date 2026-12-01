@@ -1144,31 +1144,33 @@ func runCoordinator() (exitCode int) {
 			}
 			wsOpts = append(wsOpts, providerws.WithRelayBlindKeySink(relayBlindAuthority))
 		}
-		if cfg.PrivacyClass.Enabled {
+		if cfg.PrivacyClass.Enabled && cfg.PrivacyClassRuntimeReady() {
 			privacyAuthority, err = relayblind.NewPrivacyAuthority(relayBlindStore, cfg.PrivacyClass, cfg.RelayBlind.IdentityPublicKeys, cfg.RelayBlind.MaxKeyRecordsPerProvider, time.Duration(cfg.RelayBlind.ReplayRetentionSeconds)*time.Second)
 			if err != nil {
-				logger.Fatal().Err(err).Msg("privacy class authority rejected")
-			}
-			privacyAuthority.UseMetrics(metricsHandle)
-			// SPEC-049-R033: the code-bound label needs the SPEC-033 App
-			// Attest record, read through the recorder connection. Without
-			// it every posture stays device-bound; nothing else changes.
-			if onboardingStore != nil && onboardingStore.AppAttestRecorderConfigured() {
-				if err := privacyAuthority.UseCodeBound(relayblind.CodeBoundConfig{
-					Lookup:   appAttestRecordLookup(onboardingStore),
-					TeamID:   cfg.Onboarding.AppleTeamID,
-					BundleID: cfg.Onboarding.BundleID,
-				}); err != nil {
-					logger.Warn().Str("event", "privacy_code_bound_unavailable").Str("reason", "configuration_incomplete").Msg("privacy postures stay device-bound")
-				}
+				logger.Warn().Err(err).Str("event", "privacy_class_unavailable_at_startup").Msg("privacy class prerequisites failed; coordinator will boot and answer privacy requests with privacy_class_unavailable")
+				privacyAuthority = nil
 			} else {
-				logger.Info().Str("event", "privacy_code_bound_unavailable").Str("reason", "app_attest_record_unavailable").Msg("privacy postures stay device-bound")
+				privacyAuthority.UseMetrics(metricsHandle)
+				// SPEC-049-R033: the code-bound label needs the SPEC-033 App
+				// Attest record, read through the recorder connection.
+				if onboardingStore != nil && onboardingStore.AppAttestRecorderConfigured() {
+					if err := privacyAuthority.UseCodeBound(relayblind.CodeBoundConfig{
+						Lookup:   appAttestRecordLookup(onboardingStore),
+						TeamID:   cfg.Onboarding.AppleTeamID,
+						BundleID: cfg.Onboarding.BundleID,
+					}); err != nil {
+						logger.Warn().Str("event", "privacy_code_bound_unavailable").Str("reason", "configuration_incomplete").Msg("code-bound privacy unavailable until App Attest config is complete")
+					}
+				} else {
+					logger.Info().Str("event", "privacy_code_bound_unavailable").Str("reason", "app_attest_record_unavailable").Msg("code-bound privacy unavailable until App Attest recorder is configured")
+				}
+				wsOpts = append(wsOpts, providerws.WithPrivacyAuthority(privacyAuthority))
 			}
-			wsOpts = append(wsOpts, providerws.WithPrivacyAuthority(privacyAuthority))
+		} else if cfg.PrivacyClass.Enabled {
+			logger.Warn().Str("event", "privacy_class_unavailable_at_startup").Msg("privacy class enabled by default without full runtime prerequisites; coordinator will boot and answer privacy requests with privacy_class_unavailable")
 		}
-	}
-	if cfg.PrivacyClass.Enabled && privacyAuthority == nil {
-		logger.Fatal().Msg("privacy class enabled requires the relay-blind store")
+	} else if cfg.PrivacyClass.Enabled {
+		logger.Warn().Str("event", "privacy_class_unavailable_at_startup").Msg("privacy class enabled by default without relay_blind.sqlite_path; coordinator will boot and answer privacy requests with privacy_class_unavailable")
 	}
 	wsOpts = append(wsOpts, providerws.WithFleetCache(fleetCacheStore))
 	wsOpts = append(wsOpts, nativeMTPCanaryBootOption(cfg.AutotuneFeeds, autotuneFeeds, logger))
@@ -1188,6 +1190,7 @@ func runCoordinator() (exitCode int) {
 	buyerOpts := []buyer.Option{
 		buyer.WithPerfStore(perfStore),
 		buyer.WithVersion(version),
+		buyer.WithPrivacyClassEnabled(cfg.PrivacyClass.Enabled),
 		buyer.WithPreflightConfig(cfg.Routing.PreflightThresholdTokens, time.Duration(cfg.Routing.PreflightTimeoutS)*time.Second),
 		buyer.WithRecoveryConfig(time.Duration(cfg.Pool.DegradedBackoffS)*time.Second, cfg.Pool.DegradedMaxRetries, cfg.Pool.DegradedProbeAfter502),
 		buyer.WithBreakerConfig(cfg.Pool.BreakerFailureThreshold, time.Duration(cfg.Pool.BreakerWindowS)*time.Second),

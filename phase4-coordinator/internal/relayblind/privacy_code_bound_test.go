@@ -149,8 +149,10 @@ func (f *codeBoundFixture) validEvidence(statement PostureStatement) []byte {
 
 func (f *codeBoundFixture) requireLabel(want string) {
 	f.t.Helper()
-	if _, ok := f.auth.Eligible(f.providerID, f.session, f.record.KeyRecord.KeyRecordDigest, f.now); !ok {
-		f.t.Fatal("posture is not eligible")
+	_, eligible := f.auth.Eligible(f.providerID, f.session, f.record.KeyRecord.KeyRecordDigest, f.now)
+	wantEligible := want == PrivacyAssuranceCodeBound
+	if eligible != wantEligible {
+		f.t.Fatalf("posture eligible=%v want %v (label=%q)", eligible, wantEligible, want)
 	}
 	if got := sessionAssurance(f.privacyFixture, f.now); got != want {
 		f.t.Fatalf("session assurance = %q, want %q", got, want)
@@ -499,10 +501,11 @@ func TestPrivacyCodeBoundVector(t *testing.T) {
 // code-bound, device-bound, or "" when the posture is not eligible at all.
 func sessionAssurance(f *privacyFixture, now time.Time) string {
 	digest := f.record.KeyRecord.KeyRecordDigest
-	if _, reason := f.auth.EligibilityReasonFor(f.providerID, f.session, digest, PrivacyAssuranceCodeBound, now, true); reason == "" {
+	_, reason := f.auth.EligibilityReasonFor(f.providerID, f.session, digest, PrivacyAssuranceCodeBound, now, true)
+	if reason == "" {
 		return PrivacyAssuranceCodeBound
 	}
-	if _, ok := f.auth.Eligible(f.providerID, f.session, digest, now); ok {
+	if reason == PrivacyRejectAssuranceUnavailable {
 		return PrivacyAssurance
 	}
 	return ""
@@ -534,7 +537,7 @@ func TestCodeBoundGateUsesOnePosture(t *testing.T) {
 	if _, reason := f.auth.EligibilityReasonFor(f.providerID, f.session, digest, PrivacyAssuranceCodeBound, f.now, true); reason != PrivacyRejectAssuranceUnavailable {
 		t.Fatalf("reason for the device-bound posture = %q", reason)
 	}
-	if _, reason := f.auth.EligibilityReasonFor(f.providerID, f.session, digest, PrivacyAssurance, f.now, true); reason != "" {
-		t.Fatalf("device-bound request refused: %q", reason)
+	if _, reason := f.auth.EligibilityReasonFor(f.providerID, f.session, digest, PrivacyAssurance, f.now, true); reason != PrivacyRejectAssuranceUnavailable {
+		t.Fatalf("device-bound request should be refused as retired: %q", reason)
 	}
 }

@@ -29,6 +29,7 @@ import (
 func TestPrivacyPostureProbeRoundTrip(t *testing.T) {
 	clock := time.Unix(1_800_000_000, 0).UTC()
 	material := newWSPrivacyMaterial(t, clock)
+	appKey := material.enableCodeBound(t)
 	reg := pool.NewRegistry(nil)
 	provider := pool.Provider{
 		ProviderID: "provider-a", AssignedID: "session-a", Hostname: "provider.local",
@@ -68,6 +69,7 @@ func TestPrivacyPostureProbeRoundTrip(t *testing.T) {
 			return
 		}
 		raw := material.response(t, challenge.Nonce, challenge.IssuedAtUnix)
+		s.handleMessage(nil, provider.ProviderID, provider.AssignedID, codeBoundEvidenceFor(t, material, appKey, raw, 1, clock))
 		s.handlePrivacyPostureResponse(provider.ProviderID, provider.AssignedID, raw)
 		clientDone <- nil
 	}()
@@ -333,6 +335,7 @@ func wsPrivacyRecordForKey(t *testing.T, now time.Time, identity ed25519.Private
 func TestPrivacyPostureSweepChallengesUnchangedKeys(t *testing.T) {
 	start := time.Unix(1_800_000_000, 0).UTC()
 	material := newWSPrivacyMaterial(t, start)
+	appKey := material.enableCodeBound(t)
 	var clockUnix atomic.Int64
 	clockUnix.Store(start.Unix())
 	now := func() time.Time { return time.Unix(clockUnix.Load(), 0).UTC() }
@@ -382,7 +385,9 @@ func TestPrivacyPostureSweepChallengesUnchangedKeys(t *testing.T) {
 
 	s.runPrivacyPostureSweep()
 	first := nextChallenge()
-	s.handlePrivacyPostureResponse(provider.ProviderID, provider.AssignedID, material.responseSeq(t, first.Nonce, first.IssuedAtUnix, 1))
+	firstRaw := material.responseSeq(t, first.Nonce, first.IssuedAtUnix, 1)
+	s.handleMessage(nil, provider.ProviderID, provider.AssignedID, codeBoundEvidenceFor(t, material, appKey, firstRaw, 1, now()))
+	s.handlePrivacyPostureResponse(provider.ProviderID, provider.AssignedID, firstRaw)
 	eventually(t, probeDone)
 	if _, ok := material.auth.Eligible(provider.ProviderID, provider.AssignedID, material.digest, now()); !ok {
 		t.Fatal("answered sweep challenge did not make the session eligible")
@@ -514,6 +519,28 @@ func newWSPrivacyMaterial(t *testing.T, now time.Time) wsPrivacyMaterial {
 		t.Fatal(err)
 	}
 	return wsPrivacyMaterial{auth: auth, identity: identity, se: se, seRaw: seRaw, digest: record.KeyRecord.KeyRecordDigest, record: record}
+}
+
+func (m wsPrivacyMaterial) enableCodeBound(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	appKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appPublic, err := appKey.PublicKey.ECDH()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyID := sha256.Sum256(appPublic.Bytes())
+	if err := m.auth.UseCodeBound(relayblind.CodeBoundConfig{
+		Lookup: func(_ context.Context, providerID string) ([]byte, []byte, bool, error) {
+			return keyID[:], appPublic.Bytes(), providerID == "provider-a", nil
+		},
+		TeamID: "AB12CD34EF", BundleID: "tech.malibu.app",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return appKey
 }
 
 func (m wsPrivacyMaterial) response(t *testing.T, nonce string, issued int64) []byte {

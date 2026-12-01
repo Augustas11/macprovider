@@ -1,7 +1,9 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -189,6 +191,28 @@ func (s *Server) privacyClassEnabled() bool {
 	return s != nil && s.cfg.Features.PrivacyClass.Enabled && s.cfg.Features.RelayBlindRequests.Enabled
 }
 
+// isAccountPrivacyRequired reports whether the authenticated account has
+// account-level privacy_required enabled (SPEC-006-R019 v0.9.86).
+func (s *Server) isAccountPrivacyRequired(ctx context.Context, authn authResult) (bool, error) {
+	if authn.Demo {
+		return false, nil
+	}
+	if authn.Bearer != nil {
+		return authn.Bearer.PrivacyRequired, nil
+	}
+	if authn.WalletSession != nil {
+		if s == nil || s.store == nil {
+			return false, errors.New("account store unavailable")
+		}
+		acct, err := s.store.LookupAccount(ctx, authn.WalletSession.Session.AccountID)
+		if err != nil {
+			return false, err
+		}
+		return acct.PrivacyRequired, nil
+	}
+	return false, nil
+}
+
 // privacyRequested reports whether the buyer sent the privacy-class header
 // and whether that single value is the SPEC-049 marker. A repeated header,
 // a list value, or any other token is present and invalid.
@@ -224,18 +248,15 @@ func privacyAssuranceRequested(r *http.Request) (present, valid bool) {
 }
 
 // privacyAssuranceEcho reads the coordinator's SPEC-049-R034 label from a
-// successful privacy chat. An absent header is device-bound, the only label a
-// coordinator before v0.5.0 serves; a repeated or unknown value fails.
+// successful privacy chat. From v0.9.0 (C1), only code_bound_attested is
+// accepted; an absent header, repeated header, or retired device-bound label
+// fails closed as privacy_class_unconfirmed.
 func privacyAssuranceEcho(h http.Header) (string, bool) {
 	values := h.Values(privacyAssuranceHeader)
-	switch {
-	case len(values) == 0:
-		return privacyAssuranceV1, true
-	case len(values) == 1 && (values[0] == privacyAssuranceV1 || values[0] == privacyAssuranceCodeBound):
+	if len(values) == 1 && values[0] == privacyAssuranceCodeBound {
 		return values[0], true
-	default:
-		return "", false
 	}
+	return "", false
 }
 
 func privacyErrorMessage(code string) string {
@@ -512,11 +533,11 @@ func newOperatorConstrainedPrivacyDisclosure(models map[string]privacyProviderCo
 	out := &operatorConstrainedPrivacyDisclosure{
 		Version:        privacyDisclosureVersion,
 		Class:          privacyClassV1,
-		Assurance:      privacyAssuranceV1,
-		Scope:          privacyScope,
-		Protects:       append([]string(nil), privacyProtects...),
-		DoesNotProtect: append([]string(nil), privacyDoesNotProtect...),
-		ResidualRisks:  append([]string(nil), privacyResidualRisks...),
+		Assurance:      privacyAssuranceCodeBound,
+		Scope:          privacyCodeBoundScope,
+		Protects:       append([]string(nil), privacyCodeBoundProtects...),
+		DoesNotProtect: append([]string(nil), privacyCodeBoundDoesNotProtect...),
+		ResidualRisks:  append([]string(nil), privacyCodeBoundResidualRisks...),
 	}
 	filtered := make(map[string]privacyProviderCounts)
 	for _, id := range buyerModelIDs {

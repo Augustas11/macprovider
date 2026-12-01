@@ -107,6 +107,11 @@ func TestGitHubOAuthDisabledRoutesAreUnmounted(t *testing.T) {
 
 func TestGitHubOAuthHandlersFailClosedWhenDisabled(t *testing.T) {
 	cfg := config.Default()
+	// Legacy router unit tests assume relay-blind and privacy-class are toggled
+	// explicitly via mutate; production Default() enables both (tested in
+	// internal/config and TestAccountPrivacyRequiredEnforcesPrivacyClass).
+	cfg.Features.RelayBlindRequests.Enabled = false
+	cfg.Features.PrivacyClass.Enabled = false
 	cfg.Auth.GitHubOAuthEnabled = false
 	s := &Server{cfg: cfg}
 
@@ -1054,6 +1059,11 @@ func TestModelsDisclosureDoesNotUseCachedTier2MetadataToUpgrade(t *testing.T) {
 		}`), nil
 	})}
 	cfg := config.Default()
+	// Legacy router unit tests assume relay-blind and privacy-class are toggled
+	// explicitly via mutate; production Default() enables both (tested in
+	// internal/config and TestAccountPrivacyRequiredEnforcesPrivacyClass).
+	cfg.Features.RelayBlindRequests.Enabled = false
+	cfg.Features.PrivacyClass.Enabled = false
 	cfg.Coordinator.OperatorURL = "http://operator.test"
 	cfg.Coordinator.OperatorKey = "operator-key"
 	server := &Server{cfg: cfg, client: client, now: fixedNow}
@@ -1398,6 +1408,11 @@ func TestKillSwitchVersionConflictRejectsStaleWrite(t *testing.T) {
 
 func TestNewPrunesExpiredDemandTelemetry(t *testing.T) {
 	cfg := config.Default()
+	// Legacy router unit tests assume relay-blind and privacy-class are toggled
+	// explicitly via mutate; production Default() enables both (tested in
+	// internal/config and TestAccountPrivacyRequiredEnforcesPrivacyClass).
+	cfg.Features.RelayBlindRequests.Enabled = false
+	cfg.Features.PrivacyClass.Enabled = false
 	cfg.Auth.KeyHashSecret = "test-key-hash-secret"
 	cfg.Auth.Demo.SigningSecret = "test-demo-secret"
 	cfg.Coordinator.OperatorKey = "operator-key"
@@ -1442,6 +1457,11 @@ func TestDemandTelemetryRetentionPrunerRunsWithoutRestart(t *testing.T) {
 	t.Cleanup(func() { demandTelemetryPruneInterval = oldInterval })
 
 	cfg := config.Default()
+	// Legacy router unit tests assume relay-blind and privacy-class are toggled
+	// explicitly via mutate; production Default() enables both (tested in
+	// internal/config and TestAccountPrivacyRequiredEnforcesPrivacyClass).
+	cfg.Features.RelayBlindRequests.Enabled = false
+	cfg.Features.PrivacyClass.Enabled = false
 	cfg.Auth.KeyHashSecret = "test-key-hash-secret"
 	cfg.Auth.Demo.SigningSecret = "test-demo-secret"
 	cfg.Coordinator.OperatorKey = "operator-key"
@@ -1503,6 +1523,11 @@ func (s failCapacityGetStore) GetCapacityTier(ctx context.Context) (storage.Capa
 
 func TestCapacityTransitionWriteFailureReturns500AndMetric(t *testing.T) {
 	cfg := config.Default()
+	// Legacy router unit tests assume relay-blind and privacy-class are toggled
+	// explicitly via mutate; production Default() enables both (tested in
+	// internal/config and TestAccountPrivacyRequiredEnforcesPrivacyClass).
+	cfg.Features.RelayBlindRequests.Enabled = false
+	cfg.Features.PrivacyClass.Enabled = false
 	cfg.Auth.KeyHashSecret = "test-key-hash-secret"
 	cfg.Auth.Demo.SigningSecret = "test-demo-secret"
 	cfg.Coordinator.OperatorKey = "operator-key"
@@ -1543,6 +1568,11 @@ func TestCapacityTransitionWriteFailureReturns500AndMetric(t *testing.T) {
 
 func TestCapacityTierLoadFailureReturns500AndMetric(t *testing.T) {
 	cfg := config.Default()
+	// Legacy router unit tests assume relay-blind and privacy-class are toggled
+	// explicitly via mutate; production Default() enables both (tested in
+	// internal/config and TestAccountPrivacyRequiredEnforcesPrivacyClass).
+	cfg.Features.RelayBlindRequests.Enabled = false
+	cfg.Features.PrivacyClass.Enabled = false
 	cfg.Auth.KeyHashSecret = "test-key-hash-secret"
 	cfg.Auth.Demo.SigningSecret = "test-demo-secret"
 	cfg.Coordinator.OperatorKey = "operator-key"
@@ -7507,6 +7537,11 @@ func TestPanicRecoveryLogsPanicAndReturnsEnvelope(t *testing.T) {
 
 func TestPanicRecoveryReturnsAnthropicEnvelopeForMessages(t *testing.T) {
 	cfg := config.Default()
+	// Legacy router unit tests assume relay-blind and privacy-class are toggled
+	// explicitly via mutate; production Default() enables both (tested in
+	// internal/config and TestAccountPrivacyRequiredEnforcesPrivacyClass).
+	cfg.Features.RelayBlindRequests.Enabled = false
+	cfg.Features.PrivacyClass.Enabled = false
 	cfg.Features.AnthropicMessagesEnabled = true
 	s := &Server{cfg: cfg}
 	h := s.middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
@@ -7733,7 +7768,7 @@ var gatewayEmittedErrorCodes = []string{
 	"demo_session_rate_limited", "demo_session_record_failed", "demo_token_issuance_failed",
 	"docs_missing", "docs_render_failed", "duplicate_request_id", "invalid_buyer_hold",
 	"privacy_class_disabled", "privacy_class_downgrade_rejected", "privacy_class_posture_stale", "privacy_class_unavailable", "privacy_class_unconfirmed",
-	"privacy_missing", "privacy_render_failed",
+	"privacy_missing", "privacy_render_failed", "storage_unavailable",
 	"feedback_limit_check_failed", "feedback_rate_limited", "feedback_store_failed",
 	"feedback_summary_failed", "demand_latency_failed", "identity_create_failed", "internal_error",
 	"invalid_api_key", "invalid_capacity_signal", "invalid_conversation_tag",
@@ -7989,6 +8024,11 @@ func newTestHarness(t *testing.T, oauth auth.OAuthProvider, opts ...Option) (htt
 func newTestHarnessConfig(t *testing.T, oauth auth.OAuthProvider, mutate func(*config.Config), opts ...Option) (http.Handler, *sqlite.Store, string, config.Config) {
 	t.Helper()
 	cfg := config.Default()
+	// Legacy router unit tests assume relay-blind and privacy-class are toggled
+	// explicitly via mutate; production Default() enables both (tested in
+	// internal/config and TestAccountPrivacyRequiredEnforcesPrivacyClass).
+	cfg.Features.RelayBlindRequests.Enabled = false
+	cfg.Features.PrivacyClass.Enabled = false
 	cfg.Auth.KeyHashSecret = "test-key-hash-secret"
 	cfg.Auth.Demo.SigningSecret = "test-demo-secret"
 	cfg.Auth.OAuth.GitHub.ClientID = "client-id"

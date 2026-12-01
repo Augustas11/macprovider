@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/appattest/appattesttest"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
@@ -393,6 +394,9 @@ type privacyFixture struct {
 	identity   ed25519.PrivateKey
 	se         *ecdsa.PrivateKey
 	seRaw      []byte
+	appKey     *ecdsa.PrivateKey
+	cbCounter  uint32
+	cbWiredFor *PrivacyAuthority
 
 	pendingNonce string
 }
@@ -457,13 +461,93 @@ func (f *privacyFixture) accept() {
 	}
 }
 
+func (f *privacyFixture) ensureCodeBound() {
+	f.t.Helper()
+	if f.appKey == nil {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		f.appKey = k
+	}
+	if f.cbWiredFor == f.auth {
+		return
+	}
+	pub, err := f.appKey.PublicKey.ECDH()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	keyID := sha256.Sum256(pub.Bytes())
+	if err := f.auth.UseCodeBound(CodeBoundConfig{
+		Lookup: func(_ context.Context, pid string) ([]byte, []byte, bool, error) {
+			return keyID[:], pub.Bytes(), pid == f.providerID, nil
+		},
+		TeamID:   fixtureTeamID,
+		BundleID: "tech.malibu.app",
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+	f.cbWiredFor = f.auth
+}
+
+func (f *privacyFixture) buildCodeBoundEvidence(statement PostureStatement) []byte {
+	f.t.Helper()
+	f.ensureCodeBound()
+	framing, err := statement.Framing()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	sum := sha256.Sum256(framing)
+	pub, err := f.appKey.PublicKey.ECDH()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	keyID := sha256.Sum256(pub.Bytes())
+	cb := CodeBoundStatement{
+		Version:                  PrivacyCodeBoundVersion,
+		PrivacyClass:             PrivacyClassV1,
+		ProviderID:               statement.ProviderID,
+		AssignedSession:          statement.AssignedSession,
+		Nonce:                    statement.Nonce,
+		PostureDigest:            base64.RawURLEncoding.EncodeToString(sum[:]),
+		SEPublicKey:              base64.StdEncoding.EncodeToString(f.seRaw),
+		IdentityPublicKey:        base64.RawURLEncoding.EncodeToString(f.identity.Public().(ed25519.PublicKey)),
+		AppAttestKeyID:           base64.RawURLEncoding.EncodeToString(keyID[:]),
+		RuntimeTeamID:            statement.TeamID,
+		RuntimeSigningIdentifier: statement.SigningIdentifier,
+		RuntimeCDHash:            statement.CodeCDHash,
+		RuntimeCSFlags:           0x0001_0301,
+		CheckedAtUnix:            f.now.Unix(),
+	}
+	cbFraming, err := cb.Framing()
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	cbHash := sha256.Sum256(cbFraming)
+	f.cbCounter++
+	assertion, err := appattesttest.Assert(f.appKey, fixtureTeamID+".tech.malibu.app", f.cbCounter, cbHash[:])
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	rawCB, _ := json.Marshal(cb)
+	evidence, _ := json.Marshal(map[string]any{
+		"type":      "privacy_code_bound_evidence",
+		"version":   1,
+		"statement": json.RawMessage(rawCB),
+		"assertion": base64.RawURLEncoding.EncodeToString(assertion),
+	})
+	return evidence
+}
+
 func (f *privacyFixture) verify(seq uint64, sessionSE []byte) {
 	f.t.Helper()
 	nonce, issued, err := f.auth.BeginChallenge(f.providerID, f.session, f.now)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if err := f.auth.VerifyPosture(context.Background(), f.providerID, f.session, nonce, f.response(f.statement(nonce, seq, issued)), sessionSE, f.now); err != nil {
+	stmt := f.statement(nonce, seq, issued)
+	evidence := f.buildCodeBoundEvidence(stmt)
+	if _, err := f.auth.VerifyPostureWithEvidence(context.Background(), f.providerID, f.session, nonce, f.response(stmt), evidence, sessionSE, f.now); err != nil {
 		f.t.Fatal(err)
 	}
 }

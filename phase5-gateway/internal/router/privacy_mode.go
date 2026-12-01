@@ -71,12 +71,42 @@ func setPrivacyModeHeaders(h http.Header, effective string) {
 // returns the requested mode. A relay-blind envelope is disclosed here
 // because the relay-blind path writes its own responses.
 func gatePrivacyModeBeforeRelayBlind(w http.ResponseWriter, r *http.Request, body []byte) (string, bool) {
+	return gatePrivacyModeBeforeRelayBlindWithPolicy(w, r, body, false, false)
+}
+
+// gatePrivacyModeBeforeRelayBlindWithPolicy applies SPEC-006-R019 with
+// account-level privacy_required enforcement and plain SPEC-041 retirement
+// when the SPEC-049 privacy class is enabled.
+func gatePrivacyModeBeforeRelayBlindWithPolicy(w http.ResponseWriter, r *http.Request, body []byte, accountPrivacyRequired, privacyClassEnabled bool) (string, bool) {
+	headerAbsent := len(r.Header.Values(privacyModeHeader)) == 0
 	mode, ok := requestedPrivacyMode(r)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeInvalid, "X-MacProvider-Privacy-Mode must be exactly one of pool, relay_blind_required, owned_provider")
 		return "", false
 	}
+	if accountPrivacyRequired && headerAbsent {
+		mode = privacyModeRelayBlindRequired
+	}
 	_, envelope, malformed := parseRelayBlindEnvelopeProbe(body)
+	privacyPresent, privacyValid := privacyRequested(r)
+	if accountPrivacyRequired {
+		if mode == privacyModePool {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "account requires privacy class; plaintext pool mode is refused")
+			return "", false
+		}
+		if !envelope && !malformed {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "account requires privacy class; plaintext request bodies are refused")
+			return "", false
+		}
+		if !privacyPresent || !privacyValid {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "account requires SPEC-049 privacy class; plain relay-blind without response encryption is refused")
+			return "", false
+		}
+	}
+	if privacyClassEnabled && (envelope || malformed) && !privacyPresent {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "plain SPEC-041 relay-blind without SPEC-049 privacy class is retired; responses would be visible to relays")
+		return "", false
+	}
 	switch mode {
 	case privacyModeRelayBlindRequired:
 		// SPEC-049-R032: only a privacy-class envelope may be pool-scoped.

@@ -1872,6 +1872,7 @@ var gatewayRetryableByCode = map[string]bool{
 	// Gateway-generated transient/availability codes (no coordinator-body
 	// equivalent — the gateway itself constructs these envelopes).
 	"coordinator_unavailable":   true,
+	"storage_unavailable":       true,
 	"upstream_provider_error":   true,
 	"invalid_provider_usage":    true,
 	"invalid_provider_response": true,

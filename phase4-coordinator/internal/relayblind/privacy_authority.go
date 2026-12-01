@@ -874,19 +874,22 @@ func (a *PrivacyAuthority) eligibilityReason(providerID, session, keyDigest, ass
 	if !fresh {
 		return time.Time{}, PrivacyRejectKeyStaleOrRevoked
 	}
-	if assurance == PrivacyAssuranceCodeBound {
-		// SPEC-049-R034: the label must belong to the same posture that
-		// listed the key, so that posture must still be the current one.
-		a.mu.Lock()
-		current := a.sessions[id]
-		same := current != nil && current.verified && current.verifiedAt.Equal(verifiedAt) && current.assurance == label
-		a.mu.Unlock()
-		if !same {
-			return time.Time{}, PrivacyRejectPostureUnverified
-		}
-		if label != PrivacyAssuranceCodeBound {
-			return time.Time{}, PrivacyRejectAssuranceUnavailable
-		}
+	// SPEC-049-R034 v0.9.0 (C1): route privacy work only to code_bound_attested
+	// postures; device_bound_self_attested_beta is retired. Reject any explicit
+	// non-code-bound assurance (e.g., an in-flight pre-upgrade reservation row)
+	// and verify the live posture label matches code_bound_attested.
+	if assurance != "" && assurance != PrivacyAssuranceCodeBound {
+		return time.Time{}, PrivacyRejectAssuranceUnavailable
+	}
+	a.mu.Lock()
+	current := a.sessions[id]
+	same := current != nil && current.verified && current.verifiedAt.Equal(verifiedAt) && current.assurance == label
+	a.mu.Unlock()
+	if !same {
+		return time.Time{}, PrivacyRejectPostureUnverified
+	}
+	if label != PrivacyAssuranceCodeBound {
+		return time.Time{}, PrivacyRejectAssuranceUnavailable
 	}
 	return verifiedAt, ""
 }

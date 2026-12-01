@@ -1,10 +1,13 @@
 package router
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
 // privacyModeHarness is the engine harness with the coordinator response
@@ -181,4 +184,75 @@ func TestPrivacyModeCORSHeaders(t *testing.T) {
 			t.Fatalf("CORS does not expose %s", name)
 		}
 	}
+}
+
+func TestAccountPrivacyRequiredEnforcesPrivacyClass(t *testing.T) {
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Features.RelayBlindRequests.Enabled = true
+		c.Features.PrivacyClass.Enabled = true
+	})
+	accountID := "acct-privacy-required"
+	key := createAccountAndKey(t, store, cfg, accountID)
+	if err := store.SetAccountPrivacyRequired(context.Background(), accountID, true); err != nil {
+		t.Fatalf("SetAccountPrivacyRequired: %v", err)
+	}
+
+	// Missing privacy header + plaintext body -> 400 privacy_mode_unsatisfied.
+	resp := postChat(t, h, key, poolChatBody, nil)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("absent header plaintext: status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	assertErrorCode(t, resp.Body.String(), privacyModeUnsatisfied)
+
+	// Explicit pool header + plaintext -> 400 privacy_mode_unsatisfied.
+	resp = postChat(t, h, key, poolChatBody, map[string]string{privacyModeHeader: "pool"})
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("explicit pool plaintext: status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	assertErrorCode(t, resp.Body.String(), privacyModeUnsatisfied)
+
+	// Plain SPEC-041 envelope without SPEC-049 privacy-class marker -> 400 privacy_mode_unsatisfied.
+	resp = postChat(t, h, key, `{"version":"relay-blind-request-v1","mode":"required"}`, nil)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("plain SPEC-041 envelope: status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	assertErrorCode(t, resp.Body.String(), privacyModeUnsatisfied)
+
+	// Privacy-class envelope with marker passes privacy_mode gate into relay-blind validation.
+	resp = postChat(t, h, key, `{"version":"relay-blind-request-v1","mode":"required"}`, map[string]string{privacyClassHeader: privacyClassV1})
+	if strings.Contains(resp.Body.String(), privacyModeUnsatisfied) {
+		t.Fatalf("privacy-class envelope should pass privacy_mode gate: status=%d body=%s", resp.Code, resp.Body.String())
+	}
+}
+
+func TestPlainSpec041RetiredWhenPrivacyClassEnabled(t *testing.T) {
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Features.RelayBlindRequests.Enabled = true
+		c.Features.PrivacyClass.Enabled = true
+	})
+	key := createAccountAndKey(t, store, cfg, "acct-retire-plain-41")
+
+	// Plain SPEC-041 reservation without X-MacProvider-Privacy-Class is refused.
+	req := httptest.NewRequest(http.MethodPost, "/v1/relay-blind/route-reservations", strings.NewReader(`{
+		"endpoint_family":"chat_completions",
+		"model":"model-a",
+		"stream":false,
+		"max_output_tokens":16,
+		"input_token_upper_bound":8,
+		"encrypted_request_bytes":256
+	}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), privacyClassDowngrade) {
+		t.Fatalf("plain SPEC-041 reservation should be retired: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Plain SPEC-041 chat envelope without X-MacProvider-Privacy-Class is refused.
+	resp := postChat(t, h, key, `{"version":"relay-blind-request-v1","mode":"required"}`, nil)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("plain SPEC-041 chat envelope should be retired: status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	assertErrorCode(t, resp.Body.String(), privacyModeUnsatisfied)
 }

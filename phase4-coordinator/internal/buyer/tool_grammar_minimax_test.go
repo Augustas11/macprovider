@@ -150,10 +150,10 @@ func TestMiniMaxEncryptedReservationsNeedTheDeclaringProvider(t *testing.T) {
 		}
 		return relayBlindRequest(t, h.server, http.MethodPost, "/v1/relay-blind/route-reservations", raw, "")
 	}
+	// Plain SPEC-041 is retired when privacy class is enabled (SPEC-041 v0.8.0).
 	relay := reserve(false)
-	if body := relay.Body.String(); relay.Code != http.StatusServiceUnavailable || !strings.Contains(body, `"code":"relay_blind_provider_unsupported"`) ||
-		!strings.Contains(body, `"retryable":true`) {
-		t.Fatalf("relay-blind undeclared provider status=%d body=%s, want the retryable relay_blind_provider_unsupported", relay.Code, body)
+	if body := relay.Body.String(); relay.Code != http.StatusBadRequest || !strings.Contains(body, `"code":"privacy_class_downgrade_rejected"`) {
+		t.Fatalf("plain relay-blind status=%d body=%s, want privacy_class_downgrade_rejected", relay.Code, body)
 	}
 	private := reserve(true)
 	if body := private.Body.String(); private.Code == http.StatusOK || !strings.Contains(body, `"code":"privacy_class_unavailable"`) ||
@@ -165,9 +165,7 @@ func TestMiniMaxEncryptedReservationsNeedTheDeclaringProvider(t *testing.T) {
 	}
 
 	h.provider.ToolSelectionCapabilities = []pool.ToolSelectionCapability{{ModelID: model, Runtime: engineClassNative, Validation: "schema-holdback-v1", Modes: []string{"auto", "none", "required", "named"}}}
-	for _, privacy := range []bool{false, true} {
-		if response := reserve(privacy); response.Code != http.StatusOK {
-			t.Fatalf("privacy=%v declaring provider status=%d body=%s", privacy, response.Code, response.Body.String())
-		}
+	if response := reserve(true); response.Code != http.StatusOK {
+		t.Fatalf("privacy=true declaring provider status=%d body=%s", response.Code, response.Body.String())
 	}
 }
