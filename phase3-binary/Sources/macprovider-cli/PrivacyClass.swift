@@ -67,7 +67,7 @@ struct PrivacyResponseSealer: Sendable {
 
     static func derive(sharedSecret: SharedSecret, aad: Data) throws -> (key: SymmetricKey, noncePrefix: Data) {
         var shared = sharedSecret.withUnsafeBytes { Data($0) }
-        defer { shared.resetBytes(in: 0..<shared.count) }
+        defer { PrivacyLockedBuffer.secureZero(&shared) }
         guard shared.count == 32 else { throw PrivacyClassError.invalidMaterial }
         var accumulator: UInt8 = 0
         for byte in shared { accumulator |= byte }
@@ -109,20 +109,21 @@ struct PrivacyResponseSealer: Sendable {
     static let responsePaddingBucketBytes = 256
     static let responseFlushTickNanoseconds: UInt64 = 100_000_000 // 100 ms (TTFT added delay <= 100 ms)
 
-    /// Seals one frame and zeroes `plaintext` before returning, including on failure.
+    /// Seals one frame from a best-effort `mlock`-backed buffer and zeroes
+    /// `plaintext` in place with `memset_s` before returning, including on failure.
     /// When `padded` is true (SPEC-049-R014 v0.9.0), the plaintext is wrapped in
     /// canonical 256-byte bucket `MPR1` padding before encryption.
-    /// `resetBytes` zeroes the buffer when this `Data` is uniquely referenced.
     mutating func seal(_ plaintext: inout Data, final: Bool, padded: Bool = false) throws -> [String: Any] {
-        defer { plaintext.resetBytes(in: 0..<plaintext.count) }
+        defer { PrivacyLockedBuffer.secureZero(&plaintext) }
         var body: Data
         if padded {
             body = try PrivacyPayloadPadding.padResponse(plaintext, maxBytes: RelayBlindEnvelope.maxCiphertextBytes)
         } else {
             body = plaintext
         }
-        defer { body.resetBytes(in: 0..<body.count) }
-        guard body.count <= RelayBlindEnvelope.maxCiphertextBytes else {
+        let lockedBody = PrivacyLockedBuffer(consuming: &body)
+        defer { lockedBody.zeroAndRelease() }
+        guard lockedBody.count <= RelayBlindEnvelope.maxCiphertextBytes else {
             throw PrivacyClassError.invalidMaterial
         }
         guard nextSeq < (UInt64(1) << 32) else { throw PrivacyClassError.invalidMaterial }
@@ -131,23 +132,26 @@ struct PrivacyResponseSealer: Sendable {
         nonceBytes.reserveCapacity(12)
         nonceBytes.append(noncePrefix)
         nonceBytes.appendUnsigned64(seq)
+        defer { PrivacyLockedBuffer.secureZero(&nonceBytes) }
         let nonce: AES.GCM.Nonce
         let box: AES.GCM.SealedBox
         do {
             nonce = try AES.GCM.Nonce(data: nonceBytes)
-            box = try AES.GCM.seal(
-                body,
-                using: key,
-                nonce: nonce,
-                authenticating: Self.frameAAD(
-                    envelopeDigest: envelopeDigest,
-                    kid: kid,
-                    requestID: requestID,
-                    stream: stream,
-                    seq: seq,
-                    final: final
+            box = try lockedBody.withBorrowedData { bodyView in
+                try AES.GCM.seal(
+                    bodyView,
+                    using: key,
+                    nonce: nonce,
+                    authenticating: Self.frameAAD(
+                        envelopeDigest: envelopeDigest,
+                        kid: kid,
+                        requestID: requestID,
+                        stream: stream,
+                        seq: seq,
+                        final: final
+                    )
                 )
-            )
+            }
         } catch {
             throw PrivacyClassError.invalidMaterial
         }

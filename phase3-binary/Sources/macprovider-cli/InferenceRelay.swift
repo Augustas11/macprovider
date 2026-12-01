@@ -429,7 +429,7 @@ actor InferenceRelay {
                     return
                 }
                 try await Self.sendEndFrame(
-                    Self.errorEndFrame(requestID: requestID, error: WarmModelRoute.notLoadedError, chunksSent: 0),
+                    Self.errorEndFrame(requestID: requestID, error: WarmModelRoute.notLoadedError, chunksSent: 0, privacyClass: privacyClassBeta),
                     requestID: requestID, stream: stream, tier2Session: tier2Session, sendFrame: sendFrame
                 )
                 return
@@ -1105,7 +1105,7 @@ actor InferenceRelay {
                     sendFrame: sendFrame
                 )
                 var endFrame = relayBlindOpened == nil
-                    ? errorEndFrame(requestID: requestID, error: error, chunksSent: state.chunksSent)
+                    ? errorEndFrame(requestID: requestID, error: error, chunksSent: state.chunksSent, privacyClass: privacySealer != nil)
                     : [
                         "type": "inference_response_end",
                         "request_id": requestID,
@@ -1990,7 +1990,12 @@ actor InferenceRelay {
         }
     }
 
-    static func errorEndFrame(requestID: String, error: APIError, chunksSent: Int) -> [String: Any] {
+    static func errorEndFrame(
+        requestID: String,
+        error: APIError,
+        chunksSent: Int,
+        privacyClass: Bool = false
+    ) -> [String: Any] {
         let status: String
         switch error.code {
         case "model_not_loaded", "model_not_found":
@@ -2009,9 +2014,13 @@ actor InferenceRelay {
             status = "error_queue_full"
             // SPEC-038 v0.2.4: the wire status collapses both codes; the
             // provider log keeps which one it was.
-            try? FileHandle.standardError.write(contentsOf: Data(
-                "event=batching_relay_queue_pressure status=error_queue_full code=\(error.code) request_id=\(requestID)\n".utf8
-            ))
+            // SPEC-049 (Related: #2552): omit request_id from stderr on
+            // privacy-class requests so provider logs cannot correlate
+            // privacy traffic.
+            let logLine = privacyClass
+                ? "event=batching_relay_queue_pressure status=error_queue_full code=\(error.code)\n"
+                : "event=batching_relay_queue_pressure status=error_queue_full code=\(error.code) request_id=\(requestID)\n"
+            try? FileHandle.standardError.write(contentsOf: Data(logLine.utf8))
         // AC-V2-3a + AC-V2-9 + AC-V2-9b (SPEC-019 v0.2.4 §5): these
         // four terminal structured-output codes are the canonical table.
         // Asymmetry across provider WS, coordinator SSE, and gateway SSE

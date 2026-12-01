@@ -65,6 +65,7 @@ final class PrivacyRuntimeHardeningTests: XCTestCase {
             ("pTraced", { $0.pTraced = true }, PrivacyHardeningCode.pTraced),
             ("ptDenyAttachApplied", { $0.ptDenyAttachApplied = false }, PrivacyHardeningCode.ptDenyAttach),
             ("coreDumpsDisabled", { $0.coreDumpsDisabled = false }, PrivacyHardeningCode.coreDumps),
+            ("crashReportsSuppressed", { $0.crashReportsSuppressed = false }, PrivacyHardeningCode.crashReports),
             ("sipEnabled", { $0.sipEnabled = false }, PrivacyHardeningCode.sipDisabled),
             ("diagnosticEnvClear", { $0.diagnosticEnvClear = false }, PrivacyHardeningCode.diagnosticEnv),
             ("kvDiskTierDisabled", { $0.kvDiskTierDisabled = false }, PrivacyHardeningCode.kvDiskTierPrivacyBypass),
@@ -636,6 +637,102 @@ final class PrivacyRuntimeHardeningTests: XCTestCase {
             XCTAssertFalse(resolved.privacyClassBeta, name)
         }
     }
+
+    func testCrashReportsSuppressionFailureFailsHardeningAndRecheckSkipsIt() {
+        let suppressCalls = CallCounter()
+        let failing = systemProbe(suppressCrashReports: {
+            suppressCalls.increment()
+            return false
+        })
+        XCTAssertTrue(PrivacyRuntimeHardening.recheckBeforeDecrypt(probe: failing))
+        XCTAssertEqual(suppressCalls.current, 0)
+
+        let observation = failing.observe()
+        XCTAssertFalse(observation.crashReportsSuppressed)
+        XCTAssertEqual(observation.failureReasons, [PrivacyHardeningCode.crashReports])
+        XCTAssertEqual(reasons(probe: failing, config: greenConfig()), [PrivacyHardeningCode.crashReports])
+        XCTAssertEqual(suppressCalls.current, 2)
+    }
+
+    func testPrivacyLockedBufferLocksCopiesZeroesAndUnlocksOnRelease() {
+        let lockCalls = CallCounter()
+        let unlockCalls = CallCounter()
+        let hooks = PrivacyMemoryLockHooks(
+            lock: { _, _ in
+                lockCalls.increment()
+                return 0
+            },
+            unlock: { _, _ in
+                unlockCalls.increment()
+                return 0
+            }
+        )
+        let secret = Data("PRIVACY-LOCKED-CANARY-123456".utf8)
+        var source = secret
+        let buffer = PrivacyLockedBuffer(consuming: &source, hooks: hooks)
+        XCTAssertEqual(source, Data(repeating: 0, count: secret.count))
+        XCTAssertEqual(lockCalls.current, 1)
+        XCTAssertEqual(unlockCalls.current, 0)
+        XCTAssertTrue(buffer.isMemoryLocked)
+        XCTAssertEqual(buffer.count, secret.count)
+
+        let borrowed = buffer.withBorrowedData { Data($0) }
+        XCTAssertEqual(borrowed, secret)
+
+        buffer.zeroAndRelease()
+        XCTAssertEqual(unlockCalls.current, 1)
+        XCTAssertFalse(buffer.isMemoryLocked)
+        XCTAssertEqual(buffer.count, 0)
+        // Idempotent second release does not double-unlock.
+        buffer.zeroAndRelease()
+        XCTAssertEqual(unlockCalls.current, 1)
+    }
+
+    func testPrivacyLockedBufferHandlesMlockFailureGracefullyAndStillZeroes() {
+        let lockCalls = CallCounter()
+        let unlockCalls = CallCounter()
+        let hooks = PrivacyMemoryLockHooks(
+            lock: { _, _ in
+                lockCalls.increment()
+                return -1
+            },
+            unlock: { _, _ in
+                unlockCalls.increment()
+                return 0
+            }
+        )
+        let secret = Data("PRIVACY-FALLBACK-CANARY-7890".utf8)
+        var source = secret
+        let buffer = PrivacyLockedBuffer(consuming: &source, hooks: hooks)
+        XCTAssertEqual(source, Data(repeating: 0, count: secret.count))
+        XCTAssertEqual(lockCalls.current, 1)
+        XCTAssertFalse(buffer.isMemoryLocked)
+        XCTAssertEqual(buffer.count, secret.count)
+
+        let borrowed = buffer.withBorrowedData { Data($0) }
+        XCTAssertEqual(borrowed, secret)
+
+        buffer.zeroAndRelease()
+        XCTAssertEqual(unlockCalls.current, 0)
+        XCTAssertEqual(buffer.count, 0)
+    }
+
+    func testPrivacyLockedBufferEmptyAndLiveRoundTrip() {
+        var empty = Data()
+        let emptyBuffer = PrivacyLockedBuffer(consuming: &empty)
+        XCTAssertEqual(emptyBuffer.count, 0)
+        XCTAssertFalse(emptyBuffer.isMemoryLocked)
+        XCTAssertEqual(emptyBuffer.withBorrowedData { $0.count }, 0)
+        emptyBuffer.zeroAndRelease()
+
+        let payload = Data("PRIVACY-LIVE-MLOCK-CANARY".utf8)
+        var mutable = payload
+        let liveBuffer = PrivacyLockedBuffer(consuming: &mutable)
+        XCTAssertEqual(mutable, Data(repeating: 0, count: payload.count))
+        XCTAssertEqual(liveBuffer.withBorrowedData { Data($0) }, payload)
+        liveBuffer.zeroAndRelease()
+        XCTAssertEqual(liveBuffer.count, 0)
+    }
 }
 
 private struct ScriptedPrivacyPostureProbe: PrivacyPostureProbe {
@@ -692,7 +789,8 @@ private func systemProbe(
     processIsTraced: @escaping @Sendable () -> Bool? = { false },
     codeSignStatus: @escaping @Sendable () -> UInt32? = { PrivacyPostureFlags.requiredStatus },
     denyAttach: @escaping @Sendable () -> Bool = { true },
-    disableCoreDumps: @escaping @Sendable () -> Bool = { true }
+    disableCoreDumps: @escaping @Sendable () -> Bool = { true },
+    suppressCrashReports: @escaping @Sendable () -> Bool = { true }
 ) -> SystemPrivacyPostureProbe {
     SystemPrivacyPostureProbe(syscalls: PrivacyPostureSyscalls(
         disableCoreDumps: disableCoreDumps,
@@ -701,7 +799,8 @@ private func systemProbe(
         codeSignStatus: codeSignStatus,
         readCodeIdentity: readCodeIdentity,
         csrCheck: csrCheck,
-        environment: environment
+        environment: environment,
+        suppressCrashReports: suppressCrashReports
     ))
 }
 

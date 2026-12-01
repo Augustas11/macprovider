@@ -95,6 +95,8 @@ verify_embedded_cli_identity() {
 
   bash "$repo_root/scripts/require-cli-se-entitlements.sh" \
     "$app_path/Contents/MacOS/macprovider-cli"
+  bash "$repo_root/scripts/check-hardened-runtime.sh" \
+    "$app_path/Contents/MacOS/macprovider-cli"
 
   if [ -n "$provider_tarball" ]; then
     extract_dir="$(mktemp -d "${TMPDIR:-/tmp}/malibu-provider-cli.XXXXXX")"
@@ -103,6 +105,7 @@ verify_embedded_cli_identity() {
     [ -x "$extract_dir/macprovider-cli" ] ||
       die "provider tarball macprovider-cli is not executable"
     bash "$repo_root/scripts/require-cli-se-entitlements.sh" "$extract_dir/macprovider-cli"
+    bash "$repo_root/scripts/check-hardened-runtime.sh" "$extract_dir/macprovider-cli"
     expected_sha="$(sha256_file "$extract_dir/macprovider-cli")"
     rm -rf "$extract_dir"
   fi
@@ -119,6 +122,9 @@ verify_update_posture() {
 
   python3 "$trust_anchor_helper" verify "$app_path" "$legacy_sparkle_key"
   verify_embedded_cli_identity "$app_path"
+  if [ "$legacy_app_only" -eq 0 ]; then
+    bash "$repo_root/scripts/check-hardened-runtime.sh" "$app_path"
+  fi
   malibu_links="$(/usr/bin/otool -L "$app_path/Contents/MacOS/Malibu")" ||
     die "could not inspect Malibu runtime linkage"
   if printf '%s\n' "$malibu_links" | /usr/bin/grep -F Sparkle >/dev/null; then
