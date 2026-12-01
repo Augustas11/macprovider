@@ -1744,6 +1744,11 @@ protocol ContinuousBatchSchedulerBackend: Sendable {
     /// Prefill commits the whole prompt. The final chunk samples the first
     /// generated token from its last-position logits so the prompt partition
     /// matches the serial `TokenIterator` path exactly.
+    /// Optional upper bound on `committedKVTokenCount + verifyWidth` for exact
+    /// native-MTP verification (e.g. Inkling 2's 1024-token sliding window,
+    /// `MTPExactVerifyLimitModel`). Nil when no window wrap limits verify.
+    var nativeMTPExactVerifyPositionLimit: Int? { get }
+
     func prefill(rows: [ContinuousBatchPrefillInput]) async throws -> [ContinuousBatchPrefillOutput]
     /// Each row's table describes the post-step target length; the backend
     /// writes `currentToken` at `committedKVTokenCount` and returns one sampled
@@ -1888,6 +1893,7 @@ extension ContinuousBatchSchedulerBackend {
     ) async {}
 
     var prefillForwardTokenCap: Int? { nil }
+    var nativeMTPExactVerifyPositionLimit: Int? { nil }
     var gpuTurnParticipant: GPUTurnParticipant? { nil }
 
     func proposeNativeMTPPackedRound(
@@ -4311,11 +4317,19 @@ actor ContinuousBatchScheduler {
             ? row.request.nativeMTPMaximumProposalDepth
             : (row.nativeMTPTupleFence.flatMap { nativeMTPTupleBreakers[$0]?.directive.forcedDepth }
                 ?? row.request.nativeMTPMaximumProposalDepth)
+        let exactVerifyCapacity: Int
+        if let limit = backend.nativeMTPExactVerifyPositionLimit {
+            let committedKVTokenCount = row.request.promptTokens.count - 1 + row.generatedTokens.count
+            exactVerifyCapacity = max(0, limit - committedKVTokenCount - 1)
+        } else {
+            exactVerifyCapacity = Int.max
+        }
         return min(
             max(0, requestedDepth),
             max(0, tupleDepth),
             row.request.nativeMTPMaximumProposalDepth,
-            remainingProposalCapacity
+            remainingProposalCapacity,
+            exactVerifyCapacity
         )
     }
 
@@ -5816,7 +5830,25 @@ actor ContinuousBatchScheduler {
         servedPathDecodeSteps &+= 1
         servedPathActiveRowSum &+= UInt64(activeDecode.count + activePrompt.count)
         noteSelfCheckCohortDecodeStep(rows: Array(activeDecode.values))
-        let allNativeRows = rows.filter(\.usesNativeMTP)
+        // SPEC-048 (0.1.140) / MTPExactVerifyLimitModel: once a native row
+        // reaches the sliding-window exact-verify limit (`offset >= limit - 1`),
+        // downgrade it to ordinary CB decode so it uses the ring-rotated
+        // attention path for the remainder of the request.
+        if let exactLimit = backend.nativeMTPExactVerifyPositionLimit {
+            for row in rows where row.usesNativeMTP && !row.request.nativeMTPIntegrityProbe {
+                let committedKVTokenCount = row.request.promptTokens.count - 1 + row.generatedTokens.count
+                if committedKVTokenCount >= exactLimit - 1,
+                   var active = activeDecode[row.request.id] {
+                    active.decodePath = .ordinary
+                    active.nativeMTPAdaptation = nil
+                    active.nativeMTPDirective = nil
+                    active.nativeMTPFusedOrdinaryDecode = false
+                    activeDecode[row.request.id] = active
+                }
+            }
+        }
+        let refreshedRows = rows.compactMap { activeDecode[$0.request.id] }
+        let allNativeRows = refreshedRows.filter(\.usesNativeMTP)
         updateNativeMTPLoadGate(nativeRows: allNativeRows)
         // At load-gate or confidence depth zero, a native verify of one
         // column is the ordinary decode step with extra transaction

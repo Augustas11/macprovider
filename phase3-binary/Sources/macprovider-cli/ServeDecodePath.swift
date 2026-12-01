@@ -488,24 +488,15 @@ extension ModelRuntime {
         gpuTurnParticipant: GPUTurnParticipant? = nil,
         reclaimIdleRetainedPagedKV: ContinuousBatchScheduler.IdleRetainedPagedKVReclaimer? = nil
     ) async -> ContinuousBatchScheduler? {
-        // SPEC-048: `inkling2_dspark_v1` serves native MTP both on the serial
-        // iterator (when CB is off) and on continuous-batch rows (when CB is
-        // on). Attach its drafter to the shared-forward backend; only require
-        // packed-round byte capacity when the adapter is not serial-admitted
-        // (so synthetic startup tests without an admission capability still
-        // build the scheduler).
-        let serialNativeMTPAdapter = Self.nativeMTPSerialAdmitted(
-            familyAdapter: nativeMTPAdmissionCapability?.familyAdapter
-        )
+        // SPEC-048 (0.1.140): `inkling2_dspark_v1` serves native MTP both on
+        // the serial iterator (when CB is off) and on continuous-batch rows
+        // (when CB is on). Attach its drafter to the shared-forward backend
+        // and enforce signed round-byte capacity for every adapter.
         let schedulerNativeMTPDrafterContainer = nativeMTPDrafterContainer
         let schedulerNativeMTPFamilyAdapter = nativeMTPAdmissionCapability?.familyAdapter
         let nativeMTPRoundByteCapacity: Int?
         if schedulerNativeMTPDrafterContainer != nil {
-            if let capacity = Self.nativeMTPRoundByteCapacity(from: nativeMTPAdmissionCapability) {
-                nativeMTPRoundByteCapacity = capacity
-            } else if serialNativeMTPAdapter {
-                nativeMTPRoundByteCapacity = nil
-            } else {
+            guard let capacity = Self.nativeMTPRoundByteCapacity(from: nativeMTPAdmissionCapability) else {
                 Self.logContinuousBatchSchedulerUnavailable(
                     reason: "native_mtp_round_byte_capacity_unavailable",
                     modelID: modelID,
@@ -513,6 +504,7 @@ extension ModelRuntime {
                 )
                 return nil
             }
+            nativeMTPRoundByteCapacity = capacity
         } else {
             nativeMTPRoundByteCapacity = nil
         }

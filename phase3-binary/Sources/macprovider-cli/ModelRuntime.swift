@@ -8352,9 +8352,11 @@ maxTokens: 1,
         if let injectedReceipt {
             selfTestReceipt = injectedReceipt.actualDecodePath == .nativeMTP && !injectedReceipt.fallbackUsed
                 ? injectedReceipt : nil
-        } else if serialAdmitted {
-            // SPEC-048 (0.1.130): a serial native tuple qualifies against
-            // serial ordinary decode in this process, never on a scheduler.
+        } else if serialAdmitted && self.continuousBatchScheduler == nil {
+            // SPEC-048 (0.1.130/0.1.140): when CB is off, a serial native
+            // tuple qualifies against serial ordinary decode in this process.
+            // When CB is active, fall through to the CB scheduler self-check
+            // below so qualification exercises the served CB native-MTP path.
             do {
                 let qualified = try await qualifySerialNativeMTP(nativeMTPLoad)
                 selfTestReceipt = qualified.receipt
@@ -12194,10 +12196,10 @@ maxTokens: boundedMaxTokens,
         // SPEC-038 FR-CB9 (v0.3.63): a request decided native here counts as
         // row-invariant in flight from now, so an ordinary request that
         // reaches admission first still joins row-invariant.
-        // SPEC-048 (0.1.134): an idle serial native tuple takes the serial
-        // iterator below. It must not enter the scheduler as native MTP.
-        // When other rows are active the load gate has already selected
-        // ordinary decode, so the route is nil and continuous batching runs.
+        // SPEC-048 (0.1.140): when CB is active, `inkling2_dspark_v1` rides the
+        // continuous-batch scheduler as native MTP (up to `max_native_active_rows`
+        // 1). When CB is off (`continuousBatchScheduler == nil`), it takes the
+        // serial native iterator below.
         let serialNativeMTP = serialNativeMTPRoute(for: nativeMTPAdmission)
         let smallMRouteReservation = nativeMTPAdmission.usesNativeMTP
             ? SmallMRouteRequestCounter.shared.reserveNative() : nil
@@ -13263,10 +13265,10 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
         // SPEC-038 FR-CB9 (v0.3.63): a request decided native here counts as
         // row-invariant in flight from now, so an ordinary request that
         // reaches admission first still joins row-invariant.
-        // SPEC-048 (0.1.134): an idle serial native tuple takes the serial
-        // iterator below. It must not enter the scheduler as native MTP.
-        // When other rows are active the load gate has already selected
-        // ordinary decode, so the route is nil and continuous batching runs.
+        // SPEC-048 (0.1.140): when CB is active, `inkling2_dspark_v1` rides the
+        // continuous-batch scheduler as native MTP (up to `max_native_active_rows`
+        // 1). When CB is off (`continuousBatchScheduler == nil`), it takes the
+        // serial native iterator below.
         let serialNativeMTP = serialNativeMTPRoute(for: nativeMTPAdmission)
         let smallMRouteReservation = nativeMTPAdmission.usesNativeMTP
             ? SmallMRouteRequestCounter.shared.reserveNative() : nil

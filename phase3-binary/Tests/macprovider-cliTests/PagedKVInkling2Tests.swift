@@ -468,10 +468,33 @@ final class PagedKVInkling2Tests: XCTestCase {
         )
         let replayAuthority = ContinuousBatchRuntimeReplayAuthority.inMemoryForTests(durableAvailable: true)
 
-        // Production async overload: real CacheList container + Inkling serial
-        // native drafter must build a scheduler (even when packed-round window
-        // bytes are absent, because serial-native adapters never ride CB).
+        // Production async overload: real CacheList container + Inkling native
+        // drafter with valid signed round-byte capacity builds a scheduler.
         let productionScheduler = await ModelRuntime.makeContinuousBatchScheduler(
+            decision: decision,
+            tuple: requestedTuple,
+            container: container,
+            nativeMTPDrafterContainer: drafter,
+            nativeMTPAdmissionCapability: inklingAdmission,
+            backendOverride: nil,
+            maxBatch: 2,
+            queueLimit: nil,
+            queueWaitTimeoutMS: nil,
+            prefillTokensPerIteration: nil,
+            maxContextTokens: 4096,
+            modelID: modelID,
+            modelSHA256: modelSHA,
+            modelCapabilities: capabilities,
+            weightsGeneration: 1,
+            kvBitsOverride: nil,
+            prefillStepSize: 512,
+            replayAuthority: replayAuthority,
+            cachedTurns: false
+        )
+        XCTAssertNotNil(productionScheduler)
+
+        // Missing signed round-byte capacity fails closed for Inkling too.
+        let inklingMissingCapacityScheduler = await ModelRuntime.makeContinuousBatchScheduler(
             decision: decision,
             tuple: requestedTuple,
             container: container,
@@ -492,7 +515,7 @@ final class PagedKVInkling2Tests: XCTestCase {
             replayAuthority: replayAuthority,
             cachedTurns: false
         )
-        XCTAssertNotNil(productionScheduler)
+        XCTAssertNil(inklingMissingCapacityScheduler)
 
         // Contrast: a packed CB native-MTP adapter missing round byte capacity
         // still fails closed and returns nil.

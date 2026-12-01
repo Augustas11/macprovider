@@ -1,12 +1,12 @@
 # SPEC-048 — Native Multi-Token Prediction Serving
 
-**Version:** 0.1.139
+**Version:** 0.1.140
 
 ```json
 {
   "spec_id": "SPEC-048",
   "title": "Native Multi-Token Prediction Serving",
-  "version": "0.1.139",
+  "version": "0.1.140",
   "path": "specs/SPEC-048-native-mtp-serving.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -1800,6 +1800,20 @@ unsupported and the request routes to ordinary decode before output.
 Production native MTP MUST integrate through SPEC-038 scheduling and SPEC-039
 paged-KV primitives; it MUST NOT serialize the provider around the serial MTP
 iterator, except for a serial native tuple (below).
+
+**(0.1.140) Inkling 2 DSpark on continuous-batching rows (Related: #2530).**
+When continuous batching is active on an `inkling2_dspark_v1` target, an
+admitted native request runs on the continuous-batch scheduler (up to
+`max_native_active_rows: 1` native row alongside ordinary CB rows), staging
+each visit's attention K/V (`keepsRingAnchor: true`) and `ConvolutionTailCache`
+through `MTPKVCacheStorage` for per-accepted-prefix commit or rollback.
+Proposal depth and verify width remain bounded by the sliding-window exactness
+limit (`offset + width <= 1024`); once a row reaches `offset >= 1023`, it
+downgrades to ordinary CB decode for the remainder of the request so
+ring-rotated attention matches ordinary decode bit-for-bit. Startup
+qualification (`R016`) runs the continuous-batch self-check when CB is active,
+and falls back to the serial native iterator and serial self-check when CB is
+off. Signed round-byte capacity is enforced for all adapters.
 
 **(0.1.130) Serial native tuples (Related: #2487).** An adapter whose layout
 serves only serially MAY sign a serial native tuple: `cache_class`

@@ -296,7 +296,7 @@ if [ -z "$FEEDS" ]; then
   blocker "no lab release: the native-MTP serve is skipped"
 else
   start_serve nat auto
-  if wait_for nat 'event=native_mtp_self_check route=serial result=|native_mtp no-join: .*serving with native MTP off'; then
+  if wait_for nat 'event=native_mtp_self_check (route=serial )?result=|native_mtp no-join: .*serving with native MTP off'; then
     log "NATIVE_SELF_CHECK $(grep -E 'event=native_mtp_self_check|native_mtp no-join:' "$RES/nat/serve.err" | tail -n 1 | cut -c1-260)"
     $PY -I "$SRC/scripts/lab/parity-grid/route_status.py" gate --port "$PORT" --serve-err "$RES/nat/serve.err" --pid "$SERVE_PID" \
       --stall-s 1200 --poll-s 10 > "$RES/nat/cb-gate.log" 2>&1 || blocker "nat CB self-check gate failed: $(tail -n 2 "$RES/nat/cb-gate.log" | tr '\n' ' ' | cut -c1-300)"

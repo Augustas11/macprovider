@@ -1876,6 +1876,18 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
     /// rows, whose kernel and reduction order can differ from serial prefill.
     var prefillsRowsAlone: Bool { recurrentStateLayout == .inkling2ConvTailFourSlot }
 
+    /// SPEC-048 (0.1.140) / `MTPExactVerifyLimitModel`: Inkling 2's sliding-window
+    /// visits read the ring in rotated slot order past `slidingWindow` (1024),
+    /// while speculative verify presents chronological K/V. Stop native verify
+    /// before the first wrap so greedy decode remains bit-identical.
+    var nativeMTPExactVerifyPositionLimit: Int? {
+        guard recurrentStateLayout == .inkling2ConvTailFourSlot else { return nil }
+        return cacheKinds.compactMap {
+            if case .slidingWindow(let window) = $0 { return window }
+            return nil
+        }.min()
+    }
+
     static func hasRaggedPromptOffsets(_ inputs: [ContinuousBatchPrefillInput]) -> Bool {
         Set(inputs.map(\.promptTokenOffset)).count > 1
     }
@@ -2060,7 +2072,9 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                 let gpuTurnHeld = self.gpuTurnParticipant?.beginTurn(.decodeStep(rows: activeInputs.count)) ?? false
                 defer { if gpuTurnHeld { self.gpuTurnParticipant?.endTurn() } }
                 let rowStates: [(ContinuousBatchNativeMTPProposalInput, MTPDrafterState)] = try activeInputs.map { input in
-                    guard let state = self.nativeMTPDrafterState(for: input.requestID) else {
+                    guard let state = self.nativeMTPDrafterState(for: input.requestID),
+                          state.seedHidden != nil
+                    else {
                         throw ContinuousBatchSchedulerError.unsupported("native_mtp_missing_drafter_state")
                     }
                     return (input, state)
@@ -2223,6 +2237,10 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                 let input = inputs[0]
                 let rowState = rowStates[0]
                 let width = input.verifiedInputTokenCount
+                if let exactLimit = self.nativeMTPExactVerifyPositionLimit,
+                   input.committedKVTokenCount + width > exactLimit {
+                    throw ContinuousBatchSchedulerError.unsupported("native_mtp_sliding_window_verify_limit_exceeded")
+                }
                 guard rowState.caches.count == self.cacheKinds.count,
                       self.cacheKinds.count > 0,
                       self.cacheKinds.count.isMultiple(of: 2)
@@ -2554,6 +2572,16 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                 return
             }
             let transactions = try self.consumeNativeMTPPendingTransactions(for: inputs)
+            var finalizeCommitted = false
+            defer {
+                if !finalizeCommitted {
+                    for transaction in transactions.values {
+                        for layer in transaction.layers {
+                            layer.rollback()
+                        }
+                    }
+                }
+            }
             try self.validateNativeMTPFinalizeInputs(inputs, transactions: transactions)
             #if DEBUG || MACPROVIDER_LAB_HARNESS
             let labRounds = self.labBeginNativeMTPCommittedRound(
@@ -2610,6 +2638,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                 seedTokens = nil
             }
             eval(staged)
+            finalizeCommitted = true
             switch advance {
             case .packed(let packed):
                 if let seedTokens {
@@ -3128,7 +3157,9 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                   state.nextPosition > 0,
                   committedTokens.indices.contains(state.nextPosition),
                   !state.cache.isEmpty,
-                  state.cache.allSatisfy({ $0.offset == state.nextPosition })
+                  self.recurrentStateLayout == .inkling2ConvTailFourSlot
+                    ? state.cache.allSatisfy({ $0.offset > 0 && $0.offset <= state.nextPosition })
+                    : state.cache.allSatisfy({ $0.offset == state.nextPosition })
             else { return nil }
             // SPEC-048-R009 (0.1.119): the terminal hidden joins the head only
             // at the head's own position (entry `nextPosition` pairs it with
@@ -3182,7 +3213,9 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
         guard let drafterContainer,
               cacheOffset > 0,
               !snapshot.cache.isEmpty,
-              snapshot.cache.allSatisfy({ $0.offset == cacheOffset })
+              recurrentStateLayout == .inkling2ConvTailFourSlot
+                ? snapshot.cache.allSatisfy({ $0.offset > 0 && $0.offset <= cacheOffset })
+                : snapshot.cache.allSatisfy({ $0.offset == cacheOffset })
         else { throw unavailable }
         guard beginOperation() else {
             throw ContinuousBatchSchedulerError.unsupported("continuous_batching_backend_cancelled")
@@ -3260,7 +3293,9 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
             }
             guard folded.state.nextPosition == snapshot.nextPosition,
                   folded.state.proposalAppended == 0,
-                  folded.state.cache.allSatisfy({ $0.offset == snapshot.nextPosition })
+                  self.recurrentStateLayout == .inkling2ConvTailFourSlot
+                    ? folded.state.cache.allSatisfy({ $0.offset > 0 && $0.offset <= snapshot.nextPosition })
+                    : folded.state.cache.allSatisfy({ $0.offset == snapshot.nextPosition })
             else { throw unavailable }
             self.storeNativeMTPDrafterAdvance(
                 requestIDs: [requestID],
@@ -3395,11 +3430,6 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
             rows.removeAll()
             let discardedTransactions = Array(nativeMTPPendingTransactions.values)
             nativeMTPPendingTransactions.removeAll()
-            for transaction in discardedTransactions {
-                for layer in transaction.layers {
-                    layer.rollback()
-                }
-            }
             nativeMTPDrafterStates.removeAll()
             nativeMTPDrafterSeedTokens.removeAll()
             nativeMTPPendingDrafterColumns.removeAll()
@@ -3417,11 +3447,13 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                 // Cancellation is a barrier, not a terminal backend state.
                 cancelRequested = false
                 lock.unlock()
+                discardedTransactions.forEach { $0.layers.forEach { $0.rollback() } }
                 handlesToDiscard.forEach { contiguousCacheBridge?.discardContiguousCache(handle: $0) }
                 continuation.resume()
             } else {
                 cancellationWaiters.append(continuation)
                 lock.unlock()
+                discardedTransactions.forEach { $0.layers.forEach { $0.rollback() } }
                 handlesToDiscard.forEach { contiguousCacheBridge?.discardContiguousCache(handle: $0) }
             }
         }
@@ -7179,7 +7211,7 @@ private final class Inkling2StagedAttentionCache: KVCache, @unchecked Sendable {
             proposalTokenCount: proposalTokenCount,
             inputKeys: keys,
             inputValues: values,
-            keepsRingAnchor: false
+            keepsRingAnchor: true
         )
         if let window = rowCache.attentionWindowTokens, window > 0 {
             let maxPresented = window + keys.dim(2) - 1
