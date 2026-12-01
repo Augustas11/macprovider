@@ -133,8 +133,10 @@ type VisionRuntimeCapability struct {
 }
 
 type Provider struct {
-	ToolSelectionCapabilities []ToolSelectionCapability `json:"tool_selection_capabilities,omitempty"`
-	VisionRuntimeCapabilities []VisionRuntimeCapability `json:"vision_runtime_capabilities,omitempty"`
+	ToolSelectionCapabilities  []ToolSelectionCapability `json:"tool_selection_capabilities,omitempty"`
+	VisionRuntimeCapabilities  []VisionRuntimeCapability `json:"vision_runtime_capabilities,omitempty"`
+	ProbedCapabilities         []ProbedCapability        `json:"probed_capabilities,omitempty"`
+	ProbedCapabilitiesReported bool                      `json:"-"`
 
 	ProviderID              string  `json:"provider_id"`
 	AssignedID              string  `json:"assigned_id"`
@@ -3282,6 +3284,7 @@ type ReceiptRotationEventEmitter func(event ReceiptRotationEvent)
 type HeartbeatUpdate struct {
 	ToolSelectionCapabilities []ToolSelectionCapability
 	VisionRuntimeCapabilities []VisionRuntimeCapability
+	ProbedCapabilities        []ProbedCapability
 
 	Status                  State
 	ModelID                 string
@@ -3478,6 +3481,11 @@ func (r *Registry) applyHeartbeatLocked(providerID, assignedID string, hb Heartb
 	// Absence withdraws guarantees, including after a runtime/model change.
 	p.ToolSelectionCapabilities = hb.ToolSelectionCapabilities
 	p.VisionRuntimeCapabilities = hb.VisionRuntimeCapabilities
+	normalizedProbed := NormalizeProbedCapabilities(hb.ProbedCapabilities)
+	if len(normalizedProbed) > 0 || len(p.ProbedCapabilities) > 0 {
+		p.ProbedCapabilitiesReported = true
+	}
+	p.ProbedCapabilities = normalizedProbed
 
 	modelIDChanged := !strings.EqualFold(priorModelID, hb.ModelID)
 	if r.SanctionKey(priorModelID) != r.SanctionKey(hb.ModelID) {

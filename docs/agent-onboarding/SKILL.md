@@ -7,7 +7,7 @@ description: Use when helping a provider install, verify, repair, update, or uni
 
 Canonical publication URL: `https://get.malibu.tech/skill.md`
 Discovery index publication URL: `https://get.malibu.tech/.well-known/skills/index.json`
-Last updated: 2026-09-23
+Last updated: 2026-12-01
 
 Use this skill for two jobs only:
 
@@ -36,11 +36,19 @@ Use this skill for two jobs only:
 
 ## Provider Decision Tree
 
-- GUI owner at the Mac: prefer Malibu.app from `https://malibu.tech/host`.
+- GUI owner at the Mac: prefer Malibu.app from `https://malibu.tech/host`
+  (supports invite-free local-only mode with secured local API, live dashboard,
+  and streaming network chat, plus one-click network hosting).
 - Terminal or SSH fleet setup: use `https://get.malibu.tech/install.sh`.
+- Print or discover this skill directly from an installed CLI with
+  `malibu-cli skill --url` or `malibu-cli skill --json`.
 - SSH/headless mode must use `MACPROVIDER_HEADLESS=1` and a non-root
   `MACPROVIDER_HEADLESS_USER`. Headless setup needs working `sudo`; Keychain
   prompts cannot be completed over a blind SSH session.
+- For headless serving fleets, prefer a least-privilege `provider_host`-scoped
+  provider token: it permits WebSocket serving, heartbeats, and read-only
+  diagnostics while returning `403 token_scope_insufficient` on payout-address
+  mutations.
 - The installed user-facing command is `malibu-cli`. Some on-disk paths and
   process names remain `macprovider-cli`; those are wire names, not product
   names.

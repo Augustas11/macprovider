@@ -523,6 +523,9 @@ func (s *Store) ensureGitHubAuthSchema(ctx context.Context) error {
 	if err := ensureColumnTx(ctx, tx, "provider_tokens", "bootstrap_expires_at", `ALTER TABLE provider_tokens ADD COLUMN bootstrap_expires_at TEXT`); err != nil {
 		return err
 	}
+	if err := ensureColumnTx(ctx, tx, "provider_tokens", "token_scope", `ALTER TABLE provider_tokens ADD COLUMN token_scope TEXT NOT NULL DEFAULT 'provider_full'`); err != nil {
+		return err
+	}
 	if err := ensureColumnTx(ctx, tx, "referral_social_verifications", "share_url_hash", `ALTER TABLE referral_social_verifications ADD COLUMN share_url_hash TEXT NOT NULL DEFAULT ''`); err != nil {
 		return err
 	}
@@ -904,16 +907,17 @@ SELECT EXISTS(
 		}
 
 		var active struct {
-			ID        int64
-			Issued    int
-			ExpiresAt sql.NullString
-			LastUsed  sql.NullString
+			ID         int64
+			Issued     int
+			ExpiresAt  sql.NullString
+			LastUsed   sql.NullString
+			TokenScope sql.NullString
 		}
 		activeErr := conn.QueryRowContext(ctx, `
-SELECT id, bootstrap_issued, bootstrap_expires_at, last_used_at
+SELECT id, bootstrap_issued, bootstrap_expires_at, last_used_at, token_scope
   FROM provider_tokens
  WHERE provider_id = ? AND revoked_at IS NULL
- LIMIT 1`, req.ProviderID).Scan(&active.ID, &active.Issued, &active.ExpiresAt, &active.LastUsed)
+ LIMIT 1`, req.ProviderID).Scan(&active.ID, &active.Issued, &active.ExpiresAt, &active.LastUsed, &active.TokenScope)
 		if activeErr != nil && activeErr != sql.ErrNoRows {
 			return activeErr
 		}
@@ -1048,13 +1052,21 @@ VALUES (?, ?, ?, ?)`, req.ProviderID, req.ReceiptPubkey, nowText, expiresText); 
 			}
 		}
 
+		preservedScope := TokenScopeProviderFull
+		if activeExists {
+			if normalized, normErr := NormalizeTokenScope(active.TokenScope.String); normErr == nil {
+				preservedScope = normalized
+			} else {
+				return normErr
+			}
+		}
 		prefix := newToken[:tokenDisplayPrefixLength]
 		res, err := conn.ExecContext(ctx, `
 INSERT INTO provider_tokens (
     token_hash, token_prefix, provider_id, provider_name, created_at,
-    bootstrap_issued, bootstrap_expires_at
-) VALUES (?, ?, ?, ?, ?, 1, ?)`,
-			tokenHash(newToken), prefix, req.ProviderID, req.ProviderName, nowText, expiresText)
+    bootstrap_issued, bootstrap_expires_at, token_scope
+) VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+			tokenHash(newToken), prefix, req.ProviderID, req.ProviderName, nowText, expiresText, preservedScope)
 		if err != nil {
 			if isActiveProviderTokenConstraintFailure(err) {
 				return ErrActiveTokenAlreadyExists
@@ -1118,14 +1130,15 @@ func (s *Store) MintProviderTokenAppTrack(ctx context.Context, providerID string
 	err := sqliteutil.Transact(ctx, s.db, func(ctx context.Context, conn *sql.Conn) error {
 		nowText := nowString()
 		var active struct {
-			ID        int64
-			TokenHash string
+			ID         int64
+			TokenHash  string
+			TokenScope sql.NullString
 		}
 		lookupErr := conn.QueryRowContext(ctx, `
-SELECT id, token_hash
+SELECT id, token_hash, token_scope
   FROM provider_tokens
  WHERE provider_id = ? AND revoked_at IS NULL
- LIMIT 1`, providerID).Scan(&active.ID, &active.TokenHash)
+ LIMIT 1`, providerID).Scan(&active.ID, &active.TokenHash, &active.TokenScope)
 		if lookupErr != nil && lookupErr != sql.ErrNoRows {
 			return lookupErr
 		}
@@ -1171,10 +1184,18 @@ UPDATE provider_tokens
 				return err
 			}
 		}
+		preservedScope := TokenScopeProviderFull
+		if requiresProof {
+			if normalized, normErr := NormalizeTokenScope(active.TokenScope.String); normErr == nil {
+				preservedScope = normalized
+			} else {
+				return normErr
+			}
+		}
 		prefix := newToken[:tokenDisplayPrefixLength]
 		if _, err := conn.ExecContext(ctx, `
-INSERT INTO provider_tokens (token_hash, token_prefix, provider_id, provider_name, created_at)
-VALUES (?, ?, ?, ?, ?)`, tokenHash(newToken), prefix, providerID, "malibu-app", nowText); err != nil {
+INSERT INTO provider_tokens (token_hash, token_prefix, provider_id, provider_name, created_at, token_scope)
+VALUES (?, ?, ?, ?, ?, ?)`, tokenHash(newToken), prefix, providerID, "malibu-app", nowText, preservedScope); err != nil {
 			if isActiveProviderTokenConstraintFailure(err) {
 				return ErrActiveTokenAlreadyExists
 			}
@@ -1395,51 +1416,8 @@ DELETE FROM provider_tokens
 }
 
 func (s *Store) ValidateToken(ctx context.Context, token string) (string, bool, error) {
-	if token == "" {
-		return "", false, nil
-	}
-	hash := tokenHash(token)
-	var providerID string
-	valid := false
-	err := sqliteutil.Transact(ctx, s.db, func(ctx context.Context, conn *sql.Conn) error {
-		var id int64
-		var bootstrapIssued int
-		var bootstrapExpiresAt, lastUsedAt sql.NullString
-		err := conn.QueryRowContext(ctx, `
-SELECT id, provider_id, bootstrap_issued, bootstrap_expires_at, last_used_at
-  FROM provider_tokens
- WHERE token_hash = ? AND revoked_at IS NULL AND provider_id <> ''`, hash).
-			Scan(&id, &providerID, &bootstrapIssued, &bootstrapExpiresAt, &lastUsedAt)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if bootstrapIssued == 1 && !lastUsedAt.Valid {
-			now := time.Now().UTC()
-			expiresAt, parseErr := time.Parse(time.RFC3339, bootstrapExpiresAt.String)
-			if !bootstrapExpiresAt.Valid || parseErr != nil || !expiresAt.After(now) {
-				_, err := conn.ExecContext(ctx, `
-UPDATE provider_tokens
-   SET revoked_at = ?
- WHERE id = ? AND revoked_at IS NULL AND last_used_at IS NULL`, timeText(now), id)
-				return err
-			}
-		}
-		valid = true
-		return nil
-	})
-	if err != nil {
-		return "", false, err
-	}
-	if !valid {
-		return "", false, nil
-	}
-	if providerID == "" {
-		return "", false, nil
-	}
-	return providerID, true, nil
+	providerID, _, valid, err := s.ValidateTokenWithScope(ctx, token)
+	return providerID, valid, err
 }
 
 // ValidateTokenReadOnly authenticates provider API reads without taking a
