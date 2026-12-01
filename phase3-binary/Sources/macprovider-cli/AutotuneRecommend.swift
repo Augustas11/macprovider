@@ -3385,9 +3385,12 @@ enum AutotuneContinuousBatchingGain {
     /// Catalog key -> score gain for records on `hardwareClass` measured by
     /// the current probe, matched by the row's signed model artifact digest.
     /// For each model the newest decided record (by `decided_at`, then store
-    /// order) counts: a grant gives its `grantedGain`, a refusal 1.0. Every
-    /// other row gets `prior` of the granted gains. Keys whose gain is 1.0
-    /// are omitted (the score reads a missing key as 1.0).
+    /// order) counts: a grant gives its `grantedGain`, a refusal
+    /// (`slots <= 1`) 1.0. A record mid-remeasure, or a grant with no
+    /// throughput measurement at its slot count, is skipped, so the
+    /// next-newest record or the prior applies. Every other row gets `prior`
+    /// of the granted gains. Keys whose gain is 1.0 are omitted (the score
+    /// reads a missing key as 1.0).
     static func gains(
         records: [ContinuousBatchingSelfCheckStore.Record],
         hardwareClass: String,
@@ -3397,7 +3400,11 @@ enum AutotuneContinuousBatchingGain {
         var newest: [String: (date: Date, record: ContinuousBatchingSelfCheckStore.Record)] = [:]
         for record in records
         where record.key.hardwareClass == hardwareClass && measuredByCurrentProbe(record)
-            && record.decision != nil && record.inProgressSlots == nil {
+            && record.inProgressSlots == nil && record.remeasureInProgress != true {
+            guard let decision = record.decision else { continue }
+            if decision.slots > 1, !record.measurements.contains(where: {
+                $0.slots == decision.slots && $0.throughputMeasured && $0.conformant
+            }) { continue }
             let date = record.decidedAt.flatMap { formatter.date(from: $0) } ?? .distantPast
             if let current = newest[record.key.modelSHA256], current.date > date { continue }
             newest[record.key.modelSHA256] = (date, record)

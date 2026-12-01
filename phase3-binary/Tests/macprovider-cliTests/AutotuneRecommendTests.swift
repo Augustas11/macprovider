@@ -280,6 +280,23 @@ final class AutotuneRecommendTests: XCTestCase {
             hardwareClass: hw, catalog: catalog)
         XCTAssertEqual(try XCTUnwrap(newest[Self.eightBKey]), 1.8, accuracy: 1e-12)
         XCTAssertNil(newest[Self.qwen8BKey], "a measured refusal is 1.0, not the prior")
+        // #2548 M2: a remeasure in progress (grant 4, measured only at 2) is
+        // not a refusal: the next-newest record applies, else the prior.
+        var remeasuring = record(eightSHA, slots: 4, gain: 1.5, decidedAt: "2026-12-03T00:00:00Z")
+        remeasuring.measurements = [.init(slots: 2, conformant: true, aggregateTPS: 15, gain: 1.5)]
+        remeasuring.remeasureInProgress = true
+        let midRemeasure = AutotuneContinuousBatchingGain.gains(
+            records: [remeasuring, record(eightSHA, slots: 4, gain: 2.4, decidedAt: "2026-11-01T00:00:00Z")],
+            hardwareClass: hw, catalog: catalog)
+        XCTAssertEqual(try XCTUnwrap(midRemeasure[Self.eightBKey]), 2.4, accuracy: 1e-12)
+        let alone = AutotuneContinuousBatchingGain.gains(
+            records: [remeasuring, record(qwenSHA, slots: 2, gain: 1.6)], hardwareClass: hw, catalog: catalog)
+        XCTAssertEqual(try XCTUnwrap(alone[Self.eightBKey]), 1.6, accuracy: 1e-12, "the prior, not 1.0")
+        // The same record after the flag clears (no gain at width 4) is skipped too.
+        remeasuring.remeasureInProgress = nil
+        let noGainAtGrant = AutotuneContinuousBatchingGain.gains(
+            records: [remeasuring, record(qwenSHA, slots: 2, gain: 1.6)], hardwareClass: hw, catalog: catalog)
+        XCTAssertEqual(try XCTUnwrap(noGainAtGrant[Self.eightBKey]), 1.6, accuracy: 1e-12)
         XCTAssertEqual(AutotuneContinuousBatchingGain.prior([]), 1)
         XCTAssertEqual(AutotuneContinuousBatchingGain.prior([1.5, 2.5, 3.5]), 2.5)
         XCTAssertEqual(AutotuneContinuousBatchingGain.prior([1.5, 2.5]), 2.0)
