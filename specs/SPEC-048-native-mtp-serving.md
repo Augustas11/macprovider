@@ -3425,6 +3425,12 @@ requests.
 
 ## 9. Changelog and history
 
+- **0.1.140 (2026-12-01, Related: #2530)** — `inkling2_dspark_v1` serves native
+  MTP on continuous-batching rows when CB is active (`max_native_active_rows` 1,
+  `ConvolutionTailCache` stage/rewind via `MTPKVCacheStorage`, `keepsRingAnchor: true`,
+  sliding-window exact-verify bound at 1024, CB startup self-check, and enforced
+  signed round-byte capacity), keeping the serial native iterator and serial
+  self-check when CB is off.
 - **0.1.139 (2026-11-30, Related: #2530)** — MTP-10: a swap or adoption
   target resolved after startup from the verified live catalog loads its own
   native-MTP admission, bound to that catalog's release and digest, as a
