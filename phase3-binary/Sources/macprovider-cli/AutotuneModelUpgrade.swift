@@ -166,7 +166,7 @@ enum AutotuneModelUpgrade {
     /// first one that clears the hard bench gate and beats the incumbent wins.
     /// When the native-MTP admission set could not be verified, no switch is
     /// made (`acceleration_admission_unverified`); an unverified CB policy
-    /// blocks only a challenger whose CB is not default-on. A challenger
+    /// revokes nothing, so it blocks no switch. A challenger
     /// priced only by the `default` rate-card tier is skipped
     /// (`pricedByDefaultTier`); the run passes its `rateCard`.
     static func decide(
@@ -200,8 +200,8 @@ enum AutotuneModelUpgrade {
             let to = challenger.catalogKey
             // Operator rule: an automatic switch never gives up a
             // native-MTP admission the incumbent holds, nor CB for a
-            // challenger whose CB is not default-on. Unknown admission sets
-            // fail closed for the challengers they decide.
+            // challenger whose CB is not default-on. An unknown native-MTP
+            // set fails closed for every challenger.
             if acceleration.unverifiedBlocks(challenger: to) {
                 return .keep(reason: "acceleration_admission_unverified")
             }
@@ -252,13 +252,12 @@ enum AutotuneModelUpgrade {
                 || (nativeMTP.contains(incumbent) && !nativeMTP.contains(challenger))
         }
 
-        /// An unverified CB policy decides only challengers whose CB is not
-        /// default-on; any other unverified set (native MTP) blocks every
-        /// switch.
+        /// An unverified native-MTP set blocks every switch. An unverified
+        /// CB policy blocks none: it loads as the empty selection, which
+        /// admits nothing and revokes nothing, so no challenger's CB is
+        /// known to be off and `trades` decides nothing for CB.
         func unverifiedBlocks(challenger: String) -> Bool {
-            unverified.contains { name in
-                name != "continuous_batching" || continuousBatchingNotDefaultOn.contains(challenger)
-            }
+            unverified.contains { $0 != "continuous_batching" }
         }
     }
 

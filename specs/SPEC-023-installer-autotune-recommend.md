@@ -26,7 +26,8 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
   rows. Conversation-cache retention still reserves only the promised pool
   `context + (rows − 1) × min(context, 4000)`, never the memory-sized pool,
   so a larger pool does not take its retention. §5 step 5: the upgrade guard's CB half applies only to a challenger
-  whose CB is not default-on. The coordinator's slot ceiling is 32 (SPEC-002
+  whose CB is not default-on; an unverified CB policy blocks no switch. The
+  coordinator's slot ceiling is 32 (SPEC-002
   v1.6.45).
 
 - **v0.22.58 (2026-11-30)** — §3.3.2 rule 3: `qwen/qwen3-8b` is a mapped
@@ -3623,9 +3624,9 @@ use it.
    revocation names) and S holds no such entry (keep reason
    `challenger_lacks_incumbent_acceleration`). When the native-MTP set
    cannot be read from the feed or this Mac's materialized copy, no switch
-   is made; when the CB policy is not live-verified, no switch is made to a
-   challenger whose CB is not default-on (keep reason
-   `acceleration_admission_unverified`). The inputs key carries the
+   is made (keep reason `acceleration_admission_unverified`). A CB policy
+   that is not live-verified loads as the empty selection, which admits
+   and revokes nothing, so it blocks no switch. The inputs key carries the
    not-default-on set.
    When no challenger qualifies, I is kept.
 6. **Apply.** On a switch, `ConfigApplier` writes S's row and removes

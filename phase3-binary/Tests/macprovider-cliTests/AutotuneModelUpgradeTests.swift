@@ -1925,13 +1925,9 @@ extension AutotuneModelUpgradeTests {
         let switched = AutotuneModelUpgrade.Decision.switchModel(
             from: Self.qwen8BKey, to: Self.llama8BKey, reason: "strictly_higher_expected_earnings"
         )
-        // An unverified CB policy blocks only a challenger whose CB is not
-        // default-on; an unverified native-MTP set blocks every switch.
+        // An unverified CB policy blocks no switch (it revokes nothing); an
+        // unverified native-MTP set blocks every switch.
         XCTAssertEqual(decide(.init(unverified: ["continuous_batching"])), switched)
-        XCTAssertEqual(
-            decide(.init(continuousBatchingNotDefaultOn: [Self.llama8BKey], unverified: ["continuous_batching"])),
-            unverifiedKeep
-        )
         XCTAssertEqual(decide(.init(unverified: ["native_mtp"])), unverifiedKeep)
         XCTAssertEqual(
             decide(.init()),
@@ -1953,9 +1949,11 @@ extension AutotuneModelUpgradeTests {
                 nativeMTPRoot: emptyRoot
             )
         }
-        // Feed unreachable and no local copy; CB policy not live-verified.
+        // Feed unreachable and no local copy; CB policy not live-verified:
+        // the empty selection revokes nothing, so no row is CB-off.
         let neither = await load(.absentFallback)
         XCTAssertEqual(neither.unverified, ["continuous_batching", "native_mtp"])
+        XCTAssertTrue(neither.continuousBatchingNotDefaultOn.isEmpty)
         XCTAssertEqual(decide(neither), unverifiedKeep)
         let noMTP = await load(.liveVerified)
         XCTAssertEqual(noMTP.unverified, ["native_mtp"])
