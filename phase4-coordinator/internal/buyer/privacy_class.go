@@ -53,16 +53,17 @@ func privacyRequested(r *http.Request) (present, valid bool) {
 	return true, value == relayblind.PrivacyClassV1
 }
 
-// privacyAssuranceRequested reads the SPEC-049-R034 requirement header. A
-// missing header asks for nothing; one exact code_bound_attested value is the
-// only valid request; anything else is present and invalid.
+// privacyAssuranceRequested reads the SPEC-049-R034 requirement header.
+// From SPEC-049 v0.9.0 (C1), code_bound_attested is the sole routed assurance
+// label: an absent header defaults to code_bound_attested, and any other value
+// (including the retired device_bound_self_attested_beta) is invalid.
 func privacyAssuranceRequested(r *http.Request) (present bool, label string, valid bool) {
 	if r == nil {
 		return false, "", false
 	}
 	values := r.Header.Values(relayblind.PrivacyAssuranceRequiredHeader)
 	if len(values) == 0 {
-		return false, relayblind.PrivacyAssurance, true
+		return false, relayblind.PrivacyAssuranceCodeBound, true
 	}
 	if len(values) != 1 || strings.TrimSpace(values[0]) != relayblind.PrivacyAssuranceCodeBound {
 		return true, "", false
@@ -71,10 +72,10 @@ func privacyAssuranceRequested(r *http.Request) (present bool, label string, val
 }
 
 // reservationAssurance is the label a privacy-class row was reserved under;
-// a row written before SPEC-049 v0.5.0 is device-bound.
+// from SPEC-049 v0.9.0 code_bound_attested is the sole active assurance label.
 func reservationAssurance(reservation relayblind.Reservation) string {
 	if reservation.PrivacyAssurance == "" {
-		return relayblind.PrivacyAssurance
+		return relayblind.PrivacyAssuranceCodeBound
 	}
 	return reservation.PrivacyAssurance
 }
@@ -103,6 +104,20 @@ func writePrivacyClassError(w http.ResponseWriter, code, message string) {
 	writeRelayBlindError(w, code, message)
 }
 
+// WithPrivacyClassEnabled marks the coordinator as configured with
+// privacy_class.enabled=true so fail-soft startup (privacyAuthority == nil)
+// answers privacy requests with privacy_class_unavailable instead of
+// privacy_class_disabled (SPEC-049-R001 v0.9.0).
+func WithPrivacyClassEnabled(enabled bool) Option {
+	return func(s *Server) {
+		s.privacyClassEnabled = enabled
+	}
+}
+
+func (s *Server) privacyFailSoftUnavailable() bool {
+	return s != nil && s.privacyClassEnabled && (s.privacyAuthority == nil || s.relayBlind == nil || s.relayBlind.store == nil)
+}
+
 // privacyDisabledNow is true when the class is off, unwired, or the kill
 // switch cannot be read. A store error fails closed.
 func (s *Server) privacyDisabledNow(ctx context.Context) bool {
@@ -123,6 +138,16 @@ func (s *Server) privacyDisabledReason(ctx context.Context) string {
 	return ""
 }
 
+// privacyGateUnavailableCode returns privacy_class_unavailable when the class
+// is enabled by default but failed soft due to missing runtime prerequisites,
+// otherwise privacy_class_disabled.
+func (s *Server) privacyGateUnavailableCode(reason string) string {
+	if reason == relayblind.PrivacyRejectClassNotConfigured && s.privacyFailSoftUnavailable() {
+		return privacyClassUnavailable
+	}
+	return privacyClassDisabled
+}
+
 func (s *Server) logPrivacyGateRejection(reason string) {
 	if s != nil {
 		// Fixed categories only: never log plaintext, IDs, key digests,
@@ -134,9 +159,17 @@ func (s *Server) logPrivacyGateRejection(reason string) {
 // handlePrivacyDirectory serves the SPEC-049-R028 signed identity
 // directory. A build or signing failure fails closed; it is never partial.
 func (s *Server) handlePrivacyDirectory(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.privacyAuthority == nil {
+		if s.privacyFailSoftUnavailable() {
+			writePrivacyClassError(w, privacyClassUnavailable, "")
+			return
+		}
+		writePrivacyClassError(w, privacyClassDisabled, "")
+		return
+	}
 	directory := s.privacyAuthority.IdentityDirectory()
 	if directory == nil || s.privacyDisabledNow(r.Context()) {
-		writePrivacyClassError(w, privacyClassDisabled, "")
+		writePrivacyClassError(w, s.privacyGateUnavailableCode(s.privacyDisabledReason(r.Context())), "")
 		return
 	}
 	raw, err := directory.Envelope(r.Context(), s.now())
@@ -183,7 +216,7 @@ func (s *Server) privacyGateExplain(ctx context.Context, provider pool.Provider,
 		return time.Time{}, code, reason
 	}
 	if reason := s.privacyDisabledReason(ctx); reason != "" {
-		return reject(reason, privacyClassDisabled)
+		return reject(reason, s.privacyGateUnavailableCode(reason))
 	}
 	if !s.relayBlindAvailable() {
 		return reject(relayblind.PrivacyRejectRelayBlindUnavailable, privacyClassUnavailable)
@@ -239,7 +272,7 @@ func (s *Server) selectPrivacyProvider(ctx context.Context, accountID, model str
 	}
 	if reason := s.privacyDisabledReason(ctx); reason != "" {
 		s.logPrivacyGateRejection(reason)
-		return privacySelection{}, privacyClassDisabled, reason
+		return privacySelection{}, s.privacyGateUnavailableCode(reason), reason
 	}
 	if s.pool == nil || !s.relayBlindAvailable() {
 		return privacySelection{}, privacyClassUnavailable, relayblind.PrivacyRejectRelayBlindUnavailable

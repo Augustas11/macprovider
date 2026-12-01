@@ -1,16 +1,16 @@
 # SPEC-041 - Relay-Blind Request Encryption
 
-**Version:** 0.7.0
+**Version:** 0.8.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/928
-Audit history: v0.2.0 reconciles the default-off pilot contract before full implementation. It does not promote conformance or production deployment.
+Audit history: v0.2.0 reconciles the default-off pilot contract before full implementation. v0.8.0 (Related: #2552) defaults relay-blind support on as the transport substrate for SPEC-049, retires plain SPEC-041 as a buyer-selectable mode once SPEC-049 is enabled, and pads encrypted request payloads to power-of-two buckets.
 
 ```json
 {
   "spec_id": "SPEC-041",
   "title": "Relay-Blind Request Encryption",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "path": "specs/SPEC-041-relay-blind-request-encryption.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -69,9 +69,9 @@ Every set-like array is encoded as an unsigned 32-bit big-endian element count f
 
 ## 4. Normative requirements
 
-### SPEC-041-R001 - Default-off pilot and honest disclosure
+### SPEC-041-R001 - Default-on privacy substrate and honest disclosure
 
-Gateway, coordinator, provider runtime, and buyer tooling MUST each default relay-blind support off. A required request succeeds only when every component is enabled, the assigned live provider/session has fresh authenticated key evidence, and all durable stores are available and fresh. Mixed versions or uncertain stores fail before quota.
+Gateway, coordinator, and provider runtime MUST default relay-blind support on as the transport substrate for the SPEC-049 privacy class (v0.8.0, Related: #2552), **failing soft at startup**: if optional runtime prerequisites (such as SPEC-049 directory signing key or attestation config) are absent on a default-on host, the gateway and coordinator MUST still boot cleanly and serve ordinary traffic while answering relay-blind/privacy requests fail-closed with `privacy_class_unavailable` / `relay_blind_required_unavailable`. Once the SPEC-049 privacy class is enabled, plain SPEC-041 without the SPEC-049 privacy-class marker is retired as a buyer-selectable mode and MUST be refused before quota or dispatch, because plain SPEC-041 leaves responses visible to relays and stores the provider's X25519 decryption key on disk. A required request succeeds only when every component is enabled, the assigned live provider/session has fresh authenticated key evidence, and all durable stores are available and fresh. Mixed versions or uncertain stores fail before quota.
 
 `/v1/models` and status surfaces MAY expose relay-blind capability only from fresh evidence. Each endpoint family reports `required_mode` as `unsupported`, `available`, or `required_unavailable`, plus the exact scope string above and these settlement labels:
 
@@ -135,7 +135,7 @@ aead_nonce = HKDF-SHA256(shared_secret, transcript, "macprovider/spec041/request
 
 HKDF uses the 32-byte X25519 shared secret as IKM, the 32-byte transcript digest as salt, and the literal ASCII info strings shown above. AAD is the framed bytes, not the transcript digest. Cross-language golden vectors include negative vectors for every framing, integer, base64url, array, size, and time ambiguity in this section.
 
-AES-256-GCM encrypts the exact UTF-8 bytes of the closed OpenAI-compatible chat request using `aad`. The inner body includes all request content and MUST match the clear endpoint, model, provider model mapping, stream flag, output cap, input cap, reservation cap, tools, structured-output rules, and byte limit when checked at the provider. No prompt, message, tool schema, response schema, attachment, bearer, private key, or raw account/session identifier appears outside ciphertext.
+AES-256-GCM encrypts the exact UTF-8 bytes of the closed OpenAI-compatible request padded to the next power-of-two bucket (minimum 256 bytes, capped at `max_encrypted_request_bytes`) using `aad`, so the ciphertext length and reservation `encrypted_request_bytes` do not expose the exact plaintext byte length to relays (v0.8.0, Related: #2552). The provider strips canonical padding after AEAD authentication before parsing the inner JSON. The inner body includes all request content (including multimodal `image_url` inputs and all `tool_choice` values) and MUST match the clear endpoint, model, provider model mapping, stream flag, output cap, input cap, reservation cap, tools, structured-output rules, and byte limit when checked at the provider. No prompt, message, tool schema, response schema, attachment, bearer, private key, or raw account/session identifier appears outside ciphertext.
 
 For a SPEC-040 wallet session, the semantic signature covers the exact envelope bytes or their canonical digest plus route, requested privacy mode, `provider_binding`, `buyer_binding`, `key_record_digest`, `kid`, model, caps, and `issued_at_unix`. The gateway-provided trusted internal `X-MacProvider-Wallet-Session` identifies the session to the coordinator; a browser-supplied value is never authority. Gateway ingress strips any buyer-supplied internal wallet-session or execution-authorization header and overwrites trusted internal values after authentication. Wallet success performs metadata replay admission once as part of atomic inference admission; it MUST NOT double-consume replay state while preserving SPEC-040 signature, revocation, model, and cap checks.
 
@@ -257,3 +257,4 @@ Local implementation and verification evidence is recorded in [the pilot audit](
 
 
 - 0.7.0 - Related: #2157. Privacy-class Responses and Messages carry original request bytes through the relays and convert in process at the provider. Endpoint family remains bound in AAD, signed key scope, durable reservation and route. Chat-only records retain their existing framing; plain relay-blind new-family requests remain unsupported. No production or conformance promotion.
+- 0.8.0 - Related: #2552. R001: relay-blind support defaults on in gateway, coordinator, and provider runtime as the transport substrate for SPEC-049; plain SPEC-041 without the SPEC-049 privacy-class marker is retired as a buyer-selectable mode once SPEC-049 is enabled (clears M1/M3). R003: encrypted request payloads are padded to power-of-two buckets (minimum 256 bytes) so `encrypted_request_bytes` and ciphertext size do not leak exact plaintext length (H1); inner bodies support multimodal images and all `tool_choice` values. No conformance promotion.

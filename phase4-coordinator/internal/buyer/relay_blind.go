@@ -465,6 +465,10 @@ func (s *Server) handleRelayBlindReservation(w http.ResponseWriter, r *http.Requ
 		s.handlePrivacyClassReservation(w, r, account.ID(), walletSession, poolID, assurance)
 		return
 	}
+	if s.privacyAuthority != nil {
+		s.writePrivacyRouteErrorMessage(w, r, relayblind.PrivacyRejectPhaseReservation, privacyClassDowngrade, relayblind.PrivacyRejectMarkerMismatch, "Plain SPEC-041 relay-blind without SPEC-049 privacy class is retired; responses would be visible to relays")
+		return
+	}
 	if s.relayBlind == nil || !s.relayBlind.cfg.Enabled {
 		writeRelayBlindError(w, "relay_blind_disabled", "Relay-blind requests are disabled")
 		return

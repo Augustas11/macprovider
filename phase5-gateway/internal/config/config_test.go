@@ -69,17 +69,17 @@ func TestWalletSessionsDefaultOffDoesNotRequireSecrets(t *testing.T) {
 	}
 }
 
-func TestPrivacyClassDefaultOff(t *testing.T) {
+func TestPrivacyClassDefaultOn(t *testing.T) {
 	cfg := Default()
-	if cfg.Features.PrivacyClass.Enabled {
-		t.Fatal("privacy class defaulted on")
+	if !cfg.Features.PrivacyClass.Enabled || !cfg.Features.RelayBlindRequests.Enabled {
+		t.Fatal("privacy class and relay-blind must default on (SPEC-049-R001 v0.9.0)")
 	}
 	cfg = validTestConfig()
-	if cfg.Features.PrivacyClass.Enabled {
-		t.Fatal("valid test config enabled privacy class")
+	if !cfg.Features.PrivacyClass.Enabled {
+		t.Fatal("valid test config should inherit default-on privacy class")
 	}
 	if err := cfg.Validate(); err != nil {
-		t.Fatalf("Validate() rejected default-off privacy class: %v", err)
+		t.Fatalf("Validate() rejected default-on privacy class: %v", err)
 	}
 }
 
@@ -97,13 +97,15 @@ func TestPrivacyClassEnabledRequiresRelayBlind(t *testing.T) {
 	}
 }
 
-func TestRelayBlindRequestsDefaultOffDoesNotRequireBounds(t *testing.T) {
+func TestRelayBlindRequestsDisabledDoesNotRequireBounds(t *testing.T) {
 	cfg := validTestConfig()
+	cfg.Features.PrivacyClass.Enabled = false
 	cfg.Features.RelayBlindRequests = RelayBlindRequestsConfig{
+		Enabled:    false,
 		Algorithms: []string{"future-disabled-algorithm"},
 	}
 	if err := cfg.Validate(); err != nil {
-		t.Fatalf("Validate() rejected default-off relay-blind requests without bounds or known algorithms: %v", err)
+		t.Fatalf("Validate() rejected disabled relay-blind requests without bounds or known algorithms: %v", err)
 	}
 }
 

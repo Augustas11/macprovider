@@ -2011,7 +2011,7 @@ func Default() Config {
 			MaxRequestBufferBytes: 16 * 1024 * 1024,
 		},
 		RelayBlind: RelayBlindConfig{
-			Enabled:                   false,
+			Enabled:                   true,
 			IdentityPublicKeys:        map[string]string{},
 			ReservationTTLSeconds:     30,
 			ReplayRetentionSeconds:    300,
@@ -2021,7 +2021,7 @@ func Default() Config {
 			MetadataRequestsPerMinute: 60,
 		},
 		PrivacyClass: PrivacyClassConfig{
-			Enabled:                         false,
+			Enabled:                         true,
 			ProviderSEPublicKeys:            map[string]string{},
 			AllowedSEKeyBackends:            []string{"file", "keychain"},
 			Directory:                       PrivacyDirectoryConfig{TTLSeconds: 300},
@@ -3077,21 +3077,26 @@ func (c Config) Validate() error {
 		return fmt.Errorf("relay.max_request_buffer_bytes must be <= 134217728")
 	}
 	if c.RelayBlind.Enabled {
-		if !c.Coordinator.RequireGatewayContext {
-			return fmt.Errorf("relay_blind.enabled requires coordinator.require_gateway_context=true")
-		}
-		if strings.TrimSpace(c.RelayBlind.SQLitePath) == "" {
-			return fmt.Errorf("relay_blind.sqlite_path must be set when enabled")
-		}
-		// SPEC-022 R-1.3/R-14.8: relay-blind traffic runs under enforce only
-		// through the R-14 lane, never by exempting it from coverage.
-		if c.Settlement.VerifiedModelSettlementMode == "enforce" && c.RelayBlind.EnforceSettlementProfile != RelayBlindSettlementProfileV1 {
-			return fmt.Errorf("relay_blind.enabled under settlement.verified_model_settlement_mode=enforce requires relay_blind.enforce_settlement_profile=%s", RelayBlindSettlementProfileV1)
-		}
-		// SPEC-049-R025: with the privacy class on, providers enroll
-		// automatically, so operator identity pins are optional overrides.
-		if len(c.RelayBlind.IdentityPublicKeys) == 0 && !c.PrivacyClass.Enabled {
-			return fmt.Errorf("relay_blind.identity_public_keys must contain at least one provider pin when enabled")
+		// SPEC-041-R001 / SPEC-049-R001 v0.9.0: relay_blind and privacy_class
+		// default on and fail soft at startup when runtime prerequisites
+		// (sqlite_path, require_gateway_context, enforce_settlement_profile,
+		// directory signing key, code identities) are absent, answering
+		// privacy requests with privacy_class_unavailable instead of refusing
+		// to boot. Malformed pins and contradictory flags still fail validation.
+		if strings.TrimSpace(c.RelayBlind.SQLitePath) != "" {
+			if !c.Coordinator.RequireGatewayContext {
+				return fmt.Errorf("relay_blind.enabled requires coordinator.require_gateway_context=true")
+			}
+			// SPEC-022 R-1.3/R-14.8: relay-blind traffic runs under enforce only
+			// through the R-14 lane, never by exempting it from coverage.
+			if c.Settlement.VerifiedModelSettlementMode == "enforce" && c.RelayBlind.EnforceSettlementProfile != RelayBlindSettlementProfileV1 {
+				return fmt.Errorf("relay_blind.enabled under settlement.verified_model_settlement_mode=enforce requires relay_blind.enforce_settlement_profile=%s", RelayBlindSettlementProfileV1)
+			}
+			// SPEC-049-R025: with the privacy class on, providers enroll
+			// automatically, so operator identity pins are optional overrides.
+			if len(c.RelayBlind.IdentityPublicKeys) == 0 && !c.PrivacyClass.Enabled {
+				return fmt.Errorf("relay_blind.identity_public_keys must contain at least one provider pin when enabled")
+			}
 		}
 		for providerID, encoded := range c.RelayBlind.IdentityPublicKeys {
 			if err := ValidateProviderID(providerID); err != nil {
@@ -4759,13 +4764,30 @@ func (c Config) validatePrivacyClass() error {
 	if !c.RelayBlind.Enabled {
 		return fmt.Errorf("privacy_class.enabled requires relay_blind.enabled")
 	}
-	if len(pc.ApprovedCodeIdentities) == 0 && !release.Configured() {
-		return fmt.Errorf("privacy_class.enabled requires release_code_identities or an approved_code_identities entry")
-	}
-	if pc.Directory.SigningKeyPath == "" {
-		return fmt.Errorf("privacy_class.directory.signing_key_path must be set when enabled")
-	}
 	return nil
+}
+
+// PrivacyClassRuntimeReady reports whether all optional runtime prerequisites
+// for serving SPEC-049 privacy-class requests are configured. When false while
+// PrivacyClass.Enabled is true, the coordinator boots cleanly and answers
+// privacy requests fail-closed with privacy_class_unavailable (SPEC-049-R001).
+func (c Config) PrivacyClassRuntimeReady() bool {
+	if !c.PrivacyClass.Enabled || !c.RelayBlind.Enabled {
+		return false
+	}
+	if strings.TrimSpace(c.RelayBlind.SQLitePath) == "" {
+		return false
+	}
+	if !c.Coordinator.RequireGatewayContext {
+		return false
+	}
+	if len(c.PrivacyClass.ApprovedCodeIdentities) == 0 && !c.PrivacyClass.ReleaseCodeIdentities.Configured() {
+		return false
+	}
+	if strings.TrimSpace(c.PrivacyClass.Directory.SigningKeyPath) == "" {
+		return false
+	}
+	return true
 }
 
 func privacyTeamID(value string) bool {

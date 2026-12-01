@@ -127,6 +127,10 @@ func (s *Server) handleRelayBlindRouteReservations(w http.ResponseWriter, r *htt
 		writePrivacyClassError(w, privacyClassDisabled, "")
 		return
 	}
+	if !present && s.privacyClassEnabled() {
+		writePrivacyClassError(w, privacyClassDowngrade, "Plain SPEC-041 relay-blind without SPEC-049 privacy class is retired; responses would be visible to relays")
+		return
+	}
 	req, err := decodeRelayBlindRouteReservation(body)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "relay_blind_route_reservation_invalid", "Invalid relay-blind route reservation")
@@ -163,7 +167,7 @@ func (s *Server) handleRelayBlindRouteReservations(w http.ResponseWriter, r *htt
 		writeError(w, http.StatusServiceUnavailable, "api_error", "relay_blind_disabled", "Relay-blind request encryption is disabled")
 		return
 	}
-	s.reserveRelayBlindRoute(w, r, authn, req, present, assurancePresent)
+	s.reserveRelayBlindRoute(w, r, authn, req, present, present || assurancePresent)
 }
 
 func decodeRelayBlindRouteReservation(body []byte) (relayBlindRouteReservationRequest, error) {

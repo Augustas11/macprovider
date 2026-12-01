@@ -526,7 +526,7 @@ func Default() Config {
 		Retry503: Retry503Config{Enabled: true, RetryNoProviderAvailable: false, MaxAttempts: 3, BackoffBaseMs: 100, BackoffMaxMs: 500},
 		Explorer: ExplorerConfig{Enabled: false},
 		Features: FeaturesConfig{ResponsesAPIEnabled: false, AnthropicMessagesEnabled: false, RelayBlindRequests: RelayBlindRequestsConfig{
-			Enabled:                    false,
+			Enabled:                    true,
 			ReplayRetentionSeconds:     600,
 			TimestampMaxSkewSeconds:    60,
 			RouteReservationTTLSeconds: 30,
@@ -535,7 +535,7 @@ func Default() Config {
 			ReplayMaxRowsPerAccount:    10000,
 			ReplayMaxBytesPerAccount:   4 * 1024 * 1024,
 			Algorithms:                 []string{"x25519-hkdf-sha256-a256gcm-v1"},
-		}, PrivacyClass: PrivacyClassConfig{Enabled: false}},
+		}, PrivacyClass: PrivacyClassConfig{Enabled: true}},
 	}
 }
 

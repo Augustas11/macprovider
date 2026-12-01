@@ -10,6 +10,7 @@ type AuthStore interface {
 	AddAccountIdentity(ctx context.Context, identity AccountIdentity) error
 	LookupAccountByIdentity(ctx context.Context, provider, providerUserID string) (Account, error)
 	LookupAccount(ctx context.Context, accountID string) (Account, error)
+	SetAccountPrivacyRequired(ctx context.Context, accountID string, required bool) error
 	CreateAPIKey(ctx context.Context, key APIKey) error
 	ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (KeyValidation, error)
 	ListAPIKeys(ctx context.Context, accountID string) ([]APIKeySummary, error)
@@ -35,6 +36,7 @@ type AccountStore interface {
 	AddAccountIdentity(ctx context.Context, identity AccountIdentity) error
 	LookupAccountByIdentity(ctx context.Context, provider, providerUserID string) (Account, error)
 	LookupAccount(ctx context.Context, accountID string) (Account, error)
+	SetAccountPrivacyRequired(ctx context.Context, accountID string, required bool) error
 	RecordSignupEvent(ctx context.Context, event SignupEvent) error
 	CountSignupEventsSince(ctx context.Context, clientIP string, since time.Time) (int, error)
 	ReservePublicIssuance(ctx context.Context, reservation PublicIssuanceReservation) error

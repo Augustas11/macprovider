@@ -34,7 +34,7 @@ func TestPrivacyEligibilityReasonPreservesTheFailClosedGate(t *testing.T) {
 		name, reason string
 		mutate       func(*testing.T, *privacyFixture)
 	}{
-		{"eligible", "", func(t *testing.T, f *privacyFixture) {}},
+		{"eligible", PrivacyRejectAssuranceUnavailable, func(t *testing.T, f *privacyFixture) {}},
 		{"stale", "posture_expired", func(t *testing.T, f *privacyFixture) { f.now = f.now.Add(time.Duration(f.auth.maxAge+1) * time.Second) }},
 		{"disabled", "kill_switch_disabled", func(t *testing.T, f *privacyFixture) {
 			if err := f.store.SetPrivacyDisabled(context.Background(), true, "test", f.now); err != nil {

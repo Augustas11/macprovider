@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -189,6 +190,25 @@ func (s *Server) privacyClassEnabled() bool {
 	return s != nil && s.cfg.Features.PrivacyClass.Enabled && s.cfg.Features.RelayBlindRequests.Enabled
 }
 
+// isAccountPrivacyRequired reports whether the authenticated account has
+// account-level privacy_required enabled (SPEC-006-R019 v0.9.86).
+func (s *Server) isAccountPrivacyRequired(ctx context.Context, authn authResult) (bool, error) {
+	if authn.Demo {
+		return false, nil
+	}
+	if authn.Bearer != nil {
+		return authn.Bearer.PrivacyRequired, nil
+	}
+	if authn.WalletSession != nil && s != nil && s.store != nil {
+		acct, err := s.store.LookupAccount(ctx, authn.WalletSession.Session.AccountID)
+		if err != nil {
+			return false, err
+		}
+		return acct.PrivacyRequired, nil
+	}
+	return false, nil
+}
+
 // privacyRequested reports whether the buyer sent the privacy-class header
 // and whether that single value is the SPEC-049 marker. A repeated header,
 // a list value, or any other token is present and invalid.
@@ -224,18 +244,15 @@ func privacyAssuranceRequested(r *http.Request) (present, valid bool) {
 }
 
 // privacyAssuranceEcho reads the coordinator's SPEC-049-R034 label from a
-// successful privacy chat. An absent header is device-bound, the only label a
-// coordinator before v0.5.0 serves; a repeated or unknown value fails.
+// successful privacy chat. From v0.9.0 (C1), only code_bound_attested is
+// accepted; an absent header, repeated header, or retired device-bound label
+// fails closed as privacy_class_unconfirmed.
 func privacyAssuranceEcho(h http.Header) (string, bool) {
 	values := h.Values(privacyAssuranceHeader)
-	switch {
-	case len(values) == 0:
-		return privacyAssuranceV1, true
-	case len(values) == 1 && (values[0] == privacyAssuranceV1 || values[0] == privacyAssuranceCodeBound):
+	if len(values) == 1 && values[0] == privacyAssuranceCodeBound {
 		return values[0], true
-	default:
-		return "", false
 	}
+	return "", false
 }
 
 func privacyErrorMessage(code string) string {

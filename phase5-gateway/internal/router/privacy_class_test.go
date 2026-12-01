@@ -98,6 +98,7 @@ const privacyCoordinatorVerifiedAt int64 = 1_700_000_001
 
 func setPrivacyChatEcho(w http.ResponseWriter, verifiedAt int64) {
 	w.Header().Set(privacyClassHeader, privacyClassV1)
+	w.Header().Set(privacyAssuranceHeader, privacyAssuranceCodeBound)
 	w.Header().Set(privacyPostureVerifiedAtHeader, strconv.FormatInt(verifiedAt, 10))
 }
 
@@ -689,7 +690,7 @@ func TestPrivacyUsageMetadataExactStrings(t *testing.T) {
 			if chat.Code != http.StatusOK {
 				t.Fatalf("chat %d %s", chat.Code, chat.Body.String())
 			}
-			if chat.Header().Get(privacyClassHeader) != privacyClassV1 || chat.Header().Get(privacyAssuranceHeader) != privacyAssuranceV1 || chat.Header().Get(privacyResponseEncryptionHeader) != privacyResponseEncryptionV1 || chat.Header().Get(privacyPostureVerifiedAtHeader) != "" {
+			if chat.Header().Get(privacyClassHeader) != privacyClassV1 || chat.Header().Get(privacyAssuranceHeader) != privacyAssuranceCodeBound || chat.Header().Get(privacyResponseEncryptionHeader) != privacyResponseEncryptionV1 || chat.Header().Get(privacyPostureVerifiedAtHeader) != "" {
 				t.Fatalf("success headers class=%q assurance=%q encryption=%q posture=%q", chat.Header().Get(privacyClassHeader), chat.Header().Get(privacyAssuranceHeader), chat.Header().Get(privacyResponseEncryptionHeader), chat.Header().Get(privacyPostureVerifiedAtHeader))
 			}
 			for _, hop := range log.snapshot() {
@@ -711,11 +712,11 @@ func TestPrivacyUsageMetadataExactStrings(t *testing.T) {
 			if parsed.Usage.Macprovider.Scope != relayBlindScope {
 				t.Fatalf("outer scope replaced: %s", parsed.Usage.Macprovider.Scope)
 			}
-			want := privacyUsageMetadata(privacyCoordinatorVerifiedAt, "")
+			want := privacyUsageMetadataFor(privacyAssuranceCodeBound, privacyCoordinatorVerifiedAt, "")
 			if !reflect.DeepEqual(parsed.Usage.Macprovider.Privacy, want) || parsed.Usage.Macprovider.Privacy.PostureVerifiedAtUnix == res.PrivacyPostureVerifiedAtUnix {
 				t.Fatalf("privacy usage %+v want %+v reservation %d", parsed.Usage.Macprovider.Privacy, want, res.PrivacyPostureVerifiedAtUnix)
 			}
-			if parsed.Usage.Macprovider.Privacy.Scope != "request_and_response_content_hidden_from_relays; provider_runtime_reads_plaintext; ordinary_operator_access_paths_constrained_on_approved_signed_runtime; posture_self_attested_device_bound_not_code_bound" {
+			if parsed.Usage.Macprovider.Privacy.Scope != privacyCodeBoundScope {
 				t.Fatal("scope string drifted")
 			}
 			encoded, err := json.Marshal(parsed.Usage.Macprovider.Privacy)
@@ -768,10 +769,11 @@ func TestPrivacyReservationVersionMismatch(t *testing.T) {
 		})
 		key := createAccountAndKey(t, store, cfg, "privacy-version-up")
 		resp := postPrivacy(h, key, "/v1/relay-blind/route-reservations", privacyReservationBody(t, res), nil)
-		if resp.Code != http.StatusServiceUnavailable {
+		// Plain SPEC-041 without privacy-class marker is retired when privacy class is enabled.
+		if resp.Code != http.StatusBadRequest {
 			t.Fatalf("status %d %s", resp.Code, resp.Body.String())
 		}
-		assertPrivacyError(t, resp.Body.String(), http.StatusServiceUnavailable, privacyClassUnavailable, "none", "")
+		assertPrivacyError(t, resp.Body.String(), http.StatusBadRequest, privacyClassDowngrade, "none", "")
 	})
 }
 

@@ -1,11 +1,21 @@
 # SPEC-022 - Verified model settlement
 
-Version: v0.4.16
+Version: v0.4.17
 Status: Draft, lock-ready after round-4 closure
 Date drafted: 2026-06-30
 Depends on: SPEC-001, SPEC-002, SPEC-005, SPEC-006, SPEC-008, SPEC-010, SPEC-011, SPEC-015, SPEC-016, SPEC-042, SPEC-046, SPEC-047
 
 ## Change log
+
+### v0.4.17 (2026-12-01)
+
+Related: #2552. Ordinary-path route snapshots, settlement outputs, and
+coordinator request logs MUST NOT persist unsalted SHA-256 hashes of plaintext
+prompt, output, or request bodies (`prompt_hash`, `output_hash`, `body_sha256`).
+Durable rows MUST store per-account keyed `HMAC-SHA256` digests (using a
+per-account secret key never exposed in logs or buyer surfaces) or omit those
+content hashes where not required for settlement verification. Archived
+evidence containing unsalted plaintext content hashes MUST be purged.
 
 ### v0.4.16 (2026-11-16)
 

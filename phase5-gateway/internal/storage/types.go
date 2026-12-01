@@ -7,6 +7,7 @@ type Account struct {
 	Status           string
 	QuotaClass       string
 	ConcurrencyClass string
+	PrivacyRequired  bool
 	CreatedAt        time.Time
 }
 
@@ -42,6 +43,7 @@ type KeyValidation struct {
 	AccountStatus    string
 	QuotaClass       string
 	ConcurrencyClass string
+	PrivacyRequired  bool
 	KeyHashPrefix    string
 	Active           bool
 	CreatedAt        time.Time
