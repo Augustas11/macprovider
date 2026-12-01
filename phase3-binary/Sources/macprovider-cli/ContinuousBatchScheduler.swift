@@ -5870,11 +5870,11 @@ actor ContinuousBatchScheduler {
             labNativeMTPLoadGateRecorder?.recordHeldRound(requestIDs: fusedIDs)
         }
         guard !nativeRows.isEmpty else {
-            await runOrdinaryForwardsPerRoute(rows: rows.compactMap { activeDecode[$0.request.id] })
+            await runOrdinaryForwardsPerRoute(rows: refreshedRows.compactMap { activeDecode[$0.request.id] })
             return
         }
-        let ordinaryRows = rows.filter { !$0.usesNativeMTP || fusedIDs.contains($0.request.id) }.compactMap { activeDecode[$0.request.id] }
-        if rows.first.map({ $0.usesNativeMTP && !fusedIDs.contains($0.request.id) }) == true {
+        let ordinaryRows = refreshedRows.filter { !$0.usesNativeMTP || fusedIDs.contains($0.request.id) }.compactMap { activeDecode[$0.request.id] }
+        if refreshedRows.first.map({ $0.usesNativeMTP && !fusedIDs.contains($0.request.id) }) == true {
             await runNativeMTPRoundsPerRoute(rows: nativeRows)
             guard !cleanupFailedClosed else { return }
             let remainingOrdinary = ordinaryRows.compactMap { activeDecode[$0.request.id] }
