@@ -789,6 +789,54 @@ final class ConversationCacheTests: XCTestCase {
         XCTAssertEqual(ModelRuntime.cachedTurnsProbeAssistantMessage(plain), ["role": "assistant", "content": "Paris."])
     }
 
+    /// AC-26 leg (a), v0.3.74: the cold turn ends a chunk at each position the
+    /// warm row fed alone. Inkling reserves the last prompt token; other
+    /// families feed only the generated tokens alone; a hit inside turn 1's
+    /// prompt (a prompt snapshot) splits at the hit only.
+    func testCachedTurnsProbeColdBoundariesFollowTheWarmRow() {
+        XCTAssertEqual(ModelRuntime.cachedTurnsProbeColdResumeBoundaries(
+            turnOnePromptTokens: 228, cachedTokens: 243, reservesLastPromptToken: true), Array(227...243))
+        XCTAssertEqual(ModelRuntime.cachedTurnsProbeColdResumeBoundaries(
+            turnOnePromptTokens: 228, cachedTokens: 243, reservesLastPromptToken: false), Array(228...243))
+        XCTAssertEqual(ModelRuntime.cachedTurnsProbeColdResumeBoundaries(
+            turnOnePromptTokens: 228, cachedTokens: 200, reservesLastPromptToken: false), [200])
+        XCTAssertEqual(ModelRuntime.cachedTurnsProbeColdResumeBoundaries(
+            turnOnePromptTokens: 228, cachedTokens: 0, reservesLastPromptToken: true), [])
+    }
+
+    /// AC-26 leg (a) still fails a wrong restore. A stale checkpoint (one
+    /// below the cached length) is no usable handoff, so the hit never
+    /// resumes; a restored state that is wrong changes the warm output, which
+    /// no longer equals the cold turn's.
+    func testCachedTurnsProbeFailsAStaleOrWrongRestore() {
+        XCTAssertFalse(ModelRuntime.hasUsableRetainedHandoff(
+            retainedPagedKV: true, retainedCheckpointTokens: 227, cachedPromptTokens: 243,
+            modelHasRecurrentLayers: true))
+        XCTAssertTrue(ModelRuntime.hasUsableRetainedHandoff(
+            retainedPagedKV: true, retainedCheckpointTokens: 243, cachedPromptTokens: 243,
+            modelHasRecurrentLayers: true))
+        func turn(_ reasoning: String, cached: Int, prompt: Int = 256) -> CompletionResult {
+            CompletionResult(content: "", finishReason: "length", promptTokens: prompt, cachedPromptTokens: cached,
+                             completionTokens: 16, settlementDisposition: .eligibleOwner,
+                             reasoningContent: reasoning)
+        }
+        let cold = turn("The capital is Paris", cached: 0)
+        XCTAssertTrue(ModelRuntime.cachedTurnsProbePassed(
+            warm: turn("The capital is Paris", cached: 243), cold: cold, batched: true))
+        XCTAssertFalse(ModelRuntime.cachedTurnsProbePassed(
+            warm: turn("The capital is Lyon", cached: 243), cold: cold, batched: true), "wrong restored state")
+        XCTAssertFalse(ModelRuntime.cachedTurnsProbePassed(
+            warm: turn("The capital is Paris", cached: 243, prompt: 257), cold: cold, batched: true),
+                       "different prompts")
+        XCTAssertFalse(ModelRuntime.cachedTurnsProbePassed(
+            warm: turn("The capital is Paris", cached: 0), cold: cold, batched: true), "no resume")
+        XCTAssertFalse(ModelRuntime.cachedTurnsProbePassed(
+            warm: turn("The capital is Paris", cached: 243), cold: cold, batched: false), "serial resume")
+        XCTAssertFalse(ModelRuntime.cachedTurnsProbePassed(
+            warm: turn("The capital is Paris", cached: 243), cold: turn("The capital is Paris", cached: 13),
+            batched: true), "cold turn hit a cache")
+    }
+
     func testGLMBudgetPreservesVerifyStagingAndFreeFloorAtFullSlots() {
         let gib = 1024 * 1024 * 1024
         let layer = ConversationCacheMemoryBudget.glmGeometry(

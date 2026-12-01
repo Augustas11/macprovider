@@ -2786,6 +2786,10 @@ actor ContinuousBatchScheduler {
     nonisolated var poolTokens: Int {
         configuration.descriptor.blockSizeTokens * configuration.descriptor.maxPhysicalBlocks
     }
+    /// Inkling 2 (#2505): rows prefill `prompt[..<n-1]`, then the last token alone.
+    nonisolated var serialPrefillReservesLastToken: Bool {
+        configuration.serialPrefillReservesLastToken
+    }
     /// The prompt chunk a hybrid Qwen MoE backend prefills in when it is
     /// above the 512-token default, which keys its FR-CB10 grant; nil for
     /// every other backend and chunk, whose keys are unchanged (#2402).

@@ -2671,6 +2671,9 @@ actor ModelRuntime: ModelRuntimeServing {
     private var continuousBatchingCachedTurnsProbeKeys: Set<String> = []
     /// Positive-cached rows of probe keys that entered the scheduler.
     private var continuousBatchingCachedTurnsProbeBatchedHits = 0
+    /// The leg (a) cold key's extra prefill chunk ends
+    /// (`cachedTurnsProbeColdResumeBoundaries`), set only while its turn runs.
+    private var continuousBatchingCachedTurnsProbeColdBoundaries: [String: [Int]] = [:]
     // Only real native runtimes select this; preloaded/test runtimes leave it nil.
     private(set) var mlxCacheLimitMBForLoading: Int? = nil
     private var mlxCacheLimitBeforeLFM25: Int?
@@ -7669,15 +7672,22 @@ maxTokens: 1,
                 ["role": "user", "content": "Repeat your answer in one short sentence."],
             ]
             let warm = try await complete(request(second, id: "2w", key: warmKey))
+            // The cold turn feeds every position on the forward shape the warm
+            // row used, so only the restored state can make them differ.
+            let coldBoundaries = Self.cachedTurnsProbeColdResumeBoundaries(
+                turnOnePromptTokens: turn1.promptTokens,
+                cachedTokens: warm.cachedPromptTokens,
+                reservesLastPromptToken: continuousBatchScheduler?.serialPrefillReservesLastToken ?? false
+            )
+            continuousBatchingCachedTurnsProbeColdBoundaries[coldKey] = coldBoundaries
+            defer { continuousBatchingCachedTurnsProbeColdBoundaries[coldKey] = nil }
             let cold = try await complete(request(second, id: "2c", key: coldKey))
             await conversationCache.purgeHot(conversationKey: warmKey)
             await conversationCache.purgeHot(conversationKey: coldKey)
             let batched = continuousBatchingCachedTurnsProbeBatchedHits > hitsBefore
-            let passed = warm.cachedPromptTokens > 0 && batched && cold.cachedPromptTokens == 0
-                && warm.content == cold.content && warm.reasoningContent == cold.reasoningContent
-                && warm.finishReason == cold.finishReason
+            let passed = Self.cachedTurnsProbePassed(warm: warm, cold: cold, batched: batched)
             FileHandle.standardError.write(Data(
-                "event=cb_self_check action=cached_turns_probe result=\(passed ? "passed" : "failed") cached_tokens=\(warm.cachedPromptTokens) batched=\(batched) parity=\(warm.content == cold.content)\n".utf8
+                "event=cb_self_check action=cached_turns_probe result=\(passed ? "passed" : "failed") cached_tokens=\(warm.cachedPromptTokens) batched=\(batched) parity=\(warm.content == cold.content) reasoning_parity=\(warm.reasoningContent == cold.reasoningContent) prompt_tokens=\(warm.promptTokens)/\(cold.promptTokens) cold_split=\(coldBoundaries.first ?? 0)-\(coldBoundaries.last ?? 0)\n".utf8
             ))
             return passed
         } catch {
@@ -7685,6 +7695,43 @@ maxTokens: 1,
             await conversationCache.purgeHot(conversationKey: coldKey)
             throw error
         }
+    }
+
+    /// SPEC-038 FR-CB10 item 7 (v0.3.74): the prefill chunk ends of the leg (a)
+    /// cold turn. The warm row fed turn 1's prompt in prefill chunks, each
+    /// position from the last prompt token (or the first generated token when
+    /// the prompt is not reserved) to `cachedTokens` alone, then resumed at
+    /// `cachedTokens`. A cold row that ends a chunk at each of these positions
+    /// runs the same forward shapes, so a different output means the restored
+    /// state is wrong, not that the cold row chunked differently (Inkling 2
+    /// diverged at output 5 on one 256-token cold chunk, run 20261130T234536Z).
+    /// A hit inside turn 1's prompt only splits at `cachedTokens`.
+    nonisolated static func cachedTurnsProbeColdResumeBoundaries(
+        turnOnePromptTokens: Int,
+        cachedTokens: Int,
+        reservesLastPromptToken: Bool
+    ) -> [Int] {
+        guard cachedTokens > 0 else { return [] }
+        let firstSingle = max(1, reservesLastPromptToken ? turnOnePromptTokens - 1 : turnOnePromptTokens)
+        guard firstSingle < cachedTokens else { return [cachedTokens] }
+        return Array(firstSingle...cachedTokens)
+    }
+
+    /// Leg (a) verdict: a batched resume with positive cached tokens, a cold
+    /// turn with none on the same prompt, and the same greedy output.
+    nonisolated static func cachedTurnsProbePassed(
+        warm: CompletionResult, cold: CompletionResult, batched: Bool
+    ) -> Bool {
+        warm.cachedPromptTokens > 0 && batched && cold.cachedPromptTokens == 0
+            && warm.promptTokens == cold.promptTokens
+            && warm.content == cold.content && warm.reasoningContent == cold.reasoningContent
+            && warm.finishReason == cold.finishReason
+    }
+
+    /// The leg (a) cold key's extra chunk ends; empty for every other key.
+    private func cachedTurnsProbeColdBoundaries(for conversationKey: String?) -> [Int] {
+        guard let conversationKey else { return [] }
+        return continuousBatchingCachedTurnsProbeColdBoundaries[conversationKey] ?? []
     }
 
     /// SPEC-018-R011: the warm key would restore turn 1's reasoning into its
@@ -11011,7 +11058,7 @@ maxTokens: 1,
             retainedNativeMTPDrafter: nativeMTPAdmission.usesNativeMTP ? retainedNativeMTPDrafter : nil,
             promptSnapshotHandoff: promptSnapshotHandoff,
             publishesPromptSnapshotOnly: prepared.promptSnapshotAttachesToContinuousBatchRow,
-            promptResumeBoundaries: prepared.promptResumeBoundaries,
+            promptResumeBoundaries: prepared.promptResumeBoundaries + cachedTurnsProbeColdBoundaries(for: request.conversationKey),
             serialToolStopObserver: serialToolStop,
             grammarConstraint: prepared.grammarConstraint,
             nativeMTPAdmission: nativeMTPAdmission,
@@ -11654,7 +11701,7 @@ maxTokens: 1,
             retainedNativeMTPDrafter: nativeMTPAdmission.usesNativeMTP ? retainedNativeMTPDrafter : nil,
             promptSnapshotHandoff: promptSnapshotHandoff,
             publishesPromptSnapshotOnly: prepared.promptSnapshotAttachesToContinuousBatchRow,
-            promptResumeBoundaries: prepared.promptResumeBoundaries,
+            promptResumeBoundaries: prepared.promptResumeBoundaries + cachedTurnsProbeColdBoundaries(for: request.conversationKey),
             serialToolStopObserver: serialToolStop,
             grammarConstraint: prepared.grammarConstraint,
             nativeMTPAdmission: nativeMTPAdmission,
