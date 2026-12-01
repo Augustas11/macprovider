@@ -129,6 +129,7 @@ enum ProviderConfig {
         guard !trimmedModel.isEmpty else {
             throw ServeConfigError.missingField("model")
         }
+        try validateScalar(trimmedModel, key: "model")
         guard (1024...65535).contains(port) else {
             throw ServeConfigError.invalidField("port")
         }
@@ -141,6 +142,14 @@ enum ProviderConfig {
         )
         let lockFD = try acquireConfigMutationLock(paths: paths)
         defer { releaseConfigMutationLock(lockFD) }
+        // Preserve any prior Earn provider config before switching to local-only.
+        if fm.fileExists(atPath: paths.configFile.path),
+           readProviderID(paths: paths) != nil,
+           !readLocalOnly(paths: paths) {
+            let backup = configDir.appendingPathComponent("config.yaml.earn-backup-\(Int(Date().timeIntervalSince1970))")
+            try? fm.copyItem(at: paths.configFile, to: backup)
+            _ = Darwin.chmod(backup.path, 0o600)
+        }
         let escapedModel = trimmedModel
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
@@ -160,6 +169,19 @@ enum ProviderConfig {
             attributes: [.posixPermissions: 0o700]
         )
         try atomicWrite0600(Data("local_only\n".utf8), to: paths.appMarkerFile)
+    }
+
+    static func clearLocalOnlyFlagIfPresent(paths: ProviderPaths = .current) throws {
+        guard readLocalOnly(paths: paths) else { return }
+        let lockFD = try acquireConfigMutationLock(paths: paths)
+        defer { releaseConfigMutationLock(lockFD) }
+        guard let contents = try? String(contentsOf: paths.configFile, encoding: .utf8) else { return }
+        let rewritten = upsertingTopLevelLine(
+            named: "local_only",
+            line: "local_only: false",
+            into: contents
+        )
+        try atomicWrite0600(Data(rewritten.utf8), to: paths.configFile)
     }
 
     /// The models config.yaml loads beside the main model at start.

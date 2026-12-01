@@ -156,7 +156,10 @@ public enum LocalAPIKeyStore {
             return false
         }
         return key.unicodeScalars.allSatisfy { scalar in
-            scalar.isASCII && !CharacterSet.whitespacesAndNewlines.contains(scalar) && scalar.value >= 0x21 && scalar.value <= 0x7E
+            (scalar.value >= 0x30 && scalar.value <= 0x39) // 0-9
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A) // A-Z
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A) // a-z
+                || scalar == "_" || scalar == "-"
         }
     }
 

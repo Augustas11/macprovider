@@ -271,9 +271,10 @@ struct LocalServingDashboardView: View {
                 HStack(alignment: .bottom, spacing: 3) {
                     Spacer().frame(width: 78)
                     ForEach(0..<24, id: \.self) { hour in
-                        let frac = Double(trend[hour]) / Double(maxTrend)
+                        let value = hour < trend.count ? trend[hour] : 0
+                        let frac = Double(value) / Double(maxTrend)
                         RoundedRectangle(cornerRadius: 2)
-                            .fill(trend[hour] > 0 ? Color.green.opacity(0.85) : Color.secondary.opacity(0.12))
+                            .fill(value > 0 ? Color.green.opacity(0.85) : Color.secondary.opacity(0.12))
                             .frame(maxWidth: .infinity)
                             .frame(height: max(3, CGFloat(frac) * 28))
                     }

@@ -200,10 +200,17 @@ final class MenuBarController {
         )
         let isLocalOnly = ProviderConfig.readLocalOnly()
         let activeModelName = ShellSidebarPresentation.footerModel(snapshot)
+        let localOnlyStatus: String = {
+            switch snapshot.state {
+            case .serving: return "Local AI ready"
+            case .starting, .reconnecting: return "Starting local AI…"
+            default: return status.label
+            }
+        }()
         menu.item(withIdentifier: .activeModelRow)?.title = isLocalOnly
             ? "Model: \(activeModelName) · Local only"
             : "Model: \(activeModelName)"
-        menu.item(withIdentifier: .statusRow)?.title = isLocalOnly ? "Local AI ready" : status.label
+        menu.item(withIdentifier: .statusRow)?.title = isLocalOnly ? localOnlyStatus : status.label
         menu.item(withIdentifier: .earningsRow)?.title = AgentSnapshotPresenter.earningsLine(snapshot, verdict: rewardVerdict)
         menu.item(withIdentifier: .earningsRow)?.isHidden = isLocalOnly
         menu.item(withIdentifier: .pauseAction)?.isHidden = isLocalOnly
@@ -258,9 +265,16 @@ final class MenuBarController {
         let activeModelName = ShellSidebarPresentation.footerModel(snapshot)
         let rewardVerdict = AgentSnapshotPresenter.rewardVerdict(snapshot)
         let status = AgentSnapshotPresenter.consolidatedStatus(snapshot)
+        let localOnlyStatus: String = {
+            switch snapshot.state {
+            case .serving: return "Local AI ready"
+            case .starting, .reconnecting: return "Starting local AI…"
+            default: return status.label
+            }
+        }()
         var lines = [
             "Model: \(activeModelName)",
-            isLocalOnly ? "Local AI ready" : status.label,
+            isLocalOnly ? localOnlyStatus : status.label,
         ]
         if !isLocalOnly {
             lines.append(AgentSnapshotPresenter.earningsLine(snapshot, verdict: rewardVerdict))

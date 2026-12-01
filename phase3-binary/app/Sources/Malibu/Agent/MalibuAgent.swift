@@ -176,9 +176,9 @@ final class MalibuAgent: ObservableObject {
     func start() async {
         guard !isShuttingDown else { return }
 
-        guard ProviderConfig.readProviderID() != nil else {
+        guard ProviderConfig.readLocalOnly() || ProviderConfig.readProviderID() != nil else {
             snapshot.state = .error
-            snapshot.lastError = "Not set up yet. Click Launch Provider to activate."
+            snapshot.lastError = "Not set up yet. Click Start Local AI or Launch Provider to activate."
             return
         }
         guard StartupState.launchdInstallEvidenceExists() else {
@@ -720,7 +720,7 @@ final class MalibuAgent: ObservableObject {
         timeout: TimeInterval = MalibuOnboardingTimeouts.firstServingFrameSec
     ) async -> Bool {
         guard let port = ProviderConfig.readHTTPPort(),
-              ProviderConfig.readProviderID() != nil else {
+              (ProviderConfig.readLocalOnly() || ProviderConfig.readProviderID() != nil) else {
             return false
         }
         providerStartFailure = nil
@@ -822,7 +822,13 @@ final class MalibuAgent: ObservableObject {
             // coordinator history during that transition.
             clearRewardActivity()
         }
+        let isLocalOnly = ProviderConfig.readLocalOnly()
         let identityMatched = status.map { fetched in
+            if isLocalOnly && expectedProviderID == nil {
+                guard let pid = fetched.servicePID, pid > 0 else { return false }
+                if let launchdPID, launchdPID != pid { return false }
+                return liveCodeMatches(pid_t(pid))
+            }
             guard let expectedProviderID else { return false }
             return InstalledProviderMonitor.serviceIdentityMatches(
                 fetched,
@@ -833,6 +839,18 @@ final class MalibuAgent: ObservableObject {
         } ?? false
         var hardFailClosed = false
         let identityMismatch = status != nil && !identityMatched
+        if let status, identityMatched, isLocalOnly, expectedProviderID == nil {
+            providerStartFailure = nil
+            localStatusMissStartedAt = nil
+            snapshot.serviceInstanceID = status.serviceInstanceID
+            snapshot.servicePID = status.servicePID
+            snapshot.currentModelID = status.modelID ?? ProviderConfig.readModel()
+            snapshot.currentModelIDFromStatus = status.modelID != nil
+            snapshot.currentModelLoaded = status.modelLoaded
+            snapshot.state = (status.modelLoaded == true || healthReady) ? .serving : .starting
+            snapshot.lastError = nil
+            return
+        }
         if let status, let expectedProviderID, identityMatched {
             let serviceChanged = snapshot.serviceInstanceID != status.serviceInstanceID
                 || snapshot.servicePID != status.servicePID

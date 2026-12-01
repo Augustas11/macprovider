@@ -2950,7 +2950,7 @@ struct ServeCommand: AsyncParsableCommand {
         case .off:
             return try ordinary()
         case .automatic:
-            guard let automatic else { return try ordinary() }
+            guard let automatic, !bootstrap.localOnly else { return try ordinary() }
             let candidate = PrivacyAutoEnrollment.enable(bootstrap)
             let ineligible = automatic.eligibility(candidate)
             guard ineligible.isEmpty else {
@@ -3985,13 +3985,13 @@ struct ServeCommand: AsyncParsableCommand {
                         catalogModelIDAlias: catalogModelIDAlias,
                         maxContextTokens: ProviderCapacity(maxContextOverride: resolved.maxContextOverride, maxConcurrencyOverride: nil).maxContextTokens,
                         signer: try ShardGroupServe.signer(config: resolved, fallbackMemberID: "head"),
-                        gate: noJoin || resolved.donorMode ? .notRequired : .awaitingCoordinator)
+                        gate: effectiveNoJoin || resolved.donorMode ? .notRequired : .awaitingCoordinator)
                 } else if let member = shardMemberConfig {
                     modelRuntime = try await ShardGroupServe.memberRuntime(
                         config: member, modelID: shardModelID, directory: directory,
                         catalogArtifactSHA256: resolved.modelArtifactSHA256, verifyArtifactSHA256: verifySHA256,
                         signer: try ShardGroupServe.signer(config: resolved, fallbackMemberID: "stage-\(member.stageIndex)"),
-                        lab: noJoin)
+                        lab: effectiveNoJoin)
                 } else {
                     throw ValidationError("unreachable shard role")
                 }
@@ -5132,7 +5132,7 @@ struct ServeCommand: AsyncParsableCommand {
             ? .operatorCommand
             : .serve
         let warmBootModels = resolved.warmModels
-        let localUsageStore: LocalUsageStore? = autotuneCandidate ? nil : (try? LocalUsageStore())
+        let localUsageStore: LocalUsageStore? = (autotuneCandidate || isolateLifecycle) ? nil : (try? LocalUsageStore())
         let server = HTTPServer(
             config: resolved,
             modelRuntime: modelRuntime,

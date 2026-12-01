@@ -86,7 +86,7 @@ struct LocalServingSnapshot: Equatable, Codable, Sendable {
 
 enum LocalServingStatsFormatter {
     static func compactCount(_ value: Int64) -> String {
-        let absVal = Double(abs(value))
+        let absVal = Double(value).magnitude
         let sign = value < 0 ? "-" : ""
         if absVal >= 1_000_000_000 {
             return String(format: "%@%.1fB", sign, absVal / 1_000_000_000)
@@ -156,6 +156,7 @@ final class LocalServingStatsStore: ObservableObject {
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var errorMessage: String?
 
+    private var refreshGeneration: UInt64 = 0
     private let fetcher: @Sendable (Int, String?, String?) async throws -> LocalServingSnapshot
     private let clearer: @Sendable () async throws -> Void
 
@@ -171,9 +172,16 @@ final class LocalServingStatsStore: ObservableObject {
             if let model, !model.isEmpty { items.append(URLQueryItem(name: "model", value: model)) }
             if let scope, !scope.isEmpty { items.append(URLQueryItem(name: "scope", value: scope)) }
             comps.queryItems = items
+            let config = LocalChatTransport.sessionConfiguration()
+            config.timeoutIntervalForRequest = 5
+            let session = URLSession(configuration: config)
+            defer { session.invalidateAndCancel() }
             var request = URLRequest(url: comps.url!)
             request.timeoutInterval = 5
-            let (data, response) = try await URLSession.shared.data(for: request)
+            if let localKey = LocalAPIKeyReader.readLocalKey() {
+                request.setValue("Bearer \(localKey)", forHTTPHeaderField: "Authorization")
+            }
+            let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 throw URLError(.badServerResponse)
             }
@@ -181,10 +189,17 @@ final class LocalServingStatsStore: ObservableObject {
         }
         self.clearer = clearer ?? {
             let port = portProvider()
+            let config = LocalChatTransport.sessionConfiguration()
+            config.timeoutIntervalForRequest = 5
+            let session = URLSession(configuration: config)
+            defer { session.invalidateAndCancel() }
             var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/local/usage/clear-session")!)
             request.httpMethod = "POST"
             request.timeoutInterval = 5
-            let (_, response) = try await URLSession.shared.data(for: request)
+            if let localKey = LocalAPIKeyReader.readLocalKey() {
+                request.setValue("Bearer \(localKey)", forHTTPHeaderField: "Authorization")
+            }
+            let (_, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 throw URLError(.badServerResponse)
             }
@@ -197,15 +212,27 @@ final class LocalServingStatsStore: ObservableObject {
     }
 
     func refresh() async {
+        refreshGeneration &+= 1
+        let gen = refreshGeneration
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if gen == refreshGeneration {
+                isLoading = false
+            }
+        }
         do {
             let modelArg = selectedModel.isEmpty ? nil : selectedModel
             let next = try await fetcher(windowDays, modelArg, scopeFilter.queryValue)
+            guard gen == refreshGeneration else { return }
             snapshot = next
             lastUpdated = Date()
             errorMessage = nil
+        } catch is CancellationError {
+            return
+        } catch let error as URLError where error.code == .cancelled {
+            return
         } catch {
+            guard gen == refreshGeneration else { return }
             errorMessage = "Local engine is not running on this Mac. Start a model in Chat or Models to view live serving stats."
         }
     }

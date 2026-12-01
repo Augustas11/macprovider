@@ -29,6 +29,7 @@ final class LaunchProviderController: ObservableObject {
     @Published private(set) var referralAvailabilityChecked = false
 
     private var installProgressTask: Task<Void, Never>?
+    private var lastLocalOnlyModel: String?
     private let replacementConfirmed: Bool
     private let repairExistingInstall: Bool
     private let dependencies: Dependencies
@@ -195,7 +196,11 @@ final class LaunchProviderController: ObservableObject {
     }
 
     func retry() async {
-        guard case .failed(_, let retryable, _) = stage, retryable else { return }
+        guard case .failed(let failedStage, let retryable, _) = stage, retryable else { return }
+        if failedStage == "localSetup", let model = lastLocalOnlyModel {
+            await launchLocalOnly(model: model)
+            return
+        }
         await launch()
     }
 
@@ -208,6 +213,7 @@ final class LaunchProviderController: ObservableObject {
             stage = .failed(stage: "localSetup", retryable: true, message: "Select a model to run on this Mac.")
             return
         }
+        lastLocalOnlyModel = trimmed
         installStartedAt = Date()
         do {
             stage = .runningCLIInstall
@@ -268,6 +274,9 @@ final class LaunchProviderController: ObservableObject {
         do {
             stage = .runningCLIInstall
             installLogLines = []
+            if ProviderConfig.readLocalOnly() {
+                try? ProviderConfig.clearLocalOnlyFlagIfPresent()
+            }
             try await dependencies.runCLIInstall(
                 referralCode,
                 replacingIncumbentProvider,
@@ -424,7 +433,7 @@ final class LaunchProviderController: ObservableObject {
 
     private static func waitForInstalledProviderHealth(timeout: TimeInterval) async -> Bool {
         guard let port = ProviderConfig.readHTTPPort(),
-              ProviderConfig.readProviderID() != nil,
+              (ProviderConfig.readLocalOnly() || ProviderConfig.readProviderID() != nil),
               StartupState.launchdInstallEvidenceExists() else {
             return false
         }

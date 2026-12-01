@@ -84,25 +84,33 @@ struct LocalAPIQuickConnectView: View {
                     .frame(width: 190)
                 }
 
-                let spec = selectedHarness.launchSpec(
-                    baseURL: baseURL,
-                    model: modelID,
-                    apiKey: localKey ?? ""
-                )
-                HStack(alignment: .top, spacing: 8) {
-                    Text(spec.shellOneLiner)
-                        .font(.system(.caption2, design: .monospaced))
-                        .textSelection(.enabled)
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-                        )
-                    copyButton(id: "harness", label: "Copy", text: spec.shellOneLiner)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                let localBearerReady = capabilities?.bearerAuth == true && localKey != nil
+                if localBearerReady {
+                    let spec = selectedHarness.launchSpec(
+                        baseURL: baseURL,
+                        model: modelID,
+                        apiKey: ""
+                    )
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(spec.shellOneLiner)
+                            .font(.system(.caption2, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                            )
+                        copyButton(id: "harness", label: "Copy", text: spec.shellOneLiner)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                } else {
+                    Text("Start Malibu in Local AI mode (or set local_api_key_path) to enable direct bearer-authenticated local tool launches.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 DisclosureGroup("Code snippets (curl / Python / TypeScript)") {
@@ -118,7 +126,7 @@ struct LocalAPIQuickConnectView: View {
                         let snippet = selectedSnippet.code(
                             baseURL: baseURL,
                             model: modelID,
-                            apiKey: localKey ?? ""
+                            apiKey: ""
                         )
                         Text(snippet)
                             .font(.system(.caption2, design: .monospaced))
@@ -174,17 +182,28 @@ struct LocalAPIQuickConnectView: View {
 
     private func probeCapabilities() async {
         guard let url = URL(string: "\(baseURL)/v1/capabilities") else { return }
+        let config = LocalChatTransport.sessionConfiguration()
+        config.timeoutIntervalForRequest = 3
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
         var req = URLRequest(url: url)
         req.timeoutInterval = 3
-        if let (data, resp) = try? await URLSession.shared.data(for: req),
+        if let (data, resp) = try? await session.data(for: req),
            let http = resp as? HTTPURLResponse, http.statusCode == 200 {
             capabilities = LocalAPICapabilities.parse(data)
         }
     }
 
     private func copy(id: String, text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        if id == "key" {
+            item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+            item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        }
+        pasteboard.writeObjects([item])
         copiedTarget = id
         Task {
             try? await Task.sleep(nanoseconds: 1_500_000_000)

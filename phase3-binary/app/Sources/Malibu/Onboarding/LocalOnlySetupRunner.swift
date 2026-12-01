@@ -106,11 +106,37 @@ enum LocalOnlySetupRunner {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         fileManager: FileManager = .default
     ) -> URL? {
-        let candidates = [
-            bundleURL.appendingPathComponent("Contents/MacOS/macprovider-cli"),
-            homeDirectory.appendingPathComponent(".local/bin/macprovider-cli"),
-        ]
-        return candidates.first { fileManager.isExecutableFile(atPath: $0.path) }
+        let bundled = bundleURL.appendingPathComponent("Contents/MacOS/macprovider-cli")
+        if isSafeExecutable(at: bundled, fileManager: fileManager, requireOwnerPrivateChainUnder: nil) {
+            return bundled
+        }
+        let userLocal = homeDirectory.appendingPathComponent(".local/bin/macprovider-cli")
+        if isSafeExecutable(at: userLocal, fileManager: fileManager, requireOwnerPrivateChainUnder: homeDirectory) {
+            return userLocal
+        }
+        return nil
+    }
+
+    private static func isSafeExecutable(
+        at url: URL,
+        fileManager: FileManager,
+        requireOwnerPrivateChainUnder homeDirectory: URL?
+    ) -> Bool {
+        guard fileManager.isExecutableFile(atPath: url.path) else { return false }
+        if let homeDirectory,
+           !InstalledProviderMonitor.isSafePrivateDirectoryChain(url.deletingLastPathComponent(), under: homeDirectory) {
+            return false
+        }
+        var info = stat()
+        guard Darwin.lstat(url.path, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              (info.st_mode & (S_IWGRP | S_IWOTH)) == 0 else {
+            return false
+        }
+        if homeDirectory != nil, info.st_uid != getuid() {
+            return false
+        }
+        return true
     }
 
     static func launchAgentPlistData(
@@ -164,11 +190,14 @@ enum LocalOnlySetupRunner {
             logDirectory: logDir.path
         )
         try plistData.write(to: plistURL, options: .atomic)
+        _ = Darwin.chmod(plistURL.path, 0o600)
         await onLogLine("[malibu-local] Starting background local engine via LaunchAgent.")
 
         let uid = getuid()
         let domain = "gui/\(uid)"
         let service = "\(domain)/\(InstalledProviderMonitor.providerLaunchdLabel)"
+        let watchdog = "\(domain)/\(InstalledProviderMonitor.watchdogLaunchdLabel)"
+        _ = runLaunchctl(["bootout", watchdog])
         _ = runLaunchctl(["bootout", service])
         let (code, stderr) = runLaunchctl(["bootstrap", domain, plistURL.path])
         if code != 0 {
@@ -183,11 +212,11 @@ enum LocalOnlySetupRunner {
         process.arguments = arguments
         let errPipe = Pipe()
         process.standardError = errPipe
-        process.standardOutput = Pipe()
+        process.standardOutput = FileHandle.nullDevice
         do {
             try process.run()
-            process.waitUntilExit()
             let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
             return (process.terminationStatus, String(data: errData, encoding: .utf8) ?? "")
         } catch {
             return (-1, error.localizedDescription)

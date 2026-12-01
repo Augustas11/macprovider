@@ -76,5 +76,19 @@ final class LocalUsageStoreTests: XCTestCase {
         XCTAssertEqual(persisted.session.requests, 0)
         XCTAssertEqual(persisted.allTime.requests, 2)
         XCTAssertEqual(persisted.allTime.totalTokens, 1800)
+
+        // Untimed completion (decodeMS == nil) must not inflate avgDecodeTokPerSec
+        reopened.record(
+            model: "mlx-community/Qwen3-8B-4bit",
+            scope: .local,
+            promptTokens: 100,
+            cachedTokens: 0,
+            outputTokens: 1000,
+            prefillMS: nil,
+            decodeMS: nil,
+            at: now
+        )
+        let afterUntimed = reopened.snapshot(days: 7, now: now)
+        XCTAssertEqual(afterUntimed.allTime.avgDecodeTokPerSec ?? 0, 75.0, accuracy: 0.1)
     }
 }

@@ -128,6 +128,7 @@ public final class LocalUsageStore: @unchecked Sendable {
         var promptTokens: Int64 = 0
         var cachedTokens: Int64 = 0
         var outputTokens: Int64 = 0
+        var timedOutputTokens: Int64 = 0
         var uncachedPromptTokens: Int64 = 0
         var prefillMS: Int64 = 0
         var decodeMS: Int64 = 0
@@ -137,6 +138,7 @@ public final class LocalUsageStore: @unchecked Sendable {
             promptTokens: Int64,
             cachedTokens: Int64,
             outputTokens: Int64,
+            timedOutputTokens: Int64,
             uncachedPromptTokens: Int64,
             prefillMS: Int64,
             decodeMS: Int64
@@ -145,6 +147,7 @@ public final class LocalUsageStore: @unchecked Sendable {
             self.promptTokens += promptTokens
             self.cachedTokens += cachedTokens
             self.outputTokens += outputTokens
+            self.timedOutputTokens += timedOutputTokens
             self.uncachedPromptTokens += uncachedPromptTokens
             self.prefillMS += prefillMS
             self.decodeMS += decodeMS
@@ -158,8 +161,8 @@ public final class LocalUsageStore: @unchecked Sendable {
             let prefillRate: Double? = (uncachedPromptTokens > 0 && prefillMS > 0)
                 ? Double(uncachedPromptTokens) / (Double(prefillMS) / 1000.0)
                 : nil
-            let decodeRate: Double? = (outputTokens > 0 && decodeMS > 0)
-                ? Double(outputTokens) / (Double(decodeMS) / 1000.0)
+            let decodeRate: Double? = (timedOutputTokens > 0 && decodeMS > 0)
+                ? Double(timedOutputTokens) / (Double(decodeMS) / 1000.0)
                 : nil
             return LocalUsageTotals(
                 requests: requests,
@@ -178,11 +181,41 @@ public final class LocalUsageStore: @unchecked Sendable {
     private var db: OpaquePointer?
     private let calendar: Calendar
     private var sessionByModelScope: [String: [String: Accumulator]] = [:]
+    private var lastPrunedDay: String?
 
     public static func resolvedURL(path: String? = nil) -> URL {
         let raw = (path?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? defaultPath
         let expanded = (raw as NSString).expandingTildeInPath
         return URL(fileURLWithPath: expanded).standardizedFileURL
+    }
+
+    private static func ensureOwnerOnlyRegularFile(at url: URL) throws {
+        let fd = url.path.withCString {
+            Darwin.open($0, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        }
+        guard fd >= 0 else {
+            throw NSError(domain: "Malibu.LocalUsageStore", code: 3, userInfo: [NSLocalizedDescriptionKey: "Refusing unsafe or unreadable usage DB at \(url.path) (errno \(errno))"])
+        }
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid() else {
+            throw NSError(domain: "Malibu.LocalUsageStore", code: 4, userInfo: [NSLocalizedDescriptionKey: "Refusing non-regular or foreign-owned usage DB at \(url.path)"])
+        }
+        _ = Darwin.fchmod(fd, 0o600)
+    }
+
+    private static func tightenSidecarPermissions(at path: String) {
+        let fd = path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
+        guard fd >= 0 else { return }
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        if Darwin.fstat(fd, &info) == 0,
+           (info.st_mode & S_IFMT) == S_IFREG,
+           info.st_uid == getuid() {
+            _ = Darwin.fchmod(fd, 0o600)
+        }
     }
 
     public init(path: String? = nil, calendar: Calendar = .current) throws {
@@ -194,6 +227,8 @@ public final class LocalUsageStore: @unchecked Sendable {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
+        _ = Darwin.chmod(dir.path, 0o700)
+        try Self.ensureOwnerOnlyRegularFile(at: url)
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
         guard sqlite3_open_v2(url.path, &handle, flags, nil) == SQLITE_OK, let opened = handle else {
@@ -201,10 +236,12 @@ public final class LocalUsageStore: @unchecked Sendable {
             if let handle { sqlite3_close(handle) }
             throw NSError(domain: "Malibu.LocalUsageStore", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
         }
-        _ = Darwin.chmod(url.path, 0o600)
         self.db = opened
+        try exec("PRAGMA busy_timeout=5000;")
         try exec("PRAGMA journal_mode=WAL;")
         try exec("PRAGMA synchronous=NORMAL;")
+        Self.tightenSidecarPermissions(at: url.path + "-wal")
+        Self.tightenSidecarPermissions(at: url.path + "-shm")
         try exec("""
         CREATE TABLE IF NOT EXISTS usage_hourly (
             day TEXT NOT NULL,
@@ -215,12 +252,15 @@ public final class LocalUsageStore: @unchecked Sendable {
             prompt_tokens INTEGER NOT NULL DEFAULT 0,
             cached_tokens INTEGER NOT NULL DEFAULT 0,
             output_tokens INTEGER NOT NULL DEFAULT 0,
+            timed_output_tokens INTEGER NOT NULL DEFAULT 0,
             uncached_prompt_tokens INTEGER NOT NULL DEFAULT 0,
             prefill_ms_sum INTEGER NOT NULL DEFAULT 0,
             decode_ms_sum INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (day, hour, model, scope)
         );
         """)
+        // Upgrade older tables created before timed_output_tokens existed.
+        _ = try? exec("ALTER TABLE usage_hourly ADD COLUMN timed_output_tokens INTEGER NOT NULL DEFAULT 0;")
         try exec("CREATE INDEX IF NOT EXISTS idx_usage_hourly_day ON usage_hourly(day);")
         pruneLocked(now: Date())
     }
@@ -247,6 +287,7 @@ public final class LocalUsageStore: @unchecked Sendable {
         let uncached = max(0, safePrompt - safeCached)
         let safePrefillMS: Int64 = (uncached > 0 && (prefillMS ?? 0) > 0) ? Int64(prefillMS!) : 0
         let safeDecodeMS: Int64 = (safeOutput > 0 && (decodeMS ?? 0) > 0) ? Int64(decodeMS!) : 0
+        let timedOutput: Int64 = safeDecodeMS > 0 ? safeOutput : 0
         let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanModel.isEmpty else { return }
 
@@ -255,30 +296,23 @@ public final class LocalUsageStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        var byScope = sessionByModelScope[cleanModel] ?? [:]
-        var acc = byScope[scope.rawValue] ?? Accumulator()
-        acc.add(
-            promptTokens: safePrompt,
-            cachedTokens: safeCached,
-            outputTokens: safeOutput,
-            uncachedPromptTokens: safePrefillMS > 0 ? uncached : 0,
-            prefillMS: safePrefillMS,
-            decodeMS: safeDecodeMS
-        )
-        byScope[scope.rawValue] = acc
-        sessionByModelScope[cleanModel] = byScope
+        if lastPrunedDay != day {
+            pruneLocked(now: date)
+            lastPrunedDay = day
+        }
 
         guard let db else { return }
         let sql = """
         INSERT INTO usage_hourly (
             day, hour, model, scope, requests, prompt_tokens, cached_tokens,
-            output_tokens, uncached_prompt_tokens, prefill_ms_sum, decode_ms_sum
-        ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10)
+            output_tokens, timed_output_tokens, uncached_prompt_tokens, prefill_ms_sum, decode_ms_sum
+        ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
         ON CONFLICT(day, hour, model, scope) DO UPDATE SET
             requests = requests + 1,
             prompt_tokens = prompt_tokens + excluded.prompt_tokens,
             cached_tokens = cached_tokens + excluded.cached_tokens,
             output_tokens = output_tokens + excluded.output_tokens,
+            timed_output_tokens = timed_output_tokens + excluded.timed_output_tokens,
             uncached_prompt_tokens = uncached_prompt_tokens + excluded.uncached_prompt_tokens,
             prefill_ms_sum = prefill_ms_sum + excluded.prefill_ms_sum,
             decode_ms_sum = decode_ms_sum + excluded.decode_ms_sum;
@@ -293,10 +327,25 @@ public final class LocalUsageStore: @unchecked Sendable {
         sqlite3_bind_int64(stmt, 5, safePrompt)
         sqlite3_bind_int64(stmt, 6, safeCached)
         sqlite3_bind_int64(stmt, 7, safeOutput)
-        sqlite3_bind_int64(stmt, 8, safePrefillMS > 0 ? uncached : 0)
-        sqlite3_bind_int64(stmt, 9, safePrefillMS)
-        sqlite3_bind_int64(stmt, 10, safeDecodeMS)
-        _ = sqlite3_step(stmt)
+        sqlite3_bind_int64(stmt, 8, timedOutput)
+        sqlite3_bind_int64(stmt, 9, safePrefillMS > 0 ? uncached : 0)
+        sqlite3_bind_int64(stmt, 10, safePrefillMS)
+        sqlite3_bind_int64(stmt, 11, safeDecodeMS)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return }
+
+        var byScope = sessionByModelScope[cleanModel] ?? [:]
+        var acc = byScope[scope.rawValue] ?? Accumulator()
+        acc.add(
+            promptTokens: safePrompt,
+            cachedTokens: safeCached,
+            outputTokens: safeOutput,
+            timedOutputTokens: timedOutput,
+            uncachedPromptTokens: safePrefillMS > 0 ? uncached : 0,
+            prefillMS: safePrefillMS,
+            decodeMS: safeDecodeMS
+        )
+        byScope[scope.rawValue] = acc
+        sessionByModelScope[cleanModel] = byScope
     }
 
     public func clearSession() {
@@ -327,6 +376,7 @@ public final class LocalUsageStore: @unchecked Sendable {
                     promptTokens: acc.promptTokens,
                     cachedTokens: acc.cachedTokens,
                     outputTokens: acc.outputTokens,
+                    timedOutputTokens: acc.timedOutputTokens,
                     uncachedPromptTokens: acc.uncachedPromptTokens,
                     prefillMS: acc.prefillMS,
                     decodeMS: acc.decodeMS
@@ -371,6 +421,7 @@ public final class LocalUsageStore: @unchecked Sendable {
                COALESCE(SUM(prompt_tokens), 0),
                COALESCE(SUM(cached_tokens), 0),
                COALESCE(SUM(output_tokens), 0),
+               COALESCE(SUM(timed_output_tokens), 0),
                COALESCE(SUM(uncached_prompt_tokens), 0),
                COALESCE(SUM(prefill_ms_sum), 0),
                COALESCE(SUM(decode_ms_sum), 0)
@@ -390,9 +441,10 @@ public final class LocalUsageStore: @unchecked Sendable {
             promptTokens: sqlite3_column_int64(stmt, 1),
             cachedTokens: sqlite3_column_int64(stmt, 2),
             outputTokens: sqlite3_column_int64(stmt, 3),
-            uncachedPromptTokens: sqlite3_column_int64(stmt, 4),
-            prefillMS: sqlite3_column_int64(stmt, 5),
-            decodeMS: sqlite3_column_int64(stmt, 6)
+            timedOutputTokens: sqlite3_column_int64(stmt, 4),
+            uncachedPromptTokens: sqlite3_column_int64(stmt, 5),
+            prefillMS: sqlite3_column_int64(stmt, 6),
+            decodeMS: sqlite3_column_int64(stmt, 7)
         )
         return acc.totals()
     }
@@ -411,6 +463,7 @@ public final class LocalUsageStore: @unchecked Sendable {
                COALESCE(SUM(requests), 0),
                COALESCE(SUM(prompt_tokens), 0),
                COALESCE(SUM(output_tokens), 0),
+               COALESCE(SUM(timed_output_tokens), 0),
                COALESCE(SUM(cached_tokens), 0),
                COALESCE(SUM(decode_ms_sum), 0)
         FROM usage_hourly\(whereSQL)
@@ -430,9 +483,10 @@ public final class LocalUsageStore: @unchecked Sendable {
             let requests = sqlite3_column_int64(stmt, 1)
             let prompt = sqlite3_column_int64(stmt, 2)
             let output = sqlite3_column_int64(stmt, 3)
-            let cached = sqlite3_column_int64(stmt, 4)
-            let decodeMS = sqlite3_column_int64(stmt, 5)
-            let rate: Double? = (output > 0 && decodeMS > 0) ? Double(output) / (Double(decodeMS) / 1000.0) : nil
+            let timedOutput = sqlite3_column_int64(stmt, 4)
+            let cached = sqlite3_column_int64(stmt, 5)
+            let decodeMS = sqlite3_column_int64(stmt, 6)
+            let rate: Double? = (timedOutput > 0 && decodeMS > 0) ? Double(timedOutput) / (Double(decodeMS) / 1000.0) : nil
             rows.append(LocalModelUsageRow(
                 model: model,
                 requests: requests,

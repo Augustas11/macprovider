@@ -78,11 +78,22 @@ final class LocalOnlyHTTPServerTests: XCTestCase {
             XCTAssertNoThrow(try RouterHandler.validateLoopbackHostHeader(headers), "Expected \(allowed) to pass")
         }
 
-        for blocked in ["evil.com", "evil.com:8080", "127.0.0.1.evil.com", "localhost.evil.com", "192.168.1.5:8080", "[::1", "127.999.0.1"] {
+        for blocked in [
+            "", " ", "evil.com", "evil.com:8080", "127.0.0.1.evil.com", "localhost.evil.com",
+            "192.168.1.5:8080", "[::1", "[::1]evil.com", "[::1]:bad", "localhost:evil",
+            "127.0.0.1:8080@evil.com", "127.999.0.1", "127.0.0.1:0", "127.0.0.1:70000"
+        ] {
             var headers = HTTPHeaders()
             headers.add(name: "Host", value: blocked)
             XCTAssertThrowsError(try RouterHandler.validateLoopbackHostHeader(headers), "Expected \(blocked) to be rejected")
         }
+
+        // Missing Host header and duplicate Host headers must be rejected.
+        XCTAssertThrowsError(try RouterHandler.validateLoopbackHostHeader(HTTPHeaders()))
+        var dup = HTTPHeaders()
+        dup.add(name: "Host", value: "127.0.0.1:8080")
+        dup.add(name: "Host", value: "evil.com:8080")
+        XCTAssertThrowsError(try RouterHandler.validateLoopbackHostHeader(dup))
     }
 
     func testEmbeddingsAccessAllowsBearerKeyAndBlocksDNSRebinding() {

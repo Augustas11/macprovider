@@ -60,4 +60,16 @@ final class LocalAPIHarnessTests: XCTestCase {
         XCTAssertEqual(Darwin.chmod(keyURL.path, 0o644), 0)
         XCTAssertNil(LocalAPIKeyReader.readLocalKey(homeDirectory: home))
     }
+
+    func testSnippetsAndShellOneLinerEscapeInjectedModelNames() {
+        let hostileModel = "x'$(id)\"\nrm -rf /"
+        let curl = LocalAPISnippetKind.curl.code(baseURL: "http://127.0.0.1:8080", model: hostileModel)
+        XCTAssertFalse(curl.contains("\nrm -rf /"))
+        let py = LocalAPISnippetKind.python.code(baseURL: "http://127.0.0.1:8080", model: hostileModel)
+        XCTAssertFalse(py.contains("\nrm -rf /"))
+        let ts = LocalAPISnippetKind.typescript.code(baseURL: "http://127.0.0.1:8080", model: hostileModel)
+        XCTAssertFalse(ts.contains("\nrm -rf /"))
+        let cursor = LocalAPIHarness.cursor.launchSpec(baseURL: "http://127.0.0.1:8080", model: hostileModel).shellOneLiner
+        XCTAssertFalse(cursor.contains("\n"))
+    }
 }

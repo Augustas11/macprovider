@@ -237,8 +237,15 @@ struct ConnectedGatewayClient {
         } catch let error as ConnectedAppsError {
             throw error
         } catch let error as ChatFailure {
-            throw error
+            switch error {
+            case .malformed:
+                throw ConnectedAppsError.invalidResponse
+            default:
+                throw error
+            }
         } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
             throw CancellationError()
         } catch {
             throw ConnectedAppsError.network
