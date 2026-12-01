@@ -888,9 +888,10 @@ func TestKillSwitchBlocksAllPhases(t *testing.T) {
 	if err != nil || firstRow.State != relayblind.ReservationStateRejected {
 		t.Fatalf("A row=%#v err=%v", firstRow, err)
 	}
+	// Plain SPEC-041 is retired when privacy class is enabled (SPEC-041 v0.8.0).
 	plain := relayBlindRequest(t, h.server, http.MethodPost, "/v1/relay-blind/route-reservations", raw, "")
-	if plain.Code != http.StatusOK || !strings.Contains(plain.Body.String(), `"version":"relay-blind-reservation-v1"`) {
-		t.Fatalf("relay reservation status=%d body=%s", plain.Code, plain.Body.String())
+	if plain.Code != http.StatusBadRequest || !strings.Contains(plain.Body.String(), `"code":"privacy_class_downgrade_rejected"`) {
+		t.Fatalf("plain relay reservation status=%d body=%s, want privacy_class_downgrade_rejected", plain.Code, plain.Body.String())
 	}
 	if dispatches.Load() != 0 {
 		t.Fatalf("dispatches=%d", dispatches.Load())

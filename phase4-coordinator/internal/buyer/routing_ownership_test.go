@@ -166,9 +166,10 @@ func TestBuyerOwnershipOperatorMapAppliesGlobally(t *testing.T) {
 }
 
 func TestBuyerOwnershipEncryptedDispatchRevalidates(t *testing.T) {
+	// Plain SPEC-041 is retired when privacy class is enabled (SPEC-041 v0.8.0).
 	for _, tc := range []struct {
 		private, lookupFails bool
-	}{{false, false}, {true, false}, {false, true}, {true, true}} {
+	}{{true, false}, {true, true}} {
 		private := tc.private
 		t.Run(fmt.Sprintf("privacy=%v/lookup_fails=%v", private, tc.lookupFails), func(t *testing.T) {
 			var dispatches atomic.Int32
@@ -250,8 +251,8 @@ func TestBuyerOwnershipRelayBlindReservationLookupFailureIsTransient(t *testing.
 		return nil, errors.New("ownership store closed")
 	})(h.server)
 	raw, _ := json.Marshal(relayblind.ReservationRequest{EndpointFamily: relayblind.EndpointChatCompletions, Model: "model-a", MaxOutputTokens: 32, InputTokenUpperBound: 96, EncryptedRequestBytes: 2048})
-	rr := relayBlindRequest(t, h.server, http.MethodPost, "/v1/relay-blind/route-reservations", raw, "")
-	if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), `"relay_blind_required_unavailable"`) {
-		t.Fatalf("status=%d body=%s, want transient relay_blind_required_unavailable", rr.Code, rr.Body.String())
+	rr := h.privacyRequest(t, http.MethodPost, "/v1/relay-blind/route-reservations", raw, "", nil)
+	if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), `"privacy_class_unavailable"`) {
+		t.Fatalf("status=%d body=%s, want privacy_class_unavailable", rr.Code, rr.Body.String())
 	}
 }
