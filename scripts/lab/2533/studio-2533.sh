@@ -1,6 +1,6 @@
 #!/bin/bash
 # #2533 Inkling 2 continuous batching on the Studio, launched from the dev Mac inside a Studio
-# window whose owner already paused live, the runner's Studio target and the FLOP miner. This
+# window whose owner already paused live (the FLOP miner was removed 2026-11-29; its leftover com.flop.autoupdate agent is ignored). This
 # script never pauses or restores anything and refuses to start if the Studio is not paused.
 #
 # Ships the committed campaign HEAD (git archive of phase3-binary and scripts/lab/2533) to
@@ -61,7 +61,6 @@ pre=$("${SSH[@]}" 'u=$(id -u)
   lsof -nP -iTCP:8080 -sTCP:LISTEN -t >/dev/null 2>&1 && echo LISTEN_8080
   launchctl print gui/$u/live.malibu.provider >/dev/null 2>&1 && echo LIVE_LOADED
   pgrep -f "[m]acprovider-cli serve" >/dev/null 2>&1 && echo SERVE_RUNNING
-  launchctl list | grep -q com.flop && echo FLOP_AGENT
   echo "FREE_GB $(df -g ~ | awk "NR==2{print \$4}")"
   echo done') || { blocker "ssh macstudio failed"; final; exit 2; }
 busy=$(echo "$pre" | grep -vE '^(done|FREE_GB .*)$')
