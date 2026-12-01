@@ -1131,6 +1131,50 @@ final class ModelRuntimeSwapTests: XCTestCase {
             PagedKVConfig.maximumPhysicalBlocks)
     }
 
+    /// #2548 H1: a memory-sized pool (at least slots x context) must not
+    /// become the retention reserve. Llama-3.1-8B at 32K with 4 rows on a
+    /// 32 GB Mac keeps the retention it had under the promised pool.
+    func testConversationCacheReserveUsesThePromisedPoolNotTheMemoryBudgetPool() {
+        let gib = 1024 * 1024 * 1024
+        let context = 32_768
+        let rows = 4
+        let promised = AutotuneModelContextCap.pagedPoolTokens(contextTokens: context, rows: rows)
+        let oldPool = PagedKVConfig(enabled: true).sizedToCover(contextTokens: promised)
+        let budgetPool = PagedKVConfig(enabled: true).sizedToCover(contextTokens: 200_000)
+        XCTAssertGreaterThanOrEqual(budgetPool.maxResidentTokens, context * rows)
+        XCTAssertEqual(
+            ModelRuntime.conversationCacheResidentTokens(budgetPool, contextTokens: context, rows: rows),
+            oldPool.maxResidentTokens)
+        XCTAssertEqual(
+            ModelRuntime.conversationCacheResidentTokens(oldPool, contextTokens: context, rows: rows),
+            oldPool.maxResidentTokens)
+        let pinned = PagedKVConfig(enabled: true, maxPhysicalBlocks: 20_000, maxPhysicalBlocksExplicit: true)
+        XCTAssertEqual(
+            ModelRuntime.conversationCacheResidentTokens(pinned, contextTokens: context, rows: rows),
+            pinned.maxResidentTokens, "an explicit operator pool is reserved as set")
+
+        let geometry = ConversationCacheMemoryBudget.Geometry(
+            fixedRowBytes: 0, bytesPerToken: 32 * 8 * 128 * 2 * 2, windowedBytesPerToken: 0, windowTokens: 0)
+        func hotLimit(residentTokens: Int, identity: String) -> Int {
+            let budget = ConversationCacheMemoryBudget(probe: .init(identity: identity) {
+                .init(availableBytes: 18 * gib, physicalBytes: 32 * gib)
+            })
+            budget.configure(maxContextTokens: context, slots: rows, residentTokens: residentTokens, verifyBytes: 0)
+            budget.observe(geometry: geometry)
+            return budget.hotByteLimit()
+        }
+        let before = hotLimit(residentTokens: oldPool.maxResidentTokens, identity: "h1-promised")
+        XCTAssertGreaterThan(before, 0)
+        XCTAssertEqual(
+            hotLimit(
+                residentTokens: ModelRuntime.conversationCacheResidentTokens(
+                    budgetPool, contextTokens: context, rows: rows),
+                identity: "h1-budget"),
+            before)
+        XCTAssertEqual(hotLimit(residentTokens: budgetPool.maxResidentTokens, identity: "h1-raw-budget"), 0,
+                       "reserving the memory-sized pool drops retention to zero")
+    }
+
     func testAdoptionThatRaisesTheServedContextGrowsThePagedKVPool() async throws {
         let authority = makeAdoptionAuthority(targetMaxContext: 65_536)
         let runtime = makeRuntime(

@@ -20,7 +20,9 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
   M1/M2 non-Ultra 5-row cap is removed (SPEC-038 v0.3.74), and the paged-KV
   pool covers `max(context + (rows − 1) × min(context, 4000), usable_kv_bytes
   / kv_bytes_per_token)`; the MLX memory admission check bounds concurrent
-  rows. §5 step 5: the upgrade guard's CB half applies only to a challenger
+  rows. Conversation-cache retention still reserves only the promised pool
+  `context + (rows − 1) × min(context, 4000)`, never the memory-sized pool,
+  so a larger pool does not take its retention. §5 step 5: the upgrade guard's CB half applies only to a challenger
   whose CB is not default-on. The coordinator's slot ceiling is 32 (SPEC-002
   v1.6.45).
 

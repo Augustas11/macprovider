@@ -14245,13 +14245,30 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
             contextTokens: AutotuneModelContextCap.pagedPoolTokens(contextTokens: contextTokens, rows: rows))
     }
 
+    /// #2548 H1: the tokens conversation-cache retention reserves for serving
+    /// rows. The pool may rise to the memory budget (`servePagedPoolTokens`),
+    /// which is at least `slots x context`; reserving that would leave no
+    /// retention. Reserve the pool the planner promises instead (context plus
+    /// the 4,000-token floor per extra row, on the default block count), as
+    /// before the budget raise. An explicit operator pool is kept as set.
+    nonisolated static func conversationCacheResidentTokens(
+        _ config: PagedKVConfig,
+        contextTokens: Int,
+        rows: Int
+    ) -> Int {
+        let pool = config.maxResidentTokens
+        guard !config.maxPhysicalBlocksExplicit, config.blockSizeTokens > 0 else { return pool }
+        let promised = PagedKVConfig(blockSizeTokens: config.blockSizeTokens).sizedToCover(
+            contextTokens: AutotuneModelContextCap.pagedPoolTokens(contextTokens: contextTokens, rows: rows))
+        return min(pool, promised.maxResidentTokens)
+    }
+
     private func configureConversationCacheMemoryBudget() {
-        let (poolTokens, overflow) = pagedKVConfig.blockSizeTokens.multipliedReportingOverflow(
-            by: pagedKVConfig.maxPhysicalBlocks)
         conversationCache.memoryBudget.configure(
             maxContextTokens: maxContextTokens,
             slots: servedSlotLimit,
-            residentTokens: overflow ? Int.max : poolTokens,
+            residentTokens: Self.conversationCacheResidentTokens(
+                pagedKVConfig, contextTokens: maxContextTokens, rows: servedSlotLimit),
             verifyBytes: Self.nativeMTPRoundByteCapacity(from: currentNativeMTPAdmissionCapability) ?? 0,
             pagedRows: continuousBatchScheduler != nil)
     }
