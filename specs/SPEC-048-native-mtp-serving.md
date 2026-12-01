@@ -1,12 +1,12 @@
 # SPEC-048 — Native Multi-Token Prediction Serving
 
-**Version:** 0.1.140
+**Version:** 0.1.141
 
 ```json
 {
   "spec_id": "SPEC-048",
   "title": "Native Multi-Token Prediction Serving",
-  "version": "0.1.140",
+  "version": "0.1.141",
   "path": "specs/SPEC-048-native-mtp-serving.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -727,12 +727,18 @@ The authorized dependency tuple is exact:
 
 | Repository | Fork tag | Revision | Upstream base |
 |---|---|---|---|
-| `https://github.com/Augustas11/mlx-swift-lm.git` | `3.33.0-macprovider.93` | `e9146798dc4e0e73639e193113187752fdc8e322` | `ml-explore/mlx-swift-lm` `3.33.0` (`ca661dc6885f8603e911746838b60d312439a368`) |
+| `https://github.com/Augustas11/mlx-swift-lm.git` | `3.33.0-macprovider.94` | `da8742ddc45fd870b916f31c86f74cf7330e4ba2` | `ml-explore/mlx-swift-lm` `3.33.0` (`ca661dc6885f8603e911746838b60d312439a368`) |
 | `https://github.com/Augustas11/mlx-swift` | `0.33.0-macprovider.28` | `52ae025cbfac595328bd7fad23c8bce560bbe57c` | `ml-explore/mlx-swift` `0.33.0` (`7ede4fd6d05f63305c1c0ebf4f8c1909a637c574`) |
 | `https://github.com/Augustas11/mlx` | `v0.32.4-macprovider.18` | `cde15ff75e719a47677d7953657ee319ba50deee` | `ml-explore/mlx` `v0.32.4` (`36969c094354086e15d2a327a9c50feb20b9cf11`) |
 | `https://github.com/Augustas11/mlx-c` | `v0.8.0-macprovider.5` | `33d88bf44b974d73f978ba3ebee046fd941d13bf` | `ml-explore/mlx-c` `v0.8.0` (`a26f2d584a14ec619ae8db9a09be03becd47598a`) |
 
-The mlx-swift-lm row `3.33.0-macprovider.93` is on `3.33.0-macprovider.92`
+The mlx-swift-lm row `3.33.0-macprovider.94` is on `3.33.0-macprovider.93`
+(`e9146798dc4e0e73639e193113187752fdc8e322`) (#2533), at
+`da8742ddc45fd870b916f31c86f74cf7330e4ba2`: Inkling 2: keep 1-token batched
+decode exact at 16 rows and fuse CB router. The Swift, core and C rows are
+unchanged.
+
+The prior mlx-swift-lm row `3.33.0-macprovider.93` is on `3.33.0-macprovider.92`
 (`1ed7853d27698b037d582aa2f00fc827ae4cca84`) (#2524), at
 `e9146798dc4e0e73639e193113187752fdc8e322`: GLM-5.3-Flash KDA prefill runs the
 conv, SiLU and q/k L2 norm, and the gated RMSNorm, as two fused bit-exact
@@ -3425,6 +3431,10 @@ requests.
 
 ## 9. Changelog and history
 
+- **0.1.141 (2026-12-01)** — R003 names mlx-swift-lm `3.33.0-macprovider.94`
+  (`da8742ddc45fd870b916f31c86f74cf7330e4ba2`) on `3.33.0-macprovider.93`
+  (#2533): Inkling 2: keep 1-token batched decode exact at 16 rows and fuse CB
+  router. Other model sources and the Swift, core and C rows are unchanged.
 - **0.1.140 (2026-12-01, Related: #2530)** — `inkling2_dspark_v1` serves native
   MTP on continuous-batching rows when CB is active (`max_native_active_rows` 1,
   `ConvolutionTailCache` stage/rewind via `MTPKVCacheStorage`, `keepsRingAnchor: true`,
