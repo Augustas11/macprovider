@@ -91,3 +91,32 @@ func TestPrivacyDirectoryDisabledAndUpstreamErrors(t *testing.T) {
 	resp = getPrivacyDirectory(h, key, nil)
 	assertPrivacyError(t, resp.Body.String(), http.StatusServiceUnavailable, privacyClassUnavailable, "none", "")
 }
+
+func TestPrivacyDirectoryLogPassthrough(t *testing.T) {
+	const logBody = `{"version":"privacy-directory-log-v1","tree_size":1,"root_hash":"abcd","entries":[],"inclusion_proof":[]}`
+	var gotQuery string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != privacyDirectoryLogRoute || r.Method != http.MethodGet {
+			t.Errorf("upstream %s %s", r.Method, r.URL.Path)
+		}
+		gotQuery = r.URL.RawQuery
+		io.WriteString(w, logBody)
+	}))
+	defer upstream.Close()
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		enablePrivacy(c)
+		c.Coordinator.BuyerURL = upstream.URL
+	})
+	key := createAccountAndKey(t, store, cfg, "privacy-directory-log")
+
+	req := httptest.NewRequest(http.MethodGet, privacyDirectoryLogRoute+"?from_size=1", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Body.String() != logBody || w.Header().Get("Cache-Control") == "" {
+		t.Fatalf("directory log = %d %v %s", w.Code, w.Header(), w.Body.String())
+	}
+	if gotQuery != "from_size=1" {
+		t.Fatalf("upstream query = %q, want from_size=1", gotQuery)
+	}
+}

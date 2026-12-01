@@ -117,7 +117,7 @@ func TestPrivacyClassValidation(t *testing.T) {
 		{name: "quarantine", want: "quarantine_seconds", mutate: func(cfg *Config) { cfg.PrivacyClass.QuarantineSeconds = 0 }},
 		{name: "empty backends", want: "allowed_se_key_backends", enabled: true, mutate: func(cfg *Config) { cfg.PrivacyClass.AllowedSEKeyBackends = nil }},
 		{name: "duplicate backends", want: "duplicate backend", mutate: func(cfg *Config) { cfg.PrivacyClass.AllowedSEKeyBackends = []string{"file", "file"} }},
-		{name: "se pin without identity pin", want: "requires relay_blind.identity_public_keys", mutate: func(cfg *Config) {
+		{name: "se pin removed", want: "provider_se_public_keys is removed", mutate: func(cfg *Config) {
 			cfg.PrivacyClass.ProviderSEPublicKeys = map[string]string{"provider-b": testPrivacySEPin(t)}
 		}},
 		{name: "directory key relative", want: "directory.signing_key_path", mutate: func(cfg *Config) { cfg.PrivacyClass.Directory.SigningKeyPath = "relative.key" }},
@@ -152,31 +152,32 @@ func TestPrivacyClassValidation(t *testing.T) {
 		})
 	}
 
-	t.Run("off curve", func(t *testing.T) {
-		raw := make([]byte, 64)
-		for i := range raw {
-			raw[i] = 0x02
-		}
-		encoded := base64.StdEncoding.EncodeToString(raw)
+	t.Run("provider_se_public_keys rejected", func(t *testing.T) {
 		cfg := privacyReadyConfig(t)
-		cfg.PrivacyClass.ProviderSEPublicKeys = map[string]string{"provider-a": encoded}
+		cfg.PrivacyClass.ProviderSEPublicKeys = map[string]string{"provider-a": testPrivacySEPin(t)}
 		err := cfg.Validate()
-		if err == nil || !strings.Contains(err.Error(), "P-256") || strings.Contains(err.Error(), encoded) {
+		if err == nil || !strings.Contains(err.Error(), "provider_se_public_keys is removed") {
 			t.Fatalf("Validate = %v", err)
 		}
 	})
-	t.Run("base64url pin", func(t *testing.T) {
-		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	t.Run("approved_cdhash_list validation", func(t *testing.T) {
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw := privacySEPoint(priv)
-		encoded := base64.RawURLEncoding.EncodeToString(raw)
 		cfg := privacyReadyConfig(t)
-		cfg.PrivacyClass.ProviderSEPublicKeys = map[string]string{"provider-a": encoded}
-		err = cfg.Validate()
-		if err == nil || !strings.Contains(err.Error(), "standard base64") || strings.Contains(err.Error(), encoded) {
-			t.Fatalf("Validate = %v", err)
+		cfg.PrivacyClass.Enabled = true
+		cfg.PrivacyClass.ApprovedCodeIdentities = nil
+		cfg.PrivacyClass.ApprovedCDHashList = PrivacyApprovedCDHashListConfig{
+			ManifestPath: "/opt/macprovider/approved-cdhashes.json",
+			PublicKey:    base64.RawURLEncoding.EncodeToString(pub),
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("valid approved_cdhash_list rejected: %v", err)
+		}
+		cfg.PrivacyClass.ApprovedCDHashList.PublicKey = "not-a-key"
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "approved_cdhash_list.public_key") {
+			t.Fatalf("bad public_key = %v", err)
 		}
 	})
 }
@@ -191,7 +192,6 @@ func privacyReadyConfig(t *testing.T) Config {
 		t.Fatal(err)
 	}
 	cfg.RelayBlind.IdentityPublicKeys = map[string]string{"provider-a": base64.RawURLEncoding.EncodeToString(public)}
-	cfg.PrivacyClass.ProviderSEPublicKeys = map[string]string{"provider-a": testPrivacySEPin(t)}
 	cfg.PrivacyClass.ApprovedCodeIdentities = []ApprovedCodeIdentity{testApprovedIdentity()}
 	cfg.PrivacyClass.Directory.SigningKeyPath = "/etc/macprovider/privacy-directory.key"
 	return cfg

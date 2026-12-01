@@ -170,8 +170,7 @@ func newPrivacyHarness(t *testing.T, cfg privacyHarnessConfig) *privacyHarness {
 			h.privacyPrivate, h.privacyKey = privacyTestKeyFor(t, identityPrivate, now, cfg.model)
 		}
 		privacyCfg := config.PrivacyClassConfig{
-			Enabled:              true,
-			ProviderSEPublicKeys: map[string]string{"provider-a": base64.StdEncoding.EncodeToString(seRaw)},
+			Enabled: true,
 			ApprovedCodeIdentities: []config.ApprovedCodeIdentity{{
 				TeamID: privacyTestTeamID, SigningIdentifier: privacyTestSigning, CDHash: privacyTestCDHash,
 				BinaryVersion: privacyTestBinary,
@@ -182,7 +181,21 @@ func newPrivacyHarness(t *testing.T, cfg privacyHarnessConfig) *privacyHarness {
 			PostureResponseTimeoutSeconds:   10,
 			QuarantineSeconds:               86400,
 		}
-		h.authority, err = relayblind.NewPrivacyAuthority(store, privacyCfg, map[string]string{"provider-a": base64.RawURLEncoding.EncodeToString(identityPublic)}, 8, 5*time.Minute)
+		if err := store.EnrollPrivacyIdentity(context.Background(), relayblind.PrivacyEnrollment{
+			ProviderID:          "provider-a",
+			IdentityPublicKey:   base64.RawURLEncoding.EncodeToString(identityPublic),
+			IdentityFingerprint: relayblind.PublicKeyFingerprint(identityPublic),
+			SEPublicKey:         base64.StdEncoding.EncodeToString(seRaw),
+			SEFingerprint:       relayblind.PublicKeyFingerprint(seRaw),
+			TeamID:              privacyTestTeamID,
+			SigningIdentifier:   privacyTestSigning,
+			CodeCDHash:          privacyTestCDHash,
+			BinaryVersion:       privacyTestBinary,
+			EnrolledAtUnix:      now.Unix(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.authority, err = relayblind.NewPrivacyAuthority(store, privacyCfg, nil, 8, 5*time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}

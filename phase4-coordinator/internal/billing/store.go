@@ -115,6 +115,11 @@ type Store struct {
 	// requestLogRetention is storage.request_log_retention_days
 	// (SetRequestLogRetention); zero means unknown.
 	requestLogRetention atomic.Int64
+	// contentHashKeys caches immutable per-account raw DB key bytes from
+	// account_content_hash_keys so hot-path prompt/output hashing avoids
+	// taking a SQLite write lock on every request.
+	contentHashKeysMu sync.RWMutex
+	contentHashKeys   map[string][]byte
 }
 
 // SetRequestLogRetention records the request_log window, which bounds how far
@@ -470,6 +475,12 @@ BEGIN
     SELECT RAISE(ABORT, 'settlement compute integrity capture is immutable');
 END;
 
+CREATE TABLE IF NOT EXISTS account_content_hash_keys (
+    account_scope TEXT PRIMARY KEY,
+    key_bytes BLOB NOT NULL CHECK(length(key_bytes) = 32),
+    created_at_utc TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS settlement_attempt_outputs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_scope TEXT NOT NULL,
@@ -482,6 +493,7 @@ CREATE TABLE IF NOT EXISTS settlement_attempt_outputs (
     output_prefix_start_byte INTEGER NOT NULL CHECK(output_prefix_start_byte >= 0),
     output_prefix_end_byte INTEGER NOT NULL CHECK(output_prefix_end_byte >= output_prefix_start_byte),
     output_hash TEXT CHECK(output_hash IS NULL OR (length(output_hash) = 64 AND output_hash NOT GLOB '*[^0-9a-f]*')),
+    output_hash_keyed INTEGER NOT NULL DEFAULT 0 CHECK(output_hash_keyed IN (0,1)),
     settlement_output_canonical_json TEXT,
     usage_hash TEXT NOT NULL CHECK(length(usage_hash) = 64 AND usage_hash NOT GLOB '*[^0-9a-f]*'),
     usage_canonical_json TEXT NOT NULL,
@@ -504,6 +516,7 @@ CREATE TABLE IF NOT EXISTS settlement_attempt_output_journal (
     output_prefix_start_byte INTEGER NOT NULL CHECK(output_prefix_start_byte >= 0),
     output_prefix_end_byte INTEGER NOT NULL CHECK(output_prefix_end_byte >= output_prefix_start_byte),
     output_hash TEXT CHECK(output_hash IS NULL OR (length(output_hash) = 64 AND output_hash NOT GLOB '*[^0-9a-f]*')),
+    output_hash_keyed INTEGER NOT NULL DEFAULT 0 CHECK(output_hash_keyed IN (0,1)),
     usage_hash TEXT NOT NULL CHECK(length(usage_hash) = 64 AND usage_hash NOT GLOB '*[^0-9a-f]*'),
     usage_canonical_json TEXT NOT NULL,
     usage_source TEXT NOT NULL CHECK(usage_source IN ('coordinator_observed','byte_estimated','pool_operator_attested')),
@@ -535,7 +548,7 @@ CREATE TRIGGER IF NOT EXISTS trg_saoj_immutable
 BEFORE UPDATE OF account_scope, request_id, attempt_n, provider_id,
                  terminal_state, terminal_state_ts_unix_ms,
                  output_available, output_prefix_start_byte,
-                 output_prefix_end_byte, output_hash,
+                 output_prefix_end_byte, output_hash, output_hash_keyed,
                  usage_hash, usage_canonical_json, usage_source,
                  overlapping_or_duplicate, payload_hash, created_at_utc
 ON settlement_attempt_output_journal
@@ -739,6 +752,9 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 	if err := s.ensureCeilingRestatementTablesAndMarker(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureSettlementAttemptOutputKeyedColumns(ctx); err != nil {
+		return err
+	}
 	// After every table rebuild: it (re)creates its delete triggers on the
 	// snapshot and verdict tables.
 	if err := EnsurePoolProvenRollup(ctx, s.db); err != nil {
@@ -826,6 +842,28 @@ func (s *Store) ensureSettlementRouteSnapshotComputeIntegrityColumns(ctx context
 			continue
 		}
 		if _, err := s.db.ExecContext(ctx, col.sql); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) ensureSettlementAttemptOutputKeyedColumns(ctx context.Context) error {
+	for _, item := range []struct {
+		table string
+		sql   string
+	}{
+		{"settlement_attempt_outputs", `ALTER TABLE settlement_attempt_outputs ADD COLUMN output_hash_keyed INTEGER NOT NULL DEFAULT 0 CHECK(output_hash_keyed IN (0,1))`},
+		{"settlement_attempt_output_journal", `ALTER TABLE settlement_attempt_output_journal ADD COLUMN output_hash_keyed INTEGER NOT NULL DEFAULT 0 CHECK(output_hash_keyed IN (0,1))`},
+	} {
+		exists, err := s.columnExists(ctx, item.table, "output_hash_keyed")
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, item.sql); err != nil {
 			return err
 		}
 	}

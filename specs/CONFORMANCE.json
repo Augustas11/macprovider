@@ -12530,7 +12530,7 @@
       "tests": [
         "relayblind/privacy_test.go:TestPrivacyKeyAttestationBindsDigest",
         "phase3-binary/Tests/macprovider-cliTests/PrivacyClassCryptoTests.swift:testKeyAttestationMatchesGo",
-        "phase4-coordinator/internal/relayblind/privacy_enrollment_test.go:TestOperatorPinsOverrideEnrollment",
+        "phase4-coordinator/internal/relayblind/privacy_enrollment_test.go:TestOperatorPinsDoNotOverrideEnrollment",
         "phase4-coordinator/internal/config/privacy_class_test.go:TestPrivacyClassAutomaticEnrollmentConfig"
       ],
       "journeys": [

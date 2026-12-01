@@ -810,7 +810,7 @@ func validTeamID(value string) bool {
 }
 
 func (r ReservationResponse) privacyExtensionPresent() bool {
-	return r.PrivacyClass != "" || r.PrivacyAssurance != "" || r.PrivacyKeyAttestation != nil || r.PrivacyKeyAttestationSignature != "" || r.PrivacyPostureVerifiedAtUnix != 0
+	return r.PrivacyClass != "" || r.PrivacyAssurance != "" || r.PrivacyKeyAttestation != nil || r.PrivacyKeyAttestationSignature != "" || r.PrivacyPostureVerifiedAtUnix != 0 || r.PrivacyAppAttestBundle != nil
 }
 
 // PrivacyAssuranceKnown reports one of the two SPEC-049 assurance labels.
@@ -831,6 +831,11 @@ func (r ReservationResponse) validatePrivacyExtension() error {
 	}
 	if attestation.KeyRecordDigest != r.KeyRecordDigest || attestation.KeyRecordDigest != r.KeyRecord.KeyRecordDigest || attestation.NotBeforeUnix != r.KeyRecord.NotBeforeUnix || attestation.ExpiresAtUnix != r.KeyRecord.ExpiresAtUnix {
 		return ErrInvalidReservation
+	}
+	if r.PrivacyAppAttestBundle != nil {
+		if err := r.PrivacyAppAttestBundle.Validate(); err != nil {
+			return ErrInvalidReservation
+		}
 	}
 	return nil
 }

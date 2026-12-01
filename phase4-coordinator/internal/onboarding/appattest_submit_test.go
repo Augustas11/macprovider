@@ -188,8 +188,26 @@ func TestAppAttestSubmitRecordsTokenBoundProvider(t *testing.T) {
 
 	ch = h.challenge("tok-a")
 	att = h.attest(ch.ClientData, appattesttest.AttestOptions{})
+	var sinkCalled bool
+	var sinkProviderID, sinkKeyID string
+	var sinkAttObj, sinkClientHash []byte
+	var sinkEnrolledAt time.Time
+	h.handler.AppAttestAttestationSink = func(_ context.Context, pid, kid string, attObj, clientHash []byte, enrolledAt time.Time) error {
+		sinkCalled = true
+		sinkProviderID = pid
+		sinkKeyID = kid
+		sinkAttObj = append([]byte(nil), attObj...)
+		sinkClientHash = append([]byte(nil), clientHash...)
+		sinkEnrolledAt = enrolledAt
+		return nil
+	}
 	keyIDB64 := base64.StdEncoding.EncodeToString(att.KeyID)
 	wantStatus(t, h.post("/v1/providers/app-attest", "tok-a", submitBody(ch.Challenge, att)), http.StatusOK, `"key_id":"`+keyIDB64+`"`)
+	wantClientHash := sha256.Sum256([]byte(ch.ClientData))
+	if !sinkCalled || sinkProviderID != "mp-aaaa" || sinkKeyID != base64.RawURLEncoding.EncodeToString(att.KeyID) ||
+		!bytes.Equal(sinkAttObj, att.Object) || !bytes.Equal(sinkClientHash, wantClientHash[:]) || !sinkEnrolledAt.Equal(h.now) {
+		t.Fatalf("AppAttestAttestationSink mismatch: called=%v pid=%q kid=%q enrolledAt=%v", sinkCalled, sinkProviderID, sinkKeyID, sinkEnrolledAt)
+	}
 	if got := h.recorder.byProvider["mp-aaaa"]; !bytes.Equal(got, att.KeyID) || len(h.recorder.byProvider) != 1 {
 		t.Fatalf("recorded %v", h.recorder.byProvider)
 	}

@@ -94,6 +94,9 @@ func (s *Server) relayBlindUpstream(r *http.Request, method, path, account, sess
 	if err != nil {
 		return nil, err
 	}
+	if path == privacyDirectoryLogRoute && r.URL != nil && r.URL.RawQuery != "" {
+		req.URL.RawQuery = r.URL.RawQuery
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
 	req.Header.Set("X-MacProvider-Account", account)

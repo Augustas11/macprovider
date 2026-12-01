@@ -130,11 +130,15 @@ func (b *billingRecorder) recordRouteSnapshot(providerBody []byte, provider pool
 	if provider.ArtifactIdentity != nil && !byomBinding.ArtifactDerived() {
 		return nil, fmt.Errorf("artifact identity requires admission and feed evidence")
 	}
-	promptHash, err := coordinatorPromptHash(providerBody)
+	rawPromptHash, err := coordinatorPromptHash(providerBody)
 	if err != nil {
 		return nil, err
 	}
 	snapshot := b.routeSnapshotFor(provider, prereq, routeMode, attemptN, settlementCfg.PendingDeadlineSeconds)
+	promptHash, err := store.KeyPromptHash(ctx, snapshot.AccountScope, rawPromptHash)
+	if err != nil {
+		return nil, wrapRouteSnapshotGuardPressure(err)
+	}
 	snapshot.PaidEntrypoint = billing.PaidEntrypointCoordinatorBuyerChat
 	snapshot.PromptHashBasis = promptHashBasisCoordinatorV1
 	snapshot.PromptHash = promptHash

@@ -131,10 +131,21 @@ func TestRouteSnapshotsPersistBeforeDispatchAndRetryAttempts(t *testing.T) {
 			t.Fatalf("digest/prompt hash lengths invalid: %#v", row)
 		}
 	}
-	wantPromptHash := expectedRouteSnapshotPromptHash(t, "model-a")
-	aliasPromptHash := expectedRouteSnapshotPromptHash(t, "mlx-fast")
+	rawPromptHash := expectedRouteSnapshotPromptHash(t, "model-a")
+	wantPromptHash, err := billingStore.KeyPromptHash(context.Background(), billing.AccountScopeForSettlement("acct_gateway"), rawPromptHash)
+	if err != nil {
+		t.Fatalf("key want prompt hash: %v", err)
+	}
+	rawAliasPromptHash := expectedRouteSnapshotPromptHash(t, "mlx-fast")
+	aliasPromptHash, err := billingStore.KeyPromptHash(context.Background(), billing.AccountScopeForSettlement("acct_gateway"), rawAliasPromptHash)
+	if err != nil {
+		t.Fatalf("key alias prompt hash: %v", err)
+	}
+	if rows[0].PromptHash == rawPromptHash || rows[1].PromptHash == rawPromptHash {
+		t.Fatalf("prompt_hash persisted unsalted SHA-256 %s", rawPromptHash)
+	}
 	if rows[0].PromptHash != wantPromptHash || rows[1].PromptHash != wantPromptHash {
-		t.Fatalf("prompt_hashes=(%s,%s), want provider body hash %s", rows[0].PromptHash, rows[1].PromptHash, wantPromptHash)
+		t.Fatalf("prompt_hashes=(%s,%s), want keyed provider body hash %s", rows[0].PromptHash, rows[1].PromptHash, wantPromptHash)
 	}
 	if rows[0].PromptHash == aliasPromptHash || rows[1].PromptHash == aliasPromptHash {
 		t.Fatalf("prompt_hash used buyer alias hash %s", aliasPromptHash)

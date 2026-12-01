@@ -41,6 +41,7 @@ enum PrivacyEntitlement {
 
 enum PrivacyHardeningCode {
     static let coreDumps = "core_dumps"
+    static let crashReports = "crash_reports"
     static let ptDenyAttach = "pt_deny_attach"
     static let pTraced = "p_traced"
     static let pTracedUnreadable = "p_traced_unreadable"
@@ -135,6 +136,9 @@ struct PrivacyPostureObservation: Equatable, Sendable {
     /// then carries `code_signature_pending` and no code identity, so it can
     /// never be attested; the responder skips it without latching.
     var codeIdentityPending: Bool = false
+    /// SPEC-049 (Related: #2552): task crash-exception ports were cleared so
+    /// ReportCrash does not persist crash reports with stack/register residue.
+    var crashReportsSuppressed: Bool = true
 }
 
 protocol PrivacyPostureProbe: Sendable {
@@ -161,8 +165,10 @@ struct PrivacyPostureSyscalls: Sendable {
     /// for the mask the probe passes (`CSR_ALLOW_UNRESTRICTED_FS`).
     var csrCheck: @Sendable (UInt32) -> Int32?
     var environment: @Sendable () -> [String: String]
+    var suppressCrashReports: @Sendable () -> Bool = { true }
 
-    /// Production hooks. `denyAttach` calls `ptrace(PT_DENY_ATTACH)`.
+    /// Production hooks. `denyAttach` calls `ptrace(PT_DENY_ATTACH)` and
+    /// `suppressCrashReports` clears Mach crash exception ports.
     /// Tests pass their own hooks and must not use this value.
     static let live = PrivacyPostureSyscalls(
         disableCoreDumps: PrivacyPostureLiveSyscalls.disableCoreDumps,
@@ -171,7 +177,8 @@ struct PrivacyPostureSyscalls: Sendable {
         codeSignStatus: PrivacyPostureLiveSyscalls.codeSignStatus,
         readCodeIdentity: { PrivacyCodeIdentityReader.live.identity() },
         csrCheck: PrivacyPostureLiveSyscalls.csrCheck,
-        environment: { ProcessInfo.processInfo.environment }
+        environment: { ProcessInfo.processInfo.environment },
+        suppressCrashReports: PrivacyPostureLiveSyscalls.suppressCrashReports
     )
 }
 
@@ -192,6 +199,7 @@ struct SystemPrivacyPostureProbe: PrivacyPostureProbe {
         // SPEC-049-R007 order. Later steps still run after an earlier failure
         // so the fatal line names every broken check.
         let coreDumpsDisabled = syscalls.disableCoreDumps()
+        let crashReportsSuppressed = syscalls.suppressCrashReports()
         let ptDenyAttachApplied = syscalls.denyAttach()
         let tracedRead = syscalls.processIsTraced()
         let status = syscalls.codeSignStatus()
@@ -202,6 +210,7 @@ struct SystemPrivacyPostureProbe: PrivacyPostureProbe {
 
         var reasons: [String] = []
         if !coreDumpsDisabled { reasons.append(PrivacyHardeningCode.coreDumps) }
+        if !crashReportsSuppressed { reasons.append(PrivacyHardeningCode.crashReports) }
         if !ptDenyAttachApplied { reasons.append(PrivacyHardeningCode.ptDenyAttach) }
 
         let pTraced: Bool
@@ -265,7 +274,8 @@ struct SystemPrivacyPostureProbe: PrivacyPostureProbe {
             signingIdentifier: identity.signingIdentifier,
             binaryVersion: CoordinatorClient.binaryVersion,
             failureReasons: reasons,
-            codeIdentityPending: identityRead == nil
+            codeIdentityPending: identityRead == nil,
+            crashReportsSuppressed: crashReportsSuppressed
         )
     }
 
@@ -422,6 +432,7 @@ enum PrivacyRuntimeHardening {
             reasons.append(code)
         }
         if !observation.coreDumpsDisabled { add(PrivacyHardeningCode.coreDumps) }
+        if !observation.crashReportsSuppressed { add(PrivacyHardeningCode.crashReports) }
         if !observation.ptDenyAttachApplied { add(PrivacyHardeningCode.ptDenyAttach) }
         if observation.pTraced { add(PrivacyHardeningCode.pTraced) }
         if !observation.hardenedRuntime { add(PrivacyHardeningCode.missingCSRuntime) }
@@ -646,6 +657,28 @@ enum PrivacyPostureLiveSyscalls {
         return readback.rlim_cur == 0 && readback.rlim_max == 0
     }
 
+    /// Opts the process out of macOS ReportCrash crash-report generation by
+    /// clearing the task's `EXC_MASK_CRASH` (and best-effort
+    /// `EXC_MASK_CORPSE_NOTIFY`) Mach exception ports. Only the serve process
+    /// calls this via `PrivacyPostureSyscalls.live`.
+    static func suppressCrashReports() -> Bool {
+        let crashResult = task_set_exception_ports(
+            mach_task_self_,
+            exception_mask_t(EXC_MASK_CRASH),
+            mach_port_t(MACH_PORT_NULL),
+            exception_behavior_t(EXCEPTION_DEFAULT),
+            thread_state_flavor_t(THREAD_STATE_NONE)
+        )
+        _ = task_set_exception_ports(
+            mach_task_self_,
+            exception_mask_t(EXC_MASK_CORPSE_NOTIFY),
+            mach_port_t(MACH_PORT_NULL),
+            exception_behavior_t(EXCEPTION_DEFAULT),
+            thread_state_flavor_t(THREAD_STATE_NONE)
+        )
+        return crashResult == KERN_SUCCESS
+    }
+
     /// `ptrace(PT_DENY_ATTACH, 0, 0, 0)`. Only the serve process calls this.
     static func ptraceDenyAttach() -> Bool {
         guard let fn = PrivacyDynamicSymbols.ptrace() else { return false }
@@ -685,5 +718,161 @@ enum PrivacyPostureLiveSyscalls {
     static func csrCheck(mask: UInt32) -> Int32? {
         guard let fn = PrivacyDynamicSymbols.csrCheck() else { return nil }
         return fn(mask)
+    }
+}
+
+/// Injectable `mlock` / `munlock` hooks for `PrivacyLockedBuffer`. Uses raw
+/// address `UInt` values so the closures stay strictly `Sendable` across Swift
+/// concurrency modes.
+struct PrivacyMemoryLockHooks: Sendable {
+    var lock: @Sendable (UInt, Int) -> Int32
+    var unlock: @Sendable (UInt, Int) -> Int32
+
+    static let live = PrivacyMemoryLockHooks(
+        lock: { address, length in
+            guard let pointer = UnsafeRawPointer(bitPattern: address) else { return -1 }
+            return Darwin.mlock(pointer, length)
+        },
+        unlock: { address, length in
+            guard let pointer = UnsafeRawPointer(bitPattern: address) else { return -1 }
+            return Darwin.munlock(pointer, length)
+        }
+    )
+}
+
+/// Best-effort `mlock`-backed raw byte buffer that unconditionally zeroes its
+/// storage with `memset_s` before releasing or unlocking memory.
+///
+/// Used on the SPEC-049 privacy path to keep decrypted request/response bytes
+/// and derived key material out of swap when `RLIMIT_MEMLOCK` permits, while
+/// degrading gracefully (never crashing, still zeroing with `memset_s`) when
+/// `mlock` is unavailable or denied (for example, low `RLIMIT_MEMLOCK` in tests
+/// or CI).
+final class PrivacyLockedBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let hooks: PrivacyMemoryLockHooks
+    private var storage: UnsafeMutableRawPointer?
+    private var byteCount: Int
+    private var locked: Bool
+
+    var isMemoryLocked: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return locked
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return byteCount
+    }
+
+    /// Allocates a locked (best-effort) buffer and copies `source` into it.
+    /// Zeroes `source` in place with `memset_s` before returning.
+    init(consuming source: inout Data, hooks: PrivacyMemoryLockHooks = .live) {
+        self.hooks = hooks
+        let length = source.count
+        if length == 0 {
+            self.storage = nil
+            self.byteCount = 0
+            self.locked = false
+            return
+        }
+        let pointer = UnsafeMutableRawPointer.allocate(
+            byteCount: length,
+            alignment: MemoryLayout<UInt8>.alignment
+        )
+        source.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                pointer.copyMemory(from: base, byteCount: length)
+            }
+        }
+        Self.secureZero(&source)
+        let mlockResult = hooks.lock(UInt(bitPattern: pointer), length)
+        self.storage = pointer
+        self.byteCount = length
+        self.locked = mlockResult == 0
+    }
+
+    /// Allocates a locked (best-effort) buffer copying `source` without mutating it.
+    init(copying source: Data, hooks: PrivacyMemoryLockHooks = .live) {
+        self.hooks = hooks
+        let length = source.count
+        if length == 0 {
+            self.storage = nil
+            self.byteCount = 0
+            self.locked = false
+            return
+        }
+        let pointer = UnsafeMutableRawPointer.allocate(
+            byteCount: length,
+            alignment: MemoryLayout<UInt8>.alignment
+        )
+        source.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                pointer.copyMemory(from: base, byteCount: length)
+            }
+        }
+        let mlockResult = hooks.lock(UInt(bitPattern: pointer), length)
+        self.storage = pointer
+        self.byteCount = length
+        self.locked = mlockResult == 0
+    }
+
+    deinit {
+        zeroAndReleaseUnlocked()
+    }
+
+    /// Borrows the locked bytes as a non-owning `Data` for the duration of `body`.
+    /// Callers must not let the borrowed `Data` escape `body`.
+    func withBorrowedData<R>(_ body: (Data) throws -> R) rethrows -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let pointer = storage, byteCount > 0 else {
+            return try body(Data())
+        }
+        let view = Data(bytesNoCopy: pointer, count: byteCount, deallocator: .none)
+        return try body(view)
+    }
+
+    /// Borrows the raw byte buffer for the duration of `body`.
+    func withUnsafeBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        let buffer = UnsafeRawBufferPointer(start: storage, count: byteCount)
+        return try body(buffer)
+    }
+
+    /// Unconditionally zeroes the buffer with `memset_s`, unlocks it if locked,
+    /// and deallocates its storage. Safe to call more than once.
+    func zeroAndRelease() {
+        lock.lock()
+        defer { lock.unlock() }
+        zeroAndReleaseUnlocked()
+    }
+
+    private func zeroAndReleaseUnlocked() {
+        guard let pointer = storage else { return }
+        if byteCount > 0 {
+            _ = Darwin.memset_s(pointer, byteCount, 0, byteCount)
+            if locked {
+                _ = hooks.unlock(UInt(bitPattern: pointer), byteCount)
+            }
+        }
+        pointer.deallocate()
+        storage = nil
+        byteCount = 0
+        locked = false
+    }
+
+    /// Overwrites a `Data` buffer's bytes in place using `memset_s`, preserving
+    /// its length so callers can verify zeroization. Safe on empty `Data`.
+    static func secureZero(_ data: inout Data) {
+        let length = data.count
+        guard length > 0 else { return }
+        data.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress, raw.count > 0 else { return }
+            _ = Darwin.memset_s(base, raw.count, 0, raw.count)
+        }
     }
 }

@@ -344,7 +344,6 @@ func TestCodeBoundCounterIsDurableAndStrictlyIncreasing(t *testing.T) {
 	// A restarted coordinator reads the same store.
 	restarted, err := NewPrivacyAuthority(f.store, config.PrivacyClassConfig{
 		Enabled:                         true,
-		ProviderSEPublicKeys:            map[string]string{f.providerID: base64.StdEncoding.EncodeToString(f.seRaw)},
 		ApprovedCodeIdentities:          []config.ApprovedCodeIdentity{approvedIdentity(fixtureCDHash)},
 		AllowedSEKeyBackends:            []string{PrivacySEBackendFile, PrivacySEBackendKeychain},
 		PostureChallengeIntervalSeconds: 60,

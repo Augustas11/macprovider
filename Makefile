@@ -163,6 +163,7 @@ test-dist-release:
 	bash test/e2e-1690/tools/no-credential-argv.test.sh
 	bash scripts/test-coordinator-advertised-version-test.sh
 	bash scripts/test-cli-se-entitlements.sh
+	bash scripts/test-hardened-runtime.sh
 	bash scripts/test-malibu-independent-release.sh
 	bash scripts/test-release-tag-target.sh
 	bash scripts/test-pearl-runtime-release.sh

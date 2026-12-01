@@ -21,9 +21,8 @@ const (
 	PrivacyEnrollmentVersion           = "privacy-enrollment-v1"
 	IdentityDirectoryVersion           = "privacy-identity-directory-v1"
 	IdentityDirectoryEnvelopeVersion   = "privacy-identity-directory-envelope-v1"
-	IdentityDirectoryDomain            = "macprovider/spec049/identity-directory/v1"
-	IdentityDirectorySourceEnrolled    = "enrolled"
-	IdentityDirectorySourceOperatorPin = "operator_pin"
+	IdentityDirectoryDomain         = "macprovider/spec049/identity-directory/v1"
+	IdentityDirectorySourceEnrolled = "enrolled"
 
 	MaxIdentityDirectoryBytes      = 1 << 20
 	MaxIdentityDirectoryEntries    = 4096
@@ -124,7 +123,7 @@ func (e IdentityDirectoryEntry) validate() error {
 	if _, err := decodeBase64URLFixed(e.SEPublicKeyFingerprint, sha256.Size); err != nil {
 		return fmt.Errorf("%w: entry secure enclave fingerprint", ErrInvalidDirectory)
 	}
-	if e.Source != IdentityDirectorySourceEnrolled && e.Source != IdentityDirectorySourceOperatorPin {
+	if e.Source != IdentityDirectorySourceEnrolled {
 		return fmt.Errorf("%w: entry source", ErrInvalidDirectory)
 	}
 	if e.EnrolledAtUnix < 0 {

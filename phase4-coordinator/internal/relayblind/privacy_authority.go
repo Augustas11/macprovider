@@ -38,8 +38,6 @@ var (
 // responses. Eligibility is in memory and dies on restart or DropSession.
 type PrivacyAuthority struct {
 	store           *Store
-	sePins          map[string][]byte
-	identity        map[string]ed25519.PublicKey
 	identities      []config.ApprovedCodeIdentity
 	denied          map[string]struct{}
 	backends        map[string]struct{}
@@ -57,6 +55,10 @@ type PrivacyAuthority struct {
 	releaseDir string
 	releaseKey *ecdsa.PublicKey
 	directory  *IdentityDirectoryService
+
+	// SPEC-049-R028 v0.9.0 offline-signed approved cdhash list. When set,
+	// every approved code_cdhash must appear in this list.
+	approvedList atomic.Pointer[ApprovedCDHashList]
 
 	metrics atomic.Pointer[privacyMetricsRef]
 	// codeBound is the SPEC-049-R033 verifier; nil means every posture is
@@ -162,6 +164,7 @@ type privacySession struct {
 	binary       string
 	digests      map[string]struct{}
 	assurance    string // SPEC-049-R033 label of the verified posture
+	bundle       *PrivacyAppAttestBundle
 	seq          uint64
 	hasSeq       bool
 	nonce        string
@@ -210,29 +213,10 @@ func NewPrivacyAuthority(store *Store, cfg config.PrivacyClassConfig, identityPi
 	if replayRetention <= 0 {
 		replayRetention = 5 * time.Minute
 	}
-	sePins := make(map[string][]byte, len(cfg.ProviderSEPublicKeys))
-	for rawID, encoded := range cfg.ProviderSEPublicKeys {
-		providerID := strings.TrimSpace(rawID)
-		decoded, err := base64.StdEncoding.Strict().DecodeString(encoded)
-		if providerID == "" || err != nil || len(decoded) != 64 || base64.StdEncoding.EncodeToString(decoded) != encoded {
-			return nil, fmt.Errorf("relayblind: invalid privacy SE pin for provider %q", rawID)
-		}
-		x := new(big.Int).SetBytes(decoded[:32])
-		y := new(big.Int).SetBytes(decoded[32:])
-		if !elliptic.P256().IsOnCurve(x, y) {
-			return nil, fmt.Errorf("relayblind: invalid privacy SE pin for provider %q", rawID)
-		}
-		sePins[providerID] = append([]byte(nil), decoded...)
+	if len(cfg.ProviderSEPublicKeys) > 0 {
+		return nil, errors.New("relayblind: privacy_class.provider_se_public_keys is removed (SPEC-049-R004)")
 	}
-	identity := make(map[string]ed25519.PublicKey, len(identityPins))
-	for rawID, encoded := range identityPins {
-		providerID := strings.TrimSpace(rawID)
-		decoded, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
-		if providerID == "" || err != nil || len(decoded) != ed25519.PublicKeySize || base64.RawURLEncoding.EncodeToString(decoded) != encoded {
-			return nil, fmt.Errorf("relayblind: invalid identity pin for provider %q", rawID)
-		}
-		identity[providerID] = append(ed25519.PublicKey(nil), decoded...)
-	}
+	_ = identityPins
 	denied := make(map[string]struct{}, len(cfg.DeniedCodeCDHashes))
 	for _, cdhash := range cfg.DeniedCodeCDHashes {
 		denied[cdhash] = struct{}{}
@@ -259,8 +243,6 @@ func NewPrivacyAuthority(store *Store, cfg config.PrivacyClassConfig, identityPi
 	}
 	authority := &PrivacyAuthority{
 		store:             store,
-		sePins:            sePins,
-		identity:          identity,
 		identities:        append([]config.ApprovedCodeIdentity(nil), cfg.ApprovedCodeIdentities...),
 		denied:            denied,
 		backends:          backends,
@@ -274,6 +256,17 @@ func NewPrivacyAuthority(store *Store, cfg config.PrivacyClassConfig, identityPi
 		epochs:            make(map[string]uint64),
 		closedGen:         make(map[privacySessionID]uint64),
 		pendingQuarantine: make(map[string]pendingQuarantine),
+	}
+	if cfg.ApprovedCDHashList.Configured() {
+		pub, err := ParseApprovedCDHashPublicKey(strings.TrimSpace(cfg.ApprovedCDHashList.PublicKey))
+		if err != nil {
+			return nil, fmt.Errorf("relayblind: approved cdhash list public key: %w", err)
+		}
+		list, err := LoadApprovedCDHashList(strings.TrimSpace(cfg.ApprovedCDHashList.ManifestPath), pub)
+		if err != nil {
+			return nil, fmt.Errorf("relayblind: approved cdhash list: %w", err)
+		}
+		authority.UseApprovedCDHashList(list)
 	}
 	// SPEC-049-R027: a configured release signing key that cannot be read
 	// or parsed is a startup failure, never a silent empty approval set.
@@ -307,6 +300,39 @@ func NewPrivacyAuthority(store *Store, cfg config.PrivacyClassConfig, identityPi
 		}
 	}
 	return authority, nil
+}
+
+// UseApprovedCDHashList installs the verified offline-signed approved cdhash
+// list (SPEC-049-R028 v0.9.0).
+func (a *PrivacyAuthority) UseApprovedCDHashList(list ApprovedCDHashList) {
+	if a == nil {
+		return
+	}
+	copyList := list
+	copyList.Entries = append([]ApprovedCDHashEntry(nil), list.Entries...)
+	a.approvedList.Store(&copyList)
+}
+
+// AppAttestBundleFor returns a copy of the verified buyer-verifiable Apple App
+// Attest trust bundle for the session's current code-bound posture if present
+// and covering keyDigest.
+func (a *PrivacyAuthority) AppAttestBundleFor(providerID, session, keyDigest string) *PrivacyAppAttestBundle {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	entry := a.sessions[privacySessionID{providerID: providerID, session: session}]
+	if entry == nil || !entry.verified || entry.assurance != PrivacyAssuranceCodeBound || entry.bundle == nil {
+		return nil
+	}
+	if keyDigest != "" {
+		if _, ok := entry.digests[keyDigest]; !ok {
+			return nil
+		}
+	}
+	b := *entry.bundle
+	return &b
 }
 
 // UseIdentityDirectoryKey installs the SPEC-049-R028 directory signer.
@@ -508,21 +534,11 @@ func (k resolvedPrivacyKeys) needsEnrollment() bool {
 	return !k.enrolled && !(k.identityPinned && k.sePinned)
 }
 
-// resolveKeys applies SPEC-049-R004 precedence per key: configuration pin,
-// then active enrollment, then the session's enrollment claim. changed
-// reports a claim that differs from the active enrollment on a key that
-// configuration does not pin (SPEC-049-R026).
+// resolveKeys applies SPEC-049-R004 v0.9.0: active durable enrollment only,
+// or before enrollment the live session's privacy-enrollment-v1 claim.
+// Configuration pins never override enrolled privacy records.
 func (a *PrivacyAuthority) resolveKeys(ctx context.Context, providerID string, claim *PrivacyEnrollmentClaim) (resolvedPrivacyKeys, bool, error) {
 	var keys resolvedPrivacyKeys
-	if pinned, ok := a.identity[providerID]; ok {
-		keys.identity, keys.identityPinned = pinned, true
-	}
-	if pinned, ok := a.sePins[providerID]; ok {
-		keys.se, keys.sePinned = pinned, true
-	}
-	if keys.identityPinned && keys.sePinned {
-		return keys, false, nil
-	}
 	enrollment, enrolled, err := a.store.ActivePrivacyEnrollment(ctx, providerID)
 	if err != nil {
 		return resolvedPrivacyKeys{}, false, err
@@ -531,8 +547,8 @@ func (a *PrivacyAuthority) resolveKeys(ctx context.Context, providerID string, c
 		keys.enrolled = true
 		changed := false
 		if claim != nil {
-			identityChanged := !keys.identityPinned && claim.IdentityPublicKey != enrollment.IdentityPublicKey
-			seChanged := !keys.sePinned && claim.SEPublicKey != enrollment.SEPublicKey
+			identityChanged := claim.IdentityPublicKey != enrollment.IdentityPublicKey
+			seChanged := claim.SEPublicKey != enrollment.SEPublicKey
 			if identityChanged && !seChanged && enrollment.PreviousIdentityFingerprint != "" {
 				if decoded, err := decodeBase64URLFixed(claim.IdentityPublicKey, ed25519.PublicKeySize); err == nil &&
 					PublicKeyFingerprint(decoded) == enrollment.PreviousIdentityFingerprint {
@@ -542,32 +558,24 @@ func (a *PrivacyAuthority) resolveKeys(ctx context.Context, providerID string, c
 			}
 			changed = identityChanged || seChanged
 		}
-		if !keys.identityPinned {
-			decoded, err := decodeBase64URLFixed(enrollment.IdentityPublicKey, ed25519.PublicKeySize)
-			if err != nil {
-				return resolvedPrivacyKeys{}, false, fmt.Errorf("%w: stored enrollment identity", ErrStoreUnavailable)
-			}
-			keys.identity = ed25519.PublicKey(decoded)
+		decodedID, err := decodeBase64URLFixed(enrollment.IdentityPublicKey, ed25519.PublicKeySize)
+		if err != nil {
+			return resolvedPrivacyKeys{}, false, fmt.Errorf("%w: stored enrollment identity", ErrStoreUnavailable)
 		}
-		if !keys.sePinned {
-			decoded, err := DecodeSEPublicKey(enrollment.SEPublicKey)
-			if err != nil {
-				return resolvedPrivacyKeys{}, false, fmt.Errorf("%w: stored enrollment secure enclave key", ErrStoreUnavailable)
-			}
-			keys.se = decoded
+		keys.identity = ed25519.PublicKey(decodedID)
+		decodedSE, err := DecodeSEPublicKey(enrollment.SEPublicKey)
+		if err != nil {
+			return resolvedPrivacyKeys{}, false, fmt.Errorf("%w: stored enrollment secure enclave key", ErrStoreUnavailable)
 		}
+		keys.se = decodedSE
 		return keys, changed, nil
 	}
 	if claim != nil {
-		if !keys.identityPinned {
-			if decoded, err := decodeBase64URLFixed(claim.IdentityPublicKey, ed25519.PublicKeySize); err == nil {
-				keys.identity = ed25519.PublicKey(decoded)
-			}
+		if decoded, err := decodeBase64URLFixed(claim.IdentityPublicKey, ed25519.PublicKeySize); err == nil {
+			keys.identity = ed25519.PublicKey(decoded)
 		}
-		if !keys.sePinned {
-			if decoded, err := DecodeSEPublicKey(claim.SEPublicKey); err == nil {
-				keys.se = decoded
-			}
+		if decoded, err := DecodeSEPublicKey(claim.SEPublicKey); err == nil {
+			keys.se = decoded
 		}
 	}
 	return keys, false, nil
@@ -743,7 +751,15 @@ func (a *PrivacyAuthority) verifyPosture(ctx context.Context, providerID, sessio
 		a.NoteChallengeTimeout(providerID, session)
 		return ErrPrivacyQuarantined
 	}
+	// SPEC-049-R033 / SPEC-049-R004 v0.9.0: evaluate code-bound evidence before
+	// committing durable enrollment so an unattested posture never writes to
+	// privacy_enrollments or enters the identity directory.
+	*outcome = a.evaluateCodeBound(ctx, providerID, session, statement, framing, sePin, idPub, evidence, now)
 	if keys.needsEnrollment() {
+		if outcome.Assurance != PrivacyAssuranceCodeBound {
+			a.NoteChallengeTimeout(providerID, session)
+			return a.reject("posture_code_bound_required")
+		}
 		// SPEC-049-R025: only a still-current session whose listed keys are
 		// still fresh may enroll. A replaced session, or one whose keys a
 		// concurrent reenroll revoked, cannot write an enrollment.
@@ -780,9 +796,7 @@ func (a *PrivacyAuthority) verifyPosture(ctx context.Context, providerID, sessio
 			return err
 		}
 	}
-	// SPEC-049-R033: the label of a posture that passed every check above.
-	*outcome = a.evaluateCodeBound(ctx, providerID, session, statement, framing, sePin, idPub, evidence, now)
-	if !a.commitPosture(id, snap, statement, outcome.Assurance, now) {
+	if !a.commitPosture(id, snap, statement, outcome.Assurance, outcome.Bundle, now) {
 		return a.reject("posture_closed")
 	}
 	return nil
@@ -901,11 +915,6 @@ func (a *PrivacyAuthority) UnverifiedReason(providerID string) string {
 	if a == nil || a.store == nil {
 		return PrivacyRejectClassNotConfigured
 	}
-	_, identityPinned := a.identity[providerID]
-	_, sePinned := a.sePins[providerID]
-	if identityPinned && sePinned {
-		return PrivacyRejectPostureUnverified
-	}
 	_, enrolled, err := a.store.ActivePrivacyEnrollment(context.Background(), providerID)
 	switch {
 	case err != nil:
@@ -936,6 +945,18 @@ const (
 func (a *PrivacyAuthority) approve(teamID, signingID, cdhash, binary string, requireTeam bool, now time.Time) codeApproval {
 	if _, denied := a.denied[cdhash]; denied {
 		return approvalDenied
+	}
+	if list := a.approvedList.Load(); list != nil {
+		if requireTeam {
+			if list.Contains(teamID, signingID, cdhash, binary) {
+				return approvalApproved
+			}
+			return approvalNone
+		}
+		if list.ContainsCDHash(cdhash, binary) {
+			return approvalApproved
+		}
+		return approvalNone
 	}
 	configured := false
 	for _, identity := range a.identities {
@@ -1187,7 +1208,7 @@ func (a *PrivacyAuthority) postureStillCurrent(id privacySessionID, snap posture
 		entry.epoch == snap.epoch && a.epochs[id.providerID] == snap.epoch && a.closedGen[id] == snap.boundGen
 }
 
-func (a *PrivacyAuthority) commitPosture(id privacySessionID, snap postureSnapshot, statement PostureStatement, assurance string, now time.Time) bool {
+func (a *PrivacyAuthority) commitPosture(id privacySessionID, snap postureSnapshot, statement PostureStatement, assurance string, bundle *PrivacyAppAttestBundle, now time.Time) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	entry := a.sessions[id]
@@ -1200,6 +1221,7 @@ func (a *PrivacyAuthority) commitPosture(id privacySessionID, snap postureSnapsh
 	entry.verified = true
 	entry.verifiedAt = now
 	entry.assurance = assurance
+	entry.bundle = bundle
 	entry.cdhash = statement.CodeCDHash
 	entry.hasCDHash = true
 	entry.teamID = statement.TeamID
