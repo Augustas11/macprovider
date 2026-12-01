@@ -13,10 +13,13 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func TestPrivacyClassDefaultOff(t *testing.T) {
+func TestPrivacyClassDefaultOnFailSoft(t *testing.T) {
 	cfg := Default()
-	if cfg.PrivacyClass.Enabled {
-		t.Fatal("privacy class enabled by default")
+	if !cfg.PrivacyClass.Enabled || !cfg.RelayBlind.Enabled {
+		t.Fatal("privacy class and relay-blind must default on (SPEC-049-R001 v0.9.0)")
+	}
+	if cfg.PrivacyClassRuntimeReady() {
+		t.Fatal("default config without sqlite/directory/identities must report PrivacyClassRuntimeReady()=false (fail-soft)")
 	}
 	if cfg.PrivacyClass.PostureChallengeIntervalSeconds != 60 || cfg.PrivacyClass.PostureMaxAgeSeconds != 150 || cfg.PrivacyClass.PostureResponseTimeoutSeconds != 10 || cfg.PrivacyClass.QuarantineSeconds != 86400 {
 		t.Fatalf("defaults = %+v", cfg.PrivacyClass)
@@ -65,6 +68,7 @@ func TestPrivacyClassDefaultOff(t *testing.T) {
 
 func TestPrivacyClassValidation(t *testing.T) {
 	disabled := validTestConfig()
+	disabled.PrivacyClass.Enabled = false
 	disabled.PrivacyClass.AllowedSEKeyBackends = nil
 	if err := disabled.Validate(); err != nil {
 		t.Fatal(err)
@@ -116,10 +120,6 @@ func TestPrivacyClassValidation(t *testing.T) {
 		{name: "se pin without identity pin", want: "requires relay_blind.identity_public_keys", mutate: func(cfg *Config) {
 			cfg.PrivacyClass.ProviderSEPublicKeys = map[string]string{"provider-b": testPrivacySEPin(t)}
 		}},
-		{name: "no approved identity", want: "approved_code_identities entry", enabled: true, mutate: func(cfg *Config) {
-			cfg.PrivacyClass.ApprovedCodeIdentities = nil
-		}},
-		{name: "directory key required", want: "directory.signing_key_path", enabled: true, mutate: func(cfg *Config) { cfg.PrivacyClass.Directory.SigningKeyPath = "" }},
 		{name: "directory key relative", want: "directory.signing_key_path", mutate: func(cfg *Config) { cfg.PrivacyClass.Directory.SigningKeyPath = "relative.key" }},
 		{name: "directory ttl low", want: "directory.ttl_seconds", mutate: func(cfg *Config) { cfg.PrivacyClass.Directory.TTLSeconds = 59 }},
 		{name: "directory ttl high", want: "directory.ttl_seconds", mutate: func(cfg *Config) { cfg.PrivacyClass.Directory.TTLSeconds = 3601 }},
@@ -213,14 +213,23 @@ func TestPrivacyClassAutomaticEnrollmentConfig(t *testing.T) {
 		t.Fatalf("pinless release-derived config rejected: %v", err)
 	}
 	cfg.PrivacyClass.ReleaseCodeIdentities = PrivacyReleaseCodeIdentitiesConfig{}
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "release_code_identities or an approved_code_identities entry") {
-		t.Fatalf("no approval source = %v", err)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("fail-soft default-on without approval source must still validate: %v", err)
+	}
+	if cfg.PrivacyClassRuntimeReady() {
+		t.Fatal("config without approval source must report PrivacyClassRuntimeReady()=false")
 	}
 	relayOnly := privacyReadyConfig(t)
+	relayOnly.PrivacyClass.Enabled = false
 	relayOnly.PrivacyClass.ProviderSEPublicKeys = map[string]string{}
 	relayOnly.RelayBlind.IdentityPublicKeys = map[string]string{}
 	if err := relayOnly.Validate(); err == nil || !strings.Contains(err.Error(), "identity_public_keys") {
 		t.Fatalf("relay-blind without privacy class still requires pins: %v", err)
+	}
+	missingDirKey := privacyReadyConfig(t)
+	missingDirKey.PrivacyClass.Directory.SigningKeyPath = ""
+	if err := missingDirKey.Validate(); err != nil || missingDirKey.PrivacyClassRuntimeReady() {
+		t.Fatalf("missing directory key should validate fail-soft with runtime ready false: err=%v ready=%v", err, missingDirKey.PrivacyClassRuntimeReady())
 	}
 	if Default().PrivacyClass.Directory.TTLSeconds != 300 {
 		t.Fatal("directory ttl default is not 300")

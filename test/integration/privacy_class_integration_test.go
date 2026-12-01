@@ -258,6 +258,8 @@ func runPrivacyClientInput(t *testing.T, apiKey, baseURL, pinPath, directoryKey,
 	}
 	if privacy {
 		args = append(args, "--privacy-class")
+	} else {
+		args = append(args, "--privacy-class=false")
 	}
 	if pinPath != "" {
 		args = append(args, "--identity-pin", pinPath)

@@ -526,7 +526,7 @@ func Default() Config {
 		Retry503: Retry503Config{Enabled: true, RetryNoProviderAvailable: false, MaxAttempts: 3, BackoffBaseMs: 100, BackoffMaxMs: 500},
 		Explorer: ExplorerConfig{Enabled: false},
 		Features: FeaturesConfig{ResponsesAPIEnabled: false, AnthropicMessagesEnabled: false, RelayBlindRequests: RelayBlindRequestsConfig{
-			Enabled:                    false,
+			Enabled:                    true,
 			ReplayRetentionSeconds:     600,
 			TimestampMaxSkewSeconds:    60,
 			RouteReservationTTLSeconds: 30,
@@ -535,7 +535,7 @@ func Default() Config {
 			ReplayMaxRowsPerAccount:    10000,
 			ReplayMaxBytesPerAccount:   4 * 1024 * 1024,
 			Algorithms:                 []string{"x25519-hkdf-sha256-a256gcm-v1"},
-		}, PrivacyClass: PrivacyClassConfig{Enabled: false}},
+		}, PrivacyClass: PrivacyClassConfig{Enabled: true}},
 	}
 }
 
@@ -547,6 +547,26 @@ func Load(path string) (Config, error) {
 	}
 	if err := yaml.Unmarshal(b, &cfg); err != nil {
 		return Config{}, err
+	}
+	var explicit struct {
+		Features struct {
+			PrivacyClass struct {
+				Enabled *bool `yaml:"enabled"`
+			} `yaml:"privacy_class"`
+			RelayBlindRequests struct {
+				MaxEncryptedRequestBytes *int64 `yaml:"max_encrypted_request_bytes"`
+			} `yaml:"relay_blind_requests"`
+		} `yaml:"features"`
+	}
+	if err := yaml.Unmarshal(b, &explicit); err == nil {
+		if !cfg.Features.RelayBlindRequests.Enabled && explicit.Features.PrivacyClass.Enabled == nil {
+			cfg.Features.PrivacyClass.Enabled = false
+		}
+		if explicit.Features.RelayBlindRequests.MaxEncryptedRequestBytes == nil &&
+			cfg.Limits.RequestBodyBytes > 0 &&
+			cfg.Features.RelayBlindRequests.MaxEncryptedRequestBytes > cfg.Limits.RequestBodyBytes {
+			cfg.Features.RelayBlindRequests.MaxEncryptedRequestBytes = cfg.Limits.RequestBodyBytes
+		}
 	}
 	if err := cfg.resolveEnv(); err != nil {
 		return Config{}, err

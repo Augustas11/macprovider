@@ -271,7 +271,11 @@ func OpenFrame(keys ResponseKeys, envelopeDigest, kid, requestID string, stream 
 	if err != nil {
 		return nil, fmt.Errorf("%w: frame authentication failed", ErrInvalidPrivacy)
 	}
-	return plaintext, nil
+	unpadded, err := UnpadResponsePayload(plaintext)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidPrivacy, err)
+	}
+	return unpadded, nil
 }
 
 // ValidatePrivacyFrameSequence requires seq 0..n-1, exactly one final frame,

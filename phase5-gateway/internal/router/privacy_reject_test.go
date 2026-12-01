@@ -129,7 +129,7 @@ func TestRelayBlindGatewayRefusalIsNotPrivacyEvent(t *testing.T) {
 	}))
 	defer upstream.Close()
 	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
-		enablePrivacy(c)
+		c.Features.RelayBlindRequests.Enabled = true
 		c.Coordinator.BuyerURL = upstream.URL
 	})
 	key := createAccountAndKey(t, store, cfg, "relay-blind-reject")
@@ -168,7 +168,7 @@ func TestRelayBlindProviderUnsupportedReachesBuyerAsRetryable(t *testing.T) {
 			}))
 			defer upstream.Close()
 			h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
-				enablePrivacy(c)
+				c.Features.RelayBlindRequests.Enabled = true
 				c.Coordinator.BuyerURL = upstream.URL
 			})
 			key := createAccountAndKey(t, store, cfg, "relay-blind-"+tc.code)

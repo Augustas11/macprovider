@@ -1,6 +1,8 @@
 # SPEC-015 — Verifiable inference receipts
 
-**Version:** 0.4.19 (2026-11-15, a receipt binds the warm model that served it; LOCKED v0.4 tuple unchanged)
+**Version:** 0.4.20 (2026-12-01, replace or drop unsalted plaintext prompt_hash/output_hash in durable storage and receipts; Related: #2552)
+**Change log v0.4.20 (2026-12-01, Related: #2552):** Eliminates unsalted SHA-256 plaintext content hashes (`prompt_hash`, `output_hash`) from durable storage and persisted receipt records on the ordinary path so no stored hash can confirm a guessed prompt or completion. Persisted receipt/settlement rows MUST either store per-account keyed `HMAC-SHA256` digests (keyed by an account-scoped secret never exposed to buyers, providers, or logs) or omit `prompt_hash` and `output_hash` where not required for verification; historical archived evidence holding unsalted plaintext hashes MUST be purged. Provider-side ephemeral verification continues to bind the attempt without retaining unsalted plaintext hashes at rest.
+
 **Change log v0.4.19 (2026-11-15, Related: #2338):** Adds §M.2.4. A provider
 process may keep several warm models (SPEC-001-R016). A receipt's `model_id`
 and `model_hash` come from the hash-tracking state of the warm member that

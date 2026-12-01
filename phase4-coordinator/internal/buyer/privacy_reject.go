@@ -80,7 +80,7 @@ func (s *Server) writePrivacyRouteErrorMessage(w http.ResponseWriter, r *http.Re
 // privacyConflictReason is the SPEC-049-R030 reason of a privacyClassConflict
 // code: a marker mismatch, or the cause of the disabled class.
 func (s *Server) privacyConflictReason(ctx context.Context, code string) string {
-	if code == privacyClassDisabled {
+	if code == privacyClassDisabled || code == privacyClassUnavailable {
 		if reason := s.privacyDisabledReason(ctx); reason != "" {
 			return reason
 		}

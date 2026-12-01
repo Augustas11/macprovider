@@ -1,0 +1,57 @@
+event=batching_cached_turns action=enabled mode=on
+event=continuous_batching_policy action=resolved status=absent_empty_off_fallback entries=0 revocations=0 emergency_off=false
+event=served_slots action=planned rows=32 served=1 reason=self_check_pending configured=unset source=autotune policy_ceiling=none
+event=served_slots action=applied slots=1 rows=32 reason=self_check_pending
+event=cb_self_check action=step max_slots=32 rows=32 queue_limit=64 probe_key_boundary=1024 resumed_at=0 remeasure=false model_sha256=75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34
+event=cb_self_check action=measured slots=2 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=47.2 serial_tps=38.3 gain=1.23
+event=cb_self_check action=measured slots=3 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=49.1 serial_tps=32.3 gain=1.52
+event=cb_self_check action=measured slots=4 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=40.6 serial_tps=27.6 gain=1.48
+event=cb_self_check action=measured slots=5 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=45.9 serial_tps=27.3 gain=1.68
+event=cb_self_check action=measured slots=6 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=49.7 serial_tps=27.2 gain=1.82
+event=cb_self_check action=measured slots=7 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=48.5 serial_tps=27.2 gain=1.78
+event=cb_self_check action=measured slots=8 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=44.2 serial_tps=27.1 gain=1.63
+event=cb_self_check action=measured slots=9 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=47.4 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=10 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=49.6 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=11 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=49.4 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=12 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=43.2 serial_tps=27.1 gain=1.60
+event=cb_self_check action=measured slots=13 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=45.0 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=14 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=46.7 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=15 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=46.2 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=16 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=43.7 serial_tps=26.8 gain=1.63
+event=cb_self_check action=measured slots=17 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=45.6 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=18 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=47.0 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=19 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=46.7 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=20 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=45.1 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=21 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=46.2 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=22 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=47.4 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=23 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=45.4 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=24 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=44.2 serial_tps=27.1 gain=1.63
+event=cb_self_check action=measured slots=25 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=45.2 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=26 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=46.2 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=27 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=45.9 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=28 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=44.8 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=29 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=45.7 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=30 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=46.4 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=31 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=46.2 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=32 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=45.1 serial_tps=27.0 gain=1.67
+event=cb_self_check action=applied source=measured reason=granted slots=6 verified_k=32 model_sha256=75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34
+event=conv_cache action=miss key_hash=3020b273 reason=cold_start
+event=conv_cache action=cold_unattached key_hash=3020b273
+event=conv_cache action=hit key_hash=3020b273 cached_prompt_tokens=243 prompt_tokens=256 lcp=243 trim_by=0 conv_cache_entries=0 conv_cache_tokens=0
+event=cb_self_check action=cached_turns_deferred reason=step_failed error=APIError(status: 503, message: "Inference engine unavailable", type: "server_error", code: "continuous_batching_admission_failed", param: nil, retryableOverride: nil, inferenceRan: false, settlementRa
+event=conv_cache action=miss key_hash=94e6fb2f reason=cold_start
+event=conv_cache action=cold_unattached key_hash=94e6fb2f
+event=conv_cache action=hit key_hash=94e6fb2f cached_prompt_tokens=243 prompt_tokens=256 lcp=243 trim_by=0 conv_cache_entries=0 conv_cache_tokens=0
+event=cb_self_check action=cached_turns_deferred reason=step_failed error=APIError(status: 503, message: "Inference engine unavailable", type: "server_error", code: "continuous_batching_admission_failed", param: nil, retryableOverride: nil, inferenceRan: false, settlementRa
+event=conv_cache action=miss key_hash=c7383ca0 reason=cold_start
+event=conv_cache action=cold_unattached key_hash=c7383ca0
+event=conv_cache action=hit key_hash=c7383ca0 cached_prompt_tokens=243 prompt_tokens=256 lcp=243 trim_by=0 conv_cache_entries=0 conv_cache_tokens=0
+event=cb_self_check action=cached_turns_deferred reason=step_failed error=APIError(status: 503, message: "Inference engine unavailable", type: "server_error", code: "continuous_batching_admission_failed", param: nil, retryableOverride: nil, inferenceRan: false, settlementRa
+event=conv_cache action=miss key_hash=6f1fcb80 reason=cold_start
+event=conv_cache action=cold_unattached key_hash=6f1fcb80
+event=conv_cache action=hit key_hash=6f1fcb80 cached_prompt_tokens=243 prompt_tokens=256 lcp=243 trim_by=0 conv_cache_entries=0 conv_cache_tokens=0
+event=cb_self_check action=cached_turns_deferred reason=step_failed error=APIError(status: 503, message: "Inference engine unavailable", type: "server_error", code: "continuous_batching_admission_failed", param: nil, retryableOverride: nil, inferenceRan: false, settlementRa
+event=conv_cache action=miss key_hash=e6ae5d10 reason=cold_start
+event=conv_cache action=cold_unattached key_hash=e6ae5d10
+event=conv_cache action=hit key_hash=e6ae5d10 cached_prompt_tokens=243 prompt_tokens=256 lcp=243 trim_by=0 conv_cache_entries=0 conv_cache_tokens=0
+event=cb_self_check action=cached_turns_deferred reason=step_failed error=APIError(status: 503, message: "Inference engine unavailable", type: "server_error", code: "continuous_batching_admission_failed", param: nil, retryableOverride: nil, inferenceRan: false, settlementRa

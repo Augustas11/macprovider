@@ -96,7 +96,10 @@ func (f *privacyFixture) posture(seq uint64) error {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return f.auth.VerifyPosture(context.Background(), f.providerID, f.session, nonce, f.response(f.statement(nonce, seq, issued)), nil, f.now)
+	stmt := f.statement(nonce, seq, issued)
+	evidence := f.buildCodeBoundEvidence(stmt)
+	_, err = f.auth.VerifyPostureWithEvidence(context.Background(), f.providerID, f.session, nonce, f.response(stmt), evidence, nil, f.now)
+	return err
 }
 
 // rekey replaces the fixture's identity, Secure Enclave key, and privacy key

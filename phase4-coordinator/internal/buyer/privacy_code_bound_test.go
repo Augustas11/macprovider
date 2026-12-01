@@ -28,6 +28,7 @@ type codeBoundHarness struct {
 
 func newCodeBoundHarness(t *testing.T, cfg privacyHarnessConfig) *codeBoundHarness {
 	t.Helper()
+	cfg.deviceBoundOnly = true
 	h := &codeBoundHarness{privacyHarness: newPrivacyHarness(t, cfg), seq: 1}
 	appKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -162,10 +163,10 @@ func TestPrivacyCodeBoundRequirementReservesOnlyCodeBoundSessions(t *testing.T) 
 	if row, err := h.store.LookupReservation(context.Background(), reservation.ProviderBinding); err != nil || row.PrivacyAssurance != relayblind.PrivacyAssuranceCodeBound {
 		t.Fatalf("row assurance = %q err=%v", row.PrivacyAssurance, err)
 	}
-	// Without the requirement the same code-bound session is reserved as
-	// device-bound, so an older client never meets the new label.
-	if plain := h.reserve(t, true); plain.PrivacyAssurance != relayblind.PrivacyAssurance {
-		t.Fatalf("reservation without requirement = %q", plain.PrivacyAssurance)
+	// SPEC-049-R034 v0.9.0 (C1): even without an explicit requirement header,
+	// privacy reservations require code_bound_attested (device-bound is retired).
+	if plain := h.reserve(t, true); plain.PrivacyAssurance != relayblind.PrivacyAssuranceCodeBound {
+		t.Fatalf("reservation without requirement = %q, want %q", plain.PrivacyAssurance, relayblind.PrivacyAssuranceCodeBound)
 	}
 
 	raw := h.seal(t, reservation, "privacy-code-bound", h.privacyPrivate)

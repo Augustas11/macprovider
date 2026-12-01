@@ -129,10 +129,10 @@ func TestPrivacyPoolScopedRequestForwardsAuthorizedPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := body.Usage.Macprovider.Privacy
-	if !reflect.DeepEqual(got, privacyUsageMetadata(privacyCoordinatorVerifiedAt, testPoolID)) {
+	if !reflect.DeepEqual(got, privacyUsageMetadataFor(privacyAssuranceCodeBound, privacyCoordinatorVerifiedAt, testPoolID)) {
 		t.Fatalf("pool disclosure %+v", got)
 	}
-	if got.Pool == nil || got.Pool.PoolID != testPoolID || len(got.DoesNotProtect) != 5 || strings.Contains(strings.Join(got.DoesNotProtect, ","), "pool_scoped_requests") {
+	if got.Pool == nil || got.Pool.PoolID != testPoolID || len(got.DoesNotProtect) != len(privacyCodeBoundDoesNotProtect)-1 || strings.Contains(strings.Join(got.DoesNotProtect, ","), "pool_scoped_requests") {
 		t.Fatalf("pool-scoped disclosure %+v", got)
 	}
 }

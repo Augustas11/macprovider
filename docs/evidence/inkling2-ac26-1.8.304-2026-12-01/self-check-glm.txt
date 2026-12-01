@@ -1,0 +1,26 @@
+# Live Studio provider log, CLI 1.8.304, zai-org/glm-5.3-flash-uncensored (model 242f8fcf). Last full CB self-check ladder (CLI 1.8.301 run, same model and metallib):
+event=cb_self_check action=step max_slots=16 rows=32 queue_limit=16 probe_key_boundary=1024 resumed_at=0 remeasure=true model_sha256=242f8fcfd34d4ecfd62180c1767f910bda925216948772126dc98c673d1c8919
+event=cb_self_check action=measured slots=2 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=61.1 serial_tps=42.3 gain=1.44
+event=cb_self_check action=measured slots=3 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=68.3 serial_tps=43.3 gain=1.58
+event=cb_self_check action=measured slots=4 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=73.4 serial_tps=43.4 gain=1.70
+event=cb_self_check action=measured slots=5 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=75.5 serial_tps=43.4 gain=1.74
+event=cb_self_check action=measured slots=6 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=75.7 serial_tps=43.4 gain=1.75
+event=cb_self_check action=measured slots=7 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=75.4 serial_tps=43.4 gain=1.74
+event=cb_self_check action=measured slots=8 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=72.0 serial_tps=43.4 gain=1.66
+event=cb_self_check action=measured slots=9 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=66.7 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=10 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=69.5 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=11 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=70.5 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=12 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=72.0 serial_tps=43.4 gain=1.66
+event=cb_self_check action=measured slots=13 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=72.8 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=14 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=73.0 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=15 rung=false conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=73.0 serial_tps=0.0 gain=0.00
+event=cb_self_check action=measured slots=16 rung=true conformant=true cohort_decode_tokens=47 divergent_rows=none aggregate_tps=71.5 serial_tps=43.4 gain=1.65
+event=cb_self_check action=applied source=measured reason=granted slots=8 verified_k=16 model_sha256=242f8fcfd34d4ecfd62180c1767f910bda925216948772126dc98c673d1c8919
+event=cb_self_check action=cached_turns_decided result=passed model_sha256=242f8fcfd34d4ecfd62180c1767f910bda925216948772126dc98c673d1c8919
+# 1.8.304 serves (before and after this block): stored verdict reused, signed policy ceiling 4:
+event=served_slots action=planned rows=4 served=4 reason=provisional_policy_entry configured=8 source=autotune policy_ceiling=4
+event=native_mtp_self_check result=no_net_gain speedup=1.00 tokens=64 point=ctx4000_out256 points=3
+event=native_mtp_self_check result=passed_prompt_ceiling max_prompt_tokens=341 failing_point=ctx4000_out256
+event=served_slots action=applied slots=4 rows=4 reason=self_check_granted
+# /v1/status before block: {"cached_turns_authorized": true, "decode_path_digest": "22a98d4c6a330f2df36638c23d56af315bbedc7ab8646a5eedc681531c566313", "native_mtp_enabled": true, "policy_decision_reason": "self_check_granted_8", "release_id": "published-2026-11-30-openrouter-reprice", "scheduler_slots_total": 4, "self_check": {"decision": "granted", "decode_window": 16, "deferrals": 0, "hardware_class": "apple-silicon:Apple M3 Ultra:ram-256gb", "kernel_identifier": "macprovider_paged_kv_gather_v1", "metallib_sha256": "72a2a2d7b761a46ebb8cdab1a87fd29cd2447babe890f1b9d9019efeb8d7cd0f", "model_sha256": "242f8fcfd34d4ecfd62180c1767f910bda925216948772126dc98c673d1c8919", "os_build": "Version 27.0.1 (Build 26A434)", "runtime_build": "e9146798dc4e0e73639e193113187752fdc8e322/0.33.0+52ae025cbfac595328bd7fad23c8bce560bbe57c+cb-isolation-v1/decode8/verify8+cb-probe-v3/route1024+flat8+small_m_stock_order", "served_slots": 4, "verified_k": 16}}
+# /v1/status after block: {"native_mtp_enabled": true, "policy_decision_reason": "self_check_granted_8", "release_id": "published-2026-11-30-openrouter-reprice", "scheduler_slots_total": 4, "self_check": {"decision": "granted", "decode_window": 16, "deferrals": 0, "hardware_class": "apple-silicon:Apple M3 Ultra:ram-256gb", "kernel_identifier": "macprovider_paged_kv_gather_v1", "metallib_sha256": "72a2a2d7b761a46ebb8cdab1a87fd29cd2447babe890f1b9d9019efeb8d7cd0f", "model_sha256": "242f8fcfd34d4ecfd62180c1767f910bda925216948772126dc98c673d1c8919", "os_build": "Version 27.0.1 (Build 26A434)", "runtime_build": "e9146798dc4e0e73639e193113187752fdc8e322/0.33.0+52ae025cbfac595328bd7fad23c8bce560bbe57c+cb-isolation-v1/decode8/verify8+cb-probe-v3/route1024+flat8+small_m_stock_order", "served_slots": 4, "verified_k": 16}}

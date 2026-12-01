@@ -171,8 +171,8 @@ func main() {
 	flag.Int64Var(&opts.maxOutputTokens, "max-output-tokens", 0, "maximum output token cap")
 	flag.Int64Var(&opts.inputTokenUpperBound, "input-token-upper-bound", 0, "declared input token upper bound")
 	flag.BoolVar(&opts.stream, "stream", false, "request streaming response")
-	flag.BoolVar(&opts.privacyClass, "privacy-class", false, "request operator_constrained_beta_v1 and decrypt the provider response")
-	flag.StringVar(&opts.privacyAssuranceRequired, "privacy-assurance-required", "", "with --privacy-class: require the code_bound_attested label (SPEC-049-R034); default device_bound_self_attested_beta")
+	flag.BoolVar(&opts.privacyClass, "privacy-class", true, "request operator_constrained_beta_v1 and decrypt the provider response")
+	flag.StringVar(&opts.privacyAssuranceRequired, "privacy-assurance-required", "", "with --privacy-class: require the code_bound_attested label (default when --privacy-class is enabled, SPEC-049-R034 v0.9.0)")
 	flag.StringVar(&opts.pool, "pool", "", "with --privacy-class and an API key: scope the request to this authorized Trusted Pool (SPEC-049-R032)")
 	flag.StringVar(&opts.apiKeyEnv, "api-key-env", "MACPROVIDER_API_KEY", "environment variable containing the bearer credential")
 	flag.StringVar(&opts.walletSessionID, "wallet-session-id", "", "optional SPEC-040 wallet session ID")
@@ -205,9 +205,9 @@ func run(ctx context.Context, opts options, stdin io.Reader, stdout, stderr io.W
 	if opts.pool != "" && (!opts.privacyClass || opts.walletSessionID != "" || !visiblePoolID(opts.pool)) {
 		return errors.New("--pool requires --privacy-class, API-key authentication, and a printable pool ID of at most 128 bytes")
 	}
-	// SPEC-049-R034: the only label a buyer can require is the code-bound
-	// one; without the flag the reservation is device-bound.
-	assurance := relayblind.PrivacyAssurance
+	// SPEC-049-R034 v0.9.0 (C1): code_bound_attested is the sole active label
+	// for privacy-class requests.
+	assurance := relayblind.PrivacyAssuranceCodeBound
 	if opts.privacyAssuranceRequired != "" {
 		if !opts.privacyClass || opts.privacyAssuranceRequired != relayblind.PrivacyAssuranceCodeBound {
 			return errors.New("--privacy-assurance-required accepts only " + relayblind.PrivacyAssuranceCodeBound + " and requires --privacy-class")
@@ -265,6 +265,16 @@ func run(ctx context.Context, opts options, stdin io.Reader, stdout, stderr io.W
 			return fmt.Errorf("privacy identity directory rejected: %w", err)
 		}
 	}
+	// SPEC-041-R003 v0.8.0 (H1): pad request payload to power-of-two bucket so
+	// encrypted_request_bytes and ciphertext never expose exact plaintext length.
+	payloadToEncrypt := inner
+	if opts.privacyClass {
+		padded, padErr := relayblind.PadRequestPayload(inner, relayblind.MaxEncryptedRequestBytes)
+		if padErr != nil {
+			return fmt.Errorf("pad request: %w", padErr)
+		}
+		payloadToEncrypt = padded
+	}
 	// SPEC-041-R003: declare, outside the ciphertext, only whether the body
 	// needs SPEC-019 §1a non-strict json_schema mode, so the coordinator can
 	// route it to a provider that supports it.
@@ -272,7 +282,7 @@ func run(ctx context.Context, opts options, stdin io.Reader, stdout, stderr io.W
 	reservationRequest := relayblind.ReservationRequest{
 		EndpointFamily: opts.endpointFamily, Model: opts.model, Stream: opts.stream,
 		MaxOutputTokens: opts.maxOutputTokens, InputTokenUpperBound: opts.inputTokenUpperBound,
-		EncryptedRequestBytes: int64(len(inner)), Requires: requires,
+		EncryptedRequestBytes: int64(len(payloadToEncrypt)), Requires: requires,
 	}
 	if err := reservationRequest.Validate(); err != nil {
 		return err
@@ -347,7 +357,7 @@ func run(ctx context.Context, opts options, stdin io.Reader, stdout, stderr io.W
 		return err
 	}
 	envelope.Requires = requires
-	envelope, err = envelope.Encrypt(inner, providerPublicKey, buyerKey)
+	envelope, err = envelope.Encrypt(payloadToEncrypt, providerPublicKey, buyerKey)
 	if err != nil {
 		return fmt.Errorf("encrypt request: %w", err)
 	}

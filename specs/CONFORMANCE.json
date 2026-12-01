@@ -8542,7 +8542,7 @@
         "phase5-gateway/internal/router/relay_blind_success.go:applyRelayBlindModelsDisclosure"
       ],
       "tests": [
-        "phase5-gateway/internal/config/config_test.go:TestRelayBlindRequestsDefaultOffDoesNotRequireBounds",
+        "phase5-gateway/internal/config/config_test.go:TestRelayBlindRequestsDisabledDoesNotRequireBounds",
         "phase5-gateway/internal/router/relay_blind_test.go:TestRelayBlindModelsDisclosureDefaultOffOmitted",
         "phase5-gateway/internal/router/relay_blind_test.go:TestRelayBlindModelsDisclosureEnabledUnavailable",
         "phase5-gateway/internal/router/relay_blind_test.go:TestRelayBlindProbePreservesDefaultOffPlaintextCompatibility",
@@ -12445,8 +12445,8 @@
         "phase3-binary/Sources/macprovider-cli/PrivacyAutoEnrollment.swift:mode"
       ],
       "tests": [
-        "phase4-coordinator/internal/config/privacy_class_test.go:TestPrivacyClassDefaultOff",
-        "phase5-gateway/internal/config/config_test.go:TestPrivacyClassDefaultOff",
+        "phase4-coordinator/internal/config/privacy_class_test.go:TestPrivacyClassDefaultOnFailSoft",
+        "phase5-gateway/internal/config/config_test.go:TestPrivacyClassDefaultOn",
         "phase3-binary/Tests/macprovider-cliTests/PrivacyRuntimeHardeningTests.swift:testDefaultsOff",
         "phase3-binary/Tests/macprovider-cliTests/PrivacyAutoEnrollmentTests.swift:testModeResolutionAndOptOuts"
       ],

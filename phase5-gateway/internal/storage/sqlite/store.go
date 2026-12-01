@@ -158,6 +158,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, schemaSQL); err != nil {
 		return err
 	}
+	if err := s.ensureAccountsPrivacyRequiredColumn(ctx); err != nil {
+		return err
+	}
 	// usage_events table + auxiliary DDL (indexes + append-only
 	// triggers) are kept in shared constants so the in-place upgrade
 	// path (ensureUsageEventsCompositePK) creates them with identical
@@ -1279,16 +1282,65 @@ func (s *Store) ensureQuotaReservationStaleHeldStatus(ctx context.Context) error
 	return tx.Commit()
 }
 
+func (s *Store) ensureAccountsPrivacyRequiredColumn(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(accounts)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull int
+		var defaultValue sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk); err != nil {
+			return err
+		}
+		if name == "privacy_required" {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `ALTER TABLE accounts ADD COLUMN privacy_required INTEGER NOT NULL DEFAULT 0 CHECK (privacy_required IN (0, 1))`)
+	return err
+}
+
 func (s *Store) CreateAccount(ctx context.Context, account storage.Account) error {
 	if account.CreatedAt.IsZero() {
 		account.CreatedAt = time.Now().UTC()
 	}
+	privacyRequired := 0
+	if account.PrivacyRequired {
+		privacyRequired = 1
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO accounts(account_id, status, quota_class, concurrency_class, created_at)
-		VALUES(?, ?, ?, ?, ?)`,
+		INSERT INTO accounts(account_id, status, quota_class, concurrency_class, privacy_required, created_at)
+		VALUES(?, ?, ?, ?, ?, ?)`,
 		account.AccountID, nonEmpty(account.Status, "active"), nonEmpty(account.QuotaClass, "default"),
-		nonEmpty(account.ConcurrencyClass, "default"), encodeTime(account.CreatedAt))
+		nonEmpty(account.ConcurrencyClass, "default"), privacyRequired, encodeTime(account.CreatedAt))
 	return err
+}
+
+func (s *Store) SetAccountPrivacyRequired(ctx context.Context, accountID string, required bool) error {
+	val := 0
+	if required {
+		val = 1
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE accounts SET privacy_required = ? WHERE account_id = ?`, val, accountID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return storage.ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) AddAccountIdentity(ctx context.Context, identity storage.AccountIdentity) error {
@@ -1325,35 +1377,39 @@ func (s *Store) LookupAccountIdentityByProvider(ctx context.Context, accountID, 
 
 func (s *Store) LookupAccountByIdentity(ctx context.Context, provider, providerUserID string) (storage.Account, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT a.account_id, a.status, a.quota_class, a.concurrency_class, a.created_at
+		SELECT a.account_id, a.status, a.quota_class, a.concurrency_class, a.privacy_required, a.created_at
 		FROM account_identities i
 		JOIN accounts a ON a.account_id = i.account_id
 		WHERE i.provider = ? AND i.provider_user_id = ?`, provider, providerUserID)
 	var account storage.Account
+	var privacyRequired int
 	var created string
-	if err := row.Scan(&account.AccountID, &account.Status, &account.QuotaClass, &account.ConcurrencyClass, &created); err != nil {
+	if err := row.Scan(&account.AccountID, &account.Status, &account.QuotaClass, &account.ConcurrencyClass, &privacyRequired, &created); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.Account{}, storage.ErrNotFound
 		}
 		return storage.Account{}, err
 	}
+	account.PrivacyRequired = privacyRequired != 0
 	account.CreatedAt = decodeTime(created)
 	return account, nil
 }
 
 func (s *Store) LookupAccount(ctx context.Context, accountID string) (storage.Account, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT account_id, status, quota_class, concurrency_class, created_at
+		SELECT account_id, status, quota_class, concurrency_class, privacy_required, created_at
 		FROM accounts
 		WHERE account_id = ?`, accountID)
 	var account storage.Account
+	var privacyRequired int
 	var created string
-	if err := row.Scan(&account.AccountID, &account.Status, &account.QuotaClass, &account.ConcurrencyClass, &created); err != nil {
+	if err := row.Scan(&account.AccountID, &account.Status, &account.QuotaClass, &account.ConcurrencyClass, &privacyRequired, &created); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.Account{}, storage.ErrNotFound
 		}
 		return storage.Account{}, err
 	}
+	account.PrivacyRequired = privacyRequired != 0
 	account.CreatedAt = decodeTime(created)
 	return account, nil
 }
@@ -1372,19 +1428,21 @@ func (s *Store) CreateAPIKey(ctx context.Context, key storage.APIKey) error {
 func (s *Store) ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (storage.KeyValidation, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT k.key_id, k.account_id, k.status, k.key_hash_prefix, k.created_at,
-		       a.status, a.quota_class, a.concurrency_class
+		       a.status, a.quota_class, a.concurrency_class, a.privacy_required
 		FROM api_keys k
 		JOIN accounts a ON a.account_id = k.account_id
 		WHERE k.key_hash = ?
 		LIMIT 1`, keyHash)
 	var validation storage.KeyValidation
+	var privacyRequired int
 	var created string
-	if err := row.Scan(&validation.KeyID, &validation.AccountID, &validation.KeyStatus, &validation.KeyHashPrefix, &created, &validation.AccountStatus, &validation.QuotaClass, &validation.ConcurrencyClass); err != nil {
+	if err := row.Scan(&validation.KeyID, &validation.AccountID, &validation.KeyStatus, &validation.KeyHashPrefix, &created, &validation.AccountStatus, &validation.QuotaClass, &validation.ConcurrencyClass, &privacyRequired); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.KeyValidation{}, storage.ErrNotFound
 		}
 		return storage.KeyValidation{}, err
 	}
+	validation.PrivacyRequired = privacyRequired != 0
 	validation.CreatedAt = decodeTime(created)
 	validation.Active = validation.KeyStatus == "active" && validation.AccountStatus == "active"
 	return validation, nil

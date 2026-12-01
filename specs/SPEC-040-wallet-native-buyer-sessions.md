@@ -1,16 +1,16 @@
 # SPEC-040 - Wallet-Native Buyer Sessions
 
-**Version:** 0.1.10
+**Version:** 0.1.11
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/930
-Audit history: SPEC audit round 1 found blocking account-binding, replay, settlement-recovery, and product-contract gaps. C/H/M findings must be closed before this SPEC is treated as build-ready.
+Audit history: SPEC audit round 1 found blocking account-binding, replay, settlement-recovery, and product-contract gaps. v0.1.11 (Related: #2552) requires durable wallet replay rows to store per-account keyed HMAC-SHA256 over `raw_body_sha256` (or omit `raw_body_sha256` once verified) rather than persisting unsalted SHA-256 of plaintext request bodies.
 
 ```json
 {
   "spec_id": "SPEC-040",
   "title": "Wallet-Native Buyer Sessions",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "path": "specs/SPEC-040-wallet-native-buyer-sessions.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -194,7 +194,7 @@ The request signature MUST be Ed25519 over a domain-separated JCS object with a 
 
 Session self-service is allowed only for the bearer-resolved session id; therefore the `{session_id}` path parameter MUST equal the bearer-resolved session id and `signed.session_id`. Account-key management routes do not require session signatures. `GET /auth/wallet-sessions` is account-key-only in v0.1 and MUST NOT accept `mps_` bearers. `POST /auth/wallet-sessions/challenges` and `POST /auth/wallet-sessions` are account-key-authenticated registration routes and do not use the session-signature envelope.
 
-`raw_body_sha256` is computed over the pre-translation HTTP request body bytes. Signed metadata routes (`GET /v1/models`, self status, self usage, and self revoke) MUST reject non-empty request bodies; their body hash is SHA-256 of the empty byte string. Query strings are forbidden on `mps_` self-service and `/v1/models` routes in v0.1; signed self-usage is summary-only. Paginated account-key list/usage may use query parameters because those routes are not session-authenticated. `X-MacProvider-Session-Timestamp` MUST equal `timestamp_unix` in the signed object. Default freshness is max age 300 seconds and max future skew 30 seconds, configurable only to a stricter value in production. Requests outside the freshness window fail with `wallet_session_signature_stale`. Replay records MUST be retained for at least the active session lifetime plus the settlement recovery window; if a deployment cannot prove retention for a session, it MUST reject that session's signed requests rather than prune replay rows early.
+`raw_body_sha256` is computed over the pre-translation HTTP request body bytes for request-signature verification. From v0.1.11 (Related: #2552), durable replay rows MUST NOT persist unsalted `raw_body_sha256` of plaintext request bodies; they MUST persist a per-account keyed `HMAC-SHA256(account_replay_key, raw_body_sha256)` (or omit the body hash after signature verification) so stored replay state cannot confirm a guessed prompt. Signed metadata routes (`GET /v1/models`, self status, self usage, and self revoke) MUST reject non-empty request bodies; their body hash is SHA-256 of the empty byte string. Query strings are forbidden on `mps_` self-service and `/v1/models` routes in v0.1; signed self-usage is summary-only. Paginated account-key list/usage may use query parameters because those routes are not session-authenticated. `X-MacProvider-Session-Timestamp` MUST equal `timestamp_unix` in the signed object. Default freshness is max age 300 seconds and max future skew 30 seconds, configurable only to a stricter value in production. Requests outside the freshness window fail with `wallet_session_signature_stale`. Replay records MUST be retained for at least the active session lifetime plus the settlement recovery window; if a deployment cannot prove retention for a session, it MUST reject that session's signed requests rather than prune replay rows early.
 
 `semantic_headers_sha256` uses the v0.1 header profile below. The canonical byte grammar is a UTF-8 sequence of `lowercase-name ":" single-value "\n"` records sorted by lowercase name. Optional whitespace around values is trimmed; internal whitespace is preserved; repeated headers in the signed profile are rejected; covered headers absent from the request are omitted. Headers not in the profile are not signed, except any behavior-affecting header added later MUST be added to this profile before it can affect wallet-session traffic. Authorization, cookies, bearer values, and signatures MUST NOT be included.
 

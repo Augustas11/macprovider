@@ -425,6 +425,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 	status TEXT NOT NULL CHECK (status IN ('active', 'blocked')),
 	quota_class TEXT NOT NULL,
 	concurrency_class TEXT NOT NULL,
+	privacy_required INTEGER NOT NULL DEFAULT 0 CHECK (privacy_required IN (0, 1)),
 	created_at TEXT NOT NULL
 );
 

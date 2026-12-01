@@ -302,7 +302,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// SPEC-006-R019: the privacy mode is resolved before the relay-blind gate.
-	requestedPrivacy, privacyOK := gatePrivacyModeBeforeRelayBlind(w, r, body)
+	accountPrivacyRequired, lookupErr := s.isAccountPrivacyRequired(r.Context(), authn)
+	if lookupErr != nil {
+		writeError(w, http.StatusServiceUnavailable, "api_error", "storage_unavailable", "Could not check account privacy policy")
+		return
+	}
+	requestedPrivacy, privacyOK := gatePrivacyModeBeforeRelayBlindWithPolicy(w, r, body, accountPrivacyRequired, s.privacyClassEnabled())
 	if !privacyOK {
 		return
 	}
