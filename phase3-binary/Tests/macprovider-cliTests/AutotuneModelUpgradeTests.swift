@@ -2135,6 +2135,25 @@ extension AutotuneModelUpgradeTests {
         ] {
             if case .kept = gate(feed, acceleration: other, now: later) { XCTFail("an admission change is a new input: \(other)") }
         }
+        // #2548: the CB gains the score multiplies by are inputs too.
+        let noGains = AutotuneModelUpgrade.upgradeInputDigests(
+            catalog: Data(feed.utf8), rateCard: Data(), demandRank: Data(), acceleration: admissions
+        )
+        XCTAssertEqual(noGains, digests)
+        XCTAssertTrue(noGains.contains { $0.hasPrefix("cb_gains=") })
+        let gained = AutotuneModelUpgrade.upgradeInputDigests(
+            catalog: Data(feed.utf8), rateCard: Data(), demandRank: Data(), acceleration: admissions,
+            continuousBatchingGains: ["a": 1.5, "b": 2.0]
+        )
+        XCTAssertNotEqual(gained, digests)
+        XCTAssertEqual(gained, AutotuneModelUpgrade.upgradeInputDigests(
+            catalog: Data(feed.utf8), rateCard: Data(), demandRank: Data(), acceleration: admissions,
+            continuousBatchingGains: ["b": 2.0, "a": 1.5]
+        ))
+        XCTAssertNotEqual(gained, AutotuneModelUpgrade.upgradeInputDigests(
+            catalog: Data(feed.utf8), rateCard: Data(), demandRank: Data(), acceleration: admissions,
+            continuousBatchingGains: ["a": 1.5, "b": 2.5]
+        ))
 
         // A record written before keeps existed still decodes.
         let legacy = #"{"binary_version":"1.2.3","attempts":[]}"#

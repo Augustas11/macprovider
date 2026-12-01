@@ -759,11 +759,16 @@ enum AutotuneModelUpgrade {
         catalog: Data,
         rateCard: Data,
         demandRank: Data,
-        acceleration: AccelerationAdmissions
+        acceleration: AccelerationAdmissions,
+        continuousBatchingGains: [String: Double] = [:]
     ) -> [String] {
         func setDigest(_ set: Set<String>) -> String {
             SHA256.hash(data: Data(set.sorted().joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
         }
+        // #2548: the score multiplies by each row's CB gain, so a changed
+        // gain is a new input; formatted to fixed precision so a re-read of
+        // the same store keeps the key.
+        let gainLines = Set(continuousBatchingGains.map { key, gain in "\(key)=\(String(format: "%.6f", gain))" })
         return [
             "candidate_catalog=" + contentDigest(catalog),
             "rate_card=" + contentDigest(rateCard),
@@ -772,6 +777,7 @@ enum AutotuneModelUpgrade {
             "native_mtp_admissions=" + setDigest(acceleration.nativeMTP),
             "cb_not_default_on=" + setDigest(acceleration.continuousBatchingNotDefaultOn),
             "acceleration_unverified=" + setDigest(acceleration.unverified),
+            "cb_gains=" + setDigest(gainLines),
         ]
     }
 

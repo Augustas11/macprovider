@@ -3293,9 +3293,19 @@ struct AutotuneRecommendRequest {
 /// for recommendation ranking: the measured aggregate gain of each stored
 /// grant, keyed by catalog row. Never writes the store.
 enum AutotuneContinuousBatchingGain {
+    /// One stored record decoded on its own (`readRecords`): a record this
+    /// build cannot decode is skipped, not the whole store.
+    private struct LenientRecord: Decodable {
+        let record: ContinuousBatchingSelfCheckStore.Record?
+
+        init(from decoder: any Decoder) throws {
+            record = try? ContinuousBatchingSelfCheckStore.Record(from: decoder)
+        }
+    }
+
     private struct Document: Decodable {
         let schemaVersion: String
-        let records: [ContinuousBatchingSelfCheckStore.Record]
+        let records: [LenientRecord]
 
         enum CodingKeys: String, CodingKey {
             case schemaVersion = "schema_version"
@@ -3303,10 +3313,19 @@ enum AutotuneContinuousBatchingGain {
         }
     }
 
+    /// Whether `record` was measured by the current probe
+    /// (`ContinuousBatchingSelfCheck.probeVersion`, stamped into the key's
+    /// runtime build). Gains from older probes measured something else
+    /// (cb-probe-v2 timed 48 tokens end to end) and are not compared.
+    static func measuredByCurrentProbe(_ record: ContinuousBatchingSelfCheckStore.Record) -> Bool {
+        record.key.runtimeBuild.contains("+\(ContinuousBatchingSelfCheck.probeVersion)/")
+    }
+
     /// The gain measured at a finished grant's slot count: the stored median
-    /// gain, else aggregate over the record's serial baseline. Nil for a
-    /// refusal, an unfinished step, or a grant without a throughput
-    /// measurement at its slot count.
+    /// gain, else aggregate over the record's serial baseline, clamped to at
+    /// most the granted slot count (rows decoding together cannot exceed it).
+    /// Nil for a refusal, an unfinished step, a non-finite gain, or a grant
+    /// without a throughput measurement at its slot count.
     static func grantedGain(_ record: ContinuousBatchingSelfCheckStore.Record) -> Double? {
         guard let decision = record.decision, decision.slots > 1, record.inProgressSlots == nil,
               let measurement = record.measurements.last(where: {
@@ -3317,34 +3336,55 @@ enum AutotuneContinuousBatchingGain {
             ? measurement.gain
             : (record.serialTPS > 0 ? measurement.aggregateTPS / record.serialTPS : 0)
         guard gain.isFinite, gain > 1 else { return nil }
-        return gain
+        return min(gain, Double(decision.slots))
     }
 
-    /// Catalog key -> granted gain for records on `hardwareClass`, matched by
-    /// the row's signed model artifact digest. The store appends newer
-    /// records last, so the latest grant for a model wins.
+    /// The gain a row without a current-probe result on this Mac scores at:
+    /// the median of this Mac's current-probe granted gains, at least 1.0
+    /// (1.0 when there are none), so a challenger nobody has measured here
+    /// is not ranked below an incumbent only because the incumbent was.
+    static func prior(_ granted: [Double]) -> Double {
+        let sorted = granted.filter(\.isFinite).sorted()
+        guard !sorted.isEmpty else { return 1 }
+        let middle = sorted.count / 2
+        let median = sorted.count % 2 == 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
+        return max(1, median)
+    }
+
+    /// Catalog key -> score gain for records on `hardwareClass` measured by
+    /// the current probe, matched by the row's signed model artifact digest.
+    /// For each model the newest decided record (by `decided_at`, then store
+    /// order) counts: a grant gives its `grantedGain`, a refusal 1.0. Every
+    /// other row gets `prior` of the granted gains. Keys whose gain is 1.0
+    /// are omitted (the score reads a missing key as 1.0).
     static func gains(
         records: [ContinuousBatchingSelfCheckStore.Record],
         hardwareClass: String,
         catalog: CandidateCatalog
     ) -> [String: Double] {
-        var byModel: [String: Double] = [:]
-        for record in records where record.key.hardwareClass == hardwareClass {
-            if let gain = grantedGain(record) {
-                byModel[record.key.modelSHA256] = gain
-            }
+        let formatter = ISO8601DateFormatter()
+        var newest: [String: (date: Date, record: ContinuousBatchingSelfCheckStore.Record)] = [:]
+        for record in records
+        where record.key.hardwareClass == hardwareClass && measuredByCurrentProbe(record)
+            && record.decision != nil && record.inProgressSlots == nil {
+            let date = record.decidedAt.flatMap { formatter.date(from: $0) } ?? .distantPast
+            if let current = newest[record.key.modelSHA256], current.date > date { continue }
+            newest[record.key.modelSHA256] = (date, record)
         }
+        let byModel = newest.mapValues { grantedGain($0.record) ?? 1 }
+        let fallback = prior(byModel.values.filter { $0 > 1 })
         var gains: [String: Double] = [:]
         for (key, row) in catalog.rows {
-            if let sha = row.modelSHA256, !sha.isEmpty, let gain = byModel[sha] {
-                gains[key] = gain
-            }
+            let measured = row.modelSHA256.flatMap { $0.isEmpty ? nil : byModel[$0] }
+            let gain = measured ?? fallback
+            if gain > 1 { gains[key] = gain }
         }
         return gains
     }
 
     /// The stored records, read under the store's own file rules (regular,
-    /// owner-only, no symlink, size-bounded); any failure reads as none.
+    /// owner-only, no symlink, size-bounded); a file failure reads as none
+    /// and a record that does not decode is skipped.
     static func readRecords(url: URL) -> [ContinuousBatchingSelfCheckStore.Record] {
         let fd = url.path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) }
         guard fd >= 0 else { return [] }
@@ -3355,11 +3395,17 @@ enum AutotuneContinuousBatchingGain {
               st.st_uid == getuid(),
               (st.st_mode & 0o077) == 0,
               st.st_size <= ContinuousBatchingSelfCheckStore.maxFileBytes,
-              let data = try? handle.readToEnd(),
-              let document = try? JSONDecoder().decode(Document.self, from: data),
+              let data = try? handle.readToEnd()
+        else { return [] }
+        return records(from: data)
+    }
+
+    /// The decodable records of a store document of a readable schema.
+    static func records(from data: Data) -> [ContinuousBatchingSelfCheckStore.Record] {
+        guard let document = try? JSONDecoder().decode(Document.self, from: data),
               ContinuousBatchingSelfCheckStore.readableSchemaVersions.contains(document.schemaVersion)
         else { return [] }
-        return document.records
+        return document.records.compactMap(\.record)
     }
 
     /// The gains for this Mac from the store next to `configPath`.
@@ -3368,12 +3414,20 @@ enum AutotuneContinuousBatchingGain {
         hardware: AutotuneRecommendHardware,
         catalog: CandidateCatalog
     ) -> [String: Double] {
-        let store = ContinuousBatchingSelfCheckStore(configPath: configPath ?? AppConfig.defaultConfigPath)
-        return gains(
-            records: readRecords(url: store.url),
+        load(
+            configPath: configPath,
             hardwareClass: ContinuousBatchingPolicySelection.hardwareClass(chip: hardware.chip, ramGB: hardware.memoryGB),
             catalog: catalog
         )
+    }
+
+    static func load(
+        configPath: String?,
+        hardwareClass: String,
+        catalog: CandidateCatalog
+    ) -> [String: Double] {
+        let store = ContinuousBatchingSelfCheckStore(configPath: configPath ?? AppConfig.defaultConfigPath)
+        return gains(records: readRecords(url: store.url), hardwareClass: hardwareClass, catalog: catalog)
     }
 }
 

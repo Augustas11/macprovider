@@ -1754,7 +1754,8 @@ struct AutotuneCommand: AsyncParsableCommand {
                             catalog: catalog.selectedBytes,
                             rateCard: rateCard.selectedBytes,
                             demandRank: demand.selectedBytes,
-                            acceleration: upgradeAccelerationUsed
+                            acceleration: upgradeAccelerationUsed,
+                            continuousBatchingGains: request.continuousBatchingGains
                         ),
                         binaryVersion: CoordinatorClient.binaryVersion
                     )
@@ -2239,7 +2240,12 @@ struct AutotuneCommand: AsyncParsableCommand {
                     catalog: inputs.candidate.selectedBytes,
                     rateCard: inputs.rateCard.selectedBytes,
                     demandRank: inputs.demand.selectedBytes,
-                    acceleration: acceleration
+                    acceleration: acceleration,
+                    continuousBatchingGains: AutotuneContinuousBatchingGain.load(
+                        configPath: resolvedConfig.configPath,
+                        hardware: AutotuneRecommendHardware(fingerprint: fingerprint, hmacIdentity: identity),
+                        catalog: inputs.candidate.value
+                    )
                 ),
                 binaryVersion: CoordinatorClient.binaryVersion,
                 providerKey: identity.diversificationID,

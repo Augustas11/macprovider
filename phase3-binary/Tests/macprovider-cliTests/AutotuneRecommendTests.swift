@@ -236,6 +236,76 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertEqual(AutotuneRecommendEngine.continuousBatchingGainMultiplier(1.6), 1.6)
     }
 
+    /// #2548 M3: only current-probe results count; a gain is clamped to its
+    /// granted slots; the newest decided record wins; rows without a result
+    /// take the median granted gain (at least 1.0, 1.0 with none).
+    func testContinuousBatchingGainUsesCurrentProbeClampedNewestAndAPrior() throws {
+        var catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
+        let eightSHA = String(repeating: "a", count: 64)
+        let qwenSHA = String(repeating: "b", count: 64)
+        catalog.rows[Self.eightBKey]?.modelSHA256 = eightSHA
+        catalog.rows[Self.qwen8BKey]?.modelSHA256 = qwenSHA
+        let hw = "h"
+        func record(
+            _ sha: String, probe: String = ContinuousBatchingSelfCheck.probeVersion, slots: Int, gain: Double,
+            decidedAt: String? = "2026-12-01T00:00:00Z"
+        ) -> ContinuousBatchingSelfCheckStore.Record {
+            .init(
+                key: ContinuousBatchingSelfCheckKey(
+                    modelSHA256: sha, metallibSHA256: "l", kernelIdentifier: "k", hardwareClass: hw, osBuild: "o",
+                    runtimeBuild: "r+\(probe)/route1024"),
+                decision: slots > 1 ? .init(slots: slots, reason: "granted", verifiedSlots: slots)
+                    : .init(slots: 1, reason: "no_net_gain", verifiedSlots: 2),
+                serialTPS: 10,
+                measurements: [.init(slots: max(2, slots), conformant: true, aggregateTPS: 10 * gain, gain: gain)],
+                aloneOutputs: [], inProgressSlots: nil, decidedAt: decidedAt
+            )
+        }
+        // An older probe's gain is ignored: the row is unmeasured.
+        XCTAssertTrue(AutotuneContinuousBatchingGain.gains(
+            records: [record(eightSHA, probe: "cb-probe-v2", slots: 4, gain: 3)], hardwareClass: hw, catalog: catalog
+        ).isEmpty, "no current-probe grant: every row is 1.0")
+        // A gain above the granted slots is clamped to them.
+        let clamped = AutotuneContinuousBatchingGain.gains(
+            records: [record(eightSHA, slots: 2, gain: 7)], hardwareClass: hw, catalog: catalog)
+        XCTAssertEqual(clamped[Self.eightBKey], 2)
+        XCTAssertEqual(clamped[Self.qwen8BKey], 2, "an unmeasured challenger takes the prior")
+        // The newest decided record wins whatever the store order.
+        let newest = AutotuneContinuousBatchingGain.gains(
+            records: [
+                record(eightSHA, slots: 4, gain: 1.8, decidedAt: "2026-12-02T00:00:00Z"),
+                record(eightSHA, slots: 4, gain: 3.5, decidedAt: "2026-11-01T00:00:00Z"),
+                record(qwenSHA, slots: 1, gain: 1),
+            ],
+            hardwareClass: hw, catalog: catalog)
+        XCTAssertEqual(try XCTUnwrap(newest[Self.eightBKey]), 1.8, accuracy: 1e-12)
+        XCTAssertNil(newest[Self.qwen8BKey], "a measured refusal is 1.0, not the prior")
+        XCTAssertEqual(AutotuneContinuousBatchingGain.prior([]), 1)
+        XCTAssertEqual(AutotuneContinuousBatchingGain.prior([1.5, 2.5, 3.5]), 2.5)
+        XCTAssertEqual(AutotuneContinuousBatchingGain.prior([1.5, 2.5]), 2.0)
+        XCTAssertEqual(AutotuneContinuousBatchingGain.prior([0.5]), 1)
+    }
+
+    /// #2548: one record this build cannot decode does not hide the others.
+    func testContinuousBatchingGainSkipsAnUndecodableRecord() throws {
+        let good = ContinuousBatchingSelfCheckStore.Record(
+            key: ContinuousBatchingSelfCheckKey(
+                modelSHA256: "a", metallibSHA256: "l", kernelIdentifier: "k", hardwareClass: "h", osBuild: "o",
+                runtimeBuild: "r+\(ContinuousBatchingSelfCheck.probeVersion)/route1024"),
+            decision: .init(slots: 2, reason: "granted", verifiedSlots: 2), serialTPS: 10,
+            measurements: [.init(slots: 2, conformant: true, aggregateTPS: 15, gain: 1.5)],
+            aloneOutputs: [], inProgressSlots: nil, decidedAt: nil
+        )
+        let encoded = try JSONEncoder().encode(good)
+        let goodObject = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let document: [String: Any] = [
+            "schema_version": ContinuousBatchingSelfCheckStore.schemaVersion,
+            "records": [["key": "not-a-key"], goodObject],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: document)
+        XCTAssertEqual(AutotuneContinuousBatchingGain.records(from: data), [good])
+    }
+
     func testContinuousBatchingGainReadsGrantsForThisHardwareClassOnly() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("cb-gain-\(UUID().uuidString)", isDirectory: true)
@@ -253,7 +323,8 @@ final class AutotuneRecommendTests: XCTestCase {
         let thisMac = ContinuousBatchingPolicySelection.hardwareClass(chip: "Apple M3", ramGB: 16)
         func key(_ sha: String, _ hardwareClass: String, metallib: String = "l") -> ContinuousBatchingSelfCheckKey {
             ContinuousBatchingSelfCheckKey(
-                modelSHA256: sha, metallibSHA256: metallib, kernelIdentifier: "k", hardwareClass: hardwareClass, osBuild: "o"
+                modelSHA256: sha, metallibSHA256: metallib, kernelIdentifier: "k", hardwareClass: hardwareClass, osBuild: "o",
+                runtimeBuild: "r+\(ContinuousBatchingSelfCheck.probeVersion)/route1024"
             )
         }
         // A grant at 4 rows: the stored median gain at the granted width.
@@ -287,8 +358,11 @@ final class AutotuneRecommendTests: XCTestCase {
 
         XCTAssertEqual(try XCTUnwrap(gains[Self.eightBKey]), 1.9, accuracy: 1e-12)
         XCTAssertEqual(try XCTUnwrap(gains[Self.qwen8BKey]), 1.4, accuracy: 1e-12)
-        XCTAssertNil(gains[Self.threeBKey])
-        XCTAssertEqual(gains.count, 2)
+        XCTAssertNil(gains[Self.threeBKey], "a measured refusal scores 1.0")
+        // Rows nobody measured on this Mac take the median granted gain.
+        for key in catalog.rows.keys where ![Self.eightBKey, Self.qwen8BKey, Self.threeBKey].contains(key) {
+            XCTAssertEqual(try XCTUnwrap(gains[key]), 1.65, accuracy: 1e-12, key)
+        }
 
         // A step still running reads as no grant.
         try store.store(.init(
@@ -296,7 +370,9 @@ final class AutotuneRecommendTests: XCTestCase {
             measurements: [.init(slots: 4, conformant: true, aggregateTPS: 38, gain: 1.9)],
             aloneOutputs: [], inProgressSlots: 8, decidedAt: "2026-12-01T00:00:00Z"
         ))
-        XCTAssertNil(AutotuneContinuousBatchingGain.load(configPath: configPath, hardware: hardware, catalog: catalog)[Self.eightBKey])
+        XCTAssertEqual(
+            try XCTUnwrap(AutotuneContinuousBatchingGain.load(configPath: configPath, hardware: hardware, catalog: catalog)[Self.eightBKey]),
+            1.4, accuracy: 1e-12, "an unfinished step reads as unmeasured: the prior")
         // No store reads as no gains.
         let empty = directory.appendingPathComponent("none/config.yaml").path
         XCTAssertTrue(AutotuneContinuousBatchingGain.load(configPath: empty, hardware: hardware, catalog: catalog).isEmpty)
