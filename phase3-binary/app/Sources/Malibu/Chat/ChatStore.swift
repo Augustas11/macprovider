@@ -12,6 +12,28 @@ enum ChatRoute: Hashable {
 protocol ChatGateway {
     func chatModels(key: String) async throws -> [ConnectedModel]
     func complete(body: [String: Any], key: String) async throws -> ChatCompletion
+    func completeStreaming(
+        body: [String: Any],
+        key: String,
+        onText: @escaping @MainActor (String) -> Void,
+        onReasoning: @escaping @MainActor (String) -> Void
+    ) async throws -> ChatCompletion
+}
+
+extension ChatGateway {
+    func completeStreaming(
+        body: [String: Any],
+        key: String,
+        onText: @escaping @MainActor (String) -> Void,
+        onReasoning: @escaping @MainActor (String) -> Void
+    ) async throws -> ChatCompletion {
+        var nonStreamBody = body
+        nonStreamBody["stream"] = false
+        let completion = try await complete(body: nonStreamBody, key: key)
+        if !completion.reasoning.isEmpty { onReasoning(completion.reasoning) }
+        if !completion.text.isEmpty { onText(completion.text) }
+        return completion
+    }
 }
 
 /// Keeps gateway calls on the chat actor. The client itself stays nonisolated.
@@ -21,6 +43,14 @@ struct ChatGatewayClient: ChatGateway {
     func chatModels(key: String) async throws -> [ConnectedModel] { try await base.chatModels(key: key) }
     func complete(body: [String: Any], key: String) async throws -> ChatCompletion {
         try await base.complete(body: body, key: key)
+    }
+    func completeStreaming(
+        body: [String: Any],
+        key: String,
+        onText: @escaping @MainActor (String) -> Void,
+        onReasoning: @escaping @MainActor (String) -> Void
+    ) async throws -> ChatCompletion {
+        try await base.completeStreaming(body: body, key: key, onText: onText, onReasoning: onReasoning)
     }
 }
 
@@ -661,9 +691,27 @@ final class ChatStore: ObservableObject {
                 let cap = outputCap(for: expected, model: listed)
                 var sampling = settings.sampling
                 sampling.maxTokens = min(sampling.maxTokens, cap)
-                let body = try requestBody(model: modelID, messages: messages, stream: false, sampling: sampling,
+                let streamNetwork = !toolsOffered
+                let body = try requestBody(model: modelID, messages: messages, stream: streamNetwork, sampling: sampling,
                                            output: cap, workspace: workspace, mcpSchemas: mcpSchemas, web: false)
-                response = try await gateway.complete(body: body, key: try buyerKey())
+                if streamNetwork {
+                    response = try await gateway.completeStreaming(
+                        body: body,
+                        key: try buyerKey(),
+                        onText: { [weak self] fragment in
+                            guard let self, self.runID == id,
+                                  let index = self.turns.firstIndex(where: { $0.id == id }) else { return }
+                            self.turns[index].answer += fragment
+                        },
+                        onReasoning: { [weak self] fragment in
+                            guard let self, self.runID == id,
+                                  let index = self.turns.firstIndex(where: { $0.id == id }) else { return }
+                            self.turns[index].reasoning += fragment
+                        }
+                    )
+                } else {
+                    response = try await gateway.complete(body: body, key: try buyerKey())
+                }
                 noteCitations(knowledgeCitations, on: id)
             } else {
                 guard let endpoint else { throw ChatFailure.unavailable }

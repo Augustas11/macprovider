@@ -538,6 +538,12 @@ struct ServeCommand: AsyncParsableCommand {
     @Flag(help: "Run only the local HTTP server; do not establish a coordinator WebSocket session.")
     var noJoin = false
 
+    @Flag(name: .customLong("local-only"), help: "Serve models locally on this Mac without joining the Malibu coordinator or requiring provider registration.")
+    var localOnly = false
+
+    @Option(name: .customLong("local-api-key-file"), help: "Path to the 0600 bearer key file for local third-party tools (Claude Code, Codex, OpenCode, Cursor). Defaults to ~/.config/macprovider/local-api.key in --local-only mode.")
+    var localAPIKeyFile: String?
+
     @Flag(name: .customLong("isolate-lifecycle"), help: "Keep launchd/lease/control files off the live 8080 incumbent while still joining a coordinator. Requires --credential-store protected_file. Lab only.")
     var isolateLifecycle = false
 
@@ -2944,7 +2950,7 @@ struct ServeCommand: AsyncParsableCommand {
         case .off:
             return try ordinary()
         case .automatic:
-            guard let automatic else { return try ordinary() }
+            guard let automatic, !bootstrap.localOnly else { return try ordinary() }
             let candidate = PrivacyAutoEnrollment.enable(bootstrap)
             let ineligible = automatic.eligibility(candidate)
             guard ineligible.isEmpty else {
@@ -3023,7 +3029,9 @@ struct ServeCommand: AsyncParsableCommand {
             continuousBatchQueueWaitTimeoutMS: continuousBatchQueueWaitTimeoutMS,
             continuousBatchPrefillTokensPerIteration: continuousBatchPrefillTokensPerIteration,
             continuousBatchingCachedTurns: continuousBatchingCachedTurns,
-            pagedKV: pagedKVCLIOverrides
+            pagedKV: pagedKVCLIOverrides,
+            localOnly: localOnly ? true : nil,
+            localAPIKeyPath: localAPIKeyFile
         )
         let serveMarkerStore = AutoUpdateMarkerStore()
         let isolateLifecycleForPrivacy = isolateLifecycle
@@ -3088,8 +3096,9 @@ struct ServeCommand: AsyncParsableCommand {
                 }
             },
             // SPEC-049-R024: automatic mode only for a serving provider that
-            // joins the coordinator; autotune candidates and --no-join stay off.
-            automatic: autotuneCandidate || noJoin ? nil : PrivacyAutoEnrollment.liveHooks(
+            // joins the coordinator; autotune candidates, --no-join and
+            // --local-only stay off.
+            automatic: autotuneCandidate || noJoin || localOnly ? nil : PrivacyAutoEnrollment.liveHooks(
                 labIdentityScope: { config in
                     try PrivacyLabIdentityScope.validatedIfRequested(
                         config: config,
@@ -3116,6 +3125,22 @@ struct ServeCommand: AsyncParsableCommand {
                 }
             }
         )
+
+        let effectiveLocalOnly = localOnly || resolved.localOnly
+        let effectiveNoJoin = noJoin || effectiveLocalOnly
+        let localAPIKey: String?
+        if effectiveLocalOnly {
+            resolved.localOnly = true
+            resolved.coordinatorURL = nil
+            resolved.providerID = nil
+            resolved.providerToken = nil
+            resolved.enableReceipts = false
+            localAPIKey = try LocalAPIKeyStore.loadOrCreate(path: resolved.localAPIKeyPath)
+        } else if let explicitKeyPath = resolved.localAPIKeyPath {
+            localAPIKey = try LocalAPIKeyStore.loadOrCreate(path: explicitKeyPath)
+        } else {
+            localAPIKey = nil
+        }
 
         let privacyLabIdentityScope = try Self.validatePrivacyLabIdentityScopeIfRequested(
             config: resolved,
@@ -3360,7 +3385,7 @@ struct ServeCommand: AsyncParsableCommand {
         try Self.validateCoordinatorCredential(
             config: resolved,
             credentialStatus: credentialStatus,
-            noJoin: noJoin,
+            noJoin: effectiveNoJoin,
             isolateLifecycle: isolateLifecycle
         )
         let credentialStatusRuntime = ProviderCredentialStatusRuntime(credentialStatus)
@@ -3405,7 +3430,7 @@ struct ServeCommand: AsyncParsableCommand {
         do {
             startupPreflight = try await Self.runServeStartupPreflights(
                 &resolved,
-                joiningCoordinator: !noJoin,
+                joiningCoordinator: !effectiveNoJoin,
                 isolateLifecycle: isolateLifecycle,
                 shardStage: shardStageScope,
                 acquireServeLock: { candidateConfig in
@@ -3960,13 +3985,13 @@ struct ServeCommand: AsyncParsableCommand {
                         catalogModelIDAlias: catalogModelIDAlias,
                         maxContextTokens: ProviderCapacity(maxContextOverride: resolved.maxContextOverride, maxConcurrencyOverride: nil).maxContextTokens,
                         signer: try ShardGroupServe.signer(config: resolved, fallbackMemberID: "head"),
-                        gate: noJoin || resolved.donorMode ? .notRequired : .awaitingCoordinator)
+                        gate: effectiveNoJoin || resolved.donorMode ? .notRequired : .awaitingCoordinator)
                 } else if let member = shardMemberConfig {
                     modelRuntime = try await ShardGroupServe.memberRuntime(
                         config: member, modelID: shardModelID, directory: directory,
                         catalogArtifactSHA256: resolved.modelArtifactSHA256, verifyArtifactSHA256: verifySHA256,
                         signer: try ShardGroupServe.signer(config: resolved, fallbackMemberID: "stage-\(member.stageIndex)"),
-                        lab: noJoin)
+                        lab: effectiveNoJoin)
                 } else {
                     throw ValidationError("unreachable shard role")
                 }
@@ -4845,13 +4870,16 @@ struct ServeCommand: AsyncParsableCommand {
             labScopedSELivenessSigner = nil
             labScopedAttestationGenerator = nil
         }
-        if resolved.donorMode {
+        if resolved.localOnly {
+            let keyURL = LocalAPIKeyStore.resolvedURL(path: resolved.localAPIKeyPath)
+            FileHandle.standardError.write(Data("LOCAL-ONLY MODE: coordinator join disabled; serving loopback HTTP on port \(resolved.port) (key file: \(keyURL.path)).\n".utf8))
+        } else if resolved.donorMode {
             FileHandle.standardError.write(Data("DONOR MODE: coordinator join disabled; serving local HTTP only.\n".utf8))
         }
         let socketURL = ControlSocketPaths.resolve(ctlSocketPath: resolved.ctlSocketPath)
         let watchdogCleanup = ControlSocketWatchdogCleanup(socketPath: socketURL)
         let coordinatorClient = Self.makeCoordinatorClient(
-            noJoin: noJoin,
+            noJoin: effectiveNoJoin,
             donorMode: resolved.donorMode,
             catalogTrustState: startupPreflight.catalogTrust?.state
         ) {
@@ -5104,6 +5132,7 @@ struct ServeCommand: AsyncParsableCommand {
             ? .operatorCommand
             : .serve
         let warmBootModels = resolved.warmModels
+        let localUsageStore: LocalUsageStore? = (autotuneCandidate || isolateLifecycle) ? nil : (try? LocalUsageStore())
         let server = HTTPServer(
             config: resolved,
             modelRuntime: modelRuntime,
@@ -5118,6 +5147,8 @@ struct ServeCommand: AsyncParsableCommand {
             compatibilitySetManifest: installedCompatibilityManifest,
             lifecycleStateStore: lifecycleStateStore,
             lifecycleLeaseStore: lifecycleLeaseStore,
+            localAPIKey: localAPIKey,
+            localUsageStore: localUsageStore,
             onListening: {
                 _ = try lifecycleStateStore.transition(
                     to: lifecycleReadyState,
@@ -5159,7 +5190,7 @@ struct ServeCommand: AsyncParsableCommand {
             launchedExecutableURL: Bundle.main.executableURL
         )
         let upgradeTriggerCandidate = autotuneCandidate
-        let upgradeTriggerNoJoin = noJoin
+        let upgradeTriggerNoJoin = effectiveNoJoin
         let upgradeTriggerIsolated = isolateLifecycle
         // A candidate, `--no-join` or `--isolate-lifecycle` serve never starts
         // a check: its child would stop this Mac's launchd provider.

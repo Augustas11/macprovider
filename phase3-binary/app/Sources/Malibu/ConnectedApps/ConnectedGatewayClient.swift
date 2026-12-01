@@ -174,6 +174,84 @@ struct ConnectedGatewayClient {
         return try Self.chatCompletion(from: data)
     }
 
+    /// Streams SSE chunks from the Malibu gateway using the same fixed-origin,
+    /// redirect-blocked, ephemeral session and ChatSSEDecoder/ChatStreamAccumulator.
+    /// Falls back cleanly to JSON parsing if the gateway replies with application/json.
+    func completeStreaming(
+        body: [String: Any],
+        key: String,
+        onText: @escaping @MainActor (String) -> Void,
+        onReasoning: @escaping @MainActor (String) -> Void
+    ) async throws -> ChatCompletion {
+        defer { NotificationCenter.default.post(name: .malibuBuyerRequestFinished, object: nil) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = LocalChatTransport.idleTimeout
+        configuration.timeoutIntervalForResource = LocalChatTransport.resourceTimeout
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        let session = URLSession(configuration: configuration, delegate: ConnectedRedirectBlocker(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        var urlRequest = URLRequest(url: baseURL.appendingPathComponent("chat/completions"))
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        urlRequest.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        do {
+            let (stream, response) = try await session.bytes(for: urlRequest)
+            guard let http = response as? HTTPURLResponse else { throw ConnectedAppsError.invalidResponse }
+            guard (200 ... 299).contains(http.statusCode) else { throw ConnectedAppsError.http(http.statusCode) }
+            let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+            if contentType.hasPrefix("text/event-stream") {
+                var decoder = ChatSSEDecoder()
+                var accumulator = ChatStreamAccumulator()
+                var stall = ChatDataStallGuard(limit: .seconds(LocalChatTransport.idleTimeout))
+                for try await byte in stream {
+                    try Task.checkCancellation()
+                    if byte == 10 { try stall.check() }
+                    if let event = try decoder.feed(byte) {
+                        stall.noteData()
+                        if let fragment = try accumulator.accept(event) {
+                            await onText(fragment)
+                        }
+                        if let thought = accumulator.lastReasoning {
+                            await onReasoning(thought)
+                        }
+                        if accumulator.done {
+                            return try accumulator.result()
+                        }
+                    }
+                }
+                throw ConnectedAppsError.invalidResponse
+            }
+            var data = Data()
+            for try await byte in stream {
+                try Task.checkCancellation()
+                guard data.count < Self.maximumResponseBytes else { throw ConnectedAppsError.invalidResponse }
+                data.append(byte)
+            }
+            return try Self.chatCompletion(from: data)
+        } catch let error as ConnectedAppsError {
+            throw error
+        } catch let error as ChatFailure {
+            switch error {
+            case .malformed:
+                throw ConnectedAppsError.invalidResponse
+            default:
+                throw error
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw ConnectedAppsError.network
+        }
+    }
+
     /// The buyer's own usage, limits and recent requests (#2536).
     func usage(key: String, window: BuyerUsageWindow) async throws -> BuyerUsage {
         let data = try await request(path: "usage", key: key, body: nil, query: [URLQueryItem(name: "window", value: window.rawValue)])

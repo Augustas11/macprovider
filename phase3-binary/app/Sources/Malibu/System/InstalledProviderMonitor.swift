@@ -259,6 +259,12 @@ enum InstalledProviderMonitor {
             fileManager: fileManager
         )).path
         let legacyProgram = (alternateProgram ?? homeDirectory.appendingPathComponent(".local/bin/macprovider-cli")).path
+        let bundledLocalOnlyProgram: String? = (label == providerLaunchdLabel && ProviderConfig.readLocalOnly())
+            ? Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/macprovider-cli").path
+            : nil
+        let isAllowedProgram: (String) -> Bool = { path in
+            path == managedProgram || path == legacyProgram || (bundledLocalOnlyProgram != nil && path == bundledLocalOnlyProgram)
+        }
         let managedPlist = (expectedPlist ?? homeDirectory
             .appendingPathComponent("Library/LaunchAgents")
             .appendingPathComponent("\(label).plist")).path
@@ -274,10 +280,10 @@ enum InstalledProviderMonitor {
                   plistIdentity.label == label else {
                 return legacyFallback() ?? .notLoaded
             }
-            guard plistIdentity.program == managedProgram || plistIdentity.program == legacyProgram else {
+            guard isAllowedProgram(plistIdentity.program) else {
                 return .unexpectedExecutable(path: plistIdentity.program)
             }
-            guard isOwnerPrivateExecutable(atPath: plistIdentity.program) else {
+            guard isOwnerPrivateExecutable(atPath: plistIdentity.program) || plistIdentity.program == bundledLocalOnlyProgram else {
                 return .missingExecutable(path: plistIdentity.program)
             }
             if plistIdentity.program == legacyProgram {
@@ -307,10 +313,10 @@ enum InstalledProviderMonitor {
               plistIdentity.program == identity.program else {
             return .unexpectedPlist(path: managedPlist)
         }
-        guard identity.program == managedProgram || identity.program == legacyProgram else {
+        guard isAllowedProgram(identity.program) else {
             return .unexpectedExecutable(path: identity.program)
         }
-        guard isOwnerPrivateExecutable(atPath: identity.program) else {
+        guard isOwnerPrivateExecutable(atPath: identity.program) || identity.program == bundledLocalOnlyProgram else {
             return .missingExecutable(path: identity.program)
         }
         if identity.program == legacyProgram {

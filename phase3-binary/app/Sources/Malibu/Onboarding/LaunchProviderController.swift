@@ -29,6 +29,7 @@ final class LaunchProviderController: ObservableObject {
     @Published private(set) var referralAvailabilityChecked = false
 
     private var installProgressTask: Task<Void, Never>?
+    private var lastLocalOnlyModel: String?
     private let replacementConfirmed: Bool
     private let repairExistingInstall: Bool
     private let dependencies: Dependencies
@@ -51,6 +52,15 @@ final class LaunchProviderController: ObservableObject {
         var providerStartFailure: @MainActor () -> String?
         var appIdentityConfigured: @MainActor () async -> Bool
         var waitBeforeImportRetry: @MainActor () async throws -> Void
+        var runLocalOnlySetup: @MainActor (
+            String,
+            @escaping @Sendable @MainActor (String) -> Void
+        ) async throws -> Void = { model, onLogLine in
+            try await LocalOnlySetupRunner.installAndStart(
+                model: model,
+                onLogLine: onLogLine
+            )
+        }
 
         static func live(agent: MalibuAgent?) -> Dependencies {
             Dependencies(
@@ -186,8 +196,52 @@ final class LaunchProviderController: ObservableObject {
     }
 
     func retry() async {
-        guard case .failed(_, let retryable, _) = stage, retryable else { return }
+        guard case .failed(let failedStage, let retryable, _) = stage, retryable else { return }
+        if failedStage == "localSetup", let model = lastLocalOnlyModel {
+            await launchLocalOnly(model: model)
+            return
+        }
         await launch()
+    }
+
+    /// Starts Malibu in invite-free local-only mode: writes `local_only: true`,
+    /// starts `macprovider-cli serve --local-only`, and attaches without needing
+    /// coordinator registration or a referral code.
+    func launchLocalOnly(model: String) async {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            stage = .failed(stage: "localSetup", retryable: true, message: "Select a model to run on this Mac.")
+            return
+        }
+        lastLocalOnlyModel = trimmed
+        installStartedAt = Date()
+        do {
+            stage = .runningCLIInstall
+            installLogLines = []
+            try await dependencies.runLocalOnlySetup(trimmed) { [weak self] line in
+                guard let self else { return }
+                self.installLogLines.append(LogTailBuffer.redacted(line))
+                if self.installLogLines.count > 200 {
+                    self.installLogLines.removeFirst(self.installLogLines.count - 200)
+                }
+            }
+            stage = .startingAgent
+            guard await dependencies.waitForInstalledProviderHealth() else {
+                let message = dependencies.providerStartFailure()
+                    ?? ProviderLogDiagnostics.timeoutMessage(logHint: ProviderLogDiagnostics.logHint())
+                throw launchdMonitorUnavailableError(message: message)
+            }
+            guard await dependencies.attachInstalledProviderAfterInstall() else {
+                let message = dependencies.providerStartFailure()
+                    ?? ProviderLogDiagnostics.timeoutMessage(logHint: ProviderLogDiagnostics.logHint())
+                throw launchdMonitorUnavailableError(message: message)
+            }
+            let activeModel = dependencies.readConfigModel() ?? trimmed
+            stage = .live(model: activeModel, tier: .provisional)
+        } catch {
+            stage = .failed(stage: "localSetup", retryable: true, message: error.localizedDescription)
+        }
+        installStartedAt = nil
     }
 
     func setPayoutWallet(_ address: String) async throws {
@@ -220,6 +274,9 @@ final class LaunchProviderController: ObservableObject {
         do {
             stage = .runningCLIInstall
             installLogLines = []
+            if ProviderConfig.readLocalOnly() {
+                try? ProviderConfig.clearLocalOnlyFlagIfPresent()
+            }
             try await dependencies.runCLIInstall(
                 referralCode,
                 replacingIncumbentProvider,
@@ -376,7 +433,7 @@ final class LaunchProviderController: ObservableObject {
 
     private static func waitForInstalledProviderHealth(timeout: TimeInterval) async -> Bool {
         guard let port = ProviderConfig.readHTTPPort(),
-              ProviderConfig.readProviderID() != nil,
+              (ProviderConfig.readLocalOnly() || ProviderConfig.readProviderID() != nil),
               StartupState.launchdInstallEvidenceExists() else {
             return false
         }
@@ -549,7 +606,8 @@ struct StartupState: Equatable {
         )
 
         var backgroundProviderHealthy = false
-        if ProviderConfig.readProviderID(paths: paths) != nil,
+        let isLocalOnly = ProviderConfig.readLocalOnly(paths: paths)
+        if (isLocalOnly || ProviderConfig.readProviderID(paths: paths) != nil),
            let port = ProviderConfig.readHTTPPort(paths: paths),
            launchdInstallEvidenceExists {
             backgroundProviderHealthy = await InstalledProviderMonitor.isHealthy(port: port)

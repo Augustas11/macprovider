@@ -304,6 +304,8 @@ struct HTTPServer: Sendable {
     let compatibilitySetManifest: CompatibilitySetManifest?
     let lifecycleStateStore: ProviderLifecycleStateStore
     let lifecycleLeaseStore: ProviderLifecycleLeaseStore
+    let localAPIKey: String?
+    let localUsageStore: LocalUsageStore?
     let images: LocalImageGeneration?
     let onListening: @Sendable () throws -> Void
 
@@ -322,6 +324,8 @@ struct HTTPServer: Sendable {
         compatibilitySetManifest: CompatibilitySetManifest? = nil,
         lifecycleStateStore: ProviderLifecycleStateStore = ProviderLifecycleStateStore(),
         lifecycleLeaseStore: ProviderLifecycleLeaseStore = ProviderLifecycleLeaseStore(),
+        localAPIKey: String? = nil,
+        localUsageStore: LocalUsageStore? = nil,
         onListening: @escaping @Sendable () throws -> Void = {}
     ) {
         if let mlx = modelRuntime as? ModelRuntime {
@@ -357,6 +361,8 @@ struct HTTPServer: Sendable {
         self.compatibilitySetManifest = compatibilitySetManifest
         self.lifecycleStateStore = lifecycleStateStore
         self.lifecycleLeaseStore = lifecycleLeaseStore
+        self.localAPIKey = localAPIKey
+        self.localUsageStore = localUsageStore
         self.onListening = onListening
         self.catalogStatus = ProviderCatalogStatusContext(
             trust: catalogTrust,
@@ -403,7 +409,10 @@ struct HTTPServer: Sendable {
                             lifecycleStateStore: lifecycleStateStore,
                             lifecycleLeaseStore: lifecycleLeaseStore,
                             continuousBatchQueueWaitTimeoutMS: config.continuousBatchQueueWaitTimeoutMS,
-                            images: images
+                            images: images,
+                            localOnlyMode: config.localOnly,
+                            localAPIKey: localAPIKey,
+                            localUsageStore: localUsageStore
                         )
                     )
                 }
@@ -566,6 +575,9 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
     private let compatibilitySetManifest: CompatibilitySetManifest?
     private let lifecycleStateStore: ProviderLifecycleStateStore
     private let lifecycleLeaseStore: ProviderLifecycleLeaseStore
+    private let localOnlyMode: Bool
+    private let localAPIKey: String?
+    private let localUsageStore: LocalUsageStore?
     private var requestHead: HTTPRequestHead?
     private var bodyBuffer: ByteBuffer?
     private var bodyTooLarge = false
@@ -611,7 +623,10 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         lifecycleStateStore: ProviderLifecycleStateStore = ProviderLifecycleStateStore(),
         lifecycleLeaseStore: ProviderLifecycleLeaseStore = ProviderLifecycleLeaseStore(),
         continuousBatchQueueWaitTimeoutMS: Int? = nil,
-        images: LocalImageGeneration? = nil
+        images: LocalImageGeneration? = nil,
+        localOnlyMode: Bool = false,
+        localAPIKey: String? = nil,
+        localUsageStore: LocalUsageStore? = nil
     ) {
         self.images = images
         self.queueWaitRetryAfterSeconds = Self.queueWaitRetryAfterSeconds(continuousBatchQueueWaitTimeoutMS)
@@ -632,6 +647,9 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         self.compatibilitySetManifest = compatibilitySetManifest
         self.lifecycleStateStore = lifecycleStateStore
         self.lifecycleLeaseStore = lifecycleLeaseStore
+        self.localOnlyMode = localOnlyMode
+        self.localAPIKey = localAPIKey
+        self.localUsageStore = localUsageStore
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
@@ -718,7 +736,34 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             return
         }
 
-        switch (requestHead.method, path(from: requestHead.uri)) {
+        let requestPath = path(from: requestHead.uri)
+        if localOnlyMode {
+            do {
+                guard Self.isLoopbackPeer(context.remoteAddress) else {
+                    throw APIError(status: 403, message: "Local-only mode accepts only loopback connections.", code: "local_only_loopback_required")
+                }
+                try Self.validateLoopbackHostHeader(requestHead.headers, requireHostHeader: true)
+                try Self.validateBrowserRequestHeaders(requestHead.headers)
+                let isUnauthenticatedProbe = requestHead.method == .GET
+                    && (requestPath == "/v1/health" || requestPath == "/v1/status" || requestPath == "/v1/capabilities")
+                if !isUnauthenticatedProbe,
+                   !Self.hasValidLocalAPIKey(headers: requestHead.headers, expectedKey: localAPIKey) {
+                    throw APIError(
+                        status: 401,
+                        message: "Local-only mode requires a valid local API bearer key.",
+                        code: "local_api_auth_required"
+                    )
+                }
+            } catch let apiErr as APIError {
+                writeAPIError(context: context, apiErr)
+                return
+            } catch {
+                writeAPIError(context: context, APIError(status: 403, message: "Forbidden local request.", code: "local_request_forbidden"))
+                return
+            }
+        }
+
+        switch (requestHead.method, requestPath) {
         case (.POST, "/v1/images/generations"):
             handleImageGeneration(context: context, cancel: false)
         case (.POST, "/v1/images/generations/cancel"):
@@ -729,6 +774,14 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             handleLocalCapabilities(context: context)
         case (_, "/v1/capabilities"):
             writeError(context: context, status: .methodNotAllowed, message: "method not allowed", code: "invalid_request")
+        case (.GET, "/v1/local/usage"):
+            handleLocalUsage(context: context, uri: requestHead.uri)
+        case (_, "/v1/local/usage"):
+            writeError(context: context, status: .methodNotAllowed, message: "method not allowed", code: "invalid_request", extraHeaders: [("Allow", "GET")])
+        case (.POST, "/v1/local/usage/clear-session"):
+            handleLocalUsageClearSession(context: context)
+        case (_, "/v1/local/usage/clear-session"):
+            writeError(context: context, status: .methodNotAllowed, message: "method not allowed", code: "invalid_request", extraHeaders: [("Allow", "POST")])
         case (.POST, "/v1/tokenize"):
             handleTokenUtility(context: context, operation: .tokenize)
         case (.POST, "/v1/detokenize"):
@@ -770,19 +823,20 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         }
     }
 
-    /// Loopback local-app only. A missing origin marker is a network request.
+    /// Loopback local-app or bearer-authenticated local tool only. A missing origin marker is a network request.
     /// The privacy-class header used by image generation is not required.
-    static func validateEmbeddingsAccess(headers: HTTPHeaders, peerIsLoopback: Bool) throws {
-        guard requestOrigin(headers: headers, settlementMetadata: nil, peerIsLoopback: peerIsLoopback) == .local else {
+    static func validateEmbeddingsAccess(headers: HTTPHeaders, peerIsLoopback: Bool, localAPIKey: String? = nil) throws {
+        guard requestOrigin(headers: headers, settlementMetadata: nil, peerIsLoopback: peerIsLoopback, localAPIKey: localAPIKey) == .local else {
             throw APIError(status: 403, message: "Embeddings are only available on this Mac.", code: "embeddings_local_only")
         }
+        try validateLoopbackHostHeader(headers)
         try validateBrowserRequestHeaders(headers)
     }
 
     private func handleEmbeddings(context: ChannelHandlerContext) {
         do {
             guard let head = requestHead else { return }
-            try Self.validateEmbeddingsAccess(headers: head.headers, peerIsLoopback: Self.isLoopbackPeer(context.remoteAddress))
+            try Self.validateEmbeddingsAccess(headers: head.headers, peerIsLoopback: Self.isLoopbackPeer(context.remoteAddress), localAPIKey: localAPIKey)
             try Self.validateJSONContentType(head.headers.first(name: "Content-Type"))
             try Self.validateContentEncoding(head.headers["Content-Encoding"])
             let bytes = bodyBuffer?.getBytes(at: bodyBuffer?.readerIndex ?? 0, length: bodyBuffer?.readableBytes ?? 0) ?? []
@@ -805,18 +859,19 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         }
     }
 
-    static func validateImageAccess(headers: HTTPHeaders, peerIsLoopback: Bool) throws {
-        guard requestOrigin(headers: headers, settlementMetadata: nil, peerIsLoopback: peerIsLoopback) == .local,
+    static func validateImageAccess(headers: HTTPHeaders, peerIsLoopback: Bool, localAPIKey: String? = nil) throws {
+        guard requestOrigin(headers: headers, settlementMetadata: nil, peerIsLoopback: peerIsLoopback, localAPIKey: localAPIKey) == .local,
               headers["X-MacProvider-Privacy-Class"].isEmpty else {
             throw APIError(status: 403, message: "Image generation accepts only local-app requests on loopback.", code: "local_images_only")
         }
+        try validateLoopbackHostHeader(headers)
         try validateBrowserRequestHeaders(headers)
     }
 
     private func handleImageGeneration(context: ChannelHandlerContext, cancel: Bool) {
         do {
             guard let head = requestHead else { return }
-            try Self.validateImageAccess(headers: head.headers, peerIsLoopback: Self.isLoopbackPeer(context.remoteAddress))
+            try Self.validateImageAccess(headers: head.headers, peerIsLoopback: Self.isLoopbackPeer(context.remoteAddress), localAPIKey: localAPIKey)
             guard let images else {
                 throw APIError(status: 503, message: "Image generation requires the native MLX provider runtime.", code: "image_generation_unavailable")
             }
@@ -857,6 +912,95 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         catch { writeAPIError(context: context, APIError(status: 400, message: "Invalid image request.", code: "invalid_image_request")) }
     }
 
+    static func recordLocalUsage(
+        into store: LocalUsageStore?,
+        model: String,
+        origin: RequestOrigin,
+        completion: CompletionResult
+    ) {
+        guard let store else { return }
+        let timeline = completion.timeline?.snapshot()
+        let prefillMS: Int? = timeline?.firstTokenMs.map { first in
+            Int(max(Int64(1), first - (timeline?.queueMs ?? 0)))
+        }
+        let timelineDecode = timeline?.decodeMs.flatMap { $0 > 0 ? Int($0) : nil }
+        let fallbackDecode = completion.generationMilliseconds.flatMap { $0 > 0 ? Int($0) : nil }
+        let decodeMS = timelineDecode ?? fallbackDecode
+        let outputTokens = completion.generatedCompletionTokens > 0
+            ? completion.generatedCompletionTokens
+            : completion.completionTokens
+        store.record(
+            model: model,
+            scope: origin == .local ? .local : .networkServed,
+            promptTokens: completion.promptTokens,
+            cachedTokens: completion.cachedPromptTokens,
+            outputTokens: outputTokens,
+            prefillMS: prefillMS,
+            decodeMS: decodeMS
+        )
+    }
+
+    private func handleLocalUsage(context: ChannelHandlerContext, uri: String) {
+        do {
+            guard Self.isLoopbackPeer(context.remoteAddress) else {
+                throw APIError(status: 403, message: "Local usage is only available on loopback.", code: "local_usage_forbidden")
+            }
+            let headers = requestHead?.headers ?? HTTPHeaders()
+            try Self.validateLoopbackHostHeader(headers)
+            try Self.validateBrowserRequestHeaders(headers)
+            guard let store = localUsageStore else {
+                throw APIError(status: 503, message: "Local usage store is unavailable.", code: "local_usage_unavailable")
+            }
+            var days = 7
+            var modelFilter: String? = nil
+            var scopeFilter: LocalUsageScope? = nil
+            if let comps = URLComponents(string: "http://127.0.0.1" + uri), let items = comps.queryItems {
+                for item in items {
+                    switch item.name {
+                    case "days":
+                        if let raw = item.value, let parsed = Int(raw) {
+                            days = parsed
+                        }
+                    case "model":
+                        if let raw = item.value, !raw.isEmpty {
+                            modelFilter = raw
+                        }
+                    case "scope":
+                        if let raw = item.value, let parsed = LocalUsageScope(rawValue: raw) {
+                            scopeFilter = parsed
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+            let snapshot = store.snapshot(days: days, model: modelFilter, scope: scopeFilter)
+            let data = try JSONEncoder().encode(snapshot)
+            writeRawJSON(context: context, status: .ok, data: data)
+        } catch let apiErr as APIError {
+            writeAPIError(context: context, apiErr)
+        } catch {
+            writeAPIError(context: context, APIError(status: 500, message: "Failed to read local usage.", code: "local_usage_error"))
+        }
+    }
+
+    private func handleLocalUsageClearSession(context: ChannelHandlerContext) {
+        do {
+            guard Self.isLoopbackPeer(context.remoteAddress) else {
+                throw APIError(status: 403, message: "Local usage is only available on loopback.", code: "local_usage_forbidden")
+            }
+            let headers = requestHead?.headers ?? HTTPHeaders()
+            try Self.validateLoopbackHostHeader(headers)
+            try Self.validateBrowserRequestHeaders(headers)
+            localUsageStore?.clearSession()
+            writeJSON(context: context, status: .ok, body: ["cleared": true])
+        } catch let apiErr as APIError {
+            writeAPIError(context: context, apiErr)
+        } catch {
+            writeAPIError(context: context, APIError(status: 500, message: "Failed to clear session usage.", code: "local_usage_error"))
+        }
+    }
+
     private func handleLocalCapabilities(context: ChannelHandlerContext) {
         let writer = ResponseWriter(context: context)
         let runtime = modelRuntime
@@ -865,10 +1009,16 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             let responses = await runtime.localResponsesCapabilities()
             let utilities = await runtime.localTokenUtilityCapabilities()
             let localUsage = await providerStatus.currentLocalUsage()
+            let localOnlyMode = self.localOnlyMode
+            let bearerAuthEnabled = self.localAPIKey != nil
             writer.writeJSON(status: .ok, body: [
                 "object": "local_capabilities",
                 "model": responses.model as Any? ?? NSNull(),
-                "authorization": ["policy": "loopback_local_process", "bearer_auth": false],
+                "local_only": localOnlyMode,
+                "authorization": [
+                    "policy": bearerAuthEnabled ? "loopback_bearer_or_local_app" : "loopback_local_process",
+                    "bearer_auth": bearerAuthEnabled,
+                ],
                 // SPEC-001-R011: local use is not billable, not counted, and
                 // yields to network buyers.
                 "local_priority": [
@@ -1186,8 +1336,20 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         let origin = Self.requestOrigin(
             headers: requestHead?.headers ?? HTTPHeaders(),
             settlementMetadata: settlementMetadata,
-            peerIsLoopback: Self.isLoopbackPeer(context.remoteAddress)
+            peerIsLoopback: Self.isLoopbackPeer(context.remoteAddress),
+            localAPIKey: localAPIKey
         )
+        if origin == .local {
+            do {
+                try Self.validateLoopbackHostHeader(requestHead?.headers ?? HTTPHeaders())
+            } catch let apiErr as APIError {
+                writeAPIError(context: context, apiErr)
+                return
+            } catch {
+                writeAPIError(context: context, APIError(status: 403, message: "Forbidden Host header", code: "host_header_forbidden"))
+                return
+            }
+        }
         let localLease: LocalPreemptionLease? = origin == .local ? LocalPreemptionLease() : nil
         // Receipt-audit and KV-cache log lines tag local work so it never
         // reads as buyer traffic; receipts keep the inbound request id.
@@ -1271,6 +1433,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     requestID: auditRequestID,
                     settlementMetadata: settlementMetadata,
                     localLease: localLease,
+                    origin: origin,
                     idlePrewarmer: idlePrewarmer
                 )
                 return
@@ -1278,6 +1441,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
 
             let providerStatus = providerStatus
             let idlePrewarmer = idlePrewarmer
+            let localUsageStore = localUsageStore
             let task = Task.detached { @Sendable [modelRuntime = servingRuntime, servingLease, providerStatus, request, writer, warmSwapEnabled, receiptBuilder, providerID, auditRequestID, logRequestID, settlementMetadata, idlePrewarmer, requestAcceptedAt, disconnect, localLease] in
                 defer { servingLease?.release() }
                 let warmMember = servingLease?.memberKey
@@ -1370,6 +1534,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     )
                     let unixTsSeconds = Int64(Date().timeIntervalSince1970)
                     await providerStatus.finishRequest(startedAt: startedAt, completion: completion, failed: false, localLease: localLease, warmMember: warmMember)
+                    Self.recordLocalUsage(into: localUsageStore, model: request.model, origin: origin, completion: completion)
                     KVCacheTelemetry.emitRequestCompleted(
                         providerID: providerID,
                         requestID: logRequestID,
@@ -1654,33 +1819,38 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
     }
 
     static func validateBrowserRequestHeaders(_ headers: HTTPHeaders) throws {
-        let fetchSite = headers.first(name: "Sec-Fetch-Site")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if fetchSite == "cross-site" {
-            throw APIError(
-                status: 403,
-                message: "Browser-originated cross-site requests are not accepted by the local inference endpoint.",
-                code: "browser_request_forbidden",
-                param: "Sec-Fetch-Site"
-            )
+        for rawFetchSite in headers["Sec-Fetch-Site"] {
+            let fetchSite = rawFetchSite.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if fetchSite == "cross-site" {
+                throw APIError(
+                    status: 403,
+                    message: "Browser-originated cross-site requests are not accepted by the local inference endpoint.",
+                    code: "browser_request_forbidden",
+                    param: "Sec-Fetch-Site"
+                )
+            }
         }
-        guard let origin = headers.first(name: "Origin")?.trimmingCharacters(in: .whitespacesAndNewlines), !origin.isEmpty else {
-            return
-        }
-        guard let url = URL(string: origin), let host = url.host?.lowercased(), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
-            throw APIError(
-                status: 403,
-                message: "Browser-originated requests must use a trusted local origin.",
-                code: "browser_request_forbidden",
-                param: "Origin"
-            )
-        }
-        guard host == "127.0.0.1" || host == "localhost" || host == "::1" else {
-            throw APIError(
-                status: 403,
-                message: "Browser-originated requests must use a trusted local origin.",
-                code: "browser_request_forbidden",
-                param: "Origin"
-            )
+        for rawOrigin in headers["Origin"] {
+            let origin = rawOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
+            if origin.isEmpty {
+                throw APIError(
+                    status: 403,
+                    message: "Browser-originated requests must use a trusted local origin.",
+                    code: "browser_request_forbidden",
+                    param: "Origin"
+                )
+            }
+            guard let url = URL(string: origin),
+                  let host = url.host?.lowercased(),
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                  host == "127.0.0.1" || host == "localhost" || host == "::1" else {
+                throw APIError(
+                    status: 403,
+                    message: "Browser-originated requests must use a trusted local origin.",
+                    code: "browser_request_forbidden",
+                    param: "Origin"
+                )
+            }
         }
     }
 
@@ -1700,14 +1870,16 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         requestID: String,
         settlementMetadata: SettlementReceiptMetadata?,
         localLease: LocalPreemptionLease?,
+        origin: RequestOrigin,
         idlePrewarmer: IdlePrewarmer?
     ) {
         let created = Int(Date().timeIntervalSince1970)
         let id = "chatcmpl-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
 
         let providerStatus = providerStatus
+        let localUsageStore = localUsageStore
         let logRequestID = Self.logRequestID(requestID, localLease: localLease)
-        let task = Task.detached { @Sendable [modelRuntime, servingLease, providerStatus, request, writer, warmSwapEnabled, receiptBuilder, providerID, requestID, logRequestID, settlementMetadata, idlePrewarmer, disconnect, localLease] in
+        let task = Task.detached { @Sendable [modelRuntime, servingLease, providerStatus, localUsageStore, request, writer, warmSwapEnabled, receiptBuilder, providerID, requestID, logRequestID, settlementMetadata, idlePrewarmer, disconnect, localLease, origin] in
             defer { servingLease?.release() }
             let warmMember = servingLease?.memberKey
             var startedAt = Date()
@@ -1832,6 +2004,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 }
                 completion.timeline = requestTimeline
                 await providerStatus.finishRequest(startedAt: startedAt, completion: completion, failed: false, localLease: localLease, warmMember: warmMember)
+                Self.recordLocalUsage(into: localUsageStore, model: request.model, origin: origin, completion: completion)
                 // The buyer left after generation finished: the relay's
                 // cancelled-after-completion case. The tokens were generated,
                 // but nothing (usage, [DONE], receipt) can reach the buyer, so
@@ -2249,10 +2422,133 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
     /// network: misclassifying a buyer as local would let local policy
     /// preempt or deprioritise paid work, while treating an unmarked local
     /// tool as a buyer only costs that tool its local accounting.
+    /// DNS-rebinding protection (adapted from sybil-solutions/local-ai-app
+    /// server/meter.js, MIT License): require exactly one loopback `Host`
+    /// header (with optional strict numeric port) on local inference requests
+    /// so a remote website rebinding its domain to 127.0.0.1 cannot reach the
+    /// local API.
+    static func validateLoopbackHostHeader(_ headers: HTTPHeaders, requireHostHeader: Bool = false) throws {
+        let hostHeaders = headers["Host"]
+        if hostHeaders.isEmpty {
+            if requireHostHeader {
+                throw APIError(
+                    status: 403,
+                    message: "DNS rebinding protection: local inference endpoint requires a single loopback Host header.",
+                    code: "host_header_forbidden",
+                    param: "Host"
+                )
+            }
+            return
+        }
+        guard hostHeaders.count == 1 else {
+            throw APIError(
+                status: 403,
+                message: "DNS rebinding protection: local inference endpoint requires a single loopback Host header.",
+                code: "host_header_forbidden",
+                param: "Host"
+            )
+        }
+        let rawHost = hostHeaders[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawHost.isEmpty else {
+            throw APIError(
+                status: 403,
+                message: "DNS rebinding protection: local inference endpoint requires a single loopback Host header.",
+                code: "host_header_forbidden",
+                param: "Host"
+            )
+        }
+        let hostOnly: String
+        let portPart: Substring?
+        if rawHost.hasPrefix("[") {
+            guard let closingBracket = rawHost.firstIndex(of: "]") else {
+                throw APIError(
+                    status: 403,
+                    message: "DNS rebinding protection: local inference endpoint accepts only loopback Host headers.",
+                    code: "host_header_forbidden",
+                    param: "Host"
+                )
+            }
+            hostOnly = String(rawHost[rawHost.index(after: rawHost.startIndex)..<closingBracket]).lowercased()
+            let suffix = rawHost[rawHost.index(after: closingBracket)...]
+            if suffix.isEmpty {
+                portPart = nil
+            } else if suffix.first == ":" {
+                portPart = suffix.dropFirst()
+            } else {
+                throw APIError(
+                    status: 403,
+                    message: "DNS rebinding protection: local inference endpoint accepts only loopback Host headers.",
+                    code: "host_header_forbidden",
+                    param: "Host"
+                )
+            }
+        } else if let colon = rawHost.firstIndex(of: ":") {
+            hostOnly = String(rawHost[..<colon]).lowercased()
+            portPart = rawHost[rawHost.index(after: colon)...]
+        } else {
+            hostOnly = rawHost.lowercased()
+            portPart = nil
+        }
+        if let portPart {
+            guard !portPart.isEmpty,
+                  portPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let portNum = Int(portPart),
+                  (1...65535).contains(portNum) else {
+                throw APIError(
+                    status: 403,
+                    message: "DNS rebinding protection: local inference endpoint accepts only loopback Host headers.",
+                    code: "host_header_forbidden",
+                    param: "Host"
+                )
+            }
+        }
+        if hostOnly == "localhost" || hostOnly == "::1" || isLoopbackIPv4Host(hostOnly) {
+            return
+        }
+        throw APIError(
+            status: 403,
+            message: "DNS rebinding protection: local inference endpoint accepts only loopback Host headers.",
+            code: "host_header_forbidden",
+            param: "Host"
+        )
+    }
+
+    private static func isLoopbackIPv4Host(_ host: String) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4, parts[0] == "127" else { return false }
+        return parts.allSatisfy { part in
+            guard let octet = Int(part), (0...255).contains(octet), String(octet) == String(part) else {
+                return false
+            }
+            return true
+        }
+    }
+
+    static func hasValidLocalAPIKey(headers: HTTPHeaders, expectedKey: String?) -> Bool {
+        guard let expectedKey, !expectedKey.isEmpty else { return false }
+        for rawAuth in headers["Authorization"] {
+            let trimmed = rawAuth.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count > 7, trimmed.prefix(7).lowercased() == "bearer " {
+                let token = String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if LocalAPIKeyStore.constantTimeEqual(token, expectedKey) {
+                    return true
+                }
+            }
+        }
+        for rawKey in headers["x-api-key"] {
+            let token = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if LocalAPIKeyStore.constantTimeEqual(token, expectedKey) {
+                return true
+            }
+        }
+        return false
+    }
+
     static func requestOrigin(
         headers: HTTPHeaders,
         settlementMetadata: SettlementReceiptMetadata?,
-        peerIsLoopback: Bool
+        peerIsLoopback: Bool,
+        localAPIKey: String? = nil
     ) -> RequestOrigin {
         let markers = headers[requestOriginHeaderName].map {
             $0.trimmingCharacters(in: .whitespaces).lowercased()
@@ -2261,7 +2557,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
               settlementMetadata == nil,
               headers[settlementMetadataHeaderName].isEmpty,
               !markers.contains(coordinatorOriginValue),
-              markers == [localAppOriginValue]
+              markers == [localAppOriginValue] || hasValidLocalAPIKey(headers: headers, expectedKey: localAPIKey)
         else { return .network }
         return .local
     }

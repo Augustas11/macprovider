@@ -5,6 +5,7 @@ import Combine
 final class MenuBarController {
     enum Action {
         case openDashboard
+        case openUsage
         case openEarnings
         case openOnboarding
         case pause
@@ -79,6 +80,11 @@ final class MenuBarController {
         let menu = NSMenu()
         menu.autoenablesItems = false
 
+        let activeModelItem = NSMenuItem(title: "Model: None loaded", action: nil, keyEquivalent: "")
+        activeModelItem.identifier = .activeModelRow
+        activeModelItem.isEnabled = false
+        menu.addItem(activeModelItem)
+
         let statusItem = NSMenuItem(title: "Idle", action: nil, keyEquivalent: "")
         statusItem.identifier = .statusRow
         statusItem.isEnabled = false
@@ -117,15 +123,20 @@ final class MenuBarController {
         menu.addItem(dismissBadgeItem)
 
         menu.addItem(.separator())
-        menu.addItem(action("Open Malibu", key: "d") { self.onAction(.openDashboard) })
-        menu.addItem(action("Earnings", key: "") { self.onAction(.openEarnings) })
+        menu.addItem(action("Quick Chat", key: "d") { self.onAction(.openDashboard) })
+        menu.addItem(action("Serving Stats", key: "") { self.onAction(.openUsage) })
+        menu.addItem(action("Earn", key: "") { self.onAction(.openEarnings) })
         menu.addItem(action(String(localized: "Settings…", comment: "Menu bar settings action"), key: ",") { self.onAction(.openSettings) })
         menu.addItem(action("Set up…", key: "o") { self.onAction(.openOnboarding) })
         menu.addItem(action("Reset Provider Service…", key: "") { self.onAction(.resetProviderService) })
         menu.addItem(action("Export Diagnostics…", key: "") { self.onAction(.exportDiagnostics) })
         menu.addItem(.separator())
-        menu.addItem(action("Pause", key: "") { self.onAction(.pause) })
-        menu.addItem(action("Resume", key: "") { self.onAction(.resume) })
+        let pauseItem = action("Pause Earning", key: "") { self.onAction(.pause) }
+        pauseItem.identifier = .pauseAction
+        menu.addItem(pauseItem)
+        let resumeItem = action("Resume Earning", key: "") { self.onAction(.resume) }
+        resumeItem.identifier = .resumeAction
+        menu.addItem(resumeItem)
         menu.addItem(.separator())
         menu.addItem(action("Quit and Uninstall…", key: "") { self.onAction(.quitAndUninstall) })
         menu.addItem(action("Quit", key: "q") { NSApp.terminate(nil) })
@@ -187,8 +198,23 @@ final class MenuBarController {
             verdict: rewardVerdict,
             dismissedThreshold: dismissedUnclaimedThreshold
         )
-        menu.item(withIdentifier: .statusRow)?.title = status.label
+        let isLocalOnly = ProviderConfig.readLocalOnly()
+        let activeModelName = ShellSidebarPresentation.footerModel(snapshot)
+        let localOnlyStatus: String = {
+            switch snapshot.state {
+            case .serving: return "Local AI ready"
+            case .starting, .reconnecting: return "Starting local AI…"
+            default: return status.label
+            }
+        }()
+        menu.item(withIdentifier: .activeModelRow)?.title = isLocalOnly
+            ? "Model: \(activeModelName) · Local only"
+            : "Model: \(activeModelName)"
+        menu.item(withIdentifier: .statusRow)?.title = isLocalOnly ? localOnlyStatus : status.label
         menu.item(withIdentifier: .earningsRow)?.title = AgentSnapshotPresenter.earningsLine(snapshot, verdict: rewardVerdict)
+        menu.item(withIdentifier: .earningsRow)?.isHidden = isLocalOnly
+        menu.item(withIdentifier: .pauseAction)?.isHidden = isLocalOnly
+        menu.item(withIdentifier: .resumeAction)?.isHidden = isLocalOnly
         if let cliLine = AgentSnapshotPresenter.cliVersionMenuLine(snapshot),
            let item = menu.item(withIdentifier: .cliVersionRow) {
             item.title = cliLine
@@ -235,27 +261,42 @@ final class MenuBarController {
     }
 
     private func menuTooltip(_ snapshot: AgentSnapshot) -> String {
+        let isLocalOnly = ProviderConfig.readLocalOnly()
+        let activeModelName = ShellSidebarPresentation.footerModel(snapshot)
         let rewardVerdict = AgentSnapshotPresenter.rewardVerdict(snapshot)
         let status = AgentSnapshotPresenter.consolidatedStatus(snapshot)
+        let localOnlyStatus: String = {
+            switch snapshot.state {
+            case .serving: return "Local AI ready"
+            case .starting, .reconnecting: return "Starting local AI…"
+            default: return status.label
+            }
+        }()
         var lines = [
-            status.label,
-            AgentSnapshotPresenter.earningsLine(snapshot, verdict: rewardVerdict),
+            "Model: \(activeModelName)",
+            isLocalOnly ? localOnlyStatus : status.label,
         ]
+        if !isLocalOnly {
+            lines.append(AgentSnapshotPresenter.earningsLine(snapshot, verdict: rewardVerdict))
+        }
         if let cliLine = AgentSnapshotPresenter.cliVersionMenuLine(snapshot) {
             lines.append(cliLine)
         }
-        lines.append("Click to open dashboard · Right-click for menu")
+        lines.append("Click for Quick Chat · Right-click for menu")
         return lines.joined(separator: "\n")
     }
 }
 
 private extension NSUserInterfaceItemIdentifier {
+    static let activeModelRow = NSUserInterfaceItemIdentifier("malibu.menubar.activeModel")
     static let statusRow = NSUserInterfaceItemIdentifier("malibu.menubar.status")
     static let earningsRow = NSUserInterfaceItemIdentifier("malibu.menubar.earnings")
     static let cliVersionRow = NSUserInterfaceItemIdentifier("malibu.menubar.cliVersion")
     static let updateAction = NSUserInterfaceItemIdentifier("malibu.menubar.update")
     static let backlogRow = NSUserInterfaceItemIdentifier("malibu.menubar.backlog")
     static let dismissBacklogBadge = NSUserInterfaceItemIdentifier("malibu.menubar.dismissBacklogBadge")
+    static let pauseAction = NSUserInterfaceItemIdentifier("malibu.menubar.pause")
+    static let resumeAction = NSUserInterfaceItemIdentifier("malibu.menubar.resume")
 }
 
 private extension NSMenu {

@@ -58,6 +58,8 @@ private struct OnboardingRootView: View {
     let repairExistingInstall: Bool
     let onDone: () -> Void
     @StateObject private var controller: LaunchProviderController
+    @State private var selectedLocalModelID: String = LocalStarterModel.recommended().id
+    @State private var showEarnInviteSetup = false
 
     init(
         agent: MalibuAgent,
@@ -114,20 +116,93 @@ private struct OnboardingRootView: View {
     private var content: some View {
         switch controller.stage {
         case .idle:
-            stageRow(
-                title: repairExistingInstall ? "Repair ready" : "Ready",
-                detail: repairExistingInstall ? OnboardingCopy.repairDetail : OnboardingCopy.idleDetail
-            ) {
-                VStack(alignment: .leading, spacing: 8) {
-                    if !repairExistingInstall {
-                        referralAvailability
-                        launchButton(title: "Launch Provider")
-                        Text("No wallet needed to start — add one anytime after.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        launchButton(title: "Repair Provider")
+            if !repairExistingInstall {
+                VStack(alignment: .leading, spacing: 14) {
+                    stageRow(
+                        title: "Run uncensored AI on this Mac",
+                        detail: "No invite or account needed. Runs locally on Apple Silicon with a private OpenAI & Anthropic-compatible API."
+                    ) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            let ramGB = LocalStarterModel.currentMacRAMGB()
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(LocalStarterModel.catalog) { model in
+                                    let fit = model.fit(forRAMGB: ramGB)
+                                    let isSelected = selectedLocalModelID == model.id
+                                    Button {
+                                        selectedLocalModelID = model.id
+                                    } label: {
+                                        HStack(alignment: .top, spacing: 10) {
+                                            Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                                                .foregroundStyle(isSelected ? MalibuBrand.coral : .secondary)
+                                                .padding(.top, 2)
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                HStack(spacing: 6) {
+                                                    Text(model.displayName)
+                                                        .font(.callout.weight(.semibold))
+                                                        .foregroundStyle(.primary)
+                                                    if model.uncensored {
+                                                        Text("Uncensored")
+                                                            .font(.caption2.weight(.semibold))
+                                                            .padding(.horizontal, 6)
+                                                            .padding(.vertical, 2)
+                                                            .background(MalibuBrand.coral.opacity(0.14), in: Capsule())
+                                                            .foregroundStyle(MalibuBrand.coral)
+                                                    }
+                                                    Spacer()
+                                                    Text(fit.label)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(fit == .fits ? .green : (fit == .tight ? .orange : .secondary))
+                                                }
+                                                Text(model.summary)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                        }
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(
+                                            isSelected ? MalibuBrand.coral.opacity(0.07) : Color(nsColor: .controlBackgroundColor),
+                                            in: RoundedRectangle(cornerRadius: 8)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .stroke(isSelected ? MalibuBrand.coral.opacity(0.6) : Color.primary.opacity(0.08), lineWidth: 1)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            Button("Start Local AI") {
+                                Task { await controller.launchLocalOnly(model: selectedLocalModelID) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(MalibuBrand.coral)
+                            .keyboardShortcut(.defaultAction)
+                        }
                     }
+
+                    DisclosureGroup("Have an invite? Earn by sharing spare capacity", isExpanded: $showEarnInviteSetup) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(OnboardingCopy.idleDetail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            referralAvailability
+                            launchButton(title: "Launch Provider")
+                            Text("No wallet needed to start — add one anytime after.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.top, 8)
+                    }
+                    .font(.callout)
+                }
+            } else {
+                stageRow(
+                    title: "Repair ready",
+                    detail: OnboardingCopy.repairDetail
+                ) {
+                    launchButton(title: "Repair Provider")
                 }
             }
         case .runningCLIInstall:
