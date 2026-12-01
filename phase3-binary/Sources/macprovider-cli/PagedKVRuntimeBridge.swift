@@ -2236,9 +2236,12 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                 dummyAttention.reserveCapacity(visitCount)
                 visitCaches.reserveCapacity(visitCount)
                 for visit in 0 ..< visitCount {
-                    guard let stagedList = convTransaction.cache[visit] as? CacheList,
-                          stagedList.childCount == 2
-                    else {
+                    guard let stagedList = convTransaction.cache[visit] as? CacheList else {
+                        throw ContinuousBatchSchedulerError.unsupported("continuous_batching_invalid_cache_layout")
+                    }
+                    var children: [KVCache] = []
+                    stagedList.mapChildren { children.append($0); return $0 }
+                    guard children.count == 2 else {
                         throw ContinuousBatchSchedulerError.unsupported("continuous_batching_invalid_cache_layout")
                     }
                     let attention = Inkling2StagedAttentionCache(
@@ -2247,8 +2250,8 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                         proposalTokenCount: input.proposalTokens.count
                     )
                     stagedAttention.append(attention)
-                    dummyAttention.append(stagedList[0])
-                    visitCaches.append(CacheList(attention, stagedList[1]))
+                    dummyAttention.append(children[0])
+                    visitCaches.append(CacheList(attention, children[1]))
                 }
                 let valid = [input.currentToken] + input.proposalTokens
                 let tokens = MLXArray(valid.map(Int32.init), [1, width])
@@ -7091,29 +7094,48 @@ enum PagedKVRowAttention {
 /// not conform to `KVCacheRowAttentionProtocol` so `Inkling2Model` calls
 /// `update(keys:values:)` directly for both multi-token verify (`verify == true`)
 /// and depth-0 single-token verify (`width == 1`), receiving chronological K/V.
-private final class Inkling2StagedAttentionCache: BaseKVCache {
+private final class Inkling2StagedAttentionCache: KVCache, @unchecked Sendable {
     private let rowCache: PagedKVCache
     private let inputTokenCount: Int
     private let proposalTokenCount: Int
-    private var currentOffset: Int
+    var offset: Int
     private(set) var pendingResolution: PagedKVBatchLayerCache.PendingMTPResolution?
 
     init(rowCache: PagedKVCache, inputTokenCount: Int, proposalTokenCount: Int) {
         self.rowCache = rowCache
         self.inputTokenCount = inputTokenCount
         self.proposalTokenCount = proposalTokenCount
-        self.currentOffset = rowCache.offset
-        super.init()
+        self.offset = rowCache.offset
     }
 
-    override var offset: Int {
-        get { currentOffset }
-        set { currentOffset = newValue }
+    var maxSize: Int? { rowCache.maxSize }
+    var state: [MLXArray] {
+        get { rowCache.state }
+        set { _ = newValue }
+    }
+    var metaState: [String] {
+        get { [] }
+        set { _ = newValue }
+    }
+    var isTrimmable: Bool { false }
+    func innerState() -> [MLXArray] { [] }
+    func trim(_ n: Int) -> Int { 0 }
+    func makeMask(
+        n: Int,
+        windowSize: Int?,
+        returnArray: Bool
+    ) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        rowCache.makeMask(n: n, windowSize: windowSize, returnArray: returnArray)
+    }
+    func copy() -> any KVCache {
+        Inkling2StagedAttentionCache(
+            rowCache: rowCache,
+            inputTokenCount: inputTokenCount,
+            proposalTokenCount: proposalTokenCount
+        )
     }
 
-    override var maxSize: Int? { rowCache.maxSize }
-
-    override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+    func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
         let resolvedKeys: MLXArray
         let resolvedValues: MLXArray
         if let staged = rowCache.stageUncommitted(keys: keys, values: values) {
@@ -7128,7 +7150,7 @@ private final class Inkling2StagedAttentionCache: BaseKVCache {
         } else {
             return (keys, values)
         }
-        currentOffset += keys.dim(2)
+        offset += keys.dim(2)
         pendingResolution = PagedKVBatchLayerCache.PendingMTPResolution(
             rowCache: rowCache,
             inputTokenCount: inputTokenCount,

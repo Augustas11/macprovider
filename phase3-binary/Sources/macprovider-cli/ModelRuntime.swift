@@ -12207,7 +12207,7 @@ maxTokens: boundedMaxTokens,
         }
         try drainCancelled.check()
         CBTrace.log(request.requestID, "rt_complete_enter")
-        if (serialNativeMTP == nil || continuousBatchingScheduler != nil),
+        if (serialNativeMTP == nil || continuousBatchScheduler != nil),
            !request.containsNonTextMessageContentPart,
            let completion = try await attachedContinuousBatchCompletion(
             request: request,
@@ -13284,7 +13284,7 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
         let batchedIdleState = StructuredStreamingIdleState(enabled: Self.requiresStructuredValidation(request.responseFormat))
         let batchedCompletionStartedAt = Date()
         let batchedCompletion: CompletionResult?
-        if serialNativeMTP != nil && continuousBatchingScheduler == nil {
+        if serialNativeMTP != nil && continuousBatchScheduler == nil {
             batchedCompletion = nil
         } else {
             batchedCompletion = try await Self.withStructuredStreamingIdleTimeout(
