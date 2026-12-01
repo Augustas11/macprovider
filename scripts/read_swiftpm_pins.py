@@ -42,12 +42,10 @@ EXPECTED_LOCATIONS = {
 # scripts: the upstream watch imports these names, and a test checks them
 # against the SPEC-048 fork table.
 SPEC048_MLX_SWIFT_LM_FORK = "https://github.com/Augustas11/mlx-swift-lm"
-# 3.33.0-macprovider.93 (#2524) on 3.33.0-macprovider.92: GLM-5.3-Flash KDA
-# prefill runs the conv, SiLU and q/k L2 norm, and the gated RMSNorm, as two
-# fused bit-exact Metal kernels (identical greedy tokens; TTFT -3.5% at 3,673
-# and -3.1 to -3.6% at 14,126 prompt tokens against both controls).
-SPEC048_MLX_SWIFT_LM_TAG = "3.33.0-macprovider.93"
-SPEC048_MLX_SWIFT_LM_REVISION = "e9146798dc4e0e73639e193113187752fdc8e322"
+# 3.33.0-macprovider.94 (#2533) on 3.33.0-macprovider.93: Inkling 2: keep
+# 1-token batched decode exact at 16 rows and fuse CB router.
+SPEC048_MLX_SWIFT_LM_TAG = "3.33.0-macprovider.94"
+SPEC048_MLX_SWIFT_LM_REVISION = "da8742ddc45fd870b916f31c86f74cf7330e4ba2"
 SPEC048_MLX_SWIFT_LM_UPSTREAM_BASE = "ca661dc6885f8603e911746838b60d312439a368"
 SPEC048_MLX_SWIFT_FORK = "https://github.com/Augustas11/mlx-swift"
 SPEC048_MLX_SWIFT_TAG = "0.33.0-macprovider.28"

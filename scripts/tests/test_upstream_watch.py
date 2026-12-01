@@ -98,7 +98,7 @@ class SwiftPMPinParsingTests(unittest.TestCase):
         payload = json.loads(fixture.read_text())
         payload["pins"][1]["location"] = "https://github.com/Augustas11/mlx-swift-lm.git"
         payload["pins"][1]["state"] = {
-            "revision": "e9146798dc4e0e73639e193113187752fdc8e322"
+            "revision": "da8742ddc45fd870b916f31c86f74cf7330e4ba2"
         }
         with tempfile.TemporaryDirectory() as temporary:
             resolved = Path(temporary) / "Package.resolved"
@@ -108,11 +108,11 @@ class SwiftPMPinParsingTests(unittest.TestCase):
 
         self.assertEqual(
             pins["mlx_swift_lm"],
-            "e9146798dc4e0e73639e193113187752fdc8e322",
+            "da8742ddc45fd870b916f31c86f74cf7330e4ba2",
         )
         self.assertEqual(
             pins["mlx_swift_lm_revision"],
-            "e9146798dc4e0e73639e193113187752fdc8e322",
+            "da8742ddc45fd870b916f31c86f74cf7330e4ba2",
         )
 
     def test_fails_closed_when_spec048_fork_uses_unreviewed_revision(self):
@@ -192,7 +192,7 @@ class SwiftPMPinParsingTests(unittest.TestCase):
         pins = read_pins(resolved)
 
         self.assertEqual(
-            pins["mlx_swift_lm_revision"], "e9146798dc4e0e73639e193113187752fdc8e322"
+            pins["mlx_swift_lm_revision"], "da8742ddc45fd870b916f31c86f74cf7330e4ba2"
         )
         self.assertEqual(
             pins["mlx_swift_revision"], "52ae025cbfac595328bd7fad23c8bce560bbe57c"

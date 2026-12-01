@@ -17,6 +17,8 @@ let package = Package(
         )
     ],
     dependencies: [
+        // Tag 3.33.0-macprovider.94 (#2533) on 3.33.0-macprovider.93: Inkling
+        // 2: keep 1-token batched decode exact at 16 rows and fuse CB router.
         // Tag 3.33.0-macprovider.93 (#2524) on 3.33.0-macprovider.92:
         // GLM-5.3-Flash KDA prefill runs the conv, SiLU and q/k L2 norm, and
         // the gated RMSNorm, as two fused bit-exact Metal kernels (identical
@@ -309,7 +311,7 @@ let package = Package(
         // dd68f1d2d; mlx-c unchanged).
         .package(
             url: "https://github.com/Augustas11/mlx-swift-lm.git",
-            revision: "e9146798dc4e0e73639e193113187752fdc8e322"
+            revision: "da8742ddc45fd870b916f31c86f74cf7330e4ba2"
         ),
         .package(
             url: "https://github.com/huggingface/swift-transformers.git",
