@@ -1661,23 +1661,54 @@ actor InferenceRelay {
             enqueueFrame: { buffer.enqueue($0) }
         )
 
-        let consumer = Task<Int, Error> {
-            while let data = buffer.next() {
-                try Task.checkCancellation()
-                guard !state.terminalSent else {
-                    continue
-                }
+        let privacyFlusher: PrivacyStreamTickFlusher? = privacySealer.map { sealer in
+            PrivacyStreamTickFlusher { batch in
+                guard !state.terminalSent else { return }
                 let seq = state.nextSeq()
                 try await sendChunk(
                     requestID: requestID,
                     stream: true,
                     seq: seq,
-                    data: data,
+                    data: batch,
                     state: state,
                     tier2Session: tier2Session,
-                    privacySealer: privacySealer,
+                    privacySealer: sealer,
                     sendFrame: sendFrame
                 )
+            }
+        }
+
+        let consumer = Task<Int, Error> {
+            while let data = buffer.next() {
+                if Task.isCancelled {
+                    await privacyFlusher?.cancel()
+                    throw CancellationError()
+                }
+                guard !state.terminalSent else {
+                    continue
+                }
+                if let privacyFlusher {
+                    try await privacyFlusher.push(data)
+                } else {
+                    let seq = state.nextSeq()
+                    try await sendChunk(
+                        requestID: requestID,
+                        stream: true,
+                        seq: seq,
+                        data: data,
+                        state: state,
+                        tier2Session: tier2Session,
+                        privacySealer: nil,
+                        sendFrame: sendFrame
+                    )
+                }
+            }
+            if let privacyFlusher {
+                if Task.isCancelled || state.isCancelled || state.terminalSent {
+                    await privacyFlusher.cancel()
+                } else {
+                    try await privacyFlusher.finish()
+                }
             }
             return state.chunksSent
         }
@@ -2500,12 +2531,102 @@ private final class PrivacyResponseSealerBox: @unchecked Sendable {
                 : try endpointAdapter.translateResponse(data)
             defer { translated.resetBytes(in: 0..<translated.count) }
             data.resetBytes(in: 0..<data.count)
-            let frame = try sealer.seal(&translated, final: false)
+            let frame = try sealer.seal(&translated, final: false, padded: true)
             return frame
         }
-        let frame = try sealer.seal(&data, final: final)
+        let frame = try sealer.seal(&data, final: final, padded: true)
         if final { finalEmitted = true }
         return frame
+    }
+}
+
+/// SPEC-049-R014 v0.9.0 (H1): coalesces streaming privacy response chunks and
+/// flushes them on a fixed 100 ms time tick (capping added TTFT delay at
+/// <= 100 ms) so individual token emission timing is hidden from relays.
+actor PrivacyStreamTickFlusher {
+    private let tickNanoseconds: UInt64
+    private let onFlush: @Sendable (String) async throws -> Void
+    private var pending = ""
+    private var timerTask: Task<Void, Never>?
+    private var flushTask: Task<Void, Error>?
+    private var flushError: Error?
+    private var closed = false
+
+    init(
+        tickNanoseconds: UInt64 = PrivacyResponseSealer.responseFlushTickNanoseconds,
+        onFlush: @escaping @Sendable (String) async throws -> Void
+    ) {
+        self.tickNanoseconds = tickNanoseconds
+        self.onFlush = onFlush
+    }
+
+    func push(_ chunk: String) async throws {
+        if let flushError { throw flushError }
+        guard !closed, !chunk.isEmpty else { return }
+        pending.append(chunk)
+        if timerTask == nil && flushTask == nil {
+            let delay = tickNanoseconds
+            timerTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: delay)
+                guard !Task.isCancelled else { return }
+                await self?.flushFromTimer()
+            }
+        }
+    }
+
+    private func flushFromTimer() async {
+        timerTask = nil
+        guard !closed, flushError == nil, !pending.isEmpty else { return }
+        let batch = pending
+        pending = ""
+        let send = onFlush
+        let task = Task { try await send(batch) }
+        flushTask = task
+        do {
+            try await task.value
+        } catch {
+            flushError = error
+        }
+        flushTask = nil
+        if !closed, flushError == nil, !pending.isEmpty, timerTask == nil {
+            let delay = tickNanoseconds
+            timerTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: delay)
+                guard !Task.isCancelled else { return }
+                await self?.flushFromTimer()
+            }
+        }
+    }
+
+    func finish() async throws {
+        closed = true
+        timerTask?.cancel()
+        timerTask = nil
+        if let flushTask {
+            do {
+                try await flushTask.value
+            } catch {
+                flushError = error
+            }
+            self.flushTask = nil
+        }
+        if let flushError { throw flushError }
+        if !pending.isEmpty {
+            let batch = pending
+            pending = ""
+            try await onFlush(batch)
+        }
+    }
+
+    func cancel() async {
+        closed = true
+        timerTask?.cancel()
+        timerTask = nil
+        pending = ""
+        if let flushTask {
+            _ = try? await flushTask.value
+            self.flushTask = nil
+        }
     }
 }
 

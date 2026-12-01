@@ -243,6 +243,115 @@ final class InferenceRelayPrivacyTests: XCTestCase {
         }
     }
 
+    func testPrivacyStreamTickFlusherCoalescesWithinTTFTCap() async throws {
+        actor Collector {
+            var batches: [String] = []
+            var firstFlushAt: Date?
+            func append(_ batch: String) {
+                if firstFlushAt == nil { firstFlushAt = Date() }
+                batches.append(batch)
+            }
+        }
+        let collector = Collector()
+        let start = Date()
+        let flusher = PrivacyStreamTickFlusher(tickNanoseconds: 25_000_000) { batch in
+            await collector.append(batch)
+        }
+        try await flusher.push("tok1 ")
+        try await flusher.push("tok2")
+        try await Task.sleep(nanoseconds: 55_000_000)
+        try await flusher.push("tok3")
+        try await flusher.finish()
+
+        let batches = await collector.batches
+        let firstFlushAt = await collector.firstFlushAt
+        XCTAssertEqual(batches, ["tok1 tok2", "tok3"])
+        let delay = try XCTUnwrap(firstFlushAt).timeIntervalSince(start)
+        XCTAssertLessThanOrEqual(delay, 0.15)
+    }
+
+    func testPrivacyMultimodalImageAndForcedToolChoiceSucceedEndToEnd() async throws {
+        let imageCanary = "cHJpdmF0ZS1pbWFnZS1jYW5hcnk="
+        let imagePart: [String: Any] = [
+            "type": "image_url",
+            "image_url": ["url": "data:image/png;base64,\(imageCanary)"],
+        ]
+        let imageHarness = try await Harness(model: model, session: session, content: completionCanary, inputTokens: 8)
+        let imageBody: [String: Any] = [
+            "model": model,
+            "messages": [[
+                "role": "user",
+                "content": [
+                    ["type": "text", "text": promptCanary],
+                    imagePart,
+                ],
+            ]],
+            "max_tokens": 4,
+            "stream": false,
+        ]
+        let buyer = try goldenBuyerPrivateKey()
+        let imageMessage = try imageHarness.message(
+            requestID: "privacy-image-e2e",
+            stream: false,
+            privacy: true,
+            prompt: promptCanary,
+            buyerPrivateKey: buyer,
+            originalBody: imageBody
+        )
+        let imageRelay = imageHarness.relay(privacyMode: true, probe: ScriptedDecryptProbe(traced: false))
+        try await imageRelay.handleInferenceRequest(imageMessage)
+        await assertIdle(imageRelay)
+        let imageFrames = await imageHarness.frames.values
+        XCTAssertEqual(imageFrames.last?["status"] as? String, "complete")
+        let lastPreparedImage = await imageHarness.runtime.lastPrepared()
+        let preparedImage = try XCTUnwrap(lastPreparedImage)
+        XCTAssertTrue(preparedImage.containsNonTextMessageContentPart)
+        XCTAssertEqual(preparedImage.ingestProvenance, .privacy)
+        try assertNoCanary(imageFrames)
+        XCTAssertFalse(String(describing: imageFrames).contains(imageCanary))
+
+        let choices: [(String, Any)] = [
+            ("none", "none"),
+            ("required", "required"),
+            ("named", ["type": "function", "function": ["name": "read_file"]]),
+        ]
+        for (label, choice) in choices {
+            let toolHarness = try await Harness(model: model, session: session, content: completionCanary, inputTokens: 6)
+            let toolBody: [String: Any] = [
+                "model": model,
+                "messages": [["role": "user", "content": promptCanary]],
+                "tools": [[
+                    "type": "function",
+                    "function": [
+                        "name": "read_file",
+                        "parameters": ["type": "object", "properties": [:]],
+                    ],
+                ]],
+                "tool_choice": choice,
+                "max_tokens": 4,
+                "stream": false,
+            ]
+            let toolMessage = try toolHarness.message(
+                requestID: "privacy-tool-choice-\(label)",
+                stream: false,
+                privacy: true,
+                prompt: promptCanary,
+                buyerPrivateKey: buyer,
+                originalBody: toolBody
+            )
+            let toolRelay = toolHarness.relay(privacyMode: true, probe: ScriptedDecryptProbe(traced: false))
+            try await toolRelay.handleInferenceRequest(toolMessage)
+            await assertIdle(toolRelay)
+            let toolFrames = await toolHarness.frames.values
+            XCTAssertEqual(toolFrames.last?["status"] as? String, "complete", "tool_choice=\(label)")
+            let lastPreparedTool = await toolHarness.runtime.lastPrepared()
+            let preparedTool = try XCTUnwrap(lastPreparedTool)
+            XCTAssertNotNil(preparedTool.promptSource.toolChoice, "tool_choice=\(label)")
+            XCTAssertEqual(preparedTool.ingestProvenance, .privacy)
+            try assertNoCanary(toolFrames)
+        }
+    }
+
     func testPrivateCodexCustomToolAndReasoningHistoryRoundTrip() async throws {
         let callID = "call_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         let tool = macprovider_cli.ToolCall(id: callID, functionName: "apply_patch", arguments: "{\"input\":\"\(promptCanary)\"}")
@@ -1161,7 +1270,10 @@ final class InferenceRelayPrivacyTests: XCTestCase {
             seq: seq,
             final: final
         )
-        return try AES.GCM.open(box, using: material.0, authenticating: aad)
+        let raw = try AES.GCM.open(box, using: material.0, authenticating: aad)
+        XCTAssertGreaterThanOrEqual(raw.count, PrivacyResponseSealer.responsePaddingBucketBytes)
+        XCTAssertEqual(raw.count % PrivacyResponseSealer.responsePaddingBucketBytes, 0)
+        return try PrivacyPayloadPadding.unpadResponse(raw)
     }
 
     private func goldenBuyerPrivateKey() throws -> String {

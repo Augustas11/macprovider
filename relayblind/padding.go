@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"sync"
 	"time"
 )
 
@@ -120,111 +119,4 @@ func unpadCanonical(padded []byte, magic [4]byte) ([]byte, error) {
 	out := make([]byte, n)
 	copy(out, padded[paddingHeaderBytes:paddingHeaderBytes+n])
 	return out, nil
-}
-
-// ResponseTickCoalescer buffers streaming response chunks and flushes them on
-// a fixed tick (default 100 ms, capping added TTFT delay to <= 100 ms per
-// SPEC-049-R014 v0.9.0), padding every flushed payload to a 256-byte bucket.
-type ResponseTickCoalescer struct {
-	mu      sync.Mutex
-	buf     bytes.Buffer
-	tick    time.Duration
-	timer   *time.Timer
-	onFlush func(padded []byte, final bool) error
-	closed  bool
-	err     error
-}
-
-// NewResponseTickCoalescer creates a coalescer that flushes padded 256-byte
-// bucketed frames every tick (defaults to ResponseFlushTick = 100 ms).
-func NewResponseTickCoalescer(tick time.Duration, onFlush func(padded []byte, final bool) error) *ResponseTickCoalescer {
-	if tick <= 0 {
-		tick = ResponseFlushTick
-	}
-	return &ResponseTickCoalescer{
-		tick:    tick,
-		onFlush: onFlush,
-	}
-}
-
-// Push appends a streaming chunk and arms the tick timer if not already armed.
-// Because the timer fires at most tick (100 ms) after the first buffered byte,
-// added TTFT delay is strictly bounded by tick.
-func (c *ResponseTickCoalescer) Push(chunk []byte) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return errors.New("coalescer closed")
-	}
-	if c.err != nil {
-		return c.err
-	}
-	if len(chunk) == 0 {
-		return nil
-	}
-	c.buf.Write(chunk)
-	if c.timer == nil {
-		c.timer = time.AfterFunc(c.tick, c.flushTick)
-	}
-	return nil
-}
-
-func (c *ResponseTickCoalescer) flushTick() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.timer = nil
-	if c.closed || c.buf.Len() == 0 {
-		return
-	}
-	raw := append([]byte(nil), c.buf.Bytes()...)
-	c.buf.Reset()
-	padded, err := PadResponsePayload(raw, MaxEncryptedRequestBytes)
-	if err != nil {
-		c.err = err
-		return
-	}
-	if err := c.onFlush(padded, false); err != nil {
-		c.err = err
-	}
-}
-
-// Close flushes any remaining buffered chunks immediately and emits the final
-// padded payload.
-func (c *ResponseTickCoalescer) Close(finalPayload []byte) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return c.err
-	}
-	c.closed = true
-	if c.timer != nil {
-		c.timer.Stop()
-		c.timer = nil
-	}
-	if c.err != nil {
-		return c.err
-	}
-	if c.buf.Len() > 0 {
-		raw := append([]byte(nil), c.buf.Bytes()...)
-		c.buf.Reset()
-		padded, err := PadResponsePayload(raw, MaxEncryptedRequestBytes)
-		if err != nil {
-			c.err = err
-			return err
-		}
-		if err := c.onFlush(padded, false); err != nil {
-			c.err = err
-			return err
-		}
-	}
-	paddedFinal, err := PadResponsePayload(finalPayload, MaxEncryptedRequestBytes)
-	if err != nil {
-		c.err = err
-		return err
-	}
-	if err := c.onFlush(paddedFinal, true); err != nil {
-		c.err = err
-		return err
-	}
-	return nil
 }

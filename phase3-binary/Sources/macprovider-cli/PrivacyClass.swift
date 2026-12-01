@@ -109,13 +109,20 @@ struct PrivacyResponseSealer: Sendable {
     static let responsePaddingBucketBytes = 256
     static let responseFlushTickNanoseconds: UInt64 = 100_000_000 // 100 ms (TTFT added delay <= 100 ms)
 
-    /// Seals one frame (padded to a 256-byte bucket) and zeroes `plaintext` before returning, including on failure.
+    /// Seals one frame and zeroes `plaintext` before returning, including on failure.
+    /// When `padded` is true (SPEC-049-R014 v0.9.0), the plaintext is wrapped in
+    /// canonical 256-byte bucket `MPR1` padding before encryption.
     /// `resetBytes` zeroes the buffer when this `Data` is uniquely referenced.
-    mutating func seal(_ plaintext: inout Data, final: Bool) throws -> [String: Any] {
+    mutating func seal(_ plaintext: inout Data, final: Bool, padded: Bool = false) throws -> [String: Any] {
         defer { plaintext.resetBytes(in: 0..<plaintext.count) }
-        var padded = try PrivacyPayloadPadding.padResponse(plaintext, maxBytes: RelayBlindEnvelope.maxCiphertextBytes)
-        defer { padded.resetBytes(in: 0..<padded.count) }
-        guard padded.count <= RelayBlindEnvelope.maxCiphertextBytes else {
+        var body: Data
+        if padded {
+            body = try PrivacyPayloadPadding.padResponse(plaintext, maxBytes: RelayBlindEnvelope.maxCiphertextBytes)
+        } else {
+            body = plaintext
+        }
+        defer { body.resetBytes(in: 0..<body.count) }
+        guard body.count <= RelayBlindEnvelope.maxCiphertextBytes else {
             throw PrivacyClassError.invalidMaterial
         }
         guard nextSeq < (UInt64(1) << 32) else { throw PrivacyClassError.invalidMaterial }
@@ -129,7 +136,7 @@ struct PrivacyResponseSealer: Sendable {
         do {
             nonce = try AES.GCM.Nonce(data: nonceBytes)
             box = try AES.GCM.seal(
-                padded,
+                body,
                 using: key,
                 nonce: nonce,
                 authenticating: Self.frameAAD(

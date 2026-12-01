@@ -2,9 +2,11 @@ package relayblind
 
 import (
 	"bytes"
-	"sync"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
-	"time"
 )
 
 func TestRequestPaddingPowerOfTwoBuckets(t *testing.T) {
@@ -62,52 +64,85 @@ func TestResponsePaddingFixed256Buckets(t *testing.T) {
 	}
 }
 
-func TestResponseTickCoalescerFlushesWithinTTFTCap(t *testing.T) {
-	var mu sync.Mutex
-	var frames [][]byte
-	var finals []bool
-	var firstFlushAt time.Time
-
-	start := time.Now()
-	c := NewResponseTickCoalescer(25*time.Millisecond, func(padded []byte, final bool) error {
-		mu.Lock()
-		defer mu.Unlock()
-		if firstFlushAt.IsZero() {
-			firstFlushAt = time.Now()
+func TestPaddingSharedFixtureVectors(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "test", "fixtures", "relay-blind", "privacy-padding-v1.json"))
+	if err != nil {
+		t.Fatalf("read shared padding fixture: %v", err)
+	}
+	var fixture struct {
+		Version        string `json:"version"`
+		RequestVectors []struct {
+			Name          string `json:"name"`
+			PlaintextUTF8 string `json:"plaintext_utf8"`
+			PaddedHex     string `json:"padded_hex"`
+			BucketBytes   int    `json:"bucket_bytes"`
+		} `json:"request_vectors"`
+		ResponseVectors []struct {
+			Name          string `json:"name"`
+			PlaintextUTF8 string `json:"plaintext_utf8"`
+			PaddedHex     string `json:"padded_hex"`
+			BucketBytes   int    `json:"bucket_bytes"`
+		} `json:"response_vectors"`
+		InvalidVectors []struct {
+			Name      string `json:"name"`
+			Kind      string `json:"kind"`
+			PaddedHex string `json:"padded_hex"`
+		} `json:"invalid_vectors"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("unmarshal fixture: %v", err)
+	}
+	if fixture.Version != "privacy-padding-v1" {
+		t.Fatalf("version = %q, want privacy-padding-v1", fixture.Version)
+	}
+	for _, tc := range fixture.RequestVectors {
+		padded, err := PadRequestPayload([]byte(tc.PlaintextUTF8), MaxEncryptedRequestBytes)
+		if err != nil {
+			t.Fatalf("request %s: PadRequestPayload: %v", tc.Name, err)
 		}
-		frames = append(frames, padded)
-		finals = append(finals, final)
-		return nil
-	})
-	if err := c.Push([]byte("tok1 ")); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Push([]byte("tok2")); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(50 * time.Millisecond)
-	if err := c.Close([]byte(`{"status":"complete"}`)); err != nil {
-		t.Fatal(err)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if len(frames) != 2 {
-		t.Fatalf("got %d frames, want 2 (1 coalesced tick + 1 final)", len(frames))
-	}
-	if firstFlushAt.Sub(start) > 100*time.Millisecond {
-		t.Fatalf("TTFT delay %v exceeded 100ms cap", firstFlushAt.Sub(start))
-	}
-	for i, f := range frames {
-		if len(f)%ResponsePaddingBucketBytes != 0 {
-			t.Fatalf("frame %d len=%d not a 256-byte bucket", i, len(f))
+		if len(padded) != tc.BucketBytes {
+			t.Fatalf("request %s: len=%d want %d", tc.Name, len(padded), tc.BucketBytes)
+		}
+		if gotHex := hex.EncodeToString(padded); gotHex != tc.PaddedHex {
+			t.Fatalf("request %s: padded hex mismatch", tc.Name)
+		}
+		unpadded, err := UnpadRequestPayload(padded)
+		if err != nil || string(unpadded) != tc.PlaintextUTF8 {
+			t.Fatalf("request %s: unpad=%q err=%v", tc.Name, string(unpadded), err)
 		}
 	}
-	got0, err := UnpadResponsePayload(frames[0])
-	if err != nil || string(got0) != "tok1 tok2" {
-		t.Fatalf("coalesced frame = %q err=%v", string(got0), err)
+	for _, tc := range fixture.ResponseVectors {
+		padded, err := PadResponsePayload([]byte(tc.PlaintextUTF8), MaxEncryptedRequestBytes)
+		if err != nil {
+			t.Fatalf("response %s: PadResponsePayload: %v", tc.Name, err)
+		}
+		if len(padded) != tc.BucketBytes {
+			t.Fatalf("response %s: len=%d want %d", tc.Name, len(padded), tc.BucketBytes)
+		}
+		if gotHex := hex.EncodeToString(padded); gotHex != tc.PaddedHex {
+			t.Fatalf("response %s: padded hex mismatch", tc.Name)
+		}
+		unpadded, err := UnpadResponsePayload(padded)
+		if err != nil || string(unpadded) != tc.PlaintextUTF8 {
+			t.Fatalf("response %s: unpad=%q err=%v", tc.Name, string(unpadded), err)
+		}
 	}
-	if finals[0] || !finals[1] {
-		t.Fatalf("finals = %v, want [false true]", finals)
+	for _, tc := range fixture.InvalidVectors {
+		rawBytes, err := hex.DecodeString(tc.PaddedHex)
+		if err != nil {
+			t.Fatalf("invalid %s: decode hex: %v", tc.Name, err)
+		}
+		switch tc.Kind {
+		case "request":
+			if _, err := UnpadRequestPayload(rawBytes); err == nil {
+				t.Fatalf("invalid %s: expected request unpad error", tc.Name)
+			}
+		case "response":
+			if _, err := UnpadResponsePayload(rawBytes); err == nil {
+				t.Fatalf("invalid %s: expected response unpad error", tc.Name)
+			}
+		default:
+			t.Fatalf("invalid %s: unknown kind %q", tc.Name, tc.Kind)
+		}
 	}
 }
