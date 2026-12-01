@@ -1482,7 +1482,16 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 48, catalogMinRAMGB: 28), 8)
         XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 64, catalogMinRAMGB: 48), 8)
         // The 8 GB memory tier keeps its three-row cap.
-        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 8, catalogMinRAMGB: 3), 3)
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 8, catalogMinRAMGB: 1), 3)
+        // Rows scale with the KV room: one per 512 MiB, at least one. 8 GB
+        // with min_ram_gb 3 leaves 1 GB spare, 768 MiB of KV room: one row;
+        // with min_ram_gb 2, 1.5 GiB: three rows.
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 8, catalogMinRAMGB: 3), 1)
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 8, catalogMinRAMGB: 2), 3)
+        // 17 GB with min_ram_gb 12: 768 MiB of room, one row, not eight.
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 17, catalogMinRAMGB: 12), 1)
+        // 19 GB: 2.25 GiB of room, four rows.
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 19, catalogMinRAMGB: 12), 4)
         // No KV room after min_ram_gb and the 4 GB margin: the tier constant.
         XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 16, catalogMinRAMGB: 12), 1)
         XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 64, catalogMinRAMGB: 64), 1)

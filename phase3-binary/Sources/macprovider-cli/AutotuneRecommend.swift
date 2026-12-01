@@ -731,26 +731,34 @@ enum AutotuneModelContextCap {
     /// The row bound planned when the model's KV geometry is unknown (no
     /// verified config, or one whose attention geometry cannot be read). If
     /// the signed catalog `min_ram_gb` plus the safety margin leaves KV room
-    /// on this Mac, rows open to `unknownGeometryRowCeiling` (within the
-    /// 8 GB memory-tier cap) and the CB self-check and the runtime MLX
+    /// on this Mac, rows open to one per `unknownGeometryRowKVBytes` of that
+    /// room, at least 1 and at most `unknownGeometryRowCeiling` (within the
+    /// 8 GB memory-tier cap), and the CB self-check and the runtime MLX
     /// memory admission check decide the rows served; paged KV grows on
     /// demand, so a planned row reserves no memory. Otherwise, or without a
     /// catalog row, the chip/RAM tier constant stands. Never below it.
     static func unknownGeometryRows(tierConstant: Int, hardwareMemoryGB: Int, catalogMinRAMGB: Int?) -> Int {
         let tier = max(1, tierConstant)
         guard let catalogMinRAMGB, catalogMinRAMGB > 0,
-              usableKVBytes(
-                hardwareMemoryGB: hardwareMemoryGB,
-                catalogMinRAMGB: catalogMinRAMGB,
-                verifiedArtifactSizeBytes: nil
-              ) > 0,
               let memoryBytes = checkedProduct([UInt64(max(hardwareMemoryGB, 0)), bytesPerGB])
         else {
             return tier
         }
-        let rows = ProviderCapacity.boundedServingRows(unknownGeometryRowCeiling, physicalMemoryBytes: memoryBytes)
+        let room = usableKVBytes(
+            hardwareMemoryGB: hardwareMemoryGB,
+            catalogMinRAMGB: catalogMinRAMGB,
+            verifiedArtifactSizeBytes: nil
+        )
+        guard room > 0 else { return tier }
+        let byRoom = Int(min(room / unknownGeometryRowKVBytes, UInt64(unknownGeometryRowCeiling)))
+        let rows = ProviderCapacity.boundedServingRows(max(1, byRoom), physicalMemoryBytes: memoryBytes)
         return max(tier, rows)
     }
+
+    /// KV room one unknown-geometry row is planned at: a 4,000-token row
+    /// (`minimumServeContext`) at 128 KiB per token, an 8B-class GQA model
+    /// at bf16. Room for less than one such row plans a single row.
+    static let unknownGeometryRowKVBytes: UInt64 = 512 * 1_048_576
 
     /// The most rows an unknown-geometry plan opens to: the tier and
     /// autotune bound of SPEC-023-R009 (`ProviderCapacity`), not a measured
