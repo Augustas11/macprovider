@@ -154,6 +154,14 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         XCTAssertFalse(ContinuousBatchingSelfCheck.firstCrashCleared(
             firstCrashSlots: 8, measurements: [m(2, tps: 60), m(3, exact: false, tps: 60), m(8, tps: 60)]
         ))
+        // A ladder that ended without a crash under a bound that let it try
+        // the width spent its retry; one still bounded below it did not.
+        XCTAssertTrue(ContinuousBatchingSelfCheck.firstCrashCleared(
+            firstCrashSlots: 8, measurements: [m(2, tps: 60), m(3, exact: false, tps: 60)], ladderBound: 8
+        ))
+        XCTAssertFalse(ContinuousBatchingSelfCheck.firstCrashCleared(
+            firstCrashSlots: 8, measurements: (2...7).map { m($0, tps: 60) }, ladderBound: 7
+        ))
         // A record with a pending first crash and an unreadable retry time is due.
         var record = ContinuousBatchingSelfCheckStore.Record(
             key: .init(modelSHA256: "m", metallibSHA256: "x", kernelIdentifier: "k", hardwareClass: "h", osBuild: "o"),
@@ -167,9 +175,9 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         XCTAssertNil(record.crashLadderBound())
     }
 
-    /// #2548 item 12: a repeat crash at the first-crashed width, or below it,
-    /// bans that width on the key; a crash above it is a new first crash.
-    func testSecondCrashAtTheSameOrLowerWidthBansIt() {
+    /// #2548 item 12: a repeat crash at exactly the first-crashed width bans
+    /// it on the key; a crash at any other width is a new first crash there.
+    func testSecondCrashAtTheSameWidthBansIt() {
         let repeatSame = ContinuousBatchingSelfCheck.crashRecord(at: 8, crashedSlots: nil, firstCrashSlots: 8)
         XCTAssertEqual(repeatSame.crashedSlots, 8)
         XCTAssertNil(repeatSame.firstCrashSlots)
@@ -179,9 +187,10 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
             crashedSlots: repeatSame.crashedSlots, firstCrashSlots: repeatSame.firstCrashSlots,
             retryAfter: nil, now: farFuture
         ), 8, "a ban never expires")
-        let repeatLower = ContinuousBatchingSelfCheck.crashRecord(at: 5, crashedSlots: nil, firstCrashSlots: 8)
-        XCTAssertEqual(repeatLower.crashedSlots, 5)
-        XCTAssertNil(repeatLower.firstCrashSlots)
+        let lower = ContinuousBatchingSelfCheck.crashRecord(at: 5, crashedSlots: nil, firstCrashSlots: 8)
+        XCTAssertNil(lower.crashedSlots, "a lower crash is a new first crash, not a repeat")
+        XCTAssertEqual(lower.firstCrashSlots, 5)
+        XCTAssertEqual(lower.retryAfterSeconds, ContinuousBatchingSelfCheck.crashRetryBackoffSeconds)
         // The lowest ban is kept.
         XCTAssertEqual(ContinuousBatchingSelfCheck.crashRecord(at: 6, crashedSlots: 4, firstCrashSlots: 6).crashedSlots, 4)
         // A crash wider than the first-crashed width (which passed its retry)
@@ -364,6 +373,49 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         XCTAssertEqual(store.priorGrant(for: new), 8)
         XCTAssertNil(store.priorGrant(for: otherMac))
         XCTAssertNil(store.priorGrant(for: old))
+    }
+
+    /// #2548 M2: a ban stored under an older key (a probe-version move) is
+    /// carried to a new key as a first crash: the ladder stays below it until
+    /// the retry is due, and a repeat crash there bans it on the new key.
+    func testCrashBanCarriesToANewProbeVersionAsAFirstCrash() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cb-self-check-crash-carry-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ContinuousBatchingSelfCheckStore(configPath: directory.appendingPathComponent("config.yaml").path)
+        let v3 = ContinuousBatchingSelfCheckKey(modelSHA256: "m", metallibSHA256: "x", kernelIdentifier: "k", hardwareClass: "h", osBuild: "o", runtimeBuild: "r+cb-probe-v3/route4096")
+        let v2 = ContinuousBatchingSelfCheckKey(modelSHA256: "m", metallibSHA256: "x", kernelIdentifier: "k", hardwareClass: "h", osBuild: "o", runtimeBuild: "r+cb-probe-v2/route4096")
+        let v4 = ContinuousBatchingSelfCheckKey(modelSHA256: "m", metallibSHA256: "x", kernelIdentifier: "k", hardwareClass: "h", osBuild: "o", runtimeBuild: "r+cb-probe-v4/route4096")
+        let otherMac = ContinuousBatchingSelfCheckKey(modelSHA256: "m", metallibSHA256: "x", kernelIdentifier: "k", hardwareClass: "z", osBuild: "o", runtimeBuild: "r+cb-probe-v4/route4096")
+        for (key, banned) in [(v3, 6), (v2, 4)] {
+            var record = ContinuousBatchingSelfCheckStore.Record(
+                key: key, decision: .init(slots: banned - 1, reason: "granted", verifiedSlots: banned - 1), serialTPS: 50,
+                measurements: [], aloneOutputs: [], inProgressSlots: nil, decidedAt: "2026-10-10T00:00:00Z"
+            )
+            record.crashedSlots = banned
+            try store.store(record)
+        }
+        XCTAssertEqual(store.priorCrashedSlots(for: v4), 4, "the lowest ban is carried")
+        XCTAssertNil(store.priorCrashedSlots(for: otherMac))
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let seeded = store.recordOrSeeded(for: v4, now: now)
+        XCTAssertNil(seeded.crashedSlots)
+        XCTAssertEqual(seeded.firstCrashSlots, 4)
+        XCTAssertEqual(seeded.crashLadderBound(now: now.addingTimeInterval(60)), 4)
+        XCTAssertEqual(
+            ContinuousBatchingSelfCheck.ladderUpperBound(
+                maxRows: 8, ownerPinned: nil, crashedSlots: seeded.crashLadderBound(now: now.addingTimeInterval(60)), queueLimit: 8),
+            3)
+        let repeatCrash = ContinuousBatchingSelfCheck.crashRecord(
+            at: 4, crashedSlots: seeded.crashedSlots, firstCrashSlots: seeded.firstCrashSlots)
+        XCTAssertEqual(repeatCrash.crashedSlots, 4, "a repeat at the carried width bans it on the new key")
+        // A stored record for the key is returned as stored.
+        var stored = seeded
+        stored.firstCrashSlots = nil
+        stored.crashRetryAfter = nil
+        try store.store(stored)
+        XCTAssertNil(store.recordOrSeeded(for: v4, now: now).firstCrashSlots)
+        XCTAssertNil(store.recordOrSeeded(for: otherMac, now: now).firstCrashSlots)
     }
 
     /// SPEC-038 FR-CB11 (v0.3.22): a signed `max_served_slots` bounds the

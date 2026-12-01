@@ -18,7 +18,9 @@ token, and a pass with a shorter cohort window gives no result. Every key
 moves to probe version `cb-probe-v4` (v2 and v3
 retire), so stored results re-measure and a prior grant carries the Mac
 through. (2) A width's first crash is retried once after 1 h; only a repeat
-crash bans it on the key. FR-CB11: the 5-row cap on Apple M1/M2 GPUs other
+crash at that exact width bans it on the key, a finished ladder that could
+try it clears it, and a ban under an older key carries to a new key as a
+first crash. FR-CB11: the 5-row cap on Apple M1/M2 GPUs other
 than Ultra is removed; it had only a synthetic test, and the FR-CB2 per-forward
 row bound already splits wider decode. FR-CB10 DeepSeek V4: default-on
 admission like every family; a signed positive tuple entry is no longer
@@ -2808,9 +2810,16 @@ exact signed-tuple check.
    during a re-measurement of a kept grant, makes the decision use the widths
    that passed below it (`crashed_at_<k>` when none). (v0.3.74) A width's
    first crash bounds the ladder below it for 1 h, then the ladder may
-   measure it once more; a repeat crash at that width or a lower one stores
-   the lowest crashed width with the key, and neither it nor any wider count
-   is measured again on that key. Self-check serial runs stop
+   measure it once more; a repeat crash at exactly that width stores it
+   with the key (the lowest banned width is kept), and neither it nor any
+   wider count is measured again on that key. A crash at another width,
+   a lower one included, is a new first crash there. A ladder that ends
+   without a crash under a bound that let it try the first-crashed width
+   clears that first crash. A key with no stored record takes the lowest
+   width banned for the same model and hardware class under any other key
+   (an older probe version, Metal library, kernel or macOS build) as a first
+   crash, so a probe-version move keeps the ladder below it for 1 h and a
+   repeat crash there bans it again. Self-check serial runs stop
    generating as soon as a request arrives.
    Until it decides, the provider serves one slot serially, except that a
    signed positive entry for the served model artifact is a provisional grant

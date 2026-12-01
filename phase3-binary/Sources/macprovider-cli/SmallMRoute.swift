@@ -310,6 +310,12 @@ enum SmallMRoute: String, Sendable, Equatable {
     /// The reason when config `small_m_route: row_invariant` replaced stock order.
     static let operatorRowInvariant = "operator_row_invariant"
 
+    /// #2548: a self-check record shows a crash when it holds a ban or a
+    /// first crash pending its retry.
+    static func selfCheckCrashed(_ record: ContinuousBatchingSelfCheckStore.Record?) -> Bool {
+        record?.crashedSlots != nil || record?.firstCrashSlots != nil
+    }
+
     /// The fallback a self-check result measured on stock order gives the
     /// next start: any width whose rows diverged (a same-order reference
     /// whose rows disagree is one), or a crashed step. Nil for every other
@@ -921,7 +927,7 @@ final class SmallMRouteVerdictRecorder: @unchecked Sendable {
             ? SmallMRoute.stockOrderFallbackReason(
                 decision: decision,
                 anyWidthDiverged: measured?.measurements.contains { !$0.conformant } ?? false,
-                crashed: measured?.crashedSlots != nil
+                crashed: SmallMRoute.selfCheckCrashed(measured)
             )
             : nil
         store.record(startupIdentity: startupIdentity, key: key, decision: decision, route: route, stockOrderFallback: fallback)
