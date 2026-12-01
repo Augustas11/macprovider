@@ -322,7 +322,7 @@ let package = Package(
         // issue #718) binds to the same reviewed version.
         .package(
             url: "https://github.com/huggingface/swift-jinja.git",
-            exact: "2.5.1"
+            exact: "3.2.1"
         ),
         .package(
             url: "https://github.com/apple/swift-nio.git",
