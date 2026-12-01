@@ -1875,7 +1875,7 @@ extension AutotuneModelUpgradeTests {
         )
 
         // A signed revocation for the row's artifact turns its default off;
-        // the family does not (DeepSeek V4 is default-on, SPEC-038 v0.3.75).
+        // the family does not (DeepSeek V4 is default-on, SPEC-038 v0.3.74).
         let row = try XCTUnwrap(request.candidateCatalog.rows[Self.llama8BKey])
         func policy(_ revocations: [ContinuousBatchingRevocation]) -> ContinuousBatchingPolicyLoadResult {
             var selection = ContinuousBatchingPolicySelection.emptyOff

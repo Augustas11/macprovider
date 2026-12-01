@@ -1860,7 +1860,7 @@ rows, one token per row. MLX takes `qmv` while `M` is below the projection's
 vector limit `get_qmv_batch_limit(K, N, device)`, and `qmm` at or above it.
 So a decode forward MUST carry fewer rows than the device's smallest vector
 limit over every K and N. In the pinned core that is 11 rows on Ultra
-devices, 5 on M1/M2 non-Ultra and 12 on M3-or-later non-Ultra. When more
+devices, 5 on M1/M2 non-Ultra (6 on `applegpu_g13s`) and 12 on M3-or-later non-Ultra. When more
 rows are active, the scheduler MUST decode them in consecutive forwards of
 at most that many. This is a per-forward bound, not the slot count.
 

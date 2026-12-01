@@ -78,7 +78,7 @@ enum AutoServedSlots {
     /// conservative chip/RAM tier constant (as `autotune --calibrate-concurrency`
     /// bounds its sweep), capped at the served hard cap. No chip-family row cap
     /// (#2548 item 13): on M1/M2 non-Ultra the scheduler's decode row bound
-    /// (SPEC-038 FR-CB2, 5 rows per forward there) already keeps every
+    /// (SPEC-038 FR-CB2, 5 rows per forward there, 6 on `applegpu_g13s`) already keeps every
     /// quantized forward on the vector kernel, and the self-check measures
     /// the wider widths like on any other chip.
     static func recommendedSlots(chip: String, memoryGB: Int, memoryFitCap: Int?) -> Int {
