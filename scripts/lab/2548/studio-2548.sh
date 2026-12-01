@@ -64,7 +64,6 @@ pre=$("${SSH[@]}" 'u=$(id -u)
   lsof -nP -iTCP:8080 -sTCP:LISTEN -t >/dev/null 2>&1 && echo LISTEN_8080
   launchctl print gui/$u/live.malibu.provider >/dev/null 2>&1 && echo LIVE_LOADED
   pgrep -f "[m]acprovider-cli serve" >/dev/null 2>&1 && echo SERVE_RUNNING
-  launchctl list | grep -q com.flop && echo FLOP_AGENT
   echo "FREE_GB $(df -g ~ | awk "NR==2{print \$4}")"
   echo done') || { blocker "ssh macstudio failed"; final; exit 2; }
 busy=$(echo "$pre" | grep -vE '^(done|FREE_GB .*)$')
