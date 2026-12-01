@@ -209,7 +209,12 @@ func (s *Store) RecordAppAttestAttestation(ctx context.Context, providerID, keyI
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO privacy_app_attest_attestations(provider_id, key_id, attestation_object, client_data_hash, enrolled_at_unix, recorded_at_unix)
 VALUES(?,?,?,?,?,?)
-ON CONFLICT(provider_id) DO NOTHING`, providerID, keyID, attestationObject, clientDataHash, unix, unix)
+ON CONFLICT(provider_id) DO UPDATE SET
+    key_id = excluded.key_id,
+    attestation_object = excluded.attestation_object,
+    client_data_hash = excluded.client_data_hash,
+    enrolled_at_unix = excluded.enrolled_at_unix,
+    recorded_at_unix = excluded.recorded_at_unix`, providerID, keyID, attestationObject, clientDataHash, unix, unix)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}

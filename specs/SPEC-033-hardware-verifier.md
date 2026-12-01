@@ -448,9 +448,12 @@ without a verified attestation.
 
 **What "verified attestation" means here — exactly one signal.** A provider has a verified
 attestation iff it has a row in `provider_app_attest_verifications` (migration 031:
-`provider_id` primary key, `app_attest_key_id` 32 bytes and unique, `verified_at`; migration 033
+`provider_id`, `app_attest_key_id` 32 bytes and unique, `verified_at`; migration 033
 adds `app_attest_public_key`, the attested 65-byte uncompressed P-256 point, nullable only for rows
-recorded before it, with a `CHECK` that a present key is 65 bytes and hashes to the key id). Only the
+recorded before it, with a `CHECK` that a present key is 65 bytes and hashes to the key id;
+migration 034 converts the table to an append-only history per provider keyed by a monotonic
+`id` primary key while keeping `app_attest_key_id` globally unique across all current and
+historical rows). Only the
 `app_attest_recorder` role may write that table (`SELECT, INSERT`; no `UPDATE`/`DELETE`), and
 `provider_onboarding` has no privilege on it. The coordinator connects as `app_attest_recorder`
 through the separate `onboarding.app_attest_record_dsn` and writes the row **only** from the
@@ -462,9 +465,10 @@ token-bound id the hardware-evidence path stores in `hardware_verification_jobs.
 job already parked in `waiting_trust`) matches without any id translation. No other path records:
 the SPEC-026 app-track register handler still verifies an optional attestation for its own
 `attested` response flag, but it never writes `provider_app_attest_verifications` (its `p_*` ids
-are never the id a serving Mac's evidence job carries). Rows are insert-only and first-wins per
-provider and per key, so one App Attest key can vouch for one provider identity only, and a
-provider keeps the first key recorded for it. Without a recorder DSN (`app_attest_record_dsn` or its env var) nothing is recorded,
+are never the id a serving Mac's evidence job carries). Rows are insert-only; `app_attest_key_id`
+is globally unique across all rows so one App Attest key can vouch for one provider identity only,
+while a provider may append a newly verified key when Malibu.app rotates its CDHash-bound key across
+app upgrades (reads select the latest row by `id DESC`). Without a recorder DSN (`app_attest_record_dsn` or its env var) nothing is recorded,
 the endpoints answer `503 app_attest_unavailable`, and no hardware is trusted automatically.
 Nothing else counts:
 
@@ -488,9 +492,10 @@ virtual machines, and Macs whose attestation fails keep the dual-control path (�
 
 1. **Challenge.** `POST /v1/providers/app-attest/challenge` with `Authorization: Bearer <provider
    token>`. The coordinator validates the token and takes `provider_id` **from the token**
-   (`ValidateToken`); any body is ignored. If the provider already has a verification row it
-   answers `200 {"status":"already_recorded","provider_id":…,"key_id":…}` (the recorded key id in
-   standard base64) and issues nothing. Otherwise it
+   (`ValidateToken`); an optional JSON body `{"rotate": true}` requests a fresh challenge for key
+   rotation (all other body fields are ignored). If `rotate` is false or omitted and the provider
+   already has a verification row, it answers `200 {"status":"already_recorded","provider_id":…,"key_id":…}`
+   (the latest recorded key id in standard base64) and issues nothing. Otherwise it
    issues 32 random bytes `challenge`, held in coordinator memory for **5 minutes**, bound to that
    `provider_id`, at most one outstanding per provider (a new challenge replaces the old one) and a
    bounded total; and answers `200 {"status":"challenge","provider_id","challenge","client_data",
@@ -512,9 +517,10 @@ virtual machines, and Macs whose attestation fails keep the dual-control path (�
    the attestation to this provider id and this one-time challenge.
 4. **Record.** On success it inserts `(provider_id, app_attest_key_id, app_attest_public_key)`, the
    public key being the attestation's verified leaf key, through `app_attest_recorder`
-   (`ON CONFLICT DO NOTHING`) and answers `200 {"status":"recorded","key_id":…}`; if the provider
-   already has a row it answers `200 {"status":"already_recorded","key_id":…}` with the key id of
-   that row (first key wins, the new key is not recorded); if the key id is already recorded for another provider it answers
+   (`ON CONFLICT (app_attest_key_id) DO NOTHING`) and answers `200 {"status":"recorded","key_id":…}`;
+   if that key id is already recorded for the same provider it answers
+   `200 {"status":"already_recorded","key_id":…}` with the provider's latest recorded key id; if the
+   key id is already recorded for another provider (even as a rotated-out historical key) it answers
    `409 app_attest_key_reused` and records nothing. A verification failure answers
    `422 app_attest_rejected` and records nothing. A recorder failure answers `503` and records
    nothing; the Mac stays on dual control and may retry with a fresh challenge.
@@ -570,8 +576,10 @@ to that same provider id. It MUST NOT take the provider id, team id, bundle id, 
 or client data from the request body. It MUST refuse an attestation that does not chain to the
 pinned Apple App Attestation Root CA (fingerprint above), whose nonce extension does not match, whose
 AAGUID is not production, or whose ACL is not SIP and Full Security. A challenge MUST be usable at
-most once and MUST expire after 5 minutes. A key id already recorded for another provider MUST NOT be
-recorded again, and a provider's first recorded key MUST NOT be replaced. The row MUST carry the
+most once and MUST expire after 5 minutes. A key id already recorded for another provider (whether
+current or rotated out) MUST NOT be recorded again, and rotating a provider's key MUST append a new
+row rather than mutating or deleting prior rows (`app_attest_recorder` remains `SELECT, INSERT`
+only). The row MUST carry the
 attestation's verified leaf public key, and the `recorded` and `already_recorded` responses MUST
 carry the recorded key id. Any failure MUST leave the
 provider on the dual-control path and MUST NOT reject or block registration, hardware evidence or

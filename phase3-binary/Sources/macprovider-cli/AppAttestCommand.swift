@@ -24,9 +24,12 @@ struct AppAttestChallengeCommand: AsyncParsableCommand {
     @Option(help: "YAML config path. Overrides MACPROVIDER_CONFIG.")
     var config: String?
 
+    @Flag(name: .long, help: "Request a fresh challenge to rotate an already-recorded App Attest key.")
+    var rotate: Bool = false
+
     func run() async throws {
         let resolved = try ConfigLoader.load(cli: CLIOverrides(configPath: config))
-        let outcome = await AppAttestClient(config: resolved).challenge()
+        let outcome = await AppAttestClient(config: resolved).challenge(rotate: rotate)
         try AppAttestClient.finish(outcome, operation: "challenge")
     }
 }
@@ -90,8 +93,9 @@ struct AppAttestClient {
         return URLSession(configuration: configuration, delegate: NoRedirectURLSessionDelegate(), delegateQueue: nil)
     }()
 
-    func challenge() async -> Outcome {
-        await post(path: Self.challengePath, body: Data("{}".utf8))
+    func challenge(rotate: Bool = false) async -> Outcome {
+        let body = rotate ? Data("{\"rotate\":true}".utf8) : Data("{}".utf8)
+        return await post(path: Self.challengePath, body: body)
     }
 
     func submit(body: Data) async -> Outcome {

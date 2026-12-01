@@ -107,9 +107,9 @@ func (s *PGStore) AppAttestVerificationRecorded(ctx context.Context, providerID 
 	return recorded, err
 }
 
-// RecordedAppAttestKey returns providerID's recorded App Attest key id and,
-// for a row recorded from migration 033 on, its attested public key. It reads
-// through the app_attest_recorder connection (SELECT only).
+// RecordedAppAttestKey returns providerID's latest recorded App Attest key id
+// and, for a row recorded from migration 033 on, its attested public key. It
+// reads through the app_attest_recorder connection (SELECT only).
 func (s *PGStore) RecordedAppAttestKey(ctx context.Context, providerID string) (RecordedAppAttestKey, bool, error) {
 	if !s.AppAttestRecorderConfigured() {
 		return RecordedAppAttestKey{}, false, errors.New("app attest record postgres store is not configured")
@@ -118,7 +118,9 @@ func (s *PGStore) RecordedAppAttestKey(ctx context.Context, providerID string) (
 	err := s.appAttestRecordDB.QueryRowContext(ctx, `
 SELECT app_attest_key_id, app_attest_public_key
   FROM provider_app_attest_verifications
- WHERE provider_id = $1`, providerID).Scan(&key.KeyID, &key.PublicKey)
+ WHERE provider_id = $1
+ ORDER BY id DESC
+ LIMIT 1`, providerID).Scan(&key.KeyID, &key.PublicKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RecordedAppAttestKey{}, false, nil
 	}
@@ -129,10 +131,12 @@ SELECT app_attest_key_id, app_attest_public_key
 }
 
 // RecordAppAttestVerification records that providerID's App Attest key passed
-// Apple verification (SPEC-033-R004), with the attested public key. The first
-// record per provider and per key wins and is never updated: a provider that
-// already has a row keeps its first key, and a key recorded for another
-// provider is not recorded again.
+// Apple verification (SPEC-033-R004), with the attested public key. Rows are
+// append-only per provider (migration 034) so a provider can rotate its
+// CDHash-bound key across Malibu.app upgrades while app_attest_key_id remains
+// globally unique across all current and historical rows: a key recorded for
+// another provider is never accepted, and re-submitting a key already recorded
+// for the same provider returns AppAttestAlreadyRecorded.
 func (s *PGStore) RecordAppAttestVerification(ctx context.Context, providerID string, keyID, publicKey []byte) (AppAttestRecordOutcome, error) {
 	if !s.AppAttestRecorderConfigured() {
 		return 0, errors.New("app attest record postgres store is not configured")
@@ -146,7 +150,7 @@ func (s *PGStore) RecordAppAttestVerification(ctx context.Context, providerID st
 	res, err := s.appAttestRecordDB.ExecContext(ctx, `
 INSERT INTO provider_app_attest_verifications (provider_id, app_attest_key_id, app_attest_public_key)
 VALUES ($1, $2, $3)
-ON CONFLICT DO NOTHING`, providerID, keyID, publicKey)
+ON CONFLICT (app_attest_key_id) DO NOTHING`, providerID, keyID, publicKey)
 	if err != nil {
 		return 0, err
 	}
@@ -155,11 +159,15 @@ ON CONFLICT DO NOTHING`, providerID, keyID, publicKey)
 	} else if n == 1 {
 		return AppAttestRecorded, nil
 	}
-	recorded, err := s.AppAttestVerificationRecorded(ctx, providerID)
+	var ownerProviderID string
+	err = s.appAttestRecordDB.QueryRowContext(ctx, `
+SELECT provider_id
+  FROM provider_app_attest_verifications
+ WHERE app_attest_key_id = $1`, keyID).Scan(&ownerProviderID)
 	if err != nil {
 		return 0, err
 	}
-	if recorded {
+	if ownerProviderID == providerID {
 		return AppAttestAlreadyRecorded, nil
 	}
 	return AppAttestKeyReused, nil

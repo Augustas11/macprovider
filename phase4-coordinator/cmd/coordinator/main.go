@@ -1609,6 +1609,9 @@ func runCoordinator() (exitCode int) {
 	if relayBlindStore != nil {
 		registerHandler.AppAttestAttestationSink = relayBlindStore.RecordAppAttestAttestation
 	}
+	if privacyAuthority != nil {
+		registerHandler.OnAppAttestRecorded = privacyAuthority.InvalidateCodeBoundKeyCache
+	}
 	// Pending cross-store referral mints must converge even when operators
 	// disable the admission route or referral enforcement after a crash.
 	startAppTrackReferralMintReconciler(shutdownCtx, registerHandler, logger)

@@ -2832,18 +2832,33 @@ func TestHardwareTrustAppAttestAutoTrust(t *testing.T) {
 	if outcome, err := onboardingStore.RecordAppAttestVerification(ctx, "mp-attested-clone", keyID, publicKey); err != nil || outcome != onboarding.AppAttestKeyReused {
 		t.Fatalf("record duplicate key: outcome=%v err=%v", outcome, err)
 	}
-	// A provider keeps its first key.
+	// A provider can rotate to a fresh verified key (migration 034: append-only
+	// history per provider so Malibu.app upgrades with a new CDHash work), and
+	// RecordedAppAttestKey returns the latest key while both old and new key ids
+	// remain globally unique and unusable by any other provider.
 	otherKey, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("generate second App Attest test key: %v", err)
 	}
 	otherDigest := sha256.Sum256(otherKey.PublicKey().Bytes())
-	if outcome, err := onboardingStore.RecordAppAttestVerification(ctx, "mp-attested", otherDigest[:], otherKey.PublicKey().Bytes()); err != nil || outcome != onboarding.AppAttestAlreadyRecorded {
-		t.Fatalf("record second key: outcome=%v err=%v", outcome, err)
+	if outcome, err := onboardingStore.RecordAppAttestVerification(ctx, "mp-attested", otherDigest[:], otherKey.PublicKey().Bytes()); err != nil || outcome != onboarding.AppAttestRecorded {
+		t.Fatalf("record rotated key: outcome=%v err=%v", outcome, err)
+	}
+	if key, ok, err := onboardingStore.RecordedAppAttestKey(ctx, "mp-attested"); err != nil || !ok || !bytes.Equal(key.KeyID, otherDigest[:]) || !bytes.Equal(key.PublicKey, otherKey.PublicKey().Bytes()) {
+		t.Fatalf("recorded rotated key = %+v ok=%v err=%v", key, ok, err)
+	}
+	// Re-submitting the rotated-out key for the same provider returns AlreadyRecorded
+	// without reverting the latest key, and submitting it for another provider is
+	// still rejected as KeyReused.
+	if outcome, err := onboardingStore.RecordAppAttestVerification(ctx, "mp-attested", keyID, publicKey); err != nil || outcome != onboarding.AppAttestAlreadyRecorded {
+		t.Fatalf("re-record old key for same provider: outcome=%v err=%v", outcome, err)
+	}
+	if outcome, err := onboardingStore.RecordAppAttestVerification(ctx, "mp-attested-clone", keyID, publicKey); err != nil || outcome != onboarding.AppAttestKeyReused {
+		t.Fatalf("reuse rotated-out key for second provider: outcome=%v err=%v", outcome, err)
 	}
 	var storedKey []byte
-	if err := adminDB.QueryRowContext(ctx, `SELECT app_attest_key_id FROM provider_app_attest_verifications WHERE provider_id = 'mp-attested'`).Scan(&storedKey); err != nil || !bytes.Equal(storedKey, keyID) {
-		t.Fatalf("stored key replaced: %x err=%v", storedKey, err)
+	if err := adminDB.QueryRowContext(ctx, `SELECT app_attest_key_id FROM provider_app_attest_verifications WHERE provider_id = 'mp-attested' ORDER BY id DESC LIMIT 1`).Scan(&storedKey); err != nil || !bytes.Equal(storedKey, otherDigest[:]) {
+		t.Fatalf("latest stored key mismatch: %x err=%v", storedKey, err)
 	}
 	// The recorder cannot rewrite or delete a verification.
 	recorderDB := openRoleDB(t, fx, "app_attest_recorder")

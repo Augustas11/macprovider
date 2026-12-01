@@ -200,28 +200,42 @@ func (h *Handler) appAttestDeps(w http.ResponseWriter, r *http.Request) (string,
 }
 
 // HandleAppAttestChallenge issues a single-use challenge for the provider id
-// bound to the bearer credential (SPEC-033 §5.7.1 step 1). Any body is ignored.
+// bound to the bearer credential (SPEC-033 §5.7.1 step 1). When the optional
+// JSON body sets {"rotate": true}, a fresh challenge is issued even if the
+// provider already has a recorded key (issue #2563: CDHash-bound key rotation
+// across Malibu.app upgrades); otherwise an already-recorded provider receives
+// status "already_recorded" with its current key id for backward compatibility.
 func (h *Handler) HandleAppAttestChallenge(w http.ResponseWriter, r *http.Request) {
 	providerID, recorder, ok := h.appAttestDeps(w, r)
 	if !ok {
 		return
 	}
-	_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, appAttestChallengeMaxBody))
+	var rotate bool
+	if body, err := io.ReadAll(io.LimitReader(r.Body, appAttestChallengeMaxBody+1)); err == nil && len(body) > 0 && len(body) <= appAttestChallengeMaxBody {
+		var req struct {
+			Rotate bool `json:"rotate"`
+		}
+		if json.Unmarshal(body, &req) == nil {
+			rotate = req.Rotate
+		}
+	}
 	if h.AppAttestProviderRateLimiter != nil && !h.AppAttestProviderRateLimiter.Allow(providerID) {
 		w.Header().Set("Retry-After", "60")
 		writeJSONError(w, http.StatusTooManyRequests, "rate_limited", "app attest provider rate limit exceeded")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), appAttestStoreTimeout)
-	existing, recorded, err := recorder.RecordedAppAttestKey(ctx, providerID)
-	cancel()
-	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "app_attest_unavailable", "app attest record lookup failed")
-		return
-	}
-	if recorded {
-		writeJSON(w, http.StatusOK, appAttestChallengeResponse{Status: "already_recorded", ProviderID: providerID, KeyID: base64.StdEncoding.EncodeToString(existing.KeyID)})
-		return
+	if !rotate {
+		ctx, cancel := context.WithTimeout(r.Context(), appAttestStoreTimeout)
+		existing, recorded, err := recorder.RecordedAppAttestKey(ctx, providerID)
+		cancel()
+		if err != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "app_attest_unavailable", "app attest record lookup failed")
+			return
+		}
+		if recorded {
+			writeJSON(w, http.StatusOK, appAttestChallengeResponse{Status: "already_recorded", ProviderID: providerID, KeyID: base64.StdEncoding.EncodeToString(existing.KeyID)})
+			return
+		}
 	}
 	value, expiresAt, err := h.AppAttestChallenges.Issue(providerID, h.appAttestNow())
 	if err != nil {
@@ -325,10 +339,13 @@ func (h *Handler) HandleAppAttestSubmit(w http.ResponseWriter, r *http.Request) 
 			}
 			cancelSink()
 		}
+		if h.OnAppAttestRecorded != nil {
+			h.OnAppAttestRecorded(providerID)
+		}
 		writeJSON(w, http.StatusOK, appAttestChallengeResponse{Status: "recorded", ProviderID: providerID, KeyID: base64.StdEncoding.EncodeToString(keyID)})
 	case AppAttestAlreadyRecorded:
-		// First key wins: answer with the key that is recorded, which is
-		// not the one just submitted.
+		// Re-submitting a key already recorded for this provider answers with
+		// the provider's current (latest) recorded key id.
 		lookupCtx, cancelLookup := context.WithTimeout(context.Background(), appAttestStoreTimeout)
 		existing, recorded, err := recorder.RecordedAppAttestKey(lookupCtx, providerID)
 		cancelLookup()

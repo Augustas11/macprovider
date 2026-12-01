@@ -540,3 +540,71 @@ func TestCodeBoundGateUsesOnePosture(t *testing.T) {
 		t.Fatalf("device-bound request should be refused as retired: %q", reason)
 	}
 }
+
+// Issue #2563: rotating a provider's App Attest key invalidates the in-memory
+// codeBoundVerifier cache, updates privacy_app_attest_attestations, and
+// refreshes on cache mismatch if rotation occurred out-of-band.
+func TestCodeBoundKeyRotationRefreshesCacheAndAttestation(t *testing.T) {
+	f := newCodeBoundFixture(t)
+	ctx := context.Background()
+	att1Obj := []byte{0xa1, 0x01, 0x01}
+	att1Hash := sha256.Sum256([]byte("client-data-1"))
+	if err := f.store.RecordAppAttestAttestation(ctx, f.providerID, encodeBase64URL(f.keyID), att1Obj, att1Hash[:], f.now); err != nil {
+		t.Fatalf("RecordAppAttestAttestation key 1: %v", err)
+	}
+
+	// Key 1 verifies and populates the verifier cache.
+	if outcome, err := f.postureWith(1, f.validEvidence); err != nil || outcome.Assurance != PrivacyAssuranceCodeBound {
+		t.Fatalf("key 1 posture: %+v %v", outcome, err)
+	}
+
+	// Rotate to key 2 with explicit cache invalidation + attestation upsert.
+	key2, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub2 := appAttestPublicKey(t, key2)
+	id2 := sha256.Sum256(pub2)
+	f.appKey = key2
+	f.publicKey = pub2
+	f.keyID = id2[:]
+	f.auth.InvalidateCodeBoundKeyCache(f.providerID)
+	att2Obj := []byte{0xa1, 0x02, 0x02}
+	att2Hash := sha256.Sum256([]byte("client-data-2"))
+	if err := f.store.RecordAppAttestAttestation(ctx, f.providerID, encodeBase64URL(f.keyID), att2Obj, att2Hash[:], f.now.Add(time.Minute)); err != nil {
+		t.Fatalf("RecordAppAttestAttestation key 2: %v", err)
+	}
+	gotObj, gotHash, gotEnrolled, ok, err := f.store.LookupAppAttestAttestation(ctx, f.providerID)
+	if err != nil || !ok || !bytes.Equal(gotObj, att2Obj) || !bytes.Equal(gotHash, att2Hash[:]) || gotEnrolled != f.now.Add(time.Minute).Unix() {
+		t.Fatalf("LookupAppAttestAttestation after rotation: ok=%v err=%v obj=%x", ok, err, gotObj)
+	}
+	if outcome, err := f.postureWith(2, f.validEvidence); err != nil || outcome.Assurance != PrivacyAssuranceCodeBound {
+		t.Fatalf("key 2 posture after invalidation: %+v %v", outcome, err)
+	}
+
+	// Rotate to key 3 WITHOUT calling InvalidateCodeBoundKeyCache (simulating
+	// out-of-band / multi-replica rotation): cache miss-on-key-mismatch refreshes once.
+	key3, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub3 := appAttestPublicKey(t, key3)
+	id3 := sha256.Sum256(pub3)
+	f.appKey = key3
+	f.publicKey = pub3
+	f.keyID = id3[:]
+	if outcome, err := f.postureWith(3, f.validEvidence); err != nil || outcome.Assurance != PrivacyAssuranceCodeBound {
+		t.Fatalf("key 3 posture via cache refresh: %+v %v", outcome, err)
+	}
+
+	// Old key 2 is now rejected with key_mismatch.
+	appID := fixtureTeamID + "." + codeBoundBundleID
+	outcome, err := f.postureWith(4, func(s PostureStatement) []byte {
+		cb := f.codeBoundStatement(s)
+		cb.AppAttestKeyID = encodeBase64URL(id2[:])
+		return f.evidence(cb, key2, appID, 10)
+	})
+	if err != nil || outcome.Assurance != PrivacyAssurance || outcome.Reason != CodeBoundRejectKeyMismatch {
+		t.Fatalf("old key 2 after rotation to key 3: %+v %v", outcome, err)
+	}
+}

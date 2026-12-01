@@ -224,17 +224,97 @@ final class AppAttestEnrollmentTests: XCTestCase {
         XCTAssertEqual(cli.calls.count, 1)
     }
 
+    /// Issue #2563: when Malibu.app upgrades to a new signed build (new CDHash),
+    /// enrollment rotates the App Attest key with `--rotate` and updates the
+    /// stored key id and enrolled build fingerprint.
+    func testBuildUpgradeRotatesRecordedKeyAndClearsInvalidFlag() async {
+        store.setKeyID(recordedKeyID, for: providerID)
+        store.setEnrolledBuild("cdhash:oldbuild", for: providerID)
+        store.markDone(providerID)
+
+        let keys = FakeKeyService()
+        let cli = FakeCLI(responses: [
+            ok(challengeJSON()),
+            ok(#"{"status":"recorded","provider_id":"\#(providerID)","key_id":"\#(FakeKeyService.keyID)"}"#),
+        ])
+        let enrollment = makeEnrollment(keys: keys, cli: cli, build: "cdhash:newbuild")
+
+        let outcome = await enrollment.run(providerID: providerID)
+        XCTAssertEqual(outcome, .recorded)
+        XCTAssertEqual(cli.calls.map(\.arguments), [
+            ["app-attest", "challenge", "--rotate"],
+            ["app-attest", "submit", "--challenge", challengeB64, "--key-id", FakeKeyService.keyID],
+        ])
+        XCTAssertEqual(store.keyID(providerID), FakeKeyService.keyID)
+        XCTAssertEqual(store.enrolledBuild(providerID), "cdhash:newbuild")
+        XCTAssertFalse(store.isKeyInvalid(FakeKeyService.keyID, for: providerID))
+
+        // Running again on the same build short-circuits without calling CLI.
+        let again = await enrollment.run(providerID: providerID)
+        XCTAssertEqual(again, .alreadyDone)
+        XCTAssertEqual(cli.calls.count, 2)
+    }
+
+    /// Issue #2563: when the attestor marks a key invalid (AKSError=-536362989 /
+    /// DCError.invalidKey), enrollment rotates it and clears the invalid marker.
+    func testInvalidKeyTriggersRotationAndClearsInvalidMarker() async {
+        store.setKeyID(recordedKeyID, for: providerID)
+        store.setEnrolledBuild("cdhash:samebuild", for: providerID)
+        store.markDone(providerID)
+        store.markKeyInvalid(recordedKeyID, for: providerID)
+
+        let keys = FakeKeyService()
+        let cli = FakeCLI(responses: [
+            ok(challengeJSON()),
+            ok(#"{"status":"recorded","provider_id":"\#(providerID)","key_id":"\#(FakeKeyService.keyID)"}"#),
+        ])
+        let enrollment = makeEnrollment(keys: keys, cli: cli, build: "cdhash:samebuild")
+
+        let outcome = await enrollment.run(providerID: providerID)
+        XCTAssertEqual(outcome, .recorded)
+        XCTAssertEqual(cli.calls.first?.arguments, ["app-attest", "challenge", "--rotate"])
+        XCTAssertEqual(store.keyID(providerID), FakeKeyService.keyID)
+        XCTAssertFalse(store.isKeyInvalid(FakeKeyService.keyID, for: providerID))
+    }
+
+    /// If an older coordinator answers already_recorded to `--rotate`, back off
+    /// cleanly instead of tight-looping.
+    func testRotationUnsupportedBacksOffCleanly() async {
+        let clock = Clock(Date(timeIntervalSince1970: 4_000_000))
+        store.setKeyID(recordedKeyID, for: providerID)
+        store.setEnrolledBuild("cdhash:oldbuild", for: providerID)
+        store.markDone(providerID)
+
+        let cli = FakeCLI(responses: [
+            ok(#"{"status":"already_recorded","provider_id":"\#(providerID)","key_id":"\#(recordedKeyID)"}"#),
+        ])
+        let enrollment = makeEnrollment(keys: FakeKeyService(), cli: cli, clock: clock, build: "cdhash:newbuild")
+
+        let outcome = await enrollment.run(providerID: providerID)
+        XCTAssertEqual(outcome, .failed("rotation_unsupported"))
+        let next = try? XCTUnwrap(store.nextAttempt(providerID))
+        XCTAssertEqual(next, clock.now.addingTimeInterval(AppAttestEnrollmentStore.backoff[0]))
+        let blocked = await enrollment.run(providerID: providerID)
+        XCTAssertEqual(blocked, .backingOff(until: next!))
+    }
+
     // MARK: - helpers
 
     private var store: AppAttestEnrollmentStore { AppAttestEnrollmentStore(defaults: defaults) }
     private let recordedKeyID = Data(repeating: 0xC4, count: 32).base64EncodedString()
 
-    private func makeEnrollment(keys: FakeKeyService, cli: FakeCLI, clock: Clock = Clock(Date())) -> AppAttestEnrollment {
+    private func makeEnrollment(
+        keys: FakeKeyService,
+        cli: FakeCLI,
+        clock: Clock = Clock(Date()),
+        build: String? = nil
+    ) -> AppAttestEnrollment {
         AppAttestEnrollment(
             keyService: keys,
             runCLI: { arguments, stdin in try cli.run(arguments, stdin) },
             store: store,
-            now: { clock.now }
+            now: { clock.now },
+            buildFingerprint: { build }
         )
     }
 

@@ -1,13 +1,16 @@
 import CryptoKit
 import DeviceCheck
 import Foundation
+import Security
 
-// One-time App Attest enrollment per provider id. Malibu.app owns the App
-// Attest key; the CLI carries the provider bearer (`app-attest challenge` /
+// App Attest enrollment (and CDHash-bound key rotation across Malibu.app
+// upgrades, issue #2563) per provider id. Malibu.app owns the App Attest key;
+// the CLI carries the provider bearer (`app-attest challenge [--rotate]` /
 // `app-attest submit`). Best effort: it never blocks provider start or
 // serving, persists nothing until the coordinator confirms, and backs off
-// between failed attempts across launches. It keeps the recorded key id so
-// the privacy attestor can assert with that same key (SPEC-049-R035).
+// between failed attempts across launches. It keeps the recorded key id and
+// enrolled build fingerprint so the privacy attestor can assert with that same
+// key and re-enroll automatically when the app upgrades (SPEC-049-R035).
 
 protocol AppAttestKeyService: Sendable {
     var isSupported: Bool { get }
@@ -83,10 +86,28 @@ struct AppAttestEnrollmentStore: @unchecked Sendable {
         defaults.set(keyID, forKey: key("keyID", providerID))
     }
 
-    /// DCAppAttestService refused this key (SPEC-049-R035 item 1). SPEC-033
-    /// never replaces a recorded key, so the attestor stops asserting for it.
+    /// The build fingerprint (signed CDHash, or bundle version fallback) for
+    /// which the current key id was enrolled, or nil for pre-rotation records.
+    func enrolledBuild(_ providerID: String) -> String? {
+        guard let value = defaults.string(forKey: key("enrolledBuild", providerID)), !value.isEmpty else { return nil }
+        return value
+    }
+
+    func setEnrolledBuild(_ fingerprint: String, for providerID: String) {
+        guard !fingerprint.isEmpty else { return }
+        defaults.set(fingerprint, forKey: key("enrolledBuild", providerID))
+    }
+
+    /// DCAppAttestService or Secure Enclave refused this key (DCError.invalidKey
+    /// or CryptoTokenKit -3 / AKSError=-536362989 after a CDHash change). The
+    /// attestor stops asserting with this key and enrollment rotates to a fresh
+    /// key on the next cycle.
     func markKeyInvalid(_ keyID: String, for providerID: String) {
         defaults.set(keyID, forKey: key("invalidKeyID", providerID))
+    }
+
+    func clearInvalidKey(for providerID: String) {
+        defaults.removeObject(forKey: key("invalidKeyID", providerID))
     }
 
     func isKeyInvalid(_ keyID: String, for providerID: String) -> Bool {
@@ -124,6 +145,7 @@ struct AppAttestEnrollment: Sendable {
     let runCLI: AppAttestCLIRunner
     let store: AppAttestEnrollmentStore
     var now: @Sendable () -> Date = { Date() }
+    var buildFingerprint: @Sendable () -> String? = { AppAttestEnrollment.currentBuildFingerprint() }
 
     static let live = AppAttestEnrollment(
         keyService: DeviceCheckAppAttestKeyService(),
@@ -131,26 +153,68 @@ struct AppAttestEnrollment: Sendable {
         store: AppAttestEnrollmentStore(defaults: .standard)
     )
 
+    /// Identifies the running Malibu.app build so an upgrade to a new CDHash
+    /// triggers App Attest key rotation. Prefers the app's own validated code
+    /// signing CDHash (which Apple binds CDHash-opt-in App Attest keys to) and
+    /// falls back to CFBundleShortVersionString/CFBundleVersion when unsigned.
+    static func currentBuildFingerprint(bundle: Bundle = .main) -> String? {
+        if let cdhash = ownCDHash() {
+            return "cdhash:\(cdhash)"
+        }
+        let short = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let build = (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !short.isEmpty || !build.isEmpty else { return nil }
+        return "version:\(short):\(build)"
+    }
+
+    private static func ownCDHash() -> String? {
+        var selfCode: SecCode?
+        guard SecCodeCopySelf(SecCSFlags(), &selfCode) == errSecSuccess, let selfCode,
+              SecCodeCheckValidity(selfCode, SecCSFlags(), nil) == errSecSuccess else {
+            return nil
+        }
+        var information: CFDictionary?
+        let flags = SecCSFlags(rawValue: 1 << 1)
+        guard SecCodeCopySigningInformation(unsafeBitCast(selfCode, to: SecStaticCode.self), flags, &information) == errSecSuccess,
+              let info = information as NSDictionary?,
+              let unique = info[kSecCodeInfoUnique as String] as? Data,
+              unique.count == 20 else {
+            return nil
+        }
+        return unique.map { String(format: "%02x", $0) }.joined()
+    }
+
     func run(providerID: String) async -> Outcome {
         guard keyService.isSupported else { return .unsupported }
-        // Done means the key id is known too. A provider enrolled before the
-        // key id was kept asks once more (with backoff) to learn it; nothing
-        // is re-attested when the coordinator already recorded a key.
-        if store.isDone(providerID), store.keyID(providerID) != nil { return .alreadyDone }
+        let currentKeyID = store.keyID(providerID)
+        let keyInvalid = currentKeyID.map { store.isKeyInvalid($0, for: providerID) } ?? false
+        let currentBuild = buildFingerprint()
+        let buildChanged = currentBuild != nil && store.isDone(providerID) && currentKeyID != nil && store.enrolledBuild(providerID) != currentBuild
+        let needsRotation = keyInvalid || buildChanged
+        // Done means the key id is known, usable, and enrolled for the current
+        // app build. A provider enrolled before the key id was kept asks once
+        // more (with backoff) to learn it; a build upgrade or invalid key
+        // triggers rotation.
+        if store.isDone(providerID), currentKeyID != nil, !needsRotation { return .alreadyDone }
         if let next = store.nextAttempt(providerID), now() < next {
             return .backingOff(until: next)
         }
         do {
-            let outcome = try await enroll(providerID: providerID)
+            let outcome = try await enroll(providerID: providerID, rotate: needsRotation)
             if store.keyID(providerID) == nil {
                 // Recorded, but the key id is still unknown (an older
                 // coordinator names none): keep growing the backoff.
                 store.markDone(providerID, clearingBackoff: false)
                 store.recordFailure(providerID, now: now())
             } else {
+                if let currentBuild {
+                    store.setEnrolledBuild(currentBuild, for: providerID)
+                }
                 store.markDone(providerID)
             }
-            NSLog("[malibu] app_attest_enrollment outcome=%@", String(describing: outcome))
+            NSLog("[malibu] app_attest_enrollment outcome=%@ rotated=%@", String(describing: outcome), needsRotation ? "true" : "false")
             return outcome
         } catch {
             let reason = (error as? EnrollmentError)?.reason ?? "app_attest_\(type(of: error))"
@@ -164,11 +228,17 @@ struct AppAttestEnrollment: Sendable {
         let reason: String
     }
 
-    private func enroll(providerID: String) async throws -> Outcome {
-        let challengeResult = try await runCLI(["app-attest", "challenge"], nil)
+    private func enroll(providerID: String, rotate: Bool) async throws -> Outcome {
+        let challengeArgs = rotate ? ["app-attest", "challenge", "--rotate"] : ["app-attest", "challenge"]
+        let challengeResult = try await runCLI(challengeArgs, nil)
         let challenge = try Self.response(challengeResult, step: "challenge", providerID: providerID)
         switch challenge["status"] as? String {
         case "already_recorded":
+            if rotate {
+                // An older coordinator ignored {"rotate":true}; back off
+                // instead of tight-looping until the coordinator supports rotation.
+                throw EnrollmentError(reason: "rotation_unsupported")
+            }
             rememberRecordedKeyID(challenge, providerID: providerID)
             return .alreadyRecorded
         case "challenge":
@@ -200,10 +270,13 @@ struct AppAttestEnrollment: Sendable {
         switch submit["status"] as? String {
         case "recorded":
             store.setKeyID(keyID, for: providerID)
+            store.clearInvalidKey(for: providerID)
             return .recorded
         case "already_recorded":
-            // First key wins: the recorded key is the one named, not this one.
             rememberRecordedKeyID(submit, providerID: providerID)
+            if rotate {
+                throw EnrollmentError(reason: "rotation_rejected")
+            }
             return .alreadyRecorded
         default:
             throw EnrollmentError(reason: "submit_unexpected_status")
