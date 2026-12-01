@@ -8584,6 +8584,9 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				if !providerSupportsToolSelection(p, req.toolSelection) {
 					return pool.Provider{}, unsupportedToolChoiceRouteError()
 				}
+				if reqParams := requiredProbedParams(req); len(reqParams) > 0 && !p.SupportsAllProbedParams(p.ModelID, reqParams) {
+					return pool.Provider{}, unsupportedProbedCapabilityRouteError()
+				}
 				if req.hasVision && !s.providerSupportsVision(p) {
 					return pool.Provider{}, visionCapacityUnavailableRouteError()
 				}
@@ -8636,6 +8639,9 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				if !providerSupportsToolSelection(p, req.toolSelection) {
 					return pool.Provider{}, unsupportedToolChoiceRouteError()
 				}
+				if reqParams := requiredProbedParams(req); len(reqParams) > 0 && !p.SupportsAllProbedParams(p.ModelID, reqParams) {
+					return pool.Provider{}, unsupportedProbedCapabilityRouteError()
+				}
 				if req.hasVision && !s.providerSupportsVision(p) {
 					return pool.Provider{}, visionCapacityUnavailableRouteError()
 				}
@@ -8657,6 +8663,10 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 	if poolActive && !poolModelAllowed(req.Model, poolModelClass, poolModelAllowlist) {
 		return pool.Provider{}, &routeError{status: http.StatusBadRequest, code: "pool_model_not_allowed", message: "Requested model is not allowed by the selected pool"}
 	}
+	// Related: #2560 Track 1 — custom-tier (unverified BYOM) providers are
+	// excluded from unpinned global/pool routing and reachable only via
+	// explicit X-MacProvider-Provider pinning above.
+	providers = excludeCustomVerificationTierProviders(providers)
 
 	// SPEC-042-R014 (b)/(d): the candidate and slot-queue passes see only the
 	// selected class, and a scope with no session of that class for the model
@@ -8707,6 +8717,11 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 		if len(compatible) == 0 {
 			return pool.Provider{}, unsupportedToolChoiceRouteError()
 		}
+		providers = compatible
+	}
+	if compatible, rejected := filterProbedCapabilityCandidates(providers, req); rejected {
+		return pool.Provider{}, unsupportedProbedCapabilityRouteError()
+	} else {
 		providers = compatible
 	}
 	if req.hasVision {

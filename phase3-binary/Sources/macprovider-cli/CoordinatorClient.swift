@@ -8648,6 +8648,12 @@ actor CoordinatorClient {
             runtimeWireModelID: engineRuntimeSnapshot.modelID.map { coordinatorWireModelID(for: $0) },
             runtimeSource: runtimeSource
         )
+        if let probedWire = Self.probedCapabilitiesWire(
+            wireModelID: coordinatorWireModelID(for: engineRuntimeSnapshot.modelID),
+            runtimeSource: runtimeSource
+        ) {
+            payload["probed_capabilities"] = probedWire
+        }
         if let selfCheck = engineRuntimeSnapshot.continuousBatching?.selfCheck {
             payload["cb_self_check"] = selfCheck.jsonObject
         }
@@ -9592,6 +9598,12 @@ actor CoordinatorClient {
             wireModelID: wireModelID, runtimeWireModelID: (await modelRuntime.currentSnapshot()).modelID.map { coordinatorWireModelID(for: $0) },
             runtimeSource: runtimeSource
         )
+        if let probedWire = Self.probedCapabilitiesWire(
+            wireModelID: wireModelID,
+            runtimeSource: runtimeSource
+        ) {
+            message["probed_capabilities"] = probedWire
+        }
         // SPEC-047 v0.1.6 auth `runtime_source` (#1690 M6): the WS-tunneled
         // session must declare its SPEC-046 loopback adapter exactly as the
         // legacy hello does, or the coordinator records it as a native session
@@ -9718,6 +9730,12 @@ actor CoordinatorClient {
             wireModelID: wireModelIDForHello, runtimeWireModelID: (await modelRuntime.currentSnapshot()).modelID.map { coordinatorWireModelID(for: $0) },
             runtimeSource: runtimeSource
         )
+        if let probedWire = Self.probedCapabilitiesWire(
+            wireModelID: wireModelIDForHello,
+            runtimeSource: runtimeSource
+        ) {
+            message["probed_capabilities"] = probedWire
+        }
         appendCatalogAdmissionMetadata(to: &message, wireModelID: wireModelIDForHello)
         if let compatibilitySetID {
             message["compatibility_set_id"] = compatibilitySetID

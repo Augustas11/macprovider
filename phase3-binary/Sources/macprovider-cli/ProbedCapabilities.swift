@@ -63,3 +63,27 @@ enum CapabilityProbeEvaluator {
         )
     }
 }
+
+extension CoordinatorClient {
+    /// Builds the `probed_capabilities` wire array for provider hello,
+    /// auth_request, and heartbeat payloads (Related: #2560 Track 2).
+    static func probedCapabilitiesWire(
+        wireModelID: String?,
+        runtimeSource: String?
+    ) -> [[String: Any]]? {
+        guard let wireModelID = wireModelID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !wireModelID.isEmpty else {
+            return nil
+        }
+        let isNativeMLX = runtimeSource == nil || runtimeSource == "mlx_cache"
+        let report = CapabilityProbeEvaluator.buildReport(
+            modelID: wireModelID,
+            supportsTools: isNativeMLX,
+            supportsJSONObject: isNativeMLX,
+            supportsJSONSchema: isNativeMLX,
+            supportsLogprobs: false,
+            supportsReasoning: isNativeMLX
+        )
+        return [report.wireDictionary()]
+    }
+}

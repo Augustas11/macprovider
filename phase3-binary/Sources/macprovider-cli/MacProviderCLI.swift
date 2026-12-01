@@ -5957,6 +5957,12 @@ struct SelfTestCommand: AsyncParsableCommand {
     @Option(help: "HuggingFace model identifier or local model path. Overrides MACPROVIDER_MODEL and config file model. When this disagrees with config model_artifact_path, the CLI model wins and the configured artifact binding is cleared (#745).")
     var model: String?
 
+    @Flag(name: .long, help: "Also verify the configured model is visible and routable on the live Malibu network (Related: #2560 Track 4a).")
+    var live: Bool = false
+
+    @Option(name: .long, help: "Gateway base URL for --live checks (defaults to https://api.malibu.tech).")
+    var gatewayURL: String = "https://api.malibu.tech"
+
     static func modelLoadPath(for resolved: AppConfig) -> String? {
         resolved.modelArtifactPath
     }
@@ -5986,6 +5992,25 @@ struct SelfTestCommand: AsyncParsableCommand {
             throw ValidationError("Startup inference self-test produced no tokens")
         }
         print("self-test passed: throughput_tps=\(throughput)")
+        if live {
+            let trimmedBase = gatewayURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard let statusURL = URL(string: "\(trimmedBase)/v1/status") else {
+                throw ValidationError("Invalid gateway URL: \(gatewayURL)")
+            }
+            let (data, response) = try await URLSession.shared.data(from: statusURL)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                throw ValidationError("Live gateway status check failed at \(statusURL.absoluteString)")
+            }
+            let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let models = json?["models"] as? [[String: Any]] ?? []
+            let matched = models.first { ($0["id"] as? String)?.caseInsensitiveCompare(resolved.model) == .orderedSame }
+            let available = (matched?["available"] as? Bool) ?? false
+            let readyCount = (matched?["ready_provider_count"] as? Int) ?? 0
+            print("live-probe status: model=\(resolved.model) available=\(available) ready_provider_count=\(readyCount) gateway=\(trimmedBase)")
+            if !available || readyCount <= 0 {
+                throw ValidationError("Model \(resolved.model) is not yet routable on \(trimmedBase)")
+            }
+        }
     }
 }
 

@@ -1569,6 +1569,7 @@ func runCoordinator() (exitCode int) {
 	providerMux.Handle("/admin/metrics", operatorMetricsHandler(cfg.Auth.OperatorKey, metricsRegistry))
 	portalBaseURL := strings.TrimSpace(cfg.Auth.GitHubOAuth.PortalBaseURL)
 	providerMux.Handle("/admin/portal-sessions", auth.NewPortalSessionMintHandler(tokenStore, cfg.Auth.OperatorKey, portalBaseURL))
+	providerMux.Handle("/v1/providers/owner-self-probe", auth.NewOwnerSelfProbeHandler(tokenStore, auth.NewOwnerSelfProbeGate(0, 0)))
 
 	var register http.HandlerFunc
 	var hardwareEvidence http.HandlerFunc

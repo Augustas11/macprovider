@@ -137,6 +137,7 @@ type Provider struct {
 	VisionRuntimeCapabilities  []VisionRuntimeCapability `json:"vision_runtime_capabilities,omitempty"`
 	ProbedCapabilities         []ProbedCapability        `json:"probed_capabilities,omitempty"`
 	ProbedCapabilitiesReported bool                      `json:"-"`
+	VerificationTier           string                    `json:"verification_tier,omitempty"`
 
 	ProviderID              string  `json:"provider_id"`
 	AssignedID              string  `json:"assigned_id"`
@@ -3285,6 +3286,7 @@ type HeartbeatUpdate struct {
 	ToolSelectionCapabilities []ToolSelectionCapability
 	VisionRuntimeCapabilities []VisionRuntimeCapability
 	ProbedCapabilities        []ProbedCapability
+	VerificationTier          string
 
 	Status                  State
 	ModelID                 string
@@ -3486,6 +3488,9 @@ func (r *Registry) applyHeartbeatLocked(providerID, assignedID string, hb Heartb
 		p.ProbedCapabilitiesReported = true
 	}
 	p.ProbedCapabilities = normalizedProbed
+	if strings.TrimSpace(hb.VerificationTier) != "" {
+		p.VerificationTier = NormalizeVerificationTier(hb.VerificationTier)
+	}
 
 	modelIDChanged := !strings.EqualFold(priorModelID, hb.ModelID)
 	if r.SanctionKey(priorModelID) != r.SanctionKey(hb.ModelID) {
