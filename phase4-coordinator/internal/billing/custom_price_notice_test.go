@@ -33,8 +33,8 @@ func TestEvaluateCustomPriceChange_AsymmetricNotice(t *testing.T) {
 
 	// 2. Price increase on any single component delays 24 hours.
 	higher := CustomPriceQuote{
-		PromptPerMillionMicros:     90_000, // cut
-		CachedPerMillionMicros:     50_000, // unchanged
+		PromptPerMillionMicros:     90_000,  // cut
+		CachedPerMillionMicros:     50_000,  // unchanged
 		CompletionPerMillionMicros: 450_000, // hike!
 	}
 	hikeSched, err := EvaluateCustomPriceChange(base, higher, now)

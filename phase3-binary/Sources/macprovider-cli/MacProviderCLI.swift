@@ -6005,14 +6005,18 @@ struct SelfTestCommand: AsyncParsableCommand {
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 throw ValidationError("Live gateway status check failed at \(statusURL.absoluteString)")
             }
+            let expectedModel = resolved.model ?? ""
             let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
             let models = json?["models"] as? [[String: Any]] ?? []
-            let matched = models.first { ($0["id"] as? String)?.caseInsensitiveCompare(resolved.model) == .orderedSame }
+            let matched = models.first { entry in
+                guard let id = entry["id"] as? String else { return false }
+                return id.caseInsensitiveCompare(expectedModel) == .orderedSame
+            }
             let available = (matched?["available"] as? Bool) ?? false
             let readyCount = (matched?["ready_provider_count"] as? Int) ?? 0
-            print("live-probe status: model=\(resolved.model) available=\(available) ready_provider_count=\(readyCount) gateway=\(trimmedBase)")
+            print("live-probe status: model=\(expectedModel) available=\(available) ready_provider_count=\(readyCount) gateway=\(trimmedBase)")
             if !available || readyCount <= 0 {
-                throw ValidationError("Model \(resolved.model) is not yet routable on \(trimmedBase)")
+                throw ValidationError("Model \(expectedModel) is not yet routable on \(trimmedBase)")
             }
         }
     }
