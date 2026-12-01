@@ -209,6 +209,14 @@ CREATE TABLE IF NOT EXISTS wallet_session_request_map (
 CREATE INDEX IF NOT EXISTS idx_wallet_request_map_session ON wallet_session_request_map(session_id, request_id);
 `
 
+const accountContentHashKeysDDL = `
+CREATE TABLE IF NOT EXISTS account_content_hash_keys (
+	account_id TEXT PRIMARY KEY,
+	key_bytes BLOB NOT NULL CHECK (length(key_bytes) = 32),
+	created_at TEXT NOT NULL
+);
+`
+
 const relayBlindReplayDDL = `
 CREATE TABLE IF NOT EXISTS relay_blind_replays (
 	account_id TEXT NOT NULL,

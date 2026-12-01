@@ -228,7 +228,7 @@
       "model_id": "orcarouter/Qwen3.8-27B-Uncensored-MLX",
       "paid_entrypoint": "coordinator_buyer_v1_chat_completions",
       "pending_deadline_seconds": 300,
-      "prompt_hash": "ee8f8bc4dfa2e75b71e534f1b64b3ec30ee00657a6a4d11bcd49c3de315f9f02",
+      "prompt_hash": "[REDACTED_UNSALTED_CONTENT_HASH]",
       "prompt_hash_basis": "coordinator_prompt_canonical_v1",
       "provider_generation_id": null,
       "provider_id": "lab-1690-m6-provider",

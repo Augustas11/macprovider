@@ -3,7 +3,9 @@ package verify
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -92,6 +94,7 @@ type SettlementVerifyInput struct {
 	TerminalState              string
 	TerminalStateTSUnixMS      int64
 	OutputHash                 string
+	OutputHashKey              []byte
 	OutputPrefixStartByte      int64
 	OutputPrefixEndByte        int64
 	ExpectedUsage              SettlementUsageEvidence
@@ -363,7 +366,7 @@ func VerifySettlementReceipt(input SettlementVerifyInput) SettlementResult {
 		}
 		return parseStatus
 	}
-	facts := settlementFacts(tuple, raw)
+	facts := settlementFacts(tuple, raw, input.OutputHashKey)
 	if !bytes.Equal(raw, tuple.CanonicalBytes) {
 		return settlementInvalidWithFacts("non_canonical_tuple", tuple.ReceiptVersion, facts, checks)
 	}
@@ -449,11 +452,15 @@ func tupleMatchesRouteAndLedger(tuple v04SettlementTuple, input SettlementVerify
 		return "catalog_snapshot_mismatch"
 	}
 	checks.RouteSnapshotMatched = true
-	if tuple.PromptHash != input.RouteSnapshot.PromptHash {
+	if subtle.ConstantTimeCompare([]byte(tuple.PromptHash), []byte(input.RouteSnapshot.PromptHash)) != 1 {
 		return "prompt_hash_mismatch"
 	}
 	checks.PromptHashMatched = true
-	if tuple.OutputHash != input.OutputHash {
+	expectedTupleOutputHash := tuple.OutputHash
+	if len(input.OutputHashKey) > 0 {
+		expectedTupleOutputHash = KeyedContentHashHex(input.OutputHashKey, ContentHashDomainOutput, tuple.OutputHash)
+	}
+	if subtle.ConstantTimeCompare([]byte(expectedTupleOutputHash), []byte(input.OutputHash)) != 1 {
 		return "output_hash_mismatch"
 	}
 	if tuple.OutputPrefixStartByte != input.OutputPrefixStartByte || tuple.OutputPrefixEndByte != input.OutputPrefixEndByte {
@@ -912,9 +919,29 @@ func settlementReceiptKeyID(pubkey []byte) string {
 	return "ed25519-sha256:" + hex.EncodeToString(sum[:])
 }
 
-func settlementFacts(tuple v04SettlementTuple, _ []byte) *SettlementReceiptFacts {
+const (
+	ContentHashDomainPrompt = "macprovider/content-hash/prompt/v1"
+	ContentHashDomainOutput = "macprovider/content-hash/output/v1"
+)
+
+// KeyedContentHashHex computes a domain-separated 64-char lowercase hex
+// HMAC-SHA256 digest of value under the account-scoped secret key
+// (SPEC-015 v0.4.20, SPEC-022 v0.4.17, SPEC-049-R011).
+func KeyedContentHashHex(key []byte, domain, value string) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(domain))
+	mac.Write([]byte{0})
+	mac.Write([]byte(value))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func settlementFacts(tuple v04SettlementTuple, _ []byte, outputHashKey []byte) *SettlementReceiptFacts {
 	sum := sha256.Sum256(tuple.CanonicalBytes)
 	usageDigest, _ := settlementUsageDigest(tuple.Usage)
+	persistedOutputHash := tuple.OutputHash
+	if len(outputHashKey) > 0 {
+		persistedOutputHash = KeyedContentHashHex(outputHashKey, ContentHashDomainOutput, tuple.OutputHash)
+	}
 	return &SettlementReceiptFacts{
 		AccountScope:               tuple.AccountScope,
 		RequestID:                  tuple.RequestID,
@@ -928,7 +955,7 @@ func settlementFacts(tuple v04SettlementTuple, _ []byte) *SettlementReceiptFacts
 		CatalogID:                  tuple.CatalogID,
 		CatalogBodyDigest:          tuple.CatalogBodyDigest,
 		PromptHash:                 tuple.PromptHash,
-		OutputHash:                 tuple.OutputHash,
+		OutputHash:                 persistedOutputHash,
 		OutputPrefixStartByte:      tuple.OutputPrefixStartByte,
 		OutputPrefixEndByte:        tuple.OutputPrefixEndByte,
 		RouteSnapshotDigest:        tuple.RouteSnapshotDigest,
