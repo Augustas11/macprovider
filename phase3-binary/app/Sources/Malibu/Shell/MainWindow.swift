@@ -8,6 +8,7 @@ enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
     case terminal
     case create
     case agents
+    case swarms
     case tasks
     case models
     case usage
@@ -23,6 +24,7 @@ enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
         case .terminal: return String(localized: "Terminal", comment: "Sidebar section")
         case .create: return "Create"
         case .agents: return "Agents"
+        case .swarms: return "Swarms"
         case .tasks: return "Tasks"
         case .models: return String(localized: "Models", comment: "Sidebar section")
         case .usage: return String(localized: "Usage", comment: "Sidebar section")
@@ -38,6 +40,7 @@ enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
         case .terminal: return "terminal"
         case .create: return "paintbrush.pointed"
         case .agents: return "person.crop.rectangle.stack"
+        case .swarms: return "person.3.sequence"
         case .tasks: return "checklist"
         case .models: return "square.stack.3d.up"
         case .usage: return "chart.bar.xaxis"
@@ -321,6 +324,8 @@ struct MainShellView: View {
             CreateScreen(store: createStore)
         case .agents:
             AgentsScreen(store: AgentTaskRuntime.shared.agents)
+        case .swarms:
+            SwarmsScreen(store: AgentTaskRuntime.shared.swarms, runner: AgentTaskRuntime.shared.swarmRunner, agents: AgentTaskRuntime.shared.agents)
         case .tasks:
             TasksScreen(store: AgentTaskRuntime.shared.tasks, scheduler: AgentTaskRuntime.shared.scheduler, agents: AgentTaskRuntime.shared.agents)
         case .models:

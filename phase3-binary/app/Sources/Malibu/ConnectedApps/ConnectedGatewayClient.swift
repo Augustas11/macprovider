@@ -168,9 +168,9 @@ struct ConnectedGatewayClient {
     }
 
     /// Agents share the same fixed-origin, redirect-blocked, bounded gateway path.
-    func complete(body: [String: Any], key: String) async throws -> ChatCompletion {
+    func complete(body: [String: Any], key: String, swarmContext: SwarmRequestContext? = nil) async throws -> ChatCompletion {
         defer { NotificationCenter.default.post(name: .malibuBuyerRequestFinished, object: nil) }
-        let data = try await request(path: "chat/completions", key: key, body: body)
+        let data = try await request(path: "chat/completions", key: key, body: body, swarmContext: swarmContext)
         return try Self.chatCompletion(from: data)
     }
 
@@ -258,6 +258,15 @@ struct ConnectedGatewayClient {
         return try BuyerUsage.decode(data)
     }
 
+    /// Fail-closed per-swarm / per-seat usage rollup (Related: #2579).
+    func swarmUsage(swarmID: String, key: String) async throws -> SwarmUsageRollup {
+        guard SwarmTagValidation.isValid(swarmID) else { throw ConnectedAppsError.invalidResponse }
+        let data = try await request(path: "swarms/\(swarmID)/usage", key: key, body: nil)
+        let rollup = try SwarmUsageRollup.decode(data)
+        guard rollup.swarmID == swarmID else { throw ConnectedAppsError.invalidResponse }
+        return rollup
+    }
+
     /// The account's MALIBU stake allowance, the only buyer-side credit on
     /// the network (SPEC-050-R011).
     func stakeAllowance(key: String) async throws -> BuyerStakeAllowance {
@@ -299,7 +308,7 @@ struct ConnectedGatewayClient {
                               decodeMilliseconds: (decode ?? 0) > 0 ? decode : nil)
     }
 
-    private func request(path: String, key: String, body: [String: Any]?, query: [URLQueryItem] = []) async throws -> Data {
+    private func request(path: String, key: String, body: [String: Any]?, query: [URLQueryItem] = [], swarmContext: SwarmRequestContext? = nil) async throws -> Data {
         // Production metadata uses the fixed HTTPS gateway. Inference tests use
         // only the fixed loopback consumer and its local token.
         let configuration = URLSessionConfiguration.ephemeral
@@ -321,6 +330,12 @@ struct ConnectedGatewayClient {
         request.httpMethod = body == nil ? "GET" : "POST"
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let swarmContext,
+           SwarmTagValidation.isValid(swarmContext.swarmID),
+           SwarmTagValidation.isValid(swarmContext.seatID) {
+            request.setValue(swarmContext.swarmID, forHTTPHeaderField: "X-Malibu-Swarm-Id")
+            request.setValue(swarmContext.seatID, forHTTPHeaderField: "X-Malibu-Seat-Id")
+        }
         if let body {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -337,7 +352,15 @@ struct ConnectedGatewayClient {
                 data.append(byte)
             }
             return data
-        } catch let error as ConnectedAppsError { throw error }
-        catch { throw ConnectedAppsError.network }
+        } catch let error as ConnectedAppsError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw ConnectedAppsError.network
+        }
     }
 }

@@ -19,11 +19,13 @@ final class AgentModelTransport {
     private let gateway: ConnectedGatewayClient
     private let buyerKey: () throws -> String
     private let port: () -> Int?
+    private let swarmContext: SwarmRequestContext?
     init(local: (any ChatTransport)? = nil, gateway: ConnectedGatewayClient = ConnectedGatewayClient(),
          buyerKey: @escaping () throws -> String = ConnectedBuyerKeychain.read,
-         port: @escaping () -> Int? = { ProviderConfig.readHTTPPort() }) {
+         port: @escaping () -> Int? = { ProviderConfig.readHTTPPort() },
+         swarmContext: SwarmRequestContext? = nil) {
         self.local = local ?? LocalChatTransport(); self.gateway = gateway
-        self.buyerKey = buyerKey; self.port = port
+        self.buyerKey = buyerKey; self.port = port; self.swarmContext = swarmContext
     }
     func prepare(_ agent: AgentDefinition) async throws -> ChatCapability {
         switch agent.target {
@@ -51,7 +53,7 @@ final class AgentModelTransport {
             guard !response.truncated else { throw ChatFailure.limit }
             return response
         case .network:
-            return try await gateway.complete(body: body, key: buyerKey())
+            return try await gateway.complete(body: body, key: buyerKey(), swarmContext: swarmContext)
         }
     }
 }
