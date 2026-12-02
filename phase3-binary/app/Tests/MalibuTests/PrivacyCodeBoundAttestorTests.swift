@@ -78,6 +78,37 @@ final class PrivacyCodeBoundAttestorTests: XCTestCase {
         XCTAssertEqual(keys.calls.count, 1)
     }
 
+    /// Issue #2563: CryptoTokenKit Code=-3 / AKSError=-536362989 (CDHash-bound
+    /// key policy invalid after app upgrade) marks the key invalid and invokes
+    /// onKeyInvalid so enrollment rotates immediately.
+    func testMarksKeyInvalidAndNotifiesOnCryptoTokenKitPolicyInvalid() async {
+        let underlying = NSError(
+            domain: "CryptoTokenKit",
+            code: -3,
+            userInfo: [NSLocalizedDescriptionKey: "<sepk:p256(s)>: unable to sign digest AKSError=-536362989"]
+        )
+        let wrapped = NSError(
+            domain: DCError.errorDomain,
+            code: DCError.Code.unknownSystemFailure.rawValue,
+            userInfo: [NSUnderlyingErrorKey: underlying]
+        )
+        store.setKeyID(keyID, for: providerID)
+        let notified = InvalidKeyCapture()
+        let keys = AssertingKeyService(error: wrapped)
+        let core = PrivacyCodeBoundAttestorCore(
+            teamID: team,
+            keyService: keys,
+            store: store,
+            now: { Date(timeIntervalSince1970: 1_700_000_000) },
+            onKeyInvalid: { pid in notified.record(pid) }
+        )
+
+        let reply = await core.handle(sampleRequest().wireObject, peer: genuinePeer())
+        XCTAssertEqual(reply, .unavailable(reason: "key_invalid"))
+        XCTAssertTrue(store.isKeyInvalid(keyID, for: providerID))
+        XCTAssertEqual(notified.providerIDs, [providerID])
+    }
+
     func testRefusesMalformedRequestsUnsupportedPlatformsAndFloods() async {
         store.setKeyID(keyID, for: providerID)
         var extra = sampleRequest().wireObject
@@ -228,5 +259,16 @@ private final class RecordingInspector: PrivacyCodeBoundPeerInspecting, @uncheck
         lock.withLock { seen.append(teamID) }
         // The real inspector must at least see a kernel audit token here.
         return KernelPrivacyCodeBoundPeerInspector.auditToken(socket: fd) == nil ? nil : peer
+    }
+}
+
+private final class InvalidKeyCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ids: [String] = []
+
+    var providerIDs: [String] { lock.withLock { ids } }
+
+    func record(_ providerID: String) {
+        lock.withLock { ids.append(providerID) }
     }
 }

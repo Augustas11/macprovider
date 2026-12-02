@@ -105,6 +105,20 @@ final class AppAttestCommandTests: XCTestCase {
         XCTAssertEqual(printed["client_data"], "a/b \"q\"")
     }
 
+    func testChallengeRotatePostsRotateTrueBody() async throws {
+        var capturedBody = Data()
+        let response = #"{"status":"challenge","provider_id":"mp-x","challenge":"\#(challenge)","client_data":"a","expires_at":"2026-10-11T00:00:00Z"}"#
+        let client = try makeClient { _, body in
+            capturedBody = body
+            return (200, Data(response.utf8))
+        }
+
+        let outcome = await client.challenge(rotate: true)
+
+        XCTAssertEqual(capturedBody, Data("{\"rotate\":true}".utf8))
+        guard case .success = outcome else { return XCTFail("expected success, got \(outcome)") }
+    }
+
     func testSubmitPostsBodyVerbatimWithBearer() async throws {
         var captured: URLRequest?
         var capturedBody = Data()

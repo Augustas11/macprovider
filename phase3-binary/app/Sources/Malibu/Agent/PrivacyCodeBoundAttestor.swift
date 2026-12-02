@@ -152,12 +152,57 @@ final class PrivacyCodeBoundAttestorCore: @unchecked Sendable {
     /// cannot be cancelled, so a stalled one blocks new assertions instead of
     /// stacking them up.
     private var assertionInFlight = false
+    private var onKeyInvalid: (@Sendable (String) -> Void)?
 
-    init(teamID: String, keyService: any AppAttestKeyService, store: AppAttestEnrollmentStore, now: @escaping @Sendable () -> Date = { Date() }) {
+    init(
+        teamID: String,
+        keyService: any AppAttestKeyService,
+        store: AppAttestEnrollmentStore,
+        now: @escaping @Sendable () -> Date = { Date() },
+        onKeyInvalid: (@Sendable (String) -> Void)? = nil
+    ) {
         self.teamID = teamID
         self.keyService = keyService
         self.store = store
         self.now = now
+        self.onKeyInvalid = onKeyInvalid
+    }
+
+    func setOnKeyInvalid(_ handler: (@Sendable (String) -> Void)?) {
+        lock.withLock { onKeyInvalid = handler }
+    }
+
+    /// True when `generateAssertion` failed because the App Attest key is
+    /// permanently unusable for the current binary: `DCError.invalidKey`, or
+    /// `CryptoTokenKit Code=-3` / `AKSError=-536362989` (`kAKSReturnPolicyInvalid`)
+    /// after a Malibu.app upgrade changes the signed CDHash (issue #2563).
+    static func isUnusableKeyError(_ error: Error) -> Bool {
+        var queue: [NSError] = [error as NSError]
+        var visited = 0
+        while !queue.isEmpty && visited < 16 {
+            let current = queue.removeFirst()
+            visited += 1
+            if current.domain == DCError.errorDomain,
+               current.code == DCError.Code.invalidKey.rawValue {
+                return true
+            }
+            if current.domain == "CryptoTokenKit", current.code == -3 {
+                return true
+            }
+            if current.code == -536_362_989 {
+                return true
+            }
+            if current.localizedDescription.contains("AKSError=-536362989") {
+                return true
+            }
+            if let underlying = current.userInfo[NSUnderlyingErrorKey] as? NSError {
+                queue.append(underlying)
+            }
+            if let multiple = current.userInfo[NSMultipleUnderlyingErrorsKey] as? [NSError] {
+                queue.append(contentsOf: multiple)
+            }
+        }
+        return false
     }
 
     func handle(_ object: [String: Any], peer: PrivacyCodeBoundPeer?) async -> PrivacyCodeBoundReply {
@@ -204,10 +249,12 @@ final class PrivacyCodeBoundAttestorCore: @unchecked Sendable {
         do {
             assertion = try await keyService.generateAssertion(keyID, clientDataHash: clientDataHash)
         } catch {
-            let ns = error as NSError
-            if ns.domain == DCError.errorDomain, ns.code == DCError.Code.invalidKey.rawValue {
+            if Self.isUnusableKeyError(error) {
+                let ns = error as NSError
                 store.markKeyInvalid(keyID, for: request.providerID)
-                NSLog("[malibu] privacy_code_bound_attestor key_invalid")
+                let notify = lock.withLock { onKeyInvalid }
+                notify?(request.providerID)
+                NSLog("[malibu] privacy_code_bound_attestor key_invalid domain=%@ code=%ld", ns.domain, ns.code)
                 return .unavailable(reason: "key_invalid")
             }
             return .unavailable(reason: "assertion_failed")
@@ -244,6 +291,10 @@ final class PrivacyCodeBoundAttestorServer: @unchecked Sendable {
     }
 
     var isListening: Bool { lock.withLock { listenFD >= 0 } }
+
+    func setOnKeyInvalid(_ handler: (@Sendable (String) -> Void)?) {
+        core.setOnKeyInvalid(handler)
+    }
 
     func start() throws {
         try lock.withLock {

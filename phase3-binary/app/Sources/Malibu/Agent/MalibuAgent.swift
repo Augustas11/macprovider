@@ -2232,6 +2232,11 @@ final class MalibuAgent: ObservableObject {
     /// provider's privacy postures device-bound; it never affects serving.
     private func startPrivacyCodeBoundAttestor() {
         guard privacyCodeBoundAttestor == nil, !isShuttingDown, let attestor = privacyCodeBoundAttestorFactory() else { return }
+        attestor.setOnKeyInvalid { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleAppAttestEnrollment()
+            }
+        }
         do {
             try attestor.start()
             privacyCodeBoundAttestor = attestor

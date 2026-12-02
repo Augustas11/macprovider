@@ -126,9 +126,11 @@ type codeBoundVerifier struct {
 	teamID            string
 	appID             string
 
-	// SPEC-033 records are insert-only and never change, so a complete
-	// record is cached for the life of the process; a missing or older
-	// row is read again next time. Bounded so it cannot grow without limit.
+	// SPEC-033 records are append-only per provider (migration 034). The
+	// latest complete record per provider is cached in memory and invalidated
+	// on key rotation or refreshed once on a cached key-id mismatch; a missing
+	// or older row is read again next time. Bounded so it cannot grow without
+	// limit.
 	mu    sync.Mutex
 	cache map[string]recordedAppAttestKey
 }
@@ -141,24 +143,46 @@ type recordedAppAttestKey struct {
 // maxCodeBoundRecordCache bounds the per-provider record cache.
 const maxCodeBoundRecordCache = 65536
 
-func (v *codeBoundVerifier) record(ctx context.Context, providerID string) (recordedAppAttestKey, bool, error) {
+func (v *codeBoundVerifier) invalidate(providerID string) {
+	v.mu.Lock()
+	delete(v.cache, providerID)
+	v.mu.Unlock()
+}
+
+func (v *codeBoundVerifier) record(ctx context.Context, providerID string) (recordedAppAttestKey, bool, bool, error) {
 	v.mu.Lock()
 	cached, hit := v.cache[providerID]
 	v.mu.Unlock()
 	if hit {
-		return cached, true, nil
+		return cached, true, true, nil
 	}
+	rec, ok, err := v.refreshRecord(ctx, providerID)
+	return rec, ok, false, err
+}
+
+func (v *codeBoundVerifier) refreshRecord(ctx context.Context, providerID string) (recordedAppAttestKey, bool, error) {
 	keyID, publicKey, ok, err := v.lookup(ctx, providerID)
 	if err != nil || !ok || len(publicKey) == 0 {
 		return recordedAppAttestKey{}, ok, err
 	}
 	record := recordedAppAttestKey{keyID: append([]byte(nil), keyID...), publicKey: append([]byte(nil), publicKey...)}
 	v.mu.Lock()
-	if len(v.cache) < maxCodeBoundRecordCache {
+	if _, exists := v.cache[providerID]; exists || len(v.cache) < maxCodeBoundRecordCache {
 		v.cache[providerID] = record
 	}
 	v.mu.Unlock()
 	return record, true, nil
+}
+
+// InvalidateCodeBoundKeyCache drops any cached App Attest key record for
+// providerID so a newly rotated key is read on the next posture evaluation.
+func (a *PrivacyAuthority) InvalidateCodeBoundKeyCache(providerID string) {
+	if a == nil || providerID == "" {
+		return
+	}
+	if verifier := a.codeBound.Load(); verifier != nil {
+		verifier.invalidate(providerID)
+	}
 }
 
 // PrivacyCodeBoundMetrics is optionally implemented by PrivacyMetrics to
@@ -242,15 +266,25 @@ func (a *PrivacyAuthority) evaluateCodeBound(ctx context.Context, providerID, se
 	if abs64(now.Unix()-cb.CheckedAtUnix) > codeBoundCheckSkewSeconds {
 		return deviceBound(CodeBoundRejectClockSkew)
 	}
-	record, ok, err := verifier.record(ctx, providerID)
+	record, ok, fromCache, err := verifier.record(ctx, providerID)
 	switch {
 	case err != nil:
 		return deviceBound(CodeBoundRejectRecordUnavailable)
 	case !ok || len(record.publicKey) == 0:
 		return deviceBound(CodeBoundRejectRecordMissing)
 	}
-	keyID, publicKey := record.keyID, record.publicKey
 	claimedKeyID, _ := decodeBase64URLFixed(cb.AppAttestKeyID, 32)
+	if fromCache && subtle.ConstantTimeCompare(record.keyID, claimedKeyID) != 1 {
+		refreshed, rOK, rErr := verifier.refreshRecord(ctx, providerID)
+		switch {
+		case rErr != nil:
+			return deviceBound(CodeBoundRejectRecordUnavailable)
+		case !rOK || len(refreshed.publicKey) == 0:
+			return deviceBound(CodeBoundRejectRecordMissing)
+		}
+		record = refreshed
+	}
+	keyID, publicKey := record.keyID, record.publicKey
 	keyDigest := sha256.Sum256(publicKey)
 	if subtle.ConstantTimeCompare(keyID, claimedKeyID) != 1 || subtle.ConstantTimeCompare(keyDigest[:], keyID) != 1 {
 		return deviceBound(CodeBoundRejectKeyMismatch)

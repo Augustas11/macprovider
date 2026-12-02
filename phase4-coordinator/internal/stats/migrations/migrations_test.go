@@ -54,6 +54,7 @@ func TestEmbeddedMigrationsLoad(t *testing.T) {
 		{31, "hardware_trust_app_attest_auto"},
 		{32, "malibu_stake_ledger"},
 		{33, "app_attest_public_key"},
+		{34, "app_attest_key_rotation"},
 	}
 	if len(all) != len(want) {
 		t.Fatalf("got %d migrations, want %d", len(all), len(want))
@@ -1066,6 +1067,42 @@ func TestAppAttestPublicKeyMigrationShape(t *testing.T) {
 	for _, forbidden := range []string{"GRANT ", "UPDATE ", "DELETE "} {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("migration 033 must not contain %q", forbidden)
+		}
+	}
+}
+
+// TestAppAttestKeyRotationMigrationShape pins migration 034 (issue #2563):
+// provider_app_attest_verifications becomes append-only per provider (keyed by
+// GENERATED ALWAYS AS IDENTITY id, keeping app_attest_key_id globally UNIQUE)
+// with zero grant widening for app_attest_recorder.
+func TestAppAttestKeyRotationMigrationShape(t *testing.T) {
+	all, err := All()
+	if err != nil {
+		t.Fatalf("All() error: %v", err)
+	}
+	var body string
+	for _, m := range all {
+		if m.Version == 34 {
+			body = m.SQL
+			break
+		}
+	}
+	if body == "" {
+		t.Fatal("migration 034 missing")
+	}
+	for _, want := range []string{
+		"ADD COLUMN IF NOT EXISTS id BIGINT GENERATED ALWAYS AS IDENTITY NOT NULL",
+		"DROP CONSTRAINT IF EXISTS provider_app_attest_verifications_pkey",
+		"ADD CONSTRAINT provider_app_attest_verifications_pkey PRIMARY KEY (id)",
+		"idx_provider_app_attest_verifications_provider_latest",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("migration 034 missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"GRANT ", "UPDATE ", "DELETE "} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("migration 034 must not contain %q", forbidden)
 		}
 	}
 }

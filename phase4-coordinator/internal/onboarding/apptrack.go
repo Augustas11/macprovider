@@ -155,6 +155,10 @@ type Handler struct {
 	// Attest attestation object, client_data_hash, and enrollment timestamp
 	// for SPEC-049 buyer-side trust bundle verification.
 	AppAttestAttestationSink func(ctx context.Context, providerID, keyID string, attestationObject, clientDataHash []byte, enrolledAt time.Time) error
+	// OnAppAttestRecorded is optionally invoked after a new (or rotated) App
+	// Attest key is recorded for providerID so in-memory verifiers invalidate
+	// any cached key record immediately.
+	OnAppAttestRecorded func(providerID string)
 
 	// Metrics
 	Metrics Metrics

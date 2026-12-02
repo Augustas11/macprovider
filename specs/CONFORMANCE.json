@@ -4190,8 +4190,9 @@
         "phase3-binary/Tests/macprovider-cliTests/AppAttestCommandTests.swift::testSubmitBodyHasExactlyThreeKeysAndTrimsStdinWhitespace",
         "phase3-binary/Tests/macprovider-cliTests/AppAttestCommandTests.swift::testCommandsNeverAcceptATokenOnArgv",
         "phase3-binary/app/Tests/MalibuTests/AppAttestEnrollmentTests.swift::testSuccessAttestsClientDataHashAndSubmitsExactArguments",
-        "phase4-coordinator/internal/onboarding/appattest_submit_test.go::TestAppAttestAlreadyRecordedReturnsTheFirstKeyID",
-        "phase4-coordinator/internal/stats/migrations/migrations_test.go::TestAppAttestPublicKeyMigrationShape"
+        "phase4-coordinator/internal/onboarding/appattest_submit_test.go::TestAppAttestKeyRotationAcrossUpgrades",
+        "phase4-coordinator/internal/stats/migrations/migrations_test.go::TestAppAttestPublicKeyMigrationShape",
+        "phase4-coordinator/internal/stats/migrations/migrations_test.go::TestAppAttestKeyRotationMigrationShape"
       ],
       "journeys": [],
       "evidence": [],

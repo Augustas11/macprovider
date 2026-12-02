@@ -24,6 +24,7 @@ type fakeAppAttestRecorder struct {
 	configured bool
 	byProvider map[string][]byte
 	publicKeys map[string][]byte
+	ownerByKey map[string]string
 	recordErr  error
 }
 
@@ -45,14 +46,16 @@ func (f *fakeAppAttestRecorder) RecordAppAttestVerification(_ context.Context, p
 	if f.recordErr != nil {
 		return 0, f.recordErr
 	}
-	if _, ok := f.byProvider[providerID]; ok {
-		return AppAttestAlreadyRecorded, nil
+	if f.ownerByKey == nil {
+		f.ownerByKey = map[string]string{}
 	}
-	for _, k := range f.byProvider {
-		if bytes.Equal(k, keyID) {
-			return AppAttestKeyReused, nil
+	if owner, exists := f.ownerByKey[string(keyID)]; exists {
+		if owner == providerID {
+			return AppAttestAlreadyRecorded, nil
 		}
+		return AppAttestKeyReused, nil
 	}
+	f.ownerByKey[string(keyID)] = providerID
 	f.byProvider[providerID] = append([]byte(nil), keyID...)
 	if f.publicKeys == nil {
 		f.publicKeys = map[string][]byte{}
@@ -358,26 +361,89 @@ func TestAppAttestChallengeExpiryIsJudgedAfterTheBody(t *testing.T) {
 	}
 }
 
-// TestAppAttestAlreadyRecordedReturnsTheFirstKeyID: a second attestation for a
-// recorded provider is not recorded, and the answer names the first key.
-func TestAppAttestAlreadyRecordedReturnsTheFirstKeyID(t *testing.T) {
+// TestAppAttestKeyRotationAcrossUpgrades (issue #2563): a provider can rotate
+// its CDHash-bound App Attest key via {"rotate":true} on challenge, updating
+// the recorded key, attestation sink, and cache-invalidation hook, while
+// non-rotate challenges stay backward-compatible and rotated-out keys remain
+// globally unique and unusable by other providers.
+func TestAppAttestKeyRotationAcrossUpgrades(t *testing.T) {
 	h := newAppAttestHarness(t)
-	ch := h.challenge("tok-a")
-	first := h.attest(ch.ClientData, appattesttest.AttestOptions{})
-	wantStatus(t, h.post("/v1/providers/app-attest", "tok-a", submitBody(ch.Challenge, first)), http.StatusOK, `"status":"recorded"`)
-	// A challenge issued before the record, spent after it.
-	h.recorder.mu.Lock()
-	recorded := h.recorder.byProvider["mp-aaaa"]
-	delete(h.recorder.byProvider, "mp-aaaa")
-	h.recorder.mu.Unlock()
-	ch = h.challenge("tok-a")
-	h.recorder.mu.Lock()
-	h.recorder.byProvider["mp-aaaa"] = recorded
-	h.recorder.mu.Unlock()
-	second := h.attest(ch.ClientData, appattesttest.AttestOptions{})
-	wantStatus(t, h.post("/v1/providers/app-attest", "tok-a", submitBody(ch.Challenge, second)), http.StatusOK,
-		`"key_id":"`+base64.StdEncoding.EncodeToString(first.KeyID)+`"`)
-	if !bytes.Equal(h.recorder.byProvider["mp-aaaa"], first.KeyID) {
-		t.Fatal("the first key was replaced")
+	var invalidated []string
+	h.handler.OnAppAttestRecorded = func(pid string) {
+		invalidated = append(invalidated, pid)
+	}
+	var lastSinkKeyID string
+	h.handler.AppAttestAttestationSink = func(_ context.Context, _ string, kid string, _, _ []byte, _ time.Time) error {
+		lastSinkKeyID = kid
+		return nil
+	}
+
+	// Initial enrollment with key 1.
+	ch1 := h.challenge("tok-a")
+	first := h.attest(ch1.ClientData, appattesttest.AttestOptions{})
+	firstB64 := base64.StdEncoding.EncodeToString(first.KeyID)
+	wantStatus(t, h.post("/v1/providers/app-attest", "tok-a", submitBody(ch1.Challenge, first)), http.StatusOK, `"status":"recorded"`)
+	if len(invalidated) != 1 || invalidated[0] != "mp-aaaa" {
+		t.Fatalf("invalidated after initial record = %v", invalidated)
+	}
+
+	// Default challenge (no rotate) still returns already_recorded with key 1.
+	if again := h.challenge("tok-a"); again.Status != "already_recorded" || again.KeyID != firstB64 {
+		t.Fatalf("non-rotate challenge = %+v, want already_recorded with key 1", again)
+	}
+
+	// Rotate challenge issues a fresh challenge for the already-recorded provider.
+	rr := h.post("/v1/providers/app-attest/challenge", "tok-a", `{"rotate":true}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("rotate challenge status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var ch2 appAttestChallengeResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &ch2); err != nil {
+		t.Fatal(err)
+	}
+	if ch2.Status != "challenge" || ch2.Challenge == "" || ch2.ProviderID != "mp-aaaa" {
+		t.Fatalf("rotate challenge = %+v", ch2)
+	}
+
+	// Submitting key 2 rotates the provider's recorded key, updates the sink,
+	// and invokes the cache invalidation hook.
+	second := h.attest(ch2.ClientData, appattesttest.AttestOptions{})
+	secondB64 := base64.StdEncoding.EncodeToString(second.KeyID)
+	wantStatus(t, h.post("/v1/providers/app-attest", "tok-a", submitBody(ch2.Challenge, second)), http.StatusOK, `"key_id":"`+secondB64+`"`)
+	if !bytes.Equal(h.recorder.byProvider["mp-aaaa"], second.KeyID) {
+		t.Fatal("recorded key was not rotated to key 2")
+	}
+	if lastSinkKeyID != base64.RawURLEncoding.EncodeToString(second.KeyID) {
+		t.Fatalf("attestation sink key_id = %q, want key 2", lastSinkKeyID)
+	}
+	if len(invalidated) != 2 || invalidated[1] != "mp-aaaa" {
+		t.Fatalf("invalidated after rotation = %v", invalidated)
+	}
+	if again := h.challenge("tok-a"); again.Status != "already_recorded" || again.KeyID != secondB64 {
+		t.Fatalf("non-rotate challenge after rotation = %+v, want key 2", again)
+	}
+
+	// Re-submitting the rotated-out key 1 for the same provider returns
+	// already_recorded with the current (key 2) key id and does not revert.
+	rr = h.post("/v1/providers/app-attest/challenge", "tok-a", `{"rotate":true}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("third challenge status=%d", rr.Code)
+	}
+	var ch3 appAttestChallengeResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &ch3); err != nil {
+		t.Fatal(err)
+	}
+	replayedFirst := h.attest(ch3.ClientData, appattesttest.AttestOptions{Key: first.Key})
+	wantStatus(t, h.post("/v1/providers/app-attest", "tok-a", submitBody(ch3.Challenge, replayedFirst)), http.StatusOK, `"status":"already_recorded"`)
+	if !bytes.Equal(h.recorder.byProvider["mp-aaaa"], second.KeyID) {
+		t.Fatal("re-submitting old key reverted the current key")
+	}
+
+	// Provider B cannot reuse provider A's rotated-out key 1.
+	chB := h.challenge("tok-b")
+	reuseOld := h.attest(chB.ClientData, appattesttest.AttestOptions{Key: first.Key})
+	wantStatus(t, h.post("/v1/providers/app-attest", "tok-b", submitBody(chB.Challenge, reuseOld)), http.StatusConflict, "app_attest_key_reused")
+	if _, ok := h.recorder.byProvider["mp-bbbb"]; ok {
+		t.Fatal("rotated-out key was accepted for another provider")
 	}
 }
