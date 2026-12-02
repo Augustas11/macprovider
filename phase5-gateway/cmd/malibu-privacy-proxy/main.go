@@ -9,7 +9,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -337,7 +336,11 @@ func (p *privacyProxy) handleInference(w http.ResponseWriter, r *http.Request, f
 		writeProxyError(w, http.StatusInternalServerError, "proxy_error", err.Error())
 		return
 	}
-	reqID := randomRequestID()
+	reqID, err := randomRequestID()
+	if err != nil {
+		writeProxyError(w, http.StatusInternalServerError, "proxy_error", err.Error())
+		return
+	}
 	env, err := reservation.NewEnvelope(reqID, now, replayNonce)
 	if err != nil {
 		writeProxyError(w, http.StatusInternalServerError, "proxy_error", err.Error())
@@ -414,9 +417,13 @@ func (p *privacyProxy) reserve(ctx context.Context, bearer string, body []byte) 
 	if err != nil {
 		return relayblind.ReservationResponse{}, err
 	}
+	reqID, err := randomRequestID()
+	if err != nil {
+		return relayblind.ReservationResponse{}, err
+	}
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Request-ID", randomRequestID())
+	req.Header.Set("X-Request-ID", reqID)
 	req.Header.Set(privacyClassHeader, relayblind.PrivacyClassV1)
 	req.Header.Set(relayblind.PrivacyAssuranceRequiredHeader, relayblind.PrivacyAssuranceCodeBound)
 	if p.cfg.PoolID != "" {
@@ -604,10 +611,16 @@ func writeProxyError(w http.ResponseWriter, status int, code, message string) {
 	})
 }
 
-func randomRequestID() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	return "req_" + hex.EncodeToString(b[:])
+// randomRequestID generates a canonical lowercase UUIDv4 so the gateway's
+// X-Request-ID middleware preserves it verbatim and matches env.RequestID.
+func randomRequestID() (string, error) {
+	var raw [16]byte
+	if _, err := io.ReadFull(rand.Reader, raw[:]); err != nil {
+		return "", err
+	}
+	raw[6] = (raw[6] & 0x0f) | 0x40
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", raw[0:4], raw[4:6], raw[6:8], raw[8:10], raw[10:16]), nil
 }
 
 func zeroSlice(b []byte) {
