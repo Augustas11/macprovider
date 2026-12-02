@@ -2030,6 +2030,8 @@ var gatewayPermanentCodes = map[string]bool{
 	"wallet_session_receipt_forbidden": true,
 	"receipt_forbidden":                true,
 	"usage_load_failed":                true, "keys_load_failed": true,
+	"invalid_swarm_id": true, "invalid_seat_id": true,
+	"swarm_not_found": true, "swarm_usage_load_failed": true,
 	"coordinator_sticky_error": true, "feedback_limit_check_failed": true,
 	"feedback_store_failed": true, "settlement_hold_not_found": true, "settlement_reconcile_load_failed": true, "settlement_release_holds_load_failed": true,
 	"nonce_unavailable": true, "docs_missing": true, "docs_render_failed": true,
