@@ -2382,6 +2382,7 @@ final class SmallMRouteConversationAdmissionTests: XCTestCase {
     /// pass `pagedRows: false`, inactive native MTP must pass `verifyBytes: 0`,
     /// and active Inkling DSpark must not double target `rowStateBytes`.
     func testInkling32GBSerialBudgetRetainsConversationWhenNativeMTPInactive() async throws {
+        MLXTestDevice.pinProcessCPUDefaultWithoutMetallib()
         try await Device.withDefaultDevice(Device(.cpu)) {
             let gib = 1024 * 1024 * 1024
             let mib = 1024 * 1024
@@ -2619,9 +2620,10 @@ final class SmallMRouteConversationAdmissionTests: XCTestCase {
             )
             let turn1Tokens = (0 ..< 1_232).map(Int32.init)
             func kv(_ length: Int) -> [MLXArray] {
-                let shape = [1, 1, length, 1_024]
-                return [MLXArray.zeros(shape, dtype: .bfloat16, stream: .cpu),
-                        MLXArray.zeros(shape, dtype: .bfloat16, stream: .cpu)]
+                (0 ..< 2).map { _ in
+                    MLXArray.arange(8 * length * 128, dtype: .bfloat16, stream: .cpu)
+                        .reshaped(1, 8, length, 128, stream: .cpu)
+                }
             }
             let layers: [KVCache] = (0 ..< 48).map { index in
                 if index % 6 != 5 {
