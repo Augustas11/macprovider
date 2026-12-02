@@ -45,6 +45,12 @@ final class Build1PrivateAuthorityTests: XCTestCase {
            let next = json.range(of: "\"google-gemma-4-26b-a4b-it\":", range: start.upperBound..<json.endIndex) {
             json.removeSubrange(start.lowerBound..<next.lowerBound)
         }
+        // Sage S2.1 Flash was staged after this authority's historical catalog
+        // stamp (#2466 / #2500).
+        if let start = json.range(of: "\"hygaard/sage-s2.1-flash-oq4e-mtp\":"),
+           let next = json.range(of: "\"liquidai/lfm3-1.7b\":", range: start.upperBound..<json.endIndex) {
+            json.removeSubrange(start.lowerBound..<next.lowerBound)
+        }
         // LFM3 1.7B was staged after this authority's historical catalog
         // stamp (#2231).
         if let start = json.range(of: "\"liquidai/lfm3-1.7b\":"),
@@ -72,6 +78,15 @@ final class Build1PrivateAuthorityTests: XCTestCase {
         if let start = json.range(of: "\"nvidia/nemotron-3.5-lightning-30b-a3b\":"),
            let next = json.range(of: "\"openai/gpt-oss-120b\":", range: start.upperBound..<json.endIndex) {
             json.removeSubrange(start.lowerBound..<next.lowerBound)
+        }
+        // #2548 item 4 (v300) lowered openai/gpt-oss-20b min_ram_gb 24 -> 20
+        // and appended a note after this authority's historical catalog stamp.
+        if let start = json.range(of: "\"openai/gpt-oss-20b\":"),
+           let next = json.range(of: "\"prism-ml/ternary-bonsai-2-2b-mlx-2bit\":", range: start.upperBound..<json.endIndex) {
+            let row = String(json[start.lowerBound..<next.lowerBound])
+                .replacingOccurrences(of: "\"min_ram_gb\":20,", with: "\"min_ram_gb\":24,")
+                .replacingOccurrences(of: " 2026-12-02 (#2548 item 4): min_ram_gb 24->20 so 24 GB Macs pass ram_gb-4 gate.", with: "")
+            json.replaceSubrange(start.lowerBound..<next.lowerBound, with: row)
         }
         // Bonsai was staged after this authority's historical catalog stamp.
         if let start = json.range(of: "\"prism-ml/ternary-bonsai-2-2b-mlx-2bit\":"),

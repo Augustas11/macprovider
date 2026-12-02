@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "d4b188363b7bdedbfe6ee452fb3f1cbddc91c81f78517e86f59987c30571df2e",
-  "generated_at": "2026-11-30T23:00:00Z",
+  "autotune_candidates_sha256": "67e7cd28655df09c3977baaedd5b3e8f15dcfb780eccbd9d21b4af6dc18aab82",
+  "generated_at": "2026-12-02T07:00:00Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -74,7 +74,7 @@
     },
     {
       "catalog_key": "openai/gpt-oss-20b",
-      "min_ram_gb": 24,
+      "min_ram_gb": 20,
       "model_id": "mlx-community/gpt-oss-20b-MXFP4-Q8",
       "model_revision": "773a7da77e569019bb0fd17a554b263738d669a3",
       "sha256": "f25592861e0b7f4eb8489d9103214f3f0dc4f798bb0e4e0cd817ff2f4191f1b1"
@@ -228,6 +228,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-11-30-glm53-sampled-uncapped-v299",
+  "release_id": "published-2026-12-02-inkling-cb-gptoss20b-v300",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }
