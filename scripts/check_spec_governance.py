@@ -4815,42 +4815,52 @@ def _block_stack_at(text: str, limit: int, suffix: str) -> list[str]:
     return stack
 
 
-def _inactive_line_starts(text: str, suffix: str) -> set[int]:
+_SWIFT_IF_RE = re.compile(r"#if\b")
+_SWIFT_ENDIF_RE = re.compile(r"#endif\b")
+_SWIFT_IF_FALSE_RE = re.compile(r"#if\s+false\b")
+
+
+@functools.lru_cache(maxsize=256)
+def _inactive_line_starts(text: str, suffix: str) -> frozenset[int]:
     if suffix == ".sh":
-        return set()
+        return frozenset()
     inactive: set[int] = set()
     line_start = 0
     index = 0
+    n = len(text)
     in_line_comment = False
     in_block_comment = False
     in_string: str | None = None
     swift_inactive_depth = 0
-    while index < len(text):
+    is_swift = suffix == ".swift"
+    while index < n:
         if index == line_start:
             line_end = text.find("\n", index)
             if line_end == -1:
-                line_end = len(text)
-            line_text = text[index:line_end].strip()
-            if suffix == ".swift":
+                line_end = n
+            if is_swift:
+                line_text = text[index:line_end].strip()
                 if swift_inactive_depth:
                     inactive.add(line_start)
-                    if re.match(r"#if\b", line_text):
+                    if _SWIFT_IF_RE.match(line_text):
                         swift_inactive_depth += 1
-                    elif re.match(r"#endif\b", line_text):
+                    elif _SWIFT_ENDIF_RE.match(line_text):
                         swift_inactive_depth -= 1
-                elif re.match(r"#if\s+false\b", line_text):
+                elif _SWIFT_IF_FALSE_RE.match(line_text):
                     inactive.add(line_start)
                     swift_inactive_depth = 1
             if in_block_comment or in_string is not None:
                 inactive.add(line_start)
-        character = text[index]
-        next_character = text[index + 1] if index + 1 < len(text) else ""
         if in_line_comment:
-            if character == "\n":
-                in_line_comment = False
-                line_start = index + 1
-            index += 1
+            nl = text.find("\n", index)
+            if nl == -1:
+                break
+            in_line_comment = False
+            line_start = nl + 1
+            index = nl + 1
             continue
+        character = text[index]
+        next_character = text[index + 1] if index + 1 < n else ""
         if in_block_comment:
             if character == "*" and next_character == "/":
                 in_block_comment = False
@@ -4861,7 +4871,7 @@ def _inactive_line_starts(text: str, suffix: str) -> set[int]:
                 index += 1
             continue
         if in_string is not None:
-            if in_string == '"""' and text.startswith('"""', index):
+            if in_string == '"""' and character == '"' and text.startswith('"""', index):
                 in_string = None
                 index += 3
                 continue
@@ -4882,7 +4892,7 @@ def _inactive_line_starts(text: str, suffix: str) -> set[int]:
             in_block_comment = True
             index += 2
             continue
-        if suffix == ".swift" and text.startswith('"""', index):
+        if is_swift and character == '"' and text.startswith('"""', index):
             in_string = '"""'
             index += 3
             continue
@@ -4893,7 +4903,7 @@ def _inactive_line_starts(text: str, suffix: str) -> set[int]:
         if character == "\n":
             line_start = index + 1
         index += 1
-    return inactive
+    return frozenset(inactive)
 
 
 def _declaration_scope_allows(text: str, cursor: int, suffix: str) -> bool:
@@ -5221,26 +5231,39 @@ def _go_declaration_line_matches(line: str, selector: str) -> bool:
     )
 
 
-def _swift_declaration_line_matches(line: str, selector: str) -> bool:
-    stripped = line.strip()
-    if stripped.startswith(("//", "/*", "*")):
-        return False
+_SWIFT_MODIFIERS = r"(?:(?:private|public|internal|fileprivate|static|mutating|nonisolated|final|lazy|override|open|required|convenience)\s+)*"
+_SWIFT_DECL_SELECTOR_RE = re.compile(rf"{_SWIFT_MODIFIERS}(?:func|let|var|struct|enum|actor|class)\s+")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+@functools.lru_cache(maxsize=512)
+def _swift_selector_matchers(selector: str) -> tuple[str | None, str | None, tuple[re.Pattern[str], ...]]:
     selector_stripped = selector.strip()
-    modifiers = r"(?:(?:private|public|internal|fileprivate|static|mutating|nonisolated|final|lazy|override|open|required|convenience)\s+)*"
-    if re.match(rf"{modifiers}(?:func|let|var|struct|enum|actor|class)\s+", selector_stripped):
-        return re.sub(r"\s+", " ", stripped).startswith(re.sub(r"\s+", " ", selector_stripped))
+    if _SWIFT_DECL_SELECTOR_RE.match(selector_stripped):
+        normalized = _WHITESPACE_RE.sub(" ", selector_stripped)
+        return normalized, None, ()
     identifier = _selector_identifier(selector)
     if identifier is None:
-        return False
+        return None, None, ()
     escaped = re.escape(identifier)
-    return any(
-        re.match(pattern, stripped)
-        for pattern in (
-            rf"{modifiers}func\s+{escaped}\b\s*\(",
-            rf"{modifiers}(?:let|var)\s+{escaped}\b",
-            rf"{modifiers}(?:struct|enum|actor|class)\s+{escaped}\b",
-        )
+    patterns = (
+        re.compile(rf"{_SWIFT_MODIFIERS}func\s+{escaped}\b\s*\("),
+        re.compile(rf"{_SWIFT_MODIFIERS}(?:let|var)\s+{escaped}\b"),
+        re.compile(rf"{_SWIFT_MODIFIERS}(?:struct|enum|actor|class)\s+{escaped}\b"),
     )
+    return None, identifier, patterns
+
+
+def _swift_declaration_line_matches(line: str, selector: str) -> bool:
+    stripped = line.strip()
+    if not stripped or stripped.startswith(("//", "/*", "*")):
+        return False
+    normalized_prefix, identifier, patterns = _swift_selector_matchers(selector)
+    if normalized_prefix is not None:
+        return _WHITESPACE_RE.sub(" ", stripped).startswith(normalized_prefix)
+    if identifier is None or identifier not in stripped:
+        return False
+    return any(pattern.match(stripped) for pattern in patterns)
 
 
 def _extract_declaration_fragment(text: str, selector: str, relative: str) -> str | None:

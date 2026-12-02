@@ -31,6 +31,7 @@ jobs:
       catalog: ${{ steps.filter.outputs.catalog }}
       ops: ${{ steps.filter.outputs.ops }}
       version_only: ${{ steps.filter.outputs.version_only }}
+      catalog_only: ${{ steps.filter.outputs.catalog_only }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -155,7 +156,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: changes
-    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -182,7 +183,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: changes
-    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -229,7 +230,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: changes
-    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     # SPEC-017 AC-16 — import-graph lint. Runs depguard + forbidigo
     # on every PR. Step 1 adds a fixture under
     # internal/stats/testdata/forbidden_import_fixture/ that
@@ -293,7 +294,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: changes
-    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     # SPEC-017 Step 1 — Postgres-dependent integration tests.
     # testcontainers-go spins ephemeral Postgres per test; the
     # ubuntu-latest runner ships with Docker. Tests live under
@@ -318,7 +319,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: changes
-    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     # SPEC-017 Step 4.B — nginx config + behavior smoke. Validates
     # AC-8 (60+1 anonymous rate limit), AC-3 nginx-tier (Bearer
     # garbage → 401 envelope through nginx), AC-15 nginx-tier
@@ -345,7 +346,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: changes
-    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     # Closes TEST-6 / M2-9 / M3-11 (2026-06-10 repo audit).
     # Builds REAL coordinator + gateway binaries and exercises the
     # gateway↔coordinator HTTP boundary that
@@ -416,6 +417,7 @@ jobs:
           CATALOG_GATE: ${{ needs.changes.outputs.catalog }}
           OPS_GATE: ${{ needs.changes.outputs.ops }}
           VERSION_ONLY_GATE: ${{ needs.changes.outputs.version_only }}
+          CATALOG_ONLY_GATE: ${{ needs.changes.outputs.catalog_only }}
         run: |
           set -euo pipefail
           case "$SHARD" in
@@ -424,15 +426,18 @@ jobs:
             *) gate="$DIST_GATE" ;;
           esac
           # Fail open: only an explicit false skips the shard, or a version-only
-          # staging PR where only the `release` shard is relevant (#2594).
+          # staging PR (release shard only) or catalog-only PR (catalog1,
+          # catalog2, release shards only).
           if [ "$gate" = "false" ]; then
             run=false
           elif [ "$VERSION_ONLY_GATE" = "true" ] && [ "$SHARD" != "release" ]; then
             run=false
+          elif [ "$CATALOG_ONLY_GATE" = "true" ] && [ "$SHARD" != "catalog1" ] && [ "$SHARD" != "catalog2" ] && [ "$SHARD" != "release" ]; then
+            run=false
           else
             run=true
           fi
-          echo "shard=$SHARD gate=$gate version_only=$VERSION_ONLY_GATE run=$run"
+          echo "shard=$SHARD gate=$gate version_only=$VERSION_ONLY_GATE catalog_only=$CATALOG_ONLY_GATE run=$run"
           if [ "$run" = "false" ]; then
             echo "make test-dist-$SHARD skipped by the path detector"
           fi
@@ -484,8 +489,8 @@ jobs:
     timeout-minutes: 35
     needs: changes
     # Drop macOS jobs on main pushes (branch protection enforces pull_request
-    # CI before merge) and on version-only staging PRs (#2594).
-    if: ${{ github.event_name != 'push' && needs.changes.outputs.swift == 'true' && needs.changes.outputs.version_only != 'true' }}
+    # CI before merge), version-only staging PRs, and catalog-only PRs (#2594).
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.swift == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -564,7 +569,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     needs: changes
-    if: ${{ github.event_name != 'push' && needs.changes.outputs.version_only != 'true' && (needs.changes.outputs.swift == 'true' || needs.changes.outputs.code == 'true') }}
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' && (needs.changes.outputs.swift == 'true' || needs.changes.outputs.code == 'true') }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -649,7 +654,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 30
     needs: changes
-    if: ${{ github.event_name != 'push' && needs.changes.outputs.swift == 'true' && needs.changes.outputs.version_only != 'true' }}
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.swift == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -731,7 +736,7 @@ jobs:
       - swift-test-shard
       - swift-journeys
       - malibu-app-tests
-    if: ${{ always() && github.event_name != 'push' && needs.changes.outputs.swift == 'true' && needs.changes.outputs.version_only != 'true' }}
+    if: ${{ always() && github.event_name != 'push' && needs.changes.outputs.swift == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     steps:
       - name: Require every split Swift job
         shell: bash
@@ -857,9 +862,10 @@ jobs:
     # compatibility run against the real local gateway. The other checks the
     # runner used to repeat (integration, gateway, coordinator, Swift and
     # nginx subsets) run in their own jobs; see run_acceptance.sh. Nothing
-    # left here needs macOS (#1920). Skipped only for docs-only PRs and
-    # version-only staging PRs (#2594); ci-required treats the skip as a pass.
-    if: ${{ needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' }}
+    # left here needs macOS (#1920). Skipped only for docs-only PRs,
+    # version-only staging PRs, and catalog-only PRs (#2594); ci-required treats
+    # the skip as a pass.
+    if: ${{ needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -979,6 +985,7 @@ jobs:
           CODE_GATE: ${{ needs.changes.outputs.code }}
           GO_GATE: ${{ needs.changes.outputs.go }}
           VERSION_ONLY_GATE: ${{ needs.changes.outputs.version_only }}
+          CATALOG_ONLY_GATE: ${{ needs.changes.outputs.catalog_only }}
           COORDINATOR_RESULT: ${{ needs.coordinator.result }}
           COORDINATOR_LINT_RESULT: ${{ needs.coordinator-lint.result }}
           COORDINATOR_STATS_INTEGRATION_RESULT: ${{ needs.coordinator-stats-integration.result }}
@@ -1030,11 +1037,16 @@ jobs:
             esac
           }
 
-          # Validate go and version_only gates and derive effective gates (#2594).
+          # Validate go, version_only, and catalog_only gates (#2594).
           case "$GO_GATE/$VERSION_ONLY_GATE" in
+            true/false) COORDINATOR_GATE=true ;;
+            false/true|false/false|true/true) COORDINATOR_GATE=false ;;
+            *) COORDINATOR_GATE="malformed:$GO_GATE/$VERSION_ONLY_GATE" ;;
+          esac
+          case "$COORDINATOR_GATE/$CATALOG_ONLY_GATE" in
             true/false) FULL_SUITE_GATE=true ;;
             false/true|false/false|true/true) FULL_SUITE_GATE=false ;;
-            *) FULL_SUITE_GATE="malformed:$GO_GATE/$VERSION_ONLY_GATE" ;;
+            *) FULL_SUITE_GATE="malformed:$COORDINATOR_GATE/$CATALOG_ONLY_GATE" ;;
           esac
 
           # macOS jobs are dropped on pushes to main (branch protection already
@@ -1043,15 +1055,15 @@ jobs:
             SWIFT_GATE=false
           fi
 
-          # swift-tests runs when not a main push, swift changed, and not version-only.
-          case "$SWIFT_GATE/$VERSION_ONLY_GATE" in
-            true/false) SWIFT_FULL_GATE=true ;;
-            false/true|false/false|true/true) SWIFT_FULL_GATE=false ;;
-            *) SWIFT_FULL_GATE="malformed:$SWIFT_GATE/$VERSION_ONLY_GATE" ;;
+          # swift-tests runs when not a main push, swift changed, and neither fast-path is active.
+          case "$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
+            true/false/false) SWIFT_FULL_GATE=true ;;
+            false/*/*|true/true/*|true/false/true) SWIFT_FULL_GATE=false ;;
+            *) SWIFT_FULL_GATE="malformed:$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
           esac
 
-          # swift-journeys runs when not a main push, not version-only, and swift or code changed.
-          if [ "$EVENT_NAME" = "push" ] || [ "$VERSION_ONLY_GATE" = "true" ]; then
+          # swift-journeys runs when not a main push, neither fast-path is active, and swift or code changed.
+          if [ "$EVENT_NAME" = "push" ] || [ "$VERSION_ONLY_GATE" = "true" ] || [ "$CATALOG_ONLY_GATE" = "true" ]; then
             JOURNEYS_GATE=false
           else
             case "$SWIFT_GATE/$CODE_GATE" in
@@ -1061,14 +1073,14 @@ jobs:
             esac
           fi
 
-          case "$CODE_GATE/$VERSION_ONLY_GATE" in
-            true/false) SPEC_015_GATE=true ;;
-            false/true|false/false|true/true) SPEC_015_GATE=false ;;
-            *) SPEC_015_GATE="malformed:$CODE_GATE/$VERSION_ONLY_GATE" ;;
+          case "$CODE_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
+            true/false/false) SPEC_015_GATE=true ;;
+            false/*/*|true/true/*|true/false/true) SPEC_015_GATE=false ;;
+            *) SPEC_015_GATE="malformed:$CODE_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
           esac
 
           require_success "detect changed paths" "$CHANGES_RESULT"
-          allow_skip "phase4-coordinator (go vet + test)" "$COORDINATOR_RESULT" "$FULL_SUITE_GATE"
+          allow_skip "phase4-coordinator (go vet + test)" "$COORDINATOR_RESULT" "$COORDINATOR_GATE"
           allow_skip "phase4-coordinator (golangci-lint depguard AC-16)" "$COORDINATOR_LINT_RESULT" "$FULL_SUITE_GATE"
           allow_skip "phase4-coordinator (stats Postgres AC-9/10/19/20)" "$COORDINATOR_STATS_INTEGRATION_RESULT" "$FULL_SUITE_GATE"
           allow_skip "phase4-coordinator (nginx Step 4.B behavior smoke)" "$NGINX_INTEGRATION_RESULT" "$FULL_SUITE_GATE"

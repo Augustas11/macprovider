@@ -43,6 +43,7 @@ dist=true
 catalog=true
 ops=true
 version_only=false
+catalog_only=false
 zero="0000000000000000000000000000000000000000"
 matched_swift=0
 matched_code=0
@@ -282,6 +283,32 @@ check_version_only() {
   return 0
 }
 
+# Strict catalog-only PR check: true ONLY when every changed file is a
+# non-deleted addition/modification (status M or A) inside the catalog release
+# surface (catalog/autotune, dist/static, generated Swift/Go catalog bindings,
+# or release/evidence docs) AND at least one catalog/static file changed.
+# Any other path or deletion fails open (catalog_only=false).
+check_catalog_only() {
+  local diff_file="$1" status f count=0 saw_catalog=0
+  while IFS= read -r -d '' status && IFS= read -r -d '' f; do
+    [ -n "$f" ] || continue
+    count=$((count + 1))
+    case "$status" in
+      M|A) ;;
+      *) return 1 ;;
+    esac
+    case "$f" in
+      phase3-binary/catalog/autotune/*|phase3-binary/dist/static/*)
+        saw_catalog=1 ;;
+      phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift|\
+      phase4-coordinator/internal/autotune/rejected_release_ids.generated.go|\
+      docs/releases/*|docs/evidence/*) ;;
+      *) return 1 ;;
+    esac
+  done <"$diff_file"
+  [ "$count" -gt 0 ] && [ "$saw_catalog" = 1 ]
+}
+
 if [ -n "$base" ] && [ -n "$head" ] && [ "$base" != "$zero" ] \
    && git cat-file -e "${base}^{commit}" 2>/dev/null \
    && git cat-file -e "${head}^{commit}" 2>/dev/null; then
@@ -291,6 +318,8 @@ if [ -n "$base" ] && [ -n "$head" ] && [ "$base" != "$zero" ] \
     classify <"$tmp"
     if check_version_only "$base" "$head" "$tmp"; then
       version_only=true
+    elif check_catalog_only "$tmp"; then
+      catalog_only=true
     fi
     resolved=yes
   else
@@ -301,8 +330,8 @@ else
   resolved=no
 fi
 
-outputs="$(printf 'swift=%s\ncode=%s\ngo=%s\ndist=%s\ncatalog=%s\nops=%s\nversion_only=%s' \
-  "$swift" "$code" "$go" "$dist" "$catalog" "$ops" "$version_only")"
+outputs="$(printf 'swift=%s\ncode=%s\ngo=%s\ndist=%s\ncatalog=%s\nops=%s\nversion_only=%s\ncatalog_only=%s' \
+  "$swift" "$code" "$go" "$dist" "$catalog" "$ops" "$version_only" "$catalog_only")"
 printf '%s\n' "$outputs"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   printf '%s\n' "$outputs" >>"$GITHUB_OUTPUT"
@@ -315,6 +344,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "- diff resolved: ${resolved}"
     echo "- changed files: ${total}"
     echo "- version-only staging fast-path: **${version_only}**"
+    echo "- catalog-only release fast-path: **${catalog_only}**"
     echo "- Go services / integration: **$(verdict "$go")** (matched ${matched_go})"
     echo "- swift-tests / locked SwiftPM resolve: **$(verdict "$swift")** (matched ${matched_swift})"
     echo "- spec-015-acceptance / Swift settlement: **$(verdict "$code")** (matched ${matched_code})"

@@ -450,7 +450,33 @@ setup_version_plus_extra_file() {
   printf 'package x // edit\n' >phase4-coordinator/internal/a.go
   commit_all extra >/dev/null
 }
-assert_detect "version edit + extra file (fail open)" setup_version_plus_extra_file true true "version_only=false"
+assert_detect "version edit + extra file (fail open)" setup_version_plus_extra_file true true "version_only=false catalog_only=false"
+
+setup_catalog_only() {
+  mkdir -p phase3-binary/catalog/autotune phase3-binary/dist/static phase3-binary/Sources/macprovider-cli phase4-coordinator/internal/autotune
+  echo '{}' >phase3-binary/catalog/autotune/release.json
+  echo '{}' >phase3-binary/dist/static/rate-card.json
+  echo '// gen' >phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift
+  echo 'package autotune' >phase4-coordinator/internal/autotune/rejected_release_ids.generated.go
+  commit_all base >/dev/null; git rev-parse HEAD
+  echo '{"v":2}' >phase3-binary/catalog/autotune/release.json
+  echo '{"v":2}' >phase3-binary/dist/static/rate-card.json
+  echo '// gen 2' >phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift
+  echo 'package autotune // 2' >phase4-coordinator/internal/autotune/rejected_release_ids.generated.go
+  commit_all catalog >/dev/null
+}
+assert_detect "catalog-only PR" setup_catalog_only true true "catalog_only=true version_only=false"
+
+setup_catalog_plus_code() {
+  mkdir -p phase3-binary/catalog/autotune phase4-coordinator/internal/billing
+  echo '{}' >phase3-binary/catalog/autotune/release.json
+  echo 'package billing' >phase4-coordinator/internal/billing/formula.go
+  commit_all base >/dev/null; git rev-parse HEAD
+  echo '{"v":2}' >phase3-binary/catalog/autotune/release.json
+  echo 'package billing // edit' >phase4-coordinator/internal/billing/formula.go
+  commit_all mixed >/dev/null
+}
+assert_detect "catalog + billing Go edit (fail open)" setup_catalog_plus_code true true "catalog_only=false"
 
 # FAIL OPEN: an unresolvable base leaves every gate true (and version_only=false).
 setup_fail_open() {
