@@ -79,6 +79,12 @@ final class Build1PrivateAuthorityTests: XCTestCase {
            let next = json.range(of: "\"openai/gpt-oss-120b\":", range: start.upperBound..<json.endIndex) {
             json.removeSubrange(start.lowerBound..<next.lowerBound)
         }
+        // Inkling-2-Mini Uncensored was listed after this authority's historical
+        // catalog stamp (#2467, v301).
+        if let start = json.range(of: "\"openuncensored/inkling-2-mini-uncensored\":"),
+           let next = json.range(of: "\"prism-ml/ternary-bonsai-2-2b-mlx-2bit\":", range: start.upperBound..<json.endIndex) {
+            json.removeSubrange(start.lowerBound..<next.lowerBound)
+        }
         // #2548 item 4 (v300) lowered openai/gpt-oss-20b min_ram_gb 24 -> 20
         // and appended a note after this authority's historical catalog stamp.
         if let start = json.range(of: "\"openai/gpt-oss-20b\":"),

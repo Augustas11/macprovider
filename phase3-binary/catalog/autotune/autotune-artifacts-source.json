@@ -395,6 +395,31 @@
       "primary_artifact_id": "mlx-mxfp4-q8",
       "rate_class": "class-20b-moe"
     },
+    "openuncensored/inkling-2-mini-uncensored": {
+      "artifacts": {
+        "mlx-oq4e-mtp": {
+          "allowed_runtime_sources": [
+            "mlx_cache"
+          ],
+          "hash": "948b04b1796fa75f92bb17200c3d74f712bfd105735defdc346156540038d3a8",
+          "hash_algorithm": "macprovider.snapshot-manifest.v1",
+          "min_ram_gb": 28,
+          "notes": "Uncensored Inkling-2-Mini (#2467): 20 changed attn.wo_ud projections of OpenUncensored/Inkling-2-Mini-Uncensored@4e5f06d7 spliced into mlx-community/Inkling-2-Mini-oQ4e-mtp@3eea0427 (oMLX v0.8.1 oQ4e, 15 files, 4 weight shards plus mtp.safetensors). Published and verified in Studio run 20261202T132053Z (revision 28cd6433a062c435599af08d86fa163b5cc566df, snapshot manifest 948b04b1796f, 16,873,812,233 bytes). License: Apache-2.0 + Thinking Machines Model AUP; operator decision 2026-11-24 to list.",
+          "quantization": "oq4e-nvfp4-experts-affine4-affine8-mixed",
+          "runtime_format": "mlx_safetensors",
+          "size_bytes": 16873812233,
+          "source_ref": {
+            "kind": "huggingface_revision",
+            "repo_id": "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored",
+            "revision": "28cd6433a062c435599af08d86fa163b5cc566df"
+          },
+          "verification_status": "verified",
+          "verified_at": "2026-12-02"
+        }
+      },
+      "primary_artifact_id": "mlx-oq4e-mtp",
+      "rate_class": "class-30b-moe"
+    },
     "prism-ml/ternary-bonsai-2-2b-mlx-2bit": {
       "artifacts": {
         "mlx-2bit": {
