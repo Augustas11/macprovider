@@ -46,6 +46,7 @@ actor InferenceRelay {
     private let postureProbe: (any PrivacyPostureProbe)?
     private let fleetCacheAuthority: FleetConversationCacheAuthority?
     private let purgeFleetConversation: @Sendable (String) async -> Bool
+    private let localUsageStore: LocalUsageStore?
     // T3-01: number of content-token deltas to accumulate per WS frame.
     // 1 = one frame per token (default, current behaviour).
     nonisolated let streamInterval: Int
@@ -70,6 +71,7 @@ actor InferenceRelay {
         postureProbe: (any PrivacyPostureProbe)? = nil,
         fleetCacheAuthority: FleetConversationCacheAuthority? = nil,
         purgeFleetConversation: @escaping @Sendable (String) async -> Bool = { _ in false },
+        localUsageStore: LocalUsageStore? = nil,
         sendFrame: @escaping SendFrame
     ) {
         self.modelRuntime = modelRuntime
@@ -90,6 +92,7 @@ actor InferenceRelay {
         self.postureProbe = postureProbe
         self.fleetCacheAuthority = fleetCacheAuthority
         self.purgeFleetConversation = purgeFleetConversation
+        self.localUsageStore = localUsageStore
         self.sendFrame = sendFrame
     }
 
@@ -503,7 +506,7 @@ actor InferenceRelay {
         // identity; any other member (a secondary, or one promoted to
         // primary) serves on its own runtime under its own id.
         let member = servingLease.flatMap { $0.runsOn(modelRuntime) ? nil : $0 }
-        let task = Task { [weak self, modelRuntime, providerStatus, loadedModelID, catalogModelIDAlias, warmSwapEnabled, releasingSendFrame, tier2Session, state, settlementMetadata, streamInterval, relayBlindRuntime, servingLease, member] in
+        let task = Task { [weak self, modelRuntime, providerStatus, loadedModelID, catalogModelIDAlias, warmSwapEnabled, releasingSendFrame, tier2Session, state, settlementMetadata, streamInterval, relayBlindRuntime, localUsageStore, servingLease, member] in
             defer { servingLease?.release() }
             #if DEBUG || MACPROVIDER_LAB_HARNESS
             if let hold = LabFirstTokenStall.consume() {
@@ -534,6 +537,7 @@ actor InferenceRelay {
                 streamInterval: streamInterval,
                 relayBlindOpened: relayBlindOpened,
                 relayBlindRuntime: relayBlindRuntime,
+                localUsageStore: localUsageStore,
                 sendFrame: releasingSendFrame
             )
             FirstTokenStallWatchdog.shared.finish(id: requestID)
@@ -845,6 +849,7 @@ actor InferenceRelay {
         streamInterval: Int = 1,
         relayBlindOpened: RelayBlindProviderRuntime.OpenedRequest?,
         relayBlindRuntime: RelayBlindProviderRuntime?,
+        localUsageStore: LocalUsageStore? = nil,
         sendFrame: @escaping SendFrame
     ) async {
         var completionResult: CompletionResult?
@@ -1159,6 +1164,14 @@ actor InferenceRelay {
             requestID: requestID,
             warmMember: warmMemberKey
         )
+        if relayBlindOpened == nil, !failed, !state.isCancelled, let completionResult {
+            RouterHandler.recordLocalUsage(
+                into: localUsageStore,
+                model: telemetryModelID,
+                origin: .network,
+                completion: completionResult
+            )
+        }
         if let completionResult, let prefillMs = state.timeline.snapshot().prefillWallMs {
             FirstTokenStallWatchdog.shared.recordPrefillSample(
                 uncachedPromptTokens: completionResult.promptTokens - completionResult.cachedPromptTokens,

@@ -4933,6 +4933,7 @@ struct ServeCommand: AsyncParsableCommand {
         }
         let socketURL = ControlSocketPaths.resolve(ctlSocketPath: resolved.ctlSocketPath)
         let watchdogCleanup = ControlSocketWatchdogCleanup(socketPath: socketURL)
+        let localUsageStore: LocalUsageStore? = (autotuneCandidate || isolateLifecycle) ? nil : (try? LocalUsageStore())
         let coordinatorClient = Self.makeCoordinatorClient(
             noJoin: effectiveNoJoin,
             donorMode: resolved.donorMode,
@@ -5002,6 +5003,7 @@ struct ServeCommand: AsyncParsableCommand {
                 lifecycleStateStore: lifecycleStateStore,
                 lifecycleOperationID: lifecycleOperationID,
                 operatorPausedInitially: operatorPausedInitially,
+                localUsageStore: localUsageStore,
                 watchdogExitPreparation: {
                     watchdogCleanup.prepareForWatchdogExit()
                 }
@@ -5187,7 +5189,6 @@ struct ServeCommand: AsyncParsableCommand {
             ? .operatorCommand
             : .serve
         let warmBootModels = resolved.warmModels
-        let localUsageStore: LocalUsageStore? = (autotuneCandidate || isolateLifecycle) ? nil : (try? LocalUsageStore())
         let server = HTTPServer(
             config: resolved,
             modelRuntime: modelRuntime,
