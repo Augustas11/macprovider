@@ -1,5 +1,14 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
+## Provider hosting DX end-to-end completion (Related: #2560) — merged 2026-12-03, pending next Pearl runtime cut
+
+- [PR 2599](https://github.com/Augustas11/macprovider/pull/2599) (Related: #2560), merged 2026-12-03 as `2b1148aba` (CI green, 4-lane audited PASS, approved & merged by `antfleet-ops`):
+  - **Track 1 & 2 surfaces:** `verification_tier` on coordinator `GET /v1/models` and gateway `/v1/models` sanitizer, `verification_tier` + `probed_capabilities` on `GET /v1/pool/check` and `GET /v1/auth/me/providers`.
+  - **Track 4a (live `$0` owner self-probe):** `request_log.owner_self_test` additive migration, internal-only `withOwnerSelfTest` flag forcing `$0` settlement/credit/emission and skipping `NoteBuyerSuccess`, `(*buyer.Server).DispatchOwnerSelfProbe`, dual portal-session + provider-token auth on `POST /v1/providers/owner-self-probe`, and nginx routing (`nginx-portal.malibu.tech.conf`, `nginx-coordinator.malibu.tech.conf`).
+  - **Track 4b (asymmetric custom price notice):** `CustomPriceStore` on `reqLogStore.DB()` (64-row cap/provider, `LIMIT 200`, sub-second round-up on 24h notice), `GET /v1/custom-prices`, `GET|PUT /v1/providers/{provider_id}/custom-price`, and nginx routing.
+  - **Track 5a (scoped host tokens):** fail-closed allowlist `ScopeAllowsAccountMutation`, `403 token_scope_insufficient` on referral and model-admission mutations, and `token_scope` in WS `AuthResponse` + `GET /v1/auth/me/providers`.
+- **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run` (coordinator + gateway + nginx configs); also publish refreshed `frontdoor/provider-portal`, `frontdoor/console`, and `docs/agent-onboarding/SKILL.md` + `.well-known/skills/index.json` to `get.malibu.tech`. Provider CLI / `Malibu.app` half rides the next CLI cut after `v1.8.308` (`docs/releases/cli-release-train.md`).
+
 ## Provider slot ceiling 32 in the template (SPEC-002 v1.6.45, Related: #2548) — merged with the #2548 campaign PR, already live
 
 The coordinator code default and `phase4-coordinator/dist/coordinator.yaml` set `pool.max_concurrency_ceiling` to 32, the provider CLI's own row ceiling (`maxConcurrencyOverrideLimit`), instead of 8. Live Pearl's preserved `coordinator.yaml` has carried 32 since 2026-10-15 (Pearl config backups from that date on), and the running coordinator booted with it, so there is no live step and no restart: the change makes the tracked template, the reconcile check and the tests match live. Reconcile now reports an explicit live value other than 32 (for example 8 or 4) as unknown drift.
