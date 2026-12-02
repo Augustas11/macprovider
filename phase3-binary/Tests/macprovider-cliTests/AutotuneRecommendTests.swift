@@ -39,7 +39,7 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(result.candidates.first?.rawScore), 0)
     }
 
-    // MARK: SPEC-023 §4.1 RAM-class recommendation rule (#1483)
+    // MARK: SPEC-023 §4.1 small dense rows rank by score (#2548 item 10)
 
     private static let threeBKey = "meta-llama/llama-3.2-3b-instruct"
     private static let eightBKey = "meta-llama/llama-3.1-8b-instruct"
@@ -60,7 +60,7 @@ final class AutotuneRecommendTests: XCTestCase {
         let keep: Set<String> = [Self.threeBKey, Self.eightBKey, Self.qwen8BKey]
         demand.rows = demand.rows.filter { keep.contains($0.key) }
         catalog.rows = catalog.rows.filter { keep.contains($0.key) }
-        // The rule under test is RAM-class selection, not price. Pin all three
+        // The ranking under test is throughput, not price. Pin all three
         // rows to one explicit small-dense parity rate ($0.0135/$0.027 per
         // Mtok) so the baked market rates (the 2026-11-30 reprice moved the
         // 8B rows above the 3B row) cannot decide the ordering.
@@ -116,7 +116,9 @@ final class AutotuneRecommendTests: XCTestCase {
         )
     }
 
-    func test16GBPrefersLlama8BOverOnboarding3BWhenEligible() throws {
+    /// #2548 item 10: no RAM-class demotion. At one price the 3B row, about
+    /// 2x faster, out-earns the 8B rows on a 16 GB Mac and is selected.
+    func test16GBRanksSmallDenseRowsByScoreAlone() throws {
         let request = try makeSmallDenseRequest(
             memoryGB: 16,
             benchmarkTPS: [Self.threeBKey: 38.5, Self.eightBKey: 17.2, Self.qwen8BKey: 8.45]
@@ -124,29 +126,31 @@ final class AutotuneRecommendTests: XCTestCase {
 
         let result = AutotuneRecommendEngine().recommend(request)
 
-        // Pick is the RAM-class dense 8B row, not the 8 GB onboarding SKU.
-        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.eightBKey)
+        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.threeBKey)
         XCTAssertEqual(result.recommendedModel, result.selectedCandidate?.model)
-        XCTAssertEqual(result.defaultModel, result.selectedCandidate?.model)
-
         let threeB = try XCTUnwrap(result.allCandidates.first { $0.catalogKey == Self.threeBKey })
         let eightB = try XCTUnwrap(result.allCandidates.first { $0.catalogKey == Self.eightBKey })
-
-        // 3B is still eligible (payout parity, no hard-gate trip) but demoted.
-        XCTAssertTrue(threeB.eligible)
-        XCTAssertEqual(threeB.explanation.lostReason, "deprioritized_ram_class_onboarding_sku")
-        XCTAssertGreaterThan(threeB.rank, eightB.rank)
-
-        // Proof it is a policy override, not a scoring outcome: 3B out-scores 8B.
-        XCTAssertGreaterThan(threeB.rawScore, eightB.rawScore)
-        // The selected row keeps the stable slug (Malibu validates against it);
-        // the RAM-class policy is surfaced on the demoted 3B row above.
-        XCTAssertEqual(eightB.explanation.lostReason, "selected_best_expected_earning_potential")
-
-        // Qwen3-8B is eligible but not forced ahead of Llama 8B on M3.
         let qwen = try XCTUnwrap(result.allCandidates.first { $0.catalogKey == Self.qwen8BKey })
-        XCTAssertTrue(qwen.eligible)
-        XCTAssertGreaterThan(qwen.rank, eightB.rank)
+        XCTAssertGreaterThan(threeB.rawScore, eightB.rawScore)
+        XCTAssertEqual(threeB.explanation.lostReason, "selected_best_expected_earning_potential")
+        XCTAssertEqual(eightB.explanation.lostReason, "lower_expected_earning_potential")
+        XCTAssertLessThan(threeB.rank, eightB.rank)
+        XCTAssertLessThan(eightB.rank, qwen.rank)
+        XCTAssertFalse(result.allCandidates.contains { $0.explanation.lostReason == "deprioritized_ram_class_onboarding_sku" })
+    }
+
+    /// The batching gain (item 2) can still put an 8B row first: the score
+    /// decides, with no class rule on either side.
+    func test16GBBatchingGainCanRankAn8BRowAboveThe3BRow() throws {
+        var request = try makeSmallDenseRequest(
+            memoryGB: 16,
+            benchmarkTPS: [Self.threeBKey: 38.5, Self.eightBKey: 17.2]
+        )
+        request.continuousBatchingGains = [Self.eightBKey: 2.5]
+
+        let result = AutotuneRecommendEngine().recommend(request)
+
+        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.eightBKey)
     }
 
     func test16GBFallsBackTo3BWhenEveryRAMClassRowFailsHardGate() throws {
@@ -164,16 +168,16 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.threeBKey)
         let threeB = try XCTUnwrap(result.allCandidates.first { $0.catalogKey == Self.threeBKey })
         XCTAssertTrue(threeB.eligible)
-        // Rule inert (no eligible RAM-class row): 3B keeps the ordinary reason.
+        // 3B carries the ordinary reason.
         XCTAssertEqual(threeB.explanation.lostReason, "selected_best_expected_earning_potential")
     }
 
-    func test16GBAdvisoryTTFTDoesNotSendBackTo3B() throws {
+    func test16GBAdvisoryTTFTDoesNotVetoThe8BRow() throws {
         // 8B carries an advisory-high TTFT (default buyer ceiling = 0 → no hard
         // veto); it must stay eligible and remain the pick.
         let request = try makeSmallDenseRequest(
             memoryGB: 16,
-            benchmarkTPS: [Self.threeBKey: 38.5, Self.eightBKey: 17.2]
+            benchmarkTPS: [Self.eightBKey: 17.2, Self.qwen8BKey: 8.45]
         )
 
         let result = AutotuneRecommendEngine().recommend(request)
@@ -197,6 +201,198 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertEqual(threeB.explanation.lostReason, "selected_best_expected_earning_potential")
         let eightB = try XCTUnwrap(result.allCandidates.first { $0.catalogKey == Self.eightBKey })
         XCTAssertFalse(eightB.eligible)
+    }
+
+    // MARK: Epic #2548 item 2: the score counts on-device batching
+
+    func testStoredContinuousBatchingGainMultipliesTheEarningsScore() throws {
+        var request = try makeSmallDenseRequest(
+            memoryGB: 16,
+            benchmarkTPS: [Self.eightBKey: 17.2, Self.qwen8BKey: 8.45]
+        )
+        let serial = AutotuneRecommendEngine().recommend(request)
+        XCTAssertEqual(serial.selectedCandidate?.catalogKey, Self.eightBKey)
+        let qwenSerial = try XCTUnwrap(serial.allCandidates.first { $0.catalogKey == Self.qwen8BKey })
+
+        // 8.45 x 2.5 = 21.1 single-stream-equivalent tok/s beats 17.2 x 1.0.
+        request.continuousBatchingGains = [Self.qwen8BKey: 2.5]
+        let batched = AutotuneRecommendEngine().recommend(request)
+
+        XCTAssertEqual(batched.selectedCandidate?.catalogKey, Self.qwen8BKey)
+        let qwenBatched = try XCTUnwrap(batched.allCandidates.first { $0.catalogKey == Self.qwen8BKey })
+        XCTAssertGreaterThan(qwenSerial.orderingScore, 0)
+        XCTAssertEqual(qwenBatched.orderingScore / qwenSerial.orderingScore, 2.5, accuracy: 1e-12)
+        // The reported single-stream throughput is unchanged.
+        XCTAssertEqual(qwenBatched.tokensPerSecond, qwenSerial.tokensPerSecond)
+        let eightB = try XCTUnwrap(batched.allCandidates.first { $0.catalogKey == Self.eightBKey })
+        let eightBSerial = try XCTUnwrap(serial.allCandidates.first { $0.catalogKey == Self.eightBKey })
+        XCTAssertEqual(eightB.orderingScore, eightBSerial.orderingScore)
+    }
+
+    func testContinuousBatchingGainMultiplierIsOneWithoutAUsableGrant() {
+        for gain in [nil, 0, 0.8, 1.0, -2, Double.nan, Double.infinity] as [Double?] {
+            XCTAssertEqual(AutotuneRecommendEngine.continuousBatchingGainMultiplier(gain), 1, "\(String(describing: gain))")
+        }
+        XCTAssertEqual(AutotuneRecommendEngine.continuousBatchingGainMultiplier(1.6), 1.6)
+    }
+
+    /// #2548 M3: only current-probe results count; a gain is clamped to its
+    /// granted slots; the newest decided record wins; rows without a result
+    /// take the median granted gain (at least 1.0, 1.0 with none).
+    func testContinuousBatchingGainUsesCurrentProbeClampedNewestAndAPrior() throws {
+        var catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
+        let eightSHA = String(repeating: "a", count: 64)
+        let qwenSHA = String(repeating: "b", count: 64)
+        catalog.rows[Self.eightBKey]?.modelSHA256 = eightSHA
+        catalog.rows[Self.qwen8BKey]?.modelSHA256 = qwenSHA
+        let hw = "h"
+        func record(
+            _ sha: String, probe: String = ContinuousBatchingSelfCheck.probeVersion, slots: Int, gain: Double,
+            decidedAt: String? = "2026-12-01T00:00:00Z"
+        ) -> ContinuousBatchingSelfCheckStore.Record {
+            .init(
+                key: ContinuousBatchingSelfCheckKey(
+                    modelSHA256: sha, metallibSHA256: "l", kernelIdentifier: "k", hardwareClass: hw, osBuild: "o",
+                    runtimeBuild: "r+\(probe)/route1024"),
+                decision: slots > 1 ? .init(slots: slots, reason: "granted", verifiedSlots: slots)
+                    : .init(slots: 1, reason: "no_net_gain", verifiedSlots: 2),
+                serialTPS: 10,
+                measurements: [.init(slots: max(2, slots), conformant: true, aggregateTPS: 10 * gain, gain: gain)],
+                aloneOutputs: [], inProgressSlots: nil, decidedAt: decidedAt
+            )
+        }
+        // An older probe's gain is ignored: the row is unmeasured.
+        XCTAssertTrue(AutotuneContinuousBatchingGain.gains(
+            records: [record(eightSHA, probe: "cb-probe-v2", slots: 4, gain: 3)], hardwareClass: hw, catalog: catalog
+        ).isEmpty, "no current-probe grant: every row is 1.0")
+        // A gain above the granted slots is clamped to them.
+        let clamped = AutotuneContinuousBatchingGain.gains(
+            records: [record(eightSHA, slots: 2, gain: 7)], hardwareClass: hw, catalog: catalog)
+        XCTAssertEqual(clamped[Self.eightBKey], 2)
+        XCTAssertEqual(clamped[Self.qwen8BKey], 2, "an unmeasured challenger takes the prior")
+        // The newest decided record wins whatever the store order.
+        let newest = AutotuneContinuousBatchingGain.gains(
+            records: [
+                record(eightSHA, slots: 4, gain: 1.8, decidedAt: "2026-12-02T00:00:00Z"),
+                record(eightSHA, slots: 4, gain: 3.5, decidedAt: "2026-11-01T00:00:00Z"),
+                record(qwenSHA, slots: 1, gain: 1),
+            ],
+            hardwareClass: hw, catalog: catalog)
+        XCTAssertEqual(try XCTUnwrap(newest[Self.eightBKey]), 1.8, accuracy: 1e-12)
+        XCTAssertNil(newest[Self.qwen8BKey], "a measured refusal is 1.0, not the prior")
+        // #2548 M2: a remeasure in progress (grant 4, measured only at 2) is
+        // not a refusal: the next-newest record applies, else the prior.
+        var remeasuring = record(eightSHA, slots: 4, gain: 1.5, decidedAt: "2026-12-03T00:00:00Z")
+        remeasuring.measurements = [.init(slots: 2, conformant: true, aggregateTPS: 15, gain: 1.5)]
+        remeasuring.remeasureInProgress = true
+        let midRemeasure = AutotuneContinuousBatchingGain.gains(
+            records: [remeasuring, record(eightSHA, slots: 4, gain: 2.4, decidedAt: "2026-11-01T00:00:00Z")],
+            hardwareClass: hw, catalog: catalog)
+        XCTAssertEqual(try XCTUnwrap(midRemeasure[Self.eightBKey]), 2.4, accuracy: 1e-12)
+        let alone = AutotuneContinuousBatchingGain.gains(
+            records: [remeasuring, record(qwenSHA, slots: 2, gain: 1.6)], hardwareClass: hw, catalog: catalog)
+        XCTAssertEqual(try XCTUnwrap(alone[Self.eightBKey]), 1.6, accuracy: 1e-12, "the prior, not 1.0")
+        // The same record after the flag clears (no gain at width 4) is skipped too.
+        remeasuring.remeasureInProgress = nil
+        let noGainAtGrant = AutotuneContinuousBatchingGain.gains(
+            records: [remeasuring, record(qwenSHA, slots: 2, gain: 1.6)], hardwareClass: hw, catalog: catalog)
+        XCTAssertEqual(try XCTUnwrap(noGainAtGrant[Self.eightBKey]), 1.6, accuracy: 1e-12)
+        XCTAssertEqual(AutotuneContinuousBatchingGain.prior([]), 1)
+        XCTAssertEqual(AutotuneContinuousBatchingGain.prior([1.5, 2.5, 3.5]), 2.5)
+        XCTAssertEqual(AutotuneContinuousBatchingGain.prior([1.5, 2.5]), 2.0)
+        XCTAssertEqual(AutotuneContinuousBatchingGain.prior([0.5]), 1)
+    }
+
+    /// #2548: one record this build cannot decode does not hide the others.
+    func testContinuousBatchingGainSkipsAnUndecodableRecord() throws {
+        let good = ContinuousBatchingSelfCheckStore.Record(
+            key: ContinuousBatchingSelfCheckKey(
+                modelSHA256: "a", metallibSHA256: "l", kernelIdentifier: "k", hardwareClass: "h", osBuild: "o",
+                runtimeBuild: "r+\(ContinuousBatchingSelfCheck.probeVersion)/route1024"),
+            decision: .init(slots: 2, reason: "granted", verifiedSlots: 2), serialTPS: 10,
+            measurements: [.init(slots: 2, conformant: true, aggregateTPS: 15, gain: 1.5)],
+            aloneOutputs: [], inProgressSlots: nil, decidedAt: nil
+        )
+        let encoded = try JSONEncoder().encode(good)
+        let goodObject = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let document: [String: Any] = [
+            "schema_version": ContinuousBatchingSelfCheckStore.schemaVersion,
+            "records": [["key": "not-a-key"], goodObject],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: document)
+        XCTAssertEqual(AutotuneContinuousBatchingGain.records(from: data), [good])
+    }
+
+    func testContinuousBatchingGainReadsGrantsForThisHardwareClassOnly() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cb-gain-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let configPath = directory.appendingPathComponent("config.yaml").path
+        let store = ContinuousBatchingSelfCheckStore(configPath: configPath)
+        var catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
+        let eightSHA = String(repeating: "a", count: 64)
+        let qwenSHA = String(repeating: "b", count: 64)
+        let threeSHA = String(repeating: "c", count: 64)
+        catalog.rows[Self.eightBKey]?.modelSHA256 = eightSHA
+        catalog.rows[Self.qwen8BKey]?.modelSHA256 = qwenSHA
+        catalog.rows[Self.threeBKey]?.modelSHA256 = threeSHA
+        let hardware = Self.hardware(chip: "Apple M3", memoryGB: 16, bandwidthTier: .c)
+        let thisMac = ContinuousBatchingPolicySelection.hardwareClass(chip: "Apple M3", ramGB: 16)
+        func key(_ sha: String, _ hardwareClass: String, metallib: String = "l") -> ContinuousBatchingSelfCheckKey {
+            ContinuousBatchingSelfCheckKey(
+                modelSHA256: sha, metallibSHA256: metallib, kernelIdentifier: "k", hardwareClass: hardwareClass, osBuild: "o",
+                runtimeBuild: "r+\(ContinuousBatchingSelfCheck.probeVersion)/route1024"
+            )
+        }
+        // A grant at 4 rows: the stored median gain at the granted width.
+        try store.store(.init(
+            key: key(eightSHA, thisMac), decision: .init(slots: 4, reason: "granted", verifiedSlots: 4), serialTPS: 20,
+            measurements: [
+                .init(slots: 2, conformant: true, aggregateTPS: 30, gain: 1.5),
+                .init(slots: 4, conformant: true, aggregateTPS: 38, gain: 1.9),
+            ],
+            aloneOutputs: [], inProgressSlots: nil, decidedAt: "2026-12-01T00:00:00Z"
+        ))
+        // No stored median: aggregate over the record's serial baseline.
+        try store.store(.init(
+            key: key(qwenSHA, thisMac), decision: .init(slots: 2, reason: "granted", verifiedSlots: 2), serialTPS: 10,
+            measurements: [.init(slots: 2, conformant: true, aggregateTPS: 14)],
+            aloneOutputs: [], inProgressSlots: nil, decidedAt: "2026-12-01T00:00:00Z"
+        ))
+        // Another Mac's grant and this Mac's refusal give no gain.
+        try store.store(.init(
+            key: key(threeSHA, "apple-silicon:Apple M5:ram-32gb"), decision: .init(slots: 4, reason: "granted", verifiedSlots: 4),
+            serialTPS: 40, measurements: [.init(slots: 4, conformant: true, aggregateTPS: 120, gain: 3)],
+            aloneOutputs: [], inProgressSlots: nil, decidedAt: "2026-12-01T00:00:00Z"
+        ))
+        try store.store(.init(
+            key: key(threeSHA, thisMac), decision: .init(slots: 1, reason: "no_net_gain", verifiedSlots: 4), serialTPS: 40,
+            measurements: [.init(slots: 2, conformant: true, aggregateTPS: 44, gain: 1.1)],
+            aloneOutputs: [], inProgressSlots: nil, decidedAt: "2026-12-01T00:00:00Z"
+        ))
+
+        let gains = AutotuneContinuousBatchingGain.load(configPath: configPath, hardware: hardware, catalog: catalog)
+
+        XCTAssertEqual(try XCTUnwrap(gains[Self.eightBKey]), 1.9, accuracy: 1e-12)
+        XCTAssertEqual(try XCTUnwrap(gains[Self.qwen8BKey]), 1.4, accuracy: 1e-12)
+        XCTAssertNil(gains[Self.threeBKey], "a measured refusal scores 1.0")
+        // Rows nobody measured on this Mac take the median granted gain.
+        for key in catalog.rows.keys where ![Self.eightBKey, Self.qwen8BKey, Self.threeBKey].contains(key) {
+            XCTAssertEqual(try XCTUnwrap(gains[key]), 1.65, accuracy: 1e-12, key)
+        }
+
+        // A step still running reads as no grant.
+        try store.store(.init(
+            key: key(eightSHA, thisMac), decision: .init(slots: 4, reason: "granted", verifiedSlots: 4), serialTPS: 20,
+            measurements: [.init(slots: 4, conformant: true, aggregateTPS: 38, gain: 1.9)],
+            aloneOutputs: [], inProgressSlots: 8, decidedAt: "2026-12-01T00:00:00Z"
+        ))
+        XCTAssertEqual(
+            try XCTUnwrap(AutotuneContinuousBatchingGain.load(configPath: configPath, hardware: hardware, catalog: catalog)[Self.eightBKey]),
+            1.4, accuracy: 1e-12, "an unfinished step reads as unmeasured: the prior")
+        // No store reads as no gains.
+        let empty = directory.appendingPathComponent("none/config.yaml").path
+        XCTAssertTrue(AutotuneContinuousBatchingGain.load(configPath: empty, hardware: hardware, catalog: catalog).isEmpty)
     }
 
     private static let bonsai2BKey = "prism-ml/ternary-bonsai-2-2b-mlx-2bit"
@@ -280,15 +476,14 @@ final class AutotuneRecommendTests: XCTestCase {
         }
     }
 
-    func test16GBKeepsRAMClassPolicyEvenWithFasterEligibleBonsai() throws {
+    func test16GBSelectsAFasterEligibleBonsaiByScore() throws {
         var request = try makeBonsaiPreferenceRequest(memoryGB: 16)
         request.benchmarks[Self.bonsai2BKey]?.sustainedTPS = 1_000
         let result = AutotuneRecommendEngine().recommend(request)
-        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.eightBKey)
+        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.bonsai2BKey)
         let bonsai = try XCTUnwrap(result.allCandidates.first { $0.catalogKey == Self.bonsai2BKey })
         XCTAssertTrue(bonsai.eligible)
-        XCTAssertGreaterThan(bonsai.rawScore, try XCTUnwrap(result.selectedCandidate).rawScore)
-        XCTAssertEqual(bonsai.explanation.lostReason, "deprioritized_ram_class_onboarding_sku")
+        XCTAssertEqual(bonsai.explanation.lostReason, "selected_best_expected_earning_potential")
         let twelveGB = try makeBonsaiPreferenceRequest(memoryGB: 12)
         XCTAssertEqual(AutotuneRecommendEngine().recommend(twelveGB).selectedCandidate?.catalogKey, Self.threeBKey)
     }
@@ -598,7 +793,9 @@ final class AutotuneRecommendTests: XCTestCase {
         let row = try XCTUnwrap(request.candidateCatalog.rows[selected.catalogKey])
 
         // Opt-out: without --calibrate-concurrency the field is absent and the
-        // serve config carries the blind chip/RAM tier constant.
+        // serve config carries the rows planned for unknown geometry (#2548
+        // item 11): this request binds no config, so the catalog min_ram_gb
+        // decides whether rows open past the chip/RAM tier constant.
         let tierCore = AutotuneCommand.recommendationCoreForConfig(
             selected: selected,
             selectedBenchmark: benchmark,
@@ -613,7 +810,14 @@ final class AutotuneRecommendTests: XCTestCase {
         )
         XCTAssertFalse(baselineRoot.keys.contains("concurrency_calibration"))
         let baselineServe = try XCTUnwrap(baselineRoot["serve_config"] as? [String: Any])
-        XCTAssertEqual(baselineServe["max_concurrency_override"] as? Int, request.hardware.recommendedMaxBatch)
+        XCTAssertEqual(
+            baselineServe["max_concurrency_override"] as? Int,
+            AutotuneModelContextCap.unknownGeometryRows(
+                tierConstant: request.hardware.recommendedMaxBatch,
+                hardwareMemoryGB: request.hardware.memoryGB,
+                catalogMinRAMGB: row.minRAMGB
+            )
+        )
 
         // Opt-in: a successful calibration attaches the field and overrides the
         // emitted/applied max_concurrency_override with the measured depth.
@@ -750,11 +954,8 @@ final class AutotuneRecommendTests: XCTestCase {
             XCTAssertFalse(explanationPayload.contains(forbiddenField), "\(forbiddenField) leaked into explanation payload")
         }
         XCTAssertFalse(alternatives.isEmpty)
-        // SPEC-023 §4.1 (#1483): on this 16 GB+ Mac the Llama 3.2 3B onboarding
-        // SKU (min_ram_gb=4) is demoted below the eligible RAM-class-matched
-        // Qwen3-Coder-30B row (min_ram_gb=28), so the alternative now carries
-        // the RAM-class reason rather than the plain earning-potential one.
-        XCTAssertEqual(alternatives.first?["lost_reason"] as? String, "deprioritized_ram_class_onboarding_sku")
+        // #2548 item 10: no RAM-class demotion; the 3B alternative lost on score.
+        XCTAssertEqual(alternatives.first?["lost_reason"] as? String, "lower_expected_earning_potential")
     }
 
     func testInstalledOnlyRecommendationUsesOnlyExistingVerifiedArtifacts() throws {
@@ -1197,6 +1398,173 @@ final class AutotuneRecommendTests: XCTestCase {
             ),
             200_000
         )
+    }
+
+    // MARK: #2548 item 9: the paged pool follows the memory budget
+
+    func testPagedPoolTokensRiseToTheMemoryBudgetAndNeverFallBelowThePromise() {
+        // Today's promise: one 32K row and three rows at the 4,000 floor.
+        let promised = 32_768 + 3 * 4_000
+        XCTAssertEqual(AutotuneModelContextCap.pagedPoolTokens(contextTokens: 32_768, rows: 4), promised)
+        XCTAssertEqual(AutotuneModelContextCap.pagedPoolTokens(contextTokens: 32_768, rows: 4, memoryBudgetTokens: nil), promised)
+        XCTAssertEqual(AutotuneModelContextCap.pagedPoolTokens(contextTokens: 32_768, rows: 4, memoryBudgetTokens: 1_000), promised)
+        XCTAssertEqual(AutotuneModelContextCap.pagedPoolTokens(contextTokens: 32_768, rows: 4, memoryBudgetTokens: 500_000), 500_000)
+        XCTAssertEqual(AutotuneModelContextCap.pagedPoolTokens(contextTokens: 8_192, rows: 1, memoryBudgetTokens: 0), 8_192)
+        XCTAssertEqual(AutotuneModelContextCap.pagedPoolTokens(contextTokens: 8_192, rows: 1, memoryBudgetTokens: 64_000), 64_000)
+    }
+
+    func testMemoryBudgetPoolTokensDividesTheKVEnvelopeByPerTokenBytes() throws {
+        let configData = Data(#"""
+        {"num_hidden_layers": 2, "hidden_size": 256, "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 128}
+        """#.utf8)
+        let sha = Self.sha256Hex(configData)
+        let bytesPerToken = try XCTUnwrap(AutotuneModelContextCap.kvCacheBytesPerToken(configData: configData))
+        XCTAssertEqual(bytesPerToken, 2 * 2 * 128 * 2 * 2)
+        let budget = AutotuneModelContextCap.usableKVBytes(
+            hardwareMemoryGB: 32, catalogMinRAMGB: 8, verifiedArtifactSizeBytes: nil
+        )
+        let tokens = try XCTUnwrap(AutotuneModelContextCap.memoryBudgetPoolTokens(
+            configData: configData, verifiedConfigSHA256: sha, hardwareMemoryGB: 32, catalogMinRAMGB: 8, rows: 4
+        ))
+        XCTAssertEqual(tokens, Int(budget / UInt64(bytesPerToken)))
+        // 3/4 of (32 - 8 - 4) GiB at 2,048 bytes a token: far above 32K + 3 x 4K.
+        XCTAssertEqual(tokens, 7_864_320)
+        XCTAssertGreaterThan(
+            AutotuneModelContextCap.pagedPoolTokens(contextTokens: 32_768, rows: 4, memoryBudgetTokens: tokens),
+            AutotuneModelContextCap.pagedPoolTokens(contextTokens: 32_768, rows: 4)
+        )
+        // Verified weight bytes replace the catalog estimate.
+        let withWeights = try XCTUnwrap(AutotuneModelContextCap.memoryBudgetPoolTokens(
+            configData: configData, verifiedConfigSHA256: sha, hardwareMemoryGB: 32, catalogMinRAMGB: 8, rows: 4,
+            verifiedArtifactSizeBytes: 16 * 1_073_741_824
+        ))
+        // 3/4 of (32 - 16 - 4) GiB = 9 GiB.
+        XCTAssertEqual(withWeights, 9 * 1_073_741_824 / 2_048)
+        // No room after weights: zero, so the promise stands.
+        XCTAssertEqual(AutotuneModelContextCap.memoryBudgetPoolTokens(
+            configData: configData, verifiedConfigSHA256: sha, hardwareMemoryGB: 8, catalogMinRAMGB: 8, rows: 4
+        ), 0)
+        // A wrong digest or unreadable geometry: unknown.
+        XCTAssertNil(AutotuneModelContextCap.memoryBudgetPoolTokens(
+            configData: configData, verifiedConfigSHA256: String(repeating: "0", count: 64),
+            hardwareMemoryGB: 32, catalogMinRAMGB: 8, rows: 4
+        ))
+        let bare = Data(#"{"model_type": "x"}"#.utf8)
+        XCTAssertNil(AutotuneModelContextCap.memoryBudgetPoolTokens(
+            configData: bare, verifiedConfigSHA256: Self.sha256Hex(bare), hardwareMemoryGB: 32, catalogMinRAMGB: 8, rows: 4
+        ))
+    }
+
+    func testServePagedPoolTokensUsesTheBudgetOnlyWhenTheServedFactsAreKnown() {
+        let configData = Data(#"""
+        {"num_hidden_layers": 2, "hidden_size": 256, "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": 128}
+        """#.utf8)
+        let promise = AutotuneModelContextCap.pagedPoolTokens(contextTokens: 32_768, rows: 4)
+        let pool = { (data: Data?, sha: String?, minRAM: Int?, weights: UInt64?, verified: Bool) in
+            AutotuneModelContextCap.servePagedPoolTokens(
+                contextTokens: 32_768, rows: 4, configJSONData: data, verifiedConfigSHA256: sha,
+                hardwareMemoryGB: 32, catalogMinRAMGB: minRAM, weightsBytes: weights, verifiedArtifactBinding: verified
+            )
+        }
+        // Config bytes and the catalog min_ram_gb: the budget sizes the pool.
+        XCTAssertEqual(pool(configData, nil, 8, nil, false), 7_864_320)
+        XCTAssertEqual(pool(configData, Self.sha256Hex(configData), 8, nil, false), 7_864_320)
+        // A verified binding's weight bytes stand in for a missing min_ram_gb.
+        XCTAssertEqual(pool(configData, nil, nil, 16 * 1_073_741_824, true), 9 * 1_073_741_824 / 2_048)
+        // Any missing input, or a config that is not the verified one: today's promise.
+        XCTAssertEqual(pool(nil, nil, 8, nil, false), promise)
+        XCTAssertEqual(pool(configData, nil, nil, nil, true), promise)
+        XCTAssertEqual(pool(configData, nil, nil, 16 * 1_073_741_824, false), promise)
+        XCTAssertEqual(pool(configData, String(repeating: "0", count: 64), 8, nil, false), promise)
+        // A budget below the promise never shrinks the pool.
+        XCTAssertEqual(
+            AutotuneModelContextCap.servePagedPoolTokens(
+                contextTokens: 32_768, rows: 4, configJSONData: configData,
+                hardwareMemoryGB: 8, catalogMinRAMGB: 8, weightsBytes: nil, verifiedArtifactBinding: false
+            ),
+            promise
+        )
+        // #2548: a warm member counts the models resident beside it. 32 GiB,
+        // this model at its 8 GB min_ram_gb and an 8 GiB boot model: 3/4 of
+        // (32 - 8 - 8 - 4) GiB = 9 GiB.
+        let member = { (others: [UInt64]) in
+            AutotuneModelContextCap.servePagedPoolTokens(
+                contextTokens: 32_768, rows: 4, configJSONData: configData,
+                hardwareMemoryGB: 32, catalogMinRAMGB: 8, weightsBytes: nil, verifiedArtifactBinding: false,
+                otherResidentWeightsBytes: others
+            )
+        }
+        XCTAssertEqual(member([8 * 1_073_741_824]), 9 * 1_073_741_824 / 2_048)
+        XCTAssertLessThan(member([8 * 1_073_741_824]), member([]))
+        // An unknown resident size keeps the promise.
+        XCTAssertEqual(member([0]), promise)
+        XCTAssertEqual(member([8 * 1_073_741_824, 0]), promise)
+    }
+
+    // MARK: #2548 item 11: unknown geometry plans rows from min_ram_gb
+
+    func testUnknownGeometryRowsOpenWhenTheCatalogMinRAMLeavesKVRoom() {
+        let tier = { (chip: String, memoryGB: Int) in AutotuneRecommendHardware.tierBatch(chip: chip, memoryGB: memoryGB) }
+        // Base, Pro, Max under 48 GB and Ultra under 96 GB: tier constant 1.
+        XCTAssertEqual(tier("Apple M4", 32), 1)
+        XCTAssertEqual(tier("Apple M4 Pro", 48), 1)
+        XCTAssertEqual(tier("Apple M3 Max", 36), 1)
+        XCTAssertEqual(tier("Apple M2 Ultra", 64), 1)
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 32, catalogMinRAMGB: 12), 8)
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 48, catalogMinRAMGB: 28), 8)
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 64, catalogMinRAMGB: 48), 8)
+        // The 8 GB memory tier keeps its three-row cap.
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 8, catalogMinRAMGB: 1), 3)
+        // Rows scale with the KV room: one per 512 MiB, at least one. 8 GB
+        // with min_ram_gb 3 leaves 1 GB spare, 768 MiB of KV room: one row;
+        // with min_ram_gb 2, 1.5 GiB: three rows.
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 8, catalogMinRAMGB: 3), 1)
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 8, catalogMinRAMGB: 2), 3)
+        // 17 GB with min_ram_gb 12: 768 MiB of room, one row, not eight.
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 17, catalogMinRAMGB: 12), 1)
+        // 19 GB: 2.25 GiB of room, four rows.
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 19, catalogMinRAMGB: 12), 4)
+        // No KV room after min_ram_gb and the 4 GB margin: the tier constant.
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 16, catalogMinRAMGB: 12), 1)
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 64, catalogMinRAMGB: 64), 1)
+        // No catalog row: the tier constant.
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 1, hardwareMemoryGB: 64, catalogMinRAMGB: nil), 1)
+        // Never below a larger tier constant.
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 8, hardwareMemoryGB: 256, catalogMinRAMGB: 90), 8)
+        XCTAssertEqual(AutotuneModelContextCap.unknownGeometryRows(tierConstant: 2, hardwareMemoryGB: 48, catalogMinRAMGB: 48), 2)
+    }
+
+    func testPlannedRowCountUsesUnknownGeometryRowsOnlyWhenBothFitsAreUnknown() {
+        // Unknown geometry with memory: rows open to the estimate.
+        XCTAssertEqual(AutotuneModelContextCap.plannedRowCount(
+            tierConstant: 1, pagedFit: nil, fullContextFit: nil, hardwareMemoryGB: 48, catalogMinRAMGB: 28
+        ), 8)
+        // Callers that pass no memory keep the tier constant.
+        XCTAssertEqual(AutotuneModelContextCap.plannedRowCount(tierConstant: 1, pagedFit: nil), 1)
+        // A known fit still decides.
+        XCTAssertEqual(AutotuneModelContextCap.plannedRowCount(
+            tierConstant: 1, pagedFit: 3, fullContextFit: 1, hardwareMemoryGB: 48, catalogMinRAMGB: 28
+        ), 3)
+        XCTAssertEqual(AutotuneModelContextCap.plannedRowCount(
+            tierConstant: 1, pagedFit: nil, fullContextFit: 2, hardwareMemoryGB: 48, catalogMinRAMGB: 28
+        ), 2)
+        // The policy ceiling and a withheld build still bound it.
+        XCTAssertEqual(AutotuneModelContextCap.plannedRowCount(
+            tierConstant: 1, pagedFit: nil, policyCeiling: 2, hardwareMemoryGB: 48, catalogMinRAMGB: 28
+        ), 2)
+        XCTAssertEqual(AutotuneModelContextCap.plannedRowCount(
+            tierConstant: 1, pagedFit: nil, withheld: true, hardwareMemoryGB: 48, catalogMinRAMGB: 28
+        ), 1)
+    }
+
+    /// Every signed catalog row prices per-token KV from its pinned config,
+    /// so the unknown-geometry plan is reached only without verified config
+    /// bytes (or for an uncatalogued model).
+    func testEverySignedCatalogRowHasKnownKVGeometry() throws {
+        for (key, geometry) in Self.signedCandidateConfigGeometry.sorted(by: { $0.key < $1.key }) {
+            let bytes = try XCTUnwrap(AutotuneModelContextCap.kvCacheBytesPerToken(configData: Data(geometry.json.utf8)), key)
+            XCTAssertGreaterThan(bytes, 0, key)
+        }
     }
 
     func testRecommendApplyServeConfigUsesRAMTierAndModelBoundForDuplicateNestedConfigKeys() throws {
@@ -3159,8 +3527,40 @@ final class AutotuneRecommendTests: XCTestCase {
         XCTAssertEqual(BandwidthTier.derive(chip: "Apple M4 Ultra"), .s)
         XCTAssertEqual(BandwidthTier.derive(chip: "Apple M3 Max"), .a)
         XCTAssertEqual(BandwidthTier.derive(chip: "Apple M5 Max"), .a)
-        XCTAssertEqual(BandwidthTier.derive(chip: "Apple M2 Max"), .b)
+        XCTAssertEqual(BandwidthTier.derive(chip: "Apple M2 Max"), .a)
         XCTAssertEqual(BandwidthTier.derive(chip: "Apple M2 Pro"), .b)
+    }
+
+    /// Epic #2548 item 6: non-Ultra chips are tiered by published bandwidth,
+    /// so M1/M2 Max (400 GB/s) and M4/M5 Pro rank with M3 Max (300 GB/s).
+    func testBandwidthTierFollowsPublishedBandwidth() {
+        let expected: [(String, BandwidthTier)] = [
+            ("Apple M1", .c), ("Apple M2", .c), ("Apple M3", .c), ("Apple M4", .c),
+            ("Apple M5", .b),
+            ("Apple M1 Pro", .b), ("Apple M2 Pro", .b), ("Apple M3 Pro", .b),
+            ("Apple M4 Pro", .a), ("Apple M5 Pro", .a),
+            ("Apple M1 Max", .a), ("Apple M2 Max", .a), ("Apple M3 Max", .a), ("Apple M4 Max", .a), ("Apple M5 Max", .a),
+            // Ultra keeps its rule; unknown generations keep the name rule.
+            ("Apple M1 Ultra", .a), ("Apple M2 Ultra", .a), ("Apple M3 Ultra", .s),
+            ("Apple M9 Max", .a), ("Apple M9 Pro", .b), ("Apple M9", .c),
+        ]
+        for (chip, tier) in expected {
+            XCTAssertEqual(BandwidthTier.derive(chip: chip), tier, chip)
+        }
+        XCTAssertEqual(BandwidthTier.publishedBandwidthGBps("apple m4 pro"), 273)
+        XCTAssertNil(BandwidthTier.publishedBandwidthGBps("apple m3 ultra"))
+    }
+
+    func testSixtyFourGBM1MaxAndM4ProPassTierAGatesForQwenCoder32B() throws {
+        let catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
+        let row = try XCTUnwrap(catalog.rows["qwen2.5-coder-32b-instruct"])
+        XCTAssertEqual(row.minBandwidthTier, .a)
+        for chip in ["Apple M1 Max", "Apple M2 Max", "Apple M4 Pro"] {
+            let hardware = Self.hardware(chip: chip, memoryGB: 64, bandwidthTier: BandwidthTier.derive(chip: chip))
+            XCTAssertTrue(hardware.bandwidthTier.satisfies(minimum: row.minBandwidthTier), chip)
+            XCTAssertLessThanOrEqual(row.minRAMGB, hardware.memoryGB - AutotuneRecommendEngine.safetyMarginGB, chip)
+        }
+        XCTAssertFalse(BandwidthTier.derive(chip: "Apple M3 Pro").satisfies(minimum: row.minBandwidthTier))
     }
 
     func testRecommendedMaxBatchKeepsBaseAndProSingleSlot() {

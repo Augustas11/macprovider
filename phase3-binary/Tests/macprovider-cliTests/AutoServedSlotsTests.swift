@@ -94,12 +94,21 @@ final class AutoServedSlotsTests: XCTestCase {
 
     // MARK: - Recommendation for this Mac
 
-    func testM1AndM2NonUltraCapAtFive() {
-        for chip in ["Apple M1", "Apple M1 Pro", "Apple M2 Max", "Apple M2"] {
-            XCTAssertEqual(AutoServedSlots.recommendedSlots(chip: chip, memoryGB: 64, memoryFitCap: 12), 5, chip)
+    /// #2548 item 13: no chip-family row cap. An M1/M2 Max gets the same
+    /// memory-bounded rows as any other chip with the same memory fit, so the
+    /// self-check measures 6-8 rows there (the FR-CB2 decode row bound
+    /// already splits forwards at 5 rows on those GPUs).
+    func testM1AndM2MaxGetTheSameMemoryBoundedRowsAsOtherChips() {
+        for fit in [3, 5, 6, 8, 12] {
+            let reference = AutoServedSlots.recommendedSlots(chip: "Apple M3 Max", memoryGB: 64, memoryFitCap: fit)
+            XCTAssertEqual(reference, fit)
+            for chip in ["Apple M1", "Apple M1 Pro", "Apple M1 Max", "Apple M2 Max", "Apple M2", "Apple M1 Ultra"] {
+                XCTAssertEqual(
+                    AutoServedSlots.recommendedSlots(chip: chip, memoryGB: 64, memoryFitCap: fit), reference, "\(chip) fit \(fit)"
+                )
+            }
         }
-        XCTAssertEqual(AutoServedSlots.recommendedSlots(chip: "Apple M1 Ultra", memoryGB: 128, memoryFitCap: 12), 12)
-        XCTAssertEqual(AutoServedSlots.recommendedSlots(chip: "Apple M3 Max", memoryGB: 64, memoryFitCap: 12), 12)
+        XCTAssertEqual(AutoServedSlots.recommendedSlots(chip: "Apple M2 Max", memoryGB: 96, memoryFitCap: 8), 8)
         XCTAssertEqual(AutoServedSlots.recommendedSlots(chip: "Apple M2", memoryGB: 16, memoryFitCap: 3), 3)
     }
 

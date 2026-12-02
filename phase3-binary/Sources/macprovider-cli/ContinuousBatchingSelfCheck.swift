@@ -21,8 +21,9 @@ import Foundation
 ///   order small-row route a width from three rows compares each row with
 ///   its prompt run three times together instead of alone
 ///   (`usesSameOrderReference`);
-/// - throughput: the batch's aggregate tokens/s must beat stock serial decode
-///   by `minimumAggregateGain`.
+/// - throughput: the batch's aggregate decode tokens/s (a cohort decoding
+///   `throughputDecodeTokens` tokens per row, prefill not timed) must beat
+///   stock serial decode tokens/s by `minimumAggregateGain`.
 ///
 /// It runs only while the provider is idle, yields to real requests, and its
 /// result is stored per (model, Metal library, kernel, hardware, macOS build,
@@ -103,10 +104,10 @@ struct ContinuousBatchingSelfCheckTarget: Sendable, Equatable {
     var poolTokens: Int = .max
     /// The pool's block size: each probe row reserves whole blocks.
     var blockSizeTokens: Int = 16
-    /// SPEC-038 FR-CB10 v0.3.21, `glm5_next` only: the throughput gain
-    /// compares decode rates (cohort decode span vs stock serial tokens after
-    /// the first), because its slow prefill dominates the short-prompt
-    /// passes. False keeps the end-to-end measurement every other family has.
+    /// Set for `glm5_next` (ModelRuntime). Since cb-probe-v4 every family's
+    /// throughput gain compares decode rates (#2548 item 1), so this no
+    /// longer selects the measurement; it is kept only because the runtime
+    /// still sets it.
     var decodeOnlyGain: Bool = false
     /// SPEC-038 FR-CB11 (v0.3.22): the signed policy's `max_served_slots` for
     /// this model artifact. Nil: no policy ceiling.
@@ -137,9 +138,16 @@ struct ContinuousBatchingSelfCheckBatchRun: Sendable, Equatable, Codable {
     var cohortDecodeSeconds: [Double] = []
 }
 
-/// The stock serial baseline over the self-check prompts: end-to-end
-/// tokens/s (the gain denominator) and decode-only tokens/s (the denominator
-/// for a `decodeOnlyGain` target, SPEC-038 v0.3.21).
+/// One serial baseline run (`ContinuousBatchingSelfCheck.drainSerialDecode`).
+struct ContinuousBatchingSelfCheckSerialDecode: Sendable, Equatable {
+    let count: Int
+    let firstTokenAt: Date?
+    let endedAt: Date
+}
+
+/// The stock serial baseline over the self-check prompts: decode-only
+/// tokens/s (the gain denominator for every family since cb-probe-v4) and
+/// end-to-end tokens/s (logged only).
 struct ContinuousBatchingSelfCheckSerialRate: Sendable, Equatable, Codable {
     let decodeTPS: Double
     let endToEndTPS: Double
@@ -152,8 +160,8 @@ struct ContinuousBatchingSelfCheckMeasurement: Sendable, Equatable, Codable {
     let conformant: Bool
     /// Rows that differed only at a near-tie.
     var nearTieRows: Int = 0
-    /// Batched aggregate tokens/s (for a `decodeOnlyGain` target, v0.3.21:
-    /// the cohort's decode tokens over the common span all rows decoded in).
+    /// Batched aggregate decode tokens/s: the cohort's decode tokens over the
+    /// common span all rows decoded in (every family since cb-probe-v4).
     let aggregateTPS: Double
     /// Median over repeats of batched aggregate / stock serial tokens/s,
     /// each repeat measured back to back on the same prompts. 0
@@ -259,7 +267,18 @@ enum ContinuousBatchingSelfCheck {
     /// 0.4-0.6%, and the measured 2/3/4-row steps differ by 9-12%; the
     /// calibrator's own 0.15 tie band is unchanged for its other uses.
     static let widthSelectionNoiseBand = 0.03
+    /// The exactness probe's completion floor (`exactnessOutputTokens`).
     static let maxOutputTokens = 48
+    /// #2548 item 1: decode tokens each throughput row is timed over, as
+    /// msb-throughput times its rows (256 decode tokens after an untimed
+    /// first token). A 48-token pass read low: the cohort's span was too short
+    /// to amortise step overhead.
+    static let throughputDecodeTokens = 256
+    /// Completion length of the throughput passes, their lone and same-order
+    /// references and the isolation-only widths: the first token comes from
+    /// prefill, then `throughputDecodeTokens` decode tokens. Stored lone
+    /// outputs of another length are discarded and re-run.
+    static let throughputOutputTokens = max(maxOutputTokens, throughputDecodeTokens + 1)
     static let serialBaselinePrompts = 4
 
     /// SPEC-038 FR-CB10 (v0.3.19): the widest logit gap at which a batched
@@ -274,12 +293,11 @@ enum ContinuousBatchingSelfCheck {
     /// Probe definition stamped into the stored key
     /// (`ModelRuntime.continuousBatchingSelfCheckRuntimeBuild`): a result
     /// measured by an older probe re-runs, and its grant carries the Mac
-    /// through the re-run.
-    static let probeVersion = "cb-probe-v2"
-    /// `glm5_next` targets only (SPEC-038 v0.3.21, `decodeOnlyGain`): their
-    /// gain compares decode rates, so their key carries this version instead.
-    /// Every other family keeps `probeVersion` and its stored results.
-    static let glm5NextProbeVersion = "cb-probe-v3"
+    /// through the re-run. v4 (#2548 item 1): every family measures a
+    /// decode-only gain over `throughputDecodeTokens`; it replaces v2 (every
+    /// family but glm5_next, 48-token end-to-end) and v3 (glm5_next,
+    /// 48-token decode-only).
+    static let probeVersion = "cb-probe-v4"
     /// Decode tokens every exactness-probe row must generate while its whole
     /// cohort decodes (at least one serve window).
     static let minimumCohortDecodeTokens = 16
@@ -296,6 +314,50 @@ enum ContinuousBatchingSelfCheck {
         let span = seconds.filter(\.isFinite).max() ?? 0
         guard total > 0, span > 0 else { return 0 }
         return Double(total) / span
+    }
+
+    /// #2548 M1: the serial baseline's token loop. It runs `tokens` to its
+    /// own end (the iterator's max-token bound) and never stops on a model
+    /// stop token, as the batched throughput rows (which carry no stop set)
+    /// do, so both sides time the same `throughputDecodeTokens` decode
+    /// tokens per prompt. `shouldContinue` runs after each token; false ends
+    /// the loop (a buyer request yields the GPU). Returns the token count and
+    /// the clock at the first token and at the end.
+    static func drainSerialDecode<Tokens: IteratorProtocol>(
+        _ tokens: inout Tokens,
+        clock: () -> Date = { Date() },
+        shouldContinue: () -> Bool
+    ) -> ContinuousBatchingSelfCheckSerialDecode where Tokens.Element == Int {
+        var count = 0
+        var firstTokenAt: Date?
+        while tokens.next() != nil {
+            count += 1
+            if firstTokenAt == nil { firstTokenAt = clock() }
+            if !shouldContinue() { break }
+        }
+        return ContinuousBatchingSelfCheckSerialDecode(count: count, firstTokenAt: firstTokenAt, endedAt: clock())
+    }
+
+    /// #2548: a throughput pass counts only when every row decoded the
+    /// whole `throughputDecodeTokens` window beside the full cohort.
+    static func cohortRanFullThroughputWindow(_ cohortDecodeTokens: [Int]) -> Bool {
+        guard let shortest = cohortDecodeTokens.min() else { return false }
+        return shortest >= throughputDecodeTokens
+    }
+
+    /// #2548: stored lone throughput outputs are reused when they were
+    /// requested at `tokens`, whatever length each row reached. Records
+    /// without the stored length keep the earlier rule (every row exactly
+    /// `tokens` long).
+    static func reusableAloneOutputs(_ outputs: [[Int]], storedTokens: Int?, tokens: Int) -> [[Int]] {
+        if let storedTokens { return storedTokens == tokens ? outputs : [] }
+        return outputs.allSatisfy { $0.count == tokens } ? outputs : []
+    }
+
+    /// #2548: each row cut to the first `tokens` tokens, the span the
+    /// throughput passes are checked for exactness over.
+    static func exactnessPrefix(_ rows: [[Int]], tokens: Int) -> [[Int]] {
+        rows.map { Array($0.prefix(max(0, tokens))) }
     }
 
     static func requiredCohortDecodeTokens(decodeWindow: Int) -> Int {
@@ -650,6 +712,52 @@ enum ContinuousBatchingSelfCheck {
         return min(configured, exactnessProbeBound(target: target, maxCount: configured))
     }
 
+    /// #2548 item 12: a width's first crash is retried once after this
+    /// backoff; only a repeat crash at exactly that width bans it on the key.
+    static let crashRetryBackoffSeconds = remeasureBaseSeconds
+
+    /// What a crashed step at `slots` records. A crash at exactly the width
+    /// whose first crash is pending a retry (`firstCrashSlots`) is the
+    /// repeat: it bans `slots` and every wider count on this key. Any other
+    /// crash, a lower width included, is a first crash at `slots`: it bounds
+    /// the ladder below `slots` until the retry is due (`crashLadderBound`)
+    /// and keeps any ban already stored.
+    static func crashRecord(
+        at slots: Int,
+        crashedSlots: Int?,
+        firstCrashSlots: Int?
+    ) -> (crashedSlots: Int?, firstCrashSlots: Int?, retryAfterSeconds: Double?) {
+        if let first = firstCrashSlots, slots == first {
+            return (min(crashedSlots ?? slots, slots), nil, nil)
+        }
+        return (crashedSlots, slots, crashRetryBackoffSeconds)
+    }
+
+    /// The crash bound the ladder applies (`ladderUpperBound`'s
+    /// `crashedSlots`): a banned width, and a first-crashed width until its
+    /// retry is due. A first crash with no readable retry time is due.
+    static func crashLadderBound(
+        crashedSlots: Int?,
+        firstCrashSlots: Int?,
+        retryAfter: Date?,
+        now: Date
+    ) -> Int? {
+        guard let first = firstCrashSlots, let retryAfter, now < retryAfter else { return crashedSlots }
+        return min(crashedSlots ?? first, first)
+    }
+
+    /// A finished ladder that ran the first-crashed width (or wider) without
+    /// a crash clears its pending retry, conformant or not: the retry was
+    /// spent there. A ladder that broke below that width (a divergence)
+    /// never retried it, so the retry stays pending.
+    static func firstCrashCleared(
+        firstCrashSlots: Int?,
+        measurements: [ContinuousBatchingSelfCheckMeasurement]
+    ) -> Bool {
+        guard let first = firstCrashSlots else { return false }
+        return measurements.contains { $0.slots >= first }
+    }
+
     enum BackpressureOutcome: Equatable {
         /// Nothing verified yet: an ordinary deferral.
         case deferStep
@@ -700,7 +808,9 @@ enum ContinuousBatchingSelfCheck {
 
     /// `measurements` ascend by slots and stop after the first inexact one.
     /// `crashedAt` is a slot count whose step never finished (the process
-    /// died, e.g. a Metal OOM); it is never measured again on this key.
+    /// died, e.g. a Metal OOM); it is retried once after
+    /// `crashRetryBackoffSeconds` and banned on this key on a repeat
+    /// (`crashRecord`).
     /// `probeShapeUnmetAt` is a width whose exactness probe could not run its
     /// full shape (its rows never all decoded together for the required
     /// tokens); it and every wider count stay unverified.
@@ -1204,9 +1314,15 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
         var noGainStreak: Int = 0
         /// Kept prior grant: re-measure after this time (RFC 3339).
         var remeasureAfter: String?
-        /// Lowest width that crashed the process on this key; it and every
-        /// wider count are never measured again on this key.
+        /// Lowest width that crashed the process twice on this key; it and
+        /// every wider count are never measured again on this key.
         var crashedSlots: Int?
+        /// #2548 item 12: a width that crashed once. The ladder stays below it
+        /// until `crashRetryAfter` (RFC 3339), then tries it once more; a
+        /// repeat crash at exactly it sets `crashedSlots`. Records written
+        /// before the field decode it as nil, so a stored ban stays a ban.
+        var firstCrashSlots: Int?
+        var crashRetryAfter: String?
         /// A re-measurement of a kept grant is under way (resumable).
         var remeasureInProgress: Bool?
         /// The ladder bound the decision was measured under
@@ -1230,6 +1346,22 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
         var sameOrderPromptSHA256s: [String]?
         var probeSameOrderOutputs: [[Int]]?
         var probeSameOrderPromptSHA256s: [String]?
+        /// #2548: the completion length `aloneOutputs` were requested at. A
+        /// lone row may end early, so its token count is not that length;
+        /// the stored outputs are discarded only when this differs. Nil in
+        /// records written before the field.
+        var aloneOutputTokens: Int?
+
+        /// The crash bound the ladder applies at `now`
+        /// (`ContinuousBatchingSelfCheck.crashLadderBound`).
+        func crashLadderBound(now: Date = Date()) -> Int? {
+            ContinuousBatchingSelfCheck.crashLadderBound(
+                crashedSlots: crashedSlots,
+                firstCrashSlots: firstCrashSlots,
+                retryAfter: crashRetryAfter.flatMap { ISO8601DateFormatter().date(from: $0) },
+                now: now
+            )
+        }
 
         mutating func prepareWidth(slots: Int, prompts: [[Int]], probePrompts: [[Int]]) {
             let promptDigests = prompts.prefix(slots).map(ContinuousBatchingSelfCheck.promptSHA256)
@@ -1254,6 +1386,8 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
             case noGainStreak = "no_gain_streak"
             case remeasureAfter = "remeasure_after"
             case crashedSlots = "crashed_slots"
+            case firstCrashSlots = "first_crash_slots"
+            case crashRetryAfter = "crash_retry_after"
             case remeasureInProgress = "remeasure_in_progress"
             case ladderBound = "ladder_bound"
             case probeAloneOutputs = "probe_alone_outputs"
@@ -1264,6 +1398,7 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
             case sameOrderPromptSHA256s = "same_order_prompt_sha256s"
             case probeSameOrderOutputs = "probe_same_order_outputs"
             case probeSameOrderPromptSHA256s = "probe_same_order_prompt_sha256s"
+            case aloneOutputTokens = "alone_output_tokens"
         }
     }
 
@@ -1297,6 +1432,48 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
         read().filter {
             $0.key != key && $0.key.modelSHA256 == key.modelSHA256 && $0.key.hardwareClass == key.hardwareClass
         }.compactMap { $0.decision?.slots }.filter { $0 > 1 }.max()
+    }
+
+    /// #2548 M2: the lowest width banned for this model on this hardware
+    /// under any other key (an older probe version, Metal library, kernel or
+    /// macOS build). A probe-version move must not forget a crash ban.
+    func priorCrashedSlots(for key: ContinuousBatchingSelfCheckKey) -> Int? {
+        read().filter {
+            $0.key != key && $0.key.modelSHA256 == key.modelSHA256 && $0.key.hardwareClass == key.hardwareClass
+        }.compactMap(\.crashedSlots).min()
+    }
+
+    /// The lowest first crash still pending a retry for this model on this
+    /// hardware under any other key, with its stored retry time.
+    func priorFirstCrash(for key: ContinuousBatchingSelfCheckKey) -> (slots: Int, retryAfter: String?)? {
+        read().filter {
+            $0.key != key && $0.key.modelSHA256 == key.modelSHA256 && $0.key.hardwareClass == key.hardwareClass
+        }.compactMap { record in record.firstCrashSlots.map { ($0, record.crashRetryAfter) } }
+            .min { $0.0 < $1.0 }
+            .map { (slots: $0.0, retryAfter: $0.1) }
+    }
+
+    /// The stored record for `key`, else a fresh one. A fresh record carries
+    /// the lowest of `priorCrashedSlots` and `priorFirstCrash` as a first
+    /// crash: the ladder stays below that width until the retry is due (a
+    /// carried first crash keeps its retry time, else a fresh backoff), and
+    /// a repeat crash there bans it.
+    func recordOrSeeded(for key: ContinuousBatchingSelfCheckKey, now: Date = Date()) -> Record {
+        if let stored = record(for: key) { return stored }
+        var fresh = Record(
+            key: key, decision: nil, serialTPS: 0, measurements: [], aloneOutputs: [], inProgressSlots: nil, decidedAt: nil
+        )
+        let freshRetry = ISO8601DateFormatter().string(
+            from: now.addingTimeInterval(ContinuousBatchingSelfCheck.crashRetryBackoffSeconds))
+        let banned = priorCrashedSlots(for: key)
+        if let pending = priorFirstCrash(for: key), banned.map({ pending.slots < $0 }) ?? true {
+            fresh.firstCrashSlots = pending.slots
+            fresh.crashRetryAfter = pending.retryAfter ?? freshRetry
+        } else if let banned {
+            fresh.firstCrashSlots = banned
+            fresh.crashRetryAfter = freshRetry
+        }
+        return fresh
     }
 
     func decision(for key: ContinuousBatchingSelfCheckKey) -> ContinuousBatchingSelfCheckDecision? {
@@ -1513,7 +1690,8 @@ actor ContinuousBatchingSelfCheckDriver {
             let record = store.record(for: target.key)
             if let record, let crashed = record.inProgressSlots {
                 // The previous process died inside this step (including a
-                // re-measurement of a kept grant): never retry that width.
+                // re-measurement of a kept grant): a first crash retries that
+                // width once after a backoff, a repeat bans it.
                 log("event=cb_self_check action=crash_recovered slots=\(crashed)")
                 await inTurn { await finish(record, crashedAt: crashed, target: target) }
                 continue
@@ -1533,7 +1711,7 @@ actor ContinuousBatchingSelfCheckDriver {
                     }
                 }
                 let bound = ContinuousBatchingSelfCheck.ladderUpperBound(
-                    target: target, ownerPinned: ownerPinnedSlots, crashedSlots: record.crashedSlots
+                    target: target, ownerPinned: ownerPinnedSlots, crashedSlots: record.crashLadderBound()
                 )
                 let due = record.remeasureAfter.flatMap(Self.parseDate).map { Date() >= $0 } ?? false
                 if due || ContinuousBatchingSelfCheck.ladderBoundGrew(record: record, currentBound: bound),
@@ -1739,7 +1917,8 @@ actor ContinuousBatchingSelfCheckDriver {
     ) async {
         guard !Task.isCancelled else { return }
         let runtime = runtime
-        let crashedSlots = (previous ?? store.record(for: target.key))?.crashedSlots
+        let seeded = previous ?? store.recordOrSeeded(for: target.key)
+        let crashedSlots = seeded.crashLadderBound()
         let configuredSlots = ContinuousBatchingSelfCheck.ladderUpperBound(
             maxRows: target.maxRows,
             ownerPinned: ownerPinnedSlots,
@@ -1783,9 +1962,7 @@ actor ContinuousBatchingSelfCheckDriver {
                 record.remeasureInProgress = true
             }
         } else {
-            record = store.record(for: target.key) ?? .init(
-                key: target.key, decision: nil, serialTPS: 0, measurements: [], aloneOutputs: [], inProgressSlots: nil, decidedAt: nil
-            )
+            record = seeded
         }
         guard maxSlots >= 2 else {
             // Fail closed: a Mac that cannot hold two exactness-probe rows
@@ -1809,7 +1986,7 @@ actor ContinuousBatchingSelfCheckDriver {
         let stepStartedAt = Date()
         do {
             try Task.checkCancellation()
-            let tokens = ContinuousBatchingSelfCheck.maxOutputTokens
+            let tokens = ContinuousBatchingSelfCheck.throughputOutputTokens
             // Scheduler request ids are idempotency keys; never reuse one.
             let attempt = UUID().uuidString.prefix(8).lowercased()
             let prompts = try await yieldingToRequests {
@@ -1919,7 +2096,10 @@ actor ContinuousBatchingSelfCheckDriver {
                     log("event=cb_self_check action=probe_shape_unmet slots=\(slots) cohort_decode_tokens=\(cohortTokens) required=\(requiredCohortTokens)")
                     throw StepError.probeShapeUnmet(slots: slots)
                 }
-                if record.aloneOutputs.contains(where: { $0.count != tokens }) { record.aloneOutputs = [] }
+                record.aloneOutputs = ContinuousBatchingSelfCheck.reusableAloneOutputs(
+                    record.aloneOutputs, storedTokens: record.aloneOutputTokens, tokens: tokens
+                )
+                record.aloneOutputTokens = tokens
                 while conformant, record.aloneOutputs.count < slots {
                     let index = record.aloneOutputs.count
                     let row = try await yieldingToRequests {
@@ -1946,17 +2126,17 @@ actor ContinuousBatchingSelfCheckDriver {
                     route: target.smallMRoute, slots: slots, lone: record.aloneOutputs, sameOrder: batchSameOrder
                 )
                 // Rungs: repeats of stock serial then batched, back to back on
-                // the same prompts; the gain is the median ratio. For a
-                // `decodeOnlyGain` target (glm5_next, v0.3.21) both are decode
-                // rates: serial tokens after each first token over their time,
-                // batched cohort decode tokens over the span all rows decoded
-                // together (the batch runs as a cohort, so no row decodes while
-                // another prefills). On stock order from three rows every
-                // batch also runs as a cohort, so each row keeps one forward
-                // and one kernel order (`cohortRowsRanInOneOrder`); its gain
-                // stays end-to-end but no longer credits prefill overlapping
-                // another row's decode. Other widths: one batch for isolation
-                // only. A width whose probe already diverged runs neither.
+                // the same prompts; the gain is the median ratio. Both are
+                // decode rates for every family (cb-probe-v4, #2548 item 1, as
+                // msb-throughput): serial tokens after each first token over
+                // their time, batched cohort decode tokens over the span all
+                // rows decoded together (the batch runs as a cohort, so no row
+                // decodes while another prefills and prefill is not charged to
+                // the batch). On stock order from three rows each row must
+                // also keep one forward and one kernel order
+                // (`cohortRowsRanInOneOrder`). Other widths: one batch for
+                // isolation only. A width whose probe already diverged runs
+                // neither.
                 let isRung = rungs.contains(slots)
                 let batchPrompts = Array(prompts.prefix(slots))
                 let serialPrompts = Array(batchPrompts.prefix(ContinuousBatchingSelfCheck.serialBaselinePrompts))
@@ -1976,15 +2156,21 @@ actor ContinuousBatchingSelfCheckDriver {
                                 try await runtime.continuousBatchingSelfCheckSerialTPS(prompts: serialPrompts, maxTokens: tokens)
                             }
                         }
-                        let decodeOnly = target.decodeOnlyGain
                         do {
                             batch = try await yieldingToRequests {
                                 try await runtime.runContinuousBatchingSelfCheckBatch(
                                     prompts: batchPrompts, maxOutputTokens: tokens, idPrefix: "cb-self-check-\(attempt)-k\(slots)-p\(pass)",
-                                    cohort: decodeOnly || sameOrder
+                                    cohort: true
                                 )
                             }
                         } catch where sameOrder && (error as? ContinuousBatchSchedulerError) == .queueWaitTimedOut {
+                            throw StepError.probeShapeUnmet(slots: slots)
+                        }
+                        if !ContinuousBatchingSelfCheck.cohortRanFullThroughputWindow(batch.cohortDecodeTokens) {
+                            // #2548: every row must decode the whole timed
+                            // window beside the full cohort; a short window
+                            // is not stored and gives no result either way.
+                            log("event=cb_self_check action=probe_shape_unmet slots=\(slots) reason=pass_short_window pass=\(pass) cohort_decode_tokens=\(batch.cohortDecodeTokens.map(String.init).joined(separator: ",")) required=\(ContinuousBatchingSelfCheck.throughputDecodeTokens)")
                             throw StepError.probeShapeUnmet(slots: slots)
                         }
                         if !sameOrder || ContinuousBatchingSelfCheck.cohortRowsRanInOneOrder(
@@ -2007,29 +2193,33 @@ actor ContinuousBatchingSelfCheckDriver {
                         log("event=cb_self_check action=probe_shape_unmet slots=\(slots) reason=pass_mixed_order pass=\(pass) cohort_decode_tokens=\(batch.cohortDecodeTokens.map(String.init).joined(separator: ","))")
                         throw StepError.probeShapeUnmet(slots: slots)
                     }
-                    let decodeOnly = target.decodeOnlyGain
-                    let serial = decodeOnly ? serialRate.decodeTPS : serialRate.endToEndTPS
+                    let serial = serialRate.decodeTPS
                     passes.append(batch.outputs)
                     let generated = batch.outputs.reduce(0) { $0 + $1.count }
                     let endToEnd = batch.seconds > 0 ? Double(generated) / batch.seconds : 0
-                    let aggregate = decodeOnly
-                        ? ContinuousBatchingSelfCheck.cohortDecodeTPS(
-                            tokens: batch.cohortDecodeTokens, seconds: batch.cohortDecodeSeconds
-                        )
-                        : endToEnd
+                    let aggregate = ContinuousBatchingSelfCheck.cohortDecodeTPS(
+                        tokens: batch.cohortDecodeTokens, seconds: batch.cohortDecodeSeconds
+                    )
                     aggregates.append(aggregate)
-                    if serial > 0, !decodeOnly || aggregate > 0 {
+                    if serial > 0, aggregate > 0 {
                         serials.append(serial)
                         ratios.append(aggregate / serial)
                     }
-                    if decodeOnly {
+                    if isRung {
                         log("event=cb_self_check action=pass slots=\(slots) pass=\(pass) serial_decode_tps=\(String(format: "%.1f", serial)) serial_e2e_tps=\(String(format: "%.1f", serialRate.endToEndTPS)) batch_decode_tps=\(String(format: "%.1f", aggregate)) batch_e2e_tps=\(String(format: "%.1f", endToEnd)) batch_wall_s=\(String(format: "%.3f", batch.seconds)) cohort_decode_s=\(String(format: "%.3f", batch.cohortDecodeSeconds.max() ?? 0)) cohort_decode_tokens=\(batch.cohortDecodeTokens.reduce(0, +))")
                     }
                 }
                 if !passes.isEmpty {
+                    // #2548: the throughput rows run 257 tokens for timing;
+                    // exactness compares the probe's length, as the
+                    // 48-token passes that granted existing widths did.
                     let passCheck = try await checkRows(
-                        passes: passes, alone: batchReferences, prompts: prompts, label: "batch",
-                        exactAlternates: sameOrder ? Array(record.aloneOutputs.prefix(slots)) : []
+                        passes: passes.map { ContinuousBatchingSelfCheck.exactnessPrefix($0, tokens: probeTokens) },
+                        alone: ContinuousBatchingSelfCheck.exactnessPrefix(batchReferences, tokens: probeTokens),
+                        prompts: prompts, label: "batch",
+                        exactAlternates: sameOrder
+                            ? ContinuousBatchingSelfCheck.exactnessPrefix(Array(record.aloneOutputs.prefix(slots)), tokens: probeTokens)
+                            : []
                     )
                     conformant = passCheck.conformant
                     nearTieRows += passCheck.nearTieRows
@@ -2313,12 +2503,28 @@ actor ContinuousBatchingSelfCheckDriver {
         var final = record
         final.decision = reconciled.decision
         final.noGainStreak = reconciled.streak
-        let remeasureAfterSeconds = [reconciled.remeasureAfterSeconds, incompleteRemeasureSeconds].compactMap { $0 }.min()
+        var crashRetrySeconds: Double?
+        if let crashedAt {
+            let crash = ContinuousBatchingSelfCheck.crashRecord(
+                at: crashedAt, crashedSlots: record.crashedSlots, firstCrashSlots: record.firstCrashSlots
+            )
+            final.crashedSlots = crash.crashedSlots
+            final.firstCrashSlots = crash.firstCrashSlots
+            final.crashRetryAfter = crash.retryAfterSeconds.map {
+                ISO8601DateFormatter().string(from: Date().addingTimeInterval($0))
+            }
+            crashRetrySeconds = crash.retryAfterSeconds
+            log("event=cb_self_check action=crash_recorded slots=\(crashedAt) banned_slots=\(crash.crashedSlots.map(String.init) ?? "none") retry_after_s=\(crash.retryAfterSeconds.map { String(Int($0)) } ?? "none")")
+        } else if ContinuousBatchingSelfCheck.firstCrashCleared(
+            firstCrashSlots: record.firstCrashSlots, measurements: record.measurements
+        ) {
+            final.firstCrashSlots = nil
+            final.crashRetryAfter = nil
+        }
+        let remeasureAfterSeconds = [reconciled.remeasureAfterSeconds, incompleteRemeasureSeconds, crashRetrySeconds]
+            .compactMap { $0 }.min()
         final.remeasureAfter = remeasureAfterSeconds.map {
             ISO8601DateFormatter().string(from: Date().addingTimeInterval($0))
-        }
-        if let crashedAt {
-            final.crashedSlots = min(record.crashedSlots ?? crashedAt, crashedAt)
         }
         final.inProgressSlots = nil
         final.widthProgress = nil

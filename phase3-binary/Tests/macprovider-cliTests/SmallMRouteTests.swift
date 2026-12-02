@@ -723,6 +723,18 @@ extension SmallMRouteTests {
         XCTAssertNil(SmallMRoute.stockOrderFallbackReason(
             decision: .init(slots: 1, reason: "no_net_gain", verifiedSlots: 4), anyWidthDiverged: false, crashed: false
         ))
+        // #2548: a first crash pending its retry counts as a crash, as a ban does.
+        var record = ContinuousBatchingSelfCheckStore.Record(
+            key: Self.stockKey(), decision: nil, serialTPS: 0, measurements: [], aloneOutputs: [],
+            inProgressSlots: nil, decidedAt: nil
+        )
+        XCTAssertFalse(SmallMRoute.selfCheckCrashed(record))
+        XCTAssertFalse(SmallMRoute.selfCheckCrashed(nil))
+        record.firstCrashSlots = 4
+        XCTAssertTrue(SmallMRoute.selfCheckCrashed(record))
+        record.firstCrashSlots = nil
+        record.crashedSlots = 4
+        XCTAssertTrue(SmallMRoute.selfCheckCrashed(record))
     }
 
     func testAttachFailureOnStockOrderSendsTheNextStartToRowInvariant() {

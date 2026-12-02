@@ -84,15 +84,17 @@ final class AutotuneModelUpgradeTests: XCTestCase {
         XCTAssertTrue(plan.contains(qwen.modelID))
     }
 
-    func testPolicyDemotedIncumbentSwitchesEvenThoughItOutscores() throws {
-        let request = try makeSmallDenseRequest(benchmarkTPS: Self.defaultTPS)
+    // #2548 item 10: no RAM-class demotion. A 16 GB Mac serving the 3B row
+    // keeps it when it earns more than the 8B rows at the same price.
+    func testHigherScoring3BIncumbentIsKeptOnSixteenGB() throws {
+        var request = try makeSmallDenseRequest(benchmarkTPS: Self.defaultTPS)
+        request.rateCard.rows[Self.threeBKey] = request.rateCard.rows[Self.qwen8BKey]
         let result = AutotuneRecommendEngine().recommend(request)
-        let incumbent = try XCTUnwrap(result.allCandidates.first { $0.catalogKey == Self.threeBKey })
-        XCTAssertGreaterThan(incumbent.orderingScore, try XCTUnwrap(result.selectedCandidate).orderingScore)
+        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.threeBKey)
 
         XCTAssertEqual(
             AutotuneModelUpgrade.decide(result: result, incumbentKey: Self.threeBKey, benchmarks: request.benchmarks, catalog: request.candidateCatalog, acceleration: .init()),
-            .switchModel(from: Self.threeBKey, to: Self.llama8BKey, reason: "incumbent_policy_demoted")
+            .keep(reason: "incumbent_selected")
         )
     }
 
@@ -762,6 +764,16 @@ final class AutotuneModelUpgradeTests: XCTestCase {
 
     // MARK: helpers
 
+    private static func cheapThreeBRow(_ parity: RateCardProjection.Row) -> RateCardProjection.Row {
+        RateCardProjection.Row(
+            promptRatePerMtok: 500,
+            promptCacheHitRatePerMtok: 125,
+            completionRatePerMtok: 1_000,
+            providerShareBPS: parity.providerShareBPS,
+            globalMultiplierPPM: parity.globalMultiplierPPM
+        )
+    }
+
     private func makeSmallDenseRequest(
         benchmarkTPS: [String: Double],
         keep: Set<String> = [AutotuneModelUpgradeTests.threeBKey, AutotuneModelUpgradeTests.llama8BKey, AutotuneModelUpgradeTests.qwen8BKey],
@@ -785,6 +797,13 @@ final class AutotuneModelUpgradeTests: XCTestCase {
         )
         for key in keep.union(["default"]) {
             rateCard.rows[key] = parity
+        }
+        // The 3B row is priced far below the 8B rows so it ranks last by
+        // score (38.5 x 1,250 < 2.0 x 33,750, the slowest 8B fixture), the
+        // order these upgrade fixtures were written for. The score alone
+        // ranks rows (#2548 item 10).
+        if keep.contains(Self.threeBKey) {
+            rateCard.rows[Self.threeBKey] = Self.cheapThreeBRow(parity)
         }
         let catalogSHA = AutotuneStaticInputs.candidateCatalogSHA256(bytes: Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
         let generatedAt = ISO8601DateFormatter.autotuneInternet.date(from: "2026-11-05T00:00:00Z")!
@@ -1460,13 +1479,13 @@ extension AutotuneModelUpgradeTests {
         let request = try makeSmallDenseRequest(benchmarkTPS: Self.defaultTPS)
         let result = AutotuneRecommendEngine().recommend(request)
         XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.llama8BKey)
-        // The better challenger lacks the incumbent's signed CB admission.
+        // The better challenger lacks the incumbent's native-MTP admission.
         let decision = AutotuneModelUpgrade.decide(
             result: result,
             incumbentKey: Self.qwen8BKey,
             benchmarks: request.benchmarks,
             catalog: request.candidateCatalog,
-            acceleration: AutotuneModelUpgrade.AccelerationAdmissions(continuousBatching: [Self.qwen8BKey])
+            acceleration: AutotuneModelUpgrade.AccelerationAdmissions(nativeMTP: [Self.qwen8BKey])
         )
         XCTAssertEqual(decision, .keep(reason: "challenger_lacks_incumbent_acceleration"))
         let target = AutotuneModelUpgrade.configTarget(
@@ -1506,7 +1525,14 @@ extension AutotuneModelUpgradeTests {
         }
         let keep = AutotuneModelUpgrade.Decision.keep(reason: "challenger_lacks_incumbent_acceleration")
         XCTAssertEqual(decide(.init(nativeMTP: [Self.qwen8BKey])), keep)
-        XCTAssertEqual(decide(.init(continuousBatching: [Self.qwen8BKey], nativeMTP: [Self.qwen8BKey, Self.llama8BKey])), keep)
+        XCTAssertEqual(
+            decide(.init(
+                continuousBatching: [Self.qwen8BKey],
+                nativeMTP: [Self.qwen8BKey, Self.llama8BKey],
+                continuousBatchingNotDefaultOn: [Self.llama8BKey]
+            )),
+            keep
+        )
         let switched = AutotuneModelUpgrade.Decision.switchModel(
             from: Self.qwen8BKey, to: Self.llama8BKey, reason: "strictly_higher_expected_earnings"
         )
@@ -1813,6 +1839,79 @@ extension AutotuneModelUpgradeTests {
         XCTAssertTrue(ran)
     }
 
+    // #2548 item 3: CB is default-on for every engine-admitted model
+    // (SPEC-038 v0.3.15), so an incumbent's signed CB entry is not CB the
+    // challenger lacks. The native-MTP half and non-default-on challengers
+    // stay guarded.
+    func testSignedCBIncumbentDoesNotBlockADefaultOnChallenger() throws {
+        let request = try makeSmallDenseRequest(benchmarkTPS: Self.defaultTPS)
+        let result = AutotuneRecommendEngine().recommend(request)
+        XCTAssertEqual(result.selectedCandidate?.catalogKey, Self.llama8BKey)
+        func decide(_ acceleration: AutotuneModelUpgrade.AccelerationAdmissions) -> AutotuneModelUpgrade.Decision {
+            AutotuneModelUpgrade.decide(
+                result: result, incumbentKey: Self.qwen8BKey, benchmarks: request.benchmarks,
+                catalog: request.candidateCatalog, acceleration: acceleration
+            )
+        }
+        let keep = AutotuneModelUpgrade.Decision.keep(reason: "challenger_lacks_incumbent_acceleration")
+        let switched = AutotuneModelUpgrade.Decision.switchModel(
+            from: Self.qwen8BKey, to: Self.llama8BKey, reason: "strictly_higher_expected_earnings"
+        )
+        // Incumbent holds a signed CB entry; the challenger is default-on.
+        XCTAssertEqual(decide(.init(continuousBatching: [Self.qwen8BKey])), switched)
+        // Native-MTP incumbent against a non-MTP challenger stays guarded.
+        XCTAssertEqual(decide(.init(continuousBatching: [Self.qwen8BKey], nativeMTP: [Self.qwen8BKey])), keep)
+        // A challenger that is not engine-admitted keeps the CB half.
+        XCTAssertEqual(
+            decide(.init(continuousBatching: [Self.qwen8BKey], continuousBatchingNotDefaultOn: [Self.llama8BKey])),
+            keep
+        )
+        XCTAssertEqual(
+            decide(.init(
+                continuousBatching: [Self.qwen8BKey, Self.llama8BKey],
+                continuousBatchingNotDefaultOn: [Self.llama8BKey]
+            )),
+            switched
+        )
+
+        // A signed revocation for the row's artifact turns its default off;
+        // the family does not (DeepSeek V4 is default-on, SPEC-038 v0.3.75).
+        let row = try XCTUnwrap(request.candidateCatalog.rows[Self.llama8BKey])
+        func policy(_ revocations: [ContinuousBatchingRevocation]) -> ContinuousBatchingPolicyLoadResult {
+            var selection = ContinuousBatchingPolicySelection.emptyOff
+            selection.revocations = revocations
+            return ContinuousBatchingPolicyLoadResult(selection: selection, status: .liveVerified, policySHA256: nil, signerKeyID: nil)
+        }
+        // A DeepSeek V4 challenger against a signed-CB incumbent may switch.
+        var deepseekCatalog = request.candidateCatalog
+        deepseekCatalog.rows[Self.llama8BKey]?.modelID = "TensorFold/DeepSeek-V4-Flash-0731-MXFP4-MLX"
+        let deepseekNotDefaultOn = AutotuneModelUpgrade.continuousBatchingNotDefaultOnKeys(policy([]), catalog: deepseekCatalog)
+        XCTAssertEqual(deepseekNotDefaultOn, [])
+        XCTAssertEqual(
+            decide(.init(continuousBatching: [Self.qwen8BKey], continuousBatchingNotDefaultOn: deepseekNotDefaultOn)),
+            switched
+        )
+        XCTAssertEqual(
+            AutotuneModelUpgrade.continuousBatchingNotDefaultOnKeys(policy([]), catalog: request.candidateCatalog),
+            []
+        )
+        let revocation = ContinuousBatchingRevocation(
+            modelKey: Self.llama8BKey,
+            modelSHA256: row.modelSHA256 ?? "",
+            metallibSHA256: String(repeating: "a", count: 64),
+            kernelIdentifier: "kernel"
+        )
+        let revokedNotDefaultOn = AutotuneModelUpgrade.continuousBatchingNotDefaultOnKeys(
+            policy([revocation]), catalog: request.candidateCatalog
+        )
+        XCTAssertEqual(revokedNotDefaultOn, [Self.llama8BKey])
+        // A revoked challenger against a signed-CB incumbent stays guarded.
+        XCTAssertEqual(
+            decide(.init(continuousBatching: [Self.qwen8BKey], continuousBatchingNotDefaultOn: revokedNotDefaultOn)),
+            keep
+        )
+    }
+
     func testUnverifiedAccelerationAdmissionKeepsTheIncumbent() async throws {
         let request = try makeSmallDenseRequest(benchmarkTPS: Self.defaultTPS)
         let result = AutotuneRecommendEngine().recommend(request)
@@ -1823,7 +1922,12 @@ extension AutotuneModelUpgradeTests {
             )
         }
         let unverifiedKeep = AutotuneModelUpgrade.Decision.keep(reason: "acceleration_admission_unverified")
-        XCTAssertEqual(decide(.init(unverified: ["continuous_batching"])), unverifiedKeep)
+        let switched = AutotuneModelUpgrade.Decision.switchModel(
+            from: Self.qwen8BKey, to: Self.llama8BKey, reason: "strictly_higher_expected_earnings"
+        )
+        // An unverified CB policy blocks no switch (it revokes nothing); an
+        // unverified native-MTP set blocks every switch.
+        XCTAssertEqual(decide(.init(unverified: ["continuous_batching"])), switched)
         XCTAssertEqual(decide(.init(unverified: ["native_mtp"])), unverifiedKeep)
         XCTAssertEqual(
             decide(.init()),
@@ -1845,9 +1949,11 @@ extension AutotuneModelUpgradeTests {
                 nativeMTPRoot: emptyRoot
             )
         }
-        // Feed unreachable and no local copy; CB policy not live-verified.
+        // Feed unreachable and no local copy; CB policy not live-verified:
+        // the empty selection revokes nothing, so no row is CB-off.
         let neither = await load(.absentFallback)
         XCTAssertEqual(neither.unverified, ["continuous_batching", "native_mtp"])
+        XCTAssertTrue(neither.continuousBatchingNotDefaultOn.isEmpty)
         XCTAssertEqual(decide(neither), unverifiedKeep)
         let noMTP = await load(.liveVerified)
         XCTAssertEqual(noMTP.unverified, ["native_mtp"])
@@ -2027,6 +2133,34 @@ extension AutotuneModelUpgradeTests {
         ] {
             if case .kept = gate(feed, acceleration: other, now: later) { XCTFail("an admission change is a new input: \(other)") }
         }
+        // #2548: the CB gains the score multiplies by are inputs too.
+        let noGains = AutotuneModelUpgrade.upgradeInputDigests(
+            catalog: Data(feed.utf8), rateCard: Data(), demandRank: Data(), acceleration: admissions
+        )
+        XCTAssertEqual(noGains, digests)
+        XCTAssertTrue(noGains.contains { $0.hasPrefix("cb_gains=") })
+        let gained = AutotuneModelUpgrade.upgradeInputDigests(
+            catalog: Data(feed.utf8), rateCard: Data(), demandRank: Data(), acceleration: admissions,
+            continuousBatchingGains: ["a": 1.5, "b": 2.0]
+        )
+        XCTAssertNotEqual(gained, digests)
+        XCTAssertEqual(gained, AutotuneModelUpgrade.upgradeInputDigests(
+            catalog: Data(feed.utf8), rateCard: Data(), demandRank: Data(), acceleration: admissions,
+            continuousBatchingGains: ["b": 2.0, "a": 1.5]
+        ))
+        XCTAssertNotEqual(gained, AutotuneModelUpgrade.upgradeInputDigests(
+            catalog: Data(feed.utf8), rateCard: Data(), demandRank: Data(), acceleration: admissions,
+            continuousBatchingGains: ["a": 1.5, "b": 2.5]
+        ))
+        // Gains are digested in 0.05 steps: noise within a step keeps the key.
+        XCTAssertEqual(gained, AutotuneModelUpgrade.upgradeInputDigests(
+            catalog: Data(feed.utf8), rateCard: Data(), demandRank: Data(), acceleration: admissions,
+            continuousBatchingGains: ["a": 1.51, "b": 1.99]
+        ))
+        XCTAssertNotEqual(gained, AutotuneModelUpgrade.upgradeInputDigests(
+            catalog: Data(feed.utf8), rateCard: Data(), demandRank: Data(), acceleration: admissions,
+            continuousBatchingGains: ["a": 1.55, "b": 2.0]
+        ))
 
         // A record written before keeps existed still decodes.
         let legacy = #"{"binary_version":"1.2.3","attempts":[]}"#

@@ -1291,7 +1291,8 @@ struct AutotuneCommand: AsyncParsableCommand {
             warnings: warnings,
             generatedAt: now,
             donorMode: donorMode,
-            buyerTTFTCeilingMS: buyerTTFTCeilingMS
+            buyerTTFTCeilingMS: buyerTTFTCeilingMS,
+            continuousBatchingGains: AutotuneContinuousBatchingGain.load(configPath: resolvedConfig?.configPath, hardware: hardware, catalog: catalog.value)
         )
         let outcomes: BenchmarkOutcomes
         do {
@@ -1753,7 +1754,8 @@ struct AutotuneCommand: AsyncParsableCommand {
                             catalog: catalog.selectedBytes,
                             rateCard: rateCard.selectedBytes,
                             demandRank: demand.selectedBytes,
-                            acceleration: upgradeAccelerationUsed
+                            acceleration: upgradeAccelerationUsed,
+                            continuousBatchingGains: request.continuousBatchingGains
                         ),
                         binaryVersion: CoordinatorClient.binaryVersion
                     )
@@ -1913,7 +1915,8 @@ struct AutotuneCommand: AsyncParsableCommand {
                 warnings: warnings,
                 generatedAt: Date(),
                 donorMode: donorMode,
-                buyerTTFTCeilingMS: buyerTTFTCeilingMS
+                buyerTTFTCeilingMS: buyerTTFTCeilingMS,
+                continuousBatchingGains: AutotuneContinuousBatchingGain.load(configPath: resolvedConfig?.configPath, hardware: hardware, catalog: catalog.value)
             )
             let outcomes: BenchmarkOutcomes
             let artifactResolver = CachedModelArtifactResolver.forConfig(resolvedConfig)
@@ -2237,7 +2240,12 @@ struct AutotuneCommand: AsyncParsableCommand {
                     catalog: inputs.candidate.selectedBytes,
                     rateCard: inputs.rateCard.selectedBytes,
                     demandRank: inputs.demand.selectedBytes,
-                    acceleration: acceleration
+                    acceleration: acceleration,
+                    continuousBatchingGains: AutotuneContinuousBatchingGain.load(
+                        configPath: resolvedConfig.configPath,
+                        hardware: AutotuneRecommendHardware(fingerprint: fingerprint, hmacIdentity: identity),
+                        catalog: inputs.candidate.value
+                    )
                 ),
                 binaryVersion: CoordinatorClient.binaryVersion,
                 providerKey: identity.diversificationID,
@@ -2402,7 +2410,8 @@ struct AutotuneCommand: AsyncParsableCommand {
             warnings: [],
             generatedAt: Date(),
             donorMode: false,
-            buyerTTFTCeilingMS: 0
+            buyerTTFTCeilingMS: 0,
+            continuousBatchingGains: AutotuneContinuousBatchingGain.load(configPath: configPath ?? resolvedConfig?.configPath, hardware: hardware, catalog: catalog.value)
         )
         let cachedBenchmarks = probeCache.loadIdentityMatched(request: planning)
         let modelIDs: Set<String>
@@ -2616,7 +2625,9 @@ struct AutotuneCommand: AsyncParsableCommand {
             maxBatch = AutotuneModelContextCap.plannedRowCount(
                 tierConstant: hardware.recommendedMaxBatch,
                 pagedFit: pagedFit,
-                fullContextFit: fullFit
+                fullContextFit: fullFit,
+                hardwareMemoryGB: hardware.memoryGB,
+                catalogMinRAMGB: selectedRow.minRAMGB
             )
         }
         return RecommendationCore(

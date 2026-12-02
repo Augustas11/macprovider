@@ -78,8 +78,9 @@ struct ContinuousBatchingPolicySelection: Sendable, Equatable {
         ContinuousBatchingAcceptanceCoverage(acceptedTuples: entries.map(\.tuple))
     }
 
-    /// New row-owned pools require explicit signed deployment admission. A
-    /// generic self-check grant never expands this family's deployment state.
+    /// Whether a positive, unrevoked signed entry names this exact DeepSeek V4
+    /// tuple. Since SPEC-038 v0.3.75 only the lab harness's signed-policy
+    /// check requires it; serve admission does not (`admitsContinuousBatching`).
     func admitsDeepseekV4Pool(_ tuple: ContinuousBatchingRequestedTuple) -> Bool {
         ContinuousBatchingAcceptanceCoverage(
             acceptedTuples: entries.filter { $0.rollout != .off }.map(\.tuple)
@@ -172,13 +173,16 @@ struct ContinuousBatchingPolicyLoadResult: Sendable, Equatable {
     let policySHA256: String?
     let signerKeyID: String?
 
-    /// DeepSeek V4 batches (mode, self-check, served slots) only under a
-    /// live-verified signed policy that admits this exact tuple. Every other
-    /// family is unaffected.
+    /// SPEC-038 v0.3.75: every family, DeepSeek V4 included, is admitted
+    /// to continuous batching by default (v0.3.15); the on-device self-check
+    /// verifies exactness and gain per width, and a signed revocation still
+    /// switches a tuple off (`ContinuousBatchingAcceptanceCoverage.defaultOn`). DeepSeek
+    /// V4 no longer fails closed on hardware no signed entry names: its row
+    /// pool passed CB parity at 1, 2, 4 and 8 rows and measured 1.96x at 4
+    /// rows (#2151). It always admits now; it is kept as the seam its
+    /// callers (capability and admission checks) already route through.
     func admitsContinuousBatching(modelFamily: String?, tuple: ContinuousBatchingRequestedTuple?) -> Bool {
-        guard modelFamily == "deepseek_v4" else { return true }
-        guard status == .liveVerified, let tuple else { return false }
-        return selection.admitsDeepseekV4Pool(tuple)
+        true
     }
 }
 

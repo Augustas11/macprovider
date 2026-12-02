@@ -1,5 +1,9 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
+## Provider slot ceiling 32 in the template (SPEC-002 v1.6.45, Related: #2548) — merged with the #2548 campaign PR, already live
+
+The coordinator code default and `phase4-coordinator/dist/coordinator.yaml` set `pool.max_concurrency_ceiling` to 32, the provider CLI's own row ceiling (`maxConcurrencyOverrideLimit`), instead of 8. Live Pearl's preserved `coordinator.yaml` has carried 32 since 2026-10-15 (Pearl config backups from that date on), and the running coordinator booted with it, so there is no live step and no restart: the change makes the tracked template, the reconcile check and the tests match live. Reconcile now reports an explicit live value other than 32 (for example 8 or 4) as unknown drift.
+
 ## Pearl runtime `v1.8.307` — LIVE (2026-12-02)
 
 - **Deployed:** Pearl runtime `v1.8.307` (`98b9d6013`, release run `46784192218`, applied and committed via `scripts/ops/pearl-runtime.sh`, `rollback_point_verified: success`; Postgres stats migration `034_app_attest_key_rotation` applied cleanly with zero downtime via `stats_migrate` — 34/34 applied).

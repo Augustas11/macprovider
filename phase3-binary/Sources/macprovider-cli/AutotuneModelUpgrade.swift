@@ -15,9 +15,9 @@ enum AutotuneModelUpgrade {
     static let idleWaitCeilingSeconds = 600
 
     /// §4.1 policy demotions. A demoted incumbent loses to an undemoted
-    /// selected row by policy, not by score.
+    /// selected row by policy, not by score. Only the 8 GB tier preference
+    /// remains; 16 GB+ Macs rank rows by score alone (#2548 item 10).
     static let policyDemotionReasons: Set<String> = [
-        "deprioritized_ram_class_onboarding_sku",
         "deprioritized_8gb_model_tier_preference",
     ]
 
@@ -164,8 +164,9 @@ enum AutotuneModelUpgrade {
     /// the eligible rows the engine orders ahead of the incumbent (every
     /// eligible row when the incumbent is not eligible), in that order; the
     /// first one that clears the hard bench gate and beats the incumbent wins.
-    /// When either acceleration admission set could not be verified, no
-    /// switch is made (`acceleration_admission_unverified`). A challenger
+    /// When the native-MTP admission set could not be verified, no switch is
+    /// made (`acceleration_admission_unverified`); an unverified CB policy
+    /// revokes nothing, so it blocks no switch. A challenger
     /// priced only by the `default` rate-card tier is skipped
     /// (`pricedByDefaultTier`); the run passes its `rateCard`.
     static func decide(
@@ -197,10 +198,11 @@ enum AutotuneModelUpgrade {
                 continue
             }
             let to = challenger.catalogKey
-            // Operator rule: an automatic switch never gives up a signed CB
-            // or native-MTP admission the incumbent holds. Unknown admission
-            // sets fail closed: the incumbent is kept.
-            if !acceleration.unverified.isEmpty {
+            // Operator rule: an automatic switch never gives up a
+            // native-MTP admission the incumbent holds, nor CB for a
+            // challenger whose CB is not default-on. An unknown native-MTP
+            // set fails closed for every challenger.
+            if acceleration.unverifiedBlocks(challenger: to) {
                 return .keep(reason: "acceleration_admission_unverified")
             }
             if acceleration.trades(from: incumbentKey, to: to) {
@@ -229,18 +231,49 @@ enum AutotuneModelUpgrade {
     /// The catalog keys holding a signed acceleration admission an automatic
     /// switch must keep: a positive, unrevoked continuous-batching policy
     /// entry, or an entry in the release's signed native-MTP admission set.
+    /// `continuousBatchingNotDefaultOn` names rows whose CB is not on by
+    /// default (SPEC-038 v0.3.15, every family since v0.3.75): rows whose
+    /// artifact a signed revocation names. Every other row is engine-admitted
+    /// and default-on, so a signed CB entry
+    /// on the incumbent gives it nothing the challenger lacks.
     /// `unverified` names each set that could not be established (a CB policy
     /// that is not live-verified, or no signed native-MTP set from the feed or
-    /// this Mac's copy); any entry blocks every switch.
+    /// this Mac's copy).
     struct AccelerationAdmissions: Equatable {
         var continuousBatching: Set<String> = []
         var nativeMTP: Set<String> = []
+        var continuousBatchingNotDefaultOn: Set<String> = []
         var unverified: Set<String> = []
 
         func trades(from incumbent: String, to challenger: String) -> Bool {
-            (continuousBatching.contains(incumbent) && !continuousBatching.contains(challenger))
+            (continuousBatching.contains(incumbent)
+                && continuousBatchingNotDefaultOn.contains(challenger)
+                && !continuousBatching.contains(challenger))
                 || (nativeMTP.contains(incumbent) && !nativeMTP.contains(challenger))
         }
+
+        /// An unverified native-MTP set blocks every switch. An unverified
+        /// CB policy blocks none: it loads as the empty selection, which
+        /// admits nothing and revokes nothing, so no challenger's CB is
+        /// known to be off and `trades` decides nothing for CB.
+        func unverifiedBlocks(challenger: String) -> Bool {
+            unverified.contains { $0 != "continuous_batching" }
+        }
+    }
+
+    /// Rows whose CB is not default-on: rows whose artifact a signed
+    /// revocation names.
+    static func continuousBatchingNotDefaultOnKeys(
+        _ policy: ContinuousBatchingPolicyLoadResult,
+        catalog: CandidateCatalog
+    ) -> Set<String> {
+        guard policy.status == .liveVerified else { return [] }
+        return Set(catalog.rows.compactMap { key, row -> String? in
+            let revoked = policy.selection.revocations.contains {
+                $0.modelKey == key && (row.modelSHA256 == nil || $0.modelSHA256 == row.modelSHA256)
+            }
+            return revoked ? key : nil
+        })
     }
 
     /// Rows with a positive (`rollout` canary or on) signed CB policy entry
@@ -340,7 +373,7 @@ enum AutotuneModelUpgrade {
         }
         var unverified = Set<String>()
         if policy.status != .liveVerified {
-            FileHandle.standardError.write(Data("model_upgrade: CB policy is \(policy.status.rawValue); no switch is made\n".utf8))
+            FileHandle.standardError.write(Data("model_upgrade: CB policy is \(policy.status.rawValue); CB revocations unavailable, default-on CB assumed\n".utf8))
             unverified.insert("continuous_batching")
         }
         if sidecar == nil {
@@ -349,6 +382,7 @@ enum AutotuneModelUpgrade {
         return AccelerationAdmissions(
             continuousBatching: continuousBatchingAdmittedKeys(policy, catalog: catalog.value),
             nativeMTP: sidecar.map { nativeMTPAdmittedKeys(sidecar: $0, catalog: catalog.value, servedModelNames: servedNames) } ?? [],
+            continuousBatchingNotDefaultOn: continuousBatchingNotDefaultOnKeys(policy, catalog: catalog.value),
             unverified: unverified
         )
     }
@@ -725,18 +759,27 @@ enum AutotuneModelUpgrade {
         catalog: Data,
         rateCard: Data,
         demandRank: Data,
-        acceleration: AccelerationAdmissions
+        acceleration: AccelerationAdmissions,
+        continuousBatchingGains: [String: Double] = [:]
     ) -> [String] {
         func setDigest(_ set: Set<String>) -> String {
             SHA256.hash(data: Data(set.sorted().joined(separator: "\n").utf8)).map { String(format: "%02x", $0) }.joined()
         }
+        // #2548: the score multiplies by each row's CB gain, so a changed
+        // gain is a new input; quantized to 0.05 steps so re-measurement
+        // noise on the same store does not make a new key.
+        let gainLines = Set(continuousBatchingGains.map { key, gain in
+            "\(key)=\(String(format: "%.2f", (gain * 20).rounded() / 20))"
+        })
         return [
             "candidate_catalog=" + contentDigest(catalog),
             "rate_card=" + contentDigest(rateCard),
             "demand_rank=" + contentDigest(demandRank),
             "cb_admissions=" + setDigest(acceleration.continuousBatching),
             "native_mtp_admissions=" + setDigest(acceleration.nativeMTP),
+            "cb_not_default_on=" + setDigest(acceleration.continuousBatchingNotDefaultOn),
             "acceleration_unverified=" + setDigest(acceleration.unverified),
+            "cb_gains=" + setDigest(gainLines),
         ]
     }
 

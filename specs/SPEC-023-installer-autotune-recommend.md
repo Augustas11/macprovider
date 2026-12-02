@@ -1,12 +1,36 @@
 # SPEC-023 — Installer-Integrated Autotune Recommend
 
-version: v0.22.58
+version: v0.22.59
 status: LOCKED
 owner: operator (a11)
 last-locked: 2026-10-02
 lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-change invariants). CONFORMANCE `depends_on` does not list SPEC-005; the lockstep is recorded in prose only, avoiding a dependency cycle (SPEC-005 likewise does not list SPEC-023 in its `depends_on`).
 
 ## Change log
+
+- **v0.22.59 (2026-12-01)** — #2548, every Mac serves its best earning
+  output. §4 and R023: `raw_score` multiplies by `cb_gain`, the measured
+  aggregate gain of this Mac's newest current-probe SPEC-038 FR-CB10 grant
+  for the row's `model_sha256` on its hardware class, clamped to its
+  granted slots (1.0 for a refusal; an unmeasured row takes the median
+  current-probe granted gain, at least 1.0). §5 Stagger: the inputs key
+  carries the `cb_gain` values. §3.1: non-Ultra
+  chips are tiered by published memory bandwidth, so M1/M2 Max and M4/M5 Pro
+  reach tier A; no chip's tier goes down. §4.1: the 16 GB RAM-class demotion
+  of the 3B onboarding SKU is removed (AC-41, AC-42 rewritten); the score
+  decides. R009/R018 planned rows: with unknown KV geometry the rows open to
+  one per 512 MiB of `usable_kv_bytes` (from `min_ram_gb` plus the safety
+  margin), at least 1 and at most 8 (3 on 8 GB), when that leaves room, the
+  M1/M2 non-Ultra 5-row cap is removed (SPEC-038 v0.3.75), and the paged-KV
+  pool covers `max(context + (rows − 1) × min(context, 4000), usable_kv_bytes
+  / kv_bytes_per_token)`; the MLX memory admission check bounds concurrent
+  rows. A warm member's `usable_kv_bytes` is what is left after its own and
+  the boot model's weights; an unknown size keeps the row promise. Conversation-cache retention still reserves only the promised pool
+  `context + (rows − 1) × min(context, 4000)`, never the memory-sized pool,
+  so a larger pool does not take its retention. §5 step 5: the upgrade guard's CB half applies only to a challenger
+  whose CB is not default-on; an unverified CB policy blocks no switch. The
+  coordinator's slot ceiling is 32 (SPEC-002
+  v1.6.45).
 
 - **v0.22.58 (2026-11-30)** — §3.3.2 rule 3: `qwen/qwen3-8b` is a mapped
   key again and is held at its current rate while OpenRouter does not list
@@ -501,9 +525,9 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
   the decode start inferred from usage generation time is used only to
   prorate a suppressed stream's tokens for throughput. A stream with no
   streamed delta has TTFT equal to its whole duration. (3) The coordinator
-  clamps advertised slots to `pool.max_concurrency_ceiling` (default 8,
-  unchanged): a calibrated depth above that ceiling is served locally but
-  routed only up to the ceiling until an operator raises it.
+  clamps advertised slots to `pool.max_concurrency_ceiling` (default 8
+  then; 32 from SPEC-002 v1.6.45): a calibrated depth above that ceiling is
+  served locally but routed only up to the ceiling.
 
 - **v0.22.17 (2026-10-09)** — Redesigns the R009 concurrency probe (#1906).
   #1906 sets the goal as maximum aggregate throughput, bounded only by memory
@@ -1379,9 +1403,10 @@ Bandwidth tier rules:
 || Chip family match | bandwidth_tier |
 ||---|---|
 || `M3 Ultra`, `M4 Ultra`, or later `Ultra` | `S` |
-|| `M1 Ultra`, `M2 Ultra`, `M3 Max`, `M4 Max`, or later `Max` | `A` |
-|| `M1 Max`, `M2 Max`, any `Pro` | `B` |
-|| `M1`, `M2`, `M3`, `M4`, `unknown`, or unrecognized chip string | `C` |
+|| `M1 Ultra`, `M2 Ultra` | `A` |
+|| Non-Ultra chip of a known generation, by Apple's published memory bandwidth at its lowest configuration (v0.22.59): at least 273 GB/s (`M1`–`M5` `Max`, `M4 Pro`, `M5 Pro`) | `A` |
+|| Non-Ultra chip of a known generation with at least 150 GB/s (`M1 Pro`, `M2 Pro`, `M3 Pro`, base `M5`) | `B` |
+|| Other base chips, `unknown`, or unrecognized chip string | `C` |
 
 - A benchmark-derived tier override MAY raise the chip-derived tier only when the benchmark table is compiled into the same binary release and the table row names the benchmark ID, threshold, and resulting tier. It MUST NOT lower a known chip-derived tier in v0.1.
 - `min_bandwidth_tier` passes when `mac.bandwidth_tier >= model.min_bandwidth_tier` under the order above.
@@ -2805,14 +2830,14 @@ payout    = (completion_rate_per_mtok + R × effective_prompt_rate)
           #                       + C × prompt_cache_hit_rate_per_mtok
           # global_multiplier = global_multiplier_ppm / 1_000_000
           # provider_share    = provider_share_bps / 10_000
-raw_score = payout × measured_sustained_tps
+raw_score = payout × measured_sustained_tps × cb_gain
           × max(demand_weight, cold_start_floor)
           × effective_supply_deficit_multiplier
 ```
 
 Rewriting published `demand_weight` is **not** a 16 GB guarantee: `cold_start_floor = 0.15` lifts any global max-norm `< 0.15` back to 0.15, so Llama 8B and 3B can flatten again. #1483 is the Score-A belt.
 
-**SPEC-023-R023 — Full-economics payout ranking.** The Score-A `raw_score` payout term MUST be the provider's full unrounded economics `(completion_rate_per_mtok + R × effective_prompt_rate) × global_multiplier × provider_share`, where `R` (the prompt:completion token ratio, a compile-time constant `= 0.5`) and `C` (the prompt cache-hit fraction, `= 0.0` for this revision) are named constants, `effective_prompt_rate = (1 − C) × prompt_rate_per_mtok + C × prompt_cache_hit_rate_per_mtok`, `global_multiplier = global_multiplier_ppm / 1_000_000`, and `provider_share = provider_share_bps / 10_000`. Both `global_multiplier_ppm` and `provider_share_bps` MUST be applied. Ranking MUST compare this payout (and the derived `raw_score`) on its **unrounded** value: two rows whose true economics differ by less than the 6-decimal JSON precision MUST NOT collapse into a rounded tie. The 6-decimal rounding is applied ONLY at the JSON-visible `raw_score` / earning-potential output fields, never to the ordering key. The full `raw_score` is this payout term multiplied by `measured_sustained_tps`, `max(demand_weight, cold_start_floor)`, and the bounded supply-deficit multiplier — throughput and demand are multiplicative score inputs, not merely tiebreakers. Ranking MUST compare the unrounded `raw_score`; rows with a genuinely equal unrounded `raw_score` then break by `measured_sustained_tps`, then `max(demand_weight, cold_start_floor)`, then model key ascending (the §4.1 RAM-tier preferences are the only overrides of this order). At `C = 0.0` the cached-prompt term is present but contributes nothing; a future revision setting `C > 0` from a measured cache-hit signal activates it without a formula change. Selector-policy only: this reprices nothing and requires no signed-feed or coordinator change.
+**SPEC-023-R023 — Full-economics payout ranking.** The Score-A `raw_score` payout term MUST be the provider's full unrounded economics `(completion_rate_per_mtok + R × effective_prompt_rate) × global_multiplier × provider_share`, where `R` (the prompt:completion token ratio, a compile-time constant `= 0.5`) and `C` (the prompt cache-hit fraction, `= 0.0` for this revision) are named constants, `effective_prompt_rate = (1 − C) × prompt_rate_per_mtok + C × prompt_cache_hit_rate_per_mtok`, `global_multiplier = global_multiplier_ppm / 1_000_000`, and `provider_share = provider_share_bps / 10_000`. Both `global_multiplier_ppm` and `provider_share_bps` MUST be applied. Ranking MUST compare this payout (and the derived `raw_score`) on its **unrounded** value: two rows whose true economics differ by less than the 6-decimal JSON precision MUST NOT collapse into a rounded tie. The 6-decimal rounding is applied ONLY at the JSON-visible `raw_score` / earning-potential output fields, never to the ordering key. The full `raw_score` is this payout term multiplied by `measured_sustained_tps`, `cb_gain` (v0.22.59: the measured aggregate gain of this Mac's newest decided SPEC-038 FR-CB10 result for the row's `model_sha256` on its hardware class, measured by the current probe version (`cb-probe-v4`) only, clamped to `[1.0, granted slots]`; 1.0 for a stored refusal; for a row without such a result, the median of this Mac's current-probe granted gains, at least 1.0, so an unmeasured challenger is not ranked below a measured incumbent; 1.0 when this Mac has no current-probe grant), `max(demand_weight, cold_start_floor)`, and the bounded supply-deficit multiplier — throughput and demand are multiplicative score inputs, not merely tiebreakers. Ranking MUST compare the unrounded `raw_score`; rows with a genuinely equal unrounded `raw_score` then break by `measured_sustained_tps`, then `max(demand_weight, cold_start_floor)`, then model key ascending (the §4.1 8 GB Bonsai preference is the only override of this order). At `C = 0.0` the cached-prompt term is present but contributes nothing; a future revision setting `C > 0` from a measured cache-hit signal activates it without a formula change. Selector-policy only: this reprices nothing and requires no signed-feed or coordinator change.
 
 **Score-B (FeedSchema-B CLI, later belt):** MUST NOT activate until FeedSchema-B has published `or_completion_tokens_30d` on every recommendable row (same bridge CLI + coordinator parser + previous-stable gate as AC-MKT-9). Until then the shipped CLI remains Score-A. When Score-B is active it ranks §4 `eligible_rows` using published `or_completion_tokens_30d`. If Score-B is active and that field is missing on any `eligible_row`, fail closed (do not 0-fill, do not emit `1/|n|`).
 
@@ -2876,20 +2901,9 @@ Displayed candidate capacity is a per-token throughput estimate:
 - `platform_fee` is derived from the `provider_share` split at recommendation time.
 - `raw_score` is for ranking only; the transcript must say the result is an estimate.
 
-### 4.1 RAM-class recommendation rule (v0.11.0 / #1483)
+### 4.1 RAM-tier preference (v0.22.59)
 
-The §4 `raw_score` is `payout × measured_sustained_tps × max(demand_weight, cold_start_floor) × effective_supply_deficit_multiplier`, where `payout = (completion_rate_per_mtok + R × effective_prompt_rate) × global_multiplier × provider_share` (v0.20.2 `SPEC-023-R023`; R = 0.5, C = 0.0 so `effective_prompt_rate = prompt_rate_per_mtok` today) — throughput is a first-order multiplicative term (§4). When the v0.11.0 rule was written, the small-dense onboarding lane paid one `$0.027/M` parity row: Llama 3.2 3B (Entry 116, the 8 GB onboarding SKU), Llama 3.1 8B (RESEARCH_227) and Qwen3-8B (P2-02). At equal payout the score reduces to `tps × demand_weight`, and the 3 GB SKU's roughly 2× tokens/s on a 16 GB Mac beat the 8B rows' higher demand weight, so a pure argmax handed a 16 GB Mac the 8 GB onboarding SKU. (v0.22.57) Since the 2026-11-30 market reprice each row carries its own market rate, and this section no longer assumes equal payout: whatever the signed rate card prices the rows at, whenever the 3 GB row has the higher `raw_score` the pure argmax would pick it. That is wrong: the 8 GB SKU exists so 8 GB Macs receive a paid recommendation (Entry 116 / SPEC-003), not as the default for a Mac with headroom for a full dense 8B row.
-
-This is a selector-policy rule, not a rate-card or catalog change. It reprices nothing and admits no new model; it only constrains which already-eligible, already-priced row becomes the paid default on 16 GB-class hardware.
-
-**Definitions.** The two RAM-class thresholds are **fixed constants**, each defined once from the class that names it — they are NOT recomputed per Mac from `ram_gb`. This makes the rule "on a Mac with headroom for a dense 8B row, never hand back the 8 GB onboarding SKU" for every Mac at or above the 16 GB class, rather than a floor that slides up with memory and would (wrongly) stop preferring the dense 8B row on a 24/32/64 GB Mac whose only other eligible row is the 3B SKU.
-
-- A candidate is **RAM-class-matched** when `model.min_ram_gb >= RAM_CLASS_MATCHED_FLOOR_GB`, where `RAM_CLASS_MATCHED_FLOOR_GB = 16 - safety_margin_gb = 12` (the 16 GB-class dense floor; `safety_margin_gb = 4` per §5). This is a fixed `12`, applied identically on 16, 24, 32, and 64 GB Macs. Llama 3.1 8B and Qwen3-8B (`min_ram_gb = 12`) are RAM-class-matched.
-- A candidate is a **RAM-class onboarding SKU** when `model.min_ram_gb <= RAM_CLASS_ONBOARDING_CEILING_GB`, where `RAM_CLASS_ONBOARDING_CEILING_GB = 8 - safety_margin_gb = 4` (the 8 GB-class floor). Llama 3.2 3B (`min_ram_gb = 4`) is the onboarding SKU.
-
-**Rule.** When `mac.ram_gb >= 16` and at least one **eligible** RAM-class-matched row exists, an eligible RAM-class onboarding SKU MUST NOT be selected as `recommended_model`; it is ranked below every eligible RAM-class-matched row regardless of `raw_score`. Among the eligible RAM-class-matched rows the §4 `raw_score` argmax and tiebreakers are unchanged, so Llama 3.1 8B is preferred over Qwen3-8B on M3-class 16 GB hardware (higher demand weight and higher measured TPS), and Qwen3-8B remains eligible as an alternate. The onboarding SKU remains eligible and always carries `lost_reason = "deprioritized_ram_class_onboarding_sku"` in `all_candidates`; it also appears in the displayed `candidates[]` whenever it ranks within that set (§4 caps the display at the top 5 eligible rows), which is always the case on a 16 GB Mac, where it is one of at most three eligible rows. The selected row keeps the ordinary `lost_reason = "selected_best_expected_earning_potential"` (a stable slug that downstream consumers, including the bundled Malibu app, validate the pick against); the RAM-class policy is surfaced on the demoted onboarding SKU's `lost_reason`/summary, not by a distinct winner slug.
-
-**Hard-gate carve-out.** Eligibility is evaluated by §5 first. A RAM-class-matched row that fails a **hard** §5 gate (`swap_detected`, `thermal_throttle_detected`, the buyer-TTFT ceiling, insufficient headroom, or any integrity/trust block) is not eligible and therefore does not count as "an eligible RAM-class-matched row". When **every** RAM-class-matched row fails a hard gate, the rule does not fire and the onboarding SKU may again be the pick, so a 16 GB Mac that genuinely cannot sustain a dense 8B row still receives a paid recommendation. **Advisory** signals never veto eligibility (§5: `tps_below_gate`, `ttft_above_gate`, Warning-majority memory pressure, `swap_observed_under_load` advisory) and therefore MUST NOT send a 16 GB Mac back to the onboarding SKU.
+The v0.11.0 RAM-class rule (#1483), which ranked the 8 GB onboarding SKU (Llama 3.2 3B) below every eligible 8B row on 16 GB-class Macs regardless of `raw_score`, is removed (#2548). Since the 2026-11-30 market reprice every row carries its own market rate, and the §4 `raw_score` (with `cb_gain`) ranks the rows: when the 3B row earns more on a Mac, it is recommended there.
 
 **8 GB preference (SPEC-023-R007).** On exactly 8 GB hardware, the exact
 case-normalized catalog key `prism-ml/ternary-bonsai-2-2b-mlx-2bit` ranks
@@ -3331,9 +3345,9 @@ The served provider's concurrent request capacity — `max_concurrency_override`
 4. **Select the empirical optimum.** The CLI MUST measure every ladder depth up to the bound, stopping only when a depth exceeds the TTFT ceiling (deeper depths are then not measured) or errors (step 6). A depth that fails to raise aggregate throughput MUST NOT stop the sweep. Among feasible depths, the CLI MUST select the depth with the highest aggregate tokens/sec, tie-broken toward the LOWER depth: it selects the lowest feasible depth whose aggregate is within the bounded aggregate-gain fraction (`min_aggregate_gain_fraction`, 0.15) of the highest feasible aggregate (memory-risk posture, matching SPEC-029 FR-5), so a few percent more aggregate does not add slots for noise.
 5. **Respect the draft-model exclusion.** When a draft model is configured, SPEC-028 FR-4 pins `effective_max_batch = 1`; the CLI MUST NOT sweep, MUST emit `recommended_max_batch = 1` with `draft_pinned = true`, and MUST record the pin rather than a measured optimum.
 6. **Fail closed.** Sustained memory-pressure or thermal-throttle vetoes (the same § v0.9.0 probe-safety assessment used elsewhere), malformed or non-finite metrics, timeouts, interruption, a failing `B = 1` baseline, or a serve/process failure MUST fail closed before recommendation state or config mutation, leaving the tier-constant recommendation unchanged.
-7. **Persist the evidence.** JSON and stored recommendation state MUST carry the calibration policy (the memory-fit cap, hard cap, TTFT ceiling, minimum aggregate-gain fraction, calibration context, probe prompt tokens, prompt reserve, completion-token count), the tier-constant value it was compared against, the per-depth measurements (aggregate tokens/sec, per-stream p95 TTFT, informational median per-stream decode rate, pass/fail and reason), and the selected `recommended_max_batch`. When `--apply` is combined with `--calibrate-concurrency`, the applied served depth MUST be the calibrated `recommended_max_batch`; otherwise the emitted `serve_config` value is unchanged. A served depth above 8 MUST be written as `max_concurrency_override: 8` plus `max_concurrency_depth_override: <depth>` (v0.22.18), because pre-#1906 CLIs reject `max_concurrency_override` above 8 at startup and ignore unknown keys; an apply at 8 or below MUST remove `max_concurrency_depth_override`. The v2 record MUST also carry `ttft_regression_factor` fixed at 1.5 after `ttft_ceiling_ms` so a pre-v2 decoder can still load stored state; it gates nothing. Served slots above the coordinator's `pool.max_concurrency_ceiling` (default 8) are clamped there, so a deeper calibrated depth routes only after an operator raises that ceiling.
+7. **Persist the evidence.** JSON and stored recommendation state MUST carry the calibration policy (the memory-fit cap, hard cap, TTFT ceiling, minimum aggregate-gain fraction, calibration context, probe prompt tokens, prompt reserve, completion-token count), the tier-constant value it was compared against, the per-depth measurements (aggregate tokens/sec, per-stream p95 TTFT, informational median per-stream decode rate, pass/fail and reason), and the selected `recommended_max_batch`. When `--apply` is combined with `--calibrate-concurrency`, the applied served depth MUST be the calibrated `recommended_max_batch`; otherwise the emitted `serve_config` value is unchanged. A served depth above 8 MUST be written as `max_concurrency_override: 8` plus `max_concurrency_depth_override: <depth>` (v0.22.18), because pre-#1906 CLIs reject `max_concurrency_override` above 8 at startup and ignore unknown keys; an apply at 8 or below MUST remove `max_concurrency_depth_override`. The v2 record MUST also carry `ttft_regression_factor` fixed at 1.5 after `ttft_ceiling_ms` so a pre-v2 decoder can still load stored state; it gates nothing. Served slots above the coordinator's `pool.max_concurrency_ceiling` (default 32, SPEC-002 v1.6.45, the CLI's own row ceiling) are clamped there.
 
-**Automatic application (v0.22.50).** The applied `max_concurrency_override` is a recommendation, not an owner setting. Ownership is the config key `max_concurrency_source` (`owner` | `autotune`); a config without it is autotune-derived, and a value from `MACPROVIDER_MAX_CONCURRENCY_OVERRIDE` or `--max-batch` is an owner value. An apply MUST remove `max_concurrency_source`, and an unknown value MUST fail config load. An owner value is served as written (bounded by the physical memory cap and signed policy ceiling). For an autotune-derived value, `serve` MUST serve 1 with a draft model configured (SPEC-028 FR-4), the CB emergency off set, or a rollout-off revocation whose model SHA-256, Metal library SHA-256, and kernel identifier all match the running build (a missing digest does not withhold); otherwise it MUST size the scheduler at the item 9 planned row count for this Mac — `max(full-context fit or tier constant when unknown, paged fit)` — capped at 5 on Apple M1/M2 GPUs other than Ultra, at a positive signed `max_served_slots`, and at `max_concurrency_override_limit` (32). The paged fit MAY only raise the count and MUST NOT lower any tier below its full-context fit. A 1-row result keeps the served context, except an Inkling continuous-batching row whose honest full-history cost exceeds the KV budget, which is served at the largest context where two paged-reservation rows fit (or one honest row when two do not, or when withheld, draft-pinned, emergency-off, or capped at 1). It serves the slot count the SPEC-038 FR-CB10 on-device self-check grants (1 until it decides, unless a signed positive policy entry gives a provisional grant at the configured count). The self-check result applies live and is stored per model, Metal library, kernel, hardware class and macOS build.
+**Automatic application (v0.22.50).** The applied `max_concurrency_override` is a recommendation, not an owner setting. Ownership is the config key `max_concurrency_source` (`owner` | `autotune`); a config without it is autotune-derived, and a value from `MACPROVIDER_MAX_CONCURRENCY_OVERRIDE` or `--max-batch` is an owner value. An apply MUST remove `max_concurrency_source`, and an unknown value MUST fail config load. An owner value is served as written (bounded by the physical memory cap and signed policy ceiling). For an autotune-derived value, `serve` MUST serve 1 with a draft model configured (SPEC-028 FR-4), the CB emergency off set, or a rollout-off revocation whose model SHA-256, Metal library SHA-256, and kernel identifier all match the running build (a missing digest does not withhold); otherwise it MUST size the scheduler at the item 9 planned row count for this Mac — `max(full-context fit, or when geometry is unknown `clamp(usable_kv_bytes / 512 MiB, 1, 8)` rows (at most 3 on 8 GB) if `ram_gb > min_ram_gb + safety_margin_gb`, else the tier constant, paged fit)` (v0.22.59) — capped at a positive signed `max_served_slots`, and at `max_concurrency_override_limit` (32). The paged fit MAY only raise the count and MUST NOT lower any tier below its full-context fit. A 1-row result keeps the served context, except an Inkling continuous-batching row whose honest full-history cost exceeds the KV budget, which is served at the largest context where two paged-reservation rows fit (or one honest row when two do not, or when withheld, draft-pinned, emergency-off, or capped at 1). It serves the slot count the SPEC-038 FR-CB10 on-device self-check grants (1 until it decides, unless a signed positive policy entry gives a provisional grant at the configured count). The self-check result applies live and is stored per model, Metal library, kernel, hardware class and macOS build.
 
 Without `--calibrate-concurrency`, output shape MUST remain unchanged: the §6 `concurrency_calibration` field is absent. When the tier constant is above 1, that constant emits and is lowered only by the full-context term of `SPEC-023-R018` item 9. When the tier constant is 1 without a draft model, `autotune --recommend` uses the item 9 paged-plan context whenever no context calibration override is set — across plain recommend, `--calibrate-concurrency`, and the `--calibrate-context` upper bound — and, when no concurrency calibration override is set, emits the item 9 paged-plan slot count as well. That command does not load the continuous-batching policy, so the emitted count is not capped by `max_served_slots`; `serve` applies that cap (automatic application above). Unknown geometry keeps the tier constant and context. A concurrency calibration override and a draft pin are not raised by the paged fit (v0.22.50). `--calibrate-concurrency` MAY be combined with `--calibrate-context`; when both run, context calibration completes first and its selected context is the calibration context the concurrency sweep measures against.
 
@@ -3408,8 +3422,8 @@ model maximum, memory-safe context, draft cap)`, where:
    context (used by plain recommend, `--calibrate-concurrency`, the
    `--calibrate-context` upper bound, and `models adopt-recommendation`) is
    the paged-plan context: it stays at the item 1–8 value unless the tier-1
-   paged plan (`slots = max(full-context fit or tier constant when unknown,
-   paged fit)`, capped at `max_concurrency_override_limit` with no policy cap,
+   paged plan (`slots = max(full-context fit, or the v0.22.59 unknown-geometry
+   rows, paged fit)`, capped at `max_concurrency_override_limit` with no policy cap,
    where `paged fit` is the largest `N` in `1...max_concurrency_override_limit`
    such that one row at the emitted context plus `N − 1` rows at 4,000 tokens,
    each plus fixed recurrent bytes, fit `usable_kv_bytes`) is at least 2 and
@@ -3424,8 +3438,9 @@ model maximum, memory-safe context, draft cap)`, where:
    paged-reservation rows fit); a concurrency calibration override keeps its
    calibrated slot count (bounded by `memory_fit_cap`) while retaining the
    same paged-plan context when uncalibrated. On `serve` (any tier, autotune-derived), the planned
-   row count is `max(full-context fit or tier constant when unknown, paged
-   fit)`, capped at 5 on Apple M1/M2 non-Ultra, at a positive signed
+   row count is `max(full-context fit, or when geometry is unknown 8 rows (3 on
+   8 GB) if `ram_gb > min_ram_gb + safety_margin_gb`, else the tier constant,
+   paged fit)` (v0.22.59), capped at a positive signed
    `max_served_slots`, and at 32 (and forced to 1 when withheld by a
    running-build revocation, draft-pinned, or emergency-off); a 1-row result
    keeps the incoming context except the Inkling honest-row clamp (and 2-row
@@ -3602,15 +3617,19 @@ use it.
    the TPS, demand or model-key tiebreakers, keeps I. No margin beyond
    strict greater-than applies. The client has no hysteresis constant, and
    the demand-rank `min_dwell_hours` field is not client selection policy.
-   An automatic switch never gives up a signed acceleration admission: a
-   challenger is skipped when I holds a positive, unrevoked entry in the
-   live-verified continuous-batching policy, or an entry in the release's
-   signed native-MTP admission set (matched by served model and artifact
-   hash), and S does not (keep reason
-   `challenger_lacks_incumbent_acceleration`). When the CB policy is not
-   live-verified, or the native-MTP set cannot be read from the feed or this
-   Mac's materialized copy, no switch is made (keep reason
-   `acceleration_admission_unverified`).
+   An automatic switch never gives up an acceleration S would not have
+   (v0.22.59): a challenger is skipped when I holds an entry in the
+   release's signed native-MTP admission set (matched by served model and
+   artifact hash) and S does not, or when I holds a positive, unrevoked
+   entry in the live-verified continuous-batching policy, S's CB is not
+   default-on (SPEC-038 v0.3.15 and v0.3.75: a row whose artifact a signed
+   revocation names) and S holds no such entry (keep reason
+   `challenger_lacks_incumbent_acceleration`). When the native-MTP set
+   cannot be read from the feed or this Mac's materialized copy, no switch
+   is made (keep reason `acceleration_admission_unverified`). A CB policy
+   that is not live-verified loads as the empty selection, which admits
+   and revokes nothing, so it blocks no switch. The inputs key carries the
+   not-default-on set.
    When no challenger qualifies, I is kept.
 6. **Apply.** On a switch, `ConfigApplier` writes S's row and removes
    `draft_model`, `draft_model_artifact_sha256` and `num_draft_tokens`: the
@@ -3697,7 +3716,8 @@ use it.
      pure re-stamp keeps the key), the CB policy and native-MTP admission
      sets the decision reads (the sorted admitted catalog keys of each, and
      the names of any set that could not be verified, so re-signing the
-     same sets keeps the key) and the binary version, every input whose
+     same sets keeps the key), the §4 `cb_gain` of each row (v0.22.59, to
+     six decimals) and the binary version, every input whose
      change makes §9 stale or changes the decision. The admission sets are
      loaded once, before the gate, and the same sets key the gate, the
      decision and the recorded keep. The run acts only from
@@ -3823,9 +3843,9 @@ AC-39: `candidate_catalog_sha256` is computed over the exact selected catalog JS
 
 AC-40 (`SPEC-023-R003`): An explicit context-calibration run never exceeds the `SPEC-023-R018` default context as its upper bound, measures near the advertised boundary with one completion token and a 256-token overhead reserve, uses unique measured prompts, validates the final context with three samples, persists the evidence, and fails before state/config mutation when interrupted or when the minimum, safety checks, deadline, response validation, or final p95 TTFT ceiling fails. The same recommendation command without `--calibrate-context` preserves the pre-v0.9.5 output shape and emits/applies the `SPEC-023-R018` default context (AC-47).
 
-AC-41 (`SPEC-023-R007`, RAM-class rule): On a Mac with `ram_gb >= 16` where the Llama 3.1 8B (`min_ram_gb = 12`) row is eligible under §5, `autotune --recommend` selects it — not the Llama 3.2 3B onboarding SKU (`min_ram_gb = 4`) — as `recommended_model`, even when the 3B row has the higher §4 `raw_score` (v0.22.57: whatever the rate card prices each row at; no equal payout is assumed). The 3B row remains eligible and carries `lost_reason = "deprioritized_ram_class_onboarding_sku"` in `all_candidates` (and in the displayed `candidates[]` when it ranks within the §4 top-5 set — always so among a 16 GB Mac's three eligible rows), and the selected 8B row keeps the stable `lost_reason = "selected_best_expected_earning_potential"` (no distinct winner slug). Among eligible RAM-class-matched rows (fixed floor `min_ram_gb >= 12`) the §4 argmax and tiebreakers are unchanged, so Llama 3.1 8B (higher measured TPS) is preferred over Qwen3-8B on M3-class 16 GB hardware, and Qwen3-8B stays eligible as an alternate. No rate-card row, candidate catalog row, or signed feed changes to produce this pick.
+AC-41 (`SPEC-023-R007`, v0.22.59 score ranks RAM tiers): On a Mac with `ram_gb >= 16` where Llama 3.1 8B (`min_ram_gb = 12`) and the Llama 3.2 3B row (`min_ram_gb = 4`) are both eligible under §5, `autotune --recommend` selects the row with the higher §4 `raw_score` (including `cb_gain`); no `deprioritized_ram_class_onboarding_sku` demotion applies. The selected row keeps `lost_reason = "selected_best_expected_earning_potential"`.
 
-AC-42 (`SPEC-023-R007`, hard-gate carve-out and 8 GB path): When every eligible RAM-class-matched row on a `ram_gb >= 16` Mac fails a **hard** §5 gate (`swap_detected`, `thermal_throttle_detected`, the buyer-TTFT ceiling, or insufficient headroom), the rule does not fire and the Llama 3.2 3B onboarding SKU may again be `recommended_model`, so the Mac still receives a paid recommendation. **Advisory** signals alone (`tps_below_gate`, `ttft_above_gate`, Warning-majority pressure, the advisory `swap_observed_under_load`) never demote a RAM-class-matched row out of eligibility and therefore never send a 16 GB Mac back to 3B. On an 8 GB Mac the RAM-class-matched rows are ineligible under `hardware_fits` (`12 > 8 − 4`), so Llama 3.2 3B remains the SPEC-003 / Entry 116 onboarding default and the JSON, warning, and coordinator-join outcomes are byte-for-byte the pre-v0.11.0 result for the same inputs.
+AC-42 (`SPEC-023-R007`, 8 GB path): On an 8 GB Mac the 12 GB rows are ineligible under `hardware_fits` (`12 > 8 − 4`), and the 8 GB Bonsai preference below is unchanged.
 
 AC-43 (`SPEC-023-R009`, concurrency calibration measures aggregate throughput under bounds): An explicit `--calibrate-concurrency` run measures the selected already-verified artifact by holding `B` genuinely concurrent closed-loop workers at each swept batch depth `B` (never serialized single-stream replicates) with the configured synthetic request shape (`min(P, context − reserve − completion)` uncached prompt tokens and `C` completion tokens, defaults `P = 1792`, `C = 1024`, overridable by `--calibrate-concurrency-prompt-tokens` / `--calibrate-concurrency-completion-tokens`; distinct prompts) over a 30 s warmup and a 90 s measured window, records per-depth in-window aggregate tokens/sec, per-stream p95 TTFT, and (informational) median per-stream decode rate, measures every ladder depth up to the bound unless a depth exceeds the TTFT ceiling or errors, and selects the feasible depth with the highest aggregate tokens/sec — tie-broken toward the lowest feasible depth within the aggregate-gain fraction of that highest aggregate. The selected `recommended_max_batch` never exceeds `min(memory_fit_cap, max_concurrency_override_limit = 32)` and is never below `1`. A depth is feasible only when every request succeeds, no stop-token leak occurs, the window yields measurable throughput, and its per-stream p95 TTFT is within the buyer-facing ceiling; neither a TTFT increase over `B = 1` nor a slow per-stream decode rate rejects a depth. `B = 1` is measured first and must pass. Sustained memory-pressure/thermal vetoes, malformed/non-finite metrics, timeout, interruption, or a serve/process failure fail closed before recommendation-state or config mutation, leaving the tier-constant recommendation intact. JSON and stored state carry the policy, the tier-constant comparison value, the per-depth measurements, and the selected value; with `--apply`, the applied `max_concurrency_override` equals `recommended_max_batch`. When a draft model is configured, the run emits `recommended_max_batch = 1` with `draft_pinned = true` and performs no sweep (SPEC-028 FR-4).
 

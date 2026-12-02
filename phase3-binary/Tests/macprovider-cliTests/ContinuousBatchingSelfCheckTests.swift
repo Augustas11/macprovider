@@ -107,6 +107,145 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         XCTAssertEqual(none, .init(slots: 1, reason: "crashed_at_2", verifiedSlots: 1))
     }
 
+    /// #2548 item 12: a width's first crash bounds the ladder below it only
+    /// until the retry backoff ends; then the ladder may try it once more.
+    func testFirstCrashRetriesTheWidthAfterTheBackoff() {
+        let first = ContinuousBatchingSelfCheck.crashRecord(at: 8, crashedSlots: nil, firstCrashSlots: nil)
+        XCTAssertNil(first.crashedSlots, "a first crash bans nothing")
+        XCTAssertEqual(first.firstCrashSlots, 8)
+        XCTAssertEqual(first.retryAfterSeconds, ContinuousBatchingSelfCheck.crashRetryBackoffSeconds)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.crashRetryBackoffSeconds, 3_600)
+        let crashedAt = Date(timeIntervalSince1970: 1_000_000)
+        let retryAt = crashedAt.addingTimeInterval(first.retryAfterSeconds ?? 0)
+        let during = ContinuousBatchingSelfCheck.crashLadderBound(
+            crashedSlots: first.crashedSlots, firstCrashSlots: first.firstCrashSlots,
+            retryAfter: retryAt, now: crashedAt.addingTimeInterval(60)
+        )
+        XCTAssertEqual(during, 8)
+        XCTAssertEqual(
+            ContinuousBatchingSelfCheck.ladderUpperBound(maxRows: 16, ownerPinned: nil, crashedSlots: during, queueLimit: 16), 7,
+            "during the backoff the ladder stays at the crashed width minus one"
+        )
+        let after = ContinuousBatchingSelfCheck.crashLadderBound(
+            crashedSlots: first.crashedSlots, firstCrashSlots: first.firstCrashSlots,
+            retryAfter: retryAt, now: retryAt
+        )
+        XCTAssertNil(after)
+        XCTAssertEqual(
+            ContinuousBatchingSelfCheck.ladderUpperBound(maxRows: 16, ownerPinned: nil, crashedSlots: after, queueLimit: 16), 16,
+            "after the backoff the ladder may try the crashed width again"
+        )
+        // A first crash keeps the widths verified below it, so a prior grant
+        // is kept down to the crashed width minus one meanwhile.
+        let fresh = ContinuousBatchingSelfCheck.decide(
+            serialTPS: 50, measurements: (2...7).map { m($0, tps: 50 * 1.3) }, crashedAt: 8
+        )
+        let kept = ContinuousBatchingSelfCheck.reconcile(
+            fresh: fresh, priorGrant: 12, serialTPS: 50, measurements: (2...7).map { m($0, tps: 50 * 1.3) }, previousStreak: 0
+        )
+        XCTAssertEqual(kept.decision.slots, 7)
+        // A retry that verifies the width clears the pending first crash.
+        XCTAssertTrue(ContinuousBatchingSelfCheck.firstCrashCleared(
+            firstCrashSlots: 8, measurements: (2...8).map { m($0, tps: 60) }
+        ))
+        XCTAssertFalse(ContinuousBatchingSelfCheck.firstCrashCleared(
+            firstCrashSlots: 8, measurements: (2...7).map { m($0, tps: 60) }
+        ))
+        // A width at or above the first crash that ran without a crash spent
+        // the retry, conformant or not.
+        XCTAssertTrue(ContinuousBatchingSelfCheck.firstCrashCleared(
+            firstCrashSlots: 8, measurements: [m(2, tps: 60), m(3, exact: false, tps: 60), m(8, tps: 60)]
+        ))
+        XCTAssertTrue(ContinuousBatchingSelfCheck.firstCrashCleared(
+            firstCrashSlots: 8, measurements: (2...7).map { m($0, tps: 60) } + [m(8, exact: false, tps: 60)]
+        ))
+        // A ladder that broke below the first-crashed width never retried
+        // it, even when its bound would have let it: the retry stays pending.
+        XCTAssertFalse(ContinuousBatchingSelfCheck.firstCrashCleared(
+            firstCrashSlots: 8, measurements: [m(2, tps: 60), m(3, exact: false, tps: 60)]
+        ))
+        XCTAssertFalse(ContinuousBatchingSelfCheck.firstCrashCleared(
+            firstCrashSlots: 6, measurements: [m(2, tps: 60), m(3, exact: false, tps: 60)]
+        ))
+        // A record with a pending first crash and an unreadable retry time is due.
+        var record = ContinuousBatchingSelfCheckStore.Record(
+            key: .init(modelSHA256: "m", metallibSHA256: "x", kernelIdentifier: "k", hardwareClass: "h", osBuild: "o"),
+            decision: nil, serialTPS: 0, measurements: [], aloneOutputs: [], inProgressSlots: nil, decidedAt: nil
+        )
+        record.firstCrashSlots = 8
+        record.crashRetryAfter = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3_600))
+        XCTAssertEqual(record.crashLadderBound(), 8)
+        XCTAssertNil(record.crashLadderBound(now: Date().addingTimeInterval(7_200)))
+        record.crashRetryAfter = "not-a-date"
+        XCTAssertNil(record.crashLadderBound())
+    }
+
+    /// #2548 item 12: a repeat crash at exactly the first-crashed width bans
+    /// it on the key; a crash at any other width is a new first crash there.
+    func testSecondCrashAtTheSameWidthBansIt() {
+        let repeatSame = ContinuousBatchingSelfCheck.crashRecord(at: 8, crashedSlots: nil, firstCrashSlots: 8)
+        XCTAssertEqual(repeatSame.crashedSlots, 8)
+        XCTAssertNil(repeatSame.firstCrashSlots)
+        XCTAssertNil(repeatSame.retryAfterSeconds)
+        let farFuture = Date().addingTimeInterval(1_000_000)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.crashLadderBound(
+            crashedSlots: repeatSame.crashedSlots, firstCrashSlots: repeatSame.firstCrashSlots,
+            retryAfter: nil, now: farFuture
+        ), 8, "a ban never expires")
+        let lower = ContinuousBatchingSelfCheck.crashRecord(at: 5, crashedSlots: nil, firstCrashSlots: 8)
+        XCTAssertNil(lower.crashedSlots, "a lower crash is a new first crash, not a repeat")
+        XCTAssertEqual(lower.firstCrashSlots, 5)
+        XCTAssertEqual(lower.retryAfterSeconds, ContinuousBatchingSelfCheck.crashRetryBackoffSeconds)
+        // The lowest ban is kept.
+        XCTAssertEqual(ContinuousBatchingSelfCheck.crashRecord(at: 6, crashedSlots: 4, firstCrashSlots: 6).crashedSlots, 4)
+        // A crash wider than the first-crashed width (which passed its retry)
+        // is a new first crash and keeps any stored ban.
+        let wider = ContinuousBatchingSelfCheck.crashRecord(at: 12, crashedSlots: 14, firstCrashSlots: 8)
+        XCTAssertEqual(wider.crashedSlots, 14)
+        XCTAssertEqual(wider.firstCrashSlots, 12)
+        XCTAssertEqual(wider.retryAfterSeconds, ContinuousBatchingSelfCheck.crashRetryBackoffSeconds)
+    }
+
+    /// #2548 item 12: a record stored before the retry fields carries only
+    /// `crashed_slots`; it decodes with no pending first crash, so the width
+    /// stays banned.
+    func testOldRecordWithCrashedSlotsStaysBanned() throws {
+        let json = """
+        {
+          "key": {
+            "model_sha256": "m", "metallib_sha256": "x", "kernel_identifier": "k",
+            "hardware_class": "h", "os_build": "o", "runtime_build": "r", "decode_window": 16
+          },
+          "decision": {"slots": 3, "reason": "granted", "verified_slots": 3},
+          "serial_tps": 40,
+          "measurements": [],
+          "alone_outputs": [],
+          "no_gain_streak": 0,
+          "crashed_slots": 4
+        }
+        """
+        let record = try JSONDecoder().decode(ContinuousBatchingSelfCheckStore.Record.self, from: Data(json.utf8))
+        XCTAssertEqual(record.crashedSlots, 4)
+        XCTAssertNil(record.firstCrashSlots)
+        XCTAssertNil(record.crashRetryAfter)
+        XCTAssertEqual(record.crashLadderBound(now: Date().addingTimeInterval(1_000_000)), 4)
+        XCTAssertEqual(
+            ContinuousBatchingSelfCheck.ladderUpperBound(
+                maxRows: 16, ownerPinned: nil, crashedSlots: record.crashLadderBound(), queueLimit: 16
+            ),
+            3
+        )
+        // The new fields round-trip under their snake_case keys.
+        var updated = record
+        updated.firstCrashSlots = 8
+        updated.crashRetryAfter = "2026-12-01T00:00:00Z"
+        let encoded = try JSONEncoder().encode(updated)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(object["first_crash_slots"] as? Int, 8)
+        XCTAssertEqual(object["crash_retry_after"] as? String, "2026-12-01T00:00:00Z")
+        XCTAssertEqual(try JSONDecoder().decode(ContinuousBatchingSelfCheckStore.Record.self, from: encoded), updated)
+    }
+
     // MARK: - Throughput noise never switches a batching Mac off
 
     func testProvisionalEightWithNoisyNoGainKeepsEight() {
@@ -239,6 +378,94 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         XCTAssertEqual(store.priorGrant(for: new), 8)
         XCTAssertNil(store.priorGrant(for: otherMac))
         XCTAssertNil(store.priorGrant(for: old))
+    }
+
+    /// #2548 M2: a ban stored under an older key (a probe-version move) is
+    /// carried to a new key as a first crash: the ladder stays below it until
+    /// the retry is due, and a repeat crash there bans it on the new key.
+    func testCrashBanCarriesToANewProbeVersionAsAFirstCrash() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cb-self-check-crash-carry-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ContinuousBatchingSelfCheckStore(configPath: directory.appendingPathComponent("config.yaml").path)
+        let v3 = ContinuousBatchingSelfCheckKey(modelSHA256: "m", metallibSHA256: "x", kernelIdentifier: "k", hardwareClass: "h", osBuild: "o", runtimeBuild: "r+cb-probe-v3/route4096")
+        let v2 = ContinuousBatchingSelfCheckKey(modelSHA256: "m", metallibSHA256: "x", kernelIdentifier: "k", hardwareClass: "h", osBuild: "o", runtimeBuild: "r+cb-probe-v2/route4096")
+        let v4 = ContinuousBatchingSelfCheckKey(modelSHA256: "m", metallibSHA256: "x", kernelIdentifier: "k", hardwareClass: "h", osBuild: "o", runtimeBuild: "r+cb-probe-v4/route4096")
+        let otherMac = ContinuousBatchingSelfCheckKey(modelSHA256: "m", metallibSHA256: "x", kernelIdentifier: "k", hardwareClass: "z", osBuild: "o", runtimeBuild: "r+cb-probe-v4/route4096")
+        for (key, banned) in [(v3, 6), (v2, 4)] {
+            var record = ContinuousBatchingSelfCheckStore.Record(
+                key: key, decision: .init(slots: banned - 1, reason: "granted", verifiedSlots: banned - 1), serialTPS: 50,
+                measurements: [], aloneOutputs: [], inProgressSlots: nil, decidedAt: "2026-10-10T00:00:00Z"
+            )
+            record.crashedSlots = banned
+            try store.store(record)
+        }
+        XCTAssertEqual(store.priorCrashedSlots(for: v4), 4, "the lowest ban is carried")
+        XCTAssertNil(store.priorCrashedSlots(for: otherMac))
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let seeded = store.recordOrSeeded(for: v4, now: now)
+        XCTAssertNil(seeded.crashedSlots)
+        XCTAssertEqual(seeded.firstCrashSlots, 4)
+        XCTAssertEqual(seeded.crashLadderBound(now: now.addingTimeInterval(60)), 4)
+        XCTAssertEqual(
+            ContinuousBatchingSelfCheck.ladderUpperBound(
+                maxRows: 8, ownerPinned: nil, crashedSlots: seeded.crashLadderBound(now: now.addingTimeInterval(60)), queueLimit: 8),
+            3)
+        let repeatCrash = ContinuousBatchingSelfCheck.crashRecord(
+            at: 4, crashedSlots: seeded.crashedSlots, firstCrashSlots: seeded.firstCrashSlots)
+        XCTAssertEqual(repeatCrash.crashedSlots, 4, "a repeat at the carried width bans it on the new key")
+        // A stored record for the key is returned as stored.
+        var stored = seeded
+        stored.firstCrashSlots = nil
+        stored.crashRetryAfter = nil
+        try store.store(stored)
+        XCTAssertNil(store.recordOrSeeded(for: v4, now: now).firstCrashSlots)
+        XCTAssertNil(store.recordOrSeeded(for: otherMac, now: now).firstCrashSlots)
+    }
+
+    /// #2548 L3: a first crash still pending under an older key is carried
+    /// too, with its stored retry time (a fresh backoff when it has none),
+    /// and the lower of a carried ban and a carried first crash wins.
+    func testPendingFirstCrashCarriesToANewKey() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cb-self-check-first-crash-carry-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ContinuousBatchingSelfCheckStore(configPath: directory.appendingPathComponent("config.yaml").path)
+        func key(_ probe: String, hardware: String = "h") -> ContinuousBatchingSelfCheckKey {
+            .init(modelSHA256: "m", metallibSHA256: "x", kernelIdentifier: "k", hardwareClass: hardware, osBuild: "o",
+                  runtimeBuild: "r+\(probe)/route4096")
+        }
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let storedRetry = ISO8601DateFormatter().string(from: now.addingTimeInterval(600))
+        var old = ContinuousBatchingSelfCheckStore.Record(
+            key: key("cb-probe-v3"), decision: .init(slots: 5, reason: "granted", verifiedSlots: 5), serialTPS: 50,
+            measurements: [], aloneOutputs: [], inProgressSlots: nil, decidedAt: "2026-10-10T00:00:00Z"
+        )
+        old.firstCrashSlots = 6
+        old.crashRetryAfter = storedRetry
+        try store.store(old)
+        let seeded = store.recordOrSeeded(for: key("cb-probe-v4"), now: now)
+        XCTAssertNil(seeded.crashedSlots)
+        XCTAssertEqual(seeded.firstCrashSlots, 6)
+        XCTAssertEqual(seeded.crashRetryAfter, storedRetry, "the stored retry time is kept")
+        XCTAssertNil(store.recordOrSeeded(for: key("cb-probe-v4", hardware: "z"), now: now).firstCrashSlots)
+
+        // Without a stored retry time the carried first crash gets a fresh backoff.
+        old.crashRetryAfter = nil
+        try store.store(old)
+        XCTAssertEqual(
+            store.recordOrSeeded(for: key("cb-probe-v4"), now: now).crashRetryAfter,
+            ISO8601DateFormatter().string(from: now.addingTimeInterval(ContinuousBatchingSelfCheck.crashRetryBackoffSeconds))
+        )
+
+        // A lower ban under another key wins over the pending first crash.
+        var banned = ContinuousBatchingSelfCheckStore.Record(
+            key: key("cb-probe-v2"), decision: .init(slots: 3, reason: "granted", verifiedSlots: 3), serialTPS: 50,
+            measurements: [], aloneOutputs: [], inProgressSlots: nil, decidedAt: "2026-10-10T00:00:00Z"
+        )
+        banned.crashedSlots = 4
+        try store.store(banned)
+        XCTAssertEqual(store.recordOrSeeded(for: key("cb-probe-v4"), now: now).firstCrashSlots, 4)
     }
 
     /// SPEC-038 FR-CB11 (v0.3.22): a signed `max_served_slots` bounds the
@@ -912,20 +1139,24 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         XCTAssertEqual(ContinuousBatchingSelfCheck.cohortDecodeTPS(tokens: [16, 16], seconds: [.nan, 0.5]), 64, accuracy: 1e-9)
     }
 
-    /// SPEC-038 v0.3.21 is scoped to glm5_next: a Qwen3.6 tuple (no
-    /// flattened-token cap) keeps origin/main's key byte for byte, so its
-    /// stored grant still matches and never re-measures; only the capped
-    /// glm5_next key moves to the decode-only probe version.
-    func testDecodeOnlyGainLeavesTheQwenSelfCheckKeyUnchanged() {
+    /// #2548 item 1: every family moves to the one decode-only probe
+    /// version, so a key stored by cb-probe-v2 (every family but glm5_next)
+    /// or cb-probe-v3 (glm5_next) matches no live key and re-measures, while
+    /// its grant carries the Mac through the re-run (`priorGrant`).
+    func testEveryFamilyMovesToTheDecodeOnlyProbeVersion() {
         let base = ContinuousBatchingSelfCheckKey.currentRuntimeBuild
+        XCTAssertEqual(ContinuousBatchingSelfCheck.probeVersion, "cb-probe-v4")
         XCTAssertEqual(
             ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 1024),
-            "\(base)+cb-isolation-v1/decode11/verify11+cb-probe-v2/route1024"
+            "\(base)+cb-isolation-v1/decode11/verify11+cb-probe-v4/route1024"
         )
         XCTAssertEqual(
             ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 4096),
-            "\(base)+cb-isolation-v1/decode11/verify11+cb-probe-v2/route4096"
+            "\(base)+cb-isolation-v1/decode11/verify11+cb-probe-v4/route4096"
         )
+        XCTAssertTrue(ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(
+            forwardBound: 11, routeKeyBoundary: 1024, forwardTokenCap: 8
+        ).hasSuffix("+cb-probe-v4/route1024+flat8"))
         let qwen = ContinuousBatchingSelfCheckKey(
             modelSHA256: "3fed776d41b6883888541d19f71a3866acc3bc6e628402066b67e5ac0a676ff1",
             metallibSHA256: "16f1000b756e66caaee9ed0340f617e232aab36aa820e014012f0002c183214e",
@@ -935,16 +1166,38 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
             runtimeBuild: ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 1024),
             decodeWindow: 16
         )
-        let stored = ContinuousBatchingSelfCheckKey(
-            modelSHA256: qwen.modelSHA256, metallibSHA256: qwen.metallibSHA256,
-            kernelIdentifier: qwen.kernelIdentifier, hardwareClass: qwen.hardwareClass, osBuild: qwen.osBuild,
-            runtimeBuild: "\(base)+cb-isolation-v1/decode11/verify11+cb-probe-v2/route1024", decodeWindow: 16
+        for old in ["cb-probe-v2/route1024", "cb-probe-v3/route1024"] {
+            let stored = ContinuousBatchingSelfCheckKey(
+                modelSHA256: qwen.modelSHA256, metallibSHA256: qwen.metallibSHA256,
+                kernelIdentifier: qwen.kernelIdentifier, hardwareClass: qwen.hardwareClass, osBuild: qwen.osBuild,
+                runtimeBuild: "\(base)+cb-isolation-v1/decode11/verify11+\(old)", decodeWindow: 16
+            )
+            XCTAssertNotEqual(qwen, stored, "a key stored by \(old) re-measures")
+        }
+    }
+
+    /// #2548 item 1: the throughput rows decode a 256-token window after the
+    /// first (prefill) token, as msb-throughput times its rows; the
+    /// exactness probe keeps its own completion length unchanged.
+    func testThroughputPassesDecodeAWindowOf256Tokens() {
+        XCTAssertEqual(ContinuousBatchingSelfCheck.throughputDecodeTokens, 256)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.throughputOutputTokens, 257)
+        XCTAssertGreaterThanOrEqual(
+            ContinuousBatchingSelfCheck.throughputOutputTokens,
+            ContinuousBatchingSelfCheck.throughputDecodeTokens + 1
         )
-        XCTAssertEqual(qwen, stored, "a Qwen3.6 key stored before this change still matches")
-        XCTAssertTrue(ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(
-            forwardBound: 11, routeKeyBoundary: 1024, forwardTokenCap: 8
-        ).hasSuffix("+cb-probe-v3/route1024+flat8"))
-        XCTAssertFalse(ContinuousBatchingSelfCheckTarget(key: qwen, maxRows: 8).decodeOnlyGain)
+        // The exactness probe is unchanged: max(48, required cohort tokens + 1).
+        XCTAssertEqual(ContinuousBatchingSelfCheck.maxOutputTokens, 48)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.exactnessOutputTokens(decodeWindow: 1), 48)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.exactnessOutputTokens(decodeWindow: 16), 48)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.exactnessOutputTokens(decodeWindow: 64), 65)
+        XCTAssertEqual(ContinuousBatchingSelfCheck.minimumAggregateGain, 1.2)
+        // 256 decode tokens per row over a 2 s common span is 256 tok/s for
+        // two rows: the rate counts decode tokens only, not the wall time
+        // that included prefill.
+        XCTAssertEqual(
+            ContinuousBatchingSelfCheck.cohortDecodeTPS(tokens: [256, 256], seconds: [2.0, 1.9]), 256, accuracy: 1e-9
+        )
     }
 
     /// #2402 (SPEC-038 v0.3.59): a hybrid Qwen MoE scheduler prefilling above
@@ -954,7 +1207,7 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
     func testHybridQwenMoEChunkKeysTheSelfCheckAndLeavesEveryOtherKeyUnchanged() throws {
         let base = ContinuousBatchingSelfCheckKey.currentRuntimeBuild
         let plain = ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 1024)
-        XCTAssertEqual(plain, "\(base)+cb-isolation-v1/decode11/verify11+cb-probe-v2/route1024")
+        XCTAssertEqual(plain, "\(base)+cb-isolation-v1/decode11/verify11+cb-probe-v4/route1024")
         XCTAssertEqual(
             ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 1024, promptChunkTokens: 2_048),
             plain + "+chunk2048"
@@ -967,7 +1220,7 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         )
         XCTAssertEqual(
             ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 1024, forwardTokenCap: 8),
-            "\(base)+cb-isolation-v1/decode8/verify8+cb-probe-v3/route1024+flat8"
+            "\(base)+cb-isolation-v1/decode8/verify8+cb-probe-v4/route1024+flat8"
         )
         let runtime = try String(
             contentsOf: URL(fileURLWithPath: #filePath)
@@ -988,11 +1241,11 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         ))
     }
 
-    /// The throughput passes time decode only on both sides for a
-    /// `decodeOnlyGain` (glm5_next) target (v0.3.21): the batch runs as a
-    /// cohort and its rate comes from the cohort span, the serial side from
-    /// the stock decode rate. Every other target keeps the end-to-end rates;
-    /// on stock order from three rows its batch also runs as a cohort.
+    /// #2548 item 1: the throughput passes time decode only on both sides
+    /// for every family: the batch always runs as a cohort and its rate
+    /// comes from the cohort span, the serial side from the stock decode
+    /// rate; `decodeOnlyGain` no longer selects the measurement. The lone
+    /// and same-order references use the throughput completion length.
     func testThroughputPassesCompareDecodeRatesOnly() throws {
         let source = try String(
             contentsOf: URL(fileURLWithPath: #filePath)
@@ -1002,16 +1255,112 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         )
         // Check the cohort argument independently of nesting/indentation.
         let normalizedSource = source.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        XCTAssertTrue(normalizedSource.contains("idPrefix: \"cb-self-check-\\(attempt)-k\\(slots)-p\\(pass)\", cohort: decodeOnly || sameOrder"))
-        XCTAssertTrue(source.contains("let serial = decodeOnly ? serialRate.decodeTPS : serialRate.endToEndTPS"))
-        XCTAssertTrue(source.contains("let aggregate = decodeOnly\n                        ? ContinuousBatchingSelfCheck.cohortDecodeTPS("))
+        XCTAssertTrue(normalizedSource.contains("idPrefix: \"cb-self-check-\\(attempt)-k\\(slots)-p\\(pass)\", cohort: true"))
+        XCTAssertTrue(normalizedSource.contains("let serial = serialRate.decodeTPS"))
+        XCTAssertTrue(normalizedSource.contains(
+            "let aggregate = ContinuousBatchingSelfCheck.cohortDecodeTPS( tokens: batch.cohortDecodeTokens, seconds: batch.cohortDecodeSeconds )"
+        ))
+        XCTAssertTrue(normalizedSource.contains("let tokens = ContinuousBatchingSelfCheck.throughputOutputTokens"))
+        XCTAssertTrue(normalizedSource.contains(
+            "record.aloneOutputs = ContinuousBatchingSelfCheck.reusableAloneOutputs( record.aloneOutputs, storedTokens: record.aloneOutputTokens, tokens: tokens )"
+        ))
+        XCTAssertTrue(normalizedSource.contains(
+            "if !ContinuousBatchingSelfCheck.cohortRanFullThroughputWindow(batch.cohortDecodeTokens) {"
+        ))
+        XCTAssertFalse(source.contains("target.decodeOnlyGain"))
+        XCTAssertFalse(source.contains("serialRate.endToEndTPS :"))
+        // The serial baseline runs its iterator to the max-token bound, not
+        // through `generate`, which stops on the model stop set.
         let runtime = try String(
             contentsOf: URL(fileURLWithPath: #filePath)
                 .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
                 .appendingPathComponent("Sources/macprovider-cli/ModelRuntime.swift"),
             encoding: .utf8
         )
-        XCTAssertTrue(runtime.contains("decodeOnlyGain: scheduler.forwardTokenCap != nil"))
+        let serialStart = try XCTUnwrap(runtime.range(of: "func continuousBatchingSelfCheckSerialTPS("))
+        let serialEnd = try XCTUnwrap(runtime.range(of: "func measureStartupThroughput(", range: serialStart.upperBound..<runtime.endIndex))
+        let serialBody = String(runtime[serialStart.upperBound..<serialEnd.lowerBound])
+        XCTAssertTrue(serialBody.contains("ContinuousBatchingSelfCheck.drainSerialDecode(&iterator"))
+        XCTAssertFalse(serialBody.contains("generate(input:"))
+    }
+
+    /// #2548 M1: the serial baseline decodes exactly `throughputDecodeTokens`
+    /// after its first token per prompt, past any stop token, as a batched
+    /// throughput row does; a buyer request still ends it at once.
+    func testSerialBaselineDecodesTheWholeThroughputWindowPastStopTokens() {
+        let eos = 2
+        var tokens = (0..<ContinuousBatchingSelfCheck.throughputOutputTokens)
+            .map { $0 % 30 == 29 ? eos : 100 + $0 }.makeIterator()
+        var ticks = 0.0
+        let run = ContinuousBatchingSelfCheck.drainSerialDecode(&tokens, clock: {
+            ticks += 1
+            return Date(timeIntervalSince1970: ticks)
+        }, shouldContinue: { true })
+        XCTAssertEqual(run.count, ContinuousBatchingSelfCheck.throughputOutputTokens)
+        XCTAssertEqual(run.count - 1, ContinuousBatchingSelfCheck.throughputDecodeTokens)
+        XCTAssertEqual(run.firstTokenAt, Date(timeIntervalSince1970: 1))
+        XCTAssertEqual(run.endedAt, Date(timeIntervalSince1970: 2))
+
+        var yielded = Array(repeating: eos, count: 300).makeIterator()
+        var calls = 0
+        let stopped = ContinuousBatchingSelfCheck.drainSerialDecode(&yielded, shouldContinue: {
+            calls += 1
+            return calls < 3
+        })
+        XCTAssertEqual(stopped.count, 3)
+    }
+
+    /// #2548 L2: throughput passes are checked for exactness over the probe
+    /// length only, so a late flip past it in a 257-token row does not
+    /// revoke a width the 48-token passes granted.
+    func testThroughputExactnessComparesTheProbeLengthOnly() {
+        let probe = ContinuousBatchingSelfCheck.exactnessOutputTokens(decodeWindow: 16)
+        XCTAssertEqual(probe, ContinuousBatchingSelfCheck.maxOutputTokens)
+        let reference = Array(0..<ContinuousBatchingSelfCheck.throughputOutputTokens)
+        var lateFlip = reference
+        lateFlip[200] = -1
+        var earlyFlip = reference
+        earlyFlip[10] = -1
+        let cut = ContinuousBatchingSelfCheck.exactnessPrefix([reference, lateFlip, earlyFlip], tokens: probe)
+        XCTAssertEqual(cut.map(\.count), [probe, probe, probe])
+        XCTAssertEqual(cut[0], cut[1], "a flip past the probe length is not compared")
+        XCTAssertNotEqual(cut[0], cut[2], "a flip within it still is")
+        XCTAssertEqual(ContinuousBatchingSelfCheck.exactnessPrefix([[1, 2]], tokens: probe), [[1, 2]])
+        let source = (try? String(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("Sources/macprovider-cli/ContinuousBatchingSelfCheck.swift"),
+            encoding: .utf8
+        )) ?? ""
+        let normalized = source.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        XCTAssertTrue(normalized.contains(
+            "passes: passes.map { ContinuousBatchingSelfCheck.exactnessPrefix($0, tokens: probeTokens) }, alone: ContinuousBatchingSelfCheck.exactnessPrefix(batchReferences, tokens: probeTokens), prompts: prompts, label: \"batch\","
+        ))
+    }
+
+    /// #2548: a throughput pass counts only when every row decoded the whole
+    /// window beside the full cohort.
+    func testThroughputPassNeedsEveryRowToDecodeTheWholeWindow() {
+        let window = ContinuousBatchingSelfCheck.throughputDecodeTokens
+        XCTAssertTrue(ContinuousBatchingSelfCheck.cohortRanFullThroughputWindow([window, window, window]))
+        XCTAssertFalse(ContinuousBatchingSelfCheck.cohortRanFullThroughputWindow([window, 20, window]))
+        XCTAssertFalse(ContinuousBatchingSelfCheck.cohortRanFullThroughputWindow([0, 0]))
+        XCTAssertFalse(ContinuousBatchingSelfCheck.cohortRanFullThroughputWindow([]))
+    }
+
+    /// #2548: stored lone outputs are discarded only when the length they
+    /// were requested at differs, not because a row ended early.
+    func testStoredLoneOutputsAreKeptWhenARowEndedEarlyAtTheSameLength() {
+        let tokens = ContinuousBatchingSelfCheck.throughputOutputTokens
+        let early = [Array(repeating: 1, count: tokens), Array(repeating: 2, count: 30)]
+        XCTAssertEqual(
+            ContinuousBatchingSelfCheck.reusableAloneOutputs(early, storedTokens: tokens, tokens: tokens), early)
+        XCTAssertEqual(
+            ContinuousBatchingSelfCheck.reusableAloneOutputs(early, storedTokens: 48, tokens: tokens), [])
+        // Records written before the stored length keep the earlier rule.
+        XCTAssertEqual(ContinuousBatchingSelfCheck.reusableAloneOutputs(early, storedTokens: nil, tokens: tokens), [])
+        let full = [Array(repeating: 1, count: tokens)]
+        XCTAssertEqual(ContinuousBatchingSelfCheck.reusableAloneOutputs(full, storedTokens: nil, tokens: tokens), full)
     }
 
     /// Changing the probe changes what a stored result means: the key moves,
@@ -1021,11 +1370,11 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         let live = ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 1024)
         XCTAssertTrue(live.hasSuffix("+\(ContinuousBatchingSelfCheck.probeVersion)/route1024"), live)
         XCTAssertNotEqual(live, ModelRuntime.continuousBatchingSelfCheckRuntimeBuild(forwardBound: 11, routeKeyBoundary: 4096))
-        XCTAssertEqual(ContinuousBatchingSelfCheck.probeVersion, "cb-probe-v2")
+        XCTAssertEqual(ContinuousBatchingSelfCheck.probeVersion, "cb-probe-v4")
         let v1 = "\(ContinuousBatchingSelfCheckKey.currentRuntimeBuild)+cb-isolation-v1/decode11/verify11"
         XCTAssertNotEqual(live, v1)
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cb-probe-v2-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("cb-probe-v4-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = ContinuousBatchingSelfCheckStore(configPath: directory.appendingPathComponent("config.yaml").path)
         var before = ContinuousBatchingSelfCheckKey(
@@ -1241,7 +1590,8 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         let passShape = try XCTUnwrap(normalized.range(of: "reason=pass_mixed_order"))
         let passesJudged = try XCTUnwrap(normalized.range(of: "let passCheck = try await checkRows("))
         XCTAssertLessThan(passShape.lowerBound, passesJudged.lowerBound)
-        XCTAssertTrue(normalized.contains("cohort: decodeOnly || sameOrder"))
+        XCTAssertTrue(normalized.contains("cohort: true"))
+        XCTAssertFalse(normalized.contains("cohort: false"))
     }
 
     /// The three rows of a same-order reference run decode in the same

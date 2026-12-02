@@ -848,10 +848,37 @@ struct ServeCommand: AsyncParsableCommand {
         emergencyOffOverride: Bool,
         autotuneCandidate: Bool,
         switchTargets: WarmSetSwitchTargets,
-        nativeMTP: WarmSetMemberNativeMTP
+        nativeMTP: WarmSetMemberNativeMTP,
+        otherResidentWeightsBytes: [UInt64] = []
     ) async throws -> ModelRuntime {
         let capacity = warmSetMemberCapacity(config: config, limits: limits)
         let context = capacity.contextTokens
+        // #2548 item 9: the member's pool rises to what this Mac's KV memory
+        // holds for it, from its own bound artifact and signed catalog row,
+        // as the boot model's does. Unknown facts keep the row promise.
+        let memberConfigJSONData = binding.loadPath.flatMap {
+            try? Data(contentsOf: URL(fileURLWithPath: ConfigLoader.expandTilde($0), isDirectory: true)
+                .appendingPathComponent("config.json"))
+        }
+        let memberCatalogMinRAMGB = (try? AutotuneStaticInputs.decodeSignedStaticCandidateCatalog(
+            Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8)
+        )).flatMap { catalog in
+            [binding.catalogKey, modelID]
+                .compactMap { $0 }
+                .lazy
+                .compactMap { ModelArtifactSignedRowResolver.lookup($0, in: catalog)?.1.minRAMGB }
+                .first
+        }
+        let memberPoolTokens = AutotuneModelContextCap.servePagedPoolTokens(
+            contextTokens: context,
+            rows: capacity.maxBatch,
+            configJSONData: memberConfigJSONData,
+            hardwareMemoryGB: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: nil).ramGB,
+            catalogMinRAMGB: memberCatalogMinRAMGB,
+            weightsBytes: ProviderContextWorkflow.liveModelFacts(artifactPath: binding.loadPath).weightsBytes,
+            verifiedArtifactBinding: binding.artifactSHA256 != nil,
+            otherResidentWeightsBytes: otherResidentWeightsBytes
+        )
         return try await ModelRuntime(
             modelID: modelID,
             modelLoadPath: binding.loadPath,
@@ -860,9 +887,7 @@ struct ServeCommand: AsyncParsableCommand {
             kvBitsOverride: config.kvBitsOverride,
             familyKVQuantDefault: true,
             pagedKVConfig: config.pagedKV.withFamilyDefaults(modelFamily: family ?? "").sizedToCover(
-                contextTokens: AutotuneModelContextCap.pagedPoolTokens(
-                    contextTokens: context, rows: capacity.maxBatch
-                )
+                contextTokens: memberPoolTokens
             ),
             prefillStepSize: config.prefillStepSize,
             prefillStepSizeExplicitlyConfigured: config.prefillStepSizeExplicitlyConfigured,
@@ -3593,7 +3618,9 @@ struct ServeCommand: AsyncParsableCommand {
                 tierConstant: AutotuneRecommendHardware.tierBatch(chip: chip, memoryGB: memoryGB),
                 pagedFit: pagedFit,
                 fullContextFit: fullContextFit,
-                withheld: withheld
+                withheld: withheld,
+                hardwareMemoryGB: memoryGB,
+                catalogMinRAMGB: servedCatalogMinRAMGB
             )
             let policyCeiling = AutoServedSlots.policyServedSlotCeiling(
                 continuousBatchingPolicy,
@@ -3656,7 +3683,7 @@ struct ServeCommand: AsyncParsableCommand {
         // each verified switch target from the same verified config.json.
         let switchMemoryGB = ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: nil).ramGB
         let switchChip = MachineFingerprinter().sample().chip
-        var switchTargets: [(ids: [String], recomputed: Int, slots: Int)] = []
+        var switchTargets: [(ids: [String], recomputed: Int, slots: Int, poolTokens: Int)] = []
         // SPEC-001-R019: each verified target's signed catalog key, for a
         // further warm member's own native-MTP admission.
         var memberCatalogKeys: [String: String] = [:]
@@ -3711,7 +3738,16 @@ struct ServeCommand: AsyncParsableCommand {
                         slots: slots,
                         modelWeightSizeBytes: weights
                     )
-                    switchTargets.append((ids, knobs.context, knobs.slots))
+                    switchTargets.append((ids, knobs.context, knobs.slots, AutotuneModelContextCap.servePagedPoolTokens(
+                        contextTokens: knobs.context,
+                        rows: knobs.slots,
+                        configJSONData: artifact.configJSONData,
+                        verifiedConfigSHA256: artifact.configSHA256,
+                        hardwareMemoryGB: switchMemoryGB,
+                        catalogMinRAMGB: row.minRAMGB,
+                        weightsBytes: weights,
+                        verifiedArtifactBinding: artifact.configSHA256 != nil
+                    )))
                     return
                 }
                 let knobs = ModelSwitchContext.pagedSwitchKnobs(
@@ -3727,7 +3763,16 @@ struct ServeCommand: AsyncParsableCommand {
                     withheld: targetWithheld,
                     emergencyOff: emergencyOffOverride
                 )
-                switchTargets.append((ids, knobs.context, knobs.slots))
+                switchTargets.append((ids, knobs.context, knobs.slots, AutotuneModelContextCap.servePagedPoolTokens(
+                    contextTokens: knobs.context,
+                    rows: knobs.slots,
+                    configJSONData: artifact.configJSONData,
+                    verifiedConfigSHA256: artifact.configSHA256,
+                    hardwareMemoryGB: switchMemoryGB,
+                    catalogMinRAMGB: row.minRAMGB,
+                    weightsBytes: weights,
+                    verifiedArtifactBinding: artifact.configSHA256 != nil
+                )))
             }
         )
         // SPEC-023-R018 item 9: a generated context gives way when the slot
@@ -3824,14 +3869,20 @@ struct ServeCommand: AsyncParsableCommand {
             maxConcurrencyOverride: nil
         ).maxContextTokens
         let finalRows = ProviderCapacity.servedSlotCount(maxConcurrencyOverride: resolved.maxConcurrencyOverride)
-        var poolTokens = AutotuneModelContextCap.pagedPoolTokens(
-            contextTokens: finalContextTokens, rows: finalRows
+        // #2548 item 9: each pool rises to what this Mac's KV memory holds
+        // for its model, so long concurrent rows are bounded by memory (the
+        // scheduler's MLX admission check) rather than the 4,000-token floor.
+        var poolTokens = AutotuneModelContextCap.servePagedPoolTokens(
+            contextTokens: finalContextTokens,
+            rows: finalRows,
+            configJSONData: servedConfigJSONData,
+            hardwareMemoryGB: switchMemoryGB,
+            catalogMinRAMGB: servedCatalogMinRAMGB,
+            weightsBytes: servedWeightsBytes,
+            verifiedArtifactBinding: startupPreflight.runtimeBinding != nil
         )
         for target in switchTargets {
-            poolTokens = max(
-                poolTokens,
-                AutotuneModelContextCap.pagedPoolTokens(contextTokens: target.recomputed, rows: target.slots)
-            )
+            poolTokens = max(poolTokens, target.poolTokens)
         }
         let startupPagedKVConfig = resolved.pagedKV.withFamilyDefaults(modelFamily: localModelFamily ?? "").sizedToCover(
             contextTokens: poolTokens
@@ -4450,6 +4501,7 @@ struct ServeCommand: AsyncParsableCommand {
             let memberStore = cbSelfCheckStore
             let memberSerialOnly = appliedSmallMRoute == .serialOnly
             let memberTurn = cbSelfCheckTurn
+            let primaryWeightsBytes = servedWeightsBytes
             let drainSeconds = resolved.drainTimeoutSeconds
             let boot = WarmSetBoot(
                 table: table,
@@ -4471,7 +4523,10 @@ struct ServeCommand: AsyncParsableCommand {
                         config: config, limits: spec.limits,
                         acceptedTuples: acceptedTuples, policy: policy,
                         emergencyOffOverride: emergencyOffOverride, autotuneCandidate: autotuneCandidate,
-                        switchTargets: switchTargets, nativeMTP: nativeMTP)
+                        switchTargets: switchTargets, nativeMTP: nativeMTP,
+                        // #2548: the boot model stays resident beside the
+                        // member; an unknown size (0) keeps the row promise.
+                        otherResidentWeightsBytes: [primaryWeightsBytes ?? 0])
                     let memberID = runtime.memoryBudgetMemberID
                     // SPEC-001-R018: the member's solo rate from the probe the
                     // boot model runs at start, before it serves; a sibling

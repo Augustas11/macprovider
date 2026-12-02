@@ -137,16 +137,49 @@ enum BandwidthTier: String, Codable, CaseIterable, Comparable {
             }
             return .s
         }
+        // Non-Ultra chips are tiered by Apple's published memory bandwidth:
+        // decode speed follows bandwidth, not the chip's name. A chip missing
+        // from the table keeps the name rule.
+        if let bandwidth = publishedBandwidthGBps(normalized) {
+            if bandwidth >= tierAMinimumBandwidthGBps { return .a }
+            if bandwidth >= tierBMinimumBandwidthGBps { return .b }
+            return .c
+        }
         if normalized.contains("max") {
-            if let generation = appleSiliconGeneration(normalized) {
-                return generation >= 3 ? .a : .b
-            }
             return .a
         }
         if normalized.contains("pro") {
             return .b
         }
         return .c
+    }
+
+    /// The slowest tier-A chip: M4 Pro (273 GB/s), just below the binned
+    /// M3 Max (300 GB/s) that has always been tier A.
+    static let tierAMinimumBandwidthGBps = 273
+    /// The slowest tier-B chip: M3 Pro (150 GB/s).
+    static let tierBMinimumBandwidthGBps = 150
+
+    /// Apple's published unified-memory bandwidth (GB/s) for each non-Ultra
+    /// chip, at its lowest configuration (a binned Max is slower than the
+    /// full part).
+    static let publishedBandwidthTableGBps: [String: Int] = [
+        "m1": 68, "m1 pro": 200, "m1 max": 400,
+        "m2": 100, "m2 pro": 200, "m2 max": 400,
+        "m3": 100, "m3 pro": 150, "m3 max": 300,
+        "m4": 120, "m4 pro": 273, "m4 max": 410,
+        "m5": 153, "m5 pro": 307, "m5 max": 460,
+    ]
+
+    /// The published bandwidth for a lowercased chip name such as
+    /// `apple m4 pro`, or nil for an Ultra, an unknown generation or an
+    /// unrecognised name.
+    static func publishedBandwidthGBps(_ normalizedChip: String) -> Int? {
+        guard !normalizedChip.contains("ultra"),
+              let generation = appleSiliconGeneration(normalizedChip)
+        else { return nil }
+        let variant = normalizedChip.contains("max") ? " max" : (normalizedChip.contains("pro") ? " pro" : "")
+        return publishedBandwidthTableGBps["m\(generation)\(variant)"]
     }
 
     private static func appleSiliconGeneration(_ normalizedChip: String) -> Int? {
@@ -664,25 +697,73 @@ enum AutotuneModelContextCap {
     /// fit, or the chip/RAM tier constant when that fit is unknown. The paged
     /// reservation may only raise the count. A positive policy ceiling only
     /// caps. `withheld` (a rollout-off revocation of this build) forces 1.
-    /// Unknown geometry (`fullContextFit` and `pagedFit` both nil) keeps the
-    /// tier constant.
+    /// Unknown geometry (`fullContextFit` and `pagedFit` both nil) takes
+    /// `unknownGeometryRows` when the caller passes this Mac's memory and the
+    /// catalog `min_ram_gb`, else the tier constant.
     static func plannedRowCount(
         tierConstant: Int,
         pagedFit: Int?,
         fullContextFit: Int? = nil,
         policyCeiling: Int? = nil,
-        withheld: Bool = false
+        withheld: Bool = false,
+        hardwareMemoryGB: Int? = nil,
+        catalogMinRAMGB: Int? = nil
     ) -> Int {
         if withheld {
             return 1
         }
         let limit = ProviderCapacity.maxConcurrencyOverrideLimit
-        let baseline = min(limit, max(1, fullContextFit ?? tierConstant))
+        var unknownGeometryBaseline = tierConstant
+        if fullContextFit == nil, pagedFit == nil, let hardwareMemoryGB {
+            unknownGeometryBaseline = unknownGeometryRows(
+                tierConstant: tierConstant,
+                hardwareMemoryGB: hardwareMemoryGB,
+                catalogMinRAMGB: catalogMinRAMGB
+            )
+        }
+        let baseline = min(limit, max(1, fullContextFit ?? unknownGeometryBaseline))
         let paged = pagedFit.map { min(limit, max(1, $0)) } ?? baseline
         let raised = max(baseline, paged)
         let capped = (policyCeiling ?? 0) > 0 ? min(raised, policyCeiling ?? raised) : raised
         return max(1, min(capped, limit))
     }
+
+    /// The row bound planned when the model's KV geometry is unknown (no
+    /// verified config, or one whose attention geometry cannot be read). If
+    /// the signed catalog `min_ram_gb` plus the safety margin leaves KV room
+    /// on this Mac, rows open to one per `unknownGeometryRowKVBytes` of that
+    /// room, at least 1 and at most `unknownGeometryRowCeiling` (within the
+    /// 8 GB memory-tier cap), and the CB self-check and the runtime MLX
+    /// memory admission check decide the rows served; paged KV grows on
+    /// demand, so a planned row reserves no memory. Otherwise, or without a
+    /// catalog row, the chip/RAM tier constant stands. Never below it.
+    static func unknownGeometryRows(tierConstant: Int, hardwareMemoryGB: Int, catalogMinRAMGB: Int?) -> Int {
+        let tier = max(1, tierConstant)
+        guard let catalogMinRAMGB, catalogMinRAMGB > 0,
+              let memoryBytes = checkedProduct([UInt64(max(hardwareMemoryGB, 0)), bytesPerGB])
+        else {
+            return tier
+        }
+        let room = usableKVBytes(
+            hardwareMemoryGB: hardwareMemoryGB,
+            catalogMinRAMGB: catalogMinRAMGB,
+            verifiedArtifactSizeBytes: nil
+        )
+        guard room > 0 else { return tier }
+        let byRoom = Int(min(room / unknownGeometryRowKVBytes, UInt64(unknownGeometryRowCeiling)))
+        let rows = ProviderCapacity.boundedServingRows(max(1, byRoom), physicalMemoryBytes: memoryBytes)
+        return max(tier, rows)
+    }
+
+    /// KV room one unknown-geometry row is planned at: a 4,000-token row
+    /// (`minimumServeContext`) at 128 KiB per token, an 8B-class GQA model
+    /// at bf16. Room for less than one such row plans a single row.
+    static let unknownGeometryRowKVBytes: UInt64 = 512 * 1_048_576
+
+    /// The most rows an unknown-geometry plan opens to: the tier and
+    /// autotune bound of SPEC-023-R009 (`ProviderCapacity`), not a measured
+    /// per-model number. The self-check ladder measures within it.
+    static let unknownGeometryRowCeiling = 8
 
     /// The served pair when rows are paged: one row at `context`, every other
     /// row at `minimumServeContext`, plus fixed window bytes per row. The
@@ -792,7 +873,9 @@ enum AutotuneModelContextCap {
             pagedFit: pagedFit,
             fullContextFit: fullContextFit,
             policyCeiling: policyCeiling,
-            withheld: withheld
+            withheld: withheld,
+            hardwareMemoryGB: hardwareMemoryGB,
+            catalogMinRAMGB: catalogMinRAMGB
         )
         return pagedServedContext(
             context: context,
@@ -867,16 +950,113 @@ enum AutotuneModelContextCap {
         )
     }
 
-    /// Tokens the paged pool must cover for the rows the planner promises:
-    /// one row at `contextTokens`, every other row at the 4,000-token floor.
-    static func pagedPoolTokens(contextTokens: Int, rows: Int) -> Int {
+    /// Tokens the paged pool covers for the rows the planner promises: at
+    /// least one row at `contextTokens` and every other row at the
+    /// 4,000-token floor, raised to `memoryBudgetTokens` (what this Mac's
+    /// KV memory envelope holds, `memoryBudgetPoolTokens`) when that is
+    /// larger. The pool is a logical admission cap; KV buffers grow on
+    /// demand and the scheduler's MLX memory admission check still defers
+    /// a row that memory cannot hold, so concurrent long rows are bounded
+    /// by memory, not by the 4,000-token floor.
+    static func pagedPoolTokens(contextTokens: Int, rows: Int, memoryBudgetTokens: Int? = nil) -> Int {
         let context = max(0, contextTokens)
-        guard rows > 1 else { return context }
-        let floor = min(context, minimumServeContext)
-        let (extra, extraOverflow) = floor.multipliedReportingOverflow(by: rows - 1)
-        let (total, totalOverflow) = context.addingReportingOverflow(extraOverflow ? Int.max : extra)
-        if extraOverflow || totalOverflow { return Int.max }
-        return total
+        let promised: Int
+        if rows > 1 {
+            let floor = min(context, minimumServeContext)
+            let (extra, extraOverflow) = floor.multipliedReportingOverflow(by: rows - 1)
+            let (total, totalOverflow) = context.addingReportingOverflow(extraOverflow ? Int.max : extra)
+            promised = extraOverflow || totalOverflow ? Int.max : total
+        } else {
+            promised = context
+        }
+        return max(promised, memoryBudgetTokens ?? 0)
+    }
+
+    /// Tokens of KV this Mac's memory envelope holds for the model: the
+    /// shared KV budget (`usableKVBytes`, 3/4 of RAM after weights and the
+    /// safety margin) less each row's fixed state, over the per-token KV
+    /// bytes. Nil when the config does not hash to `verifiedConfigSHA256`,
+    /// its geometry is unreadable, or it keeps no per-token KV.
+    /// `otherResidentSizesBytes` (#2548): the weights of the other models
+    /// resident beside this one (a warm set); the envelope is then what is
+    /// left after all of them, this model counted at its verified size or
+    /// else its `min_ram_gb`.
+    static func memoryBudgetPoolTokens(
+        configData: Data,
+        verifiedConfigSHA256: String,
+        hardwareMemoryGB: Int,
+        catalogMinRAMGB: Int,
+        rows: Int,
+        verifiedArtifactSizeBytes: Int? = nil,
+        otherResidentSizesBytes: [Int] = []
+    ) -> Int? {
+        guard Data(SHA256.hash(data: configData)).hexLower == verifiedConfigSHA256,
+              let root = strictConfigRoot(configData),
+              let bytesPerToken = kvCacheBytesPerToken(in: root),
+              bytesPerToken > 0,
+              let fixed = checkedProduct([UInt64(max(1, rows)), UInt64(recurrentStateBytesPerSequence(in: root))])
+        else {
+            return nil
+        }
+        let budget: UInt64
+        if otherResidentSizesBytes.isEmpty {
+            budget = usableKVBytes(
+                hardwareMemoryGB: hardwareMemoryGB,
+                catalogMinRAMGB: catalogMinRAMGB,
+                verifiedArtifactSizeBytes: verifiedArtifactSizeBytes
+            )
+        } else {
+            let catalogBytes = max(catalogMinRAMGB, 1).multipliedReportingOverflow(by: 1_073_741_824)
+            let own = verifiedArtifactSizeBytes.flatMap { $0 > 0 ? $0 : nil }
+                ?? (catalogBytes.overflow ? Int.max : catalogBytes.partialValue)
+            budget = usableKVBytes(
+                hardwareMemoryGB: hardwareMemoryGB,
+                catalogMinRAMGB: catalogMinRAMGB,
+                verifiedArtifactSizesBytes: [own] + otherResidentSizesBytes
+            )
+        }
+        guard budget > fixed else { return 0 }
+        return Int(min((budget - fixed) / UInt64(bytesPerToken), UInt64(Int.max)))
+    }
+
+    /// The paged pool a serve builds its runtime with: `pagedPoolTokens`
+    /// raised to the memory budget when the served model's facts are known.
+    /// `verifiedConfigSHA256` is the bound artifact's config hash; without
+    /// one the bytes are hashed as read, as `AutoServedSlots.pagedFitSlots`
+    /// does. The budget needs the config bytes and a catalog min_ram_gb, or
+    /// a verified artifact binding with its size; otherwise the pool is
+    /// today's promise. `otherResidentWeightsBytes` (#2548): the weights of
+    /// the other models resident beside this one (a warm member counts the
+    /// boot model's); an unknown (0) size there keeps today's promise.
+    static func servePagedPoolTokens(
+        contextTokens: Int,
+        rows: Int,
+        configJSONData: Data?,
+        verifiedConfigSHA256: String? = nil,
+        hardwareMemoryGB: Int,
+        catalogMinRAMGB: Int?,
+        weightsBytes: UInt64?,
+        verifiedArtifactBinding: Bool,
+        otherResidentWeightsBytes: [UInt64] = []
+    ) -> Int {
+        let artifactBytes = weightsBytes.flatMap { $0 > 0 && $0 <= UInt64(Int.max) ? Int($0) : nil }
+        let others = otherResidentWeightsBytes.compactMap { $0 > 0 && $0 <= UInt64(Int.max) ? Int($0) : nil }
+        var budget: Int?
+        if let configJSONData,
+           hardwareMemoryGB > 0,
+           others.count == otherResidentWeightsBytes.count,
+           catalogMinRAMGB != nil || (verifiedArtifactBinding && artifactBytes != nil) {
+            budget = memoryBudgetPoolTokens(
+                configData: configJSONData,
+                verifiedConfigSHA256: verifiedConfigSHA256 ?? Data(SHA256.hash(data: configJSONData)).hexLower,
+                hardwareMemoryGB: hardwareMemoryGB,
+                catalogMinRAMGB: catalogMinRAMGB ?? 1,
+                rows: rows,
+                verifiedArtifactSizeBytes: artifactBytes,
+                otherResidentSizesBytes: others
+            )
+        }
+        return pagedPoolTokens(contextTokens: contextTokens, rows: rows, memoryBudgetTokens: budget)
     }
 
     private static func honestSingleRowContext(
@@ -3134,6 +3314,159 @@ struct AutotuneRecommendRequest {
     var generatedAt: Date
     var donorMode: Bool
     var buyerTTFTCeilingMS: Int
+    /// The on-device continuous-batching gain granted for each catalog key on
+    /// this Mac's hardware class (`AutotuneContinuousBatchingGain`). A key
+    /// without a stored grant scores at 1.0.
+    var continuousBatchingGains: [String: Double] = [:]
+}
+
+/// Read-only view of the CB self-check store (`ContinuousBatchingSelfCheckStore`)
+/// for recommendation ranking: the measured aggregate gain of each stored
+/// grant, keyed by catalog row. Never writes the store.
+enum AutotuneContinuousBatchingGain {
+    /// One stored record decoded on its own (`readRecords`): a record this
+    /// build cannot decode is skipped, not the whole store.
+    private struct LenientRecord: Decodable {
+        let record: ContinuousBatchingSelfCheckStore.Record?
+
+        init(from decoder: any Decoder) throws {
+            record = try? ContinuousBatchingSelfCheckStore.Record(from: decoder)
+        }
+    }
+
+    private struct Document: Decodable {
+        let schemaVersion: String
+        let records: [LenientRecord]
+
+        enum CodingKeys: String, CodingKey {
+            case schemaVersion = "schema_version"
+            case records
+        }
+    }
+
+    /// Whether `record` was measured by the current probe
+    /// (`ContinuousBatchingSelfCheck.probeVersion`, stamped into the key's
+    /// runtime build). Gains from older probes measured something else
+    /// (cb-probe-v2 timed 48 tokens end to end) and are not compared.
+    static func measuredByCurrentProbe(_ record: ContinuousBatchingSelfCheckStore.Record) -> Bool {
+        record.key.runtimeBuild.contains("+\(ContinuousBatchingSelfCheck.probeVersion)/")
+    }
+
+    /// The gain measured at a finished grant's slot count: the stored median
+    /// gain, else aggregate over the record's serial baseline, clamped to at
+    /// most the granted slot count (rows decoding together cannot exceed it).
+    /// Nil for a refusal, an unfinished step, a non-finite gain, or a grant
+    /// without a throughput measurement at its slot count.
+    static func grantedGain(_ record: ContinuousBatchingSelfCheckStore.Record) -> Double? {
+        guard let decision = record.decision, decision.slots > 1, record.inProgressSlots == nil,
+              let measurement = record.measurements.last(where: {
+                  $0.slots == decision.slots && $0.throughputMeasured && $0.conformant
+              })
+        else { return nil }
+        let gain = measurement.gain > 0
+            ? measurement.gain
+            : (record.serialTPS > 0 ? measurement.aggregateTPS / record.serialTPS : 0)
+        guard gain.isFinite, gain > 1 else { return nil }
+        return min(gain, Double(decision.slots))
+    }
+
+    /// The gain a row without a current-probe result on this Mac scores at:
+    /// the median of this Mac's current-probe granted gains, at least 1.0
+    /// (1.0 when there are none), so a challenger nobody has measured here
+    /// is not ranked below an incumbent only because the incumbent was.
+    static func prior(_ granted: [Double]) -> Double {
+        let sorted = granted.filter(\.isFinite).sorted()
+        guard !sorted.isEmpty else { return 1 }
+        let middle = sorted.count / 2
+        let median = sorted.count % 2 == 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
+        return max(1, median)
+    }
+
+    /// Catalog key -> score gain for records on `hardwareClass` measured by
+    /// the current probe, matched by the row's signed model artifact digest.
+    /// For each model the newest decided record (by `decided_at`, then store
+    /// order) counts: a grant gives its `grantedGain`, a refusal
+    /// (`slots <= 1`) 1.0. A record mid-remeasure, or a grant with no
+    /// throughput measurement at its slot count, is skipped, so the
+    /// next-newest record or the prior applies. Every other row gets `prior`
+    /// of the granted gains. Keys whose gain is 1.0 are omitted (the score
+    /// reads a missing key as 1.0).
+    static func gains(
+        records: [ContinuousBatchingSelfCheckStore.Record],
+        hardwareClass: String,
+        catalog: CandidateCatalog
+    ) -> [String: Double] {
+        let formatter = ISO8601DateFormatter()
+        var newest: [String: (date: Date, record: ContinuousBatchingSelfCheckStore.Record)] = [:]
+        for record in records
+        where record.key.hardwareClass == hardwareClass && measuredByCurrentProbe(record)
+            && record.inProgressSlots == nil && record.remeasureInProgress != true {
+            guard let decision = record.decision else { continue }
+            if decision.slots > 1, !record.measurements.contains(where: {
+                $0.slots == decision.slots && $0.throughputMeasured && $0.conformant
+            }) { continue }
+            let date = record.decidedAt.flatMap { formatter.date(from: $0) } ?? .distantPast
+            if let current = newest[record.key.modelSHA256], current.date > date { continue }
+            newest[record.key.modelSHA256] = (date, record)
+        }
+        let byModel = newest.mapValues { grantedGain($0.record) ?? 1 }
+        let fallback = prior(byModel.values.filter { $0 > 1 })
+        var gains: [String: Double] = [:]
+        for (key, row) in catalog.rows {
+            let measured = row.modelSHA256.flatMap { $0.isEmpty ? nil : byModel[$0] }
+            let gain = measured ?? fallback
+            if gain > 1 { gains[key] = gain }
+        }
+        return gains
+    }
+
+    /// The stored records, read under the store's own file rules (regular,
+    /// owner-only, no symlink, size-bounded); a file failure reads as none
+    /// and a record that does not decode is skipped.
+    static func readRecords(url: URL) -> [ContinuousBatchingSelfCheckStore.Record] {
+        let fd = url.path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) }
+        guard fd >= 0 else { return [] }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == getuid(),
+              (st.st_mode & 0o077) == 0,
+              st.st_size <= ContinuousBatchingSelfCheckStore.maxFileBytes,
+              let data = try? handle.readToEnd()
+        else { return [] }
+        return records(from: data)
+    }
+
+    /// The decodable records of a store document of a readable schema.
+    static func records(from data: Data) -> [ContinuousBatchingSelfCheckStore.Record] {
+        guard let document = try? JSONDecoder().decode(Document.self, from: data),
+              ContinuousBatchingSelfCheckStore.readableSchemaVersions.contains(document.schemaVersion)
+        else { return [] }
+        return document.records.compactMap(\.record)
+    }
+
+    /// The gains for this Mac from the store next to `configPath`.
+    static func load(
+        configPath: String?,
+        hardware: AutotuneRecommendHardware,
+        catalog: CandidateCatalog
+    ) -> [String: Double] {
+        load(
+            configPath: configPath,
+            hardwareClass: ContinuousBatchingPolicySelection.hardwareClass(chip: hardware.chip, ramGB: hardware.memoryGB),
+            catalog: catalog
+        )
+    }
+
+    static func load(
+        configPath: String?,
+        hardwareClass: String,
+        catalog: CandidateCatalog
+    ) -> [String: Double] {
+        let store = ContinuousBatchingSelfCheckStore(configPath: configPath ?? AppConfig.defaultConfigPath)
+        return gains(records: readRecords(url: store.url), hardwareClass: hardwareClass, catalog: catalog)
+    }
 }
 
 struct AutotuneCandidateScore: Equatable {
@@ -3240,35 +3573,14 @@ struct AutotuneRecommendEngine {
     // and present, but conservatively weighted at zero pending a measured
     // cache-hit-rate signal, so effective_prompt_rate == prompt_rate today.
     static let payoutPromptCacheHitFraction = 0.0
-    // SPEC-023 §4.1 RAM-class recommendation rule (#1483). On a Mac at or above
-    // `ramClassRuleMinMemoryGB`, the raw-score pick must not hand back an 8 GB
-    // onboarding SKU when a RAM-class-matched dense row is still eligible: the
-    // score is `payout × tps × demand × supply-deficit`, and the ~2× faster
-    // 3 GB row can out-score the 8 GB rows on throughput. The rule holds even
-    // when the 3 GB row has the higher raw_score, whatever the signed rate
-    // card prices each row at. A row that
-    // fails a HARD eligibility gate (swap, thermal, buyer-TTFT ceiling) is not
-    // eligible and thus never a RAM-class-matched row, so the carve-out — fall
-    // back to the onboarding SKU only when every RAM-class row failed a hard
-    // gate — falls out of the `eligible` filter. Advisory TPS/TTFT drift never
-    // vetoes eligibility and therefore never sends a 16 GB Mac back to 3 GB.
-    static let ramClassRuleMinMemoryGB = 16
-    // A RAM-class-matched row consumes essentially the whole 16 GB class: its
-    // `min_ram_gb` sits at the fit ceiling (`16 - safetyMargin = 12`). Llama 3.1
-    // 8B and Qwen3-8B are 12; the Llama 3.2 3B onboarding SKU is 4.
-    static let ramClassMatchedFloorGB = 16 - safetyMarginGB
-    // The 8 GB onboarding SKU floor: `8 - safetyMargin = 4`. Keeps Llama 3.2 3B
-    // the 8 GB default (Entry 116 / SPEC-003) while excluding it as the 16 GB
-    // paid default when a RAM-class row is eligible.
-    static let ramClassOnboardingCeilingGB = 8 - safetyMarginGB
 
-    static func isRAMClassMatched(minRAMGB: Int) -> Bool {
-        minRAMGB >= ramClassMatchedFloorGB
+    /// The throughput multiplier a stored CB grant gives a row's score. A
+    /// missing, non-finite or sub-1.0 gain is 1.0: that row serves one stream.
+    static func continuousBatchingGainMultiplier(_ gain: Double?) -> Double {
+        guard let gain, gain.isFinite, gain > 1 else { return 1 }
+        return gain
     }
 
-    static func isRAMClassOnboardingSKU(minRAMGB: Int) -> Bool {
-        minRAMGB <= ramClassOnboardingCeilingGB
-    }
     /// Integrity / update-required warnings that fail closed before paid
     /// recommend / prefetch. Baked-catalog transport fallback stays out of this
     /// set so SPEC-023 local diagnostics remain available offline (#582).
@@ -3393,7 +3705,10 @@ struct AutotuneRecommendEngine {
                 * providerShare
             let demandScore = demandAvailable ? max(demand.demandWeight, request.demandRank.coldStartFloor) : 0
             let shortageScore = demandAvailable ? demand.effectiveSupplyDeficitMultiplier : 0
-            let expectedEarningsScore = payoutScore * max(tps, 0) * demandScore * shortageScore
+            // Sessions served at once: the stored on-device CB gain for this
+            // model and hardware class, else 1.0 (one stream).
+            let batchingGain = Self.continuousBatchingGainMultiplier(request.continuousBatchingGains[modelKey])
+            let expectedEarningsScore = payoutScore * max(tps, 0) * batchingGain * demandScore * shortageScore
             let headroom = Double(request.hardware.memoryGB - Self.safetyMarginGB - candidate.minRAMGB)
             let servedModel = rateMatch.map {
                 request.rateCard.servedModelKey(modelKey: modelKey, rateCardKey: $0.key)
@@ -3479,27 +3794,6 @@ struct AutotuneRecommendEngine {
                 )
             )
         }
-        // SPEC-023 §4.1 RAM-class rule (#1483). Look up a scored row's catalog
-        // `min_ram_gb`; unknown rows are treated as neither matched nor an
-        // onboarding SKU so the rule only ever demotes a positively-identified
-        // small SKU.
-        func minRAMGB(of score: AutotuneCandidateScore) -> Int? {
-            request.candidateCatalog.rows[score.catalogKey]?.minRAMGB
-        }
-        // The rule is active only when this Mac is in the 16 GB+ class AND at
-        // least one RAM-class-matched row is eligible (i.e. not every such row
-        // failed a hard gate).
-        let ramClassRuleActive = request.hardware.memoryGB >= Self.ramClassRuleMinMemoryGB
-            && scoredUnsorted.contains { score in
-                score.eligible && (minRAMGB(of: score).map(Self.isRAMClassMatched) ?? false)
-            }
-        // An eligible onboarding SKU is demoted below every RAM-class-matched
-        // eligible row while the rule is active.
-        func ramClassDemoted(_ score: AutotuneCandidateScore) -> Bool {
-            ramClassRuleActive
-                && score.eligible
-                && (minRAMGB(of: score).map(Self.isRAMClassOnboardingSKU) ?? false)
-        }
         // SPEC-023 §4.1: eligibility remains authoritative; this exact
         // catalog identity is preferred only on the 8 GB tier.
         func preferred8GBModel(_ score: AutotuneCandidateScore) -> Bool {
@@ -3528,12 +3822,6 @@ struct AutotuneRecommendEngine {
             let preferA = preferred8GBModel(a)
             let preferB = preferred8GBModel(b)
             if preferA != preferB { return preferA }
-            // RAM-class-matched rows outrank the demoted onboarding SKU
-            // regardless of raw score. Both policy overrides use stable
-            // per-row keys so the sort stays transitive.
-            let demoteA = ramClassDemoted(a)
-            let demoteB = ramClassDemoted(b)
-            if demoteA != demoteB { return !demoteA }
             return rawScoreOrdering(a, b)
         }
         .enumerated()
@@ -3554,9 +3842,6 @@ struct AutotuneRecommendEngine {
                         next.explanation.summary = "Eligible, but the 8 GB policy prefers Bonsai-2 2B on this Mac."
                     }
                     next.why = next.explanation.summary
-                } else if ramClassDemoted(next) {
-                    next.explanation.lostReason = "deprioritized_ram_class_onboarding_sku"
-                    next.explanation.summary = "Eligible, but reserved as the 8 GB onboarding model; this Mac has memory for a RAM-class model."
                 } else if offset == 0 {
                     next.explanation.lostReason = "selected_best_expected_earning_potential"
                     next.explanation.summary = "Selected for the best estimated earning potential on this Mac."

@@ -1,6 +1,15 @@
 # SPEC-002 — Phase 4 Coordinator: Mac Provider Request Router
 
-**Version:** 1.6.44 (2026-11-29, catalog rows resolve model aliases; state_update slot raise)
+**Version:** 1.6.45 (2026-12-01, provider slot ceiling 32)
+
+**Change log v1.6.45 (2026-12-01, Related: #2548):** `pool.max_concurrency_ceiling`
+defaults to 32, the provider CLI's own row ceiling, instead of 8. The clamp
+on a heartbeat's `max_concurrency`, its derived slot counts and a
+`state_update` raise is unchanged; only the bound moves, so a Mac whose
+SPEC-038 CB self-check verifies more than 8 exact, faster rows is routed at
+its verified count. A claim above 32 is still clamped and counted. The
+checked-in Pearl template pins 32; the value takes effect on a coordinator
+restart.
 
 **Change log v1.6.44 (2026-11-29, Related: #2530):** Three coordinator
 capacity and admission fixes.

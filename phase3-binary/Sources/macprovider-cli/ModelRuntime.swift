@@ -14245,13 +14245,30 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
             contextTokens: AutotuneModelContextCap.pagedPoolTokens(contextTokens: contextTokens, rows: rows))
     }
 
+    /// #2548 H1: the tokens conversation-cache retention reserves for serving
+    /// rows. The pool may rise to the memory budget (`servePagedPoolTokens`),
+    /// which is at least `slots x context`; reserving that would leave no
+    /// retention. Reserve the pool the planner promises instead (context plus
+    /// the 4,000-token floor per extra row, on the default block count), as
+    /// before the budget raise. An explicit operator pool is kept as set.
+    nonisolated static func conversationCacheResidentTokens(
+        _ config: PagedKVConfig,
+        contextTokens: Int,
+        rows: Int
+    ) -> Int {
+        let pool = config.maxResidentTokens
+        guard !config.maxPhysicalBlocksExplicit, config.blockSizeTokens > 0 else { return pool }
+        let promised = PagedKVConfig(blockSizeTokens: config.blockSizeTokens).sizedToCover(
+            contextTokens: AutotuneModelContextCap.pagedPoolTokens(contextTokens: contextTokens, rows: rows))
+        return min(pool, promised.maxResidentTokens)
+    }
+
     private func configureConversationCacheMemoryBudget() {
-        let (poolTokens, overflow) = pagedKVConfig.blockSizeTokens.multipliedReportingOverflow(
-            by: pagedKVConfig.maxPhysicalBlocks)
         conversationCache.memoryBudget.configure(
             maxContextTokens: maxContextTokens,
             slots: servedSlotLimit,
-            residentTokens: overflow ? Int.max : poolTokens,
+            residentTokens: Self.conversationCacheResidentTokens(
+                pagedKVConfig, contextTokens: maxContextTokens, rows: servedSlotLimit),
             verifyBytes: Self.nativeMTPRoundByteCapacity(from: currentNativeMTPAdmissionCapability) ?? 0,
             pagedRows: continuousBatchScheduler != nil)
     }
@@ -14558,7 +14575,7 @@ maxTokens: 1,
             for prompt in prompts {
                 try Task.checkCancellation()
                 let start = Date()
-                let result: BlockingGenerateResult = try await container.perform { context in
+                let result: ContinuousBatchingSelfCheckSerialDecode = try await container.perform { context in
                     let lmInput = LMInput(text: LMInput.Text(tokens: MLXArray(prompt.map(Int32.init))))
                     var parameters = try Self.makeServeGenerateParameters(
                         model: context.model,
@@ -14580,22 +14597,34 @@ maxTokens: 1,
                     return try await blockingInferenceExecutor.run { [parameters] cancellation in
                         gpuTurn.begin(.prefillChunk(tokens: min(prefillStepSize, prompt.count)))
                         defer { gpuTurn.end() }
-                        // Yield to a buyer at once: the driver cancels this
-                        // task when a request arrives.
-                        return BlockingGenerateResult(try generate(input: lmInput, parameters: parameters, context: context) { (_: [Int]) in
+                        // #2548 M1: the iterator `generate` builds, run to its
+                        // max-token bound without the model stop set, so the
+                        // serial side decodes the same tokens as a batched
+                        // row (which carries no stop set). Yield to a buyer
+                        // at once: the driver cancels this task when a
+                        // request arrives.
+                        var iterator = try TokenIterator(input: lmInput, model: context.model, parameters: parameters)
+                        let run = ContinuousBatchingSelfCheck.drainSerialDecode(&iterator, shouldContinue: {
                             gpuTurn.end()
-                            let disposition = cancellation.isCancelled ? GenerateDisposition.stop : GenerateDisposition.more
-                            if disposition == .more { gpuTurn.begin(.decodeStep(rows: 1)) }
-                            return disposition
+                            let more = !cancellation.isCancelled
+                            if more { gpuTurn.begin(.decodeStep(rows: 1)) }
+                            return more
                         })
+                        MLX.Stream.defaultStream.synchronize()
+                        // The decode span ends when the GPU work has.
+                        return ContinuousBatchingSelfCheckSerialDecode(
+                            count: run.count, firstTokenAt: run.firstTokenAt, endedAt: Date())
                     }
                 }
                 try Task.checkCancellation()
                 seconds += Date().timeIntervalSince(start)
-                tokens += result.generationTokenCount
-                if result.generationTokenCount > 1, result.generateTime > 0 {
-                    decodeTokens += result.generationTokenCount - 1
-                    decodeSeconds += result.generateTime
+                tokens += result.count
+                if result.count > 1, let firstTokenAt = result.firstTokenAt {
+                    let elapsed = result.endedAt.timeIntervalSince(firstTokenAt)
+                    if elapsed > 0 {
+                        decodeTokens += result.count - 1
+                        decodeSeconds += elapsed
+                    }
                 }
             }
             return ContinuousBatchingSelfCheckSerialRate(

@@ -1382,8 +1382,10 @@ final class ModelsSubcommandTests: XCTestCase {
     }
 
     /// Without readable KV geometry the memory fit is unknown; a signed
-    /// recommendation may then carry at most the chip/RAM tier constant.
-    func testAdoptRecommendationWithUnknownGeometryAcceptsAtMostTheTierSlots() throws {
+    /// recommendation may then carry at most the rows `autotune --recommend`
+    /// plans for it (#2548 item 11): 8 when the catalog min_ram_gb leaves KV
+    /// room on this Mac, else the chip/RAM tier constant.
+    func testAdoptRecommendationWithUnknownGeometryAcceptsAtMostThePlannedRows() throws {
         let fixture = try AdoptionFixture(current: "old-model", target: "new-model")
         try Data(#"{"max_position_embeddings": 8192}"#.utf8).write(to: fixture.artifact.appendingPathComponent("config.json"))
         let inspection = try ModelArtifactVerifier.inspectCanonicalArtifact(directory: fixture.artifact)
@@ -1393,19 +1395,22 @@ final class ModelsSubcommandTests: XCTestCase {
             configJSONData: inspection.configJSONData,
             configSHA256: inspection.configSHA256
         )
-        let row = fixture.catalogRow(modelID: fixture.targetModelID)
-        func validate(maxBatch: Int) throws {
+        func validate(maxBatch: Int, minRAMGB: Int) throws {
             try ModelsAdoptRecommendationCommand.validateSignedContextAuthority(
                 recommendation: Self.parsedAdoption(fixture: fixture, maxContext: 8_192, hardwareMemoryGB: 64, maxBatch: maxBatch),
-                row: row,
+                row: fixture.catalogRow(modelID: fixture.targetModelID, minRAMGB: minRAMGB),
                 artifact: artifact,
                 draftModel: nil
             )
         }
-        // Apple M4 Max with 64 GB: tier constant 2.
-        XCTAssertNoThrow(try validate(maxBatch: 2))
-        XCTAssertThrowsError(try validate(maxBatch: 3)) { error in
-            XCTAssertTrue(String(describing: error).contains("tier"), "\(error)")
+        // Apple M4 Max with 64 GB, a 1 GB catalog row: KV room, 8 rows.
+        XCTAssertNoThrow(try validate(maxBatch: 8, minRAMGB: 1))
+        XCTAssertThrowsError(try validate(maxBatch: 9, minRAMGB: 1)) { error in
+            XCTAssertTrue(String(describing: error).contains("unknown-geometry row cap 8"), "\(error)")
+        }
+        // A 64 GB catalog row leaves no KV room: the tier constant 2 stands.
+        XCTAssertThrowsError(try validate(maxBatch: 3, minRAMGB: 64)) { error in
+            XCTAssertTrue(String(describing: error).contains("unknown-geometry row cap 2"), "\(error)")
         }
     }
 

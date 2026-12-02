@@ -139,7 +139,7 @@ struct NativeMTPLabCBInputs {
 
     static func requireAdmission(_ result: ContinuousBatchingPolicyLoadResult,
                                  tuple: ContinuousBatchingRequestedTuple, slots: Int) throws {
-        guard result.admitsContinuousBatching(modelFamily: "deepseek_v4", tuple: tuple),
+        guard result.selection.admitsDeepseekV4Pool(tuple),
               let entry = result.selection.entries.first(where: { $0.tuple.modelID == tuple.modelID }),
               entry.rollout == .on, entry.maxServedSlots == 4, (1...4).contains(slots),
               entry.tuple.tokenizerSHA256 == tuple.tokenizerSHA256,

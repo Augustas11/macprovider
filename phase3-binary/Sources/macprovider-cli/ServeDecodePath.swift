@@ -661,14 +661,10 @@ extension ModelRuntime {
         let bound = min(deviceBound, forwardTokenCap ?? Int.max)
         let cap = forwardTokenCap.map { "+flat\($0)" } ?? ""
         let chunk = promptChunkTokens.map { "+chunk\($0)" } ?? ""
-        // glm5_next (the only capped backend) measures a decode-only gain
-        // (SPEC-038 v0.3.21) under its own probe version; every other key is
-        // unchanged.
-        let probe = forwardTokenCap == nil
-            ? ContinuousBatchingSelfCheck.probeVersion
-            : ContinuousBatchingSelfCheck.glm5NextProbeVersion
+        // Every family measures the same decode-only gain (#2548 item 1), so
+        // one probe version serves every key.
         return "\(ContinuousBatchingSelfCheckKey.currentRuntimeBuild)+cb-isolation-v1/decode\(bound)/verify\(bound)"
-            + "+\(probe)/route\(routeKeyBoundary)" + cap
+            + "+\(ContinuousBatchingSelfCheck.probeVersion)/route\(routeKeyBoundary)" + cap
             + (smallMRoute == .stockOrder ? "+small_m_stock_order" : "") + chunk
     }
 
