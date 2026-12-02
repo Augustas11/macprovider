@@ -78,14 +78,10 @@ struct SwarmsScreen: View {
         }
         .sheet(item: $editing) { swarm in
             SwarmEditorSheet(swarm: swarm, agents: agents.agents) { updated in
-                do {
-                    try store.save(updated)
-                    selection = updated.id
-                    editing = nil
-                    errorMessage = nil
-                } catch {
-                    errorMessage = error.localizedDescription
-                }
+                try store.save(updated)
+                selection = updated.id
+                editing = nil
+                errorMessage = nil
             }
         }
         .accessibilityIdentifier("malibu.swarms.screen")
@@ -132,7 +128,7 @@ struct SwarmsScreen: View {
                     .lineLimit(2 ... 5)
                     .textFieldStyle(.roundedBorder)
                     .disabled(runner.isRunning)
-                if runner.isRunning {
+                if runner.isRunning && runner.activeDefinitionID == swarm.id {
                     Button("Stop All", systemImage: "stop.fill", role: .destructive) {
                         runner.stopAll()
                     }
@@ -141,12 +137,16 @@ struct SwarmsScreen: View {
                         runner.start(swarm: swarm, agents: agents.agents, goal: goalPrompt)
                         selectedSeatID = runner.seatStates.first?.id
                     }
-                    .disabled(goalPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || goalPrompt.utf8.count > ChatStore.maxPromptBytes)
+                    .disabled(runner.isRunning || goalPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || goalPrompt.utf8.count > ChatStore.maxPromptBytes)
                     .keyboardShortcut(.return, modifiers: .command)
                 }
             }
 
-            if let notice = runner.notice {
+            if runner.isRunning && runner.activeDefinitionID != swarm.id {
+                Text("Another swarm is currently running.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let notice = runner.notice {
                 Text(notice).font(.caption).foregroundStyle(.secondary)
             }
 
@@ -289,30 +289,42 @@ struct SwarmsScreen: View {
     }
 
     private var accountingBar: some View {
-        HStack(spacing: 16) {
-            if let rollup = runner.usageRollup {
-                Text("Prompt: \(rollup.promptTokens) (cached: \(rollup.cachedPromptTokens), \(Int((rollup.cacheHitRatio * 100).rounded()))%)")
-                    .font(.caption.monospaced())
-                Text("Completion: \(rollup.completionTokens)")
-                    .font(.caption.monospaced())
-                if rollup.usageComplete, let completeTotal = rollup.completeTotalTokens {
-                    Text("Total: \(completeTotal) tokens")
-                        .font(.caption.monospaced().weight(.semibold))
-                } else {
-                    Text("Total: Incomplete")
-                        .font(.caption.monospaced().weight(.semibold))
-                        .foregroundStyle(.orange)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 16) {
+                if let rollup = runner.usageRollup {
+                    Text("Prompt: \(rollup.promptTokens) (cached: \(rollup.cachedPromptTokens), \(Int((rollup.cacheHitRatio * 100).rounded()))%)")
+                        .font(.caption.monospaced())
+                    Text("Completion: \(rollup.completionTokens)")
+                        .font(.caption.monospaced())
+                    if rollup.usageComplete, let completeTotal = rollup.completeTotalTokens {
+                        Text("Total: \(completeTotal) tokens")
+                            .font(.caption.monospaced().weight(.semibold))
+                    } else {
+                        Text("Total: Incomplete")
+                            .font(.caption.monospaced().weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
+                } else if let usageNotice = runner.usageNotice {
+                    if usageNotice.hasPrefix("Incomplete") {
+                        Text("Total: Incomplete")
+                            .font(.caption.monospaced().weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
+                    Text(usageNotice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if let swarmID = runner.activeSwarmID {
+                    Text("Swarm ID: \(swarmID)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
                 }
-            } else if let usageNotice = runner.usageNotice {
+                Spacer()
+            }
+            if runner.usageRollup != nil, let usageNotice = runner.usageNotice {
                 Text(usageNotice)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if let swarmID = runner.activeSwarmID {
-                Text("Swarm ID: \(swarmID)")
-                    .font(.caption.monospaced())
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-            Spacer()
         }
         .accessibilityIdentifier("malibu.swarms.accounting-bar")
     }
@@ -334,8 +346,15 @@ private struct SwarmEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State var swarm: SwarmDefinition
     let agents: [AgentDefinition]
-    let onSave: (SwarmDefinition) -> Void
+    let onSave: (SwarmDefinition) throws -> Void
     @State private var validationError: String?
+
+    private func nextUnusedSeatID() -> String {
+        let used = Set(swarm.seats.map(\.seatID))
+        var n = 1
+        while used.contains("seat-\(n)") { n += 1 }
+        return "seat-\(n)"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -358,9 +377,8 @@ private struct SwarmEditorSheet: View {
                 Spacer()
                 Button("Add seat", systemImage: "plus") {
                     guard let first = agents.first, swarm.seats.count < SwarmDefinition.maxSeats else { return }
-                    let nextNum = swarm.seats.count + 1
                     swarm.seats.append(SwarmSeatDefinition(
-                        seatID: "seat-\(nextNum)",
+                        seatID: nextUnusedSeatID(),
                         agentID: first.id,
                         isLead: swarm.seats.isEmpty,
                         underTest: true
@@ -376,6 +394,9 @@ private struct SwarmEditorSheet: View {
                             .frame(width: 110)
                             .textFieldStyle(.roundedBorder)
                         Picker("Agent", selection: $seat.agentID) {
+                            if !agents.contains(where: { $0.id == seat.agentID }) {
+                                Text("Missing agent (choose one)").tag(seat.agentID)
+                            }
                             ForEach(agents) { agent in
                                 Text(agent.name).tag(agent.id)
                             }
@@ -404,9 +425,14 @@ private struct SwarmEditorSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Save") {
+                    let validAgentIDs = Set(agents.map(\.id))
+                    guard swarm.seats.allSatisfy({ validAgentIDs.contains($0.agentID) }) else {
+                        validationError = "Every seat must select an existing Named Agent."
+                        return
+                    }
                     do {
                         try swarm.validate()
-                        onSave(swarm)
+                        try onSave(swarm)
                     } catch {
                         validationError = error.localizedDescription
                     }

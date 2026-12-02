@@ -19,11 +19,11 @@ final class AgentModelTransport {
     private let gateway: ConnectedGatewayClient
     private let buyerKey: () throws -> String
     private let port: () -> Int?
-    private let swarmContext: (swarmID: String, seatID: String)?
+    private let swarmContext: SwarmRequestContext?
     init(local: (any ChatTransport)? = nil, gateway: ConnectedGatewayClient = ConnectedGatewayClient(),
          buyerKey: @escaping () throws -> String = ConnectedBuyerKeychain.read,
          port: @escaping () -> Int? = { ProviderConfig.readHTTPPort() },
-         swarmContext: (swarmID: String, seatID: String)? = nil) {
+         swarmContext: SwarmRequestContext? = nil) {
         self.local = local ?? LocalChatTransport(); self.gateway = gateway
         self.buyerKey = buyerKey; self.port = port; self.swarmContext = swarmContext
     }
@@ -53,14 +53,7 @@ final class AgentModelTransport {
             guard !response.truncated else { throw ChatFailure.limit }
             return response
         case .network:
-            var extraHeaders: [String: String] = [:]
-            if let swarmContext,
-               SwarmTagValidation.isValid(swarmContext.swarmID),
-               SwarmTagValidation.isValid(swarmContext.seatID) {
-                extraHeaders["X-Malibu-Swarm-Id"] = swarmContext.swarmID
-                extraHeaders["X-Malibu-Seat-Id"] = swarmContext.seatID
-            }
-            return try await gateway.complete(body: body, key: buyerKey(), extraHeaders: extraHeaders)
+            return try await gateway.complete(body: body, key: buyerKey(), swarmContext: swarmContext)
         }
     }
 }

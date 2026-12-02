@@ -2,6 +2,11 @@ import Combine
 import Darwin
 import Foundation
 
+struct SwarmRequestContext: Equatable, Sendable {
+    let swarmID: String
+    let seatID: String
+}
+
 enum SwarmTopology: String, Codable, CaseIterable, Identifiable, Sendable {
     case panel
     case team
@@ -27,10 +32,12 @@ enum SwarmTagValidation {
     static let maxLength = 64
 
     /// Matches Malibu gateway X-Malibu-Swarm-Id / X-Malibu-Seat-Id contract:
-    /// 1..64 ASCII characters in [A-Za-z0-9._-].
+    /// 1..64 ASCII characters in [A-Za-z0-9._-], and never starts with '.'
+    /// (rejects ".", "..", and hidden dotfiles for URL and filesystem safety).
     static func isValid(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed == raw, trimmed.utf8.count <= maxLength else { return false }
+        guard !trimmed.isEmpty, trimmed == raw, trimmed.utf8.count <= maxLength,
+              !trimmed.hasPrefix(".") else { return false }
         for byte in trimmed.utf8 {
             let ok = (byte >= 0x30 && byte <= 0x39) // 0-9
                 || (byte >= 0x41 && byte <= 0x5A) // A-Z
@@ -71,15 +78,17 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
 
     func validate() throws {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty, trimmedName.utf8.count <= 200,
+        guard !trimmedName.isEmpty, name.utf8.count <= 200,
               !seats.isEmpty, seats.count <= Self.maxSeats,
               (1 ... Self.maxSeats).contains(maxConcurrency)
         else { throw SwarmStoreFailure.invalid }
 
         var seenSeatIDs = Set<String>()
+        var seenUUIDs = Set<UUID>()
         for seat in seats {
             guard SwarmTagValidation.isValid(seat.seatID),
                   seenSeatIDs.insert(seat.seatID).inserted,
+                  seenUUIDs.insert(seat.id).inserted,
                   seat.preapprovedTools.count <= 64
             else { throw SwarmStoreFailure.invalid }
         }
@@ -177,6 +186,25 @@ struct SwarmUsageRollup: Equatable, Sendable {
     let usageComplete: Bool
     let seats: [SwarmSeatUsageRollup]
 
+    func failingClosed() -> SwarmUsageRollup {
+        SwarmUsageRollup(
+            swarmID: swarmID,
+            requests: requests,
+            completedRequests: completedRequests,
+            failedRequests: failedRequests,
+            seatCount: seatCount,
+            promptTokens: promptTokens,
+            uncachedPromptTokens: uncachedPromptTokens,
+            cachedPromptTokens: cachedPromptTokens,
+            completionTokens: completionTokens,
+            totalTokens: totalTokens,
+            completeTotalTokens: nil,
+            cacheHitRatio: cacheHitRatio,
+            usageComplete: false,
+            seats: seats
+        )
+    }
+
     static func decode(_ data: Data) throws -> Self {
         guard data.count <= ConnectedGatewayClient.maximumResponseBytes else {
             throw ConnectedAppsError.invalidResponse
@@ -195,14 +223,17 @@ struct SwarmUsageRollup: Equatable, Sendable {
               let cachedPromptTokens = root["cached_prompt_tokens"] as? Int, cachedPromptTokens >= 0,
               let completionTokens = root["completion_tokens"] as? Int, completionTokens >= 0,
               let totalTokens = root["total_tokens"] as? Int, totalTokens >= 0,
-              let usageComplete = root["usage_complete"] as? Bool
+              let reportedComplete = root["usage_complete"] as? Bool,
+              let rawSeats = root["seats"] as? [[String: Any]], rawSeats.count <= 256
         else { throw ConnectedAppsError.invalidResponse }
 
-        let completeTotal = root["complete_total_tokens"] as? Int
+        let rawCompleteTotal = root["complete_total_tokens"] as? Int
+        if let rawCompleteTotal, rawCompleteTotal < 0 {
+            throw ConnectedAppsError.invalidResponse
+        }
         let ratio = (root["cache_hit_ratio"] as? NSNumber)?.doubleValue ?? 0.0
-        let rawSeats = root["seats"] as? [[String: Any]] ?? []
         let seats: [SwarmSeatUsageRollup] = try rawSeats.map { row in
-            guard let sid = row["seat_id"] as? String, !sid.isEmpty,
+            guard let sid = row["seat_id"] as? String, SwarmTagValidation.isValid(sid),
                   let sReq = row["requests"] as? Int, sReq >= 0,
                   let sComp = row["completed_requests"] as? Int, sComp >= 0,
                   let sFail = row["failed_requests"] as? Int, sFail >= 0,
@@ -211,8 +242,14 @@ struct SwarmUsageRollup: Equatable, Sendable {
                   let sCached = row["cached_prompt_tokens"] as? Int, sCached >= 0,
                   let sOut = row["completion_tokens"] as? Int, sOut >= 0,
                   let sTotal = row["total_tokens"] as? Int, sTotal >= 0,
-                  let sComplete = row["usage_complete"] as? Bool
+                  let sReportedComplete = row["usage_complete"] as? Bool
             else { throw ConnectedAppsError.invalidResponse }
+            let sRawComplete = row["complete_total_tokens"] as? Int
+            if let sRawComplete, sRawComplete < 0 {
+                throw ConnectedAppsError.invalidResponse
+            }
+            let sEffectiveComplete = sReportedComplete && sReq > 0 && sFail == 0 && sComp == sReq && sRawComplete != nil
+            let sRawRatio = (row["cache_hit_ratio"] as? NSNumber)?.doubleValue ?? 0.0
             return SwarmSeatUsageRollup(
                 seatID: sid,
                 requests: sReq,
@@ -223,13 +260,20 @@ struct SwarmUsageRollup: Equatable, Sendable {
                 cachedPromptTokens: sCached,
                 completionTokens: sOut,
                 totalTokens: sTotal,
-                completeTotalTokens: row["complete_total_tokens"] as? Int,
-                cacheHitRatio: (row["cache_hit_ratio"] as? NSNumber)?.doubleValue ?? 0.0,
-                usageComplete: sComplete,
+                completeTotalTokens: sEffectiveComplete ? sRawComplete : nil,
+                cacheHitRatio: sRawRatio.isFinite ? min(1.0, max(0.0, sRawRatio)) : 0.0,
+                usageComplete: sEffectiveComplete,
                 models: row["models"] as? [String] ?? [],
                 receiptIDs: row["receipt_ids"] as? [String] ?? []
             )
         }
+        // Fail closed if reported fields contradict completeness.
+        let effectiveComplete = reportedComplete
+            && requests > 0
+            && failed == 0
+            && completed == requests
+            && rawCompleteTotal != nil
+            && !seats.contains(where: { !$0.usageComplete })
         return SwarmUsageRollup(
             swarmID: swarmID,
             requests: requests,
@@ -241,9 +285,9 @@ struct SwarmUsageRollup: Equatable, Sendable {
             cachedPromptTokens: cachedPromptTokens,
             completionTokens: completionTokens,
             totalTokens: totalTokens,
-            completeTotalTokens: usageComplete ? completeTotal : nil,
+            completeTotalTokens: effectiveComplete ? rawCompleteTotal : nil,
             cacheHitRatio: ratio.isFinite ? min(1.0, max(0.0, ratio)) : 0.0,
-            usageComplete: usageComplete,
+            usageComplete: effectiveComplete,
             seats: seats
         )
     }
@@ -258,6 +302,7 @@ final class SwarmStore: ObservableObject {
     private var file: URL { directory.appendingPathComponent("swarms.json") }
     private var runsDirectory: URL { directory.appendingPathComponent("runs", isDirectory: true) }
     private static let byteLimit = 1_048_576
+    private static let maxRunLogBytes: off_t = 1_048_576
     private static let maxRunLogs = 20
 
     init(directory: URL? = nil) {
@@ -299,7 +344,14 @@ final class SwarmStore: ObservableObject {
             let fd = open(logFile.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard fd >= 0 else { return }
             defer { close(fd) }
-            _ = fchmod(fd, 0o600)
+            var info = stat()
+            guard fstat(fd, &info) == 0,
+                  info.st_mode & S_IFMT == S_IFREG,
+                  info.st_uid == getuid(),
+                  info.st_nlink == 1,
+                  info.st_size <= Self.maxRunLogBytes,
+                  fchmod(fd, 0o600) == 0
+            else { return }
             line.withUnsafeBytes { ptr in
                 guard let base = ptr.baseAddress else { return }
                 var written = 0
@@ -309,7 +361,9 @@ final class SwarmStore: ObservableObject {
                     written += n
                 }
             }
-            pruneOldRunLogs()
+            if event.type == "swarm_start" {
+                pruneOldRunLogs()
+            }
         } catch {
             // Board logging is best-effort local telemetry; never fail a swarm run.
         }
@@ -340,9 +394,12 @@ final class SwarmStore: ObservableObject {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
+        let fd = open(dir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw SwarmStoreFailure.unsafeFile }
+        defer { close(fd) }
         var info = stat()
-        guard lstat(dir.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
-              info.st_uid == getuid(), chmod(dir.path, 0o700) == 0
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+              info.st_uid == getuid(), fchmod(fd, 0o700) == 0
         else { throw SwarmStoreFailure.unsafeFile }
     }
 
@@ -355,12 +412,15 @@ final class SwarmStore: ObservableObject {
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_uid == getuid(), info.st_size <= Self.byteLimit
+              info.st_uid == getuid(), info.st_nlink == 1,
+              info.st_size <= Self.byteLimit, fchmod(fd, 0o600) == 0
         else { throw SwarmStoreFailure.unsafeFile }
-        let data = FileHandle(fileDescriptor: fd, closeOnDealloc: false).readDataToEndOfFile()
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let data = try handle.read(upToCount: Self.byteLimit + 1) ?? Data()
         guard data.count <= Self.byteLimit else { throw SwarmStoreFailure.unsafeFile }
+        do { try MalibuStrictJSON.rejectDuplicateKeys(data) } catch { throw SwarmStoreFailure.unsafeFile }
         let decoded = try JSONDecoder().decode([SwarmDefinition].self, from: data)
-        guard decoded.count <= 100 else { throw SwarmStoreFailure.limit }
+        guard decoded.count <= 100, Set(decoded.map(\.id)).count == decoded.count else { throw SwarmStoreFailure.limit }
         for item in decoded { try item.validate() }
         swarms = decoded
     }

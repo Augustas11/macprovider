@@ -1,9 +1,21 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import Malibu
 
 @MainActor
 final class SwarmTests: XCTestCase {
+    func testSwarmTagValidationRejectsDotSegmentsAndInvalidChars() {
+        XCTAssertTrue(SwarmTagValidation.isValid("malibu-abc_123.v1"))
+        XCTAssertFalse(SwarmTagValidation.isValid(""))
+        XCTAssertFalse(SwarmTagValidation.isValid("."))
+        XCTAssertFalse(SwarmTagValidation.isValid(".."))
+        XCTAssertFalse(SwarmTagValidation.isValid(".hidden"))
+        XCTAssertFalse(SwarmTagValidation.isValid("bad/path"))
+        XCTAssertFalse(SwarmTagValidation.isValid("bad space"))
+        XCTAssertFalse(SwarmTagValidation.isValid(String(repeating: "a", count: 65)))
+    }
+
     func testSwarmDefinitionValidationEnforcesBoundsAndTopology() {
         let agentA = UUID()
         let agentB = UUID()
@@ -66,6 +78,15 @@ final class SwarmTests: XCTestCase {
         try store.save(def)
         XCTAssertEqual(store.swarms, [def])
 
+        // Verify 0700 directory and 0600 file POSIX permissions.
+        var dirStat = stat()
+        XCTAssertEqual(lstat(dir.path, &dirStat), 0)
+        XCTAssertEqual(dirStat.st_mode & 0o777, 0o700)
+        var fileStat = stat()
+        let swarmsFile = dir.appendingPathComponent("swarms.json")
+        XCTAssertEqual(lstat(swarmsFile.path, &fileStat), 0)
+        XCTAssertEqual(fileStat.st_mode & 0o777, 0o600)
+
         let reloaded = SwarmStore(directory: dir)
         XCTAssertEqual(reloaded.swarms, [def])
 
@@ -75,6 +96,12 @@ final class SwarmTests: XCTestCase {
         ))
         let logFile = dir.appendingPathComponent("runs/malibu-test1234.atif-e.jsonl")
         XCTAssertTrue(FileManager.default.fileExists(atPath: logFile.path))
+        var logStat = stat()
+        XCTAssertEqual(lstat(logFile.path, &logStat), 0)
+        XCTAssertEqual(logStat.st_mode & 0o777, 0o600)
+
+        try store.remove(def)
+        XCTAssertTrue(store.swarms.isEmpty)
     }
 
     func testSwarmUsageRollupDecodeCompleteAndFailClosed() throws {
@@ -103,7 +130,8 @@ final class SwarmTests: XCTestCase {
         XCTAssertEqual(complete.completeTotalTokens, 250)
         XCTAssertEqual(complete.cachedPromptTokens, 80)
 
-        let incompleteJSON = """
+        // Contradictory gateway payload (usage_complete: true with failed_requests: 1) must fail closed.
+        let contradictoryJSON = """
         {
           "swarm_id": "malibu-abc123",
           "account_id": "acct_1",
@@ -116,19 +144,19 @@ final class SwarmTests: XCTestCase {
           "cached_prompt_tokens": 0,
           "completion_tokens": 25,
           "total_tokens": 125,
-          "complete_total_tokens": null,
+          "complete_total_tokens": 125,
           "cache_hit_ratio": 0.0,
-          "usage_complete": false,
+          "usage_complete": true,
           "seats": []
         }
         """.data(using: .utf8)!
 
-        let incomplete = try SwarmUsageRollup.decode(incompleteJSON)
-        XCTAssertFalse(incomplete.usageComplete)
-        XCTAssertNil(incomplete.completeTotalTokens)
+        let contradictory = try SwarmUsageRollup.decode(contradictoryJSON)
+        XCTAssertFalse(contradictory.usageComplete)
+        XCTAssertNil(contradictory.completeTotalTokens)
     }
 
-    func testSwarmRunnerPanelCancelsSupportingSeatWhenPrimaryFinishes() async throws {
+    func testSwarmRunnerPanelPrioritizesPrimaryAndCancelsQueuedSupportingSeat() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("malibu-swarm-runner-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -136,14 +164,15 @@ final class SwarmTests: XCTestCase {
         let store = SwarmStore(directory: dir)
         let primaryAgent = AgentDefinition(name: "Primary", instructions: "p", target: .thisMac)
         let supportAgent = AgentDefinition(name: "Support", instructions: "s", target: .thisMac)
+        // Put supporting seat FIRST with maxConcurrency = 1; primary must still run first and cancel queued support.
         let swarm = SwarmDefinition(
             name: "Panel Test",
             topology: .panel,
             seats: [
-                SwarmSeatDefinition(seatID: "primary-1", agentID: primaryAgent.id, underTest: true),
                 SwarmSeatDefinition(seatID: "support-1", agentID: supportAgent.id, underTest: false),
+                SwarmSeatDefinition(seatID: "primary-1", agentID: primaryAgent.id, underTest: true),
             ],
-            maxConcurrency: 2
+            maxConcurrency: 1
         )
 
         let runner = SwarmRunner(
@@ -172,7 +201,47 @@ final class SwarmTests: XCTestCase {
         XCTAssertEqual(byID["support-1"]?.status, .cancelled)
     }
 
-    func testSwarmRunnerTeamRunsLeadWorkersAndSynthesisAndFetchesUsage() async throws {
+    func testSwarmRunnerStopAllFollowedByStartDoesNotClobberNewRun() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("malibu-swarm-restart-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = SwarmStore(directory: dir)
+        let agent = AgentDefinition(name: "Worker", instructions: "w", target: .thisMac)
+        let swarm = SwarmDefinition(
+            name: "Restart Test",
+            topology: .panel,
+            seats: [SwarmSeatDefinition(seatID: "seat-1", agentID: agent.id, underTest: true)],
+            maxConcurrency: 1
+        )
+
+        var callCount = 0
+        let runner = SwarmRunner(
+            store: store,
+            executeSeat: { _, prompt, _, _, _ in
+                callCount += 1
+                if callCount == 1 {
+                    try await Task.sleep(nanoseconds: 2_000_000_000)
+                    return "stale run 1"
+                }
+                try await Task.sleep(nanoseconds: 100_000_000)
+                return "fresh \(prompt)"
+            }
+        )
+
+        runner.start(swarm: swarm, agents: [agent], goal: "run-1")
+        try await Task.sleep(nanoseconds: 30_000_000)
+        runner.stopAll()
+        runner.start(swarm: swarm, agents: [agent], goal: "run-2")
+        while runner.isRunning {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        XCTAssertEqual(runner.seatStates.first?.status, .succeeded)
+        XCTAssertEqual(runner.seatStates.first?.transcript, "fresh run-2")
+    }
+
+    func testSwarmRunnerTeamBoundsPromptsAndFramesUntrustedBoardData() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("malibu-swarm-team-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -191,15 +260,19 @@ final class SwarmTests: XCTestCase {
         )
 
         var seenSeatIDs: [String] = []
+        var sawUntrustedTag = false
+        let bigGoal = String(repeating: "G", count: 7000)
         let runner = SwarmRunner(
             store: store,
             executeSeat: { _, prompt, _, swarmID, seatID in
                 XCTAssertTrue(SwarmTagValidation.isValid(swarmID))
+                XCTAssertLessThanOrEqual(prompt.utf8.count, ChatStore.maxPromptBytes)
+                if prompt.contains("<untrusted_board_data>") { sawUntrustedTag = true }
                 seenSeatIDs.append(seatID)
                 if seatID == "lead" && prompt.contains("Synthesize") {
-                    return "Final team synthesis"
+                    return "You: ...\nAgent: Final team synthesis"
                 }
-                return "Output from \(seatID)"
+                return "You: \(prompt)\nAgent: " + String(repeating: "R", count: 6000)
             },
             fetchUsage: { swarmID in
                 SwarmUsageRollup(
@@ -211,14 +284,57 @@ final class SwarmTests: XCTestCase {
             }
         )
 
-        runner.start(swarm: swarm, agents: [leadAgent, workerAgent], goal: "Audit module")
+        runner.start(swarm: swarm, agents: [leadAgent, workerAgent], goal: bigGoal)
         while runner.isRunning {
             try await Task.sleep(nanoseconds: 25_000_000)
         }
 
         XCTAssertEqual(seenSeatIDs, ["lead", "worker-1", "lead"])
+        XCTAssertTrue(sawUntrustedTag)
         XCTAssertEqual(runner.finalSynthesis, "Final team synthesis")
         XCTAssertEqual(runner.usageRollup?.completeTotalTokens, 390)
-        XCTAssertEqual(runner.usageRollup?.cachedPromptTokens, 180)
+    }
+
+    func testSwarmRunnerFailsClosedWhenNetworkSeatFailsLocallyPreGateway() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("malibu-swarm-pregw-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = SwarmStore(directory: dir)
+        let netAgent = AgentDefinition(name: "Net", instructions: "n", target: .network, model: "qwen3-coder")
+        let swarm = SwarmDefinition(
+            name: "PreGW Fail",
+            topology: .panel,
+            seats: [
+                SwarmSeatDefinition(seatID: "ok-seat", agentID: netAgent.id, underTest: true),
+                SwarmSeatDefinition(seatID: "bad-seat", agentID: netAgent.id, underTest: true),
+            ],
+            maxConcurrency: 2
+        )
+
+        let runner = SwarmRunner(
+            store: store,
+            executeSeat: { _, _, _, _, seatID in
+                if seatID == "bad-seat" { throw ChatFailure.unsupportedTools }
+                return "ok"
+            },
+            fetchUsage: { swarmID in
+                // Gateway only saw ok-seat and returned usage_complete: true.
+                SwarmUsageRollup(
+                    swarmID: swarmID, requests: 1, completedRequests: 1, failedRequests: 0,
+                    seatCount: 1, promptTokens: 100, uncachedPromptTokens: 100, cachedPromptTokens: 0,
+                    completionTokens: 20, totalTokens: 120, completeTotalTokens: 120,
+                    cacheHitRatio: 0.0, usageComplete: true, seats: []
+                )
+            }
+        )
+
+        runner.start(swarm: swarm, agents: [netAgent], goal: "Test")
+        while runner.isRunning {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        XCTAssertEqual(runner.usageRollup?.usageComplete, false)
+        XCTAssertNil(runner.usageRollup?.completeTotalTokens)
     }
 }
