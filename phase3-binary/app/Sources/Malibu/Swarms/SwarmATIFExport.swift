@@ -105,13 +105,10 @@ enum SwarmATIFExport {
                 "cached_prompt_tokens": usageRollup.cachedPromptTokens,
                 "completion_tokens": usageRollup.completionTokens,
                 "total_tokens": usageRollup.totalTokens,
-                "cache_hit_ratio": usageRollup.cacheHitRatio,
-                "complete_total_tokens": usageRollup.usageComplete ? (usageRollup.completeTotalTokens as Any) : NSNull(),
+                "cache_hit_ratio": usageRollup.cacheHitRatio.isFinite ? min(1.0, max(0.0, usageRollup.cacheHitRatio)) : 0.0,
+                "complete_total_tokens": usageRollup.usageComplete ? (usageRollup.completeTotalTokens.map { $0 as Any } ?? NSNull()) : NSNull(),
                 "receipt_ids": Array(Set(usageRollup.seats.flatMap(\.receiptIDs))).sorted(),
             ]
-            if !usageRollup.usageComplete {
-                ext["complete_total_tokens"] = NSNull()
-            }
             try appendJSON(ext)
         }
 
@@ -148,15 +145,17 @@ enum SwarmATIFExport {
 
     /// Strips common API key / bearer token shapes so exported trajectories never leak credentials.
     static func redactSecrets(_ text: String) -> String {
-        let patterns = [
-            "Bearer\\s+[A-Za-z0-9._\\-]{8,}",
-            "mp_[A-Za-z0-9_\\-]{8,}",
-            "wses_[A-Za-z0-9_\\-]{8,}",
-            "sk-[A-Za-z0-9_\\-]{12,}",
+        let rules: [(String, NSRegularExpression.Options)] = [
+            ("(?:Bearer|Basic)\\s+[A-Za-z0-9._+/=\\-]{8,}", [.caseInsensitive]),
+            ("mp_[A-Za-z0-9_\\-]{8,}", []),
+            ("wses_[A-Za-z0-9_\\-]{8,}", []),
+            ("sk-[A-Za-z0-9_\\-]{12,}", []),
+            ("gh[pousr]_[A-Za-z0-9_]{16,}", []),
+            ("github_pat_[A-Za-z0-9_]{16,}", []),
         ]
         var result = text
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+        for (pattern, options) in rules {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: options) {
                 let range = NSRange(result.startIndex..., in: result)
                 result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "[REDACTED]")
             }

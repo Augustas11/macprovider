@@ -183,9 +183,12 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
                   seat.preapprovedTools.count <= 64
             else { throw SwarmStoreFailure.invalid }
             if seat.runtime == .cliHarness {
-                guard seat.resolvedHarness != nil else { throw SwarmStoreFailure.invalid }
+                // CLI coding harnesses MUST run inside isolated git worktrees (Legion only).
+                guard topology == .legion, seat.resolvedHarness != nil else { throw SwarmStoreFailure.invalid }
                 if let model = seat.cliModel, !model.isEmpty {
-                    guard model.utf8.count <= 512, ProcessEnvironmentSanitizer.isSafeValue(model) else {
+                    guard model.utf8.count <= 512,
+                          !model.hasPrefix("-"),
+                          ProcessEnvironmentSanitizer.isSafeValue(model) else {
                         throw SwarmStoreFailure.invalid
                     }
                 }

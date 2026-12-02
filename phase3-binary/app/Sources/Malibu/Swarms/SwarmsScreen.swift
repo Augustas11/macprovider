@@ -26,6 +26,7 @@ struct SwarmsScreen: View {
     @State private var goalPrompt = ""
     @State private var selectedSeatID: UUID?
     @State private var inspectorTab: SwarmInspectorTab = .board
+    @State private var isApplyingDiff = false
     @State private var errorMessage: String?
 
     private var selected: SwarmDefinition? { store.swarms.first { $0.id == selection } }
@@ -39,7 +40,6 @@ struct SwarmsScreen: View {
                     Button("New swarm", systemImage: "plus") {
                         editing = defaultNewSwarm()
                     }
-                    .disabled(agents.agents.isEmpty)
                 }
                 .padding()
 
@@ -74,7 +74,7 @@ struct SwarmsScreen: View {
                 ContentUnavailableView(
                     "Choose a swarm",
                     systemImage: "person.3.sequence",
-                    description: Text("Compose Named Agents into a Panel or Team swarm with shared-prefix routing on Malibu network or local execution on This Mac.")
+                    description: Text("Compose Named Agents or CLI coding harnesses into Panel, Team, or Legion swarms.")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -94,6 +94,9 @@ struct SwarmsScreen: View {
         var swarm = SwarmDefinition()
         if let first = agents.agents.first {
             swarm.seats = [SwarmSeatDefinition(seatID: "seat-1", agentID: first.id, isLead: true, underTest: true)]
+        } else {
+            swarm.topology = .legion
+            swarm.seats = [SwarmSeatDefinition(seatID: "cand-1", runtime: .cliHarness, cliHarness: TerminalHarness.claudeCode.rawValue, underTest: true)]
         }
         return swarm
     }
@@ -181,11 +184,17 @@ struct SwarmsScreen: View {
                         Text("Seats (\(swarm.seats.count), max concurrency \(swarm.maxConcurrency))")
                             .font(.headline)
                         ForEach(swarm.seats) { seat in
-                            let agentName = agents.agents.first(where: { $0.id == seat.agentID })?.name ?? "Missing agent"
-                            let target = agents.agents.first(where: { $0.id == seat.agentID })?.target.title ?? "Unknown"
+                            let label: String = {
+                                if seat.runtime == .cliHarness {
+                                    return "\(seat.resolvedHarness?.title ?? "CLI Harness") (CLI Harness)"
+                                }
+                                let name = agents.agents.first(where: { $0.id == seat.agentID })?.name ?? "Missing agent"
+                                let target = agents.agents.first(where: { $0.id == seat.agentID })?.target.title ?? "Unknown"
+                                return "\(name) (\(target))"
+                            }()
                             HStack {
                                 Text(seat.seatID).font(.body.monospaced())
-                                Text("· \(agentName) (\(target))").foregroundStyle(.secondary)
+                                Text("· \(label)").foregroundStyle(.secondary)
                                 Spacer()
                                 if swarm.topology == .team && seat.isLead {
                                     Text("Lead").font(.caption.weight(.semibold))
@@ -348,17 +357,24 @@ struct SwarmsScreen: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             VStack(alignment: .leading, spacing: 10) {
-                if let winner = runner.winnerSeatID {
+                if let winner = runner.winnerSeatID,
+                   let winState = runner.seatStates.first(where: { $0.seatID == winner }),
+                   let winGrade = runner.gradeResults[winState.id] {
                     HStack(spacing: 8) {
                         Text("Winner: \(winner)")
                             .font(.headline)
-                        Button("Apply to Workspace") {
-                            Task {
-                                do { try await runner.applyWinningDiff(seatID: winner) }
-                                catch { errorMessage = error.localizedDescription }
+                        if !winGrade.diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button("Apply to Workspace") {
+                                guard !isApplyingDiff else { return }
+                                isApplyingDiff = true
+                                Task {
+                                    defer { isApplyingDiff = false }
+                                    do { try await runner.applyWinningDiff(seatID: winner) }
+                                    catch { errorMessage = error.localizedDescription }
+                                }
                             }
+                            .disabled(runner.isRunning || isApplyingDiff)
                         }
-                        .disabled(runner.isRunning)
                     }
                 }
                 ForEach(runner.seatStates) { seat in
@@ -376,13 +392,16 @@ struct SwarmsScreen: View {
                                 Spacer()
                                 if !grade.diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                     Button("Apply diff") {
+                                        guard !isApplyingDiff else { return }
+                                        isApplyingDiff = true
                                         Task {
+                                            defer { isApplyingDiff = false }
                                             do { try await runner.applyWinningDiff(seatID: seat.seatID) }
                                             catch { errorMessage = error.localizedDescription }
                                         }
                                     }
                                     .controlSize(.small)
-                                    .disabled(runner.isRunning)
+                                    .disabled(runner.isRunning || isApplyingDiff)
                                 }
                             }
                             if !grade.diff.isEmpty {
@@ -409,7 +428,8 @@ struct SwarmsScreen: View {
             let data = try runner.exportATIFv2()
             let panel = NSSavePanel()
             panel.nameFieldStringValue = "\(runner.activeSwarmID ?? "swarm").atif.jsonl"
-            panel.allowedContentTypes = [.plainText]
+            panel.allowedContentTypes = [UTType(filenameExtension: "jsonl") ?? .plainText]
+            panel.allowsOtherFileTypes = true
             panel.canCreateDirectories = true
             guard panel.runModal() == .OK, let url = panel.url else { return }
             try SwarmATIFExport.write(data, to: url)
@@ -492,15 +512,25 @@ private struct SwarmEditorSheet: View {
                 Text("Seats (\(swarm.seats.count)/\(SwarmDefinition.maxSeats))").font(.headline)
                 Spacer()
                 Button("Add seat", systemImage: "plus") {
-                    guard let first = agents.first, swarm.seats.count < SwarmDefinition.maxSeats else { return }
-                    swarm.seats.append(SwarmSeatDefinition(
-                        seatID: nextUnusedSeatID(),
-                        agentID: first.id,
-                        isLead: swarm.seats.isEmpty,
-                        underTest: true
-                    ))
+                    guard swarm.seats.count < SwarmDefinition.maxSeats else { return }
+                    if let first = agents.first, swarm.topology != .legion {
+                        swarm.seats.append(SwarmSeatDefinition(
+                            seatID: nextUnusedSeatID(),
+                            agentID: first.id,
+                            runtime: .namedAgent,
+                            isLead: swarm.seats.isEmpty,
+                            underTest: true
+                        ))
+                    } else if swarm.topology == .legion {
+                        swarm.seats.append(SwarmSeatDefinition(
+                            seatID: nextUnusedSeatID(),
+                            runtime: .cliHarness,
+                            cliHarness: TerminalHarness.claudeCode.rawValue,
+                            underTest: true
+                        ))
+                    }
                 }
-                .disabled(agents.isEmpty || swarm.seats.count >= SwarmDefinition.maxSeats)
+                .disabled((agents.isEmpty && swarm.topology != .legion) || swarm.seats.count >= SwarmDefinition.maxSeats)
             }
 
             List {

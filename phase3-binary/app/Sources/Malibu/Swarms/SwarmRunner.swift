@@ -105,7 +105,7 @@ final class SwarmRunner: ObservableObject {
         activeSwarmName = swarm.name
         activeTopology = swarm.topology
         activeDefinitionID = swarm.id
-        activeRepoRoot = swarm.workspacePath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        activeRepoRoot = swarm.workspacePath.map { URL(fileURLWithPath: $0.trimmingCharacters(in: .whitespacesAndNewlines), isDirectory: true) }
         isRunning = true
         notice = nil
         finalSynthesis = nil
@@ -145,15 +145,6 @@ final class SwarmRunner: ObservableObject {
         activeSeatTasks.removeAll()
         for session in activeSessions.values { session.cancel() }
         activeSessions.removeAll()
-        let handlesToClean = Array(activeWorktrees.values)
-        activeWorktrees.removeAll()
-        if !handlesToClean.isEmpty {
-            Task.detached(priority: .utility) {
-                for handle in handlesToClean {
-                    await SwarmWorktreeManager.cleanupWorktree(handle)
-                }
-            }
-        }
         for idx in seatStates.indices where seatStates[idx].status == .queued || seatStates[idx].status == .running {
             seatStates[idx].status = .cancelled
             seatStates[idx].endedAt = Date()
@@ -300,8 +291,22 @@ final class SwarmRunner: ObservableObject {
                 promptBuilder: { _, _ in Self.boundedUTF8(goal, maxBytes: ChatStore.maxPromptBytes) }
             )
         case .legion:
-            guard let wsPath = swarm.workspacePath, !wsPath.isEmpty else {
-                if isCurrentRun(swarmRunID) { notice = "Legion swarm requires a Git repository workspace." }
+            let failLegionSetup: (String) -> Void = { [weak self] reason in
+                guard let self, self.isCurrentRun(swarmRunID) else { return }
+                self.notice = reason
+                for (seat, _) in resolved {
+                    self.updateSeat(seat.id, swarmRunID: swarmRunID) {
+                        if $0.status == .queued {
+                            $0.status = .failed
+                            $0.error = reason
+                            $0.endedAt = Date()
+                        }
+                    }
+                }
+                self.recordEvent(type: "swarm_end", swarmID: swarmRunID, seatID: nil, message: "Legion setup failed: \(reason)")
+            }
+            guard let wsPath = swarm.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines), !wsPath.isEmpty else {
+                failLegionSetup("Legion swarm requires a Git repository workspace.")
                 return
             }
             let repoRoot: URL
@@ -309,19 +314,16 @@ final class SwarmRunner: ObservableObject {
                 repoRoot = try await SwarmWorktreeManager.validateGitRepository(at: URL(fileURLWithPath: wsPath, isDirectory: true))
                 if isCurrentRun(swarmRunID) { activeRepoRoot = repoRoot }
             } catch {
-                if isCurrentRun(swarmRunID) { notice = error.localizedDescription }
+                failLegionSetup(error.localizedDescription)
                 return
             }
+            let runWorktreeDir = store.worktreesDirectory.appendingPathComponent(swarmRunID, isDirectory: true)
             var createdHandles: [UUID: SwarmWorktreeHandle] = [:]
             defer {
                 let toClean = Array(createdHandles.values)
                 if activeSwarmID == swarmRunID { activeWorktrees.removeAll() }
-                if !toClean.isEmpty {
-                    Task.detached(priority: .utility) {
-                        for handle in toClean {
-                            await SwarmWorktreeManager.cleanupWorktree(handle)
-                        }
-                    }
+                Task.detached(priority: .utility) {
+                    await SwarmWorktreeManager.cleanupRun(repoRoot: repoRoot, handles: toClean, runDirectory: runWorktreeDir)
                 }
             }
             for (seat, _) in resolved {
@@ -336,7 +338,7 @@ final class SwarmRunner: ObservableObject {
                     createdHandles[seat.id] = handle
                     if activeSwarmID == swarmRunID { activeWorktrees[seat.id] = handle }
                 } catch {
-                    if isCurrentRun(swarmRunID) { notice = error.localizedDescription }
+                    failLegionSetup(error.localizedDescription)
                     return
                 }
             }
@@ -358,7 +360,15 @@ final class SwarmRunner: ObservableObject {
                 guard let state = seatStates.first(where: { $0.id == seat.id }),
                       state.status == .succeeded,
                       let handle = createdHandles[seat.id] else { continue }
-                let diff = (try? await SwarmWorktreeManager.captureDiff(handle: handle)) ?? ""
+                let diff: String
+                do {
+                    diff = try await SwarmWorktreeManager.captureDiff(handle: handle)
+                } catch {
+                    let msg = error.localizedDescription
+                    gradeResults[seat.id] = SwarmGradeResult(seatID: seat.seatID, passed: false, exitCode: 1, score: nil, output: msg, durationSeconds: 0, diff: "")
+                    recordEvent(type: "grade", swarmID: swarmRunID, seatID: seat.seatID, message: "Diff capture failed for \(seat.seatID): \(msg)")
+                    continue
+                }
                 let grade: SwarmGradeResult
                 if !trimmedGrade.isEmpty {
                     grade = await SwarmLegionGrader.runGradeCommand(trimmedGrade, seatID: seat.seatID, in: handle.worktreeURL, diff: diff)
@@ -694,7 +704,7 @@ final class SwarmRunner: ObservableObject {
             type: type,
             swarmID: swarmID,
             seatID: seatID,
-            message: message
+            message: SwarmATIFExport.redactSecrets(message)
         )
         boardEvents.append(event)
         store.appendBoardEvent(event)

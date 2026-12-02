@@ -13,6 +13,7 @@ enum SwarmWorktreeError: Error, LocalizedError, Equatable {
     case unsafeDirectory
     case commandFailed(String)
     case emptyDiff
+    case diffTooLarge
     case applyConflict(String)
 
     var errorDescription: String? {
@@ -27,6 +28,8 @@ enum SwarmWorktreeError: Error, LocalizedError, Equatable {
             return "Git worktree operation failed: \(detail)"
         case .emptyDiff:
             return "This seat produced no file changes to apply."
+        case .diffTooLarge:
+            return "This seat's diff exceeded the 256 KiB safety limit and cannot be applied automatically."
         case .applyConflict(let detail):
             return "Could not apply diff cleanly to the workspace: \(detail)"
         }
@@ -35,7 +38,7 @@ enum SwarmWorktreeError: Error, LocalizedError, Equatable {
 
 /// Manages isolated per-seat `git worktree` checkouts for Legion coding swarms.
 /// Every git invocation uses argv arrays (never a shell), sanitized environment,
-/// bounded output, and process-group reaping on timeout/cancellation.
+/// bounded output, and atomic process-group reaping via `posix_spawn`.
 enum SwarmWorktreeManager {
     static let maxDiffBytes = 262_144
 
@@ -60,24 +63,41 @@ enum SwarmWorktreeManager {
         try preparePrivateDirectory(baseDirectory)
         try preparePrivateDirectory(runDir)
         let worktreeURL = runDir.appendingPathComponent(seatID, isDirectory: true)
-        let result = try await runGit(
-            arguments: ["-C", repoRoot.path, "worktree", "add", "--detach", worktreeURL.path, "HEAD"],
-            timeoutSeconds: 30
-        )
-        guard result.exitCode == 0 else {
-            throw SwarmWorktreeError.commandFailed(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+        let handle = SwarmWorktreeHandle(seatID: seatID, repoRoot: repoRoot, worktreeURL: worktreeURL)
+        do {
+            let result = try await runGit(
+                arguments: ["-C", repoRoot.path, "worktree", "add", "--detach", worktreeURL.path, "HEAD"],
+                timeoutSeconds: 30
+            )
+            guard result.exitCode == 0 else {
+                await cleanupWorktree(handle)
+                throw SwarmWorktreeError.commandFailed(SwarmATIFExport.redactSecrets(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)))
+            }
+            return handle
+        } catch {
+            await cleanupWorktree(handle)
+            throw error
         }
-        return SwarmWorktreeHandle(seatID: seatID, repoRoot: repoRoot, worktreeURL: worktreeURL)
     }
 
+    /// Captures tracked AND newly created (untracked, non-ignored) file changes inside the
+    /// disposable worktree by running `git add -N -- .` before `git diff --no-color HEAD`.
+    /// Fails closed with `.diffTooLarge` if output exceeds `maxBytes`.
     static func captureDiff(handle: SwarmWorktreeHandle, maxBytes: Int = maxDiffBytes) async throws -> String {
+        _ = try? await runGit(
+            arguments: ["-C", handle.worktreeURL.path, "add", "-N", "--", "."],
+            timeoutSeconds: 15
+        )
         let result = try await runGit(
             arguments: ["-C", handle.worktreeURL.path, "diff", "--no-color", "HEAD"],
             timeoutSeconds: 30,
             maxOutputBytes: maxBytes
         )
         guard result.exitCode == 0 else {
-            throw SwarmWorktreeError.commandFailed(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+            throw SwarmWorktreeError.commandFailed(SwarmATIFExport.redactSecrets(result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+        guard !result.stdoutTruncated else {
+            throw SwarmWorktreeError.diffTooLarge
         }
         return result.stdout
     }
@@ -93,7 +113,7 @@ enum SwarmWorktreeManager {
             timeoutSeconds: 15
         )
         guard check.exitCode == 0 else {
-            throw SwarmWorktreeError.applyConflict(check.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+            throw SwarmWorktreeError.applyConflict(SwarmATIFExport.redactSecrets(check.stderr.trimmingCharacters(in: .whitespacesAndNewlines)))
         }
         let apply = try await runGit(
             arguments: ["-C", repoRoot.path, "apply", "-"],
@@ -101,7 +121,7 @@ enum SwarmWorktreeManager {
             timeoutSeconds: 15
         )
         guard apply.exitCode == 0 else {
-            throw SwarmWorktreeError.applyConflict(apply.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+            throw SwarmWorktreeError.applyConflict(SwarmATIFExport.redactSecrets(apply.stderr.trimmingCharacters(in: .whitespacesAndNewlines)))
         }
     }
 
@@ -113,6 +133,21 @@ enum SwarmWorktreeManager {
         try? FileManager.default.removeItem(at: handle.worktreeURL)
         _ = try? await runGit(
             arguments: ["-C", handle.repoRoot.path, "worktree", "prune"],
+            timeoutSeconds: 10
+        )
+    }
+
+    static func cleanupRun(repoRoot: URL, handles: [SwarmWorktreeHandle], runDirectory: URL) async {
+        for handle in handles {
+            _ = try? await runGit(
+                arguments: ["-C", repoRoot.path, "worktree", "remove", "--force", handle.worktreeURL.path],
+                timeoutSeconds: 15
+            )
+            try? FileManager.default.removeItem(at: handle.worktreeURL)
+        }
+        try? FileManager.default.removeItem(at: runDirectory)
+        _ = try? await runGit(
+            arguments: ["-C", repoRoot.path, "worktree", "prune"],
             timeoutSeconds: 10
         )
     }
@@ -132,18 +167,12 @@ enum SwarmWorktreeManager {
         else { throw SwarmWorktreeError.unsafeDirectory }
     }
 
-    struct ProcessOutput: Sendable {
-        let exitCode: Int32
-        let stdout: String
-        let stderr: String
-    }
-
     private static func runGit(
         arguments: [String],
         stdin: Data? = nil,
         timeoutSeconds: TimeInterval,
         maxOutputBytes: Int = 65_536
-    ) async throws -> ProcessOutput {
+    ) async throws -> SwarmSubprocessRunner.ProcessOutput {
         try await SwarmSubprocessRunner.run(
             executablePath: "/usr/bin/git",
             arguments: arguments,
@@ -156,9 +185,17 @@ enum SwarmWorktreeManager {
     }
 }
 
-/// Reusable bounded subprocess runner with its own process group (`setpgid`)
-/// and clean `SIGTERM -> 2s -> SIGKILL` reaping on cancellation or timeout.
+/// Bounded subprocess runner using `posix_spawn` with atomic `POSIX_SPAWN_SETPGROUP`,
+/// non-blocking `stdin`/`stdout`/`stderr` I/O (`F_SETNOSIGPIPE`), caller cancellation
+/// forwarding (`withTaskCancellationHandler`), and `SIGTERM -> 2s -> SIGKILL` reaping.
 enum SwarmSubprocessRunner {
+    struct ProcessOutput: Sendable {
+        let exitCode: Int32
+        let stdout: String
+        let stderr: String
+        let stdoutTruncated: Bool
+    }
+
     static func run(
         executablePath: String,
         arguments: [String],
@@ -167,53 +204,113 @@ enum SwarmSubprocessRunner {
         stdin: Data? = nil,
         timeoutSeconds: TimeInterval,
         maxOutputBytes: Int = 65_536
-    ) async throws -> SwarmWorktreeManager.ProcessOutput {
+    ) async throws -> ProcessOutput {
         let baseEnv = (try? ProcessEnvironmentSanitizer.sanitized(from: ProcessInfo.processInfo.environment)) ?? ["PATH": "/usr/bin:/bin"]
         var env = baseEnv
-        for (k, v) in extraEnvironment { env[k] = v }
-
-        return try await Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executablePath)
-            process.arguments = arguments
-            if let workingDirectory {
-                process.currentDirectoryURL = workingDirectory
+        for (k, v) in extraEnvironment {
+            guard ProcessEnvironmentSanitizer.isSafeValue(v) else {
+                throw ConnectedAppsError.invalidConfiguration
             }
-            process.environment = env
+            env[k] = v
+        }
 
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            process.standardOutput = outPipe
-            process.standardError = errPipe
-
-            var inPipe: Pipe?
+        let worker = Task.detached(priority: .utility) { () throws -> ProcessOutput in
+            var outFDs: [Int32] = [-1, -1]
+            var errFDs: [Int32] = [-1, -1]
+            var inFDs: [Int32] = [-1, -1]
+            guard pipe(&outFDs) == 0 else { throw SwarmWorktreeError.commandFailed("pipe(stdout) failed") }
+            defer {
+                if outFDs[0] >= 0 { close(outFDs[0]) }
+                if outFDs[1] >= 0 { close(outFDs[1]) }
+            }
+            guard pipe(&errFDs) == 0 else { throw SwarmWorktreeError.commandFailed("pipe(stderr) failed") }
+            defer {
+                if errFDs[0] >= 0 { close(errFDs[0]) }
+                if errFDs[1] >= 0 { close(errFDs[1]) }
+            }
             if stdin != nil {
-                let p = Pipe()
-                process.standardInput = p
-                inPipe = p
+                guard pipe(&inFDs) == 0 else { throw SwarmWorktreeError.commandFailed("pipe(stdin) failed") }
+            }
+            defer {
+                if inFDs[0] >= 0 { close(inFDs[0]) }
+                if inFDs[1] >= 0 { close(inFDs[1]) }
+            }
+
+            var attr: posix_spawnattr_t?
+            var actions: posix_spawn_file_actions_t?
+            guard posix_spawnattr_init(&attr) == 0 else { throw SwarmWorktreeError.commandFailed("posix_spawnattr_init failed") }
+            defer { posix_spawnattr_destroy(&attr) }
+            guard posix_spawn_file_actions_init(&actions) == 0 else { throw SwarmWorktreeError.commandFailed("posix_spawn_file_actions_init failed") }
+            defer { posix_spawn_file_actions_destroy(&actions) }
+
+            let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+            guard posix_spawnattr_setflags(&attr, flags) == 0,
+                  posix_spawnattr_setpgroup(&attr, 0) == 0
+            else { throw SwarmWorktreeError.commandFailed("posix_spawnattr_setpgroup failed") }
+
+            if stdin != nil {
+                guard posix_spawn_file_actions_adddup2(&actions, inFDs[0], STDIN_FILENO) == 0 else {
+                    throw SwarmWorktreeError.commandFailed("dup2(stdin) failed")
+                }
             } else {
-                process.standardInput = FileHandle.nullDevice
+                guard posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0 else {
+                    throw SwarmWorktreeError.commandFailed("open(/dev/null) failed")
+                }
+            }
+            guard posix_spawn_file_actions_adddup2(&actions, outFDs[1], STDOUT_FILENO) == 0,
+                  posix_spawn_file_actions_adddup2(&actions, errFDs[1], STDERR_FILENO) == 0
+            else { throw SwarmWorktreeError.commandFailed("dup2(stdout/stderr) failed") }
+
+            if let workingDirectory {
+                guard posix_spawn_file_actions_addchdir_np(&actions, workingDirectory.path) == 0 else {
+                    throw SwarmWorktreeError.commandFailed("chdir failed")
+                }
             }
 
-            try process.run()
-            // Put child in its own process group so termination reaps descendants cleanly.
-            _ = setpgid(process.processIdentifier, process.processIdentifier)
-
-            if let stdin, let inPipe {
-                inPipe.fileHandleForWriting.write(stdin)
-                try? inPipe.fileHandleForWriting.close()
+            let allArgs = [executablePath] + arguments
+            let argv = allArgs.map { strdup($0) } + [nil]
+            let envp = env.map { strdup("\($0.key)=\($0.value)") } + [nil]
+            defer {
+                for ptr in argv { free(ptr) }
+                for ptr in envp { free(ptr) }
             }
 
-            let outFD = outPipe.fileHandleForReading.fileDescriptor
-            let errFD = errPipe.fileHandleForReading.fileDescriptor
-            _ = fcntl(outFD, F_SETFL, O_NONBLOCK)
-            _ = fcntl(errFD, F_SETFL, O_NONBLOCK)
-            try? outPipe.fileHandleForWriting.close()
-            try? errPipe.fileHandleForWriting.close()
+            var pid: pid_t = 0
+            let spawnErr = argv.withUnsafeBufferPointer { argBuf in
+                envp.withUnsafeBufferPointer { envBuf in
+                    posix_spawn(
+                        &pid,
+                        executablePath,
+                        &actions,
+                        &attr,
+                        UnsafeMutablePointer(mutating: argBuf.baseAddress!),
+                        UnsafeMutablePointer(mutating: envBuf.baseAddress!)
+                    )
+                }
+            }
+            guard spawnErr == 0, pid > 0 else {
+                throw SwarmWorktreeError.commandFailed("posix_spawn failed with errno \(spawnErr)")
+            }
+
+            // Close child-side pipe ends in parent immediately.
+            close(outFDs[1]); outFDs[1] = -1
+            close(errFDs[1]); errFDs[1] = -1
+            if inFDs[0] >= 0 { close(inFDs[0]); inFDs[0] = -1 }
+
+            _ = fcntl(outFDs[0], F_SETFL, O_NONBLOCK)
+            _ = fcntl(errFDs[0], F_SETFL, O_NONBLOCK)
+            if inFDs[1] >= 0 {
+                _ = fcntl(inFDs[1], F_SETFL, O_NONBLOCK)
+                _ = fcntl(inFDs[1], F_SETNOSIGPIPE, 1)
+            }
 
             var outData = Data()
             var errData = Data()
-            func drain(_ fd: Int32, into buf: inout Data) {
+            var stdoutTruncated = false
+            var stdinOffset = 0
+            let stdinBytes = stdin ?? Data()
+
+            func drain(_ fd: Int32, into buf: inout Data, trackTruncation: Bool) {
                 var chunk = [UInt8](repeating: 0, count: 4096)
                 while true {
                     let n = Darwin.read(fd, &chunk, chunk.count)
@@ -222,15 +319,58 @@ enum SwarmSubprocessRunner {
                     if remaining > 0 {
                         buf.append(contentsOf: chunk.prefix(min(n, remaining)))
                     }
+                    if trackTruncation && n > remaining {
+                        stdoutTruncated = true
+                    }
+                }
+            }
+
+            func pumpStdin() {
+                guard inFDs[1] >= 0 else { return }
+                if stdinOffset >= stdinBytes.count {
+                    close(inFDs[1]); inFDs[1] = -1
+                    return
+                }
+                stdinBytes.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    while stdinOffset < stdinBytes.count {
+                        let n = Darwin.write(inFDs[1], base.advanced(by: stdinOffset), stdinBytes.count - stdinOffset)
+                        if n > 0 {
+                            stdinOffset += n
+                        } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            break
+                        } else {
+                            // Child closed stdin (EPIPE) or error: close write end cleanly.
+                            close(inFDs[1]); inFDs[1] = -1
+                            break
+                        }
+                    }
+                }
+                if inFDs[1] >= 0 && stdinOffset >= stdinBytes.count {
+                    close(inFDs[1]); inFDs[1] = -1
                 }
             }
 
             let deadline = Date().addingTimeInterval(max(1.0, timeoutSeconds))
+            var status: Int32 = 0
+            var exited = false
             var timedOut = false
             var cancelled = false
-            while process.isRunning {
-                drain(outFD, into: &outData)
-                drain(errFD, into: &errData)
+
+            while !exited {
+                pumpStdin()
+                drain(outFDs[0], into: &outData, trackTruncation: true)
+                drain(errFDs[0], into: &errData, trackTruncation: false)
+
+                let w = waitpid(pid, &status, WNOHANG)
+                if w == pid {
+                    exited = true
+                    break
+                }
+                if w < 0 && errno == ECHILD {
+                    exited = true
+                    break
+                }
                 if Task.isCancelled {
                     cancelled = true
                     break
@@ -239,39 +379,62 @@ enum SwarmSubprocessRunner {
                     timedOut = true
                     break
                 }
-                usleep(25_000)
+                usleep(20_000)
             }
 
-            if timedOut || cancelled {
-                let pgid = process.processIdentifier
-                if pgid > 0 {
-                    _ = kill(-pgid, SIGTERM)
-                    let graceEnd = Date().addingTimeInterval(2.0)
-                    while process.isRunning && Date() < graceEnd {
-                        usleep(25_000)
+            if inFDs[1] >= 0 { close(inFDs[1]); inFDs[1] = -1 }
+
+            if !exited {
+                _ = kill(-pid, SIGTERM)
+                _ = kill(pid, SIGTERM)
+                let graceEnd = Date().addingTimeInterval(2.0)
+                while Date() < graceEnd {
+                    drain(outFDs[0], into: &outData, trackTruncation: true)
+                    drain(errFDs[0], into: &errData, trackTruncation: false)
+                    let w = waitpid(pid, &status, WNOHANG)
+                    if w == pid || (w < 0 && errno == ECHILD) {
+                        exited = true
+                        break
                     }
-                    if process.isRunning {
-                        _ = kill(-pgid, SIGKILL)
-                    }
+                    usleep(20_000)
                 }
-                process.waitUntilExit()
+                // Always SIGKILL the entire process group to reap any surviving descendants.
+                _ = kill(-pid, SIGKILL)
+                _ = kill(pid, SIGKILL)
+                if !exited {
+                    _ = waitpid(pid, &status, 0)
+                }
+            } else {
+                // Reap any stray background descendants left in the child's process group.
+                _ = kill(-pid, SIGKILL)
             }
 
-            drain(outFD, into: &outData)
-            drain(errFD, into: &errData)
-            try? outPipe.fileHandleForReading.close()
-            try? errPipe.fileHandleForReading.close()
+            drain(outFDs[0], into: &outData, trackTruncation: true)
+            drain(errFDs[0], into: &errData, trackTruncation: false)
 
             if cancelled {
                 throw CancellationError()
             }
-            let code: Int32 = timedOut ? 124 : process.terminationStatus
+            let exitCode: Int32
+            if timedOut {
+                exitCode = 124
+            } else if (status & 0x7F) == 0 {
+                exitCode = (status >> 8) & 0xFF
+            } else {
+                exitCode = 128 + (status & 0x7F)
+            }
             let stdout = String(decoding: outData, as: UTF8.self)
             var stderr = String(decoding: errData, as: UTF8.self)
             if timedOut && stderr.isEmpty {
                 stderr = "Command timed out after \(Int(timeoutSeconds))s."
             }
-            return SwarmWorktreeManager.ProcessOutput(exitCode: code, stdout: stdout, stderr: stderr)
-        }.value
+            return ProcessOutput(exitCode: exitCode, stdout: stdout, stderr: stderr, stdoutTruncated: stdoutTruncated)
+        }
+
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 }

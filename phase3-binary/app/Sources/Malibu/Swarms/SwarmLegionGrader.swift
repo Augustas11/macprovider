@@ -181,7 +181,8 @@ enum SwarmCLIHarnessSeatRunner {
         )
         let combined = output.stderr.isEmpty ? output.stdout : "\(output.stdout)\n\(output.stderr)"
         guard output.exitCode == 0 else {
-            throw SwarmWorktreeError.commandFailed("\(harness.title) exited with code \(output.exitCode): \(SwarmRunner.boundedUTF8(combined, maxBytes: 512))")
+            let safeDetail = SwarmATIFExport.redactSecrets(SwarmRunner.boundedUTF8(combined, maxBytes: 512))
+            throw SwarmWorktreeError.commandFailed("\(harness.title) exited with code \(output.exitCode): \(safeDetail)")
         }
         return combined
     }

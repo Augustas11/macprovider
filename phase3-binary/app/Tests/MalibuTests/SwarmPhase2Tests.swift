@@ -105,6 +105,11 @@ final class SwarmPhase2Tests: XCTestCase {
                 let file = worktreeURL.appendingPathComponent("hello.txt")
                 let content = seatID == "cand-2" ? "v2\n" : "v1\n"
                 try content.write(to: file, atomically: true, encoding: .utf8)
+                if seatID == "cand-2" {
+                    // Create a brand-new untracked file to verify git add -N captures it.
+                    let newFile = worktreeURL.appendingPathComponent("created.txt")
+                    try "new file\n".write(to: newFile, atomically: true, encoding: .utf8)
+                }
                 return "edited \(seatID)"
             },
             fetchUsage: { swarmID in
@@ -125,15 +130,55 @@ final class SwarmPhase2Tests: XCTestCase {
         XCTAssertEqual(runner.winnerSeatID, "cand-2")
         // Original repo must remain untouched until user clicks Apply.
         XCTAssertEqual(try String(contentsOf: targetFile, encoding: .utf8), "base\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("created.txt").path))
 
         try await runner.applyWinningDiff(seatID: "cand-2")
         XCTAssertEqual(try String(contentsOf: targetFile, encoding: .utf8), "v2\n")
+        XCTAssertEqual(try String(contentsOf: repoDir.appendingPathComponent("created.txt"), encoding: .utf8), "new file\n")
+
+        // Re-applying the same diff must fail cleanly with applyConflict.
+        do {
+            try await runner.applyWinningDiff(seatID: "cand-2")
+            XCTFail("expected applyConflict on duplicate apply")
+        } catch let err as SwarmWorktreeError {
+            if case .applyConflict = err { /* expected */ } else { XCTFail("unexpected error: \(err)") }
+        }
     }
 
-    func testATIFv2ExportRedactsSecretsAndIncludesReceiptExtensions() throws {
+    func testSubprocessRunnerPropagatesCancellationAndEnforcesTimeout() async throws {
+        // Cancellation reaps child promptly and throws CancellationError.
+        let started = Date()
+        let task = Task {
+            try await SwarmSubprocessRunner.run(
+                executablePath: "/bin/sleep",
+                arguments: ["30"],
+                workingDirectory: nil,
+                timeoutSeconds: 30
+            )
+        }
+        try await Task.sleep(nanoseconds: 80_000_000)
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("expected CancellationError")
+        } catch is CancellationError {
+            XCTAssertLessThan(Date().timeIntervalSince(started), 4.0)
+        }
+
+        // Timeout returns exitCode 124.
+        let timed = try await SwarmSubprocessRunner.run(
+            executablePath: "/bin/sleep",
+            arguments: ["10"],
+            workingDirectory: nil,
+            timeoutSeconds: 1.0
+        )
+        XCTAssertEqual(timed.exitCode, 124)
+    }
+
+    func testATIFv2ExportRedactsSecretsAndWritesAtomic0600() throws {
         let seatID = UUID()
         let state = SwarmSeatRunState(
-            id: seatID, seatID: "cand-1", agentName: "Codex Bearer secret_token_12345",
+            id: seatID, seatID: "cand-1", agentName: "Codex bearer secret_token_12345",
             target: .network, underTest: true, isLead: false, status: .succeeded
         )
         let event = SwarmBoardEvent(
@@ -178,5 +223,15 @@ final class SwarmPhase2Tests: XCTestCase {
         for line in lines {
             _ = try JSONSerialization.jsonObject(with: Data(line.utf8))
         }
+
+        // Verify atomic 0600 export write.
+        let outDir = FileManager.default.temporaryDirectory.appendingPathComponent("malibu-atif-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outDir) }
+        let dest = outDir.appendingPathComponent("run.atif.jsonl")
+        try SwarmATIFExport.write(data, to: dest)
+        var st = stat()
+        XCTAssertEqual(lstat(dest.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
     }
 }
