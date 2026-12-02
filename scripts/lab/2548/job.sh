@@ -76,7 +76,7 @@ free_gb=$(df -g "$HOME" | awk 'NR==2{print $4}')
 [ -d "$DEVELOPER_DIR" ] || die "no DEVELOPER_DIR at $DEVELOPER_DIR" 92
 [ -f "$CAND" ] || die "no $CAND" 11
 
-# model KEY -> "dir sha model_id revision" from the signed candidates and the provider store.
+# model KEY -> tab-separated "dir\tsha\tmodel_id\trevision" from the signed candidates and the provider store.
 model() {
   /usr/bin/python3 -I - "$CAND" "$1" "$STORE" <<'PY'
 import json, os, sys
@@ -87,13 +87,13 @@ base = os.path.join(store, row["model_id"].replace("/", "--"), row["model_revisi
 d = os.path.join(base, sha) if os.path.isfile(os.path.join(base, sha, "config.json")) else base
 if not os.path.isfile(os.path.join(d, "config.json")):
     sys.exit(f"no snapshot at {os.path.join(base, sha)}")
-print(d, sha, row["model_id"], row["model_revision"])
+print("\t".join([d, sha, row["model_id"], row["model_revision"]]))
 PY
 }
 LLAMA_KEY=meta-llama/llama-3.1-8b-instruct
 GPTOSS_KEY=openai/gpt-oss-20b
-read -r LLAMA_DIR LLAMA_SHA _ _ <<< "$(model $LLAMA_KEY)" || die "llama: $(model $LLAMA_KEY 2>&1)" 11
-read -r GPTOSS_DIR GPTOSS_SHA _ _ <<< "$(model $GPTOSS_KEY)" || die "gpt-oss: $(model $GPTOSS_KEY 2>&1)" 11
+IFS=$'\t' read -r LLAMA_DIR LLAMA_SHA _ _ <<< "$(model $LLAMA_KEY)" || die "llama: $(model $LLAMA_KEY 2>&1)" 11
+IFS=$'\t' read -r GPTOSS_DIR GPTOSS_SHA _ _ <<< "$(model $GPTOSS_KEY)" || die "gpt-oss: $(model $GPTOSS_KEY 2>&1)" 11
 [ -n "$LLAMA_DIR" ] && [ -n "$GPTOSS_DIR" ] || die "model snapshots missing" 11
 say "JOB_START run=$RUN_ID commit=$COMMIT steps=\"$STEPS\" disk_free=${free_gb}GB mem_free=$(free_mem_pct)% swift=$(swift --version 2>&1 | head -1)"
 say "HOST $(sysctl -n machdep.cpu.brand_string) mem=$(($(sysctl -n hw.memsize) / 1073741824))GB os=$(sw_vers -productVersion)"
