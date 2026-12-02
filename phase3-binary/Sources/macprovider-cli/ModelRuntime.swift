@@ -5000,6 +5000,7 @@ maxTokens: 1,
         if let nativeMTPLoad = candidateNativeMTPLoad {
             await qualifyAndPublishNativeMTP(nativeMTPLoad)
         }
+        configureConversationCacheMemoryBudget()
         self.currentContinuousBatchTextPreparationLane = await Self.makeContinuousBatchTextPreparationLane(
             container: container,
             admissionCapability: self.currentNativeMTPAdmissionCapability,
@@ -5745,6 +5746,7 @@ maxTokens: 1,
             resetGeneration: UInt64(max(0, currentSpecDecodeGeneration)),
             reason: reason
         ))
+        configureConversationCacheMemoryBudget()
     }
 
     private struct ParkedNativeMTPTuple {
@@ -5884,6 +5886,7 @@ maxTokens: 1,
             admissionCapability: parked.admissionCapability,
             reasonIfDisabled: .tupleNotAdmitted
         )
+        configureConversationCacheMemoryBudget()
         return .restored
     }
 
@@ -6622,6 +6625,7 @@ maxTokens: 1,
         currentNativeMTPAdmissionCapability = nil
         clearNativeMTPRemeasure()
         publishNativeMTPStatusSink(capability: nil, admissionCapability: nil)
+        configureConversationCacheMemoryBudget()
         currentDraftContainer = nil
         currentContainer = nil
         self.currentModelID = nil
@@ -6755,6 +6759,7 @@ maxTokens: 1,
             await inferenceGate.resize(to: previous.servedSlots, stamp: selfCheckGeneration)
             await continuousBatchScheduler?.setBuyerRowLimit(previous.servedSlots)
             await providerStatus?.updateServedSlots(previous.servedSlots, stamp: selfCheckGeneration)
+            configureConversationCacheMemoryBudget()
             creativeRestoreTarget = nil
             creativeServingState = nil
         } catch {
@@ -6786,6 +6791,7 @@ maxTokens: 1,
         currentNativeMTPAdmissionCapability = nil
         clearNativeMTPRemeasure()
         publishNativeMTPStatusSink(capability: nil, admissionCapability: nil)
+        configureConversationCacheMemoryBudget()
         currentDraftContainer = nil
         currentContainer = nil
         currentModelID = nil
@@ -6812,6 +6818,7 @@ maxTokens: 1,
         currentNativeMTPAdmissionCapability = nil
         clearNativeMTPRemeasure()
         publishNativeMTPStatusSink(capability: nil, admissionCapability: nil)
+        configureConversationCacheMemoryBudget()
         currentDraftContainer = nil
         currentContainer = nil
         currentModelID = nil
@@ -8499,6 +8506,7 @@ maxTokens: 1,
                 ))
             }
         }
+        configureConversationCacheMemoryBudget()
     }
 
     private func clearNativeMTPRemeasure() {
@@ -9133,6 +9141,7 @@ maxTokens: 1,
                 )
             }
         }
+        configureConversationCacheMemoryBudget()
         if continuousBatchScheduler == nil {
             pagedKVSchedulerBackendInstalled = false
             pagedKVAttachDecision = Self.pagedKVRuntimeCapabilityDecision(
@@ -11262,6 +11271,7 @@ maxTokens: 1,
             guard let saved = labJourneyWithdrawnCapability else { return false }
             currentNativeMTPCapability = saved
             labJourneyWithdrawnCapability = nil
+            configureConversationCacheMemoryBudget()
             return true
         }
         guard labJourneyWithdrawnCapability == nil, let c = currentNativeMTPCapability else { return false }
@@ -11276,6 +11286,7 @@ maxTokens: 1,
             family: c.family, throughputDeltaPPM: c.throughputDeltaPPM,
             maximumNativeActiveRows: c.maximumNativeActiveRows, supportsSampling: c.supportsSampling,
             adaptationConfig: c.adaptationConfig)
+        configureConversationCacheMemoryBudget()
         return true
     }
 
@@ -14263,13 +14274,42 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
         return min(pool, promised.maxResidentTokens)
     }
 
+    /// #2587: only reserve native-MTP verification state when native MTP is
+    /// actually active on the current serve path (mode `.auto`, admitted
+    /// non-revoked capability with positive proposal depth, and the current
+    /// serial or CB serve path supports it). When native MTP is inactive or
+    /// rejected by self-check, `verifyBytes` must be 0 so `ConversationCacheMemoryBudget`
+    /// does not double `rowStateBytes` and collapse `hotByteLimit()`.
+    nonisolated static func conversationCacheVerifyBytes(
+        nativeMTPMode: NativeMTPMode,
+        capability: NativeMTPCapability?,
+        admissionCapability: NativeMTPAdmissionCapability?,
+        servePathSupportsNativeMTP: Bool
+    ) -> Int {
+        guard nativeMTPMode == .auto,
+              let capability,
+              capability.admitted,
+              !capability.revoked,
+              capability.maximumProposalDepth > 0,
+              servePathSupportsNativeMTP
+        else {
+            return 0
+        }
+        return nativeMTPRoundByteCapacity(from: admissionCapability) ?? 0
+    }
+
     private func configureConversationCacheMemoryBudget() {
         conversationCache.memoryBudget.configure(
             maxContextTokens: maxContextTokens,
             slots: servedSlotLimit,
             residentTokens: Self.conversationCacheResidentTokens(
                 pagedKVConfig, contextTokens: maxContextTokens, rows: servedSlotLimit),
-            verifyBytes: Self.nativeMTPRoundByteCapacity(from: currentNativeMTPAdmissionCapability) ?? 0,
+            verifyBytes: Self.conversationCacheVerifyBytes(
+                nativeMTPMode: nativeMTPMode,
+                capability: currentNativeMTPCapability,
+                admissionCapability: currentNativeMTPAdmissionCapability,
+                servePathSupportsNativeMTP: currentServedSchedulerSupportsNativeMTP()
+            ),
             pagedRows: continuousBatchScheduler != nil)
     }
 

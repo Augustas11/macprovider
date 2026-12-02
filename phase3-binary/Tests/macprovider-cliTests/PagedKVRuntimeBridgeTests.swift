@@ -8329,6 +8329,76 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
         XCTAssertFalse(failedHadDrafter)
     }
 
+    /// #2587: rejecting native MTP during qualification, re-admitting it, and
+    /// disabling/revoking it must immediately reconfigure
+    /// `conversationCache.memoryBudget` so `verifyBytes` is 0 whenever native
+    /// MTP is inactive and non-zero only while active on the serve path.
+    func testNativeMTPQualificationAndDisableReconfigureConversationCacheMemoryBudget() async throws {
+        let gib = 1024 * 1024 * 1024
+        let physicalBytes = 32 * gib
+        let availableBytes = Int(Double(physicalBytes) * 0.52)
+        let contextCap = 46_319
+        let geometry = ConversationCacheMemoryBudget.Geometry(
+            fixedRowBytes: 0,
+            bytesPerToken: 160_000,
+            windowedBytesPerToken: 0,
+            windowTokens: 0
+        )
+        let budget = ConversationCacheMemoryBudget(probe: .init(identity: "inkling-2587-transition") {
+            NativeMTPRoundSystemMemorySample(availableBytes: availableBytes, physicalBytes: physicalBytes)
+        })
+        let modelID = "mlx-community/Inkling-2-Mini-oQ4e-mtp"
+        let hash = String(repeating: "a", count: 64)
+        let fixture = Self.inklingSwapFixture(
+            modelID: modelID,
+            hash: hash,
+            maxContextTokens: contextCap,
+            maxBatch: 1,
+            continuousBatchingMode: .off,
+            testConversationCacheMemoryBudget: budget
+        )
+        await fixture.runtime.setNativeMTPRevocationPollerForTest { _, _ in
+            do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch {}
+        }
+
+        // 1. Qualification rejects native MTP -> verifyBytes must be 0, so hotByteLimit() > 0.
+        await fixture.runtime.completeSwapAtomicallyForTest(
+            modelID: modelID, modelHash: hash, nativeMTPLoad: fixture.load, receipt: fixture.failing
+        )
+        budget.observe(geometry: geometry)
+        XCTAssertGreaterThan(
+            budget.hotByteLimit(),
+            1 * gib,
+            "rejected native MTP must clear verifyBytes so 32 GB serial retention stays open"
+        )
+
+        // 2. Re-admission passes qualification -> verifyBytes becomes active, doubling rowStateBytes.
+        await fixture.runtime.completeSwapAtomicallyForTest(
+            modelID: modelID, modelHash: hash, nativeMTPLoad: fixture.load, receipt: fixture.passing
+        )
+        budget.observe(geometry: geometry)
+        XCTAssertEqual(
+            budget.hotByteLimit(),
+            0,
+            "admitted active native MTP must reserve verifyBytes and double rowStateBytes"
+        )
+
+        // 3. Disabling/revoking the active tuple immediately clears verifyBytes without waiting for a request.
+        let snapshot = await fixture.runtime.currentSnapshot()
+        let offer = try XCTUnwrap(snapshot.nativeMTPTupleOffer)
+        await fixture.runtime.disableNativeMTPTuple(
+            admissionTupleSHA256: offer.nativeMTPAdmissionTupleSHA256,
+            servedSnapshotID: offer.servedSnapshotID,
+            targetGeneration: offer.targetGeneration,
+            reason: .tupleRevoked
+        )
+        XCTAssertGreaterThan(
+            budget.hotByteLimit(),
+            1 * gib,
+            "revoking native MTP must immediately clear verifyBytes on conversationCache.memoryBudget"
+        )
+    }
+
     private static func inklingCapability(admission: NativeMTPAdmissionCapability) -> NativeMTPCapability {
         NativeMTPCapability(
             admitted: true, revoked: false, revocationStateAvailable: true,
@@ -8349,7 +8419,10 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
         drafter: MTPDrafterContainer,
         backend: RuntimeBridgeScriptedBackend,
         attachesPagedKV: Bool = false,
+        maxContextTokens: Int? = nil,
+        maxBatch: Int = 2,
         continuousBatchingMode: ContinuousBatchingMode = .on,
+        testConversationCacheMemoryBudget: ConversationCacheMemoryBudget? = nil,
         testCompletion: (@Sendable (RuntimeSnapshot, ChatCompletionRequest) async throws -> CompletionResult)? = nil
     ) -> ModelRuntime {
         // Without an Inkling family the attach gate refuses the identity
@@ -8368,8 +8441,9 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
             : nil
         return ModelRuntime(
             modelID: modelID, modelHash: hash,
+            maxContextTokensOverride: maxContextTokens,
             pagedKVConfig: PagedKVConfig(enabled: true, blockSizeTokens: 32, maxPhysicalBlocks: 64),
-            maxBatch: 2, continuousBatchingMode: continuousBatchingMode,
+            maxBatch: maxBatch, continuousBatchingMode: continuousBatchingMode,
             continuousBatchingDurableReplayAuthorityAvailable: true,
             nativeMTPMode: .auto, nativeMTPCapability: capability, nativeMTPSchedulerSupported: true,
             nativeMTPDrafterContainer: drafter, labNativeMTPAdmissionCapability: admission,
@@ -8386,12 +8460,20 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
                 tokenizer: RuntimeBridgeFakeTokenizer()
             )),
             continuousBatchingBackend: backend,
+            testConversationCacheMemoryBudget: testConversationCacheMemoryBudget,
             loader: { _ in throw PagedKVRuntimeBridgeTestError.notExpected },
             testCompletion: testCompletion
         )
     }
 
-    private static func inklingSwapFixture(modelID: String, hash: String) -> (
+    private static func inklingSwapFixture(
+        modelID: String,
+        hash: String,
+        maxContextTokens: Int? = nil,
+        maxBatch: Int = 2,
+        continuousBatchingMode: ContinuousBatchingMode = .on,
+        testConversationCacheMemoryBudget: ConversationCacheMemoryBudget? = nil
+    ) -> (
         runtime: ModelRuntime,
         load: ModelRuntime.NativeMTPRuntimeLoadResult,
         passing: NativeMTPSelfTestReceipt,
@@ -8409,7 +8491,11 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
             tokenizer: RuntimeBridgeFakeTokenizer()))
         let runtime = inklingRuntime(
             modelID: modelID, hash: hash, admission: admission, capability: capability,
-            drafter: drafter, backend: RuntimeBridgeScriptedBackend(scripts: [:])
+            drafter: drafter, backend: RuntimeBridgeScriptedBackend(scripts: [:]),
+            maxContextTokens: maxContextTokens,
+            maxBatch: maxBatch,
+            continuousBatchingMode: continuousBatchingMode,
+            testConversationCacheMemoryBudget: testConversationCacheMemoryBudget
         )
         let offer = NativeMTPTupleReofferTests.offer()
         let tuple = NativeMTPSelfTestRuntimeTuple(
