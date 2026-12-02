@@ -62,6 +62,7 @@ type demandTelemetryState struct {
 	totalLatencyMs         int64
 	serving                servingTelemetrySnapshot
 	providerTiming         providerTimingLabels
+	verifiedUsageComplete  bool
 	suppressed             bool
 }
 
@@ -171,6 +172,14 @@ func (d *demandTelemetryState) markSettlement(prompt, completion int64, outcome 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.markOutcomeLocked(prompt, completion, outcome, true)
+}
+
+func (d *demandTelemetryState) markVerifiedUsageComplete(tokenSource, outcome string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if tokenSource == "provider_reported" && outcome == "ok" {
+		d.verifiedUsageComplete = true
+	}
 }
 
 func (d *demandTelemetryState) setTokenUsage(usage tokenUsage) {
@@ -356,17 +365,36 @@ func (s *Server) flushDemandTelemetry(r *http.Request, state *demandTelemetrySta
 func (s *Server) pruneDemandTelemetryRetention(ctx context.Context) {
 	cutoff := s.now().Add(-demandTelemetryRetention)
 	pruneCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
 	deleted, err := s.store.PruneDemandEvents(pruneCtx, cutoff)
+	cancel()
 	if err != nil {
 		slog.Warn("gateway demand telemetry retention prune failed",
 			"retention_hours", int(demandTelemetryRetention.Hours()),
 			"error", err)
-		return
-	}
-	if deleted > 0 {
+	} else if deleted > 0 {
 		slog.Info("gateway demand telemetry retention pruned",
 			"rows_deleted", deleted,
+			"retention_hours", int(demandTelemetryRetention.Hours()))
+	}
+	var swarmDeletedTotal int64
+	for batch := 0; batch < 4; batch++ {
+		swarmCtx, swarmCancel := context.WithTimeout(ctx, 2*time.Second)
+		n, swarmErr := s.store.PruneSwarmUsageEvents(swarmCtx, cutoff)
+		swarmCancel()
+		if swarmErr != nil {
+			slog.Warn("gateway swarm usage retention prune failed",
+				"retention_hours", int(demandTelemetryRetention.Hours()),
+				"error", swarmErr)
+			break
+		}
+		swarmDeletedTotal += n
+		if n < 5000 {
+			break
+		}
+	}
+	if swarmDeletedTotal > 0 {
+		slog.Info("gateway swarm usage retention pruned",
+			"rows_deleted", swarmDeletedTotal,
 			"retention_hours", int(demandTelemetryRetention.Hours()))
 	}
 }

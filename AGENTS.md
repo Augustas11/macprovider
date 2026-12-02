@@ -448,15 +448,29 @@ Then:
 4. The judge is never an author of what it judges and has a veto. Disprovers
    attack every kept change on inputs the builder did not use.
 5. Log every rejected candidate with its measured number and what replays
-   it (weights hash, prompt set, seed, exact check command); append every
-   measured candidate to one results curve per goal, shown against the
-   ceiling in the final report. Scouts read the log
-   and the "Known levers" table in
+   it (weights hash, prompt set, seed, exact check command) in an append-only
+   NDJSON event log (ATIF v2.0-style `events.atif-e.jsonl` with `seat_id`,
+   `branch`, and `grade` rows); append every measured candidate to one
+   results curve per goal, shown against the ceiling in the final report.
+   Scouts read the log and the "Known levers" table in
    `docs/runbooks/model-family-performance-intake.md` before proposing; every
    measured lever result, kept or rejected, is added to that table.
 6. Stop after two rounds with nothing promoted.
-7. Report once, at the end: baseline and final metric, candidates tried, kept
-   and vetoed, cost, and any new reusable check with its command.
+7. Separate `under_test` seats (builders / target cells) from supporting
+   seats (scouts, monitors, background profilers). When all `under_test`
+   seats finish or hit the 2-round stop rule, terminate supporting seats
+   cleanly by process group (`SIGTERM` → 3s → `SIGKILL`), trap `SIGTERM` so
+   partial telemetry flushes, and verify no lingering child processes hold
+   GPU/Studio locks before the next window. For Best-of-N (`legion`) runs,
+   grade each isolated candidate worktree locally and promote only the
+   highest-scoring passing diff (tie-break by seat order) to Judge/Disprover
+   review.
+8. Report once, at the end: baseline and final metric, candidates tried, kept
+   and vetoed, cost (fail-closed: set `usage_complete: false` and total cost
+   `null` if any model-using seat omits usage rather than summing a partial
+   total; query Malibu's `GET /v1/swarms/{swarm_id}/usage` when running
+   through Malibu), and any new reusable check with its command. Reference
+   harness: `scripts/swarm-ride.py`.
 
 Upstream fixes (`mlx`, `mlx-swift-lm`): prepare a branch with a minimal
 reproduction and a one-command benchmark, and draft the description. The

@@ -7798,6 +7798,7 @@ var gatewayEmittedErrorCodes = []string{
 	"signup_rate_limited", "state_generation_failed", "stream_malformed",
 	"stream_output_exceeded", "stream_truncated", "tier2_metadata_unavailable",
 	"token_limit_overflow", "upstream_provider_error", "usage_load_failed",
+	"invalid_swarm_id", "invalid_seat_id", "swarm_not_found", "swarm_usage_load_failed",
 	"ambiguous_credentials",
 	"wallet_algorithm_unsupported", "wallet_canonical_invalid", "wallet_challenge_consumed",
 	"wallet_challenge_expired", "wallet_identity_conflict", "wallet_signature_invalid",

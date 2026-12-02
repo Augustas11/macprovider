@@ -298,6 +298,7 @@ type Server struct {
 	stickyTTL              time.Duration
 	stickyMaxEntries       int
 	stickyMap              *sticky.Map
+	swarmAffinityMap       *sticky.Map
 	// stickyMismatchLimiter throttles the sticky_account_mismatch
 	// warn-log per conversation_key to defend against hostile-gateway
 	// log flooding. Issue #266 T1 operational-hygiene item.
@@ -1017,6 +1018,11 @@ func NewServer(registry *pool.Registry, logger zerolog.Logger, startedAt time.Ti
 	s.stickyMap = sticky.NewMap(sticky.Options{
 		TTL:        s.stickyTTL,
 		MaxEntries: s.stickyMaxEntries,
+		Now:        s.now,
+	})
+	s.swarmAffinityMap = sticky.NewMap(sticky.Options{
+		TTL:        defaultSwarmAffinityTTL,
+		MaxEntries: defaultSwarmAffinityMaxEntries,
 		Now:        s.now,
 	})
 	// stickyMismatchLimiter capacity mirrors stickyMap so a hostile
@@ -8367,6 +8373,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 		headers = headers.Clone()
 		headers.Del("X-MacProvider-Internal-Conv")
 		headers.Del("X-MacProvider-Internal-Conv-Cache")
+		headers.Del(internalSwarmAffinityHeader)
 	}
 	owned, ownershipErr := s.buyerOwnedProviders(ctx)
 	if ownershipErr != nil {
@@ -8921,14 +8928,24 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 	// sticky hit keeps its provider first and skips the SPEC-002-R006 phase
 	// reorder; otherwise the phase step reorders (only the order changes).
 	candidates, stickyResult, stickyMissReason := s.applySticky(requestID, headers, req.Model, class, candidates, view)
+	swarmResult := ""
+	if stickyResult != "hit" {
+		candidates, swarmResult, _ = s.applySwarmAffinity(requestID, headers, req.Model, class, candidates, view)
+	}
 	var phaseDecision routeDecision
-	if stickyResult == "hit" {
+	if stickyResult == "hit" || swarmResult == "hit" {
 		phaseDecision = s.stickyRouteDecision(req, estimatedTokens, candidates)
+		if swarmResult == "hit" && stickyResult != "hit" {
+			phaseDecision.scope = "swarm"
+		}
 	} else {
 		phaseDecision = s.applyPhaseOrder(requestID, req, estimatedTokens, candidates, dailyKey)
 	}
 	seed, draw, reason := int64(0), float64(0), "sticky_hit"
-	if stickyResult != "hit" {
+	if swarmResult == "hit" && stickyResult != "hit" {
+		reason = "swarm_hit"
+	}
+	if stickyResult != "hit" && swarmResult != "hit" {
 		if phaseDecision.basis == routing.BasisFallback {
 			candidates, seed, draw, reason = s.applyRandomTiebreak(requestID, candidates, objective, dailyKey, view)
 		} else {
@@ -9136,6 +9153,11 @@ func (s *Server) SetRoutingClasses(next map[string]config.ModelClassConfig) (cha
 	if s.stickyMap != nil {
 		for _, name := range changed {
 			invalidated += s.stickyMap.InvalidateClass(name)
+		}
+	}
+	if s.swarmAffinityMap != nil {
+		for _, name := range changed {
+			invalidated += s.swarmAffinityMap.InvalidateClass(name)
 		}
 	}
 	return changed, invalidated
@@ -9452,6 +9474,7 @@ func (s *Server) stickyLookup(key string) (sticky.Entry, bool, string) {
 // AccountID (FULL-IMPL adversarial-M5 fix); we log a
 // sticky_account_mismatch audit event for ops visibility.
 func (s *Server) stickyStore(headers http.Header, provider pool.Provider, modelScope string) {
+	s.swarmAffinityStore(headers, provider, modelScope)
 	if !s.stickyEnabled || hasPinnedRoute(headers) {
 		return
 	}
@@ -9484,7 +9507,11 @@ func (s *Server) purgeStickyAccount(accountID string) int {
 	if accountID == "" {
 		return 0
 	}
-	return s.stickyMap.PurgeAccount(accountID)
+	removed := s.stickyMap.PurgeAccount(accountID)
+	if s.swarmAffinityMap != nil {
+		removed += s.swarmAffinityMap.PurgeAccount(accountID)
+	}
+	return removed
 }
 
 // shouldRetry delegates to routing.ShouldRetry. The pure-policy
@@ -9958,8 +9985,15 @@ func (s *Server) trySelectQueuedProvider(ctx context.Context, requestID, model s
 	objective := s.objectiveForRequest(headers, class)
 	view := s.sortCandidates(ordered, objective)
 	ordered, stickyResult, stickyMissReason := s.applySticky(requestID, headers, model, class, ordered, view)
-	seed, draw, reason := int64(0), float64(0), "sticky_hit"
+	swarmResult := ""
 	if stickyResult != "hit" {
+		ordered, swarmResult, _ = s.applySwarmAffinity(requestID, headers, model, class, ordered, view)
+	}
+	seed, draw, reason := int64(0), float64(0), "sticky_hit"
+	if swarmResult == "hit" && stickyResult != "hit" {
+		reason = "swarm_hit"
+	}
+	if stickyResult != "hit" && swarmResult != "hit" {
 		ordered, seed, draw, reason = s.applyRandomTiebreak(requestID, ordered, objective, dailyKey, view)
 	}
 	deadline := s.slotQueueDeadline

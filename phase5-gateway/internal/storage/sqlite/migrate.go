@@ -580,6 +580,31 @@ CREATE TABLE IF NOT EXISTS runtime_config (
 	updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS swarm_usage_events (
+	account_id TEXT NOT NULL,
+	request_id TEXT NOT NULL,
+	swarm_id TEXT NOT NULL,
+	seat_id TEXT NOT NULL,
+	model TEXT NOT NULL DEFAULT '',
+	provider_id TEXT NOT NULL DEFAULT '',
+	receipt_id TEXT NOT NULL DEFAULT '',
+	outcome TEXT NOT NULL DEFAULT '',
+	usage_complete INTEGER NOT NULL DEFAULT 0 CHECK (usage_complete IN (0, 1)),
+	prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK (prompt_tokens >= 0),
+	cached_prompt_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cached_prompt_tokens >= 0 AND cached_prompt_tokens <= prompt_tokens),
+	completion_tokens INTEGER NOT NULL DEFAULT 0 CHECK (completion_tokens >= 0),
+	total_tokens INTEGER NOT NULL DEFAULT 0 CHECK (total_tokens >= 0),
+	created_at TEXT NOT NULL,
+	PRIMARY KEY (account_id, request_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_swarm_usage_account_swarm ON swarm_usage_events(account_id, swarm_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_swarm_usage_created_at ON swarm_usage_events(created_at);
+CREATE TRIGGER IF NOT EXISTS swarm_usage_events_no_update BEFORE UPDATE ON swarm_usage_events
+BEGIN
+	SELECT RAISE(ABORT, 'swarm_usage_events are append-only');
+END;
+
 CREATE TRIGGER IF NOT EXISTS feedback_events_no_update BEFORE UPDATE ON feedback_events
 BEGIN
 	SELECT RAISE(ABORT, 'feedback_events are append-only');
