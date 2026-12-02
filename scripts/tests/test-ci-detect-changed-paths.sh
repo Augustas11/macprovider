@@ -74,14 +74,14 @@ setup_go_only() {
   commit_all base >/dev/null; git rev-parse HEAD
   echo x2 >phase4-coordinator/a.go; commit_all change >/dev/null
 }
-assert_detect "Go-only PR" setup_go_only false true
+assert_detect "Go-only PR" setup_go_only false true "go=true"
 
 setup_swift_only() {
   mkdir -p phase3-binary/Sources; echo x >phase3-binary/Sources/a.swift
   commit_all base >/dev/null; git rev-parse HEAD
   echo y >phase3-binary/Sources/a.swift; commit_all change >/dev/null
 }
-assert_detect "Swift-only PR" setup_swift_only true true
+assert_detect "Swift-only PR" setup_swift_only true true "go=false"
 
 setup_docs_only() {
   mkdir -p docs; echo a >CHANGES.md; echo b >docs/guide.md
@@ -89,7 +89,7 @@ setup_docs_only() {
   echo a2 >CHANGES.md; echo b2 >docs/guide.md; commit_all change >/dev/null
 }
 assert_detect "docs-only PR (skip both)" setup_docs_only false false \
-  "dist=false catalog=false ops=false"
+  "go=false dist=false catalog=false ops=false"
 
 # HIGH: rename detection must not hide the Swift pre-image behind docs/.
 setup_rename_swift_to_docs() {
@@ -336,7 +336,7 @@ shard_sources() {
   case "$shard" in
     ops) seeds="$(cd "$root" && find scripts/ops -type f ! -name test-hotfix-push.sh \
            ! -name hotfix-push.sh ! -path '*/__pycache__/*')" ;;
-    catalog) seeds="$(sed -n '/^test-dist-catalog:/,/^$/p' "$root/Makefile" |
+    catalog) seeds="$(sed -n '/^test-dist-catalog[12]:/,/^$/p' "$root/Makefile" |
            grep -oE '[A-Za-z0-9_./-]+\.(sh|py)' | sort -u)" ;;
   esac
   {

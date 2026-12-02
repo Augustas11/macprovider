@@ -370,7 +370,11 @@ gather() {
     pids+=("$!")
     ( workflow_runs verify-live-coordinator-release-rollout.yml 10 > "$pdir/wf_verify" ) &
     pids+=("$!")
-    ( production_release_active_runs | tr '\t\n' ': ' | sed 's/ $//' > "$pdir/prod_active" ) &
+    # Only query the remaining 3 production-release workflows; active runs for
+    # acceptance-candidate, promote-acceptance-candidate, and verify-live are
+    # derived below from wf_acceptance, wf_promote, and wf_verify (#2594).
+    ( production_release_active_runs release.yml pearl-runtime-release.yml \
+        renew-release-discovery-head.yml > "$pdir/prod_active_other" ) &
     pids+=("$!")
     if [ -n "${PEARL_SSH:-}" ]; then
       (
@@ -486,7 +490,12 @@ gather() {
   fact verify_live_rollout_success "$verify_ok"
   fact verify_live_rollout_active "$verify_active"
   local prod_active
-  prod_active="$(cat "$pdir/prod_active" 2>/dev/null || true)"
+  prod_active="$({
+    awk -F'\t' '$1 != "" && $2 != "completed" { print $1 "\tacceptance-candidate.yml\t" $2 }' "$pdir/wf_acceptance"
+    awk -F'\t' '$1 != "" && $2 != "completed" { print $1 "\tpromote-acceptance-candidate.yml\t" $2 }' "$pdir/wf_promote"
+    cat "$pdir/prod_active_other" 2>/dev/null || true
+    awk -F'\t' '$1 != "" && $2 != "completed" { print $1 "\tverify-live-coordinator-release-rollout.yml\t" $2 }' "$pdir/wf_verify"
+  } | tr '\t\n' ': ' | sed 's/ $//')"
   fact production_release_active_runs "$prod_active"
 
   local install_state="unknown"

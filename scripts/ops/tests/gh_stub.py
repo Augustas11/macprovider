@@ -20,6 +20,7 @@ pr_create_fail.
 Release assets for `gh release download TAG -p NAME... -D DIR` are copied
 from $GH_STUB_DIR/downloads/TAG/NAME (exact names only).
 """
+import fcntl
 import json
 import os
 import re
@@ -51,8 +52,15 @@ def emit(value):
 
 def count(key):
     path = os.path.join(stub_dir, "count-" + re.sub(r"[^A-Za-z0-9.-]", "_", key))
-    n = int(open(path).read()) if os.path.exists(path) else 0
-    open(path, "w").write(str(n + 1))
+    with open(path, "a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        fh.seek(0)
+        raw = fh.read().strip()
+        n = int(raw) if raw else 0
+        fh.seek(0)
+        fh.truncate()
+        fh.write(str(n + 1))
+        fh.flush()
     return n
 
 

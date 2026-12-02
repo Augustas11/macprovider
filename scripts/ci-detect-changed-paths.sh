@@ -38,6 +38,7 @@ head="${2:-}"
 
 swift=true
 code=true
+go=true
 dist=true
 catalog=true
 ops=true
@@ -45,6 +46,7 @@ version_only=false
 zero="0000000000000000000000000000000000000000"
 matched_swift=0
 matched_code=0
+matched_go=0
 matched_dist=0
 matched_catalog=0
 matched_ops=0
@@ -140,12 +142,27 @@ ops_exempt() {
   dist_exempt "$1"
 }
 
+# Paths that cannot affect Go services (phase4-coordinator, phase5-gateway,
+# phase7-verify, test/integration, frontdoor). Only docs, root Markdown, and
+# Swift CLI/app sources/tests are exempt; everything else (including catalog,
+# dist, scripts, specs, schemas, ops, workflows) runs the Go jobs.
+go_exempt() {
+  case "$1" in
+    docs/*) return 0 ;;
+    phase3-binary/Sources/*|phase3-binary/Tests/*|phase3-binary/app/*) return 0 ;;
+    */*) return 1 ;;
+    *.md) return 0 ;;
+  esac
+  return 1
+}
+
 classify() {
   # Reads NUL-delimited `git diff --name-status -z` records (status, path)
   # on stdin; sets the gates and counters.
   local f status deleted
   swift=false
   code=false
+  go=false
   dist=false
   catalog=false
   ops=false
@@ -204,6 +221,7 @@ classify() {
       *.md) : ;;
       *) code=true; matched_code=$((matched_code + 1)) ;;
     esac
+    if [ "$deleted" = 1 ] || ! go_exempt "$f"; then go=true; matched_go=$((matched_go + 1)); fi
     if [ "$deleted" = 1 ] || ! dist_exempt "$f"; then dist=true; matched_dist=$((matched_dist + 1)); fi
     if [ "$deleted" = 1 ] || ! catalog_exempt "$f"; then catalog=true; matched_catalog=$((matched_catalog + 1)); fi
     if [ "$deleted" = 1 ] || ! ops_exempt "$f"; then ops=true; matched_ops=$((matched_ops + 1)); fi
@@ -283,8 +301,8 @@ else
   resolved=no
 fi
 
-outputs="$(printf 'swift=%s\ncode=%s\ndist=%s\ncatalog=%s\nops=%s\nversion_only=%s' \
-  "$swift" "$code" "$dist" "$catalog" "$ops" "$version_only")"
+outputs="$(printf 'swift=%s\ncode=%s\ngo=%s\ndist=%s\ncatalog=%s\nops=%s\nversion_only=%s' \
+  "$swift" "$code" "$go" "$dist" "$catalog" "$ops" "$version_only")"
 printf '%s\n' "$outputs"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   printf '%s\n' "$outputs" >>"$GITHUB_OUTPUT"
@@ -297,6 +315,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "- diff resolved: ${resolved}"
     echo "- changed files: ${total}"
     echo "- version-only staging fast-path: **${version_only}**"
+    echo "- Go services / integration: **$(verdict "$go")** (matched ${matched_go})"
     echo "- swift-tests / locked SwiftPM resolve: **$(verdict "$swift")** (matched ${matched_swift})"
     echo "- spec-015-acceptance / Swift settlement: **$(verdict "$code")** (matched ${matched_code})"
     echo "- dist-tooling python, release, deploy: **$(verdict "$dist")** (matched ${matched_dist})"

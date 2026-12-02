@@ -26,6 +26,7 @@ jobs:
     outputs:
       swift: ${{ steps.filter.outputs.swift }}
       code: ${{ steps.filter.outputs.code }}
+      go: ${{ steps.filter.outputs.go }}
       dist: ${{ steps.filter.outputs.dist }}
       catalog: ${{ steps.filter.outputs.catalog }}
       ops: ${{ steps.filter.outputs.ops }}
@@ -74,7 +75,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: changes
-    if: ${{ needs.changes.outputs.version_only != 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
     # `make test-dist` runs ONLY in the dedicated `dist-tooling` job, which
     # also owns the sealed Tier-2 verifier toolchain and full-history checkout
     # that suite needs; duplicating it here doubled a 5+ minute suite (and its
@@ -154,7 +155,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: changes
-    if: ${{ needs.changes.outputs.version_only != 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -181,7 +182,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: changes
-    if: ${{ needs.changes.outputs.version_only != 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -228,7 +229,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: changes
-    if: ${{ needs.changes.outputs.version_only != 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
     # SPEC-017 AC-16 — import-graph lint. Runs depguard + forbidigo
     # on every PR. Step 1 adds a fixture under
     # internal/stats/testdata/forbidden_import_fixture/ that
@@ -259,9 +260,17 @@ jobs:
         with:
           go-version-file: phase4-coordinator/go.mod
           cache-dependency-path: phase4-coordinator/go.sum
+      - name: Restore golangci-lint binary cache
+        id: lint-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/go/bin/golangci-lint
+          key: golangci-lint-v2.12.2-${{ runner.os }}-${{ runner.arch }}
       - name: Install golangci-lint
         run: |
-          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
+          if [ ! -x "$(go env GOPATH)/bin/golangci-lint" ]; then
+            go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
+          fi
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: make lint-coordinator
         run: make lint-coordinator
@@ -284,7 +293,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: changes
-    if: ${{ needs.changes.outputs.version_only != 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
     # SPEC-017 Step 1 — Postgres-dependent integration tests.
     # testcontainers-go spins ephemeral Postgres per test; the
     # ubuntu-latest runner ships with Docker. Tests live under
@@ -309,7 +318,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: changes
-    if: ${{ needs.changes.outputs.version_only != 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
     # SPEC-017 Step 4.B — nginx config + behavior smoke. Validates
     # AC-8 (60+1 anonymous rate limit), AC-3 nginx-tier (Bearer
     # garbage → 401 envelope through nginx), AC-15 nginx-tier
@@ -336,7 +345,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: changes
-    if: ${{ needs.changes.outputs.version_only != 'true' }}
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
     # Closes TEST-6 / M2-9 / M3-11 (2026-06-10 repo audit).
     # Builds REAL coordinator + gateway binaries and exercises the
     # gateway↔coordinator HTTP boundary that
@@ -389,7 +398,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [catalog, python1, python2, release, ops, deploy]
+        shard: [catalog1, catalog2, python1, python2, release, ops, deploy]
     # Guards the fail-closed C2 pre-deploy gate
     # (phase4-coordinator/dist/check-deploy-config.sh), also invoked by
     # phase5-gateway/dist/deploy-pearl-vps.sh, among the deploy and release
@@ -410,7 +419,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$SHARD" in
-            catalog) gate="$CATALOG_GATE" ;;
+            catalog1|catalog2) gate="$CATALOG_GATE" ;;
             ops) gate="$OPS_GATE" ;;
             *) gate="$DIST_GATE" ;;
           esac
@@ -463,12 +472,13 @@ jobs:
         run: make test-dist-${{ matrix.shard }}
 
   swift-test-shard:
-    # The XCTest suite split into four parallel shards (#1920). Each shard
-    # builds the tests, lists them, and runs a deterministic quarter of the
-    # test classes; scripts/ci-swift-test-shard.py fails if the partition
-    # leaves any listed test unassigned or if a shard's run does not contain
-    # exactly its assigned tests. Aggregated into `phase3-binary (swift test)`.
-    name: phase3-binary (swift test shard ${{ matrix.shard }}/4)
+    # The XCTest suite split into two parallel shards so all five macOS CI jobs
+    # (2 test shards + swift-journeys + malibu-app-tests + swift-package-lock)
+    # fit inside GitHub's 5-runner macOS concurrency pool with zero queueing.
+    # scripts/ci-swift-test-shard.py fails if the partition leaves any listed
+    # test unassigned or if a shard's run does not contain exactly its assigned
+    # tests. Aggregated into `phase3-binary (swift test)`.
+    name: phase3-binary (swift test shard ${{ matrix.shard }}/2)
     # Runner label is per job; the macOS/Xcode bump is a one-line edit here.
     runs-on: macos-26
     timeout-minutes: 35
@@ -479,7 +489,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2]
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -500,16 +510,15 @@ jobs:
       - name: Restore SwiftPM cache
         id: spm-cache
         # Pinned to actions/cache v4.2.2 (restore half; shard 1 saves below).
+        # Rolling source hash keeps the cache warm across Swift edits instead of
+        # freezing until Package.resolved changes. Never fall back across Xcode
+        # toolchains ("module compiled with Swift X cannot be imported").
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: phase3-binary/.build
-          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
-          # A pin change restores the nearest prior cache for the SAME Xcode so
-          # only changed packages rebuild. Never fall back across toolchains: a
-          # .build from another Swift fails with "module compiled with Swift
-          # X cannot be imported" (Modules-tool macro plugins), so a toolchain
-          # change starts cold.
+          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift', 'phase3-binary/Tests/**/*.swift') }}
           restore-keys: |
+            spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-
             spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-
 
       - name: Build Swift tests
@@ -520,17 +529,17 @@ jobs:
 
       - name: Save SwiftPM cache
         # One writer per key: only shard 1 saves, and only after a successful
-        # build, so the four shards never race on the same cache entry.
+        # build, so the shards never race on the same cache entry.
         if: ${{ always() && matrix.shard == 1 && steps.build.outcome == 'success' && steps.spm-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: phase3-binary/.build
-          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
+          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift', 'phase3-binary/Tests/**/*.swift') }}
 
-      - name: Run Swift test shard ${{ matrix.shard }}/4
+      - name: Run Swift test shard ${{ matrix.shard }}/2
         working-directory: phase3-binary
         timeout-minutes: 20
-        run: python3 -u ../scripts/ci-swift-test-shard.py --shard ${{ matrix.shard }} --total 4 --xunit shard-xunit.xml
+        run: python3 -u ../scripts/ci-swift-test-shard.py --shard ${{ matrix.shard }} --total 2 --xunit shard-xunit.xml
 
       # Retain the xUnit output even for a failing test shard. The artifact
       # metadata binds the ZIP to this Actions run and checked-out source SHA.
@@ -593,8 +602,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: phase3-binary/.build
-          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
+          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift', 'phase3-binary/Tests/**/*.swift') }}
           restore-keys: |
+            spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-
             spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-
 
       - name: Run BYOM CLI onboarding E2E (hermetic)
@@ -649,7 +659,12 @@ jobs:
           persist-credentials: false
 
       - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+        id: xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+          echo "hash=$(xcodebuild -version | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       - name: Install reviewed XcodeGen artifact
         shell: bash
@@ -657,7 +672,19 @@ jobs:
           set -euo pipefail
           bash scripts/install-pinned-xcodegen.sh "$RUNNER_TEMP/xcodegen-2.45.4"
 
+      - name: Restore Malibu.app test cache
+        id: malibu-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}/MalibuSourcePackages
+            ${{ runner.temp }}/MalibuTestDerivedData
+          key: malibu-app-test-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/app/project.yml', 'phase3-binary/app/Package.resolved') }}-${{ hashFiles('phase3-binary/app/Sources/**/*.swift', 'phase3-binary/app/Tests/**/*.swift') }}
+          restore-keys: |
+            malibu-app-test-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/app/project.yml', 'phase3-binary/app/Package.resolved') }}-
+
       - name: Run Malibu app tests
+        id: malibu-tests
         shell: bash
         run: |
           set -euo pipefail
@@ -674,7 +701,15 @@ jobs:
             -configuration Debug \
             -destination 'platform=macOS' \
             -derivedDataPath "$RUNNER_TEMP/MalibuTestDerivedData"
-          rm -rf "$RUNNER_TEMP/MalibuTestDerivedData"
+
+      - name: Save Malibu.app test cache
+        if: ${{ steps.malibu-tests.outcome == 'success' && steps.malibu-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}/MalibuSourcePackages
+            ${{ runner.temp }}/MalibuTestDerivedData
+          key: malibu-app-test-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/app/project.yml', 'phase3-binary/app/Package.resolved') }}-${{ hashFiles('phase3-binary/app/Sources/**/*.swift', 'phase3-binary/app/Tests/**/*.swift') }}
 
       - name: Verify macOS upgrade rollback and manual process recovery
         run: bash phase3-binary/dist/test/install_upgrade_evidence_rollback.test.sh
@@ -757,16 +792,13 @@ jobs:
         # The `spm-release-` prefix keeps this Release scratch path apart from
         # the debug `spm-` .build cache of the swift test shards; neither key
         # family is a prefix of the other, so restore-keys never cross.
+        # Rolling source hash keeps Release incremental builds warm.
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/native-mtp-release-compile
-          key: spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
-          # A pin change restores the nearest prior cache for the SAME Xcode so
-          # only changed packages rebuild. Never fall back across toolchains: a
-          # .build from another Swift fails with "module compiled with Swift
-          # X cannot be imported" (Modules-tool macro plugins), so a toolchain
-          # change starts cold.
+          key: spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift') }}
           restore-keys: |
+            spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-
             spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-
 
       # Compile ordinary SwiftPM Release registration without overriding dependency
@@ -814,7 +846,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/native-mtp-release-compile
-          key: spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
+          key: spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift') }}
 
   spec-015-acceptance:
     name: spec-015-acceptance
@@ -945,6 +977,7 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           SWIFT_GATE: ${{ needs.changes.outputs.swift }}
           CODE_GATE: ${{ needs.changes.outputs.code }}
+          GO_GATE: ${{ needs.changes.outputs.go }}
           VERSION_ONLY_GATE: ${{ needs.changes.outputs.version_only }}
           COORDINATOR_RESULT: ${{ needs.coordinator.result }}
           COORDINATOR_LINT_RESULT: ${{ needs.coordinator-lint.result }}
@@ -997,11 +1030,11 @@ jobs:
             esac
           }
 
-          # Validate version_only gate and derive effective gates (#2594).
-          case "$VERSION_ONLY_GATE" in
-            true) FULL_SUITE_GATE=false ;;
-            false) FULL_SUITE_GATE=true ;;
-            *) FULL_SUITE_GATE="malformed:$VERSION_ONLY_GATE" ;;
+          # Validate go and version_only gates and derive effective gates (#2594).
+          case "$GO_GATE/$VERSION_ONLY_GATE" in
+            true/false) FULL_SUITE_GATE=true ;;
+            false/true|false/false|true/true) FULL_SUITE_GATE=false ;;
+            *) FULL_SUITE_GATE="malformed:$GO_GATE/$VERSION_ONLY_GATE" ;;
           esac
 
           # macOS jobs are dropped on pushes to main (branch protection already

@@ -153,14 +153,21 @@ orphaned_queued_rerun_conclusion() {
 
 # GitHub workflow runs that hold or wait on the production-release
 # concurrency group. Prints "id<TAB>workflow<TAB>status" per active run.
+# Optional arguments restrict the list of workflows to query (used by
+# cli-release.sh to avoid re-querying workflows it already fetched).
 production_release_active_runs() {
   local wf idx=0 pdir repo
-  local pids=()
+  local pids=() wfs=()
   repo="$(gh_repo)"
+  if [ "$#" -gt 0 ]; then
+    wfs=("$@")
+  else
+    wfs=(acceptance-candidate.yml promote-acceptance-candidate.yml release.yml
+      pearl-runtime-release.yml verify-live-coordinator-release-rollout.yml
+      renew-release-discovery-head.yml)
+  fi
   pdir="$(mktemp -d "${OPS_TMP_DIR:-${TMPDIR:-/tmp}}/prod-active.XXXXXX")"
-  for wf in acceptance-candidate.yml promote-acceptance-candidate.yml release.yml \
-    pearl-runtime-release.yml verify-live-coordinator-release-rollout.yml \
-    renew-release-discovery-head.yml; do
+  for wf in "${wfs[@]}"; do
     idx=$((idx + 1))
     (
       local id status
@@ -182,9 +189,10 @@ EOF
   for pid in "${pids[@]}"; do
     wait "$pid" || true
   done
-  local i
-  for i in 1 2 3 4 5 6; do
+  local i=1
+  while [ "$i" -le "$idx" ]; do
     [ -s "$pdir/$i" ] && cat "$pdir/$i"
+    i=$((i + 1))
   done
   rm -rf "$pdir"
 }
