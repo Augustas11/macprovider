@@ -74,17 +74,25 @@ class MaxServedSlotsGeneratorTest(unittest.TestCase):
         self.assertTrue(self.policy["entries"], "committed policy has entries to extend")
 
     def test_committed_policy_caps_qwen8_and_llama8b_at_four_and_leaves_glm_uncapped(self):
-        ceilings = {entry["model_key"]: entry.get("max_served_slots") for entry in self.policy["entries"]}
+        ceilings = {
+            (entry["model_key"], entry["hardware_class"]): entry.get("max_served_slots")
+            for entry in self.policy["entries"]
+        }
         # v299 drops the GLM ceiling: the Studio self-check on CLI 1.8.304
         # measured 1.75x at 6 rows, so the on-device self-check sets the width.
-        self.assertIn(GLM_KEY, ceilings)
-        self.assertIsNone(ceilings[GLM_KEY])
-        self.assertIn("zai-org/glm-5.3-flash-uncensored", ceilings)
-        self.assertIsNone(ceilings["zai-org/glm-5.3-flash-uncensored"])
+        glm_entries = [v for (k, _), v in ceilings.items() if k == GLM_KEY]
+        self.assertTrue(glm_entries)
+        self.assertEqual(set(glm_entries), {None})
+        glm_unc = [v for (k, _), v in ceilings.items() if k == "zai-org/glm-5.3-flash-uncensored"]
+        self.assertTrue(glm_unc)
+        self.assertEqual(set(glm_unc), {None})
         # The abliterated GLM-5.3-Flash build is retired: no CB entry remains.
-        self.assertNotIn("zai-org/glm-5.3-flash-abliterated", ceilings)
-        self.assertEqual(ceilings.pop("qwen3-8b"), 4)
-        self.assertEqual(ceilings.pop("meta-llama/llama-3.1-8b-instruct"), 4)
+        self.assertFalse(any(k == "zai-org/glm-5.3-flash-abliterated" for k, _ in ceilings))
+        # v300 adds Inkling 2 Mini: uncapped on M3 Ultra 256GB, 2 slots on M5 32GB.
+        self.assertIsNone(ceilings.pop(("thinkingmachines/inkling-2-mini", "apple-silicon:Apple M3 Ultra:ram-256gb")))
+        self.assertEqual(ceilings.pop(("thinkingmachines/inkling-2-mini", "apple-silicon:Apple M5:ram-32gb")), 2)
+        self.assertEqual(ceilings.pop(("qwen3-8b", "apple-silicon:Apple M3:ram-16gb")), 4)
+        self.assertEqual(ceilings.pop(("meta-llama/llama-3.1-8b-instruct", "apple-silicon:Apple M5:ram-32gb")), 4)
         self.assertTrue(ceilings, "committed policy keeps its uncapped entries")
         self.assertEqual(set(ceilings.values()), {None})
         regenerated = catalog_release.default_cb_policy(

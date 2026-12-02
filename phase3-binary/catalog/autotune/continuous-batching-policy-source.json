@@ -148,6 +148,57 @@
       "requires_moe": false,
       "rollout": "on",
       "tokenizer_sha256": "5ddc2e8418e64fe67f3fb48bb85f39fd6fc4ddeee4608382077bfbd59a83931a"
+    },
+    {
+      "backend_family": "inkling2_loop",
+      "cache_class": "mixed",
+      "cached_turns_accepted": true,
+      "chat_template_sha256": "8bb15974dca4d92e6ebd91be06c5b0442021bada2bcb706cc06c47021ee88346",
+      "hardware_class": "apple-silicon:Apple M3 Ultra:ram-256gb",
+      "kernel_identifier": "macprovider_paged_kv_gather_v1",
+      "kv_dtype": "fp16",
+      "metallib_sha256": "72a2a2d7b761a46ebb8cdab1a87fd29cd2447babe890f1b9d9019efeb8d7cd0f",
+      "model_id": "thinkingmachines/inkling-2-mini",
+      "model_key": "thinkingmachines/inkling-2-mini",
+      "model_sha256": "75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34",
+      "provenance": {
+        "evidence_id": "inkling2-cached-turns-ac26-f013779b7d05-20261201",
+        "live_executable_cdhash": "1a5739c87c3af9114eeed212b6208e489ecb194b",
+        "package_manifest_sha256": "dc7fe6124b225a027731c0acdbd1a28af379a8ba5b9eceeacf389d1f7048b55f",
+        "provider_cli_version": "1.8.305",
+        "source": "operator_review",
+        "status": "qualified",
+        "studio_campaign_sha256": "d588611aa4748291bb22f20eda70cbbfe97d5e2770b2ad213c10f6dcc0924f81"
+      },
+      "requires_moe": true,
+      "rollout": "canary",
+      "tokenizer_sha256": "d05be9ec4e1dd6d9d45f6211a9e1b0c92e438457474504328a871b807031d6a0"
+    },
+    {
+      "backend_family": "inkling2_loop",
+      "cache_class": "mixed",
+      "cached_turns_accepted": true,
+      "chat_template_sha256": "8bb15974dca4d92e6ebd91be06c5b0442021bada2bcb706cc06c47021ee88346",
+      "hardware_class": "apple-silicon:Apple M5:ram-32gb",
+      "kernel_identifier": "macprovider_paged_kv_gather_v1",
+      "kv_dtype": "fp16",
+      "max_served_slots": 2,
+      "metallib_sha256": "72a2a2d7b761a46ebb8cdab1a87fd29cd2447babe890f1b9d9019efeb8d7cd0f",
+      "model_id": "thinkingmachines/inkling-2-mini",
+      "model_key": "thinkingmachines/inkling-2-mini",
+      "model_sha256": "75509c7fcd864d109d542676ed14763a2c5c570c731f3c1d1180d0207b6b9b34",
+      "provenance": {
+        "evidence_id": "inkling2-cached-turns-ac26-f013779b7d05-20261201",
+        "live_executable_cdhash": "1a5739c87c3af9114eeed212b6208e489ecb194b",
+        "package_manifest_sha256": "dc7fe6124b225a027731c0acdbd1a28af379a8ba5b9eceeacf389d1f7048b55f",
+        "provider_cli_version": "1.8.305",
+        "source": "operator_review",
+        "status": "qualified",
+        "studio_campaign_sha256": "d588611aa4748291bb22f20eda70cbbfe97d5e2770b2ad213c10f6dcc0924f81"
+      },
+      "requires_moe": true,
+      "rollout": "canary",
+      "tokenizer_sha256": "d05be9ec4e1dd6d9d45f6211a9e1b0c92e438457474504328a871b807031d6a0"
     }
   ],
   "schema_version": "macprovider.continuous-batching-policy-source.v1"

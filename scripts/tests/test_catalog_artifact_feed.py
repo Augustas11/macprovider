@@ -2781,6 +2781,23 @@ class HermeticRelease:
             self.strip_tier2_models(admitted_model_ids)
             self.strip_promoted_rate_rows(admitted)
         self.restore_pre_activation_rates()
+        # #2548 item 4 (v300) lowered openai/gpt-oss-20b min_ram_gb 24 -> 20 and
+        # appended a note; restore the 2026-09-25 pre-activation bytes.
+        cand_path = self.catalog / "autotune-candidates.json"
+        cand_obj = json.loads(cand_path.read_text())
+        gptoss = cand_obj["rows"].get("openai/gpt-oss-20b")
+        if isinstance(gptoss, dict) and gptoss.get("min_ram_gb") == 20:
+            gptoss["min_ram_gb"] = 24
+            suffix = " 2026-12-02 (#2548 item 4): min_ram_gb 24->20 so 24 GB Macs pass ram_gb-4 gate."
+            if isinstance(gptoss.get("notes"), str) and gptoss["notes"].endswith(suffix):
+                gptoss["notes"] = gptoss["notes"][:-len(suffix)]
+            cand_path.write_bytes(catalog_release.canonical_bytes(cand_obj))
+            art_src_path = self.catalog / "autotune-artifacts-source.json"
+            art_src = json.loads(art_src_path.read_text())
+            for a in art_src["models"].get("openai/gpt-oss-20b", {}).get("artifacts", {}).values():
+                if isinstance(a, dict) and a.get("min_ram_gb") == 20:
+                    a["min_ram_gb"] = 24
+            art_src_path.write_text(json.dumps(art_src, indent=2, sort_keys=True) + "\n")
         self.bump(release_id, generated_at)
 
         def restamp(name: str, **fields) -> bytes:
