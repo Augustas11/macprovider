@@ -6578,11 +6578,19 @@ final class CoordinatorClientTests: XCTestCase {
             heartbeatWithoutHardware.removeValue(forKey: "tool_selection_capabilities") as? [[String: Any]]
         )
         XCTAssertTrue(heartbeatCapabilities.isEmpty)
+        XCTAssertEqual(
+            heartbeatWithoutHardware.removeValue(forKey: "verification_tier") as? String,
+            "verified"
+        )
         var helloWithoutCapabilities = await client.helloMessage()
         let helloCapabilities = try XCTUnwrap(
             helloWithoutCapabilities.removeValue(forKey: "tool_selection_capabilities") as? [[String: Any]]
         )
         XCTAssertTrue(helloCapabilities.isEmpty)
+        XCTAssertEqual(
+            helloWithoutCapabilities.removeValue(forKey: "verification_tier") as? String,
+            "verified"
+        )
         let heartbeatJSON = Self.jsonString(heartbeatWithoutHardware)
         let helloJSON = Self.jsonString(helloWithoutCapabilities)
         let expectedHeartbeat = """

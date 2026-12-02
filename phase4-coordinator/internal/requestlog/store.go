@@ -119,6 +119,7 @@ type Row struct {
 	RelayBlindMaxOutputTokens       *int64
 	PositiveVerificationExcluded    bool
 	RewardsExcluded                 bool
+	OwnerSelfTest                   bool
 }
 
 // OpenStoreReadOnly opens the request-log DB without running ALTER
@@ -252,6 +253,7 @@ CREATE TABLE IF NOT EXISTS request_log (
     ,relay_blind_max_output_tokens INTEGER NULL
     ,positive_verification_excluded INTEGER NOT NULL DEFAULT 0
     ,rewards_excluded INTEGER NOT NULL DEFAULT 0
+    ,owner_self_test INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_request_log_ts_utc
     ON request_log(ts_utc);
@@ -666,8 +668,9 @@ INSERT INTO request_log (
     relay_blind_input_token_upper_bound,
     relay_blind_max_output_tokens,
     positive_verification_excluded,
-    rewards_excluded
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    rewards_excluded,
+    owner_self_test
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sqliteTimeText(row.TSUtc),
 		row.RequestID,
 		nullString(row.ExternalRequestID),
@@ -705,6 +708,7 @@ INSERT INTO request_log (
 		nullInt64(row.RelayBlindMaxOutputTokens),
 		boolInt(row.PositiveVerificationExcluded),
 		boolInt(row.RewardsExcluded),
+		boolInt(row.OwnerSelfTest),
 	)
 	if err != nil {
 		return 0, err
@@ -780,6 +784,7 @@ func (s *Store) ensureColumns(ctx context.Context) error {
 		{name: "relay_blind_max_output_tokens", sql: `ALTER TABLE request_log ADD COLUMN relay_blind_max_output_tokens INTEGER NULL`},
 		{name: "positive_verification_excluded", sql: `ALTER TABLE request_log ADD COLUMN positive_verification_excluded INTEGER NOT NULL DEFAULT 0`},
 		{name: "rewards_excluded", sql: `ALTER TABLE request_log ADD COLUMN rewards_excluded INTEGER NOT NULL DEFAULT 0`},
+		{name: "owner_self_test", sql: `ALTER TABLE request_log ADD COLUMN owner_self_test INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if cols[migration.name] {
 			continue

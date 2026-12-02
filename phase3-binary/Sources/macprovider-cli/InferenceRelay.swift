@@ -870,7 +870,7 @@ actor InferenceRelay {
             let ingestProvenance: KVIngestProvenance = tier2Session != nil ? .tier2 : .relay
             var request: ChatCompletionRequest
             if let relayBlindOpened {
-                request = relayBlindOpened.request.withRequestID(requestID)
+                request = relayBlindOpened.request.withRequestID(requestID).withRelayBlind(true)
                 if privacySealer != nil {
                     request = request.withConversationKey(nil)
                 } else if let fleetCacheGrant {

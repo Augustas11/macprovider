@@ -11117,7 +11117,11 @@ maxTokens: 1,
                     && prepared.promptSnapshotAttachesToContinuousBatchRow,
                 promptSnapshotResumeBoundaries: prepared.promptSnapshotAttachesToContinuousBatchRow
                     ? prepared.promptResumeBoundaries : nil,
-                smallMRoute: requestSmallMRoute
+                smallMRoute: requestSmallMRoute,
+                prefixShare: ConversationCache.PrefixShareContext(
+                    isPrivacyClass: request.ingestProvenance == .privacy,
+                    isRelayBlind: request.isRelayBlind || request.ingestProvenance == .privacy
+                )
             )
         }
         var lease = conversationCacheAllowed ? await beginLease(cold: coldContext) : nil
@@ -11770,7 +11774,11 @@ maxTokens: 1,
                     && prepared.promptSnapshotAttachesToContinuousBatchRow,
                 promptSnapshotResumeBoundaries: prepared.promptSnapshotAttachesToContinuousBatchRow
                     ? prepared.promptResumeBoundaries : nil,
-                smallMRoute: requestSmallMRoute
+                smallMRoute: requestSmallMRoute,
+                prefixShare: ConversationCache.PrefixShareContext(
+                    isPrivacyClass: request.ingestProvenance == .privacy,
+                    isRelayBlind: request.isRelayBlind || request.ingestProvenance == .privacy
+                )
             )
         }
         var lease = conversationCacheAllowed ? await beginLease(cold: coldContext) : nil
@@ -12598,7 +12606,11 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                                 modelID: request.model,
                                 kvBits: conversationKVBits,
                                 cold: coldContext,
-                                fleetGrant: request.fleetCacheGrant
+                                fleetGrant: request.fleetCacheGrant,
+                                prefixShare: ConversationCache.PrefixShareContext(
+                                    isPrivacyClass: request.ingestProvenance == .privacy,
+                                    isRelayBlind: request.isRelayBlind || request.ingestProvenance == .privacy
+                                )
                             )
                             : nil,
                         model: context.model, prefillStepSize: prefillStepSize)
@@ -13797,7 +13809,11 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                                 modelID: request.model,
                                 kvBits: conversationKVBits,
                                 cold: coldContext,
-                                fleetGrant: request.fleetCacheGrant
+                                fleetGrant: request.fleetCacheGrant,
+                                prefixShare: ConversationCache.PrefixShareContext(
+                                    isPrivacyClass: request.ingestProvenance == .privacy,
+                                    isRelayBlind: request.isRelayBlind || request.ingestProvenance == .privacy
+                                )
                             )
                             : nil,
                         model: context.model, prefillStepSize: prefillStepSize)

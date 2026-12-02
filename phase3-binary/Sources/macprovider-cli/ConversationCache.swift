@@ -583,12 +583,36 @@ actor ConversationCache {
         let maxConversations: Int
         let maxTokens: Int
         let ttlSeconds: TimeInterval
+        let prefixShareConfig: PrefixCacheShareConfig
+
+        init(
+            maxConversations: Int = 64,
+            maxTokens: Int = 2_000_000,
+            ttlSeconds: TimeInterval = 4_320 * 60,
+            prefixShareConfig: PrefixCacheShareConfig = PrefixCacheShareConfig()
+        ) {
+            self.maxConversations = maxConversations
+            self.maxTokens = maxTokens
+            self.ttlSeconds = ttlSeconds
+            self.prefixShareConfig = prefixShareConfig
+        }
 
         static func fromEnvironment(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> Config {
-            Config(
+            let shareAfter = Self.positiveInt(environment["MACPROVIDER_CACHE_SHARE_AFTER"]) ?? 5
+            let sharedPools = Set(
+                (environment["MACPROVIDER_SHARED_CACHE_POOL_IDS"] ?? "")
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+            )
+            return Config(
                 maxConversations: Self.positiveInt(environment["MACPROVIDER_CONV_CACHE_MAX_CONVERSATIONS"]) ?? 64,
                 maxTokens: Self.positiveInt(environment["MACPROVIDER_CONV_CACHE_MAX_TOKENS"]) ?? 2_000_000,
-                ttlSeconds: TimeInterval(Self.positiveInt(environment["MACPROVIDER_CONV_CACHE_TTL_MINUTES"]) ?? 4_320) * 60
+                ttlSeconds: TimeInterval(Self.positiveInt(environment["MACPROVIDER_CONV_CACHE_TTL_MINUTES"]) ?? 4_320) * 60,
+                prefixShareConfig: PrefixCacheShareConfig(
+                    shareAfterDistinctBuyers: shareAfter,
+                    sharedPoolIDs: sharedPools
+                )
             )
         }
 
@@ -597,6 +621,34 @@ actor ConversationCache {
                 return nil
             }
             return parsed
+        }
+    }
+
+    /// Per-request context governing threshold-based cross-buyer prefix sharing
+    /// (Related: #2560 Track 3).
+    ///
+    /// Security invariants:
+    /// - `buyerAccountHash` must be an authenticated buyer/account identity hash
+    ///   (never a per-conversation key) so a single buyer cannot Sybil-promote a
+    ///   prefix across `shareAfterDistinctBuyers`.
+    /// - `isPrivacyClass` (SPEC-049) and `isRelayBlind` (SPEC-041) strictly
+    ///   disable cross-buyer prefix sharing and never touch the tracker.
+    struct PrefixShareContext: Sendable, Equatable {
+        let buyerAccountHash: String?
+        let isPrivacyClass: Bool
+        let isRelayBlind: Bool
+        let poolID: String?
+
+        init(
+            buyerAccountHash: String? = nil,
+            isPrivacyClass: Bool,
+            isRelayBlind: Bool,
+            poolID: String? = nil
+        ) {
+            self.buyerAccountHash = buyerAccountHash
+            self.isPrivacyClass = isPrivacyClass
+            self.isRelayBlind = isRelayBlind
+            self.poolID = poolID
         }
     }
 
@@ -613,6 +665,7 @@ actor ConversationCache {
     }
 
     private let config: Config
+    private let prefixShareTracker: PrefixCacheShareTracker
     nonisolated let memoryBudget: ConversationCacheMemoryBudget
     private var entries: [String: Entry] = [:]
     private var busyKeys: Set<String> = []
@@ -635,6 +688,7 @@ actor ConversationCache {
          memoryBudget: ConversationCacheMemoryBudget = ConversationCacheMemoryBudget(),
          reasoningHistory: AssistantReasoningHistory = AssistantReasoningHistory()) {
         self.config = config
+        self.prefixShareTracker = PrefixCacheShareTracker(config: config.prefixShareConfig)
         self.memoryBudget = memoryBudget
         self.coldTier = coldTier
         self.reasoningHistory = reasoningHistory
@@ -820,6 +874,54 @@ actor ConversationCache {
                       retainedCheckpoint: retainedCheckpoint)
     }
 
+    static let sharedPrefixMaxTokens = 512
+
+    static func prefixTokenWindowHash(_ tokens: [Int32], maxTokens: Int = sharedPrefixMaxTokens) -> String? {
+        guard tokens.count >= Self.lcpThreshold else { return nil }
+        let count = min(tokens.count, maxTokens)
+        var data = Data(capacity: count * MemoryLayout<Int32>.size)
+        for idx in 0..<count {
+            var le = tokens[idx].littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        let digest = SHA256.hash(data: data)
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Evaluates whether the leading `<= 512`-token prefix of `incomingTokens`
+    /// is eligible for read-only cross-buyer prefix sharing.
+    ///
+    /// Fails closed (returns `nil`) when `buyerAccountHash` is absent/empty,
+    /// when `isPrivacyClass` (SPEC-049) or `isRelayBlind` (SPEC-041) is true,
+    /// or before `shareAfterDistinctBuyers` distinct authenticated buyer
+    /// accounts have observed the prefix (unless opted in via a Trusted Pool).
+    func resolveSharedPrefixKey(
+        incomingTokens: [Int32],
+        modelID: String,
+        prefixShare: PrefixShareContext
+    ) -> String? {
+        guard !prefixShare.isPrivacyClass, !prefixShare.isRelayBlind else {
+            return nil
+        }
+        guard let buyerAccountHash = prefixShare.buyerAccountHash?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !buyerAccountHash.isEmpty else {
+            return nil
+        }
+        guard let prefixHash = Self.prefixTokenWindowHash(incomingTokens) else {
+            return nil
+        }
+        guard prefixShareTracker.canSharePrefix(
+            prefixHash: "\(modelID):\(prefixHash)",
+            buyerKeyHash: buyerAccountHash,
+            isPrivacyClass: prefixShare.isPrivacyClass,
+            isRelayBlind: prefixShare.isRelayBlind,
+            poolID: prefixShare.poolID
+        ) else {
+            return nil
+        }
+        return "shared-prefix:\(modelID):\(prefixHash)"
+    }
+
     func begin(
         conversationKey: String?,
         incomingTokens: [Int32],
@@ -831,10 +933,23 @@ actor ConversationCache {
         fleetGrant: FleetConversationCacheGrant? = nil,
         requireNativeMTPDrafterSnapshot: Bool = false,
         promptSnapshotResumeBoundaries: [Int]? = nil,
-        smallMRoute: SmallMRoute = SmallMRoute.processRoute
+        smallMRoute: SmallMRoute = SmallMRoute.processRoute,
+        prefixShare: PrefixShareContext? = nil
     ) async -> ConversationCacheLease? {
         guard let key = conversationKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
             return nil
+        }
+        // Per-buyer conversation keys are NEVER rewritten to a shared mutable
+        // slot (prevents cross-buyer post-prefix leakage, multi-turn cache
+        // clobbering, and concurrent-buyer serialization behind waitForTurn).
+        // When an authenticated buyerAccountHash is supplied on non-privacy /
+        // non-relay-blind traffic, record prefix popularity in the tracker.
+        if fleetGrant == nil, let prefixShare {
+            _ = resolveSharedPrefixKey(
+                incomingTokens: incomingTokens,
+                modelID: modelID,
+                prefixShare: prefixShare
+            )
         }
         func authorized() -> Bool {
             fleetGrant.map { $0.isValid && $0.conversationKey == key } ?? true

@@ -659,6 +659,9 @@
             state.pool.data = r.body;
             state.pool.ts = Date.now();
             state.pool.err = null;
+            if (sessionUsesGitHubCookie()) {
+              fetchProviderCustomPrice();
+            }
           } else {
             state.pool.err = { status: r.status };
           }
@@ -1272,6 +1275,9 @@
         pane.appendChild(renderProviderChooser());
       } else {
         pane.appendChild(renderEarn());
+        if (state.session) {
+          pane.appendChild(renderHostingDXCard());
+        }
       }
       var scrim = el("div", {
         class: "scrim" + (state.sidebarOpen ? " show" : ""),
@@ -1312,6 +1318,126 @@
       return el("div", { class: "banner bad" },
         el("strong", null, "Portal connection issue. "),
         "The dashboard cannot reach Malibu services right now. Refresh in a minute or open Malibu for local status.");
+    }
+
+    function runOwnerSelfProbe() {
+      if (!state.session || !state.session.provider_id) return;
+      var pid = state.session.provider_id;
+      var sessionGeneration = state.sessionGeneration;
+      state.selfProbe = { provider_id: pid, loading: true, result: null, error: null };
+      render();
+      var reqOpts = {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider_id: pid })
+      };
+      var fetchResult = sessionUsesGitHubCookie()
+        ? cookieJSON("/v1/providers/owner-self-probe", reqOpts)
+        : fetch("/v1/providers/owner-self-probe", {
+            method: "POST",
+            headers: {
+              "Accept": "application/json",
+              "Content-Type": "application/json",
+              "Authorization": "Bearer " + (state.session.provider_token || "")
+            },
+            body: JSON.stringify({ provider_id: pid }),
+            cache: "no-store"
+          }).then(function (resp) {
+            return resp.json().catch(function () { return null; }).then(function (body) {
+              return { ok: resp.ok, status: resp.status, body: body };
+            });
+          });
+      fetchResult.then(function (r) {
+        if (sessionGeneration !== state.sessionGeneration || !state.session || state.session.provider_id !== pid) return;
+        if (r.ok && r.body) {
+          state.selfProbe = { provider_id: pid, loading: false, result: r.body, error: null };
+        } else {
+          state.selfProbe = { provider_id: pid, loading: false, result: null, error: (r.body && r.body.error) || ("HTTP " + r.status) };
+        }
+        render();
+      }).catch(function () {
+        if (sessionGeneration !== state.sessionGeneration || !state.session || state.session.provider_id !== pid) return;
+        state.selfProbe = { provider_id: pid, loading: false, result: null, error: "network_error" };
+        render();
+      });
+    }
+
+    function fetchProviderCustomPrice() {
+      if (!state.session || !state.session.provider_id) return;
+      if (state.customPrice && (state.customPrice.loading || state.customPrice.provider_id === state.session.provider_id)) return;
+      var pid = state.session.provider_id;
+      var sessionGeneration = state.sessionGeneration;
+      state.customPrice = { loading: true, provider_id: pid, records: [] };
+      cookieJSON("/v1/providers/" + encodeURIComponent(pid) + "/custom-price", { method: "GET" })
+        .then(function (r) {
+          if (sessionGeneration === state.sessionGeneration && state.session && state.session.provider_id === pid) {
+            state.customPrice = {
+              loading: false,
+              provider_id: pid,
+              records: (r.ok && r.body && Array.isArray(r.body.custom_prices)) ? r.body.custom_prices : []
+            };
+            render();
+          }
+        }).catch(function () {
+          if (sessionGeneration === state.sessionGeneration && state.session && state.session.provider_id === pid) {
+            state.customPrice = { loading: false, provider_id: pid, records: [] };
+          }
+        });
+    }
+
+    function renderHostingDXCard() {
+      var pid = state.session ? state.session.provider_id : "";
+      var pool = state.pool && state.pool.data ? state.pool.data : null;
+      var owned = null;
+      if (Array.isArray(state.githubProviders)) {
+        for (var i = 0; i < state.githubProviders.length; i++) {
+          if (state.githubProviders[i] && state.githubProviders[i].provider_id === pid) {
+            owned = state.githubProviders[i];
+            break;
+          }
+        }
+      }
+      var tier = (pool && pool.verification_tier) || (owned && owned.verification_tier) || "verified";
+      var probedList = (pool && Array.isArray(pool.probed_capabilities) ? pool.probed_capabilities : null)
+        || (owned && Array.isArray(owned.probed_capabilities) ? owned.probed_capabilities : []);
+      var probedParams = (probedList.length > 0 && Array.isArray(probedList[0].params)) ? probedList[0].params : [];
+      var tokenScope = (owned && owned.token_scope) || "provider_full";
+      var probeState = (state.selfProbe && state.selfProbe.provider_id === pid)
+        ? state.selfProbe
+        : { provider_id: pid, loading: false, result: null, error: null };
+      var probeText = "";
+      if (probeState.result) {
+        var r = probeState.result;
+        probeText = (r.ok ? "Live probe PASS ($0)" : "Live probe: " + (r.probe_error || "authorized"))
+          + (r.latency_ms ? " · " + r.latency_ms + " ms" : "")
+          + (r.model ? " · " + r.model : "");
+      } else if (probeState.error) {
+        probeText = "Probe error: " + probeState.error;
+      }
+      var priceNodes = [];
+      var records = (state.customPrice && state.customPrice.provider_id === pid && Array.isArray(state.customPrice.records))
+        ? state.customPrice.records : [];
+      for (var j = 0; j < records.length; j++) {
+        var rec = records[j];
+        var summary = rec.model_id + ": $" + (rec.active.prompt_per_million_micros / 1e6).toFixed(2) + " / $" + (rec.active.completion_per_million_micros / 1e6).toFixed(2) + " per 1M";
+        if (rec.notice_required && rec.pending && rec.effective_at) {
+          summary += " (24h notice pending -> $" + (rec.pending.prompt_per_million_micros / 1e6).toFixed(2) + " / $" + (rec.pending.completion_per_million_micros / 1e6).toFixed(2) + " effective " + rec.effective_at + ")";
+        }
+        priceNodes.push(el("p", { class: "h-sub" }, summary));
+      }
+      return el("section", { class: "card", "data-hosting-dx": "true" },
+        el("h2", null, "Hosting Capabilities & Live Probe"),
+        el("p", { class: "h-sub" }, "Verification tier: " + tier + " · Token scope: " + tokenScope),
+        el("p", { class: "h-sub" }, "Probed capabilities: " + (probedParams.length ? probedParams.join(", ") : "pending")),
+        el("div", { style: "margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;" },
+          el("button", {
+            class: "btn",
+            disabled: probeState.loading ? true : undefined,
+            onclick: runOwnerSelfProbe
+          }, probeState.loading ? "Testing provider…" : "Test Provider"),
+          probeText ? el("span", { class: "h-sub" }, probeText) : null),
+        priceNodes.length ? el("div", { style: "margin-top:10px;" }, el("strong", null, "Custom Pricing (24h notice for increases)"), priceNodes) : null
+      );
     }
 
     function snippetNode(text, key) {

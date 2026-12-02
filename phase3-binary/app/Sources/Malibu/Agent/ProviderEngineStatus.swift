@@ -42,6 +42,52 @@ struct ProviderEngineStatus: Equatable, Sendable {
     let recentRestarts: [Restart]?
     /// Every loaded model, main model first. nil when the CLI sends no list.
     let loadedModels: [LoadedModel]?
+    /// Related: #2560 Track 1, 2, 5a — verification tier, probed params, and token scope.
+    let verificationTier: String?
+    let probedCapabilities: [String]?
+    let tokenScope: String?
+
+    init(
+        continuousBatchingMode: String?,
+        continuousBatchingActive: Bool?,
+        continuousBatchingUnsupportedReason: String?,
+        slotsTotal: Int?,
+        slotsFree: Int?,
+        waitingRequests: Int?,
+        nativeMTPSupported: Bool?,
+        nativeMTPMode: String?,
+        nativeMTPMeanAcceptedLength: Double?,
+        kvDiskEnabled: Bool?,
+        kvDiskActivated: Bool?,
+        kvDiskUnsupportedReason: String?,
+        kvDiskBytesUsed: Int?,
+        kvDiskMaxBytes: Int?,
+        recentRestarts: [Restart]?,
+        loadedModels: [LoadedModel]?,
+        verificationTier: String? = nil,
+        probedCapabilities: [String]? = nil,
+        tokenScope: String? = nil
+    ) {
+        self.continuousBatchingMode = continuousBatchingMode
+        self.continuousBatchingActive = continuousBatchingActive
+        self.continuousBatchingUnsupportedReason = continuousBatchingUnsupportedReason
+        self.slotsTotal = slotsTotal
+        self.slotsFree = slotsFree
+        self.waitingRequests = waitingRequests
+        self.nativeMTPSupported = nativeMTPSupported
+        self.nativeMTPMode = nativeMTPMode
+        self.nativeMTPMeanAcceptedLength = nativeMTPMeanAcceptedLength
+        self.kvDiskEnabled = kvDiskEnabled
+        self.kvDiskActivated = kvDiskActivated
+        self.kvDiskUnsupportedReason = kvDiskUnsupportedReason
+        self.kvDiskBytesUsed = kvDiskBytesUsed
+        self.kvDiskMaxBytes = kvDiskMaxBytes
+        self.recentRestarts = recentRestarts
+        self.loadedModels = loadedModels
+        self.verificationTier = verificationTier
+        self.probedCapabilities = probedCapabilities
+        self.tokenScope = tokenScope
+    }
 
     /// The models loaded beside the main one; empty when only one is loaded.
     var alsoLoaded: [LoadedModel] {
@@ -136,7 +182,14 @@ struct ProviderEngineStatus: Equatable, Sendable {
             kvDiskBytesUsed: int(kv?["bytes_used"]),
             kvDiskMaxBytes: int(kv?["max_bytes"]),
             recentRestarts: recentRestarts,
-            loadedModels: loadedModels
+            loadedModels: loadedModels,
+            verificationTier: token(object["verification_tier"], ["verified", "custom"]),
+            probedCapabilities: (object["probed_capabilities"] as? [[String: Any]])?
+                .first
+                .flatMap { $0["params"] as? [String] }
+                .map { params in params.compactMap { presentToken($0) } }
+                .flatMap { $0.isEmpty ? nil : $0 },
+            tokenScope: token((object["coordinator"] as? [String: Any])?["token_scope"], ["provider_full", "provider_host"])
         )
     }
 }

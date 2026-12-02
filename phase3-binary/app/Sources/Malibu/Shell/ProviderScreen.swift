@@ -112,6 +112,15 @@ enum ProviderScreenPresentation {
         if let kv = kvDiskTierLine(s.providerEngine) {
             rows.append(Row(title: String(localized: "KV disk tier", comment: "Provider row"), value: kv))
         }
+        if let tier = s.providerEngine?.verificationTier {
+            rows.append(Row(title: String(localized: "Verification tier", comment: "Provider row"), value: tier))
+        }
+        if let probed = s.providerEngine?.probedCapabilities, !probed.isEmpty {
+            rows.append(Row(title: String(localized: "Probed capabilities", comment: "Provider row"), value: probed.joined(separator: ", ")))
+        }
+        if let scope = s.providerEngine?.tokenScope {
+            rows.append(Row(title: String(localized: "Token scope", comment: "Provider row"), value: scope))
+        }
         let chips = AgentSnapshotPresenter.diagnosticChips(s)
         if !chips.isEmpty {
             rows.append(Row(title: String(localized: "Right now", comment: "Provider row"), value: chips.joined(separator: " · ")))
@@ -162,6 +171,8 @@ enum ProviderScreenPresentation {
 struct ProviderDetailsContent: View {
     @ObservedObject var agent: MalibuAgent
     let navigate: (MalibuSection) -> Void
+    @State private var liveProbeRunning = false
+    @State private var liveProbeMessage: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -170,6 +181,21 @@ struct ProviderDetailsContent: View {
                     ForEach(ProviderScreenPresentation.rows(agent.snapshot), id: \.title) { row in
                         MetricRow(title: row.title, value: row.value)
                     }
+                    HStack(spacing: 12) {
+                        Button(liveProbeRunning
+                            ? String(localized: "Testing live endpoint…", comment: "Provider live self-probe button busy")
+                            : String(localized: "Test Live Endpoint", comment: "Provider live self-probe button")) {
+                            runLiveEndpointProbe()
+                        }
+                        .disabled(liveProbeRunning)
+                        if let liveProbeMessage {
+                            Text(liveProbeMessage)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(.top, 4)
                 }
                 if let restarts = agent.snapshot.providerEngine?.recentRestarts {
                     ShellPanel(String(localized: "Recent restarts", comment: "Provider recent restarts title")) {
@@ -201,6 +227,60 @@ struct ProviderDetailsContent: View {
                     navigate(.diagnostics)
                 }
                 .buttonStyle(.link)
+        }
+    }
+
+    private func runLiveEndpointProbe() {
+        liveProbeRunning = true
+        liveProbeMessage = nil
+        Task.detached {
+            let cliURL = Bundle.main.bundleURL
+                .appendingPathComponent("Contents/MacOS/macprovider-cli")
+            guard FileManager.default.isExecutableFile(atPath: cliURL.path) else {
+                await MainActor.run {
+                    liveProbeRunning = false
+                    liveProbeMessage = "Bundled macprovider-cli executable not found."
+                }
+                return
+            }
+            let process = Process()
+            process.executableURL = cliURL
+            process.arguments = ["probe", "--live"]
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            process.standardOutput = outPipe
+            process.standardError = errPipe
+            let resultMessage: String
+            do {
+                try process.run()
+                let deadline = DispatchTime.now() + .seconds(30)
+                let timeoutWork = DispatchWorkItem {
+                    if process.isRunning {
+                        process.terminate()
+                    }
+                }
+                DispatchQueue.global().asyncAfter(deadline: deadline, execute: timeoutWork)
+                // Drain pipes before waitUntilExit to avoid >64KiB pipe buffer deadlocks.
+                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                timeoutWork.cancel()
+                let out = String(data: outData, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let err = String(data: errData, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if process.terminationStatus == 0 {
+                    resultMessage = out.isEmpty ? "Live self-probe passed ($0)." : out
+                } else {
+                    resultMessage = err.isEmpty ? "Live self-probe failed (exit \(process.terminationStatus))." : err
+                }
+            } catch {
+                resultMessage = "Live self-probe unavailable: \(error.localizedDescription)"
+            }
+            await MainActor.run {
+                liveProbeRunning = false
+                liveProbeMessage = resultMessage
+            }
         }
     }
 }

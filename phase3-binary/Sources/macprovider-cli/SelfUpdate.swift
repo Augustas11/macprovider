@@ -3739,6 +3739,17 @@ struct LocalStatusFormatter {
         let recommendation = staleRecommendationSince == nil
             ? ""
             : "\nRecommendation: Refresh with `malibu-cli autotune --recommend`."
+        let verificationTier = string(status["verification_tier"])
+        let tierLine = verificationTier.isEmpty ? "" : "\nVerification tier: \(verificationTier)"
+        var probedParams: [String] = []
+        if let probed = status["probed_capabilities"] as? [[String: Any]],
+           let first = probed.first,
+           let params = first["params"] as? [String], !params.isEmpty {
+            probedParams = params
+        }
+        let probedLine = probedParams.isEmpty ? "" : "\nProbed capabilities: \(probedParams.joined(separator: ", "))"
+        let tokenScope = string(coordinator["token_scope"])
+        let scopeLine = tokenScope.isEmpty ? "" : "\nToken scope: \(tokenScope)"
         let action = nextStep.map { "\nNext step: \($0)" } ?? ""
 
         return """
@@ -3747,7 +3758,7 @@ struct LocalStatusFormatter {
         \(title)
         Provider: \(providerID)
         Owner: \(owner)
-        Model: \(model)\(warmModelsLines(status, advanced: false))
+        Model: \(model)\(warmModelsLines(status, advanced: false))\(tierLine)\(probedLine)\(scopeLine)
         Provider software: \(update)
         Requests: \(status["requests_total"] ?? 0) served, \(status["errors_total"] ?? 0) errors\(recommendation)\(action)
 

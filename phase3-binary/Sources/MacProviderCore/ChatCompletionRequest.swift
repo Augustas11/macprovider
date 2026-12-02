@@ -80,6 +80,9 @@ public struct ChatCompletionRequest: Sendable {
     // SPEC-037 FR-KVP11: the ingest boundary this request arrived on. Defaults
     // to `.unknown` (non-persisting) at parse; each boundary stamps its own.
     public let ingestProvenance: KVIngestProvenance
+    /// SPEC-041 / #2560 Track 3: true when the request arrived via a relay-blind
+    /// envelope. Strictly disables cross-buyer prefix cache sharing.
+    public let isRelayBlind: Bool
 
     /// The ingest byte cap on a raw chat-completions body (4 MiB). Loopback
     /// proxies size their upstream request bound from it.
@@ -324,6 +327,7 @@ public struct ChatCompletionRequest: Sendable {
             streamOptionKeys: streamOptionKeys,
             containsNonTextMessageContentPart: containsNonTextMessageContentPart,
             ingestProvenance: ingestProvenance,
+            isRelayBlind: isRelayBlind,
             topK: topK,
             repetitionPenalty: repetitionPenalty,
             reasoningEffort: reasoningEffort,
@@ -365,6 +369,7 @@ public struct ChatCompletionRequest: Sendable {
             streamOptionKeys: streamOptionKeys,
             containsNonTextMessageContentPart: containsNonTextMessageContentPart,
             ingestProvenance: ingestProvenance,
+            isRelayBlind: isRelayBlind,
             topK: topK,
             repetitionPenalty: repetitionPenalty,
             reasoningEffort: reasoningEffort,
@@ -395,6 +400,7 @@ public struct ChatCompletionRequest: Sendable {
             streamOptionKeys: streamOptionKeys,
             containsNonTextMessageContentPart: containsNonTextMessageContentPart,
             ingestProvenance: ingestProvenance,
+            isRelayBlind: isRelayBlind,
             topK: topK,
             repetitionPenalty: repetitionPenalty,
             reasoningEffort: reasoningEffort,
@@ -428,6 +434,7 @@ public struct ChatCompletionRequest: Sendable {
             streamOptionKeys: streamOptionKeys,
             containsNonTextMessageContentPart: containsNonTextMessageContentPart,
             ingestProvenance: ingestProvenance,
+            isRelayBlind: isRelayBlind,
             topK: topK,
             repetitionPenalty: repetitionPenalty,
             reasoningEffort: reasoningEffort,
@@ -460,6 +467,38 @@ public struct ChatCompletionRequest: Sendable {
             streamOptionKeys: streamOptionKeys,
             containsNonTextMessageContentPart: containsNonTextMessageContentPart,
             ingestProvenance: provenance,
+            isRelayBlind: isRelayBlind,
+            topK: topK,
+            repetitionPenalty: repetitionPenalty,
+            reasoningEffort: reasoningEffort,
+            outputState: outputState
+        )
+    }
+
+    public func withRelayBlind(_ value: Bool) -> ChatCompletionRequest {
+        return ChatCompletionRequest(
+            model: model,
+            messages: messages,
+            maxTokens: maxTokens,
+            temperature: temperature,
+            topP: topP,
+            stream: stream,
+            parallelToolCalls: parallelToolCalls,
+            stop: stop,
+            presencePenalty: presencePenalty,
+            frequencyPenalty: frequencyPenalty,
+            seed: seed,
+            responseFormat: responseFormat,
+            promptSource: promptSource,
+            conversationKey: conversationKey,
+            conversationCacheOnly: conversationCacheOnly,
+            fleetCacheGrant: fleetCacheGrant,
+            requestID: requestID,
+            topLevelKeys: topLevelKeys,
+            streamOptionKeys: streamOptionKeys,
+            containsNonTextMessageContentPart: containsNonTextMessageContentPart,
+            ingestProvenance: ingestProvenance,
+            isRelayBlind: value,
             topK: topK,
             repetitionPenalty: repetitionPenalty,
             reasoningEffort: reasoningEffort,
@@ -544,6 +583,7 @@ public struct ChatCompletionRequest: Sendable {
         streamOptionKeys: Set<String>,
         containsNonTextMessageContentPart: Bool,
         ingestProvenance: KVIngestProvenance = .unknown,
+        isRelayBlind: Bool = false,
         topK: Int = 0,
         repetitionPenalty: Double = 1,
         reasoningEffort: String? = nil,
@@ -574,6 +614,7 @@ public struct ChatCompletionRequest: Sendable {
         self.streamOptionKeys = streamOptionKeys
         self.containsNonTextMessageContentPart = containsNonTextMessageContentPart
         self.ingestProvenance = ingestProvenance
+        self.isRelayBlind = isRelayBlind
     }
 
     public func validateModelMatches(_ loadedModel: String?, aliases: [String] = []) throws {

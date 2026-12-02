@@ -148,6 +148,26 @@ func (g *OwnerSelfProbeGate) Authorize(ctx context.Context, store *Store, provid
 	}, nil
 }
 
+// AuthorizeProviderToken applies the owner self-probe rate limit after the
+// caller has already authenticated with the provider's own bearer token
+// (provider_host or provider_full scope, Related: #2560 Tracks 4a & 5a).
+func (g *OwnerSelfProbeGate) AuthorizeProviderToken(providerID string, now time.Time) OwnerSelfProbeDecision {
+	allowed, retryAfter := g.Allow(providerID, now)
+	if !allowed {
+		return OwnerSelfProbeDecision{
+			Allowed:    false,
+			Reason:     "rate_limited",
+			RetryAfter: retryAfter,
+		}
+	}
+	return OwnerSelfProbeDecision{
+		Allowed:      true,
+		ZeroCharge:   true,
+		ZeroCredit:   true,
+		ZeroEmission: true,
+	}
+}
+
 func pruneTimestamps(ts []time.Time, cutoff time.Time) []time.Time {
 	if len(ts) == 0 {
 		return nil

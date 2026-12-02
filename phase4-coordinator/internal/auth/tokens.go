@@ -154,6 +154,7 @@ type OwnedProvider struct {
 	ProviderID string `json:"provider_id"`
 	ClaimedAt  string `json:"claimed_at"`
 	LastSeenAt string `json:"last_seen_at"`
+	TokenScope string `json:"token_scope,omitempty"`
 }
 
 type BindResult struct {
@@ -2728,7 +2729,12 @@ func (s *Store) DeleteMPSession(ctx context.Context, id string) error {
 }
 
 func (s *Store) ListOwnedProviders(ctx context.Context, githubUserID int64) ([]OwnedProvider, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT provider_id, claimed_at FROM provider_ownership WHERE github_user_id = ? ORDER BY claimed_at, provider_id`, githubUserID)
+	rows, err := s.db.QueryContext(ctx, `
+SELECT o.provider_id, o.claimed_at,
+       COALESCE((SELECT t.token_scope FROM provider_tokens t WHERE t.provider_id = o.provider_id AND t.revoked_at IS NULL ORDER BY t.id DESC LIMIT 1), '')
+  FROM provider_ownership o
+ WHERE o.github_user_id = ?
+ ORDER BY o.claimed_at, o.provider_id`, githubUserID)
 	if err != nil {
 		return nil, err
 	}
@@ -2736,8 +2742,14 @@ func (s *Store) ListOwnedProviders(ctx context.Context, githubUserID int64) ([]O
 	var out []OwnedProvider
 	for rows.Next() {
 		var p OwnedProvider
-		if err := rows.Scan(&p.ProviderID, &p.ClaimedAt); err != nil {
+		var rawScope string
+		if err := rows.Scan(&p.ProviderID, &p.ClaimedAt, &rawScope); err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(rawScope) != "" {
+			if norm, normErr := NormalizeTokenScope(rawScope); normErr == nil {
+				p.TokenScope = norm
+			}
 		}
 		out = append(out, p)
 	}

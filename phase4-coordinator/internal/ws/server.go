@@ -447,6 +447,7 @@ type providerAuth struct {
 	validated  bool
 	providerID string
 	token      string
+	tokenScope string
 	sourceIP   string
 }
 
@@ -2356,7 +2357,17 @@ func (s *Server) validateProviderToken(r *http.Request) (providerAuth, bool) {
 		s.log.Warn().Err(err).Msg("provider token validation failed")
 		return providerAuth{}, false
 	}
-	return providerAuth{validated: ok, providerID: providerID, token: token}, ok
+	var tokenScope string
+	if ok {
+		if scoped, hasScope := s.tokens.(interface {
+			ValidateTokenWithScope(context.Context, string) (string, string, bool, error)
+		}); hasScope {
+			if _, scope, valid, scopeErr := scoped.ValidateTokenWithScope(r.Context(), token); scopeErr == nil && valid {
+				tokenScope = scope
+			}
+		}
+	}
+	return providerAuth{validated: ok, providerID: providerID, token: token, tokenScope: tokenScope}, ok
 }
 
 func (s *Server) handleConn(conn net.Conn, auth providerAuth, releaseUnauthenticated func()) {
@@ -3415,6 +3426,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		IdentityAdmissionMode:     identityProof.AdmissionMode,
 		IdentityAdmissionKeyRole:  identityProof.VerifiedKeyRole,
 		IdentityGeneration:        identityProof.Generation,
+		TokenScope:                connectionAuth.tokenScope,
 		Tier2Session: &AuthTier2Session{
 			EncryptedLeg: AuthEncryptedLegSession{
 				Enabled:                        true,

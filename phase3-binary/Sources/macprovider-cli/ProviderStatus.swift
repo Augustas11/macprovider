@@ -450,6 +450,8 @@ struct ProviderSnapshot: Sendable {
     let coordinatorAssignedID: String?
     let coordinatorTier: String?
     let coordinatorIdentityAdmissionMode: String?
+    var coordinatorTokenScope: String? = nil
+    var coordinatorRuntimeSource: String? = nil
     let recommendedBinaryVersion: String?
     let catalogCompatibilityConfirmed: Bool
     let activeRequestIDCount: Int
@@ -672,6 +674,8 @@ actor ProviderStatus {
     private var coordinatorAssignedID: String?
     private var coordinatorTier: String?
     private var coordinatorIdentityAdmissionMode: String?
+    private var coordinatorTokenScope: String?
+    private var coordinatorRuntimeSource: String?
     private var recommendedBinaryVersion: String?
     private var catalogCompatibilityConfirmed = false
     private var activeRequestIDs = Set<String>()
@@ -1261,12 +1265,15 @@ actor ProviderStatus {
         assignedID: String? = nil,
         tier: String? = nil,
         identityAdmissionMode: String? = nil,
+        tokenScope: String? = nil,
+        runtimeSource: String? = nil,
         recommendedBinaryVersion: String? = nil
     ) {
         coordinatorConnected = connected
         if !connected {
             catalogCompatibilityConfirmed = false
             coordinatorIdentityAdmissionMode = nil
+            coordinatorTokenScope = nil
         }
         if let assignedID {
             if let previous = coordinatorAssignedID, previous != assignedID {
@@ -1280,6 +1287,12 @@ actor ProviderStatus {
         }
         if let identityAdmissionMode {
             coordinatorIdentityAdmissionMode = identityAdmissionMode
+        }
+        if let tokenScope {
+            coordinatorTokenScope = tokenScope
+        }
+        if let runtimeSource {
+            coordinatorRuntimeSource = runtimeSource
         }
         if let recommendedBinaryVersion {
             self.recommendedBinaryVersion = recommendedBinaryVersion
@@ -1352,6 +1365,8 @@ actor ProviderStatus {
             coordinatorAssignedID: coordinatorAssignedID,
             coordinatorTier: coordinatorTier,
             coordinatorIdentityAdmissionMode: coordinatorIdentityAdmissionMode,
+            coordinatorTokenScope: coordinatorTokenScope,
+            coordinatorRuntimeSource: coordinatorRuntimeSource,
             recommendedBinaryVersion: recommendedBinaryVersion,
             catalogCompatibilityConfirmed: catalogCompatibilityConfirmed,
             activeRequestIDCount: activeRequestIDs.count,

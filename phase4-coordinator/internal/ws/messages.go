@@ -273,6 +273,7 @@ type AuthResponse struct {
 	CompatibilityPolicy                 string `json:"compatibility_policy,omitempty"`
 	AcceptedCompatibilitySetID          string `json:"accepted_compatibility_set_id,omitempty"`
 	RecommendedCompatibilitySetID       string `json:"recommended_compatibility_set_id,omitempty"`
+	TokenScope                          string `json:"token_scope,omitempty"`
 	// See HelloAck.CompatibilitySetRevoked.
 	CompatibilitySetRevoked bool `json:"compatibility_set_revoked,omitempty"`
 }

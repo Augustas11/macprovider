@@ -949,6 +949,12 @@ async function fetchStatus() {
     else { dot.classList.add('bad'); label.textContent = 'down' }
 
     if (j.models && j.models.length > 0) {
+      window.__modelTiers = {}
+      j.models.forEach(m => {
+        if (m && typeof m === 'object' && m.id && m.verification_tier) {
+          window.__modelTiers[m.id] = m.verification_tier
+        }
+      })
       models = j.models.map(m => typeof m === 'string' ? m : m.id).filter(Boolean)
       if (!selectedModel || !models.includes(selectedModel)) selectedModel = models[0]
       save()
@@ -1310,7 +1316,8 @@ function renderDashboard() {
     models.forEach(m => {
       const tag = document.createElement('div')
       tag.className = 'model-tag'
-      tag.textContent = m
+      const tier = window.__modelTiers && window.__modelTiers[m]
+      tag.textContent = m + (tier ? ' [' + tier + ']' : '')
       mlist.appendChild(tag)
     })
     row.appendChild(mlist)
