@@ -8,9 +8,9 @@ final class ShellScreensTests: XCTestCase {
     func testSidebarSectionsAreInTheAuditOrder() {
         XCTAssertEqual(
             MalibuSection.allCases.map(\.title),
-            ["Chat", "Terminal", "Create", "Agents", "Tasks", "Models", "Usage", "Earn", "Settings", "Diagnostics"]
+            ["Chat", "Terminal", "Create", "Agents", "Swarms", "Tasks", "Models", "Usage", "Earn", "Settings", "Diagnostics"]
         )
-        XCTAssertEqual(MalibuSection.primary, [.chat, .terminal, .create, .agents, .tasks, .models, .usage, .earn])
+        XCTAssertEqual(MalibuSection.primary, [.chat, .terminal, .create, .agents, .swarms, .tasks, .models, .usage, .earn])
         XCTAssertEqual(MalibuSection.utility, [.settings, .diagnostics])
         XCTAssertEqual(Set(MalibuSection.allCases.map(\.systemImage)).count, MalibuSection.allCases.count)
     }

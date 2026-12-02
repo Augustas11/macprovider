@@ -5,6 +5,8 @@ import Foundation
 final class AgentTaskRuntime {
     static let shared = AgentTaskRuntime()
     let agents = AgentStore()
+    let swarms = SwarmStore()
+    lazy var swarmRunner = SwarmRunner(store: swarms)
     let tasks = TaskStore()
     private var taskSession: AgentSession?
     lazy var scheduler = TaskScheduler(store: tasks, execute: { [weak self] task in
@@ -20,5 +22,5 @@ final class AgentTaskRuntime {
         }
     }, partialTranscript: { [weak self] in self?.taskSession?.transcript ?? "" }, cancel: { [weak self] in self?.taskSession?.cancel() })
     func start() { scheduler.start() }
-    func stop() { scheduler.stop(); taskSession?.cancel(); AgentSession.terminateAll() }
+    func stop() { scheduler.stop(); swarmRunner.stopAll(); taskSession?.cancel(); AgentSession.terminateAll() }
 }

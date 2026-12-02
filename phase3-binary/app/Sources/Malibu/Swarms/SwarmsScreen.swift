@@ -1,0 +1,420 @@
+import SwiftUI
+
+private enum SwarmInspectorTab: String, CaseIterable, Identifiable {
+    case board, output, synthesis
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .board: return "Board"
+        case .output: return "Seat output"
+        case .synthesis: return "Synthesis"
+        }
+    }
+}
+
+@MainActor
+struct SwarmsScreen: View {
+    @ObservedObject var store: SwarmStore
+    @ObservedObject var runner: SwarmRunner
+    @ObservedObject var agents: AgentStore
+
+    @State private var selection: UUID?
+    @State private var editing: SwarmDefinition?
+    @State private var goalPrompt = ""
+    @State private var selectedSeatID: UUID?
+    @State private var inspectorTab: SwarmInspectorTab = .board
+    @State private var errorMessage: String?
+
+    private var selected: SwarmDefinition? { store.swarms.first { $0.id == selection } }
+
+    var body: some View {
+        HSplitView {
+            VStack(alignment: .leading) {
+                HStack {
+                    Text("Swarms").font(.title2.weight(.semibold))
+                    Spacer()
+                    Button("New swarm", systemImage: "plus") {
+                        editing = defaultNewSwarm()
+                    }
+                    .disabled(agents.agents.isEmpty)
+                }
+                .padding()
+
+                List(selection: $selection) {
+                    ForEach(store.swarms) { swarm in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(swarm.name)
+                            Text("\(swarm.topology.title) · \(swarm.seats.count) seats")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .tag(swarm.id)
+                    }
+                }
+
+                if agents.agents.isEmpty {
+                    Text("Create at least one Named Agent in Agents before creating a swarm.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal)
+                        .padding(.bottom, 8)
+                }
+                if let notice = errorMessage ?? store.notice {
+                    Text(notice).font(.caption).foregroundStyle(.red).padding()
+                }
+            }
+            .frame(minWidth: 190, idealWidth: 230, maxWidth: 300)
+
+            if let selected {
+                swarmDetail(selected)
+            } else {
+                ContentUnavailableView(
+                    "Choose a swarm",
+                    systemImage: "person.3.sequence",
+                    description: Text("Compose Named Agents into a Panel or Team swarm with shared-prefix routing on Malibu network or local execution on This Mac.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .sheet(item: $editing) { swarm in
+            SwarmEditorSheet(swarm: swarm, agents: agents.agents) { updated in
+                do {
+                    try store.save(updated)
+                    selection = updated.id
+                    editing = nil
+                    errorMessage = nil
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            }
+        }
+        .accessibilityIdentifier("malibu.swarms.screen")
+    }
+
+    private func defaultNewSwarm() -> SwarmDefinition {
+        var swarm = SwarmDefinition()
+        if let first = agents.agents.first {
+            swarm.seats = [SwarmSeatDefinition(seatID: "seat-1", agentID: first.id, isLead: true, underTest: true)]
+        }
+        return swarm
+    }
+
+    private func swarmDetail(_ swarm: SwarmDefinition) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text(swarm.name).font(.title2.weight(.semibold))
+                        Text(swarm.topology.title)
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                    }
+                    Text("Malibu network seats use your saved buyer key. This Mac seats are local work and yield to customers.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Edit") { editing = swarm }
+                    .disabled(runner.isRunning)
+                Button("Delete", role: .destructive) {
+                    do { try store.remove(swarm); selection = nil }
+                    catch { errorMessage = error.localizedDescription }
+                }
+                .disabled(runner.isRunning)
+            }
+
+            Divider()
+
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField("Describe the swarm goal…", text: $goalPrompt, axis: .vertical)
+                    .lineLimit(2 ... 5)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(runner.isRunning)
+                if runner.isRunning {
+                    Button("Stop All", systemImage: "stop.fill", role: .destructive) {
+                        runner.stopAll()
+                    }
+                } else {
+                    Button("Run Swarm", systemImage: "play.fill") {
+                        runner.start(swarm: swarm, agents: agents.agents, goal: goalPrompt)
+                        selectedSeatID = runner.seatStates.first?.id
+                    }
+                    .disabled(goalPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || goalPrompt.utf8.count > ChatStore.maxPromptBytes)
+                    .keyboardShortcut(.return, modifiers: .command)
+                }
+            }
+
+            if let notice = runner.notice {
+                Text(notice).font(.caption).foregroundStyle(.secondary)
+            }
+
+            if runner.activeDefinitionID == swarm.id && !runner.seatStates.isEmpty {
+                seatStrip
+                Picker("Inspector", selection: $inspectorTab) {
+                    ForEach(SwarmInspectorTab.allCases) { tab in
+                        Text(tab.title).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                inspectorBody
+                Divider()
+                accountingBar
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(swarm.topology.summary)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Text("Seats (\(swarm.seats.count), max concurrency \(swarm.maxConcurrency))")
+                            .font(.headline)
+                        ForEach(swarm.seats) { seat in
+                            let agentName = agents.agents.first(where: { $0.id == seat.agentID })?.name ?? "Missing agent"
+                            let target = agents.agents.first(where: { $0.id == seat.agentID })?.target.title ?? "Unknown"
+                            HStack {
+                                Text(seat.seatID).font(.body.monospaced())
+                                Text("· \(agentName) (\(target))").foregroundStyle(.secondary)
+                                Spacer()
+                                if swarm.topology == .team && seat.isLead {
+                                    Text("Lead").font(.caption.weight(.semibold))
+                                }
+                                Text(seat.underTest ? "Primary" : "Supporting")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var seatStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(runner.seatStates) { seat in
+                    let isSelected = selectedSeatID == seat.id
+                    Button {
+                        selectedSeatID = seat.id
+                        inspectorTab = .output
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(seat.seatID).font(.caption.monospaced().weight(.semibold))
+                                Text(seat.status.label)
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(statusColor(seat.status).opacity(0.18)))
+                                    .foregroundStyle(statusColor(seat.status))
+                            }
+                            Text("\(seat.agentName) · \(seat.target.title)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .padding(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(isSelected ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(isSelected ? Color.accentColor : Color.secondary.opacity(0.2), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var inspectorBody: some View {
+        ScrollView {
+            switch inspectorTab {
+            case .board:
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(runner.boardEvents) { event in
+                        HStack(alignment: .top, spacing: 8) {
+                            Text("#\(event.seq)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                            if let seatID = event.seatID {
+                                Text(seatID)
+                                    .font(.caption.monospaced().weight(.semibold))
+                            }
+                            Text(event.message)
+                                .font(.caption)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            case .output:
+                if let seat = runner.seatStates.first(where: { $0.id == selectedSeatID }) ?? runner.seatStates.first {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("\(seat.seatID) · \(seat.agentName) · \(seat.status.label)")
+                            .font(.headline)
+                        if let error = seat.error {
+                            Text(error).font(.caption).foregroundStyle(.red)
+                        }
+                        if seat.transcript.isEmpty {
+                            Text(seat.status == .running ? "Running…" : "No output yet.")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ChatAnswerView(text: seat.transcript)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            case .synthesis:
+                if let synthesis = runner.finalSynthesis, !synthesis.isEmpty {
+                    ChatAnswerView(text: synthesis)
+                } else {
+                    Text("Synthesis appears here after a Team swarm completes.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .frame(maxHeight: .infinity)
+    }
+
+    private var accountingBar: some View {
+        HStack(spacing: 16) {
+            if let rollup = runner.usageRollup {
+                Text("Prompt: \(rollup.promptTokens) (cached: \(rollup.cachedPromptTokens), \(Int((rollup.cacheHitRatio * 100).rounded()))%)")
+                    .font(.caption.monospaced())
+                Text("Completion: \(rollup.completionTokens)")
+                    .font(.caption.monospaced())
+                if rollup.usageComplete, let completeTotal = rollup.completeTotalTokens {
+                    Text("Total: \(completeTotal) tokens")
+                        .font(.caption.monospaced().weight(.semibold))
+                } else {
+                    Text("Total: Incomplete")
+                        .font(.caption.monospaced().weight(.semibold))
+                        .foregroundStyle(.orange)
+                }
+            } else if let usageNotice = runner.usageNotice {
+                Text(usageNotice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let swarmID = runner.activeSwarmID {
+                Text("Swarm ID: \(swarmID)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .accessibilityIdentifier("malibu.swarms.accounting-bar")
+    }
+
+    private func statusColor(_ status: SwarmSeatStatus) -> Color {
+        switch status {
+        case .queued: return .secondary
+        case .running: return .blue
+        case .succeeded: return .green
+        case .failed: return .red
+        case .cancelled: return .secondary
+        case .preempted: return .orange
+        }
+    }
+}
+
+@MainActor
+private struct SwarmEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State var swarm: SwarmDefinition
+    let agents: [AgentDefinition]
+    let onSave: (SwarmDefinition) -> Void
+    @State private var validationError: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Edit swarm").font(.title3.weight(.semibold))
+
+            TextField("Swarm name", text: $swarm.name)
+                .textFieldStyle(.roundedBorder)
+
+            Picker("Topology", selection: $swarm.topology) {
+                ForEach(SwarmTopology.allCases) { topo in
+                    Text(topo.title).tag(topo)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Stepper("Max concurrency: \(swarm.maxConcurrency)", value: $swarm.maxConcurrency, in: 1 ... SwarmDefinition.maxSeats)
+
+            HStack {
+                Text("Seats (\(swarm.seats.count)/\(SwarmDefinition.maxSeats))").font(.headline)
+                Spacer()
+                Button("Add seat", systemImage: "plus") {
+                    guard let first = agents.first, swarm.seats.count < SwarmDefinition.maxSeats else { return }
+                    let nextNum = swarm.seats.count + 1
+                    swarm.seats.append(SwarmSeatDefinition(
+                        seatID: "seat-\(nextNum)",
+                        agentID: first.id,
+                        isLead: swarm.seats.isEmpty,
+                        underTest: true
+                    ))
+                }
+                .disabled(agents.isEmpty || swarm.seats.count >= SwarmDefinition.maxSeats)
+            }
+
+            List {
+                ForEach($swarm.seats) { $seat in
+                    HStack(spacing: 8) {
+                        TextField("seat-id", text: $seat.seatID)
+                            .frame(width: 110)
+                            .textFieldStyle(.roundedBorder)
+                        Picker("Agent", selection: $seat.agentID) {
+                            ForEach(agents) { agent in
+                                Text(agent.name).tag(agent.id)
+                            }
+                        }
+                        .labelsHidden()
+                        if swarm.topology == .team {
+                            Toggle("Lead", isOn: $seat.isLead)
+                        }
+                        Toggle("Primary", isOn: $seat.underTest)
+                        Button(role: .destructive) {
+                            swarm.seats.removeAll { $0.id == seat.id }
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+            .frame(minHeight: 160)
+
+            if let validationError {
+                Text(validationError).font(.caption).foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save") {
+                    do {
+                        try swarm.validate()
+                        onSave(swarm)
+                    } catch {
+                        validationError = error.localizedDescription
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 560, height: 460)
+    }
+}

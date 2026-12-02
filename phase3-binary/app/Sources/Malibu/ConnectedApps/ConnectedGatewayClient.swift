@@ -168,9 +168,9 @@ struct ConnectedGatewayClient {
     }
 
     /// Agents share the same fixed-origin, redirect-blocked, bounded gateway path.
-    func complete(body: [String: Any], key: String) async throws -> ChatCompletion {
+    func complete(body: [String: Any], key: String, extraHeaders: [String: String] = [:]) async throws -> ChatCompletion {
         defer { NotificationCenter.default.post(name: .malibuBuyerRequestFinished, object: nil) }
-        let data = try await request(path: "chat/completions", key: key, body: body)
+        let data = try await request(path: "chat/completions", key: key, body: body, extraHeaders: extraHeaders)
         return try Self.chatCompletion(from: data)
     }
 
@@ -258,6 +258,13 @@ struct ConnectedGatewayClient {
         return try BuyerUsage.decode(data)
     }
 
+    /// Fail-closed per-swarm / per-seat usage rollup (Related: #2579).
+    func swarmUsage(swarmID: String, key: String) async throws -> SwarmUsageRollup {
+        guard SwarmTagValidation.isValid(swarmID) else { throw ConnectedAppsError.invalidResponse }
+        let data = try await request(path: "swarms/\(swarmID)/usage", key: key, body: nil)
+        return try SwarmUsageRollup.decode(data)
+    }
+
     /// The account's MALIBU stake allowance, the only buyer-side credit on
     /// the network (SPEC-050-R011).
     func stakeAllowance(key: String) async throws -> BuyerStakeAllowance {
@@ -299,7 +306,7 @@ struct ConnectedGatewayClient {
                               decodeMilliseconds: (decode ?? 0) > 0 ? decode : nil)
     }
 
-    private func request(path: String, key: String, body: [String: Any]?, query: [URLQueryItem] = []) async throws -> Data {
+    private func request(path: String, key: String, body: [String: Any]?, query: [URLQueryItem] = [], extraHeaders: [String: String] = [:]) async throws -> Data {
         // Production metadata uses the fixed HTTPS gateway. Inference tests use
         // only the fixed loopback consumer and its local token.
         let configuration = URLSessionConfiguration.ephemeral
@@ -321,6 +328,9 @@ struct ConnectedGatewayClient {
         request.httpMethod = body == nil ? "GET" : "POST"
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        for (header, value) in extraHeaders {
+            request.setValue(value, forHTTPHeaderField: header)
+        }
         if let body {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
