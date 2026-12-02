@@ -2375,4 +2375,293 @@ final class SmallMRouteConversationAdmissionTests: XCTestCase {
         XCTAssertEqual(lines.count, 1)
         unkeyed.end()
     }
+
+    /// #2587: on a 32 GB M5 Mac serving Inkling 2 Mini on the serial path
+    /// (46,319 context cap, ~12.29 GiB free after weights and 4 GiB system
+    /// share), a CB-attached runtime whose effective CB mode is `.off` must
+    /// pass `pagedRows: false`, inactive native MTP must pass `verifyBytes: 0`,
+    /// and active Inkling DSpark must not double target `rowStateBytes`.
+    func testInkling32GBSerialBudgetRetainsConversationWhenNativeMTPInactive() async throws {
+        MLXTestDevice.pinProcessCPUDefaultWithoutMetallib()
+        try await Device.withDefaultDevice(Device(.cpu)) {
+            let gib = 1024 * 1024 * 1024
+            let mib = 1024 * 1024
+            let physicalBytes = 32 * gib
+            let weights = 16_873_811_514
+            let availableBytes = physicalBytes - weights - 4 * gib // ~12.29 GiB
+            let contextCap = 46_319
+            let residentTokens = 46_336
+            let geometry = ConversationCacheMemoryBudget.Geometry(
+                fixedRowBytes: 0,
+                bytesPerToken: 32_768,
+                windowedBytesPerToken: 163_840,
+                windowTokens: 1_024
+            )
+            let realSignedWindowBytes = [1_024, 2_048, 3_072, 4_096, 5_120, 6_144, 7_168]
+
+            let admission = NativeMTPAdmissionCapability(
+                tupleSHA256: String(repeating: "c", count: 64),
+                sidecarSHA256: String(repeating: "0", count: 64),
+                modelID: "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+                modelRevision: String(repeating: "a", count: 64),
+                targetArtifactSHA256: String(repeating: "a", count: 64),
+                mtpArtifactSHA256: String(repeating: "b", count: 64),
+                tokenizerSHA256: String(repeating: "3", count: 64),
+                mtpManifestSHA256: String(repeating: "4", count: 64),
+                familyAdapter: NativeMTPAdmissionSidecar.inkling2DSparkFamilyAdapter,
+                sourceLayout: "checkpoint_mtp",
+                predictionLayerCount: 3,
+                maxProposalDepth: 6,
+                completeWindowBytesByDepth: realSignedWindowBytes,
+                throughputDeltaPPM: 150_000,
+                maxPromptTokens: contextCap,
+                maxCompletionTokens: 4_096,
+                cacheClass: "serial_native",
+                stateClass: "hybrid_stageable_rewindable",
+                quantization: NativeMTPAdmissionSidecar.Quantization(target: "mlx_affine_4bit", mtp: "mlx_affine_4bit"),
+                providerRevision: String(repeating: "a", count: 40),
+                upstreamMLXSwiftLMRevision: KVBuildIdentity.mlxSwiftLMRevision,
+                qualifiedSlots: 1,
+                maxNativeActiveRows: 1,
+                spec023ReleaseID: "native-mtp-test",
+                spec023SourceCommit: String(repeating: "a", count: 40),
+                spec023BuildDigestSHA256: String(repeating: "b", count: 64),
+                spec023LiveExecutableCDHash: String(repeating: "1", count: 40),
+                evidenceArtifactSHA256: [String(repeating: "5", count: 64)],
+                challengeBankSignerKeyID: "native-mtp-selftest-test",
+                revocationSignerKeyID: "native-mtp-revocation-test",
+                selfTestChallengeBank: NativeMTPSelfTestChallengeBank(
+                    releaseID: "native-mtp-test",
+                    challengeBankPath: "native-mtp-selftest-bank.json",
+                    challengeBankSHA256: String(repeating: "d", count: 64),
+                    signaturePath: "native-mtp-selftest-bank.json.sig",
+                    signerKeyID: "native-mtp-selftest-test",
+                    signatureSHA256: String(repeating: "e", count: 64)
+                ),
+                capturedArtifacts: nil
+            )
+            func makeCapability(
+                admitted: Bool = true,
+                revoked: Bool = false,
+                revocationStateAvailable: Bool = true,
+                supportsCurrentProcessor: Bool = true,
+                supportsCurrentStateCache: Bool = true,
+                supportsStreaming: Bool = true,
+                supportsNonStreaming: Bool = true,
+                hasQualifiedRowMappedTransactions: Bool = true,
+                maximumProposalDepth: Int = 6,
+                maximumPromptTokens: Int = contextCap,
+                maximumCompletionTokens: Int = 4_096
+            ) -> NativeMTPCapability {
+                NativeMTPCapability(
+                    admitted: admitted,
+                    revoked: revoked,
+                    revocationStateAvailable: revocationStateAvailable,
+                    supportsCurrentProcessor: supportsCurrentProcessor,
+                    supportsCurrentStateCache: supportsCurrentStateCache,
+                    supportsStreaming: supportsStreaming,
+                    supportsNonStreaming: supportsNonStreaming,
+                    supportsStopSequences: true,
+                    hasQualifiedRowMappedTransactions: hasQualifiedRowMappedTransactions,
+                    maximumProposalDepth: maximumProposalDepth,
+                    maximumPromptTokens: maximumPromptTokens,
+                    maximumCompletionTokens: maximumCompletionTokens,
+                    completeWindowBytesByDepth: admission.completeWindowBytesByDepth,
+                    family: admission.familyAdapter,
+                    maximumNativeActiveRows: 1
+                )
+            }
+            let activeCapability = makeCapability()
+
+            let expectedActiveVerifyBytes = try XCTUnwrap(ModelRuntime.nativeMTPRoundByteCapacity(from: admission))
+            XCTAssertEqual(expectedActiveVerifyBytes, 7_168)
+
+            // Inactive / rejected / gated cases must all yield verifyBytes = 0.
+            XCTAssertEqual(
+                ModelRuntime.conversationCacheVerifyBytes(
+                    nativeMTPMode: .auto, capability: nil, admissionCapability: admission, servePathSupportsNativeMTP: false),
+                0)
+            XCTAssertEqual(
+                ModelRuntime.conversationCacheVerifyBytes(
+                    nativeMTPMode: .auto, capability: nil, admissionCapability: admission, servePathSupportsNativeMTP: true),
+                0)
+            XCTAssertEqual(
+                ModelRuntime.conversationCacheVerifyBytes(
+                    nativeMTPMode: .off, capability: activeCapability, admissionCapability: admission, servePathSupportsNativeMTP: true),
+                0)
+            XCTAssertEqual(
+                ModelRuntime.conversationCacheVerifyBytes(
+                    nativeMTPMode: .auto, capability: activeCapability, admissionCapability: admission, servePathSupportsNativeMTP: false),
+                0)
+            XCTAssertEqual(
+                ModelRuntime.conversationCacheVerifyBytes(
+                    nativeMTPMode: .auto, capability: activeCapability, admissionCapability: admission,
+                    servePathSupportsNativeMTP: true, draftConfigured: true),
+                0)
+            XCTAssertEqual(
+                ModelRuntime.conversationCacheVerifyBytes(
+                    nativeMTPMode: .auto, capability: makeCapability(revoked: true),
+                    admissionCapability: admission, servePathSupportsNativeMTP: true),
+                0)
+            XCTAssertEqual(
+                ModelRuntime.conversationCacheVerifyBytes(
+                    nativeMTPMode: .auto, capability: makeCapability(revocationStateAvailable: false),
+                    admissionCapability: admission, servePathSupportsNativeMTP: true),
+                0)
+            XCTAssertEqual(
+                ModelRuntime.conversationCacheVerifyBytes(
+                    nativeMTPMode: .auto, capability: makeCapability(hasQualifiedRowMappedTransactions: false),
+                    admissionCapability: admission, servePathSupportsNativeMTP: true),
+                0)
+            XCTAssertEqual(
+                ModelRuntime.conversationCacheVerifyBytes(
+                    nativeMTPMode: .auto, capability: makeCapability(supportsCurrentProcessor: false),
+                    admissionCapability: admission, servePathSupportsNativeMTP: true),
+                0)
+            XCTAssertEqual(
+                ModelRuntime.conversationCacheVerifyBytes(
+                    nativeMTPMode: .auto, capability: makeCapability(supportsCurrentStateCache: false),
+                    admissionCapability: admission, servePathSupportsNativeMTP: true),
+                0)
+            XCTAssertEqual(
+                ModelRuntime.conversationCacheVerifyBytes(
+                    nativeMTPMode: .auto,
+                    capability: makeCapability(supportsStreaming: false, supportsNonStreaming: false),
+                    admissionCapability: admission, servePathSupportsNativeMTP: true),
+                0)
+            XCTAssertEqual(
+                ModelRuntime.conversationCacheVerifyBytes(
+                    nativeMTPMode: .auto, capability: makeCapability(maximumPromptTokens: 0),
+                    admissionCapability: admission, servePathSupportsNativeMTP: true),
+                0)
+            XCTAssertEqual(
+                ModelRuntime.conversationCacheVerifyBytes(
+                    nativeMTPMode: .auto, capability: makeCapability(maximumCompletionTokens: 0),
+                    admissionCapability: admission, servePathSupportsNativeMTP: true),
+                0)
+            XCTAssertEqual(
+                ModelRuntime.conversationCacheVerifyBytes(
+                    nativeMTPMode: .auto, capability: activeCapability, admissionCapability: admission, servePathSupportsNativeMTP: true),
+                expectedActiveVerifyBytes)
+
+            // DSpark does not double target rowStateBytes; GLM preserves conservative doubling.
+            XCTAssertFalse(ModelRuntime.conversationCacheDoublesRowStateForNativeHead(
+                familyAdapter: NativeMTPAdmissionSidecar.inkling2DSparkFamilyAdapter))
+            XCTAssertTrue(ModelRuntime.conversationCacheDoublesRowStateForNativeHead(
+                familyAdapter: NativeMTPAdmissionSidecar.embeddedMTPFamilyAdapter))
+
+            let budget = ConversationCacheMemoryBudget(probe: .init(identity: "inkling-32gb-serial-2587") {
+                NativeMTPRoundSystemMemorySample(availableBytes: availableBytes, physicalBytes: physicalBytes)
+            })
+            budget.observe(geometry: geometry)
+
+            // (a) Old bug: CB scheduler attached with effective mode .off passed pagedRows: true,
+            // charging all 40 sliding layers at 46,319 tokens (8.48 GiB) and collapsing both
+            // hotByteLimit() and stagingByteLimit() to 0 on 32 GB (~12.29 GiB free).
+            budget.configure(
+                maxContextTokens: contextCap,
+                slots: 1,
+                residentTokens: residentTokens,
+                verifyBytes: 0,
+                pagedRows: true,
+                doublesRowStateForNativeHead: false
+            )
+            XCTAssertEqual(budget.hotByteLimit(), 0)
+            XCTAssertEqual(budget.stagingByteLimit(), 0)
+
+            // (b) Fix: serial serve path (effective CB mode == .off) passes pagedRows: false.
+            // Both inactive MTP (verifyBytes == 0) and active Inkling DSpark (verifyBytes == 7,168,
+            // doublesRowStateForNativeHead == false) keep multi-GiB hot retention and 256 MiB staging.
+            let inactiveVerifyBytes = ModelRuntime.conversationCacheVerifyBytes(
+                nativeMTPMode: .auto,
+                capability: nil,
+                admissionCapability: admission,
+                servePathSupportsNativeMTP: false
+            )
+            XCTAssertEqual(inactiveVerifyBytes, 0)
+            budget.configure(
+                maxContextTokens: contextCap,
+                slots: 1,
+                residentTokens: residentTokens,
+                verifyBytes: inactiveVerifyBytes,
+                pagedRows: false,
+                doublesRowStateForNativeHead: false
+            )
+            XCTAssertEqual(budget.hotByteLimit(), 4 * gib)
+            XCTAssertEqual(budget.stagingByteLimit(), 256 * mib)
+
+            budget.configure(
+                maxContextTokens: contextCap,
+                slots: 1,
+                residentTokens: residentTokens,
+                verifyBytes: expectedActiveVerifyBytes,
+                pagedRows: false,
+                doublesRowStateForNativeHead: ModelRuntime.conversationCacheDoublesRowStateForNativeHead(
+                    familyAdapter: admission.familyAdapter
+                )
+            )
+            XCTAssertEqual(budget.hotByteLimit(), 4 * gib)
+            XCTAssertEqual(budget.stagingByteLimit(), 256 * mib)
+
+            // Restore inactive MTP config and verify a realistic 48-layer Inkling 2-turn
+            // 1,232-token conversation retains turn 1 with cachedPromptTokens == 1,232
+            // and zero lru_byte_limit evictions.
+            budget.configure(
+                maxContextTokens: contextCap,
+                slots: 1,
+                residentTokens: residentTokens,
+                verifyBytes: 0,
+                pagedRows: false,
+                doublesRowStateForNativeHead: false
+            )
+            let cache = ConversationCache(
+                config: .init(maxConversations: 8, maxTokens: 200_000, ttlSeconds: 900),
+                memoryBudget: budget
+            )
+            let turn1Tokens = (0 ..< 1_232).map(Int32.init)
+            func kv(_ length: Int) -> [MLXArray] {
+                (0 ..< 2).map { _ in
+                    MLXArray.arange(8 * length * 128, dtype: .bfloat16, stream: .cpu)
+                        .reshaped(1, 8, length, 128, stream: .cpu)
+                }
+            }
+            let layers: [KVCache] = (0 ..< 48).map { index in
+                if index % 6 != 5 {
+                    let ring = RotatingKVCache(maxSize: 1_024, keep: 0)
+                    ring.state = kv(1_024)
+                    ring.metaState = ["0", "1024", "256", "\(turn1Tokens.count)", "1024"]
+                    return ring
+                }
+                let simple = KVCacheSimple()
+                simple.state = kv(turn1Tokens.count)
+                return simple
+            }
+            let turn1Snapshot = ConversationCacheLayers(layers, promptSnapshot: true)
+
+            let turn1LeaseValue = await cache.begin(
+                conversationKey: "conv:inkling-2587",
+                incomingTokens: turn1Tokens,
+                modelID: admission.modelID,
+                kvBits: nil
+            )
+            let turn1Lease = try XCTUnwrap(turn1LeaseValue)
+            await cache.commit(turn1Lease, cache: turn1Snapshot, fullTokens: turn1Tokens)
+
+            let statsAfterTurn1 = await cache.countersSnapshot()
+            let modelStats = try XCTUnwrap(statsAfterTurn1.models.first(where: { $0.modelID == admission.modelID }))
+            XCTAssertNil(modelStats.evictions["lru_byte_limit"])
+            XCTAssertEqual(modelStats.entries, 1)
+
+            let turn2Tokens = turn1Tokens + (1_232 ..< 1_400).map(Int32.init)
+            let turn2LeaseValue = await cache.begin(
+                conversationKey: "conv:inkling-2587",
+                incomingTokens: turn2Tokens,
+                modelID: admission.modelID,
+                kvBits: nil
+            )
+            let turn2Lease = try XCTUnwrap(turn2LeaseValue)
+            XCTAssertEqual(turn2Lease.cachedPromptTokens, 1_232)
+            await cache.abort(turn2Lease)
+        }
+    }
 }

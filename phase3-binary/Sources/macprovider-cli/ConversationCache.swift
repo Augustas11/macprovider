@@ -277,22 +277,29 @@ final class ConversationCacheMemoryBudget: @unchecked Sendable {
     private var windowedBytesPerToken = 0
     private var windowTokens = 0
     private var pagedRows = true
+    private var doublesRowStateForNativeHead = true
 
     init(probe: NativeMTPRoundSystemMemoryProbe = .system) {
         self.probe = probe
     }
 
-    /// `pagedRows` is false only when no continuous-batching scheduler is
-    /// attached: every row is then a serial cache whose sliding-window visits
-    /// are rings that never hold more than their window.
+    /// `pagedRows` is false whenever requests serve serially (no continuous-
+    /// batching scheduler is attached, or the effective CB mode is `.off`):
+    /// every row is then a serial cache whose sliding-window visits are rings
+    /// that never hold more than their window.
+    /// `doublesRowStateForNativeHead` reserves a second target-sized row state
+    /// when `verifyBytes > 0` for target-topology-proportional native heads
+    /// (such as GLM); small sliding-window DSpark heads (`inkling2_dspark_v1`)
+    /// pass `false` so their verify window does not double target KV.
     func configure(maxContextTokens: Int, slots: Int, residentTokens: Int, verifyBytes: Int,
-                   pagedRows: Bool = true) {
+                   pagedRows: Bool = true, doublesRowStateForNativeHead: Bool = true) {
         lock.lock(); defer { lock.unlock() }
         self.contextTokens = max(0, maxContextTokens)
         self.slots = max(0, slots)
         self.residentTokens = max(0, residentTokens)
         self.verifyBytes = max(0, verifyBytes)
         self.pagedRows = pagedRows
+        self.doublesRowStateForNativeHead = doublesRowStateForNativeHead
     }
 
     /// Hot residency never exceeds an eighth of physical memory (8 GiB at
@@ -511,8 +518,11 @@ final class ConversationCacheMemoryBudget: @unchecked Sendable {
             Self.saturatedMultiply(windowedTokens, windowedBytesPerToken))
         // A load-time seed has only target state. The native head is strictly a
         // subset of GLM target topology; reserve another target-sized copy until
-        // (and conservatively after) a complete snapshot is observed.
-        let targetAndHeadBytes = verifyBytes > 0 ? Self.saturatedMultiply(rowStateBytes, 2) : rowStateBytes
+        // (and conservatively after) a complete snapshot is observed, except for
+        // small sliding-window DSpark heads (`doublesRowStateForNativeHead == false`).
+        let targetAndHeadBytes = (verifyBytes > 0 && doublesRowStateForNativeHead)
+            ? Self.saturatedMultiply(rowStateBytes, 2)
+            : rowStateBytes
         let servingBytes = Self.saturatedAdd(targetAndHeadBytes, verifyBytes)
         lock.unlock()
         guard !unknown else { return nil }

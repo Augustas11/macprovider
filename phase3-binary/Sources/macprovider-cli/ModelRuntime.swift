@@ -5000,6 +5000,7 @@ maxTokens: 1,
         if let nativeMTPLoad = candidateNativeMTPLoad {
             await qualifyAndPublishNativeMTP(nativeMTPLoad)
         }
+        configureConversationCacheMemoryBudget()
         self.currentContinuousBatchTextPreparationLane = await Self.makeContinuousBatchTextPreparationLane(
             container: container,
             admissionCapability: self.currentNativeMTPAdmissionCapability,
@@ -5745,6 +5746,7 @@ maxTokens: 1,
             resetGeneration: UInt64(max(0, currentSpecDecodeGeneration)),
             reason: reason
         ))
+        configureConversationCacheMemoryBudget()
     }
 
     private struct ParkedNativeMTPTuple {
@@ -5884,6 +5886,7 @@ maxTokens: 1,
             admissionCapability: parked.admissionCapability,
             reasonIfDisabled: .tupleNotAdmitted
         )
+        configureConversationCacheMemoryBudget()
         return .restored
     }
 
@@ -6622,6 +6625,7 @@ maxTokens: 1,
         currentNativeMTPAdmissionCapability = nil
         clearNativeMTPRemeasure()
         publishNativeMTPStatusSink(capability: nil, admissionCapability: nil)
+        configureConversationCacheMemoryBudget()
         currentDraftContainer = nil
         currentContainer = nil
         self.currentModelID = nil
@@ -6755,6 +6759,7 @@ maxTokens: 1,
             await inferenceGate.resize(to: previous.servedSlots, stamp: selfCheckGeneration)
             await continuousBatchScheduler?.setBuyerRowLimit(previous.servedSlots)
             await providerStatus?.updateServedSlots(previous.servedSlots, stamp: selfCheckGeneration)
+            configureConversationCacheMemoryBudget()
             creativeRestoreTarget = nil
             creativeServingState = nil
         } catch {
@@ -6786,6 +6791,7 @@ maxTokens: 1,
         currentNativeMTPAdmissionCapability = nil
         clearNativeMTPRemeasure()
         publishNativeMTPStatusSink(capability: nil, admissionCapability: nil)
+        configureConversationCacheMemoryBudget()
         currentDraftContainer = nil
         currentContainer = nil
         currentModelID = nil
@@ -6812,6 +6818,7 @@ maxTokens: 1,
         currentNativeMTPAdmissionCapability = nil
         clearNativeMTPRemeasure()
         publishNativeMTPStatusSink(capability: nil, admissionCapability: nil)
+        configureConversationCacheMemoryBudget()
         currentDraftContainer = nil
         currentContainer = nil
         currentModelID = nil
@@ -7481,6 +7488,7 @@ maxTokens: 1,
         let served = min(max(1, slots), maxBatch)
         let scheduler = continuousBatchScheduler
         servedSlotLimit = served
+        configureConversationCacheMemoryBudget()
         await inferenceGate.resize(to: served, stamp: generation)
         guard selfCheckGeneration == generation else { return false }
         await scheduler?.setBuyerRowLimit(served)
@@ -7796,6 +7804,7 @@ maxTokens: 1,
             verifiedSlots: serialOnly.decision?.verifiedSlots ?? 1,
             key: serialOnly.key
         )
+        configureConversationCacheMemoryBudget()
     }
 
     func continuousBatchingSelfCheckState() -> ContinuousBatchingSelfCheckState {
@@ -8499,6 +8508,7 @@ maxTokens: 1,
                 ))
             }
         }
+        configureConversationCacheMemoryBudget()
     }
 
     private func clearNativeMTPRemeasure() {
@@ -9133,6 +9143,7 @@ maxTokens: 1,
                 )
             }
         }
+        configureConversationCacheMemoryBudget()
         if continuousBatchScheduler == nil {
             pagedKVSchedulerBackendInstalled = false
             pagedKVAttachDecision = Self.pagedKVRuntimeCapabilityDecision(
@@ -9183,6 +9194,7 @@ maxTokens: 1,
             await inferenceGate.resize(to: resolution.servedSlots, stamp: swapGeneration)
             swapAdvertisedSlots = resolution.servedSlots
         }
+        configureConversationCacheMemoryBudget()
         // The rebuilt scheduler starts unlimited; cap buyer rows at once.
         if let swapAdvertisedSlots, selfCheckGeneration == swapGeneration {
             let rebuiltScheduler = continuousBatchScheduler
@@ -11262,6 +11274,7 @@ maxTokens: 1,
             guard let saved = labJourneyWithdrawnCapability else { return false }
             currentNativeMTPCapability = saved
             labJourneyWithdrawnCapability = nil
+            configureConversationCacheMemoryBudget()
             return true
         }
         guard labJourneyWithdrawnCapability == nil, let c = currentNativeMTPCapability else { return false }
@@ -11276,6 +11289,7 @@ maxTokens: 1,
             family: c.family, throughputDeltaPPM: c.throughputDeltaPPM,
             maximumNativeActiveRows: c.maximumNativeActiveRows, supportsSampling: c.supportsSampling,
             adaptationConfig: c.adaptationConfig)
+        configureConversationCacheMemoryBudget()
         return true
     }
 
@@ -14263,14 +14277,79 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
         return min(pool, promised.maxResidentTokens)
     }
 
+    /// #2587: only reserve native-MTP verification state when native MTP is
+    /// actually active on the current serve path (no classic draft configured,
+    /// mode `.auto`, admitted non-revoked capability with revocation state,
+    /// row-mapped transactions, processor/state-cache/stream support, positive
+    /// proposal/prompt/completion bounds, and the current serial or CB serve
+    /// path supports it). When native MTP is inactive or rejected by self-check,
+    /// `verifyBytes` must be 0.
+    nonisolated static func conversationCacheVerifyBytes(
+        nativeMTPMode: NativeMTPMode,
+        capability: NativeMTPCapability?,
+        admissionCapability: NativeMTPAdmissionCapability?,
+        servePathSupportsNativeMTP: Bool,
+        draftConfigured: Bool = false
+    ) -> Int {
+        guard !draftConfigured,
+              nativeMTPMode == .auto,
+              let capability,
+              capability.admitted,
+              !capability.revoked,
+              capability.revocationStateAvailable,
+              capability.hasQualifiedRowMappedTransactions,
+              capability.supportsCurrentProcessor,
+              capability.supportsCurrentStateCache,
+              (capability.supportsStreaming || capability.supportsNonStreaming),
+              capability.maximumProposalDepth > 0,
+              capability.maximumPromptTokens > 0,
+              capability.maximumCompletionTokens > 0,
+              servePathSupportsNativeMTP
+        else {
+            return 0
+        }
+        return nativeMTPRoundByteCapacity(from: admissionCapability) ?? 0
+    }
+
+    /// #2587: GLM's native head is target-topology-proportional, so reserving a
+    /// second target-sized row state is appropriate. Inkling 2's 3-layer DSpark
+    /// head has `requiresSharedTargetKV = false` and keeps only its sliding
+    /// window, so doubling full 48-layer target `rowStateBytes` collapses
+    /// retention on 32 GB Macs when native MTP is active.
+    nonisolated static func conversationCacheDoublesRowStateForNativeHead(
+        familyAdapter: String?
+    ) -> Bool {
+        familyAdapter != NativeMTPAdmissionSidecar.inkling2DSparkFamilyAdapter
+    }
+
+    private func conversationCacheServePathSupportsNativeMTP() -> Bool {
+        guard currentServedSchedulerSupportsNativeMTP() else { return false }
+        if Self.nativeMTPSerialAdmitted(familyAdapter: currentNativeMTPAdmissionCapability?.familyAdapter) {
+            return true
+        }
+        return effectiveContinuousBatchingMode() != .off
+    }
+
     private func configureConversationCacheMemoryBudget() {
+        let pagedRowsActive = continuousBatchScheduler != nil && effectiveContinuousBatchingMode() != .off
+        let verifyBytes = Self.conversationCacheVerifyBytes(
+            nativeMTPMode: nativeMTPMode,
+            capability: currentNativeMTPCapability,
+            admissionCapability: currentNativeMTPAdmissionCapability,
+            servePathSupportsNativeMTP: conversationCacheServePathSupportsNativeMTP(),
+            draftConfigured: currentDraftModelID != nil
+        )
+        let doublesRowState = Self.conversationCacheDoublesRowStateForNativeHead(
+            familyAdapter: currentNativeMTPCapability?.family ?? currentNativeMTPAdmissionCapability?.familyAdapter
+        )
         conversationCache.memoryBudget.configure(
             maxContextTokens: maxContextTokens,
             slots: servedSlotLimit,
             residentTokens: Self.conversationCacheResidentTokens(
                 pagedKVConfig, contextTokens: maxContextTokens, rows: servedSlotLimit),
-            verifyBytes: Self.nativeMTPRoundByteCapacity(from: currentNativeMTPAdmissionCapability) ?? 0,
-            pagedRows: continuousBatchScheduler != nil)
+            verifyBytes: verifyBytes,
+            pagedRows: pagedRowsActive,
+            doublesRowStateForNativeHead: doublesRowState)
     }
 
     func attachKVDiskTier(_ tier: KVDiskTier) async {

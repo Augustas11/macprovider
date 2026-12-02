@@ -8329,6 +8329,112 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
         XCTAssertFalse(failedHadDrafter)
     }
 
+    /// #2587: with a CB scheduler attached (`maxBatch: 2`) on a 32 GB Mac serving
+    /// real Inkling 2 Mini geometry, CB self-check `.refused` (effective mode `.off`)
+    /// must configure `pagedRows: false` so serial retention stays multi-GiB across
+    /// MTP rejection, re-admission, and tuple revocation, while granting CB updates
+    /// `conversationCache.memoryBudget` immediately via `applyServedSlots`.
+    func testNativeMTPQualificationAndDisableReconfigureConversationCacheMemoryBudget() async throws {
+        let gib = 1024 * 1024 * 1024
+        let mib = 1024 * 1024
+        let physicalBytes = 32 * gib
+        let weights = 16_873_811_514
+        let availableBytes = physicalBytes - weights - 4 * gib // ~12.29 GiB
+        let contextCap = 46_319
+        let geometry = ConversationCacheMemoryBudget.Geometry(
+            fixedRowBytes: 0,
+            bytesPerToken: 32_768,
+            windowedBytesPerToken: 163_840,
+            windowTokens: 1_024
+        )
+        let budget = ConversationCacheMemoryBudget(probe: .init(identity: "inkling-2587-transition") {
+            NativeMTPRoundSystemMemorySample(availableBytes: availableBytes, physicalBytes: physicalBytes)
+        })
+        let modelID = "mlx-community/Inkling-2-Mini-oQ4e-mtp"
+        let hash = String(repeating: "a", count: 64)
+        let fixture = Self.inklingSwapFixture(
+            modelID: modelID,
+            hash: hash,
+            attachesPagedKV: true,
+            maxContextTokens: contextCap,
+            maxPhysicalBlocks: 1_448,
+            maxBatch: 2,
+            continuousBatchingMode: .on,
+            testConversationCacheMemoryBudget: budget
+        )
+        await fixture.runtime.setNativeMTPRevocationPollerForTest { _, _ in
+            do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch {}
+        }
+
+        // 1. While the CB scheduler is attached (maxBatch: 2), granting CB charges
+        // pagedRows: true (collapsing 32 GB retention to 0); refusing CB (effective
+        // mode .off, servedSlots 1) immediately switches to pagedRows: false and
+        // opens 4 GiB hot retention and 256 MiB staging via applyServedSlots.
+        budget.observe(geometry: geometry)
+        _ = await fixture.runtime.applyContinuousBatchingSelfCheck(.granted(slots: 2), servedSlots: 2)
+        XCTAssertEqual(
+            budget.hotByteLimit(),
+            0,
+            "granting 2-slot CB with attached scheduler must immediately charge pagedRows: true on 32 GB"
+        )
+        XCTAssertEqual(budget.stagingByteLimit(), 0)
+
+        _ = await fixture.runtime.applyContinuousBatchingSelfCheck(.refused(reason: "selftest_refused"), servedSlots: 1)
+        XCTAssertEqual(
+            budget.hotByteLimit(),
+            4 * gib,
+            "CB-attached runtime with effective mode .off must pass pagedRows: false so 32 GB serial retention stays open"
+        )
+        XCTAssertEqual(
+            budget.stagingByteLimit(),
+            256 * mib,
+            "CB-attached runtime with effective mode .off must keep stagingByteLimit() open on 32 GB"
+        )
+
+        // 2. Qualification rejects native MTP -> verifyBytes == 0, so both
+        // hotByteLimit() and stagingByteLimit() stay open (4 GiB / 256 MiB).
+        await fixture.runtime.completeSwapAtomicallyForTest(
+            modelID: modelID, modelHash: hash, nativeMTPLoad: fixture.load, receipt: fixture.failing
+        )
+        _ = await fixture.runtime.applyContinuousBatchingSelfCheck(.refused(reason: "selftest_refused"), servedSlots: 1)
+        budget.observe(geometry: geometry)
+        XCTAssertEqual(
+            budget.hotByteLimit(),
+            4 * gib,
+            "rejected native MTP must clear verifyBytes so 32 GB serial retention stays open"
+        )
+        XCTAssertEqual(budget.stagingByteLimit(), 256 * mib)
+
+        // 3. Re-admission passes qualification -> Inkling DSpark verifyBytes is active without
+        // doubling 48-layer target rowStateBytes, so serial retention still stays open.
+        await fixture.runtime.completeSwapAtomicallyForTest(
+            modelID: modelID, modelHash: hash, nativeMTPLoad: fixture.load, receipt: fixture.passing
+        )
+        _ = await fixture.runtime.applyContinuousBatchingSelfCheck(.refused(reason: "selftest_refused"), servedSlots: 1)
+        budget.observe(geometry: geometry)
+        XCTAssertEqual(
+            budget.hotByteLimit(),
+            4 * gib,
+            "active Inkling DSpark native MTP must not double target rowStateBytes on 32 GB"
+        )
+        XCTAssertEqual(budget.stagingByteLimit(), 256 * mib)
+
+        // 4. Disabling/revoking the active tuple immediately reconfigures memoryBudget.
+        let snapshot = await fixture.runtime.currentSnapshot()
+        let offer = try XCTUnwrap(snapshot.nativeMTPTupleOffer)
+        await fixture.runtime.disableNativeMTPTuple(
+            admissionTupleSHA256: offer.nativeMTPAdmissionTupleSHA256,
+            servedSnapshotID: offer.servedSnapshotID,
+            targetGeneration: offer.targetGeneration,
+            reason: .tupleRevoked
+        )
+        XCTAssertEqual(
+            budget.hotByteLimit(),
+            4 * gib,
+            "revoking native MTP must keep 32 GB serial retention open"
+        )
+    }
+
     private static func inklingCapability(admission: NativeMTPAdmissionCapability) -> NativeMTPCapability {
         NativeMTPCapability(
             admitted: true, revoked: false, revocationStateAvailable: true,
@@ -8349,7 +8455,11 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
         drafter: MTPDrafterContainer,
         backend: RuntimeBridgeScriptedBackend,
         attachesPagedKV: Bool = false,
+        maxContextTokens: Int? = nil,
+        maxPhysicalBlocks: Int = 64,
+        maxBatch: Int = 2,
         continuousBatchingMode: ContinuousBatchingMode = .on,
+        testConversationCacheMemoryBudget: ConversationCacheMemoryBudget? = nil,
         testCompletion: (@Sendable (RuntimeSnapshot, ChatCompletionRequest) async throws -> CompletionResult)? = nil
     ) -> ModelRuntime {
         // Without an Inkling family the attach gate refuses the identity
@@ -8360,16 +8470,17 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
             modelID: modelID, modelSHA256: hash, tokenizerSHA256: nil, chatTemplateSHA256: nil,
             modelFamily: "inkling2", hardwareClass: qwenProof.hardwareClass,
             metallibSHA256: qwenProof.metallibSHA256, kernelIdentifier: qwenProof.kernelIdentifier,
-            blockSizeTokens: qwenProof.blockSizeTokens, maxPhysicalBlocks: qwenProof.maxPhysicalBlocks,
-            maxResidentTokens: qwenProof.maxResidentTokens, parityLabel: qwenProof.parityLabel
+            blockSizeTokens: qwenProof.blockSizeTokens, maxPhysicalBlocks: maxPhysicalBlocks,
+            maxResidentTokens: qwenProof.blockSizeTokens * maxPhysicalBlocks, parityLabel: qwenProof.parityLabel
         ) : qwenProof
         let capabilities = attachesPagedKV
             ? PagedKVRuntimeModelCapabilities(modelFamily: "inkling2", requiresMoEDispatch: false)
             : nil
         return ModelRuntime(
             modelID: modelID, modelHash: hash,
-            pagedKVConfig: PagedKVConfig(enabled: true, blockSizeTokens: 32, maxPhysicalBlocks: 64),
-            maxBatch: 2, continuousBatchingMode: continuousBatchingMode,
+            maxContextTokensOverride: maxContextTokens,
+            pagedKVConfig: PagedKVConfig(enabled: true, blockSizeTokens: 32, maxPhysicalBlocks: maxPhysicalBlocks),
+            maxBatch: maxBatch, continuousBatchingMode: continuousBatchingMode,
             continuousBatchingDurableReplayAuthorityAvailable: true,
             nativeMTPMode: .auto, nativeMTPCapability: capability, nativeMTPSchedulerSupported: true,
             nativeMTPDrafterContainer: drafter, labNativeMTPAdmissionCapability: admission,
@@ -8386,12 +8497,22 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
                 tokenizer: RuntimeBridgeFakeTokenizer()
             )),
             continuousBatchingBackend: backend,
+            testConversationCacheMemoryBudget: testConversationCacheMemoryBudget,
             loader: { _ in throw PagedKVRuntimeBridgeTestError.notExpected },
             testCompletion: testCompletion
         )
     }
 
-    private static func inklingSwapFixture(modelID: String, hash: String) -> (
+    private static func inklingSwapFixture(
+        modelID: String,
+        hash: String,
+        attachesPagedKV: Bool = false,
+        maxContextTokens: Int? = nil,
+        maxPhysicalBlocks: Int = 64,
+        maxBatch: Int = 2,
+        continuousBatchingMode: ContinuousBatchingMode = .on,
+        testConversationCacheMemoryBudget: ConversationCacheMemoryBudget? = nil
+    ) -> (
         runtime: ModelRuntime,
         load: ModelRuntime.NativeMTPRuntimeLoadResult,
         passing: NativeMTPSelfTestReceipt,
@@ -8409,7 +8530,13 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
             tokenizer: RuntimeBridgeFakeTokenizer()))
         let runtime = inklingRuntime(
             modelID: modelID, hash: hash, admission: admission, capability: capability,
-            drafter: drafter, backend: RuntimeBridgeScriptedBackend(scripts: [:])
+            drafter: drafter, backend: RuntimeBridgeScriptedBackend(scripts: [:]),
+            attachesPagedKV: attachesPagedKV,
+            maxContextTokens: maxContextTokens,
+            maxPhysicalBlocks: maxPhysicalBlocks,
+            maxBatch: maxBatch,
+            continuousBatchingMode: continuousBatchingMode,
+            testConversationCacheMemoryBudget: testConversationCacheMemoryBudget
         )
         let offer = NativeMTPTupleReofferTests.offer()
         let tuple = NativeMTPSelfTestRuntimeTuple(
