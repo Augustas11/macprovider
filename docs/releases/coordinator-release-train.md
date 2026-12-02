@@ -1,6 +1,15 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
-## Provider hosting DX, scoped host tokens, probed capabilities, BYOM tiers & owner self-probe (Related: #2560) — merged 2026-12-02, not live
+## Pearl runtime `v1.8.307` — LIVE (2026-12-02)
+
+- **Deployed:** Pearl runtime `v1.8.307` (`98b9d6013`, release run `46784192218`, applied and committed via `scripts/ops/pearl-runtime.sh`, `rollback_point_verified: success`; Postgres stats migration `034_app_attest_key_rotation` applied cleanly with zero downtime via `stats_migrate` — 34/34 applied).
+- **Live changes included in `v1.8.307`:**
+  - Gateway embedded public pages (`f604a1c87`, Related: #2552): `https://api.malibu.tech/privacy` and `https://api.malibu.tech/docs` updated for live `operator_constrained_beta_v1`, `code_bound_attested`-only routing, transparency log, offline-signed `cdhash` manifest, and provider hardening (verified live with `Cache-Control: no-cache`).
+  - [PR 2573](https://github.com/Augustas11/macprovider/pull/2573) (Fixes #2564), merged 2026-12-02 as `51627ba4d`: `malibu-privacy-proxy` emits canonical lowercase UUIDv4 `X-Request-ID` matching the sealed envelope `request_id`.
+  - [PR 2576](https://github.com/Augustas11/macprovider/pull/2576) (Fixes #2563, Related: #2552), merged 2026-12-02 as `98b9d6013`: append-only Postgres App Attest key rotation (`034_app_attest_key_rotation`), `POST /v1/providers/app-attest/challenge` optional `{"rotate": true}`, `PrivacyAuthority.InvalidateCodeBoundKeyCache`, and CLI/`Malibu.app` rotation client (provider CLI/`Malibu.app` half rides the next CLI cut after `v1.8.305`).
+  - [PR 2562](https://github.com/Augustas11/macprovider/pull/2562) (Related: #2560), merged 2026-12-02 as `bda8f79c5`: scoped host tokens, probed capabilities, two-tier BYOM verification, owner live self-probe, and asymmetric price-change notice (provider CLI half rides the next CLI cut after `v1.8.305`).
+
+## Provider hosting DX, scoped host tokens, probed capabilities, BYOM tiers & owner self-probe (Related: #2560) — LIVE in Pearl runtime `v1.8.307` (2026-12-02)
 
 - [PR 2562](https://github.com/Augustas11/macprovider/pull/2562) (Related: #2560), merged 2026-12-02 as `bda8f79c5` (25/25 CI checks green, 4-lane audited PASS):
   - **Scoped host credentials (Track 5a):** idempotent `ALTER TABLE provider_tokens ADD COLUMN token_scope TEXT NOT NULL DEFAULT 'provider_full'` migration, least-privilege `provider_host` scope mintable via `coordinator-cli issue-token --scope`, scope preservation across `MintProviderTokenAppTrack` and `MintBootstrapToken` reissues, and `403 token_scope_insufficient` enforcement on `POST /providers/{id}/payout-address` and `GET /providers/{id}/payout-address/challenge`.

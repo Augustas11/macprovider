@@ -77,7 +77,7 @@ Generated 2026-12-01T16:06:06Z from GitHub release metadata and live coordinator
 |---|---|
 | GitHub provider release | [v1.8.305](https://github.com/Augustas11/macprovider/releases/tag/v1.8.305), published 2026-12-01T14:18:57Z |
 | Signed compatibility-set id | `Augustas11/macprovider:v1.8.305@332bb33c067f19b345adb9b1b9324002c128a5aa` |
-| Pearl runtime / recommended provider | `v1.8.306` / `1.8.305` |
+| Pearl runtime / recommended provider | `v1.8.307` / `1.8.305` |
 | Compatibility target | `Augustas11/macprovider:v1.8.305@332bb33c067f19b345adb9b1b9324002c128a5aa` |
 | Mirror discovery | `https://download.malibu.tech/releases/v1.8.305/` (`latest.json -> v1.8.305`, 33/33 assets byte-identical) |
 
