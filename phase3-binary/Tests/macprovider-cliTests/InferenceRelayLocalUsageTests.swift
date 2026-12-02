@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import MacProviderCore
 import NIO
@@ -150,6 +151,65 @@ final class InferenceRelayLocalUsageTests: XCTestCase {
         XCTAssertEqual(store.snapshot(days: 7, scope: nil).allTime.requests, 0)
     }
 
+    func testRelayDoesNotRecordRelayBlindPrivacyClassRequests() async throws {
+        let store = try makeUsageStore()
+        let root = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("relay-blind-usage-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+
+        let session = "relay-blind-usage-session"
+        let keys = try RelayBlindKeyManager(directory: root, models: [modelID], persistAgreementKey: false)
+        let relayBlindRuntime = RelayBlindProviderRuntime(
+            keyManager: keys,
+            journal: try RelayBlindExecutionJournal(directory: root.appendingPathComponent("journal")),
+            assignedSession: session
+        )
+        let runtime = FakeTimedUsageRuntime(
+            modelID: modelID,
+            promptTokens: 8,
+            cachedPromptTokens: 0,
+            completionTokens: 4,
+            prefillDelayMS: 50,
+            decodeDelayMS: 100
+        )
+        let status = ProviderStatus(
+            modelID: modelID,
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: 2)
+        )
+        let recorder = UsageTestFrameRecorder()
+        let relay = InferenceRelay(
+            modelRuntime: runtime,
+            providerStatus: status,
+            loadedModelID: modelID,
+            maxActiveRequests: 2,
+            maxBodyBytes: 1_200_000,
+            relayBlindRuntime: relayBlindRuntime,
+            localUsageStore: store,
+            sendFrame: { frame in await recorder.append(frame) }
+        )
+
+        let message = try makeRelayBlindInferenceMessage(
+            keys: keys,
+            model: modelID,
+            session: session,
+            requestID: "req-relay-blind-no-usage",
+            inputCap: 16,
+            outputCap: 8
+        )
+        try await relay.handleInferenceRequest(message)
+
+        let drained = await relay.waitUntilIdle(timeoutSeconds: 5)
+        XCTAssertTrue(drained)
+
+        let emitted = await recorder.values
+        XCTAssertEqual(emitted.first?["type"] as? String, "inference_response_validation")
+        XCTAssertEqual(emitted.last?["status"] as? String, "complete")
+
+        XCTAssertEqual(store.snapshot(days: 7, scope: .networkServed).allTime.requests, 0)
+        XCTAssertEqual(store.snapshot(days: 7, scope: nil).allTime.requests, 0)
+    }
+
     func testLocalUsageEndpointSurfacesRelayRecordedNetworkServedRequests() async throws {
         let store = try makeUsageStore()
         let runtime = FakeTimedUsageRuntime(
@@ -224,6 +284,114 @@ final class InferenceRelayLocalUsageTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
         return try LocalUsageStore(path: dir.appendingPathComponent("usage.sqlite").path)
+    }
+
+    private func makeRelayBlindInferenceMessage(
+        keys: RelayBlindKeyManager,
+        model: String,
+        session: String,
+        requestID: String,
+        inputCap: UInt64,
+        outputCap: UInt64
+    ) throws -> [String: Any] {
+        let record = try XCTUnwrap(keys.currentRecords().first { $0.models.contains(model) })
+        let buyer = Curve25519.KeyAgreement.PrivateKey()
+        let providerBinding = RelayBlindBase64URL.encode(Data(repeating: 0x41, count: 32))
+        let buyerBinding = RelayBlindBase64URL.encode(Data(SHA256.hash(data: Data(requestID.utf8))))
+        let replay = Data(SHA256.hash(data: Data("replay-\(requestID)".utf8)))
+        let now = Int64(Date().timeIntervalSince1970)
+        let empty = RelayBlindEnvelope(
+            model: model,
+            providerModel: model,
+            stream: false,
+            requestID: requestID,
+            maxOutputTokens: outputCap,
+            inputTokenUpperBound: inputCap,
+            reservationTokenCap: inputCap + outputCap,
+            providerBinding: providerBinding,
+            buyerBinding: buyerBinding,
+            keyRecordDigest: record.keyRecordDigest,
+            kid: record.kid,
+            buyerEphemeralPublicKey: buyer.publicKey.rawRepresentation,
+            requestReplayNonce: replay,
+            issuedAtUnix: now,
+            ciphertext: Data([0]),
+            tag: Data(repeating: 0, count: 16)
+        )
+        let shared = try buyer.sharedSecretFromKeyAgreement(
+            with: Curve25519.KeyAgreement.PublicKey(rawRepresentation: record.publicKey)
+        )
+        let transcript = Data(SHA256.hash(data: Data("macprovider/spec041/relay-blind/transcript/v1".utf8) + empty.aad))
+        let requestKey = shared.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: transcript,
+            sharedInfo: Data("macprovider/spec041/request/aead/v1".utf8),
+            outputByteCount: 32
+        )
+        let nonceKey = shared.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: transcript,
+            sharedInfo: Data("macprovider/spec041/request/aead-nonce/v1".utf8),
+            outputByteCount: 12
+        )
+        let inner: [String: Any] = [
+            "model": model,
+            "messages": [["role": "user", "content": "secret prompt"]],
+            "max_tokens": outputCap,
+            "stream": false,
+        ]
+        let plaintext = try JSONSerialization.data(withJSONObject: inner, options: [.sortedKeys])
+        let sealed = try AES.GCM.seal(
+            plaintext,
+            using: requestKey,
+            nonce: AES.GCM.Nonce(data: nonceKey.withUnsafeBytes { Data($0) }),
+            authenticating: empty.aad
+        )
+        let envelopeObject: [String: Any] = [
+            "version": RelayBlindEnvelope.version,
+            "mode": RelayBlindEnvelope.mode,
+            "endpoint_family": RelayBlindEnvelope.endpointFamily,
+            "model": model,
+            "provider_model": model,
+            "stream": false,
+            "request_id": requestID,
+            "max_output_tokens": outputCap,
+            "input_token_upper_bound": inputCap,
+            "reservation_token_cap": inputCap + outputCap,
+            "provider_binding": providerBinding,
+            "buyer_binding": buyerBinding,
+            "key_record_digest": record.keyRecordDigest,
+            "kid": record.kid,
+            "buyer_ephemeral_public_key": RelayBlindBase64URL.encode(buyer.publicKey.rawRepresentation),
+            "request_replay_nonce": RelayBlindBase64URL.encode(replay),
+            "issued_at_unix": now,
+            "algorithm": RelayBlindKeyRecord.algorithm,
+            "ciphertext": RelayBlindBase64URL.encode(sealed.ciphertext),
+            "tag": RelayBlindBase64URL.encode(sealed.tag),
+        ]
+        let envelopeData = try JSONSerialization.data(withJSONObject: envelopeObject, options: [.sortedKeys])
+        let body = try XCTUnwrap(String(data: envelopeData, encoding: .utf8))
+        let digest: (String) -> String = { value in
+            RelayBlindBase64URL.encode(Data(SHA256.hash(data: Data(value.utf8))))
+        }
+        return [
+            "type": "inference_request",
+            "request_id": requestID,
+            "stream": false,
+            "body": body,
+            "body_encoding": RelayBlindEnvelope.version,
+            "relay_blind_context": [
+                "execution_auth_digest": digest("execution-auth-\(requestID)"),
+                "envelope_digest": digest(body),
+                "provider_binding_digest": digest(providerBinding),
+                "buyer_binding_digest": digest(buyerBinding),
+                "kid": record.kid,
+                "assigned_session": session,
+                "request_id": requestID,
+                "input_token_upper_bound": inputCap,
+                "max_output_tokens": outputCap,
+            ],
+        ]
     }
 
     private func fetchLocalUsage(port: Int, path: String) async throws -> MacProviderCore.LocalUsageSnapshot {
@@ -376,6 +544,19 @@ private actor FakeTimedUsageRuntime: ModelRuntimeServing {
         return (result, servedSnapshot)
     }
 
+    func completeWithServedSnapshot(
+        _ request: ChatCompletionRequest,
+        with handle: RequestHandle,
+        shouldCancel: @escaping @Sendable () -> Bool
+    ) async throws -> (CompletionResult, RuntimeSnapshot) {
+        let result = try await complete(request, shouldCancel: shouldCancel)
+        return (result, handle.snapshot)
+    }
+
+    func relayBlindPrepare(_ request: ChatCompletionRequest) throws -> RelayBlindPreparedRequest {
+        RelayBlindPreparedRequest(handle: try acquireRequestHandle(request), inputTokens: promptTokens)
+    }
+
     func acquireRequestHandle(_ request: ChatCompletionRequest) throws -> RequestHandle {
         RequestHandle(snapshot: servedSnapshot, registrationID: 0, drainCancelled: DrainCancelToken())
     }
@@ -406,4 +587,9 @@ private actor FakeTimedUsageRuntime: ModelRuntimeServing {
     }
 
     func unregisterInFlight(_ id: Int) {}
+}
+
+private actor UsageTestFrameRecorder {
+    private(set) var values: [[String: Any]] = []
+    func append(_ frame: [String: Any]) { values.append(frame) }
 }

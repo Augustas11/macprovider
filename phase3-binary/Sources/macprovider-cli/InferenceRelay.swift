@@ -1164,7 +1164,7 @@ actor InferenceRelay {
             requestID: requestID,
             warmMember: warmMemberKey
         )
-        if !failed, !state.isCancelled, let completionResult {
+        if relayBlindOpened == nil, !failed, !state.isCancelled, let completionResult {
             RouterHandler.recordLocalUsage(
                 into: localUsageStore,
                 model: telemetryModelID,
