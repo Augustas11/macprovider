@@ -308,6 +308,27 @@ func (h *AdvocacyHandler) authenticate(w http.ResponseWriter, r *http.Request) (
 		writeError(w, http.StatusUnauthorized, "unauthorized", "provider bearer token invalid")
 		return "", false
 	}
+	// Related: #2560 Track 5a — least-privilege provider_host tokens cannot
+	// mutate referral verification state.
+	if r.Method != http.MethodGet {
+		if scoped, ok := h.Tokens.(interface {
+			ValidateTokenWithScope(context.Context, string) (string, string, bool, error)
+		}); ok {
+			_, scope, tokValid, scopeErr := scoped.ValidateTokenWithScope(r.Context(), strings.TrimSpace(token))
+			if scopeErr != nil {
+				writeError(w, http.StatusServiceUnavailable, "auth_unavailable", "provider authentication unavailable")
+				return "", false
+			}
+			if !tokValid {
+				writeError(w, http.StatusUnauthorized, "unauthorized", "provider bearer token invalid")
+				return "", false
+			}
+			if !auth.ScopeAllowsAccountMutation(scope) {
+				writeError(w, http.StatusForbidden, "token_scope_insufficient", "provider_host token cannot perform referral mutations")
+				return "", false
+			}
+		}
+	}
 	return providerID, true
 }
 

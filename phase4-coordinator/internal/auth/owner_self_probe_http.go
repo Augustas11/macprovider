@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"mime"
@@ -14,17 +15,41 @@ import (
 
 type ownerSelfProbeRequest struct {
 	ProviderID string `json:"provider_id"`
+	Model      string `json:"model,omitempty"`
 }
 
+// OwnerSelfProbeDispatchResult is returned by an injected live probe dispatcher
+// after sending a pinned $0 inference request through the coordinator pipeline.
+type OwnerSelfProbeDispatchResult struct {
+	Dispatched      bool   `json:"dispatched"`
+	OK              bool   `json:"ok"`
+	HTTPStatus      int    `json:"http_status,omitempty"`
+	ProviderID      string `json:"provider_id,omitempty"`
+	Model           string `json:"model,omitempty"`
+	RequestID       string `json:"request_id,omitempty"`
+	LatencyMS       int64  `json:"latency_ms,omitempty"`
+	ResponsePreview string `json:"response_preview,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+// OwnerSelfProbeDispatcher dispatches a live $0 owner self-probe pinned to providerID.
+type OwnerSelfProbeDispatcher func(ctx context.Context, providerID, modelID string) (OwnerSelfProbeDispatchResult, error)
+
 // NewOwnerSelfProbeHandler serves POST /v1/providers/owner-self-probe
-// (Related: #2560 Track 4a).
-//
-// Callers authenticate with their portal GitHub session (__Host-mp_session
-// cookie or Authorization: Bearer <session_id>). Per SPEC-014 v0.11, the
-// deprecated legacy mp_session cookie is never accepted. Cookie-authenticated
-// POSTs enforce Content-Type: application/json and Sec-Fetch-Site: same-origin
-// to prevent cross-origin form CSRF.
+// without an attached live dispatcher (authorization + rate-limit gate only).
 func NewOwnerSelfProbeHandler(store *Store, gate *OwnerSelfProbeGate) http.Handler {
+	return NewOwnerSelfProbeHandlerWithDispatcher(store, gate, nil)
+}
+
+// NewOwnerSelfProbeHandlerWithDispatcher serves POST /v1/providers/owner-self-probe
+// (Related: #2560 Tracks 4a & 5a).
+//
+// Callers authenticate with EITHER:
+//   - Their portal GitHub session (__Host-mp_session cookie with CSRF guards,
+//     or Authorization: Bearer <session_id>), ownership-verified via provider_ownership; OR
+//   - The provider's own bearer token (provider_host or provider_full scope),
+//     bound to body.ProviderID.
+func NewOwnerSelfProbeHandlerWithDispatcher(store *Store, gate *OwnerSelfProbeGate, dispatcher OwnerSelfProbeDispatcher) http.Handler {
 	if gate == nil {
 		gate = NewOwnerSelfProbeGate(0, 0)
 	}
@@ -53,13 +78,34 @@ func NewOwnerSelfProbeHandler(store *Store, gate *OwnerSelfProbeGate) http.Handl
 				return
 			}
 		}
+
 		now := time.Now().UTC()
 		sess, ok, err := store.LoadMPSession(r.Context(), sessionID, now)
 		if err != nil {
 			writePortalSessionJSON(w, http.StatusInternalServerError, map[string]any{"error": "internal_error"})
 			return
 		}
-		if !ok || sess.GitHubUserID <= 0 {
+
+		var (
+			authedBySession  bool
+			authedProviderID string
+		)
+		if ok && sess.GitHubUserID > 0 {
+			authedBySession = true
+		} else if !usedCookie {
+			// Fallback for Authorization: Bearer <provider_token> (allowed for
+			// both provider_host and provider_full scopes, Track 5a).
+			tokProviderID, _, tokValid, tokErr := store.ValidateTokenWithScope(r.Context(), sessionID)
+			if tokErr != nil {
+				writePortalSessionJSON(w, http.StatusInternalServerError, map[string]any{"error": "internal_error"})
+				return
+			}
+			if !tokValid || strings.TrimSpace(tokProviderID) == "" {
+				writePortalSessionJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+				return
+			}
+			authedProviderID = strings.TrimSpace(tokProviderID)
+		} else {
 			writePortalSessionJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -71,16 +117,28 @@ func NewOwnerSelfProbeHandler(store *Store, gate *OwnerSelfProbeGate) http.Handl
 			return
 		}
 		providerID := strings.TrimSpace(body.ProviderID)
-		if providerID == "" {
-			writePortalSessionJSON(w, http.StatusBadRequest, map[string]any{"error": "provider_id_required"})
-			return
+
+		var decision OwnerSelfProbeDecision
+		if authedBySession {
+			if providerID == "" {
+				writePortalSessionJSON(w, http.StatusBadRequest, map[string]any{"error": "provider_id_required"})
+				return
+			}
+			decision, err = gate.Authorize(r.Context(), store, providerID, sess.GitHubUserID, now)
+			if err != nil {
+				writePortalSessionJSON(w, http.StatusInternalServerError, map[string]any{"error": "internal_error"})
+				return
+			}
+		} else {
+			if providerID == "" {
+				providerID = authedProviderID
+			} else if providerID != authedProviderID {
+				writePortalSessionJSON(w, http.StatusForbidden, map[string]any{"error": "not_provider_owner"})
+				return
+			}
+			decision = gate.AuthorizeProviderToken(providerID, now)
 		}
 
-		decision, err := gate.Authorize(r.Context(), store, providerID, sess.GitHubUserID, now)
-		if err != nil {
-			writePortalSessionJSON(w, http.StatusInternalServerError, map[string]any{"error": "internal_error"})
-			return
-		}
 		if !decision.Allowed {
 			switch decision.Reason {
 			case "not_provider_owner":
@@ -101,14 +159,47 @@ func NewOwnerSelfProbeHandler(store *Store, gate *OwnerSelfProbeGate) http.Handl
 			return
 		}
 
-		writePortalSessionJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"allowed":         true,
 			"provider_id":     providerID,
 			"owner_self_test": true,
 			"zero_charge":     decision.ZeroCharge,
 			"zero_credit":     decision.ZeroCredit,
 			"zero_emission":   decision.ZeroEmission,
-		})
+		}
+		if dispatcher != nil {
+			probeRes, dispatchErr := dispatcher(r.Context(), providerID, strings.TrimSpace(body.Model))
+			if dispatchErr != nil {
+				writePortalSessionJSON(w, http.StatusBadGateway, map[string]any{
+					"error":           "probe_dispatch_failed",
+					"provider_id":     providerID,
+					"owner_self_test": true,
+					"zero_charge":     true,
+					"zero_credit":     true,
+					"zero_emission":   true,
+				})
+				return
+			}
+			resp["dispatched"] = probeRes.Dispatched
+			resp["ok"] = probeRes.OK
+			resp["http_status"] = probeRes.HTTPStatus
+			if probeRes.Model != "" {
+				resp["model"] = probeRes.Model
+			}
+			if probeRes.RequestID != "" {
+				resp["request_id"] = probeRes.RequestID
+			}
+			if probeRes.LatencyMS > 0 {
+				resp["latency_ms"] = probeRes.LatencyMS
+			}
+			if probeRes.ResponsePreview != "" {
+				resp["response_preview"] = probeRes.ResponsePreview
+			}
+			if probeRes.Error != "" {
+				resp["probe_error"] = probeRes.Error
+			}
+		}
+		writePortalSessionJSON(w, http.StatusOK, resp)
 	})
 }
 

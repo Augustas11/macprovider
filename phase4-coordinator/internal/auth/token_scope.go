@@ -34,6 +34,13 @@ var ErrInvalidTokenScope = errors.New("invalid provider token scope")
 // ErrNoActiveToken is returned when a scope update finds no active token for providerID.
 var ErrNoActiveToken = errors.New("no active provider token")
 
+// ScopeAllowsAccountMutation reports whether scope permits sensitive account,
+// payout, referral, custom-price, or fleet-admin mutations. Uses a fail-closed
+// allowlist so any future least-privilege scope is denied by default.
+func ScopeAllowsAccountMutation(scope string) bool {
+	return strings.EqualFold(strings.TrimSpace(scope), TokenScopeProviderFull)
+}
+
 // NormalizeTokenScope validates and canonicalizes a provider token scope.
 // Empty string defaults to TokenScopeProviderFull for backwards compatibility.
 func NormalizeTokenScope(scope string) (string, error) {

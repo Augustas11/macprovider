@@ -661,6 +661,8 @@ func sanitizeModelEntryValue(key string, value any) (any, bool) {
 		return clean, true
 	case "supported_parameters":
 		return sanitizeSupportedParameters(value)
+	case "verification_tier":
+		return value, valueIsStringEnum(value, "verified", "custom")
 	default:
 		return nil, false
 	}

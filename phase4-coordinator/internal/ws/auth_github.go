@@ -19,6 +19,7 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
 	mpgithub "github.com/augstar/macprovider-coordinator/internal/github"
+	"github.com/augstar/macprovider-coordinator/internal/pool"
 	"github.com/augstar/macprovider-coordinator/internal/session"
 )
 
@@ -173,16 +174,40 @@ func (s *Server) handleAuthMeProviders(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
-	lastSeen := map[string]string{}
+	type ownedProviderView struct {
+		ProviderID         string                  `json:"provider_id"`
+		ClaimedAt          string                  `json:"claimed_at"`
+		LastSeenAt         string                  `json:"last_seen_at"`
+		TokenScope         string                  `json:"token_scope,omitempty"`
+		VerificationTier   string                  `json:"verification_tier,omitempty"`
+		ProbedCapabilities []pool.ProbedCapability `json:"probed_capabilities,omitempty"`
+		ModelID            string                  `json:"model_id,omitempty"`
+		State              pool.State              `json:"state,omitempty"`
+	}
+	liveByID := map[string]pool.Provider{}
 	for _, p := range s.pool.Snapshot() {
-		lastSeen[p.ProviderID] = p.LastActivityAt.UTC().Format(time.RFC3339)
+		liveByID[p.ProviderID] = p
 	}
-	for i := range providers {
-		if providers[i].LastSeenAt == "" {
-			providers[i].LastSeenAt = lastSeen[providers[i].ProviderID]
+	views := make([]ownedProviderView, 0, len(providers))
+	for _, owned := range providers {
+		v := ownedProviderView{
+			ProviderID: owned.ProviderID,
+			ClaimedAt:  owned.ClaimedAt,
+			LastSeenAt: owned.LastSeenAt,
+			TokenScope: owned.TokenScope,
 		}
+		if live, found := liveByID[owned.ProviderID]; found {
+			if v.LastSeenAt == "" {
+				v.LastSeenAt = live.LastActivityAt.UTC().Format(time.RFC3339)
+			}
+			v.VerificationTier = pool.NormalizeVerificationTier(live.VerificationTier)
+			v.ProbedCapabilities = live.ProbedCapabilities
+			v.ModelID = live.ModelID
+			v.State = live.State
+		}
+		views = append(views, v)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"providers": providers})
+	writeJSON(w, http.StatusOK, map[string]any{"providers": views})
 }
 
 func (s *Server) handleAuthMeProvidersBind(w http.ResponseWriter, r *http.Request) {

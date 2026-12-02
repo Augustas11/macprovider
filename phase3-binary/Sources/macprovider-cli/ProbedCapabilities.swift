@@ -62,9 +62,52 @@ enum CapabilityProbeEvaluator {
             probedAtUnix: probedAtUnix
         )
     }
+
+    /// Evaluates deterministic capabilities for a loaded native MLX model
+    /// runtime (Related: #2560 Track 2).
+    ///
+    /// Returns `nil` for unprobed external BYOM loopback runtimes so external
+    /// engines are never falsely advertised or statically locked out.
+    static func evaluateLoadedRuntime(
+        wireModelID: String?,
+        runtimeSource: String?,
+        templateSupportsThinkingToggle: Bool,
+        supportsTools: Bool,
+        probedAtUnix: Int64 = Int64(Date().timeIntervalSince1970)
+    ) -> ProbedCapabilityReport? {
+        guard let wireModelID = wireModelID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !wireModelID.isEmpty,
+              !CoordinatorClient.isBYOMLoopbackRuntimeSource(runtimeSource) else {
+            return nil
+        }
+        // Native MLX runtimes enforce json_object and json_schema via
+        // JSONSchemaValidator and support logprobs via ChatCompletionRequest.
+        return buildReport(
+            modelID: wireModelID,
+            supportsTools: supportsTools,
+            supportsJSONObject: true,
+            supportsJSONSchema: true,
+            supportsLogprobs: true,
+            supportsReasoning: templateSupportsThinkingToggle,
+            probedAtUnix: probedAtUnix
+        )
+    }
 }
 
 extension CoordinatorClient {
+    /// Returns the provider's two-tier BYOM verification tier (`verified` or
+    /// `custom`) for hello, auth_request, heartbeat, and local status payloads
+    /// (Related: #2560 Track 1).
+    static func verificationTier(
+        runtimeSource: String?,
+        catalogWarmSwapInvalidated: Bool = false
+    ) -> String {
+        if isBYOMLoopbackRuntimeSource(runtimeSource) || catalogWarmSwapInvalidated {
+            return "custom"
+        }
+        return "verified"
+    }
+
     /// Builds the `probed_capabilities` wire array for provider hello,
     /// auth_request, and heartbeat payloads (Related: #2560 Track 2).
     ///

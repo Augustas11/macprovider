@@ -1569,7 +1569,14 @@ func runCoordinator() (exitCode int) {
 	providerMux.Handle("/admin/metrics", operatorMetricsHandler(cfg.Auth.OperatorKey, metricsRegistry))
 	portalBaseURL := strings.TrimSpace(cfg.Auth.GitHubOAuth.PortalBaseURL)
 	providerMux.Handle("/admin/portal-sessions", auth.NewPortalSessionMintHandler(tokenStore, cfg.Auth.OperatorKey, portalBaseURL))
-	providerMux.Handle("/v1/providers/owner-self-probe", auth.NewOwnerSelfProbeHandler(tokenStore, auth.NewOwnerSelfProbeGate(0, 0)))
+	providerMux.Handle("/v1/providers/owner-self-probe", auth.NewOwnerSelfProbeHandlerWithDispatcher(tokenStore, auth.NewOwnerSelfProbeGate(0, 0), buyerServer.DispatchOwnerSelfProbe))
+	if customPriceStore, err := billing.NewCustomPriceStore(reqLogStore.DB()); err != nil {
+		logger.Warn().Err(err).Msg("custom price store init failed")
+	} else {
+		providerMux.Handle("/v1/custom-prices", billing.NewCustomPricesListHandler(customPriceStore))
+		providerMux.Handle("GET /v1/providers/{provider_id}/custom-price", billing.NewProviderCustomPriceHandler(customPriceStore, tokenStore))
+		providerMux.Handle("PUT /v1/providers/{provider_id}/custom-price", billing.NewProviderCustomPriceHandler(customPriceStore, tokenStore))
+	}
 
 	var register http.HandlerFunc
 	var hardwareEvidence http.HandlerFunc

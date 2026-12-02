@@ -5526,6 +5526,8 @@ actor CoordinatorClient {
             assignedID: payload["assigned_id"] as? String,
             tier: payload["tier"] as? String,
             identityAdmissionMode: payload["identity_admission_mode"] as? String,
+            tokenScope: payload["token_scope"] as? String,
+            runtimeSource: runtimeSource,
             recommendedBinaryVersion: payload["recommended_binary_version"] as? String
         )
         acceptedAssignedProviderID = (payload["assigned_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -8647,17 +8649,30 @@ actor CoordinatorClient {
         // canary and operators. Absent until a self-check exists.
         payload["conversation_cache"] = await modelRuntime.conversationCacheCounters().jsonObject
         let engineRuntimeSnapshot = await modelRuntime.currentSnapshot()
-        payload["tool_selection_capabilities"] = Self.toolSelectionCapabilities(
-            wireModelID: coordinatorWireModelID(for: engineRuntimeSnapshot.modelID),
+        let heartbeatWireModelID = coordinatorWireModelID(for: engineRuntimeSnapshot.modelID)
+        let heartbeatToolCaps = Self.toolSelectionCapabilities(
+            wireModelID: heartbeatWireModelID,
             runtimeWireModelID: engineRuntimeSnapshot.modelID.map { coordinatorWireModelID(for: $0) },
             runtimeSource: runtimeSource
         )
+        payload["tool_selection_capabilities"] = heartbeatToolCaps
+        let heartbeatProbedReport = CapabilityProbeEvaluator.evaluateLoadedRuntime(
+            wireModelID: heartbeatWireModelID,
+            runtimeSource: runtimeSource,
+            templateSupportsThinkingToggle: engineRuntimeSnapshot.templateSupportsThinkingToggle,
+            supportsTools: !heartbeatToolCaps.isEmpty
+        )
         if let probedWire = Self.probedCapabilitiesWire(
-            wireModelID: coordinatorWireModelID(for: engineRuntimeSnapshot.modelID),
-            runtimeSource: runtimeSource
+            wireModelID: heartbeatWireModelID,
+            runtimeSource: runtimeSource,
+            report: heartbeatProbedReport
         ) {
             payload["probed_capabilities"] = probedWire
         }
+        payload["verification_tier"] = Self.verificationTier(
+            runtimeSource: runtimeSource,
+            catalogWarmSwapInvalidated: catalogWarmSwapInvalidated
+        )
         if let selfCheck = engineRuntimeSnapshot.continuousBatching?.selfCheck {
             payload["cb_self_check"] = selfCheck.jsonObject
         }
@@ -9598,16 +9613,29 @@ actor CoordinatorClient {
         if let compatibilitySetID {
             message["compatibility_set_id"] = compatibilitySetID
         }
-        message["tool_selection_capabilities"] = Self.toolSelectionCapabilities(
-            wireModelID: wireModelID, runtimeWireModelID: (await modelRuntime.currentSnapshot()).modelID.map { coordinatorWireModelID(for: $0) },
+        let authRuntimeSnapshot = await modelRuntime.currentSnapshot()
+        let authToolCaps = Self.toolSelectionCapabilities(
+            wireModelID: wireModelID, runtimeWireModelID: authRuntimeSnapshot.modelID.map { coordinatorWireModelID(for: $0) },
             runtimeSource: runtimeSource
+        )
+        message["tool_selection_capabilities"] = authToolCaps
+        let authProbedReport = CapabilityProbeEvaluator.evaluateLoadedRuntime(
+            wireModelID: wireModelID,
+            runtimeSource: runtimeSource,
+            templateSupportsThinkingToggle: authRuntimeSnapshot.templateSupportsThinkingToggle,
+            supportsTools: !authToolCaps.isEmpty
         )
         if let probedWire = Self.probedCapabilitiesWire(
             wireModelID: wireModelID,
-            runtimeSource: runtimeSource
+            runtimeSource: runtimeSource,
+            report: authProbedReport
         ) {
             message["probed_capabilities"] = probedWire
         }
+        message["verification_tier"] = Self.verificationTier(
+            runtimeSource: runtimeSource,
+            catalogWarmSwapInvalidated: catalogWarmSwapInvalidated
+        )
         // SPEC-047 v0.1.6 auth `runtime_source` (#1690 M6): the WS-tunneled
         // session must declare its SPEC-046 loopback adapter exactly as the
         // legacy hello does, or the coordinator records it as a native session
@@ -9730,16 +9758,29 @@ actor CoordinatorClient {
             message["weights_manifest_sha256"] = weightsManifestForHello
             message["weights_manifest_algorithm"] = ModelArtifactIdentity.safetensorsManifestV1
         }
-        message["tool_selection_capabilities"] = Self.toolSelectionCapabilities(
-            wireModelID: wireModelIDForHello, runtimeWireModelID: (await modelRuntime.currentSnapshot()).modelID.map { coordinatorWireModelID(for: $0) },
+        let helloRuntimeSnapshot = await modelRuntime.currentSnapshot()
+        let helloToolCaps = Self.toolSelectionCapabilities(
+            wireModelID: wireModelIDForHello, runtimeWireModelID: helloRuntimeSnapshot.modelID.map { coordinatorWireModelID(for: $0) },
             runtimeSource: runtimeSource
+        )
+        message["tool_selection_capabilities"] = helloToolCaps
+        let helloProbedReport = CapabilityProbeEvaluator.evaluateLoadedRuntime(
+            wireModelID: wireModelIDForHello,
+            runtimeSource: runtimeSource,
+            templateSupportsThinkingToggle: helloRuntimeSnapshot.templateSupportsThinkingToggle,
+            supportsTools: !helloToolCaps.isEmpty
         )
         if let probedWire = Self.probedCapabilitiesWire(
             wireModelID: wireModelIDForHello,
-            runtimeSource: runtimeSource
+            runtimeSource: runtimeSource,
+            report: helloProbedReport
         ) {
             message["probed_capabilities"] = probedWire
         }
+        message["verification_tier"] = Self.verificationTier(
+            runtimeSource: runtimeSource,
+            catalogWarmSwapInvalidated: catalogWarmSwapInvalidated
+        )
         appendCatalogAdmissionMetadata(to: &message, wireModelID: wireModelIDForHello)
         if let compatibilitySetID {
             message["compatibility_set_id"] = compatibilitySetID

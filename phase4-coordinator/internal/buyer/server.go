@@ -1838,7 +1838,9 @@ type poolCheckResponse struct {
 	// path: a closed reason the provider must hold its session through
 	// (`model_admission_pending`, see byomBuyerServingHold, or
 	// `catalog_material_missing`, see providerBuyerServingVerdict).
-	BuyerServingHold string `json:"buyer_serving_hold,omitempty"`
+	BuyerServingHold   string                  `json:"buyer_serving_hold,omitempty"`
+	VerificationTier   string                  `json:"verification_tier,omitempty"`
+	ProbedCapabilities []pool.ProbedCapability `json:"probed_capabilities,omitempty"`
 }
 
 type receiptKeysResponse struct {
@@ -1898,10 +1900,12 @@ func (s *Server) handlePoolCheck(w http.ResponseWriter, r *http.Request) {
 	s.log.Info().Str("provider_id", providerID).Str("state", string(state)).Msg("pool check hit")
 	w.Header().Set("Content-Type", "application/json")
 	response := poolCheckResponse{
-		ProviderID: p.ProviderID,
-		AssignedID: p.AssignedID,
-		Tier:       p.Tier,
-		State:      state,
+		ProviderID:         p.ProviderID,
+		AssignedID:         p.AssignedID,
+		Tier:               p.Tier,
+		State:              state,
+		VerificationTier:   pool.NormalizeVerificationTier(p.VerificationTier),
+		ProbedCapabilities: p.ProbedCapabilities,
 	}
 	if includeDeploymentEvidence || includeReadinessEvidence {
 		// SPEC-002-R004: an exact revocation is update-only and not
@@ -2433,6 +2437,7 @@ type modelEntry struct {
 	// and provider enforce.
 	Capabilities        *modelCapabilities `json:"capabilities,omitempty"`
 	SupportedParameters []string           `json:"supported_parameters,omitempty"`
+	VerificationTier    string             `json:"verification_tier,omitempty"`
 }
 
 type modelComputeIntegrityStatus struct {
@@ -2507,6 +2512,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 				Created:          s.createdAt,
 				OwnedBy:          "macprovider",
 				ComputeIntegrity: unavailableModelComputeIntegrityStatus(),
+				VerificationTier: pool.VerificationTierVerified,
 			}
 		}
 		if !excluded {

@@ -81,10 +81,11 @@ var quarantineUndeliveredErrForTest error
 //     recordRow call, preserving the pre-refactor value-at-fire-time
 //     contract.
 type billingRecorder struct {
-	server    *Server
-	state     *forwardState
-	req       *http.Request
-	startedAt time.Time
+	server        *Server
+	state         *forwardState
+	req           *http.Request
+	startedAt     time.Time
+	ownerSelfTest bool
 
 	// Late-bound per-request fields. Set as the request parses, before
 	// any provider-bound recordRow call. Pre-refactor these were
@@ -258,11 +259,13 @@ func (b *billingRecorder) setRelayBlindAudit(reservation relayBlindAuditFields) 
 // reads state.routingDone at write time to compute RoutingMs (matching
 // the pre-refactor closure's live-capture semantics).
 func (s *Server) newBillingRecorder(r *http.Request, state *forwardState, startedAt time.Time, requestID, externalRequestID, accountID string, authenticatedAccount requestlog.AuthenticatedAccount, hasAuthenticatedAccount bool) *billingRecorder {
+	ownerSelfTest := r != nil && isOwnerSelfTest(r.Context())
 	return &billingRecorder{
 		server:                  s,
 		state:                   state,
 		req:                     r,
 		startedAt:               startedAt,
+		ownerSelfTest:           ownerSelfTest,
 		requestID:               requestID,
 		externalRequestID:       externalRequestID,
 		accountID:               accountID,
@@ -493,11 +496,17 @@ func (b *billingRecorder) recordRow(
 	// a wait on an in-flight economics publication never shortens it. The
 	// write bills this resolution as-is.
 	economics := s.economicsSnapshotForModel(row.Model)
+	if b.ownerSelfTest {
+		row.OwnerSelfTest = true
+		row.PositiveVerificationExcluded = true
+		row.RewardsExcluded = true
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), requestLogWriteTimeout)
 	defer cancel()
 	// FR-CAN23 observed-serving residual: stamp successful buyer relays whenever
 	// we have a stable provider identity (independent of billing store wiring).
-	if status >= 200 && status < 300 && s.pool != nil {
+	// Related: #2560 Track 4a — owner self-probes never refresh LastBuyerSuccessAt.
+	if !b.ownerSelfTest && status >= 200 && status < 300 && s.pool != nil {
 		stampID := providerID
 		if stampID == "" && providerAssignedID != "" {
 			for _, p := range s.pool.Snapshot() {
@@ -517,7 +526,9 @@ func (b *billingRecorder) recordRow(
 	// settlement receipt has something to bind to. The hot path below
 	// additionally requires s.reqLogStore; the fallback branch at the bottom of
 	// this function takes over otherwise. See the field comment (#1578).
-	settlementSubject := billingStore != nil && providerAssignedID != "" && status != http.StatusServiceUnavailable
+	// Related: #2560 Track 4a — owner self-probes never credit providers or
+	// emit MALIBU, while still recording request_log with owner_self_test=1.
+	settlementSubject := !b.ownerSelfTest && billingStore != nil && providerAssignedID != "" && status != http.StatusServiceUnavailable
 	b.lastRecordedSettlementSubject = settlementSubject
 	if settlementSubject && s.reqLogStore != nil {
 		stableProviderID := providerID
@@ -1235,6 +1246,11 @@ func (b *billingRecorder) logNoDispatchClosure(terminalKind string, status int, 
 		row.RelayBlindProviderBindingDigest = b.relayBlind.ProviderBindingDigest
 		row.RelayBlindInputTokenUpperBound = &inputCap
 		row.RelayBlindMaxOutputTokens = &outputCap
+		row.PositiveVerificationExcluded = true
+		row.RewardsExcluded = true
+	}
+	if b.ownerSelfTest {
+		row.OwnerSelfTest = true
 		row.PositiveVerificationExcluded = true
 		row.RewardsExcluded = true
 	}

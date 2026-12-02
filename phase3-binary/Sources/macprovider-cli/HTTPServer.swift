@@ -3177,6 +3177,19 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             "status": snapshot.status.rawValue,
             "model": effectiveModelID ?? NSNull(),
             "model_loaded": effectiveModelLoaded,
+            "verification_tier": CoordinatorClient.verificationTier(runtimeSource: snapshot.coordinatorRuntimeSource),
+            "probed_capabilities": effectiveModelLoaded
+                ? (CapabilityProbeEvaluator.evaluateLoadedRuntime(
+                    wireModelID: effectiveModelID,
+                    runtimeSource: snapshot.coordinatorRuntimeSource,
+                    templateSupportsThinkingToggle: runtimeSnapshot?.templateSupportsThinkingToggle ?? false,
+                    supportsTools: !CoordinatorClient.toolSelectionCapabilities(
+                        wireModelID: effectiveModelID ?? "",
+                        runtimeWireModelID: effectiveModelID,
+                        runtimeSource: snapshot.coordinatorRuntimeSource
+                    ).isEmpty
+                ).map { [$0.wireDictionary()] } ?? [])
+                : [],
             "model_hash": jsonNullable(runtimeSnapshot?.modelHash ?? snapshot.modelHash),
             "model_hash_algorithm": jsonNullable(
                 runtimeSnapshot?.modelHashAlgorithm ?? snapshot.modelHashAlgorithm
@@ -3232,6 +3245,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 "session": jsonNullable(snapshot.coordinatorAssignedID),
                 "tier": jsonNullable(snapshot.coordinatorTier),
                 "identity_admission_mode": jsonNullable(snapshot.coordinatorIdentityAdmissionMode),
+                "token_scope": jsonNullable(snapshot.coordinatorTokenScope),
                 "recommended_binary_version": jsonNullable(snapshot.recommendedBinaryVersion),
             ],
             "safety_telemetry": snapshot.safetyTelemetry(

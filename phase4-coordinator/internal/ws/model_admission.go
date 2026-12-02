@@ -24,6 +24,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/auth"
+
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/jcs"
 	"github.com/augstar/macprovider-coordinator/internal/modelidentity"
@@ -2343,6 +2345,23 @@ func (s *Server) authenticateProviderReadOnly(w http.ResponseWriter, r *http.Req
 	if err != nil || !valid {
 		writeJSON(w, http.StatusUnauthorized, modelAdmissionError("unauthorized", "provider bearer token required"))
 		return "", false
+	}
+	// Related: #2560 Track 5a — least-privilege provider_host tokens cannot
+	// submit or withdraw fleet model-admission offers.
+	if r.Method != http.MethodGet {
+		if scoped, ok := s.tokens.(interface {
+			ValidateTokenWithScope(context.Context, string) (string, string, bool, error)
+		}); ok {
+			_, scope, tokValid, scopeErr := scoped.ValidateTokenWithScope(ctx, raw)
+			if scopeErr != nil || !tokValid {
+				writeJSON(w, http.StatusUnauthorized, modelAdmissionError("unauthorized", "provider bearer token required"))
+				return "", false
+			}
+			if !auth.ScopeAllowsAccountMutation(scope) {
+				writeJSON(w, http.StatusForbidden, modelAdmissionError("token_scope_insufficient", "provider_host token cannot mutate model admission"))
+				return "", false
+			}
+		}
 	}
 	return providerID, true
 }
