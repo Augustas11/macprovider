@@ -157,6 +157,19 @@ while sessions regenerated evidence instead of deploying. Each is binding.
       two HIGH billing findings, three audit rounds, two digest
       regenerations and four CI runs, and delayed Inkling's merge by about
       2.6 hours (2026-11-24).
+17. **Hold a paused Studio window through quick fixes; never restore-fix-re-pause.**
+    When a Studio job fails with a quick fix (script bug, gate threshold,
+    small code or config tweak), keep the Studio paused, fix the issue, and
+    re-run inside the same window — reusing cached weights, builds, and
+    artifacts — instead of restoring the live provider, waiting, and
+    re-pausing later.
+    - Only restore the live provider when the window's goal is done, when a
+      long fix or external blocker means the Studio would sit idle, or when
+      the operator hands the Studio to another session.
+    - Why: on 2026-12-02 the Inkling uncensored Studio job passed diff and
+      splice and missed strict 64/64 parity by two sub-ULP bf16 ties;
+      restoring the provider before fixing the verdict wasted a full pause,
+      cold-load, and re-queue cycle.
 
 ## Project Overview
 
