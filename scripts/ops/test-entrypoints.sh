@@ -3321,5 +3321,44 @@ expect_err "whole seconds"
 sw_untouched "invalid validation budget"
 rm -f "$tmp/bin/launchctl"
 
+# Orphaned GitHub Actions rerun (top-level status=queued while current
+# run_attempt is completed and attempt+1 is 404) must not block
+# production_release_active_runs or workflow_runs; genuine queued runs still do.
+printf '=== orphaned queued rerun detection ===\n'
+(
+  set -euo pipefail
+  export GH_STUB_DIR="$tmp/orphan-gh"
+  mkdir -p "$GH_STUB_DIR"
+  cat > "$GH_STUB_DIR/fixture.json" <<'JSON'
+{
+  "runs": {
+    "verify-live-coordinator-release-rollout.yml": [
+      {"databaseId": 7001, "status": "queued", "conclusion": null, "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "createdAt": "2026-12-02T17:28:21Z", "updatedAt": "2026-12-02T17:31:57Z"},
+      {"databaseId": 7002, "status": "queued", "conclusion": null, "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "createdAt": "2026-12-02T18:00:00Z", "updatedAt": "2026-12-02T18:00:05Z"}
+    ]
+  },
+  "run": {
+    "7001": {"id": 7001, "status": "queued", "run_attempt": 1},
+    "7002": {"id": 7002, "status": "queued", "run_attempt": 1}
+  },
+  "attempts": {
+    "7001": {"1": {"status": "completed", "conclusion": "failure"}},
+    "7002": {"1": {"status": "queued", "conclusion": null}}
+  }
+}
+JSON
+  PATH="$tmp/bin:$PATH"
+  REPO_ROOT="$SRC_REPO"
+  # shellcheck source=scripts/ops/lib/common.sh
+  source "$SRC_REPO/scripts/ops/lib/common.sh"
+  gh_repo() { printf 'test/repo\n'; }
+  wf_out="$(workflow_runs verify-live-coordinator-release-rollout.yml 10)"
+  prod_out="$(production_release_active_runs)"
+  printf '%s\n' "$wf_out" | grep -q $'^7001\tcompleted\tfailure\t'
+  printf '%s\n' "$wf_out" | grep -q $'^7002\tqueued\t-\t'
+  ! printf '%s\n' "$prod_out" | grep -q '^7001'
+  printf '%s\n' "$prod_out" | grep -q $'^7002\tverify-live-coordinator-release-rollout.yml\tqueued$'
+) && ok || bad "orphaned queued rerun detection failed"
+
 printf 'entry points: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

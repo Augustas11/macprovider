@@ -130,16 +130,45 @@ fetch_coordinator_health() {
   [ "$code" = "200" ]
 }
 
+# GitHub Actions outages can leave a failed rerun-request in top-level
+# status="queued" while its latest run_attempt is already "completed" and
+# attempt+1 does not exist (404), refusing cancel/force-cancel/rerun/delete.
+# Prints the completed attempt's conclusion (or "-") and returns 0 only when
+# that exact orphaned state is confirmed; fails closed (returns 1) otherwise.
+orphaned_queued_rerun_conclusion() {
+  local run_id="$1" repo attempt attempt_info a_status a_concl
+  repo="$(gh_repo)"
+  attempt="$(gh api "repos/$repo/actions/runs/$run_id" --jq '.run_attempt // empty' 2>/dev/null || true)"
+  [[ "$attempt" =~ ^[1-9][0-9]*$ ]] || return 1
+  attempt_info="$(gh api "repos/$repo/actions/runs/$run_id/attempts/$attempt" \
+    --jq '"\(.status)\t\(.conclusion // "" | if . == "" then "-" else . end)"' 2>/dev/null || true)"
+  IFS=$'\t' read -r a_status a_concl <<< "$attempt_info"
+  [ "$a_status" = "completed" ] || return 1
+  if gh api "repos/$repo/actions/runs/$run_id/attempts/$((attempt + 1))" >/dev/null 2>&1; then
+    return 1
+  fi
+  printf '%s\n' "${a_concl:--}"
+  return 0
+}
+
 # GitHub workflow runs that hold or wait on the production-release
 # concurrency group. Prints "id<TAB>workflow<TAB>status" per active run.
 production_release_active_runs() {
-  local wf
+  local wf id status
   for wf in acceptance-candidate.yml promote-acceptance-candidate.yml release.yml \
     pearl-runtime-release.yml verify-live-coordinator-release-rollout.yml \
     renew-release-discovery-head.yml; do
-    gh run list -R "$(gh_repo)" -w "$wf" -L 10 \
-      --json databaseId,status \
-      --jq ".[] | select(.status != \"completed\") | \"\(.databaseId)\t$wf\t\(.status)\"" 2>/dev/null || true
+    while IFS=$'\t' read -r id status; do
+      [ -n "$id" ] || continue
+      if [ "$status" = "queued" ] && orphaned_queued_rerun_conclusion "$id" >/dev/null; then
+        continue
+      fi
+      printf '%s\t%s\t%s\n' "$id" "$wf" "$status"
+    done <<EOF
+$(gh run list -R "$(gh_repo)" -w "$wf" -L 10 \
+  --json databaseId,status \
+  --jq '.[] | select(.status != "completed") | "\(.databaseId)\t\(.status)"' 2>/dev/null || true)
+EOF
   done
 }
 
@@ -147,9 +176,19 @@ production_release_active_runs() {
 # An in-flight run has no conclusion; print "-" so `read` with IFS=$'\t' (tab is
 # IFS whitespace, so empty fields collapse) keeps headSha in its own field.
 workflow_runs() {
-  gh run list -R "$(gh_repo)" -w "$1" -L "${2:-20}" \
-    --json databaseId,status,conclusion,headSha,createdAt,updatedAt \
-    --jq '.[] | "\(.databaseId)\t\(.status)\t\(.conclusion // "" | if . == "" then "-" else . end)\t\(.headSha)\t\(.createdAt)"' 2>/dev/null || true
+  local id status concl sha created orphan_concl
+  while IFS=$'\t' read -r id status concl sha created; do
+    [ -n "$id" ] || continue
+    if [ "$status" = "queued" ] && orphan_concl="$(orphaned_queued_rerun_conclusion "$id")"; then
+      status="completed"
+      concl="$orphan_concl"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$status" "$concl" "$sha" "$created"
+  done <<EOF
+$(gh run list -R "$(gh_repo)" -w "$1" -L "${2:-20}" \
+  --json databaseId,status,conclusion,headSha,createdAt,updatedAt \
+  --jq '.[] | "\(.databaseId)\t\(.status)\t\(.conclusion // "" | if . == "" then "-" else . end)\t\(.headSha)\t\(.createdAt)"' 2>/dev/null || true)
+EOF
 }
 
 origin_main_sha() {

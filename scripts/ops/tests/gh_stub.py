@@ -75,6 +75,12 @@ if pos[:2] == ["run", "view"] and "--log" in argv:
     sys.stdout.write(text)
     sys.exit(0)
 if pos[:1] == ["api"]:
+    m_att = re.match(r"repos/[^/]+/[^/]+/actions/runs/(\d+)/attempts/(\d+)$", pos[1])
+    if m_att:
+        att = fx.get("attempts", {}).get(m_att.group(1), {}).get(m_att.group(2))
+        if att is not None:
+            emit(att)
+        sys.exit(1)
     m = re.match(r"repos/[^/]+/[^/]+/actions/runs/(\d+)(/artifacts)?$", pos[1])
     if m and m.group(2):
         emit({"artifacts": fx.get("artifacts", {}).get(m.group(1), [])})
