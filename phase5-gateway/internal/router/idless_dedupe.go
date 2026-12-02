@@ -116,6 +116,10 @@ const (
 // when one is added to a build that is already deployed, so old and new
 // fingerprints cannot collide.
 func idlessRequestFingerprint(entrypoint, accountID, demoTokenHash, conversationTag, retryHint, poolID, engineClass string, body []byte) string {
+	return swarmIdlessRequestFingerprint(entrypoint, accountID, demoTokenHash, conversationTag, retryHint, poolID, engineClass, "", "", body)
+}
+
+func swarmIdlessRequestFingerprint(entrypoint, accountID, demoTokenHash, conversationTag, retryHint, poolID, engineClass, swarmID, seatID string, body []byte) string {
 	bodyDigest := sha256.Sum256(body)
 	h := sha256.New()
 	for _, part := range []string{idlessDedupeFingerprintVersion, entrypoint, accountID, demoTokenHash, conversationTag, retryHint, poolID} {
@@ -124,6 +128,10 @@ func idlessRequestFingerprint(entrypoint, accountID, demoTokenHash, conversation
 	}
 	if engineClass != "" {
 		h.Write([]byte("engine=" + engineClass))
+		h.Write([]byte{0})
+	}
+	if swarmID != "" {
+		h.Write([]byte("swarm=" + swarmID + ":" + seatID))
 		h.Write([]byte{0})
 	}
 	h.Write(bodyDigest[:])

@@ -216,7 +216,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", "X-Api-Key")
 	w.Header().Add("Vary", "X-Demo-Token")
 	var accountID, model string
-	var streamMode bool
+	var swarmID, seatID string
+	var streamMode, swarmRecordEligible bool
 	defer func() {
 		// deadline_phase names the clock that ended the request when one
 		// did (admission / first_token / stream_ceiling / decode_idle /
@@ -239,6 +240,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		attrs = append(attrs, timing.attrs(now)...)
 		slog.Info("chat completion", attrs...)
 		s.flushDemandTelemetry(r, demand, sw.statusCode)
+		if swarmRecordEligible {
+			s.recordSwarmUsage(r, accountID, swarmID, seatID, model, demand, sw.statusCode, w.Header().Get("X-MacProvider-Receipt"))
+		}
 	}()
 
 	if r.Method != http.MethodPost {
@@ -267,6 +271,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	accountID = subject.AccountID
 	demand.setSubject(subject, s.cfg.Auth.KeyHashSecret)
+	var swarmErrCode, swarmErrMsg string
+	swarmID, seatID, swarmErrCode, swarmErrMsg = parseSwarmHeaders(r)
+	if swarmErrCode != "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", swarmErrCode, swarmErrMsg)
+		return
+	}
 	if s.isWholesaleAccount(subject.AccountID) {
 		dailyQuota = s.dailyQuotaForAccount(r.Context(), subject.AccountID)
 	}
@@ -373,6 +383,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		maxTokens = min(*chat.MaxTokens, maxAllowed)
 	}
 	demand.setRequest(chat, "", "", maxTokens)
+	// Arm swarm recording only after wallet-session signature verification,
+	// privacy/relay-blind gating, rate-limit admission, and body parsing have
+	// all passed. Relay-blind / privacy-class executions never record swarm
+	// metadata or emit reusable swarm routing affinity.
+	if swarmID != "" && !authn.Demo && accountID != "" && relayBlindExecutionFor(r) == nil {
+		swarmRecordEligible = true
+	}
 	if chat.N != nil && *chat.N != 1 {
 		demand.markGatewayFailure(http.StatusBadRequest, "n_must_be_1")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "n_must_be_1", "n must be 1")
@@ -446,7 +463,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		authn.WalletSession == nil &&
 		requestIDClass(r) == retry503RequestIDClassGatewayGenerated &&
 		strings.TrimSpace(r.Header.Get("Idempotency-Key")) == "" {
-		dedupeFingerprint = idlessRequestFingerprint(
+		dedupeFingerprint = swarmIdlessRequestFingerprint(
 			dedupeEntrypoint,
 			subject.AccountID,
 			subject.DemoTokenHash,
@@ -454,6 +471,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			strings.TrimSpace(r.Header.Get("X-MacProvider-Retry")),
 			poolID,
 			engineClass,
+			swarmID,
+			seatID,
 			dedupeBody,
 		)
 		entry, adopted := s.idlessDedupe.claim(dedupeFingerprint, requestID(r), s.now(), dedupeWindow)
@@ -468,6 +487,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			// load-bearing: it makes the terminal defer below a no-op, so
 			// only the claim winner can ever publish or drop.
 			dedupeFingerprint = ""
+			swarmRecordEligible = false
 			demand.suppress()
 			// Adopt attempt 1's id for the rest of the request. The response
 			// header must be overwritten too — the middleware already wrote
@@ -612,6 +632,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if errors.Is(err, storage.ErrReservationExists) {
+			// Do not write a 409 failure row under an active (account_id, request_id)
+			// owned by the in-flight original attempt.
+			swarmRecordEligible = false
 			if authn.WalletSession != nil {
 				s.recordWalletSessionAudit(r.Context(), subject.AccountID, subject.WalletSessionID, "wallet_session_rejected", "gateway", map[string]any{
 					"request_id":      requestID(r),
@@ -815,6 +838,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			// coordinator labels its request_log row from this deadline.
 			if deadline := deadlines.ceilingDeadline(); chat.Stream && !structuredStreaming && !deadline.IsZero() {
 				upReq.Header.Set(gatewayStreamDeadlineHeader, strconv.FormatInt(deadline.UnixMilli(), 10))
+			}
+			if swarmRecordEligible && relayBlindExecutionFor(r) == nil && strings.TrimSpace(s.cfg.Auth.KeyHashSecret) != "" {
+				upReq.Header.Set(internalSwarmHeader, s.deriveSwarmAffinityKey(subject.AccountID, swarmID))
 			}
 		}
 		if internalConversation != "" {
@@ -3945,6 +3971,9 @@ func (s *Server) chatConversationKey(ctx context.Context, r *http.Request, subje
 }
 
 func (s *Server) settleRequest(r *http.Request, subject usageSubject, prompt, completion, maxTotal int64, source, outcome string) error {
+	if demand := demandTelemetryFromContext(r.Context()); demand != nil {
+		demand.markVerifiedUsageComplete(source, outcome)
+	}
 	settlement := storage.ReservationSettlement{
 		RelayBlind: relayBlindMetadataFor(r),
 		AccountID:  subject.AccountID, RequestID: requestID(r), PromptTokens: prompt, CompletionTokens: completion,

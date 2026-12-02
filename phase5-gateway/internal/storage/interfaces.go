@@ -152,6 +152,12 @@ type DemandTelemetryStore interface {
 	BuyerDemandUsage(ctx context.Context, buyerHash string, since, recentSince time.Time, recentLimit int) ([]BuyerModelUsage, []BuyerRecentRequest, error)
 }
 
+type SwarmUsageStore interface {
+	InsertSwarmUsageEvent(ctx context.Context, event SwarmUsageEvent) error
+	GetSwarmUsageSummary(ctx context.Context, accountID, swarmID string) (SwarmUsageSummary, error)
+	PruneSwarmUsageEvents(ctx context.Context, before time.Time) (int64, error)
+}
+
 type WalletSessionStore interface {
 	StoreWalletSessionChallenge(ctx context.Context, challenge WalletSessionChallenge) error
 	RegisterWalletSession(ctx context.Context, req WalletSessionRegistrationRequest) (WalletSession, error)
