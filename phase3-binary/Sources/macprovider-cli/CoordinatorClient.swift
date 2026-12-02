@@ -9619,12 +9619,14 @@ actor CoordinatorClient {
             runtimeSource: runtimeSource
         )
         message["tool_selection_capabilities"] = authToolCaps
-        let authProbedReport = CapabilityProbeEvaluator.evaluateLoadedRuntime(
-            wireModelID: wireModelID,
-            runtimeSource: runtimeSource,
-            templateSupportsThinkingToggle: authRuntimeSnapshot.templateSupportsThinkingToggle,
-            supportsTools: !authToolCaps.isEmpty
-        )
+        let authProbedReport = authRuntimeSnapshot.modelID.flatMap { _ in
+            CapabilityProbeEvaluator.evaluateLoadedRuntime(
+                wireModelID: wireModelID,
+                runtimeSource: runtimeSource,
+                templateSupportsThinkingToggle: authRuntimeSnapshot.templateSupportsThinkingToggle,
+                supportsTools: !authToolCaps.isEmpty
+            )
+        }
         if let probedWire = Self.probedCapabilitiesWire(
             wireModelID: wireModelID,
             runtimeSource: runtimeSource,
@@ -9764,12 +9766,14 @@ actor CoordinatorClient {
             runtimeSource: runtimeSource
         )
         message["tool_selection_capabilities"] = helloToolCaps
-        let helloProbedReport = CapabilityProbeEvaluator.evaluateLoadedRuntime(
-            wireModelID: wireModelIDForHello,
-            runtimeSource: runtimeSource,
-            templateSupportsThinkingToggle: helloRuntimeSnapshot.templateSupportsThinkingToggle,
-            supportsTools: !helloToolCaps.isEmpty
-        )
+        let helloProbedReport = helloRuntimeSnapshot.modelID.flatMap { _ in
+            CapabilityProbeEvaluator.evaluateLoadedRuntime(
+                wireModelID: wireModelIDForHello,
+                runtimeSource: runtimeSource,
+                templateSupportsThinkingToggle: helloRuntimeSnapshot.templateSupportsThinkingToggle,
+                supportsTools: !helloToolCaps.isEmpty
+            )
+        }
         if let probedWire = Self.probedCapabilitiesWire(
             wireModelID: wireModelIDForHello,
             runtimeSource: runtimeSource,

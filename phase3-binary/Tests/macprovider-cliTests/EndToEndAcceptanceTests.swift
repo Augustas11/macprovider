@@ -292,8 +292,11 @@ final class EndToEndAcceptanceTests: XCTestCase {
             "endpoint_url",
             "model_hash",
             "compatibility_set_id",
+            "verification_tier",
+            "probed_capabilities",
         ]
 
+        XCTAssertEqual(hello["verification_tier"] as? String, "verified")
         XCTAssertEqual(Set(hello.keys), Set(hello.keys).intersection(allowedKeys))
         XCTAssertNil(hello["supported_models"])
         XCTAssertNil(hello["publishes_supported_models"])
