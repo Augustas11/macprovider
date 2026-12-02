@@ -1,12 +1,15 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 private enum SwarmInspectorTab: String, CaseIterable, Identifiable {
-    case board, output, synthesis
+    case board, output, results, synthesis
     var id: String { rawValue }
     var title: String {
         switch self {
         case .board: return "Board"
         case .output: return "Seat output"
+        case .results: return "Results & Diffs"
         case .synthesis: return "Synthesis"
         }
     }
@@ -112,6 +115,12 @@ struct SwarmsScreen: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                if runner.activeDefinitionID == swarm.id && !runner.boardEvents.isEmpty {
+                    Button("Export ATIF v2.0", systemImage: "square.and.arrow.up") {
+                        exportATIF()
+                    }
+                    .disabled(runner.isRunning)
+                }
                 Button("Edit") { editing = swarm }
                     .disabled(runner.isRunning)
                 Button("Delete", role: .destructive) {
@@ -275,6 +284,8 @@ struct SwarmsScreen: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+            case .results:
+                resultsDiffInspector
             case .synthesis:
                 if let synthesis = runner.finalSynthesis, !synthesis.isEmpty {
                     ChatAnswerView(text: synthesis)
@@ -329,6 +340,85 @@ struct SwarmsScreen: View {
         .accessibilityIdentifier("malibu.swarms.accounting-bar")
     }
 
+    @ViewBuilder
+    private var resultsDiffInspector: some View {
+        if runner.gradeResults.isEmpty {
+            Text("Legion grading results and diffs appear here after a Legion run completes.")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                if let winner = runner.winnerSeatID {
+                    HStack(spacing: 8) {
+                        Text("Winner: \(winner)")
+                            .font(.headline)
+                        Button("Apply to Workspace") {
+                            Task {
+                                do { try await runner.applyWinningDiff(seatID: winner) }
+                                catch { errorMessage = error.localizedDescription }
+                            }
+                        }
+                        .disabled(runner.isRunning)
+                    }
+                }
+                ForEach(runner.seatStates) { seat in
+                    if let grade = runner.gradeResults[seat.id] {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                Text(seat.seatID).font(.subheadline.monospaced().weight(.semibold))
+                                Text(grade.passed ? "PASS" : "FAIL")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(grade.passed ? .green : .red)
+                                if let score = grade.score {
+                                    Text(String(format: "score %.3f", score)).font(.caption.monospaced())
+                                }
+                                Text("exit \(grade.exitCode)").font(.caption.monospaced()).foregroundStyle(.secondary)
+                                Spacer()
+                                if !grade.diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Button("Apply diff") {
+                                        Task {
+                                            do { try await runner.applyWinningDiff(seatID: seat.seatID) }
+                                            catch { errorMessage = error.localizedDescription }
+                                        }
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(runner.isRunning)
+                                }
+                            }
+                            if !grade.diff.isEmpty {
+                                Text(grade.diff)
+                                    .font(.caption.monospaced())
+                                    .textSelection(.enabled)
+                                    .padding(8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+                            } else {
+                                Text("No file changes.").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func exportATIF() {
+        do {
+            let data = try runner.exportATIFv2()
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "\(runner.activeSwarmID ?? "swarm").atif.jsonl"
+            panel.allowedContentTypes = [.plainText]
+            panel.canCreateDirectories = true
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            try SwarmATIFExport.write(data, to: url)
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     private func statusColor(_ status: SwarmSeatStatus) -> Color {
         switch status {
         case .queued: return .secondary
@@ -372,6 +462,32 @@ private struct SwarmEditorSheet: View {
 
             Stepper("Max concurrency: \(swarm.maxConcurrency)", value: $swarm.maxConcurrency, in: 1 ... SwarmDefinition.maxSeats)
 
+            if swarm.topology == .legion || swarm.seats.contains(where: { $0.runtime == .cliHarness }) {
+                HStack {
+                    TextField("Git workspace path", text: Binding(
+                        get: { swarm.workspacePath ?? "" },
+                        set: { swarm.workspacePath = $0.isEmpty ? nil : $0 }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    Button("Choose…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = true
+                        panel.canChooseFiles = false
+                        panel.allowsMultipleSelection = false
+                        if panel.runModal() == .OK, let url = panel.url {
+                            swarm.workspacePath = url.path
+                        }
+                    }
+                }
+            }
+            if swarm.topology == .legion {
+                TextField("Check / grade command (optional, e.g. swift test)", text: Binding(
+                    get: { swarm.gradeCommand ?? "" },
+                    set: { swarm.gradeCommand = $0.isEmpty ? nil : $0 }
+                ))
+                .textFieldStyle(.roundedBorder)
+            }
+
             HStack {
                 Text("Seats (\(swarm.seats.count)/\(SwarmDefinition.maxSeats))").font(.headline)
                 Spacer()
@@ -391,17 +507,44 @@ private struct SwarmEditorSheet: View {
                 ForEach($swarm.seats) { $seat in
                     HStack(spacing: 8) {
                         TextField("seat-id", text: $seat.seatID)
-                            .frame(width: 110)
+                            .frame(width: 96)
                             .textFieldStyle(.roundedBorder)
-                        Picker("Agent", selection: $seat.agentID) {
-                            if !agents.contains(where: { $0.id == seat.agentID }) {
-                                Text("Missing agent (choose one)").tag(seat.agentID)
+                        Picker("Runtime", selection: Binding(
+                            get: { seat.runtime },
+                            set: { next in
+                                seat.runtime = next
+                                if next == .cliHarness && seat.cliHarness == nil {
+                                    seat.cliHarness = TerminalHarness.claudeCode.rawValue
+                                }
                             }
-                            ForEach(agents) { agent in
-                                Text(agent.name).tag(agent.id)
+                        )) {
+                            ForEach(SwarmSeatRuntime.allCases) { rt in
+                                Text(rt.title).tag(rt)
                             }
                         }
                         .labelsHidden()
+                        .frame(width: 112)
+                        if seat.runtime == .namedAgent {
+                            Picker("Agent", selection: $seat.agentID) {
+                                if !agents.contains(where: { $0.id == seat.agentID }) {
+                                    Text("Missing agent").tag(seat.agentID)
+                                }
+                                ForEach(agents) { agent in
+                                    Text(agent.name).tag(agent.id)
+                                }
+                            }
+                            .labelsHidden()
+                        } else {
+                            Picker("Harness", selection: Binding(
+                                get: { seat.cliHarness ?? TerminalHarness.claudeCode.rawValue },
+                                set: { seat.cliHarness = $0 }
+                            )) {
+                                ForEach(SwarmCLIHarnessSeatRunner.supportedHarnesses) { h in
+                                    Text(h.title).tag(h.rawValue)
+                                }
+                            }
+                            .labelsHidden()
+                        }
                         if swarm.topology == .team {
                             Toggle("Lead", isOn: $seat.isLead)
                         }
@@ -426,8 +569,8 @@ private struct SwarmEditorSheet: View {
                 Button("Cancel") { dismiss() }
                 Button("Save") {
                     let validAgentIDs = Set(agents.map(\.id))
-                    guard swarm.seats.allSatisfy({ validAgentIDs.contains($0.agentID) }) else {
-                        validationError = "Every seat must select an existing Named Agent."
+                    guard swarm.seats.allSatisfy({ $0.runtime == .cliHarness || validAgentIDs.contains($0.agentID) }) else {
+                        validationError = "Every Named Agent seat must select an existing Named Agent."
                         return
                     }
                     do {
@@ -441,6 +584,6 @@ private struct SwarmEditorSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 560, height: 460)
+        .frame(width: 640, height: 520)
     }
 }

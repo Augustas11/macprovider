@@ -10,6 +10,7 @@ struct SwarmRequestContext: Equatable, Sendable {
 enum SwarmTopology: String, Codable, CaseIterable, Identifiable, Sendable {
     case panel
     case team
+    case legion
 
     var id: String { rawValue }
 
@@ -17,6 +18,7 @@ enum SwarmTopology: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .panel: return "Panel"
         case .team: return "Team"
+        case .legion: return "Legion"
         }
     }
 
@@ -24,6 +26,21 @@ enum SwarmTopology: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .panel: return "Independent seats run in parallel against the same goal."
         case .team: return "Lead plans on a shared board, workers execute in parallel, then lead synthesizes."
+        case .legion: return "Best-of-N coding seats run in isolated git worktrees and are ranked by a local check command."
+        }
+    }
+}
+
+enum SwarmSeatRuntime: String, Codable, CaseIterable, Identifiable, Sendable {
+    case namedAgent
+    case cliHarness
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .namedAgent: return "Named Agent"
+        case .cliHarness: return "CLI Harness"
         }
     }
 }
@@ -60,11 +77,62 @@ struct SwarmSeatDefinition: Codable, Identifiable, Equatable, Sendable {
     var id = UUID()
     var seatID: String
     var agentID: UUID
+    var runtime: SwarmSeatRuntime = .namedAgent
+    /// Raw value of `TerminalHarness` when `runtime == .cliHarness` (claudeCode, codex, openCode, crush).
+    var cliHarness: String? = nil
+    var cliModel: String? = nil
     var isLead: Bool = false
     /// Primary seats (`underTest = true`) govern completion; supporting seats
     /// (`underTest = false`) are cancelled cleanly once all primary seats finish.
     var underTest: Bool = true
     var preapprovedTools: Set<String> = []
+
+    enum CodingKeys: String, CodingKey {
+        case id, seatID, agentID, runtime, cliHarness, cliModel, isLead, underTest, preapprovedTools
+    }
+
+    init(
+        id: UUID = UUID(),
+        seatID: String,
+        agentID: UUID = UUID(),
+        runtime: SwarmSeatRuntime = .namedAgent,
+        cliHarness: String? = nil,
+        cliModel: String? = nil,
+        isLead: Bool = false,
+        underTest: Bool = true,
+        preapprovedTools: Set<String> = []
+    ) {
+        self.id = id
+        self.seatID = seatID
+        self.agentID = agentID
+        self.runtime = runtime
+        self.cliHarness = cliHarness
+        self.cliModel = cliModel
+        self.isLead = isLead
+        self.underTest = underTest
+        self.preapprovedTools = preapprovedTools
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        seatID = try c.decode(String.self, forKey: .seatID)
+        agentID = try c.decodeIfPresent(UUID.self, forKey: .agentID) ?? UUID()
+        runtime = try c.decodeIfPresent(SwarmSeatRuntime.self, forKey: .runtime) ?? .namedAgent
+        cliHarness = try c.decodeIfPresent(String.self, forKey: .cliHarness)
+        cliModel = try c.decodeIfPresent(String.self, forKey: .cliModel)
+        isLead = try c.decodeIfPresent(Bool.self, forKey: .isLead) ?? false
+        underTest = try c.decodeIfPresent(Bool.self, forKey: .underTest) ?? true
+        preapprovedTools = try c.decodeIfPresent(Set<String>.self, forKey: .preapprovedTools) ?? []
+    }
+
+    var resolvedHarness: TerminalHarness? {
+        guard runtime == .cliHarness, let raw = cliHarness,
+              let harness = TerminalHarness(rawValue: raw),
+              SwarmCLIHarnessSeatRunner.supportedHarnesses.contains(harness)
+        else { return nil }
+        return harness
+    }
 }
 
 struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
@@ -73,6 +141,10 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
     var topology: SwarmTopology = .panel
     var seats: [SwarmSeatDefinition] = []
     var maxConcurrency: Int = 4
+    /// Git repository root used for isolated per-seat worktrees in Legion / CLI coding swarms.
+    var workspacePath: String? = nil
+    /// Optional local check command run inside each candidate worktree in Legion mode.
+    var gradeCommand: String? = nil
 
     static let maxSeats = 8
 
@@ -83,6 +155,25 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
               (1 ... Self.maxSeats).contains(maxConcurrency)
         else { throw SwarmStoreFailure.invalid }
 
+        if let workspacePath {
+            guard workspacePath.utf8.count <= 4096, !workspacePath.contains("\0") else {
+                throw SwarmStoreFailure.invalid
+            }
+        }
+        if let gradeCommand {
+            guard gradeCommand.utf8.count <= SwarmLegionGrader.maxGradeCommandBytes,
+                  !gradeCommand.contains("\0") else {
+                throw SwarmStoreFailure.invalid
+            }
+        }
+
+        let requiresWorkspace = topology == .legion || seats.contains(where: { $0.runtime == .cliHarness })
+        if requiresWorkspace {
+            guard let ws = workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines), !ws.isEmpty else {
+                throw SwarmStoreFailure.invalid
+            }
+        }
+
         var seenSeatIDs = Set<String>()
         var seenUUIDs = Set<UUID>()
         for seat in seats {
@@ -91,6 +182,14 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
                   seenUUIDs.insert(seat.id).inserted,
                   seat.preapprovedTools.count <= 64
             else { throw SwarmStoreFailure.invalid }
+            if seat.runtime == .cliHarness {
+                guard seat.resolvedHarness != nil else { throw SwarmStoreFailure.invalid }
+                if let model = seat.cliModel, !model.isEmpty {
+                    guard model.utf8.count <= 512, ProcessEnvironmentSanitizer.isSafeValue(model) else {
+                        throw SwarmStoreFailure.invalid
+                    }
+                }
+            }
         }
         guard seats.contains(where: \.underTest) else { throw SwarmStoreFailure.invalid }
         if topology == .team {
@@ -301,6 +400,7 @@ final class SwarmStore: ObservableObject {
     let directory: URL
     private var file: URL { directory.appendingPathComponent("swarms.json") }
     private var runsDirectory: URL { directory.appendingPathComponent("runs", isDirectory: true) }
+    var worktreesDirectory: URL { directory.appendingPathComponent("worktrees", isDirectory: true) }
     private static let byteLimit = 1_048_576
     private static let maxRunLogBytes: off_t = 1_048_576
     private static let maxRunLogs = 20
