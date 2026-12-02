@@ -267,7 +267,8 @@ enum AutotuneModelUpgrade {
         _ policy: ContinuousBatchingPolicyLoadResult,
         catalog: CandidateCatalog
     ) -> Set<String> {
-        Set(catalog.rows.compactMap { key, row -> String? in
+        guard policy.status == .liveVerified else { return [] }
+        return Set(catalog.rows.compactMap { key, row -> String? in
             let revoked = policy.selection.revocations.contains {
                 $0.modelKey == key && (row.modelSHA256 == nil || $0.modelSHA256 == row.modelSHA256)
             }
@@ -372,7 +373,7 @@ enum AutotuneModelUpgrade {
         }
         var unverified = Set<String>()
         if policy.status != .liveVerified {
-            FileHandle.standardError.write(Data("model_upgrade: CB policy is \(policy.status.rawValue); no switch to a row whose CB is not default-on\n".utf8))
+            FileHandle.standardError.write(Data("model_upgrade: CB policy is \(policy.status.rawValue); CB revocations unavailable, default-on CB assumed\n".utf8))
             unverified.insert("continuous_batching")
         }
         if sidecar == nil {
