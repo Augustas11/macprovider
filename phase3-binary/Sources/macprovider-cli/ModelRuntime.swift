@@ -6029,6 +6029,8 @@ maxTokens: 1,
         scheduler: ContinuousBatchScheduler,
         capability: NativeMTPCapability,
         servedSnapshotID: String,
+        proposalDepth: Int? = nil,
+        runNonce: String = UUID().uuidString.lowercased(),
         attempt: Int = 0
     ) async throws -> NativeMTPSelfTestReceipt {
         guard let challenge = input.selectedChallenge,
@@ -6038,21 +6040,31 @@ maxTokens: 1,
         guard challenge.maxCompletionTokens <= 64 else {
             throw NativeMTPSelfTestError.failed("max_completion_tokens_exceeds_probe_bound")
         }
+        let effectiveDepth = min(proposalDepth ?? challenge.fixedProposalDepth, challenge.fixedProposalDepth)
+        guard effectiveDepth > 0 else {
+            throw NativeMTPSelfTestError.failed("selftest_no_proposal_depth")
+        }
         let fence = NativeMTPTupleFence(
             admissionTupleSHA256: input.tupleSHA256,
             servedSnapshotID: servedSnapshotID,
             targetGeneration: servedSnapshot.generation
         )
+        let requestID = NativeMTPOnDeviceSelfCheck.nativeChallengeRequestID(
+            challengeID: challenge.challengeID,
+            runNonce: runNonce,
+            depth: effectiveDepth,
+            attempt: attempt
+        )
         let schedulerResult = try await scheduler.submitNativeMTPIntegrityProbe(ContinuousBatchSchedulerRequest(
-            id: "native-mtp-selftest-\(challenge.challengeID)-\(attempt)",
+            id: requestID,
             conversationKey: "",
             promptTokens: challenge.promptTokenIDs,
             maxOutputTokens: challenge.maxCompletionTokens,
-            samplerSeed: ContinuousBatchRowSampler.requestSeed(requestID: "native-mtp-selftest-\(challenge.challengeID)-\(attempt)"),
+            samplerSeed: ContinuousBatchRowSampler.requestSeed(requestID: requestID),
             temperature: 0,
             topP: 1,
             decodePath: .nativeMTP,
-            nativeMTPMaximumProposalDepth: challenge.fixedProposalDepth,
+            nativeMTPMaximumProposalDepth: effectiveDepth,
             nativeMTPCompleteWindowBytesByDepth: capability.completeWindowBytesByDepth,
             nativeMTPFamilyAdapter: capability.family,
             nativeMTPTupleFence: fence,
@@ -6064,7 +6076,7 @@ maxTokens: 1,
         }
         let counters = schedulerResult.nativeMTPCounters ?? NativeMTPSelfTestCounters(
             acceptedTokens: 0,
-            rejectedTokens: UInt64(clamping: challenge.fixedProposalDepth),
+            rejectedTokens: UInt64(clamping: effectiveDepth),
             bonusTokens: 0,
             committedTokens: UInt64(clamping: schedulerResult.generatedTokens.count)
         )
@@ -6083,7 +6095,7 @@ maxTokens: 1,
             challengeID: challenge.challengeID,
             challengeBankSHA256: input.challengeBank.challengeBankSHA256,
             servedSnapshotGeneration: servedSnapshot.generation,
-            proposalDepth: challenge.fixedProposalDepth,
+            proposalDepth: effectiveDepth,
             maxCompletionTokens: challenge.maxCompletionTokens,
             promptTokenIDs: challenge.promptTokenIDs,
             generatedTokenIDs: schedulerResult.generatedTokens,
@@ -6195,12 +6207,13 @@ maxTokens: 1,
 
     /// The native side of a workload probe point: the request shape of
     /// `native_mtp_selftest_v1` (an integrity probe on the quiescent
-    /// scheduler, so it trains no buyer depth policy) at the depth a served
-    /// row starts at, best of `NativeMTPOnDeviceSelfCheck.repetitions`.
+    /// scheduler, so it trains no buyer depth policy) at `proposalDepth`
+    /// (clamped to the signed bound), best of `NativeMTPOnDeviceSelfCheck.repetitions`.
     private func measureNativeMTPSelfCheckWorkloadNative(
         label: String,
         promptTokens: [Int],
         maxOutputTokens: Int,
+        proposalDepth: Int,
         load: NativeMTPRuntimeLoadResult,
         scheduler: ContinuousBatchScheduler
     ) async throws -> (tokens: [Int], seconds: Double) {
@@ -6212,7 +6225,8 @@ maxTokens: 1,
             servedSnapshotID: load.servedSnapshotID,
             targetGeneration: servedSnapshot.generation
         )
-        let depth = min(2, load.admissionCapability.maxProposalDepth)
+        let boundedDepth = min(proposalDepth, load.admissionCapability.maxProposalDepth)
+        let depth = load.capability.adaptationConfig != nil ? min(2, boundedDepth) : boundedDepth
         guard depth > 0 else {
             throw NativeMTPSelfTestError.failed("selftest_no_proposal_depth")
         }
@@ -6220,7 +6234,12 @@ maxTokens: 1,
         var seconds = Double.infinity
         let runNonce = UUID().uuidString.lowercased()
         for attempt in 0..<NativeMTPOnDeviceSelfCheck.repetitions {
-            let id = "native-mtp-selfcheck-native-\(label)-\(runNonce)-\(attempt)"
+            let id = NativeMTPOnDeviceSelfCheck.nativeWorkloadRequestID(
+                label: label,
+                runNonce: runNonce,
+                depth: depth,
+                attempt: attempt
+            )
             let start = Date()
             let result = try await scheduler.submitNativeMTPIntegrityProbe(ContinuousBatchSchedulerRequest(
                 id: id,
@@ -6272,11 +6291,19 @@ maxTokens: 1,
     }
 
     /// The workload probe points of the self-check, after the challenge.
-    /// Stops at the first failing point.
+    /// Stops at the first failing point. Reuses `promptCache`, `ordinaryCache`,
+    /// and `nativeCache` (keyed by point + effective workload depth) across
+    /// depth step-down attempts in the same run.
     private func measureNativeMTPSelfCheckWorkload(
         _ load: NativeMTPRuntimeLoadResult,
-        scheduler: ContinuousBatchScheduler
+        scheduler: ContinuousBatchScheduler,
+        proposalDepth: Int,
+        promptCache: inout [String: [Int]],
+        ordinaryCache: inout [String: (referenceTokens: [Int], seconds: Double)],
+        nativeCache: inout [String: (tokens: [Int], seconds: Double)]
     ) async throws -> [NativeMTPOnDeviceSelfCheck.PointMeasurement] {
+        let boundedDepth = min(proposalDepth, load.admissionCapability.maxProposalDepth)
+        let effectiveWorkloadDepth = load.capability.adaptationConfig != nil ? min(2, boundedDepth) : boundedDepth
         var measured: [NativeMTPOnDeviceSelfCheck.PointMeasurement] = []
         for configured in NativeMTPOnDeviceSelfCheck.workloadPoints {
             // A point the tuple's signed bounds cannot hold is a shape no
@@ -6285,29 +6312,57 @@ maxTokens: 1,
                 configured,
                 maxPromptTokens: load.admissionCapability.maxPromptTokens,
                 maxCompletionTokens: load.admissionCapability.maxCompletionTokens
-            ), let prompt = try await Self.nativeMTPSelfCheckWorkloadPrompt(
-                container: load.targetContainer,
-                contextTokens: point.contextTokens,
-                maxPromptTokens: load.admissionCapability.maxPromptTokens
             ) else {
                 FileHandle.standardError.write(Data(
                     "event=native_mtp_self_check_point point=\(configured.name) result=skipped_outside_signed_bounds\n".utf8
                 ))
                 continue
             }
-            let native = try await measureNativeMTPSelfCheckWorkloadNative(
-                label: point.name,
-                promptTokens: prompt,
-                maxOutputTokens: point.outputTokens,
-                load: load,
-                scheduler: scheduler
-            )
-            let ordinary = try await measureNativeMTPSelfCheckOrdinary(
-                label: point.name,
-                promptTokens: prompt,
-                maxOutputTokens: point.outputTokens,
-                scheduler: scheduler
-            )
+            let prompt: [Int]
+            if let cached = promptCache[point.name] {
+                prompt = cached
+            } else if let tokenized = try await Self.nativeMTPSelfCheckWorkloadPrompt(
+                container: load.targetContainer,
+                contextTokens: point.contextTokens,
+                maxPromptTokens: load.admissionCapability.maxPromptTokens
+            ) {
+                promptCache[point.name] = tokenized
+                prompt = tokenized
+            } else {
+                FileHandle.standardError.write(Data(
+                    "event=native_mtp_self_check_point point=\(configured.name) result=skipped_outside_signed_bounds\n".utf8
+                ))
+                continue
+            }
+            let nativeCacheKey = "\(point.name)-d\(effectiveWorkloadDepth)"
+            let native: (tokens: [Int], seconds: Double)
+            if let cached = nativeCache[nativeCacheKey] {
+                native = cached
+            } else {
+                let measuredNative = try await measureNativeMTPSelfCheckWorkloadNative(
+                    label: point.name,
+                    promptTokens: prompt,
+                    maxOutputTokens: point.outputTokens,
+                    proposalDepth: proposalDepth,
+                    load: load,
+                    scheduler: scheduler
+                )
+                nativeCache[nativeCacheKey] = measuredNative
+                native = measuredNative
+            }
+            let ordinary: (referenceTokens: [Int], seconds: Double)
+            if let cached = ordinaryCache[point.name] {
+                ordinary = cached
+            } else {
+                let measuredOrdinary = try await measureNativeMTPSelfCheckOrdinary(
+                    label: point.name,
+                    promptTokens: prompt,
+                    maxOutputTokens: point.outputTokens,
+                    scheduler: scheduler
+                )
+                ordinaryCache[point.name] = measuredOrdinary
+                ordinary = measuredOrdinary
+            }
             let measurement = NativeMTPOnDeviceSelfCheck.PointMeasurement(
                 name: point.name,
                 mtpTokens: native.tokens,
@@ -6460,8 +6515,11 @@ maxTokens: 1,
         }
         guard let scheduler = continuousBatchScheduler,
               let capability = currentNativeMTPCapability,
+              capability.admitted,
+              !capability.revoked,
+              capability.maximumProposalDepth > 0,
               request.proposalDepth > 0,
-              request.proposalDepth <= capability.maximumProposalDepth,
+              request.proposalDepth <= (currentNativeMTPAdmissionCapability?.maxProposalDepth ?? capability.maximumProposalDepth),
               request.maxCompletionTokens > 0,
               request.maxCompletionTokens <= min(64, capability.maximumCompletionTokens)
         else {
@@ -8347,6 +8405,7 @@ maxTokens: 1,
     ) async {
         let selfTestReceipt: NativeMTPSelfTestReceipt?
         var promptCeiling: Int?
+        var admittedProposalDepth: Int?
         var rejection: String?
         pendingNativeMTPRemeasure = nil
         let remeasureEpoch = nativeMTPRemeasureEpoch
@@ -8370,6 +8429,7 @@ maxTokens: 1,
                 let qualified = try await qualifySerialNativeMTP(nativeMTPLoad)
                 selfTestReceipt = qualified.receipt
                 promptCeiling = qualified.promptCeiling
+                admittedProposalDepth = qualified.admittedDepth
                 rejection = qualified.rejection
             } catch {
                 FileHandle.standardError.write(Data(
@@ -8388,67 +8448,111 @@ maxTokens: 1,
                 // point; the parity grid's short and 4k prompts are the others.
                 // Every point needs identical tokens and a native speedup over
                 // the route an ordinary request takes with native MTP off.
+                // #2586: if the signed proposal depth misses on speed alone,
+                // step down through lighter depths (min(depth, 3) -> 2 -> 1)
+                // and admit the fastest passing depth.
                 guard let challenge = nativeMTPLoad.selfTestInput.selectedChallenge else {
                     throw NativeMTPSelfTestError.failed("missing_challenge_record")
                 }
-                var receipt: NativeMTPSelfTestReceipt?
-                var mtpSeconds = Double.infinity
-                for attempt in 0..<NativeMTPOnDeviceSelfCheck.repetitions {
-                    // Distinct request ids: a repeated id would replay the
-                    // scheduler's retained result instead of running.
-                    let start = Date()
-                    receipt = try await self.executeNativeMTPSelfTest(
-                        nativeMTPLoad.selfTestInput,
-                        scheduler: scheduler,
-                        capability: nativeMTPLoad.capability,
-                        servedSnapshotID: nativeMTPLoad.servedSnapshotID,
-                        attempt: attempt
-                    )
-                    mtpSeconds = min(mtpSeconds, Date().timeIntervalSince(start))
+                let initialDepth = nativeMTPLoad.admissionCapability.maxProposalDepth
+                guard initialDepth > 0 else {
+                    throw NativeMTPSelfTestError.failed("selftest_no_proposal_depth")
                 }
-                let ordinary = try await self.measureNativeMTPSelfCheckOrdinary(
+                let challengeOrdinary = try await self.measureNativeMTPSelfCheckOrdinary(
                     label: challenge.challengeID,
                     promptTokens: challenge.promptTokenIDs,
                     maxOutputTokens: challenge.maxCompletionTokens,
                     scheduler: scheduler
                 )
-                let challengePoint = NativeMTPOnDeviceSelfCheck.PointMeasurement(
-                    name: "challenge",
-                    mtpTokens: receipt?.generatedTokenIDs ?? [],
-                    mtpSeconds: mtpSeconds,
-                    referenceTokens: ordinary.referenceTokens,
-                    ordinarySeconds: ordinary.seconds,
-                    promptTokens: challenge.promptTokenIDs.count
-                )
-                Self.logNativeMTPSelfCheckPoint(challengePoint, promptTokens: challenge.promptTokenIDs.count)
-                var points = [challengePoint]
-                if NativeMTPOnDeviceSelfCheck.admit(points).passed {
-                    points += try await self.measureNativeMTPSelfCheckWorkload(nativeMTPLoad, scheduler: scheduler)
-                }
-                var verdict = NativeMTPOnDeviceSelfCheck.admit(points)
-                FileHandle.standardError.write(Data(
-                    "event=native_mtp_self_check result=\(verdict.reason) speedup=\(String(format: "%.2f", verdict.speedup)) tokens=\(ordinary.referenceTokens.count) point=\(verdict.point ?? "none") points=\(points.count)\n".utf8
-                ))
-                // #2496: a long point that only missed the speed bar no longer
-                // turns native MTP off for every prompt; it serves up to the
-                // measured ceiling and longer prompts take ordinary decode.
-                if !verdict.passed, let ceiling = NativeMTPOnDeviceSelfCheck.promptCeiling(points) {
-                    promptCeiling = ceiling
-                    verdict = NativeMTPOnDeviceSelfCheck.Verdict(
-                        passed: true, reason: "passed_prompt_ceiling", speedup: verdict.speedup, point: verdict.point
+                var promptCache: [String: [Int]] = [:]
+                var ordinaryCache: [String: (referenceTokens: [Int], seconds: Double)] = [:]
+                var nativeCache: [String: (tokens: [Int], seconds: Double)] = [:]
+                var signedChallengeReceipt: NativeMTPSelfTestReceipt?
+                let adaptiveStartDepth = nativeMTPLoad.capability.adaptationConfig != nil ? 2 : nil
+                let outcome = try await NativeMTPOnDeviceSelfCheck.evaluateDepthStepDown(
+                    startingAt: initialDepth,
+                    adaptiveStartDepth: adaptiveStartDepth
+                ) { candidateDepth in
+                    let challengeRunNonce = UUID().uuidString.lowercased()
+                    let challengeDepth = min(candidateDepth, challenge.fixedProposalDepth)
+                    var receipt: NativeMTPSelfTestReceipt?
+                    var mtpSeconds = Double.infinity
+                    for attempt in 0..<NativeMTPOnDeviceSelfCheck.repetitions {
+                        // Distinct request ids with a per-run nonce so retries
+                        // never replay cached results or expire the idempotency window.
+                        let start = Date()
+                        receipt = try await self.executeNativeMTPSelfTest(
+                            nativeMTPLoad.selfTestInput,
+                            scheduler: scheduler,
+                            capability: nativeMTPLoad.capability,
+                            servedSnapshotID: nativeMTPLoad.servedSnapshotID,
+                            proposalDepth: challengeDepth,
+                            runNonce: challengeRunNonce,
+                            attempt: attempt
+                        )
+                        mtpSeconds = min(mtpSeconds, Date().timeIntervalSince(start))
+                    }
+                    if challengeDepth == challenge.fixedProposalDepth, signedChallengeReceipt == nil {
+                        signedChallengeReceipt = receipt
+                    }
+                    let challengePoint = NativeMTPOnDeviceSelfCheck.PointMeasurement(
+                        name: "challenge",
+                        mtpTokens: receipt?.generatedTokenIDs ?? [],
+                        mtpSeconds: mtpSeconds,
+                        referenceTokens: challengeOrdinary.referenceTokens,
+                        ordinarySeconds: challengeOrdinary.seconds,
+                        promptTokens: challenge.promptTokenIDs.count
                     )
+                    Self.logNativeMTPSelfCheckPoint(challengePoint, promptTokens: challenge.promptTokenIDs.count)
+                    var points = [challengePoint]
+                    if NativeMTPOnDeviceSelfCheck.admit(points).passed {
+                        points += try await self.measureNativeMTPSelfCheckWorkload(
+                            nativeMTPLoad,
+                            scheduler: scheduler,
+                            proposalDepth: candidateDepth,
+                            promptCache: &promptCache,
+                            ordinaryCache: &ordinaryCache,
+                            nativeCache: &nativeCache
+                        )
+                    }
+                    var verdict = NativeMTPOnDeviceSelfCheck.admit(points)
                     FileHandle.standardError.write(Data(
-                        "event=native_mtp_self_check result=passed_prompt_ceiling max_prompt_tokens=\(ceiling) failing_point=\(verdict.point ?? "none")\n".utf8
+                        "event=native_mtp_self_check result=\(verdict.reason) speedup=\(String(format: "%.2f", verdict.speedup)) tokens=\(challengeOrdinary.referenceTokens.count) point=\(verdict.point ?? "none") points=\(points.count) proposal_depth=\(candidateDepth)\n".utf8
                     ))
+                    // #2496: a long point that only missed the speed bar no longer
+                    // turns native MTP off for every prompt; it serves up to the
+                    // measured ceiling and longer prompts take ordinary decode.
+                    var ceiling: Int?
+                    if !verdict.passed, let measuredCeiling = NativeMTPOnDeviceSelfCheck.promptCeiling(points) {
+                        ceiling = measuredCeiling
+                        let prefixSpeedup = NativeMTPOnDeviceSelfCheck.admit(Array(points.dropLast())).speedup
+                        verdict = NativeMTPOnDeviceSelfCheck.Verdict(
+                            passed: true, reason: "passed_prompt_ceiling", speedup: prefixSpeedup, point: verdict.point
+                        )
+                        FileHandle.standardError.write(Data(
+                            "event=native_mtp_self_check result=passed_prompt_ceiling max_prompt_tokens=\(measuredCeiling) failing_point=\(verdict.point ?? "none") proposal_depth=\(candidateDepth)\n".utf8
+                        ))
+                    }
+                    let candidate = NativeMTPOnDeviceSelfCheck.DepthCandidate(
+                        depth: candidateDepth,
+                        points: points,
+                        verdict: verdict,
+                        promptCeiling: ceiling
+                    )
+                    return (candidate, signedChallengeReceipt ?? receipt)
                 }
-                if let receipt, Self.nativeMTPSelfCheckServes(verdict: verdict, receipt: receipt) {
+                if let outcome, let receipt = outcome.context,
+                   Self.nativeMTPSelfCheckServes(verdict: outcome.selected.verdict, receipt: receipt) {
+                    promptCeiling = outcome.selected.promptCeiling
+                    admittedProposalDepth = outcome.selected.depth
                     if let line = Self.nativeMTPSelfCheckRecordLogLine(receipt) {
                         FileHandle.standardError.write(Data(line.utf8))
                     }
                     selfTestReceipt = receipt
                 } else {
-                    rejection = "selftest_\(verdict.reason)"
-                    selfTestReceipt = Self.rejectNativeMTPSelfTest(reasonCode: "selftest_\(verdict.reason)")
+                    let reason = outcome?.selected.verdict.reason ?? "no_probe_points"
+                    rejection = "selftest_\(reason)"
+                    selfTestReceipt = Self.rejectNativeMTPSelfTest(reasonCode: "selftest_\(reason)")
                 }
             } catch {
                 FileHandle.standardError.write(Data(
@@ -8467,8 +8571,13 @@ maxTokens: 1,
         }
         if let receipt = selfTestReceipt {
             currentNativeMTPSerialSelfCheckPassed = serialAdmitted
-            let servedCapability = promptCeiling.map { nativeMTPLoad.capability.cappingPromptTokens(at: $0) }
-                ?? nativeMTPLoad.capability
+            var servedCapability = nativeMTPLoad.capability
+            if let admittedProposalDepth {
+                servedCapability = servedCapability.cappingProposalDepth(at: admittedProposalDepth)
+            }
+            if let promptCeiling {
+                servedCapability = servedCapability.cappingPromptTokens(at: promptCeiling)
+            }
             self.currentNativeMTPCapability = servedCapability
             self.currentNativeMTPAdmissionCapability = nativeMTPLoad.admissionCapability
             self.currentNativeMTPDrafterContainer = nativeMTPLoad.drafterContainer
@@ -20933,7 +21042,7 @@ extension ModelRuntime {
     /// ceiling as on the paged path. Returns the receipt when native serves.
     func qualifySerialNativeMTP(
         _ load: NativeMTPRuntimeLoadResult
-    ) async throws -> (receipt: NativeMTPSelfTestReceipt?, promptCeiling: Int?, rejection: String?) {
+    ) async throws -> (receipt: NativeMTPSelfTestReceipt?, promptCeiling: Int?, admittedDepth: Int?, rejection: String?) {
         guard let challenge = load.selfTestInput.selectedChallenge,
               let servedSnapshot = load.selfTestInput.servedSnapshot else {
             throw NativeMTPSelfTestError.failed("missing_challenge_record")
@@ -20977,103 +21086,144 @@ extension ModelRuntime {
                 tokens: reference.tokens, seconds: speed.seconds,
                 acceptedTokens: 0, proposedTokens: 0, rounds: 0)
         }
-        let native = try await run(
-            challenge.promptTokenIDs, challenge.maxCompletionTokens,
-            drafter: load.drafterContainer, depth: challenge.fixedProposalDepth)
-        let ordinary = try await ordinaryRun(
+        let challengeOrdinary = try await ordinaryRun(
             challenge.promptTokenIDs, challenge.maxCompletionTokens, depth: challenge.fixedProposalDepth)
-        let challengePoint = NativeMTPOnDeviceSelfCheck.PointMeasurement(
-            name: "challenge",
-            mtpTokens: native.tokens,
-            mtpSeconds: native.seconds,
-            referenceTokens: ordinary.tokens,
-            ordinarySeconds: ordinary.seconds,
-            promptTokens: challenge.promptTokenIDs.count
-        )
-        Self.logNativeMTPSelfCheckPoint(challengePoint, promptTokens: challenge.promptTokenIDs.count)
-        var points = [challengePoint]
-        if NativeMTPOnDeviceSelfCheck.admit(points).passed {
-            for configured in NativeMTPOnDeviceSelfCheck.workloadPoints {
-                guard let point = NativeMTPOnDeviceSelfCheck.boundedPoint(
-                    configured,
-                    maxPromptTokens: load.admissionCapability.maxPromptTokens,
-                    maxCompletionTokens: load.admissionCapability.maxCompletionTokens
-                ), let prompt = try await Self.nativeMTPSelfCheckWorkloadPrompt(
-                    container: load.targetContainer,
-                    contextTokens: point.contextTokens,
-                    maxPromptTokens: load.admissionCapability.maxPromptTokens
-                ) else {
-                    FileHandle.standardError.write(Data(
-                        "event=native_mtp_self_check_point point=\(configured.name) result=skipped_outside_signed_bounds\n".utf8
-                    ))
-                    continue
-                }
-                let pointNative = try await run(prompt, point.outputTokens, drafter: load.drafterContainer, depth: servedDepth)
-                let pointOrdinary = try await ordinaryRun(prompt, point.outputTokens, depth: servedDepth)
-                let measurement = NativeMTPOnDeviceSelfCheck.PointMeasurement(
-                    name: point.name,
-                    mtpTokens: pointNative.tokens,
-                    mtpSeconds: pointNative.seconds,
-                    referenceTokens: pointOrdinary.tokens,
-                    ordinarySeconds: pointOrdinary.seconds,
-                    promptTokens: prompt.count
-                )
-                Self.logNativeMTPSelfCheckPoint(measurement, promptTokens: prompt.count)
-                points.append(measurement)
-                guard NativeMTPOnDeviceSelfCheck.admit([measurement]).passed else { break }
-            }
-        }
-        var verdict = NativeMTPOnDeviceSelfCheck.admit(points)
-        var promptCeiling: Int?
-        FileHandle.standardError.write(Data(
-            "event=native_mtp_self_check route=serial result=\(verdict.reason) speedup=\(String(format: "%.2f", verdict.speedup)) tokens=\(ordinary.tokens.count) point=\(verdict.point ?? "none") points=\(points.count)\n".utf8
-        ))
-        if !verdict.passed, let ceiling = NativeMTPOnDeviceSelfCheck.promptCeiling(points) {
-            promptCeiling = ceiling
-            verdict = NativeMTPOnDeviceSelfCheck.Verdict(
-                passed: true, reason: "passed_prompt_ceiling", speedup: verdict.speedup, point: verdict.point
+        var promptCache: [String: [Int]] = [:]
+        var ordinaryCache: [String: SerialNativeMTPSelfCheckRun] = [:]
+        var signedChallengeReceipt: NativeMTPSelfTestReceipt?
+        let outcome = try await NativeMTPOnDeviceSelfCheck.evaluateDepthStepDown(
+            startingAt: servedDepth
+        ) { candidateDepth in
+            let challengeDepth = min(candidateDepth, challenge.fixedProposalDepth)
+            let native = try await run(
+                challenge.promptTokenIDs, challenge.maxCompletionTokens,
+                drafter: load.drafterContainer, depth: challengeDepth)
+            let challengePoint = NativeMTPOnDeviceSelfCheck.PointMeasurement(
+                name: "challenge",
+                mtpTokens: native.tokens,
+                mtpSeconds: native.seconds,
+                referenceTokens: challengeOrdinary.tokens,
+                ordinarySeconds: challengeOrdinary.seconds,
+                promptTokens: challenge.promptTokenIDs.count
             )
+            Self.logNativeMTPSelfCheckPoint(challengePoint, promptTokens: challenge.promptTokenIDs.count)
+            var points = [challengePoint]
+            if NativeMTPOnDeviceSelfCheck.admit(points).passed {
+                for configured in NativeMTPOnDeviceSelfCheck.workloadPoints {
+                    guard let point = NativeMTPOnDeviceSelfCheck.boundedPoint(
+                        configured,
+                        maxPromptTokens: load.admissionCapability.maxPromptTokens,
+                        maxCompletionTokens: load.admissionCapability.maxCompletionTokens
+                    ) else {
+                        FileHandle.standardError.write(Data(
+                            "event=native_mtp_self_check_point point=\(configured.name) result=skipped_outside_signed_bounds\n".utf8
+                        ))
+                        continue
+                    }
+                    let prompt: [Int]
+                    if let cached = promptCache[point.name] {
+                        prompt = cached
+                    } else if let tokenized = try await Self.nativeMTPSelfCheckWorkloadPrompt(
+                        container: load.targetContainer,
+                        contextTokens: point.contextTokens,
+                        maxPromptTokens: load.admissionCapability.maxPromptTokens
+                    ) {
+                        promptCache[point.name] = tokenized
+                        prompt = tokenized
+                    } else {
+                        FileHandle.standardError.write(Data(
+                            "event=native_mtp_self_check_point point=\(configured.name) result=skipped_outside_signed_bounds\n".utf8
+                        ))
+                        continue
+                    }
+                    let pointNative = try await run(
+                        prompt, point.outputTokens, drafter: load.drafterContainer, depth: candidateDepth)
+                    let pointOrdinary: SerialNativeMTPSelfCheckRun
+                    if let cached = ordinaryCache[point.name] {
+                        pointOrdinary = cached
+                    } else {
+                        let measuredOrdinary = try await ordinaryRun(prompt, point.outputTokens, depth: candidateDepth)
+                        ordinaryCache[point.name] = measuredOrdinary
+                        pointOrdinary = measuredOrdinary
+                    }
+                    let measurement = NativeMTPOnDeviceSelfCheck.PointMeasurement(
+                        name: point.name,
+                        mtpTokens: pointNative.tokens,
+                        mtpSeconds: pointNative.seconds,
+                        referenceTokens: pointOrdinary.tokens,
+                        ordinarySeconds: pointOrdinary.seconds,
+                        promptTokens: prompt.count
+                    )
+                    Self.logNativeMTPSelfCheckPoint(measurement, promptTokens: prompt.count)
+                    points.append(measurement)
+                    guard NativeMTPOnDeviceSelfCheck.admit([measurement]).passed else { break }
+                }
+            }
+            var verdict = NativeMTPOnDeviceSelfCheck.admit(points)
+            var promptCeiling: Int?
             FileHandle.standardError.write(Data(
-                "event=native_mtp_self_check route=serial result=passed_prompt_ceiling max_prompt_tokens=\(ceiling) failing_point=\(verdict.point ?? "none")\n".utf8
+                "event=native_mtp_self_check route=serial result=\(verdict.reason) speedup=\(String(format: "%.2f", verdict.speedup)) tokens=\(challengeOrdinary.tokens.count) point=\(verdict.point ?? "none") points=\(points.count) proposal_depth=\(candidateDepth)\n".utf8
             ))
-        }
-        let terminal: ContinuousBatchSchedulerTerminalStatus = native.tokens.count >= challenge.maxCompletionTokens
-            ? .length : .stop
-        let rejected = max(0, native.proposedTokens - native.acceptedTokens)
-        let receipt = NativeMTPSelfTestReceipt(
-            version: NativeMTPSelfTestRunner.capability,
-            tupleSHA256: load.selfTestInput.tupleSHA256,
-            challengeID: challenge.challengeID,
-            challengeBankSHA256: load.selfTestInput.challengeBank.challengeBankSHA256,
-            servedSnapshotGeneration: servedSnapshot.generation,
-            proposalDepth: challenge.fixedProposalDepth,
-            maxCompletionTokens: challenge.maxCompletionTokens,
-            promptTokenIDs: challenge.promptTokenIDs,
-            generatedTokenIDs: native.tokens,
-            terminalReason: terminal,
-            acceptedTokens: native.acceptedTokens,
-            rejectedTokens: rejected,
-            bonusTokens: native.rounds,
-            committedTokens: native.tokens.count,
-            committedStateDigestSHA256: NativeMTPSelfTestDigest.committedStateDigest(
+            if !verdict.passed, let ceiling = NativeMTPOnDeviceSelfCheck.promptCeiling(points) {
+                promptCeiling = ceiling
+                let prefixSpeedup = NativeMTPOnDeviceSelfCheck.admit(Array(points.dropLast())).speedup
+                verdict = NativeMTPOnDeviceSelfCheck.Verdict(
+                    passed: true, reason: "passed_prompt_ceiling", speedup: prefixSpeedup, point: verdict.point
+                )
+                FileHandle.standardError.write(Data(
+                    "event=native_mtp_self_check route=serial result=passed_prompt_ceiling max_prompt_tokens=\(ceiling) failing_point=\(verdict.point ?? "none") proposal_depth=\(candidateDepth)\n".utf8
+                ))
+            }
+            let terminal: ContinuousBatchSchedulerTerminalStatus = native.tokens.count >= challenge.maxCompletionTokens
+                ? .length : .stop
+            let rejected = max(0, native.proposedTokens - native.acceptedTokens)
+            let receipt = NativeMTPSelfTestReceipt(
+                version: NativeMTPSelfTestRunner.capability,
+                tupleSHA256: load.selfTestInput.tupleSHA256,
+                challengeID: challenge.challengeID,
+                challengeBankSHA256: load.selfTestInput.challengeBank.challengeBankSHA256,
+                servedSnapshotGeneration: servedSnapshot.generation,
+                proposalDepth: challengeDepth,
+                maxCompletionTokens: challenge.maxCompletionTokens,
                 promptTokenIDs: challenge.promptTokenIDs,
                 generatedTokenIDs: native.tokens,
+                terminalReason: terminal,
                 acceptedTokens: native.acceptedTokens,
                 rejectedTokens: rejected,
                 bonusTokens: native.rounds,
                 committedTokens: native.tokens.count,
-                terminalReason: terminal
-            ),
-            actualDecodePath: .nativeMTP,
-            fallbackUsed: false
-        )
-        guard Self.nativeMTPSelfCheckServes(verdict: verdict, receipt: receipt) else {
-            return (Self.rejectNativeMTPSelfTest(reasonCode: "selftest_\(verdict.reason)"), nil, "selftest_\(verdict.reason)")
+                committedStateDigestSHA256: NativeMTPSelfTestDigest.committedStateDigest(
+                    promptTokenIDs: challenge.promptTokenIDs,
+                    generatedTokenIDs: native.tokens,
+                    acceptedTokens: native.acceptedTokens,
+                    rejectedTokens: rejected,
+                    bonusTokens: native.rounds,
+                    committedTokens: native.tokens.count,
+                    terminalReason: terminal
+                ),
+                actualDecodePath: .nativeMTP,
+                fallbackUsed: false
+            )
+            if challengeDepth == challenge.fixedProposalDepth, signedChallengeReceipt == nil {
+                signedChallengeReceipt = receipt
+            }
+            let candidate = NativeMTPOnDeviceSelfCheck.DepthCandidate(
+                depth: candidateDepth,
+                points: points,
+                verdict: verdict,
+                promptCeiling: promptCeiling
+            )
+            return (candidate, signedChallengeReceipt ?? receipt)
         }
-        if let line = Self.nativeMTPSelfCheckRecordLogLine(receipt) {
+        guard let outcome,
+              Self.nativeMTPSelfCheckServes(verdict: outcome.selected.verdict, receipt: outcome.context) else {
+            let reason = outcome?.selected.verdict.reason ?? "no_probe_points"
+            return (Self.rejectNativeMTPSelfTest(reasonCode: "selftest_\(reason)"), nil, nil, "selftest_\(reason)")
+        }
+        if let line = Self.nativeMTPSelfCheckRecordLogLine(outcome.context) {
             FileHandle.standardError.write(Data(line.utf8))
         }
-        return (receipt, promptCeiling, nil)
+        return (outcome.context, outcome.selected.promptCeiling, outcome.selected.depth, nil)
     }
 }
 
