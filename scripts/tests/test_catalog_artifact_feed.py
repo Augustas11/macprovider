@@ -691,6 +691,9 @@ class RateCardSourceTest(unittest.TestCase):
             # #2466: Sage S2.1 Flash, class-120b-moe, priced by an explicit row
             # at the zai-org/glm-5.3-flash rates.
             "hygaard/sage-s2.1-flash-oq4e-mtp",
+            # #2467: uncensored Inkling-2-Mini, class-30b-moe, priced by an
+            # explicit row at the thinkingmachines/inkling-2-mini rates.
+            "openuncensored/inkling-2-mini-uncensored",
         }
         for key in listed_priced:
             self.assertEqual(CANDIDATE_OBJ["rows"][key]["runtime_status"], "listed")
