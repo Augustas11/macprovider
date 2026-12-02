@@ -22,6 +22,9 @@ import (
 type Hello struct {
 	ToolSelectionCapabilities []pool.ToolSelectionCapability `json:"tool_selection_capabilities,omitempty"`
 	VisionRuntimeCapabilities []pool.VisionRuntimeCapability `json:"vision_runtime_capabilities,omitempty"`
+	ProbedCapabilities        []pool.ProbedCapability        `json:"probed_capabilities,omitempty"`
+	ProbedCapabilitiesPresent bool                           `json:"-"`
+	VerificationTier          string                         `json:"verification_tier,omitempty"`
 
 	Type                   string                             `json:"type"`
 	Version                int                                `json:"version"`
@@ -116,6 +119,9 @@ type HelloAck struct {
 type AuthRequest struct {
 	ToolSelectionCapabilities []pool.ToolSelectionCapability `json:"tool_selection_capabilities,omitempty"`
 	VisionRuntimeCapabilities []pool.VisionRuntimeCapability `json:"vision_runtime_capabilities,omitempty"`
+	ProbedCapabilities        []pool.ProbedCapability        `json:"probed_capabilities,omitempty"`
+	ProbedCapabilitiesPresent bool                           `json:"-"`
+	VerificationTier          string                         `json:"verification_tier,omitempty"`
 
 	Type                           string                             `json:"type"`
 	Version                        int                                `json:"version"`
@@ -367,6 +373,9 @@ type Heartbeat struct {
 	ConversationCache         *pool.ConversationCacheTelemetry `json:"conversation_cache,omitempty"`
 	ToolSelectionCapabilities []pool.ToolSelectionCapability   `json:"tool_selection_capabilities,omitempty"`
 	VisionRuntimeCapabilities []pool.VisionRuntimeCapability   `json:"vision_runtime_capabilities,omitempty"`
+	ProbedCapabilities        []pool.ProbedCapability          `json:"probed_capabilities,omitempty"`
+	ProbedCapabilitiesPresent bool                             `json:"-"`
+	VerificationTier          string                           `json:"verification_tier,omitempty"`
 
 	Type                    string                             `json:"type"`
 	Status                  string                             `json:"status"`
@@ -893,6 +902,19 @@ func ParseHello(payload []byte) (Hello, string, error) {
 			return Hello{}, "vision_runtime_capabilities", err
 		}
 	}
+	if v, ok := raw["probed_capabilities"]; ok {
+		h.ProbedCapabilitiesPresent = true
+		if err := json.Unmarshal(v, &h.ProbedCapabilities); err != nil {
+			return Hello{}, "probed_capabilities", err
+		}
+		h.ProbedCapabilities = pool.NormalizeProbedCapabilities(h.ProbedCapabilities)
+	}
+	if v, ok := raw["verification_tier"]; ok {
+		if err := json.Unmarshal(v, &h.VerificationTier); err != nil {
+			return Hello{}, "verification_tier", err
+		}
+		h.VerificationTier = pool.NormalizeVerificationTier(h.VerificationTier)
+	}
 	if err := requireString(raw, "type", &h.Type); err != nil {
 		return Hello{}, err.Field, err
 	}
@@ -1064,6 +1086,19 @@ func ParseAuthRequest(payload []byte) (AuthRequest, Spec010Presence, string, err
 		if err := json.Unmarshal(v, &req.VisionRuntimeCapabilities); err != nil {
 			return AuthRequest{}, Spec010Presence{}, "vision_runtime_capabilities", err
 		}
+	}
+	if v, ok := raw["probed_capabilities"]; ok {
+		req.ProbedCapabilitiesPresent = true
+		if err := json.Unmarshal(v, &req.ProbedCapabilities); err != nil {
+			return AuthRequest{}, Spec010Presence{}, "probed_capabilities", err
+		}
+		req.ProbedCapabilities = pool.NormalizeProbedCapabilities(req.ProbedCapabilities)
+	}
+	if v, ok := raw["verification_tier"]; ok {
+		if err := json.Unmarshal(v, &req.VerificationTier); err != nil {
+			return AuthRequest{}, Spec010Presence{}, "verification_tier", err
+		}
+		req.VerificationTier = pool.NormalizeVerificationTier(req.VerificationTier)
 	}
 	if err := requireString(raw, "type", &req.Type); err != nil {
 		return AuthRequest{}, Spec010Presence{}, err.Field, err
@@ -1415,6 +1450,9 @@ func (r AuthRequest) Hello() Hello {
 
 		ToolSelectionCapabilities: r.ToolSelectionCapabilities,
 		VisionRuntimeCapabilities: r.VisionRuntimeCapabilities,
+		ProbedCapabilities:        r.ProbedCapabilities,
+		ProbedCapabilitiesPresent: r.ProbedCapabilitiesPresent,
+		VerificationTier:          r.VerificationTier,
 
 		ModelHash:              r.ModelHash,
 		ModelHashAlgorithm:     r.ModelHashAlgorithm,
@@ -1903,6 +1941,23 @@ func ParseHeartbeat(payload []byte) (Heartbeat, HeartbeatPresence, string, error
 	if v, ok := raw["vision_runtime_capabilities"]; ok {
 		if err := json.Unmarshal(v, &hb.VisionRuntimeCapabilities); err != nil {
 			return Heartbeat{}, HeartbeatPresence{}, "vision_runtime_capabilities", err
+		}
+	}
+	if v, ok := raw["probed_capabilities"]; ok {
+		hb.ProbedCapabilitiesPresent = true
+		if err := json.Unmarshal(v, &hb.ProbedCapabilities); err != nil {
+			return Heartbeat{}, HeartbeatPresence{}, "probed_capabilities", err
+		}
+		hb.ProbedCapabilities = pool.NormalizeProbedCapabilities(hb.ProbedCapabilities)
+	}
+	if v, ok := raw["verification_tier"]; ok {
+		if err := json.Unmarshal(v, &hb.VerificationTier); err != nil {
+			return Heartbeat{}, HeartbeatPresence{}, "verification_tier", err
+		}
+		if strings.EqualFold(strings.TrimSpace(hb.VerificationTier), pool.VerificationTierCustom) {
+			hb.VerificationTier = pool.VerificationTierCustom
+		} else {
+			hb.VerificationTier = ""
 		}
 	}
 	if err := requireString(raw, "type", &hb.Type); err != nil {

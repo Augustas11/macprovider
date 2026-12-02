@@ -40,7 +40,7 @@ struct MacProviderCLI: AsyncParsableCommand {
         commandName: "malibu-cli",
         abstract: "OpenAI-compatible Malibu (Mac Provider) inference CLI.",
         version: CoordinatorClient.binaryVersion,
-        subcommands: [ServeCommand.self, SelfTestCommand.self, StatusCommand.self, ProviderCommand.self, ClaimCommand.self, CreatorCommand.self, RestartCommand.self, UpdateCommand.self, UninstallCommand.self, ModelsCommand.self, AutotuneCommand.self, BootstrapAuthCommand.self, RotateKeyCommand.self, CredentialsCommand.self, LifecycleStateCommand.self, RecoverUpdateCommand.self, LifecycleLeaseCommand.self, Spec028CanaryCommand.self, Spec028BenchmarkCommand.self, LegacySpec028CanaryCommand.self, LegacySpec028BenchmarkCommand.self, DecodeBenchCommand.self, NativeMTPQualificationCommand.self] + labSubcommands() + [MSBThroughputCommand.self, MSBLoopbackCommand.self, MSBComputeScoreCommand.self, EnrollCommand.self, ReleasePayloadPreflightCommand.self, KVCacheCommand.self, DoctorCommand.self, PayoutAddressCommand.self, ConsumeCommand.self, RelayBlindKeyCommand.self] + fixtureSubcommands() + [PrivacyClassCommand.self, AppAttestCommand.self],
+        subcommands: [ServeCommand.self, SelfTestCommand.self, StatusCommand.self, ProviderCommand.self, ClaimCommand.self, CreatorCommand.self, RestartCommand.self, UpdateCommand.self, UninstallCommand.self, ModelsCommand.self, AutotuneCommand.self, BootstrapAuthCommand.self, RotateKeyCommand.self, CredentialsCommand.self, LifecycleStateCommand.self, RecoverUpdateCommand.self, LifecycleLeaseCommand.self, Spec028CanaryCommand.self, Spec028BenchmarkCommand.self, LegacySpec028CanaryCommand.self, LegacySpec028BenchmarkCommand.self, DecodeBenchCommand.self, NativeMTPQualificationCommand.self] + labSubcommands() + [MSBThroughputCommand.self, MSBLoopbackCommand.self, MSBComputeScoreCommand.self, EnrollCommand.self, ReleasePayloadPreflightCommand.self, KVCacheCommand.self, DoctorCommand.self, SkillCommand.self, PayoutAddressCommand.self, ConsumeCommand.self, RelayBlindKeyCommand.self] + fixtureSubcommands() + [PrivacyClassCommand.self, AppAttestCommand.self],
         defaultSubcommand: ServeCommand.self
     )
 
@@ -5957,6 +5957,12 @@ struct SelfTestCommand: AsyncParsableCommand {
     @Option(help: "HuggingFace model identifier or local model path. Overrides MACPROVIDER_MODEL and config file model. When this disagrees with config model_artifact_path, the CLI model wins and the configured artifact binding is cleared (#745).")
     var model: String?
 
+    @Flag(name: .long, help: "Also verify the configured model is visible and routable on the live Malibu network (Related: #2560 Track 4a).")
+    var live: Bool = false
+
+    @Option(name: .long, help: "Gateway base URL for --live checks (defaults to https://api.malibu.tech).")
+    var gatewayURL: String = "https://api.malibu.tech"
+
     static func modelLoadPath(for resolved: AppConfig) -> String? {
         resolved.modelArtifactPath
     }
@@ -5986,6 +5992,33 @@ struct SelfTestCommand: AsyncParsableCommand {
             throw ValidationError("Startup inference self-test produced no tokens")
         }
         print("self-test passed: throughput_tps=\(throughput)")
+        if live {
+            let trimmedBase = gatewayURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard let statusURL = URL(string: "\(trimmedBase)/v1/status"),
+                  let scheme = statusURL.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http" else {
+                throw ValidationError("Invalid gateway URL (must use http or https): \(gatewayURL)")
+            }
+            var statusRequest = URLRequest(url: statusURL)
+            statusRequest.timeoutInterval = 15
+            let (data, response) = try await URLSession.shared.data(for: statusRequest)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                throw ValidationError("Live gateway status check failed at \(statusURL.absoluteString)")
+            }
+            let expectedModel = resolved.model ?? ""
+            let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let models = json?["models"] as? [[String: Any]] ?? []
+            let matched = models.first { entry in
+                guard let id = entry["id"] as? String else { return false }
+                return id.caseInsensitiveCompare(expectedModel) == .orderedSame
+            }
+            let available = (matched?["available"] as? Bool) ?? false
+            let readyCount = (matched?["ready_provider_count"] as? Int) ?? 0
+            print("live-probe status: model=\(expectedModel) available=\(available) ready_provider_count=\(readyCount) gateway=\(trimmedBase)")
+            if !available || readyCount <= 0 {
+                throw ValidationError("Model \(expectedModel) is not yet routable on \(trimmedBase)")
+            }
+        }
     }
 }
 

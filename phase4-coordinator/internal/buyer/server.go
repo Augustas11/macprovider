@@ -2486,6 +2486,11 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		if !s.byomDefaultPaidRoutingEligible(p) {
 			continue
 		}
+		// Related: #2560 Track 1 — custom-tier BYOM providers are pinned-only
+		// and must never advertise global pool availability in /v1/models.
+		if p.IsCustomVerificationTier() {
+			continue
+		}
 		listed = append(listed, p)
 		excluded := tier2Active && s.tier2ProviderExcludedForConfig(p, cfg)
 		entry := models[p.ModelID]
@@ -8594,6 +8599,9 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				if routeErr != nil {
 					return provider, routeErr
 				}
+				if reqParams := requiredProbedParams(req); len(reqParams) > 0 && !provider.SupportsAllProbedParams(provider.ModelID, reqParams) {
+					return pool.Provider{}, unsupportedProbedCapabilityRouteError()
+				}
 				if !s.checkQuota(provider) {
 					return pool.Provider{}, &routeError{status: http.StatusTooManyRequests, code: "provisional_quota_exceeded", message: "Pinned metered provider is over request quota"}
 				}
@@ -8646,6 +8654,9 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				if routeErr != nil {
 					return provider, routeErr
 				}
+				if reqParams := requiredProbedParams(req); len(reqParams) > 0 && !provider.SupportsAllProbedParams(provider.ModelID, reqParams) {
+					return pool.Provider{}, unsupportedProbedCapabilityRouteError()
+				}
 				if !s.checkQuota(provider) {
 					return pool.Provider{}, &routeError{status: http.StatusTooManyRequests, code: "provisional_quota_exceeded", message: "Pinned metered provider is over request quota"}
 				}
@@ -8657,6 +8668,10 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 	if poolActive && !poolModelAllowed(req.Model, poolModelClass, poolModelAllowlist) {
 		return pool.Provider{}, &routeError{status: http.StatusBadRequest, code: "pool_model_not_allowed", message: "Requested model is not allowed by the selected pool"}
 	}
+	// Related: #2560 Track 1 — custom-tier (unverified BYOM) providers are
+	// excluded from unpinned global/pool routing and reachable only via
+	// explicit X-MacProvider-Provider pinning above.
+	providers = excludeCustomVerificationTierProviders(providers)
 
 	// SPEC-042-R014 (b)/(d): the candidate and slot-queue passes see only the
 	// selected class, and a scope with no session of that class for the model
@@ -8707,6 +8722,13 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 		if len(compatible) == 0 {
 			return pool.Provider{}, unsupportedToolChoiceRouteError()
 		}
+		providers = compatible
+	}
+	if compatible, rejected := filterProbedCapabilityCandidatesForModel(providers, req, func(p pool.Provider) bool {
+		return s.providerMatchesRequest(p, req.Model, class)
+	}); rejected {
+		return pool.Provider{}, unsupportedProbedCapabilityRouteError()
+	} else {
 		providers = compatible
 	}
 	if req.hasVision {
@@ -10139,6 +10161,9 @@ func (s *Server) pollQueuedProviderWithContext(ctx context.Context, waiter *slot
 			return pool.Provider{}, queuedProviderPoolSettlementUnsatisfied
 		}
 		if !s.providerMatchesRequest(provider, model, class) {
+			return pool.Provider{}, queuedProviderTerminal
+		}
+		if provider.IsCustomVerificationTier() {
 			return pool.Provider{}, queuedProviderTerminal
 		}
 		// SPEC-042-R005 site (2): the same pool-scoped sandbox view the

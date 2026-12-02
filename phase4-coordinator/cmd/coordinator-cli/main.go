@@ -80,6 +80,7 @@ func issueToken(args []string) error {
 	dbPath := fs.String("db", "coordinator.db", "path to coordinator SQLite database")
 	providerID := fs.String("provider-id", "", "stable provider_id this token may authenticate")
 	providerName := fs.String("provider-name", "", "provider display name")
+	scope := fs.String("scope", auth.TokenScopeProviderFull, "token scope: provider_full or provider_host")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -88,14 +89,16 @@ func issueToken(args []string) error {
 		return err
 	}
 	defer store.Close()
-	record, token, err := store.IssueToken(context.Background(), *providerID, *providerName)
+	record, token, err := store.MintScopedProviderToken(context.Background(), *providerID, *providerName, *scope)
 	if err != nil {
 		return err
 	}
+	normalizedScope, _ := auth.NormalizeTokenScope(*scope)
 	fmt.Printf("token=%s\n", token)
 	fmt.Printf("token_prefix=%s\n", record.TokenPrefix)
 	fmt.Printf("provider_id=%s\n", record.ProviderID)
 	fmt.Printf("provider_name=%s\n", record.ProviderName)
+	fmt.Printf("token_scope=%s\n", normalizedScope)
 	return nil
 }
 

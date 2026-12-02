@@ -43,6 +43,31 @@ type providerTokenValidator interface {
 	ValidateToken(ctx context.Context, raw string) (providerID string, ok bool, err error)
 }
 
+// scopedProviderTokenValidator is optionally implemented by token stores that
+// support least-privilege provider_host tokens (Related: #2560 Track 5a).
+// Payout-address endpoints require full provider scope and reject host-only
+// tokens with 403 token_scope_insufficient.
+type scopedProviderTokenValidator interface {
+	ValidateTokenWithScope(ctx context.Context, raw string) (providerID string, scope string, ok bool, err error)
+}
+
+const payoutRequiredTokenScope = "provider_full"
+
+func (s *AddressesService) validatePayoutToken(ctx context.Context, raw string) (subject string, ok bool, scopeDenied bool, err error) {
+	if scoped, hasScope := s.Tokens.(scopedProviderTokenValidator); hasScope {
+		providerID, scope, valid, valErr := scoped.ValidateTokenWithScope(ctx, raw)
+		if valErr != nil || !valid {
+			return "", false, false, valErr
+		}
+		if scope != payoutRequiredTokenScope {
+			return providerID, true, true, nil
+		}
+		return providerID, true, false, nil
+	}
+	providerID, valid, valErr := s.Tokens.ValidateToken(ctx, raw)
+	return providerID, valid, false, valErr
+}
+
 // providerIdentityChecker reports whether a provider_id has an
 // active (unrevoked) row in the provider_tokens table. SPEC-016
 // §3.2 step 3 requires the URL-path provider_id to already
@@ -251,7 +276,7 @@ func (s *AddressesService) ServePayoutAddress(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	subject, ok, err := s.Tokens.ValidateToken(ctx, rawBearer)
+	subject, ok, scopeDenied, err := s.validatePayoutToken(ctx, rawBearer)
 	if err != nil || !ok {
 		s.emitFailure(r, providerID, "invalid_token", "")
 		writeError(w, http.StatusUnauthorized, "unauthorized")
@@ -260,6 +285,11 @@ func (s *AddressesService) ServePayoutAddress(w http.ResponseWriter, r *http.Req
 	if subject != providerID {
 		s.emitFailure(r, providerID, "token_subject_mismatch", "")
 		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if scopeDenied {
+		s.emitFailure(r, providerID, "token_scope_insufficient", "")
+		writeError(w, http.StatusForbidden, "token_scope_insufficient")
 		return
 	}
 
@@ -808,7 +838,7 @@ func (s *AddressesService) ServePayoutChallenge(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	subject, ok, err := s.Tokens.ValidateToken(ctx, rawBearer)
+	subject, ok, scopeDenied, err := s.validatePayoutToken(ctx, rawBearer)
 	if err != nil || !ok {
 		s.emitChallengeFailure(r, providerID, "invalid_token")
 		writeError(w, http.StatusUnauthorized, "unauthorized")
@@ -817,6 +847,11 @@ func (s *AddressesService) ServePayoutChallenge(w http.ResponseWriter, r *http.R
 	if subject != providerID {
 		s.emitChallengeFailure(r, providerID, "token_subject_mismatch")
 		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if scopeDenied {
+		s.emitChallengeFailure(r, providerID, "token_scope_insufficient")
+		writeError(w, http.StatusForbidden, "token_scope_insufficient")
 		return
 	}
 
