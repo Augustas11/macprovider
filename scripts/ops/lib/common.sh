@@ -154,22 +154,39 @@ orphaned_queued_rerun_conclusion() {
 # GitHub workflow runs that hold or wait on the production-release
 # concurrency group. Prints "id<TAB>workflow<TAB>status" per active run.
 production_release_active_runs() {
-  local wf id status
+  local wf idx=0 pdir repo
+  local pids=()
+  repo="$(gh_repo)"
+  pdir="$(mktemp -d "${OPS_TMP_DIR:-${TMPDIR:-/tmp}}/prod-active.XXXXXX")"
   for wf in acceptance-candidate.yml promote-acceptance-candidate.yml release.yml \
     pearl-runtime-release.yml verify-live-coordinator-release-rollout.yml \
     renew-release-discovery-head.yml; do
-    while IFS=$'\t' read -r id status; do
-      [ -n "$id" ] || continue
-      if [ "$status" = "queued" ] && orphaned_queued_rerun_conclusion "$id" >/dev/null; then
-        continue
-      fi
-      printf '%s\t%s\t%s\n' "$id" "$wf" "$status"
-    done <<EOF
-$(gh run list -R "$(gh_repo)" -w "$wf" -L 10 \
+    idx=$((idx + 1))
+    (
+      local id status
+      while IFS=$'\t' read -r id status; do
+        [ -n "$id" ] || continue
+        if [ "$status" = "queued" ] && orphaned_queued_rerun_conclusion "$id" >/dev/null; then
+          continue
+        fi
+        printf '%s\t%s\t%s\n' "$id" "$wf" "$status"
+      done <<EOF
+$(gh run list -R "$repo" -w "$wf" -L 10 \
   --json databaseId,status \
   --jq '.[] | select(.status != "completed") | "\(.databaseId)\t\(.status)"' 2>/dev/null || true)
 EOF
+    ) > "$pdir/$idx" &
+    pids+=("$!")
   done
+  local pid
+  for pid in "${pids[@]}"; do
+    wait "$pid" || true
+  done
+  local i
+  for i in 1 2 3 4 5 6; do
+    [ -s "$pdir/$i" ] && cat "$pdir/$i"
+  done
+  rm -rf "$pdir"
 }
 
 # Runs of WORKFLOW as JSON lines: id, status, conclusion, headSha, createdAt.
@@ -475,7 +492,50 @@ require_clean_origin_main() {
   [ -z "$dirty" ] || refuse "working tree is not clean: $(printf '%s' "$dirty" | tr '\n' ' ')"
 }
 
-# Shared CLI: status | next [--run] | next --done STEP --evidence TEXT
+# run_advance: execute consecutive automated (read/mutate) steps until a manual
+# gate, a blocked precondition, or train completion. Every mutating step still
+# goes through run_next (live-ops lock, clean origin/main, downtime banner).
+run_advance() {
+  local max_steps="${OPS_ADVANCE_MAX_STEPS:-12}" steps_ran=0 prev_id="" prev_cmd=""
+  case "$max_steps" in ''|*[!0-9]*|0) max_steps=12 ;; esac
+  while true; do
+    reset_state
+    gather
+    case "$NEXT_KIND" in
+      done)
+        log "advance complete after $steps_ran step(s): $NEXT_TITLE"
+        return 0
+        ;;
+      manual)
+        print_next
+        log "advance paused at manual step '$NEXT_ID' after $steps_ran automated step(s)"
+        return 0
+        ;;
+      blocked)
+        print_next
+        refuse "advance stopped at blocked step '$NEXT_ID' after $steps_ran step(s): $NEXT_REASON"
+        ;;
+      read|mutate)
+        if [ "$NEXT_ID" = "$prev_id" ] && [ "$NEXT_CMD" = "$prev_cmd" ]; then
+          refuse "advance detected no state progress after '$NEXT_ID'; stopping to avoid a loop"
+        fi
+        if [ "$steps_ran" -ge "$max_steps" ]; then
+          refuse "advance reached max step limit ($max_steps); run '$0 status' to inspect"
+        fi
+        prev_id="$NEXT_ID"
+        prev_cmd="$NEXT_CMD"
+        run_next
+        release_live_lock
+        steps_ran=$((steps_ran + 1))
+        ;;
+      *)
+        die "internal: unknown next kind '$NEXT_KIND'"
+        ;;
+    esac
+  done
+}
+
+# Shared CLI: status | next [--run|--until-manual] | advance | next --done STEP --evidence TEXT
 ops_main() {
   local cmd="${1:-status}"
   shift || true
@@ -485,12 +545,17 @@ ops_main() {
       export_next
       emit_status
       ;;
+    advance)
+      [ "$#" -eq 0 ] || die "unknown advance option: $1"
+      run_advance
+      ;;
     next)
-      local run=0 done_step="" evidence=""
+      local run=0 until_manual=0 done_step="" evidence=""
       DONE_PROBE=0
       while [ $# -gt 0 ]; do
         case "$1" in
           --run) run=1 ;;
+          --until-manual) until_manual=1 ;;
           --done) done_step="${2:-}"; shift ;;
           --evidence) evidence="${2:-}"; shift ;;
           --probe) DONE_PROBE=1 ;;
@@ -498,6 +563,11 @@ ops_main() {
         esac
         shift
       done
+      if [ "$until_manual" -eq 1 ]; then
+        [ -z "$done_step" ] && [ "$DONE_PROBE" = 0 ] || die "--until-manual cannot be combined with --done/--probe"
+        run_advance
+        return 0
+      fi
       gather
       if [ -n "$done_step" ]; then
         [ "$done_step" = "$NEXT_ID" ] || refuse "can only record the current next step ($NEXT_ID), not $done_step"

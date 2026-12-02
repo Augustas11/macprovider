@@ -81,6 +81,7 @@ coordinator="$unsigned_dir/coordinator-linux-amd64"
 coordinator_cli="$unsigned_dir/coordinator-cli-linux-amd64"
 gateway="$unsigned_dir/gateway-linux-amd64"
 unsigned_manifest="$unsigned_dir/unsigned-acceptance-manifest.json"
+unsigned_pearl_manifest="$unsigned_dir/unsigned-pearl-manifest.json"
 # SPEC-023 Stage A feeds remain outside the bridge-sensitive provider payload.
 # Discover every external feed that the archived release binds so its body and
 # signature cross the exact unsigned boundary as release assets.
@@ -110,40 +111,64 @@ artifacts_unsigned="$unsigned_dir/autotune-artifacts.json"
 artifacts_sig_unsigned="$unsigned_dir/autotune-artifacts.json.sig"
 cb_policy_unsigned="$unsigned_dir/continuous-batching-policy.json"
 cb_policy_sig_unsigned="$unsigned_dir/continuous-batching-policy.json.sig"
-unsigned_assets=(
+macos_unsigned_assets=(
   --asset "phase3-binary-m4-${tag}.tar.gz=$cli_unsigned"
   --asset "Malibu.app.tar.gz=$app_unsigned"
   --asset "release-toolchain.json=$toolchain"
+)
+pearl_unsigned_assets=(
   --asset "coordinator-linux-amd64=$coordinator"
   --asset "coordinator-cli-linux-amd64=$coordinator_cli"
   --asset "gateway-linux-amd64=$gateway"
 )
 if [[ "$catalog_artifact_bound" == bound ]]; then
-  unsigned_assets+=(
+  macos_unsigned_assets+=(
     --asset "autotune-artifacts.json=$artifacts_unsigned"
     --asset "autotune-artifacts.json.sig=$artifacts_sig_unsigned"
   )
 fi
 if [[ "$catalog_cb_policy_bound" == bound ]]; then
-  unsigned_assets+=(
+  macos_unsigned_assets+=(
     --asset "continuous-batching-policy.json=$cb_policy_unsigned"
     --asset "continuous-batching-policy.json.sig=$cb_policy_sig_unsigned"
   )
 fi
 if [[ "$catalog_native_mtp_bound" == bound ]]; then
   for native_name in "${native_mtp_names[@]}"; do
-    unsigned_assets+=(--asset "$native_name=$unsigned_dir/$native_name")
+    macos_unsigned_assets+=(--asset "$native_name=$unsigned_dir/$native_name")
   done
 fi
-python3 "$metadata" verify-unsigned \
-  --repository "$repository" \
-  --tag "$tag" \
-  --candidate-ref "$candidate_ref" \
-  --candidate-commit "$candidate_commit" \
-  --control-commit "$control_commit" \
-  --provider-admission-policy "$provider_admission_policy" \
-  --input "$unsigned_manifest" \
-  "${unsigned_assets[@]}"
+if [[ -f "$unsigned_pearl_manifest" && ! -L "$unsigned_pearl_manifest" ]]; then
+  python3 "$metadata" verify-unsigned \
+    --repository "$repository" \
+    --tag "$tag" \
+    --candidate-ref "$candidate_ref" \
+    --candidate-commit "$candidate_commit" \
+    --control-commit "$control_commit" \
+    --provider-admission-policy "$provider_admission_policy" \
+    --input "$unsigned_manifest" \
+    "${macos_unsigned_assets[@]}"
+  python3 "$metadata" verify-unsigned \
+    --repository "$repository" \
+    --tag "$tag" \
+    --candidate-ref "$candidate_ref" \
+    --candidate-commit "$candidate_commit" \
+    --control-commit "$control_commit" \
+    --provider-admission-policy "$provider_admission_policy" \
+    --input "$unsigned_pearl_manifest" \
+    "${pearl_unsigned_assets[@]}"
+else
+  unsigned_assets=("${macos_unsigned_assets[@]}" "${pearl_unsigned_assets[@]}")
+  python3 "$metadata" verify-unsigned \
+    --repository "$repository" \
+    --tag "$tag" \
+    --candidate-ref "$candidate_ref" \
+    --candidate-commit "$candidate_commit" \
+    --control-commit "$control_commit" \
+    --provider-admission-policy "$provider_admission_policy" \
+    --input "$unsigned_manifest" \
+    "${unsigned_assets[@]}"
+fi
 
 signing_tmp="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/acceptance-signer.XXXXXX")"
 # The trusted path is validated above before sourcing.

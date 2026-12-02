@@ -41,6 +41,7 @@ code=true
 dist=true
 catalog=true
 ops=true
+version_only=false
 zero="0000000000000000000000000000000000000000"
 matched_swift=0
 matched_code=0
@@ -209,6 +210,60 @@ classify() {
   done
 }
 
+# Strict version-only staging check (#2594): true ONLY when every changed file
+# is an in-place modification (status M) of one of the version-staging files
+# touched by `scripts/ops/cli-release.sh _stage-version` (plus Malibu
+# Info.plist) AND every single +/- diff line in each file is a version-string
+# edit. Any other file, deletion, addition, rename, or non-version diff line
+# fails open (version_only=false) so full CI runs.
+check_version_only() {
+  local base_sha="$1" head_sha="$2" diff_file="$3"
+  local status f count=0 line pat bad=0
+  local files=()
+  while IFS= read -r -d '' status && IFS= read -r -d '' f; do
+    [ -n "$f" ] || continue
+    count=$((count + 1))
+    [ "$status" = "M" ] || return 1
+    case "$f" in
+      phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift|\
+      phase4-coordinator/dist/coordinator.yaml|\
+      phase4-coordinator/coordinator.yaml.example|\
+      phase4-coordinator/dist/coordinator.yaml.example|\
+      phase3-binary/app/Sources/Malibu/Info.plist)
+        files+=("$f") ;;
+      *) return 1 ;;
+    esac
+  done <"$diff_file"
+  [ "$count" -gt 0 ] || return 1
+  for f in "${files[@]}"; do
+    case "$f" in
+      phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift)
+        pat='^[+-][[:space:]]*static let binaryVersion[[:space:]]*=[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+"[[:space:]]*$' ;;
+      phase4-coordinator/dist/coordinator.yaml|\
+      phase4-coordinator/coordinator.yaml.example|\
+      phase4-coordinator/dist/coordinator.yaml.example)
+        pat='^[+-][[:space:]]*latest_binary_version:[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+"([[:space:]]*#.*)?$' ;;
+      phase3-binary/app/Sources/Malibu/Info.plist)
+        pat='^[+-][[:space:]]*<string>[0-9]+(\.[0-9]+)*</string>[[:space:]]*$' ;;
+      *) return 1 ;;
+    esac
+    local saw_change=0
+    while IFS= read -r line; do
+      case "$line" in
+        '+++'*|'---'*) continue ;;
+        '+'*|'-'*)
+          saw_change=1
+          if ! printf '%s\n' "$line" | grep -Eq "$pat"; then
+            bad=1
+            break
+          fi ;;
+      esac
+    done < <(git diff --unified=0 --no-renames "$base_sha" "$head_sha" -- "$f" 2>/dev/null)
+    [ "$bad" = 0 ] && [ "$saw_change" = 1 ] || return 1
+  done
+  return 0
+}
+
 if [ -n "$base" ] && [ -n "$head" ] && [ "$base" != "$zero" ] \
    && git cat-file -e "${base}^{commit}" 2>/dev/null \
    && git cat-file -e "${head}^{commit}" 2>/dev/null; then
@@ -216,6 +271,9 @@ if [ -n "$base" ] && [ -n "$head" ] && [ "$base" != "$zero" ] \
   # NUL-delimited output cannot be held in a shell variable; stream via file.
   if git diff --no-renames -z --name-status "$base" "$head" >"$tmp" 2>/dev/null; then
     classify <"$tmp"
+    if check_version_only "$base" "$head" "$tmp"; then
+      version_only=true
+    fi
     resolved=yes
   else
     resolved=no
@@ -225,8 +283,8 @@ else
   resolved=no
 fi
 
-outputs="$(printf 'swift=%s\ncode=%s\ndist=%s\ncatalog=%s\nops=%s' \
-  "$swift" "$code" "$dist" "$catalog" "$ops")"
+outputs="$(printf 'swift=%s\ncode=%s\ndist=%s\ncatalog=%s\nops=%s\nversion_only=%s' \
+  "$swift" "$code" "$dist" "$catalog" "$ops" "$version_only")"
 printf '%s\n' "$outputs"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   printf '%s\n' "$outputs" >>"$GITHUB_OUTPUT"
@@ -238,6 +296,7 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo ""
     echo "- diff resolved: ${resolved}"
     echo "- changed files: ${total}"
+    echo "- version-only staging fast-path: **${version_only}**"
     echo "- swift-tests / locked SwiftPM resolve: **$(verdict "$swift")** (matched ${matched_swift})"
     echo "- spec-015-acceptance / Swift settlement: **$(verdict "$code")** (matched ${matched_code})"
     echo "- dist-tooling python, release, deploy: **$(verdict "$dist")** (matched ${matched_dist})"

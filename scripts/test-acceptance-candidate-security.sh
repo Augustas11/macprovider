@@ -47,6 +47,17 @@ for job_name, job in (("candidate build", build), ("protected signer", protected
         raise SystemExit(f"{job_name} must not select a retired or floating Xcode")
 if "secrets." in build or "contents: write" in build or "environment:" in build:
     raise SystemExit("unprivileged candidate build gained a secret, write permission, or environment")
+if "\n  build_pearl_linux:\n" not in workflow:
+    raise SystemExit("acceptance workflow must decouple Pearl Linux Go builds into build_pearl_linux")
+pearl_linux = workflow.split("\n  build_pearl_linux:\n", 1)[1].split("\n  sign_acceptance:\n", 1)[0]
+if "    runs-on: ubuntu-latest\n" not in pearl_linux:
+    raise SystemExit("build_pearl_linux must run on ubuntu-latest")
+if "secrets." in pearl_linux or "contents: write" in pearl_linux or "environment:" in pearl_linux:
+    raise SystemExit("unprivileged build_pearl_linux gained a secret, write permission, or environment")
+if "acceptance-candidate-metadata-${{ needs.build_candidate.outputs.candidate_commit }}" not in protected:
+    raise SystemExit("protected signer must upload the lightweight acceptance-candidate-metadata artifact")
+if "MACPROVIDER_PACKAGE_INCREMENTAL_BUILD=" not in build or "acceptance-spm-release-" not in build:
+    raise SystemExit("build_candidate must cache SwiftPM Release build artifacts keyed on Package.resolved")
 if "go-version-file: candidate/phase4-coordinator/go.mod" not in build:
     raise SystemExit("candidate Pearl build must derive Go from the candidate coordinator go.mod")
 if re.search(r'(?m)^\s*go-version\s*:', build):

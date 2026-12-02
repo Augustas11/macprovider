@@ -402,7 +402,57 @@ for shard in ops catalog; do
 done
 rm -f "$scan_list"
 
-# FAIL OPEN: an unresolvable base leaves every gate true.
+# --- version-only staging fast-path (#2594) ---------------------------------
+
+setup_version_only_staging() {
+  mkdir -p phase3-binary/Sources/macprovider-cli phase4-coordinator/dist
+  printf 'enum CoordinatorClient {\n    static let binaryVersion = "1.8.307"\n}\n' \
+    >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
+  printf 'latest_binary_version: "1.8.306"\n' >phase4-coordinator/dist/coordinator.yaml
+  printf 'latest_binary_version: "1.8.306"\n' >phase4-coordinator/coordinator.yaml.example
+  printf 'latest_binary_version: "1.8.306"\n' >phase4-coordinator/dist/coordinator.yaml.example
+  commit_all base >/dev/null; git rev-parse HEAD
+  printf 'enum CoordinatorClient {\n    static let binaryVersion = "1.8.308"\n}\n' \
+    >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
+  printf 'latest_binary_version: "1.8.307"\n' >phase4-coordinator/dist/coordinator.yaml
+  printf 'latest_binary_version: "1.8.307"\n' >phase4-coordinator/coordinator.yaml.example
+  printf 'latest_binary_version: "1.8.307"\n' >phase4-coordinator/dist/coordinator.yaml.example
+  commit_all stage >/dev/null
+}
+assert_detect "version-only staging PR" setup_version_only_staging true true "version_only=true"
+
+setup_version_plus_swift_code() {
+  mkdir -p phase3-binary/Sources/macprovider-cli
+  printf 'enum CoordinatorClient {\n    static let binaryVersion = "1.8.307"\n    let x = 1\n}\n' \
+    >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
+  commit_all base >/dev/null; git rev-parse HEAD
+  printf 'enum CoordinatorClient {\n    static let binaryVersion = "1.8.308"\n    let x = 2\n}\n' \
+    >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
+  commit_all sneak >/dev/null
+}
+assert_detect "binaryVersion + Swift code edit (fail open)" setup_version_plus_swift_code true true "version_only=false"
+
+setup_version_plus_config_edit() {
+  mkdir -p phase4-coordinator/dist
+  printf 'latest_binary_version: "1.8.306"\nport: 8444\n' >phase4-coordinator/dist/coordinator.yaml
+  commit_all base >/dev/null; git rev-parse HEAD
+  printf 'latest_binary_version: "1.8.307"\nport: 9999\n' >phase4-coordinator/dist/coordinator.yaml
+  commit_all sneak >/dev/null
+}
+assert_detect "latest_binary_version + config edit (fail open)" setup_version_plus_config_edit false true "version_only=false"
+
+setup_version_plus_extra_file() {
+  mkdir -p phase3-binary/Sources/macprovider-cli phase4-coordinator/internal
+  printf 'static let binaryVersion = "1.8.307"\n' >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
+  printf 'package x\n' >phase4-coordinator/internal/a.go
+  commit_all base >/dev/null; git rev-parse HEAD
+  printf 'static let binaryVersion = "1.8.308"\n' >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
+  printf 'package x // edit\n' >phase4-coordinator/internal/a.go
+  commit_all extra >/dev/null
+}
+assert_detect "version edit + extra file (fail open)" setup_version_plus_extra_file true true "version_only=false"
+
+# FAIL OPEN: an unresolvable base leaves every gate true (and version_only=false).
 setup_fail_open() {
   mkdir -p phase4-coordinator; echo x >phase4-coordinator/a.go
   commit_all base >/dev/null; git rev-parse HEAD
@@ -424,8 +474,9 @@ if [ "$_rc" -eq 0 ] && \
    [ "$(printf '%s' "$_out" | sed -n 's/^code=//p')" = "true" ] && \
    [ "$(printf '%s' "$_out" | sed -n 's/^dist=//p')" = "true" ] && \
    [ "$(printf '%s' "$_out" | sed -n 's/^catalog=//p')" = "true" ] && \
-   [ "$(printf '%s' "$_out" | sed -n 's/^ops=//p')" = "true" ]; then
-  echo "PASS | fail-open on unknown base                all gates true"
+   [ "$(printf '%s' "$_out" | sed -n 's/^ops=//p')" = "true" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^version_only=//p')" = "false" ]; then
+  echo "PASS | fail-open on unknown base                all gates true, version_only=false"
 else
   echo "FAIL | fail-open on unknown base rc=$_rc -> $_out"; fail=1
 fi

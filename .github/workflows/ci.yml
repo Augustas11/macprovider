@@ -29,6 +29,7 @@ jobs:
       dist: ${{ steps.filter.outputs.dist }}
       catalog: ${{ steps.filter.outputs.catalog }}
       ops: ${{ steps.filter.outputs.ops }}
+      version_only: ${{ steps.filter.outputs.version_only }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -72,6 +73,8 @@ jobs:
     name: phase4-coordinator (go vet + test)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    needs: changes
+    if: ${{ needs.changes.outputs.version_only != 'true' }}
     # `make test-dist` runs ONLY in the dedicated `dist-tooling` job, which
     # also owns the sealed Tier-2 verifier toolchain and full-history checkout
     # that suite needs; duplicating it here doubled a 5+ minute suite (and its
@@ -150,6 +153,8 @@ jobs:
     name: phase5-gateway (go vet + test)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    needs: changes
+    if: ${{ needs.changes.outputs.version_only != 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -175,6 +180,8 @@ jobs:
     name: phase7-verify (go vet + test)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    needs: changes
+    if: ${{ needs.changes.outputs.version_only != 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -220,6 +227,8 @@ jobs:
     name: phase4-coordinator (golangci-lint depguard AC-16)
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    needs: changes
+    if: ${{ needs.changes.outputs.version_only != 'true' }}
     # SPEC-017 AC-16 — import-graph lint. Runs depguard + forbidigo
     # on every PR. Step 1 adds a fixture under
     # internal/stats/testdata/forbidden_import_fixture/ that
@@ -274,6 +283,8 @@ jobs:
     name: phase4-coordinator (stats Postgres AC-9/10/19/20)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    needs: changes
+    if: ${{ needs.changes.outputs.version_only != 'true' }}
     # SPEC-017 Step 1 — Postgres-dependent integration tests.
     # testcontainers-go spins ephemeral Postgres per test; the
     # ubuntu-latest runner ships with Docker. Tests live under
@@ -297,6 +308,8 @@ jobs:
     name: phase4-coordinator (nginx Step 4.B behavior smoke)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    needs: changes
+    if: ${{ needs.changes.outputs.version_only != 'true' }}
     # SPEC-017 Step 4.B — nginx config + behavior smoke. Validates
     # AC-8 (60+1 anonymous rate limit), AC-3 nginx-tier (Bearer
     # garbage → 401 envelope through nginx), AC-15 nginx-tier
@@ -322,6 +335,8 @@ jobs:
     name: integration (cross-service)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    needs: changes
+    if: ${{ needs.changes.outputs.version_only != 'true' }}
     # Closes TEST-6 / M2-9 / M3-11 (2026-06-10 repo audit).
     # Builds REAL coordinator + gateway binaries and exercises the
     # gateway↔coordinator HTTP boundary that
@@ -391,6 +406,7 @@ jobs:
           DIST_GATE: ${{ needs.changes.outputs.dist }}
           CATALOG_GATE: ${{ needs.changes.outputs.catalog }}
           OPS_GATE: ${{ needs.changes.outputs.ops }}
+          VERSION_ONLY_GATE: ${{ needs.changes.outputs.version_only }}
         run: |
           set -euo pipefail
           case "$SHARD" in
@@ -398,11 +414,18 @@ jobs:
             ops) gate="$OPS_GATE" ;;
             *) gate="$DIST_GATE" ;;
           esac
-          # Fail open: only an explicit false skips the shard.
-          if [ "$gate" = "false" ]; then run=false; else run=true; fi
-          echo "shard=$SHARD gate=$gate run=$run"
+          # Fail open: only an explicit false skips the shard, or a version-only
+          # staging PR where only the `release` shard is relevant (#2594).
+          if [ "$gate" = "false" ]; then
+            run=false
+          elif [ "$VERSION_ONLY_GATE" = "true" ] && [ "$SHARD" != "release" ]; then
+            run=false
+          else
+            run=true
+          fi
+          echo "shard=$SHARD gate=$gate version_only=$VERSION_ONLY_GATE run=$run"
           if [ "$run" = "false" ]; then
-            echo "make test-dist-$SHARD skipped by the path detector (no path this shard reads changed)"
+            echo "make test-dist-$SHARD skipped by the path detector"
           fi
           echo "run=$run" >>"$GITHUB_OUTPUT"
 
@@ -450,7 +473,9 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 35
     needs: changes
-    if: ${{ needs.changes.outputs.swift == 'true' }}
+    # Drop macOS jobs on main pushes (branch protection enforces pull_request
+    # CI before merge) and on version-only staging PRs (#2594).
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.swift == 'true' && needs.changes.outputs.version_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -530,7 +555,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     needs: changes
-    if: ${{ needs.changes.outputs.swift == 'true' || needs.changes.outputs.code == 'true' }}
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.version_only != 'true' && (needs.changes.outputs.swift == 'true' || needs.changes.outputs.code == 'true') }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -614,7 +639,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 30
     needs: changes
-    if: ${{ needs.changes.outputs.swift == 'true' }}
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.swift == 'true' && needs.changes.outputs.version_only != 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -671,7 +696,7 @@ jobs:
       - swift-test-shard
       - swift-journeys
       - malibu-app-tests
-    if: ${{ always() && needs.changes.outputs.swift == 'true' }}
+    if: ${{ always() && github.event_name != 'push' && needs.changes.outputs.swift == 'true' && needs.changes.outputs.version_only != 'true' }}
     steps:
       - name: Require every split Swift job
         shell: bash
@@ -703,7 +728,9 @@ jobs:
     # ci-required treats a skip as a pass only when the detector is false.
     # Must use the pinned Xcode 26.6 — the default Xcode.app on macos-26 floats
     # and can resolve a different graph, hiding the #1360 incomplete-lock failure.
-    if: ${{ needs.changes.outputs.swift == 'true' }}
+    # Dropped on main pushes (branch protection already enforces pull_request CI);
+    # still runs on version-only staging PRs to verify the Release build (#2594).
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.swift == 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -798,9 +825,9 @@ jobs:
     # compatibility run against the real local gateway. The other checks the
     # runner used to repeat (integration, gateway, coordinator, Swift and
     # nginx subsets) run in their own jobs; see run_acceptance.sh. Nothing
-    # left here needs macOS (#1920). Skipped only for docs-only PRs; ci-required
-    # treats the skip as a pass. Fail-open.
-    if: ${{ needs.changes.outputs.code == 'true' }}
+    # left here needs macOS (#1920). Skipped only for docs-only PRs and
+    # version-only staging PRs (#2594); ci-required treats the skip as a pass.
+    if: ${{ needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -914,9 +941,11 @@ jobs:
       - name: Require all CI jobs
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           SWIFT_GATE: ${{ needs.changes.outputs.swift }}
           CODE_GATE: ${{ needs.changes.outputs.code }}
+          VERSION_ONLY_GATE: ${{ needs.changes.outputs.version_only }}
           COORDINATOR_RESULT: ${{ needs.coordinator.result }}
           COORDINATOR_LINT_RESULT: ${{ needs.coordinator-lint.result }}
           COORDINATOR_STATS_INTEGRATION_RESULT: ${{ needs.coordinator-stats-integration.result }}
@@ -943,7 +972,7 @@ jobs:
               failed=1
             fi
           }
-          # Path-gated macOS jobs. A skip is legitimate ONLY when its detector
+          # Path-gated jobs. A skip is legitimate ONLY when its detector
           # boolean is exactly 'false'. If the gate said 'true' the job must
           # have succeeded; a missing/malformed gate value (e.g. the detector
           # failed) is fatal. This ties every skip to a real gate decision so
@@ -968,28 +997,58 @@ jobs:
             esac
           }
 
-          # swift-journeys runs when the swift or the code gate is true.
-          case "$SWIFT_GATE/$CODE_GATE" in
-            true/true|true/false|false/true) JOURNEYS_GATE=true ;;
-            false/false) JOURNEYS_GATE=false ;;
-            *) JOURNEYS_GATE="malformed:$SWIFT_GATE/$CODE_GATE" ;;
+          # Validate version_only gate and derive effective gates (#2594).
+          case "$VERSION_ONLY_GATE" in
+            true) FULL_SUITE_GATE=false ;;
+            false) FULL_SUITE_GATE=true ;;
+            *) FULL_SUITE_GATE="malformed:$VERSION_ONLY_GATE" ;;
+          esac
+
+          # macOS jobs are dropped on pushes to main (branch protection already
+          # enforces pull_request CI before merge).
+          if [ "$EVENT_NAME" = "push" ]; then
+            SWIFT_GATE=false
+          fi
+
+          # swift-tests runs when not a main push, swift changed, and not version-only.
+          case "$SWIFT_GATE/$VERSION_ONLY_GATE" in
+            true/false) SWIFT_FULL_GATE=true ;;
+            false/true|false/false|true/true) SWIFT_FULL_GATE=false ;;
+            *) SWIFT_FULL_GATE="malformed:$SWIFT_GATE/$VERSION_ONLY_GATE" ;;
+          esac
+
+          # swift-journeys runs when not a main push, not version-only, and swift or code changed.
+          if [ "$EVENT_NAME" = "push" ] || [ "$VERSION_ONLY_GATE" = "true" ]; then
+            JOURNEYS_GATE=false
+          else
+            case "$SWIFT_GATE/$CODE_GATE" in
+              true/true|true/false|false/true) JOURNEYS_GATE=true ;;
+              false/false) JOURNEYS_GATE=false ;;
+              *) JOURNEYS_GATE="malformed:$SWIFT_GATE/$CODE_GATE" ;;
+            esac
+          fi
+
+          case "$CODE_GATE/$VERSION_ONLY_GATE" in
+            true/false) SPEC_015_GATE=true ;;
+            false/true|false/false|true/true) SPEC_015_GATE=false ;;
+            *) SPEC_015_GATE="malformed:$CODE_GATE/$VERSION_ONLY_GATE" ;;
           esac
 
           require_success "detect changed paths" "$CHANGES_RESULT"
-          require_success "phase4-coordinator (go vet + test)" "$COORDINATOR_RESULT"
-          require_success "phase4-coordinator (golangci-lint depguard AC-16)" "$COORDINATOR_LINT_RESULT"
-          require_success "phase4-coordinator (stats Postgres AC-9/10/19/20)" "$COORDINATOR_STATS_INTEGRATION_RESULT"
-          require_success "phase4-coordinator (nginx Step 4.B behavior smoke)" "$NGINX_INTEGRATION_RESULT"
-          require_success "phase5-gateway (go vet + test)" "$GATEWAY_RESULT"
-          require_success "phase7-verify (go vet + test)" "$PHASE7_VERIFY_RESULT"
-          require_success "integration (cross-service)" "$INTEGRATION_RESULT"
+          allow_skip "phase4-coordinator (go vet + test)" "$COORDINATOR_RESULT" "$FULL_SUITE_GATE"
+          allow_skip "phase4-coordinator (golangci-lint depguard AC-16)" "$COORDINATOR_LINT_RESULT" "$FULL_SUITE_GATE"
+          allow_skip "phase4-coordinator (stats Postgres AC-9/10/19/20)" "$COORDINATOR_STATS_INTEGRATION_RESULT" "$FULL_SUITE_GATE"
+          allow_skip "phase4-coordinator (nginx Step 4.B behavior smoke)" "$NGINX_INTEGRATION_RESULT" "$FULL_SUITE_GATE"
+          allow_skip "phase5-gateway (go vet + test)" "$GATEWAY_RESULT" "$FULL_SUITE_GATE"
+          allow_skip "phase7-verify (go vet + test)" "$PHASE7_VERIFY_RESULT" "$FULL_SUITE_GATE"
+          allow_skip "integration (cross-service)" "$INTEGRATION_RESULT" "$FULL_SUITE_GATE"
           # Each dist shard skips its own steps on an explicit detector false
           # and then reports success, so the matrix must always succeed.
           require_success "deploy tooling (check-deploy-config gate), all shards" "$DIST_TOOLING_RESULT"
           require_success "spec-index" "$SPEC_INDEX_RESULT"
-          allow_skip "phase3-binary (swift test)" "$SWIFT_TESTS_RESULT" "$SWIFT_GATE"
+          allow_skip "phase3-binary (swift test)" "$SWIFT_TESTS_RESULT" "$SWIFT_FULL_GATE"
           allow_skip "phase3-binary (locked SwiftPM resolve)" "$SWIFT_PACKAGE_LOCK_RESULT" "$SWIFT_GATE"
           allow_skip "phase3-binary (BYOM journeys, Sparkle, settlement)" "$SWIFT_JOURNEYS_RESULT" "$JOURNEYS_GATE"
-          allow_skip "spec-015-acceptance" "$SPEC_015_RESULT" "$CODE_GATE"
+          allow_skip "spec-015-acceptance" "$SPEC_015_RESULT" "$SPEC_015_GATE"
 
           exit "$failed"

@@ -124,13 +124,29 @@ if [ -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]; then
 fi
 
 air_files=()
+max_jobs="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+case "$max_jobs" in ''|*[!0-9]*|0) max_jobs=4 ;; esac
+pids=()
+active=0
+compile_failed=0
 for kernel in "${kernels[@]}"; do
   src="$KERNEL_ROOT/$kernel.metal"
   [ -f "$src" ] || die "missing kernel source: $src"
   air="$WORKDIR/${kernel//\//_}.air"
-  xcrun -sdk macosx metal "${metal_flags[@]}" -c "$src" -I"$MLX_ROOT" -o "$air"
   air_files+=("$air")
+  xcrun -sdk macosx metal "${metal_flags[@]}" -c "$src" -I"$MLX_ROOT" -o "$air" &
+  pids+=("$!")
+  active=$((active + 1))
+  if [ "$active" -ge "$max_jobs" ]; then
+    wait "${pids[0]}" || compile_failed=1
+    pids=("${pids[@]:1}")
+    active=$((active - 1))
+  fi
 done
+for pid in "${pids[@]}"; do
+  wait "$pid" || compile_failed=1
+done
+[ "$compile_failed" -eq 0 ] || die "Metal kernel compilation failed"
 
 mkdir -p "$OUTPUT_DIR"
 xcrun -sdk macosx metallib "${air_files[@]}" -o "$OUTPUT_DIR/mlx.metallib"

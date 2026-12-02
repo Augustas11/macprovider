@@ -117,6 +117,12 @@ case "${MACPROVIDER_PACKAGE_BUILD_ARCH:-}" in
     exit 1
     ;;
 esac
+XCODEBUILD_ACTIONS=(clean build)
+if [ "${MACPROVIDER_PACKAGE_INCREMENTAL_BUILD:-0}" = "1" ] &&
+   [ -d "$RELEASE_DIR/Build/Intermediates.noindex" ]; then
+  echo "==> Reusing cached Release build intermediates (exact dependency/toolchain hit)..."
+  XCODEBUILD_ACTIONS=(build)
+fi
 if ! xcodebuild -scheme macprovider-cli \
                 -configuration Release \
                 -destination 'generic/platform=macOS' \
@@ -125,7 +131,7 @@ if ! xcodebuild -scheme macprovider-cli \
                 -skipPackagePluginValidation \
                 -skipMacroValidation \
                 ${XCODEBUILD_ARCH_SETTINGS[@]+"${XCODEBUILD_ARCH_SETTINGS[@]}"} \
-                clean build >"$BUILD_LOG" 2>&1; then
+                "${XCODEBUILD_ACTIONS[@]}" >"$BUILD_LOG" 2>&1; then
   tail -200 "$BUILD_LOG" >&2
   rm -f "$BUILD_LOG"
   exit 1
@@ -199,10 +205,15 @@ MLX_REQUIRED_KERNELS="$PHASE3_DIR/mlx-metallib-required-kernels.json"
 # The kernels target the package's minimum macOS (Package.swift platforms),
 # like the SwiftPM-built library did; derive below compiles the same way.
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
-echo "==> Building mlx.metallib for CLI artifact (macOS $MACOSX_DEPLOYMENT_TARGET)..."
 rm -f "$PRODUCTS/mlx.metallib"
-MLX_SWIFT_CHECKOUT="$MLX_SWIFT_RESOLVED_CHECKOUT" \
-  "$PHASE3_DIR/scripts/build-mlx-metallib.sh" "$PRODUCTS"
+if [ -n "${MACPROVIDER_PREBUILT_MLX_METALLIB:-}" ] && [ -f "$MACPROVIDER_PREBUILT_MLX_METALLIB" ]; then
+  echo "==> Reusing cached mlx.metallib (exact mlx-swift/toolchain hit; kernel check still runs)..."
+  cp "$MACPROVIDER_PREBUILT_MLX_METALLIB" "$PRODUCTS/mlx.metallib"
+else
+  echo "==> Building mlx.metallib for CLI artifact (macOS $MACOSX_DEPLOYMENT_TARGET)..."
+  MLX_SWIFT_CHECKOUT="$MLX_SWIFT_RESOLVED_CHECKOUT" \
+    "$PHASE3_DIR/scripts/build-mlx-metallib.sh" "$PRODUCTS"
+fi
 [ -f "$PRODUCTS/mlx.metallib" ] || {
   echo "FATAL: mlx.metallib not found — Metal toolchain may be missing"
   exit 1

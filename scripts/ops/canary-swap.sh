@@ -241,11 +241,15 @@ is_semver "$V" || { usage >&2; exit 2; }
 OPS_SCOPE="cli-release-$V"
 ASSET="macprovider-cli-v$V-darwin-arm64.tar.gz"
 TARBALL_SHA=""
+CANARY_REMOTE_TARBALL=""
 
 # bind_verified_tarball: TARBALL becomes the verified run's asset, and its
 # sha256 must equal the entry in that run's signature-verified checksums.txt.
+# When _verify-candidate downloaded the full binary archive directly on the
+# canary host (canary_bytes_dir recorded in signed_byte_verification), reuse
+# that verified tarball on the canary instead of re-uploading over SSH (#2594).
 bind_verified_tarball() {
-  local bytes_dir want_checksums got_checksums
+  local bytes_dir want_checksums got_checksums canary_dir remote_sha
   bytes_dir="$(marker_field "$OPS_SCOPE" signed_byte_verification 'd.get("bytes_dir")')"
   want_checksums="$(marker_field "$OPS_SCOPE" signed_byte_verification 'd.get("checksums_sha256")')"
   [ -n "$bytes_dir" ] && [ -d "$bytes_dir" ] && [ -n "$want_checksums" ] ||
@@ -253,11 +257,24 @@ bind_verified_tarball() {
   got_checksums="$(shasum -a 256 "$bytes_dir/checksums.txt" | awk '{print $1}')"
   [ "$got_checksums" = "$want_checksums" ] ||
     refuse "$bytes_dir/checksums.txt is not the signature-verified checksums.txt"
-  TARBALL="$bytes_dir/$ASSET"
-  [ -f "$TARBALL" ] || refuse "verified candidate tarball not found: $TARBALL"
   TARBALL_SHA="$(awk -v a="$ASSET" '$2 == a { print $1 }' "$bytes_dir/checksums.txt" | head -n1)"
-  [ -n "$TARBALL_SHA" ] && [ "$(shasum -a 256 "$TARBALL" | awk '{print $1}')" = "$TARBALL_SHA" ] ||
-    refuse "$TARBALL does not match its signed checksums.txt entry"
+  [ -n "$TARBALL_SHA" ] || refuse "$bytes_dir/checksums.txt lacks an entry for $ASSET"
+  TARBALL="$bytes_dir/$ASSET"
+  if [ -f "$TARBALL" ]; then
+    [ "$(shasum -a 256 "$TARBALL" | awk '{print $1}')" = "$TARBALL_SHA" ] ||
+      refuse "$TARBALL does not match its signed checksums.txt entry"
+    return 0
+  fi
+  canary_dir="$(marker_field "$OPS_SCOPE" signed_byte_verification 'd.get("canary_bytes_dir")')"
+  if [ -n "$canary_dir" ] && [[ "$canary_dir" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+    require_studio_ssh
+    CANARY_REMOTE_TARBALL="$canary_dir/$ASSET"
+    remote_sha="$(studio_ssh "shasum -a 256 '$CANARY_REMOTE_TARBALL' 2>/dev/null | awk '{print \$1}'" || true)"
+    [ "$remote_sha" = "$TARBALL_SHA" ] ||
+      refuse "canary tarball $CANARY_REMOTE_TARBALL ($remote_sha) does not match its signed checksums.txt entry ($TARBALL_SHA)"
+    return 0
+  fi
+  refuse "verified candidate tarball not found: $TARBALL"
 }
 
 # candidate_manifest: the required-kernel manifest of the commit the candidate
@@ -285,6 +302,69 @@ check_candidate() {
   local payload="$OPS_TMP_DIR/payload" want got libs
   rm -rf "$payload"
   mkdir -p "$payload"
+  if [ -n "$CANARY_REMOTE_TARBALL" ]; then
+    local manifest_path checker_b64 manifest_b64 remote_out
+    manifest_path="$(candidate_manifest)"
+    checker_b64="$(base64 < "$REPO_ROOT/scripts/mlx-metallib-kernels.py" | tr -d '\n')"
+    manifest_b64="$(base64 < "$manifest_path" | tr -d '\n')"
+    want=""
+    [ "$CMD" = check ] || want="$(marker_field "$OPS_SCOPE" signed_byte_verification 'd.get("binary_sha256")')"
+    remote_out="$(studio_ssh "python3 - '$CANARY_REMOTE_TARBALL' '$want' '$checker_b64' '$manifest_b64'" <<'PY'
+import base64, hashlib, json, os, subprocess, sys, tarfile, tempfile
+src, want, checker_b64, manifest_b64 = sys.argv[1:5]
+with tempfile.TemporaryDirectory(prefix="canary-check.") as tmp:
+    payload = os.path.join(tmp, "payload")
+    os.makedirs(payload)
+    with tarfile.open(src, "r:gz") as tar:
+        members, seen = tar.getmembers(), set()
+        for m in members:
+            name = os.path.normpath(m.name)
+            if m.name.startswith("/") or name == ".." or name.startswith("../") or name in seen:
+                sys.exit("unsafe member name: %r" % m.name)
+            if not (m.isfile() or m.isdir()):
+                sys.exit("non-regular member: %r" % m.name)
+            seen.add(name)
+        for m in members:
+            tar.extract(m, payload, set_attrs=False)
+    cli = os.path.join(payload, "macprovider-cli")
+    mlib = os.path.join(payload, "mlx.metallib")
+    if not os.path.isfile(cli):
+        sys.exit("tarball lacks macprovider-cli")
+    if not os.path.isfile(mlib):
+        sys.exit("tarball lacks mlx.metallib")
+    got = hashlib.sha256(open(cli, "rb").read()).hexdigest()
+    if want and got != want:
+        sys.exit("macprovider-cli sha256 %s != %s" % (got, want))
+    checker = os.path.join(tmp, "mlx-metallib-kernels.py")
+    manifest = os.path.join(tmp, "manifest.json")
+    open(checker, "wb").write(base64.b64decode(checker_b64))
+    open(manifest, "wb").write(base64.b64decode(manifest_b64))
+    libs = [mlib]
+    bundled = os.path.join(payload, "mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib")
+    if os.path.isfile(bundled):
+        libs.append(bundled)
+    subprocess.run([sys.executable, checker, "check", "--manifest", manifest, *libs], check=True, stdout=sys.stderr)
+    cat_dir = os.path.join(payload, "catalog-release")
+    out = {"binary_sha256": got}
+    for name in ("release.json", "rate-card.json"):
+        p = os.path.join(cat_dir, name)
+        if os.path.isfile(p):
+            out[name] = open(p, "r", encoding="utf-8").read()
+    print(json.dumps(out))
+PY
+    )" || refuse "remote canary pre-swap checks failed for $CANARY_REMOTE_TARBALL"
+    BINARY_SHA="$(printf '%s' "$remote_out" | python3 -c 'import json,sys; print(json.load(sys.stdin)["binary_sha256"])')"
+    mkdir -p "$payload/catalog-release"
+    printf '%s' "$remote_out" | python3 - "$payload/catalog-release" <<'PY'
+import json, os, sys
+d = json.load(sys.stdin)
+for name in ("release.json", "rate-card.json"):
+    if name in d:
+        open(os.path.join(sys.argv[1], name), "w", encoding="utf-8").write(d[name])
+PY
+    log "candidate v$V passed the pre-swap checks (on canary)"
+    return 0
+  fi
   python3 - "$TARBALL" "$payload" <<'PY' || refuse "$TARBALL has unsafe or unexpected members"
 import os, sys, tarfile
 src, dest = sys.argv[1], sys.argv[2]
@@ -379,7 +459,7 @@ PY
 
 if [ "$CMD" = check ]; then
   [ -n "$TARBALL" ] || bind_verified_tarball
-  [ -f "$TARBALL" ] || refuse "candidate tarball not found: $TARBALL"
+  [ -n "$CANARY_REMOTE_TARBALL" ] || [ -f "$TARBALL" ] || refuse "candidate tarball not found: $TARBALL"
   check_candidate
   check_catalog_live
   exit 0
@@ -493,7 +573,11 @@ fi
 case "$stage" in /*/macprovider-canary-staging/v"$V"-*) ;; *) refuse "unexpected canary staging dir: $stage" ;; esac
 q "$stage" >/dev/null
 if [ "$CMD" != restore-air ]; then
-  studio_ssh "cat > \"$stage/candidate.tar.gz\"" < "$TARBALL" || refuse "could not stage the candidate on the canary"
+  if [ -n "$CANARY_REMOTE_TARBALL" ]; then
+    studio_ssh "cp '$CANARY_REMOTE_TARBALL' \"$stage/candidate.tar.gz\"" || refuse "could not stage the candidate on the canary"
+  else
+    studio_ssh "cat > \"$stage/candidate.tar.gz\"" < "$TARBALL" || refuse "could not stage the candidate on the canary"
+  fi
 fi
 remote_name=canary-swap-remote.sh
 [ "$CMD" != restore-air ] || remote_name="air-restore-$$.sh"
