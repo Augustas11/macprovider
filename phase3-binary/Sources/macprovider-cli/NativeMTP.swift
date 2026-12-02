@@ -104,6 +104,33 @@ struct NativeMTPCapability: Sendable, Equatable {
             adaptationConfig: adaptationConfig)
     }
 
+    /// The same capability with its proposal depth lowered to `limit` (never
+    /// raised above the signed bound). #2586: on-device self-check depth
+    /// step-down for smaller GPUs where the signed depth has no net gain.
+    /// Also caps `adaptationConfig.qualifiedMaximumDepth` so adaptive depth
+    /// never winds up past the admitted served ceiling.
+    func cappingProposalDepth(at limit: Int) -> NativeMTPCapability {
+        let cappedDepth = min(maximumProposalDepth, max(0, limit))
+        let cappedAdaptation = adaptationConfig.flatMap { cfg in
+            try? NativeMTPAdaptationConfig(
+                qualifiedMaximumDepth: min(cfg.qualifiedMaximumDepth, cappedDepth),
+                decreaseThresholdPPM: cfg.decreaseThresholdPPM,
+                increaseThresholdPPM: cfg.increaseThresholdPPM,
+                maxVerificationPositionsPerCommittedMilli: cfg.maxVerificationPositionsPerCommittedMilli
+            )
+        }
+        return NativeMTPCapability(
+            admitted: admitted, revoked: revoked, revocationStateAvailable: revocationStateAvailable,
+            supportsCurrentProcessor: supportsCurrentProcessor, supportsCurrentStateCache: supportsCurrentStateCache,
+            supportsStreaming: supportsStreaming, supportsNonStreaming: supportsNonStreaming,
+            supportsStopSequences: supportsStopSequences, hasQualifiedRowMappedTransactions: hasQualifiedRowMappedTransactions,
+            maximumProposalDepth: cappedDepth, maximumPromptTokens: maximumPromptTokens,
+            maximumCompletionTokens: maximumCompletionTokens, completeWindowBytesByDepth: completeWindowBytesByDepth,
+            family: family, throughputDeltaPPM: throughputDeltaPPM,
+            maximumNativeActiveRows: maximumNativeActiveRows, supportsSampling: supportsSampling,
+            adaptationConfig: cappedAdaptation)
+    }
+
     static let unavailable = NativeMTPCapability(
         admitted: false,
         revoked: false,
@@ -643,7 +670,108 @@ enum NativeMTPOnDeviceSelfCheck {
         "native-mtp-selfcheck-ordinary-\(challengeID)-\(runNonce)-\(attempt)"
     }
 
-    struct Verdict: Equatable {
+    /// #2586: native challenge probe request id carries a per-run nonce and
+    /// candidate depth so remeasure attempts and depth step-down probes never
+    /// collide with earlier scheduler idempotency entries or expire past the
+    /// idempotency window.
+    static func nativeChallengeRequestID(
+        challengeID: String,
+        runNonce: String,
+        depth: Int,
+        attempt: Int
+    ) -> String {
+        "native-mtp-selftest-\(challengeID)-d\(depth)-\(runNonce)-\(attempt)"
+    }
+
+    /// #2586: native workload probe request id carries a per-run nonce and
+    /// candidate depth.
+    static func nativeWorkloadRequestID(
+        label: String,
+        runNonce: String,
+        depth: Int,
+        attempt: Int
+    ) -> String {
+        "native-mtp-selfcheck-native-\(label)-d\(depth)-\(runNonce)-\(attempt)"
+    }
+
+    /// #2586: candidate proposal depths to probe on `no_net_gain` (or when the
+    /// primary depth only achieved a prompt ceiling). Always tries `maxDepth`
+    /// first; when `adaptiveStartDepth` is set (CB adaptive tuples starting at
+    /// depth 2), only steps down below `adaptiveStartDepth` so identical
+    /// effective depths are not re-probed.
+    static func candidateProposalDepths(
+        startingAt maxDepth: Int,
+        adaptiveStartDepth: Int? = nil
+    ) -> [Int] {
+        guard maxDepth > 0 else { return [] }
+        let stepCeiling = adaptiveStartDepth.map { min(maxDepth, $0) } ?? maxDepth
+        return [maxDepth] + [3, 2, 1].filter { $0 < maxDepth && $0 <= stepCeiling }
+    }
+
+    /// Outcome of evaluating one candidate proposal depth during self-check.
+    struct DepthCandidate: Equatable, Sendable {
+        let depth: Int
+        let points: [PointMeasurement]
+        let verdict: Verdict
+        let promptCeiling: Int?
+    }
+
+    /// #2586: selects the fastest passing candidate depth. Prefers a full pass
+    /// (`promptCeiling == nil`) over a ceiling-capped pass, then the highest
+    /// passing speedup, breaking ties by preferring the larger depth.
+    static func bestAdmittedDepth(_ candidates: [DepthCandidate]) -> DepthCandidate? {
+        candidates
+            .filter { $0.verdict.passed }
+            .max { lhs, rhs in
+                let lhsFull = lhs.promptCeiling == nil
+                let rhsFull = rhs.promptCeiling == nil
+                if lhsFull != rhsFull { return !lhsFull && rhsFull }
+                if lhs.verdict.speedup != rhs.verdict.speedup {
+                    return lhs.verdict.speedup < rhs.verdict.speedup
+                }
+                return lhs.depth < rhs.depth
+            }
+    }
+
+    /// #2586: runs the self-check at `maxDepth`, and if that misses on speed
+    /// alone (`no_net_gain`) or only achieves a prompt-ceiling pass, steps down
+    /// through `candidateProposalDepths(startingAt: maxDepth, adaptiveStartDepth:)`
+    /// and admits the fastest passing depth (preferring a full pass over a
+    /// ceiling-capped pass). Fast GPUs that get a full pass at `maxDepth` run
+    /// zero extra probes. Any non-speed failure (`token_mismatch`, `empty_output`,
+    /// `no_probe_points`) at ANY depth fails closed immediately.
+    static func evaluateDepthStepDown<Context>(
+        startingAt maxDepth: Int,
+        adaptiveStartDepth: Int? = nil,
+        measure: (Int) async throws -> (candidate: DepthCandidate, context: Context)
+    ) async throws -> (selected: DepthCandidate, context: Context)? {
+        let depths = candidateProposalDepths(startingAt: maxDepth, adaptiveStartDepth: adaptiveStartDepth)
+        guard let primaryDepth = depths.first else { return nil }
+        let primary = try await measure(primaryDepth)
+        if primary.candidate.verdict.passed && primary.candidate.promptCeiling == nil {
+            return (selected: primary.candidate, context: primary.context)
+        }
+        if !primary.candidate.verdict.passed && primary.candidate.verdict.reason != "no_net_gain" {
+            return (selected: primary.candidate, context: primary.context)
+        }
+        let stepDownDepths = Array(depths.dropFirst())
+        guard !stepDownDepths.isEmpty else { return (selected: primary.candidate, context: primary.context) }
+        var evaluated: [(candidate: DepthCandidate, context: Context)] = [primary]
+        for depth in stepDownDepths {
+            let result = try await measure(depth)
+            if !result.candidate.verdict.passed && result.candidate.verdict.reason != "no_net_gain" {
+                return (selected: result.candidate, context: result.context)
+            }
+            evaluated.append(result)
+        }
+        if let best = bestAdmittedDepth(evaluated.map(\.candidate)),
+           let winner = evaluated.first(where: { $0.candidate.depth == best.depth }) {
+            return (selected: winner.candidate, context: winner.context)
+        }
+        return (selected: primary.candidate, context: primary.context)
+    }
+
+    struct Verdict: Equatable, Sendable {
         let passed: Bool
         /// `passed`, `token_mismatch`, `no_net_gain`, `empty_output`,
         /// `no_probe_points`.

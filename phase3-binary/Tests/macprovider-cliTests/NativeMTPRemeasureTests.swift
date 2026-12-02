@@ -102,4 +102,37 @@ final class NativeMTPRemeasureTests: XCTestCase {
         XCTAssertTrue(acquired)
         await turn.release()
     }
+
+    /// #2586: every remeasure attempt and depth step-down probe mints a fresh
+    /// request/idempotency key across both native and ordinary legs so retries
+    /// never replay cached 0.000s timings or expire with idempotencyWindowExpired.
+    func testFreshIdempotencyKeysAcrossRemeasureAttemptsAndDepths() {
+        var seen: Set<String> = []
+        let challengeID = "inkling-challenge-1"
+        for remeasure in 0 ..< 4 {
+            let nativeNonce = "remeasure-\(remeasure)-native"
+            let ordinaryNonce = "remeasure-\(remeasure)-ordinary"
+            for depth in NativeMTPOnDeviceSelfCheck.candidateProposalDepths(startingAt: 6) {
+                for attempt in 0 ..< NativeMTPOnDeviceSelfCheck.repetitions {
+                    let challengeKey = NativeMTPOnDeviceSelfCheck.nativeChallengeRequestID(
+                        challengeID: challengeID, runNonce: nativeNonce, depth: depth, attempt: attempt
+                    )
+                    XCTAssertTrue(seen.insert(challengeKey).inserted, "duplicate challenge key: \(challengeKey)")
+
+                    let workloadKey = NativeMTPOnDeviceSelfCheck.nativeWorkloadRequestID(
+                        label: "ctx200_out128", runNonce: nativeNonce, depth: depth, attempt: attempt
+                    )
+                    XCTAssertTrue(seen.insert(workloadKey).inserted, "duplicate workload key: \(workloadKey)")
+                }
+            }
+            for attempt in 0 ..< NativeMTPOnDeviceSelfCheck.repetitions {
+                let ordinaryKey = NativeMTPOnDeviceSelfCheck.ordinaryReferenceRequestID(
+                    challengeID: "\(challengeID)-speed", runNonce: ordinaryNonce, attempt: attempt
+                )
+                XCTAssertTrue(seen.insert(ordinaryKey).inserted, "duplicate ordinary key: \(ordinaryKey)")
+            }
+        }
+        // 4 remeasures * (4 depths * 2 repetitions * 2 native legs + 2 ordinary attempts) = 72 unique keys.
+        XCTAssertEqual(seen.count, 72)
+    }
 }

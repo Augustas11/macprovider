@@ -248,4 +248,244 @@ final class NativeMTPSelfCheckWorkloadTests: XCTestCase {
         ), line)
         XCTAssertTrue(line.hasSuffix(" min_speedup=1.03\n"), line)
     }
+
+    // MARK: - #2586 proposal depth step-down
+
+    func testCandidateProposalDepthLadder() {
+        XCTAssertEqual(Check.candidateProposalDepths(startingAt: 6), [6, 3, 2, 1])
+        XCTAssertEqual(Check.candidateProposalDepths(startingAt: 5), [5, 3, 2, 1])
+        XCTAssertEqual(Check.candidateProposalDepths(startingAt: 4), [4, 3, 2, 1])
+        XCTAssertEqual(Check.candidateProposalDepths(startingAt: 3), [3, 2, 1])
+        XCTAssertEqual(Check.candidateProposalDepths(startingAt: 2), [2, 1])
+        XCTAssertEqual(Check.candidateProposalDepths(startingAt: 1), [1])
+        XCTAssertEqual(Check.candidateProposalDepths(startingAt: 0), [])
+    }
+
+    func testCappingProposalDepthLowersOnlyDepthAndNeverRaises() {
+        let signed = NativeMTPCapability(
+            admitted: true, revoked: false, revocationStateAvailable: true,
+            supportsCurrentProcessor: true, supportsCurrentStateCache: true,
+            supportsStreaming: true, supportsNonStreaming: true, supportsStopSequences: true,
+            hasQualifiedRowMappedTransactions: true, maximumProposalDepth: 6,
+            maximumPromptTokens: 200_000, maximumCompletionTokens: 32_768
+        )
+        let stepped = signed.cappingProposalDepth(at: 2)
+        XCTAssertEqual(stepped.maximumProposalDepth, 2)
+        XCTAssertEqual(signed.cappingProposalDepth(at: 10).maximumProposalDepth, 6, "never raised")
+        XCTAssertEqual(stepped.maximumPromptTokens, 200_000)
+        XCTAssertEqual(stepped.maximumCompletionTokens, 32_768)
+    }
+
+    func testDepthStepDownSkipsExtraProbesWhenSignedDepthPasses() async throws {
+        var probed: [Int] = []
+        let result = try await Check.evaluateDepthStepDown(startingAt: 6) { depth in
+            probed.append(depth)
+            let points = [
+                self.point("challenge", ordinaryTPS: 100, nativeTPS: 140),
+                self.point("ctx200_out128", ordinaryTPS: 100, nativeTPS: 130),
+            ]
+            let candidate = Check.DepthCandidate(
+                depth: depth, points: points, verdict: Check.admit(points), promptCeiling: nil
+            )
+            return (candidate, "depth-\(depth)")
+        }
+        XCTAssertEqual(probed, [6])
+        XCTAssertEqual(result?.selected.depth, 6)
+        XCTAssertEqual(result?.selected.verdict.passed, true)
+        XCTAssertEqual(result?.context, "depth-6")
+    }
+
+    /// M5 32 GB scenario (#2586): depth 6 misses on speed (0.916x), so the
+    /// self-check steps down through 3 -> 2 -> 1 and admits the fastest depth
+    /// that beats 1.03x with exact token parity.
+    func testDepthStepDownAdmitsFastestPassingLighterDepth() async throws {
+        var probed: [Int] = []
+        let speedByDepth: [Int: Double] = [6: 91.6, 3: 101.0, 2: 122.0, 1: 111.0]
+        let result = try await Check.evaluateDepthStepDown(startingAt: 6) { depth in
+            probed.append(depth)
+            let points = [
+                self.point("challenge", ordinaryTPS: 100, nativeTPS: 130),
+                self.point("ctx200_out128", ordinaryTPS: 100, nativeTPS: speedByDepth[depth]!),
+            ]
+            let candidate = Check.DepthCandidate(
+                depth: depth, points: points, verdict: Check.admit(points), promptCeiling: nil
+            )
+            return (candidate, depth)
+        }
+        XCTAssertEqual(probed, [6, 3, 2, 1])
+        XCTAssertEqual(result?.selected.depth, 2)
+        XCTAssertEqual(result?.selected.verdict.passed, true)
+        XCTAssertEqual(result?.selected.verdict.speedup ?? 0, 1.22, accuracy: 1e-9)
+    }
+
+    func testDepthStepDownPrefersFullPassOverPromptCeilingPass() async throws {
+        let result = try await Check.evaluateDepthStepDown(startingAt: 6) { depth in
+            let points: [Check.PointMeasurement]
+            var verdict: Check.Verdict
+            var ceiling: Int?
+            switch depth {
+            case 6:
+                points = [
+                    self.point("challenge", ordinaryTPS: 100, nativeTPS: 120, promptTokens: 51),
+                    self.point("ctx200_out128", ordinaryTPS: 100, nativeTPS: 92, promptTokens: 341),
+                ]
+                verdict = Check.admit(points)
+            case 3:
+                points = [
+                    self.point("challenge", ordinaryTPS: 100, nativeTPS: 140, promptTokens: 51),
+                    self.point("ctx200_out128", ordinaryTPS: 100, nativeTPS: 135, promptTokens: 341),
+                    self.point("ctx4000_out256", ordinaryTPS: 100, nativeTPS: 101, promptTokens: 3673),
+                ]
+                verdict = Check.admit(points)
+                ceiling = Check.promptCeiling(points)
+                if ceiling != nil {
+                    verdict = Check.Verdict(passed: true, reason: "passed_prompt_ceiling", speedup: 1.35, point: "ctx4000_out256")
+                }
+            case 2:
+                points = [
+                    self.point("challenge", ordinaryTPS: 100, nativeTPS: 120, promptTokens: 51),
+                    self.point("ctx200_out128", ordinaryTPS: 100, nativeTPS: 118, promptTokens: 341),
+                    self.point("ctx4000_out256", ordinaryTPS: 100, nativeTPS: 112, promptTokens: 3673),
+                ]
+                verdict = Check.admit(points)
+            default:
+                points = [
+                    self.point("challenge", ordinaryTPS: 100, nativeTPS: 110, promptTokens: 51),
+                    self.point("ctx200_out128", ordinaryTPS: 100, nativeTPS: 108, promptTokens: 341),
+                    self.point("ctx4000_out256", ordinaryTPS: 100, nativeTPS: 106, promptTokens: 3673),
+                ]
+                verdict = Check.admit(points)
+            }
+            return (Check.DepthCandidate(depth: depth, points: points, verdict: verdict, promptCeiling: ceiling), depth)
+        }
+        XCTAssertEqual(result?.selected.depth, 2)
+        XCTAssertNil(result?.selected.promptCeiling)
+        XCTAssertEqual(result?.selected.verdict.passed, true)
+    }
+
+    func testDepthStepDownFallsBackToOrdinaryWhenNoDepthBeatsThreshold() async throws {
+        var probed: [Int] = []
+        let result = try await Check.evaluateDepthStepDown(startingAt: 6) { depth in
+            probed.append(depth)
+            let points = [
+                self.point("challenge", ordinaryTPS: 100, nativeTPS: 110),
+                self.point("ctx200_out128", ordinaryTPS: 100, nativeTPS: 101),
+            ]
+            return (Check.DepthCandidate(depth: depth, points: points, verdict: Check.admit(points), promptCeiling: nil), depth)
+        }
+        XCTAssertEqual(probed, [6, 3, 2, 1])
+        XCTAssertEqual(result?.selected.verdict.passed, false)
+        XCTAssertEqual(result?.selected.verdict.reason, "no_net_gain")
+    }
+
+    func testDepthStepDownStopsImmediatelyOnTokenMismatch() async throws {
+        var probed: [Int] = []
+        let result = try await Check.evaluateDepthStepDown(startingAt: 6) { depth in
+            probed.append(depth)
+            let points = [
+                self.point("challenge", ordinaryTPS: 100, nativeTPS: 150, nativeTokens: [1, 2, 3, 9]),
+            ]
+            return (Check.DepthCandidate(depth: depth, points: points, verdict: Check.admit(points), promptCeiling: nil), depth)
+        }
+        XCTAssertEqual(probed, [6], "must not step down past an exactness failure")
+        XCTAssertEqual(result?.selected.verdict.passed, false)
+        XCTAssertEqual(result?.selected.verdict.reason, "token_mismatch")
+    }
+
+    func testDepthStepDownFailsClosedOnStepDownTokenMismatchOrEmptyOutput() async throws {
+        // Primary depth 6 misses on speed; step-down depth 3 hits token_mismatch.
+        // Must stop immediately without probing 2 or 1 and must NOT admit any depth.
+        var probed: [Int] = []
+        let mismatch = try await Check.evaluateDepthStepDown(startingAt: 6) { depth in
+            probed.append(depth)
+            let points: [Check.PointMeasurement]
+            switch depth {
+            case 6:
+                points = [
+                    self.point("challenge", ordinaryTPS: 100, nativeTPS: 120),
+                    self.point("ctx200_out128", ordinaryTPS: 100, nativeTPS: 95),
+                ]
+            case 3:
+                points = [
+                    self.point("challenge", ordinaryTPS: 100, nativeTPS: 120),
+                    self.point("ctx200_out128", ordinaryTPS: 100, nativeTPS: 120, nativeTokens: [1, 2, 3, 9]),
+                ]
+            default:
+                points = [
+                    self.point("challenge", ordinaryTPS: 100, nativeTPS: 130),
+                    self.point("ctx200_out128", ordinaryTPS: 100, nativeTPS: 130),
+                ]
+            }
+            return (Check.DepthCandidate(depth: depth, points: points, verdict: Check.admit(points), promptCeiling: nil), depth)
+        }
+        XCTAssertEqual(probed, [6, 3], "must stop immediately on step-down token_mismatch")
+        XCTAssertEqual(mismatch?.selected.verdict.passed, false)
+        XCTAssertEqual(mismatch?.selected.verdict.reason, "token_mismatch")
+
+        // Step-down empty_output must also fail closed rather than falling back to retryable no_net_gain.
+        var emptyProbed: [Int] = []
+        let empty = try await Check.evaluateDepthStepDown(startingAt: 6) { depth in
+            emptyProbed.append(depth)
+            let points: [Check.PointMeasurement] = depth == 6
+                ? [self.point("challenge", ordinaryTPS: 100, nativeTPS: 95)]
+                : [Check.PointMeasurement(name: "challenge", mtpTokens: [], mtpSeconds: 1, referenceTokens: [], ordinarySeconds: 1)]
+            return (Check.DepthCandidate(depth: depth, points: points, verdict: Check.admit(points), promptCeiling: nil), depth)
+        }
+        XCTAssertEqual(emptyProbed, [6, 3])
+        XCTAssertEqual(empty?.selected.verdict.passed, false)
+        XCTAssertEqual(empty?.selected.verdict.reason, "empty_output")
+    }
+
+    func testDepthStepDownContinuesPastPrimaryPromptCeilingToFindFullPass() async throws {
+        var probed: [Int] = []
+        let result = try await Check.evaluateDepthStepDown(startingAt: 6) { depth in
+            probed.append(depth)
+            if depth == 6 {
+                let points = [
+                    self.point("challenge", ordinaryTPS: 100, nativeTPS: 130, promptTokens: 51),
+                    self.point("ctx200_out128", ordinaryTPS: 100, nativeTPS: 125, promptTokens: 341),
+                    self.point("ctx4000_out256", ordinaryTPS: 100, nativeTPS: 98, promptTokens: 3673),
+                ]
+                let ceiling = Check.promptCeiling(points)
+                let prefixSpeedup = Check.admit(Array(points.dropLast())).speedup
+                let verdict = Check.Verdict(passed: true, reason: "passed_prompt_ceiling", speedup: prefixSpeedup, point: "ctx4000_out256")
+                return (Check.DepthCandidate(depth: depth, points: points, verdict: verdict, promptCeiling: ceiling), depth)
+            }
+            let longTPS: Double = depth == 2 ? 115 : 101
+            let points = [
+                self.point("challenge", ordinaryTPS: 100, nativeTPS: 120, promptTokens: 51),
+                self.point("ctx200_out128", ordinaryTPS: 100, nativeTPS: 118, promptTokens: 341),
+                self.point("ctx4000_out256", ordinaryTPS: 100, nativeTPS: longTPS, promptTokens: 3673),
+            ]
+            return (Check.DepthCandidate(depth: depth, points: points, verdict: Check.admit(points), promptCeiling: nil), depth)
+        }
+        XCTAssertEqual(probed, [6, 3, 2, 1])
+        XCTAssertEqual(result?.selected.depth, 2)
+        XCTAssertNil(result?.selected.promptCeiling)
+        XCTAssertEqual(result?.selected.verdict.reason, "passed")
+    }
+
+    func testCappingProposalDepthClampsAdaptationConfigAndAdaptiveLadder() throws {
+        let cfg = try NativeMTPAdaptationConfig(
+            qualifiedMaximumDepth: 6,
+            decreaseThresholdPPM: 350_000,
+            increaseThresholdPPM: 750_000,
+            maxVerificationPositionsPerCommittedMilli: 3_000
+        )
+        let signed = NativeMTPCapability(
+            admitted: true, revoked: false, revocationStateAvailable: true,
+            supportsCurrentProcessor: true, supportsCurrentStateCache: true,
+            supportsStreaming: true, supportsNonStreaming: true, supportsStopSequences: true,
+            hasQualifiedRowMappedTransactions: true, maximumProposalDepth: 6,
+            maximumPromptTokens: 200_000, maximumCompletionTokens: 32_768,
+            adaptationConfig: cfg
+        )
+        let stepped = signed.cappingProposalDepth(at: 2)
+        XCTAssertEqual(stepped.maximumProposalDepth, 2)
+        XCTAssertEqual(stepped.adaptationConfig?.qualifiedMaximumDepth, 2)
+        XCTAssertEqual(Check.candidateProposalDepths(startingAt: 6, adaptiveStartDepth: 2), [6, 2, 1])
+        XCTAssertEqual(Check.candidateProposalDepths(startingAt: 5, adaptiveStartDepth: 2), [5, 2, 1])
+        XCTAssertEqual(Check.candidateProposalDepths(startingAt: 2, adaptiveStartDepth: 2), [2, 1])
+        XCTAssertEqual(Check.candidateProposalDepths(startingAt: 1, adaptiveStartDepth: 2), [1])
+    }
 }
