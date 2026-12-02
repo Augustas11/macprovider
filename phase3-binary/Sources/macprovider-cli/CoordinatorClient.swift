@@ -704,6 +704,7 @@ actor CoordinatorClient {
     }
 
     private var inferenceRelay: InferenceRelay?
+    private let localUsageStore: LocalUsageStore?
     private static let fleetConversationCacheAuthority = FleetConversationCacheAuthority()
     private let relayBlindRuntime: RelayBlindProviderRuntime?
     private let privacyPostureProbe: (any PrivacyPostureProbe)?
@@ -1051,6 +1052,7 @@ actor CoordinatorClient {
         operatorResumeLeaseStore: ProviderLifecycleLeaseStore? = nil,
         lifecycleOperationID: String? = nil,
         operatorPausedInitially: Bool = false,
+        localUsageStore: LocalUsageStore? = nil,
         watchdogExitPreparation: @escaping @Sendable () -> Void = {},
         // Issue #189: injectable in tests; production uses Darwin.exit(1)
         // so the launchd KeepAlive contract recovers the wedged process.
@@ -1104,6 +1106,7 @@ actor CoordinatorClient {
         self.coordinatorURL = url
         self.appConfig = config
         self.providerStatus = providerStatus
+        self.localUsageStore = localUsageStore
         self.drainTimeoutSeconds = config.drainTimeoutSeconds
         // SPEC-001 v1.1.2 / SPEC-002 v1.0.4 F-2: provider_id is the operator-issued
         // stable identifier matching coordinator's config.providers[] map. If unset,
@@ -2678,6 +2681,7 @@ actor CoordinatorClient {
                 guard let runtime = modelRuntime as? ModelRuntime else { return false }
                 return await runtime.purgeFleetConversation(conversationKey: conversationKey)
             },
+            localUsageStore: localUsageStore,
             sendFrame: sendFrame
         )
     }
