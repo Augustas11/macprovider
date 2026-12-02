@@ -35,7 +35,7 @@ LOCKSH=$POC/scratchpad/studio-lock.sh
 OWNER=t2548
 STALL_MIN=30
 SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 macstudio)
-SHIP=(phase3-binary scripts/lab/2548)
+SHIP=(phase3-binary scripts/lab/2548 docs/evidence/glm53-flash-t4-2026-10-17)
 RC=99
 mkdir -p "$SCR" "$RES"; : > "$LOG"
 say() { echo "$(date '+%H:%M:%S') $*" | tee -a "$LOG"; }

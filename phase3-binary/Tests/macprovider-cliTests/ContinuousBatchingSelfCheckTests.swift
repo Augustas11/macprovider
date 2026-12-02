@@ -1590,7 +1590,8 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         let passShape = try XCTUnwrap(normalized.range(of: "reason=pass_mixed_order"))
         let passesJudged = try XCTUnwrap(normalized.range(of: "let passCheck = try await checkRows("))
         XCTAssertLessThan(passShape.lowerBound, passesJudged.lowerBound)
-        XCTAssertTrue(normalized.contains("cohort: decodeOnly || sameOrder"))
+        XCTAssertTrue(normalized.contains("cohort: true"))
+        XCTAssertFalse(normalized.contains("cohort: false"))
     }
 
     /// The three rows of a same-order reference run decode in the same
