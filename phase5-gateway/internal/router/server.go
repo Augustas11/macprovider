@@ -266,7 +266,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/swarms/available", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSwarmsAvailable)))
 	mux.Handle("/v1/swarm/completions", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleSwarmCompletions)))
 	mux.Handle("/v1/swarm/batch/completions", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleSwarmBatchCompletions)))
-	mux.HandleFunc("/v1/swarms/", s.handleSwarmUsage)
+	mux.Handle("/v1/swarms/", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSwarmUsage)))
 	mux.Handle("/v1/chat/completions", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleChatCompletions)))
 	mux.Handle("/v1/receipts/", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleBuyerReceipt)))
 	mux.HandleFunc("/v1/creator/", s.handleCreatorProxy)

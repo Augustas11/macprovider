@@ -23,6 +23,20 @@ const (
 	swarmUsageReadBound  = 2 * time.Second
 )
 
+type swarmSeatUsageObserverKey struct{}
+
+type swarmSeatUsageObservation struct {
+	UsageComplete      bool
+	PromptTokens       int64
+	CachedPromptTokens int64
+	CompletionTokens   int64
+	ReceiptID          string
+}
+
+func withSwarmSeatUsageObserver(ctx context.Context, fn func(swarmSeatUsageObservation)) context.Context {
+	return context.WithValue(ctx, swarmSeatUsageObserverKey{}, fn)
+}
+
 func validSwarmTag(raw string) bool {
 	if len(raw) == 0 || len(raw) > maxSwarmTagLen {
 		return false
@@ -144,6 +158,15 @@ func (s *Server) recordSwarmUsage(r *http.Request, accountID, swarmID, seatID, f
 		outcome = failureReason
 	}
 	receiptID := buyerVisibleReceiptHeader(rawReceiptHeader)
+	if obs, ok := r.Context().Value(swarmSeatUsageObserverKey{}).(func(swarmSeatUsageObservation)); ok && obs != nil {
+		obs(swarmSeatUsageObservation{
+			UsageComplete:      usageComplete,
+			PromptTokens:       promptTokens,
+			CachedPromptTokens: cachedPromptTokens,
+			CompletionTokens:   completionTokens,
+			ReceiptID:          receiptID,
+		})
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), swarmUsageWriteBound)
 	defer cancel()
 	if err := s.store.InsertSwarmUsageEvent(ctx, storage.SwarmUsageEvent{

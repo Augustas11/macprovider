@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,18 +18,24 @@ import (
 )
 
 const (
-	maxSwarmSpecBodyBytes    = 256 * 1024
-	maxSwarmSeatResponseBody = 4 * 1024 * 1024
-	maxSwarmAgents           = 8
-	maxSwarmLoops            = 4
-	maxSwarmTaskLen          = 64 * 1024
-	maxSwarmBatchTasks       = 32
-	maxSwarmBatchConcurrency = 8
-	defaultSwarmBatchConc    = 4
+	maxSwarmSpecBodyBytes       = 256 * 1024
+	maxSwarmSeatResponseBody    = 4 * 1024 * 1024
+	maxSwarmSeatContentBytes    = 256 * 1024
+	maxSwarmChainedPromptBytes  = 128 * 1024
+	maxSwarmAgents              = 8
+	maxSwarmLoops               = 4
+	maxSwarmTaskLen             = 64 * 1024
+	maxSwarmBatchTasks          = 32
+	maxSwarmBatchConcurrency    = 8
+	defaultSwarmBatchConc       = 4
+	maxSwarmInFlightSeats       = 8
+	maxSwarmBatchSeatExecutions = 64
 )
 
 var (
-	councilVerdictLineRe = regexp.MustCompile(`(?i)\bVERDICT\s*:\s*(PASS|FAIL)\b`)
+	// Anchored to line start (allowing optional markdown bold prefix) so trailing
+	// prose mentioning "VERDICT: PASS" mid-sentence cannot override an earlier FAIL.
+	councilVerdictLineRe = regexp.MustCompile(`^(?i)(?:\*\*)?VERDICT\s*:\s*(PASS|FAIL)\b`)
 	councilSeverityRe    = regexp.MustCompile(`(?i)\b(\d+)\s+(CRITICAL|HIGH|MEDIUM|LOW|INFO)\b`)
 )
 
@@ -227,6 +235,30 @@ func compileSwarmFlow(flow string, validNames map[string]struct{}) ([][]string, 
 	return stages, nil
 }
 
+func validateSwarmPolicyHeaders(r *http.Request) (string, string) {
+	if strings.TrimSpace(r.Header.Get("X-MacProvider-Privacy-Class")) != "" {
+		return "invalid_swarm_spec", "X-MacProvider-Privacy-Class is not supported on plaintext swarm orchestration endpoints"
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-MacProvider-Privacy-Mode")), "relay_blind_required") {
+		return "invalid_swarm_spec", "X-MacProvider-Privacy-Mode: relay_blind_required is not supported on plaintext swarm orchestration endpoints"
+	}
+	return "", ""
+}
+
+func hasAmbiguousSwarmCredentials(r *http.Request) bool {
+	present := 0
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		present++
+	}
+	if strings.TrimSpace(r.Header.Get("X-Demo-Token")) != "" {
+		present++
+	}
+	if strings.TrimSpace(r.Header.Get("X-Api-Key")) != "" {
+		present++
+	}
+	return present > 1
+}
+
 func validateSwarmSpecCommon(
 	swarmIDRaw, swarmTypeRaw string,
 	agentsIn []swarmAgentSpec,
@@ -262,6 +294,9 @@ func validateSwarmSpecCommon(
 	}
 	if maxLoops < 1 || maxLoops > maxSwarmLoops {
 		return nil, "invalid_swarm_spec", fmt.Sprintf("max_loops must be between 1 and %d", maxSwarmLoops)
+	}
+	if maxLoops > 1 && swarmType != "SequentialWorkflow" && swarmType != "Flow" {
+		return nil, "invalid_swarm_spec", fmt.Sprintf("max_loops > 1 is only supported for SequentialWorkflow and Flow, not %s", swarmType)
 	}
 
 	agents := make([]swarmAgentSpec, 0, len(agentsIn))
@@ -366,6 +401,9 @@ func (r *boundedResponseRecorder) Write(p []byte) (int, error) {
 	if r.statusCode == 0 {
 		r.statusCode = http.StatusOK
 	}
+	if len(p) == 0 {
+		return 0, nil
+	}
 	remaining := r.limit - r.body.Len()
 	if remaining > 0 {
 		if len(p) <= remaining {
@@ -380,6 +418,13 @@ func (r *boundedResponseRecorder) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func clampStringBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	return s[:maxBytes]
+}
+
 func (s *Server) executeSwarmSeat(
 	ctx context.Context,
 	parentReq *http.Request,
@@ -389,6 +434,7 @@ func (s *Server) executeSwarmSeat(
 	stage int,
 	loop int,
 	seq int64,
+	remainingBudget int64,
 ) swarmSeatExecution {
 	start := s.now()
 	res := swarmSeatExecution{
@@ -401,6 +447,13 @@ func (s *Server) executeSwarmSeat(
 		Status:    "failed",
 	}
 
+	if ctx.Err() != nil {
+		res.HTTPStatus = http.StatusRequestTimeout
+		res.Error = "request canceled"
+		res.LatencyMS = s.now().Sub(start).Milliseconds()
+		return res
+	}
+
 	messages := make([]map[string]string, 0, 2)
 	if strings.TrimSpace(agent.SystemPrompt) != "" {
 		messages = append(messages, map[string]string{
@@ -410,15 +463,22 @@ func (s *Server) executeSwarmSeat(
 	}
 	messages = append(messages, map[string]string{
 		"role":    "user",
-		"content": userContent,
+		"content": clampStringBytes(userContent, maxSwarmChainedPromptBytes),
 	})
 	payload := map[string]any{
 		"model":    agent.ModelName,
 		"messages": messages,
 		"stream":   false,
 	}
-	if agent.MaxTokens > 0 {
-		payload["max_tokens"] = agent.MaxTokens
+	effectiveMaxTokens := agent.MaxTokens
+	if remainingBudget > 0 {
+		budgetCap := int(minInt64(remainingBudget, math.MaxInt32))
+		if effectiveMaxTokens == 0 || effectiveMaxTokens > budgetCap {
+			effectiveMaxTokens = budgetCap
+		}
+	}
+	if effectiveMaxTokens > 0 {
+		payload["max_tokens"] = effectiveMaxTokens
 	}
 	if agent.Temperature != nil {
 		payload["temperature"] = *agent.Temperature
@@ -430,8 +490,21 @@ func (s *Server) executeSwarmSeat(
 		return res
 	}
 
+	var (
+		obsMu       sync.Mutex
+		obsReceived bool
+		obsData     swarmSeatUsageObservation
+	)
 	seatReqID := fmt.Sprintf("%s-s%d", requestID(parentReq), seq)
 	subCtx := context.WithValue(ctx, requestIDKey{}, seatReqID)
+	// Mark as client-supplied so idlessDedupe never collapses distinct batch or loop seats.
+	subCtx = context.WithValue(subCtx, requestIDClassKey{}, retry503RequestIDClassClientSupplied)
+	subCtx = withSwarmSeatUsageObserver(subCtx, func(obs swarmSeatUsageObservation) {
+		obsMu.Lock()
+		obsReceived = true
+		obsData = obs
+		obsMu.Unlock()
+	})
 	subReq, err := http.NewRequestWithContext(subCtx, http.MethodPost, "/v1/chat/completions", bytes.NewReader(rawBody))
 	if err != nil {
 		res.Error = "failed to build seat request"
@@ -443,8 +516,33 @@ func (s *Server) executeSwarmSeat(
 	if auth := parentReq.Header.Get("Authorization"); auth != "" {
 		subReq.Header.Set("Authorization", auth)
 	}
+	for _, hdrName := range []string{
+		"X-Real-IP",
+		"X-MacProvider-Privacy-Mode",
+		"X-MacProvider-Pool-Select",
+		"X-MacProvider-Engine-Select",
+		"X-MacProvider-Engine",
+	} {
+		if val := strings.TrimSpace(parentReq.Header.Get(hdrName)); val != "" {
+			subReq.Header.Set(hdrName, val)
+		}
+	}
 	subReq.Header.Set(swarmIDHeader, swarmID)
 	subReq.Header.Set(seatIDHeader, agent.SeatID)
+
+	// Enforce mid-swarm kill-switch and rollout buyer-hold before dispatching.
+	if s.publicPaused("/v1/chat/completions") {
+		res.HTTPStatus = http.StatusServiceUnavailable
+		res.Error = "Public API is temporarily paused while capacity catches up"
+		res.LatencyMS = s.now().Sub(start).Milliseconds()
+		return res
+	}
+	if s.buyerHeld(subReq) {
+		res.HTTPStatus = http.StatusServiceUnavailable
+		res.Error = "Buyer requests are temporarily held during rollout"
+		res.LatencyMS = s.now().Sub(start).Milliseconds()
+		return res
+	}
 
 	rec := newBoundedResponseRecorder(maxSwarmSeatResponseBody)
 	s.handleChatCompletions(rec, subReq)
@@ -495,10 +593,34 @@ func (s *Server) executeSwarmSeat(
 		res.Error = "invalid seat completion JSON"
 		return res
 	}
-	if len(chatResp.Choices) > 0 {
-		res.Content = chatResp.Choices[0].Message.Content
+	if len(chatResp.Choices) == 0 {
+		res.Error = "empty seat completion choices"
+		return res
 	}
-	if chatResp.Usage != nil {
+	res.Content = clampStringBytes(chatResp.Choices[0].Message.Content, maxSwarmSeatContentBytes)
+
+	// Prefer the verified settlement observation emitted by recordSwarmUsage so
+	// inline usage_complete matches GET /v1/swarms/{id}/usage fail-closed.
+	obsMu.Lock()
+	hasObs := obsReceived
+	obs := obsData
+	obsMu.Unlock()
+
+	if hasObs {
+		p := maxInt64(obs.PromptTokens, 0)
+		c := minInt64(maxInt64(obs.CachedPromptTokens, 0), p)
+		o := maxInt64(obs.CompletionTokens, 0)
+		res.PromptTokens = p
+		res.CachedPromptTokens = c
+		res.CompletionTokens = o
+		res.TotalTokens = p + o
+		res.UsageComplete = obs.UsageComplete
+		if res.ReceiptID == "" && obs.ReceiptID != "" {
+			res.ReceiptID = obs.ReceiptID
+		}
+	} else if chatResp.Usage != nil {
+		// Fail closed when no settlement observer ran: record tokens for visibility
+		// but keep UsageComplete = false.
 		p := maxInt64(chatResp.Usage.PromptTokens, 0)
 		c := maxInt64(chatResp.Usage.CachedPromptTokens, 0)
 		if c == 0 && chatResp.Usage.PromptTokensDetails != nil {
@@ -512,10 +634,17 @@ func (s *Server) executeSwarmSeat(
 		res.CachedPromptTokens = c
 		res.CompletionTokens = o
 		res.TotalTokens = p + o
-		res.UsageComplete = true
+		res.UsageComplete = false
 	}
 	res.Status = "succeeded"
 	return res
+}
+
+func saturatingAddInt(a, b int) int {
+	if b > 0 && a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	return a + b
 }
 
 func formatAttributedBlock(exec swarmSeatExecution) string {
@@ -578,6 +707,49 @@ func buildSwarmRollup(execs []swarmSeatExecution) swarmRollupSummary {
 	}
 }
 
+func extractBalancedJSONObjects(text string) []string {
+	var objs []string
+	depth := 0
+	inStr := false
+	escaped := false
+	start := -1
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			if depth == 0 {
+				start = i
+			}
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+				if depth == 0 && start >= 0 {
+					objs = append(objs, text[start:i+1])
+					start = -1
+				}
+			}
+		}
+	}
+	return objs
+}
+
 func parseCouncilLaneOutput(exec swarmSeatExecution) swarmCouncilLaneVerdict {
 	out := swarmCouncilLaneVerdict{
 		SeatID:  exec.SeatID,
@@ -589,56 +761,66 @@ func parseCouncilLaneOutput(exec swarmSeatExecution) swarmCouncilLaneVerdict {
 	if exec.Status != "succeeded" {
 		return out
 	}
+
+	// 1. Try JSON verdict objects (supports both single-line and multi-line/fenced JSON),
+	// scanning from the last object backward.
+	objs := extractBalancedJSONObjects(exec.Content)
+	for i := len(objs) - 1; i >= 0; i-- {
+		var obj struct {
+			Verdict  string `json:"verdict"`
+			Critical int    `json:"critical"`
+			High     int    `json:"high"`
+			Medium   int    `json:"medium"`
+			Low      int    `json:"low"`
+			Info     int    `json:"info"`
+		}
+		if json.Unmarshal([]byte(objs[i]), &obj) == nil && strings.TrimSpace(obj.Verdict) != "" {
+			v := strings.ToUpper(strings.TrimSpace(obj.Verdict))
+			if (v == "PASS" || v == "FAIL") && obj.Critical >= 0 && obj.High >= 0 && obj.Medium >= 0 && obj.Low >= 0 && obj.Info >= 0 {
+				out.Valid = true
+				out.Verdict = v
+				out.Critical = obj.Critical
+				out.High = obj.High
+				out.Medium = obj.Medium
+				out.Low = obj.Low
+				out.Info = obj.Info
+				return out
+			}
+			return out
+		}
+	}
+
+	// 2. Try anchored VERDICT: PASS|FAIL line from the bottom up.
 	lines := strings.Split(exec.Content, "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line == "" {
 			continue
 		}
-		if strings.HasPrefix(line, "{") {
-			var obj struct {
-				Verdict  string `json:"verdict"`
-				Critical int    `json:"critical"`
-				High     int    `json:"high"`
-				Medium   int    `json:"medium"`
-				Low      int    `json:"low"`
-				Info     int    `json:"info"`
-			}
-			if json.Unmarshal([]byte(line), &obj) == nil {
-				v := strings.ToUpper(strings.TrimSpace(obj.Verdict))
-				if (v == "PASS" || v == "FAIL") && obj.Critical >= 0 && obj.High >= 0 && obj.Medium >= 0 && obj.Low >= 0 && obj.Info >= 0 {
-					out.Valid = true
-					out.Verdict = v
-					out.Critical = obj.Critical
-					out.High = obj.High
-					out.Medium = obj.Medium
-					out.Low = obj.Low
-					out.Info = obj.Info
-					return out
-				}
-			}
-		}
 		if m := councilVerdictLineRe.FindStringSubmatch(line); len(m) == 2 {
-			out.Valid = true
-			out.Verdict = strings.ToUpper(m[1])
+			seenSev := make(map[string]bool, 5)
+			counts := map[string]int{"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
 			for _, sm := range councilSeverityRe.FindAllStringSubmatch(line, -1) {
 				n, err := strconv.Atoi(sm[1])
 				if err != nil || n < 0 {
-					continue
+					// Fail closed on overflowing or malformed severity count.
+					return out
 				}
-				switch strings.ToUpper(sm[2]) {
-				case "CRITICAL":
-					out.Critical = n
-				case "HIGH":
-					out.High = n
-				case "MEDIUM":
-					out.Medium = n
-				case "LOW":
-					out.Low = n
-				case "INFO":
-					out.Info = n
+				sev := strings.ToUpper(sm[2])
+				if seenSev[sev] {
+					// Fail closed on ambiguous duplicate severity count on the same line.
+					return out
 				}
+				seenSev[sev] = true
+				counts[sev] = n
 			}
+			out.Valid = true
+			out.Verdict = strings.ToUpper(m[1])
+			out.Critical = counts["CRITICAL"]
+			out.High = counts["HIGH"]
+			out.Medium = counts["MEDIUM"]
+			out.Low = counts["LOW"]
+			out.Info = counts["INFO"]
 			return out
 		}
 	}
@@ -655,11 +837,11 @@ func aggregateSwarmCouncil(execs []swarmSeatExecution, thresholds swarmCouncilTh
 	for _, e := range execs {
 		lv := parseCouncilLaneOutput(e)
 		lanes = append(lanes, lv)
-		totals["critical"] += lv.Critical
-		totals["high"] += lv.High
-		totals["medium"] += lv.Medium
-		totals["low"] += lv.Low
-		totals["info"] += lv.Info
+		totals["critical"] = saturatingAddInt(totals["critical"], lv.Critical)
+		totals["high"] = saturatingAddInt(totals["high"], lv.High)
+		totals["medium"] = saturatingAddInt(totals["medium"], lv.Medium)
+		totals["low"] = saturatingAddInt(totals["low"], lv.Low)
+		totals["info"] = saturatingAddInt(totals["info"], lv.Info)
 		if lv.Status == "succeeded" && lv.Valid && lv.Verdict == "PASS" {
 			passedLanes++
 		} else {
@@ -689,18 +871,15 @@ func aggregateSwarmCouncil(execs []swarmSeatExecution, thresholds swarmCouncilTh
 
 func selectRoutedSpecialist(routerOutput string, specialists []swarmAgentSpec) swarmAgentSpec {
 	trimmed := strings.TrimSpace(routerOutput)
-	// 1. Try structured JSON {"agent": "..."} or {"agent_name": "..."} or {"seat_id": "..."}.
-	for _, line := range strings.Split(trimmed, "\n") {
-		l := strings.TrimSpace(line)
-		if !strings.HasPrefix(l, "{") {
-			continue
-		}
+	// 1. Try structured JSON objects (supports single-line, multi-line, and fenced JSON).
+	objs := extractBalancedJSONObjects(trimmed)
+	for i := len(objs) - 1; i >= 0; i-- {
 		var obj struct {
 			Agent     string `json:"agent"`
 			AgentName string `json:"agent_name"`
 			SeatID    string `json:"seat_id"`
 		}
-		if json.Unmarshal([]byte(l), &obj) == nil {
+		if json.Unmarshal([]byte(objs[i]), &obj) == nil {
 			for _, candidate := range []string{obj.AgentName, obj.Agent, obj.SeatID} {
 				cand := strings.TrimSpace(candidate)
 				if cand == "" {
@@ -714,15 +893,37 @@ func selectRoutedSpecialist(routerOutput string, specialists []swarmAgentSpec) s
 			}
 		}
 	}
-	// 2. Fallback: exact substring match on agent name or seat ID.
+	// 2. Fallback: longest-name-first matching so "code" cannot steal "code_security".
+	ordered := append([]swarmAgentSpec(nil), specialists...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		li := max(len(ordered[i].AgentName), len(ordered[i].SeatID))
+		lj := max(len(ordered[j].AgentName), len(ordered[j].SeatID))
+		return li > lj
+	})
 	lower := strings.ToLower(trimmed)
-	for _, sp := range specialists {
+	for _, sp := range ordered {
 		if strings.Contains(lower, strings.ToLower(sp.AgentName)) || strings.Contains(lower, strings.ToLower(sp.SeatID)) {
 			return sp
 		}
 	}
 	// 3. Deterministic fallback: first specialist.
 	return specialists[0]
+}
+
+func acquireSem(ctx context.Context, sem chan struct{}) bool {
+	if sem == nil {
+		return ctx.Err() == nil
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case sem <- struct{}{}:
+		if ctx.Err() != nil {
+			<-sem
+			return false
+		}
+		return true
+	}
 }
 
 func (s *Server) runSwarmSpec(
@@ -732,6 +933,7 @@ func (s *Server) runSwarmSpec(
 	seqCounter *atomic.Int64,
 	sharedBudgetConsumed *atomic.Int64,
 	sharedBudgetIncomplete *atomic.Bool,
+	seatSem chan struct{},
 ) swarmCompletionResponse {
 	resp := swarmCompletionResponse{
 		SwarmID:   spec.SwarmID,
@@ -752,6 +954,16 @@ func (s *Server) runSwarmSpec(
 		}
 		return false
 	}
+	remainingBudget := func() int64 {
+		if spec.MaxTotalTokens <= 0 || sharedBudgetConsumed == nil {
+			return 0
+		}
+		rem := spec.MaxTotalTokens - sharedBudgetConsumed.Load()
+		if rem < 1 {
+			return 1
+		}
+		return rem
+	}
 	recordBudget := func(exec swarmSeatExecution) {
 		if sharedBudgetConsumed != nil && exec.TotalTokens > 0 {
 			sharedBudgetConsumed.Add(exec.TotalTokens)
@@ -761,21 +973,80 @@ func (s *Server) runSwarmSpec(
 		}
 	}
 
-	runParallel := func(agents []swarmAgentSpec, prompt string, stage int, loop int) []swarmSeatExecution {
+	runOneSeat := func(agent swarmAgentSpec, prompt string, stage int, loop int) (swarmSeatExecution, bool) {
+		if !acquireSem(ctx, seatSem) {
+			return swarmSeatExecution{
+				SeatID:     agent.SeatID,
+				AgentName:  agent.AgentName,
+				Role:       agent.Role,
+				Model:      agent.ModelName,
+				Stage:      stage,
+				Loop:       loop,
+				Status:     "failed",
+				HTTPStatus: http.StatusRequestTimeout,
+				Error:      "request canceled",
+			}, false
+		}
+		defer func() {
+			if seatSem != nil {
+				<-seatSem
+			}
+		}()
+		if budgetExceeded() {
+			return swarmSeatExecution{}, true
+		}
+		seq := seqCounter.Add(1)
+		exec := s.executeSwarmSeat(ctx, parentReq, spec.SwarmID, agent, prompt, stage, loop, seq, remainingBudget())
+		recordBudget(exec)
+		return exec, false
+	}
+
+	runParallel := func(agents []swarmAgentSpec, prompt string, stage int, loop int) ([]swarmSeatExecution, bool) {
 		out := make([]swarmSeatExecution, len(agents))
-		var wg sync.WaitGroup
+		skipped := make([]bool, len(agents))
+		var (
+			wg        sync.WaitGroup
+			hitBudget atomic.Bool
+		)
 		for i, ag := range agents {
 			wg.Add(1)
 			go func(idx int, agent swarmAgentSpec) {
 				defer wg.Done()
-				seq := seqCounter.Add(1)
-				exec := s.executeSwarmSeat(ctx, parentReq, spec.SwarmID, agent, prompt, stage, loop, seq)
-				recordBudget(exec)
+				defer func() {
+					if rec := recover(); rec != nil {
+						out[idx] = swarmSeatExecution{
+							SeatID:     agent.SeatID,
+							AgentName:  agent.AgentName,
+							Role:       agent.Role,
+							Model:      agent.ModelName,
+							Stage:      stage,
+							Loop:       loop,
+							Status:     "failed",
+							HTTPStatus: http.StatusInternalServerError,
+							Error:      "internal seat execution error",
+						}
+						if sharedBudgetIncomplete != nil {
+							sharedBudgetIncomplete.Store(true)
+						}
+					}
+				}()
+				exec, budgetHit := runOneSeat(agent, prompt, stage, loop)
+				if budgetHit {
+					skipped[idx] = true
+					hitBudget.Store(true)
+					return
+				}
 				out[idx] = exec
 			}(i, ag)
 		}
 		wg.Wait()
-		return out
+		executed := make([]swarmSeatExecution, 0, len(agents))
+		for i := range out {
+			if !skipped[i] {
+				executed = append(executed, out[i])
+			}
+		}
+		return executed, hitBudget.Load()
 	}
 
 	switch spec.SwarmType {
@@ -783,21 +1054,26 @@ func (s *Server) runSwarmSpec(
 		current := spec.Task
 		for loop := 1; loop <= spec.MaxLoops; loop++ {
 			for stageIdx, agent := range spec.Agents {
-				if budgetExceeded() {
+				if ctx.Err() != nil {
+					resp.Status = "partial"
+					break
+				}
+				exec, budgetHit := runOneSeat(agent, current, stageIdx, loop)
+				if budgetHit {
 					resp.BudgetReached = true
 					resp.Status = "budget_exceeded"
 					break
 				}
-				seq := seqCounter.Add(1)
-				exec := s.executeSwarmSeat(ctx, parentReq, spec.SwarmID, agent, current, stageIdx, loop, seq)
-				recordBudget(exec)
 				resp.Seats = append(resp.Seats, exec)
 				if exec.Status != "succeeded" {
 					resp.Status = "partial"
 					break
 				}
 				resp.Output = exec.Content
-				current = fmt.Sprintf("Original task:\n%s\n\nPrevious step:\n%s", spec.Task, formatAttributedBlock(exec))
+				current = clampStringBytes(
+					fmt.Sprintf("Original task:\n%s\n\nPrevious step:\n%s", spec.Task, formatAttributedBlock(exec)),
+					maxSwarmChainedPromptBytes,
+				)
 			}
 			if resp.Status != "completed" {
 				break
@@ -816,34 +1092,36 @@ func (s *Server) runSwarmSpec(
 				workers = append(workers, spec.Agents[i])
 			}
 		}
-		if budgetExceeded() {
+		workerExecs, hitBudget := runParallel(workers, spec.Task, 0, 1)
+		resp.Seats = append(resp.Seats, workerExecs...)
+		if hitBudget {
 			resp.BudgetReached = true
 			resp.Status = "budget_exceeded"
-			break
 		}
-		workerExecs := runParallel(workers, spec.Task, 0, 1)
-		resp.Seats = append(resp.Seats, workerExecs...)
 		blocks := make([]string, 0, len(workerExecs))
 		for _, e := range workerExecs {
 			if e.Status != "succeeded" {
-				resp.Status = "partial"
+				if resp.Status == "completed" {
+					resp.Status = "partial"
+				}
 			} else {
 				blocks = append(blocks, formatAttributedBlock(e))
 			}
 		}
-		if synth != nil && len(blocks) > 0 {
-			if budgetExceeded() {
+		if synth != nil && len(blocks) > 0 && !hitBudget && ctx.Err() == nil {
+			synthPrompt := clampStringBytes(
+				fmt.Sprintf("Task:\n%s\n\nSeat outputs:\n%s", spec.Task, strings.Join(blocks, "\n\n---\n\n")),
+				maxSwarmChainedPromptBytes,
+			)
+			synthExec, synthBudgetHit := runOneSeat(*synth, synthPrompt, 1, 1)
+			if synthBudgetHit {
 				resp.BudgetReached = true
 				resp.Status = "budget_exceeded"
 			} else {
-				synthPrompt := fmt.Sprintf("Task:\n%s\n\nSeat outputs:\n%s", spec.Task, strings.Join(blocks, "\n\n---\n\n"))
-				seq := seqCounter.Add(1)
-				synthExec := s.executeSwarmSeat(ctx, parentReq, spec.SwarmID, *synth, synthPrompt, 1, 1, seq)
-				recordBudget(synthExec)
 				resp.Seats = append(resp.Seats, synthExec)
 				if synthExec.Status == "succeeded" {
 					resp.Output = synthExec.Content
-				} else {
+				} else if resp.Status == "completed" {
 					resp.Status = "partial"
 				}
 			}
@@ -867,34 +1145,36 @@ func (s *Server) runSwarmSpec(
 			aggregator = &last
 			workers = workers[:len(workers)-1]
 		}
-		if budgetExceeded() {
+		workerExecs, hitBudget := runParallel(workers, spec.Task, 0, 1)
+		resp.Seats = append(resp.Seats, workerExecs...)
+		if hitBudget {
 			resp.BudgetReached = true
 			resp.Status = "budget_exceeded"
-			break
 		}
-		workerExecs := runParallel(workers, spec.Task, 0, 1)
-		resp.Seats = append(resp.Seats, workerExecs...)
 		blocks := make([]string, 0, len(workerExecs))
 		for _, e := range workerExecs {
 			if e.Status != "succeeded" {
-				resp.Status = "partial"
+				if resp.Status == "completed" {
+					resp.Status = "partial"
+				}
 			} else {
 				blocks = append(blocks, formatAttributedBlock(e))
 			}
 		}
-		if aggregator != nil && len(blocks) > 0 {
-			if budgetExceeded() {
+		if aggregator != nil && len(blocks) > 0 && !hitBudget && ctx.Err() == nil {
+			aggPrompt := clampStringBytes(
+				fmt.Sprintf("Synthesize the strongest, most accurate final answer for the task below using the candidate expert responses.\n\nTask:\n%s\n\nCandidate responses:\n%s", spec.Task, strings.Join(blocks, "\n\n---\n\n")),
+				maxSwarmChainedPromptBytes,
+			)
+			aggExec, aggBudgetHit := runOneSeat(*aggregator, aggPrompt, 1, 1)
+			if aggBudgetHit {
 				resp.BudgetReached = true
 				resp.Status = "budget_exceeded"
 			} else {
-				aggPrompt := fmt.Sprintf("Synthesize the strongest, most accurate final answer for the task below using the candidate expert responses.\n\nTask:\n%s\n\nCandidate responses:\n%s", spec.Task, strings.Join(blocks, "\n\n---\n\n"))
-				seq := seqCounter.Add(1)
-				aggExec := s.executeSwarmSeat(ctx, parentReq, spec.SwarmID, *aggregator, aggPrompt, 1, 1, seq)
-				recordBudget(aggExec)
 				resp.Seats = append(resp.Seats, aggExec)
 				if aggExec.Status == "succeeded" {
 					resp.Output = aggExec.Content
-				} else {
+				} else if resp.Status == "completed" {
 					resp.Status = "partial"
 				}
 			}
@@ -906,9 +1186,8 @@ func (s *Server) runSwarmSpec(
 		var history []string
 		for loop := 1; loop <= spec.MaxLoops; loop++ {
 			for stageIdx, stageNames := range spec.FlowStages {
-				if budgetExceeded() {
-					resp.BudgetReached = true
-					resp.Status = "budget_exceeded"
+				if ctx.Err() != nil {
+					resp.Status = "partial"
 					break
 				}
 				stageAgents := make([]swarmAgentSpec, 0, len(stageNames))
@@ -917,9 +1196,12 @@ func (s *Server) runSwarmSpec(
 				}
 				prompt := spec.Task
 				if len(history) > 0 {
-					prompt = fmt.Sprintf("Original task:\n%s\n\nUpstream stage outputs:\n%s", spec.Task, strings.Join(history, "\n\n---\n\n"))
+					prompt = clampStringBytes(
+						fmt.Sprintf("Original task:\n%s\n\nUpstream stage outputs:\n%s", spec.Task, strings.Join(history, "\n\n---\n\n")),
+						maxSwarmChainedPromptBytes,
+					)
 				}
-				stageExecs := runParallel(stageAgents, prompt, stageIdx, loop)
+				stageExecs, hitBudget := runParallel(stageAgents, prompt, stageIdx, loop)
 				resp.Seats = append(resp.Seats, stageExecs...)
 				stageBlocks := make([]string, 0, len(stageExecs))
 				stageFailed := false
@@ -933,6 +1215,11 @@ func (s *Server) runSwarmSpec(
 				history = append(history, stageBlocks...)
 				if len(stageBlocks) > 0 {
 					resp.Output = strings.Join(stageBlocks, "\n\n---\n\n")
+				}
+				if hitBudget {
+					resp.BudgetReached = true
+					resp.Status = "budget_exceeded"
+					break
 				}
 				if stageFailed {
 					resp.Status = "partial"
@@ -959,11 +1246,6 @@ func (s *Server) runSwarmSpec(
 				break
 			}
 		}
-		if budgetExceeded() {
-			resp.BudgetReached = true
-			resp.Status = "budget_exceeded"
-			break
-		}
 		var rosterLines []string
 		for _, sp := range specialists {
 			desc := sp.Description
@@ -972,10 +1254,16 @@ func (s *Server) runSwarmSpec(
 			}
 			rosterLines = append(rosterLines, fmt.Sprintf("- %s (seat_id=%s): %s", sp.AgentName, sp.SeatID, desc))
 		}
-		routerPrompt := fmt.Sprintf("Select the single best specialist for this task and reply with JSON {\"agent_name\": \"<name>\"}.\n\nSpecialists:\n%s\n\nTask:\n%s", strings.Join(rosterLines, "\n"), spec.Task)
-		seq := seqCounter.Add(1)
-		routerExec := s.executeSwarmSeat(ctx, parentReq, spec.SwarmID, routerAgent, routerPrompt, 0, 1, seq)
-		recordBudget(routerExec)
+		routerPrompt := clampStringBytes(
+			fmt.Sprintf("Select the single best specialist for this task and reply with JSON {\"agent_name\": \"<name>\"}.\n\nSpecialists:\n%s\n\nTask:\n%s", strings.Join(rosterLines, "\n"), spec.Task),
+			maxSwarmChainedPromptBytes,
+		)
+		routerExec, budgetHit := runOneSeat(routerAgent, routerPrompt, 0, 1)
+		if budgetHit {
+			resp.BudgetReached = true
+			resp.Status = "budget_exceeded"
+			break
+		}
 		resp.Seats = append(resp.Seats, routerExec)
 		if routerExec.Status != "succeeded" {
 			resp.Status = "partial"
@@ -983,14 +1271,12 @@ func (s *Server) runSwarmSpec(
 		}
 		chosen := selectRoutedSpecialist(routerExec.Content, specialists)
 		resp.RoutedSeatID = chosen.SeatID
-		if budgetExceeded() {
+		chosenExec, budgetHit2 := runOneSeat(chosen, spec.Task, 1, 1)
+		if budgetHit2 {
 			resp.BudgetReached = true
 			resp.Status = "budget_exceeded"
 			break
 		}
-		seq2 := seqCounter.Add(1)
-		chosenExec := s.executeSwarmSeat(ctx, parentReq, spec.SwarmID, chosen, spec.Task, 1, 1, seq2)
-		recordBudget(chosenExec)
 		resp.Seats = append(resp.Seats, chosenExec)
 		if chosenExec.Status == "succeeded" {
 			resp.Output = chosenExec.Content
@@ -999,27 +1285,62 @@ func (s *Server) runSwarmSpec(
 		}
 
 	case "CouncilAsAJudge":
-		if budgetExceeded() {
+		laneExecs, hitBudget := runParallel(spec.Agents, spec.Task, 0, 1)
+		resp.Seats = append(resp.Seats, laneExecs...)
+		if hitBudget {
 			resp.BudgetReached = true
 			resp.Status = "budget_exceeded"
-			break
 		}
-		laneExecs := runParallel(spec.Agents, spec.Task, 0, 1)
-		resp.Seats = append(resp.Seats, laneExecs...)
 		council := aggregateSwarmCouncil(laneExecs, spec.Thresholds)
 		resp.Council = council
 		resp.Output = fmt.Sprintf("VERDICT: %s (%d CRITICAL, %d HIGH, %d MEDIUM, %d LOW, %d INFO)",
 			council.Verdict, council.Totals["critical"], council.Totals["high"], council.Totals["medium"], council.Totals["low"], council.Totals["info"])
 		for _, e := range laneExecs {
-			if e.Status != "succeeded" {
+			if e.Status != "succeeded" && resp.Status == "completed" {
 				resp.Status = "partial"
 				break
 			}
 		}
 	}
 
+	// Post-run fail-closed budget check so single-stage/final-stage overshoots
+	// are always surfaced to the caller.
+	if spec.MaxTotalTokens > 0 && budgetExceeded() {
+		resp.BudgetReached = true
+		if resp.Status == "completed" {
+			resp.Status = "budget_exceeded"
+		}
+	}
+
+	// Distinguish total failure (0 seats succeeded) from partial completion.
+	succeededCount := 0
+	for _, e := range resp.Seats {
+		if e.Status == "succeeded" {
+			succeededCount++
+		}
+	}
+	if succeededCount == 0 && !resp.BudgetReached {
+		resp.Status = "failed"
+	}
+
 	resp.Usage = buildSwarmRollup(resp.Seats)
 	return resp
+}
+
+func swarmTotalFailureHTTPStatus(seats []swarmSeatExecution) int {
+	if len(seats) == 0 {
+		return http.StatusBadGateway
+	}
+	uniform := seats[0].HTTPStatus
+	for _, s := range seats[1:] {
+		if s.HTTPStatus != uniform {
+			return http.StatusBadGateway
+		}
+	}
+	if uniform >= 400 && uniform <= 599 {
+		return uniform
+	}
+	return http.StatusBadGateway
 }
 
 func (s *Server) handleSwarmsAvailable(w http.ResponseWriter, r *http.Request) {
@@ -1039,10 +1360,12 @@ func (s *Server) handleSwarmsAvailable(w http.ResponseWriter, r *http.Request) {
 			"CouncilAsAJudge",
 		},
 		"limits": map[string]int{
-			"max_agents":            maxSwarmAgents,
-			"max_loops":             maxSwarmLoops,
-			"max_batch_tasks":       maxSwarmBatchTasks,
-			"max_batch_concurrency": maxSwarmBatchConcurrency,
+			"max_agents":                maxSwarmAgents,
+			"max_loops":                 maxSwarmLoops,
+			"max_batch_tasks":           maxSwarmBatchTasks,
+			"max_batch_concurrency":     maxSwarmBatchConcurrency,
+			"max_in_flight_seats":       maxSwarmInFlightSeats,
+			"max_batch_seat_executions": maxSwarmBatchSeatExecutions,
 		},
 	})
 }
@@ -1055,11 +1378,15 @@ func (s *Server) handleSwarmCompletions(w http.ResponseWriter, r *http.Request) 
 	setNoStoreHeaders(w.Header())
 	w.Header().Add("Vary", "Authorization")
 
-	if s.cfg.KillSwitch.AllPublicAPI {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "public_api_paused", "Public API is temporarily paused while capacity catches up")
+	if hasAmbiguousSwarmCredentials(r) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "ambiguous_credentials", "Provide only one authentication credential header")
 		return
 	}
 	if _, ok := s.requireBearer(w, r); !ok {
+		return
+	}
+	if errCode, errMsg := validateSwarmPolicyHeaders(r); errCode != "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", errCode, errMsg)
 		return
 	}
 
@@ -1095,11 +1422,23 @@ func (s *Server) handleSwarmCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 	spec.Task = req.Task
 
+	// Serialize seat execution when max_total_tokens > 0 so parallel seats cannot
+	// overshoot the buyer's token cap via concurrent TOCTOU.
+	semSize := maxSwarmInFlightSeats
+	if spec.MaxTotalTokens > 0 {
+		semSize = 1
+	}
+	seatSem := make(chan struct{}, semSize)
+
 	var seq atomic.Int64
 	var consumed atomic.Int64
 	var incomplete atomic.Bool
-	result := s.runSwarmSpec(r.Context(), r, spec, &seq, &consumed, &incomplete)
-	writeJSON(w, http.StatusOK, result)
+	result := s.runSwarmSpec(r.Context(), r, spec, &seq, &consumed, &incomplete, seatSem)
+	httpStatus := http.StatusOK
+	if result.Status == "failed" {
+		httpStatus = swarmTotalFailureHTTPStatus(result.Seats)
+	}
+	writeJSON(w, httpStatus, result)
 }
 
 func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Request) {
@@ -1110,11 +1449,15 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 	setNoStoreHeaders(w.Header())
 	w.Header().Add("Vary", "Authorization")
 
-	if s.cfg.KillSwitch.AllPublicAPI {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "public_api_paused", "Public API is temporarily paused while capacity catches up")
+	if hasAmbiguousSwarmCredentials(r) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "ambiguous_credentials", "Provide only one authentication credential header")
 		return
 	}
 	if _, ok := s.requireBearer(w, r); !ok {
+		return
+	}
+	if errCode, errMsg := validateSwarmPolicyHeaders(r); errCode != "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", errCode, errMsg)
 		return
 	}
 
@@ -1156,6 +1499,14 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Bound total seat executions per batch request to prevent amplification DoS.
+	totalPlannedSeats := len(req.Tasks) * len(baseSpec.Agents) * baseSpec.MaxLoops
+	if totalPlannedSeats > maxSwarmBatchSeatExecutions {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_swarm_spec",
+			fmt.Sprintf("batch plan (%d seat executions) exceeds max_batch_seat_executions (%d)", totalPlannedSeats, maxSwarmBatchSeatExecutions))
+		return
+	}
+
 	conc := req.MaxConcurrency
 	if conc == 0 {
 		conc = defaultSwarmBatchConc
@@ -1164,39 +1515,74 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_swarm_spec", fmt.Sprintf("max_concurrency must be between 1 and %d", maxSwarmBatchConcurrency))
 		return
 	}
+	seatSemSize := maxSwarmInFlightSeats
+	if baseSpec.MaxTotalTokens > 0 {
+		conc = 1
+		seatSemSize = 1
+	}
 
 	results := make([]swarmCompletionResponse, len(req.Tasks))
 	var (
 		seq        atomic.Int64
 		consumed   atomic.Int64
 		incomplete atomic.Bool
-		sem        = make(chan struct{}, conc)
+		taskSem    = make(chan struct{}, conc)
+		seatSem    = make(chan struct{}, seatSemSize)
 		wg         sync.WaitGroup
 	)
 	for i, task := range req.Tasks {
+		if !acquireSem(r.Context(), taskSem) {
+			results[i] = swarmCompletionResponse{
+				SwarmID:   baseSpec.SwarmID,
+				SwarmType: baseSpec.SwarmType,
+				Status:    "failed",
+				Seats:     []swarmSeatExecution{},
+				Usage:     swarmRollupSummary{ReceiptIDs: []string{}},
+			}
+			continue
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(idx int, taskStr string) {
 			defer wg.Done()
-			defer func() { <-sem }()
+			defer func() { <-taskSem }()
+			defer func() {
+				if rec := recover(); rec != nil {
+					results[idx] = swarmCompletionResponse{
+						SwarmID:   baseSpec.SwarmID,
+						SwarmType: baseSpec.SwarmType,
+						Status:    "failed",
+						Seats:     []swarmSeatExecution{},
+						Usage:     swarmRollupSummary{ReceiptIDs: []string{}},
+					}
+					incomplete.Store(true)
+				}
+			}()
 			specCopy := *baseSpec
 			specCopy.Task = taskStr
-			results[idx] = s.runSwarmSpec(r.Context(), r, &specCopy, &seq, &consumed, &incomplete)
+			results[idx] = s.runSwarmSpec(r.Context(), r, &specCopy, &seq, &consumed, &incomplete, seatSem)
 		}(i, task)
 	}
 	wg.Wait()
 
-	allExecs := make([]swarmSeatExecution, 0, len(req.Tasks)*len(baseSpec.Agents))
+	allExecs := make([]swarmSeatExecution, 0, totalPlannedSeats)
 	budgetReached := false
-	status := "completed"
+	completedTasks := 0
 	for _, res := range results {
 		allExecs = append(allExecs, res.Seats...)
 		if res.BudgetReached {
 			budgetReached = true
-			status = "budget_exceeded"
-		} else if res.Status != "completed" && status == "completed" {
-			status = "partial"
 		}
+		if res.Status == "completed" {
+			completedTasks++
+		}
+	}
+	status := "completed"
+	if budgetReached {
+		status = "budget_exceeded"
+	} else if completedTasks == 0 {
+		status = "failed"
+	} else if completedTasks < len(results) {
+		status = "partial"
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

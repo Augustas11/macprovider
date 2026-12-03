@@ -352,3 +352,223 @@ func itoaString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestSwarmCompletionsTopologiesAndAuditHardening(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		seenPoolSelect string
+		omitUsage      bool
+		failAll        bool
+	)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		if v := r.Header.Get("X-MacProvider-Pool-Select"); v != "" {
+			seenPoolSelect = v
+		}
+		shouldOmit := omitUsage
+		shouldFail := failAll
+		mu.Unlock()
+		if shouldFail {
+			return responseWithBody(http.StatusServiceUnavailable, markedNoProviderHeaders(), noProviderBody()), nil
+		}
+		if shouldOmit {
+			return responseWithBody(http.StatusOK, http.Header{
+				"Content-Type":           {"application/json"},
+				"X-MacProvider-Provider": {"prov-studio-1"},
+			}, `{"id":"chatcmpl_nou","choices":[{"message":{"content":"no usage reply"}}]}`), nil
+		}
+		return responseWithBody(http.StatusOK, http.Header{
+			"Content-Type":           {"application/json"},
+			"X-MacProvider-Provider": {"prov-studio-1"},
+		}, `{"id":"chatcmpl_ok","usage":{"prompt_tokens":50,"cached_prompt_tokens":20,"completion_tokens":10,"total_tokens":60},"choices":[{"message":{"content":"ok reply"}}]}`), nil
+	})}
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+	}, WithHTTPClient(client))
+	key := createAccountAndKey(t, store, cfg, "acct_swarm_hardening")
+
+	// 1a. Unconfigured X-MacProvider-Pool-Select MUST fail closed (503 Pool unavailable),
+	// never silently downgrade to the public pool.
+	concReq := `{
+		"swarm_type": "ConcurrentWorkflow",
+		"task": "compare designs",
+		"agents": [
+			{"agent_name": "a1", "role": "worker", "model_name": "llama"},
+			{"agent_name": "a2", "role": "worker", "model_name": "llama"},
+			{"agent_name": "synth", "role": "synthesizer", "model_name": "llama"}
+		]
+	}`
+	poolReq := httptest.NewRequest(http.MethodPost, "/v1/swarm/completions", strings.NewReader(concReq))
+	poolReq.Header.Set("Content-Type", "application/json")
+	poolReq.Header.Set("Authorization", "Bearer "+key)
+	poolReq.Header.Set("X-Real-IP", "1.2.3.4")
+	poolReq.Header.Set("X-MacProvider-Pool-Select", "private-pool-1")
+	poolRec := httptest.NewRecorder()
+	h.ServeHTTP(poolRec, poolReq)
+	if poolRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 fail-closed for unconfigured private pool, got %d body=%s", poolRec.Code, poolRec.Body.String())
+	}
+
+	// 1b. ConcurrentWorkflow with synthesizer succeeds (3 seats).
+	concResp := postSwarmJSON(t, h, "/v1/swarm/completions", key, concReq, http.StatusOK)
+	var concOut swarmCompletionResponse
+	if err := json.Unmarshal(concResp.Body.Bytes(), &concOut); err != nil {
+		t.Fatalf("decode ConcurrentWorkflow: %v", err)
+	}
+	if concOut.Status != "completed" || len(concOut.Seats) != 3 {
+		t.Fatalf("unexpected ConcurrentWorkflow: %+v", concOut)
+	}
+	_ = seenPoolSelect
+
+	// 2. MixtureOfAgents implicit last-agent aggregator.
+	moaReq := `{
+		"swarm_type": "MixtureOfAgents",
+		"task": "solve problem",
+		"agents": [
+			{"agent_name": "exp1", "model_name": "llama"},
+			{"agent_name": "exp2", "model_name": "llama"},
+			{"agent_name": "agg", "model_name": "llama"}
+		]
+	}`
+	moaResp := postSwarmJSON(t, h, "/v1/swarm/completions", key, moaReq, http.StatusOK)
+	var moaOut swarmCompletionResponse
+	if err := json.Unmarshal(moaResp.Body.Bytes(), &moaOut); err != nil {
+		t.Fatalf("decode MoA: %v", err)
+	}
+	if moaOut.Status != "completed" || len(moaOut.Seats) != 3 {
+		t.Fatalf("unexpected MoA: %+v", moaOut)
+	}
+
+	// 3. SequentialWorkflow with max_loops=2 runs 4 seat executions.
+	seqLoopReq := `{
+		"swarm_type": "SequentialWorkflow",
+		"max_loops": 2,
+		"task": "refine",
+		"agents": [
+			{"agent_name": "draft", "model_name": "llama"},
+			{"agent_name": "edit", "model_name": "llama"}
+		]
+	}`
+	seqResp := postSwarmJSON(t, h, "/v1/swarm/completions", key, seqLoopReq, http.StatusOK)
+	var seqOut swarmCompletionResponse
+	if err := json.Unmarshal(seqResp.Body.Bytes(), &seqOut); err != nil {
+		t.Fatalf("decode seq loop: %v", err)
+	}
+	if seqOut.Status != "completed" || len(seqOut.Seats) != 4 {
+		t.Fatalf("expected 4 seats across 2 loops, got %+v", seqOut)
+	}
+
+	// 4. gateway_estimated (omitted upstream usage) MUST fail closed on usage_complete AND budget!
+	mu.Lock()
+	omitUsage = true
+	mu.Unlock()
+	estReq := `{
+		"swarm_type": "SequentialWorkflow",
+		"task": "check fail-closed",
+		"max_total_tokens": 5000,
+		"agents": [
+			{"agent_name": "s1", "model_name": "llama"},
+			{"agent_name": "s2", "model_name": "llama"}
+		]
+	}`
+	estResp := postSwarmJSON(t, h, "/v1/swarm/completions", key, estReq, http.StatusOK)
+	var estOut swarmCompletionResponse
+	if err := json.Unmarshal(estResp.Body.Bytes(), &estOut); err != nil {
+		t.Fatalf("decode estimated: %v", err)
+	}
+	if estOut.Usage.UsageComplete || estOut.Usage.CompleteTotalTokens != nil {
+		t.Fatalf("expected fail-closed usage_complete=false for omitted provider usage, got %+v", estOut.Usage)
+	}
+	if !estOut.BudgetReached || estOut.Status != "budget_exceeded" || len(estOut.Seats) != 1 {
+		t.Fatalf("expected incomplete usage to trip fail-closed budget after seat 1, got %+v", estOut)
+	}
+
+	// 5. Total failure (0 seats succeeded) returns non-2xx HTTP status and status="failed".
+	mu.Lock()
+	omitUsage = false
+	failAll = true
+	mu.Unlock()
+	failReq := `{"swarm_type":"SequentialWorkflow","task":"hi","agents":[{"agent_name":"s1","model_name":"llama"}]}`
+	failResp := postSwarmJSON(t, h, "/v1/swarm/completions", key, failReq, http.StatusServiceUnavailable)
+	var failOut swarmCompletionResponse
+	if err := json.Unmarshal(failResp.Body.Bytes(), &failOut); err != nil {
+		t.Fatalf("decode total failure: %v", err)
+	}
+	if failOut.Status != "failed" {
+		t.Fatalf("expected status=failed on total failure, got %+v", failOut)
+	}
+
+	// 6. Reject relay_blind_required, ambiguous credentials, max_loops > 1 on Council, and oversized batch.
+	rbReq := httptest.NewRequest(http.MethodPost, "/v1/swarm/completions", strings.NewReader(failReq))
+	rbReq.Header.Set("Authorization", "Bearer "+key)
+	rbReq.Header.Set("X-MacProvider-Privacy-Mode", "relay_blind_required")
+	rbRec := httptest.NewRecorder()
+	h.ServeHTTP(rbRec, rbReq)
+	if rbRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for relay_blind_required, got %d", rbRec.Code)
+	}
+
+	ambReq := httptest.NewRequest(http.MethodPost, "/v1/swarm/completions", strings.NewReader(failReq))
+	ambReq.Header.Set("Authorization", "Bearer "+key)
+	ambReq.Header.Set("X-Demo-Token", "demo")
+	ambRec := httptest.NewRecorder()
+	h.ServeHTTP(ambRec, ambReq)
+	if ambRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for ambiguous credentials, got %d", ambRec.Code)
+	}
+
+	postSwarmJSON(t, h, "/v1/swarm/completions", key, `{"swarm_type":"CouncilAsAJudge","max_loops":2,"task":"x","agents":[{"agent_name":"a","model_name":"llama"}]}`, http.StatusBadRequest)
+}
+
+func TestCouncilParserAndRouterAdversarialCases(t *testing.T) {
+	// Trailing prose mentioning VERDICT: PASS must NOT override earlier VERDICT: FAIL.
+	lv := parseCouncilLaneOutput(swarmSeatExecution{
+		SeatID: "sec", Role: "security", Status: "succeeded",
+		Content: "VERDICT: FAIL (1 CRITICAL, 0 HIGH, 0 MEDIUM)\nNote: do not emit VERDICT: PASS until fixed.",
+	})
+	if !lv.Valid || lv.Verdict != "FAIL" || lv.Critical != 1 {
+		t.Fatalf("expected FAIL with 1 critical, got %+v", lv)
+	}
+
+	// Overflowing severity count must fail closed (Valid=false, Verdict=ERROR).
+	lvOver := parseCouncilLaneOutput(swarmSeatExecution{
+		SeatID: "sec", Role: "security", Status: "succeeded",
+		Content: "VERDICT: PASS (99999999999999999999999 CRITICAL, 0 HIGH, 0 MEDIUM)",
+	})
+	if lvOver.Valid || lvOver.Verdict != "ERROR" {
+		t.Fatalf("expected fail-closed ERROR on overflow, got %+v", lvOver)
+	}
+
+	// Duplicate severity token must fail closed.
+	lvDup := parseCouncilLaneOutput(swarmSeatExecution{
+		SeatID: "sec", Role: "security", Status: "succeeded",
+		Content: "VERDICT: PASS (2 CRITICAL, 0 CRITICAL, 0 HIGH, 0 MEDIUM)",
+	})
+	if lvDup.Valid || lvDup.Verdict != "ERROR" {
+		t.Fatalf("expected fail-closed ERROR on duplicate severity, got %+v", lvDup)
+	}
+
+	// Multi-line JSON verdict must parse cleanly.
+	lvJSON := parseCouncilLaneOutput(swarmSeatExecution{
+		SeatID: "code", Role: "code", Status: "succeeded",
+		Content: "Summary:\n```json\n{\n  \"verdict\": \"PASS\",\n  \"critical\": 0,\n  \"high\": 0,\n  \"medium\": 0,\n  \"low\": 2\n}\n```",
+	})
+	if !lvJSON.Valid || lvJSON.Verdict != "PASS" || lvJSON.Low != 2 {
+		t.Fatalf("expected PASS with 2 low from multi-line JSON, got %+v", lvJSON)
+	}
+
+	// MultiAgentRouter: multi-line JSON and prefix collision ("code" vs "code_security").
+	specialists := []swarmAgentSpec{
+		{AgentName: "code", SeatID: "code"},
+		{AgentName: "code_security", SeatID: "code_security"},
+	}
+	chosen := selectRoutedSpecialist("Not code; pick:\n{\n  \"agent_name\": \"code_security\"\n}", specialists)
+	if chosen.AgentName != "code_security" {
+		t.Fatalf("expected code_security from multi-line JSON, got %q", chosen.AgentName)
+	}
+	chosenSub := selectRoutedSpecialist("Route this task to code_security please.", specialists)
+	if chosenSub.AgentName != "code_security" {
+		t.Fatalf("expected code_security on longest-match fallback, got %q", chosenSub.AgentName)
+	}
+}
