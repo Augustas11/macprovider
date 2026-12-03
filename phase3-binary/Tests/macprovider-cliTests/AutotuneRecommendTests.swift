@@ -7630,6 +7630,12 @@ final class AutotuneRecommendTests: XCTestCase {
             revision: "3eea042751cd296b7266628a8342c1749242e1fe",
             json: #"{"text_config":{"num_hidden_layers":24,"hidden_size":2304,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128}}"#
         ),
+        // Uncensored Inkling 2 Mini (#2467, v301): byte-identical config.json
+        // and KV geometry to the base row.
+        "openuncensored/inkling-2-mini-uncensored": (
+            revision: "28cd6433a062c435599af08d86fa163b5cc566df",
+            json: #"{"text_config":{"num_hidden_layers":24,"hidden_size":2304,"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128}}"#
+        ),
         "liquidai/lfm3-1.7b": (
             revision: "91f34088d6946482cbcae11b85d4657093618c34",
             json: #"{"max_position_embeddings":262144,"num_hidden_layers":24,"hidden_size":2048,"num_attention_heads":16,"num_key_value_heads":4,"head_dim":128,"layer_types":["conv","conv","full_attention","conv","sliding_attention","conv","full_attention","conv","sliding_attention","conv","full_attention","conv","sliding_attention","conv","full_attention","conv","sliding_attention","conv","full_attention","conv","sliding_attention","conv","full_attention","conv"]}"#
