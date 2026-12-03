@@ -97,6 +97,12 @@ struct SwarmCouncilLaneVerdict: Identifiable, Codable, Equatable, Sendable {
     let medium: Int
     let low: Int
     let info: Int
+
+    /// A lane without a readable verdict has no counts; showing zeros would read as clean.
+    var severitySummary: String {
+        guard valid else { return succeeded ? "No readable verdict" : "Seat did not finish" }
+        return "\(critical) CRITICAL · \(high) HIGH · \(medium) MEDIUM · \(low) LOW"
+    }
 }
 
 struct SwarmCouncilSummary: Codable, Equatable, Sendable {
@@ -358,6 +364,8 @@ struct SwarmSpecPortableAgent: Codable, Equatable, Sendable {
     let runtime: String
     let cliHarness: String?
     let modelName: String?
+    /// Absent in specs written before this field existed; treated as primary.
+    let underTest: Bool?
 
     enum CodingKeys: String, CodingKey {
         case agentName = "agent_name"
@@ -366,10 +374,39 @@ struct SwarmSpecPortableAgent: Codable, Equatable, Sendable {
         case runtime
         case cliHarness = "cli_harness"
         case modelName = "model_name"
+        case underTest = "under_test"
+    }
+}
+
+enum SwarmSpecImportError: Error, LocalizedError, Equatable, Sendable {
+    case tooLarge
+    case malformed
+    case unsupportedSchema(String)
+    case unsupportedSwarmType(String)
+    case contradictoryCouncil
+    case invalidSeat(String)
+    case unsafeGradeCommand
+
+    var errorDescription: String? {
+        switch self {
+        case .tooLarge: return "This swarm spec is too large to import."
+        case .malformed: return "This file is not a valid Malibu swarm spec."
+        case .unsupportedSchema(let version): return "Unsupported swarm spec version '\(version.prefix(64))'."
+        case .unsupportedSwarmType(let type): return "Unsupported swarm type '\(type.prefix(64))'."
+        case .contradictoryCouncil: return "The spec's swarm type and council setting disagree."
+        case .invalidSeat(let seatID): return "Seat '\(seatID.prefix(64))' has an unknown role, runtime, or harness."
+        case .unsafeGradeCommand:
+            return "The check command must be one line of plain text, at most \(SwarmSpecPortable.maxImportedGradeCommandBytes) characters. Remove it from the file and enter it in the editor."
+        }
     }
 }
 
 struct SwarmSpecPortable: Codable, Equatable, Sendable {
+    static let currentSchema = "malibu.swarms.v1"
+    static let maxImportBytes = 256 * 1024
+    /// Short enough that the editor shows the whole command before the user saves it.
+    static let maxImportedGradeCommandBytes = 240
+
     let schemaVersion: String
     let name: String
     let swarmType: String
@@ -403,18 +440,19 @@ struct SwarmSpecPortable: Codable, Equatable, Sendable {
         let portableAgents = definition.seats.map { seat -> SwarmSpecPortableAgent in
             let named = agentsLookup[seat.agentID]
             let role = seat.isLead ? "lead" : "worker"
-            let modelName: String? = seat.runtime == .cliHarness ? seat.cliModel : named?.target.title
+            let modelName: String? = seat.runtime == .cliHarness ? seat.cliModel : named.flatMap { $0.model.isEmpty ? nil : $0.model }
             return SwarmSpecPortableAgent(
                 agentName: named?.name ?? seat.seatID,
                 seatID: seat.seatID,
                 role: role,
                 runtime: seat.runtime.rawValue,
                 cliHarness: seat.cliHarness,
-                modelName: modelName
+                modelName: modelName,
+                underTest: seat.underTest
             )
         }
         return SwarmSpecPortable(
-            schemaVersion: "malibu.swarms.v1",
+            schemaVersion: currentSchema,
             name: definition.name,
             swarmType: swarmType,
             rearrangeFlow: definition.flowExpression,
@@ -424,6 +462,80 @@ struct SwarmSpecPortable: Codable, Equatable, Sendable {
             gradeCommand: definition.gradeCommand,
             agents: portableAgents
         )
+    }
+
+    static func decode(_ data: Data) throws -> SwarmSpecPortable {
+        guard data.count <= maxImportBytes else { throw SwarmSpecImportError.tooLarge }
+        do {
+            return try JSONDecoder().decode(SwarmSpecPortable.self, from: data)
+        } catch {
+            throw SwarmSpecImportError.malformed
+        }
+    }
+
+    /// Builds a new, unsaved definition. A seat whose agent name does not match exactly one
+    /// Named Agent stays unassigned, and the editor refuses to save until the user picks one.
+    /// Fields the topology does not use are dropped, so nothing hidden is imported.
+    func makeDefinition(agents: [AgentDefinition]) throws -> SwarmDefinition {
+        guard schemaVersion == Self.currentSchema else {
+            throw SwarmSpecImportError.unsupportedSchema(schemaVersion)
+        }
+        let topology: SwarmTopology
+        switch swarmType {
+        case "ConcurrentWorkflow", "CouncilAsAJudge":
+            guard councilEnabled == (swarmType == "CouncilAsAJudge") else {
+                throw SwarmSpecImportError.contradictoryCouncil
+            }
+            topology = .panel
+        case "Team": topology = .team
+        case "Legion": topology = .legion
+        case "Flow": topology = .flow
+        default: throw SwarmSpecImportError.unsupportedSwarmType(swarmType)
+        }
+
+        if topology == .legion, let gradeCommand {
+            guard gradeCommand.utf8.count <= Self.maxImportedGradeCommandBytes,
+                  gradeCommand.utf8.allSatisfy({ (0x20 ... 0x7E).contains($0) })
+            else { throw SwarmSpecImportError.unsafeGradeCommand }
+        }
+
+        let seats = try self.agents.map { spec -> SwarmSeatDefinition in
+            guard let runtime = SwarmSeatRuntime(rawValue: spec.runtime),
+                  ["lead", "worker"].contains(spec.role)
+            else { throw SwarmSpecImportError.invalidSeat(spec.seatID) }
+            let isCLI = runtime == .cliHarness
+            let matches = agents.filter { $0.name == spec.agentName }
+            let seat = SwarmSeatDefinition(
+                seatID: spec.seatID,
+                agentID: !isCLI && matches.count == 1 ? matches[0].id : UUID(),
+                runtime: runtime,
+                cliHarness: isCLI ? spec.cliHarness : nil,
+                cliModel: isCLI ? spec.modelName : nil,
+                isLead: spec.role == "lead",
+                underTest: spec.underTest ?? true
+            )
+            guard !isCLI || seat.resolvedHarness != nil else {
+                throw SwarmSpecImportError.invalidSeat(spec.seatID)
+            }
+            return seat
+        }
+
+        let definition = SwarmDefinition(
+            name: name,
+            topology: topology,
+            seats: seats,
+            maxConcurrency: maxConcurrency,
+            workspacePath: topology == .legion ? workspacePath : nil,
+            gradeCommand: topology == .legion ? gradeCommand : nil,
+            flowExpression: topology == .flow ? rearrangeFlow : nil,
+            councilEnabled: councilEnabled
+        )
+        if topology == .flow {
+            // Surface the specific flow error; validate() reports only a generic one.
+            _ = try SwarmFlowCompiler.compile(flow: rearrangeFlow ?? "", validSeatIDs: Set(seats.map(\.seatID)))
+        }
+        try definition.validate()
+        return definition
     }
 
     func encodePrettyJSON() throws -> String {

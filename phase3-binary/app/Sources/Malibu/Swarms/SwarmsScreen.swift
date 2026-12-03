@@ -43,6 +43,8 @@ struct SwarmsScreen: View {
                                 editing = tpl.makeDefinition(defaultAgentID: agents.agents.first?.id)
                             }
                         }
+                        Divider()
+                        Button("Import Spec…") { importSwarmSpec() }
                     } label: {
                         Label("Templates", systemImage: "sparkles")
                     }
@@ -135,6 +137,8 @@ struct SwarmsScreen: View {
                     }
                     .disabled(runner.isRunning)
                 }
+                Button("Import Spec") { importSwarmSpec() }
+                    .disabled(runner.isRunning)
                 Button("Export Spec") {
                     exportSwarmSpec(swarm)
                 }
@@ -188,18 +192,7 @@ struct SwarmsScreen: View {
                 .labelsHidden()
 
                 if let council = runner.councilSummary {
-                    HStack(spacing: 10) {
-                        Image(systemName: council.passed ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
-                            .foregroundStyle(council.passed ? .green : .red)
-                        Text("Council VERDICT: \(council.verdict.rawValue)")
-                            .font(.caption.weight(.semibold))
-                        Text("\(council.totalCritical) CRITICAL · \(council.totalHigh) HIGH · \(council.totalMedium) MEDIUM · \(council.passedLanes)/\(council.laneCount) lanes")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 6).fill((council.passed ? Color.green : Color.red).opacity(0.10)))
+                    councilVerdict(council)
                 }
                 inspectorBody
                 Divider()
@@ -241,6 +234,48 @@ struct SwarmsScreen: View {
         }
         .padding(20)
         .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func councilVerdict(_ council: SwarmCouncilSummary) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Image(systemName: council.passed ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                    .foregroundStyle(council.passed ? .green : .red)
+                Text("Council VERDICT: \(council.verdict.rawValue)")
+                    .font(.caption.weight(.semibold))
+                Text("\(council.totalCritical) CRITICAL · \(council.totalHigh) HIGH · \(council.totalMedium) MEDIUM · \(council.passedLanes)/\(council.laneCount) lanes")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 3) {
+                ForEach(council.lanes) { lane in
+                    GridRow {
+                        Text(lane.seatID)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(lane.verdict.rawValue)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(laneColor(lane.verdict))
+                        Text(lane.severitySummary)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .accessibilityIdentifier("malibu.swarms.council-lanes")
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 6).fill((council.passed ? Color.green : Color.red).opacity(0.10)))
+    }
+
+    private func laneColor(_ verdict: SwarmCouncilVerdictKind) -> Color {
+        switch verdict {
+        case .pass: return .green
+        case .fail: return .red
+        case .error: return .orange
+        }
     }
 
     private var seatStrip: some View {
@@ -487,6 +522,25 @@ struct SwarmsScreen: View {
         }
     }
 
+    /// Opens the imported spec in the editor; nothing is stored until the user reviews and saves it.
+    private func importSwarmSpec() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Import"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let data = try handle.read(upToCount: SwarmSpecPortable.maxImportBytes + 1) ?? Data()
+            editing = try SwarmSpecPortable.decode(data).makeDefinition(agents: agents.agents)
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     private func statusColor(_ status: SwarmSeatStatus) -> Color {
         switch status {
         case .queued: return .secondary
@@ -552,7 +606,8 @@ private struct SwarmEditorSheet: View {
                 TextField("Check / grade command (optional, e.g. swift test)", text: Binding(
                     get: { swarm.gradeCommand ?? "" },
                     set: { swarm.gradeCommand = $0.isEmpty ? nil : $0 }
-                ))
+                ), axis: .vertical)
+                .lineLimit(1 ... 5)
                 .textFieldStyle(.roundedBorder)
             }
             if swarm.topology == .flow {
