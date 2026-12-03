@@ -1,6 +1,12 @@
 # SPEC-025 — Native Mac App (signed `.dmg`, native Mac app with menu-bar presence)
 
-Status: DRAFT v0.47.0 · Owner: @Augustas11 · Target: 2026 Q3
+Status: DRAFT v0.48.0 · Owner: @Augustas11 · Target: 2026 Q3
+
+**Change log v0.48.0 (2026-12-03, Related: #2580):**
+R019 tasks may run a saved Panel, Team or Flow swarm instead of one agent. Each
+seat follows the task's pre-approved MCP tool list. Legion swarms are excluded,
+because their coding CLIs load tool servers that list cannot restrict. Existing
+requirement IDs remain stable.
 
 **Change log v0.47.0 (2026-11-16, Related: #2338):**
 R004 adds the models this Mac keeps loaded beside the current one
@@ -1211,7 +1217,7 @@ errors. These surfaces MUST NOT introduce privacy claims.
   error and stop further execution for that session. Regression tests MUST
   exercise the protocol and lifecycle against a fake stdio server in a
   temporary directory, including process-group termination and approval gates.
-- **SPEC-025-R019 Tasks.** A task stores an agent reference, prompt, schedule,
+- **SPEC-025-R019 Tasks.** A task stores an agent or saved-swarm reference, prompt, schedule,
   enabled flag and explicit pre-approved MCP tool allow-list chosen at task
   creation. Supported schedules are once at a date and time, hourly, daily
   at a time, and weekdays at a time, interpreted in the device-local timezone.
@@ -1223,7 +1229,11 @@ errors. These surfaces MUST NOT introduce privacy claims.
   and global task concurrency is one. Each run MUST cap inference/tool rounds,
   wall time and total requested output tokens. Unattended runs may call only
   their task's explicit pre-approved MCP tools; any other MCP call visibly
-  fails the run without execution or an interactive approval prompt. Quitting
+  fails the run without execution or an interactive approval prompt. For a swarm
+  task this applies to every seat, the caps apply to each seat session, and a
+  Legion swarm MUST NOT run as a task. A due swarm task waits while another swarm
+  runs. A Council verdict is part of the transcript and does not change the run's
+  status. Quitting
   MUST cancel active inference and tool processing and terminate owned MCP
   process groups cleanly. Each run records start, end, status (**succeeded**,
   **failed** with a reason, **preempted**, or **skipped**) and transcript.
