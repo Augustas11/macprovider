@@ -323,6 +323,11 @@ var (
 	privacyTestCodeBoundKeys = map[*relayblind.PrivacyAuthority]map[string]*ecdsa.PrivateKey{}
 )
 
+// privacyTestAttestation stands in for a stored App Attest attestation.
+func privacyTestAttestation(context.Context, string, string) ([]byte, []byte, int64, bool, error) {
+	return []byte{0xa1}, make([]byte, 32), 1_800_000_000, true, nil
+}
+
 func ensureTestCodeBoundKey(t *testing.T, authority *relayblind.PrivacyAuthority, providerID string) *ecdsa.PrivateKey {
 	t.Helper()
 	privacyTestCodeBoundMu.Lock()
@@ -351,8 +356,9 @@ func ensureTestCodeBoundKey(t *testing.T, authority *relayblind.PrivacyAuthority
 				id := sha256.Sum256(pub.Bytes())
 				return id[:], pub.Bytes(), true, nil
 			},
-			TeamID:   privacyTestTeamID,
-			BundleID: "tech.malibu.app",
+			AttestationLookup: privacyTestAttestation,
+			TeamID:            privacyTestTeamID,
+			BundleID:          "tech.malibu.app",
 		}); err != nil {
 			t.Fatal(err)
 		}

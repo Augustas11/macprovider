@@ -584,6 +584,30 @@ final class ControlSocketTests: XCTestCase {
         XCTAssertEqual(response, .statusResponse(currentModelID: "ready-model", runtimeState: .ready))
     }
 
+    /// A client that closes before its reply must not kill the provider with
+    /// SIGPIPE (#2609). The replies overflow the unread socket buffer, so the
+    /// server is still writing them when the client closes.
+    func testServerSurvivesClientClosingBeforeItsReplies() async throws {
+        let previous = signal(SIGPIPE, SIG_DFL)
+        defer { signal(SIGPIPE, previous) }
+        let socketPath = try makeSocketPath()
+        let server = makeServer(socketPath: socketPath, modelRuntime: makeRuntime(modelID: "ready-model"))
+        try await server.start()
+
+        let abandoned = try await ControlSocketClient.connect(socketPath: socketPath)
+        for _ in 0..<200 { try await abandoned.send(.statusRequest) }
+        try await Task.sleep(for: .milliseconds(100))
+        await abandoned.close()
+
+        let connection = try await ControlSocketClient.connect(socketPath: socketPath)
+        try await connection.send(.statusRequest)
+        let response = try await connection.receive(timeout: 5)
+        await connection.close()
+        await server.stop()
+
+        XCTAssertEqual(response, .statusResponse(currentModelID: "ready-model", runtimeState: .ready))
+    }
+
     func testServerPreparesAndAppliesTransactionScopedModelAdoption() async throws {
         let socketPath = try makeSocketPath()
         let authority = makeAdoptionAuthority()

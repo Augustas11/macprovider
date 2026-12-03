@@ -1,5 +1,15 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
+## Code-bound label needs its stored attestation (Related: #2552) — pending next Pearl runtime cut
+
+- [PR 2615](https://github.com/Augustas11/macprovider/pull/2615), merged 2026-12-03 as `23388f068`: a posture earns `code_bound_attested` only when the coordinator holds the attestation of the asserting key, and the directory log reads a bounded number of rows.
+- **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run`. Then watch `privacy_code_bound_rejected` for reason `attestation_missing`.
+
+## Conversation-cache disclosure: 12 hours (SPEC-006 v0.9.87, Related: #2552) — pending next Pearl runtime cut
+
+- The gateway's public privacy and docs pages state the real cache times. Live step: the next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `next --run`; also publish the refreshed console page. Probe: `https://api.malibu.tech/privacy` says 12 hours.
+- The privacy page dates its content-hash statement (December 2, 2026). Follow-up with the same release: use the same wording on partner pages that repeat the statement.
+
 ## Payout runner database connection — pending next Pearl runtime cut
 
 - The payout runner, the abandon endpoint and the reorg check no longer ask the database pool for a second connection while they hold one. With the production one-connection pool, the old code blocked itself. Inactive today because `payout.enabled` is false; it must be live before payouts are turned on.

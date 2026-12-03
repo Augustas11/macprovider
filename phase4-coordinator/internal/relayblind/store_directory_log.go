@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
+	rb "github.com/augstar/macprovider-relayblind"
 )
 
 var ErrDirectoryLogEmpty = errors.New("relayblind: directory transparency log is empty")
@@ -24,6 +25,12 @@ CREATE TABLE IF NOT EXISTS privacy_directory_log (
   created_at_unix INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_privacy_directory_log_sha ON privacy_directory_log(directory_sha256);
+CREATE TABLE IF NOT EXISTS privacy_directory_log_nodes (
+  level INTEGER NOT NULL,
+  node_index INTEGER NOT NULL,
+  node_hash BLOB NOT NULL,
+  PRIMARY KEY (level, node_index)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS privacy_app_attest_attestations (
   provider_id TEXT PRIMARY KEY,
   key_id TEXT NOT NULL,
@@ -37,6 +44,90 @@ CREATE TABLE IF NOT EXISTS privacy_app_attest_attestations (
 	}
 	// Backfill column on existing DBs created before enrolled_at_unix was added.
 	_, _ = s.db.ExecContext(ctx, `ALTER TABLE privacy_app_attest_attestations ADD COLUMN enrolled_at_unix INTEGER NOT NULL DEFAULT 0`)
+	// Entries written before privacy_directory_log_nodes existed. Best effort: a
+	// damaged log must not stop the coordinator. Appends retry the catch-up, and
+	// log reads that need a missing node fail closed.
+	_ = sqliteutil.Transact(ctx, s.db, func(ctx context.Context, conn *sql.Conn) error {
+		head, ok, err := directoryLogHead(ctx, conn)
+		if err != nil || !ok {
+			return err
+		}
+		return extendDirectoryLogNodes(ctx, conn, directoryLogNodes(ctx, conn, nil), head.LogIndex+1)
+	})
+	return nil
+}
+
+const directoryLogColumns = `log_index, prev_entry_hash, directory_sha256, issued_at_unix, entry_hash, root_hash`
+
+func scanDirectoryLogEntry(scan func(...any) error) (DirectoryLogEntry, error) {
+	var e DirectoryLogEntry
+	err := scan(&e.LogIndex, &e.PrevEntryHash, &e.DirectorySHA256, &e.IssuedAtUnix, &e.EntryHash, &e.RootHash)
+	return e, err
+}
+
+// directoryLogHead reads the latest entry; ok is false for an empty log.
+func directoryLogHead(ctx context.Context, conn *sql.Conn) (entry DirectoryLogEntry, ok bool, err error) {
+	entry, err = scanDirectoryLogEntry(conn.QueryRowContext(ctx, `SELECT `+directoryLogColumns+` FROM privacy_directory_log ORDER BY log_index DESC LIMIT 1`).Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DirectoryLogEntry{}, false, nil
+	}
+	if err != nil {
+		return DirectoryLogEntry{}, false, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return entry, true, nil
+}
+
+// directoryLogNodes reads Merkle nodes: level 0 from the log entries, higher
+// levels from privacy_directory_log_nodes. Stored nodes never change. pending
+// is the entry the caller is about to insert, or nil.
+func directoryLogNodes(ctx context.Context, conn *sql.Conn, pending *DirectoryLogEntry) rb.DirectoryLogNodeReader {
+	return func(level uint, index uint64) ([32]byte, error) {
+		if level == 0 {
+			if pending != nil && index == pending.LogIndex {
+				return rb.DirectoryLogLeafNode(pending.EntryHash)
+			}
+			var entryHash string
+			if err := conn.QueryRowContext(ctx, `SELECT entry_hash FROM privacy_directory_log WHERE log_index=?`, int64(index)).Scan(&entryHash); err != nil {
+				return [32]byte{}, fmt.Errorf("%w: directory log entry %d: %v", ErrStoreUnavailable, index, err)
+			}
+			return rb.DirectoryLogLeafNode(entryHash)
+		}
+		var raw []byte
+		if err := conn.QueryRowContext(ctx, `SELECT node_hash FROM privacy_directory_log_nodes WHERE level=? AND node_index=?`, int64(level), int64(index)).Scan(&raw); err != nil {
+			return [32]byte{}, fmt.Errorf("%w: directory log node %d/%d: %v", ErrStoreUnavailable, level, index, err)
+		}
+		if len(raw) != 32 {
+			return [32]byte{}, fmt.Errorf("%w: directory log node %d/%d length", ErrStoreUnavailable, level, index)
+		}
+		return [32]byte(raw), nil
+	}
+}
+
+// extendDirectoryLogNodes stores every complete subtree of the first size
+// entries that is not stored yet. One append adds one node on average; entries
+// from a coordinator without this table are caught up here.
+func extendDirectoryLogNodes(ctx context.Context, conn *sql.Conn, read rb.DirectoryLogNodeReader, size uint64) error {
+	var pairs int64
+	if err := conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(node_index)+1, 0) FROM privacy_directory_log_nodes WHERE level=1`).Scan(&pairs); err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	// Only an odd index completes a subtree.
+	for index := uint64(pairs)*2 + 1; index < size; index += 2 {
+		node, err := read(0, index)
+		if err != nil {
+			return err
+		}
+		for level := uint(0); (index>>level)&1 == 1; level++ {
+			left, err := read(level, (index>>level)-1)
+			if err != nil {
+				return err
+			}
+			node = rb.DirectoryLogParentNode(left, node)
+			if _, err := conn.ExecContext(ctx, `INSERT INTO privacy_directory_log_nodes(level, node_index, node_hash) VALUES(?,?,?)`, int64(level)+1, int64(index>>(level+1)), node[:]); err != nil {
+				return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -54,46 +145,19 @@ func (s *Store) AppendDirectoryLog(ctx context.Context, envelopeBytes []byte, is
 	dirSHA := DigestBytesHex(envelopeBytes)
 	var out DirectoryLogEntry
 	err := sqliteutil.Transact(ctx, s.db, func(ctx context.Context, conn *sql.Conn) error {
-		rows, err := conn.QueryContext(ctx, `SELECT log_index, prev_entry_hash, directory_sha256, issued_at_unix, entry_hash, root_hash FROM privacy_directory_log ORDER BY log_index ASC`)
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
-		var existing []DirectoryLogEntry
-		var entryHashes []string
-		for rows.Next() {
-			var e DirectoryLogEntry
-			if err := rows.Scan(&e.LogIndex, &e.PrevEntryHash, &e.DirectorySHA256, &e.IssuedAtUnix, &e.EntryHash, &e.RootHash); err != nil {
-				rows.Close()
-				return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-			}
-			existing = append(existing, e)
-			entryHashes = append(entryHashes, e.EntryHash)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
-		rows.Close()
-
-		if len(existing) > 0 {
-			last := existing[len(existing)-1]
-			if last.DirectorySHA256 == dirSHA {
-				out = last
-				return nil
-			}
-		}
-
-		nextIndex := uint64(len(existing))
-		prevHash := GenesisPrevEntryHash
-		if len(existing) > 0 {
-			prevHash = existing[len(existing)-1].EntryHash
-		}
-		entryHash, err := ComputeDirectoryLogEntryHash(nextIndex, prevHash, dirSHA, issuedAtUnix)
+		last, ok, err := directoryLogHead(ctx, conn)
 		if err != nil {
 			return err
 		}
-		entryHashes = append(entryHashes, entryHash)
-		rootHash, err := ComputeDirectoryLogRoot(entryHashes)
+		if ok && last.DirectorySHA256 == dirSHA {
+			out = last
+			return nil
+		}
+		nextIndex, prevHash := uint64(0), GenesisPrevEntryHash
+		if ok {
+			nextIndex, prevHash = last.LogIndex+1, last.EntryHash
+		}
+		entryHash, err := ComputeDirectoryLogEntryHash(nextIndex, prevHash, dirSHA, issuedAtUnix)
 		if err != nil {
 			return err
 		}
@@ -103,7 +167,13 @@ func (s *Store) AppendDirectoryLog(ctx context.Context, envelopeBytes []byte, is
 			DirectorySHA256: dirSHA,
 			IssuedAtUnix:    issuedAtUnix,
 			EntryHash:       entryHash,
-			RootHash:        rootHash,
+		}
+		nodes := directoryLogNodes(ctx, conn, &entry)
+		if err := extendDirectoryLogNodes(ctx, conn, nodes, nextIndex+1); err != nil {
+			return err
+		}
+		if entry.RootHash, err = nodes.Root(nextIndex + 1); err != nil {
+			return err
 		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO privacy_directory_log(log_index, prev_entry_hash, directory_sha256, issued_at_unix, entry_hash, root_hash, created_at_unix)
@@ -130,28 +200,20 @@ func (s *Store) DirectoryLog(ctx context.Context, fromIndex uint64, limit int, f
 	if limit <= 0 || limit > MaxDirectoryLogPageEntries {
 		limit = MaxDirectoryLogPageEntries
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT log_index, prev_entry_hash, directory_sha256, issued_at_unix, entry_hash, root_hash FROM privacy_directory_log ORDER BY log_index ASC`)
+	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return DirectoryLogResponse{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	defer rows.Close()
-	var all []DirectoryLogEntry
-	var hashes []string
-	for rows.Next() {
-		var e DirectoryLogEntry
-		if err := rows.Scan(&e.LogIndex, &e.PrevEntryHash, &e.DirectorySHA256, &e.IssuedAtUnix, &e.EntryHash, &e.RootHash); err != nil {
-			return DirectoryLogResponse{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
-		all = append(all, e)
-		hashes = append(hashes, e.EntryHash)
+	defer conn.Close()
+	// The log only grows, so every read below treeSize is one snapshot.
+	head, ok, err := directoryLogHead(ctx, conn)
+	if err != nil {
+		return DirectoryLogResponse{}, err
 	}
-	if err := rows.Err(); err != nil {
-		return DirectoryLogResponse{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	treeSize := uint64(len(all))
-	if treeSize == 0 {
+	if !ok {
 		return DirectoryLogResponse{}, ErrDirectoryLogEmpty
 	}
+	treeSize := head.LogIndex + 1
 	start := uint64(0)
 	if treeSize > uint64(limit) {
 		start = treeSize - uint64(limit)
@@ -159,7 +221,10 @@ func (s *Store) DirectoryLog(ctx context.Context, fromIndex uint64, limit int, f
 	if fromIndex > start && fromIndex < treeSize {
 		start = fromIndex
 	}
-	page := append([]DirectoryLogEntry(nil), all[start:treeSize]...)
+	page, err := directoryLogPage(ctx, conn, start, treeSize)
+	if err != nil {
+		return DirectoryLogResponse{}, err
+	}
 	proofIndex := treeSize - 1
 	if len(targetIndex) > 0 {
 		if targetIndex[0] >= treeSize {
@@ -167,19 +232,17 @@ func (s *Store) DirectoryLog(ctx context.Context, fromIndex uint64, limit int, f
 		}
 		proofIndex = targetIndex[0]
 	}
-	incProof, err := ComputeDirectoryLogInclusionProof(proofIndex, hashes)
+	nodes := directoryLogNodes(ctx, conn, nil)
+	incProof, err := nodes.InclusionProof(proofIndex, treeSize)
 	if err != nil {
 		return DirectoryLogResponse{}, err
-	}
-	if incProof == nil {
-		incProof = []string{}
 	}
 	var consProof []string
 	if fromSize > 0 {
 		if fromSize > treeSize {
 			return DirectoryLogResponse{}, ErrInvalidDirectoryLog
 		}
-		consProof, err = ComputeDirectoryLogConsistencyProof(fromSize, hashes)
+		consProof, err = nodes.ConsistencyProof(fromSize, treeSize)
 		if err != nil {
 			return DirectoryLogResponse{}, err
 		}
@@ -187,11 +250,32 @@ func (s *Store) DirectoryLog(ctx context.Context, fromIndex uint64, limit int, f
 	return DirectoryLogResponse{
 		Version:          DirectoryLogResponseVersion,
 		TreeSize:         treeSize,
-		RootHash:         all[treeSize-1].RootHash,
+		RootHash:         head.RootHash,
 		Entries:          page,
 		InclusionProof:   incProof,
 		ConsistencyProof: consProof,
 	}, nil
+}
+
+// directoryLogPage reads entries [start, end) in order.
+func directoryLogPage(ctx context.Context, conn *sql.Conn, start, end uint64) ([]DirectoryLogEntry, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT `+directoryLogColumns+` FROM privacy_directory_log WHERE log_index>=? AND log_index<? ORDER BY log_index ASC`, int64(start), int64(end))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+	var page []DirectoryLogEntry
+	for rows.Next() {
+		e, err := scanDirectoryLogEntry(rows.Scan)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		page = append(page, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return page, nil
 }
 
 // RecordAppAttestAttestation stores a provider's verified Apple App Attest
@@ -222,13 +306,14 @@ ON CONFLICT(provider_id) DO UPDATE SET
 }
 
 // LookupAppAttestAttestation returns the stored Apple App Attest attestation
-// object, client_data_hash, and enrolled_at_unix for providerID.
-func (s *Store) LookupAppAttestAttestation(ctx context.Context, providerID string) (attestationObject, clientDataHash []byte, enrolledAtUnix int64, ok bool, err error) {
+// object, client_data_hash, and enrolled_at_unix for providerID's App Attest
+// key keyID (canonical base64url). ok is false when none is stored for that key.
+func (s *Store) LookupAppAttestAttestation(ctx context.Context, providerID, keyID string) (attestationObject, clientDataHash []byte, enrolledAtUnix int64, ok bool, err error) {
 	if s == nil || s.db == nil {
 		return nil, nil, 0, false, ErrStoreUnavailable
 	}
 	var recordedAt int64
-	err = s.db.QueryRowContext(ctx, `SELECT attestation_object, client_data_hash, enrolled_at_unix, recorded_at_unix FROM privacy_app_attest_attestations WHERE provider_id=?`, providerID).Scan(&attestationObject, &clientDataHash, &enrolledAtUnix, &recordedAt)
+	err = s.db.QueryRowContext(ctx, `SELECT attestation_object, client_data_hash, enrolled_at_unix, recorded_at_unix FROM privacy_app_attest_attestations WHERE provider_id=? AND key_id=?`, providerID, keyID).Scan(&attestationObject, &clientDataHash, &enrolledAtUnix, &recordedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, 0, false, nil
 	}

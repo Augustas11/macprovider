@@ -547,6 +547,11 @@ func newWSPrivacyMaterial(t *testing.T, now time.Time) wsPrivacyMaterial {
 	return wsPrivacyMaterial{auth: auth, identity: identity, se: se, seRaw: seRaw, digest: record.KeyRecord.KeyRecordDigest, record: record}
 }
 
+// wsTestAttestation stands in for a stored App Attest attestation.
+func wsTestAttestation(context.Context, string, string) ([]byte, []byte, int64, bool, error) {
+	return []byte{0xa1}, make([]byte, 32), 1_800_000_000, true, nil
+}
+
 func (m wsPrivacyMaterial) enableCodeBound(t *testing.T) *ecdsa.PrivateKey {
 	t.Helper()
 	appKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -562,7 +567,8 @@ func (m wsPrivacyMaterial) enableCodeBound(t *testing.T) *ecdsa.PrivateKey {
 		Lookup: func(_ context.Context, providerID string) ([]byte, []byte, bool, error) {
 			return keyID[:], appPublic.Bytes(), providerID == "provider-a", nil
 		},
-		TeamID: "AB12CD34EF", BundleID: "tech.malibu.app",
+		AttestationLookup: wsTestAttestation,
+		TeamID:            "AB12CD34EF", BundleID: "tech.malibu.app",
 	}); err != nil {
 		t.Fatal(err)
 	}

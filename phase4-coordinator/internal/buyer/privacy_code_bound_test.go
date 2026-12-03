@@ -44,7 +44,8 @@ func newCodeBoundHarness(t *testing.T, cfg privacyHarnessConfig) *codeBoundHarne
 		Lookup: func(_ context.Context, providerID string) ([]byte, []byte, bool, error) {
 			return keyID[:], public.Bytes(), providerID == "provider-a", nil
 		},
-		TeamID: privacyTestTeamID, BundleID: "tech.malibu.app",
+		AttestationLookup: privacyTestAttestation,
+		TeamID:            privacyTestTeamID, BundleID: "tech.malibu.app",
 	}); err != nil {
 		t.Fatal(err)
 	}

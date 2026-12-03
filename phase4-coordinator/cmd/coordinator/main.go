@@ -1615,6 +1615,10 @@ func runCoordinator() (exitCode int) {
 	}
 	if relayBlindStore != nil {
 		registerHandler.AppAttestAttestationSink = relayBlindStore.RecordAppAttestAttestation
+		registerHandler.AppAttestAttestationStored = func(ctx context.Context, providerID, keyID string) (bool, error) {
+			_, _, _, ok, err := relayBlindStore.LookupAppAttestAttestation(ctx, providerID, keyID)
+			return ok, err
+		}
 	}
 	if privacyAuthority != nil {
 		registerHandler.OnAppAttestRecorded = privacyAuthority.InvalidateCodeBoundKeyCache

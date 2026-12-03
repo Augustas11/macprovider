@@ -180,7 +180,7 @@ Buyers ask for the label with `relay-blind-client --privacy-class --privacy-assu
 What the operator sees:
 
 - A refused code-bound request answers `privacy_class_unavailable` (or `privacy_class_posture_stale` after consume) with reason `assurance_unavailable` in `privacy_route_rejected`.
-- A posture whose evidence fails stays device-bound and logs `privacy_code_bound_rejected reason=<code>`, counted by `relayblind_privacy_code_bound_rejections_total{reason}`. It never quarantines, revokes keys, or changes the enrollment. Common reasons: `record_missing` (no App Attest record, or a row from before migration 033), `key_mismatch` (the app used another key), `counter_not_increasing`, `assertion_invalid`, `runtime_identity_mismatch`, `store_unavailable`.
+- A posture whose evidence fails stays device-bound and logs `privacy_code_bound_rejected reason=<code>`, counted by `relayblind_privacy_code_bound_rejections_total{reason}`. It never quarantines, revokes keys, or changes the enrollment. Common reasons: `record_missing` (no App Attest record, or a row from before migration 033), `key_mismatch` (the app used another key), `counter_not_increasing`, `assertion_invalid`, `runtime_identity_mismatch`, `attestation_missing` (the coordinator holds no attestation for the key; Malibu.app stores one when it next enrolls or rotates its key), `store_unavailable`.
 - A provider whose recorded App Attest key is lost (`DCError.invalidKey`, for example after the app's keychain is reset) stays device-bound: SPEC-033 never replaces a recorded key.
 
 ## Incident and revocation

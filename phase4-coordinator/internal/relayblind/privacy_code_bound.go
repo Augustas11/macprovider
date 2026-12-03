@@ -48,6 +48,7 @@ const (
 	CodeBoundRejectAssertionInvalid        = "assertion_invalid"
 	CodeBoundRejectCounterNotIncreasing    = "counter_not_increasing"
 	CodeBoundRejectStoreUnavailable        = "store_unavailable"
+	CodeBoundRejectAttestationMissing      = "attestation_missing"
 )
 
 // CodeBoundRejectReasons is the closed reason set.
@@ -56,7 +57,7 @@ func CodeBoundRejectReasons() []string {
 		CodeBoundRejectEvidenceInvalid, CodeBoundRejectBindingMismatch, CodeBoundRejectRuntimeIdentityMismatch,
 		CodeBoundRejectClockSkew, CodeBoundRejectRecordUnavailable, CodeBoundRejectRecordMissing,
 		CodeBoundRejectKeyMismatch, CodeBoundRejectAssertionInvalid, CodeBoundRejectCounterNotIncreasing,
-		CodeBoundRejectStoreUnavailable,
+		CodeBoundRejectStoreUnavailable, CodeBoundRejectAttestationMissing,
 	}
 }
 
@@ -105,11 +106,12 @@ func ParseCodeBoundEvidence(raw []byte) (CodeBoundEvidence, error) {
 // recorded before SPEC-033 v0.9.0). ok is false when the provider has none.
 type AppAttestKeyLookup func(ctx context.Context, providerID string) (keyID, publicKey []byte, ok bool, err error)
 
-// AppAttestAttestationLookup optionally reads a provider's recorded Apple App
-// Attest attestation object (CBOR containing x5c cert chain), client_data_hash,
-// and enrolled_at_unix so reservations can include the buyer-verifiable trust
-// bundle (SPEC-049-R016).
-type AppAttestAttestationLookup func(ctx context.Context, providerID string) (attestationObject, clientDataHash []byte, enrolledAtUnix int64, ok bool, err error)
+// AppAttestAttestationLookup reads the stored Apple App Attest attestation
+// object (CBOR containing x5c cert chain), client_data_hash, and
+// enrolled_at_unix of a provider's key (canonical base64url key id), so
+// reservations carry the buyer-verifiable trust bundle (SPEC-049-R016). It
+// defaults to the relay-blind store. Without a match no posture is code-bound.
+type AppAttestAttestationLookup func(ctx context.Context, providerID, keyID string) (attestationObject, clientDataHash []byte, enrolledAtUnix int64, ok bool, err error)
 
 // CodeBoundConfig wires SPEC-049-R033: the SPEC-033 record reader and the
 // App Attest team and bundle the coordinator already pins for SPEC-033.
@@ -204,7 +206,7 @@ func (a *PrivacyAuthority) UseCodeBound(cfg CodeBoundConfig) error {
 		return errors.New("relayblind: code-bound privacy needs the App Attest record reader, team id, and bundle id")
 	}
 	attLookup := cfg.AttestationLookup
-	if attLookup == nil && a.store != nil {
+	if attLookup == nil {
 		attLookup = a.store.LookupAppAttestAttestation
 	}
 	a.codeBound.Store(&codeBoundVerifier{
@@ -313,26 +315,30 @@ func (a *PrivacyAuthority) evaluateCodeBound(ctx context.Context, providerID, se
 	case !advanced:
 		return deviceBound(CodeBoundRejectCounterNotIncreasing)
 	}
-	var bundle *PrivacyAppAttestBundle
-	if verifier.attestationLookup != nil {
-		if attObj, attClientHash, enrolledAtUnix, attOK, attErr := verifier.attestationLookup(ctx, providerID); attErr == nil && attOK && len(attObj) > 0 && len(attClientHash) == 32 && enrolledAtUnix > 0 {
-			b := PrivacyAppAttestBundle{
-				Version:            PrivacyAppAttestBundleVersion,
-				AttestationObject:  encodeBase64URL(attObj),
-				ClientDataHash:     encodeBase64URL(attClientHash),
-				EnrolledAtUnix:     enrolledAtUnix,
-				AppID:              verifier.appID,
-				KeyID:              cb.AppAttestKeyID,
-				CodeBoundStatement: cb,
-				Assertion:          encodeBase64URL(evidence.Assertion),
-				PostureStatement:   statement,
-			}
-			if b.Validate() == nil {
-				bundle = &b
-			}
-		}
+	// A buyer can only check the label with the stored attestation, so a posture
+	// without one does not earn it.
+	attObj, attClientHash, enrolledAtUnix, ok, err := verifier.attestationLookup(ctx, providerID, cb.AppAttestKeyID)
+	switch {
+	case err != nil:
+		return deviceBound(CodeBoundRejectStoreUnavailable)
+	case !ok:
+		return deviceBound(CodeBoundRejectAttestationMissing)
 	}
-	return CodeBoundOutcome{Assurance: PrivacyAssuranceCodeBound, Bundle: bundle}
+	bundle := PrivacyAppAttestBundle{
+		Version:            PrivacyAppAttestBundleVersion,
+		AttestationObject:  encodeBase64URL(attObj),
+		ClientDataHash:     encodeBase64URL(attClientHash),
+		EnrolledAtUnix:     enrolledAtUnix,
+		AppID:              verifier.appID,
+		KeyID:              cb.AppAttestKeyID,
+		CodeBoundStatement: cb,
+		Assertion:          encodeBase64URL(evidence.Assertion),
+		PostureStatement:   statement,
+	}
+	if bundle.Validate() != nil {
+		return deviceBound(CodeBoundRejectAttestationMissing)
+	}
+	return CodeBoundOutcome{Assurance: PrivacyAssuranceCodeBound, Bundle: &bundle}
 }
 
 // AdvanceAppAttestCounter durably records counter as the last App Attest
