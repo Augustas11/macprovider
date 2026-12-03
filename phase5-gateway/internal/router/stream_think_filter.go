@@ -14,6 +14,8 @@ type streamThinkFilter struct {
 }
 
 func (a *streamThinkFilter) filterThinkContent(s string) string {
+	before := a.thinkFSMState()
+	defer a.noteThinkTransition(before)
 	input := a.thinkPending + s
 	a.thinkPending = ""
 	var out strings.Builder

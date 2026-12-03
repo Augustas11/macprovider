@@ -17,9 +17,18 @@ type streamOrdering struct {
 	rawFinish               []byte
 	split                   bool
 	finishFrameOpen         bool
+	// tracing is set while observe is on the stack, so a flush it calls
+	// does not emit a second trace step. Tests leave it false.
+	tracing bool
 }
 
-func (s *streamOrdering) observe(line []byte) ([][]byte, error) {
+func (s *streamOrdering) observe(line []byte) (out [][]byte, err error) {
+	before := *s
+	s.tracing = true
+	defer func() {
+		s.tracing = false
+		s.noteStreamTransition(before, line, &err)
+	}()
 	data, ok := sseDataValue(string(bytes.TrimSpace(line)))
 	if !ok {
 		if s.finish != nil && !s.split && s.finishFrameOpen {
@@ -60,7 +69,15 @@ func (s *streamOrdering) observe(line []byte) ([][]byte, error) {
 		return [][]byte{line}, nil
 	}
 	if event["error"] != nil {
+		// The error frame replaces a held finish and clears split, so a
+		// later finish whose reason does not change is forwarded from
+		// rawFinish. tools stays set. The existing rule still rewrites
+		// stop to tool_calls, and still rejects length while a tool
+		// delta was seen. Clearing tools here would let that length
+		// finish through.
 		s.finish = nil
+		s.split = false
+		s.rawFinish = nil
 		return [][]byte{line}, nil
 	}
 	choices, _ := event["choices"].([]any)
@@ -99,6 +116,7 @@ func (s *streamOrdering) observe(line []byte) ([][]byte, error) {
 		return nil, errors.New("duplicate streaming finish")
 	}
 	s.finish = event
+	s.split = false
 	s.rawFinish = append([]byte(nil), line...)
 	s.finishFrameOpen = true
 	return nil, nil
@@ -129,7 +147,9 @@ func (s *streamOrdering) splitFinish() ([][]byte, error) {
 	return [][]byte{append(append([]byte("data: "), encoded...), '\n', '\n')}, nil
 }
 
-func (s *streamOrdering) flush() ([][]byte, error) {
+func (s *streamOrdering) flush() (out [][]byte, err error) {
+	before := *s
+	defer s.noteFlushTransition(before, &err)
 	if s.finish == nil {
 		return nil, nil
 	}

@@ -27,6 +27,9 @@ scratchpad-*.log
 # Runtime state
 state/
 
+# TLC checkpoint dumps. run-tlc.sh writes these under a temp metadir.
+phase5-gateway/internal/router/tla/states/
+
 # Phase 4 coordinator build artifacts
 phase4-coordinator/coordinator
 phase4-coordinator/coordinator-cli

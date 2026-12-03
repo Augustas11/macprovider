@@ -180,6 +180,34 @@ enum NativeMTPStagedRoundBytes {
     }
 }
 
+/// Legal edges of one native-MTP round.
+/// RowLifecyclePool stores `round` on the row and refuses a propose, accept,
+/// reject, or cancel whose edge is not in this table. Verify is not its own
+/// pool event: accept and reject require the verify edge out of the stored
+/// phase, then reset to idle and return the borrowed block. The scheduler
+/// does not call this table. Proposal scratch is 0 tokens. Commit and
+/// abort both leave the row without an open proposal.
+enum NativeMTPRoundMachine {
+    static func allows(from: String, event: String, to: String) -> Bool {
+        switch (from, event, to) {
+        case ("idle", "propose", "proposed"):
+            return true
+        case ("proposed", "verify", "verifying"):
+            return true
+        case ("verifying", "accept", "accepted"):
+            return true
+        case ("verifying", "reject", "rewound"):
+            return true
+        case ("proposed", "cancel", "rewound"), ("verifying", "cancel", "rewound"):
+            return true
+        case ("accepted", "reset", "idle"), ("rewound", "reset", "idle"):
+            return true
+        default:
+            return false
+        }
+    }
+}
+
 enum NativeMTPSelectorReason: String, CaseIterable, Sendable {
     case eligible
     case modeOff = "mode_off"

@@ -7,6 +7,11 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 )
 
+// SettlementEffectMachine in stream_fsm.go is an in-memory relation the
+// trace tests apply directly. WriteEffect does not call it. A crash
+// re-drive still appends a journal record; live idempotency of that key
+// is EnsureUsageEvent inside redriveSettlementEffect.
+
 // SettlementJournal is the router-local view of the durable settlement
 // journal (issue #763 / seam finding P1-2), in the same spirit as Store and
 // ReadStore: the router depends on the narrow behavior it needs, and
