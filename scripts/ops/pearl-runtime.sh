@@ -6,6 +6,9 @@
 #                                                  human summary on stderr
 #   scripts/ops/pearl-runtime.sh next              print the next documented step
 #   scripts/ops/pearl-runtime.sh next --run        run exactly that one step
+#   scripts/ops/pearl-runtime.sh advance           run consecutive automated steps until a
+#                                                  manual gate, block, or completion
+#                                                  (alias: next --until-manual)
 #   scripts/ops/pearl-runtime.sh next --done STEP --evidence TEXT
 #
 # The target tag comes from PEARL_RUNTIME_VERSION (vX.Y.Z). Read the "Consumed
@@ -1633,26 +1636,64 @@ gather() {
   is_sha40 "$main_sha" || die "cannot resolve origin/main"
   fact origin_main_sha "$main_sha"
 
+  # Launch independent read-only probes concurrently (#2594).
+  local pdir="$OPS_TMP_DIR/pr-probes" base gw_base
+  local pids=()
+  rm -rf "$pdir" "$OPS_TMP_DIR/healthz.json" "$OPS_TMP_DIR/gw.json"
+  mkdir -p "$pdir"
+  base="$(coordinator_url)"
+  gw_base="$(gateway_url)"
+  if [ -n "$base" ]; then
+    ( http_get "$base/healthz" "$OPS_TMP_DIR/healthz.json" > "$pdir/healthz.code" ) &
+    pids+=("$!")
+  fi
+  if [ -n "$gw_base" ]; then
+    ( http_get "$gw_base/healthz" "$OPS_TMP_DIR/gw.json" > "$pdir/gw.code" ) &
+    pids+=("$!")
+  fi
+  ( max_remote_tag > "$pdir/max_tag" ) &
+  pids+=("$!")
+  ( workflow_runs pearl-runtime-release.yml 5 > "$pdir/wf_pearl" ) &
+  pids+=("$!")
+  # Query only the other 5 production-release workflows; pearl-runtime-release
+  # active runs are derived below from wf_pearl.
+  ( production_release_active_runs acceptance-candidate.yml promote-acceptance-candidate.yml \
+      release.yml verify-live-coordinator-release-rollout.yml \
+      renew-release-discovery-head.yml > "$pdir/prod_active_other" ) &
+  pids+=("$!")
+
+  local p
+  for p in "${pids[@]+"${pids[@]}"}"; do
+    wait "$p" || true
+  done
+
   live=""; gw_live=""
-  if fetch_coordinator_health; then
-    live="$(json_field "$OPS_TMP_DIR/healthz.json" 'd["version"]')"
+  if [ -z "$base" ]; then
+    fact coordinator_healthz "unset: COORDINATOR_URL"
+  else
+    local hcode
+    hcode="$(cat "$pdir/healthz.code" 2>/dev/null || printf '000')"
+    fact coordinator_healthz_http "$hcode"
+    if [ "$hcode" = "200" ]; then
+      live="$(json_field "$OPS_TMP_DIR/healthz.json" 'd["version"]')"
+    fi
   fi
   # Versions are validated before they reach a git refspec.
   if [ -n "$live" ] && ! [[ "$live" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     fact live_coordinator_version_invalid "$live"
     live=""
   fi
-  if [ -n "$(gateway_url)" ] && [ "$(http_get "$(gateway_url)/healthz" "$OPS_TMP_DIR/gw.json")" = "200" ]; then
+  if [ -n "$gw_base" ] && [ "$(cat "$pdir/gw.code" 2>/dev/null || printf '000')" = "200" ]; then
     gw_live="$(json_field "$OPS_TMP_DIR/gw.json" 'd["version"]')"
   fi
   fact live_coordinator_version "$live"
   fact live_gateway_version "$gw_live"
   # A held gateway answers /healthz with buyer_hold true (200 or 503).
   local gw_hold=""
-  [ -z "$(gateway_url)" ] || gw_hold="$(json_field "$OPS_TMP_DIR/gw.json" 'd.get("buyer_hold")')"
+  [ -z "$gw_base" ] || gw_hold="$(json_field "$OPS_TMP_DIR/gw.json" 'd.get("buyer_hold")')"
   fact gateway_buyer_hold "${gw_hold:-unknown}"
   local max_tag
-  max_tag="$(max_remote_tag)"
+  max_tag="$(cat "$pdir/max_tag" 2>/dev/null || true)"
   fact highest_remote_tag "v$max_tag"
 
   local id status concl active="" runs_note=""
@@ -1660,13 +1701,14 @@ gather() {
     [ -n "$id" ] || continue
     [ "$status" != "completed" ] && [ -z "$active" ] && active="$id:$status"
     runs_note="$runs_note $id:$status/$concl"
-  done <<EOF
-$(workflow_runs pearl-runtime-release.yml 5)
-EOF
+  done < "$pdir/wf_pearl"
   fact pearl_runtime_release_runs "${runs_note# }"
   fact pearl_runtime_release_active "$active"
   local prod_active
-  prod_active="$(production_release_active_runs | tr '\t\n' ': ' | sed 's/ $//')"
+  prod_active="$({
+    cat "$pdir/prod_active_other" 2>/dev/null || true
+    awk -F'\t' '$1 != "" && $2 != "completed" { print $1 "\tpearl-runtime-release.yml\t" $2 }' "$pdir/wf_pearl"
+  } | tr '\t\n' ': ' | sed 's/ $//')"
   fact production_release_active_runs "$prod_active"
 
   T="${PEARL_RUNTIME_VERSION:-}"

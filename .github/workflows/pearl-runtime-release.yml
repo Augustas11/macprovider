@@ -107,30 +107,49 @@ jobs:
             printf '%s\n' "$git_status" >&2
             exit 1
           fi
+          build_pids=()
+          build_failed=0
           (
             cd phase4-coordinator
             GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
               go build -mod=readonly -trimpath -buildvcs=true \
               -ldflags "-s -w -X main.version=$tag" \
               -o "$artifact_dir/coordinator-linux-amd64" ./cmd/coordinator
+          ) &
+          build_pids+=("$!")
+          (
+            cd phase4-coordinator
             GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
               go build -mod=readonly -trimpath -buildvcs=true \
               -ldflags "-s -w" \
               -o "$artifact_dir/coordinator-cli-linux-amd64" ./cmd/coordinator-cli
-            for sidecar in stats-inventory-sync stats-billing-mirror stats-hardware-verifier; do
+          ) &
+          build_pids+=("$!")
+          for sidecar in stats-inventory-sync stats-billing-mirror stats-hardware-verifier; do
+            (
+              cd phase4-coordinator
               GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
                 go build -mod=readonly -trimpath -buildvcs=true \
                 -ldflags "-s -w" \
                 -o "$artifact_dir/$sidecar-linux-amd64" "./cmd/$sidecar"
-            done
-          )
+            ) &
+            build_pids+=("$!")
+          done
           (
             cd phase5-gateway
             GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
               go build -mod=readonly -trimpath -buildvcs=true \
               -ldflags "-s -w -X main.version=$tag" \
               -o "$artifact_dir/gateway-linux-amd64" ./cmd/gateway
-          )
+          ) &
+          build_pids+=("$!")
+          for pid in "${build_pids[@]}"; do
+            wait "$pid" || build_failed=1
+          done
+          if [ "$build_failed" -ne 0 ]; then
+            echo "::error::one or more Pearl Go binary builds failed" >&2
+            exit 1
+          fi
           file \
             "$artifact_dir/coordinator-linux-amd64" \
             "$artifact_dir/coordinator-cli-linux-amd64" \

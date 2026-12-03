@@ -99,11 +99,13 @@ jobs:
           printf 'promotion_ready=%s\n' "$PROMOTION_READY_INPUT" >> "$GITHUB_OUTPUT"
 
       - name: Select and verify main-reviewed release toolchain
+        id: toolchain
         shell: bash
         run: |
           set -euo pipefail
           sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
           bash control/scripts/verify-release-toolchain.sh "$RUNNER_TEMP/release-toolchain.json"
+          printf 'xcode_hash=%s\n' "$(xcodebuild -version | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       - name: Verify candidate dependency pins
         shell: bash
@@ -111,28 +113,11 @@ jobs:
           CANDIDATE_COMMIT: ${{ steps.source.outputs.candidate_commit }}
         run: bash control/scripts/verify-app-build-inputs.sh "$CANDIDATE_COMMIT" candidate
 
-      - name: Verify candidate Pearl Go module parity
-        shell: bash
-        run: |
-          set -euo pipefail
-          coordinator_go="$(awk '$1 == "go" { print $2; exit }' candidate/phase4-coordinator/go.mod)"
-          gateway_go="$(awk '$1 == "go" { print $2; exit }' candidate/phase5-gateway/go.mod)"
-          if [ -z "$coordinator_go" ] || [ -z "$gateway_go" ]; then
-            echo "::error::candidate Pearl module is missing a Go directive" >&2
-            exit 1
-          fi
-          if [ "$coordinator_go" != "$gateway_go" ]; then
-            echo "::error::candidate Pearl Go module mismatch: coordinator=$coordinator_go gateway=$gateway_go" >&2
-            exit 1
-          fi
-
-      - name: Setup Go for candidate Pearl binaries
+      - name: Setup Go for Tier-2 verifier
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
           go-version-file: candidate/phase4-coordinator/go.mod
-          cache-dependency-path: |
-            candidate/phase4-coordinator/go.sum
-            candidate/phase5-gateway/go.sum
+          cache: false
 
       - name: Seal the Tier-2 verifier toolchain
         shell: bash
@@ -146,61 +131,94 @@ jobs:
           sudo chmod -R go-w /private/var/macprovider-go-verifier
           sudo test -x /private/var/macprovider-go-verifier/bin/go
 
-      - name: Build candidate Pearl binaries
-        shell: bash
-        env:
-          TAG: ${{ steps.source.outputs.tag }}
-        run: |
-          set -euo pipefail
-          (
-            cd candidate/phase4-coordinator
-            GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-              go build -mod=readonly -trimpath \
-              -ldflags "-s -w -X main.version=$TAG" \
-              -o "$RUNNER_TEMP/coordinator-linux-amd64" ./cmd/coordinator
-            GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-              go build -mod=readonly -trimpath \
-              -ldflags "-s -w" \
-              -o "$RUNNER_TEMP/coordinator-cli-linux-amd64" ./cmd/coordinator-cli
-          )
-          (
-            cd candidate/phase5-gateway
-            GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-              go build -mod=readonly -trimpath \
-              -ldflags "-s -w -X main.version=$TAG" \
-              -o "$RUNNER_TEMP/gateway-linux-amd64" ./cmd/gateway
-          )
-          file "$RUNNER_TEMP/coordinator-linux-amd64" \
-            "$RUNNER_TEMP/coordinator-cli-linux-amd64" \
-            "$RUNNER_TEMP/gateway-linux-amd64" > "$RUNNER_TEMP/pearl-file.txt"
-          grep -Eq "coordinator-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64" "$RUNNER_TEMP/pearl-file.txt"
-          grep -Eq "coordinator-cli-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64" "$RUNNER_TEMP/pearl-file.txt"
-          grep -Eq "gateway-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64" "$RUNNER_TEMP/pearl-file.txt"
-          strings "$RUNNER_TEMP/coordinator-linux-amd64" > "$RUNNER_TEMP/coordinator-strings.txt"
-          strings "$RUNNER_TEMP/gateway-linux-amd64" > "$RUNNER_TEMP/gateway-strings.txt"
-          grep -Fq "$TAG" "$RUNNER_TEMP/coordinator-strings.txt"
-          grep -Fq "$TAG" "$RUNNER_TEMP/gateway-strings.txt"
-
       - name: Install main-reviewed XcodeGen artifact
         shell: bash
         run: bash control/scripts/install-pinned-xcodegen.sh "$RUNNER_TEMP/xcodegen-2.45.4"
 
+      - name: Restore SwiftPM Release build cache
+        id: spm-release-cache
+        # Pinned to actions/cache v4.2.2. Only main-reviewed commits may read
+        # or write the main release cache (prevents cross-candidate cache
+        # poisoning from unreviewed branches). Keyed on exact Xcode version +
+        # Package.resolved + Package.swift with no cross-toolchain fallback:
+        # a Package.resolved / mlx-swift pin change misses and runs a full
+        # clean build in package.sh.
+        if: ${{ steps.source.outputs.candidate_ref == 'refs/heads/main' && steps.source.outputs.candidate_commit == steps.source.outputs.control_commit }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: candidate/phase3-binary/build-release
+          key: acceptance-spm-release-${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_hash }}-${{ hashFiles('candidate/phase3-binary/Package.resolved', 'candidate/phase3-binary/Package.swift') }}
+
+      - name: Restore MLX Metal kernel library cache
+        id: mlx-metallib-cache
+        # Only main-reviewed commits may read or write this cache. Exact hit on
+        # Xcode + Package.resolved + build-mlx-metallib.sh + package.sh skips
+        # recompiling all 39+ Metal shaders; package.sh still runs the full
+        # mlx-metallib-kernels.py derive/check verification on the shipped bytes.
+        if: ${{ steps.source.outputs.candidate_ref == 'refs/heads/main' && steps.source.outputs.candidate_commit == steps.source.outputs.control_commit }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/mlx-metallib-cache
+          key: acceptance-mlx-metallib-${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_hash }}-${{ hashFiles('candidate/phase3-binary/Package.resolved', 'candidate/phase3-binary/scripts/build-mlx-metallib.sh', 'candidate/phase3-binary/dist/package.sh') }}
+
       - name: Build candidate CLI compatibility set
+        id: cli-build
         shell: bash
         env:
           TAG: ${{ steps.source.outputs.tag }}
           PROVIDER_ADMISSION_POLICY: ${{ steps.source.outputs.provider_admission_policy }}
+          SPM_CACHE_HIT: ${{ steps.spm-release-cache.outputs.cache-hit }}
+          METALLIB_CACHE_HIT: ${{ steps.mlx-metallib-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
+          incremental=0
+          if [ "$SPM_CACHE_HIT" = "true" ]; then
+            incremental=1
+          fi
+          prebuilt_metallib=""
+          if [ "$METALLIB_CACHE_HIT" = "true" ] && [ -f "$RUNNER_TEMP/mlx-metallib-cache/mlx.metallib" ]; then
+            prebuilt_metallib="$RUNNER_TEMP/mlx-metallib-cache/mlx.metallib"
+          fi
           cd candidate/phase3-binary/dist
           # arm64 runner: compile only the shipped arm64 slice (package.sh
           # still requires the result to be exactly arm64).
           CATALOG_RELEASE_REQUIRE_SEALED_GO_VERIFIER=1 \
             MACPROVIDER_PACKAGE_BUILD_ARCH=arm64 \
+            MACPROVIDER_PACKAGE_INCREMENTAL_BUILD="$incremental" \
+            MACPROVIDER_PREBUILT_MLX_METALLIB="$prebuilt_metallib" \
             MACPROVIDER_PROVIDER_ADMISSION_POLICY="$PROVIDER_ADMISSION_POLICY" \
             ./package.sh "$TAG"
+          if [ "$METALLIB_CACHE_HIT" != "true" ]; then
+            mkdir -p "$RUNNER_TEMP/mlx-metallib-cache"
+            cp ../build-release/Build/Products/Release/mlx.metallib "$RUNNER_TEMP/mlx-metallib-cache/mlx.metallib"
+          fi
+
+      - name: Save SwiftPM Release build cache
+        if: ${{ steps.source.outputs.candidate_ref == 'refs/heads/main' && steps.source.outputs.candidate_commit == steps.source.outputs.control_commit && steps.cli-build.outcome == 'success' && steps.spm-release-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: candidate/phase3-binary/build-release
+          key: acceptance-spm-release-${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_hash }}-${{ hashFiles('candidate/phase3-binary/Package.resolved', 'candidate/phase3-binary/Package.swift') }}
+
+      - name: Save MLX Metal kernel library cache
+        if: ${{ steps.source.outputs.candidate_ref == 'refs/heads/main' && steps.source.outputs.candidate_commit == steps.source.outputs.control_commit && steps.cli-build.outcome == 'success' && steps.mlx-metallib-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/mlx-metallib-cache
+          key: acceptance-mlx-metallib-${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_hash }}-${{ hashFiles('candidate/phase3-binary/Package.resolved', 'candidate/phase3-binary/scripts/build-mlx-metallib.sh', 'candidate/phase3-binary/dist/package.sh') }}
+
+      - name: Restore Malibu.app build cache
+        id: malibu-app-cache
+        if: ${{ steps.source.outputs.candidate_ref == 'refs/heads/main' && steps.source.outputs.candidate_commit == steps.source.outputs.control_commit }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}/MalibuDerivedData
+            ${{ runner.temp }}/MalibuSourcePackages
+          key: acceptance-malibu-app-${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_hash }}-${{ hashFiles('candidate/phase3-binary/app/project.yml', 'candidate/phase3-binary/app/Package.resolved') }}
 
       - name: Build candidate Malibu.app
+        id: malibu-build
         shell: bash
         env:
           TAG: ${{ steps.source.outputs.tag }}
@@ -214,6 +232,7 @@ jobs:
           "$RUNNER_TEMP/xcodegen-2.45.4/xcodegen/bin/xcodegen" generate
           bash ../../../control/scripts/resolve-app-packages.sh "$PWD" "$RUNNER_TEMP/MalibuSourcePackages"
           xcodebuild \
+            -derivedDataPath "$RUNNER_TEMP/MalibuDerivedData" \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/MalibuSourcePackages" \
             -onlyUsePackageVersionsFromResolvedFile -disableAutomaticPackageResolution \
             -project Malibu.xcodeproj \
@@ -228,6 +247,15 @@ jobs:
             CURRENT_PROJECT_VERSION="$malibu_app_build"
           cp -R "$RUNNER_TEMP/Malibu.xcarchive/Products/Applications/Malibu.app" \
             "$RUNNER_TEMP/Malibu.app"
+
+      - name: Save Malibu.app build cache
+        if: ${{ steps.source.outputs.candidate_ref == 'refs/heads/main' && steps.source.outputs.candidate_commit == steps.source.outputs.control_commit && steps.malibu-build.outcome == 'success' && steps.malibu-app-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}/MalibuDerivedData
+            ${{ runner.temp }}/MalibuSourcePackages
+          key: acceptance-malibu-app-${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_hash }}-${{ hashFiles('candidate/phase3-binary/app/project.yml', 'candidate/phase3-binary/app/Package.resolved') }}
 
       - name: Verify candidate release and component versions
         shell: bash
@@ -277,18 +305,11 @@ jobs:
           mkdir "$destination"
           cp "candidate/phase3-binary/dist/phase3-binary-m4-${TAG}.tar.gz" "$destination/"
           tar -czf "$destination/Malibu.app.tar.gz" -C "$RUNNER_TEMP" Malibu.app
-          cp "$RUNNER_TEMP/release-toolchain.json" \
-            "$RUNNER_TEMP/coordinator-linux-amd64" \
-            "$RUNNER_TEMP/coordinator-cli-linux-amd64" \
-            "$RUNNER_TEMP/gateway-linux-amd64" \
-            "$destination/"
+          cp "$RUNNER_TEMP/release-toolchain.json" "$destination/"
           unsigned_asset_arguments=(
             --asset "phase3-binary-m4-${TAG}.tar.gz=$destination/phase3-binary-m4-${TAG}.tar.gz"
             --asset "Malibu.app.tar.gz=$destination/Malibu.app.tar.gz"
             --asset "release-toolchain.json=$destination/release-toolchain.json"
-            --asset "coordinator-linux-amd64=$destination/coordinator-linux-amd64"
-            --asset "coordinator-cli-linux-amd64=$destination/coordinator-cli-linux-amd64"
-            --asset "gateway-linux-amd64=$destination/gateway-linux-amd64"
           )
           # SPEC-023 §3.7.8 Stage A: an artifact-bound catalog release (the
           # candidate's release.json binds autotune-artifacts.json) carries the
@@ -354,9 +375,144 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build_pearl_linux:
+    name: Build candidate Pearl Linux binaries without protected secrets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout main-owned workflow controls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout candidate as untrusted build data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.event.inputs.candidate_sha }}
+          path: candidate
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact candidate branch and main control commit
+        id: source
+        shell: bash
+        env:
+          CANDIDATE_REF_INPUT: ${{ github.event.inputs.candidate_ref }}
+          CANDIDATE_SHA_INPUT: ${{ github.event.inputs.candidate_sha }}
+          TAG_INPUT: ${{ github.event.inputs.tag }}
+          PROVIDER_ADMISSION_POLICY_INPUT: ${{ github.event.inputs.provider_admission_policy }}
+        run: |
+          set -euo pipefail
+          bash control/scripts/verify-acceptance-candidate-source.sh \
+            control candidate "https://github.com/$GITHUB_REPOSITORY" \
+            "$CANDIDATE_REF_INPUT" "$CANDIDATE_SHA_INPUT" "$TAG_INPUT"
+          case "$PROVIDER_ADMISSION_POLICY_INPUT" in
+            bridge_required|strict_post_migration) ;;
+            *) echo "::error::invalid provider admission policy" >&2; exit 1 ;;
+          esac
+          printf 'candidate_ref=%s\n' "$CANDIDATE_REF_INPUT" >> "$GITHUB_OUTPUT"
+          printf 'candidate_commit=%s\n' "$CANDIDATE_SHA_INPUT" >> "$GITHUB_OUTPUT"
+          printf 'control_commit=%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\n' "$TAG_INPUT" >> "$GITHUB_OUTPUT"
+          printf 'provider_admission_policy=%s\n' "$PROVIDER_ADMISSION_POLICY_INPUT" >> "$GITHUB_OUTPUT"
+
+      - name: Verify candidate Pearl Go module parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          coordinator_go="$(awk '$1 == "go" { print $2; exit }' candidate/phase4-coordinator/go.mod)"
+          gateway_go="$(awk '$1 == "go" { print $2; exit }' candidate/phase5-gateway/go.mod)"
+          if [ -z "$coordinator_go" ] || [ -z "$gateway_go" ]; then
+            echo "::error::candidate Pearl module is missing a Go directive" >&2
+            exit 1
+          fi
+          if [ "$coordinator_go" != "$gateway_go" ]; then
+            echo "::error::candidate Pearl Go module mismatch: coordinator=$coordinator_go gateway=$gateway_go" >&2
+            exit 1
+          fi
+
+      - name: Setup Go for candidate Pearl binaries
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: candidate/phase4-coordinator/go.mod
+          cache-dependency-path: |
+            candidate/phase4-coordinator/go.sum
+            candidate/phase5-gateway/go.sum
+
+      - name: Build candidate Pearl binaries
+        shell: bash
+        env:
+          TAG: ${{ steps.source.outputs.tag }}
+          CANDIDATE_REF: ${{ steps.source.outputs.candidate_ref }}
+          CANDIDATE_COMMIT: ${{ steps.source.outputs.candidate_commit }}
+          CONTROL_COMMIT: ${{ steps.source.outputs.control_commit }}
+          PROVIDER_ADMISSION_POLICY: ${{ steps.source.outputs.provider_admission_policy }}
+        run: |
+          set -euo pipefail
+          destination="$RUNNER_TEMP/unsigned-pearl-inputs"
+          mkdir -p "$destination"
+          (
+            cd candidate/phase4-coordinator
+            GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+              go build -mod=readonly -trimpath \
+              -ldflags "-s -w -X main.version=$TAG" \
+              -o "$RUNNER_TEMP/coordinator-linux-amd64" ./cmd/coordinator
+            GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+              go build -mod=readonly -trimpath \
+              -ldflags "-s -w" \
+              -o "$RUNNER_TEMP/coordinator-cli-linux-amd64" ./cmd/coordinator-cli
+          )
+          (
+            cd candidate/phase5-gateway
+            GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+              go build -mod=readonly -trimpath \
+              -ldflags "-s -w -X main.version=$TAG" \
+              -o "$RUNNER_TEMP/gateway-linux-amd64" ./cmd/gateway
+          )
+          file "$RUNNER_TEMP/coordinator-linux-amd64" \
+            "$RUNNER_TEMP/coordinator-cli-linux-amd64" \
+            "$RUNNER_TEMP/gateway-linux-amd64" > "$RUNNER_TEMP/pearl-file.txt"
+          grep -Eq "coordinator-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64" "$RUNNER_TEMP/pearl-file.txt"
+          grep -Eq "coordinator-cli-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64" "$RUNNER_TEMP/pearl-file.txt"
+          grep -Eq "gateway-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64" "$RUNNER_TEMP/pearl-file.txt"
+          strings "$RUNNER_TEMP/coordinator-linux-amd64" > "$RUNNER_TEMP/coordinator-strings.txt"
+          strings "$RUNNER_TEMP/gateway-linux-amd64" > "$RUNNER_TEMP/gateway-strings.txt"
+          grep -Fq "$TAG" "$RUNNER_TEMP/coordinator-strings.txt"
+          grep -Fq "$TAG" "$RUNNER_TEMP/gateway-strings.txt"
+          cp "$RUNNER_TEMP/coordinator-linux-amd64" \
+            "$RUNNER_TEMP/coordinator-cli-linux-amd64" \
+            "$RUNNER_TEMP/gateway-linux-amd64" \
+            "$destination/"
+          python3 control/scripts/acceptance-candidate-metadata.py build-unsigned \
+            --repository "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --candidate-ref "$CANDIDATE_REF" \
+            --candidate-commit "$CANDIDATE_COMMIT" \
+            --control-commit "$CONTROL_COMMIT" \
+            --provider-admission-policy "$PROVIDER_ADMISSION_POLICY" \
+            --asset "coordinator-linux-amd64=$destination/coordinator-linux-amd64" \
+            --asset "coordinator-cli-linux-amd64=$destination/coordinator-cli-linux-amd64" \
+            --asset "gateway-linux-amd64=$destination/gateway-linux-amd64" \
+            --output "$destination/unsigned-pearl-manifest.json"
+
+      - name: Upload unsigned Pearl Linux binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unsigned-pearl-${{ steps.source.outputs.candidate_commit }}
+          path: ${{ runner.temp }}/unsigned-pearl-inputs/
+          if-no-files-found: error
+          retention-days: 1
+
   sign_acceptance:
     name: Main-owned protected acceptance signer
-    needs: build_candidate
+    needs:
+      - build_candidate
+      - build_pearl_linux
     # The signer re-derives the build toolchain record and cmp's it against the
     # captured one, so it runs the same pinned Xcode as build_candidate.
     runs-on: macos-26
@@ -394,6 +550,12 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           name: unsigned-acceptance-${{ needs.build_candidate.outputs.candidate_commit }}
+          path: ${{ runner.temp }}/unsigned-acceptance-inputs
+
+      - name: Download unsigned Pearl Linux binaries
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: unsigned-pearl-${{ needs.build_candidate.outputs.candidate_commit }}
           path: ${{ runner.temp }}/unsigned-acceptance-inputs
 
       - name: Reverify main control and release toolchain
@@ -480,6 +642,31 @@ jobs:
           set -euo pipefail
           bash scripts/verify-acceptance-remote-state.sh \
             "$CANDIDATE_REF" "$CANDIDATE_COMMIT" "$TAG"
+
+      - name: Stage lightweight private acceptance metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/acceptance-candidate"
+          dst="$RUNNER_TEMP/acceptance-candidate-metadata"
+          rm -rf "$dst"
+          mkdir -p "$dst"
+          for f in "$src"/*; do
+            [ -f "$f" ] || continue
+            case "$(basename "$f")" in
+              *.tar.gz|*.dmg|coordinator-linux-amd64|coordinator-cli-linux-amd64|gateway-linux-amd64) continue ;;
+            esac
+            cp "$f" "$dst/"
+          done
+
+      - name: Upload short-lived private acceptance metadata artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: acceptance-candidate-metadata-${{ needs.build_candidate.outputs.candidate_commit }}
+          path: ${{ runner.temp }}/acceptance-candidate-metadata/
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 1
 
       - name: Upload short-lived private acceptance artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

@@ -342,7 +342,7 @@ if git -C "$W" ls-remote --tags origin v9.0.1 | grep -q .; then bad "a refused s
 # Re-decision after the lock: the dispatch looks free at first, then a run appears.
 git -C "$W" -c user.name=t -c user.email=t@example.invalid tag -a v9.0.1 -m "target" "$B"
 git -C "$W" push -q origin refs/tags/v9.0.1
-fixture '{"runs": {"pearl-runtime-release.yml": []}, "later_from": 2,
+fixture '{"runs": {"pearl-runtime-release.yml": []}, "later_from": 1,
   "runs_later": {"pearl-runtime-release.yml": [{"databaseId": 900, "status": "waiting", "conclusion": "", "headSha": "'"$B"'", "createdAt": "2026-10-09T00:00:00Z"}]}}'
 PEARL_RUNTIME_VERSION=v9.0.1 MACPROVIDER_OPS_OWNER=t run_rc 3 "state change after the lock is refused" scripts/ops/pearl-runtime.sh next --run
 expect_err "live state changed after taking the lock"

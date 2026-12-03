@@ -26,9 +26,12 @@ jobs:
     outputs:
       swift: ${{ steps.filter.outputs.swift }}
       code: ${{ steps.filter.outputs.code }}
+      go: ${{ steps.filter.outputs.go }}
       dist: ${{ steps.filter.outputs.dist }}
       catalog: ${{ steps.filter.outputs.catalog }}
       ops: ${{ steps.filter.outputs.ops }}
+      version_only: ${{ steps.filter.outputs.version_only }}
+      catalog_only: ${{ steps.filter.outputs.catalog_only }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -72,6 +75,8 @@ jobs:
     name: phase4-coordinator (go vet + test)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    needs: changes
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
     # `make test-dist` runs ONLY in the dedicated `dist-tooling` job, which
     # also owns the sealed Tier-2 verifier toolchain and full-history checkout
     # that suite needs; duplicating it here doubled a 5+ minute suite (and its
@@ -150,6 +155,8 @@ jobs:
     name: phase5-gateway (go vet + test)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    needs: changes
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -175,6 +182,8 @@ jobs:
     name: phase7-verify (go vet + test)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    needs: changes
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -220,6 +229,8 @@ jobs:
     name: phase4-coordinator (golangci-lint depguard AC-16)
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    needs: changes
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     # SPEC-017 AC-16 — import-graph lint. Runs depguard + forbidigo
     # on every PR. Step 1 adds a fixture under
     # internal/stats/testdata/forbidden_import_fixture/ that
@@ -250,9 +261,17 @@ jobs:
         with:
           go-version-file: phase4-coordinator/go.mod
           cache-dependency-path: phase4-coordinator/go.sum
+      - name: Restore golangci-lint binary cache
+        id: lint-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/go/bin/golangci-lint
+          key: golangci-lint-v2.12.2-${{ runner.os }}-${{ runner.arch }}
       - name: Install golangci-lint
         run: |
-          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
+          if [ ! -x "$(go env GOPATH)/bin/golangci-lint" ]; then
+            go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
+          fi
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: make lint-coordinator
         run: make lint-coordinator
@@ -274,6 +293,8 @@ jobs:
     name: phase4-coordinator (stats Postgres AC-9/10/19/20)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    needs: changes
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     # SPEC-017 Step 1 — Postgres-dependent integration tests.
     # testcontainers-go spins ephemeral Postgres per test; the
     # ubuntu-latest runner ships with Docker. Tests live under
@@ -297,6 +318,8 @@ jobs:
     name: phase4-coordinator (nginx Step 4.B behavior smoke)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    needs: changes
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     # SPEC-017 Step 4.B — nginx config + behavior smoke. Validates
     # AC-8 (60+1 anonymous rate limit), AC-3 nginx-tier (Bearer
     # garbage → 401 envelope through nginx), AC-15 nginx-tier
@@ -322,6 +345,8 @@ jobs:
     name: integration (cross-service)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    needs: changes
+    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     # Closes TEST-6 / M2-9 / M3-11 (2026-06-10 repo audit).
     # Builds REAL coordinator + gateway binaries and exercises the
     # gateway↔coordinator HTTP boundary that
@@ -374,7 +399,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [catalog, python1, python2, release, ops, deploy]
+        shard: [catalog1, catalog2, python1, python2, release, ops, deploy]
     # Guards the fail-closed C2 pre-deploy gate
     # (phase4-coordinator/dist/check-deploy-config.sh), also invoked by
     # phase5-gateway/dist/deploy-pearl-vps.sh, among the deploy and release
@@ -391,18 +416,30 @@ jobs:
           DIST_GATE: ${{ needs.changes.outputs.dist }}
           CATALOG_GATE: ${{ needs.changes.outputs.catalog }}
           OPS_GATE: ${{ needs.changes.outputs.ops }}
+          VERSION_ONLY_GATE: ${{ needs.changes.outputs.version_only }}
+          CATALOG_ONLY_GATE: ${{ needs.changes.outputs.catalog_only }}
         run: |
           set -euo pipefail
           case "$SHARD" in
-            catalog) gate="$CATALOG_GATE" ;;
+            catalog1|catalog2) gate="$CATALOG_GATE" ;;
             ops) gate="$OPS_GATE" ;;
             *) gate="$DIST_GATE" ;;
           esac
-          # Fail open: only an explicit false skips the shard.
-          if [ "$gate" = "false" ]; then run=false; else run=true; fi
-          echo "shard=$SHARD gate=$gate run=$run"
+          # Fail open: only an explicit false skips the shard, or a version-only
+          # staging PR (release shard only) or catalog-only PR (catalog1,
+          # catalog2, release shards only).
+          if [ "$gate" = "false" ]; then
+            run=false
+          elif [ "$VERSION_ONLY_GATE" = "true" ] && [ "$SHARD" != "release" ]; then
+            run=false
+          elif [ "$CATALOG_ONLY_GATE" = "true" ] && [ "$SHARD" != "catalog1" ] && [ "$SHARD" != "catalog2" ] && [ "$SHARD" != "release" ]; then
+            run=false
+          else
+            run=true
+          fi
+          echo "shard=$SHARD gate=$gate version_only=$VERSION_ONLY_GATE catalog_only=$CATALOG_ONLY_GATE run=$run"
           if [ "$run" = "false" ]; then
-            echo "make test-dist-$SHARD skipped by the path detector (no path this shard reads changed)"
+            echo "make test-dist-$SHARD skipped by the path detector"
           fi
           echo "run=$run" >>"$GITHUB_OUTPUT"
 
@@ -440,21 +477,24 @@ jobs:
         run: make test-dist-${{ matrix.shard }}
 
   swift-test-shard:
-    # The XCTest suite split into four parallel shards (#1920). Each shard
-    # builds the tests, lists them, and runs a deterministic quarter of the
-    # test classes; scripts/ci-swift-test-shard.py fails if the partition
-    # leaves any listed test unassigned or if a shard's run does not contain
-    # exactly its assigned tests. Aggregated into `phase3-binary (swift test)`.
-    name: phase3-binary (swift test shard ${{ matrix.shard }}/4)
+    # The XCTest suite split into two parallel shards so all five macOS CI jobs
+    # (2 test shards + swift-journeys + malibu-app-tests + swift-package-lock)
+    # fit inside GitHub's 5-runner macOS concurrency pool with zero queueing.
+    # scripts/ci-swift-test-shard.py fails if the partition leaves any listed
+    # test unassigned or if a shard's run does not contain exactly its assigned
+    # tests. Aggregated into `phase3-binary (swift test)`.
+    name: phase3-binary (swift test shard ${{ matrix.shard }}/2)
     # Runner label is per job; the macOS/Xcode bump is a one-line edit here.
     runs-on: macos-26
     timeout-minutes: 35
     needs: changes
-    if: ${{ needs.changes.outputs.swift == 'true' }}
+    # Drop macOS jobs on main pushes (branch protection enforces pull_request
+    # CI before merge), version-only staging PRs, and catalog-only PRs (#2594).
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.swift == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2]
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -475,16 +515,15 @@ jobs:
       - name: Restore SwiftPM cache
         id: spm-cache
         # Pinned to actions/cache v4.2.2 (restore half; shard 1 saves below).
+        # Rolling source hash keeps the cache warm across Swift edits instead of
+        # freezing until Package.resolved changes. Never fall back across Xcode
+        # toolchains ("module compiled with Swift X cannot be imported").
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: phase3-binary/.build
-          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
-          # A pin change restores the nearest prior cache for the SAME Xcode so
-          # only changed packages rebuild. Never fall back across toolchains: a
-          # .build from another Swift fails with "module compiled with Swift
-          # X cannot be imported" (Modules-tool macro plugins), so a toolchain
-          # change starts cold.
+          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift', 'phase3-binary/Tests/**/*.swift') }}
           restore-keys: |
+            spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-
             spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-
 
       - name: Build Swift tests
@@ -495,17 +534,17 @@ jobs:
 
       - name: Save SwiftPM cache
         # One writer per key: only shard 1 saves, and only after a successful
-        # build, so the four shards never race on the same cache entry.
+        # build, so the shards never race on the same cache entry.
         if: ${{ always() && matrix.shard == 1 && steps.build.outcome == 'success' && steps.spm-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: phase3-binary/.build
-          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
+          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift', 'phase3-binary/Tests/**/*.swift') }}
 
-      - name: Run Swift test shard ${{ matrix.shard }}/4
+      - name: Run Swift test shard ${{ matrix.shard }}/2
         working-directory: phase3-binary
         timeout-minutes: 20
-        run: python3 -u ../scripts/ci-swift-test-shard.py --shard ${{ matrix.shard }} --total 4 --xunit shard-xunit.xml
+        run: python3 -u ../scripts/ci-swift-test-shard.py --shard ${{ matrix.shard }} --total 2 --xunit shard-xunit.xml
 
       # Retain the xUnit output even for a failing test shard. The artifact
       # metadata binds the ZIP to this Actions run and checked-out source SHA.
@@ -530,7 +569,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     needs: changes
-    if: ${{ needs.changes.outputs.swift == 'true' || needs.changes.outputs.code == 'true' }}
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' && (needs.changes.outputs.swift == 'true' || needs.changes.outputs.code == 'true') }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -568,8 +607,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: phase3-binary/.build
-          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
+          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift', 'phase3-binary/Tests/**/*.swift') }}
           restore-keys: |
+            spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-
             spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-
 
       - name: Run BYOM CLI onboarding E2E (hermetic)
@@ -614,7 +654,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 30
     needs: changes
-    if: ${{ needs.changes.outputs.swift == 'true' }}
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.swift == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -624,7 +664,12 @@ jobs:
           persist-credentials: false
 
       - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+        id: xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+          echo "hash=$(xcodebuild -version | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       - name: Install reviewed XcodeGen artifact
         shell: bash
@@ -632,7 +677,19 @@ jobs:
           set -euo pipefail
           bash scripts/install-pinned-xcodegen.sh "$RUNNER_TEMP/xcodegen-2.45.4"
 
+      - name: Restore Malibu.app test cache
+        id: malibu-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}/MalibuSourcePackages
+            ${{ runner.temp }}/MalibuTestDerivedData
+          key: malibu-app-test-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/app/project.yml', 'phase3-binary/app/Package.resolved') }}-${{ hashFiles('phase3-binary/app/Sources/**/*.swift', 'phase3-binary/app/Tests/**/*.swift') }}
+          restore-keys: |
+            malibu-app-test-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/app/project.yml', 'phase3-binary/app/Package.resolved') }}-
+
       - name: Run Malibu app tests
+        id: malibu-tests
         shell: bash
         run: |
           set -euo pipefail
@@ -649,7 +706,15 @@ jobs:
             -configuration Debug \
             -destination 'platform=macOS' \
             -derivedDataPath "$RUNNER_TEMP/MalibuTestDerivedData"
-          rm -rf "$RUNNER_TEMP/MalibuTestDerivedData"
+
+      - name: Save Malibu.app test cache
+        if: ${{ steps.malibu-tests.outcome == 'success' && steps.malibu-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ runner.temp }}/MalibuSourcePackages
+            ${{ runner.temp }}/MalibuTestDerivedData
+          key: malibu-app-test-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/app/project.yml', 'phase3-binary/app/Package.resolved') }}-${{ hashFiles('phase3-binary/app/Sources/**/*.swift', 'phase3-binary/app/Tests/**/*.swift') }}
 
       - name: Verify macOS upgrade rollback and manual process recovery
         run: bash phase3-binary/dist/test/install_upgrade_evidence_rollback.test.sh
@@ -671,7 +736,7 @@ jobs:
       - swift-test-shard
       - swift-journeys
       - malibu-app-tests
-    if: ${{ always() && needs.changes.outputs.swift == 'true' }}
+    if: ${{ always() && github.event_name != 'push' && needs.changes.outputs.swift == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     steps:
       - name: Require every split Swift job
         shell: bash
@@ -703,7 +768,9 @@ jobs:
     # ci-required treats a skip as a pass only when the detector is false.
     # Must use the pinned Xcode 26.6 — the default Xcode.app on macos-26 floats
     # and can resolve a different graph, hiding the #1360 incomplete-lock failure.
-    if: ${{ needs.changes.outputs.swift == 'true' }}
+    # Dropped on main pushes (branch protection already enforces pull_request CI);
+    # still runs on version-only staging PRs to verify the Release build (#2594).
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.swift == 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -730,16 +797,13 @@ jobs:
         # The `spm-release-` prefix keeps this Release scratch path apart from
         # the debug `spm-` .build cache of the swift test shards; neither key
         # family is a prefix of the other, so restore-keys never cross.
+        # Rolling source hash keeps Release incremental builds warm.
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/native-mtp-release-compile
-          key: spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
-          # A pin change restores the nearest prior cache for the SAME Xcode so
-          # only changed packages rebuild. Never fall back across toolchains: a
-          # .build from another Swift fails with "module compiled with Swift
-          # X cannot be imported" (Modules-tool macro plugins), so a toolchain
-          # change starts cold.
+          key: spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift') }}
           restore-keys: |
+            spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-
             spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-
 
       # Compile ordinary SwiftPM Release registration without overriding dependency
@@ -787,7 +851,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/native-mtp-release-compile
-          key: spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
+          key: spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift') }}
 
   spec-015-acceptance:
     name: spec-015-acceptance
@@ -798,9 +862,10 @@ jobs:
     # compatibility run against the real local gateway. The other checks the
     # runner used to repeat (integration, gateway, coordinator, Swift and
     # nginx subsets) run in their own jobs; see run_acceptance.sh. Nothing
-    # left here needs macOS (#1920). Skipped only for docs-only PRs; ci-required
-    # treats the skip as a pass. Fail-open.
-    if: ${{ needs.changes.outputs.code == 'true' }}
+    # left here needs macOS (#1920). Skipped only for docs-only PRs,
+    # version-only staging PRs, and catalog-only PRs (#2594); ci-required treats
+    # the skip as a pass.
+    if: ${{ needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -887,7 +952,7 @@ jobs:
         # (scripts/ci-python-test-shard.py), which run whenever the detector's
         # `dist` output is not 'false'. Run them here only when those shards
         # skip, so governance tests still run on every change set.
-        if: ${{ needs.changes.outputs.dist == 'false' }}
+        if: ${{ needs.changes.outputs.dist == 'false' || needs.changes.outputs.version_only == 'true' || needs.changes.outputs.catalog_only == 'true' }}
         run: python3 -m unittest -v scripts.tests.test_spec_governance scripts.tests.test_spec_pr_declaration scripts.tests.test_byom_contract_lock scripts.tests.test_buyer_paid_path_journey_result scripts.tests.test_trusted_pool_external_runtime_journey_result scripts.tests.test_trusted_pool_model_journey_result scripts.tests.test_local_consumer_endpoint_evidence_capture scripts.tests.test_local_consumer_endpoint_journey_result
 
   ci-required:
@@ -914,9 +979,13 @@ jobs:
       - name: Require all CI jobs
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           SWIFT_GATE: ${{ needs.changes.outputs.swift }}
           CODE_GATE: ${{ needs.changes.outputs.code }}
+          GO_GATE: ${{ needs.changes.outputs.go }}
+          VERSION_ONLY_GATE: ${{ needs.changes.outputs.version_only }}
+          CATALOG_ONLY_GATE: ${{ needs.changes.outputs.catalog_only }}
           COORDINATOR_RESULT: ${{ needs.coordinator.result }}
           COORDINATOR_LINT_RESULT: ${{ needs.coordinator-lint.result }}
           COORDINATOR_STATS_INTEGRATION_RESULT: ${{ needs.coordinator-stats-integration.result }}
@@ -943,7 +1012,7 @@ jobs:
               failed=1
             fi
           }
-          # Path-gated macOS jobs. A skip is legitimate ONLY when its detector
+          # Path-gated jobs. A skip is legitimate ONLY when its detector
           # boolean is exactly 'false'. If the gate said 'true' the job must
           # have succeeded; a missing/malformed gate value (e.g. the detector
           # failed) is fatal. This ties every skip to a real gate decision so
@@ -968,28 +1037,63 @@ jobs:
             esac
           }
 
-          # swift-journeys runs when the swift or the code gate is true.
-          case "$SWIFT_GATE/$CODE_GATE" in
-            true/true|true/false|false/true) JOURNEYS_GATE=true ;;
-            false/false) JOURNEYS_GATE=false ;;
-            *) JOURNEYS_GATE="malformed:$SWIFT_GATE/$CODE_GATE" ;;
+          # Validate go, version_only, and catalog_only gates (#2594).
+          case "$GO_GATE/$VERSION_ONLY_GATE" in
+            true/false) COORDINATOR_GATE=true ;;
+            false/true|false/false|true/true) COORDINATOR_GATE=false ;;
+            *) COORDINATOR_GATE="malformed:$GO_GATE/$VERSION_ONLY_GATE" ;;
+          esac
+          case "$COORDINATOR_GATE/$CATALOG_ONLY_GATE" in
+            true/false) FULL_SUITE_GATE=true ;;
+            false/true|false/false|true/true) FULL_SUITE_GATE=false ;;
+            *) FULL_SUITE_GATE="malformed:$COORDINATOR_GATE/$CATALOG_ONLY_GATE" ;;
+          esac
+
+          # macOS jobs are dropped on pushes to main (branch protection already
+          # enforces pull_request CI before merge).
+          if [ "$EVENT_NAME" = "push" ]; then
+            SWIFT_GATE=false
+          fi
+
+          # swift-tests runs when not a main push, swift changed, and neither fast-path is active.
+          case "$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
+            true/false/false) SWIFT_FULL_GATE=true ;;
+            false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) SWIFT_FULL_GATE=false ;;
+            *) SWIFT_FULL_GATE="malformed:$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
+          esac
+
+          # swift-journeys runs when not a main push, neither fast-path is active, and swift or code changed.
+          if [ "$EVENT_NAME" = "push" ] || [ "$VERSION_ONLY_GATE" = "true" ] || [ "$CATALOG_ONLY_GATE" = "true" ]; then
+            JOURNEYS_GATE=false
+          else
+            case "$SWIFT_GATE/$CODE_GATE" in
+              true/true|true/false|false/true) JOURNEYS_GATE=true ;;
+              false/false) JOURNEYS_GATE=false ;;
+              *) JOURNEYS_GATE="malformed:$SWIFT_GATE/$CODE_GATE" ;;
+            esac
+          fi
+
+          case "$CODE_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
+            true/false/false) SPEC_015_GATE=true ;;
+            false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) SPEC_015_GATE=false ;;
+            *) SPEC_015_GATE="malformed:$CODE_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
           esac
 
           require_success "detect changed paths" "$CHANGES_RESULT"
-          require_success "phase4-coordinator (go vet + test)" "$COORDINATOR_RESULT"
-          require_success "phase4-coordinator (golangci-lint depguard AC-16)" "$COORDINATOR_LINT_RESULT"
-          require_success "phase4-coordinator (stats Postgres AC-9/10/19/20)" "$COORDINATOR_STATS_INTEGRATION_RESULT"
-          require_success "phase4-coordinator (nginx Step 4.B behavior smoke)" "$NGINX_INTEGRATION_RESULT"
-          require_success "phase5-gateway (go vet + test)" "$GATEWAY_RESULT"
-          require_success "phase7-verify (go vet + test)" "$PHASE7_VERIFY_RESULT"
-          require_success "integration (cross-service)" "$INTEGRATION_RESULT"
+          allow_skip "phase4-coordinator (go vet + test)" "$COORDINATOR_RESULT" "$COORDINATOR_GATE"
+          allow_skip "phase4-coordinator (golangci-lint depguard AC-16)" "$COORDINATOR_LINT_RESULT" "$FULL_SUITE_GATE"
+          allow_skip "phase4-coordinator (stats Postgres AC-9/10/19/20)" "$COORDINATOR_STATS_INTEGRATION_RESULT" "$FULL_SUITE_GATE"
+          allow_skip "phase4-coordinator (nginx Step 4.B behavior smoke)" "$NGINX_INTEGRATION_RESULT" "$FULL_SUITE_GATE"
+          allow_skip "phase5-gateway (go vet + test)" "$GATEWAY_RESULT" "$FULL_SUITE_GATE"
+          allow_skip "phase7-verify (go vet + test)" "$PHASE7_VERIFY_RESULT" "$FULL_SUITE_GATE"
+          allow_skip "integration (cross-service)" "$INTEGRATION_RESULT" "$FULL_SUITE_GATE"
           # Each dist shard skips its own steps on an explicit detector false
           # and then reports success, so the matrix must always succeed.
           require_success "deploy tooling (check-deploy-config gate), all shards" "$DIST_TOOLING_RESULT"
           require_success "spec-index" "$SPEC_INDEX_RESULT"
-          allow_skip "phase3-binary (swift test)" "$SWIFT_TESTS_RESULT" "$SWIFT_GATE"
+          allow_skip "phase3-binary (swift test)" "$SWIFT_TESTS_RESULT" "$SWIFT_FULL_GATE"
           allow_skip "phase3-binary (locked SwiftPM resolve)" "$SWIFT_PACKAGE_LOCK_RESULT" "$SWIFT_GATE"
           allow_skip "phase3-binary (BYOM journeys, Sparkle, settlement)" "$SWIFT_JOURNEYS_RESULT" "$JOURNEYS_GATE"
-          allow_skip "spec-015-acceptance" "$SPEC_015_RESULT" "$CODE_GATE"
+          allow_skip "spec-015-acceptance" "$SPEC_015_RESULT" "$SPEC_015_GATE"
 
           exit "$failed"

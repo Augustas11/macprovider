@@ -6,7 +6,7 @@
 # targets below to preserve parallel jobs and failure isolation.
 
 .PHONY: test test-coordinator test-coordinator-billing-race test-coordinator test-coordinator-race-integration test-gateway test-integration test-dist test-relay-blind-parity \
-        test-dist-catalog test-dist-python test-dist-python1 test-dist-python2 \
+        test-dist-catalog test-dist-catalog1 test-dist-catalog2 test-dist-python test-dist-python1 test-dist-python2 \
         test-dist-release test-dist-ops test-dist-deploy \
         test-byom-e2e test-byom-discovery-journey test-openai-wire test-local-chat-app-core \
         vet vet-coordinator vet-gateway \
@@ -102,7 +102,7 @@ test-integration:
 # among others. check_nginx_stats_test.sh is not here: CI runs it in its own
 # docker-backed job (coordinator-nginx-integration). CI path-gates each shard
 # with scripts/ci-detect-changed-paths.sh (dist, catalog, ops outputs).
-TEST_DIST_SHARDS := catalog python1 python2 release ops deploy
+TEST_DIST_SHARDS := catalog1 catalog2 python1 python2 release ops deploy
 PYTHON_TEST_SHARDS := 2
 
 test-dist: $(addprefix test-dist-,$(TEST_DIST_SHARDS))
@@ -122,10 +122,16 @@ pr-fast:
 		scripts.tests.test_dsv4_cb_dspark_harness \
 		scripts.tests.test_lab_2465_quality_eos
 
-# Catalog and autotune content release (the single slowest suite).
-test-dist-catalog:
-	python3 scripts/decode_path_digest.py --check
+# Catalog and autotune content release, split into two parallel shards so
+# test-catalog-content-release.sh (~10m) runs alongside the remaining catalog
+# checks (~7m) instead of serially (~17m).
+test-dist-catalog: test-dist-catalog1 test-dist-catalog2
+
+test-dist-catalog1:
 	bash scripts/test-catalog-content-release.sh
+
+test-dist-catalog2:
+	python3 scripts/decode_path_digest.py --check
 	bash -n scripts/catalog-content-release.sh
 	bash -n scripts/lib/catalog-canary-token.sh
 	bash phase3-binary/dist/test/check_baked_static_feed_sync.test.sh

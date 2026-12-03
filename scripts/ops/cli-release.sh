@@ -6,6 +6,9 @@
 #                                                  human summary on stderr
 #   scripts/ops/cli-release.sh next                print the next documented step
 #   scripts/ops/cli-release.sh next --run          run exactly that one step
+#   scripts/ops/cli-release.sh advance             run consecutive automated steps until a
+#                                                  manual gate, block, or train completion
+#                                                  (alias: next --until-manual)
 #   scripts/ops/cli-release.sh next --done STEP --evidence TEXT
 #                                                  record an operator-owned step as done
 #
@@ -216,33 +219,44 @@ registrations_live() {
 # load_registrations V COMPAT_ID: read Pearl's registration state (read-only)
 # into REG_STATE (unknown|unconfigured|missing|present|mismatch|staged),
 # REG_DIR, REG_BY, REG_MISSING and REG_ERR.
+PREFETCHED_REG_FACTS_V=""
+PREFETCHED_REG_FACTS_RC=""
 load_registrations() {
-  local V="$1" compat="$2" bytes prj="" sig=""
+  local V="$1" compat="$2" bytes prj="" sig="" reg_rc=0
   REG_STATE=unknown; REG_DIR=""; REG_BY=""; REG_MISSING=""; REG_ERR=""; REG_COMPAT_ACCEPTED=false; REG_TARGET_APPLIED=false
   REG_MODE=""; REG_REJECTION=""; REG_MISMATCH=""; REG_CONFIG_APPLIED=false
   if [ -z "${PEARL_SSH:-}" ]; then
     REG_ERR="PEARL_SSH is unset"
-  elif ! registrations_remote facts "$PEARL_COORDINATOR_CONFIG" "$PEARL_COORDINATOR_OVERLAY" \
-    "$PEARL_COORDINATOR_UNIT" "$V" "$PEARL_COORDINATOR_METRICS_URL" > "$OPS_TMP_DIR/reg-facts.json" 2> "$OPS_TMP_DIR/reg-facts.err"; then
-    REG_ERR="Pearl coordinator config unreadable: $(tail -n1 "$OPS_TMP_DIR/reg-facts.err")"
   else
-    bytes="$(candidate_release_bytes "$V")"
-    if [ -n "$bytes" ]; then prj="${bytes%%$'\t'*}"; sig="${bytes#*$'\t'}"; fi
-    if python3 "$OPS_LIB_DIR/release-registrations.py" evaluate "$OPS_TMP_DIR/reg-facts.json" "$V" \
-      "${compat:-}" "${prj:-}" "${sig:-}" "$OPS_TMP_DIR/healthz.json" \
-      "${REG_SEED_FILE:-$REPO_ROOT/phase4-coordinator/dist/compatibility-revoked-ids.txt}" > "$OPS_TMP_DIR/reg-verdict.json" 2> "$OPS_TMP_DIR/reg-verdict.err"; then
-      REG_DIR="$(json_field "$OPS_TMP_DIR/reg-facts.json" 'd["metadata_dir"]')"
-      REG_STATE="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd["metadata_state"]')"
-      REG_BY="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("approved_by")')"
-      REG_MISSING="$(json_field "$OPS_TMP_DIR/reg-verdict.json" '"; ".join(d["missing"])')"
-      REG_COMPAT_ACCEPTED="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("compat_accepted", False)')"
-      REG_TARGET_APPLIED="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("target_applied", False)')"
-      REG_MODE="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("compat_mode") or ""')"
-      REG_REJECTION="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("compat_rejection") or ""')"
-      REG_MISMATCH="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("policy_mismatch") or ""')"
-      REG_CONFIG_APPLIED="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("config_applied", False)')"
+    if [ "$PREFETCHED_REG_FACTS_V" = "$V" ]; then
+      reg_rc="${PREFETCHED_REG_FACTS_RC:-1}"
+      PREFETCHED_REG_FACTS_V=""
+      PREFETCHED_REG_FACTS_RC=""
     else
-      REG_ERR="registration evaluation failed: $(tail -n1 "$OPS_TMP_DIR/reg-verdict.err")"
+      registrations_remote facts "$PEARL_COORDINATOR_CONFIG" "$PEARL_COORDINATOR_OVERLAY" \
+        "$PEARL_COORDINATOR_UNIT" "$V" "$PEARL_COORDINATOR_METRICS_URL" > "$OPS_TMP_DIR/reg-facts.json" 2> "$OPS_TMP_DIR/reg-facts.err" || reg_rc=$?
+    fi
+    if [ "$reg_rc" -ne 0 ]; then
+      REG_ERR="Pearl coordinator config unreadable: $(tail -n1 "$OPS_TMP_DIR/reg-facts.err")"
+    else
+      bytes="$(candidate_release_bytes "$V")"
+      if [ -n "$bytes" ]; then prj="${bytes%%$'\t'*}"; sig="${bytes#*$'\t'}"; fi
+      if python3 "$OPS_LIB_DIR/release-registrations.py" evaluate "$OPS_TMP_DIR/reg-facts.json" "$V" \
+        "${compat:-}" "${prj:-}" "${sig:-}" "$OPS_TMP_DIR/healthz.json" \
+        "${REG_SEED_FILE:-$REPO_ROOT/phase4-coordinator/dist/compatibility-revoked-ids.txt}" > "$OPS_TMP_DIR/reg-verdict.json" 2> "$OPS_TMP_DIR/reg-verdict.err"; then
+        REG_DIR="$(json_field "$OPS_TMP_DIR/reg-facts.json" 'd["metadata_dir"]')"
+        REG_STATE="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd["metadata_state"]')"
+        REG_BY="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("approved_by")')"
+        REG_MISSING="$(json_field "$OPS_TMP_DIR/reg-verdict.json" '"; ".join(d["missing"])')"
+        REG_COMPAT_ACCEPTED="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("compat_accepted", False)')"
+        REG_TARGET_APPLIED="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("target_applied", False)')"
+        REG_MODE="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("compat_mode") or ""')"
+        REG_REJECTION="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("compat_rejection") or ""')"
+        REG_MISMATCH="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("policy_mismatch") or ""')"
+        REG_CONFIG_APPLIED="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("config_applied", False)')"
+      else
+        REG_ERR="registration evaluation failed: $(tail -n1 "$OPS_TMP_DIR/reg-verdict.err")"
+      fi
     fi
   fi
   if [ "$REG_STATE" = unknown ]; then
@@ -306,6 +320,8 @@ checked_in_recommendation() {
 
 gather() {
   local main_sha head_sha V A L runtime
+  PREFETCHED_REG_FACTS_V=""
+  PREFETCHED_REG_FACTS_RC=""
   main_sha="$(origin_main_sha)"
   is_sha40 "$main_sha" || die "cannot resolve origin/main"
   head_sha="$(git -C "$REPO_ROOT" rev-parse HEAD)"
@@ -323,10 +339,81 @@ gather() {
   fact native_mtp_admission_decode_path "$(python3 "$REPO_ROOT/scripts/decode_path_digest.py" \
     --admission-status "$REPO_ROOT/phase3-binary/catalog/autotune/native-mtp-admission.json" 2>/dev/null || echo unknown)"
 
+  # Launch independent read-only probes concurrently (#2594) into per-probe
+  # files, wait once, then emit facts in deterministic order.
+  local pdir="$OPS_TMP_DIR/probes" base repo rollback_mode=0
+  local pids=() pid_reg=""
+  rm -rf "$pdir" "$OPS_TMP_DIR/healthz.json" "$OPS_TMP_DIR/autotune-release.json" \
+    "$OPS_TMP_DIR/install.sh" "$OPS_TMP_DIR/mirror-latest.json"
+  mkdir -p "$pdir"
+  base="$(coordinator_url)"
+  repo="$(gh_repo)"
+  [ -z "${CLI_ROLLBACK_TO_ID:-}${CLI_ROLLBACK_REVOKE_ID:-}" ] || rollback_mode=1
+
+  if [ -n "$base" ]; then
+    ( http_get "$base/healthz" "$OPS_TMP_DIR/healthz.json" > "$pdir/healthz.code" ) &
+    pids+=("$!")
+    ( http_get "$base/v1/autotune-release" "$OPS_TMP_DIR/autotune-release.json" > "$pdir/autotune.code" ) &
+    pids+=("$!")
+  fi
+
+  if [ "$rollback_mode" = 0 ]; then
+    ( gh release list -R "$repo" --exclude-pre-releases --exclude-drafts -L 1 \
+        --json tagName --jq '.[0].tagName' 2>/dev/null > "$pdir/latest_stable" || true ) &
+    pids+=("$!")
+    ( gh release view "v$V" -R "$repo" --json isPrerelease,isDraft,publishedAt \
+        --jq 'select(.isPrerelease == false and .isDraft == false) | .publishedAt' 2>/dev/null > "$pdir/pub_at" || true ) &
+    pids+=("$!")
+    ( if remote_tag_exists "v$V"; then echo true; else echo false; fi > "$pdir/tag_exists" ) &
+    pids+=("$!")
+    ( workflow_runs acceptance-candidate.yml 30 > "$pdir/wf_acceptance" ) &
+    pids+=("$!")
+    ( workflow_runs promote-acceptance-candidate.yml 10 > "$pdir/wf_promote" ) &
+    pids+=("$!")
+    ( workflow_runs verify-live-coordinator-release-rollout.yml 10 > "$pdir/wf_verify" ) &
+    pids+=("$!")
+    # Only query the remaining 3 production-release workflows; active runs for
+    # acceptance-candidate, promote-acceptance-candidate, and verify-live are
+    # derived below from wf_acceptance, wf_promote, and wf_verify (#2594).
+    ( production_release_active_runs release.yml pearl-runtime-release.yml \
+        renew-release-discovery-head.yml > "$pdir/prod_active_other" ) &
+    pids+=("$!")
+    if [ -n "${PEARL_SSH:-}" ]; then
+      (
+        local rc=0
+        registrations_remote facts "$PEARL_COORDINATOR_CONFIG" "$PEARL_COORDINATOR_OVERLAY" \
+          "$PEARL_COORDINATOR_UNIT" "$V" "$PEARL_COORDINATOR_METRICS_URL" \
+          > "$OPS_TMP_DIR/reg-facts.json" 2> "$OPS_TMP_DIR/reg-facts.err" || rc=$?
+        printf '%s\n' "$rc" > "$pdir/reg_facts.rc"
+      ) &
+      pid_reg="$!"
+      pids+=("$pid_reg")
+    fi
+    if [ -n "${INSTALL_SH_URL:-}" ]; then
+      ( http_get "$INSTALL_SH_URL" "$OPS_TMP_DIR/install.sh" > "$pdir/install.code" ) &
+      pids+=("$!")
+    fi
+    ( http_get "${MIRROR_LATEST_URL:-https://download.malibu.tech/releases/latest.json}" \
+        "$OPS_TMP_DIR/mirror-latest.json" > "$pdir/mirror.code" ) &
+    pids+=("$!")
+  fi
+
+  local p
+  for p in "${pids[@]+"${pids[@]}"}"; do
+    wait "$p" || true
+  done
+
   L=""; runtime=""
-  if fetch_coordinator_health; then
-    L="$(json_field "$OPS_TMP_DIR/healthz.json" 'd["recommended_binary_version"]')"
-    runtime="$(json_field "$OPS_TMP_DIR/healthz.json" 'd["version"]')"
+  if [ -z "$base" ]; then
+    fact coordinator_healthz "unset: COORDINATOR_URL"
+  else
+    local hcode
+    hcode="$(cat "$pdir/healthz.code" 2>/dev/null || printf '000')"
+    fact coordinator_healthz_http "$hcode"
+    if [ "$hcode" = "200" ]; then
+      L="$(json_field "$OPS_TMP_DIR/healthz.json" 'd["recommended_binary_version"]')"
+      runtime="$(json_field "$OPS_TMP_DIR/healthz.json" 'd["version"]')"
+    fi
   fi
   fact live_recommended_binary_version "$L"
   fact live_runtime_version "$runtime"
@@ -335,8 +422,7 @@ gather() {
   CATALOG_COMMITTED_RID="$(git -C "$REPO_ROOT" show "$main_sha:phase3-binary/catalog/autotune/release.json" 2>/dev/null |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["release_id"])' 2>/dev/null || true)"
   CATALOG_LIVE_RID=""
-  if [ -n "$(coordinator_url)" ] &&
-     [ "$(http_get "$(coordinator_url)/v1/autotune-release" "$OPS_TMP_DIR/autotune-release.json")" = 200 ]; then
+  if [ -n "$base" ] && [ "$(cat "$pdir/autotune.code" 2>/dev/null || printf '000')" = "200" ]; then
     CATALOG_LIVE_RID="$(json_field "$OPS_TMP_DIR/autotune-release.json" 'd["release_id"]')"
   fi
   fact committed_catalog_release_id "$CATALOG_COMMITTED_RID"
@@ -347,21 +433,25 @@ gather() {
     policy_target="$(json_field "$OPS_TMP_DIR/healthz.json" 'd.get("compatibility_policy_target_id") or ""')"
   fact live_compatibility_target "${policy_target:-not reported by this runtime}"
 
-  if [ -n "${CLI_ROLLBACK_TO_ID:-}${CLI_ROLLBACK_REVOKE_ID:-}" ]; then
+  if [ "$rollback_mode" = 1 ]; then
     decide_rollback "$L"
     return
   fi
 
-  local latest_stable published=false pub_at=""
-  latest_stable="$(gh release list -R "$(gh_repo)" --exclude-pre-releases --exclude-drafts -L 1 \
-    --json tagName --jq '.[0].tagName' 2>/dev/null || true)"
+  if [ -n "$pid_reg" ]; then
+    PREFETCHED_REG_FACTS_V="$V"
+    PREFETCHED_REG_FACTS_RC="$(cat "$pdir/reg_facts.rc" 2>/dev/null || printf '1')"
+  fi
+
+  local latest_stable published=false pub_at="" tag_exists=false
+  latest_stable="$(cat "$pdir/latest_stable" 2>/dev/null || true)"
   fact latest_stable_github_release "$latest_stable"
-  pub_at="$(gh release view "v$V" -R "$(gh_repo)" --json isPrerelease,isDraft,publishedAt \
-    --jq 'select(.isPrerelease == false and .isDraft == false) | .publishedAt' 2>/dev/null || true)"
+  pub_at="$(cat "$pdir/pub_at" 2>/dev/null || true)"
   [ -n "$pub_at" ] && published=true
   fact release_published "$published"
   fact release_published_at "$pub_at"
-  fact tag_exists_on_origin "$(remote_tag_exists "v$V" && echo true || echo false)"
+  tag_exists="$(cat "$pdir/tag_exists" 2>/dev/null || printf 'false')"
+  fact tag_exists_on_origin "$tag_exists"
 
   # Acceptance runs whose control commit carries binaryVersion V.
   local id status concl sha created active_id="" active_status="" ok_id="" ok_sha=""
@@ -373,15 +463,13 @@ gather() {
     elif [ "$concl" = "success" ] && [ -z "$ok_id" ]; then
       ok_id="$id"; ok_sha="$sha"
     fi
-  done <<EOF
-$(workflow_runs acceptance-candidate.yml 30)
-EOF
+  done < "$pdir/wf_acceptance"
   fact candidate_run_active "${active_id:+$active_id:$active_status}"
   fact candidate_run_success "$ok_id"
   fact candidate_sha "$ok_sha"
   local artifact_state=""
   if [ -n "$ok_id" ]; then
-    artifact_state="$(gh api "repos/$(gh_repo)/actions/runs/$ok_id/artifacts" \
+    artifact_state="$(gh api "repos/$repo/actions/runs/$ok_id/artifacts" \
       --jq ".artifacts[] | select(.name == \"acceptance-candidate-$ok_sha\") | if .expired then \"expired\" else \"available\" end" \
       2>/dev/null || true)"
     fact candidate_artifact "${artifact_state:-missing}"
@@ -391,9 +479,7 @@ EOF
   while IFS=$'\t' read -r id status concl sha created; do
     [ -n "$id" ] || continue
     [ "$status" != "completed" ] && [ -z "$promote_active" ] && promote_active="$id:$status"
-  done <<EOF
-$(workflow_runs promote-acceptance-candidate.yml 10)
-EOF
+  done < "$pdir/wf_promote"
   while IFS=$'\t' read -r id status concl sha created; do
     [ -n "$id" ] || continue
     if [ "$status" != "completed" ]; then
@@ -401,19 +487,22 @@ EOF
     elif [ "$concl" = "success" ] && [ -n "$pub_at" ] && [[ "$created" > "$pub_at" ]] && [ -z "$verify_ok" ]; then
       verify_ok="$id"
     fi
-  done <<EOF
-$(workflow_runs verify-live-coordinator-release-rollout.yml 10)
-EOF
+  done < "$pdir/wf_verify"
   fact promote_run_active "$promote_active"
   fact verify_live_rollout_success "$verify_ok"
   fact verify_live_rollout_active "$verify_active"
   local prod_active
-  prod_active="$(production_release_active_runs | tr '\t\n' ': ' | sed 's/ $//')"
+  prod_active="$({
+    awk -F'\t' '$1 != "" && $2 != "completed" { print $1 "\tacceptance-candidate.yml\t" $2 }' "$pdir/wf_acceptance"
+    awk -F'\t' '$1 != "" && $2 != "completed" { print $1 "\tpromote-acceptance-candidate.yml\t" $2 }' "$pdir/wf_promote"
+    cat "$pdir/prod_active_other" 2>/dev/null || true
+    awk -F'\t' '$1 != "" && $2 != "completed" { print $1 "\tverify-live-coordinator-release-rollout.yml\t" $2 }' "$pdir/wf_verify"
+  } | tr '\t\n' ': ' | sed 's/ $//')"
   fact production_release_active_runs "$prod_active"
 
   local install_state="unknown"
   if [ -n "${INSTALL_SH_URL:-}" ] && [ "$published" = true ]; then
-    if [ "$(http_get "$INSTALL_SH_URL" "$OPS_TMP_DIR/install.sh")" = "200" ] &&
+    if [ "$(cat "$pdir/install.code" 2>/dev/null || printf '000')" = "200" ] &&
       git -C "$REPO_ROOT" show "v$V:phase3-binary/dist/install.sh" > "$OPS_TMP_DIR/install.release.sh" 2>/dev/null; then
       if cmp -s "$OPS_TMP_DIR/install.sh" "$OPS_TMP_DIR/install.release.sh"; then install_state=parity; else install_state=drift; fi
     fi
@@ -423,7 +512,7 @@ EOF
   # The mirror pointer is read through the mirror's public URL, like install.sh.
   local mirror_tag="" mirror_state="unknown"
   if [ "$published" = true ] &&
-    [ "$(http_get "${MIRROR_LATEST_URL:-https://download.malibu.tech/releases/latest.json}" "$OPS_TMP_DIR/mirror-latest.json")" = "200" ]; then
+    [ "$(cat "$pdir/mirror.code" 2>/dev/null || printf '000')" = "200" ]; then
     mirror_tag="$(json_field "$OPS_TMP_DIR/mirror-latest.json" 'd["tag_name"]')"
     if [ "$mirror_tag" = "v$V" ]; then mirror_state="done"; else mirror_state=pending; fi
   fi
@@ -1317,6 +1406,10 @@ marker_run_matches() {
 # _verify-candidate RUN_ID CANDIDATE_SHA VERSION
 # Read-only: download the private acceptance artifact and check the signed
 # bytes as provider-cli-release-verification.md "Production release gate" 4-5, 7.
+# When the lightweight acceptance-candidate-metadata-<sha> artifact is present
+# and a remote canary host (STUDIO_SSH) has authenticated gh, verify metadata
+# locally (~50 KB) and download/verify the full binary archive once directly on
+# the canary host (#2594), avoiding a multi-hundred-MB laptop download + re-upload.
 verify_candidate() {
   local run_id="$1" sha="$2" V="$3"
   if ! [[ "$run_id" =~ ^[0-9]+$ ]] || ! is_sha40 "$sha" || ! is_semver "$V"; then
@@ -1325,12 +1418,114 @@ verify_candidate() {
   OPS_SCOPE="cli-release-$V"
   local dir="$OPS_STATE_DIR/$OPS_SCOPE/candidate-$run_id"
   rm -rf "$dir"; mkdir -p "$dir"
-  log "downloading acceptance-candidate-$sha from run $run_id"
-  gh run download "$run_id" -R "$(gh_repo)" -n "acceptance-candidate-$sha" -D "$dir"
+  local repo
+  repo="$(gh_repo)"
 
   local f
   first_file() { find "$dir" -type f -name "$1" | head -n1; }
-  local checksums tarball dmg prj prjsig compat
+  local checksums tarball dmg prj prjsig compat cs compat_id bin_sha cd_out canary_bytes_dir=""
+
+  # Try metadata-first download (~50 KB) before pulling the full binary archive.
+  local have_metadata=0
+  if gh run download "$run_id" -R "$repo" -n "acceptance-candidate-metadata-$sha" -D "$dir" >/dev/null 2>&1; then
+    checksums="$(first_file checksums.txt)"
+    prj="$(first_file pearl-release.json)"
+    prjsig="$(first_file pearl-release.json.sig)"
+    compat="$(first_file compatibility-set.json)"
+    if [ -n "$checksums" ] && [ -n "$prj" ] && [ -n "$prjsig" ] && [ -n "$compat" ]; then
+      have_metadata=1
+      log "downloaded lightweight acceptance-candidate-metadata-$sha from run $run_id"
+    fi
+  fi
+
+  if [ "$have_metadata" = 1 ] &&
+     [ "${CLI_VERIFY_MODE:-auto}" != "local" ] &&
+     [ -n "${STUDIO_SSH:-}" ] && [ "$STUDIO_SSH" != "local" ] &&
+     studio_ssh "command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1" >/dev/null 2>&1; then
+    log "verifying pearl-release.json signature from lightweight metadata"
+    openssl dgst -sha256 -verify "$REPO_ROOT/ops/pearl-updater/release-signing-public.pem" \
+      -signature "$prjsig" "$prj" >/dev/null || die "pearl-release.json signature does not verify"
+
+    cs="$(shasum -a 256 "$checksums" | awk '{print $1}')"
+    compat_id="$(json_field "$compat" 'd["signed"]["compatibility_set_id"]')"
+    [ "$compat_id" = "$repo:v$V@$sha" ] || die "compatibility_set_id $compat_id != $repo:v$V@$sha"
+
+    log "downloading and verifying acceptance-candidate-$sha directly on canary ($STUDIO_SSH)"
+    local remote_dir
+    remote_dir="$(studio_ssh "umask 077 && d=\"\$HOME/macprovider-canary-staging/candidate-$run_id\" && rm -rf \"\$d\" && mkdir -p \"\$d\" && gh run download '$run_id' -R '$repo' -n 'acceptance-candidate-$sha' -D \"\$d\" >&2 && printf '%s\n' \"\$d\"")" ||
+      die "failed to download acceptance-candidate-$sha on canary"
+    [[ "$remote_dir" =~ ^/[A-Za-z0-9._/-]+/macprovider-canary-staging/candidate-${run_id}$ ]] ||
+      die "unexpected canary download dir: $remote_dir"
+
+    local remote_cs
+    remote_cs="$(studio_ssh "shasum -a 256 '$remote_dir/checksums.txt' | awk '{print \$1}'")" ||
+      die "canary candidate lacks checksums.txt"
+    [ "$remote_cs" = "$cs" ] || die "canary checksums.txt ($remote_cs) differs from metadata checksums.txt ($cs)"
+
+    log "checking every checksums.txt entry on canary"
+    studio_ssh "cd '$remote_dir' && python3 - checksums.txt" <<'PY' || die "checksums.txt does not match the artifact bytes on canary"
+import hashlib, os, sys
+bad = 0
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if not line:
+        continue
+    digest, name = line.split(None, 1)
+    name = name.lstrip("*")
+    if not os.path.exists(name):
+        print("MISSING %s" % name); bad += 1; continue
+    h = hashlib.sha256(open(name, "rb").read()).hexdigest()
+    if h != digest:
+        print("MISMATCH %s" % name); bad += 1
+sys.exit(1 if bad else 0)
+PY
+
+    log "comparing the CLI code identity with provider_code_identity on canary"
+    local remote_ident
+    remote_ident="$(studio_ssh "x='$remote_dir/cli-check'; rm -rf \"\$x\" && mkdir -p \"\$x\" && tar -xzf '$remote_dir/macprovider-cli-v$V-darwin-arm64.tar.gz' -C \"\$x\" macprovider-cli && shasum -a 256 \"\$x/macprovider-cli\" | awk '{print \$1}' && codesign -d --arch arm64 -vvv \"\$x/macprovider-cli\" 2>&1")" ||
+      die "failed to inspect macprovider-cli code identity on canary"
+    bin_sha="$(printf '%s\n' "$remote_ident" | head -n1)"
+    cd_out="$(printf '%s\n' "$remote_ident" | tail -n +2)"
+    python3 - "$prj" "$bin_sha" "$cd_out" "$V" <<'PY' || die "provider_code_identity mismatch"
+import json, sys
+prj, bin_sha, cd_out, version = sys.argv[1:5]
+ident = json.load(open(prj))["provider_code_identity"]
+fields = dict(l.split("=", 1) for l in cd_out.splitlines() if "=" in l)
+checks = {
+    "binary_sha256": (ident.get("binary_sha256"), bin_sha),
+    "code_cdhash": (ident["slices"][0].get("code_cdhash"), fields.get("CDHash")),
+    "team_id": (ident.get("team_id"), fields.get("TeamIdentifier")),
+    "signing_identifier": (ident.get("signing_identifier"), fields.get("Identifier")),
+    "binary_version": (ident.get("binary_version"), version),
+}
+bad = [k for k, (a, b) in checks.items() if not a or a != b]
+for k, (a, b) in checks.items():
+    print("%-19s %s %s" % (k, "ok  " if k not in bad else "FAIL", a))
+sys.exit(1 if bad else 0)
+PY
+
+    log "comparing the Malibu embedded CLI with the standalone tarball on canary"
+    tar -cf - -C "$REPO_ROOT" \
+      scripts/verify-malibu-release-artifacts.sh \
+      scripts/require-cli-se-entitlements.sh \
+      scripts/check-hardened-runtime.sh \
+      scripts/prepare-malibu-bootstrap-trust-anchor.py \
+      scripts/dist/malibu-v1.8.32-sparkle-public-key |
+      studio_ssh "td=\$(mktemp -d '$remote_dir/.verify-malibu.XXXXXX'); trap 'rm -rf \"\$td\"' EXIT; tar -xf - -C \"\$td\" && bash \"\$td/scripts/verify-malibu-release-artifacts.sh\" '$remote_dir/Malibu-v$V.dmg' --provider-tarball '$remote_dir/macprovider-cli-v$V-darwin-arm64.tar.gz'" ||
+      die "Malibu release artifact verification failed on canary"
+
+    canary_bytes_dir="$remote_dir"
+    mark_done "$OPS_SCOPE" signed_byte_verification "verified run $run_id (canary direct)" \
+      "$(python3 -c 'import json,sys; print(json.dumps({"run_id": sys.argv[1], "candidate_sha": sys.argv[2], "checksums_sha256": sys.argv[3], "compatibility_set_id": sys.argv[4], "binary_sha256": sys.argv[5], "bytes_dir": sys.argv[6], "canary_bytes_dir": sys.argv[7]}))' \
+        "$run_id" "$sha" "$cs" "$compat_id" "$bin_sha" "$dir" "$canary_bytes_dir")"
+    log "verified (canary direct): checksums.txt sha256=$cs compatibility_set_id=$compat_id"
+    return 0
+  fi
+
+  log "downloading acceptance-candidate-$sha from run $run_id"
+  rm -rf "$dir"; mkdir -p "$dir"
+  gh run download "$run_id" -R "$repo" -n "acceptance-candidate-$sha" -D "$dir"
+
   checksums="$(first_file checksums.txt)"
   tarball="$(first_file "macprovider-cli-v$V-darwin-arm64.tar.gz")"
   dmg="$(first_file "Malibu-v$V.dmg")"
@@ -1367,7 +1562,6 @@ PY
   log "comparing the CLI code identity with provider_code_identity"
   local x="$dir/cli-check"; mkdir -p "$x"
   tar -xzf "$tarball" -C "$x" macprovider-cli
-  local bin_sha cd_out
   bin_sha="$(shasum -a 256 "$x/macprovider-cli" | awk '{print $1}')"
   cd_out="$(codesign -d --arch arm64 -vvv "$x/macprovider-cli" 2>&1)"
   python3 - "$prj" "$bin_sha" "$cd_out" "$V" <<'PY' || die "provider_code_identity mismatch"
@@ -1391,10 +1585,9 @@ PY
   log "comparing the Malibu embedded CLI with the standalone tarball"
   bash "$REPO_ROOT/scripts/verify-malibu-release-artifacts.sh" "$dmg" --provider-tarball "$tarball"
 
-  local cs compat_id
   cs="$(shasum -a 256 "$checksums" | awk '{print $1}')"
   compat_id="$(json_field "$compat" 'd["signed"]["compatibility_set_id"]')"
-  [ "$compat_id" = "$(gh_repo):v$V@$sha" ] || die "compatibility_set_id $compat_id != $(gh_repo):v$V@$sha"
+  [ "$compat_id" = "$repo:v$V@$sha" ] || die "compatibility_set_id $compat_id != $repo:v$V@$sha"
   mark_done "$OPS_SCOPE" signed_byte_verification "verified run $run_id" \
     "$(python3 -c 'import json,sys; print(json.dumps({"run_id": sys.argv[1], "candidate_sha": sys.argv[2], "checksums_sha256": sys.argv[3], "compatibility_set_id": sys.argv[4], "binary_sha256": sys.argv[5], "bytes_dir": sys.argv[6]}))' \
       "$run_id" "$sha" "$cs" "$compat_id" "$bin_sha" "$dir")"

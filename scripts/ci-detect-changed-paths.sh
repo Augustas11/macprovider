@@ -38,12 +38,16 @@ head="${2:-}"
 
 swift=true
 code=true
+go=true
 dist=true
 catalog=true
 ops=true
+version_only=false
+catalog_only=false
 zero="0000000000000000000000000000000000000000"
 matched_swift=0
 matched_code=0
+matched_go=0
 matched_dist=0
 matched_catalog=0
 matched_ops=0
@@ -139,12 +143,47 @@ ops_exempt() {
   dist_exempt "$1"
 }
 
+# Paths outside Go trees that Go tests directly read or hash (payout journey
+# evidence, relay-blind capability, gateway Qwen profile, SPEC-015 acceptance
+# manifest). Keep in sync with *_test.go reads.
+go_read() {
+  case "$1" in
+    docs/decision-log.md|docs/evidence/*|\
+    phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift|\
+    phase3-binary/Sources/macprovider-cli/RelayBlindProvider.swift|\
+    phase3-binary/Sources/macprovider-cli/PayoutAddressClient.swift|\
+    phase3-binary/Sources/macprovider-cli/ReceiptBuilder.swift|\
+    phase3-binary/Sources/macprovider-cli/ModelRuntime.swift|\
+    phase3-binary/Sources/macprovider-cli/HTTPServer.swift|\
+    phase3-binary/app/Sources/Malibu/Dashboard/PayoutWalletFlow.swift|\
+    phase3-binary/app/Sources/Malibu/Resources/payout-signer/signer.html|\
+    phase3-binary/app/Sources/Malibu/Resources/malibu-qwen-system.mjs) return 0 ;;
+  esac
+  return 1
+}
+
+# Paths that cannot affect Go services (phase4-coordinator, phase5-gateway,
+# phase7-verify, test/integration, frontdoor). Only docs, root Markdown, and
+# Swift CLI/app sources/tests NOT in go_read are exempt; everything else
+# (including catalog, dist, scripts, specs, schemas, ops, workflows) runs Go.
+go_exempt() {
+  go_read "$1" && return 1
+  case "$1" in
+    docs/*) return 0 ;;
+    phase3-binary/Sources/*|phase3-binary/Tests/*|phase3-binary/app/*) return 0 ;;
+    */*) return 1 ;;
+    *.md) return 0 ;;
+  esac
+  return 1
+}
+
 classify() {
   # Reads NUL-delimited `git diff --name-status -z` records (status, path)
   # on stdin; sets the gates and counters.
   local f status deleted
   swift=false
   code=false
+  go=false
   dist=false
   catalog=false
   ops=false
@@ -203,10 +242,91 @@ classify() {
       *.md) : ;;
       *) code=true; matched_code=$((matched_code + 1)) ;;
     esac
+    if [ "$deleted" = 1 ] || ! go_exempt "$f"; then go=true; matched_go=$((matched_go + 1)); fi
     if [ "$deleted" = 1 ] || ! dist_exempt "$f"; then dist=true; matched_dist=$((matched_dist + 1)); fi
     if [ "$deleted" = 1 ] || ! catalog_exempt "$f"; then catalog=true; matched_catalog=$((matched_catalog + 1)); fi
     if [ "$deleted" = 1 ] || ! ops_exempt "$f"; then ops=true; matched_ops=$((matched_ops + 1)); fi
   done
+}
+
+# Strict version-only staging check (#2594): true ONLY when every changed file
+# is an in-place modification (status M) of one of the version-staging files
+# touched by `scripts/ops/cli-release.sh _stage-version` (plus Malibu
+# Info.plist) AND every single +/- diff line in each file is a version-string
+# edit. Any other file, deletion, addition, rename, or non-version diff line
+# fails open (version_only=false) so full CI runs.
+check_version_only() {
+  local base_sha="$1" head_sha="$2" diff_file="$3"
+  local status f count=0 line pat bad=0
+  local files=()
+  while IFS= read -r -d '' status && IFS= read -r -d '' f; do
+    [ -n "$f" ] || continue
+    count=$((count + 1))
+    [ "$status" = "M" ] || return 1
+    case "$f" in
+      phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift|\
+      phase4-coordinator/dist/coordinator.yaml|\
+      phase4-coordinator/coordinator.yaml.example|\
+      phase4-coordinator/dist/coordinator.yaml.example|\
+      phase3-binary/app/Sources/Malibu/Info.plist)
+        files+=("$f") ;;
+      *) return 1 ;;
+    esac
+  done <"$diff_file"
+  [ "$count" -gt 0 ] || return 1
+  for f in "${files[@]}"; do
+    case "$f" in
+      phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift)
+        pat='^[+-][[:space:]]*static let binaryVersion[[:space:]]*=[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+"[[:space:]]*$' ;;
+      phase4-coordinator/dist/coordinator.yaml|\
+      phase4-coordinator/coordinator.yaml.example|\
+      phase4-coordinator/dist/coordinator.yaml.example)
+        pat='^[+-][[:space:]]*latest_binary_version:[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+"([[:space:]]*#.*)?$' ;;
+      phase3-binary/app/Sources/Malibu/Info.plist)
+        pat='^[+-][[:space:]]*<string>[0-9]+(\.[0-9]+)*</string>[[:space:]]*$' ;;
+      *) return 1 ;;
+    esac
+    local saw_change=0
+    while IFS= read -r line; do
+      case "$line" in
+        '+++'*|'---'*) continue ;;
+        '+'*|'-'*)
+          saw_change=1
+          if ! printf '%s\n' "$line" | grep -Eq "$pat"; then
+            bad=1
+            break
+          fi ;;
+      esac
+    done < <(git diff --unified=0 --no-renames "$base_sha" "$head_sha" -- "$f" 2>/dev/null)
+    [ "$bad" = 0 ] && [ "$saw_change" = 1 ] || return 1
+  done
+  return 0
+}
+
+# Strict catalog-only PR check: true ONLY when every changed file is a
+# non-deleted addition/modification (status M or A) inside the catalog release
+# surface (catalog/autotune, dist/static, generated Swift/Go catalog bindings,
+# or release/evidence docs) AND at least one catalog/static file changed.
+# Any other path or deletion fails open (catalog_only=false).
+check_catalog_only() {
+  local diff_file="$1" status f count=0 saw_catalog=0
+  while IFS= read -r -d '' status && IFS= read -r -d '' f; do
+    [ -n "$f" ] || continue
+    count=$((count + 1))
+    case "$status" in
+      M|A) ;;
+      *) return 1 ;;
+    esac
+    case "$f" in
+      phase3-binary/catalog/autotune/*|phase3-binary/dist/static/*)
+        saw_catalog=1 ;;
+      phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift|\
+      phase4-coordinator/internal/autotune/rejected_release_ids.generated.go|\
+      docs/releases/*|docs/evidence/*) ;;
+      *) return 1 ;;
+    esac
+  done <"$diff_file"
+  [ "$count" -gt 0 ] && [ "$saw_catalog" = 1 ]
 }
 
 if [ -n "$base" ] && [ -n "$head" ] && [ "$base" != "$zero" ] \
@@ -216,6 +336,11 @@ if [ -n "$base" ] && [ -n "$head" ] && [ "$base" != "$zero" ] \
   # NUL-delimited output cannot be held in a shell variable; stream via file.
   if git diff --no-renames -z --name-status "$base" "$head" >"$tmp" 2>/dev/null; then
     classify <"$tmp"
+    if check_version_only "$base" "$head" "$tmp"; then
+      version_only=true
+    elif check_catalog_only "$tmp"; then
+      catalog_only=true
+    fi
     resolved=yes
   else
     resolved=no
@@ -225,8 +350,8 @@ else
   resolved=no
 fi
 
-outputs="$(printf 'swift=%s\ncode=%s\ndist=%s\ncatalog=%s\nops=%s' \
-  "$swift" "$code" "$dist" "$catalog" "$ops")"
+outputs="$(printf 'swift=%s\ncode=%s\ngo=%s\ndist=%s\ncatalog=%s\nops=%s\nversion_only=%s\ncatalog_only=%s' \
+  "$swift" "$code" "$go" "$dist" "$catalog" "$ops" "$version_only" "$catalog_only")"
 printf '%s\n' "$outputs"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   printf '%s\n' "$outputs" >>"$GITHUB_OUTPUT"
@@ -238,6 +363,9 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo ""
     echo "- diff resolved: ${resolved}"
     echo "- changed files: ${total}"
+    echo "- version-only staging fast-path: **${version_only}**"
+    echo "- catalog-only release fast-path: **${catalog_only}**"
+    echo "- Go services / integration: **$(verdict "$go")** (matched ${matched_go})"
     echo "- swift-tests / locked SwiftPM resolve: **$(verdict "$swift")** (matched ${matched_swift})"
     echo "- spec-015-acceptance / Swift settlement: **$(verdict "$code")** (matched ${matched_code})"
     echo "- dist-tooling python, release, deploy: **$(verdict "$dist")** (matched ${matched_dist})"

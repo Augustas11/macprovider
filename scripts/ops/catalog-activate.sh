@@ -6,6 +6,9 @@
 #                                                   human summary on stderr
 #   scripts/ops/catalog-activate.sh next            print the next documented step
 #   scripts/ops/catalog-activate.sh next --run      run exactly that one step
+#   scripts/ops/catalog-activate.sh advance         run consecutive automated steps until a
+#                                                   manual gate, block, or completion
+#                                                   (alias: next --until-manual)
 #   scripts/ops/catalog-activate.sh next --done STEP --evidence TEXT
 #                                                   record an operator-owned step as done
 #
@@ -521,9 +524,71 @@ gather() {
   fact native_bound "$native_bound"
   bank_rid="$(json_field "$CATALOG_TARGET_DIR/native-mtp-selftest-bank.json" 'd["release_id"]')"
   fact committed_bank_release_id "$bank_rid"
-  if MACPROVIDER_REQUIRED_CB_BASELINE=studio-qwen3.6-a3b-v1 python3 "$REPO_ROOT/scripts/catalog-release.py" verify > "$OPS_TMP_DIR/verify.out" 2>&1; then
-    verify_ok=true
+  # Launch independent read-only probes concurrently (#2594):
+  # catalog-release.py verify, coordinator /healthz, /v1/autotune-release,
+  # all nginx feed routes, native-MTP revocations, Pearl SSH revocation batch,
+  # and Studio SSH /v1/status.
+  local pdir="$OPS_TMP_DIR/cat-probes" base key_id=""
+  local pids=() route_list=()
+  rm -rf "$pdir" "$OPS_TMP_DIR/healthz.json" "$OPS_TMP_DIR/release.json" \
+    "$OPS_TMP_DIR/adm.json" "$OPS_TMP_DIR/bank.json" "$OPS_TMP_DIR/rev.json" "$OPS_TMP_DIR/pstatus.json"
+  mkdir -p "$pdir"
+  base="$(coordinator_url)"
+  if [ "$native_bound" = true ]; then
+    key_id="$(json_field "$CATALOG_TARGET_DIR/native-mtp-admission.json" 'd["revocation_signer_key_id"]')"
   fi
+
+  (
+    if MACPROVIDER_REQUIRED_CB_BASELINE=studio-qwen3.6-a3b-v1 python3 "$REPO_ROOT/scripts/catalog-release.py" verify > "$OPS_TMP_DIR/verify.out" 2>&1; then
+      echo true
+    else
+      echo false
+    fi > "$pdir/verify_ok"
+  ) &
+  pids+=("$!")
+
+  if [ -n "$base" ]; then
+    ( http_get "$base/healthz" "$OPS_TMP_DIR/healthz.json" > "$pdir/healthz.code" ) &
+    pids+=("$!")
+    ( http_get "$base/v1/autotune-release" "$OPS_TMP_DIR/release.json" > "$pdir/release.code" ) &
+    pids+=("$!")
+    local feed r idx=0
+    for feed in $(json_field "$CATALOG_TARGET_DIR/release.json" '" ".join(sorted(d["feeds"]))'); do
+      r="$(feed_route "$feed")"
+      [ -n "$r" ] || continue
+      set -- "$r" "$r.sig"
+      [ "$feed" != native-mtp-admission.json ] ||
+        set -- "$@" /v1/native-mtp-artifact-manifest /v1/native-mtp-selftest-bank /v1/native-mtp-selftest-bank.sig
+      for r in "$@"; do
+        idx=$((idx + 1))
+        route_list+=("$idx:$r")
+        ( http_get "$base$r" "$pdir/route-$idx.body" > "$pdir/route-$idx.code" ) &
+        pids+=("$!")
+      done
+    done
+    if [ "$native_bound" = true ] && [ -n "$key_id" ]; then
+      ( http_get "$base/v1/native-mtp-revocations.$key_id.json" "$OPS_TMP_DIR/rev.json" > "$pdir/rev.code" ) &
+      pids+=("$!")
+    fi
+  fi
+
+  if [ "$native_bound" = true ] && [ -n "${PEARL_SSH:-}" ] && [ -n "${REMOTE_REVOCATION_DIR:-}" ]; then
+    ( pearl_ssh "readlink '$REMOTE_REVOCATION_DIR/current'" 2>/dev/null > "$pdir/rev_batch" || true ) &
+    pids+=("$!")
+  fi
+
+  if [ -n "${STUDIO_SSH:-}" ] && [ -n "${STUDIO_STATUS_PORT:-}" ]; then
+    case "$STUDIO_STATUS_PORT" in *[!0-9]*) die "STUDIO_STATUS_PORT must be numeric" ;; esac
+    ( studio_ssh "curl -s -m 10 http://127.0.0.1:$STUDIO_STATUS_PORT/v1/status" > "$OPS_TMP_DIR/pstatus.json" 2>/dev/null || true ) &
+    pids+=("$!")
+  fi
+
+  local p
+  for p in "${pids[@]+"${pids[@]}"}"; do
+    wait "$p" || true
+  done
+
+  verify_ok="$(cat "$pdir/verify_ok" 2>/dev/null || echo false)"
   fact catalog_release_verify "$verify_ok"
   # SPEC-038 v0.3.40: a false entry beside a granted entry of its backend
   # family is allowed (AC-26 leg (a) runs with it loaded) but must not be
@@ -547,13 +612,19 @@ PY
   done <<< "$cb_gaps"
 
   # Live coordinator state.
-  local base live_rid="" live_status="" uptime="" verified_min=""
-  base="$(coordinator_url)"
-  if fetch_coordinator_health; then
-    uptime="$(json_field "$OPS_TMP_DIR/healthz.json" 'd["uptime_s"]')"
+  local live_rid="" live_status="" uptime="" verified_min=""
+  if [ -z "$base" ]; then
+    fact coordinator_healthz "unset: COORDINATOR_URL"
+  else
+    local hcode
+    hcode="$(cat "$pdir/healthz.code" 2>/dev/null || printf '000')"
+    fact coordinator_healthz_http "$hcode"
+    if [ "$hcode" = "200" ]; then
+      uptime="$(json_field "$OPS_TMP_DIR/healthz.json" 'd["uptime_s"]')"
+    fi
   fi
   fact coordinator_uptime_s "$uptime"
-  if [ -n "$base" ] && [ "$(http_get "$base/v1/autotune-release" "$OPS_TMP_DIR/release.json")" = "200" ]; then
+  if [ -n "$base" ] && [ "$(cat "$pdir/release.code" 2>/dev/null || printf '000')" = "200" ]; then
     live_rid="$(json_field "$OPS_TMP_DIR/release.json" 'd["release_id"]')"
     live_status="$(json_field "$OPS_TMP_DIR/release.json" 'd["status"]')"
     verified_min="$(json_field "$OPS_TMP_DIR/release.json" 'min(f["verified_at"][:19] + "Z" for f in d["feeds"].values())')"
@@ -564,34 +635,33 @@ PY
 
   # Routes: a 200, or a JSON 404 from the coordinator itself, proves nginx
   # forwards the path; an nginx HTML 404 means the location block is missing.
-  local missing="" feed route code
-  for feed in $(json_field "$CATALOG_TARGET_DIR/release.json" '" ".join(sorted(d["feeds"]))'); do
-    route="$(feed_route "$feed")"
-    [ -n "$route" ] || continue
-    set -- "$route" "$route.sig"
-    [ "$feed" != native-mtp-admission.json ] ||
-      set -- "$@" /v1/native-mtp-artifact-manifest /v1/native-mtp-selftest-bank /v1/native-mtp-selftest-bank.sig
-    for route in "$@"; do
-      [ -n "$base" ] || continue
-      code="$(http_get "$base$route" "$OPS_TMP_DIR/route.body")"
-      if [ "$code" != "200" ] && ! python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$OPS_TMP_DIR/route.body" 2>/dev/null; then
-        missing="$missing $route"
+  # Reuse /v1/native-mtp-admission and /v1/native-mtp-selftest-bank bodies
+  # already fetched above instead of issuing duplicate HTTP requests.
+  local missing="" entry r_idx route code adm_code="" live_bank_rid="" live_bank_sha=""
+  for entry in "${route_list[@]+"${route_list[@]}"}"; do
+    r_idx="${entry%%:*}"
+    route="${entry#*:}"
+    code="$(cat "$pdir/route-$r_idx.code" 2>/dev/null || printf '000')"
+    if [ "$code" != "200" ] && ! python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$pdir/route-$r_idx.body" 2>/dev/null; then
+      missing="$missing $route"
+    fi
+    if [ "$native_bound" = true ]; then
+      if [ "$route" = "/v1/native-mtp-admission" ]; then
+        adm_code="$code"
+        cp "$pdir/route-$r_idx.body" "$OPS_TMP_DIR/adm.json" 2>/dev/null || true
+      elif [ "$route" = "/v1/native-mtp-selftest-bank" ] && [ "$code" = "200" ]; then
+        cp "$pdir/route-$r_idx.body" "$OPS_TMP_DIR/bank.json" 2>/dev/null || true
+        live_bank_rid="$(json_field "$OPS_TMP_DIR/bank.json" 'd["release_id"]')"
+        live_bank_sha="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$OPS_TMP_DIR/bank.json")"
       fi
-    done
+    fi
   done
   fact nginx_missing_routes "${missing# }"
 
   # Native feeds.
-  local adm_code="" live_bank_rid="" live_bank_sha="" slot_exp="" slot_current=false
+  local slot_exp="" slot_current=false
   if [ "$native_bound" = true ] && [ -n "$base" ]; then
-    adm_code="$(http_get "$base/v1/native-mtp-admission" "$OPS_TMP_DIR/adm.json")"
-    if [ "$(http_get "$base/v1/native-mtp-selftest-bank" "$OPS_TMP_DIR/bank.json")" = "200" ]; then
-      live_bank_rid="$(json_field "$OPS_TMP_DIR/bank.json" 'd["release_id"]')"
-      live_bank_sha="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$OPS_TMP_DIR/bank.json")"
-    fi
-    local key_id
-    key_id="$(json_field "$CATALOG_TARGET_DIR/native-mtp-admission.json" 'd["revocation_signer_key_id"]')"
-    if [ "$(http_get "$base/v1/native-mtp-revocations.$key_id.json" "$OPS_TMP_DIR/rev.json")" = "200" ]; then
+    if [ -n "$key_id" ] && [ "$(cat "$pdir/rev.code" 2>/dev/null || printf '000')" = "200" ]; then
       slot_exp="$(json_field "$OPS_TMP_DIR/rev.json" 'd["expires_at"]')"
       python3 -c 'import datetime,sys; e=datetime.datetime.strptime(sys.argv[1],"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc); sys.exit(0 if e>datetime.datetime.now(datetime.timezone.utc) else 1)' "$slot_exp" 2>/dev/null &&
         slot_current=true
@@ -607,7 +677,7 @@ PY
   local coverage_days=""
   if [ "$native_bound" = true ] && [ -n "${PEARL_SSH:-}" ] && [ -n "${REMOTE_REVOCATION_DIR:-}" ]; then
     local batch
-    batch="$(pearl_ssh "readlink '$REMOTE_REVOCATION_DIR/current'" 2>/dev/null || true)"
+    batch="$(cat "$pdir/rev_batch" 2>/dev/null || true)"
     coverage_days="$(python3 - "$batch" "$REVOCATION_BATCH_DAYS" <<'PY' 2>/dev/null || true
 import datetime, re, sys
 m = re.search(r"batch-(\d{8}T\d{6}Z)", sys.argv[1])
@@ -622,8 +692,6 @@ PY
   # Provider (canary/Studio) status, read-only over ssh when configured.
   local p_rid="" p_digest="" p_mtp_enabled="" p_mtp_mode="" p_mtp_family="" p_cb_active="" p_connected="" p_lifecycle="" p_paused=false
   if [ -n "${STUDIO_SSH:-}" ] && [ -n "${STUDIO_STATUS_PORT:-}" ]; then
-    case "$STUDIO_STATUS_PORT" in *[!0-9]*) die "STUDIO_STATUS_PORT must be numeric" ;; esac
-    studio_ssh "curl -s -m 10 http://127.0.0.1:$STUDIO_STATUS_PORT/v1/status" > "$OPS_TMP_DIR/pstatus.json" 2>/dev/null || true
     p_rid="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["catalog"]["release_id"]')"
     p_digest="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["catalog"]["digest"]')"
     p_mtp_enabled="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["native_mtp"]["enabled"]')"

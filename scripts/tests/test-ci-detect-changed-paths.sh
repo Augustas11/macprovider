@@ -74,14 +74,14 @@ setup_go_only() {
   commit_all base >/dev/null; git rev-parse HEAD
   echo x2 >phase4-coordinator/a.go; commit_all change >/dev/null
 }
-assert_detect "Go-only PR" setup_go_only false true
+assert_detect "Go-only PR" setup_go_only false true "go=true"
 
 setup_swift_only() {
   mkdir -p phase3-binary/Sources; echo x >phase3-binary/Sources/a.swift
   commit_all base >/dev/null; git rev-parse HEAD
   echo y >phase3-binary/Sources/a.swift; commit_all change >/dev/null
 }
-assert_detect "Swift-only PR" setup_swift_only true true
+assert_detect "Swift-only PR" setup_swift_only true true "go=false"
 
 setup_docs_only() {
   mkdir -p docs; echo a >CHANGES.md; echo b >docs/guide.md
@@ -89,7 +89,7 @@ setup_docs_only() {
   echo a2 >CHANGES.md; echo b2 >docs/guide.md; commit_all change >/dev/null
 }
 assert_detect "docs-only PR (skip both)" setup_docs_only false false \
-  "dist=false catalog=false ops=false"
+  "go=false dist=false catalog=false ops=false"
 
 # HIGH: rename detection must not hide the Swift pre-image behind docs/.
 setup_rename_swift_to_docs() {
@@ -336,7 +336,7 @@ shard_sources() {
   case "$shard" in
     ops) seeds="$(cd "$root" && find scripts/ops -type f ! -name test-hotfix-push.sh \
            ! -name hotfix-push.sh ! -path '*/__pycache__/*')" ;;
-    catalog) seeds="$(sed -n '/^test-dist-catalog:/,/^$/p' "$root/Makefile" |
+    catalog) seeds="$(sed -n '/^test-dist-catalog[12]:/,/^$/p' "$root/Makefile" |
            grep -oE '[A-Za-z0-9_./-]+\.(sh|py)' | sort -u)" ;;
   esac
   {
@@ -402,7 +402,90 @@ for shard in ops catalog; do
 done
 rm -f "$scan_list"
 
-# FAIL OPEN: an unresolvable base leaves every gate true.
+# --- version-only staging fast-path (#2594) ---------------------------------
+
+setup_version_only_staging() {
+  mkdir -p phase3-binary/Sources/macprovider-cli phase4-coordinator/dist
+  printf 'enum CoordinatorClient {\n    static let binaryVersion = "1.8.307"\n}\n' \
+    >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
+  printf 'latest_binary_version: "1.8.306"\n' >phase4-coordinator/dist/coordinator.yaml
+  printf 'latest_binary_version: "1.8.306"\n' >phase4-coordinator/coordinator.yaml.example
+  printf 'latest_binary_version: "1.8.306"\n' >phase4-coordinator/dist/coordinator.yaml.example
+  commit_all base >/dev/null; git rev-parse HEAD
+  printf 'enum CoordinatorClient {\n    static let binaryVersion = "1.8.308"\n}\n' \
+    >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
+  printf 'latest_binary_version: "1.8.307"\n' >phase4-coordinator/dist/coordinator.yaml
+  printf 'latest_binary_version: "1.8.307"\n' >phase4-coordinator/coordinator.yaml.example
+  printf 'latest_binary_version: "1.8.307"\n' >phase4-coordinator/dist/coordinator.yaml.example
+  commit_all stage >/dev/null
+}
+assert_detect "version-only staging PR" setup_version_only_staging true true "version_only=true"
+
+setup_version_plus_swift_code() {
+  mkdir -p phase3-binary/Sources/macprovider-cli
+  printf 'enum CoordinatorClient {\n    static let binaryVersion = "1.8.307"\n    let x = 1\n}\n' \
+    >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
+  commit_all base >/dev/null; git rev-parse HEAD
+  printf 'enum CoordinatorClient {\n    static let binaryVersion = "1.8.308"\n    let x = 2\n}\n' \
+    >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
+  commit_all sneak >/dev/null
+}
+assert_detect "binaryVersion + Swift code edit (fail open)" setup_version_plus_swift_code true true "version_only=false"
+
+setup_version_plus_config_edit() {
+  mkdir -p phase4-coordinator/dist
+  printf 'latest_binary_version: "1.8.306"\nport: 8444\n' >phase4-coordinator/dist/coordinator.yaml
+  commit_all base >/dev/null; git rev-parse HEAD
+  printf 'latest_binary_version: "1.8.307"\nport: 9999\n' >phase4-coordinator/dist/coordinator.yaml
+  commit_all sneak >/dev/null
+}
+assert_detect "latest_binary_version + config edit (fail open)" setup_version_plus_config_edit false true "version_only=false"
+
+setup_version_plus_extra_file() {
+  mkdir -p phase3-binary/Sources/macprovider-cli phase4-coordinator/internal
+  printf 'static let binaryVersion = "1.8.307"\n' >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
+  printf 'package x\n' >phase4-coordinator/internal/a.go
+  commit_all base >/dev/null; git rev-parse HEAD
+  printf 'static let binaryVersion = "1.8.308"\n' >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
+  printf 'package x // edit\n' >phase4-coordinator/internal/a.go
+  commit_all extra >/dev/null
+}
+assert_detect "version edit + extra file (fail open)" setup_version_plus_extra_file true true "version_only=false catalog_only=false"
+
+setup_catalog_only() {
+  mkdir -p phase3-binary/catalog/autotune phase3-binary/dist/static phase3-binary/Sources/macprovider-cli phase4-coordinator/internal/autotune
+  echo '{}' >phase3-binary/catalog/autotune/release.json
+  echo '{}' >phase3-binary/dist/static/rate-card.json
+  echo '// gen' >phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift
+  echo 'package autotune' >phase4-coordinator/internal/autotune/rejected_release_ids.generated.go
+  commit_all base >/dev/null; git rev-parse HEAD
+  echo '{"v":2}' >phase3-binary/catalog/autotune/release.json
+  echo '{"v":2}' >phase3-binary/dist/static/rate-card.json
+  echo '// gen 2' >phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift
+  echo 'package autotune // 2' >phase4-coordinator/internal/autotune/rejected_release_ids.generated.go
+  commit_all catalog >/dev/null
+}
+assert_detect "catalog-only PR" setup_catalog_only true true "catalog_only=true version_only=false"
+
+setup_catalog_plus_code() {
+  mkdir -p phase3-binary/catalog/autotune phase4-coordinator/internal/billing
+  echo '{}' >phase3-binary/catalog/autotune/release.json
+  echo 'package billing' >phase4-coordinator/internal/billing/formula.go
+  commit_all base >/dev/null; git rev-parse HEAD
+  echo '{"v":2}' >phase3-binary/catalog/autotune/release.json
+  echo 'package billing // edit' >phase4-coordinator/internal/billing/formula.go
+  commit_all mixed >/dev/null
+}
+assert_detect "catalog + billing Go edit (fail open)" setup_catalog_plus_code true true "catalog_only=false"
+
+# Go tests read specific Swift, Malibu, and docs/evidence files; editing any of
+# them must keep go=true even though unrelated Swift/docs paths set go=false.
+assert_one_path "Go-read Malibu qwen system prompt" phase3-binary/app/Sources/Malibu/Resources/malibu-qwen-system.mjs true true "go=true"
+assert_one_path "Go-read Swift ReceiptBuilder" phase3-binary/Sources/macprovider-cli/ReceiptBuilder.swift true true "go=true"
+assert_one_path "Go-read docs/decision-log.md" docs/decision-log.md false false "go=true"
+assert_one_path "Go-read docs/evidence fixture" docs/evidence/spec-015/AUDIT_SPEC_015_IMPL_STEP_11_PROMPT.md false false "go=true"
+
+# FAIL OPEN: an unresolvable base leaves every gate true (and version_only=false).
 setup_fail_open() {
   mkdir -p phase4-coordinator; echo x >phase4-coordinator/a.go
   commit_all base >/dev/null; git rev-parse HEAD
@@ -424,8 +507,9 @@ if [ "$_rc" -eq 0 ] && \
    [ "$(printf '%s' "$_out" | sed -n 's/^code=//p')" = "true" ] && \
    [ "$(printf '%s' "$_out" | sed -n 's/^dist=//p')" = "true" ] && \
    [ "$(printf '%s' "$_out" | sed -n 's/^catalog=//p')" = "true" ] && \
-   [ "$(printf '%s' "$_out" | sed -n 's/^ops=//p')" = "true" ]; then
-  echo "PASS | fail-open on unknown base                all gates true"
+   [ "$(printf '%s' "$_out" | sed -n 's/^ops=//p')" = "true" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^version_only=//p')" = "false" ]; then
+  echo "PASS | fail-open on unknown base                all gates true, version_only=false"
 else
   echo "FAIL | fail-open on unknown base rc=$_rc -> $_out"; fail=1
 fi
