@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "8240ad8e845b27c31826175c55579af763f28f060f3e8fb67701edde590f3e37",
-  "generated_at": "2026-12-02T13:35:00Z",
+  "autotune_candidates_sha256": "b6703be068ed71fb83cca1b61550615284d9cc6b264f22076045cb6201bf1da0",
+  "generated_at": "2026-12-03T02:32:00Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -235,6 +235,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-02-inkling-2-mini-uncensored-v301",
+  "release_id": "published-2026-12-03-inkling-2-mini-uncensored-recommendable-v302",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }

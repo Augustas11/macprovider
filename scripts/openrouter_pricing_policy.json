@@ -399,6 +399,12 @@
       "catalog_key": "thinkingmachines/inkling-2-mini",
       "rate_class": "class-30b-moe",
       "reason": "#2467 Inkling-2-Mini (inkling2 port, oQ4e-mtp build); priced by its own class-30b-moe catalog row at the google-gemma-4-26b-a4b-it rates set when it was listed, so it is not market-pegged."
+    },
+    {
+      "canonical_model_id": "openuncensored/inkling-2-mini-uncensored",
+      "catalog_key": "openuncensored/inkling-2-mini-uncensored",
+      "rate_class": "class-30b-moe",
+      "reason": "#2467 uncensored Inkling-2-Mini (inkling2 port, oQ4e-mtp splice); priced by its own class-30b-moe catalog row at the thinkingmachines/inkling-2-mini rates, so it is not market-pegged."
     }
   ],
   "derived_rate_rows": [
