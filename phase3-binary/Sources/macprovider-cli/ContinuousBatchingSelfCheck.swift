@@ -298,6 +298,10 @@ enum ContinuousBatchingSelfCheck {
     /// family but glm5_next, 48-token end-to-end) and v3 (glm5_next,
     /// 48-token decode-only).
     static let probeVersion = "cb-probe-v4"
+
+    /// AC-26 leg (a) probe revision. A failure stored by an older revision is
+    /// measured again; a pass stays. 2: the cold turn runs the warm row's plan.
+    static let cachedTurnsProbeRevision = 2
     /// Decode tokens every exactness-probe row must generate while its whole
     /// cohort decodes (at least one serve window).
     static let minimumCohortDecodeTokens = 16
@@ -1337,6 +1341,8 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
         /// SPEC-038 AC-26 leg (a) (v0.3.41): keyed cached turns resumed in a
         /// CB row matched the same turns sent cold. Nil until it runs.
         var cachedTurnsParity: Bool?
+        /// `ContinuousBatchingSelfCheck.cachedTurnsProbeRevision` that decided it.
+        var cachedTurnsProbeRevision: Int?
         /// SPEC-038 FR-CB10 (stock order): each prompt's same-order reference
         /// (`ContinuousBatchingSelfCheck.sameOrderReference`) and the SHA-256
         /// of the prompt each was generated from, for the throughput prompts
@@ -1351,6 +1357,14 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
         /// the stored outputs are discarded only when this differs. Nil in
         /// records written before the field.
         var aloneOutputTokens: Int?
+
+        /// Leg (a) has no result, or a failure an older probe stored. That
+        /// failure (`cachedTurnsParity`) stays in force until the rerun decides.
+        var cachedTurnsProbeDue: Bool {
+            guard let cachedTurnsParity else { return true }
+            return !cachedTurnsParity
+                && (cachedTurnsProbeRevision ?? 1) < ContinuousBatchingSelfCheck.cachedTurnsProbeRevision
+        }
 
         /// The crash bound the ladder applies at `now`
         /// (`ContinuousBatchingSelfCheck.crashLadderBound`).
@@ -1394,6 +1408,7 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
             case probePromptSHA256s = "probe_prompt_sha256s"
             case widthProgress = "width_progress"
             case cachedTurnsParity = "cached_turns_parity"
+            case cachedTurnsProbeRevision = "cached_turns_probe_revision"
             case sameOrderOutputs = "same_order_outputs"
             case sameOrderPromptSHA256s = "same_order_prompt_sha256s"
             case probeSameOrderOutputs = "probe_same_order_outputs"
@@ -1611,6 +1626,7 @@ actor ContinuousBatchingSelfCheckDriver {
     private var stockOrderReferenceUnfitKey: ContinuousBatchingSelfCheckKey?
     private var deferrals = 0
     private var nextAttemptAt = Date.distantPast
+    private var nextCachedTurnsProbeAt = Date.distantPast
     /// When the check for this key first found no stored decision.
     private var checkDueSince: (key: ContinuousBatchingSelfCheckKey, at: Date)?
     private var admissionHoldNotBefore = Date.distantPast
@@ -1700,13 +1716,15 @@ actor ContinuousBatchingSelfCheckDriver {
                 checkDueSince = nil
                 if pending { await apply(decision, target: target, source: "stored") }
                 if case .granted = decision.state {
-                    if let parity = record.cachedTurnsParity {
-                        if await runtime.continuousBatchingCachedTurnsSelfCheckResult() != parity {
-                            await runtime.applyContinuousBatchingCachedTurnsSelfCheck(parity, expected: target)
-                        }
-                    } else if Date() >= nextAttemptAt, await isIdle() {
+                    if let parity = record.cachedTurnsParity,
+                       await runtime.continuousBatchingCachedTurnsSelfCheckResult() != parity {
+                        await runtime.applyContinuousBatchingCachedTurnsSelfCheck(parity, expected: target)
+                    }
+                    if record.cachedTurnsProbeDue, Date() >= max(nextAttemptAt, nextCachedTurnsProbeAt), await isIdle() {
                         var ran = false
                         await inTurn { ran = await measureCachedTurns(target) }
+                        // After a deferral a due re-measurement goes first.
+                        nextCachedTurnsProbeAt = nextAttemptAt.addingTimeInterval(60)
                         if ran { continue }
                     }
                 }
@@ -1819,6 +1837,7 @@ actor ContinuousBatchingSelfCheckDriver {
             else { return false }
             guard var record = store.record(for: target.key), record.decision != nil else { return true }
             record.cachedTurnsParity = passed
+            record.cachedTurnsProbeRevision = ContinuousBatchingSelfCheck.cachedTurnsProbeRevision
             try save(record)
             deferrals = 0
             await runtime.applyContinuousBatchingCachedTurnsSelfCheck(passed, expected: target)
