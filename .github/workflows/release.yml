@@ -172,7 +172,7 @@ jobs:
         # The promoted-candidate path still runs the final embedded-build-info
         # verifier, so it needs the same pinned Go toolchain even though it
         # does not compile the binaries again.
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: phase4-coordinator/go.mod
           cache-dependency-path: |
@@ -638,7 +638,7 @@ jobs:
       - name: Setup Go for the protected Tier-2 catalog verifier
         # Pinned to actions/setup-go v7.0.0. catalog-release.py authenticates
         # the signed Tier-2 catalog with the root-sealed copy of this GOROOT.
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: phase4-coordinator/go.mod
           cache: false
