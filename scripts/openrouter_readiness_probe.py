@@ -192,7 +192,7 @@ def models_equivalent(left: str, right: str) -> bool:
     return resolve_probe_model(left) == resolve_probe_model(right)
 
 
-# https://openrouter.ai/docs/guides/community/for-providers
+# Keys from the "For Providers" guide on openrouter.ai.
 ROOT_MODEL_KEYS = {
     "schema_version", "id", "name", "created", "quantization", "tokenizer", "hugging_face_id", "input_modalities",
     "output_modalities", "capacity", "deployment_region", "compliance", "is_ready", "is_free", "openrouter", "datacenters",
