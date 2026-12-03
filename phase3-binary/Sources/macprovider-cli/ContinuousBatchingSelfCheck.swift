@@ -1358,11 +1358,12 @@ struct ContinuousBatchingSelfCheckStore: Sendable {
         /// records written before the field.
         var aloneOutputTokens: Int?
 
-        /// `cachedTurnsParity`, or nil for a failure an older probe stored.
-        var currentCachedTurnsParity: Bool? {
-            if cachedTurnsParity == false,
-               cachedTurnsProbeRevision != ContinuousBatchingSelfCheck.cachedTurnsProbeRevision { return nil }
-            return cachedTurnsParity
+        /// Leg (a) has no result, or a failure an older probe stored. That
+        /// failure (`cachedTurnsParity`) stays in force until the rerun decides.
+        var cachedTurnsProbeDue: Bool {
+            guard let cachedTurnsParity else { return true }
+            return !cachedTurnsParity
+                && (cachedTurnsProbeRevision ?? 1) < ContinuousBatchingSelfCheck.cachedTurnsProbeRevision
         }
 
         /// The crash bound the ladder applies at `now`
@@ -1625,6 +1626,7 @@ actor ContinuousBatchingSelfCheckDriver {
     private var stockOrderReferenceUnfitKey: ContinuousBatchingSelfCheckKey?
     private var deferrals = 0
     private var nextAttemptAt = Date.distantPast
+    private var nextCachedTurnsProbeAt = Date.distantPast
     /// When the check for this key first found no stored decision.
     private var checkDueSince: (key: ContinuousBatchingSelfCheckKey, at: Date)?
     private var admissionHoldNotBefore = Date.distantPast
@@ -1714,14 +1716,15 @@ actor ContinuousBatchingSelfCheckDriver {
                 checkDueSince = nil
                 if pending { await apply(decision, target: target, source: "stored") }
                 if case .granted = decision.state {
-                    // A failure an older probe stored stays in force until the rerun decides.
                     if let parity = record.cachedTurnsParity,
                        await runtime.continuousBatchingCachedTurnsSelfCheckResult() != parity {
                         await runtime.applyContinuousBatchingCachedTurnsSelfCheck(parity, expected: target)
                     }
-                    if record.currentCachedTurnsParity == nil, Date() >= nextAttemptAt, await isIdle() {
+                    if record.cachedTurnsProbeDue, Date() >= max(nextAttemptAt, nextCachedTurnsProbeAt), await isIdle() {
                         var ran = false
                         await inTurn { ran = await measureCachedTurns(target) }
+                        // After a deferral a due re-measurement goes first.
+                        nextCachedTurnsProbeAt = nextAttemptAt.addingTimeInterval(60)
                         if ran { continue }
                     }
                 }

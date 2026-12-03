@@ -7715,12 +7715,7 @@ maxTokens: 1,
               let modelID = currentModelID, state == .ready
         else { return nil }
         let nonce = UUID().uuidString.lowercased()
-        let warmKey = "conv:cb-selfcheck-ac26-\(nonce)-warm"
-        let coldKey = "conv:cb-selfcheck-ac26-\(nonce)-cold"
-        // Both keys: a GLM-5-Next row gets its `<|assistant|>` chunk plan only
-        // under a key cached turns admit, so a cold key without it prefilled
-        // other chunks than the warm row and could not match it.
-        let probeKeys: Set<String> = [warmKey, coldKey]
+        let (warmKey, coldKey, probeKeys) = Self.cachedTurnsProbeKeys(nonce: nonce)
         continuousBatchingCachedTurnsProbeKeys.formUnion(probeKeys)
         let hitsBefore = continuousBatchingCachedTurnsProbeBatchedHits
         defer { continuousBatchingCachedTurnsProbeKeys.subtract(probeKeys) }
@@ -7765,6 +7760,17 @@ maxTokens: 1,
             await conversationCache.purgeHot(conversationKey: coldKey)
             throw error
         }
+    }
+
+    /// Leg (a)'s keys and the ones cached turns admit while it runs: both. A
+    /// GLM-5-Next row gets its `<|assistant|>` chunk plan only under an admitted
+    /// key, so a cold key without it would prefill other chunks than the warm row.
+    nonisolated static func cachedTurnsProbeKeys(
+        nonce: String
+    ) -> (warm: String, cold: String, admitted: Set<String>) {
+        let warm = "conv:cb-selfcheck-ac26-\(nonce)-warm"
+        let cold = "conv:cb-selfcheck-ac26-\(nonce)-cold"
+        return (warm, cold, [warm, cold])
     }
 
     /// SPEC-038 FR-CB10 item 7 (v0.3.74): the prefill chunk ends of the leg (a)

@@ -698,16 +698,16 @@ final class ContinuousBatchingSelfCheckTests: XCTestCase {
         record.cachedTurnsParity = false
         try store.store(record)
         XCTAssertEqual(store.record(for: key)?.cachedTurnsParity, false)
-        // v0.3.76: a failure an older leg (a) stored is measured again.
-        XCTAssertNil(try XCTUnwrap(store.record(for: key)).currentCachedTurnsParity)
+        // v0.3.76: a failure an older leg (a) stored is kept and measured again.
+        XCTAssertEqual(store.record(for: key)?.cachedTurnsProbeDue, true)
         record.cachedTurnsProbeRevision = ContinuousBatchingSelfCheck.cachedTurnsProbeRevision
         try store.store(record)
-        XCTAssertEqual(store.record(for: key)?.currentCachedTurnsParity, false)
+        XCTAssertEqual(store.record(for: key)?.cachedTurnsProbeDue, false)
         record.cachedTurnsParity = true
         record.cachedTurnsProbeRevision = nil
         try store.store(record)
         XCTAssertEqual(store.record(for: key)?.cachedTurnsParity, true)
-        XCTAssertEqual(store.record(for: key)?.currentCachedTurnsParity, true)
+        XCTAssertEqual(store.record(for: key)?.cachedTurnsProbeDue, false)
         XCTAssertEqual(store.decision(for: key)?.slots, 4)
     }
 

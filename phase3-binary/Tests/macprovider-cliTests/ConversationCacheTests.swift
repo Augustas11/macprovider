@@ -807,21 +807,24 @@ final class ConversationCacheTests: XCTestCase {
     /// v0.3.76: a GLM-5-Next cold probe turn needs the same admission as the
     /// warm one. Without it the row has no `<|assistant|>` chunk plan and
     /// misses the split the warm row makes at turn 2's own marker.
-    func testGLMProbeTurnsShareOneChunkPlanOnlyWhenBothKeysAreAdmitted() {
+    func testGLMProbeWarmAndColdTurnsShareOneChunkPlan() {
         let marker: Int32 = 61
         var prompt = [Int32](repeating: 1, count: 391)
         prompt[361] = marker
         prompt[389] = marker
-        func plan(probeKey: Bool) -> [Int] {
+        let keys = ModelRuntime.cachedTurnsProbeKeys(nonce: "n")
+        XCTAssertNotEqual(keys.warm, keys.cold)
+        func plan(_ key: String) -> [Int] {
             ModelRuntime.continuousBatchPromptResumeBoundaries(
                 promptTokenIds: prompt,
                 policy: ModelRuntime.continuousBatchPromptSnapshotPolicy(
                     .lastRoleMarker(tokenIDs: [marker], resumeTokenID: marker),
                     cachedTurnsAttachable: ModelRuntime.cachedTurnsAdmitted(
-                        selfCheck: nil, signedGrant: false, probeKey: probeKey)))
+                        selfCheck: nil, signedGrant: false, probeKey: keys.admitted.contains(key))))
         }
-        XCTAssertEqual(plan(probeKey: true), [361, 389])
-        XCTAssertEqual(plan(probeKey: false), [])
+        XCTAssertEqual(plan(keys.warm), [361, 389])
+        XCTAssertEqual(plan(keys.cold), [361, 389])
+        XCTAssertEqual(plan("conv:buyer"), [])
     }
 
     #if DEBUG || MACPROVIDER_LAB_HARNESS
