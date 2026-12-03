@@ -38,7 +38,19 @@ const (
 	defaultUpstreamURL    = "https://api.malibu.tech"
 	defaultOutputTokenCap = 4096
 	maxSSELineBytes       = 2 << 20
+	sseDone               = "data: [DONE]\n\n"
+	// streamEndTimeout bounds the wait for the relay to end a finished stream.
+	// It must exceed the gateway's own 5 s wait for the coordinator.
+	streamEndTimeout = 10 * time.Second
 )
+
+// terminalEvents end a successful reply. Callers hang up on them.
+var terminalEvents = []string{
+	"data: [DONE]\n",
+	"event: message_stop\n",
+	"event: response.completed\n",
+	"event: response.incomplete\n",
+}
 
 type proxyConfig struct {
 	ListenAddr         string
@@ -369,7 +381,14 @@ func (p *privacyProxy) handleInference(w http.ResponseWriter, r *http.Request, f
 	digestSum := sha256.Sum256(envBytes)
 	envDigest := base64.RawURLEncoding.EncodeToString(digestSum[:])
 
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, strings.TrimRight(p.cfg.UpstreamBaseURL, "/")+upstreamPath, bytes.NewReader(envBytes))
+	// A caller that leaves mid-reply cancels the upstream request. Once the
+	// final frame is verified it no longer does: callers hang up at the
+	// terminal event, before the coordinator has recorded the provider's end frame.
+	upCtx, cancelUp := context.WithCancel(context.WithoutCancel(r.Context()))
+	defer cancelUp()
+	detachCaller := context.AfterFunc(r.Context(), cancelUp)
+	defer detachCaller()
+	upReq, err := http.NewRequestWithContext(upCtx, http.MethodPost, strings.TrimRight(p.cfg.UpstreamBaseURL, "/")+upstreamPath, bytes.NewReader(envBytes))
 	if err != nil {
 		writeProxyError(w, http.StatusInternalServerError, "proxy_error", err.Error())
 		return
@@ -406,7 +425,10 @@ func (p *privacyProxy) handleInference(w http.ResponseWriter, r *http.Request, f
 	w.Header().Set(privacyResponseEncryptionHeader, relayblind.PrivacyResponseEncryption)
 
 	if input.Stream {
-		p.streamDecrypt(w, upResp.Body, respKeys, envDigest, env.KID, env.RequestID)
+		p.streamDecrypt(w, upResp.Body, respKeys, envDigest, env.KID, env.RequestID, func() {
+			detachCaller()
+			time.AfterFunc(streamEndTimeout, cancelUp)
+		})
 		return
 	}
 	p.nonStreamDecrypt(w, upResp.Body, respKeys, envDigest, env.KID, env.RequestID)
@@ -459,8 +481,10 @@ func verifyResponsePrivacyHeaders(h http.Header) error {
 
 // streamDecrypt reads encrypted SSE PrivacyFrames from upstream, verifies
 // contiguous sequence numbers, decrypts + unpads each frame with AEAD, and
-// immediately flushes decrypted bytes to the caller as frames arrive.
-func (p *privacyProxy) streamDecrypt(w http.ResponseWriter, body io.Reader, keys relayblind.ResponseKeys, envDigest, kid, requestID string) {
+// immediately flushes decrypted bytes to the caller as frames arrive. It calls
+// onFinal once the final frame is verified, then reads upstream to EOF so the
+// relay can finish its own accounting.
+func (p *privacyProxy) streamDecrypt(w http.ResponseWriter, body io.Reader, keys relayblind.ResponseKeys, envDigest, kid, requestID string, onFinal func()) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -472,6 +496,7 @@ func (p *privacyProxy) streamDecrypt(w http.ResponseWriter, body io.Reader, keys
 
 	var nextSeq uint64
 	sawFinal := false
+	var held []byte // terminal event, released once the whole stream verifies
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, ":") {
@@ -511,26 +536,56 @@ func (p *privacyProxy) streamDecrypt(w http.ResponseWriter, body io.Reader, keys
 		nextSeq++
 		if frame.Final {
 			sawFinal = true
+			onFinal()
 			finalObj, err := relayblind.ParsePrivacyFinal(plain)
 			if err != nil || finalObj.Status != "complete" {
 				emitSSEError(w, flusher, "privacy stream did not complete; do not resubmit")
+				_, _ = io.Copy(io.Discard, body)
 				return
-			}
-			_, _ = w.Write([]byte("data: [DONE]\n\n"))
-			if flusher != nil {
-				flusher.Flush()
 			}
 			continue
 		}
-		// Release decrypted SSE frame immediately to caller!
-		_, _ = w.Write(plain)
+		// Release decrypted SSE events immediately to caller, up to the terminal event.
+		n := 0
+		if len(held) == 0 {
+			n = terminalStart(plain)
+			_, _ = w.Write(plain[:n])
+		}
+		held = append(held, plain[n:]...)
 		if flusher != nil {
 			flusher.Flush()
 		}
 	}
 	if !sawFinal {
 		emitSSEError(w, flusher, "privacy stream truncated before final frame; do not resubmit")
+		return
 	}
+	if !bytes.HasSuffix(held, []byte(sseDone)) {
+		held = append(held, sseDone...)
+	}
+	_, _ = w.Write(held)
+	if flusher != nil {
+		flusher.Flush()
+	}
+	_, _ = io.Copy(io.Discard, body)
+}
+
+// terminalStart returns the offset of the first terminal event in b, or len(b).
+// JSON escapes newlines, so reply text cannot look like one.
+func terminalStart(b []byte) int {
+	for off := 0; off < len(b); {
+		for _, event := range terminalEvents {
+			if bytes.HasPrefix(b[off:], []byte(event)) {
+				return off
+			}
+		}
+		next := bytes.Index(b[off:], []byte("\n\n"))
+		if next < 0 {
+			break
+		}
+		off += next + 2
+	}
+	return len(b)
 }
 
 func emitSSEError(w http.ResponseWriter, flusher http.Flusher, msg string) {

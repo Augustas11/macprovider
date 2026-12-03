@@ -20,6 +20,34 @@ import (
 )
 
 func TestMalibuPrivacyProxyStreamsFramesIncrementally(t *testing.T) {
+	const chat, done = "/v1/chat/completions", "data: [DONE]\n\n"
+	for _, tc := range []streamCase{
+		{name: "caller reads to EOF", path: chat, terminal: done},
+		{name: "caller hangs up at [DONE]", path: chat, terminal: done, hangUpAt: "data: [DONE]"},
+		{name: "caller hangs up at message_stop", path: "/v1/messages", terminal: "event: message_stop\ndata: {}\n\n", hangUpAt: "event: message_stop"},
+		{name: "caller hangs up at response.completed", path: "/v1/responses", terminal: "event: response.completed\ndata: {}\n\n" + done, hangUpAt: "event: response.completed"},
+		{name: "provider reports an error", path: chat, terminal: done, status: "error"},
+		{name: "relay adds a frame after final", path: chat, terminal: done, extraFrame: true},
+		{name: "caller leaves mid-reply", path: chat, terminal: done, leaveEarly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testStreamThroughProxy(t, tc) })
+	}
+}
+
+type streamCase struct {
+	name, path string
+	terminal   string // the provider's encrypted end of reply
+	hangUpAt   string // line at which the caller closes; empty reads to EOF
+	status     string // final frame status; empty means complete
+	leaveEarly bool   // caller closes after the first frame
+	extraFrame bool   // relay repeats a frame after the final one
+}
+
+// testStreamThroughProxy also checks that the proxy keeps the upstream request
+// open until the relay ends it. The coordinator records the provider's end
+// frame last; a proxy that closes early turns a delivered reply into a
+// disconnect.
+func testStreamThroughProxy(t *testing.T, tc streamCase) {
 	now := time.Now().UTC().Truncate(time.Second)
 	dirPub, dirPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -33,10 +61,11 @@ func TestMalibuPrivacyProxyStreamsFramesIncrementally(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	keyRec, err := relayblind.NewSignedKeyRecord(
+	keyRec, err := relayblind.NewSignedKeyRecordForFamilies(
 		provX25519.PublicKey().Bytes(),
 		idPriv,
 		[]string{"test-model"},
+		[]string{relayblind.EndpointChatCompletions, relayblind.EndpointMessages, relayblind.EndpointResponses},
 		uint64(relayblind.MaxEncryptedRequestBytes),
 		now.Add(-60*time.Second),
 		now.Add(1800*time.Second),
@@ -79,6 +108,7 @@ func TestMalibuPrivacyProxyStreamsFramesIncrementally(t *testing.T) {
 
 	// Gate channel proves frame 0 is released to caller BEFORE frame 1 is sent by upstream!
 	releaseSecondFrame := make(chan struct{})
+	upstreamCut := make(chan bool, 1)
 	var seenPaddedBytes int64
 	var seenDecryptedPrompt string
 
@@ -129,7 +159,7 @@ func TestMalibuPrivacyProxyStreamsFramesIncrementally(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(res)
-		case "/v1/chat/completions":
+		case tc.path:
 			rawEnv, _ := io.ReadAll(r.Body)
 			env, err := relayblind.ParseEnvelope(rawEnv)
 			if err != nil {
@@ -171,17 +201,34 @@ func TestMalibuPrivacyProxyStreamsFramesIncrementally(t *testing.T) {
 			flusher.Flush()
 
 			// Wait until caller confirms it already received frame 0!
-			<-releaseSecondFrame
+			select {
+			case <-releaseSecondFrame:
+			case <-r.Context().Done():
+				upstreamCut <- true
+				return
+			}
 
-			p1, _ := relayblind.PadResponsePayload([]byte("data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n"), relayblind.MaxEncryptedRequestBytes)
+			p1, _ := relayblind.PadResponsePayload([]byte("data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n"+tc.terminal), relayblind.MaxEncryptedRequestBytes)
 			f1, _ := relayblind.SealFrame(respKeys, envDigest, env.KID, env.RequestID, true, 1, false, p1)
 			b1, _ := json.Marshal(f1)
 			_, _ = w.Write([]byte("data: " + string(b1) + "\n\n"))
 			flusher.Flush()
 
+			// A caller that already saw the terminal event would hang up here.
+			select {
+			case <-r.Context().Done():
+				upstreamCut <- true
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+
+			status := tc.status
+			if status == "" {
+				status = "complete"
+			}
 			finalPlain, _ := json.Marshal(relayblind.PrivacyFinal{
 				Version:          relayblind.PrivacyFinalVersion,
-				Status:           "complete",
+				Status:           status,
 				PromptTokens:     5,
 				CompletionTokens: 2,
 			})
@@ -189,8 +236,17 @@ func TestMalibuPrivacyProxyStreamsFramesIncrementally(t *testing.T) {
 			ff, _ := relayblind.SealFrame(respKeys, envDigest, env.KID, env.RequestID, true, 2, true, pf)
 			bf, _ := json.Marshal(ff)
 			_, _ = w.Write([]byte("data: " + string(bf) + "\n\n"))
+			if tc.extraFrame {
+				_, _ = w.Write([]byte("data: " + string(b1) + "\n\n"))
+			}
 			_, _ = w.Write([]byte("data: [DONE]\n\n"))
 			flusher.Flush()
+			select {
+			case <-r.Context().Done():
+				upstreamCut <- true
+			case <-time.After(500 * time.Millisecond):
+				upstreamCut <- false
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -209,8 +265,8 @@ func TestMalibuPrivacyProxyStreamsFramesIncrementally(t *testing.T) {
 	sidecar := httptest.NewServer(proxy.Handler())
 	defer sidecar.Close()
 
-	reqBody := `{"model":"test-model","stream":true,"messages":[{"role":"user","content":"secret canary"}]}`
-	resp, err := http.Post(sidecar.URL+"/v1/chat/completions", "application/json", strings.NewReader(reqBody))
+	reqBody := `{"model":"test-model","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"secret canary"}]}`
+	resp, err := http.Post(sidecar.URL+tc.path, "application/json", strings.NewReader(reqBody))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,6 +287,16 @@ func TestMalibuPrivacyProxyStreamsFramesIncrementally(t *testing.T) {
 	if !strings.Contains(firstLine, "Hello") {
 		t.Fatalf("expected frame 0 immediately before upstream finished, got %q", firstLine)
 	}
+	if tc.leaveEarly {
+		_ = resp.Body.Close()
+		select {
+		case <-upstreamCut:
+		case <-time.After(5 * time.Second):
+			close(releaseSecondFrame)
+			t.Fatal("upstream request outlived a caller that left mid-reply")
+		}
+		return
+	}
 	// Now unblock frame 1 and final frame!
 	close(releaseSecondFrame)
 
@@ -238,9 +304,22 @@ func TestMalibuPrivacyProxyStreamsFramesIncrementally(t *testing.T) {
 	for scanner.Scan() {
 		rest.WriteString(scanner.Text())
 		rest.WriteByte('\n')
+		if tc.hangUpAt != "" && scanner.Text() == tc.hangUpAt {
+			_ = resp.Body.Close()
+			break
+		}
 	}
-	if !strings.Contains(rest.String(), " world") || !strings.Contains(rest.String(), "[DONE]") {
-		t.Fatalf("expected second frame and [DONE], got %q", rest.String())
+	if cut := <-upstreamCut; cut && !tc.extraFrame {
+		t.Fatal("proxy closed the upstream request before the coordinator ended it")
+	}
+	if !strings.Contains(rest.String(), " world") || !strings.Contains(rest.String(), tc.hangUpAt) {
+		t.Fatalf("expected second frame and terminal event, got %q", rest.String())
+	}
+	if n := strings.Count(rest.String(), "[DONE]"); tc.hangUpAt == "" && n != 1 {
+		t.Fatalf("caller saw %d [DONE] markers, want 1", n)
+	}
+	if failed := strings.Contains(rest.String(), "privacy_stream_verification_failed"); failed != (tc.status == "error" || tc.extraFrame) {
+		t.Fatalf("verification error reported = %v, got %q", failed, rest.String())
 	}
 	// Verify request was padded to a power-of-two bucket (256 bytes) and decrypted cleanly.
 	if seenPaddedBytes != 256 {
