@@ -66,6 +66,7 @@ const MaxDirectoryLogPageEntries = rb.MaxDirectoryLogPageEntries
 const PrivacyAppAttestBundleVersion = rb.PrivacyAppAttestBundleVersion
 const PrivacyAttestorBundleIdentifier = rb.PrivacyAttestorBundleIdentifier
 const PrivacyCodeBoundVersion = rb.PrivacyCodeBoundVersion
+const PrivacyCodeBoundVersionV2 = rb.PrivacyCodeBoundVersionV2
 const PrivacyCodeBoundDomain = rb.PrivacyCodeBoundDomain
 const PrivacyCodeBoundRuntimeIdentifier = rb.PrivacyCodeBoundRuntimeIdentifier
 const MaxEncryptedRequestBytes = rb.MaxEncryptedRequestBytes

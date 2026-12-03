@@ -3,12 +3,14 @@ import Darwin
 import Foundation
 
 // SPEC-049-R035 item 4, provider runtime side: ask Malibu.app's local
-// attestor to vouch for each posture, and send its App Attest assertion as
-// `privacy_code_bound_evidence` right before the posture. The runtime never
+// attestor to vouch for each posture, and send its App Attest assertions as
+// code-bound evidence right before the posture. The runtime never
 // holds or emulates an App Attest key; any failure sends the posture alone,
 // which stays device-bound (SPEC-049-R033).
 
 protocol PrivacyCodeBoundAttesting: Sendable {
+    /// The statement version this attestor's channel produces.
+    var statementVersion: PrivacyCodeBoundStatementVersion { get }
     /// A cheap check that an attestor may be listening. When false the
     /// runtime sends its posture at once, exactly as without code-bound.
     var mayBeAvailable: Bool { get }
@@ -16,7 +18,37 @@ protocol PrivacyCodeBoundAttesting: Sendable {
     func assert(_ request: PrivacyCodeBoundRequest) async -> PrivacyCodeBoundReply?
 }
 
-/// The Malibu.app attestor over its per-user Unix socket (§4.13).
+extension PrivacyCodeBoundAttesting {
+    var statementVersion: PrivacyCodeBoundStatementVersion { .v1 }
+}
+
+/// The Malibu.app attestor over its Mach service (§4.13 v2).
+struct PrivacyCodeBoundMachAttestor: PrivacyCodeBoundAttesting {
+    var serviceName: String = PrivacyCodeBoundMach.serviceName
+    /// SPEC-049-R035 item 4: the whole exchange is bounded by 3 seconds.
+    var timeout: TimeInterval = 3
+
+    var statementVersion: PrivacyCodeBoundStatementVersion { .v2 }
+
+    var mayBeAvailable: Bool {
+        guard let service = PrivacyCodeBoundMach.lookUp(serviceName) else { return false }
+        mach_port_deallocate(mach_task_self_, service)
+        return true
+    }
+
+    func assert(_ request: PrivacyCodeBoundRequest) async -> PrivacyCodeBoundReply? {
+        let name = serviceName
+        let timeout = timeout
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let reply = PrivacyCodeBoundMach.exchange(request.wireObject, name: name, timeout: timeout)
+                continuation.resume(returning: reply.flatMap { try? PrivacyCodeBoundReply(object: $0) })
+            }
+        }
+    }
+}
+
+/// The Malibu.app attestor over its per-user Unix socket (§4.13 v1).
 struct PrivacyCodeBoundSocketAttestor: PrivacyCodeBoundAttesting {
     var socketURL: URL = PrivacyCodeBoundConstants.socketURL()
     /// SPEC-049-R035 item 4: the whole exchange is bounded by 3 seconds.
@@ -85,6 +117,7 @@ enum PrivacyCodeBoundEvidence {
     static func fetch(request: PrivacyCodeBoundRequest, attestor: any PrivacyCodeBoundAttesting) async -> Data? {
         guard let reply = await attestor.assert(request),
               case let .asserted(statement, assertion) = reply,
+              statement.version == attestor.statementVersion,
               statement.request == request,
               statement.runtimeSigningIdentifier == PrivacyCodeBoundConstants.runtimeSigningIdentifier,
               PrivacyCodeBoundConstants.csFlagsAcceptable(statement.runtimeCSFlags) else {

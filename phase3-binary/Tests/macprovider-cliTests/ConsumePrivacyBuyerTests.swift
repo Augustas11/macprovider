@@ -501,7 +501,7 @@ final class ConsumePrivacyBuyerTests: XCTestCase {
             ])
         }
 
-        func buildBundle(at checkUnix: Int64, leaf: Data = leafDER, auth: Data = authData, trailingAssertBytes: Data = Data()) throws -> [String: Any] {
+        func buildBundle(at checkUnix: Int64, leaf: Data = leafDER, auth: Data = authData, trailingAssertBytes: Data = Data(), version: PrivacyCodeBoundStatementVersion = .v1) throws -> [String: Any] {
             let posture = PrivacyPostureStatement(
                 version: PrivacyClassConstants.postureVersion,
                 privacyClass: PrivacyClassConstants.v1,
@@ -531,6 +531,7 @@ final class ConsumePrivacyBuyerTests: XCTestCase {
             let postureFraming = try posture.framing()
             let postureDigest = RelayBlindBase64URL.encode(Data(SHA256.hash(data: postureFraming)))
             let cb = PrivacyCodeBoundStatement(
+                version: version,
                 request: PrivacyCodeBoundRequest(
                     providerID: posture.providerID, assignedSession: posture.assignedSession,
                     nonce: posture.nonce, postureDigest: postureDigest,
@@ -574,19 +575,21 @@ final class ConsumePrivacyBuyerTests: XCTestCase {
         )
         let validBundle = try buildBundle(at: enrolledAt)
 
-        // 1. Valid bundle at enrollment time passes
-        XCTAssertNoThrow(try ConsumePrivacyBuyer.verifyAppAttestBundle(
-            validBundle,
-            expectedIdentityPublicKey: idB64,
-            expectedSEPublicKeyFingerprint: seFingerprint,
-            expectedKeyRecordDigest: keyDigestB64,
-            expectedCodeCDHash: cdhash,
-            expectedBinaryVersion: binaryVersion,
-            expectedTeamID: teamID,
-            approvedCDHashes: approved,
-            rootDER: rootDER,
-            now: now
-        ))
+        // 1. Valid bundle at enrollment time passes, with either statement version
+        for bundle in [validBundle, try buildBundle(at: enrolledAt, version: .v2)] {
+            XCTAssertNoThrow(try ConsumePrivacyBuyer.verifyAppAttestBundle(
+                bundle,
+                expectedIdentityPublicKey: idB64,
+                expectedSEPublicKeyFingerprint: seFingerprint,
+                expectedKeyRecordDigest: keyDigestB64,
+                expectedCodeCDHash: cdhash,
+                expectedBinaryVersion: binaryVersion,
+                expectedTeamID: teamID,
+                approvedCDHashes: approved,
+                rootDER: rootDER,
+                now: now
+            ))
+        }
 
         // 2. 10 days after enrollment (72h leaf cert expired relative to now, but valid at enrolled_at_unix!)
         let tenDaysLaterUnix = enrolledAt + 10 * 24 * 3600

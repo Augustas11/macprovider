@@ -646,14 +646,20 @@ func (a *PrivacyAuthority) VerifyPosture(ctx context.Context, providerID, sessio
 // evidence only decides the label of a posture that verifies on its own; it
 // never makes a posture fail.
 func (a *PrivacyAuthority) VerifyPostureWithEvidence(ctx context.Context, providerID, session, nonce string, raw, evidence []byte, sessionSEKey []byte, now time.Time) (CodeBoundOutcome, error) {
+	return a.VerifyPostureWithEvidences(ctx, providerID, session, nonce, raw, evidence, nil, sessionSEKey, now)
+}
+
+// VerifyPostureWithEvidences is VerifyPostureWithEvidence for a session that
+// may also have sent a v2 message (nil when none).
+func (a *PrivacyAuthority) VerifyPostureWithEvidences(ctx context.Context, providerID, session, nonce string, raw, evidence, evidenceV2 []byte, sessionSEKey []byte, now time.Time) (CodeBoundOutcome, error) {
 	var outcome CodeBoundOutcome
-	if err := a.verifyPosture(ctx, providerID, session, nonce, raw, evidence, sessionSEKey, now, &outcome); err != nil {
+	if err := a.verifyPosture(ctx, providerID, session, nonce, raw, evidence, evidenceV2, sessionSEKey, now, &outcome); err != nil {
 		return CodeBoundOutcome{}, err
 	}
 	return outcome, nil
 }
 
-func (a *PrivacyAuthority) verifyPosture(ctx context.Context, providerID, session, nonce string, raw, evidence []byte, sessionSEKey []byte, now time.Time, outcome *CodeBoundOutcome) error {
+func (a *PrivacyAuthority) verifyPosture(ctx context.Context, providerID, session, nonce string, raw, evidence, evidenceV2 []byte, sessionSEKey []byte, now time.Time, outcome *CodeBoundOutcome) error {
 	if a == nil || a.store == nil {
 		return ErrStoreUnavailable
 	}
@@ -754,7 +760,7 @@ func (a *PrivacyAuthority) verifyPosture(ctx context.Context, providerID, sessio
 	// SPEC-049-R033 / SPEC-049-R004 v0.9.0: evaluate code-bound evidence before
 	// committing durable enrollment so an unattested posture never writes to
 	// privacy_enrollments or enters the identity directory.
-	*outcome = a.evaluateCodeBound(ctx, providerID, session, statement, framing, sePin, idPub, evidence, now)
+	*outcome = a.evaluateCodeBoundBoth(ctx, providerID, session, statement, framing, sePin, idPub, evidence, evidenceV2, now)
 	if keys.needsEnrollment() {
 		if outcome.Assurance != PrivacyAssuranceCodeBound {
 			a.NoteChallengeTimeout(providerID, session)

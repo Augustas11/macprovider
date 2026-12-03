@@ -2231,6 +2231,9 @@ final class MalibuAgent: ObservableObject {
     /// Starts the SPEC-049-R035 attestor once. A failure only leaves the
     /// provider's privacy postures device-bound; it never affects serving.
     private func startPrivacyCodeBoundAttestor() {
+        // After an update the previous app may still hold the v2 service name,
+        // or remove the v1 socket as it quits.
+        if !isShuttingDown { privacyCodeBoundAttestor?.ensureRunning() }
         guard privacyCodeBoundAttestor == nil, !isShuttingDown, let attestor = privacyCodeBoundAttestorFactory() else { return }
         attestor.setOnKeyInvalid { [weak self] _ in
             Task { @MainActor [weak self] in

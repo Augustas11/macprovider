@@ -502,12 +502,16 @@ func TestPrivacyCodeBoundRejectionMetrics(t *testing.T) {
 	m.IncPrivacyCodeBoundRejection("counter_not_increasing")
 	m.IncPrivacyCodeBoundRejection("counter_not_increasing")
 	m.IncPrivacyCodeBoundRejection("mp-provider-1")
+	m.IncPrivacyCodeBoundVerified("privacy-code-bound-v2")
+	m.IncPrivacyCodeBoundVerified("mp-provider-1")
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertMetricValue(t, families, "relayblind_privacy_code_bound_rejections_total", map[string]string{"reason": "counter_not_increasing"}, 2)
 	assertMetricValue(t, families, "relayblind_privacy_code_bound_rejections_total", map[string]string{"reason": "other"}, 1)
+	assertMetricValue(t, families, "relayblind_privacy_code_bound_verified_total", map[string]string{"statement": "privacy-code-bound-v2"}, 1)
+	assertMetricValue(t, families, "relayblind_privacy_code_bound_verified_total", map[string]string{"statement": "other"}, 1)
 	if metricExists(families, "relayblind_privacy_code_bound_rejections_total", map[string]string{"reason": "mp-provider-1"}) {
 		t.Fatal("unvetted label became a value")
 	}

@@ -24,6 +24,11 @@ import (
 // for the posture response raw, asserted by appKey.
 func codeBoundEvidenceFor(t *testing.T, material wsPrivacyMaterial, appKey *ecdsa.PrivateKey, raw []byte, counter uint32, now time.Time) []byte {
 	t.Helper()
+	return codeBoundEvidenceVersion(t, material, appKey, raw, counter, now, relayblind.PrivacyCodeBoundVersion)
+}
+
+func codeBoundEvidenceVersion(t *testing.T, material wsPrivacyMaterial, appKey *ecdsa.PrivateKey, raw []byte, counter uint32, now time.Time, version string) []byte {
+	t.Helper()
 	var response struct {
 		Statement json.RawMessage `json:"statement"`
 	}
@@ -44,7 +49,7 @@ func codeBoundEvidenceFor(t *testing.T, material wsPrivacyMaterial, appKey *ecds
 	}
 	keyID := sha256.Sum256(appPublic.Bytes())
 	cb := relayblind.CodeBoundStatement{
-		Version: relayblind.PrivacyCodeBoundVersion, PrivacyClass: relayblind.PrivacyClassV1,
+		Version: version, PrivacyClass: relayblind.PrivacyClassV1,
 		ProviderID: statement.ProviderID, AssignedSession: statement.AssignedSession, Nonce: statement.Nonce,
 		PostureDigest:            postureDigest,
 		SEPublicKey:              base64.StdEncoding.EncodeToString(material.seRaw),
@@ -70,7 +75,10 @@ func codeBoundEvidenceFor(t *testing.T, material wsPrivacyMaterial, appKey *ecds
 		t.Fatal(err)
 	}
 	evidence, err := json.Marshal(map[string]any{
-		"type": "privacy_code_bound_evidence", "version": 1, "statement": json.RawMessage(rawStatement),
+		"type": map[string]string{
+			relayblind.PrivacyCodeBoundVersion:   "privacy_code_bound_evidence",
+			relayblind.PrivacyCodeBoundVersionV2: "privacy_code_bound_evidence_v2",
+		}[version], "version": 1, "statement": json.RawMessage(rawStatement),
 		"assertion": base64.RawURLEncoding.EncodeToString(assertion),
 	})
 	if err != nil {
@@ -131,7 +139,7 @@ func TestPrivacyCodeBoundEvidenceRoundTrip(t *testing.T) {
 		t.Fatal("evidence held without an outstanding challenge")
 	}
 
-	probe := func(sequence uint64, counter uint32, withEvidence bool) {
+	probe := func(sequence uint64, counter uint32, versions ...string) {
 		t.Helper()
 		clientDone := make(chan error, 1)
 		go func() {
@@ -146,8 +154,8 @@ func TestPrivacyCodeBoundEvidenceRoundTrip(t *testing.T) {
 				return
 			}
 			raw := material.responseSeq(t, challenge.Nonce, challenge.IssuedAtUnix, sequence)
-			if withEvidence {
-				s.handleMessage(nil, provider.ProviderID, provider.AssignedID, codeBoundEvidenceFor(t, material, appKey, raw, counter, clock))
+			for i, version := range versions {
+				s.handleMessage(nil, provider.ProviderID, provider.AssignedID, codeBoundEvidenceVersion(t, material, appKey, raw, counter+uint32(i), clock, version))
 			}
 			s.handleMessage(nil, provider.ProviderID, provider.AssignedID, raw)
 			clientDone <- nil
@@ -163,7 +171,7 @@ func TestPrivacyCodeBoundEvidenceRoundTrip(t *testing.T) {
 		}
 	}
 
-	probe(1, 1, true)
+	probe(1, 1, relayblind.PrivacyCodeBoundVersion)
 	if got := wsSessionAssurance(material, clock); got != relayblind.PrivacyAssuranceCodeBound {
 		t.Fatalf("assurance = %q, want code-bound", got)
 	}
@@ -172,7 +180,7 @@ func TestPrivacyCodeBoundEvidenceRoundTrip(t *testing.T) {
 	}
 	// SPEC-049 v0.9.0: device_bound_self_attested_beta is retired; a posture
 	// without code-bound evidence is not eligible.
-	probe(2, 0, false)
+	probe(2, 0)
 	if got := wsSessionAssurance(material, clock); got != "" {
 		t.Fatalf("assurance = %q, want empty (device-bound retired)", got)
 	}
@@ -180,12 +188,25 @@ func TestPrivacyCodeBoundEvidenceRoundTrip(t *testing.T) {
 		t.Fatal("posture without code-bound evidence must not be eligible")
 	}
 	// A replayed counter withholds code-bound assurance and makes the posture ineligible.
-	probe(3, 1, true)
+	probe(3, 1, relayblind.PrivacyCodeBoundVersion)
 	if got := wsSessionAssurance(material, clock); got != "" {
 		t.Fatalf("assurance after a replayed counter = %q, want empty", got)
 	}
 	if _, ok := material.auth.Eligible(provider.ProviderID, provider.AssignedID, material.digest, clock); ok {
 		t.Fatal("a replayed counter must not leave the posture eligible")
+	}
+	// v2 alone does not earn the label yet. Both together do, which also pins
+	// the order: v2 evaluated first would make the v1 counter a replay.
+	probe(4, 2, relayblind.PrivacyCodeBoundVersionV2)
+	if got := wsSessionAssurance(material, clock); got != "" {
+		t.Fatalf("v2 assurance = %q, want empty", got)
+	}
+	probe(5, 3, relayblind.PrivacyCodeBoundVersion, relayblind.PrivacyCodeBoundVersionV2)
+	if got := wsSessionAssurance(material, clock); got != relayblind.PrivacyAssuranceCodeBound {
+		t.Fatalf("assurance with both statements = %q, want code-bound", got)
+	}
+	if _, held := s.privacyCodeBoundEvidenceV2.Load(sessionKey(provider.ProviderID, provider.AssignedID)); held {
+		t.Fatal("v2 evidence outlived its challenge")
 	}
 }
 

@@ -78,6 +78,9 @@
 //     closed SPEC-049-R033 code-bound reason set in relayblind; anything
 //     else is "other".
 //
+//   - `relayblind_privacy_code_bound_verified_total{statement}` uses the
+//     accepted code-bound statement versions; anything else is "other".
+//
 //   - `relayblind_privacy_release_identity_loaded{binary_version}` carries
 //     only X.Y.Z versions from signature-verified release metadata files,
 //     bounded by the 256-file load limit.
@@ -146,9 +149,12 @@ type Metrics struct {
 	// PrivacyRouteRejectionsTotal counts SPEC-049-R030 privacy-class
 	// requests refused at reservation, consume, or dispatch, by reason.
 	PrivacyRouteRejectionsTotal *prometheus.CounterVec
-	// PrivacyCodeBoundRejectionsTotal counts SPEC-049-R033 postures that
-	// carried code-bound evidence but stayed device-bound, by reason.
+	// PrivacyCodeBoundRejectionsTotal counts refused SPEC-049-R033 code-bound
+	// evidence, by reason.
 	PrivacyCodeBoundRejectionsTotal *prometheus.CounterVec
+	// PrivacyCodeBoundVerifiedTotal counts verified SPEC-049-R033 statements by
+	// statement version.
+	PrivacyCodeBoundVerifiedTotal *prometheus.CounterVec
 	// RouteSelectionsTotal counts SPEC-002-R007 plaintext selections by
 	// request phase and selection basis.
 	RouteSelectionsTotal *prometheus.CounterVec
@@ -278,6 +284,13 @@ func New(reg prometheus.Registerer) *Metrics {
 				Help: "Count of privacy postures verified without the code-bound label although they carried code-bound evidence, by SPEC-049-R033 reason.",
 			},
 			[]string{"reason"},
+		),
+		PrivacyCodeBoundVerifiedTotal: f.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "relayblind_privacy_code_bound_verified_total",
+				Help: "Count of verified SPEC-049-R033 code-bound statements, by statement version.",
+			},
+			[]string{"statement"},
 		),
 		PrivacyReleaseIdentityLoaded: f.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -544,8 +557,7 @@ func (m *Metrics) IncPrivacyRouteRejection(phase, reason string) {
 	m.PrivacyRouteRejectionsTotal.WithLabelValues(phase, relayblind.NormalizePrivacyRejectReason(reason)).Inc()
 }
 
-// IncPrivacyCodeBoundRejection records one SPEC-049-R033 posture that
-// stayed device-bound. A reason outside the closed set is "other".
+// IncPrivacyCodeBoundRejection records one refused SPEC-049-R033 statement. A reason outside the closed set is "other".
 func (m *Metrics) IncPrivacyCodeBoundRejection(reason string) {
 	if m == nil || m.PrivacyCodeBoundRejectionsTotal == nil {
 		return
@@ -561,6 +573,19 @@ func (m *Metrics) IncPrivacyCodeBoundRejection(reason string) {
 		reason = "other"
 	}
 	m.PrivacyCodeBoundRejectionsTotal.WithLabelValues(reason).Inc()
+}
+
+// IncPrivacyCodeBoundVerified records one verified code-bound statement.
+func (m *Metrics) IncPrivacyCodeBoundVerified(statementVersion string) {
+	if m == nil || m.PrivacyCodeBoundVerifiedTotal == nil {
+		return
+	}
+	switch statementVersion {
+	case relayblind.PrivacyCodeBoundVersion, relayblind.PrivacyCodeBoundVersionV2:
+	default:
+		statementVersion = "other"
+	}
+	m.PrivacyCodeBoundVerifiedTotal.WithLabelValues(statementVersion).Inc()
 }
 
 // IncRouteSelection records one SPEC-002-R007 selection. Values outside the

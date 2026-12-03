@@ -8,19 +8,25 @@ import XCTest
 /// SPEC-049 §4.13 and SPEC-049-R035 item 4, provider runtime side.
 final class PrivacyCodeBoundTests: XCTestCase {
     func testStatementFramingMatchesSharedVector() throws {
-        let vector = try codeBoundFixture()
-        let object = try XCTUnwrap(vector["statement"] as? [String: Any])
-        let statement = try PrivacyCodeBoundStatement(object: object)
-        let framing = try statement.framing()
-        XCTAssertEqual(framing.codeBoundHex, vector["framing_hex"] as? String)
-        XCTAssertEqual(Data(SHA256.hash(data: framing)).codeBoundHex, vector["client_data_hash_hex"] as? String)
-        // The wire object round-trips through the closed decoder.
-        XCTAssertEqual(try PrivacyCodeBoundStatement(object: statement.wireObject), statement)
-        XCTAssertEqual(Set(statement.wireObject.keys), Set(object.keys))
+        for version in [PrivacyCodeBoundStatementVersion.v1, .v2] {
+            let vector = try codeBoundFixture(version)
+            let object = try XCTUnwrap(vector["statement"] as? [String: Any])
+            let statement = try PrivacyCodeBoundStatement(object: object)
+            XCTAssertEqual(statement.version, version)
+            let framing = try statement.framing()
+            XCTAssertEqual(framing.codeBoundHex, vector["framing_hex"] as? String)
+            XCTAssertEqual(Data(SHA256.hash(data: framing)).codeBoundHex, vector["client_data_hash_hex"] as? String)
+            // The wire object round-trips through the closed decoder.
+            XCTAssertEqual(try PrivacyCodeBoundStatement(object: statement.wireObject), statement)
+            XCTAssertEqual(Set(statement.wireObject.keys), Set(object.keys))
+        }
     }
 
     func testStatementDecodeIsClosed() throws {
         let object = try XCTUnwrap(try codeBoundFixture()["statement"] as? [String: Any])
+        var unknownVersion = object
+        unknownVersion["version"] = "privacy-code-bound-v3"
+        XCTAssertThrowsError(try PrivacyCodeBoundStatement(object: unknownVersion))
         var extra = object
         extra["extra"] = 1
         XCTAssertThrowsError(try PrivacyCodeBoundStatement(object: extra))
@@ -91,6 +97,14 @@ final class PrivacyCodeBoundTests: XCTestCase {
             let evidence = await PrivacyCodeBoundEvidence.fetch(request: request, attestor: FakeAttestor(reply: reply))
             XCTAssertNil(evidence, "\(reply)")
         }
+        // A v2 channel must answer with a v2 statement.
+        let v1OnV2 = await PrivacyCodeBoundEvidence.fetch(request: request, attestor: FakeAttestor(reply: .asserted(statement: statement, assertion: assertion), statementVersion: .v2))
+        XCTAssertNil(v1OnV2)
+        var v2Statement = statement
+        v2Statement.version = .v2
+        let v2 = await PrivacyCodeBoundEvidence.fetch(request: request, attestor: FakeAttestor(reply: .asserted(statement: v2Statement, assertion: assertion), statementVersion: .v2))
+        let v2Message = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(v2)) as? [String: Any])
+        XCTAssertEqual(v2Message["type"] as? String, "privacy_code_bound_evidence_v2")
         let none = await PrivacyCodeBoundEvidence.fetch(request: request, attestor: FakeAttestor(reply: nil))
         XCTAssertNil(none)
     }
@@ -169,6 +183,81 @@ final class PrivacyCodeBoundTests: XCTestCase {
         XCTAssertNil(notSocket)
     }
 
+    /// The Mach exchange carries one frame each way and ends at its deadline.
+    func testMachAttestorExchangesOneMessage() async throws {
+        let name = "tech.malibu.provider.test.\(UUID().uuidString)"
+        let absent = PrivacyCodeBoundMachAttestor(serviceName: name, timeout: 1)
+        XCTAssertFalse(absent.mayBeAvailable)
+        let missing = await absent.assert(sampleRequest())
+        XCTAssertNil(missing)
+
+        let port = try XCTUnwrap(PrivacyCodeBoundMach.checkIn(name))
+        defer { mach_port_mod_refs(mach_task_self_, port, MACH_PORT_RIGHT_RECEIVE, -1) }
+        let attestor = PrivacyCodeBoundMachAttestor(serviceName: name, timeout: 2)
+        XCTAssertTrue(attestor.mayBeAvailable)
+        let request = sampleRequest()
+        var statement = sampleStatement(for: request)
+        statement.version = .v2
+        let answer = PrivacyCodeBoundReply.asserted(statement: statement, assertion: PrivacyCodeBoundBase64URL.encode(Data(repeating: 0x5a, count: 70)))
+        let received = ReceivedBox()
+        DispatchQueue.global().async {
+            guard let message = PrivacyCodeBoundMach.receive(on: port, timeoutMilliseconds: 2000) else { return }
+            received.request = try? PrivacyCodeBoundRequest(object: message.object)
+            received.senderPID = pid_t(bitPattern: message.sender.val.5)
+            PrivacyCodeBoundMach.reply(answer.wireObject, to: message)
+        }
+        let reply = await attestor.assert(request)
+        XCTAssertEqual(reply, answer)
+        XCTAssertEqual(received.request, request)
+        XCTAssertEqual(received.senderPID, getpid())
+
+        // Nothing answers now, so the exchange ends at its deadline.
+        let started = Date()
+        let silent = await PrivacyCodeBoundMachAttestor(serviceName: name, timeout: 0.5).assert(request)
+        XCTAssertNil(silent)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+    }
+
+    /// The kernel names the process that sent the message, not this receiver.
+    func testMachMessageNamesAnotherSendingProcess() throws {
+        let name = "tech.malibu.provider.test.\(UUID().uuidString)"
+        let port = try XCTUnwrap(PrivacyCodeBoundMach.checkIn(name))
+        defer { mach_port_mod_refs(mach_task_self_, port, MACH_PORT_RIGHT_RECEIVE, -1) }
+        var frame = try PrivacyCodeBoundFrame.encode(sampleRequest().wireObject)
+        frame.append(Data(count: (4 - frame.count % 4) % 4))
+        // mach_msg_header_t with MACH_MSG_TYPE_COPY_SEND and no reply port.
+        let script = """
+        import ctypes, struct, sys
+        lib = ctypes.CDLL(None)
+        port = ctypes.c_uint(0)
+        assert lib.bootstrap_look_up(ctypes.c_uint.in_dll(lib, "bootstrap_port"), sys.argv[1].encode(), ctypes.byref(port)) == 0
+        body = bytes.fromhex(sys.argv[2])
+        size = 24 + len(body)
+        message = ctypes.create_string_buffer(struct.pack("=IIIIIi", 19, size, port.value, 0, 0, \(PrivacyCodeBoundMach.requestID)) + body, size)
+        assert lib.mach_msg(message, 1, size, 0, 0, 0, 0) == 0
+        """
+        let sender = Process()
+        sender.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        sender.arguments = ["-I", "-c", script, name, frame.codeBoundHex]
+        try sender.run()
+        let message = try XCTUnwrap(PrivacyCodeBoundMach.receive(on: port, timeoutMilliseconds: 30_000))
+        sender.waitUntilExit()
+        XCTAssertEqual(sender.terminationStatus, 0)
+        XCTAssertEqual(pid_t(bitPattern: message.sender.val.5), sender.processIdentifier)
+        XCTAssertNotEqual(sender.processIdentifier, getpid())
+        XCTAssertEqual(message.replyPort, 0)
+    }
+
+    func testMachFramesAllowOnlyZeroPadding() throws {
+        let object = sampleRequest().wireObject
+        let frame = try PrivacyCodeBoundFrame.encode(object)
+        XCTAssertEqual(try PrivacyCodeBoundRequest(object: PrivacyCodeBoundFrame.decode(paddedFrame: frame + Data([0, 0, 0]))), sampleRequest())
+        XCTAssertThrowsError(try PrivacyCodeBoundFrame.decode(paddedFrame: frame + Data([1])))
+        XCTAssertThrowsError(try PrivacyCodeBoundFrame.decode(paddedFrame: frame + Data(count: 4)))
+        XCTAssertThrowsError(try PrivacyCodeBoundFrame.decode(paddedFrame: Data(frame.dropLast())))
+        XCTAssertThrowsError(try PrivacyCodeBoundFrame.decode(paddedFrame: Data([0])))
+    }
+
     func testChannelFramesAreCanonicalAndBounded() throws {
         let request = sampleRequest()
         let frame = try PrivacyCodeBoundFrame.encode(request.wireObject)
@@ -187,10 +276,12 @@ final class PrivacyCodeBoundTests: XCTestCase {
 
 private final class ReceivedBox: @unchecked Sendable {
     var request: PrivacyCodeBoundRequest?
+    var senderPID: pid_t?
 }
 
 private struct FakeAttestor: PrivacyCodeBoundAttesting {
     let reply: PrivacyCodeBoundReply?
+    var statementVersion = PrivacyCodeBoundStatementVersion.v1
     var mayBeAvailable: Bool { true }
     func assert(_ request: PrivacyCodeBoundRequest) async -> PrivacyCodeBoundReply? { reply }
 }
@@ -300,9 +391,9 @@ private func makeCodeBoundStateRoot() throws -> URL {
     return root
 }
 
-private func codeBoundFixture() throws -> [String: Any] {
+private func codeBoundFixture(_ version: PrivacyCodeBoundStatementVersion = .v1) throws -> [String: Any] {
     let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-    let url = tests.appendingPathComponent("../../../test/fixtures/relay-blind/privacy-code-bound-v1.json").standardizedFileURL
+    let url = tests.appendingPathComponent("../../../test/fixtures/relay-blind/\(version.rawValue).json").standardizedFileURL
     return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
 }
 

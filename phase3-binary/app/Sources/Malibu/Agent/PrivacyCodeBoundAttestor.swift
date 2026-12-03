@@ -5,13 +5,13 @@ import Foundation
 import Security
 
 // SPEC-049-R035: Malibu.app's local attestor. It asserts, with the App Attest
-// key SPEC-033 recorded for the provider, a privacy-code-bound-v1 statement
+// key SPEC-033 recorded for the provider, a code-bound statement
 // for a posture the requesting process built, only after the kernel has
 // identified that process as the team-signed, hardened, non-debugged
 // provider runtime. It never sees request or response plaintext or any
 // private key; everything it reads and writes is public.
 
-/// What the kernel says about the process on the other end of the socket.
+/// What the kernel says about the requesting process.
 struct PrivacyCodeBoundPeer: Equatable, Sendable {
     let teamID: String
     let signingIdentifier: String
@@ -20,9 +20,9 @@ struct PrivacyCodeBoundPeer: Equatable, Sendable {
 }
 
 protocol PrivacyCodeBoundPeerInspecting: Sendable {
-    /// The peer of a connected socket when it is valid code signed by
-    /// teamID as the provider runtime, otherwise nil.
-    func inspect(socket fd: Int32, teamID: String) -> PrivacyCodeBoundPeer?
+    /// The process the kernel's audit token names when it is valid code signed
+    /// by teamID as the provider runtime, otherwise nil.
+    func inspect(token: audit_token_t, teamID: String) -> PrivacyCodeBoundPeer?
 }
 
 /// Reads the peer from its kernel audit token (SPEC-049-R035 item 3).
@@ -36,9 +36,10 @@ struct KernelPrivacyCodeBoundPeerInspector: PrivacyCodeBoundPeerInspecting {
     private static let signingInformation: UInt32 = 1 << 1
     private static let dynamicInformation: UInt32 = 1 << 3
 
-    func inspect(socket fd: Int32, teamID: String) -> PrivacyCodeBoundPeer? {
-        guard let token = Self.auditToken(socket: fd),
-              let requirementText = Self.requirement(teamID: teamID),
+    /// The flags are read last: the kernel refuses a token whose process has
+    /// since replaced its image, so the identity above is still that process's.
+    func inspect(token: audit_token_t, teamID: String) -> PrivacyCodeBoundPeer? {
+        guard let requirementText = Self.requirement(teamID: teamID),
               let code = Self.code(for: token),
               Self.satisfies(code, requirement: requirementText),
               let identity = Self.dynamicIdentity(code),
@@ -139,7 +140,7 @@ struct KernelPrivacyCodeBoundPeerInspector: PrivacyCodeBoundPeerInspecting {
 /// The attestor's decision for one request, free of sockets so it can be
 /// tested (SPEC-049-R035 items 1 and 3).
 final class PrivacyCodeBoundAttestorCore: @unchecked Sendable {
-    /// At most one assertion per this interval.
+    /// At most one assertion per this interval for each statement version.
     static let minimumInterval: TimeInterval = 1
 
     let teamID: String
@@ -147,7 +148,7 @@ final class PrivacyCodeBoundAttestorCore: @unchecked Sendable {
     let store: AppAttestEnrollmentStore
     private let now: @Sendable () -> Date
     private let lock = NSLock()
-    private var lastAssertion: Date?
+    private var lastAssertion: [PrivacyCodeBoundStatementVersion: Date] = [:]
     /// An assertion that has not returned yet. DCAppAttestService calls
     /// cannot be cancelled, so a stalled one blocks new assertions instead of
     /// stacking them up.
@@ -205,7 +206,8 @@ final class PrivacyCodeBoundAttestorCore: @unchecked Sendable {
         return false
     }
 
-    func handle(_ object: [String: Any], peer: PrivacyCodeBoundPeer?) async -> PrivacyCodeBoundReply {
+    /// version is the one of the channel the request arrived on.
+    func handle(_ object: [String: Any], peer: PrivacyCodeBoundPeer?, version: PrivacyCodeBoundStatementVersion = .v1) async -> PrivacyCodeBoundReply {
         guard keyService.isSupported else { return .unavailable(reason: "unsupported") }
         guard let request = try? PrivacyCodeBoundRequest(object: object) else {
             return .unavailable(reason: "invalid_request")
@@ -227,14 +229,15 @@ final class PrivacyCodeBoundAttestorCore: @unchecked Sendable {
         let checkedAt = now()
         let admitted: Bool = lock.withLock {
             if assertionInFlight { return false }
-            if let last = lastAssertion, checkedAt.timeIntervalSince(last) < Self.minimumInterval { return false }
-            lastAssertion = checkedAt
+            if let last = lastAssertion[version], checkedAt.timeIntervalSince(last) < Self.minimumInterval { return false }
+            lastAssertion[version] = checkedAt
             assertionInFlight = true
             return true
         }
         guard admitted else { return .unavailable(reason: "rate_limited") }
         defer { lock.withLock { assertionInFlight = false } }
         let statement = PrivacyCodeBoundStatement(
+            version: version,
             request: request,
             appAttestKeyID: wireKeyID,
             runtimeTeamID: peer.teamID,
@@ -266,8 +269,8 @@ final class PrivacyCodeBoundAttestorCore: @unchecked Sendable {
     }
 }
 
-/// The attestor's Unix socket (SPEC-049 §4.13): one request per connection,
-/// one connection at a time, on its own queue.
+/// The attestor's two channels (SPEC-049 §4.13), each answering one request at
+/// a time on its own queue: a Unix socket for v1 and a Mach service for v2.
 final class PrivacyCodeBoundAttestorServer: @unchecked Sendable {
     private let core: PrivacyCodeBoundAttestorCore
     private let inspector: any PrivacyCodeBoundPeerInspecting
@@ -275,11 +278,18 @@ final class PrivacyCodeBoundAttestorServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "tech.malibu.privacy-code-bound-attestor")
     private let lock = NSLock()
     private var listenFD: Int32 = -1
+    private let machServiceName: String?
+    private let machQueue = DispatchQueue(label: "tech.malibu.privacy-code-bound-attestor.mach")
+    private var machSource: DispatchSourceMachReceive?
+    private var machFailureLogged = false
+    /// The socket file this server bound, so stop() never removes another's.
+    private var boundSocket: (device: dev_t, inode: ino_t)?
 
-    init(core: PrivacyCodeBoundAttestorCore, inspector: any PrivacyCodeBoundPeerInspecting = KernelPrivacyCodeBoundPeerInspector(), socketURL: URL = PrivacyCodeBoundConstants.socketURL()) {
+    init(core: PrivacyCodeBoundAttestorCore, inspector: any PrivacyCodeBoundPeerInspecting = KernelPrivacyCodeBoundPeerInspector(), socketURL: URL = PrivacyCodeBoundConstants.socketURL(), machServiceName: String? = nil) {
         self.core = core
         self.inspector = inspector
         self.socketURL = socketURL
+        self.machServiceName = machServiceName
     }
 
     /// The live attestor, or nil where App Attest or a team signature is
@@ -287,35 +297,95 @@ final class PrivacyCodeBoundAttestorServer: @unchecked Sendable {
     static func live(store: AppAttestEnrollmentStore = AppAttestEnrollmentStore(defaults: .standard)) -> PrivacyCodeBoundAttestorServer? {
         let keyService = DeviceCheckAppAttestKeyService()
         guard keyService.isSupported, let teamID = KernelPrivacyCodeBoundPeerInspector.ownTeamID() else { return nil }
-        return PrivacyCodeBoundAttestorServer(core: PrivacyCodeBoundAttestorCore(teamID: teamID, keyService: keyService, store: store))
+        return PrivacyCodeBoundAttestorServer(
+            core: PrivacyCodeBoundAttestorCore(teamID: teamID, keyService: keyService, store: store),
+            machServiceName: PrivacyCodeBoundMach.serviceName
+        )
     }
 
     var isListening: Bool { lock.withLock { listenFD >= 0 } }
+    var isMachServiceRunning: Bool { lock.withLock { machSource != nil } }
 
     func setOnKeyInvalid(_ handler: (@Sendable (String) -> Void)?) {
         core.setOnKeyInvalid(handler)
     }
 
     func start() throws {
-        try lock.withLock {
-            guard listenFD < 0 else { return }
+        let bound: Int32? = try lock.withLock {
+            guard listenFD < 0 else { return nil }
             try Self.prepareDirectory(socketURL.deletingLastPathComponent())
             listenFD = try Self.bindListener(at: socketURL)
+            var info = stat()
+            boundSocket = lstat(socketURL.path, &info) == 0 ? (info.st_dev, info.st_ino) : nil
+            return listenFD
         }
-        let fd = lock.withLock { listenFD }
-        queue.async { [weak self] in self?.acceptLoop(fd) }
+        if let bound {
+            queue.async { [weak self] in self?.acceptLoop(bound) }
+        }
+        startMachService()
+    }
+
+    /// Restores whichever channel is missing; does nothing when both run. Only
+    /// a missing socket file is replaced, never one another app listens on.
+    func ensureRunning() {
+        var info = stat()
+        if lstat(socketURL.path, &info) != 0, errno == ENOENT { stopSocket() }
+        try? start()
+    }
+
+    /// Does nothing once the service runs. Until then the attestor still
+    /// answers v1 requests, and the caller may try again.
+    private func startMachService() {
+        guard let name = machServiceName else { return }
+        lock.withLock {
+            guard machSource == nil else { return }
+            guard let port = PrivacyCodeBoundMach.checkIn(name) else {
+                if !machFailureLogged { NSLog("[malibu] privacy_code_bound_attestor v2 unavailable reason=mach_service") }
+                machFailureLogged = true
+                return
+            }
+            let source = DispatchSource.makeMachReceiveSource(port: port, queue: machQueue)
+            source.setEventHandler { [weak self] in self?.serveMach(port) }
+            source.setCancelHandler { mach_port_mod_refs(mach_task_self_, port, MACH_PORT_RIGHT_RECEIVE, -1) }
+            machSource = source
+            source.resume()
+        }
+    }
+
+    private func serveMach(_ port: mach_port_t) {
+        guard let message = PrivacyCodeBoundMach.receive(on: port, timeoutMilliseconds: 0) else { return }
+        guard message.id == PrivacyCodeBoundMach.requestID, message.replyPort != 0 else {
+            if message.replyPort != 0 { mach_port_deallocate(mach_task_self_, message.replyPort) }
+            return
+        }
+        let peer = inspector.inspect(token: message.sender, teamID: core.teamID)
+        let object = message.object
+        let reply = Self.wait(timeout: 3) { [core] in await core.handle(object, peer: peer, version: .v2) }
+        PrivacyCodeBoundMach.reply(reply.wireObject, to: message)
     }
 
     func stop() {
-        let fd: Int32 = lock.withLock {
+        lock.withLock {
+            machSource?.cancel()
+            machSource = nil
+        }
+        stopSocket()
+    }
+
+    private func stopSocket() {
+        let (fd, bound) = lock.withLock {
             defer { listenFD = -1 }
-            return listenFD
+            return (listenFD, boundSocket)
         }
         guard fd >= 0 else { return }
         // shutdown wakes the accept loop; close alone does not on Darwin.
         shutdown(fd, SHUT_RDWR)
         close(fd)
-        unlink(socketURL.path)
+        // An updated app may already listen at the same path.
+        var info = stat()
+        if let bound, lstat(socketURL.path, &info) == 0, info.st_dev == bound.device, info.st_ino == bound.inode {
+            unlink(socketURL.path)
+        }
     }
 
     private func acceptLoop(_ listener: Int32) {
@@ -341,7 +411,9 @@ final class PrivacyCodeBoundAttestorServer: @unchecked Sendable {
               let object = try? PrivacyCodeBoundFrame.read(from: fd, deadline: .now() + 2) else { return }
         // The peer is read from the kernel after the request arrived, never
         // from the message.
-        let peer = inspector.inspect(socket: fd, teamID: core.teamID)
+        let peer = KernelPrivacyCodeBoundPeerInspector.auditToken(socket: fd).flatMap {
+            inspector.inspect(token: $0, teamID: core.teamID)
+        }
         let reply = Self.wait(timeout: 3) { [core] in await core.handle(object, peer: peer) }
         try? PrivacyCodeBoundFrame.write(reply.wireObject, to: fd, deadline: .now() + 1)
     }

@@ -42,3 +42,6 @@ Assertions are ECDSA and randomized, so the vector carries none. The
 coordinator Go tests and the Swift provider tests consume it. Regenerate with
 `MACPROVIDER_REGEN_FIXTURES=1 go test ./internal/relayblind -run '^TestPrivacyCodeBoundVectorGenerate$'`
 from the coordinator module.
+
+`privacy-code-bound-v2.json` is the same vector for the `privacy-code-bound-v2`
+statement and its signing domain. The same test regenerates and checks both.
