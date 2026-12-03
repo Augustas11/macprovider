@@ -146,6 +146,7 @@ if [[ -f "$unsigned_pearl_manifest" && ! -L "$unsigned_pearl_manifest" ]]; then
     --candidate-commit "$candidate_commit" \
     --control-commit "$control_commit" \
     --provider-admission-policy "$provider_admission_policy" \
+    --part macos \
     --input "$unsigned_manifest" \
     "${macos_unsigned_assets[@]}"
   python3 "$metadata" verify-unsigned \
@@ -155,6 +156,7 @@ if [[ -f "$unsigned_pearl_manifest" && ! -L "$unsigned_pearl_manifest" ]]; then
     --candidate-commit "$candidate_commit" \
     --control-commit "$control_commit" \
     --provider-admission-policy "$provider_admission_policy" \
+    --part pearl \
     --input "$unsigned_pearl_manifest" \
     "${pearl_unsigned_assets[@]}"
 else

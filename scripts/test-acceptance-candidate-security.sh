@@ -542,6 +542,60 @@ if python3 "$metadata" verify-unsigned --repository Augustas11/macprovider --tag
   exit 1
 fi
 grep -q 'does not match its release.json binding' "$work/bound-policy-tampered.out"
+printf 'cb-policy-feed\n' > "$work/assets/continuous-batching-policy.json"
+
+# The Mac and Linux build jobs each write a manifest for their own inputs, and
+# the signer verifies both. Each part must be exact and must not pass as another.
+unsigned_identity=(
+  --repository Augustas11/macprovider --tag "$tag" --candidate-ref "$candidate_ref"
+  --candidate-commit "$candidate_commit" --control-commit "$control_commit"
+  --provider-admission-policy strict_post_migration
+)
+pearl_part_arguments=(
+  --asset "coordinator-linux-amd64=$work/assets/coordinator-linux-amd64"
+  --asset "coordinator-cli-linux-amd64=$work/assets/coordinator-cli-linux-amd64"
+  --asset "gateway-linux-amd64=$work/assets/gateway-linux-amd64"
+)
+macos_part_arguments=(
+  --asset "phase3-binary-m4-${tag}.tar.gz=$work/bound/phase3-binary-m4-${tag}.tar.gz"
+  --asset "Malibu.app.tar.gz=$work/assets/Malibu.app.tar.gz"
+  --asset "release-toolchain.json=$work/assets/release-toolchain.json"
+  --asset "autotune-artifacts.json=$work/assets/autotune-artifacts.json"
+  --asset "autotune-artifacts.json.sig=$work/assets/autotune-artifacts.json.sig"
+  --asset "continuous-batching-policy.json=$work/assets/continuous-batching-policy.json"
+  --asset "continuous-batching-policy.json.sig=$work/assets/continuous-batching-policy.json.sig"
+)
+expect_part_rejected() {
+  local label="$1"
+  shift
+  if python3 "$metadata" "$@" >"$work/part-rejected.out" 2>&1; then
+    echo "unsigned manifest accepted $label" >&2
+    exit 1
+  fi
+  grep -q 'differ from the exact build boundary' "$work/part-rejected.out"
+}
+for part in macos pearl; do
+  part_array="${part}_part_arguments[@]"
+  python3 "$metadata" build-unsigned "${unsigned_identity[@]}" --part "$part" \
+    --output "$work/$part-unsigned.json" "${!part_array}"
+  python3 "$metadata" verify-unsigned "${unsigned_identity[@]}" --part "$part" \
+    --input "$work/$part-unsigned.json" "${!part_array}"
+  expect_part_rejected "the $part part as the full set" verify-unsigned "${unsigned_identity[@]}" \
+    --input "$work/$part-unsigned.json" "${!part_array}"
+done
+expect_part_rejected "a Linux part with a missing binary" build-unsigned "${unsigned_identity[@]}" \
+  --part pearl --output "$work/rejected.json" "${pearl_part_arguments[@]:0:4}"
+expect_part_rejected "a Linux part with a Mac input" build-unsigned "${unsigned_identity[@]}" \
+  --part pearl --output "$work/rejected.json" "${pearl_part_arguments[@]}" "${macos_part_arguments[@]:2:2}"
+expect_part_rejected "a Mac part without its bound feeds" build-unsigned "${unsigned_identity[@]}" \
+  --part macos --output "$work/rejected.json" "${macos_part_arguments[@]:0:6}"
+expect_part_rejected "a Mac part with a Linux binary" build-unsigned "${unsigned_identity[@]}" \
+  --part macos --output "$work/rejected.json" "${macos_part_arguments[@]}" "${pearl_part_arguments[@]:0:2}"
+# Every caller in the split build and signer must name its part.
+for part in macos pearl; do
+  test "$(grep -c -- "--part $part" "$root/.github/workflows/acceptance-candidate.yml")" = 1
+  test "$(grep -c -- "--part $part" "$root/scripts/sign-acceptance-candidate.sh")" = 1
+done
 
 python3 "$metadata" build-unsigned \
   --repository Augustas11/macprovider \
