@@ -59,11 +59,11 @@ public final class AssistantReasoningHistory: @unchecked Sendable {
         public var maxConversationBytes: Int { maxBytes / 8 }
 
         /// 4096 turns, 32 MiB (4 MiB per conversation), 1 MiB of reasoning
-        /// per turn, 256 KiB restored per request, 72 h idle (the
+        /// per turn, 256 KiB restored per request, 12 h idle (the
         /// conversation cache's default TTL).
         public static let standard = Limits(
             maxEntries: 4096, maxBytes: 32 << 20, maxEntryBytes: 1 << 20,
-            maxRestoreBytes: 256 << 10, ttlSeconds: 72 * 3600)
+            maxRestoreBytes: 256 << 10, ttlSeconds: 12 * 3600)
     }
 
     public struct Restore: Sendable {
