@@ -52,8 +52,8 @@ func setupNonceGapRunner(t *testing.T, cursor uint64) *nonceGapSetup {
 		sent = true
 		return "0xdeadbeef", nil
 	}
-	primary := &mockRPCClient{label: "primary", sendFn: markSent}
-	secondary := &mockRPCClient{label: "secondary", sendFn: markSent}
+	primary := &mockRPCClient{label: "primary", sendFn: markSent, onCall: requireFreePool(t, db)}
+	secondary := &mockRPCClient{label: "secondary", sendFn: markSent, onCall: requireFreePool(t, db)}
 
 	opts := RunnerOptions{
 		DB:                    db,
@@ -232,7 +232,7 @@ func TestRunner_NonceGap_DetectedHaltsAndEmits(t *testing.T) {
 	s.setPending(N) // observed = N < expected = N+1
 
 	baseCount, baseCursor := s.attemptCount(t), s.cursorNow(t)
-	if _, err := s.runner.RunOnce(context.Background()); err != nil {
+	if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 	// R3 MEDIUM: a detected-gap halt must allocate ZERO nonces (no fresh
@@ -278,7 +278,7 @@ func TestRunner_NonceGap_FailClosed(t *testing.T) {
 	// runCycle executes one cycle and fails on unexpected errors.
 	runCycle := func(t *testing.T, s *nonceGapSetup) {
 		t.Helper()
-		if _, err := s.runner.RunOnce(context.Background()); err != nil {
+		if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 			t.Fatalf("RunOnce: %v", err)
 		}
 	}
@@ -524,7 +524,7 @@ func TestRunner_NonceGap_RestartCursorMonotonic(t *testing.T) {
 	// The gap is still detectable + halts.
 	s.setPending(N) // observed = N < expected = N+1
 	baseCount, baseCursor := s.attemptCount(t), s.cursorNow(t)
-	if _, err := s.runner.RunOnce(context.Background()); err != nil {
+	if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 	if findEvent(t, s.buf, "payout_nonce_gap") == nil {

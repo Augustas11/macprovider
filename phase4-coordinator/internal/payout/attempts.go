@@ -131,8 +131,8 @@ func SelectReadyPayouts(ctx context.Context, db *sql.DB, hotWallet, nowUTC strin
 // LookupExistingLatest fetches the most recent non-abandoned,
 // non-cancel attempt for a given payout_id (§4.3 step 5 query).
 // Returns (nil, nil) when no such attempt exists.
-func LookupExistingLatest(ctx context.Context, conn *sql.Conn, payoutID int64) (*AttemptRow, error) {
-	row := conn.QueryRowContext(ctx, `
+func LookupExistingLatest(ctx context.Context, db *sql.DB, payoutID int64) (*AttemptRow, error) {
+	row := db.QueryRowContext(ctx, `
 SELECT payout_id, attempt_seq, chain, from_address, to_address,
        amount_base_units, nonce, raw_signed_tx, tx_hash,
        broadcast_at_utc, confirmed_at_utc, block_number,
@@ -164,8 +164,8 @@ SELECT payout_id, attempt_seq, chain, from_address, to_address,
 
 // LookupLiveCancels returns ordered live cancel-self-transfer
 // rows for the given payout_id (§4.3 step 5 cancel pre-check).
-func LookupLiveCancels(ctx context.Context, conn *sql.Conn, payoutID int64) ([]AttemptRow, error) {
-	rows, err := conn.QueryContext(ctx, `
+func LookupLiveCancels(ctx context.Context, db *sql.DB, payoutID int64) ([]AttemptRow, error) {
+	rows, err := db.QueryContext(ctx, `
 SELECT payout_id, attempt_seq, nonce, raw_signed_tx, tx_hash,
        broadcast_at_utc, confirmed_at_utc, abandoned_at_utc, updated_at_utc
   FROM payout_attempts

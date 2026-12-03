@@ -143,7 +143,7 @@ func TestIsLeaseActive(t *testing.T) {
 		t.Error("fresh lease should be active")
 	}
 	stale := time.Now().Add(-30 * time.Minute).UTC().Format(time.RFC3339Nano)
-	_, _ = db.ExecContext(context.Background(),
+	_, _ = conn.ExecContext(context.Background(),
 		`UPDATE payout_runner_lease SET heartbeat_at_utc = ? WHERE id = 1`, stale)
 	active, _ = IsLeaseActive(context.Background(), conn, testRunInterval)
 	if active {

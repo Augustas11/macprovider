@@ -319,6 +319,8 @@ VALUES (?, ?, 'base-mainnet', ?, ?, 1, ?, ?, ?, 1, ?, ?)`,
 			return
 		}
 		committed = true
+		// The stamp below uses the pool, which has only this connection.
+		_ = conn.Close()
 		// Post-COMMIT broadcast on both RPCs.
 		acceptedAny, _, _, _, _ := s.RPCs.BroadcastBoth(ctx, signedBytes)
 		if acceptedAny {

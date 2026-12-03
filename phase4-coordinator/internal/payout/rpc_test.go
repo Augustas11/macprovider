@@ -22,6 +22,8 @@ import (
 type mockRPCClient struct {
 	label string
 	chain uint64
+	// onCall runs at the start of every call except Label and ChainID.
+	onCall func()
 
 	txCountFn       func(ctx context.Context, address string) (uint64, error)
 	sendFn          func(ctx context.Context, raw []byte) (string, error)
@@ -32,6 +34,12 @@ type mockRPCClient struct {
 	nativeBalanceFn func(ctx context.Context, address string) (uint64, error)
 }
 
+func (m *mockRPCClient) called() {
+	if m.onCall != nil {
+		m.onCall()
+	}
+}
+
 func (m *mockRPCClient) Label() string { return m.label }
 func (m *mockRPCClient) ChainID(_ context.Context) (uint64, error) {
 	if m.chain == 0 {
@@ -40,42 +48,49 @@ func (m *mockRPCClient) ChainID(_ context.Context) (uint64, error) {
 	return m.chain, nil
 }
 func (m *mockRPCClient) TransactionCount(ctx context.Context, address string) (uint64, error) {
+	m.called()
 	if m.txCountFn == nil {
 		return 0, nil
 	}
 	return m.txCountFn(ctx, address)
 }
 func (m *mockRPCClient) SendRawTransaction(ctx context.Context, raw []byte) (string, error) {
+	m.called()
 	if m.sendFn == nil {
 		return "0xdeadbeef", nil
 	}
 	return m.sendFn(ctx, raw)
 }
 func (m *mockRPCClient) TransactionReceipt(ctx context.Context, h string) (*Receipt, error) {
+	m.called()
 	if m.receiptFn == nil {
 		return nil, nil
 	}
 	return m.receiptFn(ctx, h)
 }
 func (m *mockRPCClient) TransactionByHash(ctx context.Context, h string) (*Transaction, error) {
+	m.called()
 	if m.txByHashFn == nil {
 		return nil, nil
 	}
 	return m.txByHashFn(ctx, h)
 }
 func (m *mockRPCClient) BlockNumber(ctx context.Context) (uint64, error) {
+	m.called()
 	if m.blockNumFn == nil {
 		return 0, nil
 	}
 	return m.blockNumFn(ctx)
 }
 func (m *mockRPCClient) CallContract(ctx context.Context, to string, data []byte) ([]byte, error) {
+	m.called()
 	if m.callFn == nil {
 		return nil, nil
 	}
 	return m.callFn(ctx, to, data)
 }
 func (m *mockRPCClient) NativeBalance(ctx context.Context, address string) (uint64, error) {
+	m.called()
 	if m.nativeBalanceFn == nil {
 		return 0, nil
 	}
