@@ -3005,6 +3005,9 @@ struct ServeCommand: AsyncParsableCommand {
     }
 
     func run() async throws {
+        // A closed socket or subprocess pipe must not kill the provider: the write
+        // fails with EPIPE. A handler rather than SIG_IGN, which children inherit.
+        signal(SIGPIPE) { _ in }
         let cliOverrides = CLIOverrides(
             port: port,
             model: model,
