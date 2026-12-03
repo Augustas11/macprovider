@@ -363,7 +363,7 @@ struct SwarmsScreen: View {
                 if let synthesis = runner.finalSynthesis, !synthesis.isEmpty {
                     ChatAnswerView(text: synthesis)
                 } else {
-                    Text("Synthesis appears here after a Team swarm completes.")
+                    Text("The result appears here after a Team or Flow swarm completes.")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -561,6 +561,10 @@ private struct SwarmEditorSheet: View {
     let onSave: (SwarmDefinition) throws -> Void
     @State private var validationError: String?
 
+    private var seatTargets: [AgentModelTarget] {
+        swarm.seats.compactMap { seat in agents.first { $0.id == seat.agentID }?.target }
+    }
+
     private func nextUnusedSeatID() -> String {
         let used = Set(swarm.seats.map(\.seatID))
         var n = 1
@@ -646,8 +650,14 @@ private struct SwarmEditorSheet: View {
                     }
                 }
             }
-            Toggle("Council-as-a-Judge (fail-closed 0 CRITICAL / 0 HIGH / 0 MEDIUM gate)", isOn: $swarm.councilEnabled)
-                .font(.caption)
+            if swarm.topology != .legion {
+                Toggle("Council-as-a-Judge (fail-closed 0 CRITICAL / 0 HIGH / 0 MEDIUM gate)", isOn: $swarm.councilEnabled)
+                    .font(.caption)
+            }
+            if swarm.topology == .flow || swarm.topology == .team, Set(seatTargets) == [.thisMac, .network] {
+                Text("Results from This Mac seats are sent to the Malibu network seats that read them.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
 
             HStack {
                 Text("Seats (\(swarm.seats.count)/\(SwarmDefinition.maxSeats))").font(.headline)
@@ -676,6 +686,7 @@ private struct SwarmEditorSheet: View {
 
             List {
                 ForEach($swarm.seats) { $seat in
+                    VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         TextField("seat-id", text: $seat.seatID)
                             .frame(width: 96)
@@ -701,7 +712,7 @@ private struct SwarmEditorSheet: View {
                                     Text("Missing agent").tag(seat.agentID)
                                 }
                                 ForEach(agents) { agent in
-                                    Text(agent.name).tag(agent.id)
+                                    Text("\(agent.name) · \(agent.target.title)").tag(agent.id)
                                 }
                             }
                             .labelsHidden()
@@ -726,6 +737,16 @@ private struct SwarmEditorSheet: View {
                             Image(systemName: "trash")
                         }
                         .buttonStyle(.borderless)
+                    }
+                    if seat.runtime == .namedAgent {
+                        TextField("What this seat does (optional)", text: Binding(
+                            get: { seat.instructions ?? "" },
+                            set: { seat.instructions = $0.isEmpty ? nil : $0 }
+                        ), axis: .vertical)
+                        .lineLimit(1 ... 4)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    }
                     }
                 }
             }

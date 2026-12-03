@@ -89,9 +89,12 @@ struct SwarmSeatDefinition: Codable, Identifiable, Equatable, Sendable {
     /// (`underTest = false`) are cancelled cleanly once all primary seats finish.
     var underTest: Bool = true
     var preapprovedTools: Set<String> = []
+    /// What this seat does in the swarm, added to its agent's own instructions.
+    var instructions: String? = nil
+    static let maxInstructionBytes = 1024
 
     enum CodingKeys: String, CodingKey {
-        case id, seatID, agentID, runtime, cliHarness, cliModel, isLead, underTest, preapprovedTools
+        case id, seatID, agentID, runtime, cliHarness, cliModel, isLead, underTest, preapprovedTools, instructions
     }
 
     init(
@@ -103,7 +106,8 @@ struct SwarmSeatDefinition: Codable, Identifiable, Equatable, Sendable {
         cliModel: String? = nil,
         isLead: Bool = false,
         underTest: Bool = true,
-        preapprovedTools: Set<String> = []
+        preapprovedTools: Set<String> = [],
+        instructions: String? = nil
     ) {
         self.id = id
         self.seatID = seatID
@@ -114,6 +118,7 @@ struct SwarmSeatDefinition: Codable, Identifiable, Equatable, Sendable {
         self.isLead = isLead
         self.underTest = underTest
         self.preapprovedTools = preapprovedTools
+        self.instructions = instructions
     }
 
     init(from decoder: Decoder) throws {
@@ -127,6 +132,7 @@ struct SwarmSeatDefinition: Codable, Identifiable, Equatable, Sendable {
         isLead = try c.decodeIfPresent(Bool.self, forKey: .isLead) ?? false
         underTest = try c.decodeIfPresent(Bool.self, forKey: .underTest) ?? true
         preapprovedTools = try c.decodeIfPresent(Set<String>.self, forKey: .preapprovedTools) ?? []
+        instructions = try c.decodeIfPresent(String.self, forKey: .instructions)
     }
 
     var resolvedHarness: TerminalHarness? {
@@ -154,6 +160,15 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
     var councilEnabled: Bool = false
 
     static let maxSeats = 8
+
+    /// Seats whose answers the Council judges: the last stage of a Flow, else every primary seat.
+    var councilSeatIDs: Set<String> {
+        guard councilEnabled, topology != .legion else { return [] }
+        let primary = Set(seats.filter(\.underTest).map(\.seatID))
+        guard topology == .flow else { return primary }
+        let stages = try? SwarmFlowCompiler.compile(flow: flowExpression ?? "", validSeatIDs: Set(seats.map(\.seatID)))
+        return primary.intersection(stages?.last ?? [])
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, name, topology, seats, maxConcurrency, workspacePath, gradeCommand, flowExpression, councilEnabled
@@ -226,7 +241,8 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
             guard SwarmTagValidation.isValid(seat.seatID),
                   seenSeatIDs.insert(seat.seatID).inserted,
                   seenUUIDs.insert(seat.id).inserted,
-                  seat.preapprovedTools.count <= 64
+                  seat.preapprovedTools.count <= 64,
+                  (seat.instructions?.utf8.count ?? 0) <= SwarmSeatDefinition.maxInstructionBytes
             else { throw SwarmStoreFailure.invalid }
             if seat.runtime == .cliHarness {
                 // CLI coding harnesses MUST run inside isolated git worktrees (Legion only).
@@ -293,6 +309,8 @@ struct SwarmSeatRunState: Identifiable, Equatable, Sendable {
     let isLead: Bool
     var status: SwarmSeatStatus = .queued
     var transcript: String = ""
+    /// Final answer only: a transcript also holds tool output, which must not pass for the answer.
+    var answer: String = ""
     var error: String?
     var startedAt: Date?
     var endedAt: Date?

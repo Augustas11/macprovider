@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,13 +33,13 @@ const (
 	maxSwarmBatchSeatExecutions = 64
 	// Seats run in parallel, so each must reserve far less quota than a single chat request.
 	defaultSwarmSeatMaxTokens = 8192
+	// Keep in step with SwarmCouncilEvaluator.verdictRequest in Malibu.app.
+	councilVerdictRequest = "End your answer with one line that counts your findings, in exactly this form, using PASS or FAIL: VERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM, 0 LOW)"
 )
 
 var (
-	// Anchored to line start (allowing optional markdown bold prefix) so trailing
-	// prose mentioning "VERDICT: PASS" mid-sentence cannot override an earlier FAIL.
-	councilVerdictLineRe = regexp.MustCompile(`^(?i)(?:\*\*)?VERDICT\s*:\s*(PASS|FAIL)\b`)
-	councilSeverityRe    = regexp.MustCompile(`(?i)\b(\d+)\s+(CRITICAL|HIGH|MEDIUM|LOW|INFO)\b`)
+	councilVerdictLineRe = regexp.MustCompile(`(?i)^VERDICT\s*:\s*(PASS|FAIL)\s*\((\d+) CRITICAL, (\d+) HIGH, (\d+) MEDIUM(?:, (\d+) LOW)?(?:, (\d+) INFO)?\)$`)
+	councilFailVerdictRe = regexp.MustCompile(`(?i)\bverdict\W*FAIL\b`)
 )
 
 type swarmAgentSpec struct {
@@ -778,115 +779,43 @@ func extractBalancedJSONObjects(text string) []jsonObjectSpan {
 	return objs
 }
 
+// parseCouncilLaneOutput reads the verdict from the lane's last line only. A missing
+// or incomplete verdict, or a PASS that follows a FAIL, stays ERROR.
 func parseCouncilLaneOutput(exec swarmSeatExecution) swarmCouncilLaneVerdict {
 	out := swarmCouncilLaneVerdict{
 		SeatID:  exec.SeatID,
 		Role:    exec.Role,
 		Status:  exec.Status,
-		Valid:   false,
 		Verdict: "ERROR",
 	}
-	if exec.Status != "succeeded" {
+	lines := strings.FieldsFunc(strings.TrimSpace(exec.Content), func(r rune) bool {
+		return strings.ContainsRune("\n\r\v\f\u0085\u2028\u2029", r)
+	})
+	if exec.Status != "succeeded" || len(lines) == 0 {
 		return out
 	}
-
-	// 1. Find the last JSON verdict object and its end offset.
-	var (
-		jsonVerdict swarmCouncilLaneVerdict
-		jsonFound   bool
-		jsonEndPos  int
-	)
-	objs := extractBalancedJSONObjects(exec.Content)
-	for i := len(objs) - 1; i >= 0; i-- {
-		var obj struct {
-			Verdict  string `json:"verdict"`
-			Critical int    `json:"critical"`
-			High     int    `json:"high"`
-			Medium   int    `json:"medium"`
-			Low      int    `json:"low"`
-			Info     int    `json:"info"`
-		}
-		if json.Unmarshal([]byte(objs[i].raw), &obj) == nil && strings.TrimSpace(obj.Verdict) != "" {
-			v := strings.ToUpper(strings.TrimSpace(obj.Verdict))
-			jsonFound = true
-			jsonEndPos = objs[i].endPos
-			jsonVerdict = out
-			if (v == "PASS" || v == "FAIL") && obj.Critical >= 0 && obj.High >= 0 && obj.Medium >= 0 && obj.Low >= 0 && obj.Info >= 0 {
-				jsonVerdict.Valid = true
-				jsonVerdict.Verdict = v
-				jsonVerdict.Critical = obj.Critical
-				jsonVerdict.High = obj.High
-				jsonVerdict.Medium = obj.Medium
-				jsonVerdict.Low = obj.Low
-				jsonVerdict.Info = obj.Info
-			}
-			break
-		}
+	m := councilVerdictLineRe.FindStringSubmatch(strings.Trim(lines[len(lines)-1], "*_`#> ."))
+	if m == nil {
+		return out
 	}
-
-	// 2. Find the last anchored VERDICT: PASS|FAIL line and its end offset.
-	var (
-		lineVerdict swarmCouncilLaneVerdict
-		lineFound   bool
-		lineEndPos  int
-	)
-	offset := 0
-	for _, rawLine := range strings.Split(exec.Content, "\n") {
-		endPos := offset + len(rawLine)
-		offset = endPos + 1
-		line := strings.TrimSpace(rawLine)
-		if line == "" {
+	verdict := strings.ToUpper(m[1])
+	if verdict == "PASS" && councilFailVerdictRe.MatchString(exec.Content) {
+		return out
+	}
+	var counts [5]int
+	for i, raw := range m[2:] {
+		if raw == "" {
 			continue
 		}
-		if m := councilVerdictLineRe.FindStringSubmatch(line); len(m) == 2 {
-			lineFound = true
-			lineEndPos = endPos
-			cand := out
-			seenSev := make(map[string]bool, 5)
-			counts := map[string]int{"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
-			bad := false
-			for _, sm := range councilSeverityRe.FindAllStringSubmatch(line, -1) {
-				n, err := strconv.Atoi(sm[1])
-				if err != nil || n < 0 {
-					bad = true
-					break
-				}
-				sev := strings.ToUpper(sm[2])
-				if seenSev[sev] {
-					bad = true
-					break
-				}
-				seenSev[sev] = true
-				counts[sev] = n
-			}
-			if !bad {
-				cand.Valid = true
-				cand.Verdict = strings.ToUpper(m[1])
-				cand.Critical = counts["CRITICAL"]
-				cand.High = counts["HIGH"]
-				cand.Medium = counts["MEDIUM"]
-				cand.Low = counts["LOW"]
-				cand.Info = counts["INFO"]
-			}
-			lineVerdict = cand
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			return out
 		}
+		counts[i] = n
 	}
-
-	// Pick whichever verdict signal appears later in the output so an earlier
-	// quoted JSON example in prose cannot override a concluding VERDICT: FAIL line.
-	switch {
-	case jsonFound && lineFound:
-		if lineEndPos >= jsonEndPos {
-			return lineVerdict
-		}
-		return jsonVerdict
-	case lineFound:
-		return lineVerdict
-	case jsonFound:
-		return jsonVerdict
-	default:
-		return out
-	}
+	out.Valid, out.Verdict = true, verdict
+	out.Critical, out.High, out.Medium, out.Low, out.Info = counts[0], counts[1], counts[2], counts[3], counts[4]
+	return out
 }
 
 func aggregateSwarmCouncil(execs []swarmSeatExecution, thresholds swarmCouncilThresholds) *swarmCouncilSummary {
@@ -1347,7 +1276,11 @@ func (s *Server) runSwarmSpec(
 		}
 
 	case "CouncilAsAJudge":
-		laneExecs, hitBudget := runParallel(spec.Agents, spec.Task, 0, 1)
+		judges := slices.Clone(spec.Agents)
+		for i := range judges {
+			judges[i].SystemPrompt = strings.TrimSpace(judges[i].SystemPrompt + "\n\n" + councilVerdictRequest)
+		}
+		laneExecs, hitBudget := runParallel(judges, spec.Task, 0, 1)
 		resp.Seats = append(resp.Seats, laneExecs...)
 		if hitBudget {
 			resp.BudgetReached = true
