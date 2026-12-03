@@ -486,7 +486,7 @@ jobs:
     name: phase3-binary (swift test shard ${{ matrix.shard }}/2)
     # Runner label is per job; the macOS/Xcode bump is a one-line edit here.
     runs-on: macos-26
-    timeout-minutes: 35
+    timeout-minutes: 60
     needs: changes
     # Drop macOS jobs on main pushes (branch protection enforces pull_request
     # CI before merge), version-only staging PRs, and catalog-only PRs (#2594).
@@ -529,7 +529,7 @@ jobs:
       - name: Build Swift tests
         id: build
         working-directory: phase3-binary
-        timeout-minutes: 25
+        timeout-minutes: 35
         run: swift build --build-tests
 
       - name: Save SwiftPM cache
@@ -761,7 +761,7 @@ jobs:
   swift-package-lock:
     name: phase3-binary (locked SwiftPM resolve)
     runs-on: macos-26
-    timeout-minutes: 35
+    timeout-minutes: 55
     needs: changes
     # Same path gate as swift-tests: Package.resolved lives under
     # phase3-binary/, and a Go-only PR cannot drift the Swift lock.
@@ -812,7 +812,7 @@ jobs:
       - name: Compile SwiftPM Release qualification command isolation
         id: release-build
         working-directory: phase3-binary
-        timeout-minutes: 25
+        timeout-minutes: 45
         run: |
           set -euo pipefail
           build_dir="$RUNNER_TEMP/native-mtp-release-compile"
