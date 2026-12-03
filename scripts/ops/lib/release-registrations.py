@@ -249,7 +249,8 @@ def stage(directory, version, owner, group, json_b64, sig_b64, public_dir):
                 fail("%s exists with different bytes; refusing to replace a signed release identity" % path)
     # Buyers check the build against this public copy, so it comes first: the
     # coordinator routes to the build once the private copy lands.
-    os.makedirs(public_dir, mode=0o755, exist_ok=True)
+    os.makedirs(public_dir, exist_ok=True)
+    os.chmod(public_dir, 0o755)  # whatever the umask, the web server must read it
     write_atomic(public_dir, name, payload, os.geteuid(), os.getegid(), 0o644)
     write_atomic(public_dir, name + ".sig", signature, os.geteuid(), os.getegid(), 0o644)
     # Payload first, signature last (as the Pearl updater): the coordinator

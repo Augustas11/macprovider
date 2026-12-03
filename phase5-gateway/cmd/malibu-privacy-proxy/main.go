@@ -301,6 +301,9 @@ func (p *privacyProxy) approvedBuild(ctx context.Context, version string) (relay
 	if ok {
 		return build, nil
 	}
+	// The reservation this build serves lasts at most 30 s.
+	ctx, cancel := context.WithTimeout(ctx, 2*trustFetchTimeout)
+	defer cancel()
 	var err error
 	for _, format := range p.cfg.ReleaseURLs {
 		if build, err = p.fetchBuild(ctx, fmt.Sprintf(format, version)); err != nil {
