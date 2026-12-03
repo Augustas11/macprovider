@@ -1,5 +1,10 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
+## Hosted Swarms API (Related: #2601) — merged, waiting for the next Pearl runtime
+
+- [PR 2604](https://github.com/Augustas11/macprovider/pull/2604), merged 2026-12-03 as `51e9cdf1c`: the gateway runs a whole swarm from one request (`POST /v1/swarm/completions`, `POST /v1/swarm/batch/completions`, `GET /v1/swarms/available`).
+- **Live step:** the first Pearl runtime after `v1.8.311`, through `scripts/ops/pearl-runtime.sh status`, then `next --run`. Live check: `GET /v1/swarms/available` lists the swarm types, and one `POST /v1/swarm/completions` with a buyer key returns an answer and its usage.
+
 ## Pearl runtime `v1.8.311` — LIVE (2026-12-03)
 
 - **Deployed:** `0d04a0b59`, release run `47096785966`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.311`, no buyer hold.
