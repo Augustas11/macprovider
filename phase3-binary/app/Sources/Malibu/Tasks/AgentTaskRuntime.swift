@@ -10,7 +10,9 @@ final class AgentTaskRuntime {
     let tasks = TaskStore()
     private var taskSession: AgentSession?
     private var taskSwarmRunning = false
-    lazy var scheduler = TaskScheduler(store: tasks, execute: { [weak self] task in
+    lazy var scheduler = TaskScheduler(store: tasks, blocked: { [weak self] task in
+        task.swarmID != nil && self?.swarmRunner.isRunning == true ? "Another swarm is running." : nil
+    }, execute: { [weak self] task in
         guard let self else { throw ChatFailure.unavailable }
         if let swarmID = task.swarmID {
             guard let swarm = self.swarms.swarms.first(where: { $0.id == swarmID }) else {

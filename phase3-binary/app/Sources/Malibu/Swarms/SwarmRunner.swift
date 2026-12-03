@@ -28,6 +28,7 @@ final class SwarmRunner: ObservableObject {
     @Published private(set) var isRunning = false
     @Published private(set) var activeSwarmID: String?
     private var councilSeatIDs: Set<String> = []
+    private var stoppedSwarmID: String?
     @Published private(set) var activeSwarmName: String?
     @Published private(set) var activeTopology: SwarmTopology?
     @Published private(set) var activeDefinitionID: UUID?
@@ -89,7 +90,10 @@ final class SwarmRunner: ObservableObject {
         let report = seatReport()
         let primary = seatStates.filter(\.underTest)
         let failure: Error
-        if primary.allSatisfy({ $0.status == .succeeded }) {
+        if stoppedSwarmID == runID {
+            // A stopped Team can already have a succeeded lead.
+            failure = CancellationError()
+        } else if primary.allSatisfy({ $0.status == .succeeded }) {
             return report
         } else if primary.contains(where: { $0.status == .preempted }) {
             failure = ChatFailure.preempted
@@ -106,8 +110,7 @@ final class SwarmRunner: ObservableObject {
         let available = TaskStore.transcriptByteLimit - ChatStore.maxPromptBytes - 4096
         let perSeat = available / max(1, seatStates.count)
         var sections = seatStates.map { seat in
-            let output = Self.extractAssistantOutput(from: seat.transcript)
-            let body = output.isEmpty ? (seat.error ?? "No output.") : output
+            let body = seat.answer.isEmpty ? (seat.error ?? "No output.") : seat.answer
             return "[\(seat.seatID)] \(seat.status.label)\n" + Self.boundedUTF8(body, maxBytes: perSeat)
         }
         if let council = councilSummary {
@@ -203,6 +206,7 @@ final class SwarmRunner: ObservableObject {
             seatStates[idx].endedAt = Date()
         }
         if isRunning, let stoppedSwarmID {
+            self.stoppedSwarmID = stoppedSwarmID
             recordEvent(type: "swarm_end", swarmID: stoppedSwarmID, seatID: nil, message: "Swarm stopped by user.")
         }
         isRunning = false

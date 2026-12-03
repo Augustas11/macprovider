@@ -16,6 +16,9 @@ final class TaskScheduler: ObservableObject {
     private let timezone: () -> TimeZone
     private let execute: Execute
     private let cancelExecution: @MainActor () -> Void
+    /// Why a task cannot start yet; nil when it can. A due task then waits
+    /// instead of using up its occurrence.
+    private let blocked: @MainActor (ScheduledTask) -> String?
     /// nil in production: a run is bounded by its rounds, calls and the stall
     /// guard, not by a wall clock. Tests inject one to exercise cancellation.
     private let wallTime: TimeInterval?
@@ -31,9 +34,11 @@ final class TaskScheduler: ObservableObject {
     init(store: TaskStore, clock: @escaping () -> Date = Date.init,
          timezone: @escaping () -> TimeZone = { .current },
          wallTime: TimeInterval? = nil,
+         blocked: @escaping @MainActor (ScheduledTask) -> String? = { _ in nil },
          execute: @escaping Execute, partialTranscript: @escaping @MainActor () -> String = { "" }, cancel: @escaping @MainActor () -> Void = {}) {
         self.store = store; self.clock = clock; self.timezone = timezone
         self.wallTime = wallTime.map { max(0.01, $0) }
+        self.blocked = blocked
         self.execute = execute; self.cancelExecution = cancel; self.partialTranscript = partialTranscript
     }
 
@@ -54,7 +59,7 @@ final class TaskScheduler: ObservableObject {
         let zone = timezone()
         do { try store.refreshTimezone(now: now, timezone: zone) }
         catch { store.reportStorageError(); return }
-        guard let task = store.tasks.filter({ $0.enabled && $0.nextFire.map { $0 <= now } == true })
+        guard let task = store.tasks.filter({ $0.enabled && $0.nextFire.map { $0 <= now } == true && blocked($0) == nil })
             .sorted(by: { ($0.nextFire ?? .distantFuture) < ($1.nextFire ?? .distantFuture) }).first else { return }
         do { try store.consume(task, now: now, timezone: zone) }
         catch { store.reportStorageError(); return }
@@ -64,6 +69,10 @@ final class TaskScheduler: ObservableObject {
     func runNow(_ task: ScheduledTask) {
         guard runningTaskID == nil else {
             saveRun(task, start: clock(), status: .skipped, reason: "Another task is running.", transcript: "")
+            return
+        }
+        if let reason = blocked(task) {
+            saveRun(task, start: clock(), status: .skipped, reason: reason, transcript: "")
             return
         }
         begin(task)

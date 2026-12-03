@@ -1230,7 +1230,10 @@ errors. These surfaces MUST NOT introduce privacy claims.
   wall time and total requested output tokens. Unattended runs may call only
   their task's explicit pre-approved MCP tools; any other MCP call visibly
   fails the run without execution or an interactive approval prompt. For a swarm
-  task this applies to every seat, and a Legion swarm MUST NOT run as a task. Quitting
+  task this applies to every seat, the caps apply to each seat session, and a
+  Legion swarm MUST NOT run as a task. A due swarm task waits while another swarm
+  runs. A Council verdict is part of the transcript and does not change the run's
+  status. Quitting
   MUST cancel active inference and tool processing and terminate owned MCP
   process groups cleanly. Each run records start, end, status (**succeeded**,
   **failed** with a reason, **preempted**, or **skipped**) and transcript.

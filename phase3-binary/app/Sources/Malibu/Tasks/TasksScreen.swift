@@ -117,7 +117,7 @@ private struct TaskEditor: View {
                 TextField("Name", text: $task.name)
                 Picker("Run", selection: target) {
                     if let swarmID = task.swarmID, !swarms.contains(where: { $0.id == swarmID }) {
-                        Text("Missing swarm").tag(swarmID)
+                        Text("Unavailable swarm").tag(swarmID)
                     }
                     Section("Agents") { ForEach(agents) { agent in Text(agent.name).tag(agent.id) } }
                     if !swarms.isEmpty {
@@ -170,7 +170,7 @@ private struct TaskEditor: View {
                      ? "Malibu network runs are billed to your saved buyer key."
                      : "This Mac runs are local work and never earnings.")
                     .font(.caption)
-                Text("Each \(task.swarmID == nil ? "run" : "seat") is limited to 50 rounds and 200 tool calls, and each round to the agent's max tokens (up to 2,048).").font(.caption).foregroundStyle(.secondary)
+                Text("Each \(task.swarmID == nil ? "run" : "seat session") is limited to 50 rounds and 200 tool calls, and each round to the agent's max tokens (up to 2,048).").font(.caption).foregroundStyle(.secondary)
             }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             HStack {
