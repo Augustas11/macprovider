@@ -5,6 +5,11 @@
 - [PR 2615](https://github.com/Augustas11/macprovider/pull/2615), merged 2026-12-03 as `23388f068`: a posture earns `code_bound_attested` only when the coordinator holds the attestation of the asserting key, and the directory log reads a bounded number of rows.
 - **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run`. Then watch `privacy_code_bound_rejected` for reason `attestation_missing`.
 
+## `privacy-code-bound-v2` statement (SPEC-049 0.10.0, Related: #2552) — pending next Pearl runtime cut
+
+- [PR 2623](https://github.com/Augustas11/macprovider/pull/2623), merged 2026-12-03 as `8a38cbe8c`: the coordinator accepts, verifies and reports the v2 statement. v1 still decides the label.
+- **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run`. It goes live before the CLI and Malibu.app release that sends v2.
+
 ## Conversation-cache disclosure: 12 hours (SPEC-006 v0.9.87, Related: #2552) — pending next Pearl runtime cut
 
 - The gateway's public privacy and docs pages state the real cache times. Live step: the next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `next --run`; also publish the refreshed console page. Probe: `https://api.malibu.tech/privacy` says 12 hours.
