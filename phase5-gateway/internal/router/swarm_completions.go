@@ -593,6 +593,7 @@ func (s *Server) executeSwarmSeat(
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Usage *struct {
 			PromptTokens        int64 `json:"prompt_tokens"`
@@ -652,6 +653,11 @@ func (s *Server) executeSwarmSeat(
 		res.UsageComplete = false
 	}
 	res.Status = "succeeded"
+	if chatResp.Choices[0].FinishReason == "length" {
+		// Billed and returned, but incomplete: never feed it to another seat or a council.
+		res.Status = "truncated"
+		res.Error = "seat output was cut off at its token limit; raise max_tokens, or max_total_tokens if the swarm has one"
+	}
 	return res
 }
 
@@ -679,7 +685,7 @@ func buildSwarmRollup(execs []swarmSeatExecution) swarmRollupSummary {
 		receipts      = make([]string, 0, len(execs))
 	)
 	for _, e := range execs {
-		if e.Status != "succeeded" || !e.UsageComplete {
+		if !e.UsageComplete {
 			allComplete = false
 		}
 		p := maxInt64(e.PromptTokens, 0)
@@ -1024,7 +1030,7 @@ func (s *Server) runSwarmSpec(
 		if sharedBudgetConsumed != nil && exec.TotalTokens > 0 {
 			sharedBudgetConsumed.Add(exec.TotalTokens)
 		}
-		if sharedBudgetIncomplete != nil && (exec.Status != "succeeded" || !exec.UsageComplete) {
+		if sharedBudgetIncomplete != nil && !exec.UsageComplete {
 			sharedBudgetIncomplete.Store(true)
 		}
 	}
@@ -1368,14 +1374,14 @@ func (s *Server) runSwarmSpec(
 		}
 	}
 
-	// Distinguish total failure (0 seats succeeded) from partial completion.
-	succeededCount := 0
+	// Distinguish total failure (no seat produced output) from partial completion.
+	producedCount := 0
 	for _, e := range resp.Seats {
-		if e.Status == "succeeded" {
-			succeededCount++
+		if e.Status != "failed" {
+			producedCount++
 		}
 	}
-	if succeededCount == 0 && len(resp.Seats) > 0 {
+	if producedCount == 0 && len(resp.Seats) > 0 {
 		resp.Status = "failed"
 	}
 

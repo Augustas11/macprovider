@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -651,5 +652,41 @@ func TestSwarmParallelSeatsStayWithinAccountLimits(t *testing.T) {
 	}
 	if len(seatMaxTokens) != 1 || seatMaxTokens[defaultSwarmSeatMaxTokens] == 0 {
 		t.Fatalf("seats without max_tokens sent %v, want only %d", seatMaxTokens, defaultSwarmSeatMaxTokens)
+	}
+}
+
+func TestSwarmTruncatedSeatIsNotReportedAsSuccess(t *testing.T) {
+	var calls atomic.Int64
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		body := `{"id":"chatcmpl_t","usage":{"prompt_tokens":80,"completion_tokens":20,"total_tokens":100},"choices":[{"finish_reason":"length","message":{"content":"VERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM)"}}]}`
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": {"application/json"}}, body), nil
+	})}
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+	}, WithHTTPClient(client))
+	key := createAccountAndKey(t, store, cfg, "acct_swarm_truncated")
+	agents := `"agents":[{"agent_name":"a","model_name":"llama"},{"agent_name":"b","model_name":"llama"}]`
+
+	run := func(swarmType string) swarmCompletionResponse {
+		t.Helper()
+		resp := postSwarmJSON(t, h, "/v1/swarm/completions", key,
+			`{"swarm_type":"`+swarmType+`","task":"review",`+agents+`}`, http.StatusOK)
+		var out swarmCompletionResponse
+		if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Status != "partial" || out.Seats[0].Status != "truncated" || out.Seats[0].Error == "" || out.Usage.TotalTokens == 0 {
+			t.Fatalf("%s: truncated seat must be partial, explained and billed: %+v", swarmType, out)
+		}
+		return out
+	}
+
+	if out := run("CouncilAsAJudge"); out.Council == nil || out.Council.Passed {
+		t.Fatalf("council passed on cut-off output: %+v", out.Council)
+	}
+	before := calls.Load()
+	if run("SequentialWorkflow"); calls.Load() != before+1 {
+		t.Fatalf("cut-off output was fed to the next seat (%d calls)", calls.Load()-before)
 	}
 }
