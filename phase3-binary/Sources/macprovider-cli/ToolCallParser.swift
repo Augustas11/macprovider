@@ -544,8 +544,11 @@ enum ToolCallParser {
     /// is read, so marker text inside a string value is data (as Ollama's
     /// parser does). A frame whose JSON is malformed, whose `name` differs
     /// from a non-empty header, whose `args` is not an object, or that names
-    /// an undeclared function is dropped, and the rest still parse. Other
-    /// frames after the first call (prose, a thought) are dropped, as for the
+    /// an undeclared function is dropped, and the rest still parse. An object
+    /// is read only up to the next `<|end_message|><|message_model|>`, so an
+    /// unclosed call cannot take in the frames after it; that text spelled
+    /// with ordinary tokens carries `ControlTextShield`'s mark and is data.
+    /// Other frames after the first call (prose, a thought) are dropped, as for the
     /// other grammars (SPEC-018 §2.4). Nil when the text holds no call frame.
     static func parseInklingCalls(
         _ rawOutput: String,
@@ -556,21 +559,28 @@ enum ToolCallParser {
         var calls: [ToolCall] = []
         var rest = rawOutput[first.lowerBound...]
         var total = 0
+        var frameEnd = rawOutput.startIndex
         while let frame = nextInklingCallFrame(in: rest) {
             let header = rest[rest.index(frame.lowerBound, offsetBy: Inkling.messageModel.count)..<frame.opener.lowerBound]
             // The object is scanned in place (no copy of the rest per frame),
             // and the next frame is searched for after it and after the
             // blank space before it.
             var objectStart = frame.opener.upperBound
-            while objectStart < rawOutput.endIndex, rawOutput[objectStart].isWhitespace {
+            if frameEnd < objectStart {
+                frameEnd = rawOutput.range(of: Inkling.endMessage + Inkling.messageModel, range: objectStart..<rawOutput.endIndex)?
+                    .lowerBound ?? rawOutput.endIndex
+            }
+            while objectStart < frameEnd, rawOutput[objectStart].isWhitespace {
                 objectStart = rawOutput.index(after: objectStart)
             }
-            guard objectStart < rawOutput.endIndex, rawOutput[objectStart] == "{",
-                  let object = scanJSONValue(in: rawOutput, from: objectStart, allowIncomplete: false) else {
+            guard let (object, written) = inklingCallObject(
+                in: rawOutput, from: objectStart, before: frameEnd, header: String(header)
+            ) else {
                 glmWarning("dropped unclosed Inkling 2 tool call for \(modelID)", modelID: modelID)
-                break
+                rest = rawOutput[frameEnd...]
+                continue
             }
-            rest = rawOutput[rawOutput.utf8.index(objectStart, offsetBy: object.utf8.count)...]
+            rest = rawOutput[rawOutput.utf8.index(objectStart, offsetBy: written)...]
             do {
                 let call = try inklingCall(object, header: String(header))
                 if let allowedFunctionNames, !allowedFunctionNames.contains(call.functionName) {
@@ -610,6 +620,29 @@ enum ToolCallParser {
             from = start.upperBound
         }
         return nil
+    }
+
+    /// The complete call object at `start`, ending before `end`, and the UTF-8
+    /// bytes it takes in `text`; nil when there is none. Inkling 2 output
+    /// captured on another runtime (ddalcu/mlx-serve issue 1329) omits the
+    /// `,"` before `args` (`{"name":"read_file"args":{…}}`). Only that text is
+    /// restored, when the name equals the frame header and both objects
+    /// close: no value is added or completed.
+    private static func inklingCallObject(
+        in text: String, from start: String.Index, before end: String.Index, header: String
+    ) -> (json: String, written: Int)? {
+        guard start < end, text[start] == "{" else { return nil }
+        let name = "{\"name\":\"" + header + "\""
+        let opener = name + "args\":"
+        guard isValidToolFunctionName(header), text[start..<end].hasPrefix(opener) else {
+            return scanJSONValue(in: text, from: start, before: end, allowIncomplete: false).map { ($0, $0.utf8.count) }
+        }
+        let argsStart = text.utf8.index(start, offsetBy: opener.utf8.count)
+        guard argsStart < end, text[argsStart] == "{",
+              let args = scanJSONValue(in: text, from: argsStart, before: end, allowIncomplete: false) else { return nil }
+        let close = text.utf8.index(argsStart, offsetBy: args.utf8.count)
+        guard close < end, text[close] == "}" else { return nil }
+        return (name + ",\"args\":" + args + "}", opener.utf8.count + args.utf8.count + 1)
     }
 
     /// One `{"name","args"}` call object; `header` is the frame's name.
@@ -1518,8 +1551,11 @@ enum ToolCallParser {
         return nil
     }
 
-    private static func scanJSONValue(in text: String, from start: String.Index, allowIncomplete: Bool) -> String? {
-        guard start < text.endIndex else {
+    private static func scanJSONValue(
+        in text: String, from start: String.Index, before limit: String.Index? = nil, allowIncomplete: Bool
+    ) -> String? {
+        let end = limit ?? text.endIndex
+        guard start < end else {
             return nil
         }
         var index = start
@@ -1527,7 +1563,7 @@ enum ToolCallParser {
         var inString = false
         var escaped = false
         var started = false
-        while index < text.endIndex {
+        while index < end {
             let ch = text[index]
             if inString {
                 if escaped {
