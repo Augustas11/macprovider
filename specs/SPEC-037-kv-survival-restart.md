@@ -116,8 +116,9 @@ below only for the allowlisted complete prompt-snapshot representation:
   for the complete codec/crypto footprint before copying. Available system
   memory additionally reserves full CB capacity, native verify windows and the
   10% free floor. Failure to reserve skips the cache operation, not serving.
-- **FR-KVP10 / FR-KVP11:** retention cleanup defaults to 4,320 minutes and
-  eligibility follows the hot tier's 259,200-second default, measured from the
+- **FR-KVP10 / FR-KVP11:** retention cleanup defaults to 4,320 minutes (720
+  since v0.2.9) and eligibility follows the hot tier's 259,200-second default
+  (43,200 since v0.2.9), measured from the
   original commit instant. Promotion does not renew either deadline. The
   16 GiB disk byte budget, 64-entry quota, 8 GiB disk free-space floor,
   access-based eviction and encrypted store remain unchanged. Purge generation,
@@ -765,7 +766,7 @@ block, fail, or corrupt the request being served.
 
 - **Eligibility is the hot tier's own bound, persisted.** Each generation
   records the eligibility deadline its hot entry carried (commit time +
-  the shipped `ConversationCache` TTL as configured, default 900 s). A
+  the shipped `ConversationCache` TTL as configured, default 43,200 s). A
   cold entry is eligible only until that deadline; the disk tier grants
   **no eligibility extension**. (Extending it is a SPEC-024 eligibility
   change, out of scope — §1.) Restart survival therefore covers process
@@ -773,10 +774,8 @@ block, fail, or corrupt the request being served.
   commit — deploys, crashes, supervisor relaunches, fast reboots. Reboot
   recovery additionally depends on Keychain availability after first
   unlock (FR-KVP6), so "host reboot" is a bounded capability, not
-  unconditional — with the default 900 s eligibility window, practical
-  reboot yield is expected to be near zero (resume + login + first unlock
-  must all fit inside the window); deploys, crashes, and supervisor
-  relaunches are the realistic beneficiaries.
+  unconditional: resume, login and first unlock must all fit inside the
+  eligibility window (default 12 hours).
 - **Clock integrity.** Namespace metadata maintains a persisted,
   monotonically non-decreasing **wall-clock high-water mark**, durably
   advanced (fsync) to the evaluation timestamp **before any eligibility

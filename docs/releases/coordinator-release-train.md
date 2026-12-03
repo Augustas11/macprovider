@@ -1,5 +1,9 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
+## Conversation-cache disclosure: 12 hours (SPEC-006 v0.9.87, Related: #2552) — pending next Pearl runtime cut
+
+- The gateway's public privacy and docs pages state the real cache times. Live step: the next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `next --run`; also publish the refreshed console page. Probe: `https://api.malibu.tech/privacy` says 12 hours.
+
 ## Streaming finish bytes after an error frame (Related: #2583) — pending next Pearl runtime cut
 
 - Gateway `streamOrdering` clears `split` when an error frame replaces a held finish, so the next finish whose `finish_reason` does not change is forwarded as the provider's raw bytes. `tools` stays set: a later `stop` is still rewritten to `tool_calls`, and a later `length` with a tool delta still fails as an incomplete tool call.

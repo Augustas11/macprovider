@@ -664,7 +664,7 @@ provenance — the provider does not see `sticky_result`; whether that reuse is 
 separate coordinator-side decision (§3 layering / FR-CI11).
 
 **FR-CI4 (lifecycle bounds).** The cache MUST bound reuse-**eligibility** (shipped: a TTL,
-default 259,200 s, and LRU eviction on per-provider caps of 64 conversations and 2,000,000
+default 43,200 s, and LRU eviction on per-provider caps of 64 conversations and 2,000,000
 tokens, plus actual tensor-byte and available-memory limits). Hit access refreshes recency;
 on equal recency the shorter prefix is evicted first. Hot tensor residency MUST stay below
 min(8 GiB, 1/8 of physical memory) and below available memory after reserving every serving row
