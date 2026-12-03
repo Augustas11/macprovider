@@ -4,7 +4,6 @@ import UniformTypeIdentifiers
 
 private enum ModelFeatureUI {
     static let switchModel = String(localized: "Switch", comment: "Model feature action")
-    static let settingsModels = String(localized: "Models", comment: "Model settings section")
     static let backgroundRecommendations = String(localized: "Background recommendations", comment: "Model settings toggle")
     static let backgroundExplanation = String(localized: "Malibu checks only when the provider advertises the isolated recommendation adapter and local conditions are safe. Manual model switching remains available.", comment: "Model settings explanation")
     static let activate = String(localized: "Run offer preflight", comment: "BYOM guided activation action")
@@ -182,13 +181,14 @@ struct ModelSettingsView: View {
     @State private var adapterMessage: String?
 
     var body: some View {
-        Form {
-            Section(ModelFeatureUI.localRuntimes) {
-                TextField(String(localized: "llama.cpp model folder", comment: "BYOM adapter setting"), text: $adapterDraft.llamacppModelRoot, prompt: Text("/Users/me/models"))
-                TextField(String(localized: "llama.cpp model file (optional)", comment: "BYOM adapter setting"), text: $adapterDraft.llamacppModelPath, prompt: Text("/Users/me/models/model.gguf"))
-                TextField(String(localized: "llama.cpp server", comment: "BYOM adapter setting"), text: $adapterDraft.llamacppOrigin, prompt: Text("http://127.0.0.1:8080"))
-                TextField(String(localized: "LM Studio server", comment: "BYOM adapter setting"), text: $adapterDraft.lmstudioOrigin, prompt: Text("http://127.0.0.1:1234"))
-                TextField(String(localized: "OpenAI-compatible server", comment: "BYOM adapter setting"), text: $adapterDraft.openaiCompatibleOrigin, prompt: Text("http://127.0.0.1:8000"))
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(ModelFeatureUI.localRuntimes).font(.callout.weight(.semibold))
+                runtimeField(String(localized: "llama.cpp model folder", comment: "BYOM adapter setting"), text: $adapterDraft.llamacppModelRoot, prompt: Text(verbatim: "/Users/me/models"))
+                runtimeField(String(localized: "llama.cpp model file (optional)", comment: "BYOM adapter setting"), text: $adapterDraft.llamacppModelPath, prompt: Text(verbatim: "/Users/me/models/model.gguf"))
+                runtimeField(String(localized: "llama.cpp server", comment: "BYOM adapter setting"), text: $adapterDraft.llamacppOrigin, prompt: Text(verbatim: "http://127.0.0.1:8080"))
+                runtimeField(String(localized: "LM Studio server", comment: "BYOM adapter setting"), text: $adapterDraft.lmstudioOrigin, prompt: Text(verbatim: "http://127.0.0.1:1234"))
+                runtimeField(String(localized: "OpenAI-compatible server", comment: "BYOM adapter setting"), text: $adapterDraft.openaiCompatibleOrigin, prompt: Text(verbatim: "http://127.0.0.1:8000"))
                 Text(String(localized: "Malibu passes these to the provider CLI when it discovers, offers, withdraws, or proposes local models. Servers must be loopback (127.0.0.1 or ::1) with a port; folders and files must be absolute paths. Leave a field empty to keep the CLI default.", comment: "BYOM adapter settings explanation"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -210,7 +210,7 @@ struct ModelSettingsView: View {
                     }
                 }
             }
-            Section(ModelFeatureUI.settingsModels) {
+            VStack(alignment: .leading, spacing: 8) {
                 Toggle(
                     ModelFeatureUI.backgroundRecommendations,
                     isOn: Binding(
@@ -226,11 +226,18 @@ struct ModelSettingsView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .formStyle(.grouped)
-        .frame(width: 480)
-        .padding()
         .accessibilityElement(children: .contain)
         .onAppear { adapterDraft = store.byomAdapterSettings }
+    }
+
+    private func runtimeField(_ title: String, text: Binding<String>, prompt: Text) -> some View {
+        HStack {
+            Text(title)
+                .frame(width: 210, alignment: .leading)
+            TextField(title, text: text, prompt: prompt)
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+        }
     }
 }
 

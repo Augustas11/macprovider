@@ -725,9 +725,9 @@ struct DiscoverScreen: View {
                 EmptyView()
             }
         }
-        .padding(10)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.09)))
+        .overlay(alignment: .bottom) { Divider() }
         .help(ModelsPresentation.name(row))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text(DiscoverPresentation.bestPickTitle + ". " + DiscoverPresentation.rowAccessibilityLabel(row, hostMemoryGB: hostMemoryGB)))
@@ -851,9 +851,9 @@ struct DiscoverScreen: View {
             }
             .font(.caption)
         }
-        .padding(10)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.09)))
+        .overlay(alignment: .bottom) { Divider() }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("malibu.discover.recommendation")
     }

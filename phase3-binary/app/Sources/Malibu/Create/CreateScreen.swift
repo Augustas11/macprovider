@@ -20,6 +20,8 @@ struct CreateScreen: View {
                 ShellPanel {
                     Text("Describe your image").font(.headline)
                     TextEditor(text: $store.prompt).frame(minHeight: 90, maxHeight: 160)
+                        .padding(4)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(MalibuDesign.hairline))
                         .accessibilityLabel("Image prompt").accessibilityIdentifier("malibu.create.prompt")
                     HStack {
                         Picker("Size", selection: $store.size) {
@@ -27,9 +29,10 @@ struct CreateScreen: View {
                             if store.status?.supportsLargeImages == true {
                                 Text("1024 × 1024").tag("1024x1024")
                             }
-                        }.frame(maxWidth: 230)
+                        }.fixedSize()
                         Stepper("Steps: \(store.steps)", value: $store.steps, in: 1...4)
-                            .frame(maxWidth: 180)
+                            .fixedSize()
+                        Spacer()
                     }
                     if store.status?.supportsLargeImages == false {
                         Text("1024 × 1024 requires at least 32 GB of memory.")

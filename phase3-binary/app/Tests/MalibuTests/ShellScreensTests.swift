@@ -8,9 +8,9 @@ final class ShellScreensTests: XCTestCase {
     func testSidebarSectionsAreInTheAuditOrder() {
         XCTAssertEqual(
             MalibuSection.allCases.map(\.title),
-            ["Chat", "Terminal", "Create", "Agents", "Swarms", "Tasks", "Models", "Usage", "Earn", "Settings", "Diagnostics"]
+            ["Chat", "Swarms", "Terminal", "Create", "Agents", "Tasks", "Models", "Usage", "Earn", "Settings", "Diagnostics"]
         )
-        XCTAssertEqual(MalibuSection.primary, [.chat, .terminal, .create, .agents, .swarms, .tasks, .models, .usage, .earn])
+        XCTAssertEqual(MalibuSection.primary, [.chat, .swarms, .terminal, .create, .agents, .tasks, .models, .usage, .earn])
         XCTAssertEqual(MalibuSection.utility, [.settings, .diagnostics])
         XCTAssertEqual(Set(MalibuSection.allCases.map(\.systemImage)).count, MalibuSection.allCases.count)
     }
@@ -671,7 +671,7 @@ final class ShellScreensTests: XCTestCase {
         var snapshot = AgentSnapshot.empty
         snapshot.localProviderID = "provider"
         let strings = SettingsPresentation.screenStrings(snapshot, appVersion: "1.8.256")
-        for needle in ["Payout wallet", "Invites", "Startup & Dock", "Open Malibu at login", "Show menu-bar icon", "Keep Malibu in the Dock", "Provider software", "Update channel", "Stable", "About", "Malibu app: 1.8.256"] {
+        for needle in ["Payout wallet", "Invites", "General & Startup", "Open Malibu at login", "Show menu-bar icon", "Keep Malibu in the Dock", "Update channel", "Stable", "Updates & About", "Malibu app: 1.8.256"] {
             XCTAssertTrue(strings.contains(needle), "missing \(needle) in \(strings)")
         }
         XCTAssertFalse(SettingsPresentation.screenStrings(.empty, appVersion: "x").contains("Invites"))

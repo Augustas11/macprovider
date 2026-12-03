@@ -37,7 +37,7 @@ struct UsageScreen: View {
                             Text(tab.rawValue).tag(tab)
                         }
                     }
-                    .frame(maxWidth: 280)
+                    .fixedSize()
                     .accessibilityIdentifier("malibu.usage.surface-picker")
                 }
                 if surface == .thisMac, agent != nil {

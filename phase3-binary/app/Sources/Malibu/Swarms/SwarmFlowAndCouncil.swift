@@ -431,7 +431,7 @@ enum SwarmStarterTemplate: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .fourLaneAudit: return "4-Lane Code Audit"
-        case .researchDraftReview: return "Research -> Draft -> Review"
+        case .researchDraftReview: return "Research → Draft → Review"
         case .architectureCouncil: return "Architecture Council"
         case .legionTestDrivenFix: return "Legion Test-Driven Fix"
         }
@@ -464,7 +464,7 @@ enum SwarmStarterTemplate: String, CaseIterable, Identifiable, Sendable {
             )
         case .researchDraftReview:
             return SwarmDefinition(
-                name: "Research -> Draft -> Review",
+                name: "Research → Draft → Review",
                 topology: .flow,
                 seats: [
                     SwarmSeatDefinition(seatID: "research", agentID: agentID, instructions: "Collect the facts needed for the goal. Do not write the draft."),

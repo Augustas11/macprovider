@@ -29,7 +29,7 @@ enum SwarmTopology: String, Codable, CaseIterable, Identifiable, Sendable {
         case .panel: return "Independent seats run in parallel against the same goal."
         case .team: return "Lead plans on a shared board, workers execute in parallel, then lead synthesizes."
         case .legion: return "Best-of-N coding seats run in isolated git worktrees and are ranked by a local check command."
-        case .flow: return "Compiled DAG stages ('a -> b, c -> d') with speaker-attributed handoffs."
+        case .flow: return "Seats run in stages. Each stage reads what the stages before it wrote."
         }
     }
 }

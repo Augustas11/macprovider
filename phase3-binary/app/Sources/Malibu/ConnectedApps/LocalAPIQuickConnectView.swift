@@ -19,7 +19,7 @@ struct LocalAPIQuickConnectView: View {
     }
 
     var body: some View {
-        ShellPanel("This Mac — Local API (no buyer key required)") {
+        Group {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Text("Base URL")

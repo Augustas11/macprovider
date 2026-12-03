@@ -118,7 +118,7 @@ final class ModelScreensHostedTests: XCTestCase {
         try data.write(to: png)
     }
 
-    private static func projection(rows: [String]) -> String {
+    static func projection(rows: [String]) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let now = formatter.string(from: Date())
@@ -127,7 +127,7 @@ final class ModelScreensHostedTests: XCTestCase {
         """
     }
 
-    private static func peer() -> MalibuModelPeerEvidence {
+    static func peer() -> MalibuModelPeerEvidence {
         let manifest = MalibuModelCapabilityManifest.checkedIn
         var capabilities = Set<String>()
         var version = "0.0.0"
@@ -153,7 +153,7 @@ final class ModelScreensHostedTests: XCTestCase {
         )
     }
 
-    private static func paths() -> ProviderPaths {
+    static func paths() -> ProviderPaths {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("malibu-model-screens-\(UUID().uuidString)", isDirectory: true)
         return ProviderPaths(
@@ -171,7 +171,7 @@ final class ModelScreensHostedTests: XCTestCase {
 }
 
 /// Answers every call with one fixed projection.
-private final class ProjectionCLI: MalibuModelCLIRunning {
+final class ProjectionCLI: MalibuModelCLIRunning {
     private let stdout: String
 
     init(stdout: String) {

@@ -392,6 +392,7 @@ final class ConnectedAppsStore: ObservableObject {
 }
 
 struct ConnectedAppsScreen: View {
+    var showsLocalAPI = true
     @StateObject private var store = ConnectedAppsStore()
     @State private var buyerKey = ""
     @AppStorage(ManagedPrivacyConsumer.budgetPreference) private var privacyBudgetUSD = "1.00"
@@ -401,7 +402,7 @@ struct ConnectedAppsScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Connected apps").font(.title2.weight(.semibold))
-                LocalAPIQuickConnectView()
+                if showsLocalAPI { ShellPanel("Local API on this Mac") { LocalAPIQuickConnectView() } }
                 Text("Private endpoint: \(ManagedPrivacyEndpoint.baseURL.absoluteString)").font(.caption)
                 Text(privacy.assuranceSummary).font(.caption).accessibilityIdentifier("connected-apps-privacy-assurance")
                 Text(ConnectedAppConfiguration.privacyScope).font(.caption).foregroundStyle(.secondary)

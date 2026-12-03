@@ -90,4 +90,52 @@ final class UIOverhaul2574Tests: XCTestCase {
         XCTAssertTrue(MalibuSection.settings.searchKeywords.contains("local api"))
         XCTAssertTrue(MalibuSection.swarms.searchKeywords.contains("legion"))
     }
+
+    func testARestartingProviderIsNotServingUntilItsModelLoads() {
+        var snapshot = AgentSnapshot.empty
+        snapshot.state = .serving
+        snapshot.coordinatorConnected = true
+        snapshot.networkState = "buyer_serving"
+        snapshot.currentModelID = "mlx-community/Qwen3-32B-4bit"
+        snapshot.currentModelLoaded = false
+        XCTAssertEqual(AgentSnapshotPresenter.statusPill(snapshot).label, "Loading model…")
+        XCTAssertEqual(ShellSidebarPresentation.footerModel(snapshot), "Loading Qwen3-32B-4bit…")
+        snapshot.providerSoftwareRepairInProgress = true
+        XCTAssertNotEqual(AgentSnapshotPresenter.statusPill(snapshot).tone, .positive)
+    }
+
+    func testFooterNamesTheConfiguredModelOnlyWhileLoading() {
+        var snapshot = AgentSnapshot.empty
+        snapshot.state = .starting
+        XCTAssertEqual(ShellSidebarPresentation.footerModel(snapshot, configuredModel: "org/Qwen3-8B"), "Loading Qwen3-8B…")
+        snapshot.state = .paused
+        XCTAssertFalse(ShellSidebarPresentation.footerModel(snapshot, configuredModel: "org/Qwen3-8B").contains("Qwen3-8B"))
+    }
+
+    func testCommandPaletteFindsScreensModelsSwarmsAndSettings() {
+        let navigation = MalibuNavigation(persistedValue: nil, persistSelection: { _ in })
+        let swarm = SwarmDefinition(name: "Night audit")
+        let items = CommandPalette.items(
+            navigation: navigation, models: [], canSwitchModel: false, chatModels: ["org/big-model"],
+            swarms: [swarm], newChat: {}, chatWith: { _ in }, switchTo: { _ in }
+        )
+        XCTAssertEqual(Set(items.map(\.id)).count, items.count)
+        XCTAssertEqual(CommandPalette.matches(items, query: "usa").first?.id, "screen.usage")
+        XCTAssertTrue(CommandPalette.matches(items, query: "nothing like this").isEmpty)
+
+        CommandPalette.matches(items, query: "night").first?.run()
+        XCTAssertEqual(navigation.selection, .swarms)
+        XCTAssertEqual(navigation.swarmID, swarm.id)
+        CommandPalette.matches(items, query: "wallet").first { $0.kind == "Settings" }?.run()
+        XCTAssertEqual(navigation.selection, .settings)
+        XCTAssertEqual(navigation.settingsGroup, .payouts)
+        XCTAssertEqual(CommandPalette.matches(items, query: "big-model").first?.title, "Chat with big-model")
+    }
+
+    func testSwarmInspectorOffersOnlyTabsTheRunCanFill() {
+        XCTAssertEqual(SwarmInspectorTab.available(for: .flow, council: false), [.board, .output])
+        XCTAssertEqual(SwarmInspectorTab.available(for: .panel, council: true), [.board, .output, .council])
+        XCTAssertEqual(SwarmInspectorTab.available(for: .legion, council: false), [.board, .output, .results])
+        XCTAssertEqual(SwarmInspectorTab.available(for: .team, council: false), [.board, .output, .synthesis])
+    }
 }

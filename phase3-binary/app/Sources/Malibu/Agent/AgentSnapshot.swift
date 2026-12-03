@@ -1342,6 +1342,18 @@ enum AgentSnapshotPresenter {
             )
         }
 
+        // The network can still remember this Mac as serving while the provider
+        // restarts and loads its model. Without a loaded model it is not serving.
+        if isStartingOrLoadingModel(s) {
+            return ConsolidatedStatus(
+                phase: .settingUp,
+                tone: .neutral,
+                label: "Loading model…",
+                meaning: "The provider is loading its model. Customer work resumes when it is ready.",
+                nextAction: "Keep Malibu open while the model loads."
+            )
+        }
+
         if s.providerSoftwareRepairInProgress {
             return ConsolidatedStatus(
                 phase: .live,
@@ -1362,16 +1374,6 @@ enum AgentSnapshotPresenter {
             )
         }
 
-        if isStartingOrLoadingModel(s) {
-            return ConsolidatedStatus(
-                phase: .settingUp,
-                tone: .neutral,
-                label: s.state == .starting ? "Starting…" : "Loading model…",
-                meaning: "The local provider is starting and loading model weights.",
-                nextAction: "Keep Malibu open while model loading finishes."
-            )
-        }
-
         // Reward state lives in the Earnings card; the status pill describes
         // customer serving only, so it never mixes in trust or MALIBU holds.
         return ConsolidatedStatus(
@@ -1388,8 +1390,8 @@ enum AgentSnapshotPresenter {
     /// Chat never display green "Serving" alongside "No model loaded".
     static func isStartingOrLoadingModel(_ s: AgentSnapshot) -> Bool {
         if s.state == .starting { return true }
-        let hasModel = !(s.currentModelID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        return s.state == .serving && !hasModel
+        guard s.state == .serving || s.state == .reconnecting else { return false }
+        return (s.currentModelID ?? "").isEmpty || s.currentModelLoaded == false
     }
 
     static func publicStatus(_ s: AgentSnapshot) -> PublicStatus {

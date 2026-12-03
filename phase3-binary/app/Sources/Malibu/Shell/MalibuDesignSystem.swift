@@ -18,48 +18,6 @@ enum MalibuDesign {
     static var quietFill: Color { Color.primary.opacity(0.05) }
 }
 
-/// Compact uppercase section label aligned with content below.
-struct MalibuSectionHeader<Trailing: View>: View {
-    let title: String
-    let subtitle: String?
-    @ViewBuilder let trailing: () -> Trailing
-
-    init(
-        _ title: String,
-        subtitle: String? = nil,
-        @ViewBuilder trailing: @escaping () -> Trailing
-    ) {
-        self.title = title
-        self.subtitle = subtitle
-        self.trailing = trailing
-    }
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
-                    .kerning(0.5)
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            Spacer(minLength: 0)
-            trailing()
-        }
-    }
-}
-
-extension MalibuSectionHeader where Trailing == EmptyView {
-    init(_ title: String, subtitle: String? = nil) {
-        self.init(title, subtitle: subtitle) { EmptyView() }
-    }
-}
-
 /// Segmented picker that always hides its visible label so constrained
 /// toolbars never wrap a label vertically one character per line (#2574).
 struct MalibuSegmentedPicker<SelectionValue: Hashable, Content: View>: View {
@@ -122,105 +80,108 @@ struct MalibuComposerChip: View {
     }
 }
 
-/// Lightweight Cmd+K Command Palette for instant keyboard navigation (#2574).
-struct MalibuCommandPaletteSheet: View {
-    @Binding var isPresented: Bool
-    let onSelectSection: (MalibuSection) -> Void
+/// The single status pill: colour plus a text label, never colour alone.
+struct StatusPillView: View {
+    let pill: AgentSnapshotPresenter.StatusPill
 
-    @State private var query = ""
-    @FocusState private var searchFocused: Bool
-
-    private var filtered: [MalibuSection] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return MalibuSection.allCases }
-        return MalibuSection.allCases.filter { section in
-            section.title.lowercased().contains(trimmed)
-                || section.rawValue.lowercased().contains(trimmed)
-                || section.searchKeywords.contains { $0.contains(trimmed) }
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(color)
+                .frame(width: 7, height: 7)
+            Text(pill.label)
+                .font(.caption.weight(.semibold))
         }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(color.opacity(0.14)))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(pill.accessibilityLabel)
+        .accessibilityIdentifier("malibu.dashboard.status-pill")
+    }
+
+    private var color: Color {
+        switch pill.tone {
+        case .positive: return .green
+        case .neutral: return .secondary
+        case .attention: return .red
+        }
+    }
+}
+
+/// A flat section used by every screen: a hairline, a heading and content.
+/// Sections are never boxed and never nested (#2574).
+struct ShellPanel<Content: View>: View {
+    let title: String?
+    @ViewBuilder let content: Content
+
+    init(_ title: String? = nil, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("Jump to screen, Swarms, Local API, Settings…", text: $query)
-                    .textFieldStyle(.plain)
-                    .font(.body)
-                    .focused($searchFocused)
-                    .onSubmit {
-                        if let first = filtered.first {
-                            select(first)
-                        }
-                    }
-                if !query.isEmpty {
-                    Button {
-                        query = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.tertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Clear search")
-                }
-                Text("esc")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(MalibuDesign.quietFill, in: RoundedRectangle(cornerRadius: 4))
+        VStack(alignment: .leading, spacing: 8) {
+            if let title {
+                Text(title)
+                    .font(.headline)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-
-            Divider()
-
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    if filtered.isEmpty {
-                        Text("No matching screens")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 24)
-                    } else {
-                        ForEach(filtered) { section in
-                            Button {
-                                select(section)
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: section.systemImage)
-                                        .frame(width: 18)
-                                        .foregroundStyle(.secondary)
-                                    Text(section.title)
-                                        .font(.body)
-                                        .foregroundStyle(.primary)
-                                    Spacer()
-                                    Text(section.sidebarGroupTitle)
-                                        .font(.caption)
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .padding(6)
-            }
-            .frame(maxHeight: 280)
+            content
         }
-        .frame(width: 440)
-        .onAppear { searchFocused = true }
-        .onExitCommand { isPresented = false }
-        .accessibilityIdentifier("malibu.command-palette")
+        .flatSection()
     }
+}
 
-    private func select(_ section: MalibuSection) {
-        onSelectSection(section)
-        isPresented = false
+extension View {
+    /// A hairline above the content is the only section chrome.
+    func flatSection() -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Divider()
+            self
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// A label/value pair used by the Provider, Diagnostics and Settings screens.
+struct MetricRow: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.callout)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title): \(value)")
+    }
+}
+
+/// One reported number and its label, without a box.
+struct MalibuMetric: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value)
+                .font(.title3.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title): \(value)")
     }
 }

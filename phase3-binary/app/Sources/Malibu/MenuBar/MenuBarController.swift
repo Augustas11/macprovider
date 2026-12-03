@@ -1,10 +1,12 @@
 import AppKit
 import Combine
+import SwiftUI
 
 @MainActor
 final class MenuBarController {
     enum Action {
         case openDashboard
+        case quickChat
         case openUsage
         case openEarnings
         case openOnboarding
@@ -20,6 +22,7 @@ final class MenuBarController {
     }
 
     private let statusItem: NSStatusItem
+    private let glance = NSPopover()
     private let agent: MalibuAgent
     private let onAction: (Action) -> Void
     private var dismissalStore: UnclaimedBadgeDismissalStore
@@ -72,8 +75,22 @@ final class MenuBarController {
             updateMenu(menu, snapshot: latestSnapshot)
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 2), in: button)
         } else {
-            onAction(.openDashboard)
+            toggleGlance(from: button)
         }
+    }
+
+    private func toggleGlance(from button: NSStatusBarButton) {
+        if glance.isShown {
+            glance.performClose(nil)
+            return
+        }
+        glance.behavior = .transient
+        glance.contentViewController = NSHostingController(rootView: MenuBarGlance(agent: agent) { [weak self] action in
+            self?.glance.performClose(nil)
+            self?.onAction(action)
+        })
+        glance.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        glance.contentViewController?.view.window?.makeKey()
     }
 
     private func buildMenu() -> NSMenu {
@@ -123,7 +140,8 @@ final class MenuBarController {
         menu.addItem(dismissBadgeItem)
 
         menu.addItem(.separator())
-        menu.addItem(action("Quick Chat", key: "d") { self.onAction(.openDashboard) })
+        menu.addItem(action("Open Malibu", key: "d") { self.onAction(.openDashboard) })
+        menu.addItem(action("Quick Chat", key: "") { self.onAction(.quickChat) })
         menu.addItem(action("Serving Stats", key: "") { self.onAction(.openUsage) })
         menu.addItem(action("Earn", key: "") { self.onAction(.openEarnings) })
         menu.addItem(action(String(localized: "Settings…", comment: "Menu bar settings action"), key: ",") { self.onAction(.openSettings) })
@@ -282,7 +300,7 @@ final class MenuBarController {
         if let cliLine = AgentSnapshotPresenter.cliVersionMenuLine(snapshot) {
             lines.append(cliLine)
         }
-        lines.append("Click for Quick Chat · Right-click for menu")
+        lines.append("Click for status · Right-click for menu")
         return lines.joined(separator: "\n")
     }
 }

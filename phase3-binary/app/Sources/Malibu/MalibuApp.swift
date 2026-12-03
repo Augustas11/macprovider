@@ -159,6 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handle(_ action: MenuBarController.Action) {
         switch action {
         case .openDashboard: presentDashboard(section: nil)
+        case .quickChat: presentDashboard(section: .chat)
         case .openUsage: presentDashboard(section: .usage)
         case .openEarnings: presentDashboard(section: .earn)
         case .openOnboarding: presentOnboarding()

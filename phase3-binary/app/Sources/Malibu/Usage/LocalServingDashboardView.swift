@@ -12,12 +12,9 @@ struct LocalServingDashboardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             servingStatsSection
-            averageSpeedSection
+            if let agent { activeModelSection(agent.snapshot) }
             usageHistorySection
             heatmapSection
-            if let agent {
-                activeModelSection(agent.snapshot)
-            }
         }
         .task(id: "\(store.windowDays)-\(store.selectedModel)-\(store.scopeFilter.rawValue)") {
             await store.refresh()
@@ -59,12 +56,12 @@ struct LocalServingDashboardView: View {
                         Text(range.rawValue).tag(range)
                     }
                 }
-                .frame(width: 164)
+                .fixedSize()
 
                 Button {
                     Task { await store.clearSession() }
                 } label: {
-                    Label("Clear Session", systemImage: "arrow.counterclockwise")
+                    Label("Clear Session", systemImage: "arrow.counterclockwise").labelStyle(.iconOnly)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -94,10 +91,10 @@ struct LocalServingDashboardView: View {
             if store.isLoading && store.snapshot == nil {
                 HStack(spacing: 12) {
                     ForEach(0..<4, id: \.self) { _ in
-                        RoundedRectangle(cornerRadius: 10)
+                        RoundedRectangle(cornerRadius: 4)
                             .fill(Color.secondary.opacity(0.10))
                             .frame(maxWidth: .infinity)
-                            .frame(height: 68)
+                            .frame(height: 34)
                     }
                 }
                 .accessibilityLabel("Loading local serving stats")
@@ -115,14 +112,17 @@ struct LocalServingDashboardView: View {
             } else {
                 let totals = store.activeTotals
                 HStack(spacing: 12) {
-                    kpiCard(title: "Requests", value: LocalServingStatsFormatter.integerWithCommas(totals.requests))
-                    kpiCard(title: "Total Prefill Tokens", value: LocalServingStatsFormatter.compactCount(totals.promptTokens))
-                    kpiCard(title: "Cached Tokens", value: LocalServingStatsFormatter.compactCount(totals.cachedTokens))
-                    kpiCard(
-                        title: "Cache Efficiency",
-                        value: LocalServingStatsFormatter.percent(totals.cacheEfficiencyPct),
-                        accent: totals.cacheEfficiencyPct >= 80 ? .green : nil
-                    )
+                    MalibuMetric(title: "Requests", value: LocalServingStatsFormatter.integerWithCommas(totals.requests))
+                    MalibuMetric(title: "Total Prefill Tokens", value: LocalServingStatsFormatter.compactCount(totals.promptTokens))
+                    MalibuMetric(title: "Cached Tokens", value: LocalServingStatsFormatter.compactCount(totals.cachedTokens))
+                    MalibuMetric(title: "Cache Efficiency", value: LocalServingStatsFormatter.percent(totals.cacheEfficiencyPct))
+                }
+
+                HStack(spacing: 12) {
+                    MalibuMetric(title: "Average prefill, not counting cached tokens",
+                                 value: LocalServingStatsFormatter.tokPerSec(totals.avgPrefillTokPerSec))
+                    MalibuMetric(title: "Average decode",
+                                 value: LocalServingStatsFormatter.tokPerSec(totals.avgDecodeTokPerSec))
                 }
 
                 if totals.requests == 0 {
@@ -133,33 +133,6 @@ struct LocalServingDashboardView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-            }
-        }
-    }
-
-    private var averageSpeedSection: some View {
-        let totals = store.activeTotals
-        return ShellPanel("Average Speed") {
-            HStack(spacing: 24) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Prompt Processing (excl. cached)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(LocalServingStatsFormatter.tokPerSec(totals.avgPrefillTokPerSec))
-                        .font(.title3.weight(.semibold).monospacedDigit())
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                Divider().frame(height: 36)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Token Generation")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(LocalServingStatsFormatter.tokPerSec(totals.avgDecodeTokPerSec))
-                        .font(.title3.weight(.semibold).monospacedDigit())
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -187,11 +160,11 @@ struct LocalServingDashboardView: View {
             }
 
             HStack(spacing: 10) {
-                kpiCard(title: "Requests", value: LocalServingStatsFormatter.compactCount(history.requests))
-                kpiCard(title: "Total Tokens", value: LocalServingStatsFormatter.compactCount(history.totalTokens))
-                kpiCard(title: "Prompt Tokens", value: LocalServingStatsFormatter.compactCount(history.promptTokens))
-                kpiCard(title: "Output Tokens", value: LocalServingStatsFormatter.compactCount(history.outputTokens))
-                kpiCard(title: "Cached Tokens", value: LocalServingStatsFormatter.compactCount(history.cachedTokens))
+                MalibuMetric(title: "Requests", value: LocalServingStatsFormatter.compactCount(history.requests))
+                MalibuMetric(title: "Total Tokens", value: LocalServingStatsFormatter.compactCount(history.totalTokens))
+                MalibuMetric(title: "Prompt Tokens", value: LocalServingStatsFormatter.compactCount(history.promptTokens))
+                MalibuMetric(title: "Output Tokens", value: LocalServingStatsFormatter.compactCount(history.outputTokens))
+                MalibuMetric(title: "Cached Tokens", value: LocalServingStatsFormatter.compactCount(history.cachedTokens))
             }
 
             if let rows = store.snapshot?.models, !rows.isEmpty {
@@ -199,12 +172,12 @@ struct LocalServingDashboardView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text("Model").frame(maxWidth: .infinity, alignment: .leading)
-                            Text("Requests").frame(width: 68, alignment: .trailing)
-                            Text("Prompt").frame(width: 72, alignment: .trailing)
-                            Text("Output").frame(width: 72, alignment: .trailing)
-                            Text("Cached").frame(width: 72, alignment: .trailing)
-                            Text("Total").frame(width: 72, alignment: .trailing)
-                            Text("Output tok/s").frame(width: 74, alignment: .trailing)
+                            Text("Requests").frame(width: 58, alignment: .trailing)
+                            Text("Prompt").frame(width: 56, alignment: .trailing)
+                            Text("Output").frame(width: 56, alignment: .trailing)
+                            Text("Cached").frame(width: 56, alignment: .trailing)
+                            Text("Total").frame(width: 56, alignment: .trailing)
+                            Text("Tok/s").frame(width: 60, alignment: .trailing)
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -231,12 +204,12 @@ struct LocalServingDashboardView: View {
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                                Text(LocalServingStatsFormatter.compactCount(row.requests)).frame(width: 68, alignment: .trailing)
-                                Text(LocalServingStatsFormatter.compactCount(row.promptTokens)).frame(width: 72, alignment: .trailing)
-                                Text(LocalServingStatsFormatter.compactCount(row.outputTokens)).frame(width: 72, alignment: .trailing)
-                                Text(LocalServingStatsFormatter.compactCount(row.cachedTokens)).frame(width: 72, alignment: .trailing)
-                                Text(LocalServingStatsFormatter.compactCount(row.totalTokens)).frame(width: 72, alignment: .trailing)
-                                Text(LocalServingStatsFormatter.shortRate(row.outputTokPerSec)).frame(width: 74, alignment: .trailing)
+                                Text(LocalServingStatsFormatter.compactCount(row.requests)).frame(width: 58, alignment: .trailing)
+                                Text(LocalServingStatsFormatter.compactCount(row.promptTokens)).frame(width: 56, alignment: .trailing)
+                                Text(LocalServingStatsFormatter.compactCount(row.outputTokens)).frame(width: 56, alignment: .trailing)
+                                Text(LocalServingStatsFormatter.compactCount(row.cachedTokens)).frame(width: 56, alignment: .trailing)
+                                Text(LocalServingStatsFormatter.compactCount(row.totalTokens)).frame(width: 56, alignment: .trailing)
+                                Text(LocalServingStatsFormatter.shortRate(row.outputTokPerSec)).frame(width: 60, alignment: .trailing)
                             }
                             .font(.caption.monospacedDigit())
                         }
@@ -244,6 +217,7 @@ struct LocalServingDashboardView: View {
                 }
             }
         }
+        .flatSection()
     }
 
     private var heatmapSection: some View {
@@ -313,53 +287,21 @@ struct LocalServingDashboardView: View {
     }
 
     private func activeModelSection(_ snapshot: AgentSnapshot) -> some View {
-        let model = snapshot.currentModelID ?? "No model loaded"
-        let loaded = snapshot.currentModelLoaded == true
-        let totalRAMGB = Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
-        let health = ShellSidebarPresentation.footerHealth(snapshot)
-
-        return ShellPanel("Active Model") {
+        ShellPanel("Loaded model") {
             HStack(spacing: 12) {
-                Circle()
-                    .fill(loaded ? Color.green : Color.secondary.opacity(0.4))
-                    .frame(width: 8, height: 8)
-                Text(ShellSidebarPresentation.shortModelName(model))
-                    .font(.callout.weight(.medium))
+                Text(ShellSidebarPresentation.footerModel(snapshot))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .help(model)
+                    .help(ShellText.display(snapshot.currentModelID ?? ""))
                 Spacer()
-                if let health {
+                if let health = ShellSidebarPresentation.footerHealth(snapshot) {
                     Text(health)
-                        .font(.caption)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-                Text(String(format: "%.0f GB unified RAM", totalRAMGB))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
             }
+            ModelMemoryBar(rows: ModelManagementStore.shared.rows)
         }
-    }
-
-    private func kpiCard(title: String, value: String, accent: Color? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Text(value)
-                .font(.title3.weight(.semibold).monospacedDigit())
-                .foregroundStyle(accent ?? .primary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-        )
     }
 
     private func copyModel(_ model: String) {
@@ -371,6 +313,25 @@ struct LocalServingDashboardView: View {
             if copiedModelID == model {
                 copiedModelID = nil
             }
+        }
+    }
+}
+
+/// The loaded model's catalog size against this Mac's memory. The provider
+/// does not report live memory use, so the figure is labelled approximate.
+struct ModelMemoryBar: View {
+    let rows: [MalibuModelRow]
+
+    var body: some View {
+        let total = Double(ModelsPresentation.hostMemoryGB)
+        if let used = rows.first(where: { $0.category == .current })?.estimatedGB, total > 0 {
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: min(used, total), total: total)
+                Text("About \(used.formatted(.number.precision(.fractionLength(0)))) GB of \(ModelsPresentation.hostMemoryGB) GB memory")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
         }
     }
 }

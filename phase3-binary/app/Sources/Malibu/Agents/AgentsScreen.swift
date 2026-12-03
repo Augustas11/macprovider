@@ -30,7 +30,7 @@ struct AgentsScreen: View {
                 if let notice = errorMessage ?? store.notice {
                     Text(notice).font(.caption).foregroundStyle(.red).padding()
                 }
-            }.frame(minWidth: 190, idealWidth: 230, maxWidth: 300)
+            }.frame(minWidth: 190, idealWidth: 220, maxWidth: 250)
             if let selected {
                 conversation(selected)
             } else {
