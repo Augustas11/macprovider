@@ -62,6 +62,12 @@ final class QwenAutoToolArgumentTests: XCTestCase {
             ("integer", "-42", .int(-42)), ("number", "1.25", .double(1.25)),
             ("number", "3e2", .double(300)), ("boolean", "false", .bool(false)),
             ("null", "null", .null),
+            // As the chat template writes them (SPEC-018 v0.3.25).
+            ("boolean", "True", .bool(true)), ("boolean", "False", .bool(false)), ("null", "None", .null),
+            ("array", #"['it', "it's", True, None, 2, 'a\nb', 'é']"#,
+             .array([.string("it"), .string("it's"), .bool(true), .null, .int(2), .string("a\nb"), .string("é")])),
+            ("object", "{'k': [False], 'True': 'None'}",
+             .object(["k": .array([.bool(false)]), "True": .string("None")])),
             ("object", #"{"z":[1,true,null],"a":{"n":2}}"#,
              .object(["z": .array([.int(1), .bool(true), .null]), "a": .object(["n": .int(2)])])),
             ("array", #"["42",{"ok":true},2]"#,
@@ -101,8 +107,8 @@ final class QwenAutoToolArgumentTests: XCTestCase {
     func testInvalidTypedValuesNeverCompleteStreamingOrSerialStop() {
         let fixtures = [
             ("integer", "1.5"), ("integer", #""42""#), ("number", "true"),
-            ("boolean", "True"), ("boolean", "1"), ("object", "[]"),
-            ("array", "{}"), ("null", #""null""#), ("number", "NaN"),
+            ("boolean", "TRUE"), ("boolean", "None"), ("integer", "True"), ("boolean", "1"), ("object", "[]"),
+            ("array", "{}"), ("array", "['a]"), ("array", "[True"), ("object", "{'x': 1, 'x': 2}"), ("array", "[yes]"), ("null", #""null""#), ("number", "NaN"),
             ("object", #"{"x":1,"x":2}"#), ("object", #"{"nested":{"x":1,"x":2}}"#),
             ("object", #"{"n":9007199254740992}"#), ("number", "1e100"),
             ("array", String(repeating: "[", count: 33) + "0" + String(repeating: "]", count: 33)),

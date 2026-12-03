@@ -19366,15 +19366,17 @@ maxTokens: maxTokens,
             // `const:null`, or positional defaults.
             // `description` is part of the receipt canonical tool subset, where
             // an absent key and an explicit `null` both canonicalize to JCS null
-            // (PromptCanonicalizer.canonicalTool via jcsOrNull) — i.e. they share
-            // one signed prompt hash. Render both as a native Jinja null so the
-            // template the model actually sees cannot diverge from that hash.
-            let description = functionObject["description"].map { jsonAnyForTemplate($0) } ?? Jinja.Value.null
-            let function: [String: Any] = [
+            // (PromptCanonicalizer.canonicalTool via jcsOrNull), so they share one
+            // signed prompt hash and must render alike. Both leave the key out:
+            // templates print a null as `None`, and would show the model a tool
+            // described as "None".
+            var function: [String: Any] = [
                 "name": name,
-                "description": description,
                 "parameters": jsonAnyForTemplate(parameters),
             ]
+            if let description = functionObject["description"], description != .null {
+                function["description"] = jsonAnyForTemplate(description)
+            }
             return [
                 "type": "function",
                 "function": function,
