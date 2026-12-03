@@ -637,6 +637,13 @@ jobs:
           go-version-file: test/integration/go.mod
           cache-dependency-path: test/integration/go.sum
 
+      - name: Build the provider for the settlement test
+        # Without the swift gate nothing has built it yet. A cold build takes
+        # about 10 minutes and used to count against the test's own timeout.
+        if: ${{ needs.changes.outputs.code == 'true' }}
+        working-directory: phase3-binary
+        run: swift build --product macprovider-cli
+
       - name: Verify present tampered Swift settlement receipts are quarantined
         # The Linux integration job skips the real Swift relay fixture.
         # This deterministic local stack does not load model weights. Go
