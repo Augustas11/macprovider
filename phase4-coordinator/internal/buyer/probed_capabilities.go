@@ -11,6 +11,10 @@ import (
 // requiredProbedParams extracts the canonical parameter capability names
 // required by req (Related: #2560 Track 2). Each field is decoded
 // independently so a type mismatch on one field cannot bypass checks on others.
+//
+// reasoning_effort requires nothing. The provider's reasoning capability means
+// it sets a thinking switch in the chat template, and models that reason
+// without that switch (GLM, Inkling) do not report it.
 func requiredProbedParams(req chatRequest) []string {
 	var required []string
 	add := func(param string) {
@@ -44,15 +48,6 @@ func requiredProbedParams(req chatRequest) []string {
 				var lp bool
 				if err := json.Unmarshal(rawLP, &lp); err == nil && lp {
 					add(pool.ProbedParamLogprobs)
-				}
-			}
-			if rawRE, ok := fields["reasoning_effort"]; ok {
-				var effort string
-				if err := json.Unmarshal(rawRE, &effort); err == nil {
-					effort = strings.ToLower(strings.TrimSpace(effort))
-					if effort != "" && effort != "none" {
-						add(pool.ProbedParamReasoning)
-					}
 				}
 			}
 		}
