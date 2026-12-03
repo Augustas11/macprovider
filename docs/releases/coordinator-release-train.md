@@ -1,5 +1,10 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
+## OpenRouter model list follows the live network — pending next Pearl runtime cut
+
+- [PR 2624](https://github.com/Augustas11/macprovider/pull/2624), merged 2026-12-03 as `e54d5137d`: `GET /v1/openrouter/models` always lists GLM-5.3-Flash Uncensored and Inkling 2 Mini Uncensored, plus every other priced model while a provider serves it.
+- **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run`. Then check that GLM shows `is_ready: true` on the live list.
+
 ## Code-bound label needs its stored attestation (Related: #2552) — pending next Pearl runtime cut
 
 - [PR 2615](https://github.com/Augustas11/macprovider/pull/2615), merged 2026-12-03 as `23388f068`: a posture earns `code_bound_attested` only when the coordinator holds the attestation of the asserting key, and the directory log reads a bounded number of rows.
