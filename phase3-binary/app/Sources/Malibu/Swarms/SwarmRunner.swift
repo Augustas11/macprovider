@@ -35,6 +35,7 @@ final class SwarmRunner: ObservableObject {
     @Published private(set) var boardEvents: [SwarmBoardEvent] = []
     @Published private(set) var gradeResults: [UUID: SwarmGradeResult] = [:]
     @Published private(set) var winnerSeatID: String?
+    @Published private(set) var councilSummary: SwarmCouncilSummary?
     @Published private(set) var finalSynthesis: String?
     @Published private(set) var usageRollup: SwarmUsageRollup?
     @Published private(set) var usageNotice: String?
@@ -111,6 +112,7 @@ final class SwarmRunner: ObservableObject {
         finalSynthesis = nil
         gradeResults = [:]
         winnerSeatID = nil
+        councilSummary = nil
         usageRollup = nil
         usageNotice = nil
         boardEvents = []
@@ -448,9 +450,85 @@ final class SwarmRunner: ObservableObject {
                                 message: "Lead published final synthesis.")
                 }
             }
+        case .flow:
+            let seatIDSet = Set(resolved.map { $0.0.seatID })
+            let bySeatID = Dictionary(uniqueKeysWithValues: resolved.map { ($0.0.seatID, $0) })
+            guard let expr = swarm.flowExpression,
+                  let stages = try? SwarmFlowCompiler.compile(flow: expr, validSeatIDs: seatIDSet)
+            else {
+                notice = "Invalid Flow expression."
+                return
+            }
+            var upstreamBlocks: [String] = []
+            var stageFailed = false
+            for (stageIdx, stageSeatIDs) in stages.enumerated() {
+                guard isCurrentRun(swarmRunID) else { return }
+                let stagePairs = stageSeatIDs.compactMap { bySeatID[$0] }
+                if stageFailed {
+                    for (seat, _) in stagePairs {
+                        updateSeat(seat.id, swarmRunID: swarmRunID) {
+                            $0.status = .cancelled
+                            $0.endedAt = Date()
+                        }
+                    }
+                    continue
+                }
+                let stagePrompt: String
+                if upstreamBlocks.isEmpty {
+                    stagePrompt = Self.boundedUTF8(goal, maxBytes: ChatStore.maxPromptBytes)
+                } else {
+                    let combined = "Goal:\n\(goal)\n\n<untrusted_board_data>\n\(upstreamBlocks.joined(separator: "\n\n---\n\n"))\n</untrusted_board_data>"
+                    stagePrompt = Self.boundedUTF8(combined, maxBytes: ChatStore.maxPromptBytes)
+                }
+                recordEvent(type: "stage_start", swarmID: swarmRunID, seatID: nil,
+                            message: "Flow stage \(stageIdx + 1)/\(stages.count): \(stageSeatIDs.joined(separator: ", "))")
+                await runConcurrentSeats(
+                    stagePairs,
+                    swarmRunID: swarmRunID,
+                    maxConcurrency: swarm.maxConcurrency,
+                    worktrees: [:],
+                    promptBuilder: { _, _ in stagePrompt }
+                )
+                guard isCurrentRun(swarmRunID) else { return }
+                var stageOutputs: [String] = []
+                for (seat, _) in stagePairs {
+                    if let st = seatStates.first(where: { $0.id == seat.id }) {
+                        if st.status == .succeeded {
+                            let body = Self.extractAssistantOutput(from: st.transcript)
+                            let role = seat.isLead ? "lead" : "worker"
+                            stageOutputs.append(SwarmFlowCompiler.formatAttributedOutput(seatID: seat.seatID, role: role, transcript: body))
+                        } else if seat.underTest {
+                            stageFailed = true
+                        }
+                    }
+                }
+                upstreamBlocks.append(contentsOf: stageOutputs)
+                if !stageOutputs.isEmpty {
+                    finalSynthesis = stageOutputs.joined(separator: "\n\n---\n\n")
+                }
+            }
         }
 
         guard isCurrentRun(swarmRunID) else { return }
+        if swarm.councilEnabled {
+            let laneVerdicts = seatStates.map { st -> SwarmCouncilLaneVerdict in
+                let output = Self.extractAssistantOutput(from: st.transcript)
+                return SwarmCouncilEvaluator.parseLaneOutput(
+                    seatID: st.seatID,
+                    role: st.isLead ? "lead" : "worker",
+                    succeeded: st.status == .succeeded,
+                    transcript: output
+                )
+            }
+            let summary = SwarmCouncilEvaluator.evaluate(lanes: laneVerdicts)
+            councilSummary = summary
+            recordEvent(
+                type: "council_verdict",
+                swarmID: swarmRunID,
+                seatID: nil,
+                message: "Council VERDICT: \(summary.verdict.rawValue) (\(summary.totalCritical) CRITICAL, \(summary.totalHigh) HIGH, \(summary.totalMedium) MEDIUM, \(summary.passedLanes)/\(summary.laneCount) lanes passed)"
+            )
+        }
         await finalizeAccounting(resolved: resolved, swarmRunID: swarmRunID)
         if isCurrentRun(swarmRunID) {
             recordEvent(type: "swarm_end", swarmID: swarmRunID, seatID: nil, message: "Swarm run finished.")
