@@ -78,7 +78,7 @@ required_workflow = [
     "signed-trusted-pool-model-journey-promotion-${{ steps.request.outputs.source_sha }}-${{ steps.request.outputs.requirement_slug }}",
     "macprovider.signed-trusted-pool-model-journey-promotion.v1",
     "JOURNEY-TRUSTED-POOL-MODEL",
-    "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e",
+    "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5",
     "go build -trimpath -o \"$RUNNER_TEMP/coordinator-cli\" ./cmd/coordinator-cli",
     '--coordinator-cli "$RUNNER_TEMP/coordinator-cli"',
     'cp -R "${REDACTED%.redacted.json}.manifests" "$export_dir/journeys/evidence/"',

@@ -164,7 +164,7 @@ def unique_step(job, name):
     return job.split(marker, 1)[1].split("\n      - name:", 1)[0]
 
 
-PEARL_SETUP_GO_SHA = "b7ad1dad31e06c5925ef5d2fc7ad053ef454303e"
+PEARL_SETUP_GO_SHA = "d8cbb8045d7f43706b9177cceb36c1f91a6644d5"
 PEARL_GO_SEAL_STEP = (
     "        if: ${{ github.event.inputs.promote_run_id == '' }}\n"
     "        shell: bash\n"

@@ -62,7 +62,7 @@ required_workflow = [
     "transport verification changed tracked source bytes",
     "macprovider.trusted-metadata-transport-verification.v1",
     "Verify transport matrix attestation before signing",
-    "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
+    "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
     "transport_verification_sha256",
     "redacted_evidence_path",
     "requirement_ids",
