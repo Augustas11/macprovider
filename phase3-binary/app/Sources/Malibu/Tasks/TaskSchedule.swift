@@ -38,6 +38,8 @@ struct ScheduledTask: Codable, Identifiable, Equatable {
     var id = UUID()
     var name: String = "New task"
     var agentID: UUID
+    /// When set, the task runs this saved swarm instead of the agent.
+    var swarmID: UUID?
     var prompt: String = ""
     var schedule = TaskSchedule()
     var enabled = true
@@ -62,12 +64,14 @@ struct TaskRun: Codable, Identifiable, Equatable {
 
 enum TaskRunFailure: Error, LocalizedError {
     case unavailableAgent, unapprovedTool, timeout, outputLimit
+    case swarm(String)
     var errorDescription: String? {
         switch self {
         case .unavailableAgent: return "The selected agent is unavailable."
         case .unapprovedTool: return "The agent requested a tool that was not approved for this task."
         case .timeout: return "The task reached its time limit."
         case .outputLimit: return "The task reached its output limit."
+        case .swarm(let reason): return reason
         }
     }
 }

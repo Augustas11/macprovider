@@ -327,7 +327,7 @@ struct MainShellView: View {
         case .swarms:
             SwarmsScreen(store: AgentTaskRuntime.shared.swarms, runner: AgentTaskRuntime.shared.swarmRunner, agents: AgentTaskRuntime.shared.agents)
         case .tasks:
-            TasksScreen(store: AgentTaskRuntime.shared.tasks, scheduler: AgentTaskRuntime.shared.scheduler, agents: AgentTaskRuntime.shared.agents)
+            TasksScreen(store: AgentTaskRuntime.shared.tasks, scheduler: AgentTaskRuntime.shared.scheduler, agents: AgentTaskRuntime.shared.agents, swarms: AgentTaskRuntime.shared.swarms)
         case .models:
             ModelsHubScreen(store: modelStore, agent: agent, selection: $navigation.modelsTab)
         case .usage:

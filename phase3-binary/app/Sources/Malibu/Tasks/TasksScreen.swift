@@ -5,6 +5,7 @@ struct TasksScreen: View {
     @ObservedObject var store: TaskStore
     @ObservedObject var scheduler: TaskScheduler
     @ObservedObject var agents: AgentStore
+    @ObservedObject var swarms: SwarmStore
     @State private var selectedID: UUID?
     @State private var editing: ScheduledTask?
     @State private var error: String?
@@ -36,12 +37,12 @@ struct TasksScreen: View {
                 detail(task)
             } else {
                 ContentUnavailableView("Choose a task", systemImage: "checklist",
-                                       description: Text("Schedule an agent or run it when you need it."))
+                                       description: Text("Schedule an agent or swarm, or run it when you need it."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .sheet(item: $editing) { task in
-            TaskEditor(task: task, agents: agents.agents, error: error) { updated in
+            TaskEditor(task: task, agents: agents.agents, swarms: swarms.swarms.filter(\.canRunAsTask), error: error) { updated in
                 do { try store.save(updated, original: task); selectedID = updated.id; editing = nil; error = nil }
                 catch { self.error = "The task could not be saved. Check its name and prompt." }
             }
@@ -87,6 +88,7 @@ private struct TaskEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State var task: ScheduledTask
     let agents: [AgentDefinition]
+    let swarms: [SwarmDefinition]
     let error: String?
     let save: (ScheduledTask) -> Void
     @State private var tools: [MCPTool] = []
@@ -95,16 +97,33 @@ private struct TaskEditor: View {
     @State private var discoveryID = UUID()
     @State private var discovering = false
     @State private var toolError: String?
-    private var selectedAgent: AgentDefinition? { agents.first { $0.id == task.agentID } }
+    /// The agents this task runs: one agent, or every seat of the selected swarm.
+    private var selectedAgents: [AgentDefinition] {
+        guard let swarmID = task.swarmID else { return agents.filter { $0.id == task.agentID } }
+        let seatAgents = Set(swarms.first { $0.id == swarmID }?.seats.map(\.agentID) ?? [])
+        return agents.filter { seatAgents.contains($0.id) }
+    }
+    private var target: Binding<UUID> {
+        Binding(get: { task.swarmID ?? task.agentID }, set: { id in
+            if swarms.contains(where: { $0.id == id }) { task.swarmID = id }
+            else { task.swarmID = nil; task.agentID = id }
+        })
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Task").font(.title2)
             Form {
                 TextField("Name", text: $task.name)
-                Picker("Agent", selection: $task.agentID) {
-                    ForEach(agents) { agent in Text(agent.name).tag(agent.id) }
-                }.onChange(of: task.agentID) { _, _ in
+                Picker("Run", selection: target) {
+                    if let swarmID = task.swarmID, !swarms.contains(where: { $0.id == swarmID }) {
+                        Text("Missing swarm").tag(swarmID)
+                    }
+                    Section("Agents") { ForEach(agents) { agent in Text(agent.name).tag(agent.id) } }
+                    if !swarms.isEmpty {
+                        Section("Swarms") { ForEach(swarms) { swarm in Text(swarm.name).tag(swarm.id) } }
+                    }
+                }.onChange(of: target.wrappedValue) { _, _ in
                     stopDiscovery(); tools = []; task.preapprovedTools = []; toolError = nil
                 }
                 Text("Prompt")
@@ -130,7 +149,7 @@ private struct TaskEditor: View {
                     Text("Choose each tool this task may call unattended. Tools outside this list fail the run.")
                         .font(.caption).foregroundStyle(.secondary)
                     Button(discovering ? "Loading tools…" : "Load MCP tools") { discoverTools() }
-                        .disabled(discovering || selectedAgent?.servers.isEmpty != false)
+                        .disabled(discovering || selectedAgents.allSatisfy(\.servers.isEmpty))
                     if let toolError { Text(toolError).font(.caption).foregroundStyle(.red) }
                     ForEach(tools, id: \.name) { tool in
                         Toggle(isOn: Binding(get: { task.preapprovedTools.contains(tool.name) }, set: { approved in
@@ -147,11 +166,11 @@ private struct TaskEditor: View {
                         HStack { Text(name).font(.caption); Spacer(); Button("Remove approval") { task.preapprovedTools.remove(name) } }
                     }
                 }
-                Text(selectedAgent?.target == .network
+                Text(selectedAgents.contains { $0.target == .network }
                      ? "Malibu network runs are billed to your saved buyer key."
                      : "This Mac runs are local work and never earnings.")
                     .font(.caption)
-                Text("Each run is limited to 50 rounds and 200 tool calls, and each round to the agent's max tokens (up to 2,048).").font(.caption).foregroundStyle(.secondary)
+                Text("Each \(task.swarmID == nil ? "run" : "seat") is limited to 50 rounds and 200 tool calls, and each round to the agent's max tokens (up to 2,048).").font(.caption).foregroundStyle(.secondary)
             }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             HStack {
@@ -172,13 +191,16 @@ private struct TaskEditor: View {
 
     private func discoverTools() {
         stopDiscovery()
-        guard let selectedAgent else { return }
+        var servers: [MCPServerConfiguration] = []
+        for server in selectedAgents.flatMap(\.servers) where !servers.contains(where: { $0.id == server.id }) {
+            servers.append(server)
+        }
         let token = discoveryID
         discovering = true; toolError = nil
         discovery = Task {
             var found: [MCPTool] = []
             do {
-                for configuration in selectedAgent.servers {
+                for configuration in servers {
                     try Task.checkCancellation()
                     let client = MCPClient(configuration: configuration)
                     discoveryClients.append(client)

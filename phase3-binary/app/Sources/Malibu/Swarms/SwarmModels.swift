@@ -161,6 +161,7 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
     var councilEnabled: Bool = false
 
     static let maxSeats = 8
+    var canRunAsTask: Bool { topology != .legion }
 
     /// Seats whose answers the Council judges: the last stage of a Flow, else every primary seat.
     var councilSeatIDs: Set<String> {

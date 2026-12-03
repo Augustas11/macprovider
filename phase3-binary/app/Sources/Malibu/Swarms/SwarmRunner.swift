@@ -53,6 +53,8 @@ final class SwarmRunner: ObservableObject {
     private var eventSeq = 0
 
     private static let maxStoredTranscriptBytes = 65_536
+    /// A standard account may have four gateway requests in flight; a fifth is refused.
+    static let maxConcurrentNetworkSeats = 4
 
     init(
         store: SwarmStore,
@@ -69,7 +71,53 @@ final class SwarmRunner: ObservableObject {
         }
     }
 
-    func start(swarm: SwarmDefinition, agents: [AgentDefinition], goal: String) {
+    /// Runs a swarm as a scheduled task and returns every seat's output.
+    /// Seats may call only the task's pre-approved tools. Legion is refused: its coding
+    /// CLIs load their own tool servers, which that list cannot restrict.
+    func runUnattended(
+        swarm: SwarmDefinition, agents: [AgentDefinition], goal: String, preapprovedTools: Set<String>
+    ) async throws -> String {
+        guard swarm.canRunAsTask else { throw TaskRunFailure.swarm("Legion swarms cannot run as tasks.") }
+        guard !isRunning else { throw TaskRunFailure.swarm("Another swarm is running.") }
+        start(swarm: swarm, agents: agents, goal: goal, preapprovedTools: preapprovedTools)
+        guard isRunning, let runID = activeSwarmID, let run = runTask else {
+            throw TaskRunFailure.swarm(notice ?? "The swarm could not start.")
+        }
+        await run.value
+        guard activeSwarmID == runID else { throw CancellationError() }
+
+        let report = seatReport()
+        let primary = seatStates.filter(\.underTest)
+        let failure: Error
+        if primary.allSatisfy({ $0.status == .succeeded }) {
+            return report
+        } else if primary.contains(where: { $0.status == .preempted }) {
+            failure = ChatFailure.preempted
+        } else if let seat = primary.first(where: { $0.status == .failed }) {
+            failure = TaskRunFailure.swarm("Seat \(seat.seatID) failed: \(seat.error ?? "unknown error")")
+        } else {
+            failure = CancellationError()
+        }
+        throw TaskExecutionFailure(underlying: failure, transcript: "You: \(goal)\n\nMalibu: \(report)")
+    }
+
+    /// Council verdict and each seat's output, sized to fit a task's stored transcript.
+    func seatReport() -> String {
+        let available = TaskStore.transcriptByteLimit - ChatStore.maxPromptBytes - 4096
+        let perSeat = available / max(1, seatStates.count)
+        var sections = seatStates.map { seat in
+            let output = Self.extractAssistantOutput(from: seat.transcript)
+            let body = output.isEmpty ? (seat.error ?? "No output.") : output
+            return "[\(seat.seatID)] \(seat.status.label)\n" + Self.boundedUTF8(body, maxBytes: perSeat)
+        }
+        if let council = councilSummary {
+            sections.insert("Council VERDICT: \(council.verdict.rawValue) (\(council.passedLanes)/\(council.laneCount) lanes passed)", at: 0)
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    /// `preapprovedTools` replaces every seat's own list when it is given.
+    func start(swarm: SwarmDefinition, agents: [AgentDefinition], goal: String, preapprovedTools: Set<String>? = nil) {
         guard !isRunning else { return }
         let trimmedGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedGoal.isEmpty, trimmedGoal.utf8.count <= ChatStore.maxPromptBytes else {
@@ -85,7 +133,8 @@ final class SwarmRunner: ObservableObject {
 
         let agentByID = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0) })
         var resolved: [(SwarmSeatDefinition, AgentDefinition?)] = []
-        for seat in swarm.seats {
+        for var seat in swarm.seats {
+            if let preapprovedTools { seat.preapprovedTools = preapprovedTools }
             switch seat.runtime {
             case .namedAgent:
                 guard let agent = agentByID[seat.agentID] else {
@@ -659,10 +708,13 @@ final class SwarmRunner: ObservableObject {
         // Prioritize primary (underTest) seats so supporting seats cannot starve them.
         var queue = pairs.filter { $0.0.underTest } + pairs.filter { !$0.0.underTest }
         var runningTasks: [UUID: Task<Void, Never>] = [:]
+        let networkIDs = Set(pairs.filter { $0.1?.target == .network }.map { $0.0.id })
 
         func launchNextIfPossible() {
-            while runningTasks.count < maxConcurrency, !queue.isEmpty, isCurrentRun(swarmRunID) {
-                let (seat, agent) = queue.removeFirst()
+            while runningTasks.count < maxConcurrency, isCurrentRun(swarmRunID) {
+                let networkFull = runningTasks.keys.filter(networkIDs.contains).count >= Self.maxConcurrentNetworkSeats
+                guard let next = queue.firstIndex(where: { !networkFull || !networkIDs.contains($0.0.id) }) else { return }
+                let (seat, agent) = queue.remove(at: next)
                 let prompt = promptBuilder(seat, agent)
                 let wt = worktrees[seat.id]?.worktreeURL
                 let task = Task { @MainActor [weak self] in
