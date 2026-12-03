@@ -1342,6 +1342,18 @@ enum AgentSnapshotPresenter {
             )
         }
 
+        // The network can still remember this Mac as serving while the provider
+        // restarts and loads its model. Without a loaded model it is not serving.
+        if isStartingOrLoadingModel(s) {
+            return ConsolidatedStatus(
+                phase: .settingUp,
+                tone: .neutral,
+                label: "Loading model…",
+                meaning: "The provider is loading its model. Customer work resumes when it is ready.",
+                nextAction: "Keep Malibu open while the model loads."
+            )
+        }
+
         if s.providerSoftwareRepairInProgress {
             return ConsolidatedStatus(
                 phase: .live,
@@ -1371,6 +1383,15 @@ enum AgentSnapshotPresenter {
             meaning: "This Mac is serving customer work.",
             nextAction: publicS.safeNextAction
         )
+    }
+
+    /// True while the local provider is starting/restarting or has not yet
+    /// reported a loaded model (#2589). Used so the sidebar pill, footer, and
+    /// Chat never display green "Serving" alongside "No model loaded".
+    static func isStartingOrLoadingModel(_ s: AgentSnapshot) -> Bool {
+        if s.state == .starting { return true }
+        guard s.state == .serving || s.state == .reconnecting else { return false }
+        return (s.currentModelID ?? "").isEmpty || s.currentModelLoaded == false
     }
 
     static func publicStatus(_ s: AgentSnapshot) -> PublicStatus {

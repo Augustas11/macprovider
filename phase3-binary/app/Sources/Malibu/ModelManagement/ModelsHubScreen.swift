@@ -57,13 +57,13 @@ struct ModelsHubScreen: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Picker(String(localized: "Models", comment: "Models tab picker"), selection: $selection) {
+            MalibuSegmentedPicker(String(localized: "Models", comment: "Models tab picker"), selection: $selection) {
                 ForEach(ModelsHubTab.allCases) { tab in
                     Text(tab.title).tag(tab)
                 }
             }
-            .pickerStyle(.segmented)
-            .padding(20)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
             .accessibilityIdentifier("malibu.models.tabs")
             Divider()
             switch selection {

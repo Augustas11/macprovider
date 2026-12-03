@@ -121,6 +121,32 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertEqual(missing.turns.map(\.prompt), ["stay"])
         XCTAssertEqual(gateway.bodies.count, 1)
     }
+    func testChoosingANetworkModelMidRunNeverMovesTheLocalChat() async throws {
+        let transport = ControlledChatTransport()
+        let gateway = FakeChatGateway()
+        gateway.models = [ConnectedModel(id: "net-model", contextWindow: 8192, maxOutputTokens: 1024, supportsTools: true)]
+        let store = ChatStore(transport: transport, gateway: gateway, buyerKey: { "buyer" })
+        await store.refresh(port: 9042)
+        await store.refreshNetworkModels()
+        // The route changes after launch, before the run picks its transport.
+        store.send("local only")
+        store.route = .network("net-model")
+        try await waitUntil { transport.pending.count == 1 }
+        XCTAssertTrue(gateway.bodies.isEmpty)
+        // The palette's "Chat with" ends that run and starts an empty chat.
+        let previous = store.conversationID
+        store.newConversation(with: .network("net-model"))
+        XCTAssertEqual(store.newChatCount, 1)
+        XCTAssertFalse(store.isRunning)
+        XCTAssertNotEqual(store.conversationID, previous)
+        XCTAssertTrue(store.turns.isEmpty)
+        XCTAssertNil(store.folderName)
+        transport.resolve(0, text: "late")
+        store.send("network question")
+        try await waitUntil { !store.isRunning }
+        let sent = try XCTUnwrap(gateway.bodies.last?["messages"] as? [[String: Any]])
+        XCTAssertEqual(sent.compactMap { $0["content"] as? String }, ["network question"])
+    }
     func testUnsupportedAgentAndOversizedPromptNeverReachTransport() async throws {
         let transport = ControlledChatTransport()
         transport.current = ChatCapability(model: "fixture", generation: 1, guaranteedTools: false)
@@ -365,6 +391,13 @@ final class ChatStoreTests: XCTestCase {
         store.close()
         store.providerChanged(to: ChatProviderIdentity(snapshot))
         XCTAssertEqual(store.turns.map(\.prompt), ["keep me"])
+
+        // A model change resets the chat, but the screen clears typed text only for a new chat.
+        let id = store.conversationID
+        snapshot.currentModelID = "other"
+        store.providerChanged(to: ChatProviderIdentity(snapshot))
+        XCTAssertNotEqual(store.conversationID, id)
+        XCTAssertEqual(store.newChatCount, 0)
     }
 
     // MARK: Long replies and reasoning

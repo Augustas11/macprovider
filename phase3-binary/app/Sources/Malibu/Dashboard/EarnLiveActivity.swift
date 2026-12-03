@@ -447,16 +447,7 @@ struct EarnLiveStrip: View {
                 }
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.gray.opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(Color.gray.opacity(0.18), lineWidth: 1)
-                )
-        )
+        .flatSection()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("malibu.earn.live")
         .onChange(of: agent.snapshot.earningsUsdcToday) { previous, current in

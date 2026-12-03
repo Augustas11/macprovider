@@ -20,7 +20,7 @@ struct MalibuApp: App {
                         .keyboardShortcut(",", modifiers: .command)
                 }
                 CommandGroup(replacing: .newItem) {
-                    Button("Open Malibu") { AppDelegate.current?.presentDashboard(section: .chat) }
+                    Button("Open Malibu") { AppDelegate.current?.presentDashboard(section: nil) }
                         .keyboardShortcut("d", modifiers: .command)
                 }
             }
@@ -36,7 +36,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBar: MenuBarController!
     private var onboardingWindow: NSWindow?
     private var dashboardWindow: NSWindow?
-    private let navigation = MalibuNavigation()
+    private let navigation = MalibuNavigation(
+        persistedValue: UserDefaults.standard.string(forKey: MalibuNavigation.lastSectionDefaultsKey),
+        persistSelection: { UserDefaults.standard.set($0.rawValue, forKey: MalibuNavigation.lastSectionDefaultsKey) }
+    )
     private let preferences = AppPreferences.shared
     private var preferenceCancellables: Set<AnyCancellable> = []
     private var bundleRelaunchMonitor: AppBundleRelaunchMonitor?
@@ -114,7 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// dashboard instead of doing nothing.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            presentDashboard(section: .chat)
+            presentDashboard(section: nil)
         }
         return true
     }
@@ -155,11 +158,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handle(_ action: MenuBarController.Action) {
         switch action {
-        case .openDashboard: presentDashboard(section: .chat)
+        case .openDashboard: presentDashboard(section: nil)
+        case .quickChat: presentDashboard(section: .chat)
         case .openUsage: presentDashboard(section: .usage)
         case .openEarnings: presentDashboard(section: .earn)
         case .openOnboarding: presentOnboarding()
-        case .pause: Task { await agent.pause() }
+        case .pause: if confirmPause() { Task { await agent.pause() } }
         case .resume: Task { await agent.resume() }
         case .checkForUpdates, .updateCLI: Task { await agent.updateCLINow() }
         case .repairProviderSoftware: Task { await agent.repairProviderSoftware() }
@@ -182,6 +186,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = "This removes the background provider, Malibu settings, and local provider setup. It preserves saved provider access so the same provider ownership can be recovered by reinstalling. Downloaded model caches are not removed."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Quit and Uninstall")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func confirmPause() -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = ProviderScreenPresentation.pauseTitle
+        alert.informativeText = ProviderScreenPresentation.pauseMessage
+        alert.addButton(withTitle: "Pause")
         alert.addButton(withTitle: "Cancel")
         return alert.runModal() == .alertFirstButtonReturn
     }

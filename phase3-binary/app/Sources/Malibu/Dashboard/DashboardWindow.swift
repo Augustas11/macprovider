@@ -261,9 +261,7 @@ struct DashboardView: View {
                 RecoveryActions(onExportDiagnostics: onExportDiagnostics, onResetProvider: onResetProvider)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(panelBackground)
+        .flatSection()
         .accessibilityElement(children: .contain)
     }
 
@@ -314,8 +312,7 @@ struct DashboardView: View {
         let card = AgentSnapshotPresenter.earningsCard(agent.snapshot)
         return VStack(alignment: .leading, spacing: 10) {
             Text(DashboardCopy.earningsTitle)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .font(.headline)
             Text(card.usdcSummary)
                 .font(.title3.weight(.semibold))
                 .fixedSize(horizontal: false, vertical: true)
@@ -355,8 +352,7 @@ struct DashboardView: View {
             walletRow
             Divider()
             Text(DashboardCopy.malibuTitle)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .font(.headline)
             ForEach(Array(card.malibuLines.enumerated()), id: \.offset) { _, line in
                 Text(line)
                     .font(.callout)
@@ -383,9 +379,7 @@ struct DashboardView: View {
                 isExpanded: $rewardActivityExpanded
             )
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(panelBackground)
+        .flatSection()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("malibu.dashboard.earnings")
     }
@@ -465,15 +459,6 @@ struct DashboardView: View {
         case nil:
             EmptyView()
         }
-    }
-
-    private var panelBackground: some View {
-        RoundedRectangle(cornerRadius: 8)
-            .fill(Color.gray.opacity(0.08))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(Color.gray.opacity(0.18), lineWidth: 1)
-            )
     }
 }
 
@@ -841,15 +826,6 @@ struct ReferralPanel: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.gray.opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(Color.gray.opacity(0.18), lineWidth: 1)
-                )
-        )
         .task(id: agent.snapshot.localProviderID) {
             guard agent.snapshot.hasTrustedReferralBoundary() else { return }
             await agent.refreshReferralStatus()

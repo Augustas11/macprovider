@@ -145,7 +145,7 @@ final class DashboardWindowE2ETests: XCTestCase {
             .joined(separator: "\n") ?? ""
     }
 
-    private static func capture(_ window: NSWindow) -> NSBitmapImageRep? {
+    static func capture(_ window: NSWindow) -> NSBitmapImageRep? {
         window.contentView?.layoutSubtreeIfNeeded()
         // The window server image shows SwiftUI content as drawn; fall back
         // to the view cache when the test host lacks screen capture access.
@@ -194,7 +194,7 @@ final class DashboardWindowE2ETests: XCTestCase {
         return url
     }
 
-    private static func readyUSDCWithoutMALIBU() -> AgentSnapshot {
+    static func readyUSDCWithoutMALIBU() -> AgentSnapshot {
         var snapshot = AgentSnapshot.empty
         snapshot.state = .serving
         snapshot.coordinatorConnected = true

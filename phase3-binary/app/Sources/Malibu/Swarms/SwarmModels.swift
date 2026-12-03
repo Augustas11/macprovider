@@ -29,7 +29,7 @@ enum SwarmTopology: String, Codable, CaseIterable, Identifiable, Sendable {
         case .panel: return "Independent seats run in parallel against the same goal."
         case .team: return "Lead plans on a shared board, workers execute in parallel, then lead synthesizes."
         case .legion: return "Best-of-N coding seats run in isolated git worktrees and are ranked by a local check command."
-        case .flow: return "Compiled DAG stages ('a -> b, c -> d') with speaker-attributed handoffs."
+        case .flow: return "Seats run in stages. Each stage reads what the stages before it wrote."
         }
     }
 }
@@ -310,6 +310,9 @@ struct SwarmSeatRunState: Identifiable, Equatable, Sendable {
     let target: AgentModelTarget
     let underTest: Bool
     let isLead: Bool
+    /// A coding CLI uses its own account, so `target` does not apply to it.
+    var isCLI = false
+    var runsOn: String { isCLI ? agentName : target.title }
     var status: SwarmSeatStatus = .queued
     var transcript: String = ""
     /// Final answer only: a transcript also holds tool output, which must not pass for the answer.

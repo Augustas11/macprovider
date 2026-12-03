@@ -464,7 +464,6 @@ struct ModelsScreen: View {
                             .padding(.horizontal, 20)
                             .padding(.vertical, 8)
                     }
-                    columnHeader
                     ForEach(sections, id: \.category) { section in
                         Text(section.title)
                             .font(.headline)
@@ -485,22 +484,6 @@ struct ModelsScreen: View {
                 }
             }
         }
-    }
-
-    private var columnHeader: some View {
-        HStack(spacing: 10) {
-            Text(String(localized: "Model", comment: "Models column")).frame(maxWidth: .infinity, alignment: .leading)
-            Text(String(localized: "Size", comment: "Models column")).frame(width: 70, alignment: .trailing)
-            Text(String(localized: "Fit", comment: "Models column")).frame(width: 90, alignment: .leading)
-            Text(String(localized: "Status", comment: "Models column")).frame(width: 120, alignment: .leading)
-            Text(String(localized: "Rate / 1M out", comment: "Models column")).frame(width: 100, alignment: .trailing)
-            Text(String(localized: "Action", comment: "Models column")).frame(width: 170, alignment: .trailing)
-        }
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 20)
-        .padding(.vertical, 6)
-        .background(Color.gray.opacity(0.06))
     }
 
     private func libraryRow(_ row: MalibuModelRow) -> some View {
@@ -524,6 +507,18 @@ struct ModelsScreen: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+                HStack(spacing: 5) {
+                    Image(systemName: ModelsPresentation.fitSymbol(row))
+                        .accessibilityHidden(true)
+                    Text([ModelsPresentation.sizeText(row), ModelsPresentation.fitText(row), ModelsPresentation.statusText(row)].joined(separator: " · "))
+                    if row.providerCompletionPayoutUSDPerMillionTokens != nil {
+                        Text("· \(ModelsPresentation.rateText(row)) / 1M out")
+                            .accessibilityLabel(Text(row.economicsAccessibilityLabel ?? ModelsPresentation.rateText(row)))
+                    }
+                }
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
                 if let reason = ModelsPresentation.reason(row) {
                     Text(reason)
                         .font(.caption)
@@ -532,25 +527,8 @@ struct ModelsScreen: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Text(ModelsPresentation.sizeText(row))
-                .font(.callout.monospacedDigit())
-                .frame(width: 70, alignment: .trailing)
-            Label(ModelsPresentation.fitText(row), systemImage: ModelsPresentation.fitSymbol(row))
-                .font(.callout)
-                .frame(width: 90, alignment: .leading)
-            Text(ModelsPresentation.statusText(row))
-                .font(.callout)
-                .frame(width: 120, alignment: .leading)
-            VStack(alignment: .trailing, spacing: 1) {
-                Text(ModelsPresentation.rateText(row))
-                    .font(.callout.monospacedDigit())
-            }
-            .frame(width: 100, alignment: .trailing)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Text(row.economicsAccessibilityLabel
-                ?? String(localized: "No network catalog rate", comment: "Rate column accessibility label without a rate")))
             actionCell(row)
-                .frame(width: 170, alignment: .trailing)
+                .fixedSize()
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 8)

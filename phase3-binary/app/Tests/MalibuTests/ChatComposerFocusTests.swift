@@ -14,7 +14,7 @@ final class ChatComposerFocusTests: XCTestCase {
         // Scoped to the composer's modifier chain: the Agent folder button may still
         // be disabled while a reply runs.
         let source = try chatScreenSource()
-        let start = try XCTUnwrap(source.range(of: "TextField(\"Message the model on this Mac…\""))
+        let start = try XCTUnwrap(source.range(of: "TextField(\"Message…\""))
         let end = try XCTUnwrap(source.range(of: ".accessibilityIdentifier(\"malibu.chat.composer\")"))
         XCTAssertFalse(source[start.lowerBound..<end.upperBound].contains(".disabled("))
     }

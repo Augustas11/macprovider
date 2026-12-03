@@ -42,6 +42,15 @@ struct ChatScreen: View {
             speaker.stop()
             store.close()
         }
+        // Also covers a new chat started from the ⌘K palette.
+        .onChange(of: store.conversationID) { _, _ in
+            dictation.stop()
+            speaker.stop()
+            announcedAnswer = ""
+            editingTurn = nil
+        }
+        // Text typed for one chat is not carried into a new one.
+        .onChange(of: store.newChatCount) { _, _ in draft = "" }
         .onChange(of: store.isRunning) { was, now in
             guard was, !now, let turn = store.turns.last, turn.complete, !turn.answer.isEmpty else { return }
             let announcement = "Answer. " + String(turn.answer.prefix(400))
@@ -58,84 +67,90 @@ struct ChatScreen: View {
         }
     }
 
+    private var isLocalProviderLoading: Bool {
+        if case .thisMac = store.route, store.capability == nil {
+            return AgentSnapshotPresenter.isStartingOrLoadingModel(agent.snapshot)
+        }
+        return false
+    }
+
     private var header: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Chat").font(.title2.weight(.semibold))
-                    Label(store.capability?.model ?? "No local model available", systemImage: "desktopcomputer")
-                        .font(.callout).foregroundStyle(.secondary).lineLimit(2)
-                        .textSelection(.enabled)
-                        .accessibilityIdentifier("malibu.chat.model")
-                    Picker("Model", selection: $store.route) {
-                        Text(store.capability?.model ?? "This Mac").tag(ChatRoute.thisMac)
-                        ForEach(store.networkModels) { model in
-                            Text(model.id).tag(ChatRoute.network(model.id))
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .disabled(store.isRunning)
-                    .accessibilityIdentifier("malibu.chat.model-picker")
-                }
-                Spacer()
-                Button("Settings", systemImage: "slider.horizontal.3") { showingSettings.toggle() }
-                    .popover(isPresented: $showingSettings, arrowEdge: .bottom) {
-                        ChatSettingsForm(settings: $store.settings, save: store.saveSettings)
-                    }
-                    .accessibilityIdentifier("malibu.chat.settings")
-                Button("History", systemImage: "clock.arrow.circlepath") { showingHistory.toggle() }
-                    .popover(isPresented: $showingHistory, arrowEdge: .bottom) { historyList }
-                    .accessibilityIdentifier("malibu.chat.history")
-                Button("New chat", systemImage: "square.and.pencil") {
-                    dictation.stop()
-                    speaker.stop()
-                    announcedAnswer = ""
-                    editingTurn = nil
-                    draft = ""
-                    store.newConversation()
-                }
-                    .keyboardShortcut("n", modifiers: .command)
-                    .accessibilityIdentifier("malibu.chat.new")
-                Button("Export", systemImage: "square.and.arrow.down") { exportChat() }
-                    .disabled(store.isRunning || store.turns.isEmpty)
-                    .keyboardShortcut("e", modifiers: [.command, .shift])
-                    .accessibilityIdentifier("malibu.chat.export")
-                Button("Share", systemImage: "square.and.arrow.up") { shareChat() }
-                    .disabled(store.isRunning || store.turns.isEmpty)
-                    .accessibilityIdentifier("malibu.chat.share")
-            }
-            HStack(spacing: 14) {
-                Toggle("Agent mode", isOn: $store.agentMode)
-                    .toggleStyle(.switch)
-                    .disabled(store.isRunning || !store.agentToolsAvailable)
-                    .accessibilityIdentifier("malibu.chat.agent-mode")
-                if store.agentMode {
-                    Button(store.folderName.map { "Folder: \($0)" } ?? "Choose folder…", systemImage: "folder") { chooseFolder() }
-                        .disabled(store.isRunning)
-                        .lineLimit(1)
-                        .accessibilityIdentifier("malibu.chat.choose-folder")
-                    if store.canUndo {
-                        Button("Undo") { store.undoLastChange() }
-                            .disabled(store.isRunning)
-                            .keyboardShortcut("z", modifiers: .command)
-                            .accessibilityIdentifier("malibu.chat.undo")
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                Picker("Model", selection: $store.route) {
+                    Text(
+                        store.capability?.model
+                            ?? (isLocalProviderLoading ? "Loading model…" : "No model on this Mac")
+                    ).tag(ChatRoute.thisMac)
+                    ForEach(store.networkModels) { model in
+                        Text(model.id).tag(ChatRoute.network(model.id))
                     }
                 }
-                Button(store.knowledgeName.map { "Knowledge: \($0)" } ?? "Knowledge", systemImage: "text.book.closed") {
-                    chooseKnowledge()
-                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .fixedSize()
                 .disabled(store.isRunning)
-                .lineLimit(1)
-                .accessibilityIdentifier("malibu.chat.knowledge")
-                Spacer()
+                .accessibilityLabel("Model")
+                .accessibilityIdentifier("malibu.chat.model-picker")
+
+                if isLocalProviderLoading {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .accessibilityLabel("Loading the model on this Mac")
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    Button("Settings", systemImage: "slider.horizontal.3") { showingSettings.toggle() }
+                        .labelStyle(.iconOnly)
+                        .help("Chat settings")
+                        .popover(isPresented: $showingSettings, arrowEdge: .bottom) {
+                            ChatSettingsForm(settings: $store.settings, save: store.saveSettings)
+                        }
+                        .accessibilityIdentifier("malibu.chat.settings")
+                    Button("History", systemImage: "clock.arrow.circlepath") { showingHistory.toggle() }
+                        .labelStyle(.iconOnly)
+                        .help("Chat history")
+                        .popover(isPresented: $showingHistory, arrowEdge: .bottom) { historyList }
+                        .accessibilityIdentifier("malibu.chat.history")
+                    Button("New chat", systemImage: "square.and.pencil") {
+                        dictation.stop()
+                        speaker.stop()
+                        announcedAnswer = ""
+                        editingTurn = nil
+                        draft = ""
+                        store.newConversation()
+                    }
+                        .labelStyle(.iconOnly)
+                        .help("New chat (⌘N)")
+                        .keyboardShortcut("n", modifiers: .command)
+                        .accessibilityIdentifier("malibu.chat.new")
+                    Menu {
+                        Button("Export… (⇧⌘E)") { exportChat() }
+                            .accessibilityIdentifier("malibu.chat.export")
+                        Button("Share…") { shareChat() }
+                            .accessibilityIdentifier("malibu.chat.share")
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .disabled(store.isRunning || store.turns.isEmpty)
+                    .accessibilityLabel("Chat actions")
+                    .accessibilityIdentifier("malibu.chat.more")
+                    // A closed menu does not register shortcuts.
+                    Button("Export chat") { exportChat() }
+                        .keyboardShortcut("e", modifiers: [.command, .shift])
+                        .disabled(store.isRunning || store.turns.isEmpty)
+                        .accessibilityHidden(true)
+                        .frame(width: 0, height: 0)
+                        .opacity(0)
+                }
+                .buttonStyle(.borderless)
             }
-            Toggle("Web search — queries leave this Mac. Inference stays local.", isOn: Binding(
-                get: { store.webSearch },
-                set: { store.setWebSearch($0) }
-            ))
-            .toggleStyle(.switch)
-            .disabled(store.isRunning)
-            .accessibilityIdentifier("malibu.chat.web-search")
+
             if let used = store.contextUsedTokens, let limit = store.contextLimitTokens, limit > 0 {
                 ProgressView(value: Double(min(used, limit)), total: Double(limit))
                     .accessibilityLabel("Context \(min(used, limit)) of \(limit) tokens")
@@ -150,7 +165,8 @@ struct ChatScreen: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .padding(20)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
     }
 
     private var conversation: some View {
@@ -224,6 +240,7 @@ struct ChatScreen: View {
                                     }
                                     .accessibilityIdentifier("malibu.chat.thinking")
                                 }
+                                if !turn.tools.isEmpty { ChatToolActivity(lines: turn.tools) }
                                 if !turn.answer.isEmpty {
                                     message(label: "Malibu", text: turn.answer, user: false, streaming: !turn.complete)
                                 }
@@ -238,10 +255,6 @@ struct ChatScreen: View {
                                 if let stats = ChatStats.line(completionTokens: turn.completionTokens, tokensPerSecond: turn.tokensPerSecond) {
                                     Text(stats).font(.caption.monospaced()).foregroundStyle(.secondary)
                                         .accessibilityIdentifier("malibu.chat.stats")
-                                }
-                                ForEach(Array(turn.tools.enumerated()), id: \.offset) { _, line in
-                                    Label(line, systemImage: "wrench.and.screwdriver")
-                                        .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 if let note = turn.note, note != store.notice {
                                     Label(note, systemImage: "exclamationmark.circle")
@@ -275,9 +288,8 @@ struct ChatScreen: View {
                 ChatAnswerView(text: text)
             }
         }
-        .padding(14)
-        .background(user ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.035))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .padding(user ? 12 : 0)
+        .background(user ? Color.accentColor.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .combine)
         .modifier(ChatStreamingTrait(enabled: streaming))
     }
@@ -311,10 +323,75 @@ struct ChatScreen: View {
                                       decide: store.resolveApproval)
                     .accessibilityIdentifier("malibu.chat.mcp-approval")
             }
-            if let notice = store.notice {
+            if isLocalProviderLoading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("The local provider is starting or loading its model. Chat will be ready when it finishes.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityIdentifier("malibu.chat.notice")
+            } else if let notice = store.notice {
                 Label(notice, systemImage: "info.circle").font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("malibu.chat.notice")
+            }
+            HStack(spacing: 8) {
+                MalibuComposerChip(
+                    title: "Agent mode",
+                    systemImage: "wrench.and.screwdriver",
+                    isActive: store.agentMode,
+                    disabled: store.isRunning || !store.agentToolsAvailable
+                ) {
+                    store.agentMode.toggle()
+                }
+                .accessibilityIdentifier("malibu.chat.agent-mode")
+                if store.agentMode {
+                    MalibuComposerChip(
+                        title: store.folderName ?? "Choose folder…",
+                        systemImage: "folder",
+                        isActive: store.folderName != nil,
+                        disabled: store.isRunning
+                    ) {
+                        chooseFolder()
+                    }
+                    .accessibilityIdentifier("malibu.chat.choose-folder")
+                    if store.canUndo {
+                        Button("Undo") { store.undoLastChange() }
+                            .buttonStyle(.borderless)
+                            .font(.caption)
+                            .disabled(store.isRunning)
+                            .keyboardShortcut("z", modifiers: .command)
+                            .accessibilityIdentifier("malibu.chat.undo")
+                    }
+                }
+                MalibuComposerChip(
+                    title: store.knowledgeName ?? "Knowledge",
+                    systemImage: "text.book.closed",
+                    isActive: store.knowledgeName != nil,
+                    disabled: store.isRunning
+                ) {
+                    chooseKnowledge()
+                }
+                .accessibilityIdentifier("malibu.chat.knowledge")
+                MalibuComposerChip(
+                    title: "Web search",
+                    systemImage: "globe",
+                    isActive: store.webSearch,
+                    disabled: store.isRunning
+                ) {
+                    store.setWebSearch(!store.webSearch)
+                }
+                .help("Web search — queries leave this Mac. Inference stays local.")
+                .accessibilityHint("Queries leave this Mac. Inference stays local.")
+                .accessibilityIdentifier("malibu.chat.web-search")
+                Spacer(minLength: 0)
+            }
+            if store.webSearch {
+                Text("Web search is on: queries leave this Mac. Inference stays local.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             if let activity = store.activity {
                 HStack(spacing: 8) { ProgressView().controlSize(.small); Text(activity).font(.caption) }
@@ -356,7 +433,7 @@ struct ChatScreen: View {
                     .labelStyle(.iconOnly)
                     .disabled(store.isRunning)
                     .accessibilityIdentifier("malibu.chat.attach")
-                TextField("Message the model on this Mac…", text: $draft, axis: .vertical)
+                TextField("Message…", text: $draft, axis: .vertical)
                     .lineLimit(2...6).textFieldStyle(.plain).padding(12)
                     .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
                     .focused($composerFocused)
@@ -525,6 +602,31 @@ struct ChatScreen: View {
         panel.allowsMultipleSelection = false
         panel.prompt = "Choose folder"
         if panel.runModal() == .OK, let url = panel.url { store.selectKnowledge(url) }
+    }
+}
+
+/// Tool activity for one answer: a count that opens to every call.
+private struct ChatToolActivity: View {
+    let lines: [String]
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.top, 4)
+        } label: {
+            Label(lines.count == 1 ? "1 tool call" : "\(lines.count) tool calls", systemImage: "wrench.and.screwdriver")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityIdentifier("malibu.chat.tools")
     }
 }
 

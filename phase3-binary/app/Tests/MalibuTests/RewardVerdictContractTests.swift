@@ -795,6 +795,7 @@ final class RewardVerdictContractTests: XCTestCase {
     private func trustedServing() -> AgentSnapshot {
         var snapshot = AgentSnapshot.empty
         snapshot.state = .serving
+        snapshot.currentModelID = "qwen3-8b"
         snapshot.networkState = "buyer_serving"
         snapshot.walletBound = true
         snapshot.updateRewardInputs(

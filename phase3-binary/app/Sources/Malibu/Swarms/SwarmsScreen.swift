@@ -2,16 +2,26 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-private enum SwarmInspectorTab: String, CaseIterable, Identifiable {
-    case board, output, results, synthesis
+enum SwarmInspectorTab: String, CaseIterable, Identifiable {
+    case board, output, council, results, synthesis
     var id: String { rawValue }
     var title: String {
         switch self {
         case .board: return "Board"
         case .output: return "Seat output"
-        case .results: return "Results & Diffs"
-        case .synthesis: return "Synthesis"
+        case .council: return "Council"
+        case .results: return "Diffs"
+        case .synthesis: return "Final output"
         }
+    }
+
+    /// Only the tabs this run can fill.
+    static func available(for topology: SwarmTopology, council: Bool) -> [SwarmInspectorTab] {
+        var tabs: [SwarmInspectorTab] = [.board, .output]
+        if council { tabs.append(.council) }
+        if topology == .legion { tabs.append(.results) }
+        if topology == .team || topology == .flow { tabs.append(.synthesis) }
+        return tabs
     }
 }
 
@@ -21,12 +31,14 @@ struct SwarmsScreen: View {
     @ObservedObject var runner: SwarmRunner
     @ObservedObject var agents: AgentStore
 
-    @State private var selection: UUID?
+    @Binding var selection: UUID?
     @State private var editing: SwarmDefinition?
     @State private var goalPrompt = ""
     @State private var selectedSeatID: UUID?
     @State private var inspectorTab: SwarmInspectorTab = .board
     @State private var isApplyingDiff = false
+    @State private var diffSeatID: UUID?
+    @State private var pendingDelete: SwarmDefinition?
     @State private var errorMessage: String?
 
     private var selected: SwarmDefinition? { store.swarms.first { $0.id == selection } }
@@ -38,21 +50,20 @@ struct SwarmsScreen: View {
                     Text("Swarms").font(.title2.weight(.semibold))
                     Spacer()
                     Menu {
+                        Button("New swarm") { editing = defaultNewSwarm() }
+                        Divider()
                         ForEach(SwarmStarterTemplate.allCases) { tpl in
-                            Button(tpl.title) {
-                                editing = tpl.makeDefinition(defaultAgentID: agents.agents.first?.id)
-                            }
+                            Button(tpl.title) { start(from: tpl) }
                         }
                         Divider()
-                        Button("Import Spec…") { importSwarmSpec() }
+                        Button("Import spec…") { importSwarmSpec() }
                     } label: {
-                        Label("Templates", systemImage: "sparkles")
+                        Label("New swarm", systemImage: "plus").labelStyle(.iconOnly)
                     }
                     .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
                     .fixedSize()
-                    Button("New swarm", systemImage: "plus") {
-                        editing = defaultNewSwarm()
-                    }
+                    .help("New swarm, template or import")
                 }
                 .padding()
 
@@ -79,17 +90,12 @@ struct SwarmsScreen: View {
                     Text(notice).font(.caption).foregroundStyle(.red).padding()
                 }
             }
-            .frame(minWidth: 190, idealWidth: 230, maxWidth: 300)
+            .frame(minWidth: 190, idealWidth: 220, maxWidth: 250)
 
             if let selected {
                 swarmDetail(selected)
             } else {
-                ContentUnavailableView(
-                    "Choose a swarm",
-                    systemImage: "person.3.sequence",
-                    description: Text("Compose Named Agents or CLI coding harnesses into Panel, Team, Legion, or Flow swarms.")
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                emptyState
             }
         }
         .sheet(item: $editing) { swarm in
@@ -100,7 +106,70 @@ struct SwarmsScreen: View {
                 errorMessage = nil
             }
         }
+        .confirmationDialog(
+            "Delete this swarm?",
+            isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+            presenting: pendingDelete
+        ) { swarm in
+            Button("Delete", role: .destructive) {
+                do { try store.remove(swarm); selection = nil }
+                catch { errorMessage = error.localizedDescription }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { swarm in
+            Text("“\(swarm.name)” and its setup are removed. Scheduled tasks that use it will fail.")
+        }
+        .onChange(of: selection) { _, _ in inspectorTab = .board }
+        // Seat ids repeat between runs: a new run starts on its own winner.
+        .onChange(of: runner.activeSwarmID) { _, run in
+            guard run != nil else { return }
+            diffSeatID = nil
+            inspectorTab = .board
+        }
         .accessibilityIdentifier("malibu.swarms.screen")
+    }
+
+    private var emptyState: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Start from a template")
+                    .font(.title3.weight(.semibold))
+                Text("A swarm puts several agents or coding tools on one goal.")
+                    .foregroundStyle(.secondary)
+                ForEach(SwarmStarterTemplate.allCases) { tpl in
+                    Button { start(from: tpl) } label: {
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(tpl.title).font(.body.weight(.medium))
+                                Text(tpl.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("malibu.swarms.template.\(tpl.rawValue)")
+                    Divider()
+                }
+                Button("New blank swarm") { editing = defaultNewSwarm() }
+            }
+            .frame(maxWidth: 560, alignment: .leading)
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("malibu.swarms.empty")
+    }
+
+    private func start(from template: SwarmStarterTemplate) {
+        editing = template.makeDefinition(defaultAgentID: agents.agents.first?.id)
     }
 
     private func defaultNewSwarm() -> SwarmDefinition {
@@ -116,40 +185,31 @@ struct SwarmsScreen: View {
 
     private func swarmDetail(_ swarm: SwarmDefinition) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 8) {
-                        Text(swarm.name).font(.title2.weight(.semibold))
-                        Text(swarm.topology.title)
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.accentColor.opacity(0.14)))
-                    }
-                    Text("Malibu network seats use your saved buyer key. This Mac seats are local work and yield to customers.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            HStack(alignment: .firstTextBaseline) {
+                Text(swarm.name).font(.title2.weight(.semibold))
+                Text(swarm.topology.title)
+                    .foregroundStyle(.secondary)
                 Spacer()
-                if runner.activeDefinitionID == swarm.id && !runner.boardEvents.isEmpty {
-                    Button("Export ATIF v2.0", systemImage: "square.and.arrow.up") {
-                        exportATIF()
+                Menu {
+                    Button("Edit…") { editing = swarm }
+                    Divider()
+                    Button("Export spec…") { exportSwarmSpec(swarm) }
+                    if runner.activeDefinitionID == swarm.id && !runner.boardEvents.isEmpty {
+                        Button("Export run (ATIF v2.0)…") { exportATIF() }
                     }
-                    .disabled(runner.isRunning)
+                    Divider()
+                    Button("Delete…", role: .destructive) { pendingDelete = swarm }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
                 }
-                Button("Import Spec") { importSwarmSpec() }
-                    .disabled(runner.isRunning)
-                Button("Export Spec") {
-                    exportSwarmSpec(swarm)
-                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
                 .disabled(runner.isRunning)
-                Button("Edit") { editing = swarm }
-                    .disabled(runner.isRunning)
-                Button("Delete", role: .destructive) {
-                    do { try store.remove(swarm); selection = nil }
-                    catch { errorMessage = error.localizedDescription }
-                }
-                .disabled(runner.isRunning)
+                .accessibilityLabel("Swarm actions")
+            }
+            if let stages = stages(of: swarm) {
+                stageStrip(stages)
             }
 
             Divider()
@@ -183,16 +243,13 @@ struct SwarmsScreen: View {
 
             if runner.activeDefinitionID == swarm.id && !runner.seatStates.isEmpty {
                 seatStrip
-                Picker("Inspector", selection: $inspectorTab) {
-                    ForEach(SwarmInspectorTab.allCases) { tab in
+                MalibuSegmentedPicker("Inspector", selection: $inspectorTab) {
+                    ForEach(SwarmInspectorTab.available(
+                        for: runner.activeTopology ?? swarm.topology,
+                        council: !swarm.councilSeatIDs.isEmpty || runner.councilSummary != nil
+                    )) { tab in
                         Text(tab.title).tag(tab)
                     }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-
-                if let council = runner.councilSummary {
-                    councilVerdict(council)
                 }
                 inspectorBody
                 Divider()
@@ -203,7 +260,7 @@ struct SwarmsScreen: View {
                         Text(swarm.topology.summary)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        Text("Seats (\(swarm.seats.count), max concurrency \(swarm.maxConcurrency))")
+                        Text("\(swarm.seats.count) seats, up to \(swarm.maxConcurrency) at once")
                             .font(.headline)
                         ForEach(swarm.seats) { seat in
                             let label: String = {
@@ -258,16 +315,66 @@ struct SwarmsScreen: View {
                         Text(lane.verdict.rawValue)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(laneColor(lane.verdict))
-                        Text(lane.severitySummary)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        laneSeverity(lane)
                     }
                 }
             }
             .accessibilityIdentifier("malibu.swarms.council-lanes")
         }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 6).fill((council.passed ? Color.green : Color.red).opacity(0.10)))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func laneSeverity(_ lane: SwarmCouncilLaneVerdict) -> some View {
+        if lane.valid {
+            HStack(spacing: 6) {
+                severityTag("CRITICAL", lane.critical, .red)
+                severityTag("HIGH", lane.high, .red)
+                severityTag("MEDIUM", lane.medium, .orange)
+                severityTag("LOW", lane.low, .secondary)
+            }
+        } else {
+            Text(lane.severitySummary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func severityTag(_ label: String, _ count: Int, _ color: Color) -> some View {
+        Text("\(count) \(label)")
+            .font(.caption2.weight(count > 0 ? .semibold : .regular).monospacedDigit())
+            .foregroundStyle(count > 0 ? color : .secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(Capsule().fill((count > 0 ? color : .secondary).opacity(0.12)))
+    }
+
+    /// Compiled stages of a Flow swarm; nil for other topologies or a broken flow.
+    private func stages(of swarm: SwarmDefinition) -> [[String]]? {
+        guard swarm.topology == .flow, let flow = swarm.flowExpression else { return nil }
+        return try? SwarmFlowCompiler.compile(flow: flow, validSeatIDs: Set(swarm.seats.map(\.seatID)))
+    }
+
+    private func stageStrip(_ stages: [[String]]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(stages.enumerated()), id: \.offset) { index, members in
+                    if index > 0 {
+                        Image(systemName: "arrow.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                    Text(members.joined(separator: ", "))
+                        .font(.caption.monospaced())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(MalibuDesign.quietFill, in: Capsule())
+                        .accessibilityLabel("Stage \(index + 1): \(members.joined(separator: ", "))")
+                }
+            }
+        }
+        .accessibilityIdentifier("malibu.swarms.stages")
     }
 
     private func laneColor(_ verdict: SwarmCouncilVerdictKind) -> Color {
@@ -287,31 +394,22 @@ struct SwarmsScreen: View {
                         selectedSeatID = seat.id
                         inspectorTab = .output
                     } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(seat.seatID).font(.caption.monospaced().weight(.semibold))
-                                Text(seat.status.label)
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(Capsule().fill(statusColor(seat.status).opacity(0.18)))
-                                    .foregroundStyle(statusColor(seat.status))
-                            }
-                            Text("\(seat.agentName) · \(seat.target.title)")
-                                .font(.caption2)
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(statusColor(seat.status))
+                                .frame(width: 7, height: 7)
+                                .accessibilityHidden(true)
+                            Text(seat.seatID).font(.caption.monospaced().weight(.medium))
+                            Text("\(seat.runsOn) · \(seat.status.label)")
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
                         }
-                        .padding(8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(isSelected ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(isSelected ? Color.accentColor : Color.secondary.opacity(0.2), lineWidth: 1)
-                        )
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(isSelected ? Color.accentColor.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
                     }
+                    .help(seat.isCLI ? seat.agentName : "\(seat.agentName) · \(seat.target.title)")
                     .buttonStyle(.plain)
                 }
             }
@@ -320,8 +418,24 @@ struct SwarmsScreen: View {
 
     @ViewBuilder
     private var inspectorBody: some View {
+        if inspectorTab == .results, !runner.gradeResults.isEmpty {
+            diffReview
+        } else {
+            scrollingInspector
+        }
+    }
+
+    private var scrollingInspector: some View {
         ScrollView {
             switch inspectorTab {
+            case .council:
+                if let council = runner.councilSummary {
+                    councilVerdict(council)
+                } else {
+                    Text("Lane verdicts appear here when every seat has finished.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             case .board:
                 LazyVStack(alignment: .leading, spacing: 6) {
                     ForEach(runner.boardEvents) { event in
@@ -358,12 +472,14 @@ struct SwarmsScreen: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             case .results:
-                resultsDiffInspector
+                Text("Graded candidates and their diffs appear here after a Legion run completes.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             case .synthesis:
                 if let synthesis = runner.finalSynthesis, !synthesis.isEmpty {
                     ChatAnswerView(text: synthesis)
                 } else {
-                    Text("The result appears here after a Team or Flow swarm completes.")
+                    Text("The final output appears here when the swarm completes.")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -413,77 +529,73 @@ struct SwarmsScreen: View {
         .accessibilityIdentifier("malibu.swarms.accounting-bar")
     }
 
-    @ViewBuilder
-    private var resultsDiffInspector: some View {
-        if runner.gradeResults.isEmpty {
-            Text("Legion grading results and diffs appear here after a Legion run completes.")
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            VStack(alignment: .leading, spacing: 10) {
-                if let winner = runner.winnerSeatID,
-                   let winState = runner.seatStates.first(where: { $0.seatID == winner }),
-                   let winGrade = runner.gradeResults[winState.id] {
-                    HStack(spacing: 8) {
-                        Text("Winner: \(winner)")
-                            .font(.headline)
-                        if !winGrade.diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Button("Apply to Workspace") {
-                                guard !isApplyingDiff else { return }
-                                isApplyingDiff = true
-                                Task {
-                                    defer { isApplyingDiff = false }
-                                    do { try await runner.applyWinningDiff(seatID: winner) }
-                                    catch { errorMessage = error.localizedDescription }
-                                }
-                            }
-                            .disabled(runner.isRunning || isApplyingDiff)
-                        }
-                    }
-                }
-                ForEach(runner.seatStates) { seat in
-                    if let grade = runner.gradeResults[seat.id] {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 8) {
-                                Text(seat.seatID).font(.subheadline.monospaced().weight(.semibold))
-                                Text(grade.passed ? "PASS" : "FAIL")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(grade.passed ? .green : .red)
-                                if let score = grade.score {
-                                    Text(String(format: "score %.3f", score)).font(.caption.monospaced())
-                                }
-                                Text("exit \(grade.exitCode)").font(.caption.monospaced()).foregroundStyle(.secondary)
-                                Spacer()
-                                if !grade.diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    Button("Apply diff") {
-                                        guard !isApplyingDiff else { return }
-                                        isApplyingDiff = true
-                                        Task {
-                                            defer { isApplyingDiff = false }
-                                            do { try await runner.applyWinningDiff(seatID: seat.seatID) }
-                                            catch { errorMessage = error.localizedDescription }
-                                        }
-                                    }
-                                    .controlSize(.small)
-                                    .disabled(runner.isRunning || isApplyingDiff)
-                                }
-                            }
-                            if !grade.diff.isEmpty {
-                                Text(grade.diff)
-                                    .font(.caption.monospaced())
-                                    .textSelection(.enabled)
-                                    .padding(8)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
-                            } else {
-                                Text("No file changes.").font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                    }
+    private var diffReview: some View {
+        let graded = runner.seatStates.filter { runner.gradeResults[$0.id] != nil }
+        let shown = graded.first { $0.id == diffSeatID }
+            ?? graded.first { $0.seatID == runner.winnerSeatID }
+            ?? graded.first
+        return HSplitView {
+            List(selection: Binding(get: { shown?.id }, set: { diffSeatID = $0 })) {
+                ForEach(graded) { seat in
+                    if let grade = runner.gradeResults[seat.id] { gradeRow(seat, grade).tag(seat.id) }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 110, idealWidth: 190, maxWidth: 280)
+            if let shown, let grade = runner.gradeResults[shown.id] {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(shown.seatID).font(.headline.monospaced())
+                        Text("exit \(grade.exitCode)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if !grade.diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button("Apply to workspace") { applyDiff(from: shown.seatID) }
+                                .disabled(runner.isRunning || isApplyingDiff)
+                        }
+                    }
+                    if grade.diff.isEmpty {
+                        Text("No file changes.").foregroundStyle(.secondary)
+                        Spacer()
+                    } else {
+                        ScrollView([.vertical, .horizontal]) {
+                            Text(grade.diff)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(.leading, 12)
+                .frame(minWidth: 200, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+        }
+        .frame(maxHeight: .infinity)
+        .accessibilityIdentifier("malibu.swarms.diff-review")
+    }
+
+    private func gradeRow(_ seat: SwarmSeatRunState, _ grade: SwarmGradeResult) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(seat.seatID + (seat.seatID == runner.winnerSeatID ? " · Winner" : ""))
+                .font(.callout.weight(.medium))
+            HStack(spacing: 6) {
+                Text(grade.passed ? "Passed" : "Failed")
+                    .foregroundStyle(grade.passed ? .green : .red)
+                if let score = grade.score {
+                    Text(String(format: "score %.3f", score)).foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption.monospacedDigit())
+        }
+    }
+
+    private func applyDiff(from seatID: String) {
+        guard !isApplyingDiff else { return }
+        isApplyingDiff = true
+        Task {
+            defer { isApplyingDiff = false }
+            do { try await runner.applyWinningDiff(seatID: seatID) }
+            catch { errorMessage = error.localizedDescription }
         }
     }
 

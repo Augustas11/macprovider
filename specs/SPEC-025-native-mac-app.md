@@ -1,6 +1,12 @@
 # SPEC-025 — Native Mac App (signed `.dmg`, native Mac app with menu-bar presence)
 
-Status: DRAFT v0.48.0 · Owner: @Augustas11 · Target: 2026 Q3
+Status: DRAFT v0.49.0 · Owner: @Augustas11 · Target: 2026 Q3
+
+**Change log v0.49.0 (2026-12-03, Related: #2574):**
+R001, R002, R004, R009 and R020 follow the flat, workspace-first layout: a
+grouped sidebar, the last section on reopen, a ⌘K palette, a footer that names
+a model as loading, model rows instead of a table, and five Settings groups.
+§3.2 adds the menu-bar popover. Existing requirement IDs remain stable.
 
 **Change log v0.48.0 (2026-12-03, Related: #2580):**
 R019 tasks may run a saved Panel, Team or Flow swarm instead of one agent. Each
@@ -751,10 +757,10 @@ time (60–240 s for the first model) in the background.
   `/v1/status`; a bare local-ready state is shown as "Reconnecting"
   (`MalibuAgent.swift:307-355`). Steady-state health poll
   every 15 s (`:381-407`); first-attach polls every 2 s up to 600 s (`:188-226`).
-- Menu (reconciled v0.3): the shipped menu-bar left-click opens the Malibu
-  window on Chat directly — there is **no popover** with USDC/MALIBU/uptime/GPU/latency in
-  the shipped build (`MenuBarController.swift:56`); the menu exposes a plain **Quit**
-  only, with **no "Quit and Uninstall"** item (`MenuBarController.swift:108`).
+- Menu: a left-click on the menu-bar icon opens a small popover with the status
+  pill, the model, its approximate memory, current activity, the average decode
+  speed when reported, Pause or Resume, Quick Chat and Open Malibu. It shows
+  reported values only and no earnings. A right-click opens the menu.
 - Earn (the Earn section of the main window, §3.2.1): one **status pill** (Serving, Paused,
   Setting up, Not receiving work, Needs attention, Not running) describing
   customer serving only; a status notice with one action appears only when the
@@ -824,19 +830,24 @@ every section: reported values only, no machine reason codes, no $/time
 projections (SPEC-044-R004), colour never the only signal.
 
 - **SPEC-025-R001 Shell.** Malibu MUST present one main window titled
-  "Malibu": a sidebar with, in order, Chat, Terminal, Create, Agents, Tasks, Models, Earn,
-  then a separate utility group with Settings and Diagnostics, and a detail
-  pane showing the selected section. It opens on Chat. "Open Malibu"
-  opens it on Chat; the menu-bar "Earnings" item opens Earn; "Settings…" (Cmd-,) and the menu-bar Settings item
+  "Malibu": a sidebar in the R020 order and a detail pane showing the selected
+  section. It opens on the section that was last selected, and on Chat the
+  first time. "Open Malibu" keeps the current section; "Quick Chat" opens Chat;
+  the menu-bar "Earn" item opens Earn; "Settings…" (Cmd-,) and the menu-bar Settings item
   open the same window on Settings; there is no separate settings window.
+  Cmd-K MUST open a palette that goes to any screen, saved swarm or Settings
+  group, starts a chat with a network model, and offers a model switch only
+  where the Models section offers one, behind the same confirmation.
   The minimum content size is 820 × 560 pt, and no section may grow the
   window past its frame. Chat follows the capability-gated local-use requirements in §3.2.2.
 - **SPEC-025-R002 Sidebar header and footer.** The sidebar header MUST show
   the brand tile, "Malibu" and the §3.2 status pill. The footer MUST show the
   model the provider reports in its local status (last path component; the
-  full id as help text), never a model only named in the config, and, when
-  reported, the slot count and thermal state; it shows "No model loaded"
-  rather than a guess. Text that comes from the provider (model ids, reasons,
+  full id as help text) and, when reported, the slot count and thermal state;
+  it shows "No model loaded" rather than a guess. While the provider starts or
+  loads a model, the footer MUST say so and hide the slot count and thermal
+  state; only then MAY it name the configured model, as "Loading <model>…". The
+  status pill MUST NOT read Serving until the provider reports a loaded model. Text that comes from the provider (model ids, reasons,
   log lines) is shown as one plain line with control, format and separator
   characters removed and its length capped.
 - **SPEC-025-R003 Earn.** Earn MUST keep the Phase 1 status
@@ -856,14 +867,14 @@ projections (SPEC-044-R004), colour never the only signal.
   in this order: Recommended, Browse, On this Mac, Downloads. Recommended
   shows the pinned recommendation and signed catalog rows fitting this Mac
   (the former Discover default); Browse shows the full catalog and bounded
-  explicit provider search from R006. On this Mac hosts the existing Models
-  table, sections, columns, switching line, footer and disclosure. Downloads
+  explicit provider search from R006. On this Mac hosts the Models
+  sections, switching line, footer and disclosure. Downloads
   shows active/recent R014 prepare_model transactions, progress and Cancel,
   or an empty state when none exist. This is a presentation merge only:
   projection logic does not change, and every R004/R005/R006 and SPEC-044
   rule applies wherever rows render. On this Mac MUST render the SPEC-044 projection in the
-  SPEC-044-R008 sections as a table with Model, Size, Fit, Status, provider
-  completion rate per 1M tokens and Action, one reason line per row saying
+  SPEC-044-R008 sections as rows with Model, Size, Fit, Status, the provider
+  completion rate per 1M tokens when there is one, and Action, one reason line per row saying
   why the model can or cannot be served here, the SPEC-044-R004 disclosure in
   the same scroll container, a header with the count and approximate size of
   models whose weights are on this Mac, and a filter. The switching line MUST
@@ -948,7 +959,9 @@ projections (SPEC-044-R004), colour never the only signal.
   lines of at most 500 characters each, with idle-warm-up lines collapsed into
   a count and a Problems filter) and Status (app and provider software
   versions, status contract, lifecycle, slots).
-- **SPEC-025-R009 Settings.** Settings MUST host the payout wallet with the
+- **SPEC-025-R009 Settings.** Settings MUST group its content as General &
+  Startup, Local API & Connected Apps, Models & Storage, Payouts & Invites, and
+  Updates & About. Settings MUST host the payout wallet with the
   cooling-off rule (§3.2), the invite panel (§3.2), an "Open Malibu at login"
   toggle backed by `SMAppService.mainApp`, persisted menu-bar visibility and
   Dock presence controls that apply immediately without restarting the app,
@@ -1242,9 +1255,10 @@ errors. These surfaces MUST NOT introduce privacy claims.
   Transcripts MUST NOT enter logs or diagnostics exports. The task editor
   MUST state in one plain line that Malibu network runs are billed to the
   buyer key. This Mac runs are local work and MUST never count as earnings.
-- **SPEC-025-R020 Agent and Task navigation.** The sidebar MUST list **Chat,
-  Terminal, Create, Agents, Tasks, Models, Earn**, followed by the separate **Settings**
-  and **Diagnostics** utility group. Persisted Agents and Tasks selections
+- **SPEC-025-R020 Agent and Task navigation.** The sidebar MUST list, in
+  order, **Chat, Swarms, Terminal, Create** (Workspace), **Agents, Tasks**
+  (Automation), **Models, Usage, Earn** (Engine & Network), then the separate
+  **Settings** and **Diagnostics** utility group. Persisted Agents and Tasks selections
   MUST restore their destinations; existing selection migration and the
   default Chat destination MUST remain functional. Create MUST restore its
   own persisted destination. Navigation tests MUST verify order, labels and

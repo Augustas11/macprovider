@@ -188,6 +188,7 @@ final class DashboardViewTests: XCTestCase {
     func testRecoveryActionsLeaveTheMainSurfaceWhileHealthy() {
         var healthy = AgentSnapshot.empty
         healthy.state = .serving
+        healthy.currentModelID = "qwen3-8b"
         healthy.coordinatorConnected = true
         healthy.networkState = "buyer_serving"
         XCTAssertFalse(DashboardCopy.showsStatusNotice(healthy))

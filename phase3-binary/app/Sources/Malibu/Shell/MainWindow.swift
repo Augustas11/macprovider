@@ -5,10 +5,10 @@ import SwiftUI
 /// order shown; `isUtility` sections sit below the divider.
 enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
     case chat
+    case swarms
     case terminal
     case create
     case agents
-    case swarms
     case tasks
     case models
     case usage
@@ -40,7 +40,7 @@ enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
         case .terminal: return "terminal"
         case .create: return "paintbrush.pointed"
         case .agents: return "person.crop.rectangle.stack"
-        case .swarms: return "person.3.sequence"
+        case .swarms: return "point.3.connected.trianglepath.dotted"
         case .tasks: return "checklist"
         case .models: return "square.stack.3d.up"
         case .usage: return "chart.bar.xaxis"
@@ -62,15 +62,50 @@ enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
     var isUtility: Bool { self == .settings || self == .diagnostics }
     static var primary: [MalibuSection] { allCases.filter { !$0.isUtility } }
     static var utility: [MalibuSection] { allCases.filter(\.isUtility) }
+
+    /// Sidebar groups (SPEC-025-R001).
+    static let workspace: [MalibuSection] = [.chat, .swarms, .terminal, .create]
+    static let automation: [MalibuSection] = [.agents, .tasks]
+    static let engineAndNetwork: [MalibuSection] = [.models, .usage, .earn]
+
+    var searchKeywords: [String] {
+        switch self {
+        case .chat: return ["conversation", "ask", "prompt", "ai"]
+        case .terminal: return ["shell", "claude", "codex", "opencode", "crush", "harness"]
+        case .create: return ["image", "sdxl", "gallery", "generate"]
+        case .agents: return ["mcp", "tools", "named agent"]
+        case .swarms: return ["panel", "team", "legion", "flow", "council", "multi-agent", "worktree"]
+        case .tasks: return ["cron", "schedule", "automation"]
+        case .models: return ["weights", "download", "switch", "browse", "recommended"]
+        case .usage: return ["stats", "serving", "quota", "tokens", "heatmap", "speed"]
+        case .earn: return ["provider", "usdc", "payout", "pause", "resume", "dashboard"]
+        case .settings: return ["local api", "connected apps", "quick-connect", "wallet", "updates", "dock", "menu bar"]
+        case .diagnostics: return ["logs", "export", "reset", "repair", "health"]
+        }
+    }
 }
 
 /// One navigation owner retains model-tab destinations when restoring legacy links.
 @MainActor
 final class MalibuNavigation: ObservableObject {
-    @Published var selection: MalibuSection? = .chat
-    @Published var modelsTab: ModelsHubTab = .recommended
+    static let lastSectionDefaultsKey = "malibu.navigation.lastSection"
 
-    init(persistedValue: String? = nil) {
+    @Published var selection: MalibuSection? = .chat {
+        didSet {
+            if let selection {
+                persistSelection?(selection)
+            }
+        }
+    }
+    @Published var modelsTab: ModelsHubTab = .recommended
+    @Published var swarmID: UUID?
+    /// The Settings group to scroll to, cleared once shown.
+    @Published var settingsGroup: SettingsGroup?
+
+    private let persistSelection: ((MalibuSection) -> Void)?
+
+    init(persistedValue: String? = nil, persistSelection: ((MalibuSection) -> Void)? = nil) {
+        self.persistSelection = persistSelection
         if let persistedValue { showPersistedValue(persistedValue) }
     }
 
@@ -79,6 +114,16 @@ final class MalibuNavigation: ObservableObject {
     func showModels(_ tab: ModelsHubTab) {
         modelsTab = tab
         selection = .models
+    }
+
+    func showSettings(_ group: SettingsGroup) {
+        settingsGroup = group
+        selection = .settings
+    }
+
+    func showSwarm(_ id: UUID) {
+        swarmID = id
+        selection = .swarms
     }
 
     func showPersistedValue(_ value: String) {
@@ -110,8 +155,21 @@ enum ShellText {
 /// Sidebar footer: the loaded model and one health line (SPEC-025-R002).
 enum ShellSidebarPresentation {
     /// Only the model the provider reports in status counts as loaded; a
-    /// model merely named in the config is not shown as loaded.
-    static func footerModel(_ snapshot: AgentSnapshot) -> String {
+    /// model merely named in the config is not shown as loaded. While the
+    /// provider is starting or loading weights (#2589), report loading state
+    /// instead of "No model loaded".
+    /// `configuredModel` is only ever shown as loading.
+    static func footerModel(_ snapshot: AgentSnapshot, configuredModel: String? = nil) -> String {
+        if AgentSnapshotPresenter.isStartingOrLoadingModel(snapshot) {
+            let reported = snapshot.currentModelID.flatMap { $0.isEmpty ? nil : $0 }
+            if let model = reported ?? configuredModel, !model.isEmpty {
+                let name = ShellText.display(shortModelName(model), maxLength: 80)
+                return String(localized: "Loading \(name)…", comment: "Sidebar footer while a named model loads")
+            }
+            return snapshot.state == .starting
+                ? String(localized: "Starting provider…", comment: "Sidebar footer while provider is starting")
+                : String(localized: "Loading model…", comment: "Sidebar footer while model is loading")
+        }
         guard let model = snapshot.currentModelID, !model.isEmpty else {
             return String(localized: "No model loaded", comment: "Sidebar footer without a model")
         }
@@ -133,6 +191,9 @@ enum ShellSidebarPresentation {
     }
 
     static func footerHealth(_ snapshot: AgentSnapshot) -> String? {
+        if AgentSnapshotPresenter.isStartingOrLoadingModel(snapshot) {
+            return nil
+        }
         var parts: [String] = []
         if let slots = snapshot.advertisedMaxConcurrency {
             parts.append(slots == 1
@@ -154,17 +215,19 @@ enum ShellSidebarPresentation {
 @MainActor
 enum DashboardWindow {
     static let minimumContentSize = NSSize(width: 820, height: 560)
-    static let defaultContentSize = NSSize(width: 1040, height: 740)
+    static let defaultContentSize = NSSize(width: 1120, height: 760)
 
     static func make(
         agent: MalibuAgent,
         navigation: MalibuNavigation = MalibuNavigation(),
+        stores: ShellStores = ShellStores(),
         onExportDiagnostics: @escaping () -> Void,
         onResetProvider: @escaping () -> Void
     ) -> NSWindow {
         let hosting = NSHostingController(rootView: MainShellView(
             agent: agent,
             navigation: navigation,
+            stores: stores,
             onExportDiagnostics: onExportDiagnostics,
             onResetProvider: onResetProvider
         ))
@@ -180,21 +243,56 @@ enum DashboardWindow {
     }
 }
 
+/// The state the main window owns, so it survives switching sections.
+@MainActor
+final class ShellStores {
+    let models: ModelManagementStore
+    let chat: ChatStore
+    let usage: BuyerUsageStore
+
+    init(models: ModelManagementStore? = nil, chat: ChatStore? = nil, usage: BuyerUsageStore? = nil) {
+        self.models = models ?? .shared
+        self.chat = chat ?? ChatStore(historyStore: ChatHistoryStore(), settingsStore: ChatSettingsStore())
+        self.usage = usage ?? BuyerUsageStore()
+    }
+}
+
 struct MainShellView: View {
     @ObservedObject var agent: MalibuAgent
     @ObservedObject var navigation: MalibuNavigation
     let onExportDiagnostics: () -> Void
     let onResetProvider: () -> Void
-    @ObservedObject private var modelStore = ModelManagementStore.shared
+    @ObservedObject private var modelStore: ModelManagementStore
+    @ObservedObject private var chatStore: ChatStore
+    @ObservedObject private var usageStore: BuyerUsageStore
     @StateObject private var terminalWorkspace = TerminalWorkspace()
     @StateObject private var createStore = CreateStore()
-    @StateObject private var chatStore = ChatStore(historyStore: ChatHistoryStore(), settingsStore: ChatSettingsStore())
-    @StateObject private var usageStore = BuyerUsageStore()
+    private let stores: ShellStores
+    @State private var showingCommandPalette = false
+    @State private var paletteAction: (() -> Void)?
+    @State private var switchRow: MalibuModelRow?
+
+    init(
+        agent: MalibuAgent,
+        navigation: MalibuNavigation,
+        stores: ShellStores,
+        onExportDiagnostics: @escaping () -> Void,
+        onResetProvider: @escaping () -> Void
+    ) {
+        self.agent = agent
+        self.navigation = navigation
+        self.stores = stores
+        self.onExportDiagnostics = onExportDiagnostics
+        self.onResetProvider = onResetProvider
+        modelStore = stores.models
+        chatStore = stores.chat
+        usageStore = stores.usage
+    }
 
     var body: some View {
         NavigationSplitView {
             sidebar
-                .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 260)
+                .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 256)
         } detail: {
             // A minimum width keeps wrapped text from being measured at zero
             // width, which made fixed-height text columns overflow the window.
@@ -226,6 +324,40 @@ struct MainShellView: View {
         .task { await agent.runLiveActivityPolling() }
         // #2536: buyer usage for the sidebar meter and the Usage screen.
         .task { await usageStore.runRefreshLoop() }
+        // The chosen action runs after the palette closes, so it can open its
+        // own sheet.
+        .sheet(isPresented: $showingCommandPalette, onDismiss: {
+            paletteAction?()
+            paletteAction = nil
+        }) {
+            CommandPalette(items: paletteItems) { paletteAction = $0.run }
+                .task {
+                    if chatStore.networkModels.isEmpty { await chatStore.refreshNetworkModels() }
+                }
+        }
+        // Here rather than on the sidebar button, which can be collapsed away.
+        .background {
+            Button("Go to…") { showingCommandPalette = true }
+                .keyboardShortcut("k", modifiers: .command)
+                .opacity(0)
+                .accessibilityHidden(true)
+        }
+        .sheet(item: $switchRow) { row in
+            ModelSwitchSheet(store: modelStore, row: row, isRevert: false) { switchRow = nil }
+        }
+    }
+
+    private var paletteItems: [CommandPalette.Item] {
+        CommandPalette.items(
+            navigation: navigation,
+            models: modelStore.rows,
+            canSwitchModel: modelStore.canPerformModelAction,
+            chatModels: chatStore.networkModels.map(\.id),
+            swarms: AgentTaskRuntime.shared.swarms.swarms,
+            newChat: { chatStore.newConversation() },
+            chatWith: { chatStore.newConversation(with: $0) },
+            switchTo: { switchRow = $0 }
+        )
     }
 
     private var sidebar: some View {
@@ -239,33 +371,36 @@ struct MainShellView: View {
                     StatusPillView(pill: AgentSnapshotPresenter.statusPill(agent.snapshot))
                 }
                 Spacer(minLength: 0)
+                Button {
+                    showingCommandPalette = true
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(MalibuDesign.quietFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help("Go to… (⌘K)")
+                .accessibilityLabel("Go to")
+                .accessibilityIdentifier("malibu.sidebar.command-palette")
             }
             .padding(.horizontal, 14)
-            .padding(.top, 34)
-            .padding(.bottom, 10)
+            .padding(.top, 6)
+            .padding(.bottom, 6)
 
             List(selection: $navigation.selection) {
-                Section {
-                    ForEach(MalibuSection.primary) { section in
-                        Label(section.title, systemImage: section.systemImage)
-                            .tag(section)
-                            .accessibilityIdentifier("malibu.sidebar.\(section.rawValue)")
-                    }
-                }
-                Section {
-                    ForEach(MalibuSection.utility) { section in
-                        Label(section.title, systemImage: section.systemImage)
-                            .tag(section)
-                            .accessibilityIdentifier("malibu.sidebar.\(section.rawValue)")
-                    }
-                }
+                Section("Workspace") { rows(MalibuSection.workspace) }
+                Section("Automation") { rows(MalibuSection.automation) }
+                Section("Engine & Network") { rows(MalibuSection.engineAndNetwork) }
+                Section { rows(MalibuSection.utility) }
             }
             .listStyle(.sidebar)
 
             Divider()
             VStack(alignment: .leading, spacing: 2) {
-                Text(ShellSidebarPresentation.footerModel(agent.snapshot))
-                    .font(.caption.monospaced())
+                Text(footerModel)
+                    .font(.caption.weight(.medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .help(ShellText.display(agent.snapshot.currentModelID ?? ""))
@@ -304,6 +439,22 @@ struct MainShellView: View {
         }
     }
 
+    private func rows(_ sections: [MalibuSection]) -> some View {
+        ForEach(sections) { section in
+            Label(section.title, systemImage: section.systemImage)
+                .tag(section)
+                .accessibilityIdentifier("malibu.sidebar.\(section.rawValue)")
+        }
+    }
+
+    private var footerModel: String {
+        let starting = AgentSnapshotPresenter.isStartingOrLoadingModel(agent.snapshot)
+        return ShellSidebarPresentation.footerModel(
+            agent.snapshot,
+            configuredModel: starting ? ProviderConfig.readModel() : nil
+        )
+    }
+
     @ViewBuilder
     private var detail: some View {
         switch navigation.selection ?? .chat {
@@ -325,15 +476,15 @@ struct MainShellView: View {
         case .agents:
             AgentsScreen(store: AgentTaskRuntime.shared.agents)
         case .swarms:
-            SwarmsScreen(store: AgentTaskRuntime.shared.swarms, runner: AgentTaskRuntime.shared.swarmRunner, agents: AgentTaskRuntime.shared.agents)
+            SwarmsScreen(store: AgentTaskRuntime.shared.swarms, runner: AgentTaskRuntime.shared.swarmRunner, agents: AgentTaskRuntime.shared.agents, selection: $navigation.swarmID)
         case .tasks:
             TasksScreen(store: AgentTaskRuntime.shared.tasks, scheduler: AgentTaskRuntime.shared.scheduler, agents: AgentTaskRuntime.shared.agents, swarms: AgentTaskRuntime.shared.swarms)
         case .models:
             ModelsHubScreen(store: modelStore, agent: agent, selection: $navigation.modelsTab)
         case .usage:
-            UsageScreen(store: usageStore, agent: agent, openTerminal: { navigation.show(.terminal) })
+            UsageScreen(store: usageStore, agent: agent, models: modelStore, openTerminal: { navigation.show(.terminal) })
         case .settings:
-            SettingsScreen(agent: agent)
+            SettingsScreen(agent: agent, group: $navigation.settingsGroup)
         case .diagnostics:
             DiagnosticsScreen(
                 agent: agent,
@@ -341,87 +492,5 @@ struct MainShellView: View {
                 onResetProvider: onResetProvider
             )
         }
-    }
-}
-
-/// The single status pill: colour plus a text label, never colour alone.
-struct StatusPillView: View {
-    let pill: AgentSnapshotPresenter.StatusPill
-
-    var body: some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(color)
-                .frame(width: 7, height: 7)
-            Text(pill.label)
-                .font(.caption.weight(.semibold))
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(Capsule().fill(color.opacity(0.14)))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(pill.accessibilityLabel)
-        .accessibilityIdentifier("malibu.dashboard.status-pill")
-    }
-
-    private var color: Color {
-        switch pill.tone {
-        case .positive: return .green
-        case .neutral: return .secondary
-        case .attention: return .red
-        }
-    }
-}
-
-/// A rounded panel used by every screen.
-struct ShellPanel<Content: View>: View {
-    let title: String?
-    @ViewBuilder let content: Content
-
-    init(_ title: String? = nil, @ViewBuilder content: () -> Content) {
-        self.title = title
-        self.content = content()
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let title {
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            content
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.gray.opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(Color.gray.opacity(0.18), lineWidth: 1)
-                )
-        )
-    }
-}
-
-/// A label/value pair used by the Provider, Diagnostics and Settings screens.
-struct MetricRow: View {
-    let title: String
-    let value: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.callout)
-                .lineLimit(nil)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title): \(value)")
     }
 }

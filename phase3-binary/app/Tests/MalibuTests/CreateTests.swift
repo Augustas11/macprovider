@@ -7,7 +7,7 @@ import XCTest
 final class CreateTests: XCTestCase {
     func testSidebarIncludesCreateInRequiredOrder() {
         XCTAssertEqual(MalibuSection.allCases.map(\.title),
-                       ["Chat", "Terminal", "Create", "Agents", "Swarms", "Tasks", "Models", "Usage", "Earn", "Settings", "Diagnostics"])
+                       ["Chat", "Swarms", "Terminal", "Create", "Agents", "Tasks", "Models", "Usage", "Earn", "Settings", "Diagnostics"])
         XCTAssertEqual(MalibuNavigation(persistedValue: "create").selection, .create)
     }
 

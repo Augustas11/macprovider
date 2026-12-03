@@ -12,6 +12,7 @@ struct UsageScreen: View {
 
     @ObservedObject var store: BuyerUsageStore
     let agent: MalibuAgent?
+    let models: ModelManagementStore
     let openTerminal: () -> Void
     @StateObject private var localStats = LocalServingStatsStore()
     @State private var surface: Surface
@@ -19,10 +20,12 @@ struct UsageScreen: View {
     init(
         store: BuyerUsageStore,
         agent: MalibuAgent? = nil,
+        models: ModelManagementStore? = nil,
         openTerminal: @escaping () -> Void
     ) {
         self.store = store
         self.agent = agent
+        self.models = models ?? .shared
         self.openTerminal = openTerminal
         let initial: Surface = (agent != nil && store.phase == .noKey) ? .thisMac : .network
         _surface = State(initialValue: initial)
@@ -32,17 +35,16 @@ struct UsageScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if agent != nil {
-                    Picker("Usage source", selection: $surface) {
+                    MalibuSegmentedPicker("Usage source", selection: $surface) {
                         ForEach(Surface.allCases) { tab in
                             Text(tab.rawValue).tag(tab)
                         }
                     }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 280)
+                    .fixedSize()
                     .accessibilityIdentifier("malibu.usage.surface-picker")
                 }
                 if surface == .thisMac, agent != nil {
-                    LocalServingDashboardView(store: localStats, agent: agent)
+                    LocalServingDashboardView(store: localStats, agent: agent, models: models)
                 } else {
                     header
                     content

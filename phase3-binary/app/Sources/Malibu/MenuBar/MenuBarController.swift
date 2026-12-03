@@ -1,10 +1,12 @@
 import AppKit
 import Combine
+import SwiftUI
 
 @MainActor
 final class MenuBarController {
     enum Action {
         case openDashboard
+        case quickChat
         case openUsage
         case openEarnings
         case openOnboarding
@@ -20,9 +22,11 @@ final class MenuBarController {
     }
 
     private let statusItem: NSStatusItem
+    private let glance = NSPopover()
     private let agent: MalibuAgent
     private let onAction: (Action) -> Void
     private var dismissalStore: UnclaimedBadgeDismissalStore
+    private var glanceClosedAt = Date.distantPast
     private var cancellables: Set<AnyCancellable> = []
     private var latestSnapshot: AgentSnapshot = .empty
     private var dismissedUnclaimedThreshold: Double?
@@ -72,8 +76,24 @@ final class MenuBarController {
             updateMenu(menu, snapshot: latestSnapshot)
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 2), in: button)
         } else {
-            onAction(.openDashboard)
+            toggleGlance(from: button)
         }
+    }
+
+    private func toggleGlance(from button: NSStatusBarButton) {
+        if glance.isShown {
+            glance.performClose(nil)
+            return
+        }
+        // The click that dismisses a transient popover also reaches this button.
+        guard Date().timeIntervalSince(glanceClosedAt) > 0.3 else { return }
+        glance.behavior = .transient
+        glance.contentViewController = NSHostingController(rootView: MenuBarGlance(agent: agent) { [weak self] action in
+            self?.glance.performClose(nil)
+            self?.onAction(action)
+        })
+        glance.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        glance.contentViewController?.view.window?.makeKey()
     }
 
     private func buildMenu() -> NSMenu {
@@ -123,7 +143,8 @@ final class MenuBarController {
         menu.addItem(dismissBadgeItem)
 
         menu.addItem(.separator())
-        menu.addItem(action("Quick Chat", key: "d") { self.onAction(.openDashboard) })
+        menu.addItem(action("Open Malibu", key: "d") { self.onAction(.openDashboard) })
+        menu.addItem(action("Quick Chat", key: "") { self.onAction(.quickChat) })
         menu.addItem(action("Serving Stats", key: "") { self.onAction(.openUsage) })
         menu.addItem(action("Earn", key: "") { self.onAction(.openEarnings) })
         menu.addItem(action(String(localized: "Settings…", comment: "Menu bar settings action"), key: ",") { self.onAction(.openSettings) })
@@ -131,7 +152,7 @@ final class MenuBarController {
         menu.addItem(action("Reset Provider Service…", key: "") { self.onAction(.resetProviderService) })
         menu.addItem(action("Export Diagnostics…", key: "") { self.onAction(.exportDiagnostics) })
         menu.addItem(.separator())
-        let pauseItem = action("Pause Earning", key: "") { self.onAction(.pause) }
+        let pauseItem = action("Pause Earning…", key: "") { self.onAction(.pause) }
         pauseItem.identifier = .pauseAction
         menu.addItem(pauseItem)
         let resumeItem = action("Resume Earning", key: "") { self.onAction(.resume) }
@@ -155,6 +176,16 @@ final class MenuBarController {
     }
 
     private func subscribeToState() {
+        NotificationCenter.default.publisher(for: NSPopover.willCloseNotification, object: glance)
+            .sink { [weak self] _ in self?.glanceClosedAt = Date() }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: NSPopover.didCloseNotification, object: glance)
+            .sink { [weak self] _ in
+                guard let self, !self.glance.isShown else { return }
+                // Ends the popover's live polling.
+                self.glance.contentViewController = nil
+            }
+            .store(in: &cancellables)
         agent.$snapshot
             .receive(on: RunLoop.main)
             .sink { [weak self] snapshot in
@@ -200,13 +231,7 @@ final class MenuBarController {
         )
         let isLocalOnly = ProviderConfig.readLocalOnly()
         let activeModelName = ShellSidebarPresentation.footerModel(snapshot)
-        let localOnlyStatus: String = {
-            switch snapshot.state {
-            case .serving: return "Local AI ready"
-            case .starting, .reconnecting: return "Starting local AI…"
-            default: return status.label
-            }
-        }()
+        let localOnlyStatus = MenuBarPresentation.localOnlyStatus(snapshot)
         menu.item(withIdentifier: .activeModelRow)?.title = isLocalOnly
             ? "Model: \(activeModelName) · Local only"
             : "Model: \(activeModelName)"
@@ -265,13 +290,7 @@ final class MenuBarController {
         let activeModelName = ShellSidebarPresentation.footerModel(snapshot)
         let rewardVerdict = AgentSnapshotPresenter.rewardVerdict(snapshot)
         let status = AgentSnapshotPresenter.consolidatedStatus(snapshot)
-        let localOnlyStatus: String = {
-            switch snapshot.state {
-            case .serving: return "Local AI ready"
-            case .starting, .reconnecting: return "Starting local AI…"
-            default: return status.label
-            }
-        }()
+        let localOnlyStatus = MenuBarPresentation.localOnlyStatus(snapshot)
         var lines = [
             "Model: \(activeModelName)",
             isLocalOnly ? localOnlyStatus : status.label,
@@ -282,7 +301,7 @@ final class MenuBarController {
         if let cliLine = AgentSnapshotPresenter.cliVersionMenuLine(snapshot) {
             lines.append(cliLine)
         }
-        lines.append("Click for Quick Chat · Right-click for menu")
+        lines.append("Click for status · Right-click for menu")
         return lines.joined(separator: "\n")
     }
 }
