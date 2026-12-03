@@ -182,10 +182,10 @@ final class NativeMTPAdmissionSidecarTests: XCTestCase {
         XCTAssertEqual(try MLXSnapshotIdentity.compute(directory: captured.targetURL).digest, digest)
     }
 
-    func testCaptureArtifactsReusesNestedTokenizerAndManifestAlreadyCopiedByParentDirectories() throws {
-        let fixture = try makeFixture()
-        defer { try? FileManager.default.removeItem(at: fixture.root) }
-
+    /// Moves the fixture's files into `target/` and `mtp/` directory artifacts.
+    private func directoryArtifactSidecar(
+        _ fixture: Fixture
+    ) throws -> (sidecar: Data, targetDigest: String, mtpDigest: String) {
         let targetDirectory = fixture.snapshot.appendingPathComponent("target", isDirectory: true)
         let mtpDirectory = fixture.snapshot.appendingPathComponent("mtp", isDirectory: true)
         try FileManager.default.createDirectory(at: targetDirectory, withIntermediateDirectories: true)
@@ -210,7 +210,7 @@ final class NativeMTPAdmissionSidecarTests: XCTestCase {
         let mtpDigest = try MLXSnapshotIdentity.compute(directory: mtpDirectory).digest
         let tokenizerDigest = fixture.digests["tokenizer.json"]!
         let manifestDigest = fixture.digests["mtp-manifest.json"]!
-        let sidecar = try fixture.mutatingRoot({ root in
+        return (try fixture.mutatingRoot({ root in
             var artifacts = root["artifacts"] as! [String: Any]
             artifacts["target"] = ["path": "target", "sha256": targetDigest]
             artifacts["mtp"] = ["path": "mtp", "sha256": mtpDigest]
@@ -220,7 +220,14 @@ final class NativeMTPAdmissionSidecarTests: XCTestCase {
             var mtp = root["mtp"] as! [String: Any]
             mtp["manifest_sha256"] = manifestDigest
             root["mtp"] = mtp
-        }, recomputeTuple: true)
+        }, recomputeTuple: true), targetDigest, mtpDigest)
+    }
+
+    func testCaptureArtifactsReusesNestedTokenizerAndManifestAlreadyCopiedByParentDirectories() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+        let (sidecar, targetDigest, mtpDigest) = try directoryArtifactSidecar(fixture)
         let sidecarURL = fixture.root.appendingPathComponent("native-mtp-admission.json")
         let signatureURL = fixture.root.appendingPathComponent("native-mtp-admission.json.sig")
         try sidecar.write(to: sidecarURL)
@@ -241,6 +248,31 @@ final class NativeMTPAdmissionSidecarTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: captured.manifestURL), Data(#"{"layout":"mtp"}"#.utf8))
         XCTAssertEqual(try MLXSnapshotIdentity.compute(directory: captured.targetURL).digest, targetDigest)
         XCTAssertEqual(try MLXSnapshotIdentity.compute(directory: captured.mtpURL).digest, mtpDigest)
+        // The capture's own hashes serve the post-load check; a change voids them.
+        XCTAssertEqual(
+            try ModelRuntime.verifyLoadedArtifact(directory: captured.targetURL, expectedSHA256: targetDigest), "identity")
+        let staged = captured.targetURL.appendingPathComponent("model.safetensors")
+        XCTAssertEqual(chmod(staged.path, 0o600), 0)
+        try Data("TARGET weights".utf8).write(to: staged)
+        XCTAssertThrowsError(
+            try ModelRuntime.verifyLoadedArtifact(directory: captured.targetURL, expectedSHA256: targetDigest))
+    }
+
+    func testCaptureRejectsDirectoryMemberRewrittenAfterValidation() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let (sidecar, _, _) = try directoryArtifactSidecar(fixture)
+        let member = fixture.snapshot.appendingPathComponent("target/model.safetensors")
+        let original = try Data(contentsOf: member)
+        defer { NativeMTPAdmissionSidecar.testingDescriptorCaptureMutationHook = nil }
+        // Same bytes, written in place: only the file's identity changes.
+        NativeMTPAdmissionSidecar.testingDescriptorCaptureMutationHook = { _ in
+            let handle = try FileHandle(forWritingTo: member)
+            try handle.write(contentsOf: original)
+            try handle.close()
+        }
+
+        XCTAssertEqual(try rejectedCaptureError(sidecar, fixture: fixture), .artifactDigestMismatch("target"))
     }
 
     func testCaptureRejectsPathSwapAfterValidation() throws {

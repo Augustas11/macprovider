@@ -2405,6 +2405,8 @@ enum NativeMTPAdmissionSidecar {
         let initialStat: stat
         let isDirectory: Bool
         let sha256: String
+        /// A directory's files as they were when hashed; empty for a file.
+        let stamps: [DescriptorFileStamp]
 
         init(
             relativePath: String,
@@ -2413,7 +2415,8 @@ enum NativeMTPAdmissionSidecar {
             artifactFD: Int32,
             initialStat: stat,
             isDirectory: Bool,
-            sha256: String
+            sha256: String,
+            stamps: [DescriptorFileStamp] = []
         ) {
             self.relativePath = relativePath
             self.leafName = leafName
@@ -2422,6 +2425,7 @@ enum NativeMTPAdmissionSidecar {
             self.initialStat = initialStat
             self.isDirectory = isDirectory
             self.sha256 = sha256
+            self.stamps = stamps
         }
 
         deinit {
@@ -2512,7 +2516,8 @@ enum NativeMTPAdmissionSidecar {
                 artifactFD: artifactFD,
                 initialStat: st,
                 isDirectory: true,
-                sha256: identity.digest
+                sha256: identity.digest,
+                stamps: identity.stamps
             )
         }
         guard (st.st_mode & S_IFMT) == S_IFREG, st.st_nlink == 1 else {
@@ -2627,15 +2632,19 @@ enum NativeMTPAdmissionSidecar {
             throw NativeMTPAdmissionSidecarError.artifactTooLarge(relativePath)
         }
         var total: Int64 = 0
-        var manifest = ""
         for stamp in before {
             total += stamp.size
             guard total <= maxSnapshotTreeBytes else {
                 throw NativeMTPAdmissionSidecarError.artifactTooLarge(relativePath)
             }
-            let sha = try hashDescriptorRelativeFile(directoryFD: directoryFD, relativePath: relativePath, stamp: stamp)
-            manifest += "\(stamp.relativePath)\n\(stamp.size)\n\(sha)\n"
         }
+        // Each file is hashed over its own descriptor, so files hash in parallel.
+        let hashes = try ModelArtifactVerifier.concurrentMap(before) { stamp in
+            try hashDescriptorRelativeFile(directoryFD: directoryFD, relativePath: relativePath, stamp: stamp)
+        }
+        let manifest = zip(before, hashes)
+            .map { stamp, sha in "\(stamp.relativePath)\n\(stamp.size)\n\(sha)\n" }
+            .joined()
         guard try descriptorStamps(directoryFD: directoryFD, prefix: "", relativePath: relativePath) == before else {
             throw NativeMTPAdmissionSidecarError.artifactNotRegularFile(relativePath)
         }
@@ -2872,15 +2881,18 @@ enum NativeMTPAdmissionSidecar {
                         budget: &budget
                     )
                     try validateArtifactEntryUnchanged(validated)
-                    let sourceDigest = try computeDirectoryIdentityDescriptorRelative(
+                    // The source was hashed at validation; it only has to be
+                    // unchanged since. The staged bytes, which are what the
+                    // runtime loads, are always hashed in full below.
+                    let sourceStamps = try descriptorStamps(
                         directoryFD: validated.artifactFD,
+                        prefix: "",
                         relativePath: artifact.path
-                    ).digest
-                    guard sourceDigest == artifact.sha256 else {
+                    )
+                    guard sourceStamps == validated.stamps else {
                         throw NativeMTPAdmissionSidecarError.artifactDigestMismatch(name)
                     }
-                    let stagedDigest = try MLXSnapshotIdentity.compute(directory: destination).digest
-                    guard stagedDigest == artifact.sha256 else {
+                    guard try stagedDirectoryDigest(destination) == artifact.sha256 else {
                         throw NativeMTPAdmissionSidecarError.artifactDigestMismatch(name)
                     }
                 } else {
@@ -2929,6 +2941,19 @@ enum NativeMTPAdmissionSidecar {
             try? NativeMTPAdmissionCapturedArtifacts.removePrivateCaptureTree(stagingRoot, fileManager: fileManager)
             throw error
         }
+    }
+
+    /// Hashes the staged copy and records its per-file hashes, so the
+    /// post-load check and the weights manifest reuse them for this path.
+    private static func stagedDirectoryDigest(_ directory: URL) throws -> String {
+        // A file hashed within 1 ms of its last change is never recorded, and
+        // the copy has just set every file's mode.
+        usleep(2_000)
+        let inspection = try ModelArtifactVerifier.inspectCanonicalArtifact(directory: directory, recordForReuse: true)
+        guard ModelArtifactVerifier.treeMatches(inspection.files, directory: directory) else {
+            throw MLXSnapshotIdentityError.changedWhileHashing
+        }
+        return inspection.sha256
     }
 
     private static func copyDirectoryDescriptorRelative(
@@ -3228,7 +3253,12 @@ enum NativeMTPAdmissionSidecar {
         }
         for case let url as URL in enumerator {
             let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            chmod(url.path, isDirectory ? 0o500 : 0o400)
+            let mode: mode_t = isDirectory ? 0o500 : 0o400
+            // chmod moves ctime even when the mode is unchanged, which would
+            // void the hashes recorded for the staged files.
+            var info = stat()
+            if lstat(url.path, &info) == 0, (info.st_mode & 0o7777) == mode { continue }
+            chmod(url.path, mode)
         }
         chmod(root.path, 0o500)
     }
