@@ -1,17 +1,14 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
-## Provider hosting DX end-to-end completion (Related: #2560) — merged 2026-12-03, pending next Pearl runtime cut
+## Pearl runtime `v1.8.309` — LIVE (2026-12-03)
 
-- [PR 2599](https://github.com/Augustas11/macprovider/pull/2599) (Related: #2560), merged 2026-12-03 as `2b1148aba` (CI green, 4-lane audited PASS, approved & merged by `antfleet-ops`):
-  - **Track 1 & 2 surfaces:** `verification_tier` on coordinator `GET /v1/models` and gateway `/v1/models` sanitizer, `verification_tier` + `probed_capabilities` on `GET /v1/pool/check` and `GET /v1/auth/me/providers`.
-  - **Track 4a (live `$0` owner self-probe):** `request_log.owner_self_test` additive migration, internal-only `withOwnerSelfTest` flag forcing `$0` settlement/credit/emission and skipping `NoteBuyerSuccess`, `(*buyer.Server).DispatchOwnerSelfProbe`, dual portal-session + provider-token auth on `POST /v1/providers/owner-self-probe`, and nginx routing (`nginx-portal.malibu.tech.conf`, `nginx-coordinator.malibu.tech.conf`).
-  - **Track 4b (asymmetric custom price notice):** `CustomPriceStore` on `reqLogStore.DB()` (64-row cap/provider, `LIMIT 200`, sub-second round-up on 24h notice), `GET /v1/custom-prices`, `GET|PUT /v1/providers/{provider_id}/custom-price`, and nginx routing.
-  - **Track 5a (scoped host tokens):** fail-closed allowlist `ScopeAllowsAccountMutation`, `403 token_scope_insufficient` on referral and model-admission mutations, and `token_scope` in WS `AuthResponse` + `GET /v1/auth/me/providers`.
-- **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run` (coordinator + gateway + nginx configs); also publish refreshed `frontdoor/provider-portal`, `frontdoor/console`, and `docs/agent-onboarding/SKILL.md` + `.well-known/skills/index.json` to `get.malibu.tech`. Provider CLI / `Malibu.app` half rides the next CLI cut after `v1.8.308` (`docs/releases/cli-release-train.md`).
+- **Deployed:** Pearl runtime `v1.8.309` (`43de55269`, release run `47046312088`, approved by `antfleet-ops`, applied and committed via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `ok` `v1.8.309`, `pool_ready: 2`, `gateway_buyer_hold: false`, no pending stats migrations).
+- **Live changes included in `v1.8.309`:**
+  - [PR 2584](https://github.com/Augustas11/macprovider/pull/2584) (Related: #2579), merged 2026-12-02 as `601b0a010`: swarm-aware affinity routing and fail-closed per-swarm usage rollup (`GET /v1/swarms/{swarm_id}/usage`).
+  - [PR 2599](https://github.com/Augustas11/macprovider/pull/2599) (Related: #2560), merged 2026-12-03 as `2b1148aba`: coordinator/gateway Tracks 1–5 (`verification_tier`, `probed_capabilities`, `$0` owner self-probe, asymmetric custom price notice, scoped host tokens). Remaining non-runtime follow-ups: publish refreshed `frontdoor/provider-portal`, `frontdoor/console`, and `docs/agent-onboarding/SKILL.md` + `.well-known/skills/index.json` to `get.malibu.tech`; provider CLI / `Malibu.app` half rides the next CLI cut after `v1.8.308`.
 
-## Swarm routing and private-stream settlement — merged, not live yet
+## Private-stream buyer sidecar — merged, buyer-side rebuild pending
 
-- [PR 2584](https://github.com/Augustas11/macprovider/pull/2584) (Related: #2579), merged 2026-12-02 as `601b0a010`: the gateway and coordinator route one swarm's seats together and report usage per swarm (`GET /v1/swarms/{swarm_id}/usage`). Live step: the next Pearl runtime cut (`scripts/ops/pearl-runtime.sh status`, then `next --run`).
 - [PR 2606](https://github.com/Augustas11/macprovider/pull/2606) (Related: #2552), merged 2026-12-03 as `7fab17c47`: finished private streams settle normally instead of being recorded as a client disconnect. Live step: rebuild the buyer-side `malibu-privacy-proxy` and repeat the streaming check.
 
 ## Provider slot ceiling 32 in the template (SPEC-002 v1.6.45, Related: #2548) — merged with the #2548 campaign PR, already live
