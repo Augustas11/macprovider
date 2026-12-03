@@ -47,6 +47,12 @@ extension AgentSnapshotPresenter {
         case .live:
             return StatusPill(label: "Serving", tone: .positive)
         case .settingUp:
+            if isStartingOrLoadingModel(s) {
+                return StatusPill(
+                    label: s.state == .starting ? "Starting…" : "Loading model…",
+                    tone: .neutral
+                )
+            }
             return StatusPill(label: "Setting up", tone: .neutral)
         case .needsAttention:
             return status.tone == .attention

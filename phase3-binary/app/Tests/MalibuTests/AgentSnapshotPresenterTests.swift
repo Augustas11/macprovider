@@ -1711,6 +1711,7 @@ final class AgentSnapshotPresenterTests: XCTestCase {
     func testTrustedSnapshotRetainsAuthoritativeHistoricalHoldCopy() {
         var snapshot = AgentSnapshot.empty
         snapshot.state = .serving
+        snapshot.currentModelID = "qwen3-8b"
         snapshot.networkState = "buyer_serving"
         snapshot.walletBound = true
         snapshot.malibuAccruedToday = 2
@@ -2309,6 +2310,7 @@ final class AgentSnapshotPresenterTests: XCTestCase {
     private func buyerServingObservationSnapshot(observedAt: Date) -> AgentSnapshot {
         var snapshot = AgentSnapshot.empty
         snapshot.state = .serving
+        snapshot.currentModelID = "qwen3-8b"
         snapshot.localStatusCapabilities = ["status_observation_v1"]
         snapshot.statusObservationID = "observation-a"
         snapshot.statusObservedAt = observedAt

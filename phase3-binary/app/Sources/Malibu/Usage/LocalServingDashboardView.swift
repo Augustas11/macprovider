@@ -54,12 +54,11 @@ struct LocalServingDashboardView: View {
 
             // Compact filter toolbar that fits cleanly at 820px minimum window width.
             HStack(spacing: 10) {
-                Picker("Range", selection: $store.statsRange) {
+                MalibuSegmentedPicker("Range", selection: $store.statsRange) {
                     ForEach(LocalServingStatsStore.StatsRange.allCases) { range in
                         Text(range.rawValue).tag(range)
                     }
                 }
-                .pickerStyle(.segmented)
                 .frame(width: 164)
 
                 Button {

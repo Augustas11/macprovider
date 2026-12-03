@@ -62,15 +62,57 @@ enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
     var isUtility: Bool { self == .settings || self == .diagnostics }
     static var primary: [MalibuSection] { allCases.filter { !$0.isUtility } }
     static var utility: [MalibuSection] { allCases.filter(\.isUtility) }
+
+    /// Visual sidebar groups that keep SPEC-025 ordering intact while breaking
+    /// up the 9-item primary list into scannable mental models (#2574).
+    static var workspace: [MalibuSection] { [.chat, .terminal, .create] }
+    static var automation: [MalibuSection] { [.agents, .swarms, .tasks] }
+    static var engineAndNetwork: [MalibuSection] { [.models, .usage, .earn] }
+
+    var sidebarGroupTitle: String {
+        switch self {
+        case .chat, .terminal, .create: return "Workspace"
+        case .agents, .swarms, .tasks: return "Automation"
+        case .models, .usage, .earn: return "Engine & Network"
+        case .settings, .diagnostics: return "System"
+        }
+    }
+
+    var searchKeywords: [String] {
+        switch self {
+        case .chat: return ["conversation", "ask", "prompt", "ai"]
+        case .terminal: return ["shell", "claude", "codex", "opencode", "crush", "harness"]
+        case .create: return ["image", "sdxl", "gallery", "generate"]
+        case .agents: return ["mcp", "tools", "named agent"]
+        case .swarms: return ["panel", "team", "legion", "flow", "council", "multi-agent", "worktree"]
+        case .tasks: return ["cron", "schedule", "automation"]
+        case .models: return ["weights", "download", "switch", "browse", "recommended"]
+        case .usage: return ["stats", "serving", "quota", "tokens", "heatmap", "speed"]
+        case .earn: return ["provider", "usdc", "payout", "pause", "resume", "dashboard"]
+        case .settings: return ["local api", "connected apps", "quick-connect", "wallet", "updates", "dock", "menu bar"]
+        case .diagnostics: return ["logs", "export", "reset", "repair", "health"]
+        }
+    }
 }
 
 /// One navigation owner retains model-tab destinations when restoring legacy links.
 @MainActor
 final class MalibuNavigation: ObservableObject {
-    @Published var selection: MalibuSection? = .chat
+    static let lastSectionDefaultsKey = "malibu.navigation.lastSection"
+
+    @Published var selection: MalibuSection? = .chat {
+        didSet {
+            if let selection {
+                persistSelection?(selection)
+            }
+        }
+    }
     @Published var modelsTab: ModelsHubTab = .recommended
 
-    init(persistedValue: String? = nil) {
+    private let persistSelection: ((MalibuSection) -> Void)?
+
+    init(persistedValue: String? = nil, persistSelection: ((MalibuSection) -> Void)? = nil) {
+        self.persistSelection = persistSelection
         if let persistedValue { showPersistedValue(persistedValue) }
     }
 
@@ -110,8 +152,15 @@ enum ShellText {
 /// Sidebar footer: the loaded model and one health line (SPEC-025-R002).
 enum ShellSidebarPresentation {
     /// Only the model the provider reports in status counts as loaded; a
-    /// model merely named in the config is not shown as loaded.
+    /// model merely named in the config is not shown as loaded. While the
+    /// provider is starting or loading weights (#2589), report loading state
+    /// instead of "No model loaded".
     static func footerModel(_ snapshot: AgentSnapshot) -> String {
+        if AgentSnapshotPresenter.isStartingOrLoadingModel(snapshot) {
+            return snapshot.state == .starting
+                ? String(localized: "Starting provider…", comment: "Sidebar footer while provider is starting")
+                : String(localized: "Loading model…", comment: "Sidebar footer while model is loading")
+        }
         guard let model = snapshot.currentModelID, !model.isEmpty else {
             return String(localized: "No model loaded", comment: "Sidebar footer without a model")
         }
@@ -133,6 +182,9 @@ enum ShellSidebarPresentation {
     }
 
     static func footerHealth(_ snapshot: AgentSnapshot) -> String? {
+        if AgentSnapshotPresenter.isStartingOrLoadingModel(snapshot) {
+            return nil
+        }
         var parts: [String] = []
         if let slots = snapshot.advertisedMaxConcurrency {
             parts.append(slots == 1
@@ -154,7 +206,7 @@ enum ShellSidebarPresentation {
 @MainActor
 enum DashboardWindow {
     static let minimumContentSize = NSSize(width: 820, height: 560)
-    static let defaultContentSize = NSSize(width: 1040, height: 740)
+    static let defaultContentSize = NSSize(width: 1120, height: 760)
 
     static func make(
         agent: MalibuAgent,
@@ -190,6 +242,7 @@ struct MainShellView: View {
     @StateObject private var createStore = CreateStore()
     @StateObject private var chatStore = ChatStore(historyStore: ChatHistoryStore(), settingsStore: ChatSettingsStore())
     @StateObject private var usageStore = BuyerUsageStore()
+    @State private var showingCommandPalette = false
 
     var body: some View {
         NavigationSplitView {
@@ -226,6 +279,11 @@ struct MainShellView: View {
         .task { await agent.runLiveActivityPolling() }
         // #2536: buyer usage for the sidebar meter and the Usage screen.
         .task { await usageStore.runRefreshLoop() }
+        .sheet(isPresented: $showingCommandPalette) {
+            MalibuCommandPaletteSheet(isPresented: $showingCommandPalette) { section in
+                navigation.show(section)
+            }
+        }
     }
 
     private var sidebar: some View {
@@ -239,14 +297,42 @@ struct MainShellView: View {
                     StatusPillView(pill: AgentSnapshotPresenter.statusPill(agent.snapshot))
                 }
                 Spacer(minLength: 0)
+                Button {
+                    showingCommandPalette = true
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(MalibuDesign.quietFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("k", modifiers: .command)
+                .help("Jump to screen (⌘K)")
+                .accessibilityLabel("Command palette")
+                .accessibilityIdentifier("malibu.sidebar.command-palette")
             }
             .padding(.horizontal, 14)
             .padding(.top, 34)
             .padding(.bottom, 10)
 
             List(selection: $navigation.selection) {
-                Section {
-                    ForEach(MalibuSection.primary) { section in
+                Section("Workspace") {
+                    ForEach(MalibuSection.workspace) { section in
+                        Label(section.title, systemImage: section.systemImage)
+                            .tag(section)
+                            .accessibilityIdentifier("malibu.sidebar.\(section.rawValue)")
+                    }
+                }
+                Section("Automation") {
+                    ForEach(MalibuSection.automation) { section in
+                        Label(section.title, systemImage: section.systemImage)
+                            .tag(section)
+                            .accessibilityIdentifier("malibu.sidebar.\(section.rawValue)")
+                    }
+                }
+                Section("Engine & Network") {
+                    ForEach(MalibuSection.engineAndNetwork) { section in
                         Label(section.title, systemImage: section.systemImage)
                             .tag(section)
                             .accessibilityIdentifier("malibu.sidebar.\(section.rawValue)")
@@ -387,19 +473,21 @@ struct ShellPanel<Content: View>: View {
         VStack(alignment: .leading, spacing: 8) {
             if let title {
                 Text(title)
-                    .font(.caption.weight(.semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+                    .kerning(0.4)
             }
             content
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
+        .padding(MalibuDesign.cardPadding)
         .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.gray.opacity(0.08))
+            RoundedRectangle(cornerRadius: MalibuDesign.cardRadius, style: .continuous)
+                .fill(MalibuDesign.surfaceBg)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(Color.gray.opacity(0.18), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: MalibuDesign.cardRadius, style: .continuous)
+                        .strokeBorder(MalibuDesign.hairline, lineWidth: 0.5)
                 )
         )
     }

@@ -45,12 +45,27 @@ struct SettingsScreen: View {
     @State private var openAtLogin = AppLoginItem.isRegistered
     @State private var loginError: String?
     @State private var loginChangeInFlight = false
+    @State private var showExternalAppsConfig = false
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: MalibuDesign.sectionSpacing) {
                 Text(MalibuSection.settings.title)
                     .font(.title2.weight(.semibold))
+
+                LocalAPIQuickConnectView()
+                    .accessibilityIdentifier("malibu.settings.local-api")
+
+                ShellPanel("Connected apps (Malibu network)") {
+                    DisclosureGroup(
+                        "Configure external coding tools (Claude Code, Codex, OpenCode, Cursor)",
+                        isExpanded: $showExternalAppsConfig
+                    ) {
+                        ConnectedAppsScreen()
+                            .padding(.top, 8)
+                    }
+                    .font(.callout)
+                }
 
                 ShellPanel {
                     PayoutWalletSettingsSection(agent: agent)

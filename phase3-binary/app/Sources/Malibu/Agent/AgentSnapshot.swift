@@ -1362,6 +1362,16 @@ enum AgentSnapshotPresenter {
             )
         }
 
+        if isStartingOrLoadingModel(s) {
+            return ConsolidatedStatus(
+                phase: .settingUp,
+                tone: .neutral,
+                label: s.state == .starting ? "Starting…" : "Loading model…",
+                meaning: "The local provider is starting and loading model weights.",
+                nextAction: "Keep Malibu open while model loading finishes."
+            )
+        }
+
         // Reward state lives in the Earnings card; the status pill describes
         // customer serving only, so it never mixes in trust or MALIBU holds.
         return ConsolidatedStatus(
@@ -1371,6 +1381,15 @@ enum AgentSnapshotPresenter {
             meaning: "This Mac is serving customer work.",
             nextAction: publicS.safeNextAction
         )
+    }
+
+    /// True while the local provider is starting/restarting or has not yet
+    /// reported a loaded model (#2589). Used so the sidebar pill, footer, and
+    /// Chat never display green "Serving" alongside "No model loaded".
+    static func isStartingOrLoadingModel(_ s: AgentSnapshot) -> Bool {
+        if s.state == .starting { return true }
+        let hasModel = !(s.currentModelID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return s.state == .serving && !hasModel
     }
 
     static func publicStatus(_ s: AgentSnapshot) -> PublicStatus {

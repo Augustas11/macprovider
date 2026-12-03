@@ -20,7 +20,7 @@ struct MalibuApp: App {
                         .keyboardShortcut(",", modifiers: .command)
                 }
                 CommandGroup(replacing: .newItem) {
-                    Button("Open Malibu") { AppDelegate.current?.presentDashboard(section: .chat) }
+                    Button("Open Malibu") { AppDelegate.current?.presentDashboard(section: nil) }
                         .keyboardShortcut("d", modifiers: .command)
                 }
             }
@@ -36,7 +36,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBar: MenuBarController!
     private var onboardingWindow: NSWindow?
     private var dashboardWindow: NSWindow?
-    private let navigation = MalibuNavigation()
+    private let navigation = MalibuNavigation(
+        persistedValue: UserDefaults.standard.string(forKey: MalibuNavigation.lastSectionDefaultsKey),
+        persistSelection: { UserDefaults.standard.set($0.rawValue, forKey: MalibuNavigation.lastSectionDefaultsKey) }
+    )
     private let preferences = AppPreferences.shared
     private var preferenceCancellables: Set<AnyCancellable> = []
     private var bundleRelaunchMonitor: AppBundleRelaunchMonitor?
@@ -114,7 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// dashboard instead of doing nothing.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            presentDashboard(section: .chat)
+            presentDashboard(section: nil)
         }
         return true
     }
@@ -155,7 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handle(_ action: MenuBarController.Action) {
         switch action {
-        case .openDashboard: presentDashboard(section: .chat)
+        case .openDashboard: presentDashboard(section: nil)
         case .openUsage: presentDashboard(section: .usage)
         case .openEarnings: presentDashboard(section: .earn)
         case .openOnboarding: presentOnboarding()

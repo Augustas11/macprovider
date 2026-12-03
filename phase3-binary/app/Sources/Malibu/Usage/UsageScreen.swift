@@ -32,12 +32,11 @@ struct UsageScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if agent != nil {
-                    Picker("Usage source", selection: $surface) {
+                    MalibuSegmentedPicker("Usage source", selection: $surface) {
                         ForEach(Surface.allCases) { tab in
                             Text(tab.rawValue).tag(tab)
                         }
                     }
-                    .pickerStyle(.segmented)
                     .frame(maxWidth: 280)
                     .accessibilityIdentifier("malibu.usage.surface-picker")
                 }
