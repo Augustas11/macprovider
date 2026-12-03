@@ -409,6 +409,7 @@ PEARL_UPDATER_LOCK=/run/lock/macprovider-pearl-updater.lock
 PEARL_CONNECTION_EVENTS_DB=/var/lib/macprovider/provider_connection_events.db
 PEARL_COORDINATOR_HEALTHZ_URL=http://127.0.0.1:8444/healthz  # provider listener; :8443 lacks the policy
 PEARL_PRIVACY_METADATA_DIR=/opt/macprovider/privacy-release-identities
+PEARL_PRIVACY_PUBLIC_DIR=/var/www/malibu-download/releases/identity  # public copy for malibu-privacy-proxy
 PEARL_RELEASE_PUBLIC_KEY_PATH=/usr/local/share/macprovider/release-signing-public.pem
 PEARL_BUYER_UX_CONFORMANCE_PATH=/opt/macprovider/buyer-ux-conformance.json  # catalog-activate.sh buyer_ux_conformance
 ```

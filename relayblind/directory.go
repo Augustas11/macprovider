@@ -318,3 +318,14 @@ func parseIdentityDirectoryPayload(payload []byte) (IdentityDirectory, error) {
 	}
 	return directory, nil
 }
+
+// SEFingerprintForRecord returns the Secure Enclave key fingerprint of the
+// active entry that owns record, or "".
+func (d IdentityDirectory) SEFingerprintForRecord(record KeyRecord) string {
+	for _, entry := range d.Entries {
+		if entry.Fingerprint == record.IdentityFingerprint && !entry.Revoked {
+			return entry.SEPublicKeyFingerprint
+		}
+	}
+	return ""
+}

@@ -235,7 +235,7 @@ export PEARL_CONFIG_GUARD="$SRC_REPO/scripts/lib/coordinator_config_guard.py" PE
 export PEARL_BACKUP_ROOT="$tmp/pearl/backups"
 export PEARL_COORDINATOR_HEALTHZ_URL="http://127.0.0.1:$PORT/healthz"
 export MIRROR_LATEST_URL="http://127.0.0.1:$PORT/releases/latest.json"
-export PEARL_PRIVACY_METADATA_DIR="$tmp/pearl/privacy-release-identities" PEARL_RELEASE_PUBLIC_KEY_PATH="$tmp/keys/release.pem"
+export PEARL_PRIVACY_METADATA_DIR="$tmp/pearl/privacy-release-identities" PEARL_PRIVACY_PUBLIC_DIR="$tmp/pearl/public-identity" PEARL_RELEASE_PUBLIC_KEY_PATH="$tmp/keys/release.pem"
 mkdir -p "$tmp/pearl/root" "$tmp/proc"
 systemctl _init
 PEARL_RELEASE_IDENTITY_OWNER="$(id -un)" PEARL_RELEASE_IDENTITY_GROUP="$(id -gn)"
@@ -1357,6 +1357,7 @@ if python3 -c 'import sys,yaml; d=yaml.safe_load(open(sys.argv[1])); c=d["coordi
 if [ -n "$(ls "$tmp/pearl/backups" 2>/dev/null)" ]; then ok; else bad "no backup under the backup root"; fi
 if diff <(grep -v -e "$COMPAT" -e release_code_identities -e "metadata_dir:" -e "public_key_path:" "$tmp/pearl/coordinator.yaml") "$tmp/pearl/before.yaml" >/dev/null; then ok; else bad "the edit touched other lines"; fi
 if cmp -s "$META/v$CAND.json" "$tmp/bytes/pearl-release.json" && cmp -s "$META/v$CAND.json.sig" "$tmp/bytes/pearl-release.json.sig"; then ok; else bad "staged files differ from the candidate bytes"; fi
+if cmp -s "$PEARL_PRIVACY_PUBLIC_DIR/v$CAND.json" "$tmp/bytes/pearl-release.json" && cmp -s "$PEARL_PRIVACY_PUBLIC_DIR/v$CAND.json.sig" "$tmp/bytes/pearl-release.json.sig"; then ok; else bad "public identity differs from the candidate bytes"; fi
 run_rc 0 "cli status after staging" scripts/ops/cli-release.sh status
 if [ "$(state_of privacy_release_identity)" = "done" ]; then ok; else bad "staged file not detected as done"; fi
 if [ "$(fact_of privacy_release_metadata_dir)" = "$META" ]; then ok; else bad "privacy_release_metadata_dir fact: $(fact_of privacy_release_metadata_dir)"; fi

@@ -1,13 +1,7 @@
 package relayblind
 
 import (
-	"bytes"
 	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/sha256"
-	"crypto/x509"
-	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -20,42 +14,16 @@ import (
 	"syscall"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
+	rb "github.com/augstar/macprovider-relayblind"
 )
 
-// SPEC-049-R027 release-derived approval. The bounds and field rules mirror
-// SPEC-025 §6.2.1 and scripts/provider-code-identity.py.
+// SPEC-049-R027 release-derived approval bounds.
 const (
 	maxReleaseIdentityFiles     = 256
 	maxReleaseIdentityFileBytes = 1 << 20
-	releaseSigningIdentifier    = "live.malibu.provider.cli"
 )
 
-var (
-	releaseIdentityAsset    = regexp.MustCompile(`^macprovider-cli-v[0-9]+\.[0-9]+\.[0-9]+-darwin-arm64\.tar\.gz$`)
-	releaseIdentityVersion  = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
-	releaseIdentityHex40    = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	releaseIdentityHex64    = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	releaseIdentityTeam     = regexp.MustCompile(`^[A-Z0-9]{10}$`)
-	releaseIdentityFileName = regexp.MustCompile(`^v([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})\.json$`)
-)
-
-// ParseReleaseSigningPublicKey parses the PEM SubjectPublicKeyInfo P-256 key
-// that signs pearl-release.json.
-func ParseReleaseSigningPublicKey(raw []byte) (*ecdsa.PublicKey, error) {
-	block, rest := pem.Decode(raw)
-	if block == nil || block.Type != "PUBLIC KEY" || len(bytes.TrimSpace(rest)) != 0 {
-		return nil, errors.New("relayblind: release signing key must be one PEM PUBLIC KEY block")
-	}
-	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("relayblind: release signing key: %w", err)
-	}
-	key, ok := parsed.(*ecdsa.PublicKey)
-	if !ok || key.Curve != elliptic.P256() {
-		return nil, errors.New("relayblind: release signing key must be P-256")
-	}
-	return key, nil
-}
+var releaseIdentityFileName = regexp.MustCompile(`^v([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})\.json$`)
 
 // LoadReleaseCodeIdentities reads every <name>.json with a sibling
 // <name>.json.sig in dir, verifies the DER ECDSA-P256-SHA256 signature over
@@ -146,11 +114,16 @@ func loadReleaseCodeIdentity(path string, key *ecdsa.PublicKey) (config.Approved
 	if err != nil {
 		return config.ApprovedCodeIdentity{}, err
 	}
-	digest := sha256.Sum256(payload)
-	if !ecdsa.VerifyASN1(key, digest[:], signature) {
-		return config.ApprovedCodeIdentity{}, errors.New("signature")
+	identity, err := rb.VerifyReleaseCodeIdentity(payload, signature, key)
+	if err != nil {
+		return config.ApprovedCodeIdentity{}, err
 	}
-	return parseReleaseCodeIdentity(payload)
+	return config.ApprovedCodeIdentity{
+		TeamID:            identity.TeamID,
+		SigningIdentifier: identity.SigningIdentifier,
+		CDHash:            identity.CodeCDHash,
+		BinaryVersion:     identity.BinaryVersion,
+	}, nil
 }
 
 // releaseNameNewer orders `v<major>.<minor>.<patch>.json` names by version,
@@ -187,54 +160,4 @@ func releaseNameVersion(name string) ([3]int, bool) {
 		version[i] = value
 	}
 	return version, true
-}
-
-// parseReleaseCodeIdentity extracts SPEC-025 §6.2.1 provider_code_identity
-// from verified pearl-release.json bytes. Other metadata fields are ignored.
-func parseReleaseCodeIdentity(payload []byte) (config.ApprovedCodeIdentity, error) {
-	if err := rejectDuplicateJSONKeys(payload); err != nil {
-		return config.ApprovedCodeIdentity{}, err
-	}
-	var metadata map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &metadata); err != nil {
-		return config.ApprovedCodeIdentity{}, err
-	}
-	raw, ok := metadata["provider_code_identity"]
-	if !ok {
-		return config.ApprovedCodeIdentity{}, errors.New("no provider_code_identity")
-	}
-	var identity struct {
-		Asset             string            `json:"asset"`
-		Member            string            `json:"member"`
-		BinaryVersion     string            `json:"binary_version"`
-		BinarySHA256      string            `json:"binary_sha256"`
-		TeamID            string            `json:"team_id"`
-		SigningIdentifier string            `json:"signing_identifier"`
-		Slices            []json.RawMessage `json:"slices"`
-	}
-	if err := decodeClosed(raw, &identity, []string{"asset", "member", "binary_version", "binary_sha256", "team_id", "signing_identifier", "slices"}); err != nil {
-		return config.ApprovedCodeIdentity{}, err
-	}
-	if !releaseIdentityAsset.MatchString(identity.Asset) || identity.Member != "macprovider-cli" ||
-		!releaseIdentityVersion.MatchString(identity.BinaryVersion) || identity.Asset != "macprovider-cli-v"+identity.BinaryVersion+"-darwin-arm64.tar.gz" ||
-		!releaseIdentityHex64.MatchString(identity.BinarySHA256) || !releaseIdentityTeam.MatchString(identity.TeamID) ||
-		identity.SigningIdentifier != releaseSigningIdentifier || len(identity.Slices) != 1 {
-		return config.ApprovedCodeIdentity{}, errors.New("provider_code_identity fields")
-	}
-	var slice struct {
-		Arch       string `json:"arch"`
-		CodeCDHash string `json:"code_cdhash"`
-	}
-	if err := decodeClosed(identity.Slices[0], &slice, []string{"arch", "code_cdhash"}); err != nil {
-		return config.ApprovedCodeIdentity{}, err
-	}
-	if slice.Arch != "arm64" || !releaseIdentityHex40.MatchString(slice.CodeCDHash) {
-		return config.ApprovedCodeIdentity{}, errors.New("provider_code_identity slice")
-	}
-	return config.ApprovedCodeIdentity{
-		TeamID:            identity.TeamID,
-		SigningIdentifier: identity.SigningIdentifier,
-		CDHash:            slice.CodeCDHash,
-		BinaryVersion:     identity.BinaryVersion,
-	}, nil
 }

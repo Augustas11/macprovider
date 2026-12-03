@@ -183,20 +183,20 @@ func TestBuyerTrustRootVerification(t *testing.T) {
 
 	seFingerprint := relayblind.PublicKeyFingerprint(sePoint[1:])
 	// Valid bundle + approved cdhash list + test root passes
-	if err := requirePrivacyReservation(res, pin, seFingerprint, relayblind.PrivacyAssuranceCodeBound, loadedList, teamID, fx.Root, now); err != nil {
-		t.Fatalf("requirePrivacyReservation valid failed: %v", err)
+	if err := relayblind.VerifyPrivacyReservation(res, pin, seFingerprint, relayblind.PrivacyAssuranceCodeBound, loadedList, teamID, fx.Root, now); err != nil {
+		t.Fatalf("VerifyPrivacyReservation valid failed: %v", err)
 	}
 	// Wrong root (real Apple root) fails
-	if err := requirePrivacyReservation(res, pin, seFingerprint, relayblind.PrivacyAssuranceCodeBound, loadedList, teamID, nil, now); err == nil {
+	if err := relayblind.VerifyPrivacyReservation(res, pin, seFingerprint, relayblind.PrivacyAssuranceCodeBound, loadedList, teamID, nil, now); err == nil {
 		t.Fatal("expected real Apple root to reject test-signed bundle")
 	}
 	// Missing bundle for code_bound_attested ALWAYS fails (even without teamID/root)
 	resNoBundle := res
 	resNoBundle.PrivacyAppAttestBundle = nil
-	if err := requirePrivacyReservation(resNoBundle, pin, seFingerprint, relayblind.PrivacyAssuranceCodeBound, loadedList, "", nil, now); err == nil {
+	if err := relayblind.VerifyPrivacyReservation(resNoBundle, pin, seFingerprint, relayblind.PrivacyAssuranceCodeBound, loadedList, "", nil, now); err == nil {
 		t.Fatal("expected missing bundle to fail for code_bound_attested")
 	}
-	if err := requirePrivacyReservation(resNoBundle, pin, seFingerprint, relayblind.PrivacyAssuranceCodeBound, loadedList, teamID, fx.Root, now); err == nil {
+	if err := relayblind.VerifyPrivacyReservation(resNoBundle, pin, seFingerprint, relayblind.PrivacyAssuranceCodeBound, loadedList, teamID, fx.Root, now); err == nil {
 		t.Fatal("expected missing bundle to fail when teamID is pinned")
 	}
 }

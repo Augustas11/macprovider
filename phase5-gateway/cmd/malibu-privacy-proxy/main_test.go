@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/ecdh"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -49,62 +47,7 @@ type streamCase struct {
 // disconnect.
 func testStreamThroughProxy(t *testing.T, tc streamCase) {
 	now := time.Now().UTC().Truncate(time.Second)
-	dirPub, dirPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idPub, idPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	provX25519, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyRec, err := relayblind.NewSignedKeyRecordForFamilies(
-		provX25519.PublicKey().Bytes(),
-		idPriv,
-		[]string{"test-model"},
-		[]string{relayblind.EndpointChatCompletions, relayblind.EndpointMessages, relayblind.EndpointResponses},
-		uint64(relayblind.MaxEncryptedRequestBytes),
-		now.Add(-60*time.Second),
-		now.Add(1800*time.Second),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	att := relayblind.PrivacyKeyAttestation{
-		Version:         relayblind.PrivacyKeyAttestationVersion,
-		KeyRecordDigest: keyRec.KeyRecordDigest,
-		PrivacyClass:    relayblind.PrivacyClassV1,
-		Assurance:       relayblind.PrivacyAssurance,
-		BinaryVersion:   "1.8.304",
-		CodeCDHash:      strings.Repeat("a", 40),
-		NotBeforeUnix:   keyRec.NotBeforeUnix,
-		ExpiresAtUnix:   keyRec.ExpiresAtUnix,
-	}
-	attFraming, err := att.Framing()
-	if err != nil {
-		t.Fatal(err)
-	}
-	attSig := base64.RawURLEncoding.EncodeToString(ed25519.Sign(idPriv, attFraming))
-	seFP := sha256.Sum256([]byte("se-pub"))
-	dirBytes, err := relayblind.SignIdentityDirectory(relayblind.IdentityDirectory{
-		Version:       relayblind.IdentityDirectoryVersion,
-		PrivacyClass:  relayblind.PrivacyClassV1,
-		IssuedAtUnix:  now.Unix() - 10,
-		ExpiresAtUnix: now.Unix() + 300,
-		Entries: []relayblind.IdentityDirectoryEntry{{
-			IdentityPublicKey:      base64.RawURLEncoding.EncodeToString(idPub),
-			Fingerprint:            relayblind.PublicKeyFingerprint(idPub),
-			SEPublicKeyFingerprint: base64.RawURLEncoding.EncodeToString(seFP[:]),
-			Source:                 relayblind.IdentityDirectorySourceEnrolled,
-			EnrolledAtUnix:         now.Unix() - 60,
-		}},
-	}, dirPriv)
-	if err != nil {
-		t.Fatal(err)
-	}
+	trust := newTrustFixture(t, now)
 
 	// Gate channel proves frame 0 is released to caller BEFORE frame 1 is sent by upstream!
 	releaseSecondFrame := make(chan struct{})
@@ -113,10 +56,10 @@ func testStreamThroughProxy(t *testing.T, tc streamCase) {
 	var seenDecryptedPrompt string
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if trust.serve(w, r) {
+			return
+		}
 		switch r.URL.Path {
-		case "/v1/privacy-class/directory":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(dirBytes)
 		case "/v1/relay-blind/route-reservations":
 			if r.Header.Get(relayblind.PrivacyAssuranceRequiredHeader) != relayblind.PrivacyAssuranceCodeBound {
 				t.Errorf("missing code_bound_attested requirement header")
@@ -129,34 +72,7 @@ func testStreamThroughProxy(t *testing.T, tc streamCase) {
 				return
 			}
 			seenPaddedBytes = req.EncryptedRequestBytes
-			provBind := make([]byte, 32)
-			buyerBind := make([]byte, 32)
-			_, _ = rand.Read(provBind)
-			_, _ = rand.Read(buyerBind)
-			res := relayblind.ReservationResponse{
-				Version:                        relayblind.PrivacyReservationVersion,
-				ProviderBinding:                base64.RawURLEncoding.EncodeToString(provBind),
-				BuyerBinding:                   base64.RawURLEncoding.EncodeToString(buyerBind),
-				KeyRecordDigest:                keyRec.KeyRecordDigest,
-				KeyRecord:                      keyRec,
-				KID:                            keyRec.KID,
-				EndpointFamily:                 req.EndpointFamily,
-				Model:                          req.Model,
-				ProviderModel:                  req.Model,
-				Stream:                         req.Stream,
-				MaxEncryptedRequestBytes:       relayblind.MaxEncryptedRequestBytes,
-				MaxOutputTokens:                req.MaxOutputTokens,
-				InputTokenUpperBound:           req.InputTokenUpperBound,
-				ReservationTokenCap:            req.InputTokenUpperBound + req.MaxOutputTokens,
-				ExpiresAtUnix:                  now.Unix() + 30,
-				CachePolicy:                    "no-store",
-				FailoverPolicy:                 "disabled",
-				PrivacyClass:                   relayblind.PrivacyClassV1,
-				PrivacyAssurance:               relayblind.PrivacyAssuranceCodeBound,
-				PrivacyKeyAttestation:          &att,
-				PrivacyKeyAttestationSignature: attSig,
-				PrivacyPostureVerifiedAtUnix:   now.Unix() - 5,
-			}
+			res := trust.reservation(t, req)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(res)
 		case tc.path:
@@ -167,7 +83,7 @@ func testStreamThroughProxy(t *testing.T, tc streamCase) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			plainReq, err := env.Decrypt(provX25519.Bytes())
+			plainReq, err := env.Decrypt(trust.encryptionKey.Bytes())
 			if err != nil {
 				t.Errorf("Decrypt: %v", err)
 				w.WriteHeader(http.StatusBadRequest)
@@ -178,7 +94,7 @@ func testStreamThroughProxy(t *testing.T, tc streamCase) {
 			envDigest := base64.RawURLEncoding.EncodeToString(digestSum[:])
 			buyerPubBytes, _ := base64.RawURLEncoding.DecodeString(env.BuyerEphemeralPublicKey)
 			buyerPub, _ := ecdh.X25519().NewPublicKey(buyerPubBytes)
-			shared, _ := provX25519.ECDH(buyerPub)
+			shared, _ := trust.encryptionKey.ECDH(buyerPub)
 			aad, _ := env.AAD()
 			respKeys, err := relayblind.DeriveResponseKeys(shared, aad)
 			if err != nil {
@@ -253,12 +169,7 @@ func testStreamThroughProxy(t *testing.T, tc streamCase) {
 	}))
 	defer upstream.Close()
 
-	proxy, err := newPrivacyProxy(proxyConfig{
-		UpstreamBaseURL:    upstream.URL,
-		APIKey:             "mp_test_key",
-		DirectoryPublicKey: dirPub,
-		Now:                func() time.Time { return now },
-	})
+	proxy, err := newPrivacyProxy(trust.config(upstream.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,61 +267,7 @@ func isGatewayAcceptedUUIDv4(v string) bool {
 
 func TestMalibuPrivacyProxySetsMatchingUUIDv4RequestID(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
-	dirPub, dirPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idPub, idPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	provX25519, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyRec, err := relayblind.NewSignedKeyRecord(
-		provX25519.PublicKey().Bytes(),
-		idPriv,
-		[]string{"test-model"},
-		uint64(relayblind.MaxEncryptedRequestBytes),
-		now.Add(-60*time.Second),
-		now.Add(1800*time.Second),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	att := relayblind.PrivacyKeyAttestation{
-		Version:         relayblind.PrivacyKeyAttestationVersion,
-		KeyRecordDigest: keyRec.KeyRecordDigest,
-		PrivacyClass:    relayblind.PrivacyClassV1,
-		Assurance:       relayblind.PrivacyAssurance,
-		BinaryVersion:   "1.8.305",
-		CodeCDHash:      strings.Repeat("a", 40),
-		NotBeforeUnix:   keyRec.NotBeforeUnix,
-		ExpiresAtUnix:   keyRec.ExpiresAtUnix,
-	}
-	attFraming, err := att.Framing()
-	if err != nil {
-		t.Fatal(err)
-	}
-	attSig := base64.RawURLEncoding.EncodeToString(ed25519.Sign(idPriv, attFraming))
-	seFP := sha256.Sum256([]byte("se-pub"))
-	dirBytes, err := relayblind.SignIdentityDirectory(relayblind.IdentityDirectory{
-		Version:       relayblind.IdentityDirectoryVersion,
-		PrivacyClass:  relayblind.PrivacyClassV1,
-		IssuedAtUnix:  now.Unix() - 10,
-		ExpiresAtUnix: now.Unix() + 300,
-		Entries: []relayblind.IdentityDirectoryEntry{{
-			IdentityPublicKey:      base64.RawURLEncoding.EncodeToString(idPub),
-			Fingerprint:            relayblind.PublicKeyFingerprint(idPub),
-			SEPublicKeyFingerprint: base64.RawURLEncoding.EncodeToString(seFP[:]),
-			Source:                 relayblind.IdentityDirectorySourceEnrolled,
-			EnrolledAtUnix:         now.Unix() - 60,
-		}},
-	}, dirPriv)
-	if err != nil {
-		t.Fatal(err)
-	}
+	trust := newTrustFixture(t, now)
 
 	cases := []struct {
 		name   string
@@ -431,10 +288,10 @@ func TestMalibuPrivacyProxySetsMatchingUUIDv4RequestID(t *testing.T) {
 			)
 
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if trust.serve(w, r) {
+					return
+				}
 				switch r.URL.Path {
-				case "/v1/privacy-class/directory":
-					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write(dirBytes)
 				case "/v1/relay-blind/route-reservations":
 					seenReserveReqID = r.Header.Get("X-Request-ID")
 					body, _ := io.ReadAll(r.Body)
@@ -444,34 +301,7 @@ func TestMalibuPrivacyProxySetsMatchingUUIDv4RequestID(t *testing.T) {
 						w.WriteHeader(http.StatusBadRequest)
 						return
 					}
-					provBind := make([]byte, 32)
-					buyerBind := make([]byte, 32)
-					_, _ = rand.Read(provBind)
-					_, _ = rand.Read(buyerBind)
-					res := relayblind.ReservationResponse{
-						Version:                        relayblind.PrivacyReservationVersion,
-						ProviderBinding:                base64.RawURLEncoding.EncodeToString(provBind),
-						BuyerBinding:                   base64.RawURLEncoding.EncodeToString(buyerBind),
-						KeyRecordDigest:                keyRec.KeyRecordDigest,
-						KeyRecord:                      keyRec,
-						KID:                            keyRec.KID,
-						EndpointFamily:                 req.EndpointFamily,
-						Model:                          req.Model,
-						ProviderModel:                  req.Model,
-						Stream:                         req.Stream,
-						MaxEncryptedRequestBytes:       relayblind.MaxEncryptedRequestBytes,
-						MaxOutputTokens:                req.MaxOutputTokens,
-						InputTokenUpperBound:           req.InputTokenUpperBound,
-						ReservationTokenCap:            req.InputTokenUpperBound + req.MaxOutputTokens,
-						ExpiresAtUnix:                  now.Unix() + 30,
-						CachePolicy:                    "no-store",
-						FailoverPolicy:                 "disabled",
-						PrivacyClass:                   relayblind.PrivacyClassV1,
-						PrivacyAssurance:               relayblind.PrivacyAssuranceCodeBound,
-						PrivacyKeyAttestation:          &att,
-						PrivacyKeyAttestationSignature: attSig,
-						PrivacyPostureVerifiedAtUnix:   now.Unix() - 5,
-					}
+					res := trust.reservation(t, req)
 					w.Header().Set("Content-Type", "application/json")
 					_ = json.NewEncoder(w).Encode(res)
 				case "/v1/chat/completions":
@@ -496,7 +326,7 @@ func TestMalibuPrivacyProxySetsMatchingUUIDv4RequestID(t *testing.T) {
 					envDigest := base64.RawURLEncoding.EncodeToString(digestSum[:])
 					buyerPubBytes, _ := base64.RawURLEncoding.DecodeString(env.BuyerEphemeralPublicKey)
 					buyerPub, _ := ecdh.X25519().NewPublicKey(buyerPubBytes)
-					shared, _ := provX25519.ECDH(buyerPub)
+					shared, _ := trust.encryptionKey.ECDH(buyerPub)
 					aad, _ := env.AAD()
 					respKeys, err := relayblind.DeriveResponseKeys(shared, aad)
 					if err != nil {
@@ -542,12 +372,7 @@ func TestMalibuPrivacyProxySetsMatchingUUIDv4RequestID(t *testing.T) {
 			}))
 			defer upstream.Close()
 
-			proxy, err := newPrivacyProxy(proxyConfig{
-				UpstreamBaseURL:    upstream.URL,
-				APIKey:             "mp_test_key",
-				DirectoryPublicKey: dirPub,
-				Now:                func() time.Time { return now },
-			})
+			proxy, err := newPrivacyProxy(trust.config(upstream.URL))
 			if err != nil {
 				t.Fatal(err)
 			}

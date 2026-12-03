@@ -175,6 +175,8 @@ PEARL_BACKUP_ROOT="${PEARL_BACKUP_ROOT:-/root/macprovider-backups}"
 PEARL_COORDINATOR_HEALTHZ_URL="${PEARL_COORDINATOR_HEALTHZ_URL:-http://127.0.0.1:8444/healthz}"
 PEARL_PROC_ROOT="${PEARL_PROC_ROOT:-/proc}"
 PRIVACY_METADATA_DIR="${PEARL_PRIVACY_METADATA_DIR:-/opt/macprovider/privacy-release-identities}"
+# Served as https://download.malibu.tech/releases/identity/, where malibu-privacy-proxy reads it.
+PRIVACY_PUBLIC_DIR="${PEARL_PRIVACY_PUBLIC_DIR:-/var/www/malibu-download/releases/identity}"
 PRIVACY_PUBLIC_KEY_PATH="${PEARL_RELEASE_PUBLIC_KEY_PATH:-/usr/local/share/macprovider/release-signing-public.pem}"
 
 # _pearl-config ARGS...: the train's coordinator.yaml edits on Pearl
@@ -1773,8 +1775,8 @@ PY
 # _stage-privacy-identity VERSION
 # Copy the verified candidate pearl-release.json and its signature, byte for
 # byte, into Pearl's privacy release metadata dir as v<ver>.json/.sig, then
-# read them back. The coordinator verifies the signature again before it
-# approves anything, so this adds no trust; it removes the config edit.
+# read them back, with a public copy for buyers. The coordinator and the buyers
+# verify the signature again, so this adds no trust; it removes the config edit.
 stage_privacy_identity() {
   local V="$1" bytes prj sig dir out
   is_semver "$V" || die "usage: _stage-privacy-identity VERSION"
@@ -1792,7 +1794,7 @@ stage_privacy_identity() {
   [ -n "$dir" ] || refuse "Pearl has no privacy_class.release_code_identities.metadata_dir; run the privacy_release_setup step with '$0 next --run' first"
   [[ "$dir" =~ ^/[A-Za-z0-9._/-]+$ ]] || refuse "unexpected metadata_dir path: $dir"
   out="$(registrations_remote stage "$dir" "$V" "$PEARL_RELEASE_IDENTITY_OWNER" "$PEARL_RELEASE_IDENTITY_GROUP" \
-    "$(base64 < "$prj" | tr -d '\n')" "$(base64 < "$sig" | tr -d '\n')")" || refuse "staging v$V.json on Pearl failed"
+    "$(base64 < "$prj" | tr -d '\n')" "$(base64 < "$sig" | tr -d '\n')" "$PRIVACY_PUBLIC_DIR")" || refuse "staging v$V.json on Pearl failed"
   python3 - "$out" "$prj" "$sig" "$V" <<'PY' || refuse "Pearl read-back does not match the candidate bytes"
 import hashlib, json, sys
 out, prj, sig, v = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]

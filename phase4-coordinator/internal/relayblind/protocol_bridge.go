@@ -195,6 +195,7 @@ var ParsePrivacyEnrollmentClaim = rb.ParsePrivacyEnrollmentClaim
 var ParsePrivacyFinal = rb.ParsePrivacyFinal
 var ParsePrivacyFrame = rb.ParsePrivacyFrame
 var ParsePrivacyKeyRecord = rb.ParsePrivacyKeyRecord
+var ParseReleaseSigningPublicKey = rb.ParseReleaseSigningPublicKey
 var ParseReservationRequest = rb.ParseReservationRequest
 var ParseReservationResponse = rb.ParseReservationResponse
 var ParseStatusRequest = rb.ParseStatusRequest
@@ -241,10 +242,6 @@ func decodeClosed(raw []byte, dst any, fields []string) error {
 }
 
 func encodeBase64URL(value []byte) string { return rb.EncodeBase64URL(value) }
-
-func rejectDuplicateJSONKeys(raw []byte) error {
-	return rb.RejectDuplicateJSONKeys(raw)
-}
 
 func validCDHash(value string) bool { return rb.ValidCDHash(value) }
 
