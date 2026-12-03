@@ -28,7 +28,7 @@ func TestToolSelectionFacadeTranslations(t *testing.T) {
 					messagesChoice["type"], messagesChoice["name"] = "tool", "lookup"
 				}
 				responsesBody, _ := json.Marshal(map[string]any{
-					"model": openRouterQwen36A3BID, "input": "hi", "store": false, "stream": stream,
+					"model": "mlx-community/Qwen3.6-35B-A3B-4bit", "input": "hi", "store": false, "stream": stream,
 					"tool_choice": responsesChoice, "parallel_tool_calls": true,
 					"tools": []any{map[string]any{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object"}}},
 				})
@@ -39,7 +39,7 @@ func TestToolSelectionFacadeTranslations(t *testing.T) {
 				}
 				assertToolSelectionTranslation(t, translated, want, stream)
 				messagesBody, _ := json.Marshal(map[string]any{
-					"model": openRouterQwen36A3BID, "max_tokens": 128, "stream": stream,
+					"model": "mlx-community/Qwen3.6-35B-A3B-4bit", "max_tokens": 128, "stream": stream,
 					"messages":    []any{map[string]any{"role": "user", "content": "hi"}},
 					"tool_choice": messagesChoice,
 					"tools":       []any{map[string]any{"name": "lookup", "input_schema": map[string]any{"type": "object"}}},
@@ -178,8 +178,8 @@ func TestToolSelectionFacadeStreamingFailureNeverCompletes(t *testing.T) {
 
 func TestToolSelectionCapabilitiesRequireCurrentEnforcement(t *testing.T) {
 	yes, no := true, false
-	capability := toolSelectionCapability{ModelID: openRouterQwen36A3BID, Runtime: "mlx_cache", Modes: []string{"auto", "none", "required", "named"}, Validation: "schema-holdback-v1"}
-	base := poolzProviderRow{ModelID: openRouterQwen36A3BID, RuntimeSource: "mlx_cache", State: "ready", SlotsFree: 1, SlotsTotal: 1, MaxContextTokens: 8192, RoutingEligible: &yes, ServingEligible: &yes, ToolSelectionCapabilities: []toolSelectionCapability{capability}}
+	capability := toolSelectionCapability{ModelID: "mlx-community/Qwen3.6-35B-A3B-4bit", Runtime: "mlx_cache", Modes: []string{"auto", "none", "required", "named"}, Validation: "schema-holdback-v1"}
+	base := poolzProviderRow{ModelID: "mlx-community/Qwen3.6-35B-A3B-4bit", RuntimeSource: "mlx_cache", State: "ready", SlotsFree: 1, SlotsTotal: 1, MaxContextTokens: 8192, RoutingEligible: &yes, ServingEligible: &yes, ToolSelectionCapabilities: []toolSelectionCapability{capability}}
 	for _, test := range []struct {
 		name   string
 		mutate func(*poolzProviderRow)

@@ -6,21 +6,29 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
 const (
-	openRouterModelsPath               = "/v1/openrouter/models"
-	openRouterSchemaVersion            = "2.4"
-	openRouterCatalogCreatedAt         = 1789776000 // 2026-09-19 priced-v1 cut
-	openRouterQwen36A3BID              = "mlx-community/Qwen3.6-35B-A3B-4bit"
-	openRouterQwen36A3BCatalogKey      = "qwen3.6-35b-a3b"
-	openRouterQwen36A3BSlug            = "qwen/qwen3.6-35b-a3b"
-	openRouterRateCardMaxBytes         = 4 << 20
-	openRouterRequestsPerMinutePerSlot = 1
-	openRouterTokensPerSecondPerSlot   = 10
+	openRouterModelsPath                       = "/v1/openrouter/models"
+	openRouterSchemaVersion                    = "2.4"
+	openRouterCatalogCreatedAt                 = 1789776000 // 2026-09-19 priced-v1 cut
+	openRouterGLM53UncensoredID                = "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2"
+	openRouterGLM53UncensoredCatalogKey        = "zai-org/glm-5.3-flash-uncensored"
+	openRouterGLM53UncensoredSlug              = "z-ai/glm-5.3-flash-uncensored"
+	openRouterGLM53UncensoredCreatedAt         = 1794182400 // 2026-11-09 catalog listing
+	openRouterInkling2MiniUncensoredID         = "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored"
+	openRouterInkling2MiniUncensoredCatalogKey = "openuncensored/inkling-2-mini-uncensored"
+	openRouterInkling2MiniUncensoredSlug       = "openuncensored/inkling-2-mini-uncensored"
+	openRouterInkling2MiniUncensoredCreatedAt  = 1795478400 // 2026-11-24 catalog listing
+	openRouterRateCardMaxBytes                 = 4 << 20
+	openRouterRequestsPerMinutePerSlot         = 1
+	openRouterTokensPerSecondPerSlot           = 10
 )
 
 type openRouterListingSpec struct {
@@ -34,20 +42,30 @@ type openRouterListingSpec struct {
 	Quantization   string
 	Created        int64
 	DualFree       bool
+	// Served marks a row derived from the live pool, not openRouterListings.
+	Served bool
 }
 
-// openRouterListings is the operator-chosen OpenRouter listing set
-// (SPEC-006 §5.3.2). Other catalog rows stay buyer-routable on
-// /v1/chat/completions but are not offered to OpenRouter.
+// openRouterListings are the rows published whether or not a provider serves
+// them now (SPEC-006 §5.3.2). Every other model a provider serves is listed
+// while it is served and priced (openRouterServedListings), so a new model
+// needs no gateway release.
 var openRouterListings = []openRouterListingSpec{
 	{
-		PoolID:         openRouterQwen36A3BID,
-		CatalogKey:     openRouterQwen36A3BCatalogKey,
-		OpenRouterSlug: openRouterQwen36A3BSlug,
-		Name:           "Qwen3.6 35B A3B (4-bit)",
-		HuggingFaceID:  openRouterQwen36A3BID,
-		Tokenizer:      "Qwen",
-		Created:        openRouterCatalogCreatedAt,
+		PoolID:         openRouterGLM53UncensoredID,
+		CatalogKey:     openRouterGLM53UncensoredCatalogKey,
+		OpenRouterSlug: openRouterGLM53UncensoredSlug,
+		Name:           "GLM 5.3 Flash Uncensored (4-bit)",
+		HuggingFaceID:  openRouterGLM53UncensoredID,
+		Created:        openRouterGLM53UncensoredCreatedAt,
+	},
+	{
+		PoolID:         openRouterInkling2MiniUncensoredID,
+		CatalogKey:     openRouterInkling2MiniUncensoredCatalogKey,
+		OpenRouterSlug: openRouterInkling2MiniUncensoredSlug,
+		Name:           "Inkling 2 Mini Uncensored (4-bit)",
+		HuggingFaceID:  openRouterInkling2MiniUncensoredID,
+		Created:        openRouterInkling2MiniUncensoredCreatedAt,
 	},
 }
 
@@ -56,28 +74,28 @@ type openRouterModelsDocument struct {
 }
 
 type openRouterModelV24 struct {
-	SchemaVersion    string                      `json:"schema_version"`
-	ID               string                      `json:"id"`
-	Name             string                      `json:"name"`
-	Created          int64                       `json:"created"`
-	Quantization     string                      `json:"quantization"`
-	Tokenizer        string                      `json:"tokenizer,omitempty"`
-	HuggingFaceID    string                      `json:"hugging_face_id"`
-	InputModalities  []openRouterInputModality   `json:"input_modalities"`
-	OutputModalities []openRouterOutputModality  `json:"output_modalities"`
-	Capacity         []openRouterCapacityEntry   `json:"capacity"`
-	DeploymentRegion string                      `json:"deployment_region"`
-	Compliance       openRouterCompliance        `json:"compliance"`
-	IsReady          bool                        `json:"is_ready"`
-	IsFree           bool                        `json:"is_free"`
-	OpenRouter       openRouterIdentityExtension `json:"openrouter"`
+	SchemaVersion    string                       `json:"schema_version"`
+	ID               string                       `json:"id"`
+	Name             string                       `json:"name"`
+	Created          int64                        `json:"created"`
+	Quantization     string                       `json:"quantization,omitempty"`
+	Tokenizer        string                       `json:"tokenizer,omitempty"`
+	HuggingFaceID    string                       `json:"hugging_face_id"`
+	InputModalities  []openRouterInputModality    `json:"input_modalities"`
+	OutputModalities []openRouterOutputModality   `json:"output_modalities"`
+	Capacity         []openRouterCapacityEntry    `json:"capacity,omitempty"`
+	DeploymentRegion string                       `json:"deployment_region"`
+	Compliance       openRouterCompliance         `json:"compliance"`
+	IsReady          bool                         `json:"is_ready"`
+	IsFree           bool                         `json:"is_free"`
+	OpenRouter       *openRouterIdentityExtension `json:"openrouter,omitempty"`
 }
 
 type openRouterInputModality struct {
 	Type            string                     `json:"type"`
 	SupportedInputs openRouterTextInputSupport `json:"supported_inputs"`
 	Pricing         []openRouterPricingEntry   `json:"pricing"`
-	Capacity        []openRouterCapacityEntry  `json:"capacity"`
+	Capacity        []openRouterCapacityEntry  `json:"capacity,omitempty"`
 }
 
 type openRouterTextInputSupport struct {
@@ -108,7 +126,7 @@ type openRouterOutputModality struct {
 	Streaming           bool                                     `json:"streaming"`
 	SupportedParameters map[string]openRouterParameterDescriptor `json:"supported_parameters"`
 	Pricing             []openRouterPricingEntry                 `json:"pricing"`
-	Capacity            []openRouterCapacityEntry                `json:"capacity"`
+	Capacity            []openRouterCapacityEntry                `json:"capacity,omitempty"`
 }
 
 type openRouterParameterDescriptor struct {
@@ -150,6 +168,7 @@ type openRouterPoolSnapshot struct {
 	ReadySlotsTotal    int
 	ReadySlotsFree     int
 	MaxContextTokens   int
+	Aliases            []string
 	// Capabilities is the coordinator's /v1/models capability object for the
 	// model: provider eligibility and buyer-UX conformance masking already
 	// applied. Nil when the coordinator lists no serving provider for it.
@@ -177,7 +196,7 @@ func (s *Server) handleOpenRouterModels(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
 		return
 	}
-	capabilities, err := s.fetchCoordinatorModelCapabilities(r)
+	listed, err := s.fetchCoordinatorListedModels(r)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
 		return
@@ -189,6 +208,12 @@ func (s *Server) handleOpenRouterModels(w http.ResponseWriter, r *http.Request) 
 	}
 	pool := make([]openRouterPoolSnapshot, 0, len(status.Models))
 	for _, model := range status.Models {
+		// /poolz also reports sessions ordinary buyers are never routed to
+		// (pinned-only, pending admission); /v1/models does not.
+		entry, ok := listed[model.ID]
+		if !ok {
+			continue
+		}
 		pool = append(pool, openRouterPoolSnapshot{
 			ID:                 model.ID,
 			ReadyProviderCount: model.ReadyProviderCount,
@@ -196,12 +221,17 @@ func (s *Server) handleOpenRouterModels(w http.ResponseWriter, r *http.Request) 
 			ReadySlotsFree:     model.ReadySlotsFree,
 			// #1570: only a serving provider's granted context is servable.
 			MaxContextTokens: status.ServingMaxContextTokens[model.ID],
-			Capabilities:     capabilities[model.ID],
+			Aliases:          entry.Aliases,
+			Capabilities:     entry.Capabilities,
 		})
 	}
 	// A model whose only serving providers are busy with no free slot has no
 	// routable status row but still has a servable context.
 	for id, contextTokens := range status.ServingMaxContextTokens {
+		entry, ok := listed[id]
+		if !ok {
+			continue
+		}
 		found := false
 		for _, model := range status.Models {
 			if model.ID == id {
@@ -210,7 +240,7 @@ func (s *Server) handleOpenRouterModels(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 		if !found {
-			pool = append(pool, openRouterPoolSnapshot{ID: id, MaxContextTokens: contextTokens, Capabilities: capabilities[id]})
+			pool = append(pool, openRouterPoolSnapshot{ID: id, MaxContextTokens: contextTokens, Aliases: entry.Aliases, Capabilities: entry.Capabilities})
 		}
 	}
 	doc, err := projectOpenRouterModels(pool, rateCard, s.cfg.Limits.MaxTokensPerRequest, s.now())
@@ -228,10 +258,17 @@ func (s *Server) handleOpenRouterModels(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, doc)
 }
 
-// fetchCoordinatorModelCapabilities reads the coordinator's /v1/models, the
-// capability result after provider eligibility and buyer-UX conformance
-// masking, keyed by model id. OpenRouter parameters never widen it.
-func (s *Server) fetchCoordinatorModelCapabilities(r *http.Request) (map[string]*openRouterModelCapabilities, error) {
+type openRouterListedModel struct {
+	ID           string                       `json:"id"`
+	Aliases      []string                     `json:"aliases"`
+	Capabilities *openRouterModelCapabilities `json:"capabilities"`
+}
+
+// fetchCoordinatorListedModels reads the coordinator's /v1/models, the models
+// ordinary buyers can be routed to, keyed by id. Capabilities are the result
+// after provider eligibility and buyer-UX conformance masking. OpenRouter
+// parameters never widen them.
+func (s *Server) fetchCoordinatorListedModels(r *http.Request) (map[string]openRouterListedModel, error) {
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, strings.TrimRight(s.coordinatorBuyerURL(), "/")+"/v1/models", nil)
 	if err != nil {
 		return nil, err
@@ -253,18 +290,15 @@ func (s *Server) fetchCoordinatorModelCapabilities(r *http.Request) (map[string]
 		return nil, fmt.Errorf("models response too large")
 	}
 	var doc struct {
-		Data []struct {
-			ID           string                       `json:"id"`
-			Capabilities *openRouterModelCapabilities `json:"capabilities"`
-		} `json:"data"`
+		Data []openRouterListedModel `json:"data"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, err
 	}
-	out := make(map[string]*openRouterModelCapabilities, len(doc.Data))
+	out := make(map[string]openRouterListedModel, len(doc.Data))
 	for _, model := range doc.Data {
 		if model.ID != "" && model.Capabilities != nil {
-			out[model.ID] = model.Capabilities
+			out[model.ID] = model
 		}
 	}
 	return out, nil
@@ -304,8 +338,9 @@ func projectOpenRouterModels(pool []openRouterPoolSnapshot, rateCard openRouterR
 		byID[model.ID] = model
 	}
 	created := now.UTC().Unix()
-	data := make([]openRouterModelV24, 0, len(openRouterListings)+1)
-	for _, listing := range openRouterListings {
+	listings := append(append([]openRouterListingSpec(nil), openRouterListings...), openRouterServedListings(pool, rateCard)...)
+	data := make([]openRouterModelV24, 0, len(listings)+1)
+	for _, listing := range listings {
 		live, ok := byID[listing.PoolID]
 		if !ok {
 			live = openRouterPoolSnapshot{ID: listing.PoolID}
@@ -332,6 +367,57 @@ func projectOpenRouterModels(pool []openRouterPoolSnapshot, rateCard openRouterR
 	return openRouterModelsDocument{Data: data}, nil
 }
 
+// openRouterServedListings lists each served pool model that has its own
+// positive rate-card row. A model with no such row is skipped, never priced at
+// the default row. It declares no slug and no quantization, so OpenRouter
+// matches it by hugging_face_id or by hand.
+func openRouterServedListings(pool []openRouterPoolSnapshot, rateCard openRouterRateCard) []openRouterListingSpec {
+	fixed := make(map[string]bool, len(openRouterListings))
+	for _, listing := range openRouterListings {
+		fixed[strings.ToLower(listing.PoolID)] = true
+	}
+	var out []openRouterListingSpec
+	for _, model := range pool {
+		id := strings.ToLower(model.ID)
+		// Trusted-pool models and free SKUs never appear as paid public rows.
+		if fixed[id] || strings.HasPrefix(id, "pool/") || strings.HasSuffix(id, "-free") || model.MaxContextTokens < 1 {
+			continue
+		}
+		key, ok := openRouterRateCardKey(rateCard, model)
+		if !ok {
+			continue
+		}
+		out = append(out, openRouterListingSpec{
+			PoolID:        model.ID,
+			CatalogKey:    key,
+			Name:          model.ID[strings.LastIndexByte(model.ID, '/')+1:],
+			HuggingFaceID: model.ID,
+			Created:       openRouterCatalogCreatedAt,
+			Served:        true,
+		})
+	}
+	// Each exact id keeps its own row: OpenRouter hides an endpoint whose id
+	// disappears, so no provider's spelling may displace another's.
+	sort.Slice(out, func(i, j int) bool { return out[i].PoolID < out[j].PoolID })
+	return out
+}
+
+// openRouterRateCardKey finds the rate-card row billing charges for model: its
+// id, then its normalized key. The coordinator's aliases cover a model newer
+// than this gateway's alias table.
+func openRouterRateCardKey(rateCard openRouterRateCard, model openRouterPoolSnapshot) (string, bool) {
+	for _, key := range append([]string{model.ID, config.NormalizeModelKey(model.ID)}, model.Aliases...) {
+		if key == "default" {
+			continue
+		}
+		if _, ok := rateCard.Rows[key]; ok {
+			_, err := textCostUSDFromRateCard(rateCard, key)
+			return key, err == nil
+		}
+	}
+	return "", false
+}
+
 func openRouterModelRow(listing openRouterListingSpec, id string, isFree, ready bool, contextLength int, maxTokensPerRequest int64, live openRouterPoolSnapshot, shareIndex, shareCount int, cost openRouterTextCostUSD, created int64) openRouterModelV24 {
 	name := listing.Name
 	if isFree {
@@ -341,7 +427,7 @@ func openRouterModelRow(listing openRouterListingSpec, id string, isFree, ready 
 		created = listing.Created
 	}
 	quantization := listing.Quantization
-	if quantization == "" {
+	if quantization == "" && !listing.Served {
 		quantization = "int4"
 	}
 	maxOutput := contextLength
@@ -361,7 +447,7 @@ func openRouterModelRow(listing openRouterListingSpec, id string, isFree, ready 
 			Type:            "text",
 			SupportedInputs: openRouterTextInputSupport{MaxContextLength: openRouterIntegerLimit{Value: contextLength, Unit: "token"}},
 			Pricing:         []openRouterPricingEntry{{Type: "prompt", Unit: "token", CostUSD: cost.Prompt}},
-			Capacity:        []openRouterCapacityEntry{{Type: "prompt", Unit: "token", Per: "minute", Value: capacity.TokensPerMinute}},
+			Capacity:        openRouterPositiveCapacity(openRouterCapacityEntry{Type: "prompt", Unit: "token", Per: "minute", Value: capacity.TokensPerMinute}),
 		}},
 		OutputModalities: []openRouterOutputModality{{
 			Type:                "text",
@@ -369,18 +455,30 @@ func openRouterModelRow(listing openRouterListingSpec, id string, isFree, ready 
 			Streaming:           true,
 			SupportedParameters: openRouterSupportedParameters(listing.PoolID, maxOutput, live.Capabilities),
 			Pricing:             []openRouterPricingEntry{{Type: "completion", Unit: "token", CostUSD: cost.Completion}},
-			Capacity:            []openRouterCapacityEntry{{Type: "completion", Unit: "token", Per: "minute", Value: capacity.TokensPerMinute}},
+			Capacity:            openRouterPositiveCapacity(openRouterCapacityEntry{Type: "completion", Unit: "token", Per: "minute", Value: capacity.TokensPerMinute}),
 		}},
-		Capacity: []openRouterCapacityEntry{
-			{Type: "request", Unit: "request", Per: "minute", Value: capacity.RequestsPerMinute},
-			{Type: "concurrency", Unit: "request", Value: capacity.Concurrency},
-		},
+		Capacity: openRouterPositiveCapacity(
+			openRouterCapacityEntry{Type: "request", Unit: "request", Per: "minute", Value: capacity.RequestsPerMinute},
+			openRouterCapacityEntry{Type: "concurrency", Unit: "request", Value: capacity.Concurrency},
+		),
 		DeploymentRegion: "global-volunteer-fleet",
 		Compliance:       openRouterCompliance{ZDR: false},
 		IsReady:          ready,
 		IsFree:           isFree,
-		OpenRouter:       openRouterIdentityExtension{Slug: openRouterSlug(listing, isFree)},
+		OpenRouter:       openRouterIdentity(listing, isFree),
 	}
+}
+
+// openRouterPositiveCapacity drops zero entries: schema 2.4 rejects a row whose
+// capacity value is not positive.
+func openRouterPositiveCapacity(entries ...openRouterCapacityEntry) []openRouterCapacityEntry {
+	var out []openRouterCapacityEntry
+	for _, entry := range entries {
+		if entry.Value > 0 {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 type openRouterDerivedCapacity struct {
@@ -421,11 +519,15 @@ func openRouterCapacityEntries(live openRouterPoolSnapshot, maxOutputTokens int,
 	}
 }
 
-func openRouterSlug(listing openRouterListingSpec, isFree bool) string {
-	if !isFree {
-		return listing.OpenRouterSlug
+func openRouterIdentity(listing openRouterListingSpec, isFree bool) *openRouterIdentityExtension {
+	slug := listing.OpenRouterSlug
+	if slug == "" {
+		return nil
 	}
-	return listing.OpenRouterSlug + ":free"
+	if isFree {
+		slug += ":free"
+	}
+	return &openRouterIdentityExtension{Slug: slug}
 }
 
 // openRouterSupportedParameters projects tool and structured-output

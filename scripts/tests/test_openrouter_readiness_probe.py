@@ -95,6 +95,7 @@ def valid_doc():
                             "top_p": {"type": "range", "min": 0, "max": 1},
                             "stop": {"type": "array", "max_items": 4},
                             "stream": {"type": "boolean"},
+                            **copy.deepcopy({**probe.TOOL_FEATURE_DESCRIPTORS, **probe.STRUCTURED_OUTPUT_FEATURE_DESCRIPTORS}),
                         },
                         "pricing": [{"type": "completion", "unit": "token", "cost_usd": "0.000000027"}],
                         "capacity": [{"type": "completion", "unit": "token", "per": "minute", "value": 24576}],
@@ -160,16 +161,28 @@ def ready_pool(slots: int = 4) -> dict:
     }
 
 
-def qwen36_doc():
+GLM_UNCENSORED = "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2"
+INKLING_UNCENSORED = "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored"
+
+
+def glm_doc():
     doc = valid_doc()
     row = doc["data"][0]
-    row["id"] = "mlx-community/Qwen3.6-35B-A3B-4bit"
-    row["hugging_face_id"] = row["id"]
-    row["name"] = "Qwen3.6 35B A3B (4-bit)"
-    row["tokenizer"] = "Qwen"
-    row["openrouter"] = {"slug": "qwen/qwen3.6-35b-a3b"}
-    row["output_modalities"][0]["supported_parameters"].update(copy.deepcopy(probe.TOOL_FEATURE_DESCRIPTORS))
-    row["output_modalities"][0]["supported_parameters"].update(copy.deepcopy(probe.STRUCTURED_OUTPUT_FEATURE_DESCRIPTORS))
+    row["id"] = row["hugging_face_id"] = GLM_UNCENSORED
+    row["name"] = "GLM 5.3 Flash Uncensored (4-bit)"
+    row.pop("tokenizer", None)
+    row["openrouter"] = {"slug": "z-ai/glm-5.3-flash-uncensored"}
+    return doc
+
+
+def listed_doc():
+    """The GLM and Inkling rows the gateway always publishes."""
+    doc = glm_doc()
+    row = copy.deepcopy(doc["data"][0])
+    row["id"] = row["hugging_face_id"] = INKLING_UNCENSORED
+    row["name"] = "Inkling 2 Mini Uncensored (4-bit)"
+    row["openrouter"] = {"slug": "openuncensored/inkling-2-mini-uncensored"}
+    doc["data"].append(row)
     return doc
 
 
@@ -222,8 +235,8 @@ class OpenRouterReadinessProbeTests(unittest.TestCase):
             else:
                 self.assertNotIn(f'"{model_id}"', gateway, msg=f"{model_id} is not in the OpenRouter listing set")
         self.assertTrue(set(probe.OPENROUTER_LISTED_MODEL_IDS) <= recommendable)
-        # The table pins recommendable (paid) rows only; a listed row has no
-        # price and no OpenRouter identity yet.
+        # The table pins recommendable (paid) rows only; a listed row is
+        # published while served and needs no pinned OpenRouter slug.
         for catalog_key, row in catalog["rows"].items():
             if row.get("runtime_status") != "recommendable":
                 self.assertNotIn(catalog_key, probe.CATALOG_KEY_TO_MODEL_ID)
@@ -471,19 +484,20 @@ class OpenRouterReadinessProbeTests(unittest.TestCase):
     def test_live_models_check_requires_listed_rows(self):
         with self.assertRaisesRegex(probe.ProbeError, "missing listed rows"):
             probe.check_models_document(valid_doc(), LLAMA_3B, require_catalog=True)
-        got = probe.check_models_document(qwen36_doc(), probe.DEFAULT_MODEL, require_catalog=True)
+        got = probe.check_models_document(listed_doc(), probe.DEFAULT_MODEL, require_catalog=True)
         self.assertEqual(got["openrouter_missing_listed_ids"], [])
         self.assertEqual(got["openrouter_unlisted_row_ids"], [])
-        self.assertEqual(got["catalog_listed_rows"], 1)
+        self.assertEqual(got["catalog_listed_rows"], 2)
 
     def test_listing_mode_rejects_rows_outside_the_listing_set(self):
-        extra = qwen36_doc()
+        extra = listed_doc()
         extra["data"].extend(copy.deepcopy(valid_doc()["data"]))
+        extra["data"][-1]["id"] = "pool/x/private-model"
         with self.assertRaisesRegex(probe.ProbeError, "outside the OpenRouter listing set"):
             probe.check_models_document(extra, probe.DEFAULT_MODEL, True)
         with self.assertRaisesRegex(probe.ProbeError, "outside the OpenRouter listing set"):
             probe.check_models_document(extra, probe.DEFAULT_MODEL, require_catalog=True)
-        stray_free = qwen36_doc()
+        stray_free = listed_doc()
         free = copy.deepcopy(stray_free["data"][0])
         free["id"] += "-free"
         free["is_free"] = True
@@ -494,38 +508,50 @@ class OpenRouterReadinessProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(probe.ProbeError, "outside the OpenRouter listing set"):
             probe.check_models_document(stray_free, probe.DEFAULT_MODEL, True)
         got = probe.check_models_document(extra, probe.DEFAULT_MODEL)
-        self.assertEqual(got["openrouter_unlisted_row_ids"], [LLAMA_3B])
+        self.assertEqual(got["openrouter_unlisted_row_ids"], ["pool/x/private-model"])
 
-    def test_default_model_is_the_single_qwen36_listing(self):
-        self.assertEqual(probe.DEFAULT_MODEL, "mlx-community/Qwen3.6-35B-A3B-4bit")
-        self.assertEqual(probe.OPENROUTER_LISTED_MODEL_IDS, (probe.DEFAULT_MODEL,))
-        self.assertEqual(probe.EXPECTED_OPENROUTER_SLUGS[probe.DEFAULT_MODEL], "qwen/qwen3.6-35b-a3b")
+    def test_served_row_may_omit_the_openrouter_slug(self):
+        doc = listed_doc()
+        row = copy.deepcopy(valid_doc()["data"][0])
+        row["id"] = "someone/Model-The-Probe-Has-Never-Seen"
+        del row["openrouter"]
+        doc["data"].append(row)
+        got = probe.check_models_document(doc, probe.DEFAULT_MODEL, require_catalog=True)
+        self.assertEqual(got["openrouter_unlisted_row_ids"], [])
+        del doc["data"][1]["openrouter"]
+        with self.assertRaisesRegex(probe.ProbeError, "must declare openrouter.slug"):
+            probe.check_models_document(doc, probe.DEFAULT_MODEL)
+
+    def test_always_listed_models_are_glm_and_inkling_uncensored(self):
+        self.assertEqual(probe.DEFAULT_MODEL, GLM_UNCENSORED)
+        self.assertEqual(probe.OPENROUTER_LISTED_MODEL_IDS, (GLM_UNCENSORED, INKLING_UNCENSORED))
+        self.assertEqual(probe.EXPECTED_OPENROUTER_SLUGS[probe.DEFAULT_MODEL], "z-ai/glm-5.3-flash-uncensored")
         self.assertFalse(probe.model_has_free_alias(probe.DEFAULT_MODEL))
         self.assertFalse(probe.model_has_free_alias("qwen/qwen3.6-35b-a3b"))
 
-    def test_filing_mode_accepts_qwen36_without_free_alias(self):
-        got = probe.check_models_document(qwen36_doc(), "qwen/qwen3.6-35b-a3b", True)
-        self.assertEqual(got["ids"], ["mlx-community/Qwen3.6-35B-A3B-4bit"])
+    def test_filing_mode_accepts_listed_model_without_free_alias(self):
+        got = probe.check_models_document(listed_doc(), "zai-org/glm-5.3-flash-uncensored", True)
+        self.assertEqual(got["ids"], [GLM_UNCENSORED, INKLING_UNCENSORED])
         self.assertEqual(got["openrouter_missing_listed_ids"], [])
-        not_ready = qwen36_doc()
+        not_ready = listed_doc()
         not_ready["data"][0]["is_ready"] = False
         with self.assertRaisesRegex(probe.ProbeError, "is_ready=true"):
             probe.check_models_document(not_ready, probe.DEFAULT_MODEL, True)
 
     def test_filing_capacity_without_free_alias_uses_paid_row_only(self):
-        models = probe.check_models_document(qwen36_doc(), probe.DEFAULT_MODEL, True)
+        models = probe.check_models_document(listed_doc(), probe.DEFAULT_MODEL, True)
         got = probe.check_model_capacity_against_pool(models, ready_pool(1), probe.DEFAULT_MODEL)
         self.assertEqual(got["classification"], "model_capacity_consistent")
         self.assertEqual(got["expected_free_model"], "")
         self.assertEqual(got["combined_concurrency"], 1)
-        oversold = qwen36_doc()
+        oversold = listed_doc()
         oversold["data"][0]["capacity"][1]["value"] = 2
         models = probe.check_models_document(oversold, probe.DEFAULT_MODEL, True)
         with self.assertRaisesRegex(probe.ProbeError, "exceeds live pool concurrency"):
             probe.check_model_capacity_against_pool(models, ready_pool(1), probe.DEFAULT_MODEL)
 
-    def test_feature_descriptors_are_exact_for_families_and_absent_elsewhere(self):
-        self.assertEqual(probe.check_models_document(qwen36_doc(), probe.DEFAULT_MODEL)["rows"], 1)
+    def test_feature_descriptors_are_exact_and_required_for_the_requested_model(self):
+        self.assertEqual(probe.check_models_document(glm_doc(), probe.DEFAULT_MODEL)["rows"], 1)
         bad_values = (
             ("tools", {"type": "enum", "values": ["auto"]}),
             ("tool_choice", {"type": "enum", "values": ["none", "required"]}),
@@ -539,45 +565,50 @@ class OpenRouterReadinessProbeTests(unittest.TestCase):
             ("structured_outputs", {"type": "boolean", "default": True}),
         )
         for name, descriptor in bad_values:
-            doc = qwen36_doc()
+            doc = glm_doc()
             doc["data"][0]["output_modalities"][0]["supported_parameters"][name] = descriptor
             with self.assertRaisesRegex(probe.ProbeError, f"{name} supported parameter must be exactly"):
                 probe.check_models_document(doc, probe.DEFAULT_MODEL)
         for name in (*probe.TOOL_FEATURE_DESCRIPTORS, *probe.STRUCTURED_OUTPUT_FEATURE_DESCRIPTORS):
-            missing = qwen36_doc()
+            missing = glm_doc()
             del missing["data"][0]["output_modalities"][0]["supported_parameters"][name]
             with self.assertRaisesRegex(probe.ProbeError, f"{name} supported parameter must be exactly"):
                 probe.check_models_document(missing, probe.DEFAULT_MODEL)
-            non_family = valid_doc()
-            non_family["data"][0]["output_modalities"][0]["supported_parameters"][name] = copy.deepcopy(
-                {**probe.TOOL_FEATURE_DESCRIPTORS, **probe.STRUCTURED_OUTPUT_FEATURE_DESCRIPTORS}[name]
-            )
-            with self.assertRaisesRegex(probe.ProbeError, f"must not declare {name}"):
-                probe.check_models_document(non_family)
+            probe.check_models_document(missing)
         self.assertEqual(probe.check_models_document(valid_doc())["rows"], 1)
 
     def test_tool_choice_accepts_enum_with_auto_and_subset_of_known_values(self):
         for values in (["auto"], ["auto", "none"], ["auto", "required"], ["auto", "none", "required"]):
-            doc = qwen36_doc()
+            doc = glm_doc()
             doc["data"][0]["output_modalities"][0]["supported_parameters"]["tool_choice"] = {"type": "enum", "values": values}
             self.assertEqual(probe.check_models_document(doc, probe.DEFAULT_MODEL)["rows"], 1)
 
-    def test_not_ready_catalog_rows_may_advertise_zero_capacity(self):
+    def test_not_ready_rows_omit_capacity_and_never_declare_zero(self):
         doc = valid_doc()
-        row = copy.deepcopy(doc["data"][0])
-        row["id"] = "mlx-community/GLM-4.5-Air-4bit"
-        row["hugging_face_id"] = row["id"]
+        row = doc["data"][0]
         row["is_ready"] = False
-        row["openrouter"] = {"slug": "z-ai/glm-4.5-air"}
-        row["capacity"] = [
-            {"type": "request", "unit": "request", "per": "minute", "value": 0},
-            {"type": "concurrency", "unit": "request", "value": 0},
-        ]
-        row["input_modalities"][0]["capacity"] = [{"type": "prompt", "unit": "token", "per": "minute", "value": 0}]
-        row["output_modalities"][0]["capacity"] = [{"type": "completion", "unit": "token", "per": "minute", "value": 0}]
-        doc["data"].append(row)
+        zero = copy.deepcopy(doc)
+        zero["data"][0]["capacity"][1]["value"] = 0
+        with self.assertRaisesRegex(probe.ProbeError, "positive integer"):
+            probe.check_models_document(zero)
+        for scope in (row, row["input_modalities"][0], row["output_modalities"][0]):
+            del scope["capacity"]
         got = probe.check_models_document(doc)
         self.assertEqual(got["capacities"][row["id"]]["root"]["concurrency"], 0)
+        row["is_ready"] = True
+        with self.assertRaisesRegex(probe.ProbeError, "non-empty capacity array"):
+            probe.check_models_document(doc)
+
+    def test_rows_follow_the_openrouter_schema(self):
+        for key, value, error in (("quantization", "oq4e", "quantization"), ("surprise", 1, "unknown root keys")):
+            doc = valid_doc()
+            doc["data"][0][key] = value
+            with self.assertRaisesRegex(probe.ProbeError, error):
+                probe.check_models_document(doc)
+        doc = valid_doc()
+        doc["data"][0]["input_modalities"][0]["pricing"][0]["cost_usd"] = "1e-7"
+        with self.assertRaisesRegex(probe.ProbeError, "plain decimal"):
+            probe.check_models_document(doc)
 
     def test_ready_rows_still_require_positive_capacity(self):
         doc = valid_doc()
@@ -1776,7 +1807,7 @@ class OpenRouterReadinessProbeTests(unittest.TestCase):
             ]
             bench = {"requests_sent": 8, "statuses": {"200": 8}, "ok": 8, "shed_429": 0}
             with mock.patch.dict(os.environ, {"MACPROVIDER_TEST_API_KEY": "buyer-secret"}, clear=False), mock.patch.object(
-                probe, "read_json", return_value=(qwen36_doc(), 200)
+                probe, "read_json", return_value=(glm_doc(), 200)
             ), mock.patch.object(probe, "check_privacy", return_value={"http_status": 200}), mock.patch.object(
                 probe, "check_healthz", return_value={"http_status": 200, "status": "ok", "version": "v1.8.153"}
             ), mock.patch.object(
@@ -1894,7 +1925,7 @@ class OpenRouterReadinessProbeTests(unittest.TestCase):
                 "--output",
                 str(output),
             ]
-            with mock.patch.object(probe, "read_json", return_value=(qwen36_doc(), 200)), mock.patch.object(
+            with mock.patch.object(probe, "read_json", return_value=(glm_doc(), 200)), mock.patch.object(
                 probe, "check_privacy", return_value={"http_status": 200}
             ), mock.patch.object(probe, "check_healthz", return_value={"http_status": 200, "status": "ok", "version": "v1.8.153"}):
                 code = probe.main(argv)
@@ -1926,7 +1957,7 @@ class OpenRouterReadinessProbeTests(unittest.TestCase):
                 os.environ,
                 {"MACPROVIDER_TEST_API_KEY": "buyer-secret", "MACPROVIDER_TEST_OPERATOR_KEY": "operator-secret"},
                 clear=False,
-            ), mock.patch.object(probe, "read_json", return_value=(qwen36_doc(), 200)), mock.patch.object(
+            ), mock.patch.object(probe, "read_json", return_value=(listed_doc(), 200)), mock.patch.object(
                 probe, "check_privacy", return_value={"http_status": 200}
             ), mock.patch.object(
                 probe, "check_healthz", return_value={"http_status": 200, "status": "ok", "version": "v1.8.153"}
@@ -1977,7 +2008,7 @@ class OpenRouterReadinessProbeTests(unittest.TestCase):
                 str(output),
             ]
             with mock.patch.dict(os.environ, {"MACPROVIDER_TEST_OPERATOR_KEY": "operator-secret"}, clear=False), mock.patch.object(
-                probe, "read_json", return_value=(qwen36_doc(), 200)
+                probe, "read_json", return_value=(glm_doc(), 200)
             ), mock.patch.object(probe, "check_privacy", return_value={"http_status": 200}), mock.patch.object(
                 probe, "check_healthz", return_value={"http_status": 200, "status": "ok", "version": "v1.8.153"}
             ), mock.patch.object(
@@ -2012,7 +2043,7 @@ class OpenRouterReadinessProbeTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"MACPROVIDER_TEST_API_KEY": "env-secret"}, clear=False), mock.patch.object(
                 probe, "check_healthz", return_value={"http_status": 200, "status": "ok", "version": "v1.8.153"}
             ), mock.patch.object(
-                probe, "read_json", return_value=(qwen36_doc(), 200)
+                probe, "read_json", return_value=(listed_doc(), 200)
             ), mock.patch.object(probe, "check_privacy", return_value={"http_status": 200}):
                 code = probe.main(argv)
             self.assertEqual(code, 1)
@@ -2055,7 +2086,7 @@ class OpenRouterReadinessProbeTests(unittest.TestCase):
                 os.environ,
                 {"MACPROVIDER_TEST_API_KEY": "buyer-secret", "MACPROVIDER_TEST_OPERATOR_KEY": "operator-secret"},
                 clear=False,
-            ), mock.patch.object(probe, "read_json", return_value=(qwen36_doc(), 200)), mock.patch.object(
+            ), mock.patch.object(probe, "read_json", return_value=(glm_doc(), 200)), mock.patch.object(
                 probe, "check_privacy", return_value={"http_status": 200}
             ), mock.patch.object(
                 probe, "check_healthz", return_value={"http_status": 200, "status": "ok", "version": "v1.8.153"}
@@ -2098,7 +2129,7 @@ class OpenRouterReadinessProbeTests(unittest.TestCase):
                 str(output),
             ]
             with mock.patch.object(probe, "check_healthz", side_effect=ValueError("malformed health payload")), mock.patch.object(
-                probe, "read_json", return_value=(qwen36_doc(), 200)
+                probe, "read_json", return_value=(glm_doc(), 200)
             ), mock.patch.object(probe, "check_privacy", return_value={"http_status": 200}):
                 code = probe.main(argv)
             self.assertEqual(code, 1)
