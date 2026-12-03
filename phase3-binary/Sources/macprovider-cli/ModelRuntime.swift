@@ -7717,9 +7717,13 @@ maxTokens: 1,
         let nonce = UUID().uuidString.lowercased()
         let warmKey = "conv:cb-selfcheck-ac26-\(nonce)-warm"
         let coldKey = "conv:cb-selfcheck-ac26-\(nonce)-cold"
-        continuousBatchingCachedTurnsProbeKeys.insert(warmKey)
+        // Both keys: a GLM-5-Next row gets its `<|assistant|>` chunk plan only
+        // under a key cached turns admit, so a cold key without it prefilled
+        // other chunks than the warm row and could not match it.
+        let probeKeys: Set<String> = [warmKey, coldKey]
+        continuousBatchingCachedTurnsProbeKeys.formUnion(probeKeys)
         let hitsBefore = continuousBatchingCachedTurnsProbeBatchedHits
-        defer { continuousBatchingCachedTurnsProbeKeys.remove(warmKey) }
+        defer { continuousBatchingCachedTurnsProbeKeys.subtract(probeKeys) }
         func request(_ messages: [[String: String]], id: String, key: String) throws -> ChatCompletionRequest {
             let body: [String: Any] = [
                 "model": modelID, "messages": messages, "max_tokens": 16, "temperature": 0, "top_p": 1,
