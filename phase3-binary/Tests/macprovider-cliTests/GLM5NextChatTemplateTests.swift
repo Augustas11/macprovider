@@ -34,9 +34,10 @@ final class GLM5NextChatTemplateTests: XCTestCase {
         }
     }
 
-    func testGLM53TemplateNeedsExactlyTheFourRewritesAndThenParses() throws {
+    func testGLM53TemplateParsesWithAndWithoutTheFourRewrites() throws {
         let original = try String(contentsOf: Self.fixtures.appendingPathComponent("chat_template.jinja"), encoding: .utf8)
-        XCTAssertThrowsError(try Template(original, with: .init(lstripBlocks: true, trimBlocks: true)))
+        // swift-jinja 3 reads `x.0` itself; 2.x threw here.
+        XCTAssertNoThrow(try Template(original, with: .init(lstripBlocks: true, trimBlocks: true)))
         let result = ChatTemplateCompatibility.rewrite(original)
         XCTAssertEqual(result.numericAttributeRewrites, 4)
         XCTAssertNoThrow(try Template(result.template, with: .init(lstripBlocks: true, trimBlocks: true)))

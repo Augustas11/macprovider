@@ -317,7 +317,7 @@ let package = Package(
             url: "https://github.com/huggingface/swift-transformers.git",
             exact: "1.4.0"
         ),
-        // swift-transformers 1.3.4 resolves swift-jinja 2.4.2 transitively; pin
+        // swift-transformers resolves swift-jinja transitively; pin
         // it directly so `import Jinja` (native null tool-schema rendering,
         // issue #718) binds to the same reviewed version.
         .package(

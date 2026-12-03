@@ -1707,6 +1707,18 @@ enum ToolCallParser {
         return type
     }
 
+    /// Jinja writes a boolean or null argument as Python does (`True`, `None`),
+    /// so a model that copies its chat template's history emits that spelling
+    /// (SPEC-018 v0.3.25). Only the exact literal of the declared type counts.
+    private static func templateLiteral(_ raw: Substring, type: String) -> JSONValue? {
+        switch (type, raw) {
+        case ("boolean", "True"): return .bool(true)
+        case ("boolean", "False"): return .bool(false)
+        case ("null", "None"): return .null
+        default: return nil
+        }
+    }
+
     private static func typedXMLParameterValue(_ rawValue: String, type: String) throws -> JSONValue {
         var raw = rawValue[...]
         // LF and CRLF each form one Character. Preserve all other literal whitespace.
@@ -1726,7 +1738,8 @@ enum ToolCallParser {
         // arguments object; StrictJSONParser also counts scalar leaf depth.
         // Strict parser errors can carry argument text (for example a duplicate
         // key). The outer parser logs errors, so expose only a payload-free error.
-        guard let value = try? StrictJSONParser.parse(String(raw), maxDepth: SPEC018_ARGUMENTS_MAX_JSON_DEPTH) else {
+        guard let value = templateLiteral(raw, type: type)
+            ?? (try? StrictJSONParser.parse(String(raw), maxDepth: SPEC018_ARGUMENTS_MAX_JSON_DEPTH)) else {
             throw ParseError.invalidArguments
         }
         guard ToolSelectionPolicy.supportsNumericDomain(value) else { throw ParseError.invalidArguments }
