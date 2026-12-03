@@ -713,18 +713,16 @@ class RateCardSourceTest(unittest.TestCase):
         # the base row.
         self.assertIn("deepseek/deepseek-v4-flash-abliterated", recommendable)
         self.assertIsNone(demand["deepseek/deepseek-v4-flash-abliterated"]["rank"])
-        # The market evidence lives under the release that last set the rate
-        # card; a later non-pricing release reuses it. Walk the ledger back from
-        # this release while the rate-card version is unchanged.
+        # The market evidence lives under the most recent market-pegged release
+        # in the ledger; later non-market releases (e.g. listing a new model
+        # with an explicit rate row) reuse its demand hold ceiling.
         ledger = catalog_release.validate_release_ledger((CATALOG / "release-ledger.json").read_bytes())
         ordered = sorted(ledger["releases"],
                          key=lambda rid: catalog_release.release_order_key(rid, ledger["releases"][rid]))
-        rate_card_version = ledger["releases"][CANDIDATE_OBJ["version"]]["feeds"]["rate-card.json"]["version"]
-        pricing_release = CANDIDATE_OBJ["version"]
-        for rid in reversed(ordered[:ordered.index(CANDIDATE_OBJ["version"]) + 1]):
-            if ledger["releases"][rid]["feeds"]["rate-card.json"]["version"] != rate_card_version:
-                break
-            pricing_release = rid
+        pricing_release = next(
+            rid for rid in reversed(ordered[:ordered.index(CANDIDATE_OBJ["version"]) + 1])
+            if (ROOT / "docs/research/openrouter-snapshots" / rid / "openrouter-demand-rank-proposal.json").is_file()
+        )
         market_demand = json.loads((ROOT / "docs/research/openrouter-snapshots"
                                     / pricing_release / "openrouter-demand-rank-proposal.json").read_text())
         self.assertEqual(demand["deepseek/deepseek-v4-flash-abliterated"]["demand_weight"],
