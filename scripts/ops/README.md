@@ -28,6 +28,7 @@ Tests (offline): `test-ops-guard.sh`, `test-live-lock.sh`,
 scripts/ops/<train>.sh status        # read-only: JSON on stdout, summary on stderr
 scripts/ops/<train>.sh next          # the exact command for the next step
 MACPROVIDER_OPS_OWNER=<session-label> scripts/ops/<train>.sh next --run
+MACPROVIDER_OPS_OWNER=<session-label> scripts/ops/<train>.sh advance   # several steps in a row
 scripts/ops/<train>.sh next --done <step> --evidence '<proof>'   # operator-owned steps only
 scripts/ops/cli-release.sh next --done canary_smoke --probe      # structured evidence only
 scripts/ops/live-lock.sh release <session-label>                 # hand back when done
@@ -51,6 +52,12 @@ scripts/ops/live-lock.sh acquire <label> --steal                 # only past the
   is pid-bound (`--bind-pid`): if the process that took it dies without
   releasing (SIGKILL, crash), the next `acquire` on the same host takes it
   over and logs the holder. Locks taken by hand keep TTL and `--steal` only.
+- `advance` (same as `next --until-manual`) runs steps in a row, each with the
+  same checks and lock as `next --run`. It stops before a manual step, before
+  a step that causes downtime (run that one with `next --run`), at a blocked
+  step, when a step makes no progress, and after 12 steps
+  (`OPS_ADVANCE_MAX_STEPS`). It works for `cli-release.sh`, `pearl-runtime.sh`
+  and `catalog-activate.sh`.
 - `catalog-activate.sh` refuses the activation while the canary provider
   reports `lifecycle.state` `paused_by_operator` or its status is unreadable:
   the custody proof needs it `buyer_serving`, and the activation restarts it,
