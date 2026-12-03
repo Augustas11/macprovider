@@ -274,6 +274,88 @@ final class Inkling2OutputTests: XCTestCase {
         XCTAssertFalse(undeclared.cleanedContent?.contains("<|") ?? false)
     }
 
+    /// Sampled output that omits the `,"` before `args`, as captured
+    /// from Inkling 2 Mini in ddalcu/mlx-serve issue 1329.
+    private static func callWithoutSeparator(_ args: String, name: String = "read_file", header: String = "read_file") -> String {
+        "<|message_model|>" + header + "<|content_invoke_tool_json|>{\"name\":\"" + name + "\"args\":" + args + "}<|end_message|>"
+    }
+
+    func testCallWithoutArgsSeparatorIsParsed() throws {
+        let hosts = Self.callWithoutSeparator(#"{"path":"/etc/hosts"}"#)
+        XCTAssertEqual(parse(hosts).toolCalls.map(\.functionName), ["read_file"])
+        XCTAssertEqual(parse(hosts).toolCalls.map(\.arguments), [#"{"path":"/etc/hosts"}"#])
+        // The calls after it still parse, in either form.
+        let passwd = Self.callWithoutSeparator(#"{"path":"/etc/passwd"}"#)
+        for second in [passwd, Self.readPasswd] {
+            XCTAssertEqual(parse(hosts + second).toolCalls.map(\.arguments), [#"{"path":"/etc/hosts"}"#, #"{"path":"/etc/passwd"}"#])
+        }
+
+        // Chat without streaming, which /v1/responses translates.
+        let output = Self.thinking("need it") + hosts
+        let whole = try ModelRuntime.parseGeneratedOutput(
+            filteredText: output, generatedTokenIDs: [], decode: { _ in "" }, request: makeRequest(tools: true, stream: false),
+            mode: .complete(finishReason: "stop"), defaultCompletionTokens: 9, toolCallPrefill: nil)
+        XCTAssertEqual(whole.reasoningContent, "need it")
+        XCTAssertEqual(whole.toolCalls.map(\.arguments), [#"{"path":"/etc/hosts"}"#])
+        XCTAssertEqual(whole.content, "")
+
+        let request = try makeRequest(tools: true)
+        for chunk in [1, 3, 7, output.count] {
+            for reference in [false, true] {
+                let streamed = try stream(output, request: request, chunk: chunk, reference: reference)
+                XCTAssertEqual(streamed.calls, [#"{"path":"/etc/hosts"}"#], "chunk \(chunk)")
+                XCTAssertEqual(streamed.content, "", "chunk \(chunk)")
+                XCTAssertFalse(streamed.sawMarkup, "chunk \(chunk)")
+            }
+        }
+    }
+
+    func testCallWithoutArgsSeparatorKeepsMarkerTextInArguments() throws {
+        let output = Self.callWithoutSeparator(#"{"query":"\"args\":{} <|end_message|> x"}"#, name: "search", header: "search")
+        let parsed = parse(output + Self.readPasswd)
+        XCTAssertEqual(parsed.toolCalls.map(\.functionName), ["search", "read_file"])
+        XCTAssertEqual(try StrictJSONParser.parse(XCTUnwrap(parsed.toolCalls.first).arguments),
+                       .object(["query": .string("\"args\":{} <|end_message|> x")]))
+    }
+
+    /// An unclosed call is dropped alone: the frames after it still parse.
+    func testUnclosedCallDoesNotTakeLaterCalls() {
+        let opener = "<|message_model|>read_file<|content_invoke_tool_json|>"
+        let repaired = Self.callWithoutSeparator(#"{"path":"/b"}"#)
+        for body in [
+            #"{"name":"read_file"args":{"path":"/a"}"#,
+            #"{"name":"read_file","args":{"path":"/a"}"#,
+            #"{"name":"read_file","args":{"path":"/a"#,
+            "",
+        ] {
+            let unclosed = opener + body + "<|end_message|>"
+            XCTAssertEqual(parse(unclosed + Self.readPasswd).toolCalls.map(\.arguments), [#"{"path":"/etc/passwd"}"#], body)
+            XCTAssertEqual(parse(unclosed + repaired + Self.readPasswd).toolCalls.map(\.arguments),
+                           [#"{"path":"/b"}"#, #"{"path":"/etc/passwd"}"#], body)
+        }
+    }
+
+    func testCallWithoutArgsSeparatorIsNeverCompletedOrGuessed() {
+        let hosts = Self.callWithoutSeparator(#"{"path":"/etc/hosts"}"#)
+        // Cut anywhere before the outer close: no call.
+        let end = hosts.count - "}<|end_message|>".count
+        for length in 0...end {
+            XCTAssertTrue(parse(String(hosts.prefix(length))).toolCalls.isEmpty, "\(length)")
+        }
+        let args = #"{"path":"/a"}"#
+        for output in [
+            Self.callWithoutSeparator(args, header: "search"),
+            Self.callWithoutSeparator(args, header: ""),
+            Self.callWithoutSeparator(args, name: "rm_rf", header: "rm_rf"),
+            Self.callWithoutSeparator(#""/etc/hosts""#),
+            Self.callWithoutSeparator(#"{"path"}"#),
+            // Another key after `args`.
+            Self.callWithoutSeparator(args + #","x":1"#),
+        ] {
+            XCTAssertTrue(parse(output).toolCalls.isEmpty, output)
+        }
+    }
+
     /// The next frame is searched for after the whole call object, blank
     /// space before it included: marker text near the end of an argument
     /// is never read as a frame (#2467).
