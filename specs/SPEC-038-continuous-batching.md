@@ -11,7 +11,8 @@ The cold turn of AC-26 leg (a) runs under the same cached-turns admission as
 the warm turn. A GLM-5-Next row gets its SPEC-024-R005 chunk plan only under an
 admitted key, so without a matching signed grant the cold turn missed the warm
 row's later splits and leg (a) compared two different prefills. A leg (a)
-failure stored by an earlier probe revision is measured again; a pass stays.
+failure stored by an earlier probe revision applies until it is measured again;
+a pass stays.
 
 **Change log v0.3.75 (2026-12-01, every Mac serves its measured best, Related: #2548):**
 FR-CB10: (1) the self-check's throughput gain is decode-only for every
@@ -2885,7 +2886,9 @@ chunk at each position the warm row fed alone (turn 1's last prompt token on a
 family that prefills it alone, else its first generated token, through the
 warm `cached_prompt_tokens`), so both turns run the same forward shapes and
 only the restored state can make them differ; both MUST report the same
-prompt token count. Both keys are coordinator-invisible
+prompt token count. **(v0.3.76)** Both turns run under the same cached-turns
+admission, and a failure stored by an earlier probe revision stays in force
+until leg (a) runs once more on that key. Both keys are coordinator-invisible
 (no receipt, usage or billing) and purged afterwards. The result is stored
 with the decision and applied at every load of that key. Passed: cached turns
 resume in the batch. Failed: they re-prefill cold inside the batch (FR-CB4).

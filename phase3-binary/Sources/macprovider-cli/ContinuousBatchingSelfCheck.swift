@@ -1714,11 +1714,12 @@ actor ContinuousBatchingSelfCheckDriver {
                 checkDueSince = nil
                 if pending { await apply(decision, target: target, source: "stored") }
                 if case .granted = decision.state {
-                    if let parity = record.currentCachedTurnsParity {
-                        if await runtime.continuousBatchingCachedTurnsSelfCheckResult() != parity {
-                            await runtime.applyContinuousBatchingCachedTurnsSelfCheck(parity, expected: target)
-                        }
-                    } else if Date() >= nextAttemptAt, await isIdle() {
+                    // A failure an older probe stored stays in force until the rerun decides.
+                    if let parity = record.cachedTurnsParity,
+                       await runtime.continuousBatchingCachedTurnsSelfCheckResult() != parity {
+                        await runtime.applyContinuousBatchingCachedTurnsSelfCheck(parity, expected: target)
+                    }
+                    if record.currentCachedTurnsParity == nil, Date() >= nextAttemptAt, await isIdle() {
                         var ran = false
                         await inTurn { ran = await measureCachedTurns(target) }
                         if ran { continue }
