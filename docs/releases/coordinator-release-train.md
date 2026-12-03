@@ -9,6 +9,11 @@
   - **Track 5a (scoped host tokens):** fail-closed allowlist `ScopeAllowsAccountMutation`, `403 token_scope_insufficient` on referral and model-admission mutations, and `token_scope` in WS `AuthResponse` + `GET /v1/auth/me/providers`.
 - **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run` (coordinator + gateway + nginx configs); also publish refreshed `frontdoor/provider-portal`, `frontdoor/console`, and `docs/agent-onboarding/SKILL.md` + `.well-known/skills/index.json` to `get.malibu.tech`. Provider CLI / `Malibu.app` half rides the next CLI cut after `v1.8.308` (`docs/releases/cli-release-train.md`).
 
+## Swarm routing and private-stream settlement — merged, not live yet
+
+- [PR 2584](https://github.com/Augustas11/macprovider/pull/2584) (Related: #2579), merged 2026-12-02 as `601b0a010`: the gateway and coordinator route one swarm's seats together and report usage per swarm (`GET /v1/swarms/{swarm_id}/usage`). Live step: the next Pearl runtime cut (`scripts/ops/pearl-runtime.sh status`, then `next --run`).
+- [PR 2606](https://github.com/Augustas11/macprovider/pull/2606) (Related: #2552), merged 2026-12-03 as `7fab17c47`: finished private streams settle normally instead of being recorded as a client disconnect. Live step: rebuild the buyer-side `malibu-privacy-proxy` and repeat the streaming check.
+
 ## Provider slot ceiling 32 in the template (SPEC-002 v1.6.45, Related: #2548) — merged with the #2548 campaign PR, already live
 
 The coordinator code default and `phase4-coordinator/dist/coordinator.yaml` set `pool.max_concurrency_ceiling` to 32, the provider CLI's own row ceiling (`maxConcurrencyOverrideLimit`), instead of 8. Live Pearl's preserved `coordinator.yaml` has carried 32 since 2026-10-15 (Pearl config backups from that date on), and the running coordinator booted with it, so there is no live step and no restart: the change makes the tracked template, the reconcile check and the tests match live. Reconcile now reports an explicit live value other than 32 (for example 8 or 4) as unknown drift.
