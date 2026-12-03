@@ -91,7 +91,7 @@ jobs:
 
       - name: Set up Go
         # Pinned to actions/setup-go v7.0.0. Re-resolve deliberately.
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: phase4-coordinator/go.mod
           cache-dependency-path: phase4-coordinator/go.sum
@@ -118,7 +118,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: phase4-coordinator/go.mod
           cache-dependency-path: phase4-coordinator/go.sum
@@ -143,7 +143,7 @@ jobs:
 
       - name: Set up Go
         # Pinned to actions/setup-go v7.0.0. Re-resolve deliberately.
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: phase4-coordinator/go.mod
           cache-dependency-path: phase4-coordinator/go.sum
@@ -167,7 +167,7 @@ jobs:
 
       - name: Set up Go
         # Pinned to actions/setup-go v7.0.0. Re-resolve deliberately.
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: phase5-gateway/go.mod
           cache-dependency-path: phase5-gateway/go.sum
@@ -209,7 +209,7 @@ jobs:
 
       - name: Set up Go
         # Pinned to actions/setup-go v7.0.0. Re-resolve deliberately.
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: phase7-verify/go.mod
           cache-dependency-path: phase7-verify/go.sum
@@ -257,7 +257,7 @@ jobs:
         run: bash frontdoor/provider-portal/check-bundle.sh
       - name: Set up Go
         # Pinned to actions/setup-go v7.0.0. Re-resolve deliberately.
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: phase4-coordinator/go.mod
           cache-dependency-path: phase4-coordinator/go.sum
@@ -307,7 +307,7 @@ jobs:
           persist-credentials: false
       - name: Set up Go
         # Pinned to actions/setup-go v7.0.0. Re-resolve deliberately.
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: phase4-coordinator/go.mod
           cache-dependency-path: phase4-coordinator/go.sum
@@ -366,7 +366,7 @@ jobs:
         # Pinned to actions/setup-go v7.0.0. Re-resolve deliberately
         # when upgrading instead of trusting the mutable tag in this required
         # pairing/security gate.
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: test/integration/go.mod
           cache-dependency-path: test/integration/go.sum
@@ -454,7 +454,7 @@ jobs:
 
       - name: Set up Go for the Tier-2 signature verifier
         if: ${{ steps.gate.outputs.run == 'true' }}
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: phase4-coordinator/go.mod
           cache: false
@@ -632,7 +632,7 @@ jobs:
 
       - name: Set up Go for Swift settlement integration
         if: ${{ needs.changes.outputs.code == 'true' }}
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: test/integration/go.mod
           cache-dependency-path: test/integration/go.sum
@@ -880,7 +880,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: test/integration/go.mod
           cache-dependency-path: test/integration/go.sum
