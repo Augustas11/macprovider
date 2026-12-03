@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // SPEC-016 §4.6 — /admin/payout/abandon-attempt endpoint.
@@ -151,14 +153,14 @@ func (s *AbandonService) ServeAbandon(w http.ResponseWriter, r *http.Request, ac
 		return
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 
@@ -312,11 +314,13 @@ VALUES (?, ?, 'base-mainnet', ?, ?, 1, ?, ?, ?, 1, ?, ?)`,
 		resp.CancelAttemptSeq = &cancelSeq
 		resp.CancelTxHash = txHash
 		// COMMIT BEFORE broadcasting.
-		if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		if err := sqliteutil.Commit(ctx, conn); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error")
 			return
 		}
 		committed = true
+		// The stamp below uses the pool, which has only this connection.
+		_ = conn.Close()
 		// Post-COMMIT broadcast on both RPCs.
 		acceptedAny, _, _, _, _ := s.RPCs.BroadcastBoth(ctx, signedBytes)
 		if acceptedAny {
@@ -325,7 +329,7 @@ VALUES (?, ?, 'base-mainnet', ?, ?, 1, ?, ?, ?, 1, ?, ?)`,
 			_ = StampBroadcastAt(ctx, s.DB, req.PayoutID, cancelSeq, now)
 		}
 	} else {
-		if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		if err := sqliteutil.Commit(ctx, conn); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error")
 			return
 		}

@@ -523,7 +523,7 @@ func TestEmitBalanceAlerts_NonZeroThresholdInvokesProbes(t *testing.T) {
 		t.Fatalf("NewRunner: %v", err)
 	}
 	// RunOnce with no rows to process — just runs the top-of-cycle probes.
-	_, _ = runner.RunOnce(context.Background())
+	_, _ = runner.RunOnce(boundedContext(t))
 
 	if callContractCount == 0 {
 		t.Error("CallContract not invoked; LowBalanceThreshold > 0 must trigger USDC probe")
@@ -583,7 +583,7 @@ func TestRunnerHalted_Skips_Cycle(t *testing.T) {
 	if !runner.IsHalted() {
 		t.Fatal("IsHalted() = false after RequestHalt")
 	}
-	_, err = runner.RunOnce(context.Background())
+	_, err = runner.RunOnce(boundedContext(t))
 	if !errors.Is(err, ErrRunnerHalted) {
 		t.Errorf("RunOnce after halt: err=%v, want ErrRunnerHalted", err)
 	}

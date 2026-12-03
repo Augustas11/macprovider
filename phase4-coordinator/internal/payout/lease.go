@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // SPEC-016 §4.8b — singleton-runner lease.
@@ -81,13 +83,13 @@ func Acquire(ctx context.Context, db *sql.DB, runInterval time.Duration, log zer
 		return LeaseState{}, false, fmt.Errorf("Acquire: conn: %w", err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return LeaseState{}, false, fmt.Errorf("Acquire: BEGIN IMMEDIATE: %w", err)
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 
@@ -117,7 +119,7 @@ VALUES (1, ?, ?, ?, ?, ?, ?, 0)`,
 		); err != nil {
 			return LeaseState{}, false, fmt.Errorf("Acquire: fresh INSERT: %w", err)
 		}
-		if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		if err := sqliteutil.Commit(ctx, conn); err != nil {
 			return LeaseState{}, false, fmt.Errorf("Acquire: fresh COMMIT: %w", err)
 		}
 		committed = true
@@ -173,7 +175,7 @@ UPDATE payout_runner_lease
 	); err != nil {
 		return LeaseState{}, false, fmt.Errorf("Acquire: takeover UPDATE: %w", err)
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return LeaseState{}, false, fmt.Errorf("Acquire: takeover COMMIT: %w", err)
 	}
 	committed = true
@@ -201,13 +203,13 @@ func Heartbeat(ctx context.Context, db *sql.DB, state LeaseState, log zerolog.Lo
 		return fmt.Errorf("Heartbeat: conn: %w", err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return fmt.Errorf("Heartbeat: BEGIN IMMEDIATE: %w", err)
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 	now := time.Now().UTC()
@@ -244,7 +246,7 @@ UPDATE payout_runner_lease
 			Msg("payout runner lease lost")
 		return ErrLeaseLost
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return fmt.Errorf("Heartbeat: COMMIT: %w", err)
 	}
 	committed = true

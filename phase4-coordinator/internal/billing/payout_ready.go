@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // SPEC-005 vX.Y+1 §9.5b `POST /admin/ledger/payout-ready` admin
@@ -187,14 +188,14 @@ func (h *handler) payoutReadyHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "begin immediate: "+err.Error())
 		return
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 
@@ -374,7 +375,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 'ready', ?, ?)`,
 			// ctx — a canceled/expired request ctx would skip the ROLLBACK
 			// and leave the BEGIN IMMEDIATE txn open on the sole conn,
 			// wedging the billing store.
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 			committed = true // suppress the deferred ROLLBACK
 			conn.Close()
 			h.respondPayoutReadyReplay(w, ctx, body.IdempotencyKey)
@@ -411,7 +412,7 @@ VALUES (?, ?, ?, ?)`, now, eventPayoutReadyInserted, body.ProviderID, string(pay
 		return
 	}
 
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "commit: "+err.Error())
 		return
 	}

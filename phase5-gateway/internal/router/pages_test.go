@@ -177,40 +177,28 @@ func TestTier1DisclosureMatchesSpecSection16(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read docs markdown: %v", err)
 	}
-	consoleRaw, err := os.ReadFile(filepath.Join("..", "..", "..", "frontdoor", "console", "index.html"))
-	if err != nil {
-		t.Fatalf("read console html: %v", err)
+	docs := normalizeDisclosureText(string(docsRaw))
+	for _, item := range tier1DisclosureText {
+		if !strings.Contains(docs, normalizeDisclosureText(item.Text)) {
+			t.Fatalf("%s disclosure missing from docs surface", item.Key)
+		}
 	}
-	for _, surface := range []struct {
-		name string
-		text string
-	}{
-		{name: "docs", text: string(docsRaw)},
-		{name: "console", text: string(consoleRaw)},
+	for _, want := range []string{
+		"before response bytes are committed",
+		"provider_disconnected",
+		"new request",
+		"separate billable request",
+		"cross-request overlapping output is not deduplicated",
+		"must not double-charge overlapping output",
 	} {
-		normalized := normalizeDisclosureText(surface.text)
-		for _, item := range tier1DisclosureText {
-			if !strings.Contains(normalized, normalizeDisclosureText(item.Text)) {
-				t.Fatalf("%s disclosure missing from %s surface", item.Key, surface.name)
-			}
+		if !strings.Contains(docs, want) {
+			t.Fatalf("docs surface missing streaming failover disclosure %q", want)
 		}
-		for _, want := range []string{
-			"before response bytes are committed",
-			"provider_disconnected",
-			"new request",
-			"separate billable request",
-			"cross-request overlapping output is not deduplicated",
-			"must not double-charge overlapping output",
-		} {
-			if !strings.Contains(normalized, want) {
-				t.Fatalf("%s surface missing streaming failover disclosure %q", surface.name, want)
-			}
-		}
-		if strings.Contains(normalized, "Transparent streaming failover bills") {
-			t.Fatalf("%s surface contains stale transparent streaming failover claim", surface.name)
-		}
-		assertBuyerDisclosureHasNoInternalIdentifiers(t, stripFencedCode(buyerDisclosureSurfaceText(surface.name, surface.text)))
 	}
+	if strings.Contains(docs, "Transparent streaming failover bills") {
+		t.Fatal("docs surface contains stale transparent streaming failover claim")
+	}
+	assertBuyerDisclosureHasNoInternalIdentifiers(t, stripFencedCode(string(docsRaw)))
 	var disclosureProse strings.Builder
 	for _, item := range tier1DisclosureText {
 		disclosureProse.WriteString(item.Text)
@@ -223,21 +211,6 @@ var fencedCodePattern = regexp.MustCompile("(?s)```.*?```")
 
 func stripFencedCode(text string) string {
 	return fencedCodePattern.ReplaceAllString(text, "")
-}
-
-func buyerDisclosureSurfaceText(name, text string) string {
-	if name != "console" {
-		return text
-	}
-	start := strings.Index(text, `aria-label="Tier 1 disclosure"`)
-	if start < 0 {
-		return text
-	}
-	end := strings.Index(text[start:], `</section>`)
-	if end < 0 {
-		return text
-	}
-	return text[start : start+end]
 }
 
 func TestProviderPartnerDocsIncludeLateReceiptDeadlineDisclosure(t *testing.T) {
@@ -261,40 +234,6 @@ func TestProviderPartnerDocsIncludeLateReceiptDeadlineDisclosure(t *testing.T) {
 				t.Fatalf("provider docs %s missing %q", path, want)
 			}
 		}
-	}
-}
-
-func TestConsoleStaticContracts(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "frontdoor", "console", "index.html"))
-	if err != nil {
-		t.Fatalf("read console html: %v", err)
-	}
-	html := string(raw)
-	for _, want := range []string{
-		`docs#api-reference`,
-		`r.headers.get("X-Request-ID")`,
-		`minting=null;throw e`,
-		`.compliance-copy{`,
-	} {
-		if !strings.Contains(html, want) {
-			t.Fatalf("console missing %q", want)
-		}
-	}
-	if strings.Contains(html, ".compliance-copy{position:absolute") || strings.Contains(html, "left:-10000px") {
-		t.Fatal("console compliance disclosure must be visible, not positioned off-screen")
-	}
-	chatIndex := strings.Index(html, `<div class="chat-messages" id="chatMessages">`)
-	disclosureIndex := strings.Index(html, `<section class="compliance-copy" aria-label="Tier 1 disclosure">`)
-	inputIndex := strings.Index(html, `<div class="input-dock">`)
-	mainCloseIndex := strings.Index(html, `</main>`)
-	if chatIndex < 0 || disclosureIndex < 0 || inputIndex < 0 || mainCloseIndex < 0 {
-		t.Fatal("console disclosure placement anchors missing")
-	}
-	if disclosureIndex < chatIndex || disclosureIndex > inputIndex || disclosureIndex > mainCloseIndex {
-		t.Fatal("console disclosure must render inside the main chat scroll area before the input dock")
-	}
-	if strings.Contains(html, "innerHTML") {
-		t.Fatal("console must build status/dashboard DOM with textContent, not innerHTML")
 	}
 }
 

@@ -7,6 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"path/filepath"
+	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -174,6 +178,110 @@ func TestApprovedCDHashListEnforcedOnCoordinator(t *testing.T) {
 	f.auth.UseApprovedCDHashList(approved)
 	if err := f.auth.AcceptPrivacyKeys(context.Background(), f.providerID, f.session, []PrivacyKeyRecord{f.record}, f.now); err != nil {
 		t.Fatalf("expected approved cdhash to succeed: %v", err)
+	}
+}
+
+// The log stores one Merkle node per completed subtree, so an append or a read
+// never needs every entry. Entries written by a coordinator without stored nodes
+// are caught up on open and on append, and results match the full-log reference.
+func TestStoreDirectoryLogStoredNodesMatchReference(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "relay-blind.db")
+	store, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	now := time.Unix(1_800_000_000, 0)
+	var hashes []string
+	appendEntries := func(n int) {
+		t.Helper()
+		for i := 0; i < n; i++ {
+			index := len(hashes)
+			entry, err := store.AppendDirectoryLog(ctx, []byte("directory-"+strconv.Itoa(index)), now.Unix()+int64(index), now)
+			if err != nil {
+				t.Fatalf("AppendDirectoryLog(%d): %v", index, err)
+			}
+			hashes = append(hashes, entry.EntryHash)
+			root, err := ComputeDirectoryLogRoot(hashes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if entry.LogIndex != uint64(index) || entry.RootHash != root {
+				t.Fatalf("entry %d = %+v, want root %s", index, entry, root)
+			}
+		}
+	}
+	checkProofs := func() {
+		t.Helper()
+		size := uint64(len(hashes))
+		for i := uint64(0); i < size; i++ {
+			resp, err := store.DirectoryLog(ctx, 0, 4, i+1, i)
+			if err != nil {
+				t.Fatalf("DirectoryLog(%d): %v", i, err)
+			}
+			inclusion, _ := ComputeDirectoryLogInclusionProof(i, hashes)
+			consistency, _ := ComputeDirectoryLogConsistencyProof(i+1, hashes)
+			if resp.TreeSize != size || !reflect.DeepEqual(resp.InclusionProof, inclusion) || !reflect.DeepEqual(resp.ConsistencyProof, consistency) {
+				t.Fatalf("size %d index %d: response %+v, want inclusion %v consistency %v", size, i, resp, inclusion, consistency)
+			}
+		}
+	}
+	// truncateNodes leaves the log as an older coordinator would: entries from
+	// the given size on have no stored nodes.
+	truncateNodes := func(size int) {
+		t.Helper()
+		if _, err := store.db.Exec(`DELETE FROM privacy_directory_log_nodes WHERE ((node_index+1) << level) > ?`, size); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	appendEntries(37)
+	checkProofs()
+	var nodes int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM privacy_directory_log_nodes`).Scan(&nodes); err != nil {
+		t.Fatal(err)
+	}
+	// 18+9+4+2+1 completed subtrees.
+	if nodes != 34 {
+		t.Fatalf("stored nodes = %d, want 34", nodes)
+	}
+
+	truncateNodes(0)
+	appendEntries(1)
+	checkProofs()
+
+	truncateNodes(21)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if store, err = OpenStore(path); err != nil {
+		t.Fatal(err)
+	}
+	checkProofs()
+	appendEntries(30)
+	checkProofs()
+
+	// Old entries are not read again: a removed early entry affects neither an
+	// append nor the latest page.
+	if _, err := store.db.Exec(`DELETE FROM privacy_directory_log WHERE log_index BETWEEN 2 AND 9`); err != nil {
+		t.Fatal(err)
+	}
+	appendEntries(3)
+	if _, err := store.DirectoryLog(ctx, 0, 4, 64); err != nil {
+		t.Fatalf("DirectoryLog read old entries: %v", err)
+	}
+
+	// A damaged log that cannot be caught up still opens, and reads fail closed.
+	truncateNodes(0)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if store, err = OpenStore(path); err != nil {
+		t.Fatalf("OpenStore with a damaged log: %v", err)
+	}
+	if _, err := store.DirectoryLog(ctx, 0, 4, 64); !errors.Is(err, ErrStoreUnavailable) {
+		t.Fatalf("DirectoryLog with a damaged log err = %v", err)
 	}
 }
 

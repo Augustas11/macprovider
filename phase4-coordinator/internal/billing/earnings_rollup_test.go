@@ -1423,6 +1423,61 @@ func TestProviderEarningsRollupYieldsToHeldWriteLock(t *testing.T) {
 	checkRollupMatchesView(t, store, []string{"p"}, rollupTestWindows(time.Date(2026, 9, 16, 0, 0, 0, 0, time.UTC)))
 }
 
+// A slice that ends while maintenance waits for the write lock must not leave a
+// transaction open on the only writer connection. SQLite takes the lock and
+// opens the transaction, but the driver reports the ended context; the
+// busy_timeout restore then made the connection look clean to the pool, and
+// every later transaction failed until a restart.
+func TestProviderEarningsMaintenanceContextEndsDuringLockWait(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wedge.db")
+	reqStore, err := requestlog.OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reqStore.Close() })
+	store, err := NewStore(reqStore.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := sql.Open("sqlite", sqliteutil.WithPragmas(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	holder, err := other.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = holder.Close() })
+
+	before := scalar(t, store.db, `PRAGMA busy_timeout`)
+	for i := 0; i < 5; i++ {
+		if _, err := holder.ExecContext(context.Background(), `BEGIN IMMEDIATE`); err != nil {
+			t.Fatalf("attempt %d: writer connection left with an open transaction: %v", i, err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- store.maintenanceTransact(ctx, func(context.Context, *sql.Conn) error { return nil })
+		}()
+		time.Sleep(40 * time.Millisecond) // maintenance is waiting for the lock
+		cancel()
+		time.Sleep(10 * time.Millisecond) // the driver has seen the cancel
+		if _, err := holder.ExecContext(context.Background(), `ROLLBACK`); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err == nil {
+			t.Fatalf("attempt %d: maintenance succeeded under a cancelled context", i)
+		}
+		if err := sqliteutil.Transact(context.Background(), store.db, func(context.Context, *sql.Conn) error { return nil }); err != nil {
+			t.Fatalf("attempt %d: next write after cancelled maintenance: %v", i, err)
+		}
+		if got := scalar(t, store.db, `PRAGMA busy_timeout`); got != before {
+			t.Fatalf("attempt %d: busy_timeout=%d after cancelled maintenance, want %d", i, got, before)
+		}
+	}
+}
+
 // After a reset, every historical bucket is old-epoch work while more than a
 // full pass of dirty buckets conflicts forever. Old-epoch work still has a
 // guaranteed share and drains.

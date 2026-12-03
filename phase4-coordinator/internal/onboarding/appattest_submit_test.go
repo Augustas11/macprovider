@@ -447,3 +447,39 @@ func TestAppAttestKeyRotationAcrossUpgrades(t *testing.T) {
 		t.Fatal("rotated-out key was accepted for another provider")
 	}
 }
+
+// A key whose attestation was not stored cannot earn the SPEC-049 code-bound
+// label, so the submit fails and the next challenge enrolls a new key.
+func TestAppAttestUnstoredAttestationIsEnrolledAgain(t *testing.T) {
+	h := newAppAttestHarness(t)
+	stored := map[string]bool{}
+	sinkErr := errors.New("store unavailable")
+	h.handler.AppAttestAttestationSink = func(_ context.Context, pid, kid string, _, _ []byte, _ time.Time) error {
+		if sinkErr == nil {
+			stored[pid+"/"+kid] = true
+		}
+		return sinkErr
+	}
+	var lookupErr error
+	h.handler.AppAttestAttestationStored = func(_ context.Context, pid, kid string) (bool, error) {
+		return stored[pid+"/"+kid], lookupErr
+	}
+
+	ch := h.challenge("tok-a")
+	first := h.attest(ch.ClientData, appattesttest.AttestOptions{})
+	wantStatus(t, h.post("/v1/providers/app-attest", "tok-a", submitBody(ch.Challenge, first)), http.StatusServiceUnavailable, "app_attest_unavailable")
+
+	sinkErr = nil
+	ch = h.challenge("tok-a")
+	if ch.Status != "challenge" || ch.Challenge == "" {
+		t.Fatalf("challenge after a failed store = %+v", ch)
+	}
+	second := h.attest(ch.ClientData, appattesttest.AttestOptions{})
+	wantStatus(t, h.post("/v1/providers/app-attest", "tok-a", submitBody(ch.Challenge, second)), http.StatusOK, `"status":"recorded"`)
+	if again := h.challenge("tok-a"); again.Status != "already_recorded" || again.KeyID != base64.StdEncoding.EncodeToString(second.KeyID) {
+		t.Fatalf("challenge after a stored attestation = %+v", again)
+	}
+
+	lookupErr = errors.New("store unavailable")
+	wantStatus(t, h.post("/v1/providers/app-attest/challenge", "tok-a", ""), http.StatusServiceUnavailable, "app_attest_unavailable")
+}

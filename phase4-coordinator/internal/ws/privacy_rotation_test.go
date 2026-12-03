@@ -79,8 +79,9 @@ func newRotationRig(t *testing.T) *rotationTestRig {
 		Lookup: func(_ context.Context, pid string) ([]byte, []byte, bool, error) {
 			return appKeyID[:], appPub.Bytes(), pid == "provider-a", nil
 		},
-		TeamID:   "AB12CD34EF",
-		BundleID: "tech.malibu.app",
+		AttestationLookup: wsTestAttestation,
+		TeamID:            "AB12CD34EF",
+		BundleID:          "tech.malibu.app",
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -494,7 +494,7 @@ virtual machines, and Macs whose attestation fails keep the dual-control path (�
    token>`. The coordinator validates the token and takes `provider_id` **from the token**
    (`ValidateToken`); an optional JSON body `{"rotate": true}` requests a fresh challenge for key
    rotation (all other body fields are ignored). If `rotate` is false or omitted and the provider
-   already has a verification row, it answers `200 {"status":"already_recorded","provider_id":…,"key_id":…}`
+   already has a verification row whose attestation SPEC-049 holds, it answers `200 {"status":"already_recorded","provider_id":…,"key_id":…}`
    (the latest recorded key id in standard base64) and issues nothing. Otherwise it
    issues 32 random bytes `challenge`, held in coordinator memory for **5 minutes**, bound to that
    `provider_id`, at most one outstanding per provider (a new challenge replaces the old one) and a
@@ -523,7 +523,9 @@ virtual machines, and Macs whose attestation fails keep the dual-control path (�
    key id is already recorded for another provider (even as a rotated-out historical key) it answers
    `409 app_attest_key_reused` and records nothing. A verification failure answers
    `422 app_attest_rejected` and records nothing. A recorder failure answers `503` and records
-   nothing; the Mac stays on dual control and may retry with a fresh challenge.
+   nothing; the Mac stays on dual control and may retry with a fresh challenge. The coordinator also
+   keeps the attestation of a newly recorded key for SPEC-049-R033. If that fails it answers `503`;
+   the recorded row stays, and the next challenge enrolls a new key.
 
 #### 5.7.2 Attestation verification (`internal/appattest`, production policy)
 
@@ -550,7 +552,7 @@ re-check after enrollment).
 **Reading the record (SPEC-049).** SPEC-049-R033 reads the key id and attested public key of the
 provider's row through the same `app_attest_recorder` connection (`SELECT` only) to verify
 code-bound privacy postures. The record is not an admission credential; SPEC-049 never writes it,
-and nothing in this spec depends on SPEC-049. The key id returned on `recorded` and
+and apart from keeping the attestation (§5.7.1) nothing in this spec depends on SPEC-049. The key id returned on `recorded` and
 `already_recorded` lets Malibu.app keep the key it attested and reuse it for those assertions
 (SPEC-049-R035); the key id is a hash of a public key and is returned only to the bearer of that
 provider's credential.

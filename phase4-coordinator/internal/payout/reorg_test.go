@@ -10,8 +10,8 @@ import (
 func setupReorgPoller(t *testing.T) (*ReorgPoller, *mockRPCClient, *mockRPCClient) {
 	t.Helper()
 	db := openTestDB(t)
-	primary := &mockRPCClient{label: "primary"}
-	secondary := &mockRPCClient{label: "secondary"}
+	primary := &mockRPCClient{label: "primary", onCall: requireFreePool(t, db)}
+	secondary := &mockRPCClient{label: "secondary", onCall: requireFreePool(t, db)}
 	logger, _ := quietLogger()
 	return &ReorgPoller{
 		DB:          db,
@@ -46,7 +46,7 @@ VALUES (?, 1, 'base-mainnet', '0xfrom', '0xto', 1000, 1, '0xfakehash',
 	}
 	primary.receiptFn = func(_ context.Context, _ string) (*Receipt, error) { return nil, nil }
 	secondary.receiptFn = func(_ context.Context, _ string) (*Receipt, error) { return nil, nil }
-	count, err := p.Run(context.Background())
+	count, err := p.Run(boundedContext(t))
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -80,7 +80,7 @@ VALUES (?, 1, 'base-mainnet', '0xfrom', '0xfrom', 1, 1, '0xcancelhash',
 	}
 	primary.receiptFn = func(_ context.Context, _ string) (*Receipt, error) { return nil, nil }
 	secondary.receiptFn = func(_ context.Context, _ string) (*Receipt, error) { return nil, nil }
-	if _, err := p.Run(context.Background()); err != nil {
+	if _, err := p.Run(boundedContext(t)); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	// Cancel-side reorg MUST clear confirmed_at_utc / block_number.
@@ -117,7 +117,7 @@ VALUES (?, 1, 'base-mainnet', '0xfrom', '0xto', 1000, 1, '0xfakehash',
 	secondary.receiptFn = func(_ context.Context, _ string) (*Receipt, error) {
 		return &Receipt{TxHash: "0xfakehash", Status: 1}, nil
 	}
-	if _, err := p.Run(context.Background()); err != nil {
+	if _, err := p.Run(boundedContext(t)); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	// Row MUST still be confirmed — RPC error is not a reorg.

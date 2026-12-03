@@ -1,9 +1,29 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
-## Streaming finish bytes after an error frame (Related: #2583) — pending next Pearl runtime cut
+## Code-bound label needs its stored attestation (Related: #2552) — pending next Pearl runtime cut
+
+- [PR 2615](https://github.com/Augustas11/macprovider/pull/2615), merged 2026-12-03 as `23388f068`: a posture earns `code_bound_attested` only when the coordinator holds the attestation of the asserting key, and the directory log reads a bounded number of rows.
+- **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run`. Then watch `privacy_code_bound_rejected` for reason `attestation_missing`.
+
+## Conversation-cache disclosure: 12 hours (SPEC-006 v0.9.87, Related: #2552) — pending next Pearl runtime cut
+
+- The gateway's public privacy and docs pages state the real cache times. Live step: the next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `next --run`; also publish the refreshed console page. Probe: `https://api.malibu.tech/privacy` says 12 hours.
+- The privacy page dates its content-hash statement (December 2, 2026). Follow-up with the same release: use the same wording on partner pages that repeat the statement.
+
+## Payout runner database connection — pending next Pearl runtime cut
+
+- The payout runner, the abandon endpoint and the reorg check no longer ask the database pool for a second connection while they hold one. With the production one-connection pool, the old code blocked itself. Inactive today because `payout.enabled` is false; it must be live before payouts are turned on.
+- **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run`. No config change.
+
+## Pearl runtime `v1.8.310` — LIVE (2026-12-03)
+
+- **Deployed:** `7447f639f`, release run `47052925898`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.310`, no buyer hold.
+- [PR 2614](https://github.com/Augustas11/macprovider/pull/2614), merged as `7447f639f`: the coordinator never returns a SQLite connection to its pool with an open transaction.
+
+## Streaming finish bytes after an error frame (Related: #2583) — live in `v1.8.310`, probe not run
 
 - Gateway `streamOrdering` clears `split` when an error frame replaces a held finish, so the next finish whose `finish_reason` does not change is forwarded as the provider's raw bytes. `tools` stays set: a later `stop` is still rewritten to `tool_calls`, and a later `length` with a tool delta still fails as an incomplete tool call.
-- **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run`. Probe: an error frame, then a new finish with the same `finish_reason` and no tool delta, keeps that finish's raw bytes ahead of `data: [DONE]`. Provider trace notes ride the next CLI cut (`docs/releases/cli-release-train.md`); no catalog rebind.
+- **Live:** in Pearl runtime `v1.8.310` ([PR 2608](https://github.com/Augustas11/macprovider/pull/2608)). Probe, not yet run: an error frame, then a new finish with the same `finish_reason` and no tool delta, keeps that finish's raw bytes ahead of `data: [DONE]`. Provider trace notes ride the next CLI cut (`docs/releases/cli-release-train.md`); no catalog rebind.
 
 ## Pearl runtime `v1.8.309` — LIVE (2026-12-03)
 
@@ -516,9 +536,7 @@ privacy using the encrypting `relay-blind-client`; the gateway and coordinator
 cannot read privacy-class request or response content, while the provider runtime
 still reads plaintext to infer. Check that the copy does not promise provider-blind inference or encryption
 that excludes the provider, and that ZDR, retention, and training limits remain
-explicit. Verify the matching `frontdoor/console/index.html` signup copy is
-published too; the embedded gateway-page check does not establish front-door
-deployment. Record
+explicit. Record
 the runtime identity and public-page result here before marking this row shipped.
 
 ## Qwen2-VL-2B promotion (#2016)

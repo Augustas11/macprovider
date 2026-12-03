@@ -185,7 +185,7 @@
 
 ### 1.1 Goals
 
-`console.malibu.tech` (frontdoor/console, SPEC-009 v0.1) is the
+`console.malibu.tech` (SPEC-009 v0.1) is the
 buyer-facing surface. The seller side has no web surface today: a
 provider runs `malibu-cli serve` in a terminal, watches log
 lines, and may hit `GET /v1/health` for a number. SPEC-014 introduces

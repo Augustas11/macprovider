@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // SPEC-016 §4.7 — reorg detection (record-only).
@@ -109,13 +111,24 @@ SELECT payout_id, attempt_seq, tx_hash, is_cancel_self_transfer, block_number
 	if err != nil {
 		return 0, fmt.Errorf("ReorgPoller.Run: SELECT: %w", err)
 	}
-	defer rows.Close()
-	count := 0
+	// Read every row before polling. An open cursor holds the pool's only
+	// connection, and the loop below polls RPCs and writes through the pool.
+	var polls []pollRow
 	for rows.Next() {
 		var r pollRow
 		if err := rows.Scan(&r.PayoutID, &r.AttemptSeq, &r.TxHash, &r.IsCancelSelfTransfer, &r.BlockNumber); err != nil {
 			p.Logger.Warn().Err(err).Msg("reorg poll row scan failed")
 			continue
+		}
+		polls = append(polls, r)
+	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+
+	count := 0
+	for _, r := range polls {
+		if err := ctx.Err(); err != nil {
+			return count, err
 		}
 		count++
 		if !r.TxHash.Valid {
@@ -180,10 +193,7 @@ SELECT payout_id, attempt_seq, tx_hash, is_cancel_self_transfer, block_number
 		// Provider-payout reorg.
 		p.handleProviderReorg(r.PayoutID, r.AttemptSeq, txHash, r.BlockNumber)
 	}
-	if err := rows.Err(); err != nil {
-		return count, err
-	}
-	return count, nil
+	return count, rowsErr
 }
 
 // handleProviderReorg emits the §4.7 PAGE event for a
@@ -220,13 +230,13 @@ func (p *ReorgPoller) handleCancelReorg(ctx context.Context, payoutID int64, att
 		return fmt.Errorf("handleCancelReorg: Conn: %w", err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return fmt.Errorf("handleCancelReorg: BEGIN: %w", err)
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 	now := p.NowFn().UTC().Format(time.RFC3339Nano)
@@ -252,7 +262,7 @@ UPDATE payout_attempts
 	if err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return fmt.Errorf("handleCancelReorg: COMMIT: %w", err)
 	}
 	committed = true

@@ -335,7 +335,7 @@ exact `$` display; v0.1 of this SPEC defines only the storage table
 
 This SPEC does NOT pin the in-repo location of the UI consumer that
 will render the Overview and Leaderboard screenshots that motivated
-SPEC-017. The current `frontdoor/console/index.html` is a buyer-side
+SPEC-017. The former `frontdoor/console/index.html` was a buyer-side
 dashboard rendering a different shape; the screenshot-style Network
 Statistics widget lives on the vercel preview today (see
 [[macprovider-vercel-demo]]). Where the canonical UI consumer
@@ -3383,13 +3383,13 @@ challenge each and propose pins for v0.2.
   row entirely, return bucketed-only (matching public), or surface
   a `blocked_from_partner_projection: true` marker? Surfaced by
   codex round 1, q1.
-- **Q12 — Network Stats UI canonical consumer.** The current
-  in-repo `frontdoor/console/index.html` is a buyer-side dashboard,
+- **Q12 — Network Stats UI canonical consumer.** The
+  former in-repo `frontdoor/console/index.html` was a buyer-side dashboard,
   not the screenshot-style Network Statistics widget that motivated
   this SPEC; that widget lives on the vercel preview today (see
   [[macprovider-vercel-demo]]). Q12 asks where the canonical UI
   consumer of `/v1/stats/*` will live at production launch:
-  (a) embedded in `frontdoor/console/index.html` as a new section,
+  (a) embedded in the buyer console as a new section,
   (b) a new `frontdoor/network-stats/*` mini-app, or (c) lifted from
   the vercel preview into the in-repo console. v0.1 of the API is
   agnostic; this is a follow-up SPEC-? UI spec. Surfaced by codex
@@ -3408,7 +3408,6 @@ challenge each and propose pins for v0.2.
 
 ## 12. References
 
-- `frontdoor/console/index.html` (the existing console stats grid)
 - `phase4-coordinator/internal/explorer/handlers.go` (existing
   operator-only explorer; pattern for window parsing, bearer auth,
   in-process rate limiter)

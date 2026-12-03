@@ -15,6 +15,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // SPEC-016 §4.3 — payout runner cycle.
@@ -955,13 +957,10 @@ func (r *Runner) processRow(ctx context.Context, runID string, row ReadyRow) (ro
 
 	// Look up the existing latest non-abandoned non-cancel attempt
 	// to decide step 5 path.
-	conn, err := r.opts.DB.Conn(ctx)
-	if err != nil {
-		return rowOutcomeFailed, fmt.Errorf("Conn: %w", err)
-	}
-	defer conn.Close()
-
-	existing, err := LookupExistingLatest(ctx, conn, row.PayoutID)
+	//
+	// The database pool has one connection in production. No step of a row
+	// may hold it while it calls another step, an RPC, or the claimer.
+	existing, err := LookupExistingLatest(ctx, r.opts.DB, row.PayoutID)
 	if err != nil {
 		return rowOutcomeFailed, fmt.Errorf("LookupExistingLatest: %w", err)
 	}
@@ -978,11 +977,11 @@ func (r *Runner) processRow(ctx context.Context, runID string, row ReadyRow) (ro
 	// poll" applies only AFTER the broadcast happens; before that,
 	// the persisted-bytes path takes precedence.
 	if existing != nil && len(existing.RawSignedTx) > 0 && !existing.BroadcastAtUtc.Valid && !existing.AbandonedAtUtc.Valid {
-		return r.rebroadcastAndPoll(ctx, conn, runID, row, existing)
+		return r.rebroadcastAndPoll(ctx, runID, row, existing)
 	}
 	if existing != nil && existing.BroadcastAtUtc.Valid && !existing.ConfirmedAtUtc.Valid {
 		// Step 7 polling.
-		return r.pollAndConfirm(ctx, conn, runID, row, existing)
+		return r.pollAndConfirm(ctx, runID, row, existing)
 	}
 
 	// No existing live non-cancel attempt — cancel pre-check + fresh allocation.
@@ -991,7 +990,7 @@ func (r *Runner) processRow(ctx context.Context, runID string, row ReadyRow) (ro
 	// broadcast-unconfirmed → cancel-specific poll/mark-confirmed;
 	// confirmed → INFO emit + proceed to fresh allocation without
 	// calling ClaimPayoutReady).
-	cancels, err := LookupLiveCancels(ctx, conn, row.PayoutID)
+	cancels, err := LookupLiveCancels(ctx, r.opts.DB, row.PayoutID)
 	if err != nil {
 		return rowOutcomeFailed, fmt.Errorf("LookupLiveCancels: %w", err)
 	}
@@ -1053,7 +1052,7 @@ func (r *Runner) processRow(ctx context.Context, runID string, row ReadyRow) (ro
 // both RPCs (re-signing FORBIDDEN), stamp broadcast_at_utc on
 // accept, then transition to pollAndConfirm. Closes
 // [code:1.1] MAJOR.
-func (r *Runner) rebroadcastAndPoll(ctx context.Context, conn *sql.Conn, runID string, row ReadyRow, attempt *AttemptRow) (rowOutcome, error) {
+func (r *Runner) rebroadcastAndPoll(ctx context.Context, runID string, row ReadyRow, attempt *AttemptRow) (rowOutcome, error) {
 	if !attempt.TxHash.Valid || attempt.TxHash.String == "" {
 		// Defensive: a row with raw_signed_tx but NULL or EMPTY tx_hash is
 		// a SPEC violation and is NOT rebroadcastable. R2-LOW-2: this Go
@@ -1087,7 +1086,7 @@ func (r *Runner) rebroadcastAndPoll(ctx context.Context, conn *sql.Conn, runID s
 			// to poll — the chain is the source of truth.
 			now := r.opts.NowFn().UTC().Format(time.RFC3339Nano)
 			_ = StampBroadcastAt(ctx, r.opts.DB, row.PayoutID, attempt.AttemptSeq, now)
-			return r.pollAndConfirm(ctx, conn, runID, row, attempt)
+			return r.pollAndConfirm(ctx, runID, row, attempt)
 		}
 		r.opts.Logger.Warn().
 			Err(primErr).
@@ -1107,7 +1106,7 @@ func (r *Runner) rebroadcastAndPoll(ctx context.Context, conn *sql.Conn, runID s
 	// in this cycle, so deduct from runningBalance — subsequent
 	// fresh rows in the same cycle must see the post-spend tally.
 	r.deductPaidAmount(attempt.AmountBaseUnits)
-	return r.pollAndConfirm(ctx, conn, runID, row, attempt)
+	return r.pollAndConfirm(ctx, runID, row, attempt)
 }
 
 // pollCancelOnce polls a broadcast-unconfirmed cancel row via
@@ -1237,13 +1236,13 @@ func (r *Runner) allocateBuildSignBroadcast(ctx context.Context, runID string, r
 		return rowOutcomeFailed, fmt.Errorf("Conn: %w", err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return rowOutcomeFailed, fmt.Errorf("BEGIN IMMEDIATE: %w", err)
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 
@@ -1403,10 +1402,13 @@ func (r *Runner) allocateBuildSignBroadcast(ctx context.Context, runID string, r
 		return rowOutcomeFailed, fmt.Errorf("BumpNonceCursorTx: %w", err)
 	}
 
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return rowOutcomeFailed, fmt.Errorf("COMMIT: %w", err)
 	}
 	committed = true
+	// Everything below uses the pool or the network. Release the connection
+	// now: the pool has only this one.
+	_ = conn.Close()
 
 	// §4.3 step 6 — post-COMMIT lease re-read BEFORE broadcast.
 	if err := SelfFence(ctx, r.opts.DB, r.state); err != nil {
@@ -1473,12 +1475,12 @@ func (r *Runner) allocateBuildSignBroadcast(ctx context.Context, runID string, r
 		ToAddress:       strings.ToLower(row.EffectiveAddress.String),
 		TxHash:          sql.NullString{String: txHash, Valid: true},
 	}
-	return r.pollAndConfirm(ctx, conn, runID, row, freshExisting)
+	return r.pollAndConfirm(ctx, runID, row, freshExisting)
 }
 
 // pollAndConfirm polls both RPCs for the receipt + chain-side
 // value verification + ClaimPayoutReady (§4.3 step 7 + step 8).
-func (r *Runner) pollAndConfirm(ctx context.Context, conn *sql.Conn, runID string, row ReadyRow, attempt *AttemptRow) (rowOutcome, error) {
+func (r *Runner) pollAndConfirm(ctx context.Context, runID string, row ReadyRow, attempt *AttemptRow) (rowOutcome, error) {
 	if !attempt.TxHash.Valid {
 		return rowOutcomeFailed, errors.New("pollAndConfirm: attempt has no tx_hash")
 	}
@@ -1584,7 +1586,6 @@ func (r *Runner) pollAndConfirm(ctx context.Context, conn *sql.Conn, runID strin
 		BlockNumber: sql.NullInt64{Int64: int64(recPri.BlockNumber), Valid: true},
 		Nonce:       attempt.Nonce,
 	}
-	_ = conn // future trigger-presence intra-tx check anchors here
 	return r.claimAndLog(ctx, runID, row, freshAttempt)
 }
 
@@ -1884,20 +1885,20 @@ func (r *Runner) markConfirmedStandalone(ctx context.Context, payoutID int64, at
 		return 0, err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return 0, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 	n, err := MarkConfirmedAtTx(ctx, conn, payoutID, attemptSeq, blockNumber, gasUsed, nowUTC)
 	if err != nil {
 		return 0, err
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return 0, err
 	}
 	committed = true

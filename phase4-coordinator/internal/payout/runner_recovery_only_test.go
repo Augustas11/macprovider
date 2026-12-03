@@ -160,7 +160,7 @@ func TestRecoveryOnly_T1_RebroadcastFailsBoth_NoFreshAlloc(t *testing.T) {
 	rec := s.installBroadcastRecorder(t, false /*recoveryOK*/)
 	baseCount, baseCursor := s.attemptCount(t), s.cursorNow(t)
 
-	if _, err := s.runner.RunOnce(context.Background()); err != nil {
+	if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 
@@ -228,7 +228,7 @@ func TestRecoveryOnly_T2_RecoveryExcluded_PausesFailClosed(t *testing.T) {
 		rec := s.installBroadcastRecorder(t, true /*recoveryOK*/)
 		baseCount, baseCursor := s.attemptCount(t), s.cursorNow(t)
 
-		if _, err := s.runner.RunOnce(context.Background()); err != nil {
+		if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 			t.Fatalf("RunOnce: %v", err)
 		}
 		assertPaused(t, s, cs, rec, baseCount, baseCursor)
@@ -250,7 +250,7 @@ func TestRecoveryOnly_T2_RecoveryExcluded_PausesFailClosed(t *testing.T) {
 		rec := s.installBroadcastRecorder(t, true /*recoveryOK*/)
 		baseCount, baseCursor := s.attemptCount(t), s.cursorNow(t)
 
-		if _, err := s.runner.RunOnce(context.Background()); err != nil {
+		if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 			t.Fatalf("RunOnce: %v", err)
 		}
 		assertPaused(t, s, cs, rec, baseCount, baseCursor)
@@ -272,7 +272,7 @@ func TestRecoveryOnly_T3_Liveness_FreshAllocProceeds(t *testing.T) {
 	rec := s.installBroadcastRecorder(t, true)
 	baseCount, baseCursor := s.attemptCount(t), s.cursorNow(t)
 
-	if _, err := s.runner.RunOnce(context.Background()); err != nil {
+	if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 	if got := s.attemptCount(t); got != baseCount+1 {
@@ -311,7 +311,7 @@ func TestRecoveryOnly_T4_Convergence(t *testing.T) {
 	baseCount, baseCursor := s.attemptCount(t), s.cursorNow(t)
 
 	// --- Cycle 1: recovery-only ---
-	if _, err := s.runner.RunOnce(context.Background()); err != nil {
+	if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce cycle1: %v", err)
 	}
 	if s.broadcastAtNull(t, N) {
@@ -338,7 +338,7 @@ func TestRecoveryOnly_T4_Convergence(t *testing.T) {
 	s.setPending(N + 1)
 	cycle2BaseCount := s.attemptCount(t)
 	cycle2BaseCursor := s.cursorNow(t)
-	if _, err := s.runner.RunOnce(context.Background()); err != nil {
+	if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce cycle2: %v", err)
 	}
 	if findEvent(t, s.buf, "payout_nonce_gap_recovery_only") != nil {
@@ -400,7 +400,7 @@ func TestRecoveryOnly_CancelAtObserved_UsesCancelPath(t *testing.T) {
 	claimer := s.runner.opts.Claimer.(*mockClaimer)
 	baseCount, baseCursor := s.attemptCount(t), s.cursorNow(t)
 
-	if _, err := s.runner.RunOnce(context.Background()); err != nil {
+	if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 
@@ -483,7 +483,7 @@ func TestRecoveryOnly_DelayedReceipt_PolledByNormalLoop(t *testing.T) {
 	baseCount, baseCursor := s.attemptCount(t), s.cursorNow(t)
 
 	// --- Cycle 1: recovery-only; rebroadcast accepted + stamped, unconfirmed ---
-	if _, err := s.runner.RunOnce(context.Background()); err != nil {
+	if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce cycle1: %v", err)
 	}
 	if s.broadcastAtNull(t, N) {
@@ -509,7 +509,7 @@ func TestRecoveryOnly_DelayedReceipt_PolledByNormalLoop(t *testing.T) {
 	// --- Cycle 2: hole still open (pending lags at N), R now broadcast so no
 	// longer rebroadcastable → fail-closed halt; still zero alloc, no claim. ---
 	s.buf.Reset()
-	if _, err := s.runner.RunOnce(context.Background()); err != nil {
+	if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce cycle2: %v", err)
 	}
 	if len(claimer.calls) != 0 {
@@ -523,7 +523,7 @@ func TestRecoveryOnly_DelayedReceipt_PolledByNormalLoop(t *testing.T) {
 	s.buf.Reset()
 	s.setPending(N + 1)
 	pollsBeforeC3 := counts.receipt
-	if _, err := s.runner.RunOnce(context.Background()); err != nil {
+	if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce cycle3: %v", err)
 	}
 	// R4 MEDIUM: cycle 3 is gapProceed; the NORMAL row loop must re-poll R via
@@ -571,7 +571,7 @@ VALUES (?, 1, 'base-mainnet', ?, '0x00000000000000000000000000000000000000to',
 	}
 	s.setPending(N) // observed == expected → gapProceed → processRow runs
 
-	if _, err := s.runner.RunOnce(context.Background()); err != nil {
+	if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 	if *s.sent {

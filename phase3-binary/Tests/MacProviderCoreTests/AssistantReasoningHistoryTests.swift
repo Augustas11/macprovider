@@ -240,6 +240,10 @@ final class AssistantReasoningHistoryTests: XCTestCase {
         XCTAssertEqual(history.count, 1)
     }
 
+    func testStandardIdleLimitIsTwelveHours() {
+        XCTAssertEqual(AssistantReasoningHistory.Limits.standard.ttlSeconds, 12 * 3600)
+    }
+
     func testNegativeTTLIsClampedToZero() {
         XCTAssertEqual(AssistantReasoningHistory.Limits(maxEntries: 1, maxBytes: 1, maxEntryBytes: 1, ttlSeconds: -5).ttlSeconds, 0)
         XCTAssertEqual(AssistantReasoningHistory.Limits(maxEntries: 1, maxBytes: 1, maxEntryBytes: 1, ttlSeconds: .nan).ttlSeconds, 0)

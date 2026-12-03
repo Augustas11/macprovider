@@ -448,7 +448,7 @@ final class ConversationCacheTests: XCTestCase {
         let config = ConversationCache.Config.fromEnvironment([:])
         XCTAssertEqual(config.maxConversations, 64)
         XCTAssertEqual(config.maxTokens, 2_000_000)
-        XCTAssertEqual(config.ttlSeconds, 3 * 24 * 60 * 60)
+        XCTAssertEqual(config.ttlSeconds, 12 * 60 * 60)
         let cache = makeConversationCacheForTest(config: config)
         let start = Date(timeIntervalSince1970: 1_000)
         let tokens = int32Range(0..<64)
