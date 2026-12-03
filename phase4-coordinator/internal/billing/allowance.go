@@ -8,6 +8,8 @@ import (
 	"math/big"
 	"sort"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // SPEC-050 MALIBU stake allowance: the daily, non-withdrawable inference
@@ -183,19 +185,19 @@ func (s *Store) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) err
 		return err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 	if err := fn(conn); err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return err
 	}
 	committed = true

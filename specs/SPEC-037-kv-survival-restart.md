@@ -1,10 +1,17 @@
 # SPEC-037 — KV survival across provider restarts (encrypted provider-local disk tier)
 
-Version: v0.2.8
+Version: v0.2.9
 Status: draft (v0.2 fleet/recurrent implementation and acceptance in progress)
 Owner: provider runtime / prefix-cache persistence
 Decision source: `docs/research/RESEARCH_233_KV_SURVIVAL_RESTART_MEMO.md` (landed decision memo, commit `d6881b14`)
 Audit history: R1+R2+R3 five-lane audits (codex code/security/architect + adversarial verificator + product critic) reconciled in this text. R2 forced: positive synthetic-key sub-namespace (the shipped `conv:` validator makes prefix-exclusion gating unsatisfiable), per-entry Keychain DEKs as the rollback-proof revocation anchor, purge-generation stamping at lease acquisition, rotation-intent journal, byte-level format grammar, write-side staging caps, and `allow_buyer_keys` rejected in v0.1. R3 forced: non-circular AAD projection (blob hash out of AAD), single-key purge lease fencing, lock inode outside the deletable tree, incoming-vs-served model identity split, DEK lifecycle on eviction, and control-plane state bounds. v0.1.2: Keychain mode for the shipped naked Developer ID CLI is the process-default / login keychain (same store as provider credentials); Data Protection Keychain is used only when a named access group is set on a profiled bundle. v0.1.3: RESEARCH_233 Q6 on the live Qwen3-Coder-30B-A3B 4-bit tuple is unquantized `KVCacheSimple` (`kv_bits=null`, ~98 KiB/token; KVS-01a evidence). Q7 q4 KV is not the active representation. FR-KVP9 promotion hard ceiling rises to 1 GiB so the memo's 8k FP16 class is configurable; the default stays 256 MiB. Codec stays `kvsurv-codec-v1`. KVS-01b evidence is not claimed here. v0.1.4: hybrid entries (any recurrent `ArraysCache`/`MambaCache` layer, with SPEC-024 v0.2.5 recurrent-state checkpoints) are hot-tier only and never persisted or promoted. v0.1.5: decode-path exclusion is explicit for both `classic_draft_spec` and `native_mtp`; neither path may enter persistent or hot conversation-cache lifecycle. v0.2.1 (#2015): a batched hybrid first turn's serial cache carries the terminal checkpoint state in its recurrent layers, so codec-v2 capture sees complete canonical state instead of an empty placeholder; both staging ceilings default to 1 GiB on hosts with at least 64 GiB of memory (256 MiB below), because a Qwen3.6-35B-A3B entry needs ~61 MiB per recurrent checkpoint plus 20 KiB/token and its promotion staging is twice its decoded size. v0.2.2 (#2015): the tier is on by default (AGENTS.md rule 11). Basis: KVS-01a and KVS-01b restart-survival evidence (`docs/runbooks/kv-survival-kvs01a-enable-gate-evidence-2026-09-20.md`, `docs/runbooks/kv-survival-kvs01b-8k-gate-evidence-2026-09-21.md`) and the R016 Studio acceptance on the #2032 build (14/14; median repeat-prefix TTFT 750 ms with the tier on against 3,523 ms off). KVS-02 (same-family model switch misses) and KVS-03 (same model id, different artifact SHA misses) passed as Studio smoke runs (`docs/research/RESEARCH_ROADMAP.md`, RESEARCH_233 row), and the AC-2 per-envelope-field mutation and wrong-epoch fixtures cover the remaining variants. Caps, staging defaults, the fleet-grant gate and fail-closed activation are unchanged. Privacy-class requests bypass the tier per request (SPEC-049 v0.6.0, SPEC-049-R010), so an enabled tier no longer removes a provider from the privacy class.
+
+## Amendment v0.2.9 — 12-hour retention
+
+Related: #2552.
+
+`retention_minutes` defaults to 720 and the hot-tier TTL to 43200 s, matching
+SPEC-024 v0.2.20. Configured values are unchanged.
 
 ## Amendment v0.2.8 — per-request route class in both cache tiers
 
@@ -109,8 +116,9 @@ below only for the allowlisted complete prompt-snapshot representation:
   for the complete codec/crypto footprint before copying. Available system
   memory additionally reserves full CB capacity, native verify windows and the
   10% free floor. Failure to reserve skips the cache operation, not serving.
-- **FR-KVP10 / FR-KVP11:** retention cleanup defaults to 4,320 minutes and
-  eligibility follows the hot tier's 259,200-second default, measured from the
+- **FR-KVP10 / FR-KVP11:** retention cleanup defaults to 4,320 minutes (720
+  since v0.2.9) and eligibility follows the hot tier's 259,200-second default
+  (43,200 since v0.2.9), measured from the
   original commit instant. Promotion does not renew either deadline. The
   16 GiB disk byte budget, 64-entry quota, 8 GiB disk free-space floor,
   access-based eviction and encrypted store remain unchanged. Purge generation,
@@ -758,7 +766,7 @@ block, fail, or corrupt the request being served.
 
 - **Eligibility is the hot tier's own bound, persisted.** Each generation
   records the eligibility deadline its hot entry carried (commit time +
-  the shipped `ConversationCache` TTL as configured, default 900 s). A
+  the shipped `ConversationCache` TTL as configured, default 43,200 s). A
   cold entry is eligible only until that deadline; the disk tier grants
   **no eligibility extension**. (Extending it is a SPEC-024 eligibility
   change, out of scope — §1.) Restart survival therefore covers process
@@ -766,10 +774,8 @@ block, fail, or corrupt the request being served.
   commit — deploys, crashes, supervisor relaunches, fast reboots. Reboot
   recovery additionally depends on Keychain availability after first
   unlock (FR-KVP6), so "host reboot" is a bounded capability, not
-  unconditional — with the default 900 s eligibility window, practical
-  reboot yield is expected to be near zero (resume + login + first unlock
-  must all fit inside the window); deploys, crashes, and supervisor
-  relaunches are the realistic beneficiaries.
+  unconditional: resume, login and first unlock must all fit inside the
+  eligibility window (default 12 hours).
 - **Clock integrity.** Namespace metadata maintains a persisted,
   monotonically non-decreasing **wall-clock high-water mark**, durably
   advanced (fsync) to the evaluation timestamp **before any eligibility
@@ -785,7 +791,7 @@ block, fail, or corrupt the request being served.
   `creation_time > now` additionally hard-misses (FR-KVP4b).
 - **Physical retention** is separately bounded: expired or superseded
   generations are deleted by compaction (opportunistic and periodic) and
-  at latest `retention_minutes` (operational default 4320) after creation
+  at latest `retention_minutes` (operational default 720) after creation
   (`disk_evict_retention`). Retention is a cleanup deadline that does
   **not** extend reuse eligibility — and must not be presented to
   operators as survival time (FR-KVP11 notice). TTL and retention are
@@ -814,7 +820,7 @@ YAML file → environment → CLI overrides. Exact surface (AC-9 fixtures):
 | `max_bytes` | `MACPROVIDER_KV_DISK_CACHE_MAX_BYTES` | `--kv-disk-cache-max-bytes` | 16 GiB | > 0; invalid ⇒ tier disabled |
 | `max_entries` | `MACPROVIDER_KV_DISK_CACHE_MAX_ENTRIES` | `--kv-disk-cache-max-entries` | 64 | > 0; invalid ⇒ tier disabled |
 | `max_entry_bytes` | `MACPROVIDER_KV_DISK_CACHE_MAX_ENTRY_BYTES` | `--kv-disk-cache-max-entry-bytes` | 2 GiB | > 0; invalid ⇒ tier disabled |
-| `retention_minutes` | `MACPROVIDER_KV_DISK_CACHE_RETENTION_MINUTES` | `--kv-disk-cache-retention-minutes` | 4320 | > 0; **cleanup deadline only — does NOT extend reuse eligibility, which is fixed at the hot-tier TTL (default 259200 s) and is not tunable here**; invalid ⇒ tier disabled |
+| `retention_minutes` | `MACPROVIDER_KV_DISK_CACHE_RETENTION_MINUTES` | `--kv-disk-cache-retention-minutes` | 720 | > 0; **cleanup deadline only — does NOT extend reuse eligibility, which is fixed at the hot-tier TTL (default 43200 s) and is not tunable here**; invalid ⇒ tier disabled |
 | `staging_max_bytes` | `MACPROVIDER_KV_DISK_CACHE_STAGING_MAX_BYTES` | `--kv-disk-cache-staging-max-bytes` | Measured reserve share (FR-KVP9) | read/promotion side; explicit >0 and ≤1 GiB lowers the measured share; invalid ⇒ tier disabled |
 | `write_staging_max_bytes` | `MACPROVIDER_KV_DISK_CACHE_WRITE_STAGING_MAX_BYTES` | `--kv-disk-cache-write-staging-max-bytes` | Measured reserve share (FR-KVP9) | aggregate write/snapshot side; explicit >0 and ≤1 GiB lowers the measured share; invalid ⇒ tier disabled |
 | `min_free_bytes` | `MACPROVIDER_KV_DISK_CACHE_MIN_FREE_BYTES` | `--kv-disk-cache-min-free-bytes` | 8 GiB | ≥ 1 GiB; invalid ⇒ tier disabled |

@@ -1,8 +1,14 @@
 # SPEC-024 - Prefix-cache billing and provider-local cache isolation
 
-**Version:** 0.2.19 (2026-11-29, hot retention sized from reachable rows)
+**Version:** 0.2.20 (2026-12-03, reuse eligibility 12 hours)
 **Status:** **Billing arithmetic (§4 ledger / §5 rate card / §6 formula) MOVED to SPEC-005 v0.6** (canonical). SPEC-024 **retains** the `cached_prompt_tokens` **wire field** (§3, a SPEC-002 addendum), the **buyer-visible** mirror field (§8, a SPEC-006 addendum), the fraud model (§7), and the provider-local cache-**isolation** baseline (§11–§16) — none of which SPEC-005 **re-owns** (SPEC-005 §5.3.1 does fold in the §14 coordinator cross-check *gates* as billing-eligibility rules, but SPEC-024 remains their canonical home).
 **Depends on:** SPEC-002 v1.5.2 (coordinator-provider wire), SPEC-004 v0.3.2 (sticky affinity; FR-SR-2 provider-visibility carve-out), SPEC-005 v0.6.10 (billing — the canonical owner of prefix-cache billing arithmetic, formula, ledger columns, and rate-card keys), SPEC-006 v0.9.39 (buyer API; §1.3 conversation-key derivation + survivability (b) carve-out + OpenAI nested usage), SPEC-008 v0.4.1 (Tier-2 trust; §2.2 invariant (b) carve-out permitting the provider-visible derived conversation_key), SPEC-018 v0.2.4 (tool calling)
+
+**Change log v0.2.20 (2026-12-03, Related: #2552):**
+- **FR-CI4 / SPEC-024-R005.** Default reuse eligibility is 12 hours, replacing the
+  72 hours of v0.2.14. The entry and token ceilings are unchanged. A
+  shorter window keeps buyer state on the provider for less time and still
+  covers a working day.
 
 **Change log v0.2.19 (2026-11-29, Related: #2542, #2530):**
 - **FR-CI4 hot residency.** The cap is min(8 GiB, 1/8 of physical memory),
@@ -658,7 +664,7 @@ provenance — the provider does not see `sticky_result`; whether that reuse is 
 separate coordinator-side decision (§3 layering / FR-CI11).
 
 **FR-CI4 (lifecycle bounds).** The cache MUST bound reuse-**eligibility** (shipped: a TTL,
-default 259,200 s, and LRU eviction on per-provider caps of 64 conversations and 2,000,000
+default 43,200 s, and LRU eviction on per-provider caps of 64 conversations and 2,000,000
 tokens, plus actual tensor-byte and available-memory limits). Hit access refreshes recency;
 on equal recency the shorter prefix is evicted first. Hot tensor residency MUST stay below
 min(8 GiB, 1/8 of physical memory) and below available memory after reserving every serving row

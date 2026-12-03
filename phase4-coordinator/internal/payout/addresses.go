@@ -14,6 +14,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/zerolog"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // providerIDPattern enforces SPEC-016 §3.2 step 5: `provider_id`
@@ -434,7 +436,7 @@ func (s *AddressesService) ServePayoutAddress(w http.ResponseWriter, r *http.Req
 		return
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		s.emitFailure(r, providerID, "internal_error", req.Address)
 		writeError(w, http.StatusInternalServerError, "internal_error")
 		return
@@ -442,7 +444,7 @@ func (s *AddressesService) ServePayoutAddress(w http.ResponseWriter, r *http.Req
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 
@@ -557,7 +559,7 @@ VALUES (?, ?, ?, 1, ?, NULL, ?, ?)`,
 		status = http.StatusCreated
 	}
 
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		s.emitFailure(r, providerID, "internal_error", req.Address)
 		writeError(w, http.StatusInternalServerError, "internal_error")
 		return

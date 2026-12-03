@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 	"github.com/augstar/macprovider-coordinator/internal/verifiedarchive"
 )
 
@@ -941,13 +942,13 @@ func (s *Store) applyLedgerRollupBatch(ctx context.Context, archiveID int64, bat
 		return 0, 0, err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return 0, 0, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 	rolled := 0
@@ -1040,7 +1041,7 @@ UPDATE ledger_rollup_archives SET deleted_requests = deleted_requests + ?, updat
 			return 0, 0, err
 		}
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return 0, 0, err
 	}
 	committed = true

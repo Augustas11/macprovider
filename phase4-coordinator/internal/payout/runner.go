@@ -15,6 +15,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // SPEC-016 §4.3 — payout runner cycle.
@@ -1237,13 +1239,13 @@ func (r *Runner) allocateBuildSignBroadcast(ctx context.Context, runID string, r
 		return rowOutcomeFailed, fmt.Errorf("Conn: %w", err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return rowOutcomeFailed, fmt.Errorf("BEGIN IMMEDIATE: %w", err)
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 
@@ -1403,7 +1405,7 @@ func (r *Runner) allocateBuildSignBroadcast(ctx context.Context, runID string, r
 		return rowOutcomeFailed, fmt.Errorf("BumpNonceCursorTx: %w", err)
 	}
 
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return rowOutcomeFailed, fmt.Errorf("COMMIT: %w", err)
 	}
 	committed = true
@@ -1884,20 +1886,20 @@ func (r *Runner) markConfirmedStandalone(ctx context.Context, payoutID int64, at
 		return 0, err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return 0, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 	n, err := MarkConfirmedAtTx(ctx, conn, payoutID, attemptSeq, blockNumber, gasUsed, nowUTC)
 	if err != nil {
 		return 0, err
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return 0, err
 	}
 	committed = true

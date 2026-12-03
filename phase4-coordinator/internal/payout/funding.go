@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // usdcTransferTopic is the 32-byte keccak256("Transfer(address,
@@ -175,7 +177,7 @@ func (s *FundingService) serveManual(
 		return
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(r.Context(), `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(r.Context(), conn); err != nil {
 		s.log.Error().Err(err).Send()
 		writeError(w, http.StatusInternalServerError, "internal_error")
 		return
@@ -183,7 +185,7 @@ func (s *FundingService) serveManual(
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 
@@ -276,7 +278,7 @@ SELECT EXISTS(
 		return
 	}
 
-	if _, err := conn.ExecContext(r.Context(), `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(r.Context(), conn); err != nil {
 		s.log.Error().Err(err).Send()
 		writeError(w, http.StatusInternalServerError, "internal_error")
 		return

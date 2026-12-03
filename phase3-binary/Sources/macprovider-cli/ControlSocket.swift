@@ -1389,7 +1389,7 @@ actor ControlSocketServer {
             }
         }
 
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        let fd = controlStreamSocket()
         guard fd >= 0 else {
             throw ControlSocketServerError.socketFailed(errno: errno)
         }
@@ -2359,7 +2359,7 @@ public enum ControlSocketClient {
             throw ControlSocketConnectError.socketAbsent(path: path)
         }
 
-        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        let fd = controlStreamSocket()
         guard fd >= 0 else {
             throw ControlSocketConnectError.other(underlying: String(cString: strerror(errno)))
         }
@@ -2475,6 +2475,17 @@ public actor ControlSocketConnection {
         let result = Darwin.poll(&pollFD, 1, timeoutMs)
         return result > 0
     }
+}
+
+/// A write to a peer that closed early fails with EPIPE instead of killing the
+/// process with SIGPIPE. Set before `listen`: accepted sockets inherit it, and
+/// setting it on an accepted socket fails once its client has closed.
+private func controlStreamSocket() -> Int32 {
+    let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return fd }
+    var enabled: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
+    return fd
 }
 
 private func bindUnixSocket(fd: Int32, path: String) throws {
