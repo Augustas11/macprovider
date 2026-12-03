@@ -180,8 +180,19 @@ Buyers ask for the label with `relay-blind-client --privacy-class --privacy-assu
 What the operator sees:
 
 - A refused code-bound request answers `privacy_class_unavailable` (or `privacy_class_posture_stale` after consume) with reason `assurance_unavailable` in `privacy_route_rejected`.
-- A posture whose evidence fails stays device-bound and logs `privacy_code_bound_rejected reason=<code>`, counted by `relayblind_privacy_code_bound_rejections_total{reason}`. It never quarantines, revokes keys, or changes the enrollment. Common reasons: `record_missing` (no App Attest record, or a row from before migration 033), `key_mismatch` (the app used another key), `counter_not_increasing`, `assertion_invalid`, `runtime_identity_mismatch`, `attestation_missing` (the coordinator holds no attestation for the key; Malibu.app stores one when it next enrolls or rotates its key), `store_unavailable`.
+- A posture whose evidence fails stays device-bound and logs `privacy_code_bound_rejected reason=<code>`, counted by `relayblind_privacy_code_bound_rejections_total{reason}`, which counts each refused statement. It never quarantines, revokes keys, or changes the enrollment. Common reasons: `record_missing` (no App Attest record, or a row from before migration 033), `key_mismatch` (the app used another key), `counter_not_increasing`, `assertion_invalid`, `runtime_identity_mismatch`, `attestation_missing` (the coordinator holds no attestation for the key; Malibu.app stores one when it next enrolls or rotates its key), `store_unavailable`.
 - A provider whose recorded App Attest key is lost (`DCError.invalidKey`, for example after the app's keychain is reset) stays device-bound: SPEC-033 never replaces a recorded key.
+
+### Moving from code-bound statement v1 to v2 (SPEC-049-R033)
+
+v2 uses its own attestor channel. Providers and Malibu.app send both statements, and the coordinator and buyers accept both, so nothing has to switch at one moment. Each step is a release; none needs privacy to stop:
+
+1. Roll out the coordinator and gateway runtime that accepts v2.
+2. Cut the provider CLI and Malibu.app release that sends v2. Privacy providers and Swift buyers update to it.
+3. Wait until the coordinator log has no `privacy_code_bound_v2_missing` lines for a day. Each line names a provider whose posture has no valid v2 statement. A provider that was offline, or not code-bound, writes no line, so check that every privacy provider was code-bound that day. Also wait until no buyer client older than that release is in use: an older one rejects v2 bundles.
+4. Release the coordinator that accepts only v2, then the buyer clients and Malibu.app that drop v1.
+
+If a provider stays on that list, look for `privacy_code_bound_attestor v2 unavailable` in its Malibu.app log. The v2 service exists only in the user's login session, so a headless provider (a LaunchDaemon) must move to the normal login-session install before step 4.
 
 ## Incident and revocation
 

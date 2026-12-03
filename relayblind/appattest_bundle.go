@@ -16,8 +16,12 @@ import (
 
 // SPEC-049 §4.13 / SPEC-049-R016 v0.9.0 buyer-side Apple App Attest trust bundle.
 const (
-	PrivacyCodeBoundVersion           = "privacy-code-bound-v1"
-	PrivacyCodeBoundDomain            = "macprovider/spec049/code-bound/v1"
+	PrivacyCodeBoundVersion = "privacy-code-bound-v1"
+	PrivacyCodeBoundDomain  = "macprovider/spec049/code-bound/v1"
+	// v2 has the v1 fields under its own domain; only the attestor's v2 channel
+	// produces it (SPEC-049-R035).
+	PrivacyCodeBoundVersionV2         = "privacy-code-bound-v2"
+	PrivacyCodeBoundDomainV2          = "macprovider/spec049/code-bound/v2"
 	PrivacyCodeBoundRuntimeIdentifier = "live.malibu.provider.cli"
 	PrivacyAttestorBundleIdentifier   = "tech.malibu.app"
 
@@ -42,7 +46,13 @@ const (
 
 var ErrInvalidAppAttestBundle = errors.New("relayblind: invalid app attest trust bundle")
 
-// CodeBoundStatement is the closed privacy-code-bound-v1 statement (§4.13).
+// codeBoundDomains is the signing domain of every accepted statement version.
+var codeBoundDomains = map[string]string{
+	PrivacyCodeBoundVersion:   PrivacyCodeBoundDomain,
+	PrivacyCodeBoundVersionV2: PrivacyCodeBoundDomainV2,
+}
+
+// CodeBoundStatement is the closed privacy-code-bound-v1 or v2 statement (§4.13).
 type CodeBoundStatement struct {
 	Version                  string `json:"version"`
 	PrivacyClass             string `json:"privacy_class"`
@@ -68,7 +78,7 @@ var codeBoundStatementFields = []string{
 
 // Validate checks the closed §4.13 field constraints.
 func (s CodeBoundStatement) Validate() error {
-	if s.Version != PrivacyCodeBoundVersion || s.PrivacyClass != PrivacyClassV1 {
+	if codeBoundDomains[s.Version] == "" || s.PrivacyClass != PrivacyClassV1 {
 		return fmt.Errorf("%w: code-bound identity", ErrInvalidPrivacy)
 	}
 	if !visibleASCII(s.ProviderID, MaxIdentifierBytes) || !visibleASCII(s.AssignedSession, MaxIdentifierBytes) {
@@ -105,7 +115,7 @@ func (s CodeBoundStatement) Framing() ([]byte, error) {
 	postureDigest, _ := decodeBase64URLFixed(s.PostureDigest, 32)
 	keyID, _ := decodeBase64URLFixed(s.AppAttestKeyID, 32)
 	var framed bytes.Buffer
-	for _, value := range []string{PrivacyCodeBoundDomain, s.Version, s.PrivacyClass, s.ProviderID, s.AssignedSession} {
+	for _, value := range []string{codeBoundDomains[s.Version], s.Version, s.PrivacyClass, s.ProviderID, s.AssignedSession} {
 		if err := writeFrame(&framed, []byte(value)); err != nil {
 			return nil, err
 		}

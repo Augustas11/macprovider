@@ -185,6 +185,12 @@ func TestDirectoryTransparencyLogMerkleAndConsistency(t *testing.T) {
 }
 
 func TestVerifyPrivacyAppAttestBundle(t *testing.T) {
+	for _, version := range []string{PrivacyCodeBoundVersion, PrivacyCodeBoundVersionV2} {
+		t.Run(version, func(t *testing.T) { testVerifyPrivacyAppAttestBundle(t, version) })
+	}
+}
+
+func testVerifyPrivacyAppAttestBundle(t *testing.T, codeBoundVersion string) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	fx, err := appattesttest.NewFixtureAt(now)
 	if err != nil {
@@ -250,7 +256,7 @@ func TestVerifyPrivacyAppAttestBundle(t *testing.T) {
 	postureDigest := sha256.Sum256(postureFraming)
 
 	cb := CodeBoundStatement{
-		Version:                  PrivacyCodeBoundVersion,
+		Version:                  codeBoundVersion,
 		PrivacyClass:             PrivacyClassV1,
 		ProviderID:               "provider-1",
 		AssignedSession:          "sess-1",

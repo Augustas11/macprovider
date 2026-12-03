@@ -21,7 +21,8 @@ const (
 	// MaxPrivacyCodeBoundEvidenceBytes caps one encoded evidence message.
 	MaxPrivacyCodeBoundEvidenceBytes = 8192
 
-	privacyCodeBoundEvidenceType = "privacy_code_bound_evidence"
+	privacyCodeBoundEvidenceType   = "privacy_code_bound_evidence"
+	privacyCodeBoundEvidenceTypeV2 = "privacy_code_bound_evidence_v2"
 	// codeBoundCheckSkewSeconds is the ±window for checked_at_unix.
 	codeBoundCheckSkewSeconds = int64(30)
 )
@@ -74,6 +75,12 @@ type codeBoundEvidenceWire struct {
 	Assertion string          `json:"assertion"`
 }
 
+// codeBoundEvidenceVersions is the statement version each message type carries.
+var codeBoundEvidenceVersions = map[string]string{
+	privacyCodeBoundEvidenceType:   PrivacyCodeBoundVersion,
+	privacyCodeBoundEvidenceTypeV2: PrivacyCodeBoundVersionV2,
+}
+
 // ParseCodeBoundEvidence decodes the closed §4.13 message.
 func ParseCodeBoundEvidence(raw []byte) (CodeBoundEvidence, error) {
 	if len(raw) == 0 || len(raw) > MaxPrivacyCodeBoundEvidenceBytes {
@@ -83,7 +90,8 @@ func ParseCodeBoundEvidence(raw []byte) (CodeBoundEvidence, error) {
 	if err := decodeClosed(raw, &wire, []string{"type", "version", "statement", "assertion"}); err != nil {
 		return CodeBoundEvidence{}, fmt.Errorf("%w: %v", ErrInvalidPrivacy, err)
 	}
-	if wire.Type != privacyCodeBoundEvidenceType || wire.Version != 1 {
+	statementVersion, known := codeBoundEvidenceVersions[wire.Type]
+	if !known || wire.Version != 1 {
 		return CodeBoundEvidence{}, ErrInvalidPrivacy
 	}
 	statement := bytesTrimSpace(wire.Statement)
@@ -93,6 +101,9 @@ func ParseCodeBoundEvidence(raw []byte) (CodeBoundEvidence, error) {
 	parsed, err := ParseCodeBoundStatement(statement)
 	if err != nil {
 		return CodeBoundEvidence{}, err
+	}
+	if parsed.Version != statementVersion {
+		return CodeBoundEvidence{}, fmt.Errorf("%w: code-bound statement version", ErrInvalidPrivacy)
 	}
 	assertion, err := base64.RawURLEncoding.Strict().DecodeString(wire.Assertion)
 	if err != nil || len(assertion) == 0 || len(assertion) > appattest.MaxAssertionBytes || encodeBase64URL(assertion) != wire.Assertion {
@@ -193,6 +204,13 @@ type PrivacyCodeBoundMetrics interface {
 	IncPrivacyCodeBoundRejection(reason string)
 }
 
+// PrivacyCodeBoundVerifiedMetrics is optionally implemented by PrivacyMetrics
+// to count verified statements by version, which shows when every provider
+// sends v2 (SPEC-049-R033).
+type PrivacyCodeBoundVerifiedMetrics interface {
+	IncPrivacyCodeBoundVerified(statementVersion string)
+}
+
 // UseCodeBound enables SPEC-049-R033 verification. Without it every posture
 // is device-bound. It refuses an incomplete configuration instead of
 // verifying against an empty App ID.
@@ -225,6 +243,22 @@ type CodeBoundOutcome struct {
 	Assurance string
 	Reason    string
 	Bundle    *PrivacyAppAttestBundle
+	// V2Verified reports whether the posture's v2 statement also verified, and
+	// V2Reason why a v2 statement that was sent did not.
+	V2Verified bool
+	V2Reason   string
+}
+
+// evaluateCodeBoundBoth evaluates the v1 message, then the v2 message, which is
+// the order their assertion counters increase in. Until v1 is retired only v1
+// decides the label, so a buyer that predates v2 never meets a v2 bundle; v2
+// is verified to show when every provider sends it (SPEC-049-R033).
+func (a *PrivacyAuthority) evaluateCodeBoundBoth(ctx context.Context, providerID, session string, statement PostureStatement, framing []byte, sePin []byte, idPub ed25519.PublicKey, evidence, evidenceV2 []byte, now time.Time) CodeBoundOutcome {
+	outcome := a.evaluateCodeBound(ctx, providerID, session, statement, framing, sePin, idPub, evidence, now)
+	v2 := a.evaluateCodeBound(ctx, providerID, session, statement, framing, sePin, idPub, evidenceV2, now)
+	outcome.V2Verified = v2.Assurance == PrivacyAssuranceCodeBound
+	outcome.V2Reason = v2.Reason
+	return outcome
 }
 
 // evaluateCodeBound applies SPEC-049-R033 to evidence held for a posture
@@ -337,6 +371,9 @@ func (a *PrivacyAuthority) evaluateCodeBound(ctx context.Context, providerID, se
 	}
 	if bundle.Validate() != nil {
 		return deviceBound(CodeBoundRejectAttestationMissing)
+	}
+	if m, ok := a.observer().(PrivacyCodeBoundVerifiedMetrics); ok {
+		m.IncPrivacyCodeBoundVerified(cb.Version)
 	}
 	return CodeBoundOutcome{Assurance: PrivacyAssuranceCodeBound, Bundle: &bundle}
 }

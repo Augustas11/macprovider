@@ -171,7 +171,7 @@ final class PrivacyPostureResponderTests: XCTestCase {
             attestationGenerator: ManagedDeviceAttestationGenerator(),
             privacyPostureProbeOverride: probe,
             privacySESignerOverride: signer,
-            privacyCodeBoundAttestorOverride: AbsentCodeBoundAttestor(),
+            privacyCodeBoundAttestorsOverride: [AbsentCodeBoundAttestor()],
             sleepAssertionFactory: { nil },
             installedCompatibilityManifest: { _, _ in nil },
             watchdogExitHook: { _ in }
@@ -255,7 +255,7 @@ final class PrivacyPostureResponderTests: XCTestCase {
             attestationGenerator: ManagedDeviceAttestationGenerator(),
             privacyPostureProbeOverride: probe,
             privacySESignerOverride: signer,
-            privacyCodeBoundAttestorOverride: EchoingCodeBoundAttestor(),
+            privacyCodeBoundAttestorsOverride: [EchoingCodeBoundAttestor(statementVersion: .v1), EchoingCodeBoundAttestor(statementVersion: .v2)],
             sleepAssertionFactory: { nil },
             installedCompatibilityManifest: { _, _ in nil },
             watchdogExitHook: { _ in }
@@ -271,9 +271,8 @@ final class PrivacyPostureResponderTests: XCTestCase {
         }
         let types = sent.compactMap { $0["type"] as? String }
         let postureIndex = try XCTUnwrap(types.firstIndex(of: "privacy_posture_response"))
-        XCTAssertGreaterThan(postureIndex, 0)
-        XCTAssertEqual(types[postureIndex - 1], "privacy_code_bound_evidence")
-        let evidence = try PrivacyCodeBoundStatement(object: try XCTUnwrap(sent[postureIndex - 1]["statement"] as? [String: Any]))
+        XCTAssertEqual(Array(types.prefix(postureIndex).suffix(2)), ["privacy_code_bound_evidence", "privacy_code_bound_evidence_v2"])
+        let evidence = try PrivacyCodeBoundStatement(object: try XCTUnwrap(sent[max(postureIndex - 2, 0)]["statement"] as? [String: Any]))
         let posture = try postureStatement(try XCTUnwrap(sent[postureIndex]["statement"] as? [String: Any]))
         XCTAssertEqual(evidence.nonce, posture.nonce)
         XCTAssertEqual(evidence.assignedSession, "session-accepted")
@@ -523,11 +522,13 @@ private struct AbsentCodeBoundAttestor: PrivacyCodeBoundAttesting {
 /// An attestor that vouches for whatever it is asked, as Malibu.app would for
 /// a genuine runtime.
 private struct EchoingCodeBoundAttestor: PrivacyCodeBoundAttesting {
+    let statementVersion: PrivacyCodeBoundStatementVersion
     var mayBeAvailable: Bool { true }
 
     func assert(_ request: PrivacyCodeBoundRequest) async -> PrivacyCodeBoundReply? {
         .asserted(
             statement: PrivacyCodeBoundStatement(
+                version: statementVersion,
                 request: request,
                 appAttestKeyID: PrivacyCodeBoundBase64URL.encode(Data(repeating: 0x33, count: 32)),
                 runtimeTeamID: "AB12CD34EF",

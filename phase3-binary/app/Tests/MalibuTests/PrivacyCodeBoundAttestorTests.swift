@@ -142,8 +142,84 @@ final class PrivacyCodeBoundAttestorTests: XCTestCase {
         guard case let .asserted(statement, _) = reply else { return XCTFail("reply \(reply)") }
         XCTAssertEqual(statement.request, sampleRequest())
         XCTAssertEqual(inspector.teams, [team])
+        XCTAssertEqual(inspector.pids, [getpid()])
         server.stop()
         XCTAssertNotEqual(lstat(socketURL.path, &info), 0, "stop removes the socket")
+    }
+
+    /// The v2 channel signs a v2 statement for the process the kernel names as
+    /// the sender of the request message.
+    func testMachServiceAssertsV2ForTheMessageSender() async throws {
+        store.setKeyID(keyID, for: providerID)
+        let directory = URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent("mp-ma-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let name = "tech.malibu.app.test.\(UUID().uuidString)"
+        let inspector = RecordingInspector(peer: genuinePeer())
+        let server = PrivacyCodeBoundAttestorServer(core: makeCore(keys: AssertingKeyService()), inspector: inspector, socketURL: directory.appendingPathComponent("a.sock"), machServiceName: name)
+        try server.start()
+        defer { server.stop() }
+        let request = sampleRequest()
+        let reply = try await Task.detached {
+            try PrivacyCodeBoundReply(object: try XCTUnwrap(PrivacyCodeBoundMach.exchange(request.wireObject, name: name, timeout: 5)))
+        }.value
+        guard case let .asserted(statement, _) = reply else { return XCTFail("reply \(reply)") }
+        XCTAssertEqual(statement.version, .v2)
+        XCTAssertEqual(statement.request, request)
+        XCTAssertEqual(inspector.pids, [getpid()])
+        // The v1 channel keeps its own rate limit, so both can answer at once.
+        let v1 = try await Task.detached { try Self.exchange(request, socketURL: directory.appendingPathComponent("a.sock")) }.value
+        guard case let .asserted(v1Statement, _) = v1 else { return XCTFail("v1 reply \(v1)") }
+        XCTAssertEqual(v1Statement.version, .v1)
+        server.stop()
+    }
+
+    /// After an update the old app may hold the service name and the socket
+    /// path for a while; the new one takes over both.
+    func testUpdatedAppTakesOverBothChannels() throws {
+        let directory = URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent("mp-up-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let socketURL = directory.appendingPathComponent("a.sock")
+        let name = "tech.malibu.app.test.\(UUID().uuidString)"
+        func server() -> PrivacyCodeBoundAttestorServer {
+            PrivacyCodeBoundAttestorServer(core: makeCore(keys: AssertingKeyService()), inspector: RecordingInspector(peer: genuinePeer()), socketURL: socketURL, machServiceName: name)
+        }
+        let old = server()
+        try old.start()
+        XCTAssertTrue(old.isMachServiceRunning)
+        let new = server()
+        try new.start()
+        defer { new.stop() }
+        XCTAssertFalse(new.isMachServiceRunning)
+        old.stop()
+        var info = stat()
+        XCTAssertEqual(lstat(socketURL.path, &info), 0, "the old app must leave the new socket")
+        // The old receive right is released asynchronously.
+        for _ in 0..<100 where !new.isMachServiceRunning {
+            usleep(20_000)
+            new.ensureRunning()
+        }
+        XCTAssertTrue(new.isMachServiceRunning)
+        // An app released before this check removes the path as it quits.
+        unlink(socketURL.path)
+        new.ensureRunning()
+        XCTAssertEqual(lstat(socketURL.path, &info), 0)
+        let request = sampleRequest()
+        store.setKeyID(keyID, for: providerID)
+        let reply = try Self.exchange(request, socketURL: socketURL)
+        guard case .asserted = reply else { return XCTFail("reply \(reply)") }
+    }
+
+    /// The real inspector refuses this test process, which is not the runtime.
+    func testKernelInspectorRefusesAnotherProgram() throws {
+        var token = audit_token_t()
+        var count = mach_msg_type_number_t(MemoryLayout<audit_token_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &token) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_AUDIT_TOKEN), $0, &count)
+            }
+        }
+        XCTAssertEqual(result, KERN_SUCCESS)
+        XCTAssertNil(KernelPrivacyCodeBoundPeerInspector().inspect(token: token, teamID: team))
     }
 
     /// A stalled assertion is answered within the bound and blocks further
@@ -250,15 +326,20 @@ private final class RecordingInspector: PrivacyCodeBoundPeerInspecting, @uncheck
     private let peer: PrivacyCodeBoundPeer
     private let lock = NSLock()
     private var seen: [String] = []
+    private var seenPIDs: [pid_t] = []
 
     init(peer: PrivacyCodeBoundPeer) { self.peer = peer }
 
     var teams: [String] { lock.withLock { seen } }
 
-    func inspect(socket fd: Int32, teamID: String) -> PrivacyCodeBoundPeer? {
-        lock.withLock { seen.append(teamID) }
-        // The real inspector must at least see a kernel audit token here.
-        return KernelPrivacyCodeBoundPeerInspector.auditToken(socket: fd) == nil ? nil : peer
+    var pids: [pid_t] { lock.withLock { seenPIDs } }
+
+    func inspect(token: audit_token_t, teamID: String) -> PrivacyCodeBoundPeer? {
+        lock.withLock {
+            seen.append(teamID)
+            seenPIDs.append(pid_t(bitPattern: token.val.5))
+        }
+        return peer
     }
 }
 

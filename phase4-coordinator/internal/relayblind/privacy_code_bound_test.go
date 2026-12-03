@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	codeBoundFixtureRel = "../../../test/fixtures/relay-blind/privacy-code-bound-v1.json"
+	codeBoundFixtureDir = "../../../test/fixtures/relay-blind/"
 	codeBoundBundleID   = "tech.malibu.app"
 )
 
@@ -125,8 +125,12 @@ func (f *codeBoundFixture) evidence(cb CodeBoundStatement, signer *ecdsa.Private
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	messageType := privacyCodeBoundEvidenceType
+	if cb.Version == PrivacyCodeBoundVersionV2 {
+		messageType = privacyCodeBoundEvidenceTypeV2
+	}
 	raw, err := json.Marshal(map[string]any{
-		"type": privacyCodeBoundEvidenceType, "version": 1, "statement": json.RawMessage(statement),
+		"type": messageType, "version": 1, "statement": json.RawMessage(statement),
 		"assertion": encodeBase64URL(assertion),
 	})
 	if err != nil {
@@ -426,6 +430,7 @@ func TestCodeBoundEvidenceIsClosed(t *testing.T) {
 		"oversized":      append(valid, bytes.Repeat([]byte(" "), MaxPrivacyCodeBoundEvidenceBytes)...),
 		"version 2":      bytes.Replace(valid, []byte(`"version":1`), []byte(`"version":2`), 1),
 		"wrong type":     bytes.Replace(valid, []byte(privacyCodeBoundEvidenceType), []byte("privacy_posture_response"), 1),
+		"v1 as v2":       bytes.Replace(valid, []byte(privacyCodeBoundEvidenceType), []byte(privacyCodeBoundEvidenceTypeV2), 1),
 		"padded base64":  padded,
 		"duplicate":      bytes.Replace(valid, []byte(`{"assertion"`), []byte(`{"type":"x","assertion"`), 1),
 		"negative flags": bytes.Replace(valid, []byte(`"runtime_cs_flags":`), []byte(`"runtime_cs_flags":-`), 1),
@@ -447,7 +452,7 @@ type codeBoundVector struct {
 	ClientDataHash string             `json:"client_data_hash_hex"`
 }
 
-func codeBoundFixtureBytes(t *testing.T) []byte {
+func codeBoundFixtureBytes(t *testing.T, version string) []byte {
 	t.Helper()
 	posture := testPosture("xPyccfRu3euY3JtLkfdfuR5x2vDS7c4jjS1C0f1v6Yo")
 	posture.ProviderID, posture.AssignedSession = "provider-fixture", "session-fixture"
@@ -460,7 +465,7 @@ func codeBoundFixtureBytes(t *testing.T) []byte {
 	se, _ := hex.DecodeString("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
 	identity := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x01}, ed25519.SeedSize))
 	statement := CodeBoundStatement{
-		Version: PrivacyCodeBoundVersion, PrivacyClass: PrivacyClassV1, ProviderID: posture.ProviderID,
+		Version: version, PrivacyClass: PrivacyClassV1, ProviderID: posture.ProviderID,
 		AssignedSession: posture.AssignedSession, Nonce: posture.Nonce, PostureDigest: postureDigest,
 		SEPublicKey:              base64.StdEncoding.EncodeToString(se),
 		IdentityPublicKey:        encodeBase64URL(identity.Public().(ed25519.PublicKey)),
@@ -477,7 +482,7 @@ func codeBoundFixtureBytes(t *testing.T) []byte {
 	}
 	hash := sha256.Sum256(framing)
 	raw, err := json.MarshalIndent(codeBoundVector{
-		Version: PrivacyCodeBoundVersion, Statement: statement,
+		Version: version, Statement: statement,
 		FramingHex: hex.EncodeToString(framing), ClientDataHash: hex.EncodeToString(hash[:]),
 	}, "", "  ")
 	if err != nil {
@@ -488,20 +493,75 @@ func codeBoundFixtureBytes(t *testing.T) []byte {
 
 func TestPrivacyCodeBoundVectorGenerate(t *testing.T) {
 	if os.Getenv("MACPROVIDER_REGEN_FIXTURES") != "1" {
-		t.Skip("set MACPROVIDER_REGEN_FIXTURES=1 to regenerate privacy-code-bound-v1.json")
+		t.Skip("set MACPROVIDER_REGEN_FIXTURES=1 to regenerate the privacy-code-bound vectors")
 	}
-	if err := os.WriteFile(filepath.Clean(codeBoundFixtureRel), codeBoundFixtureBytes(t), 0o644); err != nil {
-		t.Fatal(err)
+	for _, version := range []string{PrivacyCodeBoundVersion, PrivacyCodeBoundVersionV2} {
+		if err := os.WriteFile(filepath.Clean(codeBoundFixtureDir+version+".json"), codeBoundFixtureBytes(t, version), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
 func TestPrivacyCodeBoundVector(t *testing.T) {
-	got, err := os.ReadFile(codeBoundFixtureRel)
-	if err != nil {
-		t.Fatal(err)
+	for _, version := range []string{PrivacyCodeBoundVersion, PrivacyCodeBoundVersionV2} {
+		got, err := os.ReadFile(codeBoundFixtureDir + version + ".json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, codeBoundFixtureBytes(t, version)) {
+			t.Fatalf("%s.json drifted from the Go framing", version)
+		}
 	}
-	if !bytes.Equal(got, codeBoundFixtureBytes(t)) {
-		t.Fatal("privacy-code-bound-v1.json drifted from the Go framing")
+}
+
+// SPEC-049-R033 v0.10.0: v1 decides the label and the buyer bundle; v2 is
+// verified under its own domain and reported.
+func TestCodeBoundV2IsVerifiedAndV1DecidesTheLabel(t *testing.T) {
+	appID := fixtureTeamID + "." + codeBoundBundleID
+	f := newCodeBoundFixture(t)
+	v2 := func(s PostureStatement, counter uint32) []byte {
+		cb := f.codeBoundStatement(s)
+		cb.Version = PrivacyCodeBoundVersionV2
+		return f.evidence(cb, f.appKey, appID, counter)
+	}
+	v1 := func(s PostureStatement, counter uint32) []byte {
+		return f.evidence(f.codeBoundStatement(s), f.appKey, appID, counter)
+	}
+	// A v1 assertion relabelled as v2 must not verify.
+	relabelled := func(s PostureStatement, counter uint32) []byte {
+		raw := bytes.Replace(v1(s, counter), []byte(PrivacyCodeBoundVersion), []byte(PrivacyCodeBoundVersionV2), 1)
+		return bytes.Replace(raw, []byte(privacyCodeBoundEvidenceType), []byte(privacyCodeBoundEvidenceTypeV2), 1)
+	}
+	for i, tc := range []struct {
+		name      string
+		evidence  func(PostureStatement) ([]byte, []byte)
+		assurance string
+		reason    string
+		v2        bool
+		v2Reason  string
+	}{
+		{"both", func(s PostureStatement) ([]byte, []byte) { return v1(s, 1), v2(s, 2) }, PrivacyAssuranceCodeBound, "", true, ""},
+		{"v2 only", func(s PostureStatement) ([]byte, []byte) { return nil, v2(s, 3) }, PrivacyAssurance, "", true, ""},
+		{"v1 refused", func(s PostureStatement) ([]byte, []byte) { return []byte("{"), v2(s, 4) }, PrivacyAssurance, CodeBoundRejectEvidenceInvalid, true, ""},
+		{"v2 refused", func(s PostureStatement) ([]byte, []byte) { return v1(s, 5), []byte("{") }, PrivacyAssuranceCodeBound, "", false, CodeBoundRejectEvidenceInvalid},
+		{"relabelled", func(s PostureStatement) ([]byte, []byte) { return nil, relabelled(s, 6) }, PrivacyAssurance, "", false, CodeBoundRejectAssertionInvalid},
+	} {
+		nonce, issued, err := f.auth.BeginChallenge(f.providerID, f.session, f.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statement := f.statement(nonce, uint64(i+1), issued)
+		evidence, evidenceV2 := tc.evidence(statement)
+		outcome, err := f.auth.VerifyPostureWithEvidences(context.Background(), f.providerID, f.session, nonce, f.response(statement), evidence, evidenceV2, nil, f.now)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if outcome.Assurance != tc.assurance || outcome.Reason != tc.reason || outcome.V2Verified != tc.v2 || outcome.V2Reason != tc.v2Reason {
+			t.Fatalf("%s: outcome = %+v", tc.name, outcome)
+		}
+		if outcome.Assurance == PrivacyAssuranceCodeBound && (outcome.Bundle == nil || outcome.Bundle.CodeBoundStatement.Version != PrivacyCodeBoundVersion) {
+			t.Fatalf("%s: a labelled posture must carry a v1 bundle", tc.name)
+		}
 	}
 }
 

@@ -13367,6 +13367,8 @@
         "phase4-coordinator/internal/relayblind/privacy_code_bound.go:AdvanceAppAttestCounter",
         "phase4-coordinator/internal/relayblind/privacy_code_bound.go:UseCodeBound",
         "phase4-coordinator/internal/relayblind/privacy_authority.go:VerifyPostureWithEvidence",
+        "phase4-coordinator/internal/relayblind/privacy_code_bound.go:evaluateCodeBoundBoth",
+        "phase4-coordinator/internal/stats/metrics/metrics.go:IncPrivacyCodeBoundVerified",
         "phase4-coordinator/internal/ws/privacy_posture.go:handlePrivacyCodeBoundEvidence",
         "phase4-coordinator/internal/stats/metrics/metrics.go:IncPrivacyCodeBoundRejection",
         "phase4-coordinator/cmd/coordinator/main.go:appAttestRecordLookup"
@@ -13380,6 +13382,7 @@
         "phase4-coordinator/internal/relayblind/privacy_code_bound_test.go:TestCodeBoundEvidenceIsClosed",
         "phase4-coordinator/internal/relayblind/privacy_code_bound_test.go:TestPrivacyCodeBoundVector",
         "phase4-coordinator/internal/relayblind/privacy_code_bound_test.go:TestCodeBoundRequiresStoredAttestationForTheKey",
+        "phase4-coordinator/internal/relayblind/privacy_code_bound_test.go:TestCodeBoundV2IsVerifiedAndV1DecidesTheLabel",
         "phase4-coordinator/internal/ws/privacy_code_bound_test.go:TestPrivacyCodeBoundEvidenceRoundTrip",
         "phase4-coordinator/internal/stats/metrics/metrics_test.go:TestPrivacyCodeBoundRejectionMetrics"
       ],
@@ -13442,6 +13445,8 @@
         "phase3-binary/app/Sources/Malibu/Agent/AppAttestEnrollment.swift:func run(providerID: String) async -> Outcome",
         "phase3-binary/Sources/macprovider-cli/PrivacyCodeBoundShared.swift:struct PrivacyCodeBoundStatement",
         "phase3-binary/Sources/macprovider-cli/PrivacyCodeBound.swift:struct PrivacyCodeBoundSocketAttestor",
+        "phase3-binary/Sources/macprovider-cli/PrivacyCodeBound.swift:struct PrivacyCodeBoundMachAttestor",
+        "phase3-binary/Sources/macprovider-cli/PrivacyCodeBoundMach.swift:enum PrivacyCodeBoundMach",
         "phase3-binary/Sources/macprovider-cli/PrivacyCodeBound.swift:enum PrivacyCodeBoundEvidence",
         "phase3-binary/Sources/macprovider-cli/PrivacyPostureResponder.swift:respondWithCodeBound"
       ],
@@ -13450,11 +13455,14 @@
         "phase3-binary/app/Tests/MalibuTests/PrivacyCodeBoundAttestorTests.swift:testRefusesAnyOtherPeer",
         "phase3-binary/app/Tests/MalibuTests/PrivacyCodeBoundAttestorTests.swift:testRefusesWithoutAKeyOrAfterTheKeyFailed",
         "phase3-binary/app/Tests/MalibuTests/PrivacyCodeBoundAttestorTests.swift:testServerAnswersOverItsSocketAndReadsThePeerFromTheKernel",
+        "phase3-binary/app/Tests/MalibuTests/PrivacyCodeBoundAttestorTests.swift:testMachServiceAssertsV2ForTheMessageSender",
         "phase3-binary/app/Tests/MalibuTests/AppAttestEnrollmentTests.swift:testDoneWithoutKeyIDRecoversTheRecordedKeyID",
         "phase3-binary/app/Tests/MalibuTests/AppAttestEnrollmentTests.swift:testSubmitAlreadyRecordedKeepsTheRecordedKeyID",
         "phase3-binary/Tests/macprovider-cliTests/PrivacyCodeBoundTests.swift:testStatementFramingMatchesSharedVector",
         "phase3-binary/Tests/macprovider-cliTests/PrivacyCodeBoundTests.swift:testEvidenceOnlyForAnEchoingAttestor",
         "phase3-binary/Tests/macprovider-cliTests/PrivacyCodeBoundTests.swift:testSocketAttestorExchangesOneFrame",
+        "phase3-binary/Tests/macprovider-cliTests/PrivacyCodeBoundTests.swift:testMachAttestorExchangesOneMessage",
+        "phase3-binary/Tests/macprovider-cliTests/PrivacyCodeBoundTests.swift:testMachMessageNamesAnotherSendingProcess",
         "phase3-binary/Tests/macprovider-cliTests/PrivacyCodeBoundTests.swift:testSocketAttestorFailsFastWithoutTheApp",
         "phase3-binary/Tests/macprovider-cliTests/PrivacyPostureResponderTests.swift:testPostureCarriesCodeBoundEvidenceFirst"
       ],

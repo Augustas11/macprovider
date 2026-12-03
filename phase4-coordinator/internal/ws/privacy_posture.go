@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/pool"
@@ -107,6 +108,8 @@ func (s *Server) runPrivacyPostureProbe(provider pool.Provider) {
 	// outstanding, and never outlives it.
 	s.privacyCodeBoundEvidence.Delete(pendingKey)
 	defer s.privacyCodeBoundEvidence.Delete(pendingKey)
+	s.privacyCodeBoundEvidenceV2.Delete(pendingKey)
+	defer s.privacyCodeBoundEvidenceV2.Delete(pendingKey)
 	if err != nil {
 		s.privacyAuthority.NoteChallengeTimeout(provider.ProviderID, provider.AssignedID)
 		s.log.Warn().Err(err).Str("provider_id", provider.ProviderID).Msg("privacy posture: challenge marshal failed")
@@ -129,7 +132,8 @@ func (s *Server) runPrivacyPostureProbe(provider pool.Provider) {
 		// replaced session can never write an enrollment (SPEC-049-R025).
 		// The provider sends its evidence immediately before the posture on
 		// the same ordered connection, so it is already held here.
-		evidence := s.takePrivacyCodeBoundEvidence(pendingKey)
+		evidence := takePrivacyCodeBoundEvidence(&s.privacyCodeBoundEvidence, pendingKey)
+		evidenceV2 := takePrivacyCodeBoundEvidence(&s.privacyCodeBoundEvidenceV2, pendingKey)
 		var (
 			err     error
 			outcome relayblind.CodeBoundOutcome
@@ -140,7 +144,7 @@ func (s *Server) runPrivacyPostureProbe(provider pool.Provider) {
 				err = errPrivacySessionReplaced
 				return
 			}
-			outcome, err = s.privacyAuthority.VerifyPostureWithEvidence(context.Background(), provider.ProviderID, provider.AssignedID, nonce, payload, evidence, provider.SEPublicKey, s.now())
+			outcome, err = s.privacyAuthority.VerifyPostureWithEvidences(context.Background(), provider.ProviderID, provider.AssignedID, nonce, payload, evidence, evidenceV2, provider.SEPublicKey, s.now())
 		})
 		if err != nil {
 			s.log.Warn().Err(err).Str("provider_id", provider.ProviderID).Msg("privacy posture: response rejected")
@@ -148,6 +152,9 @@ func (s *Server) runPrivacyPostureProbe(provider pool.Provider) {
 			// A refused code-bound proof only withholds the label: the
 			// posture stays verified as device-bound (SPEC-049-R033).
 			s.log.Info().Str("event", "privacy_code_bound_rejected").Str("reason", outcome.Reason).Msg("privacy posture verified without the code-bound label")
+		} else if outcome.V2Reason != "" || (outcome.Assurance == relayblind.PrivacyAssuranceCodeBound && !outcome.V2Verified) {
+			// v1 can be retired once no provider is named here (SPEC-049-R033).
+			s.log.Info().Str("event", "privacy_code_bound_v2_missing").Str("provider_id", provider.ProviderID).Str("reason", outcome.V2Reason).Msg("privacy posture verified without a v2 code-bound statement")
 		}
 	case <-timer.C:
 		s.privacyAuthority.NoteChallengeTimeout(provider.ProviderID, provider.AssignedID)
@@ -164,10 +171,10 @@ func (s *Server) handlePrivacyPostureResponse(providerID, assignedID string, pay
 }
 
 // handlePrivacyCodeBoundEvidence holds the SPEC-049 §4.13 evidence a session
-// sends right before its posture response: at most one per session, and only
+// sends right before its posture response: at most one per session in held, and only
 // while a posture challenge is outstanding for it. The posture check decides
 // whether it fits that posture and records why when it does not.
-func (s *Server) handlePrivacyCodeBoundEvidence(providerID, assignedID string, payload []byte) {
+func (s *Server) handlePrivacyCodeBoundEvidence(held *sync.Map, providerID, assignedID string, payload []byte) {
 	if s == nil || s.privacyAuthority == nil {
 		return
 	}
@@ -179,18 +186,18 @@ func (s *Server) handlePrivacyCodeBoundEvidence(providerID, assignedID string, p
 	if _, outstanding := s.privacyPostureChans.Load(key); !outstanding {
 		return
 	}
-	s.privacyCodeBoundEvidence.Store(key, append([]byte(nil), payload...))
+	held.Store(key, append([]byte(nil), payload...))
 	// The challenge may have ended between the check and the store; its
 	// cleanup already ran, so drop what was just stored.
 	if _, outstanding := s.privacyPostureChans.Load(key); !outstanding {
-		s.privacyCodeBoundEvidence.Delete(key)
+		held.Delete(key)
 	}
 }
 
 // takePrivacyCodeBoundEvidence removes and returns the held evidence of a
 // session, or nil.
-func (s *Server) takePrivacyCodeBoundEvidence(key string) []byte {
-	v, ok := s.privacyCodeBoundEvidence.LoadAndDelete(key)
+func takePrivacyCodeBoundEvidence(held *sync.Map, key string) []byte {
+	v, ok := held.LoadAndDelete(key)
 	if !ok {
 		return nil
 	}

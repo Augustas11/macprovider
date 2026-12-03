@@ -319,8 +319,10 @@ type Server struct {
 	privacyPostureChans    sync.Map
 	privacyPostureInFlight sync.Map
 	// privacyCodeBoundEvidence holds at most one SPEC-049 §4.13 evidence
-	// message per session while its posture challenge is outstanding.
-	privacyCodeBoundEvidence sync.Map
+	// message per session while its posture challenge is outstanding, and
+	// privacyCodeBoundEvidenceV2 the same for the v2 statement.
+	privacyCodeBoundEvidence   sync.Map
+	privacyCodeBoundEvidenceV2 sync.Map
 	// SPEC-049-R031 identity key rotation exchanges, one per session.
 	privacyRotationChans    sync.Map
 	privacyRotationInFlight sync.Map
@@ -5271,7 +5273,9 @@ func (s *Server) handleMessage(conn net.Conn, providerID, assignedID string, pay
 	case "privacy_posture_response":
 		s.handlePrivacyPostureResponse(providerID, assignedID, payload)
 	case "privacy_code_bound_evidence":
-		s.handlePrivacyCodeBoundEvidence(providerID, assignedID, payload)
+		s.handlePrivacyCodeBoundEvidence(&s.privacyCodeBoundEvidence, providerID, assignedID, payload)
+	case "privacy_code_bound_evidence_v2":
+		s.handlePrivacyCodeBoundEvidence(&s.privacyCodeBoundEvidenceV2, providerID, assignedID, payload)
 	case "privacy_key_rotation_request":
 		s.handlePrivacyKeyRotationRequest(providerID, assignedID, payload)
 	case "privacy_key_rotation":
