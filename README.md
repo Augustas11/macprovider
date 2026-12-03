@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://console.malibu.tech"><strong>Console</strong></a> &middot;
+  <a href="https://malibu.tech/console"><strong>Console</strong></a> &middot;
   <a href="https://portal.malibu.tech"><strong>Provider Portal</strong></a> &middot;
   <a href="https://api.malibu.tech/docs#api-reference"><strong>API Docs</strong></a> &middot;
   <a href="https://github.com/augustas11/macprovider/releases"><strong>Releases</strong></a>
@@ -56,7 +56,7 @@ Gateway
   API keys, quotas, OpenAI-compatible /v1 surface
         |
         +--> https://api.malibu.tech/v1
-        +--> https://console.malibu.tech
+        +--> https://malibu.tech/console
         +--> https://portal.malibu.tech
 ```
 

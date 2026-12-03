@@ -202,7 +202,7 @@ client_pinned = OpenAI(
 )
 ```
 
-Provider IDs are visible on the pool dashboard at [console.malibu.tech](https://console.malibu.tech). If the pinned provider is offline the request returns `503 no_provider_available` rather than routing to a substitute — pinning is strict.
+If the pinned provider is offline the request returns `503 no_provider_available` rather than routing to a substitute — pinning is strict.
 
 `X-MacProvider-Pin-Provider` and `X-MacProvider-Conversation` compose: pinning trumps sticky. If you pin, sticky becomes redundant.
 
