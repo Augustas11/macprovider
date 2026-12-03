@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "67e7cd28655df09c3977baaedd5b3e8f15dcfb780eccbd9d21b4af6dc18aab82",
-  "generated_at": "2026-12-02T07:00:00Z",
+  "autotune_candidates_sha256": "8240ad8e845b27c31826175c55579af763f28f060f3e8fb67701edde590f3e37",
+  "generated_at": "2026-12-02T13:35:00Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -8,6 +8,13 @@
       "model_id": "aug11/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated",
       "model_revision": "93580c7832b77d6ed29dece0dfb026ea91ecd3a4",
       "sha256": "c4373972754de5f271744dfcb0a98cd156a4200802a87b8e23344f8be78a6478"
+    },
+    {
+      "catalog_key": "openuncensored/inkling-2-mini-uncensored",
+      "min_ram_gb": 28,
+      "model_id": "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored",
+      "model_revision": "28cd6433a062c435599af08d86fa163b5cc566df",
+      "sha256": "948b04b1796fa75f92bb17200c3d74f712bfd105735defdc346156540038d3a8"
     },
     {
       "catalog_key": "minimaxai/minimax-m3.1-flash-abliterated",
@@ -228,6 +235,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-02-inkling-cb-gptoss20b-v300",
+  "release_id": "published-2026-12-02-inkling-2-mini-uncensored-v301",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }

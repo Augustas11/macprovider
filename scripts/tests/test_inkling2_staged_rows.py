@@ -196,7 +196,7 @@ class StagedInkling2RowTests(unittest.TestCase):
         row = staged_row()
         source = json.loads((CATALOG / "rate-card-source.json").read_text())
         self.assertIn(KEY, source["rows"])
-        self.assertNotIn(UNC_KEY, source["rows"])
+        self.assertIn(UNC_KEY, source["rows"])
         source["rows"][KEY] = row["rate_card_row"]
         source["rows"][UNC_KEY] = staged_row(UNC_KEY)["rate_card_row"]
         catalog_release.validate_rate_card_source(json.dumps(source).encode("utf-8"))

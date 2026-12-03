@@ -151,6 +151,16 @@
       "model": "sage-s2.1-flash-oq4e-mtp",
       "from_row": "default",
       "to_row": "hygaard/sage-s2.1-flash-oq4e-mtp"
+    },
+    {
+      "model": "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored",
+      "from_row": "default",
+      "to_row": "openuncensored/inkling-2-mini-uncensored"
+    },
+    {
+      "model": "openuncensored/inkling-2-mini-uncensored",
+      "from_row": "default",
+      "to_row": "openuncensored/inkling-2-mini-uncensored"
     }
   ]
 }

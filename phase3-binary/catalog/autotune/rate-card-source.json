@@ -26,7 +26,7 @@
       "prompt_rate_per_mtok": 13500
     }
   },
-  "generated_at": "2026-12-02T07:00:00Z",
+  "generated_at": "2026-12-02T13:35:00Z",
   "global_multiplier_ppm": 1000000,
   "policy_version": "autotune-policy-v1",
   "provider_share_bps": 9000,
@@ -90,6 +90,11 @@
       "completion_rate_per_mtok": 112000,
       "prompt_cache_hit_rate_per_mtok": 6000,
       "prompt_rate_per_mtok": 24000
+    },
+    "openuncensored/inkling-2-mini-uncensored": {
+      "completion_rate_per_mtok": 240000,
+      "prompt_cache_hit_rate_per_mtok": 15000,
+      "prompt_rate_per_mtok": 60000
     },
     "qwen2-vl-2b-instruct": {
       "completion_rate_per_mtok": 27000,

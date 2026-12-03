@@ -425,6 +425,10 @@ rewards:
       prompt_credits_per_mtok: 60000         # $0.06/M
       prompt_cache_hit_credits_per_mtok: 15000 # $0.015/M prefix-cache hit
       completion_credits_per_mtok: 240000     # $0.24/M
+    openuncensored/inkling-2-mini-uncensored: # #2467 uncensored Inkling-2-Mini - own labelled row at the thinkingmachines/inkling-2-mini price, operator decision 2026-11-24
+      prompt_credits_per_mtok: 60000         # $0.06/M
+      prompt_cache_hit_credits_per_mtok: 15000 # $0.015/M prefix-cache hit
+      completion_credits_per_mtok: 240000     # $0.24/M
     meta-llama/llama-3.1-8b-instruct:        # operator-approved market reprice 2026-11-30 — 20% undercut vs $0.05/$0.08 per Mtok prompt/completion liquid median (snapshot 2b7ac883d7e4917b)
       prompt_credits_per_mtok: 40000         # $0.04/M
       prompt_cache_hit_credits_per_mtok: 10000 # $0.01/M prefix-cache hit

@@ -454,6 +454,8 @@ class EffectiveDiffTests(unittest.TestCase):
                 ("minimaxai/minimax-m3.1-flash-abliterated", "default", "minimaxai/minimax-m3.1-flash-abliterated"),
                 ("mlx-community/Inkling-2-Mini-oQ4e-mtp", "default", "thinkingmachines/inkling-2-mini"),
                 ("thinkingmachines/inkling-2-mini", "default", "thinkingmachines/inkling-2-mini"),
+                ("aug11/Inkling-2-Mini-oQ4e-mtp-uncensored", "default", "openuncensored/inkling-2-mini-uncensored"),
+                ("openuncensored/inkling-2-mini-uncensored", "default", "openuncensored/inkling-2-mini-uncensored"),
                 ("mlx-community/DaisyRose-27B-4bit", "default", "radixark/daisyrose-27b"),
                 ("radixark/daisyrose-27b", "default", "radixark/daisyrose-27b"),
                 ("Hygaard/Sage-S2.1-Flash-oQ4e-mtp", "default", "hygaard/sage-s2.1-flash-oq4e-mtp"),

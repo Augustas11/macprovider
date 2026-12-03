@@ -139,6 +139,16 @@
       "model_id": "mlx-community/gpt-oss-20b-MXFP4-Q8",
       "model_revision": "773a7da77e569019bb0fd17a554b263738d669a3"
     },
+    "openuncensored/inkling-2-mini-uncensored": {
+      "capabilities": [
+        "reasoning",
+        "tools"
+      ],
+      "context_length": 1048576,
+      "context_length_source": "text_config.model_max_length",
+      "model_id": "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored",
+      "model_revision": "28cd6433a062c435599af08d86fa163b5cc566df"
+    },
     "prism-ml/ternary-bonsai-2-2b-mlx-2bit": {
       "capabilities": [],
       "context_length": 262144,

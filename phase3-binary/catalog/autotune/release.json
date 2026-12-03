@@ -1,50 +1,50 @@
 {
   "feeds": {
     "autotune-artifacts.json": {
-      "bytes": 32953,
-      "sha256": "d0ad4f51e29e76ed7eaab23f64f4ddbfd37ad5e75a5135518a26b257abce23d6",
+      "bytes": 34127,
+      "sha256": "2b8e93b25d80c723d95b2c06a7a18cc47c613db06a0dbbfe3d5a01a423e6b82d",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-02-inkling-cb-gptoss20b-v300"
+      "version": "published-2026-12-02-inkling-2-mini-uncensored-v301"
     },
     "autotune-candidates.json": {
-      "bytes": 39347,
-      "sha256": "67e7cd28655df09c3977baaedd5b3e8f15dcfb780eccbd9d21b4af6dc18aab82",
+      "bytes": 41251,
+      "sha256": "8240ad8e845b27c31826175c55579af763f28f060f3e8fb67701edde590f3e37",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-02-inkling-cb-gptoss20b-v300"
+      "version": "published-2026-12-02-inkling-2-mini-uncensored-v301"
     },
     "continuous-batching-policy.json": {
-      "bytes": 9569,
-      "sha256": "deaf0f0f28b09264a5e41a506e7d54043fc668606cf4363a20392958357b03d4",
+      "bytes": 9574,
+      "sha256": "fa315a280276add9c028000da1bea94ea0da5f266c0256e670b19cb8db2010e2",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-02-inkling-cb-gptoss20b-v300"
+      "version": "published-2026-12-02-inkling-2-mini-uncensored-v301"
     },
     "demand-rank.json": {
-      "bytes": 4042,
-      "sha256": "a41aecfc4e44d08db88241c6429ad1190d7555799b362dd6c6d0699e28c31e70",
+      "bytes": 4171,
+      "sha256": "00afafb7c6fb7f2836a9e3de6d63b93594a5ad72445ccdad3ac23417ea7fdbbc",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-02-inkling-cb-gptoss20b-v300"
+      "version": "published-2026-12-02-inkling-2-mini-uncensored-v301"
     },
     "native-mtp-admission.json": {
-      "bytes": 94749,
-      "sha256": "5c61e198c0c8f135d7c4b77d628c6132fcedf2367cc11142380f5057dc1b4425",
+      "bytes": 94754,
+      "sha256": "83449901bbce12777fd64d396ef1c2b7d947d93187b317ee20161b819a4b147f",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-02-inkling-cb-gptoss20b-v300"
+      "version": "published-2026-12-02-inkling-2-mini-uncensored-v301"
     },
     "rate-card.json": {
-      "bytes": 6584,
-      "sha256": "e2fdfc9ef684e552f8baeb5acbec61c831daaee0a77796a61459173a3e68d7e4",
+      "bytes": 6789,
+      "sha256": "2b0611a663ad9e231d6dfe89828098ffb1e5004ea0fe7f6e54020012f4470462",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "382d3064340d2a032d6aece96267d95f41f891e72f46c8a9a79ce8fefa484d84"
+      "version": "3668c3118e43aac69612ba4d604a7b9a15ad12e917758bd0031cb48f86d11d9f"
     },
     "tier2-catalog.json": {
-      "bytes": 14029,
-      "sha256": "98b52a34eece18692035700fd888ff55a754c4a6c1766c61272bd165ba91491e",
+      "bytes": 14475,
+      "sha256": "d405bb2430edcc2a359c984a934bada892162c4a74c5e5a05ba6fd7c3ff01637",
       "signer_key_id": "tier2-coordinator-key:707a860299e6a37f",
-      "version": "macprovider-tier2-model-catalog-2026-11-26-sage-s21-flash-v1"
+      "version": "macprovider-tier2-model-catalog-2026-12-02-inkling-2-mini-uncensored-v1"
     }
   },
-  "generated_at": "2026-12-02T07:00:00Z",
+  "generated_at": "2026-12-02T13:35:00Z",
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-02-inkling-cb-gptoss20b-v300",
+  "release_id": "published-2026-12-02-inkling-2-mini-uncensored-v301",
   "schema_version": "macprovider.autotune-release.v1"
 }
