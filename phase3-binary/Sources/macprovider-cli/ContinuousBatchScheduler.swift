@@ -3175,6 +3175,7 @@ actor ContinuousBatchScheduler {
             return
         }
         cancelledIDs.insert(requestID)
+        RowLifecycleTrace.note(requestID, "cancel")
         decodeWindowControl?.markCancelled(requestID)
         ensurePump()
     }
@@ -3842,6 +3843,7 @@ actor ContinuousBatchScheduler {
 
     private func cancelWaiter(requestID: String, waiterID: UUID) async {
         CBTrace.log(requestID, "sch_cancel_waiter")
+        RowLifecycleTrace.note(requestID, "cancel_waiter")
         guard stoppingWaiterIDs.insert(waiterID).inserted else { return }
         if let delivered = deliveredRetainedOwners.removeValue(forKey: waiterID) {
             beginRequestRetirement(requestID)
@@ -4608,10 +4610,12 @@ actor ContinuousBatchScheduler {
             do {
                 _ = try await allocator.abortNativeMTPTransaction(item.transaction)
                 capacitySuspendedIDs.removeAll()
+                RowLifecycleTrace.note(item.row.request.id, "mtp_rewind")
             } catch {
                 cleanupFailedClosed = true
                 record(.cleanupFailed)
                 ContinuousBatchingPolicy.logForwardFailed(error)
+                RowLifecycleTrace.note(item.row.request.id, "mtp_rewind_failed")
             }
             await releaseNativeMTPScratch(item.scratchReservation)
             releaseNativeMTPRoundBytes(item.byteReservation)
@@ -4624,10 +4628,12 @@ actor ContinuousBatchScheduler {
             do {
                 _ = try await allocator.abortNativeMTPTransaction(item.transaction)
                 capacitySuspendedIDs.removeAll()
+                RowLifecycleTrace.note(item.row.request.id, "mtp_rewind")
             } catch {
                 cleanupFailedClosed = true
                 record(.cleanupFailed)
                 ContinuousBatchingPolicy.logForwardFailed(error)
+                RowLifecycleTrace.note(item.row.request.id, "mtp_rewind_failed")
             }
             await releaseNativeMTPScratch(item.scratchReservation)
             releaseNativeMTPRoundBytes(item.byteReservation)
@@ -4917,6 +4923,9 @@ actor ContinuousBatchScheduler {
         let backendProposals: [String: [Int]]?
         do {
             CBTrace.log(nil, "native_round phase=propose rows=\(proposalInputs.map(\.requestID).joined(separator: ","))")
+            for input in proposalInputs {
+                RowLifecycleTrace.note(input.requestID, "mtp_propose")
+            }
             backendProposals = try await backend.proposeNativeMTPPackedRound(rows: proposalInputs)
         } catch {
             await abortPreReservedNativeMTPRows(preReserved)
@@ -5136,6 +5145,9 @@ actor ContinuousBatchScheduler {
         let verifiedRows: [NativeMTPVerifiedRow]
         do {
             CBTrace.log(nil, "native_round phase=verify rows=\(prepared.count)")
+            for item in prepared {
+                RowLifecycleTrace.note(item.input.requestID, "mtp_verify")
+            }
             verifiedRows = try await backend.verifyNativeMTPPackedRound(rows: prepared.map(\.input))
         } catch {
             recordNativeMTPPostoutputFailureIfVisible(
@@ -5324,6 +5336,9 @@ actor ContinuousBatchScheduler {
 
         do {
             CBTrace.log(nil, "native_round phase=finalize rows=\(finalizeRows.map { "\($0.requestID):\($0.shouldCommit)" }.joined(separator: ","))")
+            for item in finalizeRows {
+                RowLifecycleTrace.note(item.requestID, item.shouldCommit ? "mtp_accept" : "mtp_rewind")
+            }
             try await backend.finalizeNativeMTPPackedRound(rows: finalizeRows)
             CBTrace.log(nil, "native_round phase=finalized")
         } catch {
@@ -8472,10 +8487,12 @@ actor ContinuousBatchScheduler {
         do {
             try await allocator.release(handle)
             capacitySuspendedIDs.removeAll()
+            RowLifecycleTrace.note(nil, "kv_release")
             return true
         } catch {
             cleanupFailedClosed = true
             record(.cleanupFailed)
+            RowLifecycleTrace.note(nil, "kv_release_failed")
             return false
         }
     }

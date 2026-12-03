@@ -1,5 +1,10 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
+## Streaming finish bytes after an error frame (Related: #2583) — pending next Pearl runtime cut
+
+- Gateway `streamOrdering` clears `split` when an error frame replaces a held finish, so the next finish whose `finish_reason` does not change is forwarded as the provider's raw bytes. `tools` stays set: a later `stop` is still rewritten to `tool_calls`, and a later `length` with a tool delta still fails as an incomplete tool call.
+- **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run`. Probe: an error frame, then a new finish with the same `finish_reason` and no tool delta, keeps that finish's raw bytes ahead of `data: [DONE]`. Provider trace notes ride the next CLI cut (`docs/releases/cli-release-train.md`); no catalog rebind.
+
 ## Pearl runtime `v1.8.309` — LIVE (2026-12-03)
 
 - **Deployed:** Pearl runtime `v1.8.309` (`43de55269`, release run `47046312088`, approved by `antfleet-ops`, applied and committed via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `ok` `v1.8.309`, `pool_ready: 2`, `gateway_buyer_hold: false`, no pending stats migrations).

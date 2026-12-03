@@ -121,6 +121,10 @@ enum HarmonyResponseParser {
         private var observedTerminal = false
         private var failure: Failure?
         private var suppressedStopMatcher: StopCandidateMatcher
+        /// Tests set this to record one transition per consumed token.
+        /// Production leaves it false, so the decode loop does not allocate a trace.
+        var recordTrace = false
+        private(set) var trace: [HarmonyParserTransition] = []
 
         init(
             decode: @escaping ([Int]) -> String,
@@ -167,8 +171,15 @@ enum HarmonyResponseParser {
             }
             do {
                 for tokenID in newTokenIDs {
+                    let before = fsmState
                     seenTokenIDs.append(tokenID)
-                    try consume(tokenID)
+                    do {
+                        try consume(tokenID)
+                        recordHarmony(before, tokenID, fsmState)
+                    } catch {
+                        recordHarmony(before, tokenID, .failed)
+                        throw error
+                    }
                 }
                 return snapshot()
             } catch ParseError.perCallByteCapExceeded {
@@ -181,6 +192,27 @@ enum HarmonyResponseParser {
                 failure = .malformed
                 return HarmonyResponseParser.malformedResult(.malformed)
             }
+        }
+
+        private var fsmState: HarmonyParserFSM.State {
+            if failure != nil { return .failed }
+            if observedTerminal { return .terminal }
+            switch phase {
+            case .preamble: return .preamble
+            case .roleHeader: return .roleHeader
+            case .header: return .header
+            case .constrain: return .constrain
+            case .body: return .body
+            }
+        }
+
+        private mutating func recordHarmony(_ before: HarmonyParserFSM.State, _ tokenID: Int, _ to: HarmonyParserFSM.State) {
+            guard recordTrace else { return }
+            trace.append(HarmonyParserTransition(
+                from: before,
+                token: HarmonyParserFSM.classify(tokenID),
+                to: to
+            ))
         }
 
         private mutating func consume(_ tokenID: Int) throws {
