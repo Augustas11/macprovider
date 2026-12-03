@@ -1,29 +1,13 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
-## OpenRouter model list follows the live network — pending next Pearl runtime cut
+## Pearl runtime `v1.8.311` — LIVE (2026-12-03)
 
-- [PR 2624](https://github.com/Augustas11/macprovider/pull/2624), merged 2026-12-03 as `e54d5137d`: `GET /v1/openrouter/models` always lists GLM-5.3-Flash Uncensored and Inkling 2 Mini Uncensored, plus every other priced model while a provider serves it.
-- **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run`. Then check that GLM shows `is_ready: true` on the live list.
-
-## Code-bound label needs its stored attestation (Related: #2552) — pending next Pearl runtime cut
-
-- [PR 2615](https://github.com/Augustas11/macprovider/pull/2615), merged 2026-12-03 as `23388f068`: a posture earns `code_bound_attested` only when the coordinator holds the attestation of the asserting key, and the directory log reads a bounded number of rows.
-- **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run`. Then watch `privacy_code_bound_rejected` for reason `attestation_missing`.
-
-## `privacy-code-bound-v2` statement (SPEC-049 0.10.0, Related: #2552) — pending next Pearl runtime cut
-
-- [PR 2623](https://github.com/Augustas11/macprovider/pull/2623), merged 2026-12-03 as `8a38cbe8c`: the coordinator accepts, verifies and reports the v2 statement. v1 still decides the label.
-- **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run`. It goes live before the CLI and Malibu.app release that sends v2.
-
-## Conversation-cache disclosure: 12 hours (SPEC-006 v0.9.87, Related: #2552) — pending next Pearl runtime cut
-
-- The gateway's public privacy and docs pages state the real cache times. Live step: the next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `next --run`; also publish the refreshed console page. Probe: `https://api.malibu.tech/privacy` says 12 hours.
-- The privacy page dates its content-hash statement (December 2, 2026). Follow-up with the same release: use the same wording on partner pages that repeat the statement.
-
-## Payout runner database connection — pending next Pearl runtime cut
-
-- The payout runner, the abandon endpoint and the reorg check no longer ask the database pool for a second connection while they hold one. With the production one-connection pool, the old code blocked itself. Inactive today because `payout.enabled` is false; it must be live before payouts are turned on.
-- **Live step:** next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `scripts/ops/pearl-runtime.sh next --run`. No config change.
+- **Deployed:** `0d04a0b59`, release run `47096785966`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.311`, no buyer hold.
+- [PR 2624](https://github.com/Augustas11/macprovider/pull/2624): `GET /v1/openrouter/models` lists GLM-5.3-Flash Uncensored and Inkling 2 Mini Uncensored, plus every other priced model while a provider serves it. Live check: both show `is_ready: true`.
+- [PR 2615](https://github.com/Augustas11/macprovider/pull/2615) (Related: #2552): a posture earns `code_bound_attested` only when the coordinator holds the attestation of the asserting key, and the directory log reads a bounded number of rows. Live check: all four connected providers match their stored attestation, and the log shows no `attestation_missing` rejection.
+- [PR 2623](https://github.com/Augustas11/macprovider/pull/2623) (SPEC-049 0.10.0, Related: #2552): the coordinator accepts, verifies and reports the `privacy-code-bound-v2` statement. v1 still decides the label. Providers send v2 from the next CLI and Malibu.app release.
+- [PR 2621](https://github.com/Augustas11/macprovider/pull/2621) (SPEC-006 v0.9.87, Related: #2552): the public privacy and docs pages state the 12-hour conversation cache. Live check: `https://api.malibu.tech/privacy` says 12 hours. Open: use the same wording on partner pages that repeat the statement.
+- [PR 2619](https://github.com/Augustas11/macprovider/pull/2619): the payout runner, the abandon endpoint and the reorg check no longer ask the database pool for a second connection while they hold one. Inactive today because `payout.enabled` is false.
 
 ## Pearl runtime `v1.8.310` — LIVE (2026-12-03)
 
