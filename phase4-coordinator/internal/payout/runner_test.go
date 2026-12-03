@@ -18,6 +18,7 @@ import (
 type mockClaimer struct {
 	calls   []claimCall
 	claimed bool
+	onCall  func()
 }
 
 type claimCall struct {
@@ -28,6 +29,9 @@ type claimCall struct {
 }
 
 func (m *mockClaimer) ClaimPayoutReady(_ context.Context, id int64, gross int64, txHash, currency string) (bool, error) {
+	if m.onCall != nil {
+		m.onCall()
+	}
 	m.calls = append(m.calls, claimCall{
 		PayoutID:             id,
 		ExpectedGrossCredits: gross,
@@ -72,9 +76,10 @@ func setupRunnerForTest(t *testing.T) *runnerTestSetup {
 		t.Fatalf("Upsert: %v", err)
 	}
 	// Mock RPCs.
-	primary := &mockRPCClient{label: "primary"}
-	secondary := &mockRPCClient{label: "secondary"}
-	claimer := &mockClaimer{claimed: true}
+	freePool := requireFreePool(t, db)
+	primary := &mockRPCClient{label: "primary", onCall: freePool}
+	secondary := &mockRPCClient{label: "secondary", onCall: freePool}
+	claimer := &mockClaimer{claimed: true, onCall: freePool}
 	opts := RunnerOptions{
 		DB:                    db,
 		Security:              SecurityConfig{HotWalletAddress: hotAddr},
@@ -195,7 +200,7 @@ VALUES (?, 1, 'base-mainnet', '0x', '0x', 1, 5, X'02', '0xstaletest',
 		t.Fatalf("insert stale cancel row: %v", err)
 	}
 
-	_, runErr := runner.RunOnce(context.Background())
+	_, runErr := runner.RunOnce(boundedContext(t))
 	if runErr != nil && !errors.Is(runErr, ErrLeaseLost) {
 		t.Fatalf("RunOnce: %v", runErr)
 	}
@@ -291,7 +296,7 @@ VALUES ('p1', 'base-mainnet', ?, 1, ?, NULL, ?, ?)`,
 	}
 	s.secondary.txByHashFn = s.primary.txByHashFn
 
-	if _, err := s.runner.RunOnce(context.Background()); err != nil {
+	if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 	if len(s.claimer.calls) != 1 {
@@ -361,7 +366,7 @@ VALUES ('p1', 'base-mainnet', ?, 1, ?, NULL, ?, ?)`,
 	}()
 	// The runner's first SELECT will return the original 900_000,
 	// but the in-txn re-read will see the mutated value.
-	_, _ = s.runner.RunOnce(context.Background())
+	_, _ = s.runner.RunOnce(boundedContext(t))
 	// Verify the runner did NOT call ClaimPayoutReady (the amount
 	// mismatch halts the row).
 	if len(s.claimer.calls) != 0 {
@@ -423,7 +428,7 @@ VALUES ('p1', 'base-mainnet', '0x000000000000000000000000000000000000dEaD', 1, ?
 	// Clobber the lease token.
 	_, _ = db.ExecContext(context.Background(),
 		`UPDATE payout_runner_lease SET holder_token = 'someone-else' WHERE id = 1`)
-	_, err := s.runner.RunOnce(context.Background())
+	_, err := s.runner.RunOnce(boundedContext(t))
 	if !errors.Is(err, ErrLeaseLost) {
 		t.Errorf("RunOnce err = %v, want ErrLeaseLost", err)
 	}
@@ -557,7 +562,7 @@ VALUES (?, 'base-mainnet', ?, 1, ?, NULL, ?, ?)`,
 		t.Fatalf("NewRunner: %v", err)
 	}
 
-	if _, err := runner.RunOnce(context.Background()); err != nil {
+	if _, err := runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 
@@ -721,7 +726,7 @@ VALUES (?, 'base-mainnet', ?, 1, ?, NULL, ?, ?)`,
 		t.Fatalf("NewRunner: %v", err)
 	}
 
-	if _, err := runner.RunOnce(context.Background()); err != nil {
+	if _, err := runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 
@@ -900,7 +905,7 @@ func TestRunner_RunOnce_OverPerPayoutCapWithLowBalance_StillEmitsCappedAndContin
 		t.Fatalf("NewRunner: %v", err)
 	}
 
-	if _, err := runner.RunOnce(context.Background()); err != nil {
+	if _, err := runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 
@@ -1051,7 +1056,7 @@ func TestRunner_RunOnce_DailyCapTrippedWithLowBalance_EmitsDailyCapEvent(t *test
 		t.Fatalf("NewRunner: %v", err)
 	}
 
-	if _, err := runner.RunOnce(context.Background()); err != nil {
+	if _, err := runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 
@@ -1159,7 +1164,7 @@ VALUES (?, 1, 'base-mainnet', ?, ?, 80, 1, X'02', ?, ?, ?, 100, 0, ?)`,
 		t.Fatalf("NewRunner: %v", err)
 	}
 
-	if _, err := runner.RunOnce(context.Background()); err != nil {
+	if _, err := runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 
@@ -1326,7 +1331,7 @@ VALUES (?, 1, 'base-mainnet', ?, ?, 80, 1, X'02', ?, ?, ?, 100, 0, ?)`,
 		t.Fatalf("NewRunner: %v", err)
 	}
 
-	if _, err := runner.RunOnce(context.Background()); err != nil {
+	if _, err := runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 

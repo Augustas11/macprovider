@@ -19,6 +19,9 @@ import (
 // minimum schema here so unit tests don't drag the full
 // billing.Store dependency.
 //
+// The pool has one connection, like production (requestlog.OpenStore):
+// code that asks for a second one while it holds the first blocks here too.
+//
 // The returned *sql.DB is registered with t.Cleanup.
 func openTestDB(t *testing.T) *sql.DB {
 	t.Helper()
@@ -27,6 +30,7 @@ func openTestDB(t *testing.T) *sql.DB {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
+	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
 	// Minimum SPEC-005 schema slice — only what SPEC-016
 	// AssertSameDB and §4.5 / §4.7 FK references touch.
@@ -63,6 +67,30 @@ END;
 		t.Fatalf("migrate: %v", err)
 	}
 	return db
+}
+
+// boundedContext makes a test that waits for a second connection fail
+// instead of hanging until the package times out.
+func boundedContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// requireFreePool returns a hook for the RPC and claimer mocks. It fails the
+// test if the caller holds the pool's connection across the call.
+func requireFreePool(t *testing.T, db *sql.DB) func() {
+	return func() {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("the database connection is held during an RPC or claim call: %v", err)
+		}
+		_ = conn.Close()
+	}
 }
 
 func insertReadyRow(t *testing.T, db *sql.DB, providerID, idempotency string) int64 {

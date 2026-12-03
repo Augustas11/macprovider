@@ -17,8 +17,8 @@ func setupAbandonService(t *testing.T) (*AbandonService, *mockRPCClient, *mockRP
 	raw, _ := hex.DecodeString(rawHex)
 	signer, _ := NewLocalFileSignerFromKey(raw)
 	logger, _ := quietLogger()
-	primary := &mockRPCClient{label: "primary"}
-	secondary := &mockRPCClient{label: "secondary"}
+	primary := &mockRPCClient{label: "primary", onCall: requireFreePool(t, db)}
+	secondary := &mockRPCClient{label: "secondary", onCall: requireFreePool(t, db)}
 	svc, err := NewAbandonService(db, SecurityConfig{HotWalletAddress: signer.FromAddress()},
 		TwoRPCs{Primary: primary, Secondary: secondary}, signer, 5*time.Minute, logger,
 	)

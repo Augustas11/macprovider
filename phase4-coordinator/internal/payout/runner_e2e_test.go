@@ -160,7 +160,7 @@ SELECT provider_id, registered_against_hot_wallet
 	}
 	s.secondary.txByHashFn = s.primary.txByHashFn
 
-	if _, err := s.runner.RunOnce(context.Background()); err != nil {
+	if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 
@@ -279,7 +279,7 @@ VALUES ('p-shallow', 'base-mainnet', ?, 1, ?, NULL, ?, ?)`,
 	}
 	s.secondary.txByHashFn = s.primary.txByHashFn
 
-	if _, err := s.runner.RunOnce(context.Background()); err != nil {
+	if _, err := s.runner.RunOnce(boundedContext(t)); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 

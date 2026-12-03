@@ -212,10 +212,8 @@ func TestFundingService_ManualGatedByBootstrap(t *testing.T) {
 	_ = svc
 	// Initial state: payout_bootstrap_complete = 0 — manual
 	// should be accepted via the internal manual path.
-	conn, _ := db.Conn(context.Background())
-	defer conn.Close()
 	var got int
-	_ = conn.QueryRowContext(context.Background(),
+	_ = db.QueryRowContext(context.Background(),
 		`SELECT payout_bootstrap_complete FROM payout_runner_state WHERE id=1`).Scan(&got)
 	if got != 0 {
 		t.Fatalf("bootstrap not at 0 after seed; got %d", got)
