@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -42,6 +44,16 @@ const (
 	// streamEndTimeout bounds the wait for the relay to end a finished stream.
 	// It must exceed the gateway's own 5 s wait for the coordinator.
 	streamEndTimeout = 10 * time.Second
+
+	releaseBaseURL     = "https://github.com/Augustas11/macprovider/releases/download"
+	trustFetchTimeout  = 10 * time.Second
+	maxReleaseFileSize = 1 << 20
+	// releaseSigningKeyPEM is ops/pearl-updater/release-signing-public.pem.
+	releaseSigningKeyPEM = `-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwwd0Vzj35OP8DlZU+0lUa8vI9gHK
+09J48LDizWScsH6rutnZLkKnGQ4X5Q8lT9L5mglF8Ba0DDoUXKrFfSAX4Q==
+-----END PUBLIC KEY-----
+`
 )
 
 // terminalEvents end a successful reply. Callers hang up on them.
@@ -61,6 +73,12 @@ type proxyConfig struct {
 	DefaultOutputCap   int64
 	HTTPClient         *http.Client
 	Now                func() time.Time
+
+	// Set only by tests. Defaults: GitHub releases, the Malibu release key
+	// and Apple's App Attest root.
+	ReleaseBaseURL    string
+	ReleaseSigningKey *ecdsa.PublicKey
+	AppAttestRoot     *x509.Certificate
 }
 
 type privacyProxy struct {
@@ -69,6 +87,10 @@ type privacyProxy struct {
 	dirMu       sync.Mutex
 	cachedDir   relayblind.IdentityDirectory
 	cachedUntil time.Time
+	logHead     *relayblind.DirectoryLogHead
+
+	buildMu sync.Mutex
+	builds  map[string]relayblind.ApprovedCDHashEntry // by binary version
 }
 
 func newPrivacyProxy(cfg proxyConfig) (*privacyProxy, error) {
@@ -91,7 +113,15 @@ func newPrivacyProxy(cfg proxyConfig) (*privacyProxy, error) {
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
-	return &privacyProxy{cfg: cfg}, nil
+	if cfg.ReleaseBaseURL == "" {
+		cfg.ReleaseBaseURL = releaseBaseURL
+	}
+	if cfg.ReleaseSigningKey == nil {
+		if cfg.ReleaseSigningKey, err = relayblind.ParseReleaseSigningPublicKey([]byte(releaseSigningKeyPEM)); err != nil {
+			return nil, err
+		}
+	}
+	return &privacyProxy{cfg: cfg, builds: map[string]relayblind.ApprovedCDHashEntry{}}, nil
 }
 
 func isLoopbackHost(host string) bool {
@@ -164,31 +194,36 @@ func (p *privacyProxy) fetchDirectory(ctx context.Context, bearer string) (relay
 		p.dirMu.Unlock()
 		return dir, nil
 	}
+	prevHead := p.logHead
 	p.dirMu.Unlock()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(p.cfg.UpstreamBaseURL, "/")+"/v1/privacy-class/directory", nil)
+	upstream := strings.TrimRight(p.cfg.UpstreamBaseURL, "/") + "/v1/privacy-class/directory"
+	raw, err := p.get(ctx, upstream, bearer, relayblind.MaxIdentityDirectoryBytes)
 	if err != nil {
-		return relayblind.IdentityDirectory{}, err
-	}
-	req.Header.Set("Authorization", "Bearer "+bearer)
-	req.Header.Set("Cache-Control", "no-store")
-	resp, err := p.cfg.HTTPClient.Do(req)
-	if err != nil {
-		return relayblind.IdentityDirectory{}, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return relayblind.IdentityDirectory{}, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return relayblind.IdentityDirectory{}, fmt.Errorf("directory status %d", resp.StatusCode)
+		return relayblind.IdentityDirectory{}, fmt.Errorf("directory: %w", err)
 	}
 	dir, err := relayblind.VerifyIdentityDirectory(raw, p.cfg.DirectoryPublicKey, now)
 	if err != nil {
 		return relayblind.IdentityDirectory{}, err
 	}
+	// The directory must be in the append-only log, and the log must extend
+	// the one this process saw before (SPEC-049-R028).
+	logURL := upstream + "/log?limit=16"
+	if prevHead != nil {
+		logURL += fmt.Sprintf("&from_size=%d", prevHead.TreeSize)
+	}
+	logRaw, err := p.get(ctx, logURL, bearer, relayblind.MaxDirectoryLogResponseBytes)
+	if err != nil {
+		return relayblind.IdentityDirectory{}, fmt.Errorf("directory log: %w", err)
+	}
+	head, err := relayblind.VerifyDirectoryLogResponse(logRaw, raw, p.cfg.DirectoryPublicKey, prevHead)
+	if err != nil {
+		return relayblind.IdentityDirectory{}, err
+	}
 	p.dirMu.Lock()
+	if p.logHead == nil || head.TreeSize >= p.logHead.TreeSize {
+		p.logHead = &head
+	}
 	p.cachedDir = dir
 	exp := time.Unix(dir.ExpiresAtUnix, 0).UTC()
 	if capTime := now.Add(30 * time.Second); capTime.Before(exp) {
@@ -199,11 +234,69 @@ func (p *privacyProxy) fetchDirectory(ctx context.Context, bearer string) (relay
 	return dir, nil
 }
 
+// get fetches url within trustFetchTimeout. An empty bearer sends none.
+func (p *privacyProxy) get(ctx context.Context, url, bearer string, maxBytes int64) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, trustFetchTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("Cache-Control", "no-store")
+	}
+	resp, err := p.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err == nil && int64(len(raw)) > maxBytes {
+		err = errors.New("response too large")
+	}
+	return raw, err
+}
+
+// approvedBuild returns the provider build that the signed release metadata of
+// version approves. The release key is not on the coordinator host, so the
+// coordinator cannot approve a build of its own.
+func (p *privacyProxy) approvedBuild(ctx context.Context, version string) (relayblind.ApprovedCDHashEntry, error) {
+	if !relayblind.ValidReleaseVersion(version) {
+		return relayblind.ApprovedCDHashEntry{}, errors.New("provider build is not a release")
+	}
+	p.buildMu.Lock()
+	build, ok := p.builds[version]
+	p.buildMu.Unlock()
+	if ok {
+		return build, nil
+	}
+	metadataURL := p.cfg.ReleaseBaseURL + "/v" + version + "/pearl-release.json"
+	payload, err := p.get(ctx, metadataURL, "", maxReleaseFileSize)
+	if err != nil {
+		return relayblind.ApprovedCDHashEntry{}, fmt.Errorf("release metadata: %w", err)
+	}
+	signature, err := p.get(ctx, metadataURL+".sig", "", maxReleaseFileSize)
+	if err != nil {
+		return relayblind.ApprovedCDHashEntry{}, fmt.Errorf("release signature: %w", err)
+	}
+	build, err = relayblind.VerifyReleaseCodeIdentity(payload, signature, p.cfg.ReleaseSigningKey)
+	if err != nil {
+		return relayblind.ApprovedCDHashEntry{}, err
+	}
+	p.buildMu.Lock()
+	p.builds[version] = build
+	p.buildMu.Unlock()
+	return build, nil
+}
+
 type parsedBuyerInput struct {
-	Model                string
-	Stream               bool
-	MaxOutputTokens      int64
-	InputTokenUpperBound int64
+	Model           string
+	Stream          bool
+	MaxOutputTokens int64
 }
 
 func parseBuyerInput(body []byte, family string, defaultOutputCap int64) (parsedBuyerInput, error) {
@@ -232,16 +325,10 @@ func parseBuyerInput(body []byte, family string, defaultOutputCap int64) (parsed
 		}
 		outCap = defaultOutputCap
 	}
-	// Conservative upper bound on input tokens: 1 token per 2 UTF-8 bytes + 256 overhead.
-	inputCap := int64(len(body)/2) + 256
-	if inputCap < 64 {
-		inputCap = 64
-	}
 	return parsedBuyerInput{
-		Model:                model,
-		Stream:               stream,
-		MaxOutputTokens:      outCap,
-		InputTokenUpperBound: inputCap,
+		Model:           model,
+		Stream:          stream,
+		MaxOutputTokens: outCap,
 	}, nil
 }
 
@@ -282,11 +369,13 @@ func (p *privacyProxy) handleInference(w http.ResponseWriter, r *http.Request, f
 	}
 	requires := relayblind.RequiredCapabilitiesForFamily(body, family)
 	resReq := relayblind.ReservationRequest{
-		EndpointFamily:        family,
-		Model:                 input.Model,
-		Stream:                input.Stream,
-		MaxOutputTokens:       input.MaxOutputTokens,
-		InputTokenUpperBound:  input.InputTokenUpperBound,
+		EndpointFamily:  family,
+		Model:           input.Model,
+		Stream:          input.Stream,
+		MaxOutputTokens: input.MaxOutputTokens,
+		// 1 token per 2 bytes plus overhead. The relays read this bound, so it
+		// comes from the padded size, never from the prompt's own length.
+		InputTokenUpperBound:  int64(len(padded)/2) + 256,
 		EncryptedRequestBytes: int64(len(padded)),
 		Requires:              requires,
 	}
@@ -300,10 +389,9 @@ func (p *privacyProxy) handleInference(w http.ResponseWriter, r *http.Request, f
 		writeProxyError(w, http.StatusBadGateway, "privacy_reservation_mismatch", err.Error())
 		return
 	}
-	if reservation.Version != relayblind.PrivacyReservationVersion ||
-		reservation.PrivacyClass != relayblind.PrivacyClassV1 ||
-		reservation.PrivacyAssurance != relayblind.PrivacyAssuranceCodeBound {
-		writeProxyError(w, http.StatusBadGateway, "privacy_assurance_rejected", "reservation did not confirm code_bound_attested")
+	// SPEC-049-R032 item 4.
+	if reservation.PoolID != p.cfg.PoolID {
+		writeProxyError(w, http.StatusBadGateway, "privacy_reservation_mismatch", "reservation names another pool")
 		return
 	}
 	now := p.cfg.Now()
@@ -320,11 +408,20 @@ func (p *privacyProxy) handleInference(w http.ResponseWriter, r *http.Request, f
 		writeProxyError(w, http.StatusBadGateway, "privacy_key_record_rejected", err.Error())
 		return
 	}
-	if reservation.PrivacyKeyAttestation == nil || reservation.PrivacyKeyAttestationSignature == "" {
+	// Nothing is encrypted to this key until Apple's attestation and the signed
+	// release metadata show that an approved provider build holds it.
+	if reservation.PrivacyKeyAttestation == nil {
 		writeProxyError(w, http.StatusBadGateway, "privacy_key_attestation_rejected", "missing key attestation")
 		return
 	}
-	if err := reservation.PrivacyKeyAttestation.Verify(pin, reservation.PrivacyKeyAttestationSignature, reservation.KeyRecord); err != nil {
+	build, err := p.approvedBuild(r.Context(), reservation.PrivacyKeyAttestation.BinaryVersion)
+	if err != nil {
+		writeProxyError(w, http.StatusBadGateway, "privacy_build_rejected", err.Error())
+		return
+	}
+	approved := &relayblind.ApprovedCDHashList{Entries: []relayblind.ApprovedCDHashEntry{build}}
+	if err := relayblind.VerifyPrivacyReservation(reservation, pin, dir.SEFingerprintForRecord(reservation.KeyRecord),
+		relayblind.PrivacyAssuranceCodeBound, approved, build.TeamID, p.cfg.AppAttestRoot, now); err != nil {
 		writeProxyError(w, http.StatusBadGateway, "privacy_key_attestation_rejected", err.Error())
 		return
 	}

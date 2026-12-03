@@ -336,12 +336,7 @@ func run(ctx context.Context, opts options, stdin io.Reader, stdout, stderr io.W
 		if err != nil {
 			return fmt.Errorf("provider identity rejected: %w", err)
 		}
-		for _, entry := range directory.Entries {
-			if entry.Fingerprint == reservation.KeyRecord.IdentityFingerprint && !entry.Revoked {
-				expectedSEFingerprint = entry.SEPublicKeyFingerprint
-				break
-			}
-		}
+		expectedSEFingerprint = directory.SEFingerprintForRecord(reservation.KeyRecord)
 	}
 	if err := pin.VerifyRecord(reservation.KeyRecord, verificationTime); err != nil {
 		return fmt.Errorf("provider key record rejected: %w", err)
@@ -351,7 +346,7 @@ func run(ctx context.Context, opts options, stdin io.Reader, stdout, stderr io.W
 		if teamID == "" {
 			teamID = strings.TrimSpace(getenv(privacyAppAttestTeamIDEnv))
 		}
-		if err := requirePrivacyReservation(reservation, pin, expectedSEFingerprint, assurance, approvedCDHashes, teamID, opts.appAttestRoot, verificationTime); err != nil {
+		if err := relayblind.VerifyPrivacyReservation(reservation, pin, expectedSEFingerprint, assurance, approvedCDHashes, teamID, opts.appAttestRoot, verificationTime); err != nil {
 			return err
 		}
 		// SPEC-049-R032 item 4: the reservation is bound to the selected
@@ -522,43 +517,6 @@ func copyVerifiedResponse(response *http.Response, stream bool, stdout io.Writer
 	}
 	if scanner.Err() != nil || !done {
 		return errors.New("incomplete stream; do not resubmit")
-	}
-	return nil
-}
-
-// requirePrivacyReservation checks the reservation before encryption:
-// label, key attestation, optional offline-signed approved cdhash list, and
-// Apple App Attest trust bundle (SPEC-049-R016, SPEC-049-R034).
-func requirePrivacyReservation(reservation relayblind.ReservationResponse, pin relayblind.IdentityPin, expectedSEFingerprint, assurance string, approvedCDHashes *relayblind.ApprovedCDHashList, expectedTeamID string, appAttestRoot *x509.Certificate, now time.Time) error {
-	if reservation.Version != relayblind.PrivacyReservationVersion {
-		return errors.New("privacy class reservation rejected")
-	}
-	attestation := reservation.PrivacyKeyAttestation
-	if reservation.PrivacyClass != relayblind.PrivacyClassV1 || reservation.PrivacyAssurance != assurance || attestation == nil || attestation.Assurance != relayblind.PrivacyAssurance {
-		return errors.New("privacy assurance rejected")
-	}
-	if err := attestation.Verify(pin, reservation.PrivacyKeyAttestationSignature, reservation.KeyRecord); err != nil {
-		return fmt.Errorf("privacy key attestation rejected: %w", err)
-	}
-	if approvedCDHashes != nil && !approvedCDHashes.ContainsCDHash(attestation.CodeCDHash, attestation.BinaryVersion) {
-		return errors.New("privacy code_cdhash rejected: not in offline-signed approved cdhash list")
-	}
-	if reservation.PrivacyAppAttestBundle != nil {
-		if err := relayblind.VerifyPrivacyAppAttestBundle(*reservation.PrivacyAppAttestBundle, relayblind.BuyerAppAttestVerifyInput{
-			ExpectedIdentityPublicKey:      pin.IdentityPublicKey,
-			ExpectedSEPublicKeyFingerprint: expectedSEFingerprint,
-			ExpectedKeyRecordDigest:        reservation.KeyRecordDigest,
-			ExpectedCodeCDHash:             attestation.CodeCDHash,
-			ExpectedBinaryVersion:          attestation.BinaryVersion,
-			ExpectedTeamID:                 expectedTeamID,
-			ApprovedCDHashes:               approvedCDHashes,
-			Root:                           appAttestRoot,
-			Now:                            now,
-		}); err != nil {
-			return fmt.Errorf("privacy app attest bundle rejected: %w", err)
-		}
-	} else if assurance == relayblind.PrivacyAssuranceCodeBound || expectedTeamID != "" || appAttestRoot != nil {
-		return errors.New("privacy app attest bundle missing from reservation")
 	}
 	return nil
 }
