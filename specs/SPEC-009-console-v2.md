@@ -2,7 +2,7 @@
 
 **Version:** 0.1
 **Status:** Implemented & shipped — live at console.malibu.tech for weeks. Later iterations added a real gateway GitHub OAuth sign-in and "Get API key" flow that exceed this spec's localStorage-only placeholder scope (buyer-auth surface not yet specced here).
-**Replaces:** `frontdoor/console/index.html` (the current v1 single-panel demo page)
+**Source:** removed from this repository. The buyer console at `malibu.tech/console` is maintained separately.
 
 ---
 

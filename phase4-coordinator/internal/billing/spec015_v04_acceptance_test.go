@@ -546,7 +546,6 @@ func assertBuyerDisclosureSurfaces(t *testing.T) {
 		"specs/SPEC-006-buyer-api.md",
 		"phase5-gateway/internal/router/disclosure.go",
 		"phase5-gateway/internal/router/templates/docs.md",
-		"frontdoor/console/index.html",
 	} {
 		raw, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {

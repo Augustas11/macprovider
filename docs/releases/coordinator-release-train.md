@@ -536,9 +536,7 @@ privacy using the encrypting `relay-blind-client`; the gateway and coordinator
 cannot read privacy-class request or response content, while the provider runtime
 still reads plaintext to infer. Check that the copy does not promise provider-blind inference or encryption
 that excludes the provider, and that ZDR, retention, and training limits remain
-explicit. Verify the matching `frontdoor/console/index.html` signup copy is
-published too; the embedded gateway-page check does not establish front-door
-deployment. Record
+explicit. Record
 the runtime identity and public-page result here before marking this row shipped.
 
 ## Qwen2-VL-2B promotion (#2016)
