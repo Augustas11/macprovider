@@ -44,14 +44,17 @@ CREATE TABLE IF NOT EXISTS privacy_app_attest_attestations (
 	}
 	// Backfill column on existing DBs created before enrolled_at_unix was added.
 	_, _ = s.db.ExecContext(ctx, `ALTER TABLE privacy_app_attest_attestations ADD COLUMN enrolled_at_unix INTEGER NOT NULL DEFAULT 0`)
-	// Entries written before privacy_directory_log_nodes existed.
-	return sqliteutil.Transact(ctx, s.db, func(ctx context.Context, conn *sql.Conn) error {
+	// Entries written before privacy_directory_log_nodes existed. Best effort: a
+	// damaged log must not stop the coordinator. Appends retry the catch-up, and
+	// log reads that need a missing node fail closed.
+	_ = sqliteutil.Transact(ctx, s.db, func(ctx context.Context, conn *sql.Conn) error {
 		head, ok, err := directoryLogHead(ctx, conn)
 		if err != nil || !ok {
 			return err
 		}
 		return extendDirectoryLogNodes(ctx, conn, directoryLogNodes(ctx, conn, nil), head.LogIndex+1)
 	})
+	return nil
 }
 
 const directoryLogColumns = `log_index, prev_entry_hash, directory_sha256, issued_at_unix, entry_hash, root_hash`

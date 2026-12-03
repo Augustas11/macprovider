@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -269,6 +270,18 @@ func TestStoreDirectoryLogStoredNodesMatchReference(t *testing.T) {
 	appendEntries(3)
 	if _, err := store.DirectoryLog(ctx, 0, 4, 64); err != nil {
 		t.Fatalf("DirectoryLog read old entries: %v", err)
+	}
+
+	// A damaged log that cannot be caught up still opens, and reads fail closed.
+	truncateNodes(0)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if store, err = OpenStore(path); err != nil {
+		t.Fatalf("OpenStore with a damaged log: %v", err)
+	}
+	if _, err := store.DirectoryLog(ctx, 0, 4, 64); !errors.Is(err, ErrStoreUnavailable) {
+		t.Fatalf("DirectoryLog with a damaged log err = %v", err)
 	}
 }
 
