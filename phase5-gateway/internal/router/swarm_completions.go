@@ -511,13 +511,16 @@ func (s *Server) executeSwarmSeat(
 		obsData = obs
 		obsMu.Unlock()
 	})
-	subReq, err := http.NewRequestWithContext(subCtx, http.MethodPost, "/v1/chat/completions", bytes.NewReader(rawBody))
-	if err != nil {
-		res.Error = "failed to build seat request"
-		res.LatencyMS = s.now().Sub(start).Milliseconds()
-		return res
-	}
-	subReq.RemoteAddr = parentReq.RemoteAddr
+	subReq := parentReq.Clone(subCtx)
+	subReq.Method = http.MethodPost
+	subReq.URL.Path = "/v1/chat/completions"
+	subReq.URL.RawPath = ""
+	subReq.URL.RawQuery = ""
+	subReq.RequestURI = "/v1/chat/completions"
+	subReq.Body = io.NopCloser(bytes.NewReader(rawBody))
+	subReq.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(rawBody)), nil }
+	subReq.ContentLength = int64(len(rawBody))
+	subReq.Header = make(http.Header, 8)
 	subReq.Header.Set("Content-Type", "application/json")
 	if auth := parentReq.Header.Get("Authorization"); auth != "" {
 		subReq.Header.Set("Authorization", auth)
