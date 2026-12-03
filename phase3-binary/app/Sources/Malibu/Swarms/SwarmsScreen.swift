@@ -246,7 +246,7 @@ struct SwarmsScreen: View {
                 MalibuSegmentedPicker("Inspector", selection: $inspectorTab) {
                     ForEach(SwarmInspectorTab.available(
                         for: runner.activeTopology ?? swarm.topology,
-                        council: swarm.councilEnabled || runner.councilSummary != nil
+                        council: !swarm.councilSeatIDs.isEmpty || runner.councilSummary != nil
                     )) { tab in
                         Text(tab.title).tag(tab)
                     }
@@ -400,7 +400,7 @@ struct SwarmsScreen: View {
                                 .frame(width: 7, height: 7)
                                 .accessibilityHidden(true)
                             Text(seat.seatID).font(.caption.monospaced().weight(.medium))
-                            Text("\(seat.target.title) · \(seat.status.label)")
+                            Text("\(seat.runsOn) · \(seat.status.label)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -409,7 +409,7 @@ struct SwarmsScreen: View {
                         .background(isSelected ? Color.accentColor.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 6))
                         .contentShape(Rectangle())
                     }
-                    .help("\(seat.agentName) · \(seat.target.title)")
+                    .help(seat.isCLI ? seat.agentName : "\(seat.agentName) · \(seat.target.title)")
                     .buttonStyle(.plain)
                 }
             }
@@ -540,7 +540,7 @@ struct SwarmsScreen: View {
                     if let grade = runner.gradeResults[seat.id] { gradeRow(seat, grade).tag(seat.id) }
                 }
             }
-            .frame(minWidth: 150, idealWidth: 190, maxWidth: 280)
+            .frame(minWidth: 110, idealWidth: 190, maxWidth: 280)
             if let shown, let grade = runner.gradeResults[shown.id] {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -567,7 +567,7 @@ struct SwarmsScreen: View {
                     }
                 }
                 .padding(.leading, 12)
-                .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .frame(minWidth: 200, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
         .frame(maxHeight: .infinity)

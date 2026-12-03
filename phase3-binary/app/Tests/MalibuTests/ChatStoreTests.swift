@@ -136,6 +136,7 @@ final class ChatStoreTests: XCTestCase {
         // The palette's "Chat with" ends that run and starts an empty chat.
         let previous = store.conversationID
         store.newConversation(with: .network("net-model"))
+        XCTAssertEqual(store.newChatCount, 1)
         XCTAssertFalse(store.isRunning)
         XCTAssertNotEqual(store.conversationID, previous)
         XCTAssertTrue(store.turns.isEmpty)
@@ -390,6 +391,13 @@ final class ChatStoreTests: XCTestCase {
         store.close()
         store.providerChanged(to: ChatProviderIdentity(snapshot))
         XCTAssertEqual(store.turns.map(\.prompt), ["keep me"])
+
+        // A model change resets the chat, but the screen clears typed text only for a new chat.
+        let id = store.conversationID
+        snapshot.currentModelID = "other"
+        store.providerChanged(to: ChatProviderIdentity(snapshot))
+        XCTAssertNotEqual(store.conversationID, id)
+        XCTAssertEqual(store.newChatCount, 0)
     }
 
     // MARK: Long replies and reasoning

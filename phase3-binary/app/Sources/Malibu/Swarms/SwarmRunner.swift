@@ -180,7 +180,8 @@ final class SwarmRunner: ObservableObject {
                 agentName: label,
                 target: target,
                 underTest: seat.underTest,
-                isLead: seat.isLead
+                isLead: seat.isLead,
+                isCLI: agent == nil
             )
         }
 

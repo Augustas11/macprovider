@@ -310,6 +310,9 @@ struct SwarmSeatRunState: Identifiable, Equatable, Sendable {
     let target: AgentModelTarget
     let underTest: Bool
     let isLead: Bool
+    /// A coding CLI uses its own account, so `target` does not apply to it.
+    var isCLI = false
+    var runsOn: String { isCLI ? agentName : target.title }
     var status: SwarmSeatStatus = .queued
     var transcript: String = ""
     /// Final answer only: a transcript also holds tool output, which must not pass for the answer.

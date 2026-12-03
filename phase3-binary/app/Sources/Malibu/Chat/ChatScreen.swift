@@ -47,10 +47,10 @@ struct ChatScreen: View {
             dictation.stop()
             speaker.stop()
             announcedAnswer = ""
-            // Text typed for one chat is not carried into a new one.
-            if editingTurn != nil || store.turns.isEmpty { draft = "" }
-            editingTurn = nil
+            if editingTurn != nil { editingTurn = nil; draft = "" }
         }
+        // Text typed for one chat is not carried into a new one.
+        .onChange(of: store.newChatCount) { _, _ in draft = "" }
         .onChange(of: store.isRunning) { was, now in
             guard was, !now, let turn = store.turns.last, turn.complete, !turn.answer.isEmpty else { return }
             let announcement = "Answer. " + String(turn.answer.prefix(400))

@@ -154,6 +154,8 @@ final class ChatStore: ObservableObject {
     @Published private(set) var webSearch = false
     @Published private(set) var history: [ChatSummary] = []
     @Published private(set) var conversationID = UUID()
+    /// Counts chats the user started. `conversationID` also changes when a model loads or a folder is chosen.
+    @Published private(set) var newChatCount = 0
     /// Prompt tokens of the latest reply, over the model's context, for the meter.
     @Published private(set) var contextUsedTokens: Int?
     @Published private(set) var contextLimitTokens: Int?
@@ -324,7 +326,7 @@ final class ChatStore: ObservableObject {
     }
 
     /// Saves the current chat (it is saved after every turn) and starts an empty one.
-    func newConversation() { stop(); saveCurrent(); resetConversation(); notice = nil }
+    func newConversation() { stop(); saveCurrent(); resetConversation(); notice = nil; newChatCount += 1 }
 
     /// A fresh chat on a chosen model. Earlier turns, folders and Knowledge
     /// stay with the chat they were chosen for.
