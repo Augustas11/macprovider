@@ -22,6 +22,7 @@ final class AgentModelTargetTests: XCTestCase {
         XCTAssertTrue(session.transcript.contains("hello"))
         _ = try await session.run(agent: agent, prompt: "second")
         XCTAssertEqual(fake.messageCounts, [2, 4])
+        XCTAssertEqual(session.lastAnswer, "hello")
         session.reset()
         XCTAssertTrue(session.transcript.isEmpty)
     }

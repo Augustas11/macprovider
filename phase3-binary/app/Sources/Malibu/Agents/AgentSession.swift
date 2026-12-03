@@ -61,6 +61,8 @@ final class AgentModelTransport {
 @MainActor
 final class AgentSession: ObservableObject {
     @Published private(set) var transcript = ""
+    /// The last run's final answer, without tool output.
+    private(set) var lastAnswer: String?
     @Published private(set) var isRunning = false
     @Published private(set) var notice: String?
     @Published private(set) var pendingApproval: AgentToolApproval?
@@ -295,6 +297,7 @@ final class AgentSession: ObservableObject {
         throw ChatFailure.limit
     }
     private func remember(prompt: String, answer: String, unattended: Bool) {
+        lastAnswer = answer
         guard !unattended else { return }
         history += [["role": "user", "content": prompt], ["role": "assistant", "content": answer]]
         while history.count > 16 || ((try? JSONSerialization.data(withJSONObject: history).count) ?? 0) > 32768 {

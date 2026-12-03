@@ -37,6 +37,19 @@ struct SwarmsScreen: View {
                 HStack {
                     Text("Swarms").font(.title2.weight(.semibold))
                     Spacer()
+                    Menu {
+                        ForEach(SwarmStarterTemplate.allCases) { tpl in
+                            Button(tpl.title) {
+                                editing = tpl.makeDefinition(defaultAgentID: agents.agents.first?.id)
+                            }
+                        }
+                        Divider()
+                        Button("Import Spec…") { importSwarmSpec() }
+                    } label: {
+                        Label("Templates", systemImage: "sparkles")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
                     Button("New swarm", systemImage: "plus") {
                         editing = defaultNewSwarm()
                     }
@@ -47,7 +60,7 @@ struct SwarmsScreen: View {
                     ForEach(store.swarms) { swarm in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(swarm.name)
-                            Text("\(swarm.topology.title) · \(swarm.seats.count) seats")
+                            Text("\(swarm.topology.title)\(swarm.councilEnabled ? " · Council" : "") · \(swarm.seats.count) seats")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -56,7 +69,7 @@ struct SwarmsScreen: View {
                 }
 
                 if agents.agents.isEmpty {
-                    Text("Create at least one Named Agent in Agents before creating a swarm.")
+                    Text("Create a Named Agent for Panel/Team/Flow swarms, or create a Legion CLI swarm directly.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal)
@@ -74,7 +87,7 @@ struct SwarmsScreen: View {
                 ContentUnavailableView(
                     "Choose a swarm",
                     systemImage: "person.3.sequence",
-                    description: Text("Compose Named Agents or CLI coding harnesses into Panel, Team, or Legion swarms.")
+                    description: Text("Compose Named Agents or CLI coding harnesses into Panel, Team, Legion, or Flow swarms.")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -124,6 +137,12 @@ struct SwarmsScreen: View {
                     }
                     .disabled(runner.isRunning)
                 }
+                Button("Import Spec") { importSwarmSpec() }
+                    .disabled(runner.isRunning)
+                Button("Export Spec") {
+                    exportSwarmSpec(swarm)
+                }
+                .disabled(runner.isRunning)
                 Button("Edit") { editing = swarm }
                     .disabled(runner.isRunning)
                 Button("Delete", role: .destructive) {
@@ -172,6 +191,9 @@ struct SwarmsScreen: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
 
+                if let council = runner.councilSummary {
+                    councilVerdict(council)
+                }
                 inspectorBody
                 Divider()
                 accountingBar
@@ -212,6 +234,48 @@ struct SwarmsScreen: View {
         }
         .padding(20)
         .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func councilVerdict(_ council: SwarmCouncilSummary) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Image(systemName: council.passed ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                    .foregroundStyle(council.passed ? .green : .red)
+                Text("Council VERDICT: \(council.verdict.rawValue)")
+                    .font(.caption.weight(.semibold))
+                Text("\(council.totalCritical) CRITICAL · \(council.totalHigh) HIGH · \(council.totalMedium) MEDIUM · \(council.passedLanes)/\(council.laneCount) lanes")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 3) {
+                ForEach(council.lanes) { lane in
+                    GridRow {
+                        Text(lane.seatID)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(lane.verdict.rawValue)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(laneColor(lane.verdict))
+                        Text(lane.severitySummary)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .accessibilityIdentifier("malibu.swarms.council-lanes")
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 6).fill((council.passed ? Color.green : Color.red).opacity(0.10)))
+    }
+
+    private func laneColor(_ verdict: SwarmCouncilVerdictKind) -> Color {
+        switch verdict {
+        case .pass: return .green
+        case .fail: return .red
+        case .error: return .orange
+        }
     }
 
     private var seatStrip: some View {
@@ -299,7 +363,7 @@ struct SwarmsScreen: View {
                 if let synthesis = runner.finalSynthesis, !synthesis.isEmpty {
                     ChatAnswerView(text: synthesis)
                 } else {
-                    Text("Synthesis appears here after a Team swarm completes.")
+                    Text("The result appears here after a Team or Flow swarm completes.")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -439,6 +503,44 @@ struct SwarmsScreen: View {
         }
     }
 
+    private func exportSwarmSpec(_ swarm: SwarmDefinition) {
+        do {
+            let lookup = Dictionary(uniqueKeysWithValues: agents.agents.map { ($0.id, $0) })
+            let spec = SwarmSpecPortable.from(definition: swarm, agentsLookup: lookup)
+            let json = try spec.encodePrettyJSON()
+            guard let data = json.data(using: .utf8) else { return }
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "\(swarm.name.lowercased().replacingOccurrences(of: " ", with: "-")).swarm.json"
+            panel.allowedContentTypes = [.json]
+            panel.allowsOtherFileTypes = true
+            panel.canCreateDirectories = true
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            try SwarmATIFExport.write(data, to: url)
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Opens the imported spec in the editor; nothing is stored until the user reviews and saves it.
+    private func importSwarmSpec() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Import"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let data = try handle.read(upToCount: SwarmSpecPortable.maxImportBytes + 1) ?? Data()
+            editing = try SwarmSpecPortable.decode(data).makeDefinition(agents: agents.agents)
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     private func statusColor(_ status: SwarmSeatStatus) -> Color {
         switch status {
         case .queued: return .secondary
@@ -458,6 +560,10 @@ private struct SwarmEditorSheet: View {
     let agents: [AgentDefinition]
     let onSave: (SwarmDefinition) throws -> Void
     @State private var validationError: String?
+
+    private var seatTargets: [AgentModelTarget] {
+        swarm.seats.compactMap { seat in agents.first { $0.id == seat.agentID }?.target }
+    }
 
     private func nextUnusedSeatID() -> String {
         let used = Set(swarm.seats.map(\.seatID))
@@ -504,8 +610,53 @@ private struct SwarmEditorSheet: View {
                 TextField("Check / grade command (optional, e.g. swift test)", text: Binding(
                     get: { swarm.gradeCommand ?? "" },
                     set: { swarm.gradeCommand = $0.isEmpty ? nil : $0 }
-                ))
+                ), axis: .vertical)
+                .lineLimit(1 ... 5)
                 .textFieldStyle(.roundedBorder)
+            }
+            if swarm.topology == .flow {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("Flow DSL (e.g. research -> draft_a, draft_b -> reviewer)", text: Binding(
+                        get: { swarm.flowExpression ?? "" },
+                        set: { swarm.flowExpression = $0.isEmpty ? nil : $0 }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    let validIDs = Set(swarm.seats.map(\.seatID))
+                    if let expr = swarm.flowExpression, !expr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        switch Result(catching: { try SwarmFlowCompiler.compile(flow: expr, validSeatIDs: validIDs) }) {
+                        case .success(let stages):
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(Array(stages.enumerated()), id: \.offset) { idx, members in
+                                        Text("Stage \(idx + 1): \(members.joined(separator: ", "))")
+                                            .font(.caption2.monospaced())
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Capsule().fill(Color.green.opacity(0.14)))
+                                            .foregroundStyle(.green)
+                                        if idx < stages.count - 1 {
+                                            Image(systemName: "arrow.right")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                        case .failure(let err):
+                            Text(err.localizedDescription)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                }
+            }
+            if swarm.topology != .legion {
+                Toggle("Council-as-a-Judge (fail-closed 0 CRITICAL / 0 HIGH / 0 MEDIUM gate)", isOn: $swarm.councilEnabled)
+                    .font(.caption)
+            }
+            if swarm.topology == .flow || swarm.topology == .team, Set(seatTargets) == [.thisMac, .network] {
+                Text("Results from This Mac seats are sent to the Malibu network seats that read them.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             HStack {
@@ -535,6 +686,7 @@ private struct SwarmEditorSheet: View {
 
             List {
                 ForEach($swarm.seats) { $seat in
+                    VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         TextField("seat-id", text: $seat.seatID)
                             .frame(width: 96)
@@ -560,7 +712,7 @@ private struct SwarmEditorSheet: View {
                                     Text("Missing agent").tag(seat.agentID)
                                 }
                                 ForEach(agents) { agent in
-                                    Text(agent.name).tag(agent.id)
+                                    Text("\(agent.name) · \(agent.target.title)").tag(agent.id)
                                 }
                             }
                             .labelsHidden()
@@ -585,6 +737,16 @@ private struct SwarmEditorSheet: View {
                             Image(systemName: "trash")
                         }
                         .buttonStyle(.borderless)
+                    }
+                    if seat.runtime == .namedAgent {
+                        TextField("What this seat does (optional)", text: Binding(
+                            get: { seat.instructions ?? "" },
+                            set: { seat.instructions = $0.isEmpty ? nil : $0 }
+                        ), axis: .vertical)
+                        .lineLimit(1 ... 4)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    }
                     }
                 }
             }

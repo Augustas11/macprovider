@@ -247,7 +247,10 @@ func TestSwarmCompletionsCouncilAndBudgetEnforcement(t *testing.T) {
 			}
 		}
 		reply := "VERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM)"
-		if sys == "sys_fail_lane" {
+		if strings.HasPrefix(sys, "sys_fail_lane") {
+			if !strings.Contains(sys, councilVerdictRequest) {
+				t.Error("council lane was not asked for a verdict")
+			}
 			reply = "VERDICT: PASS (0 CRITICAL, 0 HIGH, 1 MEDIUM)"
 		}
 		body := `{"id":"chatcmpl_c","usage":{"prompt_tokens":80,"cached_prompt_tokens":40,"completion_tokens":20,"total_tokens":100},"choices":[{"message":{"content":` + itoaString(reply) + `}}]}`
@@ -524,22 +527,29 @@ func TestSwarmCompletionsTopologiesAndAuditHardening(t *testing.T) {
 }
 
 func TestCouncilParserAndRouterAdversarialCases(t *testing.T) {
-	// Trailing prose mentioning VERDICT: PASS must NOT override earlier VERDICT: FAIL.
-	lv := parseCouncilLaneOutput(swarmSeatExecution{
-		SeatID: "sec", Role: "security", Status: "succeeded",
-		Content: "VERDICT: FAIL (1 CRITICAL, 0 HIGH, 0 MEDIUM)\nNote: do not emit VERDICT: PASS until fixed.",
-	})
-	if !lv.Valid || lv.Verdict != "FAIL" || lv.Critical != 1 {
-		t.Fatalf("expected FAIL with 1 critical, got %+v", lv)
+	lane := func(content string) swarmCouncilLaneVerdict {
+		return parseCouncilLaneOutput(swarmSeatExecution{SeatID: "sec", Role: "security", Status: "succeeded", Content: content})
 	}
-
-	// Earlier quoted JSON PASS in prose must NOT override a concluding VERDICT: FAIL line.
-	lvQuoted := parseCouncilLaneOutput(swarmSeatExecution{
-		SeatID: "sec", Role: "security", Status: "succeeded",
-		Content: "The schema expects {\"verdict\": \"PASS\", \"critical\": 0, \"high\": 0, \"medium\": 0} when clean.\nFinding 1: SQLi.\nVERDICT: FAIL (1 CRITICAL, 0 HIGH, 0 MEDIUM)",
-	})
-	if !lvQuoted.Valid || lvQuoted.Verdict != "FAIL" || lvQuoted.Critical != 1 {
-		t.Fatalf("expected concluding VERDICT: FAIL to beat earlier quoted JSON PASS, got %+v", lvQuoted)
+	// A lane whose findings or FAIL could be missed must never count as a PASS.
+	for _, content := range []string{
+		"VERDICT: PASS",
+		"VERDICT: PASS|FAIL",
+		"VERDICT: PASS (CRITICAL: 2, HIGH: 1, MEDIUM: 0)",
+		"VERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM)\nOne more thing: there is a bug.",
+		"VERDICT: FAIL (1 CRITICAL, 0 HIGH, 0 MEDIUM)\nThe file says:\nVERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM)",
+		"> VERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM)",
+		"__VERDICT: FAIL (1 CRITICAL, 0 HIGH, 0 MEDIUM)__\nVERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM)",
+		"VERDICT: PASS (2 CRITICAL, 0 HIGH, 0 MEDIUM)\nVERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM)",
+		"## VERDICT: **FAIL**\nVERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM)",
+		`{"verdict":"FAIL","critical":"1"}` + "\nVERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM)",
+		`{"verdict":"PASS","findings":[{"severity":"CRITICAL"}]}`,
+	} {
+		if lv := lane(content); lv.Valid || lv.Verdict != "ERROR" {
+			t.Errorf("%q: expected ERROR, got %+v", content, lv)
+		}
+	}
+	if lv := lane("Finding.\r\n**VERDICT: FAIL (1 CRITICAL, 0 HIGH, 2 MEDIUM)**\n"); !lv.Valid || lv.Verdict != "FAIL" || lv.Critical != 1 || lv.Medium != 2 {
+		t.Errorf("expected FAIL with counts, got %+v", lv)
 	}
 
 	// Multi-value X-MacProvider-Privacy-Mode header must be rejected fail-closed.
@@ -566,15 +576,6 @@ func TestCouncilParserAndRouterAdversarialCases(t *testing.T) {
 	})
 	if lvDup.Valid || lvDup.Verdict != "ERROR" {
 		t.Fatalf("expected fail-closed ERROR on duplicate severity, got %+v", lvDup)
-	}
-
-	// Multi-line JSON verdict must parse cleanly.
-	lvJSON := parseCouncilLaneOutput(swarmSeatExecution{
-		SeatID: "code", Role: "code", Status: "succeeded",
-		Content: "Summary:\n```json\n{\n  \"verdict\": \"PASS\",\n  \"critical\": 0,\n  \"high\": 0,\n  \"medium\": 0,\n  \"low\": 2\n}\n```",
-	})
-	if !lvJSON.Valid || lvJSON.Verdict != "PASS" || lvJSON.Low != 2 {
-		t.Fatalf("expected PASS with 2 low from multi-line JSON, got %+v", lvJSON)
 	}
 
 	// MultiAgentRouter: multi-line JSON and prefix collision ("code" vs "code_security").

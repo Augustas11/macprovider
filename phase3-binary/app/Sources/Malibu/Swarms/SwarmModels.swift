@@ -11,6 +11,7 @@ enum SwarmTopology: String, Codable, CaseIterable, Identifiable, Sendable {
     case panel
     case team
     case legion
+    case flow
 
     var id: String { rawValue }
 
@@ -19,6 +20,7 @@ enum SwarmTopology: String, Codable, CaseIterable, Identifiable, Sendable {
         case .panel: return "Panel"
         case .team: return "Team"
         case .legion: return "Legion"
+        case .flow: return "Flow"
         }
     }
 
@@ -27,6 +29,7 @@ enum SwarmTopology: String, Codable, CaseIterable, Identifiable, Sendable {
         case .panel: return "Independent seats run in parallel against the same goal."
         case .team: return "Lead plans on a shared board, workers execute in parallel, then lead synthesizes."
         case .legion: return "Best-of-N coding seats run in isolated git worktrees and are ranked by a local check command."
+        case .flow: return "Compiled DAG stages ('a -> b, c -> d') with speaker-attributed handoffs."
         }
     }
 }
@@ -86,9 +89,13 @@ struct SwarmSeatDefinition: Codable, Identifiable, Equatable, Sendable {
     /// (`underTest = false`) are cancelled cleanly once all primary seats finish.
     var underTest: Bool = true
     var preapprovedTools: Set<String> = []
+    /// What this seat does in the swarm, added to its agent's own instructions.
+    var instructions: String? = nil
+    /// Short enough that the editor shows all of it.
+    static let maxInstructionBytes = 240
 
     enum CodingKeys: String, CodingKey {
-        case id, seatID, agentID, runtime, cliHarness, cliModel, isLead, underTest, preapprovedTools
+        case id, seatID, agentID, runtime, cliHarness, cliModel, isLead, underTest, preapprovedTools, instructions
     }
 
     init(
@@ -100,7 +107,8 @@ struct SwarmSeatDefinition: Codable, Identifiable, Equatable, Sendable {
         cliModel: String? = nil,
         isLead: Bool = false,
         underTest: Bool = true,
-        preapprovedTools: Set<String> = []
+        preapprovedTools: Set<String> = [],
+        instructions: String? = nil
     ) {
         self.id = id
         self.seatID = seatID
@@ -111,6 +119,7 @@ struct SwarmSeatDefinition: Codable, Identifiable, Equatable, Sendable {
         self.isLead = isLead
         self.underTest = underTest
         self.preapprovedTools = preapprovedTools
+        self.instructions = instructions
     }
 
     init(from decoder: Decoder) throws {
@@ -124,6 +133,7 @@ struct SwarmSeatDefinition: Codable, Identifiable, Equatable, Sendable {
         isLead = try c.decodeIfPresent(Bool.self, forKey: .isLead) ?? false
         underTest = try c.decodeIfPresent(Bool.self, forKey: .underTest) ?? true
         preapprovedTools = try c.decodeIfPresent(Set<String>.self, forKey: .preapprovedTools) ?? []
+        instructions = try c.decodeIfPresent(String.self, forKey: .instructions)
     }
 
     var resolvedHarness: TerminalHarness? {
@@ -145,8 +155,60 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
     var workspacePath: String? = nil
     /// Optional local check command run inside each candidate worktree in Legion mode.
     var gradeCommand: String? = nil
+    /// AgentRearrange-style Flow DSL (`a -> b, c -> d`) when `topology == .flow`.
+    var flowExpression: String? = nil
+    /// Enables fail-closed Council-as-a-Judge verdict aggregation across seat outputs.
+    var councilEnabled: Bool = false
 
     static let maxSeats = 8
+
+    /// Seats whose answers the Council judges: the last stage of a Flow, else every primary seat.
+    var councilSeatIDs: Set<String> {
+        guard councilEnabled, topology != .legion else { return [] }
+        let primary = Set(seats.filter(\.underTest).map(\.seatID))
+        guard topology == .flow else { return primary }
+        let stages = try? SwarmFlowCompiler.compile(flow: flowExpression ?? "", validSeatIDs: Set(seats.map(\.seatID)))
+        return primary.intersection(stages?.last ?? [])
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, topology, seats, maxConcurrency, workspacePath, gradeCommand, flowExpression, councilEnabled
+    }
+
+    init(
+        id: UUID = UUID(),
+        name: String = "New swarm",
+        topology: SwarmTopology = .panel,
+        seats: [SwarmSeatDefinition] = [],
+        maxConcurrency: Int = 4,
+        workspacePath: String? = nil,
+        gradeCommand: String? = nil,
+        flowExpression: String? = nil,
+        councilEnabled: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.topology = topology
+        self.seats = seats
+        self.maxConcurrency = maxConcurrency
+        self.workspacePath = workspacePath
+        self.gradeCommand = gradeCommand
+        self.flowExpression = flowExpression
+        self.councilEnabled = councilEnabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "New swarm"
+        topology = try c.decodeIfPresent(SwarmTopology.self, forKey: .topology) ?? .panel
+        seats = try c.decodeIfPresent([SwarmSeatDefinition].self, forKey: .seats) ?? []
+        maxConcurrency = try c.decodeIfPresent(Int.self, forKey: .maxConcurrency) ?? 4
+        workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath)
+        gradeCommand = try c.decodeIfPresent(String.self, forKey: .gradeCommand)
+        flowExpression = try c.decodeIfPresent(String.self, forKey: .flowExpression)
+        councilEnabled = try c.decodeIfPresent(Bool.self, forKey: .councilEnabled) ?? false
+    }
 
     func validate() throws {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -180,7 +242,9 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
             guard SwarmTagValidation.isValid(seat.seatID),
                   seenSeatIDs.insert(seat.seatID).inserted,
                   seenUUIDs.insert(seat.id).inserted,
-                  seat.preapprovedTools.count <= 64
+                  seat.preapprovedTools.count <= 64,
+                  (seat.instructions?.utf8.count ?? 0) <= SwarmSeatDefinition.maxInstructionBytes,
+                  seat.instructions?.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
             else { throw SwarmStoreFailure.invalid }
             if seat.runtime == .cliHarness {
                 // CLI coding harnesses MUST run inside isolated git worktrees (Legion only).
@@ -200,6 +264,14 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
             let workers = seats.filter { !$0.isLead }
             guard leads.count == 1, !workers.isEmpty else { throw SwarmStoreFailure.invalid }
         }
+        if topology == .flow {
+            guard let expr = flowExpression else { throw SwarmStoreFailure.invalid }
+            do {
+                _ = try SwarmFlowCompiler.compile(flow: expr, validSeatIDs: seenSeatIDs)
+            } catch {
+                throw SwarmStoreFailure.invalid
+            }
+        }
     }
 }
 
@@ -209,7 +281,7 @@ enum SwarmStoreFailure: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .unsafeFile: return "Swarms could not be read or saved in Application Support."
-        case .invalid: return "Check the swarm name, seats (unique 1-64 ASCII IDs), and topology requirements."
+        case .invalid: return "Check the swarm name, seats (unique 1-64 ASCII IDs, roles on one line of at most 240 characters), and topology requirements."
         case .limit: return "The swarm collection reached its storage limit."
         }
     }
@@ -239,6 +311,8 @@ struct SwarmSeatRunState: Identifiable, Equatable, Sendable {
     let isLead: Bool
     var status: SwarmSeatStatus = .queued
     var transcript: String = ""
+    /// Final answer only: a transcript also holds tool output, which must not pass for the answer.
+    var answer: String = ""
     var error: String?
     var startedAt: Date?
     var endedAt: Date?
