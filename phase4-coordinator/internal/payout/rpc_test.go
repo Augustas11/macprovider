@@ -22,7 +22,7 @@ import (
 type mockRPCClient struct {
 	label string
 	chain uint64
-	// onCall runs at the start of every network call.
+	// onCall runs at the start of every call except Label and ChainID.
 	onCall func()
 
 	txCountFn       func(ctx context.Context, address string) (uint64, error)

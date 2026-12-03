@@ -95,14 +95,15 @@ VALUES (?, 1, 'base-mainnet', ?, ?, ?, 50, ?, ?, ?, ?, ?)`,
 
 func TestRunner_SingleConnection_EveryPathPaysOut(t *testing.T) {
 	for _, tc := range []struct {
-		name                    string
-		seed, broadcast, cancel bool
+		name                               string
+		seed, broadcast, cancel, confirmed bool
 		// wantPaidSeq is the attempt that pays the provider.
 		wantPaidSeq int
 	}{
 		{name: "fresh payout", wantPaidSeq: 1},
 		{name: "signed but not broadcast", seed: true, wantPaidSeq: 1},
 		{name: "broadcast in an earlier cycle", seed: true, broadcast: true, wantPaidSeq: 1},
+		{name: "confirmed but not claimed", seed: true, broadcast: true, confirmed: true, wantPaidSeq: 1},
 		{name: "broadcast cancel then fresh payout", seed: true, broadcast: true, cancel: true, wantPaidSeq: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -114,6 +115,13 @@ func TestRunner_SingleConnection_EveryPathPaysOut(t *testing.T) {
 				hash := seedSignedAttempt(t, s, payoutID, tc.broadcast, tc.cancel)
 				if tc.cancel {
 					cancelHash = hash
+				}
+			}
+			if tc.confirmed {
+				if _, err := s.db.ExecContext(context.Background(),
+					`UPDATE payout_attempts SET confirmed_at_utc = ?, block_number = 100 WHERE payout_id = ?`,
+					NowUTC(), payoutID); err != nil {
+					t.Fatalf("confirm attempt: %v", err)
 				}
 			}
 			confirmEverything(t, s, cancelHash)
