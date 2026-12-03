@@ -829,12 +829,9 @@ I'll validate that.
 
         let first = try XCTUnwrap(converted[0]["function"] as? [String: Any])
         XCTAssertEqual(first["name"] as? String, "f")
-        // An absent description renders as a native Jinja null, matching the
-        // receipt canonical form where absent and explicit-null both hash to
-        // JCS null (PromptCanonicalizer.canonicalTool). Render must not diverge
-        // from the signed prompt hash by treating absent as "undefined".
-        XCTAssertTrue(first.keys.contains("description"), "absent description is rendered as null (hash parity)")
-        XCTAssertEqual(first["description"] as? Jinja.Value, Jinja.Value.null)
+        // An absent and a null description share one receipt hash, so both
+        // render alike: without the key (a null would print as "None").
+        XCTAssertFalse(first.keys.contains("description"))
         let firstParams = try XCTUnwrap(first["parameters"] as? [String: Any])
         let firstProps = try XCTUnwrap(firstParams["properties"] as? [String: Any])
         let timeout = try XCTUnwrap(firstProps["timeout"] as? [String: Any])
@@ -847,9 +844,7 @@ I'll validate that.
 
         let second = try XCTUnwrap(converted[1]["function"] as? [String: Any])
         XCTAssertEqual(second["name"] as? String, "g")
-        // description:null is PRESERVED as a native Jinja null.
-        XCTAssertTrue(second.keys.contains("description"), "present description key must be preserved")
-        XCTAssertEqual(second["description"] as? Jinja.Value, Jinja.Value.null)
+        XCTAssertFalse(second.keys.contains("description"))
         let secondParams = try XCTUnwrap(second["parameters"] as? [String: Any])
         let secondProps = try XCTUnwrap(secondParams["properties"] as? [String: Any])
         let tags = try XCTUnwrap(secondProps["tags"] as? [String: Any])

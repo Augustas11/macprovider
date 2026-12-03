@@ -19,7 +19,8 @@ SPEC-018 is the **provider-side response synthesis contract** for OpenAI-wire to
 ## Change log
 
 - **v0.3.25 (2026-12-04):** §3.3 auto function-XML values declared `boolean`
-  also accept `True` and `False`, and values declared `null` accept `None`:
+  also accept `True` and `False`, values declared `null` accept `None`, and
+  values declared `array` or `object` accept Python `repr` contents:
   Jinja2 writes them that way in the template's own tool history (swift-jinja 3).
   Forced tool choice (§3.11) is unchanged.
 - **v0.3.24 (2026-12-03, Related: #2611):** §3.1 `inkling2` reads a call
@@ -681,7 +682,8 @@ numeric-looking, boolean-looking, JSON-looking or quoted string text. `number`,
 `integer`, `boolean`, `object`, `array` and `null` require strict JSON matching
 the declared type, with the finite safe numeric domain in §3.11 applied
 recursively; a `boolean` also accepts exactly `True` or `False`, and a `null`
-exactly `None`, as the chat template writes them (v0.3.25). Invalid typed values, duplicate keys, excessive depth and arguments
+exactly `None`, and an `array` or `object` also accepts Python `repr` strings
+and literals inside it, as the chat template writes them (v0.3.25). Invalid typed values, duplicate keys, excessive depth and arguments
 outside the existing byte caps MUST NOT complete a valid call or a serial stop.
 Call markup inside typed values is malformed. Final parsing and incremental
 emission MUST use the same decoding and validation. An absent, undeclared,

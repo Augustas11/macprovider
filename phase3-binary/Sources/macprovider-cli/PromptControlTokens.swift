@@ -825,8 +825,38 @@ final class ChatTemplatePromptRenderer: @unchecked Sendable {
         if let tools = input.tools { context["tools"] = .array(tools) }
         for (key, value) in input.additionalContext { context[key] = value }
         for (key, value) in specialTokenContext { context[key] = value }
-        return try template(tools: input.toolSpecs).render(context)
+        let template = try template(tools: input.toolSpecs)
+        // Templates walk nested tool schemas and arguments recursively. Requests
+        // may nest 32 containers (JSONSchemaValidator.maxDepth), more than the
+        // 512 KB stack of a concurrency thread allows for.
+        return try LargeStackThread.run { [context] in
+            let environment = Jinja.Environment()
+            environment.maximumCallDepth = 64
+            return try template.render(context, environment: environment)
+        }
     }
+}
+
+/// Runs `body` on a thread with a 16 MB stack and waits for its result.
+enum LargeStackThread {
+    private final class Box<T>: @unchecked Sendable { var result: Result<T, Error>? }
+
+    static func run<T>(_ body: @escaping () throws -> T) throws -> T {
+        let box = Box<T>()
+        let done = DispatchSemaphore(value: 0)
+        let work = UncheckedWork(run: body)
+        let thread = Thread {
+            box.result = Result { try work.run() }
+            done.signal()
+        }
+        thread.stackSize = 16 << 20
+        thread.qualityOfService = .userInitiated
+        thread.start()
+        done.wait()
+        return try box.result!.get()
+    }
+
+    private struct UncheckedWork<T>: @unchecked Sendable { let run: () throws -> T }
 }
 
 // MARK: - Output side

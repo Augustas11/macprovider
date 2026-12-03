@@ -1719,6 +1719,68 @@ enum ToolCallParser {
         }
     }
 
+    /// Jinja writes an array or object argument as Python does: `['a', True]`.
+    /// Rewrites its strings and literals to JSON; the strict parser then decides.
+    private static func pythonContainer(_ raw: Substring, type: String) -> JSONValue? {
+        guard type == "array" || type == "object" else { return nil }
+        let scalars = Array(raw.unicodeScalars)
+        var json = ""
+        var index = 0
+        while index < scalars.count {
+            let scalar = scalars[index]
+            if scalar == "'" || scalar == "\"" {
+                guard let string = pythonString(scalars, &index),
+                      let encoded = try? JSONValue.string(string).deterministicJSONString() else { return nil }
+                json += encoded
+            } else if scalar.properties.isAlphabetic {
+                var word = ""
+                while index < scalars.count, scalars[index].properties.isAlphabetic {
+                    word.unicodeScalars.append(scalars[index])
+                    index += 1
+                }
+                json += ["True": "true", "False": "false", "None": "null"][word] ?? word
+            } else {
+                json.unicodeScalars.append(scalar)
+                index += 1
+            }
+        }
+        return try? StrictJSONParser.parse(json, maxDepth: SPEC018_ARGUMENTS_MAX_JSON_DEPTH)
+    }
+
+    /// Reads the quoted string at `index` and moves past it. Nil when it is
+    /// unclosed or has an escape that Python's `repr` does not write.
+    private static func pythonString(_ scalars: [Unicode.Scalar], _ index: inout Int) -> String? {
+        let quote = scalars[index]
+        var text = String.UnicodeScalarView()
+        index += 1
+        while index < scalars.count {
+            let scalar = scalars[index]
+            index += 1
+            if scalar == quote { return String(text) }
+            guard scalar == "\\" else { text.append(scalar); continue }
+            guard index < scalars.count else { return nil }
+            let escape = scalars[index]
+            index += 1
+            switch escape {
+            case "\\", "'", "\"": text.append(escape)
+            case "n": text.append("\n")
+            case "r": text.append("\r")
+            case "t": text.append("\t")
+            case "x", "u", "U":
+                let length = escape == "x" ? 2 : escape == "u" ? 4 : 8
+                guard index + length <= scalars.count else { return nil }
+                var hex = ""
+                hex.unicodeScalars.append(contentsOf: scalars[index..<index + length])
+                guard hex.allSatisfy(\.isHexDigit), let code = UInt32(hex, radix: 16),
+                      let value = Unicode.Scalar(code) else { return nil }
+                text.append(value)
+                index += length
+            default: return nil
+            }
+        }
+        return nil
+    }
+
     private static func typedXMLParameterValue(_ rawValue: String, type: String) throws -> JSONValue {
         var raw = rawValue[...]
         // LF and CRLF each form one Character. Preserve all other literal whitespace.
@@ -1739,7 +1801,8 @@ enum ToolCallParser {
         // Strict parser errors can carry argument text (for example a duplicate
         // key). The outer parser logs errors, so expose only a payload-free error.
         guard let value = templateLiteral(raw, type: type)
-            ?? (try? StrictJSONParser.parse(String(raw), maxDepth: SPEC018_ARGUMENTS_MAX_JSON_DEPTH)) else {
+            ?? (try? StrictJSONParser.parse(String(raw), maxDepth: SPEC018_ARGUMENTS_MAX_JSON_DEPTH))
+            ?? pythonContainer(raw, type: type) else {
             throw ParseError.invalidArguments
         }
         guard ToolSelectionPolicy.supportsNumericDomain(value) else { throw ParseError.invalidArguments }

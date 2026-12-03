@@ -5,14 +5,14 @@ import MLXHuggingFace
 import MLXLMCommon
 import Tokenizers
 
-/// Chat-template constructs the pinned swift-jinja (2.5.1) parser rejects but
-/// Jinja2 accepts, rewritten before parsing into the form both engines read
+/// Chat-template constructs that swift-jinja 2.x rejected but Jinja2 accepts
+/// (3.x accepts them too, and renders both forms alike), rewritten before parsing into the form both engines read
 /// identically. The artifact's own template bytes are never changed (they are
 /// part of the hashed snapshot); only the string handed to the renderer is.
 ///
 /// The first rewrite is numeric attribute access. Jinja2 parses `x.0` as the
 /// subscript `x[0]` (`Getitem(x, Const(0))`, the same node `x[0]` produces),
-/// while swift-jinja's parser expects an identifier after `.` and throws
+/// while swift-jinja 2.x expected an identifier after `.` and threw
 /// "Expected identifier but found number." GLM-5.3-Flash's template uses
 /// `m.content.0.type`, `tr.output.0.type`, `entry.output.0.type` and
 /// `m.content.0.output`.
