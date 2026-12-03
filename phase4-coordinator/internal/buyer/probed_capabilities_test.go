@@ -20,7 +20,6 @@ func TestRequiredProbedParamsAndCandidateFilter(t *testing.T) {
 		pool.ProbedParamTools,
 		pool.ProbedParamJSONSchema,
 		pool.ProbedParamLogprobs,
-		pool.ProbedParamReasoning,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("requiredProbedParams = %v, want %v", got, want)
@@ -38,13 +37,14 @@ func TestRequiredProbedParamsAndCandidateFilter(t *testing.T) {
 		t.Fatalf("independent field parsing = %v, want %v", gotMalformed, wantMalformed)
 	}
 
-	// reasoning_effort: "none" should NOT require reasoning.
-	noReasonReq := chatRequest{
-		Model: "qwen/qwen3.5-27b",
-		raw:   json.RawMessage(`{"model":"qwen/qwen3.5-27b","reasoning_effort":"none","logprobs":false}`),
-	}
-	if params := requiredProbedParams(noReasonReq); len(params) != 0 {
-		t.Fatalf("expected no required params for reasoning_effort=none/logprobs=false, got %v", params)
+	for _, effort := range []string{"none", "low", "medium", "high"} {
+		effortReq := chatRequest{
+			Model: "qwen/qwen3.5-27b",
+			raw:   json.RawMessage(`{"model":"qwen/qwen3.5-27b","reasoning_effort":"` + effort + `","logprobs":false}`),
+		}
+		if params := requiredProbedParams(effortReq); len(params) != 0 {
+			t.Fatalf("expected no required params for reasoning_effort=%s, got %v", effort, params)
+		}
 	}
 
 	// Model-scoped filtering: an unrelated legacy provider serving model-other
@@ -93,5 +93,29 @@ func TestRequiredProbedParamsAndCandidateFilter(t *testing.T) {
 	})
 	if rejected {
 		t.Fatal("expected no capability rejection when requested model has zero candidates")
+	}
+}
+
+// GLM and Inkling providers set no thinking switch, so they report every
+// capability except reasoning.
+func TestReasoningEffortRoutesToProviderWithoutReasoningCapability(t *testing.T) {
+	req := chatRequest{
+		Model: "zai-org/glm-5.3-flash-uncensored",
+		raw:   json.RawMessage(`{"model":"zai-org/glm-5.3-flash-uncensored","reasoning_effort":"medium"}`),
+	}
+	glm := pool.Provider{
+		ProviderID:                 "glm",
+		ModelID:                    "zai-org/glm-5.3-flash-uncensored",
+		ProbedCapabilitiesReported: true,
+		ProbedCapabilities: []pool.ProbedCapability{{
+			ModelID: "zai-org/glm-5.3-flash-uncensored",
+			Params:  []string{pool.ProbedParamJSONObject, pool.ProbedParamJSONSchema, pool.ProbedParamLogprobs, pool.ProbedParamTools},
+		}},
+	}
+	filtered, rejected := filterProbedCapabilityCandidatesForModel([]pool.Provider{glm}, req, func(p pool.Provider) bool {
+		return strings.EqualFold(p.ModelID, req.Model)
+	})
+	if rejected || len(filtered) != 1 {
+		t.Fatalf("filtered = %+v, rejected = %v; want the GLM provider to stay routable", filtered, rejected)
 	}
 }
