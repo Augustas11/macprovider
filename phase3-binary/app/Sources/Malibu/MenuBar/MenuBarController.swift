@@ -176,11 +176,14 @@ final class MenuBarController {
     }
 
     private func subscribeToState() {
+        NotificationCenter.default.publisher(for: NSPopover.willCloseNotification, object: glance)
+            .sink { [weak self] _ in self?.glanceClosedAt = Date() }
+            .store(in: &cancellables)
         NotificationCenter.default.publisher(for: NSPopover.didCloseNotification, object: glance)
             .sink { [weak self] _ in
-                self?.glanceClosedAt = Date()
+                guard let self, !self.glance.isShown else { return }
                 // Ends the popover's live polling.
-                self?.glance.contentViewController = nil
+                self.glance.contentViewController = nil
             }
             .store(in: &cancellables)
         agent.$snapshot

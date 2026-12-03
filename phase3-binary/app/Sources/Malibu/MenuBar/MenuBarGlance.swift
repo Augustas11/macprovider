@@ -64,9 +64,8 @@ struct MenuBarGlance: View {
         .padding(14)
         .frame(width: 320)
         .task { await stats.refresh() }
-        // The main window may not have loaded the model list yet.
+        // The main window may not have loaded the current model list.
         .task {
-            guard models.rows.isEmpty else { return }
             await models.refresh(
                 currentModelID: snapshot.currentModelID,
                 peer: MalibuModelPeerEvidence(snapshot: snapshot),
