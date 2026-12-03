@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
@@ -587,5 +588,68 @@ func TestCouncilParserAndRouterAdversarialCases(t *testing.T) {
 	chosenSub := selectRoutedSpecialist("Route this task to code_security please.", specialists)
 	if chosenSub.AgentName != "code_security" {
 		t.Fatalf("expected code_security on longest-match fallback, got %q", chosenSub.AgentName)
+	}
+}
+
+// A parallel swarm must fit inside the account's own concurrency and quota
+// limits; otherwise some lanes get a 429 and a council fails for no real reason.
+func TestSwarmParallelSeatsStayWithinAccountLimits(t *testing.T) {
+	var mu sync.Mutex
+	var inFlight, peak int
+	seatMaxTokens := map[int]int{}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		mu.Lock()
+		inFlight++
+		peak = max(peak, inFlight)
+		seatMaxTokens[req.MaxTokens]++
+		mu.Unlock()
+		time.Sleep(30 * time.Millisecond)
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		body := `{"id":"chatcmpl_p","usage":{"prompt_tokens":80,"completion_tokens":20,"total_tokens":100},"choices":[{"message":{"content":"VERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM)"}}]}`
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": {"application/json"}}, body), nil
+	})}
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+		cfg.Quotas.AccountConcurrency = 4
+		cfg.Quotas.AccountDailyTokens = 100000
+		cfg.Limits.MaxTokensPerRequest = 32768
+	}, WithHTTPClient(client))
+	key := createAccountAndKey(t, store, cfg, "acct_swarm_limits")
+
+	agents := make([]string, maxSwarmAgents)
+	for i := range agents {
+		agents[i] = `{"agent_name":"lane` + string(rune('a'+i)) + `","model_name":"llama"}`
+	}
+	list := "[" + strings.Join(agents, ",") + "]"
+
+	resp := postSwarmJSON(t, h, "/v1/swarm/completions", key,
+		`{"swarm_type":"CouncilAsAJudge","task":"review","agents":`+list+`}`, http.StatusOK)
+	var out swarmCompletionResponse
+	if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Council == nil || !out.Council.Passed || len(out.Seats) != maxSwarmAgents {
+		t.Fatalf("parallel council should pass on every lane, got council=%+v seats=%+v", out.Council, out.Seats)
+	}
+
+	// Batch tasks share one seat limit. Two tasks keep these instant fake seats under the 30 rps account limit.
+	resp = postSwarmJSON(t, h, "/v1/swarm/batch/completions", key,
+		`{"swarm_type":"ConcurrentWorkflow","tasks":["a","b"],"agents":`+list+`}`, http.StatusOK)
+	if strings.Contains(resp.Body.String(), `"status":"failed"`) {
+		t.Fatalf("batch seat rejected: %s", resp.Body.String())
+	}
+
+	if peak != 4 {
+		t.Fatalf("peak in-flight seats = %d, want the account limit of 4", peak)
+	}
+	if len(seatMaxTokens) != 1 || seatMaxTokens[defaultSwarmSeatMaxTokens] == 0 {
+		t.Fatalf("seats without max_tokens sent %v, want only %d", seatMaxTokens, defaultSwarmSeatMaxTokens)
 	}
 }

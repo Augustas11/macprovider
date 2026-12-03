@@ -30,6 +30,8 @@ const (
 	defaultSwarmBatchConc       = 4
 	maxSwarmInFlightSeats       = 8
 	maxSwarmBatchSeatExecutions = 64
+	// Seats run in parallel, so each must reserve far less quota than a single chat request.
+	defaultSwarmSeatMaxTokens = 8192
 )
 
 var (
@@ -482,6 +484,8 @@ func (s *Server) executeSwarmSeat(
 		if effectiveMaxTokens == 0 || effectiveMaxTokens > budgetCap {
 			effectiveMaxTokens = budgetCap
 		}
+	} else if effectiveMaxTokens == 0 {
+		effectiveMaxTokens = int(minInt64(defaultSwarmSeatMaxTokens, s.cfg.Limits.MaxTokensPerRequest))
 	}
 	if effectiveMaxTokens > 0 {
 		payload["max_tokens"] = effectiveMaxTokens
@@ -1418,8 +1422,15 @@ func (s *Server) handleSwarmsAvailable(w http.ResponseWriter, r *http.Request) {
 			"max_batch_concurrency":     maxSwarmBatchConcurrency,
 			"max_in_flight_seats":       maxSwarmInFlightSeats,
 			"max_batch_seat_executions": maxSwarmBatchSeatExecutions,
+			"default_seat_max_tokens":   defaultSwarmSeatMaxTokens,
 		},
 	})
+}
+
+// swarmSeatLimit keeps a swarm's parallel seats within the concurrency the
+// account is allowed, so seats wait for a slot instead of failing with a 429.
+func (s *Server) swarmSeatLimit(accountID string) int {
+	return max(1, min(maxSwarmInFlightSeats, s.concurrencyLimitForAccount(accountID)))
 }
 
 func (s *Server) handleSwarmCompletions(w http.ResponseWriter, r *http.Request) {
@@ -1434,7 +1445,8 @@ func (s *Server) handleSwarmCompletions(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "ambiguous_credentials", "Provide only one authentication credential header")
 		return
 	}
-	if _, ok := s.requireBearer(w, r); !ok {
+	buyer, ok := s.requireBearer(w, r)
+	if !ok {
 		return
 	}
 	if errCode, errMsg := validateSwarmPolicyHeaders(r); errCode != "" {
@@ -1476,7 +1488,7 @@ func (s *Server) handleSwarmCompletions(w http.ResponseWriter, r *http.Request) 
 
 	// Serialize seat execution when max_total_tokens > 0 so parallel seats cannot
 	// overshoot the buyer's token cap via concurrent TOCTOU.
-	semSize := maxSwarmInFlightSeats
+	semSize := s.swarmSeatLimit(buyer.AccountID)
 	if spec.MaxTotalTokens > 0 {
 		semSize = 1
 	}
@@ -1505,7 +1517,8 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "ambiguous_credentials", "Provide only one authentication credential header")
 		return
 	}
-	if _, ok := s.requireBearer(w, r); !ok {
+	buyer, ok := s.requireBearer(w, r)
+	if !ok {
 		return
 	}
 	if errCode, errMsg := validateSwarmPolicyHeaders(r); errCode != "" {
@@ -1567,7 +1580,7 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_swarm_spec", fmt.Sprintf("max_concurrency must be between 1 and %d", maxSwarmBatchConcurrency))
 		return
 	}
-	seatSemSize := maxSwarmInFlightSeats
+	seatSemSize := s.swarmSeatLimit(buyer.AccountID)
 	if baseSpec.MaxTotalTokens > 0 {
 		conc = 1
 		seatSemSize = 1
