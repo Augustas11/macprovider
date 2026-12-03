@@ -42,6 +42,13 @@ struct ChatScreen: View {
             speaker.stop()
             store.close()
         }
+        // Also covers a new chat started from the ⌘K palette.
+        .onChange(of: store.conversationID) { _, _ in
+            dictation.stop()
+            speaker.stop()
+            announcedAnswer = ""
+            if editingTurn != nil { editingTurn = nil; draft = "" }
+        }
         .onChange(of: store.isRunning) { was, now in
             guard was, !now, let turn = store.turns.last, turn.complete, !turn.answer.isEmpty else { return }
             let announcement = "Answer. " + String(turn.answer.prefix(400))
@@ -317,7 +324,7 @@ struct ChatScreen: View {
             if isLocalProviderLoading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("The local provider is loading its model. Chat will be ready once loading finishes.")
+                    Text("The local provider is starting or loading its model. Chat will be ready when it finishes.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -375,8 +382,14 @@ struct ChatScreen: View {
                     store.setWebSearch(!store.webSearch)
                 }
                 .help("Web search — queries leave this Mac. Inference stays local.")
+                .accessibilityHint("Queries leave this Mac. Inference stays local.")
                 .accessibilityIdentifier("malibu.chat.web-search")
                 Spacer(minLength: 0)
+            }
+            if store.webSearch {
+                Text("Web search is on: queries leave this Mac. Inference stays local.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             if let activity = store.activity {
                 HStack(spacing: 8) { ProgressView().controlSize(.small); Text(activity).font(.caption) }

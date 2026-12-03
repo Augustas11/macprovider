@@ -518,7 +518,7 @@ struct ModelsScreen: View {
                 }
                 .font(.callout.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
                 if let reason = ModelsPresentation.reason(row) {
                     Text(reason)
                         .font(.caption)

@@ -61,6 +61,11 @@ struct MalibuComposerChip: View {
                 Text(title)
                     .font(.caption.weight(isActive ? .semibold : .regular))
                     .lineLimit(1)
+                if isActive {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .accessibilityHidden(true)
+                }
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
@@ -75,6 +80,7 @@ struct MalibuComposerChip: View {
             )
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
         .disabled(disabled)
         .opacity(disabled ? 0.5 : 1)
     }

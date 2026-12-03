@@ -26,6 +26,7 @@ final class MenuBarController {
     private let agent: MalibuAgent
     private let onAction: (Action) -> Void
     private var dismissalStore: UnclaimedBadgeDismissalStore
+    private var glanceClosedAt = Date.distantPast
     private var cancellables: Set<AnyCancellable> = []
     private var latestSnapshot: AgentSnapshot = .empty
     private var dismissedUnclaimedThreshold: Double?
@@ -84,6 +85,8 @@ final class MenuBarController {
             glance.performClose(nil)
             return
         }
+        // The click that dismisses a transient popover also reaches this button.
+        guard Date().timeIntervalSince(glanceClosedAt) > 0.3 else { return }
         glance.behavior = .transient
         glance.contentViewController = NSHostingController(rootView: MenuBarGlance(agent: agent) { [weak self] action in
             self?.glance.performClose(nil)
@@ -149,7 +152,7 @@ final class MenuBarController {
         menu.addItem(action("Reset Provider Service…", key: "") { self.onAction(.resetProviderService) })
         menu.addItem(action("Export Diagnostics…", key: "") { self.onAction(.exportDiagnostics) })
         menu.addItem(.separator())
-        let pauseItem = action("Pause Earning", key: "") { self.onAction(.pause) }
+        let pauseItem = action("Pause Earning…", key: "") { self.onAction(.pause) }
         pauseItem.identifier = .pauseAction
         menu.addItem(pauseItem)
         let resumeItem = action("Resume Earning", key: "") { self.onAction(.resume) }
@@ -173,6 +176,13 @@ final class MenuBarController {
     }
 
     private func subscribeToState() {
+        NotificationCenter.default.publisher(for: NSPopover.didCloseNotification, object: glance)
+            .sink { [weak self] _ in
+                self?.glanceClosedAt = Date()
+                // Ends the popover's live polling.
+                self?.glance.contentViewController = nil
+            }
+            .store(in: &cancellables)
         agent.$snapshot
             .receive(on: RunLoop.main)
             .sink { [weak self] snapshot in
@@ -218,13 +228,7 @@ final class MenuBarController {
         )
         let isLocalOnly = ProviderConfig.readLocalOnly()
         let activeModelName = ShellSidebarPresentation.footerModel(snapshot)
-        let localOnlyStatus: String = {
-            switch snapshot.state {
-            case .serving: return "Local AI ready"
-            case .starting, .reconnecting: return "Starting local AI…"
-            default: return status.label
-            }
-        }()
+        let localOnlyStatus = MenuBarPresentation.localOnlyStatus(snapshot)
         menu.item(withIdentifier: .activeModelRow)?.title = isLocalOnly
             ? "Model: \(activeModelName) · Local only"
             : "Model: \(activeModelName)"
@@ -283,13 +287,7 @@ final class MenuBarController {
         let activeModelName = ShellSidebarPresentation.footerModel(snapshot)
         let rewardVerdict = AgentSnapshotPresenter.rewardVerdict(snapshot)
         let status = AgentSnapshotPresenter.consolidatedStatus(snapshot)
-        let localOnlyStatus: String = {
-            switch snapshot.state {
-            case .serving: return "Local AI ready"
-            case .starting, .reconnecting: return "Starting local AI…"
-            default: return status.label
-            }
-        }()
+        let localOnlyStatus = MenuBarPresentation.localOnlyStatus(snapshot)
         var lines = [
             "Model: \(activeModelName)",
             isLocalOnly ? localOnlyStatus : status.label,

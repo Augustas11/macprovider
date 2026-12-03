@@ -133,7 +133,7 @@ final class UIOverhaul2574Tests: XCTestCase {
     }
 
     func testSwarmInspectorOffersOnlyTabsTheRunCanFill() {
-        XCTAssertEqual(SwarmInspectorTab.available(for: .flow, council: false), [.board, .output])
+        XCTAssertEqual(SwarmInspectorTab.available(for: .flow, council: false), [.board, .output, .synthesis])
         XCTAssertEqual(SwarmInspectorTab.available(for: .panel, council: true), [.board, .output, .council])
         XCTAssertEqual(SwarmInspectorTab.available(for: .legion, council: false), [.board, .output, .results])
         XCTAssertEqual(SwarmInspectorTab.available(for: .team, council: false), [.board, .output, .synthesis])

@@ -79,6 +79,7 @@ struct SettingsScreen: View {
                     ForEach(SettingsGroup.allCases) { group in
                         ShellPanel(group.title) { content(of: group) }
                             .id(group)
+                            .accessibilityElement(children: .contain)
                             .accessibilityIdentifier("malibu.settings.\(group.rawValue)")
                     }
                 }

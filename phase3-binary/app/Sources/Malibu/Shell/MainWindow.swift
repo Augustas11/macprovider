@@ -331,6 +331,16 @@ struct MainShellView: View {
             paletteAction = nil
         }) {
             CommandPalette(items: paletteItems) { paletteAction = $0.run }
+                .task {
+                    if chatStore.networkModels.isEmpty { await chatStore.refreshNetworkModels() }
+                }
+        }
+        // Here rather than on the sidebar button, which can be collapsed away.
+        .background {
+            Button("Go to…") { showingCommandPalette = true }
+                .keyboardShortcut("k", modifiers: .command)
+                .opacity(0)
+                .accessibilityHidden(true)
         }
         .sheet(item: $switchRow) { row in
             ModelSwitchSheet(store: modelStore, row: row, isRevert: false) { switchRow = nil }
@@ -345,7 +355,7 @@ struct MainShellView: View {
             chatModels: chatStore.networkModels.map(\.id),
             swarms: AgentTaskRuntime.shared.swarms.swarms,
             newChat: { chatStore.newConversation() },
-            chatWith: { chatStore.route = $0 },
+            chatWith: { chatStore.newConversation(with: $0) },
             switchTo: { switchRow = $0 }
         )
     }
@@ -371,7 +381,6 @@ struct MainShellView: View {
                         .background(MalibuDesign.quietFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut("k", modifiers: .command)
                 .help("Go to… (⌘K)")
                 .accessibilityLabel("Go to")
                 .accessibilityIdentifier("malibu.sidebar.command-palette")
@@ -473,7 +482,7 @@ struct MainShellView: View {
         case .models:
             ModelsHubScreen(store: modelStore, agent: agent, selection: $navigation.modelsTab)
         case .usage:
-            UsageScreen(store: usageStore, agent: agent, openTerminal: { navigation.show(.terminal) })
+            UsageScreen(store: usageStore, agent: agent, models: modelStore, openTerminal: { navigation.show(.terminal) })
         case .settings:
             SettingsScreen(agent: agent, group: $navigation.settingsGroup)
         case .diagnostics:

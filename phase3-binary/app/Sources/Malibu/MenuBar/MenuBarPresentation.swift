@@ -9,6 +9,15 @@ enum MenuBarPresentation {
         return ""
     }
 
+    /// A local-only Mac serves no buyers, so buyer status does not describe it.
+    static func localOnlyStatus(_ snapshot: AgentSnapshot) -> String {
+        switch snapshot.state {
+        case .serving: return "Local AI ready"
+        case .starting, .reconnecting: return "Starting local AI…"
+        default: return AgentSnapshotPresenter.consolidatedStatus(snapshot).label
+        }
+    }
+
     /// Variable length sized to the re-cut glyph, so AppKit never shrinks it.
     static var statusItemLength: CGFloat { NSStatusItem.variableLength }
 

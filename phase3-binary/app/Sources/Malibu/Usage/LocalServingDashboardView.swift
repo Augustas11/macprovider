@@ -7,6 +7,7 @@ import SwiftUI
 struct LocalServingDashboardView: View {
     @ObservedObject var store: LocalServingStatsStore
     let agent: MalibuAgent?
+    let models: ModelManagementStore
     @State private var copiedModelID: String?
 
     var body: some View {
@@ -300,7 +301,7 @@ struct LocalServingDashboardView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            ModelMemoryBar(rows: ModelManagementStore.shared.rows)
+            ModelMemoryBar(models: models)
         }
     }
 
@@ -320,11 +321,11 @@ struct LocalServingDashboardView: View {
 /// The loaded model's catalog size against this Mac's memory. The provider
 /// does not report live memory use, so the figure is labelled approximate.
 struct ModelMemoryBar: View {
-    let rows: [MalibuModelRow]
+    @ObservedObject var models: ModelManagementStore
 
     var body: some View {
         let total = Double(ModelsPresentation.hostMemoryGB)
-        if let used = rows.first(where: { $0.category == .current })?.estimatedGB, total > 0 {
+        if let used = models.rows.first(where: { $0.category == .current })?.estimatedGB, total > 0 {
             VStack(alignment: .leading, spacing: 4) {
                 ProgressView(value: min(used, total), total: total)
                 Text("About \(used.formatted(.number.precision(.fractionLength(0)))) GB of \(ModelsPresentation.hostMemoryGB) GB memory")

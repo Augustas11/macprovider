@@ -158,6 +158,9 @@ enum ProviderScreenPresentation {
     /// Pause is offered while serving, Resume while paused; nothing otherwise.
     enum PauseAction: Equatable { case pause, resume, none }
 
+    static let pauseTitle = String(localized: "Pause customer work on this Mac?", comment: "Provider pause confirmation title")
+    static let pauseMessage = String(localized: "This Mac stops taking new customer requests until you resume. Requests already running finish. No paid customer work runs while paused.", comment: "Provider pause confirmation message")
+
     static func pauseAction(_ s: AgentSnapshot) -> PauseAction {
         switch s.state {
         case .serving, .reconnecting: return .pause
@@ -316,13 +319,13 @@ struct ProviderPauseControl: View {
             }
         }
         .confirmationDialog(
-            String(localized: "Pause customer work on this Mac?", comment: "Provider pause confirmation title"),
+            ProviderScreenPresentation.pauseTitle,
             isPresented: $confirmPause
         ) {
             Button(String(localized: "Pause", comment: "Provider pause confirm")) { Task { await agent.pause() } }
             Button(String(localized: "Cancel", comment: "Provider pause cancel"), role: .cancel) {}
         } message: {
-            Text(String(localized: "This Mac stops taking new customer requests until you resume. Requests already running finish. No paid customer work runs while paused.", comment: "Provider pause confirmation message"))
+            Text(ProviderScreenPresentation.pauseMessage)
         }
         .accessibilityIdentifier("malibu.earn.pause")
     }

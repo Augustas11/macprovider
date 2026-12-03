@@ -65,6 +65,7 @@ struct CommandPalette: View {
         .onAppear { searchFocused = true }
         .onChange(of: query) { _, _ in highlighted = 0 }
         .onExitCommand { dismiss() }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("malibu.command-palette")
     }
 

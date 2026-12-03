@@ -11,7 +11,7 @@ enum SwarmInspectorTab: String, CaseIterable, Identifiable {
         case .output: return "Seat output"
         case .council: return "Council"
         case .results: return "Diffs"
-        case .synthesis: return "Synthesis"
+        case .synthesis: return "Final output"
         }
     }
 
@@ -20,7 +20,7 @@ enum SwarmInspectorTab: String, CaseIterable, Identifiable {
         var tabs: [SwarmInspectorTab] = [.board, .output]
         if council { tabs.append(.council) }
         if topology == .legion { tabs.append(.results) }
-        if topology == .team { tabs.append(.synthesis) }
+        if topology == .team || topology == .flow { tabs.append(.synthesis) }
         return tabs
     }
 }
@@ -120,6 +120,12 @@ struct SwarmsScreen: View {
             Text("“\(swarm.name)” and its setup are removed. Scheduled tasks that use it will fail.")
         }
         .onChange(of: selection) { _, _ in inspectorTab = .board }
+        // Seat ids repeat between runs: a new run starts on its own winner.
+        .onChange(of: runner.activeSwarmID) { _, run in
+            guard run != nil else { return }
+            diffSeatID = nil
+            inspectorTab = .board
+        }
         .accessibilityIdentifier("malibu.swarms.screen")
     }
 
@@ -238,7 +244,10 @@ struct SwarmsScreen: View {
             if runner.activeDefinitionID == swarm.id && !runner.seatStates.isEmpty {
                 seatStrip
                 MalibuSegmentedPicker("Inspector", selection: $inspectorTab) {
-                    ForEach(SwarmInspectorTab.available(for: swarm.topology, council: swarm.councilEnabled)) { tab in
+                    ForEach(SwarmInspectorTab.available(
+                        for: runner.activeTopology ?? swarm.topology,
+                        council: swarm.councilEnabled || runner.councilSummary != nil
+                    )) { tab in
                         Text(tab.title).tag(tab)
                     }
                 }
@@ -391,7 +400,7 @@ struct SwarmsScreen: View {
                                 .frame(width: 7, height: 7)
                                 .accessibilityHidden(true)
                             Text(seat.seatID).font(.caption.monospaced().weight(.medium))
-                            Text(seat.status.label)
+                            Text("\(seat.target.title) · \(seat.status.label)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -470,7 +479,7 @@ struct SwarmsScreen: View {
                 if let synthesis = runner.finalSynthesis, !synthesis.isEmpty {
                     ChatAnswerView(text: synthesis)
                 } else {
-                    Text("The result appears here after a Team or Flow swarm completes.")
+                    Text("The final output appears here when the swarm completes.")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }

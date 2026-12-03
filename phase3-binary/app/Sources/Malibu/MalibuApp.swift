@@ -163,7 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .openUsage: presentDashboard(section: .usage)
         case .openEarnings: presentDashboard(section: .earn)
         case .openOnboarding: presentOnboarding()
-        case .pause: Task { await agent.pause() }
+        case .pause: if confirmPause() { Task { await agent.pause() } }
         case .resume: Task { await agent.resume() }
         case .checkForUpdates, .updateCLI: Task { await agent.updateCLINow() }
         case .repairProviderSoftware: Task { await agent.repairProviderSoftware() }
@@ -186,6 +186,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = "This removes the background provider, Malibu settings, and local provider setup. It preserves saved provider access so the same provider ownership can be recovered by reinstalling. Downloaded model caches are not removed."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Quit and Uninstall")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func confirmPause() -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = ProviderScreenPresentation.pauseTitle
+        alert.informativeText = ProviderScreenPresentation.pauseMessage
+        alert.addButton(withTitle: "Pause")
         alert.addButton(withTitle: "Cancel")
         return alert.runModal() == .alertFirstButtonReturn
     }

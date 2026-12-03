@@ -867,8 +867,8 @@ projections (SPEC-044-R004), colour never the only signal.
   in this order: Recommended, Browse, On this Mac, Downloads. Recommended
   shows the pinned recommendation and signed catalog rows fitting this Mac
   (the former Discover default); Browse shows the full catalog and bounded
-  explicit provider search from R006. On this Mac hosts the existing Models
-  table, sections, columns, switching line, footer and disclosure. Downloads
+  explicit provider search from R006. On this Mac hosts the Models
+  sections, switching line, footer and disclosure. Downloads
   shows active/recent R014 prepare_model transactions, progress and Cancel,
   or an empty state when none exist. This is a presentation merge only:
   projection logic does not change, and every R004/R005/R006 and SPEC-044
