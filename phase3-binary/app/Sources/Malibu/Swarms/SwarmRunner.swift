@@ -14,13 +14,27 @@ final class SwarmRunner: ObservableObject {
         _ seatID: String
     ) async throws -> String
 
+    typealias CLISeatExecutor = @Sendable (
+        _ harness: TerminalHarness,
+        _ model: String?,
+        _ prompt: String,
+        _ worktreeURL: URL,
+        _ swarmID: String,
+        _ seatID: String
+    ) async throws -> String
+
     typealias UsageFetcher = @Sendable (_ swarmID: String) async throws -> SwarmUsageRollup
 
     @Published private(set) var isRunning = false
     @Published private(set) var activeSwarmID: String?
+    @Published private(set) var activeSwarmName: String?
+    @Published private(set) var activeTopology: SwarmTopology?
     @Published private(set) var activeDefinitionID: UUID?
+    @Published private(set) var activeRepoRoot: URL?
     @Published private(set) var seatStates: [SwarmSeatRunState] = []
     @Published private(set) var boardEvents: [SwarmBoardEvent] = []
+    @Published private(set) var gradeResults: [UUID: SwarmGradeResult] = [:]
+    @Published private(set) var winnerSeatID: String?
     @Published private(set) var finalSynthesis: String?
     @Published private(set) var usageRollup: SwarmUsageRollup?
     @Published private(set) var usageNotice: String?
@@ -28,10 +42,12 @@ final class SwarmRunner: ObservableObject {
 
     private let store: SwarmStore
     private let customExecuteSeat: SeatExecutor?
+    private let customExecuteCLISeat: CLISeatExecutor?
     private let fetchUsage: UsageFetcher
     private var runTask: Task<Void, Never>?
     private var activeSessions: [UUID: AgentSession] = [:]
     private var activeSeatTasks: [UUID: Task<Void, Never>] = [:]
+    private var activeWorktrees: [UUID: SwarmWorktreeHandle] = [:]
     private var eventSeq = 0
 
     private static let maxStoredTranscriptBytes = 65_536
@@ -39,10 +55,12 @@ final class SwarmRunner: ObservableObject {
     init(
         store: SwarmStore,
         executeSeat: SeatExecutor? = nil,
+        executeCLISeat: CLISeatExecutor? = nil,
         fetchUsage: UsageFetcher? = nil
     ) {
         self.store = store
         self.customExecuteSeat = executeSeat
+        self.customExecuteCLISeat = executeCLISeat
         self.fetchUsage = fetchUsage ?? { swarmID in
             let key = try ConnectedBuyerKeychain.read()
             return try await ConnectedGatewayClient().swarmUsage(swarmID: swarmID, key: key)
@@ -64,31 +82,47 @@ final class SwarmRunner: ObservableObject {
         }
 
         let agentByID = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0) })
-        var resolved: [(SwarmSeatDefinition, AgentDefinition)] = []
+        var resolved: [(SwarmSeatDefinition, AgentDefinition?)] = []
         for seat in swarm.seats {
-            guard let agent = agentByID[seat.agentID] else {
-                notice = "Seat \"\(seat.seatID)\" references a deleted agent. Edit the swarm to fix it."
-                return
+            switch seat.runtime {
+            case .namedAgent:
+                guard let agent = agentByID[seat.agentID] else {
+                    notice = "Seat \"\(seat.seatID)\" references a deleted agent. Edit the swarm to fix it."
+                    return
+                }
+                resolved.append((seat, agent))
+            case .cliHarness:
+                guard seat.resolvedHarness != nil else {
+                    notice = "Seat \"\(seat.seatID)\" has an unsupported CLI harness."
+                    return
+                }
+                resolved.append((seat, nil))
             }
-            resolved.append((seat, agent))
         }
 
         let swarmRunID = SwarmTagValidation.makeRunID()
         activeSwarmID = swarmRunID
+        activeSwarmName = swarm.name
+        activeTopology = swarm.topology
         activeDefinitionID = swarm.id
+        activeRepoRoot = swarm.workspacePath.map { URL(fileURLWithPath: $0.trimmingCharacters(in: .whitespacesAndNewlines), isDirectory: true) }
         isRunning = true
         notice = nil
         finalSynthesis = nil
+        gradeResults = [:]
+        winnerSeatID = nil
         usageRollup = nil
         usageNotice = nil
         boardEvents = []
         eventSeq = 0
         seatStates = resolved.map { seat, agent in
-            SwarmSeatRunState(
+            let label = agent?.name ?? (seat.resolvedHarness?.title ?? "CLI Harness")
+            let target: AgentModelTarget = agent?.target ?? .network
+            return SwarmSeatRunState(
                 id: seat.id,
                 seatID: seat.seatID,
-                agentName: agent.name,
-                target: agent.target,
+                agentName: label,
+                target: target,
                 underTest: seat.underTest,
                 isLead: seat.isLead
             )
@@ -122,6 +156,30 @@ final class SwarmRunner: ObservableObject {
         notice = "Stopped."
     }
 
+    func applyWinningDiff(seatID: String) async throws {
+        guard let repoRoot = activeRepoRoot else { throw SwarmWorktreeError.notAGitRepository }
+        guard let seatState = seatStates.first(where: { $0.seatID == seatID }),
+              let grade = gradeResults[seatState.id] else {
+            throw SwarmWorktreeError.emptyDiff
+        }
+        try await SwarmWorktreeManager.applyDiff(grade.diff, to: repoRoot)
+        notice = "Applied diff from \(seatID) to workspace."
+    }
+
+    func exportATIFv2() throws -> Data {
+        guard let swarmID = activeSwarmID else { throw SwarmStoreFailure.invalid }
+        return try SwarmATIFExport.encode(
+            swarmID: swarmID,
+            swarmName: activeSwarmName ?? swarmID,
+            topology: activeTopology ?? .panel,
+            seatStates: seatStates,
+            boardEvents: boardEvents,
+            gradeResults: gradeResults,
+            winnerSeatID: winnerSeatID,
+            usageRollup: usageRollup
+        )
+    }
+
     /// Extracts the assistant reply from `AgentSession.run`'s transcript format
     /// (`"You: ...\nAgent: ..."`), avoiding repeating prompts across Team rounds.
     static func extractAssistantOutput(from transcript: String) -> String {
@@ -135,7 +193,7 @@ final class SwarmRunner: ObservableObject {
     }
 
     /// Truncates a string cleanly on a UTF-8 scalar boundary to at most `maxBytes`.
-    static func boundedUTF8(_ text: String, maxBytes: Int) -> String {
+    nonisolated static func boundedUTF8(_ text: String, maxBytes: Int) -> String {
         guard maxBytes > 0 else { return "" }
         if text.utf8.count <= maxBytes { return text }
         let ellipsis = "…"
@@ -210,7 +268,7 @@ final class SwarmRunner: ObservableObject {
 
     private func executeRun(
         swarm: SwarmDefinition,
-        resolved: [(SwarmSeatDefinition, AgentDefinition)],
+        resolved: [(SwarmSeatDefinition, AgentDefinition?)],
         swarmRunID: String,
         goal: String
     ) async {
@@ -229,17 +287,118 @@ final class SwarmRunner: ObservableObject {
                 resolved,
                 swarmRunID: swarmRunID,
                 maxConcurrency: swarm.maxConcurrency,
+                worktrees: [:],
                 promptBuilder: { _, _ in Self.boundedUTF8(goal, maxBytes: ChatStore.maxPromptBytes) }
             )
+        case .legion:
+            let failLegionSetup: (String) -> Void = { [weak self] reason in
+                guard let self, self.isCurrentRun(swarmRunID) else { return }
+                self.notice = reason
+                for (seat, _) in resolved {
+                    self.updateSeat(seat.id, swarmRunID: swarmRunID) {
+                        if $0.status == .queued {
+                            $0.status = .failed
+                            $0.error = reason
+                            $0.endedAt = Date()
+                        }
+                    }
+                }
+                self.recordEvent(type: "swarm_end", swarmID: swarmRunID, seatID: nil, message: "Legion setup failed: \(reason)")
+            }
+            guard let wsPath = swarm.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines), !wsPath.isEmpty else {
+                failLegionSetup("Legion swarm requires a Git repository workspace.")
+                return
+            }
+            let repoRoot: URL
+            do {
+                repoRoot = try await SwarmWorktreeManager.validateGitRepository(at: URL(fileURLWithPath: wsPath, isDirectory: true))
+                if isCurrentRun(swarmRunID) { activeRepoRoot = repoRoot }
+            } catch {
+                failLegionSetup(error.localizedDescription)
+                return
+            }
+            let runWorktreeDir = store.worktreesDirectory.appendingPathComponent(swarmRunID, isDirectory: true)
+            var createdHandles: [UUID: SwarmWorktreeHandle] = [:]
+            defer {
+                let toClean = Array(createdHandles.values)
+                if activeSwarmID == swarmRunID { activeWorktrees.removeAll() }
+                Task.detached(priority: .utility) {
+                    await SwarmWorktreeManager.cleanupRun(repoRoot: repoRoot, handles: toClean, runDirectory: runWorktreeDir)
+                }
+            }
+            for (seat, _) in resolved {
+                guard isCurrentRun(swarmRunID) else { return }
+                do {
+                    let handle = try await SwarmWorktreeManager.createWorktree(
+                        repoRoot: repoRoot,
+                        swarmRunID: swarmRunID,
+                        seatID: seat.seatID,
+                        baseDirectory: store.worktreesDirectory
+                    )
+                    createdHandles[seat.id] = handle
+                    if activeSwarmID == swarmRunID { activeWorktrees[seat.id] = handle }
+                } catch {
+                    failLegionSetup(error.localizedDescription)
+                    return
+                }
+            }
+            recordEvent(type: "board_post", swarmID: swarmRunID, seatID: nil,
+                        message: "Prepared \(createdHandles.count) isolated git worktrees.")
+
+            await runConcurrentSeats(
+                resolved,
+                swarmRunID: swarmRunID,
+                maxConcurrency: swarm.maxConcurrency,
+                worktrees: createdHandles,
+                promptBuilder: { _, _ in Self.boundedUTF8(goal, maxBytes: ChatStore.maxPromptBytes) }
+            )
+            guard isCurrentRun(swarmRunID) else { return }
+
+            let trimmedGrade = swarm.gradeCommand?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            for (seat, _) in resolved {
+                guard isCurrentRun(swarmRunID) else { return }
+                guard let state = seatStates.first(where: { $0.id == seat.id }),
+                      state.status == .succeeded,
+                      let handle = createdHandles[seat.id] else { continue }
+                let diff: String
+                do {
+                    diff = try await SwarmWorktreeManager.captureDiff(handle: handle)
+                } catch {
+                    let msg = error.localizedDescription
+                    gradeResults[seat.id] = SwarmGradeResult(seatID: seat.seatID, passed: false, exitCode: 1, score: nil, output: msg, durationSeconds: 0, diff: "")
+                    recordEvent(type: "grade", swarmID: swarmRunID, seatID: seat.seatID, message: "Diff capture failed for \(seat.seatID): \(msg)")
+                    continue
+                }
+                let grade: SwarmGradeResult
+                if !trimmedGrade.isEmpty {
+                    grade = await SwarmLegionGrader.runGradeCommand(trimmedGrade, seatID: seat.seatID, in: handle.worktreeURL, diff: diff)
+                } else {
+                    grade = SwarmGradeResult(seatID: seat.seatID, passed: true, exitCode: 0, score: nil, output: "No check command configured.", durationSeconds: 0, diff: diff)
+                }
+                guard isCurrentRun(swarmRunID) else { return }
+                gradeResults[seat.id] = grade
+                let scoreText = grade.score.map { String(format: "%.3f", $0) } ?? "n/a"
+                recordEvent(type: "grade", swarmID: swarmRunID, seatID: seat.seatID,
+                            message: "Graded \(seat.seatID): \(grade.passed ? "PASS" : "FAIL") (exit \(grade.exitCode), score \(scoreText)).")
+            }
+            let rankedInputs = resolved.compactMap { seat, _ -> (seatID: String, status: SwarmSeatStatus, underTest: Bool, grade: SwarmGradeResult?)? in
+                guard let state = seatStates.first(where: { $0.id == seat.id }) else { return nil }
+                return (seat.seatID, state.status, seat.underTest, gradeResults[seat.id])
+            }
+            winnerSeatID = SwarmLegionGrader.selectWinner(candidates: rankedInputs)
+            if let winnerSeatID {
+                recordEvent(type: "board_post", swarmID: swarmRunID, seatID: winnerSeatID,
+                            message: "Legion winner selected: \(winnerSeatID).")
+            }
         case .team:
             guard let leadPair = resolved.first(where: { $0.0.isLead }) else {
                 if isCurrentRun(swarmRunID) { notice = "Team swarm requires one lead seat." }
                 return
             }
             let workers = resolved.filter { !$0.0.isLead }
-            let workerList = workers.map { "- \($0.0.seatID) (\($0.1.name))" }.joined(separator: "\n")
+            let workerList = workers.map { "- \($0.0.seatID) (\($0.1?.name ?? $0.0.resolvedHarness?.title ?? "CLI"))" }.joined(separator: "\n")
             let planPrompt = Self.buildTeamPlanPrompt(leadSeatID: leadPair.0.seatID, goal: goal, workerList: workerList)
-            let planTranscript = await runSingleSeat(leadPair.0, agent: leadPair.1, swarmRunID: swarmRunID, prompt: planPrompt)
+            let planTranscript = await runSingleSeat(leadPair.0, agent: leadPair.1, swarmRunID: swarmRunID, worktreeURL: nil, prompt: planPrompt)
             guard isCurrentRun(swarmRunID) else { return }
             guard let planTranscript else {
                 // Lead planning failed: cancel queued workers and close out cleanly.
@@ -265,6 +424,7 @@ final class SwarmRunner: ObservableObject {
                 workers,
                 swarmRunID: swarmRunID,
                 maxConcurrency: swarm.maxConcurrency,
+                worktrees: [:],
                 promptBuilder: { seat, _ in
                     Self.buildTeamWorkerPrompt(seatID: seat.seatID, goal: goal, planText: planText)
                 }
@@ -281,7 +441,7 @@ final class SwarmRunner: ObservableObject {
                         return (state.seatID, state.status.label, body)
                     }
                 let synthPrompt = Self.buildTeamSynthesisPrompt(leadSeatID: leadPair.0.seatID, goal: goal, workerExcerpts: excerpts)
-                if let synthesisTranscript = await runSingleSeat(leadPair.0, agent: leadPair.1, swarmRunID: swarmRunID, prompt: synthPrompt),
+                if let synthesisTranscript = await runSingleSeat(leadPair.0, agent: leadPair.1, swarmRunID: swarmRunID, worktreeURL: nil, prompt: synthPrompt),
                    isCurrentRun(swarmRunID) {
                     finalSynthesis = Self.extractAssistantOutput(from: synthesisTranscript)
                     recordEvent(type: "board_post", swarmID: swarmRunID, seatID: leadPair.0.seatID,
@@ -299,33 +459,58 @@ final class SwarmRunner: ObservableObject {
 
     private func runSingleSeat(
         _ seat: SwarmSeatDefinition,
-        agent: AgentDefinition,
+        agent: AgentDefinition?,
         swarmRunID: String,
+        worktreeURL: URL?,
         prompt: String
     ) async -> String? {
         guard isCurrentRun(swarmRunID) else { return nil }
+        let targetLabel = agent?.target.title ?? (seat.resolvedHarness?.title ?? "CLI Harness")
         updateSeat(seat.id, swarmRunID: swarmRunID) {
             $0.status = .running
             $0.startedAt = $0.startedAt ?? Date()
             $0.error = nil
         }
         recordEvent(type: "seat_start", swarmID: swarmRunID, seatID: seat.seatID,
-                    message: "Seat \(seat.seatID) started (\(agent.target.title)).")
+                    message: "Seat \(seat.seatID) started (\(targetLabel)).")
         do {
             let output: String
-            if let customExecuteSeat {
-                output = try await customExecuteSeat(agent, prompt, seat.preapprovedTools, swarmRunID, seat.seatID)
-            } else {
-                let context = SwarmRequestContext(swarmID: swarmRunID, seatID: seat.seatID)
-                let transport = AgentModelTransport(swarmContext: context)
-                let session = AgentSession(transport: transport)
-                activeSessions[seat.id] = session
-                defer {
-                    if activeSwarmID == swarmRunID {
-                        activeSessions.removeValue(forKey: seat.id)
-                    }
+            switch seat.runtime {
+            case .cliHarness:
+                guard let harness = seat.resolvedHarness else { throw ConnectedAppsError.invalidConfiguration }
+                let runDir = worktreeURL ?? activeRepoRoot ?? FileManager.default.temporaryDirectory
+                if let customExecuteCLISeat {
+                    output = try await customExecuteCLISeat(harness, seat.cliModel, prompt, runDir, swarmRunID, seat.seatID)
+                } else {
+                    output = try await SwarmCLIHarnessSeatRunner.run(
+                        harness: harness,
+                        model: seat.cliModel,
+                        prompt: prompt,
+                        in: runDir,
+                        swarmID: swarmRunID,
+                        seatID: seat.seatID
+                    )
                 }
-                output = try await session.run(agent: agent, prompt: prompt, preapprovedTools: seat.preapprovedTools)
+            case .namedAgent:
+                guard var effectiveAgent = agent else { throw ChatFailure.unavailable }
+                if let worktreeURL {
+                    effectiveAgent.workspacePaths = [worktreeURL.path]
+                    effectiveAgent.workspacePath = worktreeURL.path
+                }
+                if let customExecuteSeat {
+                    output = try await customExecuteSeat(effectiveAgent, prompt, seat.preapprovedTools, swarmRunID, seat.seatID)
+                } else {
+                    let context = SwarmRequestContext(swarmID: swarmRunID, seatID: seat.seatID)
+                    let transport = AgentModelTransport(swarmContext: context)
+                    let session = AgentSession(transport: transport)
+                    activeSessions[seat.id] = session
+                    defer {
+                        if activeSwarmID == swarmRunID {
+                            activeSessions.removeValue(forKey: seat.id)
+                        }
+                    }
+                    output = try await session.run(agent: effectiveAgent, prompt: prompt, preapprovedTools: seat.preapprovedTools)
+                }
             }
             guard activeSwarmID == swarmRunID else { return nil }
             let boundedOutput = Self.boundedUTF8(output, maxBytes: Self.maxStoredTranscriptBytes)
@@ -365,7 +550,7 @@ final class SwarmRunner: ObservableObject {
                 }
                 return nil
             }
-            let msg = AgentSession.failureText(error)
+            let msg = (error as? LocalizedError)?.errorDescription ?? AgentSession.failureText(error)
             updateSeat(seat.id, swarmRunID: swarmRunID) {
                 $0.status = .failed
                 $0.error = msg
@@ -381,10 +566,11 @@ final class SwarmRunner: ObservableObject {
     /// seats ahead of supporting seats. Once every primary seat finishes, all remaining
     /// queued and running supporting seats are cancelled in parallel and awaited cleanly.
     private func runConcurrentSeats(
-        _ pairs: [(SwarmSeatDefinition, AgentDefinition)],
+        _ pairs: [(SwarmSeatDefinition, AgentDefinition?)],
         swarmRunID: String,
         maxConcurrency: Int,
-        promptBuilder: @escaping (SwarmSeatDefinition, AgentDefinition) -> String
+        worktrees: [UUID: SwarmWorktreeHandle],
+        promptBuilder: @escaping (SwarmSeatDefinition, AgentDefinition?) -> String
     ) async {
         let primaryIDs = Set(pairs.filter { $0.0.underTest }.map { $0.0.id })
         var completedPrimaryIDs = Set<UUID>()
@@ -396,9 +582,10 @@ final class SwarmRunner: ObservableObject {
             while runningTasks.count < maxConcurrency, !queue.isEmpty, isCurrentRun(swarmRunID) {
                 let (seat, agent) = queue.removeFirst()
                 let prompt = promptBuilder(seat, agent)
+                let wt = worktrees[seat.id]?.worktreeURL
                 let task = Task { @MainActor [weak self] in
                     guard let self else { return }
-                    _ = await self.runSingleSeat(seat, agent: agent, swarmRunID: swarmRunID, prompt: prompt)
+                    _ = await self.runSingleSeat(seat, agent: agent, swarmRunID: swarmRunID, worktreeURL: wt, prompt: prompt)
                 }
                 runningTasks[seat.id] = task
                 activeSeatTasks[seat.id] = task
@@ -475,9 +662,9 @@ final class SwarmRunner: ObservableObject {
         }
     }
 
-    private func finalizeAccounting(resolved: [(SwarmSeatDefinition, AgentDefinition)], swarmRunID: String) async {
+    private func finalizeAccounting(resolved: [(SwarmSeatDefinition, AgentDefinition?)], swarmRunID: String) async {
         guard isCurrentRun(swarmRunID) else { return }
-        let networkSeatIDs = Set(resolved.filter { $0.1.target == .network }.map { $0.0.id })
+        let networkSeatIDs = Set(resolved.filter { ($0.1?.target ?? .network) == .network }.map { $0.0.id })
         guard !networkSeatIDs.isEmpty else {
             usageNotice = "All seats ran on This Mac (local work, never earnings)."
             return
@@ -517,7 +704,7 @@ final class SwarmRunner: ObservableObject {
             type: type,
             swarmID: swarmID,
             seatID: seatID,
-            message: message
+            message: SwarmATIFExport.redactSecrets(message)
         )
         boardEvents.append(event)
         store.appendBoardEvent(event)
