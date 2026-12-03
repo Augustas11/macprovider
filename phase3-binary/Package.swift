@@ -326,7 +326,7 @@ let package = Package(
         ),
         .package(
             url: "https://github.com/apple/swift-nio.git",
-            exact: "2.104.0"
+            exact: "2.105.2"
         ),
         .package(
             url: "https://github.com/apple/swift-argument-parser.git",

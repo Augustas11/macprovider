@@ -114,7 +114,7 @@ jobs:
         run: bash control/scripts/verify-app-build-inputs.sh "$CANDIDATE_COMMIT" candidate
 
       - name: Setup Go for Tier-2 verifier
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: candidate/phase4-coordinator/go.mod
           cache: false
@@ -438,7 +438,7 @@ jobs:
           fi
 
       - name: Setup Go for candidate Pearl binaries
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: candidate/phase4-coordinator/go.mod
           cache-dependency-path: |
@@ -531,7 +531,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Go for protected Tier-2 verifier
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: phase4-coordinator/go.mod
           cache-dependency-path: phase4-coordinator/go.sum
@@ -549,13 +549,13 @@ jobs:
           sudo test -x /private/var/macprovider-go-verifier/bin/go
 
       - name: Download unsigned candidate build data
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: unsigned-acceptance-${{ needs.build_candidate.outputs.candidate_commit }}
           path: ${{ runner.temp }}/unsigned-acceptance-inputs
 
       - name: Download unsigned Pearl Linux binaries
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: unsigned-pearl-${{ needs.build_candidate.outputs.candidate_commit }}
           path: ${{ runner.temp }}/unsigned-acceptance-inputs

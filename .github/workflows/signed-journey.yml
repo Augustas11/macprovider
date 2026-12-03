@@ -366,7 +366,7 @@ jobs:
           printf 'short_sha=%s\n' "$short_sha" >> "$GITHUB_OUTPUT"
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: phase4-coordinator/go.mod
           cache-dependency-path: phase4-coordinator/go.sum
@@ -555,7 +555,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: phase4-coordinator/go.mod
           cache: false
@@ -1591,7 +1591,7 @@ jobs:
           printf 'envelope=%s\n' "$envelope" >> "$GITHUB_OUTPUT"
 
       - name: Download verified transport matrix
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: verified-local-consumer-transport-matrix-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/verified-local-consumer-transport-matrix/
@@ -1978,7 +1978,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: phase4-coordinator/go.mod
           cache: false

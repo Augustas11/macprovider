@@ -4,8 +4,8 @@ go 1.26.9
 
 require (
 	github.com/augstar/macprovider-relayblind v0.0.0
-	github.com/yuin/goldmark v1.8.6
-	golang.org/x/text v0.42.0
+	github.com/yuin/goldmark v1.8.7
+	golang.org/x/text v0.44.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.61.0
 )
