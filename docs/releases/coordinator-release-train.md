@@ -3,6 +3,7 @@
 ## Conversation-cache disclosure: 12 hours (SPEC-006 v0.9.87, Related: #2552) — pending next Pearl runtime cut
 
 - The gateway's public privacy and docs pages state the real cache times. Live step: the next Pearl runtime cut via `scripts/ops/pearl-runtime.sh status`, then `next --run`; also publish the refreshed console page. Probe: `https://api.malibu.tech/privacy` says 12 hours.
+- The privacy page dates its content-hash statement (December 2, 2026). Follow-up with the same release: use the same wording on partner pages that repeat the statement.
 
 ## Streaming finish bytes after an error frame (Related: #2583) — pending next Pearl runtime cut
 
