@@ -95,7 +95,16 @@ gh_repo() {
 
 # http_get URL OUTFILE -> prints HTTP status (000 on transport failure)
 http_get() {
-  curl -sS -m "$OPS_CURL_TIMEOUT" -o "$2" -w '%{http_code}' "$1" 2>/dev/null || printf '000'
+  local url="$1" out="$2" code attempt=0 max_retries="${OPS_HTTP_429_RETRIES:-3}" base_sleep="${OPS_HTTP_429_SLEEP:-1}"
+  while true; do
+    code="$(curl -sS -m "$OPS_CURL_TIMEOUT" -o "$out" -w '%{http_code}' "$url" 2>/dev/null || printf '000')"
+    if [ "$code" != "429" ] || [ "$attempt" -ge "$max_retries" ]; then
+      printf '%s' "$code"
+      return 0
+    fi
+    attempt=$((attempt + 1))
+    sleep $((base_sleep * attempt))
+  done
 }
 
 # json_field FILE PY_EXPR  (expression over `d`; prints "" on any failure)
