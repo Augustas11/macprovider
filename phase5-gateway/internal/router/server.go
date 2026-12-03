@@ -263,7 +263,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleModels)))
 	mux.Handle("/v1/openrouter/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleOpenRouterModels)))
 	mux.HandleFunc("/v1/usage", s.handleUsage)
-	mux.HandleFunc("/v1/swarms/", s.handleSwarmUsage)
+	mux.Handle("/v1/swarms/available", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSwarmsAvailable)))
+	mux.Handle("/v1/swarm/completions", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleSwarmCompletions)))
+	mux.Handle("/v1/swarm/batch/completions", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleSwarmBatchCompletions)))
+	mux.Handle("/v1/swarms/", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSwarmUsage)))
 	mux.Handle("/v1/chat/completions", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleChatCompletions)))
 	mux.Handle("/v1/receipts/", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleBuyerReceipt)))
 	mux.HandleFunc("/v1/creator/", s.handleCreatorProxy)
@@ -1935,6 +1938,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"oauth_return_to_not_allowed": true, "oauth_state_invalid": true,
 	"oauth_scope_forbidden": true, "invalid_handoff": true, "api_key_not_found": true,
 	"invalid_request_body": true, "request_too_large": true, "invalid_request": true,
+	"invalid_swarm_spec": true, "invalid_swarm_flow": true,
 	"n_must_be_1": true, "max_tokens_exceeded": true, "token_limit_overflow": true,
 	"duplicate_request_id": true, "invalid_conversation_tag": true,
 	"invalid_feedback_source": true, "invalid_feedback": true, "invalid_rating": true,
