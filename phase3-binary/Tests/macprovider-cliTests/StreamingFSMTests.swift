@@ -141,7 +141,7 @@ final class StreamingFSMTests: XCTestCase {
         XCTAssertTrue(try waiting.feed(partial).isEmpty)
         XCTAssertEqual(waiting.phase, .inFrame)
         XCTAssertThrowsError(try LFMToolCallParser.parse(partial)) { error in
-            guard case LFMToolCallParser.Invalid.syntax = error as? LFMToolCallParser.Invalid else {
+            guard let invalid = error as? LFMToolCallParser.Invalid, case .syntax = invalid else {
                 return XCTFail("one-shot end of input stays syntax, got \(error)")
             }
         }
@@ -397,7 +397,7 @@ final class StreamingFSMTests: XCTestCase {
         XCTAssertEqual(framer.phase, .inFrame, file: file, line: line)
         assertLFMTrace(framer, file: file, line: line)
         XCTAssertThrowsError(try LFMToolCallParser.parse(text), file: file, line: line) { error in
-            guard case LFMToolCallParser.Invalid.syntax = error as? LFMToolCallParser.Invalid else {
+            guard let invalid = error as? LFMToolCallParser.Invalid, case .syntax = invalid else {
                 return XCTFail("one-shot end of input stays syntax, got \(error)", file: file, line: line)
             }
         }
@@ -411,14 +411,14 @@ final class StreamingFSMTests: XCTestCase {
         var framer = LFMToolCallParser.StreamingFramer()
         framer.recordTrace = true
         XCTAssertThrowsError(try framer.feed(text), file: file, line: line) { error in
-            guard case LFMToolCallParser.Invalid.syntax = error as? LFMToolCallParser.Invalid else {
+            guard let invalid = error as? LFMToolCallParser.Invalid, case .syntax = invalid else {
                 return XCTFail("expected syntax, got \(error)", file: file, line: line)
             }
         }
         XCTAssertEqual(framer.phase, .failed, file: file, line: line)
         assertLFMTrace(framer, file: file, line: line)
         XCTAssertThrowsError(try LFMToolCallParser.parse(text), file: file, line: line) { error in
-            guard case LFMToolCallParser.Invalid.syntax = error as? LFMToolCallParser.Invalid else {
+            guard let invalid = error as? LFMToolCallParser.Invalid, case .syntax = invalid else {
                 return XCTFail("expected syntax, got \(error)", file: file, line: line)
             }
         }
