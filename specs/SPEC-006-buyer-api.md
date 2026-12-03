@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.87 (2026-12-03, conversation-cache disclosure states the real 12-hour default)
+**Version:** 0.9.88 (2026-12-03, OpenRouter document follows the live network)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.88 (2026-12-03):** §5.3.2. `/v1/openrouter/models` follows the live network. Two rows are always listed, paid, with no free alias: `Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2` (slug `z-ai/glm-5.3-flash-uncensored`, never the standard model's `z-ai/glm-5.3-flash`) and `aug11/Inkling-2-Mini-oQ4e-mtp-uncensored`. Every other model a provider serves is listed while it is served and has its own positive rate-card row, so a new model needs no gateway release. Rows with no capacity omit `capacity` instead of declaring 0, which schema 2.4 rejects. This supersedes the v0.9.40 rule that only an operator-chosen set is listed.
 
 **Change log v0.9.87 (2026-12-03, Related: #2552):** §1.6 property 12. The disclosed conversation-cache TTL and file retention match the provider default: 12 hours, and 3 days on older provider versions.
 
@@ -585,8 +587,8 @@ changing them:
   (§2.2, §4.2); public rate-card cache bound of at most 300 s at the gateway
   plus the forwarded `max-age=300` (§2.2, v0.9.36; SPEC-005-R013 I3).
 - `SPEC-006-R009` — demo-token traffic isolation from paid quota (§3.6).
-- `SPEC-006-R010` — OpenRouter schema-2.4 models document (operator listing
-  set, SPEC-018 tool and SPEC-019 structured-output descriptors), wholesale
+- `SPEC-006-R010` — OpenRouter schema-2.4 models document (fixed and served
+  rows, SPEC-018 tool and SPEC-019 structured-output descriptors), wholesale
   partner chat flags, dual SKU alias ids (§2.2, §5.3.2, §7.8, §17.9).
 - `SPEC-006-R011` — OpenAI-compat tool_call_id rewrite before coordinator
   validation (§5, v0.9.27).
@@ -1855,12 +1857,11 @@ Document shape (schema 2.4):
   "data": [
     {
       "schema_version": "2.4",
-      "id": "mlx-community/Qwen3.6-35B-A3B-4bit",
-      "name": "Qwen3.6 35B A3B (4-bit)",
-      "created": 1789776000,
+      "id": "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2",
+      "name": "GLM 5.3 Flash Uncensored (4-bit)",
+      "created": 1794182400,
       "quantization": "int4",
-      "tokenizer": "Qwen",
-      "hugging_face_id": "mlx-community/Qwen3.6-35B-A3B-4bit",
+      "hugging_face_id": "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2",
       "input_modalities": [
         {
           "type": "text",
@@ -1913,7 +1914,7 @@ Document shape (schema 2.4):
       "compliance": { "zdr": false },
       "is_ready": true,
       "is_free": false,
-      "openrouter": { "slug": "qwen/qwen3.6-35b-a3b" }
+      "openrouter": { "slug": "z-ai/glm-5.3-flash-uncensored" }
     }
   ]
 }
@@ -1921,17 +1922,17 @@ Document shape (schema 2.4):
 
 Normative rules:
 
-- The document publishes exactly the gateway's OpenRouter listing set (v0.9.40: `mlx-community/Qwen3.6-35B-A3B-4bit` only, paid, no free alias). Catalog rows outside the set MUST NOT appear, even when served.
+- (v0.9.88) The document always publishes the gateway's fixed listing set (`Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2` and `aug11/Inkling-2-Mini-oQ4e-mtp-uncensored`, paid, no free alias). It also publishes every other model with a servable context that the coordinator lists on `/v1/models` and that resolves, by the coordinator's model equivalence, to its own positive rate-card row. Each exact id keeps its own row, so no provider can displace another's; a letter-case variant of a fixed row is not listed. A model without one MUST NOT be listed, and MUST NOT be priced at the `default` row. A model nobody serves leaves the document.
 - A listing that declares a free alias emits dual rows when that pool id has enough ready-slot capacity to split without double-counting: paid id equals the pool `ModelID`; free id is that string plus `-free` with `is_free: true` and `$0` cost. OpenRouter's catalog `:free` suffix is **their** display form, not the wire id.
-- `supported_parameters` MUST declare `tools` and `tool_choice` only for a row whose modelID matches a SPEC-018 §3.1 family with a §3.8 multi-turn profile (`qwen2.5`, `qwen3`, `llama-3.3`). It MUST declare `response_format` and `structured_outputs` exactly when the coordinator's capability object for the row carries `response_format: true` (v0.9.85). The descriptor shapes are those in the example above; the `tool_choice.values` strings are `auto` plus `none` and/or `required` only when the eligible live capability projection in §5.6 supports them for that model. `named` MUST NOT be added to this string enum: named selection uses the function object defined by SPEC-018 §3.11. Rows outside the SPEC-018 family MUST omit `tools` and `tool_choice`.
-- `is_ready` MUST be true only when that pool id currently has at least one free slot on a provider in `ready` state.
+- `supported_parameters` MUST declare `tools` and `tool_choice` only for a row whose modelID matches a SPEC-018 §3.1 tool-grammar family (v0.9.88; includes `qwen3` and `glm-5`). It MUST declare `response_format` and `structured_outputs` exactly when the coordinator's capability object for the row carries `response_format: true` (v0.9.85). The descriptor shapes are those in the example above; the `tool_choice.values` strings are `auto` plus `none` and/or `required` only when the eligible live capability projection in §5.6 supports them for that model. `named` MUST NOT be added to this string enum: named selection uses the function object defined by SPEC-018 §3.11. Rows outside the SPEC-018 family MUST omit `tools` and `tool_choice`.
+- `is_ready` MUST be true only when that pool id currently has at least one free slot on a provider in `ready` state. It MUST be false for a model the coordinator does not list on `/v1/models` (v0.9.88).
 - `supported_inputs.max_context_length` (v0.9.54) MUST be the largest `max_context_tokens` granted by a serving provider of that pool id: one in `ready` or `busy` state that the coordinator reports `serving_eligible` on `/poolz` (routing-eligible apart from free slots, SPEC-002 v1.6.17), so a provider that is full still counts. Unavailable and draining providers, providers failing any other routing gate, catalog maxima and RAM-tier defaults of providers not serving MUST NOT raise it. Against a coordinator without `serving_eligible` the gateway uses `routing_eligible`. With no serving provider the row keeps the 8192 placeholder and `is_ready: false`.
-- Modality-owned `pricing[].cost_usd` MUST be decimal per-token strings from the live rate card (`credits_per_mtok × usd_per_million_credits / 1e12`). Missing paid catalog keys, non-positive paid rates, and non-positive/non-finite USD conversion inputs MUST fail the document projection instead of emitting a paid `$0` row. Free rows MUST be `"0"`.
-- Root capacity MUST declare conservative request/minute and concurrency limits from live ready slots, and text modalities MUST declare prompt/completion token-per-minute capacity using a conservative generated-token filing cap rather than the maximum output length. Until the gateway carries coordinator per-provider throughput estimates into this projection, that filing cap is 10 generated tokens/second per ready slot. If multiple rows route to the same backing pool, their advertised per-row capacity MUST be split so the rows do not imply independent full-pool capacity.
+- Modality-owned `pricing[].cost_usd` MUST be decimal per-token strings from the live rate card (`credits_per_mtok × usd_per_million_credits / 1e12`). For the fixed set, missing paid catalog keys, non-positive paid rates, and non-positive/non-finite USD conversion inputs MUST fail the document projection instead of emitting a paid `$0` row. Free rows MUST be `"0"`.
+- A row with ready slots MUST declare root capacity: conservative request/minute and concurrency limits from live ready slots, and text modalities MUST declare prompt/completion token-per-minute capacity using a conservative generated-token filing cap rather than the maximum output length. Until the gateway carries coordinator per-provider throughput estimates into this projection, that filing cap is 10 generated tokens/second per ready slot. If multiple rows route to the same backing pool, their advertised per-row capacity MUST be split so the rows do not imply independent full-pool capacity.
 - `deployment_region` MUST be an honest volunteer-fleet descriptor. `datacenters` MUST be omitted unless the gateway has operator-verified country/region provenance for the live fleet. Neither field may invent a cloud datacenter region such as `us-east-1` or an unsupported country claim.
 - `compliance.zdr` MUST be `false`. Prompts are plaintext on provider Macs.
-- `openrouter.slug` MUST name the OpenRouter catalog slug for the row, not echo a Malibu pool id.
-- The document MUST include one paid row for every listing in the set whose catalog key has a complete positive coordinator rate-card row; a missing or non-positive row fails the projection. Warm-provider count is not a listing gate. Rows with no current ready providers remain listed with `is_ready: false` and MUST advertise 0 request/concurrency/token-per-minute capacity. The document MUST NOT invent `is_ready: true`.
+- `openrouter.slug` MUST name the OpenRouter catalog slug for the row, not echo a Malibu pool id. A row outside the fixed set omits `openrouter` and `quantization`.
+- The document MUST include one paid row for every listing in the set whose catalog key has a complete positive coordinator rate-card row; a missing or non-positive row fails the projection. Warm-provider count is not a listing gate. Rows with no current ready providers remain listed with `is_ready: false` and MUST omit `capacity` (v0.9.88): schema 2.4 rejects a zero value. The document MUST NOT invent `is_ready: true`.
 - The document MUST NOT include legacy fields (`architecture`, `context_length`, root `cost_usd`, flat `supported_sampling_parameters`, `supported_features`, or `capacity_tpm`) and MUST NOT include `compute_integrity`, `tier1_disclosure`, provider ids, hostnames, or IPs.
 - Gateway sanitizer for `/v1/models` MUST NOT run on this path.
 

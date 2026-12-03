@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 
-DEFAULT_MODEL = "mlx-community/Qwen3.6-35B-A3B-4bit"
+DEFAULT_MODEL = "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2"
 DEFAULT_PROMPT = "OpenRouter provider readiness smoke. Reply with OK."
 # Benchmark/saturation need enough completion tokens that decode time, not the
 # one-token "OK" stop, dominates generated-token throughput. Llama 3B 4bit on
@@ -64,10 +64,8 @@ LOCAL_AUTH_HOSTS = {"localhost", "127.0.0.1", "::1"}
 # Qwen3.5/3.6/3.8 27B + 35B-A3B, Qwen3-30B-Instruct-2507) on top of the nine
 # rows #1618 already pinned. Tuple: catalog_key, served pool id, OpenRouter
 # slug, dual-free SKU. Slugs are org-prefixed to match the gateway convention
-# (cf. the shipped "qwen/qwen3-8b"). The pin only fires for a model that is
-# actually present in /v1/openrouter/models, so listing a row here is inert
-# until openRouterListings exposes that family; when it does, OpenRouterSlug
-# must equal the value below.
+# (cf. the shipped "qwen/qwen3-8b"). A row in
+# /v1/openrouter/models that declares a slug must declare the value below.
 CATALOG_OPENROUTER_ROWS = (
     ("meta-llama/llama-3.2-3b-instruct", "mlx-community/Llama-3.2-3B-Instruct-4bit", "meta-llama/llama-3.2-3b-instruct", True),
     ("meta-llama/llama-3.1-8b-instruct", "mlx-community/Meta-Llama-3.1-8B-Instruct-4bit", "meta-llama/llama-3.1-8b-instruct", False),
@@ -86,28 +84,31 @@ CATALOG_OPENROUTER_ROWS = (
     ("qwen/qwen3.6-35b-a3b", "mlx-community/Qwen3.6-35B-A3B-4bit", "qwen/qwen3.6-35b-a3b", False),
     ("qwen/qwen3.8-27b", "mlx-community/Qwen3.8-27B-4bit", "qwen/qwen3.8-27b", False),
     ("z-ai/glm-4.5-air", "mlx-community/GLM-4.5-Air-4bit", "z-ai/glm-4.5-air", False),
-    # Epic #2029 native glm5_next engine; priced but not in OPENROUTER_LISTED_MODEL_IDS.
+    # Epic #2029 native glm5_next engine; not always listed.
     ("zai-org/glm-5.3-flash", "Jundot/GLM-5.3-Flash-oQ4e-mtp", "z-ai/glm-5.3-flash", False),
-    # Campaign #2111 native deepseek_v4 engine; priced but not in OPENROUTER_LISTED_MODEL_IDS.
+    # Campaign #2111 native deepseek_v4 engine; not always listed.
     ("deepseek/deepseek-v4-flash", "TensorFold/DeepSeek-V4-Flash-0731-MXFP4-MLX", "deepseek/deepseek-v4-flash", False),
-    # #2452 abliterated DeepSeek V4-Flash; priced but not in OPENROUTER_LISTED_MODEL_IDS.
+    # #2452 abliterated DeepSeek V4-Flash; not always listed.
     ("deepseek/deepseek-v4-flash-abliterated", "aug11/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated", "deepseek/deepseek-v4-flash-abliterated", False),
-    # Epic #2189 uncensored GLM-5.3-Flash; priced but not in OPENROUTER_LISTED_MODEL_IDS.
+    # Epic #2189 uncensored GLM-5.3-Flash; listed (SPEC-006 v0.9.88).
     ("zai-org/glm-5.3-flash-uncensored", "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2", "z-ai/glm-5.3-flash-uncensored", False),
-    # Epic #2189 native minimax_m3 engine; priced but not in OPENROUTER_LISTED_MODEL_IDS.
+    # Epic #2189 native minimax_m3 engine; not always listed.
     ("minimaxai/minimax-m3.1-flash", "mlx-community/MiniMax-M3.1-Flash-oQ3e-mtp", "minimax/minimax-m3.1-flash", False),
-    # #2467 Inkling-2-Mini (inkling2 port); priced but not in OPENROUTER_LISTED_MODEL_IDS.
+    # #2467 Inkling-2-Mini (inkling2 port); not always listed.
     ("thinkingmachines/inkling-2-mini", "mlx-community/Inkling-2-Mini-oQ4e-mtp", "thinkingmachines/inkling-2-mini", False),
-    # #2467 uncensored Inkling-2-Mini (inkling2 port); priced but not in OPENROUTER_LISTED_MODEL_IDS.
+    # #2467 uncensored Inkling-2-Mini (inkling2 port); listed (SPEC-006 v0.9.88).
     ("openuncensored/inkling-2-mini-uncensored", "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored", "openuncensored/inkling-2-mini-uncensored", False),
-    # #2016 native image input; priced but not in OPENROUTER_LISTED_MODEL_IDS.
+    # #2016 native image input; not always listed.
     ("mlx-community/qwen2-vl-2b-instruct-4bit", "mlx-community/Qwen2-VL-2B-Instruct-4bit", "qwen/qwen2-vl-2b-instruct", False),
 )
 # Rows the gateway publishes on /v1/openrouter/models (mirrors
 # openRouterListings in phase5-gateway/internal/router/openrouter_models.go,
-# SPEC-006 §5.3.2). Live checks require these rows; other catalog rows are
-# coverage evidence only.
-OPENROUTER_LISTED_MODEL_IDS = ("mlx-community/Qwen3.6-35B-A3B-4bit",)
+# SPEC-006 §5.3.2). Live checks require these rows. Any other priced model
+# appears only while a provider serves it and may omit openrouter.slug.
+OPENROUTER_LISTED_MODEL_IDS = (
+    "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2",
+    "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored",
+)
 DEFAULT_CATALOG_PATH = Path(__file__).resolve().parents[1] / "phase3-binary/catalog/autotune/autotune-candidates.json"
 
 
@@ -132,9 +133,9 @@ def catalog_paid_model_ids() -> tuple[str, ...]:
     return tuple(model_id for _catalog_key, model_id, _slug, _dual_free in CATALOG_OPENROUTER_ROWS)
 
 
-# SPEC-006 §5.3.2 feature descriptors. Tool descriptors follow the SPEC-018
-# §3.1/§3.8 multi-turn families; structured-output descriptors follow the
-# SPEC-019 §4 family-rendering predicate. Mirrors openrouter_models.go.
+# SPEC-006 §5.3.2 feature descriptors. A row declares them from the live
+# coordinator capability; the requested model must declare all of them when it
+# is ready.
 # tool_choice below is the minimum; check_models_document also accepts "auto"
 # followed by "none" and/or "required" (see tool_choice_values_ok).
 TOOL_FEATURE_DESCRIPTORS = {
@@ -153,20 +154,16 @@ STRUCTURED_OUTPUT_FEATURE_DESCRIPTORS = {
 }
 
 
-def spec018_tool_family_model(model_id: str) -> bool:
-    lower = model_id.lower()
-    return "qwen2.5" in lower or "qwen3" in lower or "llama-3.3" in lower
+def allowed_free_ids() -> set[str]:
+    return {expected_free_model_id(model_id) for model_id in OPENROUTER_LISTED_MODEL_IDS if model_has_free_alias(model_id)}
 
 
-def spec019_structured_output_model(model_id: str) -> bool:
-    lower = model_id.lower()
-    return "qwen2.5" in lower or "qwen3" in lower or "llama-3.3" in lower
-
-
-def allowed_listing_ids() -> set[str]:
-    allowed = set(OPENROUTER_LISTED_MODEL_IDS)
-    allowed.update(expected_free_model_id(model_id) for model_id in OPENROUTER_LISTED_MODEL_IDS if model_has_free_alias(model_id))
-    return allowed
+def unlisted_row(row: dict) -> bool:
+    """A public row is a paid model or a free alias the listing set declares."""
+    model_id = row["id"]
+    return model_id.lower().startswith("pool/") or (
+        (row.get("is_free") is not False or model_id.endswith("-free")) and model_id not in allowed_free_ids()
+    )
 
 
 def model_has_free_alias(model: str) -> bool:
@@ -195,6 +192,12 @@ def models_equivalent(left: str, right: str) -> bool:
     return resolve_probe_model(left) == resolve_probe_model(right)
 
 
+# Keys from the "For Providers" guide on openrouter.ai.
+ROOT_MODEL_KEYS = {
+    "schema_version", "id", "name", "created", "quantization", "tokenizer", "hugging_face_id", "input_modalities",
+    "output_modalities", "capacity", "deployment_region", "compliance", "is_ready", "is_free", "openrouter", "datacenters",
+}
+QUANTIZATIONS = {"int4", "int8", "fp4", "mxfp4", "nvfp4", "fp6", "fp8", "mxfp8", "fp16", "bf16", "fp32"}
 ROOT_FORBIDDEN_MODEL_KEYS = {
     "architecture",
     "context_length",
@@ -395,7 +398,10 @@ def is_non_empty_text(value: object) -> bool:
     return isinstance(value, str) and value.strip() != ""
 
 
-def check_capacity(entries: object, label: str, expected_types: set[str], *, allow_zero: bool = False) -> dict[str, int]:
+def check_capacity(entries: object, label: str, expected_types: set[str], *, required: bool = True) -> dict[str, int]:
+    # Schema 2.4 rejects a zero value, so a row with no capacity omits the array.
+    if entries is None and not required:
+        return dict.fromkeys(expected_types, 0)
     if not isinstance(entries, list) or not entries:
         raise ProbeError(f"{label} must be a non-empty capacity array")
     observed_types = set()
@@ -410,10 +416,7 @@ def check_capacity(entries: object, label: str, expected_types: set[str], *, all
             raise ProbeError(f"{label} duplicate capacity type {capacity_type}")
         observed_types.add(capacity_type)
         value = entry.get("value")
-        if allow_zero:
-            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-                raise ProbeError(f"{label} value must be a non-negative integer")
-        elif not is_positive_int(value):
+        if not is_positive_int(value):
             raise ProbeError(f"{label} value must be a positive integer")
         values[capacity_type] = value
         if capacity_type == "concurrency":
@@ -439,10 +442,13 @@ def check_pricing(entry: object, label: str, expected_type: str) -> decimal.Deci
         raise ProbeError(f"{label} pricing type must be {expected_type}")
     if entry.get("unit") != "token":
         raise ProbeError(f"{label} pricing unit must be token")
-    return check_decimal(entry.get("cost_usd"), f"{label} cost_usd")
+    cost = entry.get("cost_usd")
+    if isinstance(cost, str) and not re.fullmatch(r"\d+(\.\d+)?", cost):
+        raise ProbeError(f"{label} cost_usd must be a plain decimal string")
+    return check_decimal(cost, f"{label} cost_usd")
 
 
-def validate_supported_parameters(params: dict, model_id: str) -> None:
+def validate_supported_parameters(params: dict, model_id: str, require_features: bool) -> None:
     max_tokens = params.get("max_tokens")
     if not isinstance(max_tokens, dict) or max_tokens.get("type") != "integer":
         raise ProbeError(f"{model_id} max_tokens supported parameter must be an integer descriptor")
@@ -464,20 +470,14 @@ def validate_supported_parameters(params: dict, model_id: str) -> None:
     stream = params.get("stream")
     if not isinstance(stream, dict) or stream.get("type") != "boolean":
         raise ProbeError(f"{model_id} stream supported parameter must be a boolean descriptor")
-    expected_features = {}
-    if spec018_tool_family_model(model_id):
-        expected_features.update(TOOL_FEATURE_DESCRIPTORS)
-    if spec019_structured_output_model(model_id):
-        expected_features.update(STRUCTURED_OUTPUT_FEATURE_DESCRIPTORS)
-    for name in (*TOOL_FEATURE_DESCRIPTORS, *STRUCTURED_OUTPUT_FEATURE_DESCRIPTORS):
-        if name in expected_features:
-            got = params.get(name)
-            if name == "tool_choice" and isinstance(got, dict) and got.get("type") == "enum" and tool_choice_values_ok(got.get("values")):
-                continue
-            if got != expected_features[name]:
-                raise ProbeError(f"{model_id} {name} supported parameter must be exactly {expected_features[name]!r}, got {params.get(name)!r}")
-        elif name in params:
-            raise ProbeError(f"{model_id} must not declare {name}: model is outside the SPEC-018/SPEC-019 families")
+    for name, want in {**TOOL_FEATURE_DESCRIPTORS, **STRUCTURED_OUTPUT_FEATURE_DESCRIPTORS}.items():
+        if name not in params and not require_features:
+            continue
+        got = params.get(name)
+        if name == "tool_choice" and isinstance(got, dict) and got.get("type") == "enum" and tool_choice_values_ok(got.get("values")):
+            continue
+        if got != want:
+            raise ProbeError(f"{model_id} {name} supported parameter must be exactly {want!r}, got {got!r}")
 
 
 def tool_choice_values_ok(values: object) -> bool:
@@ -560,7 +560,7 @@ def catalog_coverage(by_id: dict) -> dict:
         "catalog_unlisted_ids": unlisted,
         "catalog_listed_rows": len(listed),
         "openrouter_missing_listed_ids": [model_id for model_id in OPENROUTER_LISTED_MODEL_IDS if model_id not in by_id],
-        "openrouter_unlisted_row_ids": sorted(model_id for model_id in by_id if model_id not in allowed_listing_ids()),
+        "openrouter_unlisted_row_ids": sorted(model_id for model_id, row in by_id.items() if unlisted_row(row)),
     }
 
 
@@ -595,6 +595,11 @@ def check_models_document(
         bad_path = find_forbidden_key(row)
         if bad_path:
             raise ProbeError(f"{row.get('id', '<unknown>')} contains forbidden disclosure key: {bad_path}")
+        unknown = set(row) - ROOT_MODEL_KEYS
+        if unknown:
+            raise ProbeError(f"{row['id']} contains unknown root keys: {sorted(unknown)}")
+        if row.get("quantization") is not None and row["quantization"] not in QUANTIZATIONS:
+            raise ProbeError(f"{row['id']} quantization={row['quantization']!r} is not an OpenRouter value")
         if row["schema_version"] != "2.4":
             raise ProbeError(f"{row['id']} schema_version={row['schema_version']!r}, want 2.4")
         inputs = row["input_modalities"]
@@ -632,11 +637,10 @@ def check_models_document(
         for param in ("max_tokens", "temperature", "top_p", "stop", "stream"):
             if param not in text_out["supported_parameters"]:
                 raise ProbeError(f"{row['id']} missing supported parameter {param}")
-        validate_supported_parameters(text_out["supported_parameters"], row["id"])
-        allow_zero_capacity = row.get("is_ready") is False
-        root_capacity = check_capacity(row.get("capacity"), f"{row['id']} root capacity", {"request", "concurrency"}, allow_zero=allow_zero_capacity)
-        input_capacity = check_capacity(text_in.get("capacity"), f"{row['id']} input capacity", {"prompt"}, allow_zero=allow_zero_capacity)
-        output_capacity = check_capacity(text_out.get("capacity"), f"{row['id']} output capacity", {"completion"}, allow_zero=allow_zero_capacity)
+        validate_supported_parameters(text_out["supported_parameters"], row["id"], row["id"] == expected_model and row["is_ready"])
+        root_capacity = check_capacity(row.get("capacity"), f"{row['id']} root capacity", {"request", "concurrency"}, required=row["is_ready"])
+        input_capacity = check_capacity(text_in.get("capacity"), f"{row['id']} input capacity", {"prompt"}, required=row["is_ready"])
+        output_capacity = check_capacity(text_out.get("capacity"), f"{row['id']} output capacity", {"completion"}, required=row["is_ready"])
         capacities_by_id[row["id"]] = {
             "root": root_capacity,
             "input": input_capacity,
@@ -649,6 +653,8 @@ def check_models_document(
         if row.get("compliance", {}).get("zdr") is not False:
             raise ProbeError(f"{row['id']} must honestly declare compliance.zdr=false")
         slug = row.get("openrouter", {}).get("slug") if isinstance(row.get("openrouter"), dict) else None
+        if "openrouter" not in row and row["id"] not in OPENROUTER_LISTED_MODEL_IDS:
+            continue
         if not isinstance(slug, str) or not slug:
             raise ProbeError(f"{row['id']} must declare openrouter.slug")
         expected_slug = EXPECTED_OPENROUTER_SLUGS.get(row["id"])

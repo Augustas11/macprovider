@@ -7286,9 +7286,10 @@
         "phase4-coordinator/internal/billing/formula.go:NormalizeModelKey"
       ],
       "tests": [
-        "phase5-gateway/internal/router/openrouter_models_test.go:TestProjectOpenRouterModelsQwen36Row",
+        "phase5-gateway/internal/router/openrouter_models_test.go:TestProjectOpenRouterModelsListedRow",
+        "phase5-gateway/internal/router/openrouter_models_test.go:TestProjectOpenRouterModelsListsServedModelsWhileServed",
         "phase5-gateway/internal/router/openrouter_models_test.go:TestProjectOpenRouterModelsDualFreeSKU",
-        "phase5-gateway/internal/router/openrouter_models_test.go:TestOpenRouterListingsPublishQwen36Only",
+        "phase5-gateway/internal/router/openrouter_models_test.go:TestOpenRouterListingsPublishOperatorSet",
         "phase5-gateway/internal/router/openrouter_models_test.go:TestOpenRouterSupportedParametersGateToolFeaturesBySpec018Family",
         "phase5-gateway/internal/router/openrouter_models_test.go:TestProjectOpenRouterModelsListsUnservedCatalogRows",
         "phase5-gateway/internal/router/openrouter_models_test.go:TestProjectOpenRouterModelsRowsStaySchema24Native",
@@ -7312,7 +7313,7 @@
         "verdict": "UNKNOWN",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/1023",
-        "rationale": "OpenRouter schema-2.4 models document (v0.9.40: operator listing set is Qwen3.6-35B-A3B only; tools/tool_choice descriptors only for SPEC-018 §3.8 multi-turn families, response_format object descriptor and structured_outputs only for SPEC-019 §4 families; probe rejects rows outside the listing set), wholesale partner chat flags including bounded slot-queue smoothing, immediate same-moment reservation-overflow shedding, coordinator 429 capacity shedding with Retry-After passed through to every buyer, sent only to callers with X-MacProvider-Capacity-Shed-429 (v0.9.49, #1906), and dual SKU alias ids (§2.2, §5.3.2, §7.8, §17.9). Mapped to new gateway/coordinator/probe tests. Not promoted. Signed journey-result still required."
+        "rationale": "OpenRouter schema-2.4 models document (v0.9.88: two fixed rows plus every served, priced model; tools/tool_choice descriptors only for SPEC-018 §3.1 tool-grammar families, response_format and structured_outputs from the coordinator capability), wholesale partner chat flags including bounded slot-queue smoothing, immediate same-moment reservation-overflow shedding, coordinator 429 capacity shedding with Retry-After passed through to every buyer, sent only to callers with X-MacProvider-Capacity-Shed-429 (v0.9.49, #1906), and dual SKU alias ids (§2.2, §5.3.2, §7.8, §17.9). Mapped to new gateway/coordinator/probe tests. Not promoted. Signed journey-result still required."
       }
     },
     {
