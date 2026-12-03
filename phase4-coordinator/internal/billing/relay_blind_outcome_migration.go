@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // SPEC-022 v0.3.0 (R-7.9, R-14.8) migration: widen the settlement verdict and
@@ -54,14 +56,14 @@ func (s *Store) widenSchemaChecks(ctx context.Context, widenings []schemaCheckWi
 		return err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return err
 	}
 	committed := false
 	defer func() {
 		if !committed {
 			_, _ = conn.ExecContext(context.Background(), `PRAGMA writable_schema = OFF`)
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 	var pending []schemaCheckWidening
@@ -84,7 +86,7 @@ func (s *Store) widenSchemaChecks(ctx context.Context, widenings []schemaCheckWi
 		}
 	}
 	if len(pending) == 0 {
-		if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		if err := sqliteutil.Commit(ctx, conn); err != nil {
 			return err
 		}
 		committed = true
@@ -112,7 +114,7 @@ func (s *Store) widenSchemaChecks(ctx context.Context, widenings []schemaCheckWi
 	if _, err := conn.ExecContext(ctx, `PRAGMA writable_schema = OFF`); err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return err
 	}
 	committed = true

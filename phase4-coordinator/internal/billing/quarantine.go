@@ -16,6 +16,8 @@ import (
 
 	"modernc.org/sqlite"
 	sqlite3errs "modernc.org/sqlite/lib"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // SPEC-005 v0.4 §11.6 quarantine VOID admin endpoint.
@@ -157,14 +159,14 @@ func (h *handler) forceResolutionHandler(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "begin immediate: "+err.Error())
 		return
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 
@@ -220,7 +222,7 @@ SELECT resolution_kind, created_at_utc, force_credit_matures_at_utc, correction_
 			return
 		}
 		if existingKind == resolutionKind || existingCount >= 2 {
-			_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 			committed = true
 			conn.Close()
 			h.respondAlreadyResolved(w, ctx, nil, requestCreditID)
@@ -228,7 +230,7 @@ SELECT resolution_kind, created_at_utc, force_credit_matures_at_utc, correction_
 		}
 		correctionDeadline, ok := h.correctionDeadline(existingDeadline)
 		if !ok || !nowTime.Before(correctionDeadline) {
-			_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 			committed = true
 			conn.Close()
 			h.respondResolutionLocked(w, ctx, requestCreditID)
@@ -253,7 +255,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`, requestCreditID, resolutionKind, operatorID, reas
 			// *sql.DB — issue #21 / ARCH-3) BEFORE re-reading via
 			// h.store.db, otherwise the re-read deadlocks until ctx
 			// expires.
-			_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 			committed = true // suppress the deferred ROLLBACK
 			conn.Close()
 			h.respondAlreadyResolved(w, ctx, nil, requestCreditID)
@@ -295,7 +297,7 @@ VALUES (?, ?, ?, ?)`, now, eventType, providerID, string(payloadJSON)); err != n
 		return
 	}
 
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "commit: "+err.Error())
 		return
 	}

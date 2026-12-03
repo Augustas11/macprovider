@@ -153,13 +153,13 @@ func (s *Store) ResolveClosedBatch(ctx context.Context, scopes []Scope) ([]Resol
 		return nil, err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN`); err != nil {
+	if err := sqliteutil.BeginDeferred(ctx, conn); err != nil {
 		return nil, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 	out := make([]ResolvedRecord, 0, len(scopes))
@@ -170,7 +170,7 @@ func (s *Store) ResolveClosedBatch(ctx context.Context, scopes []Scope) ([]Resol
 		}
 		out = append(out, resolved)
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return nil, err
 	}
 	committed = true

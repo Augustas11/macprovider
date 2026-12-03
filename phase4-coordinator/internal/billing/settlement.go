@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 const settlementCatchUpMaxWindowsPerPass = 4
@@ -20,13 +22,13 @@ func (s *Store) RunSettlement(ctx context.Context, cfg SettlementConfig, windowS
 		return err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 	now := sqliteTimeText(time.Now().UTC())
@@ -260,7 +262,7 @@ ON CONFLICT(window_start_utc, window_end_utc, cadence_days) DO UPDATE SET
 	); err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return err
 	}
 	committed = true

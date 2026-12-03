@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // closedSetFlags enumerates the SPEC-016 §4.8a closed-set
@@ -138,13 +140,13 @@ func seedRuntimeFlags(ctx context.Context, db *sql.DB, now time.Time) error {
 		return fmt.Errorf("acquire conn: %w", err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return fmt.Errorf("begin immediate: %w", err)
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 
@@ -163,7 +165,7 @@ func seedRuntimeFlags(ctx context.Context, db *sql.DB, now time.Time) error {
 	); err != nil {
 		return fmt.Errorf("seed runtime_flags_bootstrapped: %w", err)
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return fmt.Errorf("commit seed: %w", err)
 	}
 	committed = true
