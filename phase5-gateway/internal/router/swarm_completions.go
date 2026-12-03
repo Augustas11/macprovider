@@ -34,12 +34,11 @@ const (
 	// Seats run in parallel, so each must reserve far less quota than a single chat request.
 	defaultSwarmSeatMaxTokens = 8192
 	// Keep in step with SwarmCouncilEvaluator.verdictRequest in Malibu.app.
-	councilVerdictRequest = "End your answer with one line that counts your findings, in exactly this form, using PASS or FAIL: VERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM, 0 LOW)"
+	councilVerdictRequest = "End your answer with one line that counts your findings, in exactly this form, using PASS or FAIL: VERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM, 0 LOW). Use the word verdict nowhere else."
 )
 
 var (
-	councilVerdictLineRe = regexp.MustCompile(`(?i)^VERDICT\s*:\s*(PASS|FAIL)\s*\((\d+) CRITICAL, (\d+) HIGH, (\d+) MEDIUM(?:, (\d+) LOW)?(?:, (\d+) INFO)?\)$`)
-	councilFailVerdictRe = regexp.MustCompile(`(?i)\bverdict\W*FAIL\b`)
+	councilVerdictLineRe = regexp.MustCompile(`^VERDICT: (PASS|FAIL) \((\d+) CRITICAL, (\d+) HIGH, (\d+) MEDIUM(?:, (\d+) LOW)?(?:, (\d+) INFO)?\)$`)
 )
 
 type swarmAgentSpec struct {
@@ -729,13 +728,8 @@ func buildSwarmRollup(execs []swarmSeatExecution) swarmRollupSummary {
 	}
 }
 
-type jsonObjectSpan struct {
-	raw    string
-	endPos int
-}
-
-func extractBalancedJSONObjects(text string) []jsonObjectSpan {
-	var objs []jsonObjectSpan
+func extractBalancedJSONObjects(text string) []string {
+	var objs []string
 	depth := 0
 	inStr := false
 	escaped := false
@@ -770,7 +764,7 @@ func extractBalancedJSONObjects(text string) []jsonObjectSpan {
 			if depth > 0 {
 				depth--
 				if depth == 0 && start >= 0 {
-					objs = append(objs, jsonObjectSpan{raw: text[start : i+1], endPos: i + 1})
+					objs = append(objs, text[start:i+1])
 					start = -1
 				}
 			}
@@ -780,7 +774,7 @@ func extractBalancedJSONObjects(text string) []jsonObjectSpan {
 }
 
 // parseCouncilLaneOutput reads the verdict from the lane's last line only. A missing
-// or incomplete verdict, or a PASS that follows a FAIL, stays ERROR.
+// or incomplete verdict, or a PASS that is not the only verdict, stays ERROR.
 func parseCouncilLaneOutput(exec swarmSeatExecution) swarmCouncilLaneVerdict {
 	out := swarmCouncilLaneVerdict{
 		SeatID:  exec.SeatID,
@@ -788,18 +782,18 @@ func parseCouncilLaneOutput(exec swarmSeatExecution) swarmCouncilLaneVerdict {
 		Status:  exec.Status,
 		Verdict: "ERROR",
 	}
-	lines := strings.FieldsFunc(strings.TrimSpace(exec.Content), func(r rune) bool {
+	lines := strings.FieldsFunc(strings.Trim(exec.Content, " \t\r\n"), func(r rune) bool {
 		return strings.ContainsRune("\n\r\v\f\u0085\u2028\u2029", r)
 	})
 	if exec.Status != "succeeded" || len(lines) == 0 {
 		return out
 	}
-	m := councilVerdictLineRe.FindStringSubmatch(strings.Trim(lines[len(lines)-1], "*_`#> ."))
+	m := councilVerdictLineRe.FindStringSubmatch(strings.Trim(lines[len(lines)-1], "*_ \t."))
 	if m == nil {
 		return out
 	}
-	verdict := strings.ToUpper(m[1])
-	if verdict == "PASS" && councilFailVerdictRe.MatchString(exec.Content) {
+	verdict := m[1]
+	if verdict == "PASS" && strings.Count(strings.ToLower(exec.Content), "verdict") != 1 {
 		return out
 	}
 	var counts [5]int
@@ -870,7 +864,7 @@ func selectRoutedSpecialist(routerOutput string, specialists []swarmAgentSpec) s
 			AgentName string `json:"agent_name"`
 			SeatID    string `json:"seat_id"`
 		}
-		if json.Unmarshal([]byte(objs[i].raw), &obj) == nil {
+		if json.Unmarshal([]byte(objs[i]), &obj) == nil {
 			for _, candidate := range []string{obj.AgentName, obj.Agent, obj.SeatID} {
 				cand := strings.TrimSpace(candidate)
 				if cand == "" {

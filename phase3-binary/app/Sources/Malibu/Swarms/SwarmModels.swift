@@ -91,7 +91,8 @@ struct SwarmSeatDefinition: Codable, Identifiable, Equatable, Sendable {
     var preapprovedTools: Set<String> = []
     /// What this seat does in the swarm, added to its agent's own instructions.
     var instructions: String? = nil
-    static let maxInstructionBytes = 1024
+    /// Short enough that the editor shows all of it.
+    static let maxInstructionBytes = 240
 
     enum CodingKeys: String, CodingKey {
         case id, seatID, agentID, runtime, cliHarness, cliModel, isLead, underTest, preapprovedTools, instructions
@@ -242,7 +243,8 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
                   seenSeatIDs.insert(seat.seatID).inserted,
                   seenUUIDs.insert(seat.id).inserted,
                   seat.preapprovedTools.count <= 64,
-                  (seat.instructions?.utf8.count ?? 0) <= SwarmSeatDefinition.maxInstructionBytes
+                  (seat.instructions?.utf8.count ?? 0) <= SwarmSeatDefinition.maxInstructionBytes,
+                  seat.instructions?.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
             else { throw SwarmStoreFailure.invalid }
             if seat.runtime == .cliHarness {
                 // CLI coding harnesses MUST run inside isolated git worktrees (Legion only).
@@ -279,7 +281,7 @@ enum SwarmStoreFailure: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .unsafeFile: return "Swarms could not be read or saved in Application Support."
-        case .invalid: return "Check the swarm name, seats (unique 1-64 ASCII IDs), and topology requirements."
+        case .invalid: return "Check the swarm name, seats (unique 1-64 ASCII IDs, roles on one line of at most 240 characters), and topology requirements."
         case .limit: return "The swarm collection reached its storage limit."
         }
     }

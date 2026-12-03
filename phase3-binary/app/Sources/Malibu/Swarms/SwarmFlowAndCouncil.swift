@@ -68,13 +68,11 @@ enum SwarmFlowCompiler {
         return stages
     }
 
-    /// Formats a seat output with explicit speaker attribution to prevent cross-talk between stages.
-    static func formatAttributedOutput(seatID: String, role: String, answer: String, maxBytes: Int) -> String {
-        // A seat's own text must not close the data block or speak as another seat.
-        let body = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Quotes each line of a seat's answer, so it cannot close the data block or speak as another seat.
+    static func quoted(_ answer: String) -> String {
+        answer.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "untrusted_board_data", with: "board data", options: .caseInsensitive)
-            .replacingOccurrences(of: #"\[([^\]\n]+ \((?:lead|worker)\))\]:"#, with: "($1):", options: .regularExpression)
-        return "[\(seatID) (\(role))]:\n" + SwarmRunner.boundedUTF8(body, maxBytes: maxBytes)
+            .components(separatedBy: .newlines).map { "> " + $0 }.joined(separator: "\n")
     }
 
     /// Every earlier answer stays in the prompt: short ones whole, long ones cut to an equal share.
@@ -85,15 +83,17 @@ enum SwarmFlowCompiler {
         let footer = "\n</untrusted_board_data>"
         let labels = upstream.reduce(0) { $0 + $1.seatID.utf8.count + 32 }
         let available = ChatStore.maxPromptBytes - header.utf8.count - middle.utf8.count - footer.utf8.count - labels
-        let boundedGoal = SwarmRunner.boundedUTF8(goal, maxBytes: available / 2)
+        let answers = upstream.map { quoted($0.answer) }
+        let needed = answers.reduce(0) { $0 + $1.utf8.count }
+        let boundedGoal = SwarmRunner.boundedUTF8(goal, maxBytes: max(available / 2, available - needed))
         var left = available - boundedGoal.utf8.count
         var blocks = Array(repeating: "", count: upstream.count)
-        let shortestFirst = upstream.indices.sorted { upstream[$0].answer.utf8.count < upstream[$1].answer.utf8.count }
+        let shortestFirst = answers.indices.sorted { answers[$0].utf8.count < answers[$1].utf8.count }
         for (done, index) in shortestFirst.enumerated() {
             let seat = upstream[index]
             let share = left / (upstream.count - done)
-            blocks[index] = formatAttributedOutput(seatID: seat.seatID, role: seat.role, answer: seat.answer, maxBytes: share)
-            left -= min(share, seat.answer.utf8.count)
+            blocks[index] = "[\(seat.seatID) (\(seat.role))]:\n" + SwarmRunner.boundedUTF8(answers[index], maxBytes: share)
+            left -= min(share, answers[index].utf8.count)
         }
         return header + boundedGoal + middle + blocks.joined(separator: "\n\n---\n\n") + footer
     }
@@ -148,9 +148,9 @@ struct SwarmCouncilSummary: Codable, Equatable, Sendable {
 
 enum SwarmCouncilEvaluator {
     /// Keep in step with `councilVerdictRequest` in the gateway.
-    static let verdictRequest = "End your answer with one line that counts your findings, in exactly this form, using PASS or FAIL: VERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM, 0 LOW)"
+    static let verdictRequest = "End your answer with one line that counts your findings, in exactly this form, using PASS or FAIL: VERDICT: PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM, 0 LOW). Use the word verdict nowhere else."
     private static let verdictLineRegex = try! NSRegularExpression(
-        pattern: #"(?i)^VERDICT\s*:\s*(PASS|FAIL)\s*\(([0-9]+) CRITICAL, ([0-9]+) HIGH, ([0-9]+) MEDIUM(?:, ([0-9]+) LOW)?(?:, ([0-9]+) INFO)?\)$"#
+        pattern: #"^VERDICT: (PASS|FAIL) \(([0-9]+) CRITICAL, ([0-9]+) HIGH, ([0-9]+) MEDIUM(?:, ([0-9]+) LOW)?(?:, ([0-9]+) INFO)?\)$"#
     )
 
     private static func saturatingAdd(_ a: Int, _ b: Int) -> Int {
@@ -159,7 +159,7 @@ enum SwarmCouncilEvaluator {
     }
 
     /// Reads the verdict from the answer's last line only. A missing or incomplete
-    /// verdict, or a PASS that follows a FAIL, is an error.
+    /// verdict, or a PASS that is not the only verdict, is an error.
     static func parseLaneOutput(seatID: String, role: String, succeeded: Bool, answer: String) -> SwarmCouncilLaneVerdict {
         func lane(_ verdict: SwarmCouncilVerdictKind, _ counts: [Int] = [0, 0, 0, 0, 0]) -> SwarmCouncilLaneVerdict {
             SwarmCouncilLaneVerdict(
@@ -167,9 +167,9 @@ enum SwarmCouncilEvaluator {
                 critical: counts[0], high: counts[1], medium: counts[2], low: counts[3], info: counts[4]
             )
         }
-        let lines = answer.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        guard succeeded, let last = lines.last?.trimmingCharacters(in: CharacterSet(charactersIn: "*_`#> .")),
+        let lines = answer.trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n"))
+            .components(separatedBy: .newlines)
+        guard succeeded, let last = lines.last?.trimmingCharacters(in: CharacterSet(charactersIn: "*_ \t.")),
               let match = verdictLineRegex.firstMatch(in: last, range: NSRange(last.startIndex..., in: last))
         else { return lane(.error) }
         var counts: [Int] = []
@@ -178,8 +178,8 @@ enum SwarmCouncilEvaluator {
             guard let count = Int(last[range]) else { return lane(.error) }
             counts.append(count)
         }
-        let passed = Range(match.range(at: 1), in: last).map { last[$0].uppercased() } == "PASS"
-        if passed, answer.range(of: #"(?i)\bverdict\W*FAIL\b"#, options: .regularExpression) != nil {
+        let passed = Range(match.range(at: 1), in: last).map { last[$0] } == "PASS"
+        if passed, answer.lowercased().components(separatedBy: "verdict").count != 2 {
             return lane(.error)
         }
         return lane(passed ? .pass : .fail, counts)

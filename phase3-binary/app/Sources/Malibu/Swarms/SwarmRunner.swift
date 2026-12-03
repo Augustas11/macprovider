@@ -239,7 +239,7 @@ final class SwarmRunner: ObservableObject {
         let prompt = header
             + boundedUTF8(goal, maxBytes: goalBudget)
             + middle
-            + boundedUTF8(planText, maxBytes: planBudget)
+            + boundedUTF8(SwarmFlowCompiler.quoted(planText), maxBytes: planBudget)
             + footer
         return boundedUTF8(prompt, maxBytes: ChatStore.maxPromptBytes)
     }
@@ -256,7 +256,7 @@ final class SwarmRunner: ObservableObject {
         let digest = workerExcerpts.map { item in
             let prefix = "### Seat \(item.seatID) (\(item.status))\n"
             let bodyBudget = max(64, perWorkerBudget - prefix.utf8.count - 4)
-            return prefix + boundedUTF8(item.excerpt, maxBytes: bodyBudget)
+            return prefix + boundedUTF8(SwarmFlowCompiler.quoted(item.excerpt), maxBytes: bodyBudget)
         }.joined(separator: "\n\n")
         let prompt = header
             + boundedUTF8(goal, maxBytes: goalBudget)
@@ -499,7 +499,7 @@ final class SwarmRunner: ObservableObject {
                                 message: "Flow stage \(stageIdx + 1)/\(stages.count) did not finish; later stages were not run.")
                 } else if stageIdx == stages.count - 1, !stageResults.isEmpty {
                     finalSynthesis = stageResults.map {
-                        SwarmFlowCompiler.formatAttributedOutput(seatID: $0.seatID, role: $0.role, answer: $0.answer, maxBytes: Self.maxStoredTranscriptBytes)
+                        "[\($0.seatID) (\($0.role))]:\n\($0.answer)"
                     }.joined(separator: "\n\n---\n\n")
                 }
             }
