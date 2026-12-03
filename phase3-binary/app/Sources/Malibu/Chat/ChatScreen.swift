@@ -47,7 +47,7 @@ struct ChatScreen: View {
             dictation.stop()
             speaker.stop()
             announcedAnswer = ""
-            if editingTurn != nil { editingTurn = nil; draft = "" }
+            editingTurn = nil
         }
         // Text typed for one chat is not carried into a new one.
         .onChange(of: store.newChatCount) { _, _ in draft = "" }
