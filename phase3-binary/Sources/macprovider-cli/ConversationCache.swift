@@ -588,7 +588,7 @@ actor ConversationCache {
         init(
             maxConversations: Int = 64,
             maxTokens: Int = 2_000_000,
-            ttlSeconds: TimeInterval = 4_320 * 60,
+            ttlSeconds: TimeInterval = 720 * 60,
             prefixShareConfig: PrefixCacheShareConfig = PrefixCacheShareConfig()
         ) {
             self.maxConversations = maxConversations
@@ -608,7 +608,7 @@ actor ConversationCache {
             return Config(
                 maxConversations: Self.positiveInt(environment["MACPROVIDER_CONV_CACHE_MAX_CONVERSATIONS"]) ?? 64,
                 maxTokens: Self.positiveInt(environment["MACPROVIDER_CONV_CACHE_MAX_TOKENS"]) ?? 2_000_000,
-                ttlSeconds: TimeInterval(Self.positiveInt(environment["MACPROVIDER_CONV_CACHE_TTL_MINUTES"]) ?? 4_320) * 60,
+                ttlSeconds: TimeInterval(Self.positiveInt(environment["MACPROVIDER_CONV_CACHE_TTL_MINUTES"]) ?? 720) * 60,
                 prefixShareConfig: PrefixCacheShareConfig(
                     shareAfterDistinctBuyers: shareAfter,
                     sharedPoolIDs: sharedPools
