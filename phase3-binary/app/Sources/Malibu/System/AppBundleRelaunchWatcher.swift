@@ -67,6 +67,9 @@ enum AppBundleRelaunchWatcher {
             || lifecycleState == "rollback_in_progress" {
             return .blocked
         }
+        // The restarted provider holds a startup lease until the update
+        // commits. It can still roll back, so keep the long settle window.
+        if lifecycleLeaseKind == "startup" { return .unknown }
         // Only a validated persisted lifecycle record is positive evidence
         // that no transaction is in flight; missing or invalid is unknown.
         return lifecycleState != nil && lifecycleRecordState == "valid" ? .clear : .unknown

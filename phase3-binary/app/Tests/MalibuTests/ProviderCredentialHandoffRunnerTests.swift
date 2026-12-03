@@ -61,6 +61,15 @@ final class ProviderCredentialHandoffRunnerTests: XCTestCase {
         }
     }
 
+    func testRunningTeamIDSurvivesAppBundleReplacement() throws {
+        let teamID = ProviderCredentialHandoffRunner.RunningTeamID()
+        let unreadable = ProviderCredentialHandoffRunner.Error.invalidCLI("unreadable")
+
+        XCTAssertThrowsError(try teamID.value(read: { throw unreadable }))
+        XCTAssertEqual(try teamID.value(read: { "YF7XNRJUG4" }), "YF7XNRJUG4")
+        XCTAssertEqual(try teamID.value(read: { throw unreadable }), "YF7XNRJUG4")
+    }
+
     func testHandoffImportsThenVerifiesWithFreshInvocation() async throws {
         let recorder = HandoffInvocationRecorder(exitCodes: [0, 0])
         let executable = URL(fileURLWithPath: "/tmp/macprovider-cli")

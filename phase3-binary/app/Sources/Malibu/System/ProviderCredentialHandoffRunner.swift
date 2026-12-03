@@ -911,19 +911,31 @@ enum ProviderCredentialHandoffRunner {
         return candidate
     }
 
-    private static func validateInstalledExecutable(_ executableURL: URL) throws -> ExecutableIdentity {
-        var info = stat()
-        guard lstat(executableURL.path, &info) == 0 else { throw Error.cliNotFound }
-        guard (info.st_mode & S_IFMT) == S_IFREG else {
-            throw Error.invalidCLI("executable is not a regular file")
-        }
-        guard info.st_uid == geteuid() else {
-            throw Error.invalidCLI("executable is not owned by the current user")
-        }
-        guard info.st_mode & mode_t(0o022) == 0 else {
-            throw Error.invalidCLI("executable is group- or world-writable")
-        }
+    /// Keeps the first successful read. The signature is read from the app
+    /// bundle on disk, so once an update replaces that bundle the running
+    /// process can no longer read it. A failed read is retried.
+    final class RunningTeamID: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cached: String?
 
+        func value(read: () throws -> String) throws -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            if let cached { return cached }
+            let teamID = try read()
+            cached = teamID
+            return teamID
+        }
+    }
+
+    private static let runningTeamID = RunningTeamID()
+
+    /// Call at launch, before an update can replace the app bundle.
+    static func rememberRunningTeamID() {
+        _ = try? runningTeamID.value(read: readRunningTeamID)
+    }
+
+    private static func readRunningTeamID() throws -> String {
         var currentCode: SecCode?
         guard SecCodeCopySelf([], &currentCode) == errSecSuccess,
               let currentCode else {
@@ -939,6 +951,23 @@ enum ProviderCredentialHandoffRunner {
               teamID == "YF7XNRJUG4" else {
             throw Error.invalidCLI("Malibu Team ID is unavailable")
         }
+        return teamID
+    }
+
+    private static func validateInstalledExecutable(_ executableURL: URL) throws -> ExecutableIdentity {
+        var info = stat()
+        guard lstat(executableURL.path, &info) == 0 else { throw Error.cliNotFound }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            throw Error.invalidCLI("executable is not a regular file")
+        }
+        guard info.st_uid == geteuid() else {
+            throw Error.invalidCLI("executable is not owned by the current user")
+        }
+        guard info.st_mode & mode_t(0o022) == 0 else {
+            throw Error.invalidCLI("executable is group- or world-writable")
+        }
+
+        let teamID = try runningTeamID.value(read: readRunningTeamID)
 
         var staticCode: SecStaticCode?
         guard SecStaticCodeCreateWithPath(executableURL as CFURL, [], &staticCode) == errSecSuccess,

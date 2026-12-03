@@ -126,6 +126,7 @@ final class AppBundleRelaunchWatcherTests: XCTestCase {
         XCTAssertEqual(readiness(state: "update_in_progress"), .blocked)
         XCTAssertEqual(readiness(state: "rollback_in_progress"), .blocked)
         XCTAssertEqual(readiness(lease: "maintenance"), .blocked)
+        XCTAssertEqual(readiness(state: "locally_ready_connecting", lease: "startup"), .unknown)
         // A Malibu-driven update relaunches through CLIUpdateRunner itself.
         XCTAssertEqual(readiness(update: true), .blocked)
         XCTAssertEqual(readiness(repair: true), .blocked)

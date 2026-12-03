@@ -87,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor [weak self] in
             await self?.handleStartup()
         }
+        ProviderCredentialHandoffRunner.rememberRunningTeamID()
         // SPEC-025 §3.3: relaunch onto the installed bundle after the
         // CLI-owned update swaps it, instead of running stale code.
         bundleRelaunchMonitor = AppBundleRelaunchMonitor(readiness: { [weak self] in
