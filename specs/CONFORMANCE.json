@@ -12846,13 +12846,17 @@
       "implementation": [
         "phase5-gateway/cmd/relay-blind-client/main.go:copyPrivacyResponse",
         "relayblind/reservation_verify.go:VerifyPrivacyReservation",
-        "phase5-gateway/cmd/relay-blind-client/main.go:fetchPrivacyDirectory"
+        "phase5-gateway/cmd/relay-blind-client/main.go:fetchPrivacyDirectory",
+        "phase5-gateway/cmd/malibu-privacy-proxy/main.go:fetchDirectory",
+        "phase5-gateway/cmd/malibu-privacy-proxy/main.go:approvedBuild"
       ],
       "tests": [
         "phase5-gateway/cmd/relay-blind-client/main_test.go:TestPrivacyClientDecryptsStreamAndNonStream",
         "phase5-gateway/cmd/relay-blind-client/main_test.go:TestPrivacyClientRejectsTruncatedMissingFinal",
         "phase5-gateway/cmd/relay-blind-client/main_test.go:TestPrivacyClientRejectsSeqGapReorderTamperAfterFinal",
-        "phase5-gateway/cmd/relay-blind-client/directory_test.go:TestPrivacyClientAutoPinsFromSignedDirectory"
+        "phase5-gateway/cmd/relay-blind-client/directory_test.go:TestPrivacyClientAutoPinsFromSignedDirectory",
+        "phase5-gateway/cmd/malibu-privacy-proxy/trust_test.go:TestMalibuPrivacyProxyRejectsUnprovenProvider",
+        "phase5-gateway/cmd/malibu-privacy-proxy/trust_test.go:TestMalibuPrivacyProxyFollowsDirectoryLog"
       ],
       "journeys": [
         "JOURNEY-PRIVACY-CLASS-BETA",
@@ -13127,6 +13131,7 @@
       "state": "pending",
       "implementation": [
         "phase4-coordinator/internal/relayblind/release_identities.go:LoadReleaseCodeIdentities",
+        "relayblind/release_identity.go:VerifyReleaseCodeIdentity",
         "phase4-coordinator/internal/relayblind/privacy_authority.go:RefreshReleaseIdentities",
         "ops/pearl-updater/macprovider-pearl-update:install_privacy_release_identity"
       ],

@@ -40,6 +40,7 @@ type trustFixture struct {
 	attestationSg string
 	bundle        *relayblind.PrivacyAppAttestBundle
 	appleRoot     *x509.Certificate
+	identity      ed25519.PublicKey
 	directoryKey  ed25519.PrivateKey
 	directory     []byte
 	log           []byte
@@ -66,6 +67,7 @@ func newTrustFixture(t *testing.T, now time.Time) *trustFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.identity = idPub
 	_, f.directoryKey, err = ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -92,20 +94,7 @@ func newTrustFixture(t *testing.T, now time.Time) *trustFixture {
 
 	f.attest(t, relayblind.EncodeBase64URL(idPub), base64.StdEncoding.EncodeToString(sePoint[1:]))
 
-	f.directory = must[[]byte](t)(relayblind.SignIdentityDirectory(relayblind.IdentityDirectory{
-		Version:       relayblind.IdentityDirectoryVersion,
-		PrivacyClass:  relayblind.PrivacyClassV1,
-		IssuedAtUnix:  now.Unix() - 10,
-		ExpiresAtUnix: now.Unix() + 290,
-		Entries: []relayblind.IdentityDirectoryEntry{{
-			IdentityPublicKey:      relayblind.EncodeBase64URL(idPub),
-			Fingerprint:            relayblind.PublicKeyFingerprint(idPub),
-			SEPublicKeyFingerprint: relayblind.PublicKeyFingerprint(sePoint[1:]),
-			Source:                 relayblind.IdentityDirectorySourceEnrolled,
-			EnrolledAtUnix:         now.Unix() - 60,
-		}},
-	}, f.directoryKey))
-	f.log = f.signLog(t, f.directory)
+	f.signDirectory(t, relayblind.PublicKeyFingerprint(sePoint[1:]))
 
 	f.releaseKey = must[*ecdsa.PrivateKey](t)(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
 	f.signRelease(t, testCDHash)
@@ -183,8 +172,28 @@ func (f *trustFixture) attest(t *testing.T, identityKey, seKey string) {
 	}
 }
 
-// signLog returns the transparency log that holds the given directories in order.
-func (f *trustFixture) signLog(t *testing.T, directories ...[]byte) []byte {
+// signDirectory lists the provider and puts the directory in a new log.
+func (f *trustFixture) signDirectory(t *testing.T, seFingerprint string) {
+	t.Helper()
+	f.directory = must[[]byte](t)(relayblind.SignIdentityDirectory(relayblind.IdentityDirectory{
+		Version:       relayblind.IdentityDirectoryVersion,
+		PrivacyClass:  relayblind.PrivacyClassV1,
+		IssuedAtUnix:  f.now.Unix() - 10,
+		ExpiresAtUnix: f.now.Unix() + 290,
+		Entries: []relayblind.IdentityDirectoryEntry{{
+			IdentityPublicKey:      relayblind.EncodeBase64URL(f.identity),
+			Fingerprint:            relayblind.PublicKeyFingerprint(f.identity),
+			SEPublicKeyFingerprint: seFingerprint,
+			Source:                 relayblind.IdentityDirectorySourceEnrolled,
+			EnrolledAtUnix:         f.now.Unix() - 60,
+		}},
+	}, f.directoryKey))
+	f.log = f.signLog(t, 0, f.directory)
+}
+
+// signLog returns the transparency log that holds the given directories in
+// order, with a proof that it extends its own first fromSize entries.
+func (f *trustFixture) signLog(t *testing.T, fromSize uint64, directories ...[]byte) []byte {
 	t.Helper()
 	resp := relayblind.DirectoryLogResponse{Version: relayblind.DirectoryLogResponseVersion, TreeSize: uint64(len(directories))}
 	prev := relayblind.GenesisPrevEntryHash
@@ -201,6 +210,9 @@ func (f *trustFixture) signLog(t *testing.T, directories ...[]byte) []byte {
 		prev = hash
 	}
 	resp.InclusionProof = append([]string{}, must[[]string](t)(relayblind.ComputeDirectoryLogInclusionProof(resp.TreeSize-1, hashes))...)
+	if fromSize > 0 {
+		resp.ConsistencyProof = must[[]string](t)(relayblind.ComputeDirectoryLogConsistencyProof(fromSize, hashes))
+	}
 	if err := relayblind.SignDirectoryLogResponse(&resp, f.directoryKey); err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +240,7 @@ func (f *trustFixture) config(upstreamURL string) proxyConfig {
 		APIKey:             "mp_test_key",
 		DirectoryPublicKey: f.directoryKey.Public().(ed25519.PublicKey),
 		Now:                func() time.Time { return f.now },
-		ReleaseBaseURL:     upstreamURL + "/releases",
+		ReleaseURLs:        []string{upstreamURL + "/unavailable/v%s.json", upstreamURL + "/releases/v%s.json"},
 		ReleaseSigningKey:  &f.releaseKey.PublicKey,
 		AppAttestRoot:      f.appleRoot,
 	}
@@ -236,15 +248,17 @@ func (f *trustFixture) config(upstreamURL string) proxyConfig {
 
 // serve answers the requests that carry proof and reports whether it did.
 func (f *trustFixture) serve(w http.ResponseWriter, r *http.Request) bool {
-	switch r.URL.Path {
+	switch strings.Replace(r.URL.Path, "1.8.304", testVersion, 1) {
 	case "/v1/privacy-class/directory":
 		_, _ = w.Write(f.directory)
 	case "/v1/privacy-class/directory/log":
 		_, _ = w.Write(f.log)
-	case "/releases/v" + testVersion + "/pearl-release.json":
+	case "/releases/v" + testVersion + ".json":
 		_, _ = w.Write(f.release)
-	case "/releases/v" + testVersion + "/pearl-release.json.sig":
+	case "/releases/v" + testVersion + ".json.sig":
 		_, _ = w.Write(f.releaseSig)
+	case "/unavailable/v" + testVersion + ".json":
+		w.WriteHeader(http.StatusNotFound)
 	default:
 		return false
 	}
@@ -304,7 +318,12 @@ func TestMalibuPrivacyProxyRejectsUnprovenProvider(t *testing.T) {
 		{"no proof", "privacy_key_attestation_rejected", func(t *testing.T, f *trustFixture) { f.bundle = nil }},
 		{"build other than the release", "privacy_key_attestation_rejected", func(t *testing.T, f *trustFixture) { f.signRelease(t, strings.Repeat("c", 40)) }},
 		{"release not signed by the release key", "privacy_build_rejected", func(t *testing.T, f *trustFixture) { f.releaseSig = newTrustFixture(t, now).releaseSig }},
-		{"directory missing from the log", "privacy_directory_rejected", func(t *testing.T, f *trustFixture) { f.log = f.signLog(t, []byte("another directory")) }},
+		{"directory missing from the log", "privacy_directory_rejected", func(t *testing.T, f *trustFixture) { f.log = f.signLog(t, 0, []byte("another directory")) }},
+		{"directory lists another Secure Enclave key", "privacy_key_attestation_rejected", func(t *testing.T, f *trustFixture) {
+			f.signDirectory(t, relayblind.PublicKeyFingerprint([]byte("another key")))
+		}},
+		{"build that is not a release", "privacy_build_rejected", func(t *testing.T, f *trustFixture) { f.attestation.BinaryVersion = "1.8.305-dev" }},
+		{"signed metadata of another release", "privacy_build_rejected", func(t *testing.T, f *trustFixture) { f.attestation.BinaryVersion = "1.8.304" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			trust := newTrustFixture(t, now)
@@ -329,7 +348,7 @@ func TestMalibuPrivacyProxyRejectsUnprovenProvider(t *testing.T) {
 				t.Fatal(err)
 			}
 			rec := httptest.NewRecorder()
-			proxy.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			proxy.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/chat/completions",
 				strings.NewReader(`{"model":"test-model","messages":[{"role":"user","content":"secret canary"}]}`)))
 			if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), tc.code) {
 				t.Fatalf("status=%d body=%s, want 502 %s", rec.Code, rec.Body.String(), tc.code)
@@ -338,22 +357,71 @@ func TestMalibuPrivacyProxyRejectsUnprovenProvider(t *testing.T) {
 	}
 }
 
-func TestMalibuPrivacyProxyRejectsRolledBackDirectoryLog(t *testing.T) {
-	trust := newTrustFixture(t, time.Now().UTC().Truncate(time.Second))
-	trust.log = trust.signLog(t, []byte("older directory"), trust.directory)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { trust.serve(w, r) }))
-	defer upstream.Close()
-	proxy, err := newPrivacyProxy(trust.config(upstream.URL))
+func TestMalibuPrivacyProxyFollowsDirectoryLog(t *testing.T) {
+	older, newer := []byte("older directory"), []byte("newer directory")
+	for _, tc := range []struct {
+		name, err string
+		next      func(t *testing.T, f *trustFixture) []byte
+	}{
+		{"log grew", "", func(t *testing.T, f *trustFixture) []byte { return f.signLog(t, 2, older, f.directory, newer) }},
+		{"log rolled back", "rolled back", func(t *testing.T, f *trustFixture) []byte { return f.signLog(t, 0, f.directory) }},
+		{"log forked", "consistency proof", func(t *testing.T, f *trustFixture) []byte { return f.signLog(t, 2, newer, f.directory, older) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			trust := newTrustFixture(t, time.Now().UTC().Truncate(time.Second))
+			trust.log = trust.signLog(t, 0, older, trust.directory)
+			wantFromSize := ""
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.URL.Query().Get("from_size"); strings.HasSuffix(r.URL.Path, "/log") && got != wantFromSize {
+					t.Errorf("from_size=%q, want %q", got, wantFromSize)
+				}
+				trust.serve(w, r)
+			}))
+			defer upstream.Close()
+			proxy, err := newPrivacyProxy(trust.config(upstream.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := proxy.fetchDirectory(context.Background(), "k"); err != nil {
+				t.Fatal(err)
+			}
+			trust.log, wantFromSize = tc.next(t, trust), "2"
+			trust.now = trust.now.Add(31 * time.Second) // past the directory cache
+			_, err = proxy.fetchDirectory(context.Background(), "k")
+			if (err == nil) != (tc.err == "") || (err != nil && !strings.Contains(err.Error(), tc.err)) {
+				t.Fatalf("err=%v, want %q", err, tc.err)
+			}
+		})
+	}
+}
+
+func TestMalibuPrivacyProxyRefusesForeignCallers(t *testing.T) {
+	trust := newTrustFixture(t, time.Now().UTC())
+	proxy, err := newPrivacyProxy(trust.config("http://127.0.0.1:1"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := proxy.fetchDirectory(context.Background(), "k"); err != nil {
-		t.Fatal(err)
-	}
-	trust.now = trust.now.Add(31 * time.Second) // past the directory cache
-	trust.log = trust.signLog(t, trust.directory)
-	if _, err := proxy.fetchDirectory(context.Background(), "k"); err == nil || !strings.Contains(err.Error(), "rolled back") {
-		t.Fatalf("err=%v, want a rolled back log", err)
+	for _, tc := range []struct {
+		host, origin string
+		want         int
+	}{
+		{"127.0.0.1:11436", "", http.StatusOK},
+		{"localhost:11436", "http://localhost:3000", http.StatusOK},
+		{"[::1]:11436", "", http.StatusOK},
+		{"127.0.0.1:11436", "https://other.example", http.StatusForbidden},
+		{"127.0.0.1:11436", "null", http.StatusForbidden},
+		{"rebound.example:11436", "", http.StatusForbidden},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.Host = tc.host
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		rec := httptest.NewRecorder()
+		proxy.Handler().ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Errorf("host=%q origin=%q: status=%d, want %d", tc.host, tc.origin, rec.Code, tc.want)
+		}
 	}
 }
 

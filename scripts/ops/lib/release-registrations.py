@@ -199,11 +199,11 @@ def facts(cfg_path, overlay_path, unit, version, metrics_url):
     print(json.dumps(doc, sort_keys=True))
 
 
-def write_atomic(directory, name, payload, uid, gid):
+def write_atomic(directory, name, payload, uid, gid, mode=0o640):
     fd, tmp = tempfile.mkstemp(prefix=".stage-", dir=directory)
     try:
         os.fchown(fd, uid, gid)
-        os.fchmod(fd, 0o640)
+        os.fchmod(fd, mode)
         os.write(fd, payload)
         os.fsync(fd)
         os.close(fd)
@@ -221,11 +221,11 @@ def write_atomic(directory, name, payload, uid, gid):
         os.close(dfd)
 
 
-def stage(directory, version, owner, group, json_b64, sig_b64):
+def stage(directory, version, owner, group, json_b64, sig_b64, public_dir):
     import grp
     import pwd
 
-    if not VERSION.match(version) or not os.path.isabs(directory):
+    if not VERSION.match(version) or not os.path.isabs(directory) or not os.path.isabs(public_dir):
         fail("bad version or directory")
     uid, gid = pwd.getpwnam(owner).pw_uid, grp.getgrnam(group).gr_gid
     payload, signature = base64.b64decode(json_b64, validate=True), base64.b64decode(sig_b64, validate=True)
@@ -247,6 +247,11 @@ def stage(directory, version, owner, group, json_b64, sig_b64):
                 fail("%s exists and is not a regular file" % path)
             if have != want:
                 fail("%s exists with different bytes; refusing to replace a signed release identity" % path)
+    # Buyers check the build against this public copy, so it comes first: the
+    # coordinator routes to the build once the private copy lands.
+    os.makedirs(public_dir, mode=0o755, exist_ok=True)
+    write_atomic(public_dir, name, payload, os.geteuid(), os.getegid(), 0o644)
+    write_atomic(public_dir, name + ".sig", signature, os.geteuid(), os.getegid(), 0o644)
     # Payload first, signature last (as the Pearl updater): the coordinator
     # never pairs a new signature with an old payload.
     write_atomic(directory, name, payload, uid, gid)
@@ -513,7 +518,7 @@ def main(argv):
     cmd, args = argv[0], argv[1:]
     if cmd == "facts" and len(args) == 5:
         facts(*args)
-    elif cmd == "stage" and len(args) == 6:
+    elif cmd == "stage" and len(args) == 7:
         stage(*args)
     elif cmd == "unapproved" and len(args) in (2, 4):
         unapproved(*args)
