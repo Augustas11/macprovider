@@ -236,11 +236,17 @@ func compileSwarmFlow(flow string, validNames map[string]struct{}) ([][]string, 
 }
 
 func validateSwarmPolicyHeaders(r *http.Request) (string, string) {
-	if strings.TrimSpace(r.Header.Get("X-MacProvider-Privacy-Class")) != "" {
+	if len(r.Header.Values("X-MacProvider-Privacy-Class")) > 0 {
 		return "invalid_swarm_spec", "X-MacProvider-Privacy-Class is not supported on plaintext swarm orchestration endpoints"
 	}
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-MacProvider-Privacy-Mode")), "relay_blind_required") {
-		return "invalid_swarm_spec", "X-MacProvider-Privacy-Mode: relay_blind_required is not supported on plaintext swarm orchestration endpoints"
+	privacyModes := r.Header.Values("X-MacProvider-Privacy-Mode")
+	if len(privacyModes) > 1 {
+		return "invalid_swarm_spec", "X-MacProvider-Privacy-Mode must be provided at most once"
+	}
+	for _, val := range privacyModes {
+		if strings.EqualFold(strings.TrimSpace(val), "relay_blind_required") {
+			return "invalid_swarm_spec", "X-MacProvider-Privacy-Mode: relay_blind_required is not supported on plaintext swarm orchestration endpoints"
+		}
 	}
 	return "", ""
 }
@@ -523,8 +529,10 @@ func (s *Server) executeSwarmSeat(
 		"X-MacProvider-Engine-Select",
 		"X-MacProvider-Engine",
 	} {
-		if val := strings.TrimSpace(parentReq.Header.Get(hdrName)); val != "" {
-			subReq.Header.Set(hdrName, val)
+		for _, val := range parentReq.Header.Values(hdrName) {
+			if trimmed := strings.TrimSpace(val); trimmed != "" {
+				subReq.Header.Add(hdrName, trimmed)
+			}
 		}
 	}
 	subReq.Header.Set(swarmIDHeader, swarmID)
@@ -707,15 +715,20 @@ func buildSwarmRollup(execs []swarmSeatExecution) swarmRollupSummary {
 	}
 }
 
-func extractBalancedJSONObjects(text string) []string {
-	var objs []string
+type jsonObjectSpan struct {
+	raw    string
+	endPos int
+}
+
+func extractBalancedJSONObjects(text string) []jsonObjectSpan {
+	var objs []jsonObjectSpan
 	depth := 0
 	inStr := false
 	escaped := false
 	start := -1
 	for i := 0; i < len(text); i++ {
 		c := text[i]
-		if inStr {
+		if depth > 0 && inStr {
 			if escaped {
 				escaped = false
 				continue
@@ -731,7 +744,9 @@ func extractBalancedJSONObjects(text string) []string {
 		}
 		switch c {
 		case '"':
-			inStr = true
+			if depth > 0 {
+				inStr = true
+			}
 		case '{':
 			if depth == 0 {
 				start = i
@@ -741,7 +756,7 @@ func extractBalancedJSONObjects(text string) []string {
 			if depth > 0 {
 				depth--
 				if depth == 0 && start >= 0 {
-					objs = append(objs, text[start:i+1])
+					objs = append(objs, jsonObjectSpan{raw: text[start : i+1], endPos: i + 1})
 					start = -1
 				}
 			}
@@ -762,8 +777,12 @@ func parseCouncilLaneOutput(exec swarmSeatExecution) swarmCouncilLaneVerdict {
 		return out
 	}
 
-	// 1. Try JSON verdict objects (supports both single-line and multi-line/fenced JSON),
-	// scanning from the last object backward.
+	// 1. Find the last JSON verdict object and its end offset.
+	var (
+		jsonVerdict swarmCouncilLaneVerdict
+		jsonFound   bool
+		jsonEndPos  int
+	)
 	objs := extractBalancedJSONObjects(exec.Content)
 	for i := len(objs) - 1; i >= 0; i-- {
 		var obj struct {
@@ -774,57 +793,87 @@ func parseCouncilLaneOutput(exec swarmSeatExecution) swarmCouncilLaneVerdict {
 			Low      int    `json:"low"`
 			Info     int    `json:"info"`
 		}
-		if json.Unmarshal([]byte(objs[i]), &obj) == nil && strings.TrimSpace(obj.Verdict) != "" {
+		if json.Unmarshal([]byte(objs[i].raw), &obj) == nil && strings.TrimSpace(obj.Verdict) != "" {
 			v := strings.ToUpper(strings.TrimSpace(obj.Verdict))
+			jsonFound = true
+			jsonEndPos = objs[i].endPos
+			jsonVerdict = out
 			if (v == "PASS" || v == "FAIL") && obj.Critical >= 0 && obj.High >= 0 && obj.Medium >= 0 && obj.Low >= 0 && obj.Info >= 0 {
-				out.Valid = true
-				out.Verdict = v
-				out.Critical = obj.Critical
-				out.High = obj.High
-				out.Medium = obj.Medium
-				out.Low = obj.Low
-				out.Info = obj.Info
-				return out
+				jsonVerdict.Valid = true
+				jsonVerdict.Verdict = v
+				jsonVerdict.Critical = obj.Critical
+				jsonVerdict.High = obj.High
+				jsonVerdict.Medium = obj.Medium
+				jsonVerdict.Low = obj.Low
+				jsonVerdict.Info = obj.Info
 			}
-			return out
+			break
 		}
 	}
 
-	// 2. Try anchored VERDICT: PASS|FAIL line from the bottom up.
-	lines := strings.Split(exec.Content, "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(lines[i])
+	// 2. Find the last anchored VERDICT: PASS|FAIL line and its end offset.
+	var (
+		lineVerdict swarmCouncilLaneVerdict
+		lineFound   bool
+		lineEndPos  int
+	)
+	offset := 0
+	for _, rawLine := range strings.Split(exec.Content, "\n") {
+		endPos := offset + len(rawLine)
+		offset = endPos + 1
+		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue
 		}
 		if m := councilVerdictLineRe.FindStringSubmatch(line); len(m) == 2 {
+			lineFound = true
+			lineEndPos = endPos
+			cand := out
 			seenSev := make(map[string]bool, 5)
 			counts := map[string]int{"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+			bad := false
 			for _, sm := range councilSeverityRe.FindAllStringSubmatch(line, -1) {
 				n, err := strconv.Atoi(sm[1])
 				if err != nil || n < 0 {
-					// Fail closed on overflowing or malformed severity count.
-					return out
+					bad = true
+					break
 				}
 				sev := strings.ToUpper(sm[2])
 				if seenSev[sev] {
-					// Fail closed on ambiguous duplicate severity count on the same line.
-					return out
+					bad = true
+					break
 				}
 				seenSev[sev] = true
 				counts[sev] = n
 			}
-			out.Valid = true
-			out.Verdict = strings.ToUpper(m[1])
-			out.Critical = counts["CRITICAL"]
-			out.High = counts["HIGH"]
-			out.Medium = counts["MEDIUM"]
-			out.Low = counts["LOW"]
-			out.Info = counts["INFO"]
-			return out
+			if !bad {
+				cand.Valid = true
+				cand.Verdict = strings.ToUpper(m[1])
+				cand.Critical = counts["CRITICAL"]
+				cand.High = counts["HIGH"]
+				cand.Medium = counts["MEDIUM"]
+				cand.Low = counts["LOW"]
+				cand.Info = counts["INFO"]
+			}
+			lineVerdict = cand
 		}
 	}
-	return out
+
+	// Pick whichever verdict signal appears later in the output so an earlier
+	// quoted JSON example in prose cannot override a concluding VERDICT: FAIL line.
+	switch {
+	case jsonFound && lineFound:
+		if lineEndPos >= jsonEndPos {
+			return lineVerdict
+		}
+		return jsonVerdict
+	case lineFound:
+		return lineVerdict
+	case jsonFound:
+		return jsonVerdict
+	default:
+		return out
+	}
 }
 
 func aggregateSwarmCouncil(execs []swarmSeatExecution, thresholds swarmCouncilThresholds) *swarmCouncilSummary {
@@ -879,7 +928,7 @@ func selectRoutedSpecialist(routerOutput string, specialists []swarmAgentSpec) s
 			AgentName string `json:"agent_name"`
 			SeatID    string `json:"seat_id"`
 		}
-		if json.Unmarshal([]byte(objs[i]), &obj) == nil {
+		if json.Unmarshal([]byte(objs[i].raw), &obj) == nil {
 			for _, candidate := range []string{obj.AgentName, obj.Agent, obj.SeatID} {
 				cand := strings.TrimSpace(candidate)
 				if cand == "" {
@@ -1319,7 +1368,7 @@ func (s *Server) runSwarmSpec(
 			succeededCount++
 		}
 	}
-	if succeededCount == 0 && !resp.BudgetReached {
+	if succeededCount == 0 && len(resp.Seats) > 0 {
 		resp.Status = "failed"
 	}
 
@@ -1567,6 +1616,7 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 	allExecs := make([]swarmSeatExecution, 0, totalPlannedSeats)
 	budgetReached := false
 	completedTasks := 0
+	partialTasks := 0
 	for _, res := range results {
 		allExecs = append(allExecs, res.Seats...)
 		if res.BudgetReached {
@@ -1574,12 +1624,14 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 		}
 		if res.Status == "completed" {
 			completedTasks++
+		} else if res.Status == "partial" {
+			partialTasks++
 		}
 	}
 	status := "completed"
 	if budgetReached {
 		status = "budget_exceeded"
-	} else if completedTasks == 0 {
+	} else if completedTasks == 0 && partialTasks == 0 {
 		status = "failed"
 	} else if completedTasks < len(results) {
 		status = "partial"

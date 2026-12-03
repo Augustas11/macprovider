@@ -531,6 +531,23 @@ func TestCouncilParserAndRouterAdversarialCases(t *testing.T) {
 		t.Fatalf("expected FAIL with 1 critical, got %+v", lv)
 	}
 
+	// Earlier quoted JSON PASS in prose must NOT override a concluding VERDICT: FAIL line.
+	lvQuoted := parseCouncilLaneOutput(swarmSeatExecution{
+		SeatID: "sec", Role: "security", Status: "succeeded",
+		Content: "The schema expects {\"verdict\": \"PASS\", \"critical\": 0, \"high\": 0, \"medium\": 0} when clean.\nFinding 1: SQLi.\nVERDICT: FAIL (1 CRITICAL, 0 HIGH, 0 MEDIUM)",
+	})
+	if !lvQuoted.Valid || lvQuoted.Verdict != "FAIL" || lvQuoted.Critical != 1 {
+		t.Fatalf("expected concluding VERDICT: FAIL to beat earlier quoted JSON PASS, got %+v", lvQuoted)
+	}
+
+	// Multi-value X-MacProvider-Privacy-Mode header must be rejected fail-closed.
+	dupHdrReq := httptest.NewRequest(http.MethodPost, "/v1/swarm/completions", nil)
+	dupHdrReq.Header.Add("X-MacProvider-Privacy-Mode", "pool")
+	dupHdrReq.Header.Add("X-MacProvider-Privacy-Mode", "relay_blind_required")
+	if code, _ := validateSwarmPolicyHeaders(dupHdrReq); code == "" {
+		t.Fatalf("expected duplicate X-MacProvider-Privacy-Mode to be rejected")
+	}
+
 	// Overflowing severity count must fail closed (Valid=false, Verdict=ERROR).
 	lvOver := parseCouncilLaneOutput(swarmSeatExecution{
 		SeatID: "sec", Role: "security", Status: "succeeded",
