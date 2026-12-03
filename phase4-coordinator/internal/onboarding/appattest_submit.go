@@ -203,8 +203,9 @@ func (h *Handler) appAttestDeps(w http.ResponseWriter, r *http.Request) (string,
 // bound to the bearer credential (SPEC-033 §5.7.1 step 1). When the optional
 // JSON body sets {"rotate": true}, a fresh challenge is issued even if the
 // provider already has a recorded key (issue #2563: CDHash-bound key rotation
-// across Malibu.app upgrades); otherwise an already-recorded provider receives
-// status "already_recorded" with its current key id for backward compatibility.
+// across Malibu.app upgrades); otherwise an already-recorded provider whose
+// attestation is stored receives status "already_recorded" with its current key
+// id for backward compatibility.
 func (h *Handler) HandleAppAttestChallenge(w http.ResponseWriter, r *http.Request) {
 	providerID, recorder, ok := h.appAttestDeps(w, r)
 	if !ok {
@@ -232,7 +233,18 @@ func (h *Handler) HandleAppAttestChallenge(w http.ResponseWriter, r *http.Reques
 			writeJSONError(w, http.StatusServiceUnavailable, "app_attest_unavailable", "app attest record lookup failed")
 			return
 		}
-		if recorded {
+		// A key whose attestation was never stored must be enrolled again.
+		stored := true
+		if recorded && h.AppAttestAttestationStored != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), appAttestStoreTimeout)
+			stored, err = h.AppAttestAttestationStored(ctx, providerID, base64.RawURLEncoding.EncodeToString(existing.KeyID))
+			cancel()
+			if err != nil {
+				writeJSONError(w, http.StatusServiceUnavailable, "app_attest_unavailable", "app attest attestation lookup failed")
+				return
+			}
+		}
+		if recorded && stored {
 			writeJSON(w, http.StatusOK, appAttestChallengeResponse{Status: "already_recorded", ProviderID: providerID, KeyID: base64.StdEncoding.EncodeToString(existing.KeyID)})
 			return
 		}
@@ -331,16 +343,22 @@ func (h *Handler) HandleAppAttestSubmit(w http.ResponseWriter, r *http.Request) 
 	}
 	switch outcome {
 	case AppAttestRecorded:
+		if h.OnAppAttestRecorded != nil {
+			h.OnAppAttestRecorded(providerID)
+		}
 		if h.AppAttestAttestationSink != nil {
 			sinkCtx, cancelSink := context.WithTimeout(context.Background(), appAttestStoreTimeout)
 			clientHash := sha256.Sum256(clientData)
-			if sinkErr := h.AppAttestAttestationSink(sinkCtx, providerID, base64.RawURLEncoding.EncodeToString(keyID), attestation, clientHash[:], h.appAttestNow()); sinkErr != nil {
-				fmt.Printf("app_attest_bundle_record_failed provider_id=%s\n", providerID)
-			}
+			sinkErr := h.AppAttestAttestationSink(sinkCtx, providerID, base64.RawURLEncoding.EncodeToString(keyID), attestation, clientHash[:], h.appAttestNow())
 			cancelSink()
-		}
-		if h.OnAppAttestRecorded != nil {
-			h.OnAppAttestRecorded(providerID)
+			if sinkErr != nil {
+				// The key cannot earn the SPEC-049 code-bound label without its
+				// attestation. Malibu.app retries, and the challenge endpoint then
+				// offers a new challenge because this key has none stored.
+				fmt.Printf("app_attest_bundle_record_failed provider_id=%s\n", providerID)
+				writeJSONError(w, http.StatusServiceUnavailable, "app_attest_unavailable", "app attest attestation storage failed")
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, appAttestChallengeResponse{Status: "recorded", ProviderID: providerID, KeyID: base64.StdEncoding.EncodeToString(keyID)})
 	case AppAttestAlreadyRecorded:

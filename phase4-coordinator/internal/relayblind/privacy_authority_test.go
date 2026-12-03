@@ -509,6 +509,9 @@ func (f *privacyFixture) ensureCodeBound() {
 			keyID := sha256.Sum256(pub.Bytes())
 			return keyID[:], pub.Bytes(), true, nil
 		},
+		AttestationLookup: func(context.Context, string, string) ([]byte, []byte, int64, bool, error) {
+			return []byte{0xa1}, make([]byte, 32), 1_800_000_000, true, nil
+		},
 		TeamID:   fixtureTeamID,
 		BundleID: "tech.malibu.app",
 	}); err != nil {

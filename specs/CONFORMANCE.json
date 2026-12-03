@@ -4189,6 +4189,7 @@
         "phase3-binary/Tests/macprovider-cliTests/AppAttestCommandTests.swift::testSubmitBodyHasExactlyThreeKeysAndTrimsStdinWhitespace",
         "phase3-binary/Tests/macprovider-cliTests/AppAttestCommandTests.swift::testCommandsNeverAcceptATokenOnArgv",
         "phase3-binary/app/Tests/MalibuTests/AppAttestEnrollmentTests.swift::testSuccessAttestsClientDataHashAndSubmitsExactArguments",
+        "phase4-coordinator/internal/onboarding/appattest_submit_test.go::TestAppAttestUnstoredAttestationIsEnrolledAgain",
         "phase4-coordinator/internal/onboarding/appattest_submit_test.go::TestAppAttestKeyRotationAcrossUpgrades",
         "phase4-coordinator/internal/stats/migrations/migrations_test.go::TestAppAttestPublicKeyMigrationShape",
         "phase4-coordinator/internal/stats/migrations/migrations_test.go::TestAppAttestKeyRotationMigrationShape"
@@ -13161,6 +13162,8 @@
         "phase4-coordinator/internal/relayblind/directory_service.go:LoadIdentityDirectorySigningKey",
         "phase4-coordinator/internal/buyer/privacy_class.go:handlePrivacyDirectory",
         "phase5-gateway/internal/router/privacy_directory.go:handlePrivacyDirectory",
+        "phase4-coordinator/internal/relayblind/store_directory_log.go:AppendDirectoryLog",
+        "relayblind/directory_log_nodes.go:DirectoryLogNodeReader",
         "relayblind/directory.go:VerifyIdentityDirectory"
       ],
       "tests": [
@@ -13169,6 +13172,8 @@
         "phase4-coordinator/internal/relayblind/privacy_enrollment_test.go:TestIdentityDirectorySigningKeyCustody",
         "phase4-coordinator/internal/buyer/privacy_directory_test.go:TestPrivacyDirectoryRoute",
         "phase5-gateway/internal/router/privacy_directory_test.go:TestPrivacyDirectoryPassthrough",
+        "relayblind/directory_log_nodes_test.go:TestDirectoryLogNodeReaderMatchesReference",
+        "phase4-coordinator/internal/relayblind/trust_root_coordinator_test.go:TestStoreDirectoryLogStoredNodesMatchReference",
         "phase5-gateway/cmd/relay-blind-client/directory_test.go:TestPrivacyClientDirectoryRejections"
       ],
       "journeys": [
@@ -13374,6 +13379,7 @@
         "phase4-coordinator/internal/relayblind/privacy_code_bound_test.go:TestCodeBoundEvidenceNeverChangesPostureVerdict",
         "phase4-coordinator/internal/relayblind/privacy_code_bound_test.go:TestCodeBoundEvidenceIsClosed",
         "phase4-coordinator/internal/relayblind/privacy_code_bound_test.go:TestPrivacyCodeBoundVector",
+        "phase4-coordinator/internal/relayblind/privacy_code_bound_test.go:TestCodeBoundRequiresStoredAttestationForTheKey",
         "phase4-coordinator/internal/ws/privacy_code_bound_test.go:TestPrivacyCodeBoundEvidenceRoundTrip",
         "phase4-coordinator/internal/stats/metrics/metrics_test.go:TestPrivacyCodeBoundRejectionMetrics"
       ],

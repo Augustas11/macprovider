@@ -97,7 +97,8 @@ func TestPrivacyCodeBoundEvidenceRoundTrip(t *testing.T) {
 		Lookup: func(_ context.Context, providerID string) ([]byte, []byte, bool, error) {
 			return keyID[:], appPublic.Bytes(), providerID == "provider-a", nil
 		},
-		TeamID: "AB12CD34EF", BundleID: "tech.malibu.app",
+		AttestationLookup: wsTestAttestation,
+		TeamID:            "AB12CD34EF", BundleID: "tech.malibu.app",
 	}); err != nil {
 		t.Fatal(err)
 	}

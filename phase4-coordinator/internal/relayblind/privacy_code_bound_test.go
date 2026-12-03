@@ -71,7 +71,16 @@ func newCodeBoundFixture(t *testing.T) *codeBoundFixture {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	f.storeAttestation()
 	return f
+}
+
+// storeAttestation records an attestation for the fixture's current key.
+func (f *codeBoundFixture) storeAttestation() {
+	f.t.Helper()
+	if err := f.store.RecordAppAttestAttestation(context.Background(), f.providerID, encodeBase64URL(f.keyID), []byte{0xa1}, make([]byte, 32), f.now); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 func (f *codeBoundFixture) recordLookup(ctx context.Context, providerID string) ([]byte, []byte, bool, error) {
@@ -574,7 +583,7 @@ func TestCodeBoundKeyRotationRefreshesCacheAndAttestation(t *testing.T) {
 	if err := f.store.RecordAppAttestAttestation(ctx, f.providerID, encodeBase64URL(f.keyID), att2Obj, att2Hash[:], f.now.Add(time.Minute)); err != nil {
 		t.Fatalf("RecordAppAttestAttestation key 2: %v", err)
 	}
-	gotObj, gotHash, gotEnrolled, ok, err := f.store.LookupAppAttestAttestation(ctx, f.providerID)
+	gotObj, gotHash, gotEnrolled, ok, err := f.store.LookupAppAttestAttestation(ctx, f.providerID, encodeBase64URL(f.keyID))
 	if err != nil || !ok || !bytes.Equal(gotObj, att2Obj) || !bytes.Equal(gotHash, att2Hash[:]) || gotEnrolled != f.now.Add(time.Minute).Unix() {
 		t.Fatalf("LookupAppAttestAttestation after rotation: ok=%v err=%v obj=%x", ok, err, gotObj)
 	}
@@ -593,6 +602,7 @@ func TestCodeBoundKeyRotationRefreshesCacheAndAttestation(t *testing.T) {
 	f.appKey = key3
 	f.publicKey = pub3
 	f.keyID = id3[:]
+	f.storeAttestation()
 	if outcome, err := f.postureWith(3, f.validEvidence); err != nil || outcome.Assurance != PrivacyAssuranceCodeBound {
 		t.Fatalf("key 3 posture via cache refresh: %+v %v", outcome, err)
 	}
@@ -606,5 +616,46 @@ func TestCodeBoundKeyRotationRefreshesCacheAndAttestation(t *testing.T) {
 	})
 	if err != nil || outcome.Assurance != PrivacyAssurance || outcome.Reason != CodeBoundRejectKeyMismatch {
 		t.Fatalf("old key 2 after rotation to key 3: %+v %v", outcome, err)
+	}
+}
+
+// SPEC-049-R033 item 8: a posture whose App Attest key has no stored attestation
+// stays device-bound, because no buyer could check the label.
+func TestCodeBoundRequiresStoredAttestationForTheKey(t *testing.T) {
+	f := newCodeBoundFixture(t)
+	requireWithheld := func(sequence uint64, reason string) {
+		t.Helper()
+		outcome, err := f.postureWith(sequence, f.validEvidence)
+		if err != nil || outcome.Assurance != PrivacyAssurance || outcome.Reason != reason || outcome.Bundle != nil {
+			t.Fatalf("outcome = %+v err=%v, want %s", outcome, err, reason)
+		}
+		f.requireLabel(PrivacyAssurance)
+	}
+
+	// Only another key of the same provider is stored.
+	otherKey := sha256.Sum256([]byte("rotated-out key"))
+	if err := f.store.RecordAppAttestAttestation(context.Background(), f.providerID, encodeBase64URL(otherKey[:]), []byte{0xa1}, make([]byte, 32), f.now); err != nil {
+		t.Fatal(err)
+	}
+	requireWithheld(1, CodeBoundRejectAttestationMissing)
+
+	// Nothing is stored.
+	if _, err := f.store.db.Exec(`DELETE FROM privacy_app_attest_attestations`); err != nil {
+		t.Fatal(err)
+	}
+	requireWithheld(2, CodeBoundRejectAttestationMissing)
+
+	// The attestation cannot be read.
+	stored := f.auth.codeBound.Load().attestationLookup
+	f.auth.codeBound.Load().attestationLookup = func(context.Context, string, string) ([]byte, []byte, int64, bool, error) {
+		return nil, nil, 0, false, ErrStoreUnavailable
+	}
+	requireWithheld(3, CodeBoundRejectStoreUnavailable)
+	f.auth.codeBound.Load().attestationLookup = stored
+
+	f.storeAttestation()
+	outcome, err := f.postureWith(4, f.validEvidence)
+	if err != nil || outcome.Assurance != PrivacyAssuranceCodeBound || outcome.Bundle == nil {
+		t.Fatalf("outcome with a stored attestation = %+v err=%v", outcome, err)
 	}
 }
