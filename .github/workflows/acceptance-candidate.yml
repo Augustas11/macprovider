@@ -364,6 +364,7 @@ jobs:
             --candidate-commit "$CANDIDATE_COMMIT" \
             --control-commit "$CONTROL_COMMIT" \
             --provider-admission-policy "$PROVIDER_ADMISSION_POLICY" \
+            --part macos \
             "${unsigned_asset_arguments[@]}" \
             --output "$destination/unsigned-acceptance-manifest.json"
 
@@ -495,6 +496,7 @@ jobs:
             --candidate-commit "$CANDIDATE_COMMIT" \
             --control-commit "$CONTROL_COMMIT" \
             --provider-admission-policy "$PROVIDER_ADMISSION_POLICY" \
+            --part pearl \
             --asset "coordinator-linux-amd64=$destination/coordinator-linux-amd64" \
             --asset "coordinator-cli-linux-amd64=$destination/coordinator-cli-linux-amd64" \
             --asset "gateway-linux-amd64=$destination/gateway-linux-amd64" \

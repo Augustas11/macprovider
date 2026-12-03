@@ -35,12 +35,21 @@ RUN_ID = re.compile(r"^[1-9][0-9]*$")
 MAX_JSON_BYTES = 1024 * 1024
 MAX_VALIDITY = dt.timedelta(hours=24)
 MIN_VALIDITY = dt.timedelta(minutes=5)
-REQUIRED_UNSIGNED_NAMES = {
-    "Malibu.app.tar.gz",
+# The Mac and Linux build jobs each record their own unsigned inputs. The caller
+# names the part, so neither job's manifest can be mistaken for the full set.
+PEARL_UNSIGNED_NAMES = {
     "coordinator-cli-linux-amd64",
     "coordinator-linux-amd64",
     "gateway-linux-amd64",
+}
+MACOS_UNSIGNED_NAMES = {
+    "Malibu.app.tar.gz",
     "release-toolchain.json",
+}
+UNSIGNED_PARTS = {
+    "full": MACOS_UNSIGNED_NAMES | PEARL_UNSIGNED_NAMES,
+    "macos": MACOS_UNSIGNED_NAMES,
+    "pearl": PEARL_UNSIGNED_NAMES,
 }
 CATALOG_NAMES = (
     "release.json",
@@ -294,7 +303,7 @@ def parse_assets(values: list[str], label: str) -> dict[str, pathlib.Path]:
     return result
 
 
-def validate_unsigned(value: dict, assets: dict[str, pathlib.Path]) -> None:
+def validate_unsigned(value: dict, assets: dict[str, pathlib.Path], part: str) -> None:
     exact_keys(
         value,
         {
@@ -319,7 +328,9 @@ def validate_unsigned(value: dict, assets: dict[str, pathlib.Path]) -> None:
     if value["provider_admission_policy"] not in {"bridge_required", "strict_post_migration"}:
         fail("unsigned manifest: unsupported provider admission policy")
     archive_name = f"phase3-binary-m4-{value['tag']}.tar.gz"
-    expected_names = REQUIRED_UNSIGNED_NAMES | {archive_name}
+    expected_names = set(UNSIGNED_PARTS[part])
+    if part != "pearl":
+        expected_names.add(archive_name)
     # The build boundary is exact in both directions: feeds bound by the
     # archived catalog release but intentionally excluded from the bridge-safe
     # provider payload must cross as external unsigned input pairs.
@@ -368,14 +379,14 @@ def command_build_unsigned(args: argparse.Namespace) -> None:
         "schema_version": UNSIGNED_SCHEMA,
         "tag": require_string(args.tag, TAG, "tag"),
     }
-    validate_unsigned(value, assets)
+    validate_unsigned(value, assets, args.part)
     atomic_write(args.output, canonical_bytes(value))
 
 
 def command_verify_unsigned(args: argparse.Namespace) -> None:
     assets = parse_assets(args.asset, "unsigned assets")
     value = strict_json(args.input, "unsigned manifest")
-    validate_unsigned(value, assets)
+    validate_unsigned(value, assets, args.part)
     checks = (
         (args.repository, value["repository"], "repository"),
         (args.tag, value["tag"], "tag"),
@@ -816,12 +827,14 @@ def parser() -> argparse.ArgumentParser:
     build_unsigned = commands.add_parser("build-unsigned")
     add_identity(build_unsigned)
     build_unsigned.add_argument("--asset", action="append", default=[])
+    build_unsigned.add_argument("--part", choices=sorted(UNSIGNED_PARTS), default="full")
     build_unsigned.add_argument("--output", required=True, type=pathlib.Path)
     build_unsigned.set_defaults(handler=command_build_unsigned)
 
     verify_unsigned = commands.add_parser("verify-unsigned")
     add_identity(verify_unsigned)
     verify_unsigned.add_argument("--asset", action="append", default=[])
+    verify_unsigned.add_argument("--part", choices=sorted(UNSIGNED_PARTS), default="full")
     verify_unsigned.add_argument("--input", required=True, type=pathlib.Path)
     verify_unsigned.set_defaults(handler=command_verify_unsigned)
 
