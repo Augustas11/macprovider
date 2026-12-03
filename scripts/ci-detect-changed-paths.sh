@@ -143,11 +143,31 @@ ops_exempt() {
   dist_exempt "$1"
 }
 
+# Paths outside Go trees that Go tests directly read or hash (payout journey
+# evidence, relay-blind capability, gateway Qwen profile, SPEC-015 acceptance
+# manifest). Keep in sync with *_test.go reads.
+go_read() {
+  case "$1" in
+    docs/decision-log.md|docs/evidence/*|\
+    phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift|\
+    phase3-binary/Sources/macprovider-cli/RelayBlindProvider.swift|\
+    phase3-binary/Sources/macprovider-cli/PayoutAddressClient.swift|\
+    phase3-binary/Sources/macprovider-cli/ReceiptBuilder.swift|\
+    phase3-binary/Sources/macprovider-cli/ModelRuntime.swift|\
+    phase3-binary/Sources/macprovider-cli/HTTPServer.swift|\
+    phase3-binary/app/Sources/Malibu/Dashboard/PayoutWalletFlow.swift|\
+    phase3-binary/app/Sources/Malibu/Resources/payout-signer/signer.html|\
+    phase3-binary/app/Sources/Malibu/Resources/malibu-qwen-system.mjs) return 0 ;;
+  esac
+  return 1
+}
+
 # Paths that cannot affect Go services (phase4-coordinator, phase5-gateway,
 # phase7-verify, test/integration, frontdoor). Only docs, root Markdown, and
-# Swift CLI/app sources/tests are exempt; everything else (including catalog,
-# dist, scripts, specs, schemas, ops, workflows) runs the Go jobs.
+# Swift CLI/app sources/tests NOT in go_read are exempt; everything else
+# (including catalog, dist, scripts, specs, schemas, ops, workflows) runs Go.
 go_exempt() {
+  go_read "$1" && return 1
   case "$1" in
     docs/*) return 0 ;;
     phase3-binary/Sources/*|phase3-binary/Tests/*|phase3-binary/app/*) return 0 ;;

@@ -17,6 +17,7 @@ def _load(name: str, filename: str):
 
 intake_mod = _load("model_intake_run", "model-intake-run.py")
 scaffold_mod = _load("catalog_add_model", "catalog-add-model.py")
+catalog_release_mod = _load("catalog_release", "catalog-release.py")
 
 
 class TestModelIntakeAndCatalogScaffold(unittest.TestCase):
@@ -28,6 +29,7 @@ class TestModelIntakeAndCatalogScaffold(unittest.TestCase):
                 out_dir=Path(td),
                 rows=4,
                 oracles=("/tmp/oracle-1k.json",),
+                mlx_cache_limit_mb=2048,
             )
             ids = [c["id"] for c in cells]
             self.assertEqual(
@@ -43,8 +45,11 @@ class TestModelIntakeAndCatalogScaffold(unittest.TestCase):
                     "glm-parity-1",
                 ],
             )
+            # decode-bench must NOT receive --mlx-cache-limit-mb; msb-throughput must.
+            self.assertNotIn("--mlx-cache-limit-mb", cells[0]["cmd"])
+            self.assertIn("--mlx-cache-limit-mb", cells[3]["cmd"])
 
-    def test_summarize_cell_extracts_medians(self):
+    def test_summarize_cell_extracts_medians_and_nested_glm_parity(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "decode-bench-1024.json"
             p.write_text(
@@ -64,11 +69,38 @@ class TestModelIntakeAndCatalogScaffold(unittest.TestCase):
             self.assertEqual(s["prefill_tps_p50"], 510.0)
             self.assertEqual(s["ttft_p50_s"], 2.0)
 
-    def test_catalog_scaffold_writes_and_blocks_duplicates(self):
+            gp = Path(td) / "glm-parity-1.json"
+            gp.write_text(
+                json.dumps(
+                    {
+                        "runs": [
+                            {
+                                "measurement": {
+                                    "freeRunning": {"matchingTokens": 256, "firstDivergence": None},
+                                    "decodeTokensPerSecond": 35.5,
+                                    "prefillTokensPerSecond": 900.0,
+                                }
+                            }
+                        ]
+                    }
+                )
+            )
+            gs = intake_mod.summarize_cell({"id": "glm-parity-1", "tool": "glm-parity", "output": str(gp)})
+            self.assertEqual(gs["status"], "ok")
+            self.assertEqual(gs["matching_tokens"], 256)
+            self.assertEqual(gs["decode_tps"], 35.5)
+
+            bad = Path(td) / "corrupt.json"
+            bad.write_text("{truncated")
+            bs = intake_mod.summarize_cell({"id": "corrupt", "tool": "decode-bench", "output": str(bad)})
+            self.assertEqual(bs["status"], "invalid_json")
+
+    def test_catalog_scaffold_validates_against_catalog_release(self):
+        repo_catalog = SCRIPTS_DIR.parent / "phase3-binary" / "catalog" / "autotune"
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             for fname in ("autotune-candidates.json", "rate-card.json", "demand-rank.json"):
-                (root / fname).write_text(json.dumps({"version": "v1", "rows": {}}))
+                (root / fname).write_bytes((repo_catalog / fname).read_bytes())
             summary_path = root / "intake-summary.json"
             summary_path.write_text(
                 json.dumps(
@@ -94,6 +126,8 @@ class TestModelIntakeAndCatalogScaffold(unittest.TestCase):
                     "b" * 64,
                     "--min-ram-gb",
                     "16",
+                    "--min-bandwidth-tier",
+                    "S",
                     "--prompt-rate",
                     "50000",
                     "--completion-rate",
@@ -101,7 +135,7 @@ class TestModelIntakeAndCatalogScaffold(unittest.TestCase):
                     "--cache-hit-rate",
                     "12500",
                     "--rank",
-                    "25",
+                    "99",
                     "--demand-weight",
                     "0.15",
                     "--intake-summary",
@@ -109,7 +143,9 @@ class TestModelIntakeAndCatalogScaffold(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
-            cand = json.loads((root / "autotune-candidates.json").read_text())["rows"]["acme/test-model-7b"]
+            # Must pass real catalog-release.py schema validator on the real catalog document.
+            validated = catalog_release_mod.validate_candidate((root / "autotune-candidates.json").read_bytes())
+            cand = validated["rows"]["acme/test-model-7b"]
             self.assertEqual(cand["bench_gate"]["min_sustained_tps"], 25)
             self.assertEqual(cand["bench_gate"]["max_4k_ttft_ms"], 10000)
             rate = json.loads((root / "rate-card.json").read_text())["rows"]["acme/test-model-7b"]

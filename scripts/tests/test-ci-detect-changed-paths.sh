@@ -478,6 +478,13 @@ setup_catalog_plus_code() {
 }
 assert_detect "catalog + billing Go edit (fail open)" setup_catalog_plus_code true true "catalog_only=false"
 
+# Go tests read specific Swift, Malibu, and docs/evidence files; editing any of
+# them must keep go=true even though unrelated Swift/docs paths set go=false.
+assert_one_path "Go-read Malibu qwen system prompt" phase3-binary/app/Sources/Malibu/Resources/malibu-qwen-system.mjs true true "go=true"
+assert_one_path "Go-read Swift ReceiptBuilder" phase3-binary/Sources/macprovider-cli/ReceiptBuilder.swift true true "go=true"
+assert_one_path "Go-read docs/decision-log.md" docs/decision-log.md false false "go=true"
+assert_one_path "Go-read docs/evidence fixture" docs/evidence/spec-015/AUDIT_SPEC_015_IMPL_STEP_11_PROMPT.md false false "go=true"
+
 # FAIL OPEN: an unresolvable base leaves every gate true (and version_only=false).
 setup_fail_open() {
   mkdir -p phase4-coordinator; echo x >phase4-coordinator/a.go

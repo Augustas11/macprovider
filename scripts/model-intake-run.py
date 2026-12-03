@@ -37,11 +37,9 @@ def build_cell_plan(
     mlx_cache_limit_mb: int | None = None,
 ) -> list[dict[str, Any]]:
     cells: list[dict[str, Any]] = []
-    extra: list[str] = []
+    decode_extra: list[str] = []
     if prefill_step_size is not None:
-        extra.extend(["--prefill-step-size", str(prefill_step_size)])
-    if mlx_cache_limit_mb is not None:
-        extra.extend(["--mlx-cache-limit-mb", str(mlx_cache_limit_mb)])
+        decode_extra.extend(["--prefill-step-size", str(prefill_step_size)])
 
     for prompt_tokens in decode_prompts:
         out_path = out_dir / f"decode-bench-{prompt_tokens}.json"
@@ -58,7 +56,7 @@ def build_cell_plan(
             str(runs),
             "--output",
             str(out_path),
-            *extra,
+            *decode_extra,
         ]
         cells.append({"id": f"decode-bench-{prompt_tokens}", "tool": "decode-bench", "output": str(out_path), "cmd": cmd})
 
@@ -162,7 +160,12 @@ def summarize_cell(cell: dict[str, Any]) -> dict[str, Any]:
     if not out_path.is_file():
         entry["status"] = "missing"
         return entry
-    data = json.loads(out_path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(out_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        entry["status"] = "invalid_json"
+        entry["error"] = str(exc)
+        return entry
     entry["status"] = "ok"
     if cell["tool"] == "decode-bench":
         samples = data.get("samples") or []
@@ -182,11 +185,15 @@ def summarize_cell(cell: dict[str, Any]) -> dict[str, Any]:
             if key in data:
                 entry[key] = data[key]
     elif cell["tool"] == "glm-parity":
-        fr = data.get("freeRunning") or {}
+        runs = data.get("runs")
+        measurement = runs[0].get("measurement") if isinstance(runs, list) and runs and isinstance(runs[0], dict) else data
+        if not isinstance(measurement, dict):
+            measurement = data
+        fr = measurement.get("freeRunning") or {}
         entry["matching_tokens"] = fr.get("matchingTokens")
         entry["first_divergence"] = fr.get("firstDivergence")
-        entry["decode_tps"] = data.get("decodeTokensPerSecond")
-        entry["prefill_tps"] = data.get("prefillTokensPerSecond")
+        entry["decode_tps"] = measurement.get("decodeTokensPerSecond")
+        entry["prefill_tps"] = measurement.get("prefillTokensPerSecond")
     return entry
 
 
@@ -237,6 +244,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[model-intake] skipping existing cell {cell['id']} ({out_path})", file=sys.stderr)
             results.append(summarize_cell(cell))
             continue
+        if out_path.exists():
+            out_path.unlink()
         print(f"[model-intake] running {cell['id']}...", file=sys.stderr)
         t0 = time.monotonic()
         proc = subprocess.run(cell["cmd"], check=False)
@@ -244,10 +253,12 @@ def main(argv: list[str] | None = None) -> int:
         summary = summarize_cell(cell)
         summary["returncode"] = proc.returncode
         summary["elapsed_s"] = elapsed
-        results.append(summary)
         if proc.returncode != 0:
+            summary["status"] = "failed"
+        results.append(summary)
+        if proc.returncode != 0 or summary["status"] != "ok":
             failed += 1
-            print(f"[model-intake] FAILED {cell['id']} (rc={proc.returncode}, {elapsed}s)", file=sys.stderr)
+            print(f"[model-intake] FAILED {cell['id']} (rc={proc.returncode}, status={summary['status']}, {elapsed}s)", file=sys.stderr)
 
     summary_doc = {
         "model": args.model,

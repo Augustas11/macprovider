@@ -343,7 +343,9 @@ gather() {
   # files, wait once, then emit facts in deterministic order.
   local pdir="$OPS_TMP_DIR/probes" base repo rollback_mode=0
   local pids=() pid_reg=""
-  rm -rf "$pdir"; mkdir -p "$pdir"
+  rm -rf "$pdir" "$OPS_TMP_DIR/healthz.json" "$OPS_TMP_DIR/autotune-release.json" \
+    "$OPS_TMP_DIR/install.sh" "$OPS_TMP_DIR/mirror-latest.json"
+  mkdir -p "$pdir"
   base="$(coordinator_url)"
   repo="$(gh_repo)"
   [ -z "${CLI_ROLLBACK_TO_ID:-}${CLI_ROLLBACK_REVOKE_ID:-}" ] || rollback_mode=1
@@ -1450,9 +1452,10 @@ verify_candidate() {
 
     log "downloading and verifying acceptance-candidate-$sha directly on canary ($STUDIO_SSH)"
     local remote_dir
-    remote_dir="$(studio_ssh "umask 077 && d=\"\$HOME/macprovider-canary-staging/candidate-$run_id\" && rm -rf \"\$d\" && mkdir -p \"\$d\" && gh run download '$run_id' -R '$repo' -n 'acceptance-candidate-$sha' -D \"\$d\" && printf '%s\n' \"\$d\"")" ||
+    remote_dir="$(studio_ssh "umask 077 && d=\"\$HOME/macprovider-canary-staging/candidate-$run_id\" && rm -rf \"\$d\" && mkdir -p \"\$d\" && gh run download '$run_id' -R '$repo' -n 'acceptance-candidate-$sha' -D \"\$d\" >&2 && printf '%s\n' \"\$d\"")" ||
       die "failed to download acceptance-candidate-$sha on canary"
-    case "$remote_dir" in /*/macprovider-canary-staging/candidate-"$run_id") ;; *) die "unexpected canary download dir: $remote_dir" ;; esac
+    [[ "$remote_dir" =~ ^/[A-Za-z0-9._/-]+/macprovider-canary-staging/candidate-${run_id}$ ]] ||
+      die "unexpected canary download dir: $remote_dir"
 
     local remote_cs
     remote_cs="$(studio_ssh "shasum -a 256 '$remote_dir/checksums.txt' | awk '{print \$1}'")" ||
@@ -1502,8 +1505,13 @@ sys.exit(1 if bad else 0)
 PY
 
     log "comparing the Malibu embedded CLI with the standalone tarball on canary"
-    studio_ssh "s=\$(mktemp '$remote_dir/.verify-malibu.XXXXXX.sh'); trap 'rm -f \"\$s\"' EXIT; cat > \"\$s\"; bash \"\$s\" '$remote_dir/Malibu-v$V.dmg' --provider-tarball '$remote_dir/macprovider-cli-v$V-darwin-arm64.tar.gz'" \
-      < "$REPO_ROOT/scripts/verify-malibu-release-artifacts.sh" ||
+    tar -cf - -C "$REPO_ROOT" \
+      scripts/verify-malibu-release-artifacts.sh \
+      scripts/require-cli-se-entitlements.sh \
+      scripts/check-hardened-runtime.sh \
+      scripts/prepare-malibu-bootstrap-trust-anchor.py \
+      scripts/dist/malibu-v1.8.32-sparkle-public-key |
+      studio_ssh "td=\$(mktemp -d '$remote_dir/.verify-malibu.XXXXXX'); trap 'rm -rf \"\$td\"' EXIT; tar -xf - -C \"\$td\" && bash \"\$td/scripts/verify-malibu-release-artifacts.sh\" '$remote_dir/Malibu-v$V.dmg' --provider-tarball '$remote_dir/macprovider-cli-v$V-darwin-arm64.tar.gz'" ||
       die "Malibu release artifact verification failed on canary"
 
     canary_bytes_dir="$remote_dir"

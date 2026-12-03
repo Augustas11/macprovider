@@ -62,9 +62,10 @@ def build_entries(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, A
             "provenance": {
                 "hardware": args.hardware,
                 "notes": notes or "Measured via scripts/model-intake-run.py",
+                "source": args.provenance_source,
             },
         },
-        "context_length": args.context_length,
+        "min_bandwidth_tier": args.min_bandwidth_tier,
         "min_ram_gb": args.min_ram_gb,
         "model_id": args.model_id,
         "model_revision": args.model_revision,
@@ -136,8 +137,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-revision", required=True)
     parser.add_argument("--model-sha256", required=True)
     parser.add_argument("--min-ram-gb", type=int, required=True)
-    parser.add_argument("--context-length", type=int, default=131072)
-    parser.add_argument("--runtime-status", choices=("recommendable", "experimental"), default="recommendable")
+    parser.add_argument("--min-bandwidth-tier", choices=("A", "B", "C", "S"), default="S")
+    parser.add_argument("--runtime-status", choices=("candidate", "listed", "recommendable", "blocked"), default="recommendable")
+    parser.add_argument("--provenance-source", default="measured_single_host")
     parser.add_argument("--prompt-rate", type=int, required=True)
     parser.add_argument("--completion-rate", type=int, required=True)
     parser.add_argument("--cache-hit-rate", type=int, required=True)

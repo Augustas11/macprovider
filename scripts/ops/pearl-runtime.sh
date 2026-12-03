@@ -1639,7 +1639,8 @@ gather() {
   # Launch independent read-only probes concurrently (#2594).
   local pdir="$OPS_TMP_DIR/pr-probes" base gw_base
   local pids=()
-  rm -rf "$pdir"; mkdir -p "$pdir"
+  rm -rf "$pdir" "$OPS_TMP_DIR/healthz.json" "$OPS_TMP_DIR/gw.json"
+  mkdir -p "$pdir"
   base="$(coordinator_url)"
   gw_base="$(gateway_url)"
   if [ -n "$base" ]; then

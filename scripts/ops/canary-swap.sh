@@ -308,7 +308,11 @@ check_candidate() {
     checker_b64="$(base64 < "$REPO_ROOT/scripts/mlx-metallib-kernels.py" | tr -d '\n')"
     manifest_b64="$(base64 < "$manifest_path" | tr -d '\n')"
     want=""
-    [ "$CMD" = check ] || want="$(marker_field "$OPS_SCOPE" signed_byte_verification 'd.get("binary_sha256")')"
+    if [ "$CMD" != check ]; then
+      want="$(marker_field "$OPS_SCOPE" signed_byte_verification 'd.get("binary_sha256")')"
+      [[ "$want" =~ ^[0-9a-f]{64}$ ]] ||
+        refuse "signed_byte_verification marker lacks a valid binary_sha256"
+    fi
     remote_out="$(studio_ssh "python3 - '$CANARY_REMOTE_TARBALL' '$want' '$checker_b64' '$manifest_b64'" <<'PY'
 import base64, hashlib, json, os, subprocess, sys, tarfile, tempfile
 src, want, checker_b64, manifest_b64 = sys.argv[1:5]

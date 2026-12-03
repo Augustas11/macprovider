@@ -58,6 +58,8 @@ if "acceptance-candidate-metadata-${{ needs.build_candidate.outputs.candidate_co
     raise SystemExit("protected signer must upload the lightweight acceptance-candidate-metadata artifact")
 if "MACPROVIDER_PACKAGE_INCREMENTAL_BUILD=" not in build or "acceptance-spm-release-" not in build:
     raise SystemExit("build_candidate must cache SwiftPM Release build artifacts keyed on Package.resolved")
+if build.count("steps.source.outputs.candidate_ref == 'refs/heads/main' && steps.source.outputs.candidate_commit == steps.source.outputs.control_commit") < 6:
+    raise SystemExit("all build_candidate cache restore/save steps must be gated on main-reviewed commits to prevent cross-candidate cache poisoning")
 if "go-version-file: candidate/phase4-coordinator/go.mod" not in build:
     raise SystemExit("candidate Pearl build must derive Go from the candidate coordinator go.mod")
 if re.search(r'(?m)^\s*go-version\s*:', build):

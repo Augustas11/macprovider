@@ -143,7 +143,7 @@ for kernel in "${kernels[@]}"; do
     active=$((active - 1))
   fi
 done
-for pid in "${pids[@]}"; do
+for pid in "${pids[@]+"${pids[@]}"}"; do
   wait "$pid" || compile_failed=1
 done
 [ "$compile_failed" -eq 0 ] || die "Metal kernel compilation failed"

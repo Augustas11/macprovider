@@ -952,7 +952,7 @@ jobs:
         # (scripts/ci-python-test-shard.py), which run whenever the detector's
         # `dist` output is not 'false'. Run them here only when those shards
         # skip, so governance tests still run on every change set.
-        if: ${{ needs.changes.outputs.dist == 'false' }}
+        if: ${{ needs.changes.outputs.dist == 'false' || needs.changes.outputs.version_only == 'true' || needs.changes.outputs.catalog_only == 'true' }}
         run: python3 -m unittest -v scripts.tests.test_spec_governance scripts.tests.test_spec_pr_declaration scripts.tests.test_byom_contract_lock scripts.tests.test_buyer_paid_path_journey_result scripts.tests.test_trusted_pool_external_runtime_journey_result scripts.tests.test_trusted_pool_model_journey_result scripts.tests.test_local_consumer_endpoint_evidence_capture scripts.tests.test_local_consumer_endpoint_journey_result
 
   ci-required:
@@ -1058,7 +1058,7 @@ jobs:
           # swift-tests runs when not a main push, swift changed, and neither fast-path is active.
           case "$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
             true/false/false) SWIFT_FULL_GATE=true ;;
-            false/*/*|true/true/*|true/false/true) SWIFT_FULL_GATE=false ;;
+            false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) SWIFT_FULL_GATE=false ;;
             *) SWIFT_FULL_GATE="malformed:$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
           esac
 
@@ -1075,7 +1075,7 @@ jobs:
 
           case "$CODE_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
             true/false/false) SPEC_015_GATE=true ;;
-            false/*/*|true/true/*|true/false/true) SPEC_015_GATE=false ;;
+            false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) SPEC_015_GATE=false ;;
             *) SPEC_015_GATE="malformed:$CODE_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
           esac
 

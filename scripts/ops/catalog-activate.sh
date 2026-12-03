@@ -530,7 +530,9 @@ gather() {
   # and Studio SSH /v1/status.
   local pdir="$OPS_TMP_DIR/cat-probes" base key_id=""
   local pids=() route_list=()
-  rm -rf "$pdir"; mkdir -p "$pdir"
+  rm -rf "$pdir" "$OPS_TMP_DIR/healthz.json" "$OPS_TMP_DIR/release.json" \
+    "$OPS_TMP_DIR/adm.json" "$OPS_TMP_DIR/bank.json" "$OPS_TMP_DIR/rev.json" "$OPS_TMP_DIR/pstatus.json"
+  mkdir -p "$pdir"
   base="$(coordinator_url)"
   if [ "$native_bound" = true ]; then
     key_id="$(json_field "$CATALOG_TARGET_DIR/native-mtp-admission.json" 'd["revocation_signer_key_id"]')"

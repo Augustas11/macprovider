@@ -524,6 +524,11 @@ run_advance() {
         refuse "advance stopped at blocked step '$NEXT_ID' after $steps_ran step(s): $NEXT_REASON"
         ;;
       read|mutate)
+        if [ -n "$NEXT_DOWNTIME" ]; then
+          print_next
+          log "advance paused before downtime-causing step '$NEXT_ID' after $steps_ran automated step(s); run '$0 next --run' explicitly after reviewing expected downtime"
+          return 0
+        fi
         if [ "$NEXT_ID" = "$prev_id" ] && [ "$NEXT_CMD" = "$prev_cmd" ]; then
           refuse "advance detected no state progress after '$NEXT_ID'; stopping to avoid a loop"
         fi
