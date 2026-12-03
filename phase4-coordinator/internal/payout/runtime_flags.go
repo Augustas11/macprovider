@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // Sentinel errors returned by the runtime_flags write path so the
@@ -103,13 +105,13 @@ func (w *RuntimeFlagWriter) WriteFlagWithAudit(
 		return FlagWriteResult{}, fmt.Errorf("acquire conn: %w", err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return FlagWriteResult{}, fmt.Errorf("begin immediate: %w", err)
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 
@@ -177,7 +179,7 @@ func (w *RuntimeFlagWriter) WriteFlagWithAudit(
 	}
 
 	// Step 5: COMMIT.
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return FlagWriteResult{}, fmt.Errorf("commit flag write: %w", err)
 	}
 	committed = true
@@ -212,13 +214,13 @@ func (w *RuntimeFlagWriter) ClaimAndEmit(
 		return fmt.Errorf("acquire conn: %w", err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return fmt.Errorf("begin immediate: %w", err)
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 
@@ -234,7 +236,7 @@ func (w *RuntimeFlagWriter) ClaimAndEmit(
 		if errors.Is(err, sql.ErrNoRows) {
 			// Another emitter beat us. Commit the no-op txn and
 			// return without invoking emit.
-			if _, cerr := conn.ExecContext(ctx, `COMMIT`); cerr != nil {
+			if cerr := sqliteutil.Commit(ctx, conn); cerr != nil {
 				return fmt.Errorf("commit empty cas: %w", cerr)
 			}
 			committed = true
@@ -250,7 +252,7 @@ func (w *RuntimeFlagWriter) ClaimAndEmit(
 		return fmt.Errorf("read audit row %d: %w", got, err)
 	}
 
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return fmt.Errorf("commit cas: %w", err)
 	}
 	committed = true

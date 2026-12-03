@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // SPEC-016 §4.7 — reorg detection (record-only).
@@ -220,13 +222,13 @@ func (p *ReorgPoller) handleCancelReorg(ctx context.Context, payoutID int64, att
 		return fmt.Errorf("handleCancelReorg: Conn: %w", err)
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return fmt.Errorf("handleCancelReorg: BEGIN: %w", err)
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 	now := p.NowFn().UTC().Format(time.RFC3339Nano)
@@ -252,7 +254,7 @@ UPDATE payout_attempts
 	if err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return fmt.Errorf("handleCancelReorg: COMMIT: %w", err)
 	}
 	committed = true

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 	"github.com/augstar/macprovider-coordinator/internal/verifiedarchive"
 )
 
@@ -2422,13 +2423,13 @@ func (s *Store) deleteArchivedBatch(ctx context.Context, archiveID int64, batch 
 		return nil, nil, err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return nil, nil, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 	stamp := sqliteTimeText(s.nowUTC())
@@ -2568,7 +2569,7 @@ UPDATE settlement_evidence_archives SET deleted_requests = deleted_requests + ? 
 			return nil, nil, err
 		}
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return nil, nil, err
 	}
 	committed = true

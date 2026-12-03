@@ -887,8 +887,14 @@ func (s *Store) selectRotatingEarningsBuckets(ctx context.Context, qi earningsRo
 // timeout cannot be restored is discarded rather than reused. A lock held
 // longer than the wait returns errEarningsRollupLockBusy.
 func (s *Store) maintenanceTransact(ctx context.Context, fn func(context.Context, *sql.Conn) error) (err error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
 	// Half the remaining budget: the busy handler must give up before the
-	// context does, so a held lock reads as busy, not as a slow bucket.
+	// context does, so a held lock reads as busy, not as a slow bucket. Taken
+	// after the wait for the connection, which spends the same budget.
 	wait := earningsRollupLockWaitMax
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = min(wait, time.Until(deadline)/2)
@@ -896,16 +902,8 @@ func (s *Store) maintenanceTransact(ctx context.Context, fn func(context.Context
 	if wait < time.Millisecond {
 		return context.DeadlineExceeded
 	}
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
 	var previous int64
 	if err := conn.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&previous); err != nil {
-		return err
-	}
-	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout = %d`, wait.Milliseconds())); err != nil {
 		return err
 	}
 	defer func() {
@@ -916,7 +914,12 @@ func (s *Store) maintenanceTransact(ctx context.Context, fn func(context.Context
 			}
 		}
 	}()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	// Set only once the restore is in place: the statement can take effect and
+	// still report an ended ctx.
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout = %d`, wait.Milliseconds())); err != nil {
+		return err
+	}
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		if sqliteBusyOrLocked(err) {
 			return fmt.Errorf("%w: %v", errEarningsRollupLockBusy, err)
 		}
@@ -925,13 +928,13 @@ func (s *Store) maintenanceTransact(ctx context.Context, fn func(context.Context
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 	if err := fn(ctx, conn); err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return err
 	}
 	committed = true

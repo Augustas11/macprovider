@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // SPEC-022-R012.6a migration: widen the settlement_attempt_outputs.usage_source
@@ -145,14 +147,14 @@ func (s *Store) widenSettlementAttemptOutputUsageSourceCheck(ctx context.Context
 		return err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return err
 	}
 	committed := false
 	defer func() {
 		if !committed {
 			_, _ = conn.ExecContext(context.Background(), `PRAGMA writable_schema = OFF`)
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 	var schemaVersion int64
@@ -175,7 +177,7 @@ func (s *Store) widenSettlementAttemptOutputUsageSourceCheck(ctx context.Context
 	if _, err := conn.ExecContext(ctx, `PRAGMA writable_schema = OFF`); err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return err
 	}
 	committed = true

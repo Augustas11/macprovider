@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // OrphansService backs the §4.7 POST /admin/payout/record-orphan
@@ -137,7 +139,7 @@ func (s *OrphansService) serveRecord(w http.ResponseWriter, r *http.Request, req
 		return
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		s.log.Error().Err(err).Send()
 		writeError(w, http.StatusInternalServerError, "internal_error")
 		return
@@ -145,7 +147,7 @@ func (s *OrphansService) serveRecord(w http.ResponseWriter, r *http.Request, req
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 
@@ -244,7 +246,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	_ = isCancelSelf       // retained for the §7.1 emit below
 	_ = reorgReactivatedAt // retained for the §7.1 emit below
 
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		s.log.Error().Err(err).Send()
 		writeError(w, http.StatusInternalServerError, "internal_error")
 		return
@@ -585,7 +587,7 @@ SELECT payout_id, attempt_seq, nonce, tx_hash, block_number, updated_at_utc
 					Str("event", "payout_stale_outbox_producer_conn_failed").Send()
 				continue
 			}
-			if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+			if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 				conn.Close()
 				log.Error().Err(err).Int64("payout_id", c.PayoutID).Send()
 				continue
@@ -609,7 +611,7 @@ UPDATE payout_attempts
 				staleStarted, staleStarted, c.PayoutID, c.AttemptSeq,
 			)
 			if err != nil {
-				_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+				sqliteutil.Rollback(conn)
 				conn.Close()
 				log.Error().Err(err).Int64("payout_id", c.PayoutID).Send()
 				continue
@@ -618,7 +620,7 @@ UPDATE payout_attempts
 			if affected == 0 {
 				// Beaten by another runner OR re-confirmed in the
 				// same cycle. Skip.
-				_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+				sqliteutil.Rollback(conn)
 				conn.Close()
 				continue
 			}
@@ -639,13 +641,13 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 				c.PayoutID, c.AttemptSeq, staleStarted, c.Nonce, txHash,
 				lastBlock, c.ReorgReactivated, runID,
 			); err != nil {
-				_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+				sqliteutil.Rollback(conn)
 				conn.Close()
 				log.Error().Err(err).Int64("payout_id", c.PayoutID).Send()
 				continue
 			}
-			if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-				_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			if err := sqliteutil.Commit(ctx, conn); err != nil {
+				sqliteutil.Rollback(conn)
 				conn.Close()
 				log.Error().Err(err).Int64("payout_id", c.PayoutID).Send()
 				continue
@@ -802,13 +804,13 @@ func ClaimAndEmitStaleOutbox(
 		return err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 
@@ -821,7 +823,7 @@ func ClaimAndEmitStaleOutbox(
 	).Scan(&got)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			if _, cerr := conn.ExecContext(ctx, `COMMIT`); cerr != nil {
+			if cerr := sqliteutil.Commit(ctx, conn); cerr != nil {
 				return cerr
 			}
 			committed = true
@@ -844,7 +846,7 @@ SELECT id, payout_id, attempt_seq, stale_started_at_utc, nonce,
 		return fmt.Errorf("read stale outbox row %d: %w", got, err)
 	}
 
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return err
 	}
 	committed = true

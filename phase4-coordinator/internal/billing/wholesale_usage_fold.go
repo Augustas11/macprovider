@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // SPEC-005 §2.1b (#1793 slice 8a): request_log keeps
@@ -194,13 +196,13 @@ func (s *Store) foldWholesaleGroups(ctx context.Context, cutoffText string, grou
 		return 0, 0, err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return 0, 0, err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			sqliteutil.Rollback(conn)
 		}
 	}()
 	var deleted int64
@@ -280,7 +282,7 @@ ON CONFLICT(account_id, day_utc, model, exact_snapshot_id, derived_snapshot_id, 
 		n, _ := res.RowsAffected()
 		deleted += n
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+	if err := sqliteutil.Commit(ctx, conn); err != nil {
 		return 0, 0, err
 	}
 	committed = true

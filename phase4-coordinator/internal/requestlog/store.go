@@ -1128,11 +1128,11 @@ func (s *Store) BackfillAttemptNDryRun(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return 0, err
 	}
 	defer func() {
-		_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		sqliteutil.Rollback(conn)
 	}()
 	res, err := conn.ExecContext(ctx, `
 WITH ranked AS (
