@@ -7207,13 +7207,18 @@ enum ModelArtifactVerifier {
     static func identityVerifiedRecordedFiles(directory: URL) -> [CanonicalFileRecord]? {
         guard isLocalAPFS(directory),
               let recorded = recordedFiles(forDirectory: directory),
-              let current = try? currentFileIdentities(directory: directory),
-              current.count == recorded.count
+              treeMatches(recorded, directory: directory)
         else { return nil }
-        for record in recorded where current[record.relativePath] != record.identity {
-            return nil
-        }
         return recorded
+    }
+
+    /// True when a fresh lstat of `directory` shows exactly `files`, each with
+    /// the identity it had when it was hashed.
+    static func treeMatches(_ files: [CanonicalFileRecord], directory: URL) -> Bool {
+        guard let current = try? currentFileIdentities(directory: directory), current.count == files.count else {
+            return false
+        }
+        return files.allSatisfy { current[$0.relativePath] == $0.identity }
     }
 
     /// Test seam: replaces the filesystem check so tests can force a refusal.
@@ -7351,38 +7356,48 @@ enum ModelArtifactVerifier {
         )
     }
 
-    /// Hashes `candidates` on up to `concurrency` threads and returns the
-    /// results in input order. Work is handed out in index order, so when a
-    /// file fails every lower-indexed file has already started; the error
-    /// thrown is the lowest-indexed one, the same file a serial pass would
-    /// have stopped on.
     private static func hashFilesConcurrently(
         _ candidates: [(url: URL, rel: String)],
         deadline: Date?,
         concurrency: Int
     ) throws -> [FileHashResult] {
-        final class State: @unchecked Sendable {
-            let lock = NSLock()
-            var next = 0
-            var results: [FileHashResult?]
-            var firstError: (index: Int, error: Error)?
-            init(count: Int) { results = Array(repeating: nil, count: count) }
+        try concurrentMap(candidates, concurrency: concurrency) { candidate in
+            try hashFile(at: candidate.url, captureData: candidate.rel == "config.json", deadline: deadline)
         }
-        let state = State(count: candidates.count)
-        let workers = max(1, min(concurrency, candidates.count))
+    }
+
+    private final class ConcurrentMapState<Output>: @unchecked Sendable {
+        let lock = NSLock()
+        var next = 0
+        var results: [Output?]
+        var firstError: (index: Int, error: Error)?
+        init(count: Int) { results = Array(repeating: nil, count: count) }
+    }
+
+    /// Runs `transform` over `inputs` on up to `concurrency` threads and
+    /// returns the results in input order. Work is handed out in index order,
+    /// so when an input fails every lower-indexed one has already started; the
+    /// error thrown is the lowest-indexed one, the same input a serial pass
+    /// would have stopped on.
+    static func concurrentMap<Input: Sendable, Output: Sendable>(
+        _ inputs: [Input],
+        concurrency: Int = defaultHashConcurrency,
+        _ transform: @Sendable (Input) throws -> Output
+    ) throws -> [Output] {
+        let state = ConcurrentMapState<Output>(count: inputs.count)
+        let workers = max(1, min(concurrency, inputs.count))
         DispatchQueue.concurrentPerform(iterations: workers) { _ in
             while true {
                 state.lock.lock()
-                guard state.firstError == nil, state.next < candidates.count else {
+                guard state.firstError == nil, state.next < inputs.count else {
                     state.lock.unlock()
                     return
                 }
                 let index = state.next
                 state.next += 1
                 state.lock.unlock()
-                let candidate = candidates[index]
                 do {
-                    let result = try hashFile(at: candidate.url, captureData: candidate.rel == "config.json", deadline: deadline)
+                    let result = try transform(inputs[index])
                     state.lock.lock()
                     state.results[index] = result
                     state.lock.unlock()
