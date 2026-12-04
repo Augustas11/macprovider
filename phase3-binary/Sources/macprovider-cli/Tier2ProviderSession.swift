@@ -46,6 +46,17 @@ final class Tier2ProviderSession: @unchecked Sendable {
         return number.boolValue
     }
 
+    /// Nil for a JSON boolean. `is Bool` cannot tell: it is also true for the
+    /// JSON numbers 0 and 1.
+    static func nonNegativeJSONInteger(_ value: Any) -> Int? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let integer = value as? Int, integer >= 0 else {
+            return nil
+        }
+        return integer
+    }
+
     struct LosslessnessProbePayload {
         let outerEnvelope: [String: Any]
     }
@@ -249,7 +260,7 @@ final class Tier2ProviderSession: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let maxOutputTokens: Int?
         if let rawLimit = envelope["max_output_tokens"] {
-            guard !(rawLimit is Bool), let limit = rawLimit as? Int, limit >= 0 else {
+            guard let limit = Self.nonNegativeJSONInteger(rawLimit) else {
                 throw Tier2ProviderError.invalidPlaintext
             }
             maxOutputTokens = limit
