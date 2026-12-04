@@ -41,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         persistSelection: { UserDefaults.standard.set($0.rawValue, forKey: MalibuNavigation.lastSectionDefaultsKey) }
     )
     private let preferences = AppPreferences.shared
+    private var quickAsk: QuickAskController?
     private var preferenceCancellables: Set<AnyCancellable> = []
     private var bundleRelaunchMonitor: AppBundleRelaunchMonitor?
     private var instanceHandoff: AppInstanceHandoff?
@@ -84,6 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         AgentTaskRuntime.shared.start()
+        quickAsk = QuickAskController(preferences: preferences)
         Task { @MainActor [weak self] in
             await self?.handleStartup()
         }

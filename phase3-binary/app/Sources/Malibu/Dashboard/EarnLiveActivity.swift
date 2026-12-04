@@ -476,12 +476,10 @@ struct EarnActivityPanel: View {
 
     var body: some View {
         ShellPanel(EarnLivePresentation.activityTitle) {
-            Picker("Span", selection: $span) {
+            MalibuSegmentedPicker("Span", selection: $span) {
                 Text("Hour").tag(EarnLiveActivity.HistorySpan.lastHour)
                 Text("24 h").tag(EarnLiveActivity.HistorySpan.lastDay)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
             .frame(maxWidth: 180)
             .accessibilityIdentifier("malibu.earn.activity.span")
 

@@ -93,9 +93,11 @@ struct SwarmSeatDefinition: Codable, Identifiable, Equatable, Sendable {
     var instructions: String? = nil
     /// Short enough that the editor shows all of it.
     static let maxInstructionBytes = 240
+    /// In a Legion, this seat reviews the diffs of the others instead of writing one.
+    var isJudge: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case id, seatID, agentID, runtime, cliHarness, cliModel, isLead, underTest, preapprovedTools, instructions
+        case id, seatID, agentID, runtime, cliHarness, cliModel, isLead, underTest, preapprovedTools, instructions, isJudge
     }
 
     init(
@@ -108,7 +110,8 @@ struct SwarmSeatDefinition: Codable, Identifiable, Equatable, Sendable {
         isLead: Bool = false,
         underTest: Bool = true,
         preapprovedTools: Set<String> = [],
-        instructions: String? = nil
+        instructions: String? = nil,
+        isJudge: Bool = false
     ) {
         self.id = id
         self.seatID = seatID
@@ -120,6 +123,7 @@ struct SwarmSeatDefinition: Codable, Identifiable, Equatable, Sendable {
         self.underTest = underTest
         self.preapprovedTools = preapprovedTools
         self.instructions = instructions
+        self.isJudge = isJudge
     }
 
     init(from decoder: Decoder) throws {
@@ -134,6 +138,7 @@ struct SwarmSeatDefinition: Codable, Identifiable, Equatable, Sendable {
         underTest = try c.decodeIfPresent(Bool.self, forKey: .underTest) ?? true
         preapprovedTools = try c.decodeIfPresent(Set<String>.self, forKey: .preapprovedTools) ?? []
         instructions = try c.decodeIfPresent(String.self, forKey: .instructions)
+        isJudge = try c.decodeIfPresent(Bool.self, forKey: .isJudge) ?? false
     }
 
     var resolvedHarness: TerminalHarness? {
@@ -170,6 +175,21 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
         guard topology == .flow else { return primary }
         let stages = try? SwarmFlowCompiler.compile(flow: flowExpression ?? "", validSeatIDs: Set(seats.map(\.seatID)))
         return primary.intersection(stages?.last ?? [])
+    }
+
+    /// Fills in the project folder for a coding swarm that has none. Only the editor calls
+    /// this, so a saved swarm keeps its folder when the project changes.
+    mutating func offerWorkspace(_ projectPath: String?) {
+        guard topology == .legion,
+              (workspacePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        workspacePath = projectPath
+    }
+
+    /// Seats that review Legion diffs. A check command is exact, so it replaces them.
+    var judgeSeatIDs: Set<String> {
+        guard topology == .legion,
+              (gradeCommand ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        return Set(seats.filter(\.isJudge).map(\.seatID))
     }
 
     enum CodingKeys: String, CodingKey {
@@ -247,6 +267,7 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
                   (seat.instructions?.utf8.count ?? 0) <= SwarmSeatDefinition.maxInstructionBytes,
                   seat.instructions?.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
             else { throw SwarmStoreFailure.invalid }
+            if topology == .legion, seat.isJudge, seat.runtime != .namedAgent { throw SwarmStoreFailure.invalid }
             if seat.runtime == .cliHarness {
                 // CLI coding harnesses MUST run inside isolated git worktrees (Legion only).
                 guard topology == .legion, seat.resolvedHarness != nil else { throw SwarmStoreFailure.invalid }
@@ -259,7 +280,7 @@ struct SwarmDefinition: Codable, Identifiable, Equatable, Sendable {
                 }
             }
         }
-        guard seats.contains(where: \.underTest) else { throw SwarmStoreFailure.invalid }
+        guard seats.contains(where: { $0.underTest && !(topology == .legion && $0.isJudge) }) else { throw SwarmStoreFailure.invalid }
         if topology == .team {
             let leads = seats.filter(\.isLead)
             let workers = seats.filter { !$0.isLead }

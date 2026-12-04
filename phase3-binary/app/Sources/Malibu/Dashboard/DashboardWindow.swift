@@ -298,9 +298,10 @@ struct DashboardView: View {
 
     private var macHealthPanel: some View {
         ShellPanel(DashboardCopy.macHealthTitle) {
-            Text(AgentSnapshotPresenter.macHealthLine(agent.snapshot)
+            Text(AgentSnapshotPresenter.macHealthLine(agent.snapshot, activity: agent.liveActivity)
                  ?? String(localized: "Health appears while the provider runs.", comment: "Dashboard Mac health absent"))
                 .font(.callout)
+                .help(SlotUse.help)
                 .fixedSize(horizontal: false, vertical: true)
             Button(DashboardCopy.openDiagnostics) { navigate(.diagnostics) }
                 .accessibilityIdentifier("malibu.dashboard.open-diagnostics")

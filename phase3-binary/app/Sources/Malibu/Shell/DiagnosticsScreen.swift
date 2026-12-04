@@ -76,7 +76,7 @@ enum DiagnosticsPresentation {
         return rows
     }
 
-    static func statusRows(_ s: AgentSnapshot, appVersion: String) -> [Row] {
+    static func statusRows(_ s: AgentSnapshot, appVersion: String, activity: EarnLiveActivity? = nil) -> [Row] {
         var rows = [
             Row(title: String(localized: "Malibu app", comment: "Diagnostics row"), value: appVersion),
             Row(title: String(localized: "Provider software", comment: "Diagnostics row"), value: providerSoftwareLine(s)),
@@ -85,7 +85,7 @@ enum DiagnosticsPresentation {
         if let lifecycle = AgentSnapshotPresenter.lifecycleLine(s) {
             rows.append(Row(title: String(localized: "Provider status", comment: "Diagnostics row"), value: lifecycle))
         }
-        rows.append(Row(title: String(localized: "Customer slots", comment: "Diagnostics row"), value: AgentSnapshotPresenter.advertisedCapacityLine(s)))
+        rows.append(Row(title: String(localized: "Customer slots", comment: "Diagnostics row"), value: AgentSnapshotPresenter.advertisedCapacityLine(s, activity: activity)))
         return rows
     }
 
@@ -172,11 +172,9 @@ struct DiagnosticsScreen: View {
                 Button(DashboardCopy.exportDiagnosticsTitle) { onExportDiagnostics() }
                 Button(DashboardCopy.resetProviderTitle) { onResetProvider() }
             }
-            Picker(String(localized: "Section", comment: "Diagnostics tab picker"), selection: $tab) {
+            MalibuSegmentedPicker(String(localized: "Section", comment: "Diagnostics tab picker"), selection: $tab) {
                 ForEach(DiagnosticsPresentation.Tab.allCases) { Text($0.title).tag($0) }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
             Divider()
             content
         }
@@ -219,7 +217,7 @@ struct DiagnosticsScreen: View {
         case .status:
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    ForEach(DiagnosticsPresentation.statusRows(agent.snapshot, appVersion: DiagnosticsPresentation.appVersion), id: \.title) { row in
+                    ForEach(DiagnosticsPresentation.statusRows(agent.snapshot, appVersion: DiagnosticsPresentation.appVersion, activity: agent.liveActivity), id: \.title) { row in
                         MetricRow(title: row.title, value: row.value)
                     }
                 }
@@ -261,10 +259,9 @@ struct DiagnosticsScreen: View {
         let filtered = DiagnosticsPresentation.filteredLog(agent.logLines, filter: logFilter)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Picker(String(localized: "Show", comment: "Diagnostics log filter label"), selection: $logFilter) {
+                MalibuSegmentedPicker(String(localized: "Show", comment: "Diagnostics log filter label"), selection: $logFilter) {
                     ForEach(DiagnosticsPresentation.LogFilter.allCases) { Text($0.title).tag($0) }
                 }
-                .pickerStyle(.segmented)
                 .frame(maxWidth: 220)
                 if let hidden = DiagnosticsPresentation.hiddenLine(filtered.hiddenIdlePrewarm) {
                     Text(hidden)

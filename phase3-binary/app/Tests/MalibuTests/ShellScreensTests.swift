@@ -520,7 +520,7 @@ final class ShellScreensTests: XCTestCase {
          "recent_restarts":[{"at":"2026-10-20T10:11:12.000Z","reason":"watchdog_recovery_restart","version":"1.8.259"}]}
         """.utf8)) as? [String: Any])
         let engine = try XCTUnwrap(ProviderEngineStatus.decode(status: object))
-        XCTAssertEqual(ProviderScreenPresentation.continuousBatchingLine(engine), "On · 6 of 8 rows free · 2 waiting")
+        XCTAssertEqual(ProviderScreenPresentation.continuousBatchingLine(engine), "On · 2 of 8 batching rows in use · 2 waiting")
         XCTAssertEqual(ProviderScreenPresentation.nativeMTPLine(engine), d("On · 1§84 tokens accepted per step"))
         let kvLine = try XCTUnwrap(ProviderScreenPresentation.kvDiskTierLine(engine))
         XCTAssertTrue(kvLine.hasPrefix("On · "))

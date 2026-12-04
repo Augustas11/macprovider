@@ -2543,6 +2543,9 @@ final class ModelManagementStore: ObservableObject {
     private let makeBrowseCLI: () -> any MalibuModelCLIRunning
     /// A fresh one-shot runner per download, so Cancel reaches only it.
     private let makeDownloadCLI: () -> any MalibuModelCLIRunning
+    /// A load can take minutes, so it never shares the runner that a list
+    /// refresh cancels on its own timeout.
+    private let makeLoadedModelCLI: () -> any MalibuModelCLIRunning
     private var downloadRunner: (any MalibuModelCLIRunning)?
     private var downloadWatchdog: Task<Void, Never>?
     private var downloadLastEventAt = Date()
@@ -2598,6 +2601,7 @@ final class ModelManagementStore: ObservableObject {
         cli: any MalibuModelCLIRunning = MalibuModelCLI.shared,
         makeBrowseCLI: @escaping () -> any MalibuModelCLIRunning = { MalibuModelCLI(maxOutputBytes: 1_048_576, oneShot: true) },
         makeDownloadCLI: @escaping () -> any MalibuModelCLIRunning = { MalibuModelCLI(maxOutputBytes: 16_777_216, oneShot: true) },
+        makeLoadedModelCLI: @escaping () -> any MalibuModelCLIRunning = { MalibuModelCLI(maxOutputBytes: 1_048_576, oneShot: true) },
         paths: ProviderPaths = .current,
         defaults: UserDefaults = .standard,
         powerMonitor: MalibuPowerMonitor = MalibuPowerMonitor()
@@ -2605,6 +2609,7 @@ final class ModelManagementStore: ObservableObject {
         self.cli = cli
         self.makeBrowseCLI = makeBrowseCLI
         self.makeDownloadCLI = makeDownloadCLI
+        self.makeLoadedModelCLI = makeLoadedModelCLI
         self.paths = paths
         self.defaults = defaults
         self.powerMonitor = powerMonitor
@@ -3013,7 +3018,7 @@ final class ModelManagementStore: ObservableObject {
             "--ctl-socket-path", paths.controlSocket.path,
         ]
         do {
-            let result = try await cli.run(arguments: arguments, peer: peerEvidence, onLine: { _ in })
+            let result = try await makeLoadedModelCLI().run(arguments: arguments, peer: peerEvidence, onLine: { _ in })
             loadedModelActionLine = Self.loadedModelActionLine(action, modelID: modelID, result: result)
         } catch {
             loadedModelActionLine = Self.loadedModelActionLine(
@@ -4345,6 +4350,10 @@ struct MalibuModelRow: Identifiable, Equatable, Sendable {
     /// SPEC-044-R014-1: a catalog-only row (no local candidate).
     let isCatalogOnly: Bool
     let downloadTransaction: DownloadTransaction?
+    /// The model id `models warm load` accepts: a Hugging Face id whose
+    /// weights are on this Mac. nil for other local runtimes' models and for
+    /// rows Malibu cannot read.
+    let warmLoadModelID: String?
     // The coordinator-verified catalog identity (catalog model key) for a
     // trusted-economics network-catalog row. displayID is the provider-REPORTED
     // name and must never be presented as catalog-verified; when this is set the
@@ -4401,6 +4410,7 @@ struct MalibuModelRow: Identifiable, Equatable, Sendable {
         isSignedCatalogEntry = false
         isCatalogOnly = false
         downloadTransaction = nil
+        warmLoadModelID = Self.warmLoadModelID(row.actionModelID, weightsPresentLocally: row.weightsPresentLocally)
         catalogVerifiedModelKey = nil
         nonEarningDisclosure = nil
         state = row.state
@@ -4460,6 +4470,7 @@ struct MalibuModelRow: Identifiable, Equatable, Sendable {
         modelKey = row.modelKey
         let catalogOnly = MalibuModelCatalogEconomicsDocument.isCatalogOnlyRow(row)
         isCatalogOnly = catalogOnly
+        warmLoadModelID = Self.warmLoadModelID(row.servedModelID, weightsPresentLocally: row.weightsPresentLocally)
         catalogVerifiedModelKey = (row.economicsState == "trusted" && row.admission.catalogEconomicsPermitted)
             ? row.modelKey
             : nil
@@ -4601,6 +4612,7 @@ struct MalibuModelRow: Identifiable, Equatable, Sendable {
         isSignedCatalogEntry = false
         isCatalogOnly = false
         downloadTransaction = nil
+        warmLoadModelID = nil
         catalogVerifiedModelKey = nil
         nonEarningDisclosure = nil
         state = row.runtimeState
@@ -4642,6 +4654,14 @@ struct MalibuModelRow: Identifiable, Equatable, Sendable {
                 blockReason = String(localized: "Malibu can't read this model's catalog details. Update Malibu or the provider software.", comment: "Unsupported catalog row")
             }
         }
+    }
+
+    private static func warmLoadModelID(_ reference: String, weightsPresentLocally: Bool) -> String? {
+        guard weightsPresentLocally,
+              !reference.hasPrefix("-"),
+              !reference.contains(":"),
+              reference.split(separator: "/").count == 2 else { return nil }
+        return reference
     }
 
     static func canonicalIdentity(_ row: MalibuModelCatalogEconomicsDocument.Row) -> [UInt8] {

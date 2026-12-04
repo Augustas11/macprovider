@@ -1110,7 +1110,7 @@ final class AgentSnapshotPresenterTests: XCTestCase {
 
         XCTAssertEqual(
             AgentSnapshotPresenter.advertisedCapacityLine(snapshot),
-            "8 buyer slots · available to customers"
+            "8 slots · available to customers"
         )
         XCTAssertTrue(
             AgentSnapshotPresenter.lifecycleEventDisplay(event).hasPrefix("Provider recovery · "),

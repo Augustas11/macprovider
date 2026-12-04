@@ -13,7 +13,7 @@ struct LocalServingDashboardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             servingStatsSection
-            if let agent { activeModelSection(agent.snapshot) }
+            if let agent { LoadedModelSection(agent: agent, models: models) }
             usageHistorySection
             heatmapSection
         }
@@ -287,24 +287,6 @@ struct LocalServingDashboardView: View {
         }
     }
 
-    private func activeModelSection(_ snapshot: AgentSnapshot) -> some View {
-        ShellPanel("Loaded model") {
-            HStack(spacing: 12) {
-                Text(ShellSidebarPresentation.footerModel(snapshot))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(ShellText.display(snapshot.currentModelID ?? ""))
-                Spacer()
-                if let health = ShellSidebarPresentation.footerHealth(snapshot) {
-                    Text(health)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            ModelMemoryBar(models: models)
-        }
-    }
-
     private func copyModel(_ model: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(model, forType: .string)
@@ -314,6 +296,31 @@ struct LocalServingDashboardView: View {
             if copiedModelID == model {
                 copiedModelID = nil
             }
+        }
+    }
+}
+
+/// Observes the agent so the slots in use stay live.
+private struct LoadedModelSection: View {
+    @ObservedObject var agent: MalibuAgent
+    let models: ModelManagementStore
+
+    var body: some View {
+        ShellPanel("Loaded model") {
+            HStack(spacing: 12) {
+                Text(ShellSidebarPresentation.footerModel(agent.snapshot))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(ShellText.display(agent.snapshot.currentModelID ?? ""))
+                Spacer()
+                if let health = ShellSidebarPresentation.footerHealth(agent.snapshot, activity: agent.liveActivity) {
+                    Text(health)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .help(SlotUse.help)
+                }
+            }
+            ModelMemoryBar(models: models)
         }
     }
 }

@@ -29,6 +29,38 @@ final class ChatStoreTests: XCTestCase {
         await store.refresh(port: 9042)
         XCTAssertEqual(transport.ports, [9042]); XCTAssertNotNil(store.capability)
     }
+    func testQuickAskKeepsAQuestionTypedWhileAReplyRuns() async throws {
+        let transport = ControlledChatTransport()
+        let store = ChatStore(transport: transport)
+        XCTAssertEqual(QuickAskPresentation.send("too early", to: store), "too early", "refused without a model")
+        await store.refresh(port: 9042)
+        XCTAssertEqual(QuickAskPresentation.send("first", to: store), "")
+        try await waitUntil { transport.pending.count == 1 }
+        XCTAssertEqual(QuickAskPresentation.send("second", to: store), "second")
+        XCTAssertEqual(store.turns.map(\.prompt), ["first"])
+        transport.resolve(0, text: "answer")
+        try await waitUntil { !store.isRunning }
+        XCTAssertEqual(QuickAskPresentation.send("second", to: store), "")
+        try await waitUntil { transport.pending.count == 2 }
+        transport.resolve(1, text: "answer")
+        try await waitUntil { !store.isRunning }
+    }
+    func testSuccessfulRefreshClearsOnlyTheAvailabilityNotice() async throws {
+        let transport = ControlledChatTransport()
+        let store = ChatStore(transport: transport)
+        await store.refresh(port: 9042)
+        store.send("first")
+        try await waitUntil { transport.pending.count == 1 }
+        transport.resolve(0, text: "answer")
+        try await waitUntil { !store.isRunning }
+        await store.refresh(port: nil)
+        XCTAssertEqual(store.notice, ChatFailure.unavailable.localizedDescription)
+        await store.refresh(port: 9042)
+        XCTAssertNil(store.notice)
+        store.showNotice("Something else.")
+        await store.refresh(port: 9042)
+        XCTAssertEqual(store.notice, "Something else.")
+    }
     func testStopIsImmediateAndStaleOutputCannotEnterNextTurn() async throws {
         let transport = ControlledChatTransport()
         let store = ChatStore(transport: transport)

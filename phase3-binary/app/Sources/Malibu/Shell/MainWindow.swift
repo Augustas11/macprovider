@@ -190,16 +190,12 @@ enum ShellSidebarPresentation {
             : String(localized: "Serving \(count) requests", comment: "Sidebar footer live requests")
     }
 
-    static func footerHealth(_ snapshot: AgentSnapshot) -> String? {
+    static func footerHealth(_ snapshot: AgentSnapshot, activity: EarnLiveActivity? = nil) -> String? {
         if AgentSnapshotPresenter.isStartingOrLoadingModel(snapshot) {
             return nil
         }
         var parts: [String] = []
-        if let slots = snapshot.advertisedMaxConcurrency {
-            parts.append(slots == 1
-                ? String(localized: "1 slot", comment: "Sidebar footer slot count")
-                : String(localized: "\(slots) slots", comment: "Sidebar footer slot count"))
-        }
+        if let slots = SlotUse.servedModelLine(snapshot, activity: activity) { parts.append(slots) }
         if let thermal = snapshot.thermalState {
             switch thermal {
             case .nominal: parts.append(String(localized: "cool", comment: "Sidebar footer thermal"))
@@ -388,6 +384,9 @@ struct MainShellView: View {
             .padding(.horizontal, 14)
             .padding(.top, 6)
             .padding(.bottom, 6)
+            ProjectSwitcher(store: .shared)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
 
             List(selection: $navigation.selection) {
                 Section("Workspace") { rows(MalibuSection.workspace) }
@@ -404,10 +403,11 @@ struct MainShellView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .help(ShellText.display(agent.snapshot.currentModelID ?? ""))
-                if let health = ShellSidebarPresentation.footerHealth(agent.snapshot) {
+                if let health = ShellSidebarPresentation.footerHealth(agent.snapshot, activity: agent.liveActivity) {
                     Text(health)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .help(SlotUse.help)
                 }
                 if let live = ShellSidebarPresentation.footerLive(agent.snapshot, activity: agent.liveActivity) {
                     HStack(spacing: 5) {

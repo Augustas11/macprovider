@@ -36,9 +36,9 @@ struct TasksScreen: View {
             if let task = store.tasks.first(where: { $0.id == selectedID }) {
                 detail(task)
             } else {
-                ContentUnavailableView("Choose a task", systemImage: "checklist",
-                                       description: Text("Schedule an agent or swarm, or run it when you need it."))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                MalibuEmptyState(systemImage: "checklist", title: "Choose a task",
+                                 message: "Schedule an agent or swarm, or run it when you need it.")
+                    .frame(maxHeight: .infinity)
             }
         }
         .sheet(item: $editing) { task in

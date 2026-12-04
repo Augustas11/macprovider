@@ -107,6 +107,9 @@ enum InstalledProviderMonitor {
         /// Provider screen (#2054). nil when the CLI does not report them.
         var engine: ProviderEngineStatus? = nil
         var localImageGenerationState: String? = nil
+        /// Model progress counter (`model_liveness_token_v1`): one per
+        /// generated token, across every request; restarts with the service.
+        var modelProgressTokens: Int64? = nil
     }
 
     static func readHTTPPort(paths: ProviderPaths = .current) -> Int? {
@@ -988,6 +991,9 @@ enum InstalledProviderMonitor {
             engine: trustTypedFields ? ProviderEngineStatus.decode(status: object) : nil,
             localImageGenerationState: trustTypedFields
                 ? stringValue((object["local_image_generation"] as? [String: Any])?["state"])
+                : nil,
+            modelProgressTokens: trustTypedFields && capabilities.contains("model_liveness_token_v1")
+                ? int64Value((object["model_liveness"] as? [String: Any])?["token"])
                 : nil
         )
     }

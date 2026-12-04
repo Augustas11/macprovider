@@ -21,6 +21,10 @@ final class AppPreferences: ObservableObject {
     @Published private(set) var updateChannel: UpdateChannel
     @Published private(set) var showsMenuBarIcon: Bool
     @Published private(set) var keepsDockIcon: Bool
+    /// The ⌥Space quick-ask shortcut. Off until the user turns it on.
+    @Published private(set) var quickAskEnabled: Bool
+    /// macOS refused the shortcut in this run; never stored.
+    @Published private(set) var quickAskShortcutUnavailable = false
     @Published private(set) var persistenceFailed: Bool
 
     private let fileURL: URL
@@ -43,6 +47,7 @@ final class AppPreferences: ObservableObject {
             .flatMap(UpdateChannel.init(rawValue:)) ?? .stable
         showsMenuBarIcon = stored["showsMenuBarIcon"] as? Bool ?? true
         keepsDockIcon = stored["keepsDockIcon"] as? Bool ?? false
+        quickAskEnabled = stored["quickAskEnabled"] as? Bool ?? false
         persistenceFailed = fileExists && parsedStored == nil
 
         // Malibu must remain reachable when it has no open windows.
@@ -73,11 +78,21 @@ final class AppPreferences: ObservableObject {
         persist()
     }
 
+    func setQuickAskEnabled(_ enabled: Bool) {
+        quickAskEnabled = enabled
+        persist()
+    }
+
+    func setQuickAskShortcutUnavailable(_ unavailable: Bool) {
+        quickAskShortcutUnavailable = unavailable
+    }
+
     private func persist() {
         var value = storedObject
         value["updateChannel"] = updateChannel.rawValue
         value["showsMenuBarIcon"] = showsMenuBarIcon
         value["keepsDockIcon"] = keepsDockIcon
+        value["quickAskEnabled"] = quickAskEnabled
         do {
             let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
             try fileManager.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)

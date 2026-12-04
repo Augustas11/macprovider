@@ -131,38 +131,39 @@ struct SwarmsScreen: View {
 
     private var emptyState: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Start from a template")
-                    .font(.title3.weight(.semibold))
-                Text("A swarm puts several agents or coding tools on one goal.")
-                    .foregroundStyle(.secondary)
-                ForEach(SwarmStarterTemplate.allCases) { tpl in
-                    Button { start(from: tpl) } label: {
-                        HStack(alignment: .top) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(tpl.title).font(.body.weight(.medium))
-                                Text(tpl.subtitle)
+            MalibuEmptyState(
+                systemImage: "point.3.connected.trianglepath.dotted",
+                title: "Start from a template",
+                message: "A swarm puts several agents or coding tools on one goal."
+            ) {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(SwarmStarterTemplate.allCases) { tpl in
+                        Button { start(from: tpl) } label: {
+                            HStack(alignment: .top) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(tpl.title).font(.body.weight(.medium))
+                                    Text(tpl.subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                    .foregroundStyle(.tertiary)
+                                    .accessibilityHidden(true)
                             }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                                .accessibilityHidden(true)
+                            .contentShape(Rectangle())
                         }
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("malibu.swarms.template.\(tpl.rawValue)")
+                        Divider()
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("malibu.swarms.template.\(tpl.rawValue)")
-                    Divider()
+                    Button("New blank swarm") { editing = defaultNewSwarm() }
                 }
-                Button("New blank swarm") { editing = defaultNewSwarm() }
+                .multilineTextAlignment(.leading)
+                .padding(.top, 10)
             }
-            .frame(maxWidth: 560, alignment: .leading)
-            .padding(24)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityIdentifier("malibu.swarms.empty")
@@ -193,7 +194,9 @@ struct SwarmsScreen: View {
                 Menu {
                     Button("Edit…") { editing = swarm }
                     Divider()
-                    Button("Export spec…") { exportSwarmSpec(swarm) }
+                    Button("Export spec…") { exportSwarmSpec(swarm, as: .json) }
+                    Button("Export spec as YAML…") { exportSwarmSpec(swarm, as: .yaml) }
+                    Button("Export for the hosted Swarms API…") { exportSwarmSpec(swarm, as: .hosted) }
                     if runner.activeDefinitionID == swarm.id && !runner.boardEvents.isEmpty {
                         Button("Export run (ATIF v2.0)…") { exportATIF() }
                     }
@@ -278,7 +281,7 @@ struct SwarmsScreen: View {
                                 if swarm.topology == .team && seat.isLead {
                                     Text("Lead").font(.caption.weight(.semibold))
                                 }
-                                Text(seat.underTest ? "Primary" : "Supporting")
+                                Text(swarm.topology == .legion && seat.isJudge ? "Judge" : seat.underTest ? "Primary" : "Supporting")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -432,9 +435,7 @@ struct SwarmsScreen: View {
                 if let council = runner.councilSummary {
                     councilVerdict(council)
                 } else {
-                    Text("Lane verdicts appear here when every seat has finished.")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    MalibuEmptyState(systemImage: "checkmark.shield", message: "Lane verdicts appear here when every seat has finished.")
                 }
             case .board:
                 LazyVStack(alignment: .leading, spacing: 6) {
@@ -472,16 +473,12 @@ struct SwarmsScreen: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             case .results:
-                Text("Graded candidates and their diffs appear here after a Legion run completes.")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                MalibuEmptyState(systemImage: "plus.forwardslash.minus", message: "Graded candidates and their diffs appear here after a Legion run completes.")
             case .synthesis:
                 if let synthesis = runner.finalSynthesis, !synthesis.isEmpty {
                     ChatAnswerView(text: synthesis)
                 } else {
-                    Text("The final output appears here when the swarm completes.")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    MalibuEmptyState(systemImage: "doc.text", message: "The final output appears here when the swarm completes.")
                 }
             }
         }
@@ -545,7 +542,7 @@ struct SwarmsScreen: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text(shown.seatID).font(.headline.monospaced())
-                        Text("exit \(grade.exitCode)")
+                        Text(grade.council.map { "\($0.passedLanes)/\($0.laneCount) judges passed it" } ?? "exit \(grade.exitCode)")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -554,9 +551,21 @@ struct SwarmsScreen: View {
                                 .disabled(runner.isRunning || isApplyingDiff)
                         }
                     }
+                    if let council = grade.council {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 8) {
+                                if !council.lanes.isEmpty { councilVerdict(council) }
+                                Text(grade.output)
+                                    .font(.caption)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .frame(maxHeight: 180)
+                    }
                     if grade.diff.isEmpty {
-                        Text("No file changes.").foregroundStyle(.secondary)
-                        Spacer()
+                        MalibuEmptyState(systemImage: "doc", message: "No file changes.")
+                            .frame(maxHeight: .infinity)
                     } else {
                         ScrollView([.vertical, .horizontal]) {
                             Text(grade.diff)
@@ -615,15 +624,28 @@ struct SwarmsScreen: View {
         }
     }
 
-    private func exportSwarmSpec(_ swarm: SwarmDefinition) {
+    private enum SpecFormat: String {
+        case json = "swarm.json"
+        case yaml = "swarm.yaml"
+        case hosted = "hosted-swarm.json"
+    }
+
+    private func exportSwarmSpec(_ swarm: SwarmDefinition, as format: SpecFormat) {
         do {
             let lookup = Dictionary(uniqueKeysWithValues: agents.agents.map { ($0.id, $0) })
             let spec = SwarmSpecPortable.from(definition: swarm, agentsLookup: lookup)
-            let json = try spec.encodePrettyJSON()
-            guard let data = json.data(using: .utf8) else { return }
+            let data: Data
+            switch format {
+            case .json: data = Data(try spec.encodePrettyJSON().utf8)
+            case .yaml: data = Data(try SwarmSpecYAML.text(for: spec).utf8)
+            case .hosted: data = try SwarmHostedRequest.make(from: swarm, agents: agents.agents, task: goalPrompt).encodePrettyJSON()
+            }
             let panel = NSSavePanel()
-            panel.nameFieldStringValue = "\(swarm.name.lowercased().replacingOccurrences(of: " ", with: "-")).swarm.json"
-            panel.allowedContentTypes = [.json]
+            panel.nameFieldStringValue = "\(swarm.name.lowercased().replacingOccurrences(of: " ", with: "-")).\(format.rawValue)"
+            panel.allowedContentTypes = [format == .yaml ? .yaml : .json]
+            if format == .hosted, swarm.topology == .team {
+                panel.message = "The hosted Team stops if one worker fails. On this Mac, the lead still writes the answer."
+            }
             panel.allowsOtherFileTypes = true
             panel.canCreateDirectories = true
             guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -637,7 +659,7 @@ struct SwarmsScreen: View {
     /// Opens the imported spec in the editor; nothing is stored until the user reviews and saves it.
     private func importSwarmSpec() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.json]
+        panel.allowedContentTypes = [.json, .yaml]
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Import"
@@ -691,12 +713,11 @@ private struct SwarmEditorSheet: View {
             TextField("Swarm name", text: $swarm.name)
                 .textFieldStyle(.roundedBorder)
 
-            Picker("Topology", selection: $swarm.topology) {
+            MalibuSegmentedPicker("Topology", selection: $swarm.topology) {
                 ForEach(SwarmTopology.allCases) { topo in
                     Text(topo.title).tag(topo)
                 }
             }
-            .pickerStyle(.segmented)
 
             Stepper("Max concurrency: \(swarm.maxConcurrency)", value: $swarm.maxConcurrency, in: 1 ... SwarmDefinition.maxSeats)
 
@@ -712,6 +733,7 @@ private struct SwarmEditorSheet: View {
                         panel.canChooseDirectories = true
                         panel.canChooseFiles = false
                         panel.allowsMultipleSelection = false
+                        panel.directoryURL = ProjectFolderStore.shared.activeFolder
                         if panel.runModal() == .OK, let url = panel.url {
                             swarm.workspacePath = url.path
                         }
@@ -725,6 +747,12 @@ private struct SwarmEditorSheet: View {
                 ), axis: .vertical)
                 .lineLimit(1 ... 5)
                 .textFieldStyle(.roundedBorder)
+                if swarm.seats.contains(where: \.isJudge) {
+                    Text(swarm.judgeSeatIDs.isEmpty
+                        ? "The check command decides, so the judges do not run."
+                        : "Judges read each diff, on the model their agent uses. A diff can win only if every judge passes it.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             if swarm.topology == .flow {
                 VStack(alignment: .leading, spacing: 6) {
@@ -807,6 +835,7 @@ private struct SwarmEditorSheet: View {
                             get: { seat.runtime },
                             set: { next in
                                 seat.runtime = next
+                                if next == .cliHarness { seat.isJudge = false }
                                 if next == .cliHarness && seat.cliHarness == nil {
                                     seat.cliHarness = TerminalHarness.claudeCode.rawValue
                                 }
@@ -841,6 +870,9 @@ private struct SwarmEditorSheet: View {
                         }
                         if swarm.topology == .team {
                             Toggle("Lead", isOn: $seat.isLead)
+                        }
+                        if swarm.topology == .legion, seat.runtime == .namedAgent {
+                            Toggle("Judge", isOn: $seat.isJudge)
                         }
                         Toggle("Primary", isOn: $seat.underTest)
                         Button(role: .destructive) {
@@ -889,5 +921,9 @@ private struct SwarmEditorSheet: View {
         }
         .padding(20)
         .frame(width: 640, height: 520)
+        .onAppear { swarm.offerWorkspace(ProjectFolderStore.shared.activeFolder?.path) }
+        .onChange(of: swarm.topology) { _, _ in
+            swarm.offerWorkspace(ProjectFolderStore.shared.activeFolder?.path)
+        }
     }
 }

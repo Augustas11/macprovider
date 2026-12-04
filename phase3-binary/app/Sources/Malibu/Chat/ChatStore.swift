@@ -187,6 +187,8 @@ final class ChatStore: ObservableObject {
     }
     @Published private(set) var pendingAttachments: [ChatAttachment] = []
     @Published private(set) var pendingApproval: AgentToolApproval?
+    /// The notice a failed refresh left; the next successful one clears it.
+    private var availabilityNotice: String?
     private let transport: any ChatTransport
     private let gateway: any ChatGateway
     private let buyerKey: () throws -> String
@@ -280,11 +282,15 @@ final class ChatStore: ObservableObject {
             // A loaded-model change keeps the conversation. The next reply uses
             // the model that is loaded now.
             if !turns.isEmpty, let mismatch = modelNotice() { notice = mismatch }
-            else if previous == nil && turns.isEmpty { notice = nil }
+            else if (previous == nil && turns.isEmpty) || notice == availabilityNotice { notice = nil }
+            availabilityNotice = nil
         } catch {
             guard discoveryID == id else { return }
             capability = nil; endpoint = nil
-            if !(error is CancellationError) { notice = display(error) }
+            if !(error is CancellationError) {
+                notice = display(error)
+                availabilityNotice = notice
+            }
         }
     }
 
@@ -303,6 +309,17 @@ final class ChatStore: ObservableObject {
     }
 
     func selectFolder(_ url: URL) { selectFolders([url]) }
+
+    /// Agent mode works in the active project. Choosing a folder clears the
+    /// chat, so only a chat with nothing in it takes the project by itself.
+    func useProjectFolder(_ url: URL?, replacingFolder: Bool = false) {
+        guard let url, agentMode, !isRunning, turns.isEmpty, pendingAttachments.isEmpty,
+              replacingFolder || folderName == nil else { return }
+        let keptWebSearch = webSearch
+        selectFolder(url)
+        // The chat is empty, so the user's web search choice still applies.
+        webSearch = keptWebSearch
+    }
 
     func selectFolders(_ urls: [URL]) {
         stop()

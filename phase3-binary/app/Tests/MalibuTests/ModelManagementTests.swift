@@ -1753,7 +1753,7 @@ final class ModelManagementTests: XCTestCase {
         ])
         let paths = testProviderPaths()
         let store = ModelManagementStore(
-            cli: cli, paths: paths,
+            makeLoadedModelCLI: { cli }, paths: paths,
             defaults: UserDefaults(suiteName: "ModelManagementTests.alsoLoaded.\(UUID().uuidString)")!)
 
         await store.runLoadedModelAction(.keep, modelID: "org/second")

@@ -78,11 +78,11 @@ final class DashboardViewTests: XCTestCase {
         snapshot.advertisedMaxConcurrency = 1
         XCTAssertEqual(
             AgentSnapshotPresenter.macHealthLine(snapshot),
-            "Cool · up 9h 58m · 1 restart in 7 days · 1 customer slot"
+            "Cool · up 9h 58m · 1 restart in 7 days · 1 slot"
         )
         snapshot.restartCount7d = nil
         snapshot.thermalState = nil
-        XCTAssertEqual(AgentSnapshotPresenter.macHealthLine(snapshot), "up 9h 58m · 1 customer slot")
+        XCTAssertEqual(AgentSnapshotPresenter.macHealthLine(snapshot), "up 9h 58m · 1 slot")
         XCTAssertNil(AgentSnapshotPresenter.macHealthLine(.empty))
     }
 

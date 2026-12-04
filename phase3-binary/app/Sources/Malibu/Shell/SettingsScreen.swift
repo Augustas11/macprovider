@@ -5,6 +5,14 @@ enum SettingsPresentation {
     static let openAtLogin = String(localized: "Open Malibu at login", comment: "Settings login toggle")
     static let menuBarIcon = String(localized: "Show menu-bar icon", comment: "Settings menu-bar toggle")
     static let dockIcon = String(localized: "Keep Malibu in the Dock", comment: "Settings Dock toggle")
+    static let quickAsk = String(localized: "Quick ask with ⌥Space", comment: "Settings quick-ask toggle")
+    static let quickAskNote = String(localized: "Optional. While this is on, ⌥Space in any app opens a prompt for this Mac's local model.", comment: "Settings quick-ask note")
+    static let quickAskUnavailable = String(localized: "⌥Space is not available, so quick ask is off. Another app may be using it. Quick Chat in the menu bar still works.", comment: "Settings quick-ask shortcut refused")
+
+    static func quickAskLine(shortcutUnavailable: Bool) -> String {
+        shortcutUnavailable ? quickAskUnavailable : quickAskNote
+    }
+
     static let appearanceNote = String(localized: "Malibu always keeps at least one shortcut visible. The provider service keeps running when the app window is closed.", comment: "Settings appearance note")
     static let preferenceSaveFailed = String(localized: "Malibu could not save these appearance and update preferences. Check that your Application Support folder is writable, then try again.", comment: "Settings preference persistence failure")
     static let loginFailed = String(localized: "macOS did not accept the login item change. Try again, or check System Settings › General › Login Items.", comment: "Settings login toggle failure")
@@ -23,7 +31,7 @@ enum SettingsPresentation {
     @MainActor
     static func screenStrings(_ s: AgentSnapshot, appVersion: String) -> [String] {
         var strings = [String(localized: "Settings", comment: "Settings title")]
-        strings += [SettingsGroup.general.title, openAtLogin, menuBarIcon, dockIcon, appearanceNote]
+        strings += [SettingsGroup.general.title, openAtLogin, menuBarIcon, dockIcon, appearanceNote, quickAsk, quickAskNote]
         strings += [SettingsGroup.localAPI.title, SettingsGroup.models.title]
         strings += [SettingsGroup.payouts.title, "Payout wallet", PayoutWalletSettingsSection.coolingOffNotice]
         if s.localProviderID != nil { strings.append(invitesTitle) }
@@ -52,7 +60,7 @@ enum SettingsGroup: String, CaseIterable, Identifiable {
 
     var keywords: [String] {
         switch self {
-        case .general: return ["login", "dock", "menu bar", "startup"]
+        case .general: return ["login", "dock", "menu bar", "startup", "quick ask", "shortcut"]
         case .localAPI: return ["key", "claude code", "codex", "cursor", "opencode", "endpoint", "buyer key"]
         case .models: return ["llama.cpp", "lm studio", "runtime", "recommendations"]
         case .payouts: return ["wallet", "usdc", "invite", "referral"]
@@ -157,6 +165,15 @@ struct SettingsScreen: View {
             set: { preferences.setKeepsDockIcon($0) }
         ))
         Text(SettingsPresentation.appearanceNote)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        Toggle(SettingsPresentation.quickAsk, isOn: Binding(
+            get: { preferences.quickAskEnabled },
+            set: { preferences.setQuickAskEnabled($0) }
+        ))
+        .accessibilityIdentifier("malibu.settings.quick-ask")
+        Text(SettingsPresentation.quickAskLine(shortcutUnavailable: preferences.quickAskShortcutUnavailable))
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)

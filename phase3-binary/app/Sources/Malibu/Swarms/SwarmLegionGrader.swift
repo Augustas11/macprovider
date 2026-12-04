@@ -8,6 +8,8 @@ struct SwarmGradeResult: Codable, Equatable, Sendable {
     let output: String
     let durationSeconds: Double
     let diff: String
+    /// Set when judges graded the diff instead of a check command.
+    var council: SwarmCouncilSummary? = nil
 }
 
 /// Deterministic Best-of-N (Legion) grader matching Harbor PR #4299 and scripts/swarm-ride.py.

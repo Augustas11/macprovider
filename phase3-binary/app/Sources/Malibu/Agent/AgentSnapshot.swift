@@ -2031,10 +2031,8 @@ enum AgentSnapshotPresenter {
         return nil
     }
 
-    static func advertisedCapacityLine(_ s: AgentSnapshot) -> String {
-        let capacity = s.advertisedMaxConcurrency.map { value in
-            "\(value) buyer slot\(value == 1 ? "" : "s")"
-        } ?? "Capacity not reported"
+    static func advertisedCapacityLine(_ s: AgentSnapshot, activity: EarnLiveActivity? = nil) -> String {
+        let capacity = SlotUse.servedModelLine(s, activity: activity) ?? "Capacity not reported"
         switch s.networkState {
         case "buyer_serving":
             return "\(capacity) · available to customers"

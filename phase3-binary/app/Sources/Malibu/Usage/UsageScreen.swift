@@ -192,7 +192,7 @@ struct UsageScreen: View {
 
     private func modelsPanel(_ usage: BuyerUsage) -> some View {
         ShellPanel(BuyerUsagePresentation.modelsTitle) {
-            Picker("Window", selection: Binding(
+            MalibuSegmentedPicker("Window", selection: Binding(
                 get: { store.window },
                 set: { window in Task { await store.select(window) } }
             )) {
@@ -200,8 +200,6 @@ struct UsageScreen: View {
                     Text(window.title).tag(window)
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
             .frame(maxWidth: 260)
             .accessibilityIdentifier("malibu.usage.window")
             if case .failed = store.phase,

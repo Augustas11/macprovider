@@ -115,12 +115,11 @@ struct LocalAPIQuickConnectView: View {
 
                 DisclosureGroup("Code snippets (curl / Python / TypeScript)") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Picker("Language", selection: $selectedSnippet) {
+                        MalibuSegmentedPicker("Language", selection: $selectedSnippet) {
                             ForEach(LocalAPISnippetKind.allCases) { kind in
                                 Text(kind.rawValue).tag(kind)
                             }
                         }
-                        .pickerStyle(.segmented)
                         .frame(maxWidth: 260)
 
                         let snippet = selectedSnippet.code(

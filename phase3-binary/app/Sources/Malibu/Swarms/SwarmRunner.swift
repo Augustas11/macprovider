@@ -28,6 +28,7 @@ final class SwarmRunner: ObservableObject {
     @Published private(set) var isRunning = false
     @Published private(set) var activeSwarmID: String?
     private var councilSeatIDs: Set<String> = []
+    private var judgeSeatIDs: Set<String> = []
     private var stoppedSwarmID: String?
     @Published private(set) var activeSwarmName: String?
     @Published private(set) var activeTopology: SwarmTopology?
@@ -136,7 +137,10 @@ final class SwarmRunner: ObservableObject {
 
         let agentByID = Dictionary(uniqueKeysWithValues: agents.map { ($0.id, $0) })
         var resolved: [(SwarmSeatDefinition, AgentDefinition?)] = []
+        let judgeSeatIDs = swarm.judgeSeatIDs
         for var seat in swarm.seats {
+            // A check command decides, so this Legion's judges have nothing to do.
+            if swarm.topology == .legion, seat.isJudge, !judgeSeatIDs.contains(seat.seatID) { continue }
             if let preapprovedTools { seat.preapprovedTools = preapprovedTools }
             switch seat.runtime {
             case .namedAgent:
@@ -167,6 +171,7 @@ final class SwarmRunner: ObservableObject {
         winnerSeatID = nil
         councilSummary = nil
         councilSeatIDs = swarm.councilSeatIDs
+        self.judgeSeatIDs = judgeSeatIDs
         usageRollup = nil
         usageNotice = nil
         boardEvents = []
@@ -376,6 +381,9 @@ final class SwarmRunner: ObservableObject {
                 return
             }
             let runWorktreeDir = store.worktreesDirectory.appendingPathComponent(swarmRunID, isDirectory: true)
+            let judges = resolved.filter { judgeSeatIDs.contains($0.0.seatID) }
+            let candidates = resolved.filter { !judgeSeatIDs.contains($0.0.seatID) }
+            var judgeFailures: [UUID: String] = [:]
             var createdHandles: [UUID: SwarmWorktreeHandle] = [:]
             defer {
                 let toClean = Array(createdHandles.values)
@@ -384,7 +392,7 @@ final class SwarmRunner: ObservableObject {
                     await SwarmWorktreeManager.cleanupRun(repoRoot: repoRoot, handles: toClean, runDirectory: runWorktreeDir)
                 }
             }
-            for (seat, _) in resolved {
+            for (seat, _) in candidates {
                 guard isCurrentRun(swarmRunID) else { return }
                 do {
                     let handle = try await SwarmWorktreeManager.createWorktree(
@@ -404,7 +412,7 @@ final class SwarmRunner: ObservableObject {
                         message: "Prepared \(createdHandles.count) isolated git worktrees.")
 
             await runConcurrentSeats(
-                resolved,
+                candidates,
                 swarmRunID: swarmRunID,
                 maxConcurrency: swarm.maxConcurrency,
                 worktrees: createdHandles,
@@ -430,6 +438,12 @@ final class SwarmRunner: ObservableObject {
                 let grade: SwarmGradeResult
                 if !trimmedGrade.isEmpty {
                     grade = await SwarmLegionGrader.runGradeCommand(trimmedGrade, seatID: seat.seatID, in: handle.worktreeURL, diff: diff)
+                } else if !judges.isEmpty {
+                    grade = await judgeDiff(diff, of: seat.seatID, goal: goal, judges: judges, swarmRunID: swarmRunID, maxConcurrency: swarm.maxConcurrency)
+                    for judge in seatStates where judgeSeatIDs.contains(judge.seatID) && judgeFailures[judge.id] == nil {
+                        if judge.status == .succeeded || judge.status == .queued { continue }
+                        judgeFailures[judge.id] = "Review of \(seat.seatID): \(judge.error ?? judge.status.label)"
+                    }
                 } else {
                     grade = SwarmGradeResult(seatID: seat.seatID, passed: true, exitCode: 0, score: nil, output: "No check command configured.", durationSeconds: 0, diff: diff)
                 }
@@ -438,6 +452,19 @@ final class SwarmRunner: ObservableObject {
                 let scoreText = grade.score.map { String(format: "%.3f", $0) } ?? "n/a"
                 recordEvent(type: "grade", swarmID: swarmRunID, seatID: seat.seatID,
                             message: "Graded \(seat.seatID): \(grade.passed ? "PASS" : "FAIL") (exit \(grade.exitCode), score \(scoreText)).")
+            }
+            // A judge runs once per diff, so its last status can hide an earlier failure.
+            for (judge, _) in judges {
+                let failure = judgeFailures[judge.id]
+                updateSeat(judge.id, swarmRunID: swarmRunID) {
+                    if let failure {
+                        $0.status = .failed
+                        $0.error = failure
+                    } else if $0.status == .queued {
+                        $0.status = .cancelled
+                        $0.endedAt = Date()
+                    }
+                }
             }
             let rankedInputs = resolved.compactMap { seat, _ -> (seatID: String, status: SwarmSeatStatus, underTest: Bool, grade: SwarmGradeResult?)? in
                 guard let state = seatStates.first(where: { $0.id == seat.id }) else { return nil }
@@ -584,6 +611,72 @@ final class SwarmRunner: ObservableObject {
         }
     }
 
+    /// Asks every judge about one candidate's diff.
+    private func judgeDiff(
+        _ diff: String,
+        of candidate: String,
+        goal: String,
+        judges: [(SwarmSeatDefinition, AgentDefinition?)],
+        swarmRunID: String,
+        maxConcurrency: Int
+    ) async -> SwarmGradeResult {
+        let started = Date()
+        guard SwarmLegionCouncil.refusal(of: diff) == nil else {
+            return SwarmLegionCouncil.grade(seatID: candidate, diff: diff, judges: [], durationSeconds: 0)
+        }
+        for (judge, _) in judges {
+            // A judge that fails on this diff must not keep its answer about the previous one.
+            updateSeat(judge.id, swarmRunID: swarmRunID) {
+                $0.status = .queued
+                $0.transcript = ""
+                $0.answer = ""
+                $0.error = nil
+                $0.endedAt = nil
+            }
+        }
+        // A Supporting judge would be stopped as soon as the Primary ones finish.
+        let primaryJudges = judges.map { judge -> (SwarmSeatDefinition, AgentDefinition?) in
+            var seat = judge.0
+            seat.underTest = true
+            return (seat, judge.1)
+        }
+        let prompt = SwarmLegionCouncil.prompt(goal: goal, diff: diff)
+        await runConcurrentSeats(
+            primaryJudges, swarmRunID: swarmRunID, maxConcurrency: maxConcurrency, worktrees: [:],
+            promptBuilder: { _, _ in prompt }
+        )
+        return SwarmLegionCouncil.grade(
+            seatID: candidate,
+            diff: diff,
+            judges: seatStates.filter { state in judges.contains { $0.0.id == state.id } },
+            durationSeconds: Date().timeIntervalSince(started)
+        )
+    }
+
+    /// One request without tools: a diff is longer than an agent session's prompt may be.
+    private func requestReview(agent: AgentDefinition, prompt: String, context: SwarmRequestContext) async throws -> String {
+        let transport = AgentModelTransport(swarmContext: context)
+        let capability = try await transport.prepare(agent)
+        try Task.checkCancellation()
+        let completion = try await transport.complete(
+            agent, expected: capability, body: Self.reviewBody(agent: agent, prompt: prompt, capability: capability)
+        )
+        guard !completion.truncated else { throw ChatFailure.limit }
+        return completion.text
+    }
+
+    static func reviewBody(agent: AgentDefinition, prompt: String, capability: ChatCapability) -> [String: Any] {
+        var sampling = agent.sampling
+        sampling.maxTokens = ChatStore.outputTokens(for: capability)
+        var body: [String: Any] = [
+            "model": capability.model,
+            "messages": [["role": "system", "content": agent.instructions], ["role": "user", "content": prompt]],
+            "stream": agent.target == .thisMac,
+        ]
+        body.merge(sampling.requestFields(maxOutput: sampling.maxTokens)) { _, new in new }
+        return body
+    }
+
     private func runSingleSeat(
         _ seat: SwarmSeatDefinition,
         agent: AgentDefinition?,
@@ -626,12 +719,25 @@ final class SwarmRunner: ObservableObject {
                 if asksVerdict, councilSeatIDs.contains(seat.seatID) {
                     effectiveAgent.instructions += "\n\n" + SwarmCouncilEvaluator.verdictRequest
                 }
+                let isJudge = judgeSeatIDs.contains(seat.seatID)
+                if isJudge {
+                    // The diff is untrusted, so a judge gets no tools it could misuse.
+                    effectiveAgent.servers = []
+                    effectiveAgent.workspaceTools = false
+                    effectiveAgent.instructions += "\n\n" + SwarmLegionCouncil.reviewRequest
+                }
                 if let worktreeURL {
                     effectiveAgent.workspacePaths = [worktreeURL.path]
                     effectiveAgent.workspacePath = worktreeURL.path
                 }
                 if let customExecuteSeat {
                     output = try await customExecuteSeat(effectiveAgent, prompt, seat.preapprovedTools, swarmRunID, seat.seatID)
+                } else if isJudge {
+                    output = try await requestReview(
+                        agent: effectiveAgent, prompt: prompt,
+                        context: SwarmRequestContext(swarmID: swarmRunID, seatID: seat.seatID)
+                    )
+                    answer = output
                 } else {
                     let context = SwarmRequestContext(swarmID: swarmRunID, seatID: seat.seatID)
                     let transport = AgentModelTransport(swarmContext: context)
@@ -808,9 +914,11 @@ final class SwarmRunner: ObservableObject {
             usageNotice = "All seats ran on This Mac (local work, never earnings)."
             return
         }
+        let judgeIDs = Set(resolved.filter { judgeSeatIDs.contains($0.0.seatID) }.map { $0.0.id })
         let allNetworkSeatsSucceeded = seatStates
             .filter { networkSeatIDs.contains($0.id) }
-            .allSatisfy { $0.status == .succeeded }
+            // A judge with no diff to review sends nothing, so it has no usage to miss.
+            .allSatisfy { $0.status == .succeeded || (judgeIDs.contains($0.id) && $0.startedAt == nil) }
         do {
             var rollup = try await fetchUsage(swarmRunID)
             guard isCurrentRun(swarmRunID) else { return }
