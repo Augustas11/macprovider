@@ -224,6 +224,99 @@
       "gateway": "https://api.malibu.tech/v1",
       "model": "mlx-community/Llama-3.2-3B-Instruct-4bit"
     },
+    "openuncensored/inkling-2-mini-uncensored": {
+      "capabilities": {
+        "base": true,
+        "messages": true,
+        "reasoning": true,
+        "response_format": true,
+        "responses": true,
+        "tool_choice": [
+          "auto",
+          "none",
+          "required",
+          "named"
+        ],
+        "tools": true
+      },
+      "checked_at": "2026-12-04T00:19:21Z",
+      "checks": {
+        "context_limit_error": {
+          "detail": "request_too_large",
+          "passed": 1,
+          "samples": 1,
+          "status": "pass"
+        },
+        "finish_reason": {
+          "detail": "length at max_tokens",
+          "passed": 3,
+          "samples": 3,
+          "status": "pass"
+        },
+        "json_object": {
+          "detail": "valid JSON object",
+          "passed": 3,
+          "samples": 3,
+          "status": "pass"
+        },
+        "messages_beta_thinking": {
+          "detail": "blocks ['thinking', 'text']",
+          "passed": 3,
+          "samples": 3,
+          "status": "pass"
+        },
+        "no_reasoning_leak": {
+          "detail": "content separated from reasoning",
+          "passed": 3,
+          "samples": 3,
+          "status": "pass"
+        },
+        "responses_function_tool": {
+          "detail": "function_call item",
+          "passed": 3,
+          "samples": 3,
+          "status": "pass"
+        },
+        "stop_sequences": {
+          "detail": "stopped at the stop sequence",
+          "passed": 3,
+          "samples": 3,
+          "status": "pass"
+        },
+        "stream_tool_deltas": {
+          "detail": "2 indexed call(s)",
+          "passed": 3,
+          "samples": 3,
+          "status": "pass"
+        },
+        "tool_round_trip": {
+          "detail": "answered from the tool result",
+          "passed": 3,
+          "samples": 3,
+          "status": "pass"
+        },
+        "tools_auto": {
+          "detail": "auto",
+          "passed": 3,
+          "samples": 3,
+          "status": "pass"
+        },
+        "tools_named": {
+          "detail": "named",
+          "passed": 3,
+          "samples": 3,
+          "status": "pass"
+        },
+        "tools_required": {
+          "detail": "required",
+          "passed": 3,
+          "samples": 3,
+          "status": "pass"
+        }
+      },
+      "gateway": "https://api.malibu.tech/v1",
+      "model": "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored"
+    },
     "zai-org/glm-5.3-flash": {
       "capabilities": {
         "base": true,
