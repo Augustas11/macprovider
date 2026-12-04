@@ -25,12 +25,13 @@ const (
 // engineRuntimeClasses is the closed selector vocabulary and its SPEC-046-R002
 // runtime classes. Matching is exact and case-sensitive.
 var engineRuntimeClasses = map[string]string{
-	"native":   engineClassNative,
-	"llamacpp": "llamacpp_loopback",
-	"lmstudio": "lmstudio_loopback",
-	"mlxlm":    "mlxlm_loopback",
-	"ollama":   "ollama_loopback",
-	"omlx":     "omlx_loopback",
+	"native":     engineClassNative,
+	"llamacpp":   "llamacpp_loopback",
+	"lmstudio":   "lmstudio_loopback",
+	"mlxlm":      "mlxlm_loopback",
+	"ollama":     "ollama_loopback",
+	"omlx":       "omlx_loopback",
+	"tensorfold": "tensorfold_loopback",
 }
 
 var (

@@ -24,6 +24,8 @@ type poolModelJourneyMember struct {
 	// genesisWindow, when set, ends the genesis core's window that long
 	// after setup so a test can activate a next core.
 	genesisWindow time.Duration
+	// tensorFold makes the entry a TensorFold snapshot instead of a GGUF.
+	tensorFold bool
 }
 
 // #1816 (SPEC-042-R016, SPEC-042-R006 condition 4, SPEC-022-R012): a

@@ -20,11 +20,9 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
 
-const ggufHashAlgorithm = "macprovider.gguf-file.v1"
-
 // submitOffer sends the signed SPEC-047 model offer. The coordinator binds it
-// to a pool whose signed manifest lists this GGUF hash.
-func submitOffer(ctx context.Context, o options, rt *llamaServer) error {
+// to a pool whose signed manifest lists this model hash.
+func submitOffer(ctx context.Context, o options, rt *engine) error {
 	digest := func(s string) string {
 		sum := sha256.Sum256([]byte(s))
 		return hex.EncodeToString(sum[:])
@@ -37,12 +35,12 @@ func submitOffer(ctx context.Context, o options, rt *llamaServer) error {
 		"signature_domain":         "macprovider.model_admission.offer.v1",
 		"provider_id":              o.providerID,
 		"candidate_id":             "byom_" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(candidate[:])),
-		"runtime_source":           runtimeSource,
+		"runtime_source":           rt.runtimeSource,
 		"served_model_ref":         o.model,
 		"catalog_model_key":        "",
 		"discovery_digest_sha256":  digest("discovery|" + evidence),
 		"evaluation_digest_sha256": digest("evaluation|" + evidence),
-		"artifact_hashes":          map[string]any{ggufHashAlgorithm: rt.hash},
+		"artifact_hashes":          map[string]any{rt.hashAlgorithm: rt.hash},
 		"advisory_capabilities": map[string]any{
 			"chat_completions": true, "streaming": true, "tool_call_passthrough": nil,
 			"structured_output_passthrough": nil, "json_mode": nil, "usage_reporting": true,
@@ -95,7 +93,7 @@ func submitOffer(ctx context.Context, o options, rt *llamaServer) error {
 		return err
 	}
 	if status.Binding == nil {
-		log.Printf("model offered, state %s: no pool lists this GGUF yet. Restart after the pool manifest lists it.", status.State)
+		log.Printf("model offered, state %s: no pool lists this model yet. Restart after the pool manifest lists it.", status.State)
 		return nil
 	}
 	log.Printf("model offered as %s, state %s", status.Binding.PoolModelID, status.State)

@@ -635,12 +635,12 @@ func IsPoolModelID(id string) bool {
 
 // RuntimeSourceFormat is the artifact hash algorithm a runtime class serves
 // under R015: GGUF for llama.cpp, LM Studio and Ollama; the MLX snapshot
-// manifest for native MLX, mlx_lm.server and oMLX.
+// manifest for native MLX, mlx_lm.server, oMLX and TensorFold.
 func RuntimeSourceFormat(runtimeSource string) (string, bool) {
 	switch runtimeSource {
 	case RuntimeSourceLlamacppLoopback, RuntimeSourceLMStudioLoopback, RuntimeSourceOllamaLoopback:
 		return ArtifactHashAlgorithmGGUFFileV1, true
-	case RuntimeSourceNativeMLX, RuntimeSourceMLXLMLoopback, RuntimeSourceOMLXLoopback:
+	case RuntimeSourceNativeMLX, RuntimeSourceMLXLMLoopback, RuntimeSourceOMLXLoopback, RuntimeSourceTensorFoldLoopback:
 		return ArtifactHashAlgorithmSnapshotManifestV1, true
 	default:
 		return "", false

@@ -291,8 +291,9 @@ Trusted Pool routes can be served by more than one inference engine. Name one wi
 | `mlxlm` | `mlx_lm.server` | `mlxlm_loopback` | A Trusted Pool whose signed policy allows it |
 | `ollama` | Ollama | `ollama_loopback` | A Trusted Pool whose signed policy allows it |
 | `omlx` | oMLX | `omlx_loopback` | A Trusted Pool whose signed policy allows it |
+| `tensorfold` | TensorFold | `tensorfold_loopback` | A Trusted Pool whose signed policy allows it |
 
-Every engine except `native` is an external engine that a pool operator runs on its own Macs. External engines serve buyers only inside a Trusted Pool: the global network (no `X-MacProvider-Pool-Select`) is always served by the native engine.
+Every engine except `native` is an external engine that a pool operator runs on its own machines. External engines serve buyers only inside a Trusted Pool: the global network (no `X-MacProvider-Pool-Select`) is always served by the native engine.
 
 ```python
 client_llama = OpenAI(
@@ -394,8 +395,8 @@ The trace explains the routing choice. It never names the provider, and it is no
 | `X-MacProvider-Privacy-Mode` | Request and response | Privacy boundary: `pool`, `relay_blind_required`, `owned_provider`; the response names the mode served | SPEC-006-R019 |
 | `X-MacProvider-Privacy-Mode-Disclosure` | Response | Fixed plain statement of what the served mode protects | SPEC-006-R019 |
 | `X-MacProvider-Route-Trace` | Response | Why the provider was chosen, in classes only | SPEC-002-R007, SPEC-006-R020 |
-| `X-MacProvider-Engine-Select` | Request | Choose the inference engine (`native`, `llamacpp`, `lmstudio`, `mlxlm`, `ollama`, `omlx`) | SPEC-006-R016, SPEC-042-R014 |
-| `X-MacProvider-Engine` | Response | Engine that served this (`mlx_cache`, `llamacpp_loopback`, `lmstudio_loopback`, `mlxlm_loopback`, `ollama_loopback`, `omlx_loopback`) | SPEC-006-R016 |
+| `X-MacProvider-Engine-Select` | Request | Choose the inference engine (`native`, `llamacpp`, `lmstudio`, `mlxlm`, `ollama`, `omlx`, `tensorfold`) | SPEC-006-R016, SPEC-042-R014 |
+| `X-MacProvider-Engine` | Response | Engine that served this (`mlx_cache`, `llamacpp_loopback`, `lmstudio_loopback`, `mlxlm_loopback`, `ollama_loopback`, `omlx_loopback`, `tensorfold_loopback`) | SPEC-006-R016 |
 | `X-MacProvider-Model-Disclosure` | Response | `pool_attested_unverified` on a pool-only model route | SPEC-006-R018 |
 | `X-MacProvider-Pool-Manifest-Core-Digest` | Response | Digest of the signed pool policy that authorized a pool-only model route | SPEC-006-R018 |
 | `X-MacProvider-Receipt` | Response | ed25519-signed inference receipt | SPEC-015 v0.3 |

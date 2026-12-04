@@ -1,9 +1,7 @@
 package integration
 
 import (
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,35 +16,45 @@ import (
 )
 
 // TestMalibuConnectorPaidRequest runs the real connector binary in front of a
-// stub llama-server: one API-key request through the gateway ends in a
-// verified receipt, a provider credit and a quota debit.
+// stub engine: each API-key request through the gateway ends in a verified
+// receipt, a provider credit and a quota debit.
 func TestMalibuConnectorPaidRequest(t *testing.T) {
 	requireBins(t)
-	ggufPath, err := filepath.EvalSymlinks(t.TempDir())
+	t.Run("llama-server", func(t *testing.T) { connectorPaidRequests(t, false) })
+	t.Run("TensorFold", func(t *testing.T) { connectorPaidRequests(t, true) })
+}
+
+func connectorPaidRequests(t *testing.T, tensorFold bool) {
+	modelPath, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	ggufPath = filepath.Join(ggufPath, "model.gguf")
-	gguf := []byte("GGUF connector test")
-	if err := os.WriteFile(ggufPath, gguf, 0o600); err != nil {
+	modelFile := filepath.Join(modelPath, "model")
+	model := []byte("connector test")
+	if err := os.WriteFile(modelFile, model, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sum := sha256.Sum256(gguf)
-	ggufHash := hex.EncodeToString(sum[:])
+	modelHash := sha256HexString(string(model))
+	if tensorFold {
+		// The SPEC-023 §3.2 snapshot manifest of a directory with this one file.
+		modelHash = sha256HexString(fmt.Sprintf("model\n%d\n%s\n", len(model), modelHash))
+	} else {
+		modelPath = modelFile
+	}
 
-	llama := httptest.NewServer(stubLlamaServer(t, ggufPath))
-	defer llama.Close()
+	engine := httptest.NewServer(stubEngine(t, modelPath))
+	defer engine.Close()
 
 	keysDir := filepath.Join(t.TempDir(), "pool-keys")
 	poolID := cliOutputField(t, runTrustPoolCLI(t, nil, "keygen", "--out-dir", keysDir,
 		"--manifest-authority-key-id", "journey-manifest-authority-1",
 		"--policy-signer-key-id", "journey-policy-signer-1"), "pool_id")
 	providerID := "prov-connector-" + randHex(t, 4)
-	poolModelID := "pool/" + poolID + "/connector-gguf"
-	opts := poolModelJourneyOpts(t, keysDir, poolID, providerID, "acct_connector", poolModelID, ggufHash)
+	poolModelID := "pool/" + poolID + "/connector-model"
+	opts := poolModelJourneyOpts(t, keysDir, poolID, providerID, "acct_connector", poolModelID, modelHash, poolModelJourneyMember{tensorFold: tensorFold})
 	opts.externalWebSocketProvider = true
 	s := newScenario(t, opts)
-	connector := startConnector(t, s, providerID, ggufPath, llama.URL)
+	connector := startConnector(t, s, providerID, modelPath, engine.URL)
 
 	pool := map[string]string{"X-MacProvider-Pool-Select": poolID}
 	db, err := sql.Open("sqlite", s.coordinatorDB+"?mode=ro")
@@ -59,11 +67,11 @@ func TestMalibuConnectorPaidRequest(t *testing.T) {
 		name, fields, want string
 		before             func()
 	}{
-		{name: "non-streaming", want: "from llama"},
+		{name: "non-streaming", want: "from the engine"},
 		// The gateway's limit must hold against a negative buyer limit.
-		{name: "streaming", fields: `"stream":true,"max_completion_tokens":-1,`, want: "from llama"},
+		{name: "streaming", fields: `"stream":true,"max_completion_tokens":-1,`, want: "from the engine"},
 		{name: "tool call, then text", fields: `"stream":true,"max_completion_tokens":16.0,` + tools, want: `"lookup"`},
-		{name: "stopped mid-request", fields: `"stream":true,"seed":7,`, want: "from llama", before: func() {
+		{name: "stopped mid-request", fields: `"stream":true,"seed":7,`, want: "from the engine", before: func() {
 			time.AfterFunc(time.Second, func() { _ = connector.Process.Signal(os.Interrupt) })
 		}},
 	} {
@@ -88,7 +96,7 @@ func TestMalibuConnectorPaidRequest(t *testing.T) {
 	}
 }
 
-func startConnector(t *testing.T, s *scenario, providerID, ggufPath, llamaURL string) *exec.Cmd {
+func startConnector(t *testing.T, s *scenario, providerID, modelPath, engineURL string) *exec.Cmd {
 	t.Helper()
 	logPath := filepath.Join(t.TempDir(), "connector.log")
 	logFile, err := os.Create(logPath)
@@ -101,9 +109,9 @@ func startConnector(t *testing.T, s *scenario, providerID, ggufPath, llamaURL st
 		return string(raw)
 	}
 	cmd := exec.Command(connectorBin,
-		"-coordinator", s.coordProvURL, "-provider-id", providerID, "-model", "connector-gguf-model",
+		"-coordinator", s.coordProvURL, "-provider-id", providerID, "-model", "connector-local-model",
 		"-token-file", writeFile(t, "token", s.providerToken+"\n"), "-state-dir", filepath.Join(t.TempDir(), "state"),
-		"-gguf", ggufPath, "-llama-server", llamaURL,
+		"-model-path", modelPath, "-engine", engineURL,
 		"-release-id", "owner/repo:v1.9.0@"+strings.Repeat("a", 40))
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
@@ -124,24 +132,27 @@ func startConnector(t *testing.T, s *scenario, providerID, ggufPath, llamaURL st
 	return cmd
 }
 
-// stubLlamaServer answers the llama-server routes the connector uses.
-func stubLlamaServer(t *testing.T, ggufPath string) http.Handler {
+// stubEngine answers the llama-server and TensorFold routes the connector uses.
+func stubEngine(t *testing.T, modelPath string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /props", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"model_path": ggufPath, "total_slots": 2, "default_generation_settings": map[string]any{"n_ctx": 8192},
+			"model_path": modelPath, "total_slots": 2, "default_generation_settings": map[string]any{"n_ctx": 8192},
 		})
 	})
 	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"data":[{"id":"model.gguf","meta":{"n_params":7000000000}}]}`)
+		fmt.Fprintf(w, `{"data":[{"id":%q,"meta":{"n_params":7000000000},"owned_by":"tensorfold","context_length":8192,"capabilities":{"prompt_cache":false}}]}`, filepath.Base(modelPath))
+	})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"max_batch_size":2}`)
 	})
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		var req map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req["cache_prompt"] != false || req["stream"] != true {
-			t.Errorf("llama-server request = %v (err=%v)", req, err)
+			t.Errorf("engine request = %v (err=%v)", req, err)
 		}
 		if limit, ok := req["max_tokens"].(float64); ok && limit < 1 {
-			t.Errorf("llama-server got max_tokens=%v, which it reads as unlimited", limit)
+			t.Errorf("the engine got max_tokens=%v, which it reads as unlimited", limit)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		const head = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1780000000,"model":"model.gguf",`
@@ -149,7 +160,7 @@ func stubLlamaServer(t *testing.T, ggufPath string) http.Handler {
 		_, _ = io.WriteString(w, head+`"choices":[{"index":0,"delta":{"role":"assistant","content":null},"finish_reason":null}]}`+"\n\n")
 		if req["tools"] != nil {
 			if req["max_tokens"] != 16.0 {
-				t.Errorf("llama-server got max_tokens=%v, want the buyer's 16", req["max_tokens"])
+				t.Errorf("the engine got max_tokens=%v, want the buyer's 16", req["max_tokens"])
 			}
 			_, _ = io.WriteString(w, head+`"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":null}]}`+"\n\n"+
 				head+`"choices":[{"index":0,"delta":{"content":"I will check that."},"finish_reason":null}]}`+"\n\n"+
@@ -161,7 +172,7 @@ func stubLlamaServer(t *testing.T, ggufPath string) http.Handler {
 			time.Sleep(3 * time.Second)
 		}
 		_, _ = io.WriteString(w, head+`"choices":[{"index":0,"delta":{"content":"Grüße "},"finish_reason":null}]}`+"\n\n"+
-			head+`"choices":[{"index":0,"delta":{"content":"from llama\r\n"},"finish_reason":null}]}`+"\n\n"+
+			head+`"choices":[{"index":0,"delta":{"content":"from the engine\r\n"},"finish_reason":null}]}`+"\n\n"+
 			head+`"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`+"\n\n"+tail)
 	})
 	return mux

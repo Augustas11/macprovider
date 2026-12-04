@@ -14,6 +14,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/autotune"
 	"github.com/augstar/macprovider-coordinator/internal/modelidentity"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
+	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 	"github.com/augstar/macprovider-coordinator/internal/tier2"
 )
 
@@ -61,7 +62,8 @@ const (
 // a macprovider.snapshot-manifest.v1 member (SPEC-010-R009). Every other
 // loopback class serves a GGUF file (SPEC-010-R007).
 func isMLXSnapshotLoopbackRuntimeSource(runtimeSource string) bool {
-	return runtimeSource == modelAdmissionRuntimeSourceMLXLMLoopback || runtimeSource == modelAdmissionRuntimeSourceOMLXLoopback
+	return runtimeSource == modelAdmissionRuntimeSourceMLXLMLoopback || runtimeSource == modelAdmissionRuntimeSourceOMLXLoopback ||
+		runtimeSource == poolmanifest.RuntimeSourceTensorFoldLoopback
 }
 
 // modelAdmissionDriftReasons is the closed drift origin reason set.

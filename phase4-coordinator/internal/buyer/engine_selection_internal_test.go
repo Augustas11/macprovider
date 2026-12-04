@@ -40,6 +40,7 @@ func TestInternalEngineSelectionClosedVocabulary(t *testing.T) {
 		{[]string{"native"}, "", false},
 		{[]string{"lmstudio_loopback"}, "lmstudio_loopback", true},
 		{[]string{"omlx_loopback"}, "omlx_loopback", true},
+		{[]string{"tensorfold_loopback"}, "tensorfold_loopback", true},
 		{[]string{"openai_compatible_loopback"}, "", false},
 		{[]string{"MLX_CACHE"}, "", false},
 		{[]string{"mlx_cache", "llamacpp_loopback"}, "", false},

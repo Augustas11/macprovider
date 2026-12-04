@@ -1,11 +1,16 @@
 # SPEC-022 - Verified model settlement
 
-Version: v0.4.17
+Version: v0.4.18
 Status: Draft, lock-ready after round-4 closure
 Date drafted: 2026-06-30
 Depends on: SPEC-001, SPEC-002, SPEC-005, SPEC-006, SPEC-008, SPEC-010, SPEC-011, SPEC-015, SPEC-016, SPEC-042, SPEC-046, SPEC-047
 
 ## Change log
+
+### v0.4.18 (2026-12-04)
+
+R-12.8 names `tensorfold_loopback` in the manifest-history rollback rule. No
+other change.
 
 ### v0.4.17 (2026-12-01)
 
@@ -1932,7 +1937,8 @@ the pool attempts recorded before a downgrade.
   therefore be at or above the build that introduced every runtime class
   ever accepted in any pool's manifest history (`llamacpp_loopback`,
   `mlxlm_loopback`, `ollama_loopback` from #1719; `lmstudio_loopback`,
-  `omlx_loopback` from #1754), and MUST read `manifest-snapshot/v2` if any
+  `omlx_loopback` from #1754; `tensorfold_loopback` from the SPEC-042 0.0.45
+  build), and MUST read `manifest-snapshot/v2` if any
   v2 policy core was ever accepted. The runbook's read-only step 4b check
   decides it and says STOP otherwise; the only way forward then is to roll
   the coordinator forward.

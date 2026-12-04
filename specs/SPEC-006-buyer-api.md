@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.89 (2026-12-04, §17.7 points to the SPEC-005 verified completion debit)
+**Version:** 0.9.90 (2026-12-04, §5.4.2 adds the `tensorfold` engine selector)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.90 (2026-12-04):** §5.4.2 and §8.3. The engine selector gains `tensorfold`, mapped to `tensorfold_loopback` (SPEC-010-R009(g)). It is non-native like the other external engines.
 
 **Change log v0.9.89 (2026-12-04):** §17.7 states that a verified request's completion debit is the coordinator finality's, clamped as SPEC-005 §6.1 clamps the provider credit. No gateway change.
 
@@ -2302,7 +2304,8 @@ The documented response-pass-through allowlist is:
   runtime class of the serving provider. The gateway MUST forward it only
   when its value is byte-exactly `mlx_cache`, `llamacpp_loopback`,
   `lmstudio_loopback` (v0.9.37), `mlxlm_loopback` (v0.9.35),
-  `ollama_loopback`, or `omlx_loopback` (v0.9.38), and MUST drop any other
+  `ollama_loopback`, `omlx_loopback` (v0.9.38), or `tensorfold_loopback`
+  (v0.9.90), and MUST drop any other
   value.
 
 When no provider can take the request, the status is the §7.8 capacity
@@ -2379,12 +2382,13 @@ The vocabulary is closed. After trimming surrounding ASCII whitespace, the value
 | `mlxlm` (v0.9.35) | `mlxlm_loopback` |
 | `ollama` | `ollama_loopback` |
 | `omlx` (v0.9.38) | `omlx_loopback` |
+| `tensorfold` (v0.9.90) | `tensorfold_loopback` |
 
 Semantics are exact match only; there is no prefer mode. A request that names an engine is served by that runtime class or refused, and it MUST NOT be silently served by another engine.
 
 1. **Absent or empty.** Today's behavior, unchanged: any engine the route allows (native only on a global route; SPEC-042-R004 on a pool route). Nothing is emitted upstream.
 2. **Invalid.** An unknown value, a value in another case, or two distinct non-empty values MUST be rejected before quota reservation and dispatch with HTTP 400, `type: "invalid_request_error"`, `code: "invalid_engine_selection"`.
-3. **Non-native without a pool.** `llamacpp`, `lmstudio`, `mlxlm`, `ollama`, or `omlx` on a request that selects no Trusted Pool (a global route, including demo and wallet-session traffic, which cannot select a pool) MUST be rejected before quota reservation with HTTP 503, `type: "service_unavailable"`, `code: "engine_unavailable"`. Global routes stay native-only (SPEC-042-R013).
+3. **Non-native without a pool.** `llamacpp`, `lmstudio`, `mlxlm`, `ollama`, `omlx`, or `tensorfold` on a request that selects no Trusted Pool (a global route, including demo and wallet-session traffic, which cannot select a pool) MUST be rejected before quota reservation with HTTP 503, `type: "service_unavailable"`, `code: "engine_unavailable"`. Global routes stay native-only (SPEC-042-R013).
 4. **Pool route.** The coordinator applies the SPEC-042-R014 engine filter. A non-native class outside the pool's active runtime allowlist, a pinned provider of another class, or no provider for the requested model with the selected class fails with 503 `engine_unavailable`. `native` on a pool route excludes every external-runtime member session.
 5. **Ordering.** The pool selection (SPEC-042-R002/R010) is resolved first, so an unknown or unauthorized pool still gets the generic `pool_unavailable`. A pool-route `engine_unavailable` therefore reaches only a caller already authorized for that pool; on a global route it reveals nothing about any pool.
 6. **Relay-blind.** A relay-blind request (SPEC-041) carrying a non-empty engine selector MUST be rejected with the existing `relay_blind_downgrade_rejected`, the same way a pool selector is.
@@ -2394,12 +2398,12 @@ Both codes are `retryable: false` (§5.2).
 Internal transport:
 
 - The gateway MUST NOT forward the buyer header. For an authenticated account context it emits the mapped runtime class as `X-MacProvider-Internal-Engine`, next to `X-MacProvider-Account` under the gateway service-token bearer, and only when the buyer selected an engine.
-- The coordinator honors `X-MacProvider-Internal-Engine` only on a gateway-authenticated request. A buyer-port request carrying any `X-MacProvider-Internal-*` header without the service-token bearer is rejected by the existing internal-routing rule. An internal value outside the six runtime classes is 400 `invalid_engine_selection`.
+- The coordinator honors `X-MacProvider-Internal-Engine` only on a gateway-authenticated request. A buyer-port request carrying any `X-MacProvider-Internal-*` header without the service-token bearer is rejected by the existing internal-routing rule. An internal value outside these runtime classes is 400 `invalid_engine_selection`.
 - The coordinator re-applies rule 3 itself, so a request that reaches it with a non-native class and no pool fails closed even if the gateway did not reject it.
 
 Disclosure:
 
-- Every coordinator response that names its serving provider carries `X-MacProvider-Engine`, set to that provider's coordinator-recorded runtime class (SPEC-042-R004), whether or not the buyer selected an engine. The gateway forwards it only when the value is byte-exactly `mlx_cache`, `llamacpp_loopback`, `lmstudio_loopback`, `mlxlm_loopback`, `ollama_loopback`, or `omlx_loopback`, and drops any other value (§8.3).
+- Every coordinator response that names its serving provider carries `X-MacProvider-Engine`, set to that provider's coordinator-recorded runtime class (SPEC-042-R004), whether or not the buyer selected an engine. The gateway forwards it only when the value is byte-exactly `mlx_cache`, `llamacpp_loopback`, `lmstudio_loopback`, `mlxlm_loopback`, `ollama_loopback`, `omlx_loopback`, or `tensorfold_loopback`, and drops any other value (§8.3).
 - For a pool attempt served by an external runtime, the settlement route snapshot records the same class as `runtime_source`, together with the served artifact identity (SPEC-022-R012). The header and the snapshot name the same class.
 - The header discloses the declared, coordinator-recorded runtime identity. It is not an attestation of the executing process (SPEC-042-R004 administrative trust).
 
@@ -3595,7 +3599,8 @@ The documented response-pass-through allowlist is:
   runtime class of the serving provider. The gateway MUST forward it only
   when its value is byte-exactly `mlx_cache`, `llamacpp_loopback`,
   `lmstudio_loopback` (v0.9.37), `mlxlm_loopback` (v0.9.35),
-  `ollama_loopback`, or `omlx_loopback` (v0.9.38), and MUST drop any other
+  `ollama_loopback`, `omlx_loopback` (v0.9.38), or `tensorfold_loopback`
+  (v0.9.90), and MUST drop any other
   value.
 
 The inbound `X-MacProvider-Engine-Select` buyer header (§5.4.2) is read by
