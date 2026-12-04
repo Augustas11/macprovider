@@ -95,6 +95,8 @@ BUILD_LOG="$PACKAGE_WORK_DIR/package-build.log"
 # No command-line SWIFT_ACTIVE_COMPILATION_CONDITIONS / OTHER_SWIFT_FLAGS:
 # xcodebuild applies those to every target, which strips SWIFT_PACKAGE and
 # package-declared Swift settings from dependencies and breaks the build.
+# CLANG_COVERAGE_MAPPING=NO is safe: without it xcodebuild instruments this
+# package's Release build for test coverage.
 # Release defines neither DEBUG nor MACPROVIDER_LAB_HARNESS; lab builds add
 # the harness define only through `swift build -Xswiftc`.
 # MACPROVIDER_PACKAGE_BUILD_ARCH=arm64 (the arm64 acceptance-candidate runner)
@@ -130,6 +132,7 @@ if ! xcodebuild -scheme macprovider-cli \
                 -onlyUsePackageVersionsFromResolvedFile \
                 -skipPackagePluginValidation \
                 -skipMacroValidation \
+                CLANG_COVERAGE_MAPPING=NO \
                 ${XCODEBUILD_ARCH_SETTINGS[@]+"${XCODEBUILD_ARCH_SETTINGS[@]}"} \
                 "${XCODEBUILD_ACTIONS[@]}" >"$BUILD_LOG" 2>&1; then
   tail -200 "$BUILD_LOG" >&2
@@ -175,6 +178,13 @@ ACTUAL_PROVIDER_CLI_ARCHES=$(/usr/bin/lipo -archs "$PRODUCTS/macprovider-cli")
   echo "FATAL: packaged provider CLI architecture $ACTUAL_PROVIDER_CLI_ARCHES is not exact arm64" >&2
   exit 1
 }
+PROVIDER_CLI_LOAD_COMMANDS=$(/usr/bin/otool -l "$PRODUCTS/macprovider-cli")
+case "$PROVIDER_CLI_LOAD_COMMANDS" in
+  *__llvm_prf_cnts*|*__LLVM_COV*)
+    echo "FATAL: provider CLI is instrumented for test coverage" >&2
+    exit 1
+    ;;
+esac
 PACKAGE_HOST_ARCH=$(uname -m)
 case "$PACKAGE_HOST_ARCH" in
   arm64)
