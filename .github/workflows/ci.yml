@@ -515,15 +515,14 @@ jobs:
       - name: Restore SwiftPM cache
         id: spm-cache
         # Pinned to actions/cache v4.2.2 (restore half; shard 1 saves below).
-        # Rolling source hash keeps the cache warm across Swift edits instead of
-        # freezing until Package.resolved changes. Never fall back across Xcode
-        # toolchains ("module compiled with Swift X cannot be imported").
+        # Keyed by dependencies only: a checkout gives our own files new
+        # modification times, so they are compiled again either way. Never fall
+        # back across Xcode toolchains ("module compiled with Swift X cannot be imported").
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: phase3-binary/.build
-          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift', 'phase3-binary/Tests/**/*.swift') }}
+          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
           restore-keys: |
-            spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-
             spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-
 
       - name: Build Swift tests
@@ -533,13 +532,15 @@ jobs:
         run: swift build --build-tests
 
       - name: Save SwiftPM cache
+        # Only main saves build caches, once per dependency set: a PR cache is
+        # invisible to other PRs, and a full 10 GB limit evicts the release caches.
         # One writer per key: only shard 1 saves, and only after a successful
         # build, so the shards never race on the same cache entry.
-        if: ${{ always() && matrix.shard == 1 && steps.build.outcome == 'success' && steps.spm-cache.outputs.cache-hit != 'true' }}
+        if: ${{ always() && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.build.outcome == 'success' && steps.spm-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: phase3-binary/.build
-          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift', 'phase3-binary/Tests/**/*.swift') }}
+          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
 
       - name: Run Swift test shard ${{ matrix.shard }}/2
         working-directory: phase3-binary
@@ -607,9 +608,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: phase3-binary/.build
-          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift', 'phase3-binary/Tests/**/*.swift') }}
+          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
           restore-keys: |
-            spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-
             spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-
 
       - name: Run BYOM CLI onboarding E2E (hermetic)
@@ -691,9 +691,9 @@ jobs:
           path: |
             ${{ runner.temp }}/MalibuSourcePackages
             ${{ runner.temp }}/MalibuTestDerivedData
-          key: malibu-app-test-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/app/project.yml', 'phase3-binary/app/Package.resolved') }}-${{ hashFiles('phase3-binary/app/Sources/**/*.swift', 'phase3-binary/app/Tests/**/*.swift') }}
+          key: malibu-app-test-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/app/project.yml', 'phase3-binary/app/Package.resolved') }}
           restore-keys: |
-            malibu-app-test-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/app/project.yml', 'phase3-binary/app/Package.resolved') }}-
+            malibu-app-test-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-
 
       - name: Run Malibu app tests
         id: malibu-tests
@@ -715,13 +715,13 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/MalibuTestDerivedData"
 
       - name: Save Malibu.app test cache
-        if: ${{ steps.malibu-tests.outcome == 'success' && steps.malibu-cache.outputs.cache-hit != 'true' }}
+        if: ${{ github.ref == 'refs/heads/main' && steps.malibu-tests.outcome == 'success' && steps.malibu-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ${{ runner.temp }}/MalibuSourcePackages
             ${{ runner.temp }}/MalibuTestDerivedData
-          key: malibu-app-test-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/app/project.yml', 'phase3-binary/app/Package.resolved') }}-${{ hashFiles('phase3-binary/app/Sources/**/*.swift', 'phase3-binary/app/Tests/**/*.swift') }}
+          key: malibu-app-test-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/app/project.yml', 'phase3-binary/app/Package.resolved') }}
 
       - name: Verify macOS upgrade rollback and manual process recovery
         run: bash phase3-binary/dist/test/install_upgrade_evidence_rollback.test.sh
@@ -804,13 +804,11 @@ jobs:
         # The `spm-release-` prefix keeps this Release scratch path apart from
         # the debug `spm-` .build cache of the swift test shards; neither key
         # family is a prefix of the other, so restore-keys never cross.
-        # Rolling source hash keeps Release incremental builds warm.
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/native-mtp-release-compile
-          key: spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift') }}
+          key: spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
           restore-keys: |
-            spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-
             spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-
 
       # Compile ordinary SwiftPM Release registration without overriding dependency
@@ -854,11 +852,11 @@ jobs:
       - name: Save SwiftPM Release cache
         # Only after the Release compile and isolation check succeeded, and only
         # on a miss, so a broken or partial scratch path is never cached.
-        if: ${{ always() && steps.release-build.outcome == 'success' && steps.spm-release-cache.outputs.cache-hit != 'true' }}
+        if: ${{ always() && github.ref == 'refs/heads/main' && steps.release-build.outcome == 'success' && steps.spm-release-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/native-mtp-release-compile
-          key: spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}-${{ hashFiles('phase3-binary/Sources/**/*.swift') }}
+          key: spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
 
   spec-015-acceptance:
     name: spec-015-acceptance
