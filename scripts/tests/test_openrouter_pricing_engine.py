@@ -2085,6 +2085,21 @@ class OpenRouterPricingEngineTests(unittest.TestCase):
         with self.assertRaisesRegex(engine.SchemaError, "does not resolve to its rate-card row"):
             engine.build_proposal(self.snapshot(policy_document), policy_document, reference_rate_card(), now=NOW)
 
+    def test_class_priced_operator_rates_are_validated(self):
+        rates = {"prompt_rate_per_mtok": 90000, "prompt_cache_hit_rate_per_mtok": 15000, "completion_rate_per_mtok": 420000}
+        engine.validate_policy(self.class_priced_policy(operator_rates=rates))
+        for bad in (
+            None,
+            {},
+            {**rates, "extra": 1},
+            {**rates, "completion_rate_per_mtok": 0},
+            {**rates, "completion_rate_per_mtok": True},
+            {**rates, "completion_rate_per_mtok": "420000"},
+            {**rates, "prompt_cache_hit_rate_per_mtok": 90001},
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(engine.SchemaError, "operator_rates"):
+                engine.validate_policy(self.class_priced_policy(operator_rates=bad))
+
     def test_key_both_mapped_and_class_priced_is_rejected(self):
         for overrides in (
             {"catalog_key": "openai/gpt-oss-20b", "canonical_model_id": "openai/gpt-oss-20b"},

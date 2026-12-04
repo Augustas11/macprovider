@@ -1120,8 +1120,8 @@ def validate_market_peg(
 
 def validate_market_peg_class_priced(class_priced: dict, rate_card_obj: dict, rate_classes: dict[str, str] | None) -> None:
     """SPEC-023 §3.3.2 rule 3: a class-priced key is priced only by its declared
-    §3.3.1 rate class, so a market-pegged release cannot reprice it: its
-    published row must resolve and equal that class's rate-card-source rates."""
+    §3.3.1 rate class, or by its policy `operator_rates`, so a market-pegged
+    release cannot reprice it: its published row must resolve and equal them."""
     if not class_priced:
         return
     if not RATE_CARD_SOURCE_PATH.exists():
@@ -1136,9 +1136,12 @@ def validate_market_peg_class_priced(class_priced: dict, rate_card_obj: dict, ra
         if openrouter_pricing_engine.rate_row_key(rate_card_obj["rows"], key) != entry["canonical_model_id"]:
             fail(f"market-peg: class-priced key {key!r} does not resolve to its rate row {entry['canonical_model_id']!r}")
         published = rate_card_obj["rows"][entry["canonical_model_id"]]
+        operator_rates = entry.get(openrouter_pricing_engine.OPERATOR_RATES_KEY)
+        expected_rates = class_rates if operator_rates is None else operator_rates
+        expected_name = repr(entry["rate_class"]) if operator_rates is None else "its operator"
         for field in RATE_CREDIT_FIELDS:
-            if published[field] != class_rates[field]:
-                fail(f"market-peg: class-priced row {entry['canonical_model_id']!r}.{field} does not equal {entry['rate_class']!r} rates")
+            if published[field] != expected_rates[field]:
+                fail(f"market-peg: class-priced row {entry['canonical_model_id']!r}.{field} does not equal {expected_name} rates")
 
 
 def rate_card_projection_hash(value: dict) -> str:
