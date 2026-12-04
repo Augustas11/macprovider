@@ -3077,7 +3077,7 @@ func isBYOMLoopbackRuntimeSource(value string) bool {
 func IsBYOMLoopbackRuntimeSource(value string) bool {
 	switch value {
 	case "ollama_loopback", "lmstudio_loopback", "llamacpp_loopback", "openai_compatible_loopback",
-		modelAdmissionRuntimeSourceMLXLMLoopback, modelAdmissionRuntimeSourceOMLXLoopback, poolmanifest.RuntimeSourceTensorFoldLoopback:
+		modelAdmissionRuntimeSourceMLXLMLoopback, modelAdmissionRuntimeSourceOMLXLoopback, poolmanifest.RuntimeSourceTensorFoldLoopback, poolmanifest.RuntimeSourceVLLMLoopback:
 		return true
 	default:
 		return false

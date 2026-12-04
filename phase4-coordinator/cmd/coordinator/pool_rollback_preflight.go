@@ -33,12 +33,12 @@ func runPoolRollbackPreflightIO(args []string, stdout, stderr io.Writer, now fun
 	configPath := fs.String("config", "coordinator.yaml", "path to coordinator YAML config")
 	configOverlay := fs.String("config-overlay", "", "optional coordinator YAML config overlay")
 	timeout := fs.Duration("timeout", 5*time.Minute, "max time the preflight may run")
-	targetTier := fs.String("target-tier", trustpool.RollbackTierV1Only, "rollback target tier (v1-only, m8, m9, p1816, p1880, tensorfold; trusted-pool-production-launch runbook section 9 step 4b); the default is the oldest")
+	targetTier := fs.String("target-tier", trustpool.RollbackTierV1Only, "rollback target tier (v1-only, m8, m9, p1816, p1880, tensorfold, vllm; trusted-pool-production-launch runbook section 9 step 4b); the default is the oldest")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if !trustpool.ValidRollbackTier(*targetTier) {
-		fmt.Fprintf(stderr, "STOP: unknown --target-tier %q (v1-only, m8, m9, p1816, p1880, tensorfold)\n", *targetTier)
+		fmt.Fprintf(stderr, "STOP: unknown --target-tier %q (v1-only, m8, m9, p1816, p1880, tensorfold, vllm)\n", *targetTier)
 		return 2
 	}
 	cfg, err := config.LoadWithOverlay(*configPath, *configOverlay)

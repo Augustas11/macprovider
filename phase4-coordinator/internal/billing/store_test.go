@@ -796,7 +796,7 @@ func TestWriteHotPath_ConversationCacheOnlyPositiveCacheEarnsDiscount(t *testing
 	cached := int64(400)
 	input.CachedPromptTokens = &cached
 	input.StickyResult = "miss"
-	input.ConversationCacheOnly = true
+	input.ConversationKeyed = true
 	input.RateEntry.SetPromptCacheHitCreditsPerMtok(250000)
 	if err := store.WriteHotPath(context.Background(), reqStore, row, input); err != nil {
 		t.Fatal(err)

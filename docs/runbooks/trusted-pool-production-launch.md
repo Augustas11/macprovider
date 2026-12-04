@@ -615,10 +615,12 @@ settled, so traffic stops and holds drain first:
    | `p1816` | the #1816 merge | also the `pool_attested_members/v1` and `pool_model_entries/v1` extensions |
    | `p1880` | the #1880 merge | also superseding policy windows (SPEC-042 0.0.42) and offers' `requested_pool_model_id` |
    | `tensorfold` | the TensorFold engine-class merge | also `tensorfold_loopback` and the `pool_shard_groups/v1` extension |
+   | `vllm` | the vLLM engine-class merge | also `vllm_loopback` |
 
    Decide the tier with `git merge-base --is-ancestor 747557cc <target>` and
-   the same check against the #1754, #1816, #1880 and TensorFold merge commits
-   (the last one added `phase4-coordinator/cmd/malibu-connector/engine.go`).
+   the same check against the #1754, #1816, #1880, TensorFold and vLLM merge commits
+   (TensorFold's added `phase4-coordinator/cmd/malibu-connector/engine.go`;
+   vLLM's added `RuntimeSourceVLLMLoopback`).
 
    **#1880 downgrade blockers.** A target older than `p1880` rejects a later
    policy window that overlaps an earlier one (a SPEC-042 0.0.42
@@ -774,7 +776,7 @@ settled, so traffic stops and holds drain first:
    every extension id it carries (a strict decode of the snapshot, not a
    search for known names);
    each snapshot holds its pool's whole accepted policy history. It fails
-   closed: a target tier other than the six in the table, an unreadable
+   closed: a target tier other than the seven in the table, an unreadable
    database, an undecodable snapshot, a runtime class outside `CLASSES` or
    an extension outside `EXTENSIONS` (no known build replays it), an
    extension the target tier lacks, or no `VERDICT` line means STOP. Once
@@ -794,7 +796,7 @@ settled, so traffic stops and holds drain first:
    import base64, json, os, sqlite3, sys
    CLASSES = ["llamacpp_loopback", "lmstudio_loopback", "mlxlm_loopback",
               "ollama_loopback", "omlx_loopback", "openai_compatible_loopback",
-              "tensorfold_loopback"]
+              "tensorfold_loopback", "vllm_loopback"]
    EXTENSIONS = ["pool_attested_members/v1", "pool_model_entries/v1", "pool_shard_groups/v1"]
    ACCEPTS = {
        "v1-only": None,
@@ -807,10 +809,13 @@ settled, so traffic stops and holds drain first:
                  "ollama_loopback", "omlx_loopback"},
        "tensorfold": {"llamacpp_loopback", "lmstudio_loopback", "mlxlm_loopback",
                       "ollama_loopback", "omlx_loopback", "tensorfold_loopback"},
+       "vllm": {"llamacpp_loopback", "lmstudio_loopback", "mlxlm_loopback",
+                "ollama_loopback", "omlx_loopback", "tensorfold_loopback",
+                "vllm_loopback"},
    }
    ACCEPTS_EXTENSIONS = {"v1-only": set(), "m8": set(), "m9": set(),
                          "p1816": set(EXTENSIONS[:2]), "p1880": set(EXTENSIONS[:2]),
-                         "tensorfold": set(EXTENSIONS)}
+                         "tensorfold": set(EXTENSIONS), "vllm": set(EXTENSIONS)}
    V1 = b"macprovider/spec042/manifest-snapshot/v1"
    V2 = b"macprovider/spec042/manifest-snapshot/v2"
 
@@ -1009,7 +1014,7 @@ has run on the new coordinator:
    ```
 
    `--target-tier` is the rollback target's tier from the step 4b table
-   (`v1-only`, `m8`, `m9`, `p1816`, `p1880`, `tensorfold`; default `v1-only`, the oldest). The gate
+   (`v1-only`, `m8`, `m9`, `p1816`, `p1880`, `tensorfold`, `vllm`; default `v1-only`, the oldest). The gate
    also strictly decodes the pool manifest history, as step 4b does: when the
    target cannot replay an accepted core (an extension or runtime class it
    lacks, or any v2 core for `v1-only`) it prints `STOP: ... cannot replay the

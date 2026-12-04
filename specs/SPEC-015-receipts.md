@@ -1,6 +1,8 @@
 # SPEC-015 — Verifiable inference receipts
 
-**Version:** 0.4.20 (2026-12-01, replace or drop unsalted plaintext prompt_hash/output_hash in durable storage and receipts; Related: #2552)
+**Version:** 0.4.21 (2026-12-04, cancelled-stream usage for vLLM and TensorFold)
+**Change log v0.4.21 (2026-12-04):** §N.12 item 7 names the cancelled-stream usage sources of `vllm_loopback` (per-chunk usage) and `tensorfold_loopback` (none). The LOCKED v0.4 tuple and the verifier are unchanged.
+
 **Change log v0.4.20 (2026-12-01, Related: #2552):** Eliminates unsalted SHA-256 plaintext content hashes (`prompt_hash`, `output_hash`) from durable storage and persisted receipt records on the ordinary path so no stored hash can confirm a guessed prompt or completion. Persisted receipt/settlement rows MUST either store per-account keyed `HMAC-SHA256` digests (keyed by an account-scoped secret never exposed to buyers, providers, or logs) or omit `prompt_hash` and `output_hash` where not required for verification; historical archived evidence holding unsalted plaintext hashes MUST be purged. Provider-side ephemeral verification continues to bind the attempt without retaining unsalted plaintext hashes at rest.
 
 **Change log v0.4.19 (2026-11-15, Related: #2338):** Adds §M.2.4. A provider
@@ -4604,8 +4606,8 @@ The provider decides per request, not from a per-runtime constant.
    It is the pool operator's attested usage (SPEC-022 R-5.6, R-12), derived
    as follows.
    - **Prompt tokens.** `llamacpp_loopback`: processed plus cached, from
-     llama-server's per-chunk `timings_per_token`. Every other loopback
-     runtime: the runtime's own `usage.prompt_tokens` for the same request
+     llama-server's per-chunk `timings_per_token`. vLLM and TensorFold: see
+     below. Every other loopback runtime: the runtime's own `usage.prompt_tokens` for the same request
      body, non-streamed and capped at one completion token, asked once
      after the cancel. `tools` and `tool_choice` stay in that body because
      the chat template renders them into the prompt; a 4xx answer to a body
@@ -4658,6 +4660,10 @@ The provider decides per request, not from a per-runtime constant.
      encode, all inside the same budget; a binding that changed at either
      check leaves the usage unattested. A slow runtime therefore makes the
      cancel free; it never makes it late or wrong.
+   - **vLLM and TensorFold (v0.4.21).** `vllm_loopback` uses vLLM's
+     `continuous_usage_stats`: the prompt and completion counts at the last
+     delivered chunk, and the cached count of the first chunk. `tensorfold_loopback` states no count before its stream
+     ends, so its cancelled stream is unattested.
    In every other case (a runtime with none of these sources, a delivered
    length off a chunk boundary, unknown delivery, a streamed tool call, a
    failed or late prompt count, or no local tokenizer) the usage is

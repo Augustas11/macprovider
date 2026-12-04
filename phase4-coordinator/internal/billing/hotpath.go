@@ -32,7 +32,7 @@ type HotPathInput struct {
 	FaultFlag                    string
 	StickyResult                 string
 	StickyMissReason             string
-	ConversationCacheOnly        bool
+	ConversationKeyed            bool
 	// ConversationKeyWithheld marks an attempt dispatched without its
 	// conversation_key (#1998); no cached prompt tokens are creditable.
 	ConversationKeyWithheld      bool
@@ -111,7 +111,7 @@ func IsNativeRuntimeSource(value string) bool {
 
 func IsLoopbackRuntimeSource(value string) bool {
 	switch value {
-	case "ollama_loopback", "lmstudio_loopback", "llamacpp_loopback", "openai_compatible_loopback", "mlxlm_loopback", "omlx_loopback", "tensorfold_loopback":
+	case "ollama_loopback", "lmstudio_loopback", "llamacpp_loopback", "openai_compatible_loopback", "mlxlm_loopback", "omlx_loopback", "tensorfold_loopback", "vllm_loopback":
 		return true
 	default:
 		return false
@@ -452,7 +452,7 @@ func normalizeCachedPromptTokens(in *HotPathInput) string {
 		}
 		return ""
 	}
-	if in.ConversationCacheOnly {
+	if in.ConversationKeyed {
 		return ""
 	}
 	if in.StickyResult != "hit" {

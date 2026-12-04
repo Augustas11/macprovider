@@ -32,6 +32,7 @@ var engineRuntimeClasses = map[string]string{
 	"ollama":     "ollama_loopback",
 	"omlx":       "omlx_loopback",
 	"tensorfold": "tensorfold_loopback",
+	"vllm":       "vllm_loopback",
 }
 
 var (

@@ -193,8 +193,8 @@ func setUpPoolModelJourneyPool(t *testing.T, s *scenario, keysDir, poolID, provi
 		member = opts[0]
 	}
 	hashAlgorithm, runtimeSource := "macprovider.gguf-file.v1", "llamacpp_loopback"
-	if member.tensorFold {
-		hashAlgorithm, runtimeSource = "macprovider.snapshot-manifest.v1", "tensorfold_loopback"
+	if member.runtimeSource != "" && member.runtimeSource != runtimeSource {
+		hashAlgorithm, runtimeSource = "macprovider.snapshot-manifest.v1", member.runtimeSource
 	}
 	attestedMembers := []any{}
 	if member.attestedAccount != "" {

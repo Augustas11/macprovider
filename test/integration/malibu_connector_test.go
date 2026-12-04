@@ -1,6 +1,8 @@
 package integration
 
 import (
+	"bufio"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -20,11 +22,12 @@ import (
 // receipt, a provider credit and a quota debit.
 func TestMalibuConnectorPaidRequest(t *testing.T) {
 	requireBins(t)
-	t.Run("llama-server", func(t *testing.T) { connectorPaidRequests(t, false) })
-	t.Run("TensorFold", func(t *testing.T) { connectorPaidRequests(t, true) })
+	t.Run("llama-server", func(t *testing.T) { connectorPaidRequests(t, "llamacpp_loopback") })
+	t.Run("TensorFold", func(t *testing.T) { connectorPaidRequests(t, "tensorfold_loopback") })
+	t.Run("vLLM", func(t *testing.T) { connectorPaidRequests(t, "vllm_loopback") })
 }
 
-func connectorPaidRequests(t *testing.T, tensorFold bool) {
+func connectorPaidRequests(t *testing.T, runtimeSource string) {
 	modelPath, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -35,14 +38,14 @@ func connectorPaidRequests(t *testing.T, tensorFold bool) {
 		t.Fatal(err)
 	}
 	modelHash := sha256HexString(string(model))
-	if tensorFold {
+	if runtimeSource != "llamacpp_loopback" {
 		// The SPEC-023 §3.2 snapshot manifest of a directory with this one file.
 		modelHash = sha256HexString(fmt.Sprintf("model\n%d\n%s\n", len(model), modelHash))
 	} else {
 		modelPath = modelFile
 	}
 
-	engine := httptest.NewServer(stubEngine(t, modelPath))
+	engine := httptest.NewServer(stubEngine(t, modelPath, runtimeSource))
 	defer engine.Close()
 
 	keysDir := filepath.Join(t.TempDir(), "pool-keys")
@@ -51,17 +54,21 @@ func connectorPaidRequests(t *testing.T, tensorFold bool) {
 		"--policy-signer-key-id", "journey-policy-signer-1"), "pool_id")
 	providerID := "prov-connector-" + randHex(t, 4)
 	poolModelID := "pool/" + poolID + "/connector-model"
-	opts := poolModelJourneyOpts(t, keysDir, poolID, providerID, "acct_connector", poolModelID, modelHash, poolModelJourneyMember{tensorFold: tensorFold})
+	opts := poolModelJourneyOpts(t, keysDir, poolID, providerID, "acct_connector", poolModelID, modelHash, poolModelJourneyMember{runtimeSource: runtimeSource})
 	opts.externalWebSocketProvider = true
+	opts.stickyEnabled = true
+	opts.pendingDeadlineSeconds, opts.settlementReconcileIntervalSeconds = 6, 1
 	s := newScenario(t, opts)
 	connector := startConnector(t, s, providerID, modelPath, engine.URL)
 
-	pool := map[string]string{"X-MacProvider-Pool-Select": poolID}
+	// The first turn is a sticky miss, with a prompt the engine still holds.
+	pool := map[string]string{"X-MacProvider-Pool-Select": poolID, "X-MacProvider-Conversation": "connector"}
 	db, err := sql.Open("sqlite", s.coordinatorDB+"?mode=ro")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	connectorCancelledRequest(t, s, db, providerID, poolID, poolModelID, runtimeSource != "tensorfold_loopback")
 	const tools = `"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{}}}}],`
 	for i, tc := range []struct {
 		name, fields, want string
@@ -90,10 +97,52 @@ func connectorPaidRequests(t *testing.T, tensorFold bool) {
 		}
 		waitForPoolModelSettlement(t, db, providerID)
 	}
-	var credits int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM ledger_request_credits WHERE provider_id = ? AND provider_credits > 0 AND quarantined = 0`, providerID).Scan(&credits); err != nil || credits != 4 {
+	var credits, cached int
+	if runtimeSource != "llamacpp_loopback" {
+		cached = 6
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM ledger_request_credits WHERE provider_id = ? AND provider_credits > 0 AND quarantined = 0 AND completion_tokens = 5 AND COALESCE(cached_prompt_tokens, 0) = ?`, providerID, cached).Scan(&credits); err != nil || credits != 4 {
 		t.Fatalf("credited requests = %d (err=%v), want 4", credits, err)
 	}
+}
+
+// connectorCancelledRequest has a buyer leave after the first words: the
+// provider earns, and the buyer pays, exactly that part, or nothing when the
+// engine did not count it.
+func connectorCancelledRequest(t *testing.T, s *scenario, db *sql.DB, providerID, poolID, model string, counted bool) {
+	const requestID = "55555555-5555-4555-8555-555555555559"
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.gatewayBaseURL+"/v1/chat/completions",
+		strings.NewReader(fmt.Sprintf(`{"model":%q,"stream":true,"seed":8,"messages":[{"role":"user","content":"hello"}]}`, model)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{"Authorization": "Bearer " + s.apiKey, "Content-Type": "application/json", "X-MacProvider-Pool-Select": poolID, "X-Request-ID": requestID} {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	for lines := bufio.NewScanner(resp.Body); !strings.Contains(lines.Text(), "Grüße"); {
+		if !lines.Scan() {
+			t.Fatalf("status %d: the stream ended early: %v", resp.StatusCode, lines.Err())
+		}
+	}
+	leave()
+	if !counted {
+		if reservation, ok := waitForQuotaStatus(t, s, requestID, "refunded"); !ok || reservation.SettledTokens != 0 || reservation.SettlementHold != 0 {
+			t.Fatalf("uncounted: reservation=%+v, want a refund", reservation)
+		}
+		return
+	}
+	usage, reservation := waitForSpec022GatewaySettlement(t, s, requestID)
+	if usage.Outcome != "spec022_verified" || reservation.SettledTokens != 10 || reservation.SettlementHold != 0 {
+		t.Fatalf("cancelled: usage=%+v reservation=%+v, want a verified 10-token debit", usage, reservation)
+	}
+	waitForPoolModelSettlement(t, db, providerID)
 }
 
 func startConnector(t *testing.T, s *scenario, providerID, modelPath, engineURL string) *exec.Cmd {
@@ -132,8 +181,8 @@ func startConnector(t *testing.T, s *scenario, providerID, modelPath, engineURL 
 	return cmd
 }
 
-// stubEngine answers the llama-server and TensorFold routes the connector uses.
-func stubEngine(t *testing.T, modelPath string) http.Handler {
+// stubEngine answers the routes the connector uses on each engine.
+func stubEngine(t *testing.T, modelPath, runtimeSource string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /props", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -141,14 +190,15 @@ func stubEngine(t *testing.T, modelPath string) http.Handler {
 		})
 	})
 	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintf(w, `{"data":[{"id":%q,"meta":{"n_params":7000000000},"owned_by":"tensorfold","context_length":8192,"capabilities":{"prompt_cache":false}}]}`, filepath.Base(modelPath))
+		fmt.Fprintf(w, `{"data":[{"id":%q,"meta":{"n_params":7000000000},"owned_by":%q,"root":%q,"max_model_len":8192,"context_length":8192,"capabilities":{"prompt_cache":true,"cache_salt":true}}]}`,
+			filepath.Base(modelPath), strings.TrimSuffix(runtimeSource, "_loopback"), modelPath)
 	})
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"max_batch_size":2}`)
 	})
 	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		var req map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req["cache_prompt"] != false || req["stream"] != true {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req["stream"] != true || (runtimeSource == "llamacpp_loopback") != (req["cache_prompt"] == false) {
 			t.Errorf("engine request = %v (err=%v)", req, err)
 		}
 		if limit, ok := req["max_tokens"].(float64); ok && limit < 1 {
@@ -156,7 +206,11 @@ func stubEngine(t *testing.T, modelPath string) http.Handler {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		const head = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1780000000,"model":"model.gguf",`
-		const tail = head + `"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":5,"total_tokens":13},"timings":{"predicted_per_second":42.5}}` + "\n\ndata: [DONE]\n\n"
+		cached := 6
+		if runtimeSource == "llamacpp_loopback" {
+			cached = 0
+		}
+		tail := head + fmt.Sprintf(`"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":5,"total_tokens":13,"prompt_tokens_details":{"cached_tokens":%d}},"timings":{"predicted_per_second":42.5}}`, cached) + "\n\ndata: [DONE]\n\n"
 		_, _ = io.WriteString(w, head+`"choices":[{"index":0,"delta":{"role":"assistant","content":null},"finish_reason":null}]}`+"\n\n")
 		if req["tools"] != nil {
 			if req["max_tokens"] != 16.0 {
@@ -165,6 +219,13 @@ func stubEngine(t *testing.T, modelPath string) http.Handler {
 			_, _ = io.WriteString(w, head+`"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":null}]}`+"\n\n"+
 				head+`"choices":[{"index":0,"delta":{"content":"I will check that."},"finish_reason":null}]}`+"\n\n"+
 				head+`"choices":[{"index":0,"finish_reason":"tool_calls"}]}`+"\n\n"+tail)
+			return
+		}
+		if req["seed"] == 8.0 {
+			_, _ = io.WriteString(w, head+`"choices":[{"index":0,"delta":{"content":"Grüße "},"finish_reason":null}],`+
+				map[string]string{"tensorfold_loopback": `"usage":null`, "llamacpp_loopback": `"timings":{"prompt_n":8,"predicted_n":2}`, "vllm_loopback": `"usage":{"prompt_tokens":8,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":6}}`}[runtimeSource]+"}\n\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
 			return
 		}
 		if req["seed"] != nil {

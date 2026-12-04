@@ -317,8 +317,8 @@ func TestPolicyCoreV2RejectionVectors(t *testing.T) {
 func TestRuntimeAllowlistVocabularyMLXLM(t *testing.T) {
 	for source, want := range map[string]bool{
 		"llamacpp_loopback": true, "mlxlm_loopback": true, "ollama_loopback": true, "lmstudio_loopback": true, "omlx_loopback": true,
-		"tensorfold_loopback": true,
-		"mlx_cache":           false, "openai_compatible_loopback": false, "": false,
+		"tensorfold_loopback": true, "vllm_loopback": true,
+		"mlx_cache": false, "openai_compatible_loopback": false, "": false,
 	} {
 		if got := ValidRuntimeAllowlistSource(source); got != want {
 			t.Errorf("ValidRuntimeAllowlistSource(%q) = %v, want %v", source, got, want)

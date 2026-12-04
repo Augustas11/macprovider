@@ -4214,9 +4214,8 @@ func (s *Server) forwardWS(w http.ResponseWriter, r *http.Request, requestID str
 		privacyExecution = true
 	}
 	acceptsKey := !privacyExecution && (state == nil || !state.hasVision) && providerAcceptsConversationKey(provider.BinaryVersion)
-	if !acceptsKey && state != nil && hasForwardableConversationKey(r.Header) {
-		state.conversationKeyWithheld = true
-		state.conversationCacheOnly = false
+	if state != nil {
+		state.conversationKeyWithheld = !acceptsKey && hasForwardableConversationKey(r.Header)
 	}
 	stickyKey := strings.TrimSpace(r.Header.Get("X-MacProvider-Internal-Conv"))
 	cacheOnlyKey := strings.TrimSpace(r.Header.Get("X-MacProvider-Internal-Conv-Cache"))
@@ -4234,12 +4233,10 @@ func (s *Server) forwardWS(w http.ResponseWriter, r *http.Request, requestID str
 				s.log.Warn().Err(err).Str("provider_id", provider.ProviderID).Msg("fleet cache grant withheld")
 				if state != nil {
 					state.conversationKeyWithheld = true
-					state.conversationCacheOnly = false
 				}
 			}
 		} else if state != nil {
 			state.conversationKeyWithheld = true
-			state.conversationCacheOnly = false
 		}
 	} else if strings.HasPrefix(stickyKey, "conv:") && acceptsKey {
 		// Legacy providers retain their existing hot-cache behavior but never
@@ -4251,9 +4248,9 @@ func (s *Server) forwardWS(w http.ResponseWriter, r *http.Request, requestID str
 		// header is intentionally invisible to them (SPEC-006-R012, SPEC-004).
 		// The provider learns it is cache-only (SPEC-048-R009).
 		ctx = providerws.ContextWithConversationCacheOnlyKey(ctx, cacheOnlyKey)
-		if state != nil {
-			state.conversationCacheOnly = true
-		}
+	}
+	if state != nil {
+		state.conversationKeyed = providerws.ConversationKeyFromContext(ctx) != ""
 	}
 	if limit, ok, _ := effectiveMaxOutputTokens(r.Header); ok {
 		ctx = providerws.ContextWithMaxOutputTokens(ctx, limit)

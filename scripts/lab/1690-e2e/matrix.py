@@ -304,7 +304,7 @@ def expected_selection(engine, route, select):
 
 
 def cmd_selection(a):
-    selectors = [None, "native", "llamacpp", "mlxlm", "ollama", "lmstudio", "omlx", "LLAMACPP", "vllm", ["native", "llamacpp"], ""]
+    selectors = [None, "native", "llamacpp", "mlxlm", "ollama", "lmstudio", "omlx", "LLAMACPP", "sglang", ["native", "llamacpp"], ""]
     routes = ["global"] + [f"pool:{p}" for p in a.pools.split(",") if (LAB / "pools" / p / "pool_id").exists()]
     results = []
     for route in routes:

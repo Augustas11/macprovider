@@ -37,8 +37,8 @@ func authorized(m *ws.SettlementReceiptMetadata, requestID string, o options, rt
 		a.RouteSnapshotDigest == m.RouteSnapshotDigest
 }
 
-// signReceipt builds the v0.4 receipt for one completed response.
-func signReceipt(key ed25519.PrivateKey, m *ws.SettlementReceiptMetadata, modelHash string, c *completion, terminalMS int64) (string, error) {
+// signReceipt builds the v0.4 receipt for what one response delivered.
+func signReceipt(key ed25519.PrivateKey, m *ws.SettlementReceiptMetadata, modelHash string, c *completion, terminalState string, terminalMS int64) (string, error) {
 	if c.promptTokens < 1 || c.completionTokens < 1 {
 		return "", errors.New("the engine reported no usage")
 	}
@@ -47,11 +47,13 @@ func signReceipt(key ed25519.PrivateKey, m *ws.SettlementReceiptMetadata, modelH
 	delivered := billing.SettlementDeliveredOutputBytes(content)
 	output := billing.SettlementOutput{
 		Content:               content,
-		FinishReason:          &c.finishReason,
 		OutputPrefixStartByte: m.OutputPrefixStartByte,
 		OutputPrefixEndByte:   m.OutputPrefixStartByte + delivered,
-		TerminalState:         billing.TerminalStateNormalDone,
+		TerminalState:         terminalState,
 		ToolCalls:             c.settlementToolCalls(),
+	}
+	if c.finishReason != "" {
+		output.FinishReason = &c.finishReason
 	}
 	outputHash, _, err := billing.CanonicalSHA256Hex(output.Value())
 	if err != nil {
@@ -82,7 +84,7 @@ func signReceipt(key ed25519.PrivateKey, m *ws.SettlementReceiptMetadata, modelH
 		"route_snapshot_mode":           m.RouteSnapshotMode,
 		"route_snapshot_policy_version": m.RouteSnapshotPolicyVersion,
 		"signature_key_alg":             "Ed25519",
-		"terminal_state":                billing.TerminalStateNormalDone,
+		"terminal_state":                terminalState,
 		"terminal_state_ts_unix_ms":     terminalMS,
 		"usage":                         usage.Value(),
 	})

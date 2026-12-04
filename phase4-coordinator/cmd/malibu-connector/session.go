@@ -79,7 +79,7 @@ type session struct {
 	nextP2C uint64
 
 	mu       sync.Mutex
-	active   map[string]context.CancelFunc
+	active   map[string]context.CancelCauseFunc
 	draining bool
 	served   int
 	busy     time.Duration
@@ -100,7 +100,7 @@ func connect(ctx context.Context, o options, rt *engine) (*session, error) {
 		// The coordinator never speaks first.
 		gobwas.PutReader(buffered)
 	}
-	s := &session{o: o, rt: rt, conn: &lockedConn{Conn: raw}, active: map[string]context.CancelFunc{}}
+	s := &session{o: o, rt: rt, conn: &lockedConn{Conn: raw}, active: map[string]context.CancelCauseFunc{}}
 	stop := context.AfterFunc(ctx, func() { raw.Close() })
 	defer stop()
 	if err := s.authenticate(); err != nil {
@@ -357,6 +357,7 @@ func (s *session) handle(ctx context.Context, frame []byte) error {
 		Type            string `json:"type"`
 		RequestID       string `json:"request_id"`
 		EstimatedTokens int    `json:"estimated_tokens"`
+		DeliveredBytes  int64  `json:"delivered_output_bytes"`
 	}
 	if err := json.Unmarshal(frame, &head); err != nil {
 		return err
@@ -367,7 +368,7 @@ func (s *session) handle(ctx context.Context, frame []byte) error {
 	case "cancel_request":
 		s.mu.Lock()
 		if stop := s.active[head.RequestID]; stop != nil {
-			stop()
+			stop(buyerCancelled(head.DeliveredBytes))
 		}
 		s.mu.Unlock()
 	case "preflight":
@@ -406,6 +407,12 @@ func (s *session) drain() {
 	_ = s.send(ws.DrainStatus{Type: "drain_status", Phase: "complete"})
 }
 
+// buyerCancelled is why a request ended: the buyer left after receiving this
+// many canonical output bytes (SPEC-015 §N.7). 0 means nothing to bill.
+type buyerCancelled int64
+
+func (buyerCancelled) Error() string { return "the buyer disconnected" }
+
 type inferenceRequest struct {
 	RequestID  string                        `json:"request_id"`
 	Stream     bool                          `json:"stream"`
@@ -415,6 +422,7 @@ type inferenceRequest struct {
 
 	Body            string `json:"-"`
 	MaxOutputTokens *int   `json:"-"`
+	Conversation    string `json:"-"`
 }
 
 // accept opens one sealed request on the read loop, which keeps the sequence
@@ -436,6 +444,7 @@ func (s *session) accept(ctx context.Context, frame []byte) error {
 		Body            string `json:"body"`
 		MaxOutputTokens *int   `json:"max_output_tokens"`
 		BodyEncoding    string `json:"body_encoding"`
+		Conversation    string `json:"conversation_key"`
 	}
 	if err := json.Unmarshal(plaintext, &inner); err != nil {
 		return err
@@ -443,7 +452,7 @@ func (s *session) accept(ctx context.Context, frame []byte) error {
 	if inner.BodyEncoding != "" {
 		return s.end(&req, ws.InferenceResponseEnd{Status: "error_internal", Error: "unsupported body encoding"})
 	}
-	req.Body, req.MaxOutputTokens = inner.Body, inner.MaxOutputTokens
+	req.Body, req.MaxOutputTokens, req.Conversation = inner.Body, inner.MaxOutputTokens, inner.Conversation
 
 	slots := s.rt.capacity().slots
 	s.mu.Lock()
@@ -451,13 +460,13 @@ func (s *session) accept(ctx context.Context, frame []byte) error {
 		s.mu.Unlock()
 		return s.end(&req, ws.InferenceResponseEnd{Status: "error_queue_full"})
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancelCause(ctx)
 	s.active[req.RequestID] = cancel
 	s.wg.Add(1)
 	s.mu.Unlock()
 	go func() {
 		defer s.wg.Done()
-		defer cancel()
+		defer cancel(nil)
 		started := time.Now()
 		end := s.serve(ctx, &req)
 		s.mu.Lock()
@@ -475,7 +484,8 @@ func (s *session) accept(ctx context.Context, frame []byte) error {
 }
 
 // serve runs one request and returns its terminal frame. Only a finished
-// response carries usage and a receipt, so a cancelled or failed one is free.
+// response, or the counted part of one the buyer cancelled, carries usage and a
+// receipt. Anything else is free.
 func (s *session) serve(ctx context.Context, req *inferenceRequest) ws.InferenceResponseEnd {
 	sent := 0
 	fail := func(err error) ws.InferenceResponseEnd {
@@ -525,7 +535,7 @@ func (s *session) serve(ctx context.Context, req *inferenceRequest) ws.Inference
 		return err
 	}
 	var id, created any
-	out, err := s.rt.complete(ctx, body, func(event map[string]any) error {
+	out, err := s.rt.complete(ctx, body, req.Conversation, func(event map[string]any) error {
 		event["model"] = s.o.model
 		id, created = event["id"], event["created"]
 		if !req.Stream {
@@ -538,7 +548,14 @@ func (s *session) serve(ctx context.Context, req *inferenceRequest) ws.Inference
 		return chunk("data: " + string(raw) + "\n\n")
 	})
 	if err != nil {
-		return fail(err)
+		end := fail(err)
+		var left buyerCancelled
+		if errors.As(context.Cause(ctx), &left) && req.Stream && out != nil {
+			if part := out.delivered(int64(left)); part != nil {
+				s.sign(req, &end, part, billing.TerminalStateBuyerCancel)
+			}
+		}
+		return end
 	}
 	last := "data: [DONE]\n\n"
 	if !req.Stream {
@@ -561,20 +578,26 @@ func (s *session) serve(ctx context.Context, req *inferenceRequest) ws.Inference
 	if err := chunk(last); err != nil {
 		return fail(err)
 	}
-	usage, err := json.Marshal(out.usage())
-	if err != nil {
-		return fail(err)
-	}
-	end := ws.InferenceResponseEnd{Status: "complete", ChunksSent: sent, Usage: usage, TerminalStateTSUnixMS: time.Now().UnixMilli()}
-	if authorized(req.Settlement, req.RequestID, s.o, s.rt) {
-		if end.Receipt, err = signReceipt(s.o.receiptKey, req.Settlement, s.rt.hash, out, end.TerminalStateTSUnixMS); err != nil {
-			log.Printf("request %s: no receipt: %v", req.RequestID, err)
-		} else {
-			end.ReceiptPendingDeadlineSeconds = req.Settlement.PendingDeadlineSeconds
-			end.LateReceiptSettlement = "not_settled"
-		}
-	}
+	end := ws.InferenceResponseEnd{Status: "complete", ChunksSent: sent}
+	s.sign(req, &end, out, billing.TerminalStateNormalDone)
 	return end
+}
+
+// sign adds the usage of what the buyer received, and its receipt when a pool
+// authorized this request.
+func (s *session) sign(req *inferenceRequest, end *ws.InferenceResponseEnd, out *completion, terminalState string) {
+	end.TerminalStateTSUnixMS = time.Now().UnixMilli()
+	end.Usage, _ = json.Marshal(out.usage())
+	if !authorized(req.Settlement, req.RequestID, s.o, s.rt) {
+		return
+	}
+	var err error
+	if end.Receipt, err = signReceipt(s.o.receiptKey, req.Settlement, s.rt.hash, out, terminalState, end.TerminalStateTSUnixMS); err != nil {
+		log.Printf("request %s: no receipt: %v", req.RequestID, err)
+		return
+	}
+	end.ReceiptPendingDeadlineSeconds = req.Settlement.PendingDeadlineSeconds
+	end.LateReceiptSettlement = "not_settled"
 }
 
 func (s *session) end(req *inferenceRequest, end ws.InferenceResponseEnd) error {

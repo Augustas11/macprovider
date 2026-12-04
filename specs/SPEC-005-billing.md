@@ -1,7 +1,14 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.29 (2026-12-04, verified buyer debits use the clamped completion; tool-call streams get a sound ceiling)
+**Version:** 0.6.30 (2026-12-04, cached tokens are creditable under any conversation key)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.30 (2026-12-04):** §5.3.1 and `SPEC-005-R014`: a valid
+first-attempt cached count is creditable whenever the provider received the
+request's authenticated conversation key, sticky or cache-only. Before, the next
+turn of a sticky conversation whose affinity had expired was quarantined
+`ambiguous_cache`, so the provider earned nothing for it. Keyless reports still
+quarantine.
 
 **Change log v0.6.29 (2026-12-04):** (1) §6.1: under SPEC-022 enforce mode the
 buyer's final debit uses the §5.3 billable completion, the count the provider
@@ -225,9 +232,9 @@ invariant unit:
   change only via one SIGHUP applying a signed card plus byte-matching yaml
   rows, one-step publication of table and served card, runtime-lane globals,
   reversible transaction, per-generation history (§5.6, §11.7, §13.2).
-- `SPEC-005-R014` — authenticated conversation-cache-only auto-prefix hits keep
-  valid first-attempt cached tokens and earn the configured cache-hit rate without
-  enabling sticky routing (§5.3.1 gate 4).
+- `SPEC-005-R014` — hits under an authenticated conversation key, sticky or
+  cache-only, keep valid first-attempt cached tokens and earn the configured
+  cache-hit rate, whatever the sticky result (§5.3.1 gate 4).
 - `SPEC-005-R015` — creator-signed pool-manifest pricing as a trusted source for
   the same pool's routes only, bounded by coordinator config
   `trusted_pools.pool_model_pricing_bounds` and used by quote, reservation,
@@ -1531,18 +1538,18 @@ applied in order:
    and credits are **zeroed** (`quarantined = 1`, no payable credit).
 3. **Retry** (`attempt_n > 0`) — `cached` is cleared (set NULL); the row is priced **fully at the
    prompt rate** (cache reuse is trusted only on the first attempt). Not quarantined.
-4. **Authenticated conversation-cache-only auto-prefix route** (coordinator saw
-   `X-MacProvider-Internal-Conv-Cache` and no sticky `X-MacProvider-Internal-Conv`) — valid
+4. **Authenticated conversation key** (coordinator saw `X-MacProvider-Internal-Conv` or
+   `X-MacProvider-Internal-Conv-Cache`, and forwarded the key to the provider) — valid
    `cached` is kept and the §5.3 cache split applies. The trusted gateway derived this key from
-   the authenticated account and request prefix; sticky affinity is not required for the provider's
-   first-attempt report of reuse under that key.
-5. **Other non-sticky-hit route** (`sticky_result != "hit"`): a **positive** `cached` is
+   the authenticated account; sticky affinity is not required for the provider's
+   first-attempt report of reuse under that key (v0.6.30).
+5. **No key, or a withheld key**, and `sticky_result != "hit"`: a **positive** `cached` is
    **quarantined** with `quarantine_reason = 'ambiguous_cache'` and credits **zeroed**. A zero
    `cached` is simply cleared (no discount, not quarantined).
 6. **Sticky hit, first attempt, valid** — `cached` is kept and the §5.3 cache split applies.
 
 So the cache discount is earned on an `attempt_n = 0`, valid-`cached` row with either
-`sticky_result = "hit"` or the authenticated conversation-cache-only marker. Every other case is
+`sticky_result = "hit"` or an authenticated conversation key. Every other case is
 priced at the full prompt rate or **quarantined to zero payable credit** — never a
 partial/ambiguous discount. This is the SPEC-024 §14 (FR-CI11/CI11a/CI12/CI13) coordinator
 cross-check, now normative here. (A `cached_prompt_tokens > prompt_tokens` value is additionally

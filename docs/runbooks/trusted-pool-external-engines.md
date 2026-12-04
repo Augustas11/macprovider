@@ -178,8 +178,8 @@ or `omlx_loopback` (v0.20.0) must not be cut before every consumer reads it
 
 ## Linux with an NVIDIA GPU
 
-`malibu-connector` does the CLI's job on Linux for a `llama-server` or
-[TensorFold](https://github.com/ashhart/TensorFold) model. The pool creator
+`malibu-connector` does the CLI's job on Linux for a `llama-server`,
+[TensorFold](https://github.com/ashhart/TensorFold) or vLLM model. The pool creator
 lists the model's hash in the pool's own manifest
 ([pool-scoped model admission](pool-scoped-model-admission.md)), so no catalog
 release is involved.
@@ -199,9 +199,21 @@ directory:
 
 ```bash
 hf download <owner/model> --local-dir /models/<model> && rm -rf /models/<model>/.cache
-tensorfold serve /models/<model> --host 127.0.0.1 --port 8080 --context 32768 --max-tokens 32768 --parallel 4 --prompt-cache-gib 0
+tensorfold serve /models/<model> --host 127.0.0.1 --port 8080 --context 32768 --max-tokens 32768 --parallel 4
 malibu-connector ... -model-path /models/<model>
 ```
+
+If the connector says TensorFold cannot keep cached prompts apart, add
+`--prompt-cache-gib 0`. TensorFold before 1.3.4 always needs it.
+
+vLLM must be 0.34 or newer. Also give the connector vLLM's `--max-num-seqs` as `-slots`:
+
+```bash
+vllm serve /models/<model> --host 127.0.0.1 --port 8080 --max-num-seqs 8 --enable-prompt-tokens-details
+malibu-connector ... -model-path /models/<model> -slots 8
+```
+
+Tool calls need vLLM's `--enable-auto-tool-choice` and `--tool-call-parser`.
 
 `--max-tokens` is the reply limit TensorFold uses when the buyer's does not fit;
 its default is 4096. TensorFold ignores `logit_bias`, and on some models it
@@ -218,7 +230,55 @@ request, llama.cpp was up to 9% faster on Gemma.
   later, restart the connector.
 - Keep the state directory: it holds the keys that identify this provider.
 - After changing the model files, restart the engine and then the connector.
-- A cancelled request is not billed, and prompt caching is off.
+- **Cached prompts:** TensorFold and vLLM reuse a conversation's earlier prompt,
+  and the buyer pays the cached price for it. llama.cpp computes every prompt in
+  full.
+- **Cancelled requests:** with llama.cpp and vLLM, the buyer pays for the part
+  that arrived. With TensorFold a cancelled request is free. So are a cancelled
+  non-streaming request or tool call, and one cancelled as the answer ends. The buyer's
+  quota for a free one comes back after about five minutes.
+
+### Run it as services
+
+Install each engine version in its own directory and name that directory in the
+unit, so an engine changes only when you change the unit. Create both users
+first. Only `malibu-connector` may read the token and the state directory; both
+must be able to read the model.
+
+```ini
+# /etc/systemd/system/malibu-engine.service
+[Service]
+User=malibu-engine
+NoNewPrivileges=yes
+ExecStart=/opt/llama.cpp/b12973/llama-server -m /models/model.gguf --host 127.0.0.1 --port 8080 -c 32768 -np 4 -ngl 99 --jinja
+Restart=always
+[Install]
+WantedBy=multi-user.target
+
+# /etc/systemd/system/malibu-connector.service
+[Unit]
+After=malibu-engine.service network-online.target
+Wants=network-online.target
+PartOf=malibu-engine.service
+StartLimitIntervalSec=0
+[Service]
+User=malibu-connector
+NoNewPrivileges=yes
+ExecStart=/opt/malibu/malibu-connector -provider-id <id> -token-file /etc/malibu/token -state-dir /var/lib/malibu -model <name> -model-path /models/model.gguf
+Restart=always
+RestartSec=10
+TimeoutStopSec=100
+[Install]
+WantedBy=multi-user.target
+```
+
+- **Update the engine or the model:** change the unit (both units for a new model
+  path), then run
+  `systemctl daemon-reload && systemctl restart malibu-engine`. systemd stops the
+  connector first. It takes no new requests and gives running ones 80 seconds to
+  finish before the engine restarts.
+- **Update the connector:** replace the binary, then run
+  `systemctl restart malibu-connector`.
 
 ## Buyer disconnects
 
