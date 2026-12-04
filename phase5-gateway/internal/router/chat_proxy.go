@@ -2994,6 +2994,7 @@ func (s *Server) settleBeforeResponseWithFinality(w http.ResponseWriter, r *http
 			writeError(w, http.StatusInternalServerError, "server_error", "settlement_failed", "Could not settle usage")
 			return false
 		}
+		markVerifiedUsage(r, source, outcome)
 		slog.Info("gateway deferred verified buyer settlement to SPEC-022 reconciler",
 			"request_id", requestID(r),
 			"account_id", subject.AccountID,
@@ -3971,9 +3972,7 @@ func (s *Server) chatConversationKey(ctx context.Context, r *http.Request, subje
 }
 
 func (s *Server) settleRequest(r *http.Request, subject usageSubject, prompt, completion, maxTotal int64, source, outcome string) error {
-	if demand := demandTelemetryFromContext(r.Context()); demand != nil {
-		demand.markVerifiedUsageComplete(source, outcome)
-	}
+	markVerifiedUsage(r, source, outcome)
 	settlement := storage.ReservationSettlement{
 		RelayBlind: relayBlindMetadataFor(r),
 		AccountID:  subject.AccountID, RequestID: requestID(r), PromptTokens: prompt, CompletionTokens: completion,
@@ -4004,6 +4003,15 @@ func (s *Server) settleRequest(r *http.Request, subject usageSubject, prompt, co
 func markDemandSettlement(r *http.Request, prompt, completion int64, outcome string) {
 	if demand := demandTelemetryFromContext(r.Context()); demand != nil {
 		demand.markSettlement(prompt, completion, outcome)
+	}
+}
+
+// markVerifiedUsage lets swarm budgets and rollups count this request's tokens.
+// Call it only when the gateway settles the request itself, or when the
+// coordinator reports a closed, valid receipt that the reconciler will debit.
+func markVerifiedUsage(r *http.Request, source, outcome string) {
+	if demand := demandTelemetryFromContext(r.Context()); demand != nil {
+		demand.markVerifiedUsageComplete(source, outcome)
 	}
 }
 

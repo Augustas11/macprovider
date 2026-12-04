@@ -3739,6 +3739,7 @@ func (s *Server) forwardHTTPSequence(
 				promptTok, cachedPromptTok, completionTok := tokenPointersFromChatResponse(respBody)
 				completionCeiling := nonStreamLedgerCompletionEstimate(completionTok, estimatedCompletion, len(respBody))
 				billedCached, observedCached := buyerCachedPair(cachedPromptTok, promptTok, state, rec.attemptN)
+				respBody = chatResponseWithReportedTokenCounts(respBody, promptTok, completionTok)
 				if chatResponseHasIncompleteUsage(respBody) {
 					estimatedPrompt := int64(state.estimatedTokens)
 					completionEstimate := int64(0)
@@ -4471,6 +4472,13 @@ func (s *Server) forwardWSNonStreaming(w http.ResponseWriter, r *http.Request, r
 			}
 			effectiveCached, observedCached := buyerCachedPair(cachedPromptTok, promptTok, state, billingAttemptN)
 			estimatedCompletion := s.observedCompletionTokensFromBytes(body.Len())
+			recordedPrompt := promptTok
+			if recordedPrompt == nil && state != nil {
+				// The attempt is recorded with this estimate.
+				estimate := int64(state.estimatedTokens)
+				recordedPrompt = &estimate
+			}
+			checkedBody = chatResponseWithReportedTokenCounts(checkedBody, recordedPrompt, completionTok)
 			if chatResponseHasIncompleteUsage(checkedBody) {
 				estimatedPrompt := int64(state.estimatedTokens)
 				completionEstimate := int64(0)
@@ -11424,6 +11432,73 @@ func chatResponseWithCachedPromptTokens(body []byte, billedCached, observedCache
 		return body
 	}
 	return updated
+}
+
+// chatResponseWithReportedTokenCounts makes the usage in the response body match
+// the counts recorded for the attempt. Gateway budgets trust the body, and a
+// provider can report those counts separately from it. A body that already
+// matches is returned unchanged.
+func chatResponseWithReportedTokenCounts(body []byte, promptTokens, completionTokens *int64) []byte {
+	if promptTokens == nil || completionTokens == nil || *promptTokens < 0 || *completionTokens < 0 {
+		return body
+	}
+	var envelope, usage map[string]json.RawMessage
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return body
+	}
+	changed := foldJSONKey(envelope, "usage")
+	if err := json.Unmarshal(envelope["usage"], &usage); err == nil && usage != nil {
+		usageChanged := false
+		for field, want := range map[string]int64{
+			"prompt_tokens":     *promptTokens,
+			"completion_tokens": *completionTokens,
+			"total_tokens":      *promptTokens + *completionTokens,
+		} {
+			if foldJSONKey(usage, field) {
+				usageChanged = true
+			}
+			var got *int64
+			if err := json.Unmarshal(usage[field], &got); err == nil && got != nil && *got == want {
+				continue
+			}
+			usage[field] = json.RawMessage(strconv.FormatInt(want, 10))
+			usageChanged = true
+		}
+		if usageChanged {
+			rawUsage, err := json.Marshal(usage)
+			if err != nil {
+				return body
+			}
+			envelope["usage"] = rawUsage
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	updated, err := json.Marshal(envelope)
+	if err != nil {
+		return body
+	}
+	return updated
+}
+
+// foldJSONKey leaves name as the only spelling of that key in object. Go decodes
+// struct fields case-insensitively, so a variant such as "Usage" could otherwise
+// override the value we set. It reports whether it changed object.
+func foldJSONKey(object map[string]json.RawMessage, name string) bool {
+	changed := false
+	for key, value := range object {
+		if key == name || !strings.EqualFold(key, name) {
+			continue
+		}
+		delete(object, key)
+		if _, ok := object[name]; !ok {
+			object[name] = value
+		}
+		changed = true
+	}
+	return changed
 }
 
 func chatResponseHasIncompleteUsage(body []byte) bool {
