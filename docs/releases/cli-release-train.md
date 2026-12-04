@@ -171,7 +171,7 @@ The canary was a 16 GB Mac serving `qwen3-8b` one request at a time, not the Stu
 
 Live checks not run yet:
 
-- One request with tools to GLM and one to Inkling, for PR 2633. GLM waits until the Studio runs 1.8.316.
+- One request with tools to GLM, for PR 2633. It waits until the Studio runs 1.8.316. The same request to Inkling on 1.8.316 returned a correct tool call through the gateway on 2026-12-04.
 - The popover and the pause confirmation in the released Malibu.app, for PR 2631.
 
 What shipped:
