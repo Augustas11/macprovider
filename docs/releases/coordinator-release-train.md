@@ -1,7 +1,9 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
-## Next Pearl runtime, after `v1.8.313` (not released)
+## Pearl runtime `v1.8.314` — LIVE (2026-12-04)
 
+- **Deployed:** `a8a5ac8b3`, release run `47281927891`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.314`, no buyer hold. The gateway was stopped for 50 s.
+- **Live checks passed:** a two-agent swarm with `max_total_tokens` ran both agents (PR 2639). A streamed tool call debited and credited the same 27 completion tokens (PR 2641). Three API-key requests served by llama.cpp on an RTX 5080 each ended in a verified receipt, a provider credit and a settled debit (PR 2642).
 - [PR 2639](https://github.com/Augustas11/macprovider/pull/2639) (Related: #2601), merged 2026-12-04 as `7d6bc4ead`: verified agent usage counts toward a swarm's `max_total_tokens`, so the swarm no longer stops after its first agent. Live check: a two-agent `POST /v1/swarm/completions` with `max_total_tokens` runs both agents.
 - [PR 2641](https://github.com/Augustas11/macprovider/pull/2641), merged 2026-12-04 as `90b003a05`: buyers are debited the same completion count the provider is credited for, and streamed text, tool calls and reasoning sent in one event are no longer cut. Live check: for a streamed tool call, the buyer's debited completion equals the completion the provider credit is priced on, and the credit is not clamped below the reported count.
 - [PR 2642](https://github.com/Augustas11/macprovider/pull/2642), merged 2026-12-04 as `8c5a5a286`: `malibu-connector` lets a Linux machine with an NVIDIA GPU serve a Trusted Pool through llama.cpp. No coordinator or gateway change; this tag gives the connector its release id. Live check: one API-key request through the live gateway ends in a verified receipt, a provider credit and a quota debit.
