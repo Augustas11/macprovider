@@ -2010,8 +2010,8 @@ def check_paid(j: Journey, r: Any, name: str, want_kind: str | None, stream: boo
     event = events[0]
     require(event["token_source"] == spec["usage_source"], f"{name} usage event token_source must be {spec['usage_source']}")
     debit = (event["prompt_tokens"], event["completion_tokens"])
-    require(debit == (prompt, completion), f"{name} debit {debit} and ledger {(prompt, completion)} tokens must be equal")
-    require(reservation["settled_tokens"] == prompt + completion, f"{name}: the reservation must settle the debited tokens")
+    require(debit == (prompt, billed_completion), f"{name} debit {debit} and ledger {(prompt, billed_completion)} tokens must be equal")
+    require(reservation["settled_tokens"] == prompt + billed_completion, f"{name}: the reservation must settle the debited tokens")
     require(headers["pool_manifest_core_digest"] == snapshot["manifest_core_digest"],
             f"{name} X-MacProvider-Pool-Manifest-Core-Digest must equal the route snapshot's digest")
     result["usage_equal"] = (usage["prompt_tokens"], usage["completion_tokens"]) == debit

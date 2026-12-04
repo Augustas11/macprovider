@@ -795,7 +795,9 @@ func (s *Store) planVerifiedReceiptCreditTx(ctx context.Context, db settlementRe
 		row.share,
 	)
 	plan := verifiedReceiptCreditPlan{result: result}
-	if result.UsageSource == UsageByteEstimated {
+	// A breaker-fault row prices at zero before the clamp, but its buyer still
+	// owes the delivered completion, which this ceiling bounds.
+	if result.UsageSource == UsageByteEstimated || result.FaultFlag == FaultBreakerQualifying {
 		plan.keptEstimate = completionCeiling
 	}
 	return plan, nil

@@ -1003,10 +1003,12 @@ func (s *Store) requestSettlementUsage(ctx context.Context, accountScope, reques
 	defer cancel()
 	var raw, source string
 	var overlap int
-	var ledgerPrompt, ledgerChargedPrompt, ledgerCompletion sql.NullInt64
+	var ledgerPrompt, ledgerChargedPrompt, ledgerCompletion, ledgerEstimate sql.NullInt64
+	var ledgerUsageSource string
 	err := s.reader().QueryRowContext(ctx, `
 	SELECT sao.usage_canonical_json, sao.overlapping_or_duplicate, sao.usage_source,
-	       lrc.prompt_tokens, lrc.charged_prompt_tokens, lrc.completion_tokens
+	       lrc.prompt_tokens, lrc.charged_prompt_tokens, lrc.completion_tokens,
+	       lrc.estimated_completion_tokens, lrc.usage_source
 	  FROM settlement_attempt_outputs sao
 	  JOIN ledger_request_credits lrc
 	    ON lrc.settlement_account_scope_hash = ?
@@ -1017,7 +1019,7 @@ func (s *Store) requestSettlementUsage(ctx context.Context, accountScope, reques
 	 WHERE sao.account_scope = ? AND sao.request_id = ? AND sao.attempt_n = ? AND sao.provider_id = ?
 	 ORDER BY lrc.id DESC
 	 LIMIT 1`,
-		SettlementAccountScopeHash(accountScope), accountScope, requestID, attemptN, providerID).Scan(&raw, &overlap, &source, &ledgerPrompt, &ledgerChargedPrompt, &ledgerCompletion)
+		SettlementAccountScopeHash(accountScope), accountScope, requestID, attemptN, providerID).Scan(&raw, &overlap, &source, &ledgerPrompt, &ledgerChargedPrompt, &ledgerCompletion, &ledgerEstimate, &ledgerUsageSource)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			quarantined, qErr := s.attemptCreditOnlyQuarantined(ctx, accountScope, requestID, attemptN, providerID)
@@ -1041,9 +1043,15 @@ func (s *Store) requestSettlementUsage(ctx context.Context, accountScope, reques
 	if err := json.Unmarshal([]byte(raw), &usage); err != nil {
 		return SettlementUsage{}, false, "", err
 	}
+	// The row keeps the reported completion. The buyer is debited the clamped
+	// one the credit is priced on (SPEC-005 §5.3).
+	billedCompletion, ok, _ := billableCompletion(ledgerUsageSource, intPtrFromNull(ledgerCompletion), intPtrFromNull(ledgerEstimate))
+	if !ok {
+		return SettlementUsage{}, false, "", fmt.Errorf("verified ledger completion invalid for request %s attempt %d provider %s", requestID, attemptN, providerID)
+	}
 	out := SettlementUsage{
 		BillableInputTokens:  chargedPromptTokensFromLedger(ledgerChargedPrompt, ledgerPrompt),
-		BillableOutputTokens: int64FromNull(ledgerCompletion),
+		BillableOutputTokens: billedCompletion,
 		DeliveredOutputBytes: usage.DeliveredOutputBytes,
 		ObservedInputTokens:  usage.ObservedInputTokens,
 		ObservedOutputTokens: usage.ObservedOutputTokens,

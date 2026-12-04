@@ -176,9 +176,9 @@ func TestWSNonStreamingCompletionCeilingIsBodyBytes(t *testing.T) {
 	}
 }
 
-// The streaming estimate stays ceil(delivered SSE bytes / 16) and is still
-// attached to a reported-usage row.
-func TestStreamingCompletionEstimateUnchangedByNonStreamCeiling(t *testing.T) {
+// The streaming ceiling is ceil(SSE bytes / 16) plus the delivered text bytes,
+// not the whole body length, and is attached to a reported-usage row.
+func TestStreamingCompletionEstimateIsNotTheNonStreamCeiling(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		_, _ = w.Write([]byte("data: {\"id\":\"chunk\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"))
@@ -208,8 +208,9 @@ func TestStreamingCompletionEstimateUnchangedByNonStreamCeiling(t *testing.T) {
 	}
 	row := latestCeilingLedgerRow(t, dbPath)
 	delivered := int64(rr.Body.Len())
-	if !row.estimate.Valid || row.estimate.Int64 != (delivered+15)/16 {
-		t.Fatalf("streaming estimated_completion_tokens=%v want ceil(%d/16)=%d", row.estimate, delivered, (delivered+15)/16)
+	want := (delivered+15)/16 + int64(len("ok"))
+	if !row.estimate.Valid || row.estimate.Int64 != want {
+		t.Fatalf("streaming estimated_completion_tokens=%v want ceil(%d/16)+2=%d", row.estimate, delivered, want)
 	}
 	if !row.completion.Valid || row.completion.Int64 != 1 {
 		t.Fatalf("streaming completion=%v want 1", row.completion)

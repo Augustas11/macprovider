@@ -1259,7 +1259,7 @@ func creditEvidenceArchivedTx(ctx context.Context, tx *sql.Tx, requestCreditID i
 // verifiedReceiptExpectedCreditTx is the credit the verified-receipt sync
 // produced for a row. ceiling is the row's stored completion estimate: the
 // sync (and a SPEC-005 §7.5b ceiling restatement) keeps it only when it
-// clamped, so re-pricing against it reproduces the stored credit.
+// clamped or the row is a zero-credit breaker fault, so re-pricing against it reproduces the stored credit.
 func verifiedReceiptExpectedCreditTx(ctx context.Context, tx *sql.Tx, requestCreditID int64, input HotPathInput, cached, ceiling sql.NullInt64, promptRate, completionRate, multiplier, share int64, faultFlag string) (BilledRow, bool, error) {
 	var usageJSON string
 	err := tx.QueryRowContext(ctx, `

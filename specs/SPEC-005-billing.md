@@ -1,7 +1,20 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.28 (2026-11-30, the shipped `default` row follows the market-pegged rule-8 minimum)
+**Version:** 0.6.29 (2026-12-04, verified buyer debits use the clamped completion; tool-call streams get a sound ceiling)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.29 (2026-12-04):** (1) §6.1: under SPEC-022 enforce mode the
+buyer's final debit uses the §5.3 billable completion, the count the provider
+credit is priced on, not the larger reported count the row keeps. A
+breaker-fault row keeps its ceiling through verified-receipt re-pricing, so its
+buyer owes at most the delivered completion. (2) §6.8: the
+ceiling of a completed SSE stream that reports its completion no longer falls
+below an honest count when the provider holds text, tool calls, or reasoning and
+sends them in one event, when the coordinator buffers the stream, or when a held tool
+selection sends no reasoning. A read-only production re-measurement found 13 of
+233 recent streamed rows clamped, all tool calls with honest counts. The clamp
+direction, `min` semantics, and `tier2.output_bytes_per_token_ceiling` are
+unchanged.
 
 **Change log v0.6.28 (2026-11-30):** §5.4 and §13 separate the code
 default for `rewards.rate_card.default` (500000/1000000, used only when the
@@ -1490,6 +1503,9 @@ provider credit over 35 days), so v0.6 documents the shipped `/16` divisor and c
 reverting it; any future change to the divisor or the clamp direction is a money-path decision that
 MUST re-run the G1 probe and append a `beta/DECISION_CRITERIA.md` entry.
 
+**Streaming ceiling basis (v0.6.29).** `/16` alone falls below an honest count when output does
+not arrive one token per event; §6.8 defines the ceiling of a reported completed stream.
+
 **Non-streaming ceiling basis (v0.6.18, `beta/DECISION_CRITERIA.md` Entry 250).** The G1 rationale
 above holds for streaming, where `wire_bytes` are delivered SSE bytes and `/16` stays above the
 token count. For a whole non-streaming JSON body, `ceil(body_bytes/16)` is a lower bound on the
@@ -1707,7 +1723,7 @@ This section implements the locked failed-request accounting decision (D8) by mi
 
 **SPEC-006 section  17.7 status:** 200.
 **Completion-token state:** as reported.
-**Buyer debit:** prompt + completion.
+**Buyer debit:** prompt + completion. Under SPEC-022 enforce mode the completion is the §5.3 billable (clamped) completion (v0.6.29).
 **SPEC-005 provider-credit rule:** Write ledger row; provider_reported; compute prompt plus completion.
 **Closed form:** apply section  5.3 to this row after its token-source selection and overrides.
 
@@ -1778,7 +1794,14 @@ per token, same floor and cap) as its completion ceiling
 `/tier2.output_bytes_per_token_ceiling` estimate above. A streaming tool-call request that the
 provider answers with one JSON body (rendered to buyer SSE by the coordinator) uses the same
 basis over the provider's own JSON body, excluding SSE framing. Per-token SSE streaming is
-unchanged. The ceiling is a coordinator config knob with **default 16**; a
+unchanged. **Reported completed streams (v0.6.29).** A completed SSE stream
+that reports its completion records, as its ceiling, the estimate above plus one token per
+delivered byte of text and of tool-call id, name, and arguments (`completionEstimate`,
+`internal/buyer/delivered_sse_accounting.go`). When the stream was fully delivered, the estimate
+uses the larger of the delivered bytes and the provider's original bytes, and the ceiling adds one
+token per byte of reasoning text the provider sent. For a request with a
+tool-selection policy, whose provider sends no reasoning, the ceiling is at least the request's
+authenticated output limit. A stream with no reported completion keeps the estimate above. The ceiling is a coordinator config knob with **default 16**; a
 non-positive ceiling falls back to a `4` divisor defensively (never the normal path). **This
 supersedes the prior `ceil(bytes/4)` text** (runbook item 2). The historical `ceil(bytes/4)` in
 **SPEC-006 v0.9.8 §17.7** is a documented **cross-spec drift** — SPEC-005 billing is authoritative
@@ -1807,6 +1830,9 @@ A breaker-qualifying row writes ledger_request_credits with fault_flag=breaker_q
 gross_credits, provider_credits, and operator_credits are all 0.
 The corresponding ledger_operator_credits row is also 0.
 This override takes precedence over prompt-only credit.
+It changes provider credit only: under SPEC-022 enforce mode the buyer of a verified attempt owes
+the prompt plus the delivered completion, bounded by the row's ceiling (SPEC-006 §17.7) and subject
+to the SPEC-022 R-5.6 buyer-delivered bound.
 
 ## 7. Settlement
 
@@ -1913,7 +1939,8 @@ re-price touches **two** tables (both otherwise insert-only, §4.3/§4.4):
 
 - `ledger_request_credits` — UPDATEs `prompt_tokens`, `charged_prompt_tokens`, `completion_tokens`,
   `estimated_completion_tokens` (the stored ceiling when it clamped the receipt count, which
-  re-prices as `byte_estimated`; otherwise NULL), `usage_source`, `gross_credits`,
+  re-prices as `byte_estimated`, or on a `breaker_qualifying` row, where it bounds the buyer
+  debit; otherwise NULL), `usage_source`, `gross_credits`,
   `provider_credits`, `fault_flag`, and `updated_at_utc`.
 - `ledger_operator_credits` — UPDATEs `gross_credits`, `operator_credits`, and `fault_flag` on the
   linked row (`WHERE request_credit_id = ?`) so the operator split stays consistent with the
@@ -2899,7 +2926,7 @@ a bare INSERT) is the correct shape.
 - If the identities of one request attempt resolve to different `(rate row, global_multiplier_ppm)` pairs, statement generation MUST fail closed with a named error and issue no line.
 - Rows are grouped by `(model, resolved rate row, global_multiplier_ppm)`. Group gross is the exact §5.3 numerator over the group's summed tokens — `(Σprompt × prompt_rate + Σcompletion × completion_rate) × global_multiplier_ppm` — computed in arbitrary precision and rounded half-even by `1_000_000 × 1_000_000` exactly as §5.2. The per-request 10,000,000-token bound and int64-overflow zeroing (§5.3 gate 3) are request-scoped guards and MUST NOT apply to the statement aggregate. A group or line gross that exceeds int64 MUST fail the statement closed; it MUST NOT be zeroed, clamped, or truncated. Line gross is the sum of its group grosses; USD is line gross × `usd_per_million_credits` in integer micro-dollars (unchanged conversion, process peg).
 - For any group whose totals lie within the request-scoped bounds, group gross MUST equal `ComputeCredits` over the summed tokens. For a period with one `(rate row, multiplier)` per model and at most 10,000,000 tokens per model, the statement output is byte-identical to pre-v0.6.9 output. Pre-v0.6.9 statements zeroed a model-month above 10,000,000 tokens (partner under-billing); v0.6.9 corrects it.
-- **List-price semantics.** The billed tokens are the persisted `request_log.prompt_tokens` and `request_log.completion_tokens` columns (provider-reported, as bounded by the hot path before the row is written), priced at the generation's prompt and completion rates. No cache-hit discount and no completion clamp apply to a statement; those apply to provider credits only (§5.3). The free-SKU rule and quarantine treatment are unchanged.
+- **List-price semantics.** The billed tokens are the persisted `request_log.prompt_tokens` and `request_log.completion_tokens` columns (provider-reported, as bounded by the hot path before the row is written), priced at the generation's prompt and completion rates. No cache-hit discount and no completion clamp apply to a statement; the discount applies to provider credits only, and the clamp to provider credits and verified buyer debits (§5.3, §6.1). The free-SKU rule and quarantine treatment are unchanged.
 
 ## 12. Buyer-balance interaction (D7)
 

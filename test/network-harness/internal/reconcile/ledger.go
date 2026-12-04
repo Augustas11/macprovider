@@ -1441,6 +1441,19 @@ func ledgerTokenExprs(db *sql.DB) (string, string, string, error) {
 	completionExpr := "0"
 	if hasCompletion {
 		completionExpr = "COALESCE(completion_tokens, 0)"
+		hasEstimate, err := columnExists(db, "ledger_request_credits", "estimated_completion_tokens")
+		if err != nil {
+			return "", "", "", fmt.Errorf("probe ledger_request_credits.estimated_completion_tokens: %w", err)
+		}
+		hasMode, err := columnExists(db, "ledger_request_credits", "settlement_policy_mode")
+		if err != nil {
+			return "", "", "", fmt.Errorf("probe ledger_request_credits.settlement_policy_mode: %w", err)
+		}
+		if hasEstimate && hasMode {
+			// An enforce-mode buyer is debited the clamped completion
+			// (SPEC-005 §6.1); the row keeps the reported one.
+			completionExpr = "CASE WHEN settlement_policy_mode = 'enforce' AND estimated_completion_tokens < completion_tokens THEN estimated_completion_tokens ELSE COALESCE(completion_tokens, 0) END"
+		}
 	}
 	return promptExpr, completionExpr, promptExpr + " + " + completionExpr, nil
 }

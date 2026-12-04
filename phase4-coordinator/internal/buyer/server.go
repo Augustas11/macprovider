@@ -4659,6 +4659,7 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 				SettlementOutput: acct.outputAt(billing.TerminalStateNormalDone, terminalTS), SettlementReceipt: normalizeReceiptHeaderValue(end.Receipt)}
 			usage := acct.completionUsage(end.Usage)
 			completed.PromptTokens, completed.CachedPromptTokens, completed.CompletionTokens = usage.prompt, usage.cached, usage.completion
+			completed.EstimatedCompTokens = acct.completionEstimate(s, r, state, usage.completion)
 			return completed
 		}
 		return withProviderCancelTerminal(attempt, end, acct.tracker, started, providerws.IsBYOMLoopbackRuntimeSource(provider.RuntimeSource))
@@ -5001,6 +5002,7 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 			} else {
 				usage := acct.completionUsage(end.Usage)
 				attempt.PromptTokens, attempt.CachedPromptTokens, attempt.CompletionTokens = usage.prompt, usage.cached, usage.completion
+				attempt.EstimatedCompTokens = acct.completionEstimate(s, r, state, usage.completion)
 			}
 			if end.Status == "complete" && s.zeroTokenFault(end, finishReason) {
 				attempt.FaultFlag = billing.FaultBreakerQualifying
@@ -5320,6 +5322,7 @@ func (s *Server) forwardWSStreamingBuffered(w http.ResponseWriter, r *http.Reque
 			attempt := requestLogAttempt{Status: http.StatusOK, EstimatedCompTokens: s.observedCompletionTokensFromBytes(acct.deliveredBytes()), SettlementOutput: acct.outputAt(billing.TerminalStateNormalDone, terminalTS), SettlementReceipt: receiptValue}
 			usage := acct.completionUsage(end.Usage)
 			attempt.PromptTokens, attempt.CachedPromptTokens, attempt.CompletionTokens = usage.prompt, usage.cached, usage.completion
+			attempt.EstimatedCompTokens = acct.completionEstimate(s, r, state, usage.completion)
 			if flusher, ok := w.(http.Flusher); ok {
 				flusher.Flush()
 			}
@@ -5983,7 +5986,7 @@ func (s *Server) forwardStreaming(w http.ResponseWriter, r *http.Request, reques
 			}
 			settlementOutput := acct.outputAt(billing.TerminalStateNormalDone, terminalTS)
 			usage := acct.completionUsage(nil)
-			return wsForwardComplete, http.StatusOK, requestLogAttempt{Status: http.StatusOK, PromptTokens: usage.prompt, CachedPromptTokens: usage.cached, CompletionTokens: usage.completion, EstimatedCompTokens: s.observedCompletionTokensFromBytes(acct.deliveredBytes()), SettlementOutput: settlementOutput, SettlementReceipt: receiptValue}
+			return wsForwardComplete, http.StatusOK, requestLogAttempt{Status: http.StatusOK, PromptTokens: usage.prompt, CachedPromptTokens: usage.cached, CompletionTokens: usage.completion, EstimatedCompTokens: acct.completionEstimate(s, r, state, usage.completion), SettlementOutput: settlementOutput, SettlementReceipt: receiptValue}
 		}
 		if r.Context().Err() != nil {
 			markProviderDone()
@@ -6105,7 +6108,7 @@ func (s *Server) forwardStreamingBuffered(w http.ResponseWriter, r *http.Request
 	}
 	settlementOutput := acct.outputAt(billing.TerminalStateNormalDone, terminalTS)
 	usage := acct.completionUsage(nil)
-	return wsForwardComplete, http.StatusOK, requestLogAttempt{Status: http.StatusOK, PromptTokens: usage.prompt, CachedPromptTokens: usage.cached, CompletionTokens: usage.completion, EstimatedCompTokens: s.observedCompletionTokensFromBytes(acct.deliveredBytes()), SettlementOutput: settlementOutput, SettlementReceipt: receiptValue}
+	return wsForwardComplete, http.StatusOK, requestLogAttempt{Status: http.StatusOK, PromptTokens: usage.prompt, CachedPromptTokens: usage.cached, CompletionTokens: usage.completion, EstimatedCompTokens: acct.completionEstimate(s, r, state, usage.completion), SettlementOutput: settlementOutput, SettlementReceipt: receiptValue}
 }
 
 type bufferedToolCall struct {
