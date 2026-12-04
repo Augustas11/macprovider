@@ -38,7 +38,8 @@ struct TasksScreen: View {
             } else {
                 MalibuEmptyState(systemImage: "checklist", title: "Choose a task",
                                  message: "Schedule an agent or swarm, or run it when you need it.")
-                    .frame(maxHeight: .infinity)
+                    // As in AgentsScreen: keeps the split view within the window.
+                    .frame(minWidth: 300, minHeight: 0, maxHeight: .infinity)
             }
         }
         .sheet(item: $editing) { task in

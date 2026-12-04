@@ -36,7 +36,8 @@ struct AgentsScreen: View {
             } else {
                 MalibuEmptyState(systemImage: "person.crop.rectangle.stack", title: "Choose an agent",
                                  message: "Create an agent with instructions, a model and the tools it can use.")
-                    .frame(maxHeight: .infinity)
+                    // A split pane is measured at its minimum width, where text would wrap into a tall column.
+                    .frame(minWidth: 340, minHeight: 0, maxHeight: .infinity)
             }
         }
         .sheet(item: $editing) { agent in
