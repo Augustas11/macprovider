@@ -147,6 +147,8 @@ final class ChatStore: ObservableObject {
     @Published private(set) var notice: String?
     @Published private(set) var activity: String?
     @Published private(set) var folderName: String?
+    /// Set while `folderName` came from the active project, not from the user.
+    private var folderFromProject: URL?
     @Published private(set) var knowledgeName: String?
     @Published private(set) var canUndo = false
     @Published var agentMode = false
@@ -311,12 +313,17 @@ final class ChatStore: ObservableObject {
     func selectFolder(_ url: URL) { selectFolders([url]) }
 
     /// Agent mode works in the active project. Choosing a folder clears the
-    /// chat, so only a chat with nothing in it takes the project by itself.
-    func useProjectFolder(_ url: URL?, replacingFolder: Bool = false) {
-        guard let url, agentMode, !isRunning, turns.isEmpty, pendingAttachments.isEmpty,
-              replacingFolder || folderName == nil else { return }
+    /// chat, so only a chat with nothing in it follows the project, and a
+    /// folder the user chose by hand stays.
+    func useProjectFolder(_ url: URL?) {
+        guard agentMode, !isRunning, turns.isEmpty, pendingAttachments.isEmpty,
+              folderName == nil || folderFromProject != nil,
+              folderName == nil || folderFromProject != url else { return }
+        workspace = nil; folderName = nil; canUndo = false; folderFromProject = nil
+        guard let url else { return }
         let keptWebSearch = webSearch
         selectFolder(url)
+        if folderName != nil { folderFromProject = url }
         // The chat is empty, so the user's web search choice still applies.
         webSearch = keptWebSearch
     }
@@ -326,7 +333,7 @@ final class ChatStore: ObservableObject {
         guard (1...8).contains(urls.count) else { notice = "Choose at most 8 folders."; return }
         do {
             let selected = try AgentWorkspace(urls: urls)
-            workspace = selected; folderName = selected.name; canUndo = false
+            workspace = selected; folderName = selected.name; canUndo = false; folderFromProject = nil
             // Tool-derived answers must not carry into a newly selected scope.
             resetConversation(); notice = nil
         } catch { notice = display(error) }

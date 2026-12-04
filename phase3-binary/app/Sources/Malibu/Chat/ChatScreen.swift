@@ -49,9 +49,11 @@ struct ChatScreen: View {
             speaker.stop()
             announcedAnswer = ""
             editingTurn = nil
+            // The project may have changed while the previous chat had turns.
+            store.useProjectFolder(projects.activeFolder)
         }
         .onChange(of: projects.selected) { _, _ in
-            store.useProjectFolder(projects.activeFolder, replacingFolder: true)
+            store.useProjectFolder(projects.activeFolder)
         }
         // Text typed for one chat is not carried into a new one.
         .onChange(of: store.newChatCount) { _, _ in draft = "" }

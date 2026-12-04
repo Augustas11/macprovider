@@ -532,11 +532,10 @@ jobs:
         run: swift build --build-tests
 
       - name: Save SwiftPM cache
-        # Only main saves build caches, once per dependency set: a PR cache is
-        # invisible to other PRs, and a full 10 GB limit evicts the release caches.
+        # Saved once per dependency set; pr-cache-cleanup deletes it when the PR closes.
         # One writer per key: only shard 1 saves, and only after a successful
         # build, so the shards never race on the same cache entry.
-        if: ${{ always() && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.build.outcome == 'success' && steps.spm-cache.outputs.cache-hit != 'true' }}
+        if: ${{ always() && matrix.shard == 1 && steps.build.outcome == 'success' && steps.spm-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: phase3-binary/.build
@@ -715,7 +714,7 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/MalibuTestDerivedData"
 
       - name: Save Malibu.app test cache
-        if: ${{ github.ref == 'refs/heads/main' && steps.malibu-tests.outcome == 'success' && steps.malibu-cache.outputs.cache-hit != 'true' }}
+        if: ${{ steps.malibu-tests.outcome == 'success' && steps.malibu-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
@@ -852,7 +851,7 @@ jobs:
       - name: Save SwiftPM Release cache
         # Only after the Release compile and isolation check succeeded, and only
         # on a miss, so a broken or partial scratch path is never cached.
-        if: ${{ always() && github.ref == 'refs/heads/main' && steps.release-build.outcome == 'success' && steps.spm-release-cache.outputs.cache-hit != 'true' }}
+        if: ${{ always() && steps.release-build.outcome == 'success' && steps.spm-release-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/native-mtp-release-compile

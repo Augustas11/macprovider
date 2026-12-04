@@ -261,7 +261,9 @@ enum ModelsPresentation {
         }
         let isOn = saved.contains(modelID.lowercased(with: nil))
         guard engine?.loadedModels != nil else {
-            return make(isOn: isOn, isEnabled: false, help: String(localized: "Start the provider to change which models stay loaded.", comment: "Keep loaded switch help, provider offline"))
+            return make(isOn: isOn, isEnabled: false, help: engine == nil
+                ? String(localized: "Start the provider to change which models stay loaded.", comment: "Keep loaded switch help, provider offline")
+                : String(localized: "This provider version cannot keep extra models loaded.", comment: "Keep loaded switch help, provider too old"))
         }
         if !isOn, row.fit == "wont_fit" {
             return make(isOn: false, isEnabled: false, help: String(localized: "Needs more memory than this Mac has.", comment: "Keep loaded switch help, does not fit"))

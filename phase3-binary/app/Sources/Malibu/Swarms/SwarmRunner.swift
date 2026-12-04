@@ -909,16 +909,18 @@ final class SwarmRunner: ObservableObject {
 
     private func finalizeAccounting(resolved: [(SwarmSeatDefinition, AgentDefinition?)], swarmRunID: String) async {
         guard isCurrentRun(swarmRunID) else { return }
+        // A judge with no diff to review sends nothing, so it has no usage to miss.
+        let idleJudgeIDs = Set(seatStates.filter { $0.startedAt == nil }.map(\.id))
+            .intersection(resolved.filter { judgeSeatIDs.contains($0.0.seatID) }.map { $0.0.id })
         let networkSeatIDs = Set(resolved.filter { ($0.1?.target ?? .network) == .network }.map { $0.0.id })
+            .subtracting(idleJudgeIDs)
         guard !networkSeatIDs.isEmpty else {
             usageNotice = "All seats ran on This Mac (local work, never earnings)."
             return
         }
-        let judgeIDs = Set(resolved.filter { judgeSeatIDs.contains($0.0.seatID) }.map { $0.0.id })
         let allNetworkSeatsSucceeded = seatStates
             .filter { networkSeatIDs.contains($0.id) }
-            // A judge with no diff to review sends nothing, so it has no usage to miss.
-            .allSatisfy { $0.status == .succeeded || (judgeIDs.contains($0.id) && $0.startedAt == nil) }
+            .allSatisfy { $0.status == .succeeded }
         do {
             var rollup = try await fetchUsage(swarmRunID)
             guard isCurrentRun(swarmRunID) else { return }
