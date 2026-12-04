@@ -53,6 +53,7 @@ const (
 	RuntimeSourceOllamaLoopback     = "ollama_loopback"
 	RuntimeSourceOMLXLoopback       = "omlx_loopback"
 	RuntimeSourceTensorFoldLoopback = "tensorfold_loopback"
+	RuntimeSourceVLLMLoopback       = "vllm_loopback"
 )
 
 // extensionIDPattern is the SPEC-042-R001 extension_id grammar.
@@ -163,7 +164,7 @@ func (pc PolicyCore) AllowsRuntimeSource(runtimeSource string) bool {
 func ValidRuntimeAllowlistSource(runtimeSource string) bool {
 	switch runtimeSource {
 	case RuntimeSourceLlamacppLoopback, RuntimeSourceLMStudioLoopback, RuntimeSourceMLXLMLoopback,
-		RuntimeSourceOllamaLoopback, RuntimeSourceOMLXLoopback, RuntimeSourceTensorFoldLoopback:
+		RuntimeSourceOllamaLoopback, RuntimeSourceOMLXLoopback, RuntimeSourceTensorFoldLoopback, RuntimeSourceVLLMLoopback:
 		return true
 	default:
 		return false

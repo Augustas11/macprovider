@@ -67,7 +67,7 @@ body.
 
 If the pool's members run more than one inference engine, add
 `X-MacProvider-Engine-Select` with one of `native`, `llamacpp`, `lmstudio`,
-`mlxlm`, `ollama`, `omlx`, `tensorfold`. Leave it out for native MLX pools. Any engine other
+`mlxlm`, `ollama`, `omlx`, `tensorfold`, `vllm`. Leave it out for native MLX pools. Any engine other
 than `native` works only together with `X-MacProvider-Pool-Select`. See
 [Choosing an inference engine](../using-macprovider-with-openai-sdk.md#choosing-an-inference-engine).
 
@@ -80,7 +80,7 @@ Every response says so:
 |---|---|
 | `X-MacProvider-Model-Disclosure: pool_attested_unverified` | The model's identity is the creator's claim |
 | `X-MacProvider-Pool-Manifest-Core-Digest` | SHA-256 of the signed pool policy that authorized the route |
-| `X-MacProvider-Engine` | Engine that served the request: `mlx_cache`, `llamacpp_loopback`, `lmstudio_loopback`, `mlxlm_loopback`, `ollama_loopback`, `omlx_loopback`, `tensorfold_loopback` |
+| `X-MacProvider-Engine` | Engine that served the request: `mlx_cache`, `llamacpp_loopback`, `lmstudio_loopback`, `mlxlm_loopback`, `ollama_loopback`, `omlx_loopback`, `tensorfold_loopback`, `vllm_loopback` |
 | `X-MacProvider-Receipt` | Signed receipt for the request |
 
 Prompts and responses are visible to the Malibu coordinator, and the operator

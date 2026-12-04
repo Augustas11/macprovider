@@ -1,7 +1,7 @@
 # SPEC-010 — Provider Model Catalog
 
-**Version:** 1.21
-**Status:** v1.21 snapshot identity leg for `tensorfold_loopback` (R009(g), 2026-12-04) over v1.20 canonical model-id spelling (R-3.1.7, #2338, 2026-11-16) over v1.19 identity pin per warm member (R007(c), #2338, 2026-11-16) over v1.18 multi-model warm set (L-3 lifted, #2338, 2026-11-13) over v1.17 event-reporting catalog preparation command (R008, 2026-10-20) over v1.16 pool-scoped identity boundary (R007(j), #1816,
+**Version:** 1.22
+**Status:** v1.22 snapshot identity leg for `vllm_loopback` (R009(h), 2026-12-04) over v1.21 snapshot identity leg for `tensorfold_loopback` (R009(g), 2026-12-04) over v1.20 canonical model-id spelling (R-3.1.7, #2338, 2026-11-16) over v1.19 identity pin per warm member (R007(c), #2338, 2026-11-16) over v1.18 multi-model warm set (L-3 lifted, #2338, 2026-11-13) over v1.17 event-reporting catalog preparation command (R008, 2026-10-20) over v1.16 pool-scoped identity boundary (R007(j), #1816,
 2026-10-01; v1.15 draft amended before landing) over v1.14 MLX-snapshot identity leg for `omlx_loopback` (R009(f),
 #1690 M9, 2026-09-25) over v1.13 serving-time GGUF binding for
 `lmstudio_loopback` (R007(i), #1690 M9, 2026-09-25) over v1.12 MLX-snapshot identity leg for
@@ -46,6 +46,12 @@ SPEC-023 owns candidate-catalog `bench_gate` provenance, including
   artifact-derived identity across a scheduled catalog re-stamp by resolving
   in its own release's set (slice-4 implementation). Bounded
   `model-catalog-identity` amendment.
+
+**Change log v1.22 (2026-12-04 — vLLM serving):**
+- New R009(h): vLLM (`vllm_loopback`) behind `malibu-connector`, with the same
+  snapshot pair and pool-only binding as R009(g).
+- R009(g): TensorFold's prompt cache may be on. The connector keeps
+  conversations apart in it.
 
 **Change log v1.21 (2026-12-04 — TensorFold serving):**
 - New R009(g): TensorFold (`tensorfold_loopback`) behind `malibu-connector`
@@ -1469,10 +1475,19 @@ algorithm.
   computes over the model directory, under (a). In place of (b), at startup
   and before every request, the connector requires `GET /v1/models` to list
   exactly one model, owned by `tensorfold`, named after that directory (the
-  name TensorFold gives a model by default), with its prompt cache off. No
+  name TensorFold gives a model by default). No
   catalog artifact may allow this class, so the pair binds only a SPEC-042-R015
   pool entry and settles only on that pool's route. The process's weights are
   administrative trust (SPEC-042-R004).
+
+(h) **vLLM (v1.22).** As (g), for `vllm_loopback`: `GET /v1/models` must list
+  exactly one model, owned by `vllm`, whose `root` is the hashed directory.
+
+  **Shared prompt caches (g, h).** When the engine reuses prompts, the
+  connector MUST send a `cache_salt` that only requests with the same
+  `conversation_key` share, and a fresh one for a request without a key, so no
+  buyer can time another's prompt. It MUST refuse an engine that ignores the salt
+  or does not count cached tokens, and MUST report that count.
 
 ### 3.8 Operator artifact diagnostics (v1.10 amendment)
 

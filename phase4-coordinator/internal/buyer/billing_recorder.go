@@ -596,7 +596,7 @@ func (b *billingRecorder) recordRow(
 			FaultFlag:                    faultFlag,
 			StickyResult:                 b.state.stickyResult,
 			StickyMissReason:             b.state.stickyMissReason,
-			ConversationCacheOnly:        b.state.conversationCacheOnly,
+			ConversationKeyed:            b.state.conversationKeyed,
 			ConversationKeyWithheld:      b.state.conversationKeyWithheld,
 			ConfigSnapshotID:             economics.snapshotID,
 			RateEntry:                    economics.rateEntry,

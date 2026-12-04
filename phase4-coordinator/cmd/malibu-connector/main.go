@@ -1,7 +1,7 @@
 // Command malibu-connector serves one local model to a Malibu Trusted
 // Pool from a machine that cannot run the macOS provider CLI. It keeps
 // one outbound WebSocket session to the coordinator, runs each request on the
-// loopback llama-server or TensorFold, and signs the SPEC-015 §N.12 receipt.
+// loopback llama-server, TensorFold or vLLM, and signs the SPEC-015 §N.12 receipt.
 package main
 
 import (
@@ -54,8 +54,9 @@ func run() error {
 	flag.StringVar(&o.model, "model", "", "model name to offer, e.g. qwen2.5-7b-instruct-q4")
 	tokenFile := flag.String("token-file", "", "file holding the provider token")
 	stateDir := flag.String("state-dir", "", "directory for this provider's signing keys")
-	modelPath := flag.String("model-path", "", "the GGUF file llama-server serves, or the model directory TensorFold serves")
+	modelPath := flag.String("model-path", "", "the GGUF file llama-server serves, or the model directory TensorFold or vLLM serves")
 	engineURL := flag.String("engine", "http://127.0.0.1:8080", "the engine's loopback origin")
+	slots := flag.Int("slots", 8, "vLLM only: how many requests to run at once")
 	flag.StringVar(&o.releaseID, "release-id", releaseID, "compatibility_set_id of the release this binary was built from")
 	flag.Parse()
 	for name, value := range map[string]string{"provider-id": o.providerID, "model": o.model, "token-file": *tokenFile, "state-dir": *stateDir, "model-path": *modelPath} {
@@ -92,7 +93,7 @@ func run() error {
 	// A second signal ends the process at once.
 	context.AfterFunc(ctx, stop)
 	log.Printf("hashing %s", *modelPath)
-	rt, err := newEngine(ctx, *engineURL, *modelPath)
+	rt, err := newEngine(ctx, *engineURL, *modelPath, *slots)
 	if err != nil {
 		return err
 	}

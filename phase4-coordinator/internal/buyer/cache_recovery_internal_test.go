@@ -33,7 +33,7 @@ func TestRequestLogCacheRecoveryFieldsDropsNonHitZero(t *testing.T) {
 
 func TestRequestLogCacheRecoveryFieldsAutoPrefixPreservesCachedTokens(t *testing.T) {
 	prompt, cached := int64(10), int64(4)
-	got, reason := requestLogCacheRecoveryFields(&cached, &prompt, &forwardState{stickyResult: "miss", conversationCacheOnly: true}, 0)
+	got, reason := requestLogCacheRecoveryFields(&cached, &prompt, &forwardState{stickyResult: "miss", conversationKeyed: true}, 0)
 	if reason != "" {
 		t.Fatalf("reason=%q want empty for auto-prefix cache hit", reason)
 	}
@@ -118,7 +118,7 @@ func TestSSELineWithCachedPromptTokensWritesNestedCachedTokens(t *testing.T) {
 
 func TestSSEBlockCreditsAutoPrefixCachedTokens(t *testing.T) {
 	block := []byte("data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":10,\"cached_prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":12}}\n\n")
-	got, _, _, _ := sseBlockWithCachedPromptTokens(block, &forwardState{stickyResult: "no_key", conversationCacheOnly: true}, 0)
+	got, _, _, _ := sseBlockWithCachedPromptTokens(block, &forwardState{stickyResult: "no_key", conversationKeyed: true}, 0)
 	if !bytes.Contains(got, []byte(`"cached_prompt_tokens":4`)) {
 		t.Fatalf("flat auto-prefix cached tokens missing: %s", string(got))
 	}
@@ -195,16 +195,16 @@ func TestCachedPromptTokensNotCreditedWhenConversationKeyWithheld(t *testing.T) 
 	prompt, cached := int64(10), int64(4)
 	for _, state := range []*forwardState{
 		{stickyResult: "hit", conversationKeyWithheld: true},
-		{stickyResult: "miss", conversationCacheOnly: true, conversationKeyWithheld: true},
+		{stickyResult: "miss", conversationKeyed: true, conversationKeyWithheld: true},
 	} {
 		if billed, observed := buyerCachedPair(&cached, &prompt, state, 0); billed != 0 || observed != 0 {
-			t.Fatalf("sticky=%q cacheOnly=%v billed/observed=%d/%d, want 0/0", state.stickyResult, state.conversationCacheOnly, billed, observed)
+			t.Fatalf("sticky=%q cacheOnly=%v billed/observed=%d/%d, want 0/0", state.stickyResult, state.conversationKeyed, billed, observed)
 		}
 		if got, reason := requestLogCacheRecoveryFields(&cached, &prompt, state, 0); got != nil || reason != "ambiguous_cache" {
-			t.Fatalf("sticky=%q cacheOnly=%v recovery=%v/%q, want nil/ambiguous_cache", state.stickyResult, state.conversationCacheOnly, got, reason)
+			t.Fatalf("sticky=%q cacheOnly=%v recovery=%v/%q, want nil/ambiguous_cache", state.stickyResult, state.conversationKeyed, got, reason)
 		}
 	}
-	if billed, _ := buyerCachedPair(&cached, &prompt, &forwardState{stickyResult: "miss", conversationCacheOnly: true}, 0); billed != 4 {
+	if billed, _ := buyerCachedPair(&cached, &prompt, &forwardState{stickyResult: "miss", conversationKeyed: true}, 0); billed != 4 {
 		t.Fatalf("forwarded cache-only key billed=%d, want 4", billed)
 	}
 }

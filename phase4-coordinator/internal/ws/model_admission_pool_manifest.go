@@ -113,7 +113,7 @@ func classifyCatalogPairLocked(current *autotune.Catalog, set, deny *artifactide
 	}
 	runtimes := []string{modelAdmissionRuntimeSourceMLXCache, poolmanifest.RuntimeSourceLlamacppLoopback, poolmanifest.RuntimeSourceLMStudioLoopback,
 		poolmanifest.RuntimeSourceMLXLMLoopback, poolmanifest.RuntimeSourceOllamaLoopback, poolmanifest.RuntimeSourceOMLXLoopback,
-		poolmanifest.RuntimeSourceTensorFoldLoopback}
+		poolmanifest.RuntimeSourceTensorFoldLoopback, poolmanifest.RuntimeSourceVLLMLoopback}
 	observe := func(key string, row autotune.Row, usable func(string) bool) {
 		switch row.RuntimeStatus {
 		case "blocked":

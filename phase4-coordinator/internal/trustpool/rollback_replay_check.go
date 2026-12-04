@@ -26,6 +26,8 @@ const (
 	RollbackTierP1880 = "p1880"
 	// RollbackTierTensorFold also replays tensorfold_loopback allowlists.
 	RollbackTierTensorFold = "tensorfold"
+	// RollbackTierVLLM also replays vllm_loopback allowlists.
+	RollbackTierVLLM = "vllm"
 )
 
 var (
@@ -48,11 +50,13 @@ var (
 		RollbackTierP1816:      rollbackTierM9Classes,
 		RollbackTierP1880:      rollbackTierM9Classes,
 		RollbackTierTensorFold: append(slices.Clone(rollbackTierM9Classes), poolmanifest.RuntimeSourceTensorFoldLoopback),
+		RollbackTierVLLM:       append(slices.Clone(rollbackTierM9Classes), poolmanifest.RuntimeSourceTensorFoldLoopback, poolmanifest.RuntimeSourceVLLMLoopback),
 	}
 	rollbackTierExtensions = map[string][]string{
 		RollbackTierP1816:      {poolmanifest.ExtensionPoolAttestedMembersV1, poolmanifest.ExtensionPoolModelEntriesV1},
 		RollbackTierP1880:      {poolmanifest.ExtensionPoolAttestedMembersV1, poolmanifest.ExtensionPoolModelEntriesV1},
 		RollbackTierTensorFold: {poolmanifest.ExtensionPoolAttestedMembersV1, poolmanifest.ExtensionPoolModelEntriesV1, poolmanifest.ExtensionPoolShardGroupsV1},
+		RollbackTierVLLM:       {poolmanifest.ExtensionPoolAttestedMembersV1, poolmanifest.ExtensionPoolModelEntriesV1, poolmanifest.ExtensionPoolShardGroupsV1},
 	}
 )
 
@@ -61,7 +65,7 @@ var (
 // before p1880 rejects an overlapping window while rebuilding a pool's
 // history (disabling the pool) and ignores the selector column.
 func RollbackTierSupportsP1880(tier string) bool {
-	return tier == RollbackTierP1880 || tier == RollbackTierTensorFold
+	return tier == RollbackTierP1880 || tier == RollbackTierTensorFold || tier == RollbackTierVLLM
 }
 
 // ManifestReplayCheck is the result of CheckManifestHistoryReplay.

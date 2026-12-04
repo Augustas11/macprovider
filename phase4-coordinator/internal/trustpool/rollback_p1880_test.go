@@ -59,7 +59,7 @@ func TestManifestReplayCheckBlocksSupersessionBeforeP1880(t *testing.T) {
 	}
 
 	superseding := build(true)
-	for _, tier := range []string{trustpool.RollbackTierM8, trustpool.RollbackTierM9, trustpool.RollbackTierP1816, trustpool.RollbackTierP1880, trustpool.RollbackTierTensorFold} {
+	for _, tier := range []string{trustpool.RollbackTierM8, trustpool.RollbackTierM9, trustpool.RollbackTierP1816, trustpool.RollbackTierP1880, trustpool.RollbackTierTensorFold, trustpool.RollbackTierVLLM} {
 		got, err := trustpool.CheckManifestHistoryReplay(ctx, superseding, tier)
 		if err != nil {
 			t.Fatalf("tier %s: %v", tier, err)
@@ -73,16 +73,19 @@ func TestManifestReplayCheckBlocksSupersessionBeforeP1880(t *testing.T) {
 				blocked = true
 			}
 		}
-		if want := tier != trustpool.RollbackTierP1880 && tier != trustpool.RollbackTierTensorFold; blocked != want {
+		if want := !trustpool.RollbackTierSupportsP1880(tier); blocked != want {
 			t.Fatalf("tier %s: blocked by supersession=%v want %v (%v)", tier, blocked, want, got.CannotReplay)
 		}
 	}
 
-	tensorFold := build(false, poolmanifest.RuntimeSourceTensorFoldLoopback)
-	for tier, replays := range map[string]bool{trustpool.RollbackTierP1880: false, trustpool.RollbackTierTensorFold: true} {
-		got, err := trustpool.CheckManifestHistoryReplay(ctx, tensorFold, tier)
-		if err != nil || (len(got.CannotReplay) == 0) != replays {
-			t.Fatalf("tier %s on a TensorFold manifest: cannot_replay=%v err=%v", tier, got.CannotReplay, err)
+	tiers := []string{trustpool.RollbackTierP1880, trustpool.RollbackTierTensorFold, trustpool.RollbackTierVLLM}
+	for class, oldest := range map[string]int{poolmanifest.RuntimeSourceTensorFoldLoopback: 1, poolmanifest.RuntimeSourceVLLMLoopback: 2} {
+		db := build(false, class)
+		for i, tier := range tiers {
+			got, err := trustpool.CheckManifestHistoryReplay(ctx, db, tier)
+			if err != nil || (len(got.CannotReplay) == 0) != (i >= oldest) {
+				t.Fatalf("tier %s on a %s manifest: cannot_replay=%v err=%v", tier, class, got.CannotReplay, err)
+			}
 		}
 	}
 

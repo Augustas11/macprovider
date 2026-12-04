@@ -63,7 +63,7 @@ const (
 // loopback class serves a GGUF file (SPEC-010-R007).
 func isMLXSnapshotLoopbackRuntimeSource(runtimeSource string) bool {
 	return runtimeSource == modelAdmissionRuntimeSourceMLXLMLoopback || runtimeSource == modelAdmissionRuntimeSourceOMLXLoopback ||
-		runtimeSource == poolmanifest.RuntimeSourceTensorFoldLoopback
+		runtimeSource == poolmanifest.RuntimeSourceTensorFoldLoopback || runtimeSource == poolmanifest.RuntimeSourceVLLMLoopback
 }
 
 // modelAdmissionDriftReasons is the closed drift origin reason set.

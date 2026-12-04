@@ -272,11 +272,10 @@ type forwardState struct {
 	// selection; nil for pinned and slot-queue selections.
 	routeDecision *routeDecision
 
-	// conversationCacheOnly is true when the request carried
-	// X-MacProvider-Internal-Conv-Cache and no sticky
-	// X-MacProvider-Internal-Conv key. ConversationCache hits on that
-	// authenticated path are creditable without activating sticky affinity.
-	conversationCacheOnly bool
+	// conversationKeyed is true when the provider received a conversation key,
+	// sticky or cache-only. The provider's reuse under that key is creditable
+	// (SPEC-005-R014), also when its sticky affinity has expired.
+	conversationKeyed bool
 	// conversationKeyWithheld is true when forwardWS dispatched without the
 	// request's conversation_key (providerAcceptsConversationKey, #1998). The
 	// provider had no key, so it cannot hold a creditable prefix-cache hit.
@@ -309,21 +308,17 @@ func newForwardState(startedAt time.Time) *forwardState {
 }
 
 // cacheCreditEligible reports whether provider-reported cached prompt tokens
-// may be credited: a sticky hit or a cache-only key that reached the provider.
+// may be credited: a conversation key reached the provider.
 func (state *forwardState) cacheCreditEligible() bool {
 	return state != nil && !state.conversationKeyWithheld &&
-		(state.stickyResult == "hit" || state.conversationCacheOnly)
+		(state.stickyResult == "hit" || state.conversationKeyed)
 }
 
+// markConversationCacheOnly credits cache-only keys on HTTP dispatch; forwardWS
+// sets conversationKeyed for each provider it dispatches to.
 func (state *forwardState) markConversationCacheOnly(headers http.Header) {
-	if state == nil {
+	if state == nil || strings.HasPrefix(strings.TrimSpace(headers.Get("X-MacProvider-Internal-Conv")), "conv:") {
 		return
 	}
-	sticky := strings.TrimSpace(headers.Get("X-MacProvider-Internal-Conv"))
-	if strings.HasPrefix(sticky, "conv:") {
-		state.conversationCacheOnly = false
-		return
-	}
-	cache := strings.TrimSpace(headers.Get("X-MacProvider-Internal-Conv-Cache"))
-	state.conversationCacheOnly = strings.HasPrefix(cache, "conv:")
+	state.conversationKeyed = strings.HasPrefix(strings.TrimSpace(headers.Get("X-MacProvider-Internal-Conv-Cache")), "conv:")
 }

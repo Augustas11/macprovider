@@ -1,8 +1,13 @@
 # SPEC-024 - Prefix-cache billing and provider-local cache isolation
 
-**Version:** 0.2.20 (2026-12-03, reuse eligibility 12 hours)
+**Version:** 0.2.21 (2026-12-04, reuse under any conversation key is creditable)
 **Status:** **Billing arithmetic (§4 ledger / §5 rate card / §6 formula) MOVED to SPEC-005 v0.6** (canonical). SPEC-024 **retains** the `cached_prompt_tokens` **wire field** (§3, a SPEC-002 addendum), the **buyer-visible** mirror field (§8, a SPEC-006 addendum), the fraud model (§7), and the provider-local cache-**isolation** baseline (§11–§16) — none of which SPEC-005 **re-owns** (SPEC-005 §5.3.1 does fold in the §14 coordinator cross-check *gates* as billing-eligibility rules, but SPEC-024 remains their canonical home).
 **Depends on:** SPEC-002 v1.5.2 (coordinator-provider wire), SPEC-004 v0.3.2 (sticky affinity; FR-SR-2 provider-visibility carve-out), SPEC-005 v0.6.10 (billing — the canonical owner of prefix-cache billing arithmetic, formula, ledger columns, and rate-card keys), SPEC-006 v0.9.39 (buyer API; §1.3 conversation-key derivation + survivability (b) carve-out + OpenAI nested usage), SPEC-008 v0.4.1 (Tier-2 trust; §2.2 invariant (b) carve-out permitting the provider-visible derived conversation_key), SPEC-018 v0.2.4 (tool calling)
+
+**Change log v0.2.21 (2026-12-04):**
+- **§3.** Reuse under an authenticated sticky key is creditable on a sticky miss
+  too, as under the cache-only marker (SPEC-005-R014). Wherever this document
+  names that marker as the exception, a forwarded sticky key is one as well.
 
 **Change log v0.2.20 (2026-12-03, Related: #2552):**
 - **FR-CI4 / SPEC-024-R005.** Default reuse eligibility is 12 hours, replacing the
@@ -269,7 +274,7 @@ Providers MAY report `cached_prompt_tokens` inside the standard completion-side 
 - Field absence is legal and has an effective cache value of `0` for arithmetic and buyer response shaping. Ledger storage still preserves absence as `NULL` per Section 4.
 - **Layering (v0.2, explicit; v0.2.7 auto-prefix extension).** `cached_prompt_tokens` is a **provider-reported** count of the KV reuse the provider actually performed (FR-CI3); the provider reports it **without** knowledge of the coordinator-internal `sticky_result` (SPEC-004 exposes only `conversation_key` to the provider, not the sticky outcome). `sticky_result` and the authenticated cache-only marker are **coordinator** routing state. The rules below are therefore **coordinator-side billing-eligibility normalization**, not provider wire obligations — a positive provider report on an unmarked non-hit route is **legitimate** (see FR-CI10a: post-deletion normal selection can return to the same provider under the deterministic key and genuinely reuse KV), just **non-creditable**.
 - When `sticky_result = "hit"`, a positive provider-reported `cached_prompt_tokens` is **creditable** (discounted).
-- When the request carried the trusted gateway's authenticated `X-MacProvider-Internal-Conv-Cache` marker and no sticky key, a valid first-attempt provider-reported `cached_prompt_tokens` is also **creditable**. The marker proves the provider key was account-scoped and gateway-derived; the provider report remains the source of truth for actual reuse. This path does not activate sticky affinity.
+- When the request carried the trusted gateway's authenticated `X-MacProvider-Internal-Conv-Cache` marker or (v0.2.21) `X-MacProvider-Internal-Conv` key, and the provider received it, a valid first-attempt provider-reported `cached_prompt_tokens` is also **creditable**. The header proves the provider key was account-scoped and gateway-derived; the provider report remains the source of truth for actual reuse. The marker does not activate sticky affinity.
 - On every other `sticky_result != "hit"` route (`miss`, `disabled`, `no_key`, `evicted`, or another non-hit value), the coordinator MUST treat `cached_prompt_tokens` as `0` for **credit/billing and the flat buyer field**. A positive report MUST quarantine the ledger write with `quarantined=1`, `quarantine_reason='ambiguous_cache'`, `cached_prompt_tokens=NULL`, and the `usage_source` value that would have applied absent the ambiguous-provenance normalization (`provider_reported` or `byte_estimated`). **This quarantine is a billing-eligibility decision (ambiguous provenance), not an assertion that the provider misreported** — the provider correctly reported actual reuse it could not attribute to an authenticated cache key or sticky outcome.
 - `cached_prompt_tokens > prompt_tokens`, negative `cached_prompt_tokens`, or non-integer `cached_prompt_tokens` is a genuinely **malformed** value (unlike the non-hit case above, which is legitimate-but-non-creditable) and MUST quarantine the ledger write with `quarantined=1`, `quarantine_reason='invalid_cached_prompt_tokens'`, `cached_prompt_tokens=NULL`, and the `usage_source` value that would have applied absent the invalid-value quarantine (`provider_reported` or `byte_estimated`). The row MUST set payable credit fields to 0 and MUST NOT produce provider-creditable credits.
 
@@ -835,8 +840,8 @@ ML-based anomaly scoring remains out of scope (§2).
 
 **FR-CI11 (route gate — a billing-eligibility gate, not a wire rule).** A valid first-attempt
 `cached_prompt_tokens` MUST be accepted for the discounted price when the request was served on
-a **sticky hit** (`sticky_result == "hit"`) or carried the trusted gateway's authenticated
-conversation-cache-only auto-prefix marker. A positive value on any other non-hit route MUST be
+a **sticky hit** (`sticky_result == "hit"`) or the provider received the trusted gateway's
+authenticated conversation key, cache-only or (v0.2.21) sticky. A positive value on any other non-hit route MUST be
 quarantined (`ambiguous_cache`). This gate operates on the **coordinator** side: the
 provider reports the actual reuse it performed (FR-CI3) without seeing `sticky_result`, so a
 positive report on a non-hit route (e.g. the FR-CI10a post-deletion same-provider return under

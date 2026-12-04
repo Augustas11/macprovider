@@ -294,7 +294,7 @@ refunded or never created.
 |---|---|---|---|
 | F-a | Global route loopback must not earn | `python3 scripts/lab/1690-m6/cases.py --only global engine_llamacpp_global` | 503 `byom_non_settlement_unavailable` without the selector; 503 `engine_unavailable` with `llamacpp` |
 | F-b | Runtime not allowlisted | `cases.py --only engine_ollama_pool fail_closed_pools` (pool with `ollama_loopback` only, a v1 core, and an empty v2 list) | 503 (`engine_unavailable` for the selector case) on every one |
-| F-c | Unknown selector | `python3 $B --pool P --engine LLAMACPP` and `--engine vllm` | 400 `invalid_engine_selection` |
+| F-c | Unknown selector | `python3 $B --pool P --engine LLAMACPP` and `--engine sglang` | 400 `invalid_engine_selection` |
 | F-d | Old gateway pairing | §6.1 | 503 before dispatch, 0 snapshots, 0 ledger rows, 0 upstream calls, reservation refunded, 0 holds |
 | F-e | The pin is on | proxy strip faults, §6.2 | every stripped/tampered trailer ends as a hold that the reconciler settles to the coordinator's finality; never debited from headers |
 | F-f | Disconnect mid-stream | §6.3 | no charge for undelivered tokens, no stuck hold (see note) |

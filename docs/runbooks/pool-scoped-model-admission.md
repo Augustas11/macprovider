@@ -225,7 +225,7 @@ On the member Mac, with the model served by the intended engine (for example
      the pool id and `slug` matches `[a-z0-9][a-z0-9-]{0,62}`;
    - `allowed_runtime_sources`: GGUF → `llamacpp_loopback`,
      `lmstudio_loopback`, `ollama_loopback`; snapshot → `mlx_cache` (native),
-     `mlxlm_loopback`, `omlx_loopback`, `tensorfold_loopback`. Every loopback value must also be in
+     `mlxlm_loopback`, `omlx_loopback`, `tensorfold_loopback`, `vllm_loopback`. Every loopback value must also be in
      the core's `runtime_allowlist`;
    - `disclosure_class: pool_attested_unverified`;
    - `pricing` (the three rates) and `max_context_tokens` are the

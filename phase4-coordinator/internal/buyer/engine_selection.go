@@ -21,7 +21,7 @@ const (
 
 func validEngineClass(class string) bool {
 	switch class {
-	case engineClassNative, "llamacpp_loopback", "lmstudio_loopback", "mlxlm_loopback", "ollama_loopback", "omlx_loopback", "tensorfold_loopback":
+	case engineClassNative, "llamacpp_loopback", "lmstudio_loopback", "mlxlm_loopback", "ollama_loopback", "omlx_loopback", "tensorfold_loopback", "vllm_loopback":
 		return true
 	default:
 		return false

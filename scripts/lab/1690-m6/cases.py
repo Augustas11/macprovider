@@ -211,7 +211,7 @@ def case_engine_absent():
 
 def case_engine_invalid():
     before, snaps = len(upstream_lines()), snapshots_count()
-    served = buyer("--pool", "A", "--engine", "LLAMACPP", "--n", "1") + buyer("--pool", "A", "--engine", "vllm", "--n", "1")
+    served = buyer("--pool", "A", "--engine", "LLAMACPP", "--n", "1") + buyer("--pool", "A", "--engine", "sglang", "--n", "1")
     save("engine_invalid", {"buyer": served})
     engine_refused("engine_invalid", served, before, snaps, 400, "invalid_engine_selection", "unknown selector rejected")
 
