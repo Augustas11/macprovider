@@ -1,5 +1,11 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
+## Pearl runtime `v1.8.315` — LIVE (2026-12-04)
+
+- **Deployed:** `dcb4915eb`, release run `47299336469`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.315`, no buyer hold. Buyers were held for 63 s.
+- [PR 2643](https://github.com/Augustas11/macprovider/pull/2643), merged 2026-12-04 as `dcb4915eb`: `malibu-connector` can serve a Trusted Pool through TensorFold (`tensorfold_loopback`). Live checks passed: a paid GLM request settled as verified, and a TensorFold selection outside a pool is refused.
+- **Open:** no paid TensorFold request has run on the live network. No pool manifest may allow `tensorfold_loopback` until the rollback target is `v1.8.315` or newer, because `v1.8.314` cannot replay it. That holds once the next runtime release is live. Then: one API-key request through the live gateway, served by TensorFold, ends in a verified receipt, a provider credit and a quota debit.
+
 ## Pearl runtime `v1.8.314` — LIVE (2026-12-04)
 
 - **Deployed:** `a8a5ac8b3`, release run `47281927891`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.314`, no buyer hold. The gateway was stopped for 50 s.
