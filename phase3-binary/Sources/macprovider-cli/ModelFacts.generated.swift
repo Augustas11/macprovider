@@ -221,6 +221,16 @@ extension ModelFacts {
       "model_id": "mlx-community/Qwen3.8-27B-4bit",
       "model_revision": "10c35caafbb80f7dc6a7a432cdd11af10a6d4818"
     },
+    "qwen/qwen3.8-27b-uncensored": {
+      "capabilities": [
+        "reasoning",
+        "tools"
+      ],
+      "context_length": 262144,
+      "context_length_source": "text_config.max_position_embeddings",
+      "model_id": "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit",
+      "model_revision": "38be24605816962135f58d9ee8649891b1c78637"
+    },
     "qwen2.5-coder-32b-instruct": {
       "capabilities": [
         "tools"

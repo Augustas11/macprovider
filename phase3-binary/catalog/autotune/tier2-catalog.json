@@ -1,8 +1,17 @@
 {
-  "catalog_id": "macprovider-tier2-model-catalog-2026-12-02-inkling-2-mini-uncensored-v1",
+  "catalog_id": "macprovider-tier2-model-catalog-2026-12-04-qwen38-27b-uncensored-v1",
   "expires_at": "2027-01-01T00:00:00Z",
-  "issued_at": "2026-12-02T13:35:00Z",
+  "issued_at": "2026-12-04T16:24:00Z",
   "models": [
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit",
+      "min_ram_gb": 24,
+      "notes": "Buyer-serving candidate qwen/qwen3.8-27b-uncensored; identity from signed SPEC-023 row.",
+      "sha256": "9ea4cd70a83d28dd51fb18b8fb73f32eb2c0e600c2fca1b9f71021761d65e792",
+      "source": "operator-curated"
+    },
     {
       "artifact_kind": "mlx_weight_file",
       "hash_scope": "macprovider.snapshot-manifest.v1",
@@ -304,7 +313,7 @@
   "signature": {
     "alg": "Ed25519",
     "key_id": "catalog-key-2026q2",
-    "sig": "-kfln4Cu6iVFWnqlVRxBq21Qj23byOKVEHBAC6-LckFkyrFfwXU-7j2eLwO4Tq5jJLvZCLIpL1lj1p_Wf5UpCg"
+    "sig": "4ofFQKGjY--8OGrczY-wXTZ124SpRb6SMvSDc0X9C8YEDfb-7Q0a0MexHqWn7DhNq0EUjP_MJ2zuFgc6YHdBBQ"
   },
   "version": 1
 }

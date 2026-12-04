@@ -99,6 +99,12 @@ final class Build1PrivateAuthorityTests: XCTestCase {
            let next = json.range(of: "\"qwen/qwen3-30b-a3b-instruct-2507\":", range: start.upperBound..<json.endIndex) {
             json.removeSubrange(start.lowerBound..<next.lowerBound)
         }
+        // The uncensored Qwen3.8-27B build was listed after this authority's
+        // historical catalog stamp (v304).
+        if let start = json.range(of: "\"qwen/qwen3.8-27b-uncensored\":"),
+           let next = json.range(of: "\"qwen2.5-coder-32b-instruct\":", range: start.upperBound..<json.endIndex) {
+            json.removeSubrange(start.lowerBound..<next.lowerBound)
+        }
         // DaisyRose-27B was staged after this authority's historical catalog
         // stamp (#2465).
         if let start = json.range(of: "\"radixark/daisyrose-27b\":"),

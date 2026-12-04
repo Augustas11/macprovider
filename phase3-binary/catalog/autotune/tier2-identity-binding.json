@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "47564ef133f0de679582bee9991b060bea121e14af8b8c2f0a291c091bce9320",
-  "generated_at": "2026-12-04T00:59:00Z",
+  "autotune_candidates_sha256": "e614b8722b6db146ce137fe25560c766baefa552fb1935034733e9f91d1a58f2",
+  "generated_at": "2026-12-04T16:23:00Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -22,6 +22,13 @@
       "model_id": "aug11/MiniMax-M3.1-Flash-oQ3e-mtp-abliterated",
       "model_revision": "e45ff82cab94d9ecb46a86b12b891eeba3d1e198",
       "sha256": "795d9cf46799deb2cf61822acfbf8586aa946fcaa880686e86be3ca77280368a"
+    },
+    {
+      "catalog_key": "qwen/qwen3.8-27b-uncensored",
+      "min_ram_gb": 24,
+      "model_id": "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit",
+      "model_revision": "38be24605816962135f58d9ee8649891b1c78637",
+      "sha256": "9ea4cd70a83d28dd51fb18b8fb73f32eb2c0e600c2fca1b9f71021761d65e792"
     },
     {
       "catalog_key": "ricursiveai/ripple-65b-preview",
@@ -235,6 +242,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-04-uncensored-pricing-v303",
+  "release_id": "published-2026-12-04-qwen38-27b-uncensored-v304",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }

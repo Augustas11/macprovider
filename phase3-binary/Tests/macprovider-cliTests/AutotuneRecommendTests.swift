@@ -7728,6 +7728,11 @@ final class AutotuneRecommendTests: XCTestCase {
             revision: "6e302ea604ad9ab206367e2c501d1571023e7b6d",
             json: #"{"max_position_embeddings":262144,"num_hidden_layers":48,"hidden_size":2048,"num_attention_heads":32,"num_key_value_heads":4,"head_dim":128}"#
         ),
+        // Same KV geometry as the Qwen3.8-27B row.
+        "qwen/qwen3.8-27b-uncensored": (
+            revision: "38be24605816962135f58d9ee8649891b1c78637",
+            json: #"{"text_config":{"max_position_embeddings":262144,"num_hidden_layers":64,"hidden_size":5120,"num_attention_heads":24,"num_key_value_heads":4,"head_dim":256,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention"]}}"#
+        ),
         // Same config as the Qwen3.8-27B row except dtype (#2465).
         "radixark/daisyrose-27b": (
             revision: "895983ea8d4244e855f6fbde2c3fa8261af202ef",

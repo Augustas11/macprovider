@@ -64,6 +64,19 @@ func TestOnRequestReasoningCapabilityMatchesWhatIsServed(t *testing.T) {
 	}
 }
 
+// The uncensored Qwen3.8-27B build keeps tools on every CLI, and advertises
+// reasoning only from the CLI that maps its effort levels.
+func TestQwen38UncensoredReasoningNeedsItsCLI(t *testing.T) {
+	for _, model := range []string{"qwen/qwen3.8-27b-uncensored", "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit"} {
+		for version, want := range map[string]bool{"1.8.316": false, qwen38UncensoredProviderMinVersion: true} {
+			p := pool.Provider{ModelID: model, BinaryVersion: version, MaxContextTokens: 32768}
+			if caps := mergeModelCapabilities(nil, p, false); caps.Reasoning != want || !caps.Tools {
+				t.Fatalf("%s at %s: reasoning=%v tools=%v, want reasoning %v and tools", model, version, caps.Reasoning, caps.Tools, want)
+			}
+		}
+	}
+}
+
 // DaisyRose-27B (#2465) ships the Qwen3.8-27B template, but only a CLI from
 // the DaisyRose cut on maps its exact ids to it: 1.8.296 advertises neither
 // reasoning nor tools for it, and look-alike ids never inherit the family.
