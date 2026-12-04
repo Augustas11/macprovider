@@ -176,6 +176,31 @@ or `omlx_loopback` (v0.20.0) must not be cut before every consumer reads it
    `X-MacProvider-Engine: <runtime_source>` and a receipt, and the settlement
    records `pool_operator_attested` usage.
 
+## Linux with an NVIDIA GPU
+
+`malibu-connector` does the CLI's job on Linux for a `llama-server` model. The
+pool creator lists the GGUF in the pool's own manifest
+([pool-scoped model admission](pool-scoped-model-admission.md)), so no catalog
+release is involved.
+
+```bash
+cd phase4-coordinator
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o malibu-connector \
+  -ldflags "-X main.releaseID=<owner/repo:vX.Y.Z@commit>" ./cmd/malibu-connector
+
+llama-server -m /models/model.gguf --host 127.0.0.1 --port 8080 -c 32768 -np 4 -ngl 99 --jinja
+malibu-connector -provider-id <id> -token-file token -state-dir ~/.malibu-connector \
+  -model <name> -gguf /models/model.gguf
+```
+
+- `releaseID` is the release the binary was built from. The coordinator checks
+  it like the CLI's.
+- It offers the model when it first connects. If the pool lists the GGUF
+  later, restart the connector.
+- Keep the state directory: it holds the keys that identify this provider.
+- After replacing the GGUF file, restart `llama-server` and then the connector.
+- A cancelled request is not billed, and prompt caching is off.
+
 ## Buyer disconnects
 
 When a buyer disconnects mid-stream, the attempt ends `buyer_cancel`, and the
