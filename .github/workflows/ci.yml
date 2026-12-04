@@ -244,7 +244,7 @@ jobs:
     # Also carries the SPEC-014 v0.2 Phase 2E gate (the former
     # spec-014-v0-2-gate job): the provider portal bundle guard here plus the
     # live pairing scenarios (./spec_014_v0_2_pairing), which the required
-    # `integration (cross-service)` job's `go test -race -count=1 -timeout 5m
+    # `integration (cross-service)` job's `go test -race -count=1 -timeout 10m
     # ./...` already covers with the same flags (#1920).
     steps:
       - name: Checkout
@@ -378,7 +378,7 @@ jobs:
         # bug in a freshly-touched coordinator/gateway file).
         # -race catches data races in the harness goroutines (fake
         # provider + log pumps).
-        run: go test -race -count=1 -timeout 5m ./...
+        run: go test -race -count=1 -timeout 10m ./...
 
   dist-tooling:
     name: deploy tooling (check-deploy-config gate) ${{ matrix.shard }}

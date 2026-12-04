@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.92 (2026-12-04, one pool model name over several builds; prepaid wallet balance)
+**Version:** 0.9.93 (2026-12-04, SPEC-006-R029 hosted swarm caps and per-seat latency)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.93 (2026-12-04, Related: #2601):** Add SPEC-006-R029. `POST /v1/swarm/completions` and `POST /v1/swarm/batch/completions` accept an optional `max_total_usd_micro`, a fail-closed dollar cap next to `max_total_tokens`, and report `usd_micro` per seat and `complete_total_usd_micro` when it is set. `GET /v1/swarms/{swarm_id}/usage` reports `latency_ms` per seat. `GET /v1/swarms/available` lists the supported `caps`. Two results change for calls that use only `max_total_tokens`: a council whose judges were skipped by the cap now fails instead of passing, and a task where no seat ran reports complete totals of 0 instead of null.
 
 **Change log v0.9.92 (2026-12-04):** §5.4.3. A pool model name shared by several builds is served by one of them (SPEC-042-R015). §7.7 and §5.5: the SPEC-052 prepaid balance (`/v1/balance`), `402 insufficient_balance` and `billing_class` `prepaid`. Payment UI and docs for it are allowed.
 
@@ -636,6 +638,9 @@ changing them:
 
 - `SPEC-006-R022` — Native inline-image Chat Completions, exact qualified
   capacity, immutable media binding and accounting (§5.4.5).
+
+- `SPEC-006-R029` — Hosted swarm token and dollar caps, and per-seat latency in
+  the swarm usage read (v0.9.93).
 
 `requirement_id_migration` is `complete`. R004–R022 are not promoted from
 this close. Signed journey-result evidence is still required before any of
@@ -5705,3 +5710,78 @@ estimate rule but the coordinator's own delivery clock and output. The R028
 quantities live only in the gateway's demand rows and its operator read.
 Nothing in the gateway sends them to the coordinator, so they never reach the
 routing performance store.
+
+## SPEC-006-R029 — Hosted swarm caps and per-seat latency
+
+`POST /v1/swarm/completions` and `POST /v1/swarm/batch/completions` run a
+buyer's agents as seats. Each seat is one Chat Completions request on the
+buyer's account, metered and billed like any other.
+
+**Caps.** Both endpoints accept two optional integers, `max_total_tokens` and
+`max_total_usd_micro`. The second is in millionths of a US dollar. `0` or
+absence means no cap; a negative value is `400` `invalid_swarm_spec`, and a
+value that is not an integer is `400` `invalid_request_body`. When both are
+set, both apply.
+
+A cap covers one call: one swarm completion, or one whole batch. Calls that
+reuse a `swarm_id` each have their own cap. `GET /v1/swarms/available` lists the
+caps the gateway enforces in `caps`. A client that relies on a cap MUST check it
+there first, because a gateway from before v0.9.93 ignores `max_total_usd_micro`.
+
+While a cap is set:
+
+1. Seats run one at a time, across every task of a batch, so seats cannot pass
+   the cap together.
+2. Once any seat of the call ends without complete usage (a failed, cancelled,
+   duplicate or unpriced seat included), no further seat starts.
+3. A seat held back by a cap does not run and has no entry in `seats`. The
+   response reports `budget_reached: true`, and `status` is `budget_exceeded`
+   unless every seat that ran failed. `budget_reached` is also `true` when a cap
+   is used up, or usage is incomplete, after the last seat. A call in which no
+   seat ran reports complete totals of 0.
+4. A council whose judges did not all run because of a cap is `FAIL`, whatever
+   the others answered.
+
+**Dollar cap.** The gateway prices each seat from the coordinator's
+`/v1/rate-card`. It reads the card for the call's first seat and again after every
+dispatched seat. Only seats the cap refused in between share one read, and a read
+is never shared between calls or taken from the public feed cache. The
+seat's row is the one for its model id, then for its normalized model key. The
+`default` row MUST NOT be used. The price is unknown when there is no row, or
+when a rate, `global_multiplier_ppm` or `usd_per_million_credits` is missing or
+not positive. A seat with an unknown price MUST NOT be dispatched. It is
+reported as failed with `http_status` `400` when the rate card has no usable
+price for the model, and `503` when the rate card could not be read. Pool models
+(§5.4.3) have no rate-card row, so they are not supported with a dollar cap.
+
+The cost of a number of tokens is the list-price gross (SPEC-005 §11.7, with no
+prompt-cache discount) rounded up to a whole credit, then converted to
+micro-dollars and rounded up again, so it is never below the list-price gross at
+the rates the gateway read. Money is computed in integers and exact fractions,
+never floating point.
+
+A seat's upper bound is the cost of its §7.2.1 prompt reservation at the prompt
+rate, plus its output limit at the higher of the prompt and completion rates.
+With a dollar cap, a seat without `max_tokens` is limited to 8,192 output tokens,
+or to what is left of `max_total_tokens` when that is less.
+The seat MUST NOT start when the upper bound is more than what is left of the
+cap. After the seat, its cost at that same price is subtracted from the cap.
+
+With a dollar cap set, a seat that ended with complete usage reports
+`usd_micro`, and `usage` reports `complete_total_usd_micro` when every seat that
+ran has a `usd_micro`. Otherwise each field is absent. They are estimates for
+the cap. The billed amount is the wholesale statement (SPEC-005 §11.7), or for a
+prepaid buyer the balance charge (SPEC-052-R004).
+
+The cap holds at the prices the gateway read. Under enforce settlement it covers
+one provider attempt per seat, while a balance charge adds up every payable
+attempt. It counts a credit at the rate card's `usd_per_million_credits`.
+
+**Per-seat latency.** Each seat in `GET /v1/swarms/{swarm_id}/usage` reports
+`latency_ms`: the sum, over the seat's requests, of the gateway's wall time from
+receiving the request to finishing it. Requests that overlapped are each counted
+in full. It is `null` when any of the seat's requests has no recorded latency
+(requests from before v0.9.93), or when the read was cut at its row limit. The
+read returns only the authenticated account's rows; another account's swarm with
+the same `swarm_id` MUST NOT affect it, and a `swarm_id` the account has not used
+is `404` `swarm_not_found`.

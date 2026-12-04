@@ -15321,6 +15321,47 @@
       }
     },
     {
+      "requirement_id": "SPEC-006-R029",
+      "spec_id": "SPEC-006",
+      "state": "pending",
+      "implementation": [
+        "phase5-gateway/internal/router/swarm_completions.go:func (s *Server) runSwarmSpec",
+        "phase5-gateway/internal/router/swarm_completions.go:func (s *Server) executeSwarmSeat",
+        "phase5-gateway/internal/router/swarm_cost.go:func (s *Server) swarmSeatPrice",
+        "phase5-gateway/internal/router/swarm.go:func (s *Server) handleSwarmUsage",
+        "phase5-gateway/internal/storage/sqlite/swarm_usage.go:func (s *Store) ensureSwarmUsageLatencyColumn",
+        "phase5-gateway/internal/storage/sqlite/swarm_usage.go:func (s *Store) GetSwarmUsageSummary"
+      ],
+      "tests": [
+        "phase5-gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapHoldsAcrossParallelSeatsAndBatches",
+        "phase5-gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapTooSmallRunsNothing",
+        "phase5-gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapRefusesUnknownPrice",
+        "phase5-gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapStopsOnIncompleteUsage",
+        "phase5-gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapDuplicateRequestAndCancellation",
+        "phase5-gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapValidation",
+        "phase5-gateway/internal/router/swarm_cost_test.go:func TestSwarmSeatPriceRoundsUpAndSaturates",
+        "phase5-gateway/internal/router/swarm_cost_test.go:func TestSwarmUsageReportsSeatLatencyPerAccount",
+        "phase5-gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapRefusalsShareOneRateCardRead",
+        "phase5-gateway/internal/router/swarm_cost_test.go:func TestSwarmCouncilFailsWhenACapSkipsJudges",
+        "phase5-gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapDefaultSeatOutputLimit",
+        "phase5-gateway/internal/router/swarm_cost_test.go:func TestSwarmPanickingSeatStopsTheCap",
+        "phase5-gateway/internal/router/swarm_hosted_contract_test.go:func TestSwarmAcceptsMalibuAppExports",
+        "phase5-gateway/internal/router/swarm_completions_test.go:func TestSwarmsAvailableDiscovery",
+        "phase5-gateway/internal/storage/sqlite/swarm_usage_test.go:func TestSwarmUsageLatencyUnknownWhenRowsAreTruncated",
+        "phase5-gateway/internal/storage/sqlite/swarm_usage_test.go:func TestSwarmUsageLatencyUpgradesExistingTable",
+        "test/integration/swarm_completions_integration_test.go:func TestSwarmDollarCapAndSeatLatencyEndToEnd",
+        "test/integration/swarm_completions_integration_test.go:func TestSwarmDollarCapRefusesUnpricedModelEndToEnd"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "UNKNOWN",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2601",
+        "rationale": "Swarm dollar caps and per-seat latency are implemented with gateway, storage and cross-service tests; pending until the gateway runtime release reaches Pearl and a live swarm call enforces max_total_usd_micro."
+      }
+    },
+    {
       "requirement_id": "SPEC-051-R001",
       "spec_id": "SPEC-051",
       "state": "pending",

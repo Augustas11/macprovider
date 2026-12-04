@@ -118,6 +118,7 @@ func (s *Server) recordSwarmUsage(r *http.Request, accountID, swarmID, seatID, f
 		terminalResult        string
 		failureReason         string
 		verifiedUsageComplete bool
+		latencyMS             *int64
 	)
 	if demand != nil {
 		demand.mu.Lock()
@@ -134,6 +135,8 @@ func (s *Server) recordSwarmUsage(r *http.Request, accountID, swarmID, seatID, f
 		terminalResult = demand.terminalResult
 		failureReason = demand.failureReason
 		verifiedUsageComplete = demand.verifiedUsageComplete
+		latency := demand.totalLatencyMs
+		latencyMS = &latency
 		demand.mu.Unlock()
 		if suppressed {
 			return
@@ -183,6 +186,7 @@ func (s *Server) recordSwarmUsage(r *http.Request, accountID, swarmID, seatID, f
 		CachedPromptTokens: cachedPromptTokens,
 		CompletionTokens:   completionTokens,
 		TotalTokens:        promptTokens + completionTokens,
+		LatencyMS:          latencyMS,
 		CreatedAt:          s.now().UTC(),
 	}); err != nil {
 		slog.Warn("swarm usage event insert failed", "account_id", accountID, "swarm_id", swarmID, "request_id", reqID, "error", err)
@@ -253,6 +257,7 @@ func (s *Server) handleSwarmUsage(w http.ResponseWriter, r *http.Request) {
 			"complete_total_tokens":  seat.CompleteTotalTokens,
 			"cache_hit_ratio":        seatRatio,
 			"usage_complete":         seat.UsageComplete,
+			"latency_ms":             seat.LatencyMS,
 			"models":                 seat.Models,
 			"receipt_ids":            seat.ReceiptIDs,
 		})

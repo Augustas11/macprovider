@@ -170,3 +170,95 @@ func TestSwarmUsageFailsClosedPastMaxSeats(t *testing.T) {
 		t.Fatalf("SeatCount=%d want %d", summary.SeatCount, swarmUsageMaxSeats)
 	}
 }
+
+// A gateway upgraded over the table as it was before latency_ms keeps the old
+// rows, reports their latency as unknown, and can be opened again.
+func TestSwarmUsageLatencyUpgradesExistingTable(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	old, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := old.db.ExecContext(ctx, `ALTER TABLE swarm_usage_events DROP COLUMN latency_ms`); err != nil {
+		t.Fatalf("restore the earlier table: %v", err)
+	}
+	if _, err := old.db.ExecContext(ctx, `INSERT INTO swarm_usage_events (account_id, request_id, swarm_id, seat_id, created_at)
+		VALUES ('acct-1', 'old', 'swarm-1', 'mixed', ?)`, encodeTime(time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC))); err != nil {
+		t.Fatalf("insert earlier row: %v", err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		store, err := Open(ctx, path)
+		if err != nil {
+			t.Fatalf("Open after upgrade: %v", err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, row := range []struct {
+		account, request, seat string
+		latency                int64
+	}{
+		{"acct-1", "r1", "mixed", 5}, {"acct-1", "r2", "timed", 30}, {"acct-1", "r3", "timed", 12}, {"acct-2", "r4", "timed", 900},
+	} {
+		if err := store.InsertSwarmUsageEvent(ctx, storage.SwarmUsageEvent{
+			AccountID: row.account, SwarmID: "swarm-1", SeatID: row.seat, RequestID: row.request, LatencyMS: &row.latency,
+		}); err != nil {
+			t.Fatalf("insert %s: %v", row.request, err)
+		}
+	}
+	summary, err := store.GetSwarmUsageSummary(ctx, "acct-1", "swarm-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(summary.Seats) != 2 || summary.Seats[0].LatencyMS != nil || summary.Seats[1].LatencyMS == nil || *summary.Seats[1].LatencyMS != 42 {
+		t.Fatalf("seats=%+v, want mixed unknown and timed 42", summary.Seats)
+	}
+	negative := int64(-1)
+	if err := store.InsertSwarmUsageEvent(ctx, storage.SwarmUsageEvent{
+		AccountID: "acct-1", SwarmID: "swarm-1", RequestID: "bad", LatencyMS: &negative,
+	}); err == nil {
+		t.Fatal("negative latency was accepted")
+	}
+}
+
+func TestSwarmUsageLatencyUnknownWhenRowsAreTruncated(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "gateway.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, tc := range []struct {
+		swarm string
+		rows  int
+	}{{"full", swarmUsageMaxRowsPerRead}, {"over", swarmUsageMaxRowsPerRead + 1}} {
+		if _, err := store.db.ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+			INSERT INTO swarm_usage_events (account_id, request_id, swarm_id, seat_id, latency_ms, created_at)
+			SELECT 'acct-1', ? || i, ?, 'seat', 1, ? FROM n`,
+			tc.rows, tc.swarm, tc.swarm, encodeTime(time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC))); err != nil {
+			t.Fatal(err)
+		}
+		summary, err := store.GetSwarmUsageSummary(ctx, "acct-1", tc.swarm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		latency := summary.Seats[0].LatencyMS
+		if tc.swarm == "full" && (latency == nil || *latency != swarmUsageMaxRowsPerRead) {
+			t.Fatalf("full read: latency=%v", latency)
+		}
+		if tc.swarm == "over" && latency != nil {
+			t.Fatalf("truncated read reported latency %d", *latency)
+		}
+	}
+}

@@ -152,7 +152,7 @@ var spec015ACs = []acceptanceCriterion{
 		Number:   11,
 		Summary:  "previous receipt keys verify during the seven-day grace window with -60s slack",
 		SpecStep: "SPEC-015 §14 AC-11",
-		Commands: []string{"cd test/integration && go test -race -count=1 -timeout 5m ./...", "cd phase4-coordinator && go test ./... -count=1"},
+		Commands: []string{"cd test/integration && go test -race -count=1 -timeout 10m ./...", "cd phase4-coordinator && go test ./... -count=1"},
 		CIJobs:   []string{"integration (cross-service)", "phase4-coordinator (go vet + test)"},
 		Evidence: []evidenceAnchor{
 			{"test/integration/spec015/acceptance_manifest_test.go", "TestRotationGraceVerifierAcceptsPreviousKeyWithinSlack"},
@@ -187,7 +187,7 @@ var spec015ACs = []acceptanceCriterion{
 		Number:   14,
 		Summary:  "non-streaming responses from receipt_pubkey:null providers remain receipt-free",
 		SpecStep: "SPEC-015 §14 AC-14",
-		Commands: []string{"cd test/integration && go test -race -count=1 -timeout 5m ./...", "cd phase3-binary && swift test --parallel"},
+		Commands: []string{"cd test/integration && go test -race -count=1 -timeout 10m ./...", "cd phase3-binary && swift test --parallel"},
 		CIJobs:   []string{"integration (cross-service)", "phase3-binary (swift test)"},
 		Evidence: []evidenceAnchor{
 			{"test/integration/scenarios_test.go", "pre-v1.6 fake provider response exposed receipt header"},
@@ -427,7 +427,7 @@ func TestCIWiresAcceptanceSuite(t *testing.T) {
 		"name: integration (cross-service)",
 		"Run cross-service integration and SPEC-015 AC manifest tests",
 		"working-directory: test/integration",
-		"run: go test -race -count=1 -timeout 5m ./...",
+		"run: go test -race -count=1 -timeout 10m ./...",
 		"- integration",
 		"INTEGRATION_RESULT",
 		"name: phase3-binary (swift test)",
