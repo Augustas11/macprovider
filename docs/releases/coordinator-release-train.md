@@ -1,5 +1,9 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
+## Next Pearl runtime after `v1.8.317` (tracked from 2026-12-05)
+
+- [PR 2649](https://github.com/Augustas11/macprovider/pull/2649) (Related: #2601), merged 2026-12-05 as `a227189a9`: dollar caps for hosted swarms, `latency_ms` per seat in the usage read, and councils that fail when a cap skipped a judge. Live check: a capped two-seat `POST /v1/swarm/completions` through the gateway returns `complete_total_usd_micro`, and `GET /v1/swarms/{swarm_id}/usage` shows `latency_ms` for both seats.
+
 ## Pearl runtime `v1.8.315` — LIVE (2026-12-04)
 
 - **Deployed:** `dcb4915eb`, release run `47299336469`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.315`, no buyer hold. Buyers were held for 63 s.
