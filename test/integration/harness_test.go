@@ -90,6 +90,7 @@ import (
 var (
 	coordinatorBin      string
 	coordinatorCLIBin   string
+	connectorBin        string
 	gatewayBin          string
 	relayBlindClientBin string
 	binBuildErr         error
@@ -122,11 +123,15 @@ func TestMain(m *testing.M) {
 	coordinatorBin = filepath.Join(tmpRoot, "coordinator")
 	coordinatorCLIBin = filepath.Join(tmpRoot, "coordinator-cli")
 	gatewayBin = filepath.Join(tmpRoot, "gateway")
+	connectorBin = filepath.Join(tmpRoot, "malibu-connector")
 	relayBlindClientBin = filepath.Join(tmpRoot, "relay-blind-client")
 
 	binBuildErr = buildBinary(filepath.Join(repoRoot, "phase4-coordinator"), "./cmd/coordinator", coordinatorBin)
 	if binBuildErr == nil {
 		binBuildErr = buildBinary(filepath.Join(repoRoot, "phase4-coordinator"), "./cmd/coordinator-cli", coordinatorCLIBin)
+	}
+	if binBuildErr == nil {
+		binBuildErr = buildBinary(filepath.Join(repoRoot, "phase4-coordinator"), "./cmd/malibu-connector", connectorBin)
 	}
 	if binBuildErr == nil {
 		binBuildErr = buildBinary(filepath.Join(repoRoot, "phase5-gateway"), "./cmd/gateway", gatewayBin)

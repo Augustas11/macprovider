@@ -43,51 +43,20 @@ func TestTrustedPoolModelJourney(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := newScenario(t, scenarioOpts{
-		seedAccount:               true,
-		settlementReceiptProvider: true,
-		settlementEnforceMode:     true,
-		providerID:                providerID,
-		coordinatorConfig: func(_ *scenario, cfg map[string]any) {
-			cfg["coordinator"] = map[string]any{"require_gateway_context": true}
-			auth := cfg["auth"].(map[string]any)
-			auth["require_provider_tokens"] = true
-			cfg["trusted_pools"] = map[string]any{
-				"enabled":            true,
-				"refresh_interval_s": 1,
-				"pool_model_pricing_bounds": map[string]any{
-					"min_prompt_rate_per_mtok":           1,
-					"max_prompt_rate_per_mtok":           8000000,
-					"min_prompt_cache_hit_rate_per_mtok": 0,
-					"max_prompt_cache_hit_rate_per_mtok": 8000000,
-					"min_completion_rate_per_mtok":       1,
-					"max_completion_rate_per_mtok":       8000000,
-				},
-			}
-		},
-		gatewayConfig: func(sc *scenario, cfg map[string]any) {
-			features := cfg["features"].(map[string]any)
-			features["trusted_pools"] = map[string]any{
-				"enabled":       true,
-				"account_pools": map[string][]string{sc.accountID: {poolID}},
-			}
-		},
-		beforeProviders: func(sc *scenario) {
-			setUpPoolModelJourneyPool(t, sc, keysDir, poolID, providerID, creator, poolModelID, ggufHash)
-		},
-		providerSetup: func(fp *fakeProvider) {
-			// The creator-owned llama.cpp member serves the uncatalogued
-			// GGUF and enrolls its admission identity.
-			fp.modelID = "creator-gguf-model"
-			fp.modelHash = ggufHash
-			fp.modelHashAlgorithm = "macprovider.gguf-file.v1"
-			fp.runtimeSource = "llamacpp_loopback"
-			fp.trustedPoolV1 = true
-			fp.omitCatalogRelease = true
-			fp.binaryVersion = "1.9.0"
-			fp.admissionPriv = admissionPriv
-		},
-	})
+	opts := poolModelJourneyOpts(t, keysDir, poolID, providerID, creator, poolModelID, ggufHash)
+	opts.providerSetup = func(fp *fakeProvider) {
+		// The creator-owned llama.cpp member serves the uncatalogued
+		// GGUF and enrolls its admission identity.
+		fp.modelID = "creator-gguf-model"
+		fp.modelHash = ggufHash
+		fp.modelHashAlgorithm = "macprovider.gguf-file.v1"
+		fp.runtimeSource = "llamacpp_loopback"
+		fp.trustedPoolV1 = true
+		fp.omitCatalogRelease = true
+		fp.binaryVersion = "1.9.0"
+		fp.admissionPriv = admissionPriv
+	}
+	s := newScenario(t, opts)
 	providerToken := s.providerToken
 
 	// The member offers the unmatched GGUF hash; the signed pool manifest
@@ -136,6 +105,51 @@ func TestTrustedPoolModelJourney(t *testing.T) {
 		snapshot["pool_operator_account_id"] != creator {
 		t.Fatalf("pool route snapshot = %v", snapshot)
 	}
+	waitForPoolModelSettlement(t, db, providerID)
+}
+
+// poolModelJourneyOpts is a scenario with trusted pools on and the journey
+// pool active before any provider connects.
+func poolModelJourneyOpts(t *testing.T, keysDir, poolID, providerID, creator, poolModelID, ggufHash string) scenarioOpts {
+	return scenarioOpts{
+		seedAccount:               true,
+		settlementReceiptProvider: true,
+		settlementEnforceMode:     true,
+		providerID:                providerID,
+		coordinatorConfig: func(_ *scenario, cfg map[string]any) {
+			cfg["coordinator"] = map[string]any{"require_gateway_context": true}
+			auth := cfg["auth"].(map[string]any)
+			auth["require_provider_tokens"] = true
+			cfg["trusted_pools"] = map[string]any{
+				"enabled":            true,
+				"refresh_interval_s": 1,
+				"pool_model_pricing_bounds": map[string]any{
+					"min_prompt_rate_per_mtok":           1,
+					"max_prompt_rate_per_mtok":           8000000,
+					"min_prompt_cache_hit_rate_per_mtok": 0,
+					"max_prompt_cache_hit_rate_per_mtok": 8000000,
+					"min_completion_rate_per_mtok":       1,
+					"max_completion_rate_per_mtok":       8000000,
+				},
+			}
+		},
+		gatewayConfig: func(sc *scenario, cfg map[string]any) {
+			features := cfg["features"].(map[string]any)
+			features["trusted_pools"] = map[string]any{
+				"enabled":       true,
+				"account_pools": map[string][]string{sc.accountID: {poolID}},
+			}
+		},
+		beforeProviders: func(sc *scenario) {
+			setUpPoolModelJourneyPool(t, sc, keysDir, poolID, providerID, creator, poolModelID, ggufHash)
+		},
+	}
+}
+
+// waitForPoolModelSettlement waits for the provider's credit at the entry
+// price and for a verified receipt.
+func waitForPoolModelSettlement(t *testing.T, db *sql.DB, providerID string) {
+	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		var usageSource string
