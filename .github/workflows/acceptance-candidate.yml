@@ -140,14 +140,15 @@ jobs:
         # Pinned to actions/cache v4.2.2. Only main-reviewed commits may read
         # or write the main release cache (prevents cross-candidate cache
         # poisoning from unreviewed branches). Keyed on exact Xcode version +
-        # Package.resolved + Package.swift with no cross-toolchain fallback:
+        # Package.resolved + Package.swift + package.sh (the build flags) with
+        # no cross-toolchain fallback:
         # a Package.resolved / mlx-swift pin change misses and runs a full
         # clean build in package.sh.
         if: ${{ steps.source.outputs.candidate_ref == 'refs/heads/main' && steps.source.outputs.candidate_commit == steps.source.outputs.control_commit }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: candidate/phase3-binary/build-release
-          key: acceptance-spm-release-${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_hash }}-${{ hashFiles('candidate/phase3-binary/Package.resolved', 'candidate/phase3-binary/Package.swift') }}
+          key: acceptance-spm-release-${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_hash }}-${{ hashFiles('candidate/phase3-binary/Package.resolved', 'candidate/phase3-binary/Package.swift', 'candidate/phase3-binary/dist/package.sh') }}
 
       - name: Restore MLX Metal kernel library cache
         id: mlx-metallib-cache
@@ -198,7 +199,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: candidate/phase3-binary/build-release
-          key: acceptance-spm-release-${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_hash }}-${{ hashFiles('candidate/phase3-binary/Package.resolved', 'candidate/phase3-binary/Package.swift') }}
+          key: acceptance-spm-release-${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_hash }}-${{ hashFiles('candidate/phase3-binary/Package.resolved', 'candidate/phase3-binary/Package.swift', 'candidate/phase3-binary/dist/package.sh') }}
 
       - name: Save MLX Metal kernel library cache
         if: ${{ steps.source.outputs.candidate_ref == 'refs/heads/main' && steps.source.outputs.candidate_commit == steps.source.outputs.control_commit && steps.cli-build.outcome == 'success' && steps.mlx-metallib-cache.outputs.cache-hit != 'true' }}
