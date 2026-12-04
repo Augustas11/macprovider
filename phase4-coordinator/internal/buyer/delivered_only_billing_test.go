@@ -114,6 +114,46 @@ func TestWSNonStreamingBuyerWriteFailureRecordsNoSuccess(t *testing.T) {
 	assertNothingDeliveredBilled(t, h.dbPath)
 }
 
+// The buyer sees the counts recorded for the attempt, even when the response
+// body understates them.
+func TestWSNonStreamingBodyUsageMatchesRecordedCounts(t *testing.T) {
+	const bodyUsage = `"usage":{"prompt_tokens":5,"completion_tokens":4,"total_tokens":9}`
+	understated := strings.Replace(deliveredOnlyCompletion, bodyUsage, `"Usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}`, 1)
+	for name, tc := range map[string]struct {
+		endUsage   string
+		wantPrompt int64
+	}{
+		"both counts":     {`{"prompt_tokens":5,"completion_tokens":4,"total_tokens":9}`, 5},
+		"completion only": {`{"completion_tokens":4}`, int64(len(deliveredOnlyChatBody) / 4)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newBuyerCancelHarness(t, "recorded-counts-ws-catalog", func(h *buyerCancelHarness, ctx context.Context, requestID string, meta *providerws.SettlementReceiptMetadata) *providerws.RelayStream {
+				chunks := make(chan providerws.InferenceResponseChunk, 1)
+				done := make(chan providerws.InferenceResponseEnd, 1)
+				chunks <- providerws.InferenceResponseChunk{Type: "inference_response_chunk", RequestID: requestID, Data: understated}
+				close(chunks)
+				done <- providerws.InferenceResponseEnd{Type: "inference_response_end", RequestID: requestID, Status: "complete", ChunksSent: 1, Usage: json.RawMessage(tc.endUsage)}
+				return &providerws.RelayStream{RequestID: requestID, Chunks: chunks, Done: done, Errors: make(chan error, 1)}
+			})
+			rec := httptest.NewRecorder()
+			postDeliveredOnly(h.server, h.ctx, deliveredOnlyChatBody, rec)
+			var got struct {
+				Usage struct {
+					Prompt     int64 `json:"prompt_tokens"`
+					Completion int64 `json:"completion_tokens"`
+					Total      int64 `json:"total_tokens"`
+				} `json:"usage"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatalf("status %d, body %s: %v", rec.Code, rec.Body, err)
+			}
+			if got.Usage.Prompt != tc.wantPrompt || got.Usage.Completion != 4 || got.Usage.Total != tc.wantPrompt+4 {
+				t.Fatalf("status %d, usage %+v, want prompt %d and completion 4", rec.Code, got.Usage, tc.wantPrompt)
+			}
+		})
+	}
+}
+
 func TestHTTPNonStreamingBuyerWriteFailureRecordsNoSuccess(t *testing.T) {
 	server, dbPath := newDeliveredOnlyHTTPServer(t)
 	postDeliveredOnly(server, context.Background(), deliveredOnlyChatBody, resetBuyerWriter{httptest.NewRecorder()})

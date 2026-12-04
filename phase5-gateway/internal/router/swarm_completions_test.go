@@ -691,3 +691,45 @@ func TestSwarmTruncatedSeatIsNotReportedAsSuccess(t *testing.T) {
 		t.Fatalf("cut-off output was fed to the next seat (%d calls)", calls.Load()-before)
 	}
 }
+
+// In enforce mode the coordinator's receipt decides the debit and the
+// reconciler books it after the response. A verified receipt makes the counts
+// final, so the token budget keeps going; a pending one does not.
+func TestSwarmBudgetUsesCoordinatorReceiptFinality(t *testing.T) {
+	for _, tc := range []struct {
+		name, outcome, receipt, closed string
+		wantSeats                      int
+		wantComplete                   bool
+		wantStatus                     string
+	}{
+		{"verified", "verified", "valid", "true", 2, true, "completed"},
+		{"pending", "pending", "", "false", 1, false, "budget_exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				h := http.Header{"Content-Type": {"application/json"}}
+				h.Set(settlementModeHeader, "enforce")
+				h.Set(settlementPolicyVersionHeader, settlementPolicyVersion)
+				h.Set(settlementOutcomeHeader, tc.outcome)
+				h.Set(settlementReceiptResultHeader, tc.receipt)
+				h.Set(settlementClosedHeader, tc.closed)
+				return responseWithBody(http.StatusOK, h, `{"id":"c","usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30},"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}`), nil
+			})}
+			h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+				cfg.Coordinator.BuyerURL = "http://coordinator.test"
+			}, WithHTTPClient(client))
+			key := createAccountAndKey(t, store, cfg, "acct_swarm_finality_"+tc.name)
+			resp := postSwarmJSON(t, h, "/v1/swarm/completions", key, `{
+				"swarm_type": "SequentialWorkflow", "task": "hi", "max_total_tokens": 5000,
+				"agents": [{"agent_name": "s1", "model_name": "llama"}, {"agent_name": "s2", "model_name": "llama"}]
+			}`, http.StatusOK)
+			var out swarmCompletionResponse
+			if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if out.Status != tc.wantStatus || len(out.Seats) != tc.wantSeats || out.Usage.UsageComplete != tc.wantComplete {
+				t.Fatalf("status=%s seats=%d usage_complete=%v, want %s/%d/%v", out.Status, len(out.Seats), out.Usage.UsageComplete, tc.wantStatus, tc.wantSeats, tc.wantComplete)
+			}
+		})
+	}
+}
