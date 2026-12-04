@@ -1107,7 +1107,7 @@ class CoordinatorParityTest(unittest.TestCase):
         policy = json.loads(openrouter_pricing_engine.DEFAULT_POLICY_PATH.read_text())
         operator_set = {key: entry["operator_rates"] for key, entry in openrouter_pricing_engine.class_priced_index(policy).items()
                         if "operator_rates" in entry}
-        self.assertEqual(operator_set, {key: source_rows[key] for key in operator_set})
+        self.assertEqual(operator_set, {key: source_rows[catalog_release.normalize_model_key(key)] for key in operator_set})
         self.assertEqual(set(operator_set), {key for key in bases if CANDIDATE_OBJ["rows"][key]["runtime_status"] == "recommendable"})
 
     def test_changed_credit_value_on_either_side_fails_closed(self):

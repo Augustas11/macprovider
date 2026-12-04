@@ -195,7 +195,8 @@ const daisyRoseProviderMinVersion = "1.8.297"
 
 // qwen38UncensoredProviderMinVersion is the first provider CLI that maps the
 // uncensored Qwen3.8-27B ids to the Qwen3.8 effort levels: the next cut after
-// 1.8.316. An older CLI passes "high" through and the template rejects it.
+// 1.8.316. The template rejects an older CLI's "high", so that CLI answers
+// without thinking.
 const qwen38UncensoredProviderMinVersion = "1.8.317"
 
 func isQwen38Uncensored(model string) bool {
