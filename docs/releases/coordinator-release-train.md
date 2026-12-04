@@ -1,5 +1,9 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
+## Next Pearl runtime, after `v1.8.313` (not released)
+
+- [PR 2639](https://github.com/Augustas11/macprovider/pull/2639) (Related: #2601), merged 2026-12-04 as `7d6bc4ead`: verified agent usage counts toward a swarm's `max_total_tokens`, so the swarm no longer stops after its first agent. Live check: a two-agent `POST /v1/swarm/completions` with `max_total_tokens` runs both agents.
+
 ## Pearl runtime `v1.8.313` — LIVE (2026-12-04)
 
 - **Deployed:** `2a507ac30`, release run `47232384144`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.313`, no buyer hold. Buyers were cut off for at most 70 s.
