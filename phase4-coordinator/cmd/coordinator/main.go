@@ -1719,6 +1719,7 @@ func runCoordinator() (exitCode int) {
 	}
 	buyerHandler = withReferralAdvocacy(buyerHandler, referralStatus, referralChallenge, referralVerify)
 	buyerHandler = withStakeAllowance(buyerHandler, setupStakeAllowance(shutdownCtx, &cfg, reqLogStore.DB(), rewardsDB, billingStore, logger))
+	buyerHandler = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, logger)
 	buyerHandler = withMoneySQLiteActivity(buyerHandler, moneySQLiteActivity)
 
 	providerHTTP := newHTTPServer(providerAddr, providerMux)

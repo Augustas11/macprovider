@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
-	"strings"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
@@ -41,7 +40,7 @@ const maxDeliveredSSEBuffer = int(maxUpstreamResponseBodyBytes)
 type deliveredSSEAccounting struct {
 	// provider side
 	providerBytes int        // original provider bytes seen
-	reasoning     int        // reasoning text bytes the provider sent
+	providerText  []byte     // generated text the provider sent
 	providerLine  []byte     // partial provider line awaiting its "\n"
 	providerEvent sseUsage   // usage of the provider event not yet terminated
 	unassigned    []sseUsage // terminated event usages awaiting a rendering
@@ -53,6 +52,7 @@ type deliveredSSEAccounting struct {
 	renderedUsage  bool   // the open rendered event carries usage
 	pending        []byte // accepted bytes after the last delivered event boundary
 	delivered      int    // accepted bytes through the last delivered event boundary
+	deliveredText  []byte // generated text the delivered events carry
 	usage          sseUsage
 	reached        sseUsage // prompt of pinned events the buyer began to receive
 	overflow       bool     // a buffer passed maxDeliveredSSEBuffer
@@ -120,7 +120,7 @@ func (a *deliveredSSEAccounting) provider(original []byte) {
 			a.providerEvent = sseUsage{}
 			continue
 		}
-		a.reasoning += sseReasoningBytes(line)
+		a.providerText = append(a.providerText, sseGeneratedText(line)...)
 		if p, cached, c := tokenPointersFromSSE(line); p != nil || cached != nil || c != nil {
 			a.providerEvent = a.providerEvent.merge(sseUsage{prompt: p, cached: cached, completion: c})
 		}
@@ -195,6 +195,9 @@ func (a *deliveredSSEAccounting) written(accepted []byte) {
 		return
 	}
 	_ = a.tracker.observeBlock(a.pending[:end])
+	for _, line := range bytes.SplitAfter(a.pending[:end], []byte("\n")) {
+		a.deliveredText = append(a.deliveredText, sseGeneratedText(line)...)
+	}
 	a.notifyFirstContent()
 	a.delivered += end
 	a.pending = append(a.pending[:0], a.pending[end:]...)
@@ -214,61 +217,26 @@ func (a *deliveredSSEAccounting) deliveredBytes() int {
 	return a.delivered
 }
 
-// completionEstimate is the completion estimate a completed stream records. A
-// reported completion is clamped to it, and the clamped count sets both the
-// provider credit and the buyer debit, so it must not fall below an honest
-// count (SPEC-005 §6.8). The byte estimate relies on per-token SSE framing:
-//   - a buffered rendering drops framing and reasoning the provider did send,
-//     so a fully delivered stream uses the provider's original bytes;
-//   - held text, tool calls, and reasoning arrive in one event, so their bytes
-//     count one token each;
-//   - a held tool selection sends no reasoning at all, so only the request's
-//     output limit bounds it.
+// completionEstimate is the completion estimate an attempt records. A reported
+// completion is clamped to it, and the clamped count sets both the provider
+// credit and the buyer debit (SPEC-005 §6.8). It follows the delivered text,
+// not the stream framing. A fully delivered stream also counts text the
+// provider sent and the rendering dropped, and a held tool selection sends no
+// reasoning at all, so only the request's output limit bounds it.
 func (a *deliveredSSEAccounting) completionEstimate(s *Server, r *http.Request, state *forwardState, reported *int64) *int64 {
 	if reported == nil || a.delivered <= 0 {
 		return s.observedCompletionTokensFromBytes(a.delivered)
 	}
-	wire, reasoning := a.delivered, 0
-	if a.fullyDelivered() {
-		wire, reasoning = max(wire, a.providerBytes), a.reasoning
-	}
-	ceiling := *s.observedCompletionTokensFromBytes(wire) + int64(len(a.tracker.content)+reasoning)
-	for _, call := range a.tracker.toolCalls {
-		ceiling += int64(len(call.id) + len(call.name) + len(call.arguments))
-	}
 	if state != nil && state.toolSelection != nil {
-		if limit, ok, err := effectiveMaxOutputTokens(r.Header); err == nil && ok {
-			ceiling = max(ceiling, int64(limit))
+		if limit, ok := requestOutputLimit(r); ok {
+			return &limit
 		}
 	}
-	ceiling = min(ceiling, maxRequestLogUsageTokens)
-	return &ceiling
-}
-
-// sseReasoningBytes is the reasoning text length one provider SSE line carries.
-func sseReasoningBytes(line []byte) int {
-	if !bytes.Contains(line, []byte(`"reasoning_content"`)) {
-		return 0
+	text := a.deliveredText
+	if a.fullyDelivered() && len(a.providerText) > len(text) {
+		text = a.providerText
 	}
-	data, ok := settlementSSEDataValue(strings.TrimRight(string(line), "\r\n"))
-	if !ok {
-		return 0
-	}
-	var chunk struct {
-		Choices []struct {
-			Delta struct {
-				ReasoningContent string `json:"reasoning_content"`
-			} `json:"delta"`
-		} `json:"choices"`
-	}
-	if json.Unmarshal([]byte(data), &chunk) != nil {
-		return 0
-	}
-	n := 0
-	for _, choice := range chunk.Choices {
-		n += len(choice.Delta.ReasoningContent)
-	}
-	return n
+	return reportedCompletionCeiling(r, string(text))
 }
 
 // deliveredOutputBytes is the canonical byte length of the delivered content
@@ -321,11 +289,14 @@ func (a *deliveredSSEAccounting) outputAt(terminalState string, terminalStateTSU
 	return a.tracker.outputAt(terminalState, terminalStateTSUnixMS)
 }
 
-// applyUsage fills an attempt's usage fields; the byte estimate covers the
-// completion only when no delivered completion count exists.
-func (a *deliveredSSEAccounting) applyUsage(s *Server, attempt *requestLogAttempt, u sseUsage) {
+// applyUsage fills the usage fields of an attempt that did not complete. A
+// delivered completion count is bounded like a completed one; without one the
+// byte estimate covers the completion.
+func (a *deliveredSSEAccounting) applyUsage(s *Server, r *http.Request, state *forwardState, attempt *requestLogAttempt, u sseUsage) {
 	attempt.PromptTokens, attempt.CachedPromptTokens, attempt.CompletionTokens = u.prompt, u.cached, u.completion
 	if u.completion == nil {
 		attempt.EstimatedCompTokens = s.estimatedCompletionTokensFromBytes(a.delivered)
+		return
 	}
+	attempt.EstimatedCompTokens = a.completionEstimate(s, r, state, u.completion)
 }

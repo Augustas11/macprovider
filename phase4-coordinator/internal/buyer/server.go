@@ -95,6 +95,7 @@ var spec018RetryableByCode = map[string]bool{
 	// store is transient.
 	"allowance_exhausted":   false,
 	"quota_exhausted":       false,
+	"insufficient_balance":  false,
 	"allowance_unavailable": true,
 	// BYOM admission states below settlement_capable are intentionally
 	// terminal for the current request: retrying the same paid route must not
@@ -2871,6 +2872,20 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// Declared tools need a tool grammar exactly as tool history does, so
 	// class narrowing and per-candidate filtering cover first turns too.
 	req.multiTurnToolHistory = hasMultiTurnToolData(req.Messages) || req.declaresTools
+	// SPEC-042-R015: a name shared by several builds becomes one exact entry
+	// here, so everything after this line sees only that entry.
+	if req.poolSnapshotSet && poolmanifest.IsPoolModelID(req.Model) {
+		if build, ok := s.resolvePoolModelBuild(r.Context(), r.Header, req); ok && build != req.Model {
+			raw, err := routing.RewriteModel(req.raw, req.Model, build)
+			if err != nil {
+				rec.logBuyerFailure(http.StatusBadRequest, "Invalid model field")
+				writeError(w, http.StatusBadRequest, "invalid_request", "Invalid model field")
+				return
+			}
+			req.raw, req.Model = raw, build
+			rec.setModel(build)
+		}
+	}
 	var poolRuntimeAllowlist []string
 	if req.poolSnapshotSet {
 		poolRuntimeAllowlist = req.poolSnapshot.RuntimeAllowlist
@@ -2911,16 +2926,19 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "idempotency_reservation_failed", "Could not reserve idempotency key")
 			return
 		}
-		originalRequestID = reservedRequestID
-		requestID = reservedRequestID
-		routingRequestID = reservedRequestID
-		rec.setRequestID(reservedRequestID)
+		// A replay keeps its own id in the request log. Under the first request's
+		// id, which may still be running, it would read as a second attempt and
+		// void that request's credit.
 		if replay {
 			w.Header().Set("X-Request-ID", reservedRequestID)
 			rec.logBuyerFailure(http.StatusConflict, "Idempotency-Key request is already recorded")
 			writeError(w, http.StatusConflict, "idempotency_key_replayed", "Idempotency-Key request is already recorded")
 			return
 		}
+		originalRequestID = reservedRequestID
+		requestID = reservedRequestID
+		routingRequestID = reservedRequestID
+		rec.setRequestID(reservedRequestID)
 	}
 	// Coordinator-owned initial metadata binds recovery independently of
 	// settlement trailers and follows any idempotency-assigned internal ID.
@@ -3737,7 +3755,7 @@ func (s *Server) forwardHTTPSequence(
 				respBody = checkedBody
 				estimatedCompletion := s.observedCompletionTokensFromBytes(len(respBody))
 				promptTok, cachedPromptTok, completionTok := tokenPointersFromChatResponse(respBody)
-				completionCeiling := nonStreamLedgerCompletionEstimate(completionTok, estimatedCompletion, len(respBody))
+				completionCeiling := nonStreamLedgerCompletionEstimate(r, completionTok, estimatedCompletion, respBody)
 				billedCached, observedCached := buyerCachedPair(cachedPromptTok, promptTok, state, rec.attemptN)
 				respBody = chatResponseWithReportedTokenCounts(respBody, promptTok, completionTok)
 				if chatResponseHasIncompleteUsage(respBody) {
@@ -4494,7 +4512,7 @@ func (s *Server) forwardWSNonStreaming(w http.ResponseWriter, r *http.Request, r
 			if !outputOK {
 				output = settlementOutputUnavailable()
 			}
-			attempt := requestLogAttempt{Status: http.StatusOK, PromptTokens: promptTok, CachedPromptTokens: cachedPromptTok, CompletionTokens: completionTok, EstimatedCompTokens: nonStreamLedgerCompletionEstimate(completionTok, estimatedCompletion, body.Len()), FaultFlag: faultFlag, SettlementOutput: output, SettlementReceipt: receiptValue}
+			attempt := requestLogAttempt{Status: http.StatusOK, PromptTokens: promptTok, CachedPromptTokens: cachedPromptTok, CompletionTokens: completionTok, EstimatedCompTokens: nonStreamLedgerCompletionEstimate(r, completionTok, estimatedCompletion, body.Bytes()), FaultFlag: faultFlag, SettlementOutput: output, SettlementReceipt: receiptValue}
 			if s.poolAttemptCancelledBeforeCommit(r, state, provider.ProviderID) {
 				markProviderDone()
 				return wsForwardCancelled, requestLogAttempt{}
@@ -4626,12 +4644,12 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 	streamingBuyer := s.streamingBuyerKey(r)
 	progressAttempt := func(message string, faultFlag string) requestLogAttempt {
 		attempt := requestLogAttempt{Status: http.StatusOK, Error: message, FaultFlag: faultFlag, SettlementOutput: acct.output(terminalStateFromAttempt(http.StatusOK, message, ""))}
-		acct.applyUsage(s, &attempt, acct.billableUsage())
+		acct.applyUsage(s, r, state, &attempt, acct.billableUsage())
 		return attempt
 	}
 	progressUnavailableAttempt := func(message string, code string, faultFlag string) requestLogAttempt {
 		attempt := requestLogAttempt{Status: http.StatusOK, Error: message, ErrorCode: code, FaultFlag: faultFlag, SettlementOutput: settlementOutputUnavailableFor(billing.TerminalStateProviderError)}
-		acct.applyUsage(s, &attempt, acct.billableUsage())
+		acct.applyUsage(s, r, state, &attempt, acct.billableUsage())
 		return attempt
 	}
 	// buyerCancelledAttempt records a buyer cancel after relay.Cancel and binds
@@ -5313,7 +5331,7 @@ func (s *Server) forwardWSStreamingBuffered(w http.ResponseWriter, r *http.Reque
 				// writer accepted reached the buyer: a buyer_cancel over that
 				// prefix, never the provider's normal_done receipt.
 				cancelled := requestLogAttempt{Status: http.StatusOK, Error: "Buyer disconnected during buffered streaming", FaultFlag: billing.FaultNone, SettlementOutput: acct.output(billing.TerminalStateBuyerCancel)}
-				acct.applyUsage(s, &cancelled, acct.billableUsage())
+				acct.applyUsage(s, r, state, &cancelled, acct.billableUsage())
 				return wsForwardCancelled, cancelled
 			}
 			attempt := requestLogAttempt{Status: http.StatusOK, EstimatedCompTokens: s.observedCompletionTokensFromBytes(acct.deliveredBytes()), SettlementOutput: acct.outputAt(billing.TerminalStateNormalDone, terminalTS), SettlementReceipt: receiptValue}
@@ -5418,7 +5436,7 @@ func (s *Server) forwardStreamingJSONAsBuyerSSE(
 	if n, err := w.Write(sse); err != nil {
 		acct.written(sse[:n])
 		cancelled := requestLogAttempt{Status: http.StatusOK, Error: "Buyer disconnected during streaming", FaultFlag: billing.FaultNone, SettlementOutput: acct.output(billing.TerminalStateBuyerCancel)}
-		acct.applyUsage(s, &cancelled, acct.billableUsage())
+		acct.applyUsage(s, r, state, &cancelled, acct.billableUsage())
 		return wsForwardCancelled, http.StatusOK, cancelled
 	}
 	acct.written(sse)
@@ -5432,8 +5450,8 @@ func (s *Server) forwardStreamingJSONAsBuyerSSE(
 	usage := acct.completionUsage(nil)
 	attempt.PromptTokens, attempt.CachedPromptTokens, attempt.CompletionTokens = usage.prompt, usage.cached, usage.completion
 	// The provider answered with one JSON body, so a reported completion is
-	// bounded by that body's length (SPEC-005 §6.8), not by the rendered SSE.
-	attempt.EstimatedCompTokens = nonStreamLedgerCompletionEstimate(usage.completion, s.observedCompletionTokensFromBytes(acct.deliveredBytes()), len(providerRaw))
+	// bounded by that body's text (SPEC-005 §6.8), not by the rendered SSE.
+	attempt.EstimatedCompTokens = nonStreamLedgerCompletionEstimate(r, usage.completion, s.observedCompletionTokensFromBytes(acct.deliveredBytes()), providerRaw)
 	return wsForwardComplete, http.StatusOK, attempt
 }
 
@@ -5602,7 +5620,7 @@ func (s *Server) forwardStreaming(w http.ResponseWriter, r *http.Request, reques
 	}
 	progressAttemptWithTerminal := func(message string, faultFlag string, terminalState string) requestLogAttempt {
 		attempt := requestLogAttempt{Status: http.StatusOK, Error: message, FaultFlag: faultFlag, SettlementOutput: acct.output(terminalState)}
-		acct.applyUsage(s, &attempt, acct.billableUsage())
+		acct.applyUsage(s, r, state, &attempt, acct.billableUsage())
 		return attempt
 	}
 	progressAttempt := func(message string, faultFlag string) requestLogAttempt {
@@ -5610,7 +5628,7 @@ func (s *Server) forwardStreaming(w http.ResponseWriter, r *http.Request, reques
 	}
 	progressUnavailableAttempt := func(message string, code string, faultFlag string) requestLogAttempt {
 		attempt := requestLogAttempt{Status: http.StatusOK, Error: message, ErrorCode: code, FaultFlag: faultFlag, SettlementOutput: settlementOutputUnavailableFor(billing.TerminalStateProviderError)}
-		acct.applyUsage(s, &attempt, acct.billableUsage())
+		acct.applyUsage(s, r, state, &attempt, acct.billableUsage())
 		return attempt
 	}
 	writeBuyerHeaders := func() {
@@ -6088,7 +6106,7 @@ func (s *Server) forwardStreamingBuffered(w http.ResponseWriter, r *http.Request
 	if n, err := w.Write(out); err != nil {
 		acct.written(out[:n])
 		cancelled := requestLogAttempt{Status: http.StatusOK, Error: "Buyer disconnected during buffered streaming", FaultFlag: billing.FaultNone, SettlementOutput: acct.output(billing.TerminalStateBuyerCancel)}
-		acct.applyUsage(s, &cancelled, acct.billableUsage())
+		acct.applyUsage(s, r, state, &cancelled, acct.billableUsage())
 		return wsForwardCancelled, 0, cancelled
 	}
 	acct.written(out)
@@ -11201,26 +11219,14 @@ func (s *Server) observedCompletionTokensFromBytes(n int) *int64 {
 }
 
 // nonStreamLedgerCompletionEstimate is the completion estimate a successful
-// non-streaming attempt records. A provider-reported completion is clamped to
-// nonStreamCompletionCeilingFromBytes; an unreported one keeps the
+// non-streaming attempt records. A provider-reported completion is bounded by
+// the response's generated text; an unreported one keeps the
 // tier2.output_bytes_per_token_ceiling estimate (SPEC-005 §5.3, §6.8).
-func nonStreamLedgerCompletionEstimate(completionTokens, estimate *int64, bodyBytes int) *int64 {
+func nonStreamLedgerCompletionEstimate(r *http.Request, completionTokens, estimate *int64, body []byte) *int64 {
 	if completionTokens == nil {
 		return estimate
 	}
-	return nonStreamCompletionCeilingFromBytes(bodyBytes)
-}
-
-// nonStreamCompletionCeilingFromBytes bounds a whole non-streaming response
-// body's completion at one byte per token: every non-special token decodes
-// to at least one byte. The /16 streaming estimate is a lower bound on a JSON
-// body and would under-credit honest reports (SPEC-005 §5.3).
-func nonStreamCompletionCeilingFromBytes(n int) *int64 {
-	if n <= 0 {
-		zero := int64(0)
-		return &zero
-	}
-	return estimatedCompletionTokensFromBytes(n, 1)
+	return reportedCompletionCeiling(r, generatedText(body, false))
 }
 
 func estimatedCompletionTokensFromBytes(n, bytesPerToken int) *int64 {

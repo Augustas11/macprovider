@@ -501,7 +501,7 @@ func normalizeDemandFailureReason(status int, code string) string {
 		return "no_provider"
 	case "no_provider_available":
 		return "all_providers_busy"
-	case "quota_exhausted", "allowance_exhausted":
+	case "quota_exhausted", "allowance_exhausted", "insufficient_balance":
 		// allowance_exhausted is the coordinator's SPEC-050-R007 refusal once
 		// the stake allowance is spent and overage is off: a buyer limit.
 		return "quota_exhausted"
@@ -542,7 +542,7 @@ func normalizeProviderFailureReason(status int, code string) string {
 
 func knownDemandFailureCode(code string) bool {
 	switch code {
-	case "", "model_not_found", "no_provider_available", "quota_exhausted", "allowance_exhausted",
+	case "", "model_not_found", "no_provider_available", "quota_exhausted", "allowance_exhausted", "insufficient_balance",
 		"n_must_be_1", "invalid_request", "invalid_engine_selection",
 		"account_request_rate_exceeded", "account_concurrency_exceeded", "demo_concurrency_exceeded",
 		"context_exceeds_capacity", "context_length_exceeded", "max_tokens_exceeded", "error_context_exceeded",

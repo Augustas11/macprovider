@@ -335,6 +335,9 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	window := now.Format("2006-01-02")
 	subject := usageSubject{AccountID: account, WalletSessionID: session, ReservationCreatedAt: now}
 	daily := s.effectiveAccountDailyQuota(r.Context())
+	if isPrepaidAccount(subject.AccountID) {
+		daily = 0
+	}
 	var decision storage.QuotaDecision
 	var walletDecision storage.WalletSessionAdmissionDecision
 	if sessionAuth != nil {
@@ -444,7 +447,7 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	defer resp.Body.Close()
-	s.noteAllowanceResponse(r, &subject, resp.Header)
+	s.noteAllowanceResponse(r, &subject, resp)
 	s.recordRelayBlindSettlementDispatch(subject, r, resp.Header)
 	validationValues := nonemptyHeaderValues(resp.Header.Values(relayBlindValidatedHeader))
 	inputValues := nonemptyHeaderValues(resp.Header.Values("X-MacProvider-Relay-Blind-Input-Tokens"))

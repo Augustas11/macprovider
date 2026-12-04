@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -214,6 +215,15 @@ func makeSPKIPinVerifier(pinFn func() string) func(rawCerts [][]byte, verifiedCh
 
 func (c *HTTPRPCClient) Label() string { return c.label }
 
+// WithoutURL drops the URL an HTTP client error carries: RPC URLs hold API keys.
+func WithoutURL(err error) error {
+	var u *url.Error
+	if errors.As(err, &u) {
+		return u.Err
+	}
+	return err
+}
+
 type rpcReq struct {
 	JSONRPC string        `json:"jsonrpc"`
 	ID      int           `json:"id"`
@@ -260,7 +270,7 @@ func (c *HTTPRPCClient) call(ctx context.Context, method string, params []interf
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("rpc post: %w", err)
+		return fmt.Errorf("rpc post: %w", WithoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
@@ -411,6 +421,29 @@ func (c *HTTPRPCClient) TransactionByHash(ctx context.Context, txHash string) (*
 		Nonce:   nonce,
 		ChainID: chainID,
 	}, nil
+}
+
+// LogTransactions returns the hashes of the transactions that emitted a log of
+// address with the given topics in [fromBlock, toBlock] (SPEC-052).
+func (c *HTTPRPCClient) LogTransactions(ctx context.Context, address string, topics []string, fromBlock, toBlock uint64) ([]string, error) {
+	var logs []struct {
+		TransactionHash string `json:"transactionHash"`
+		Removed         bool   `json:"removed"`
+	}
+	filter := map[string]interface{}{
+		"address": address, "topics": topics,
+		"fromBlock": "0x" + strconv.FormatUint(fromBlock, 16), "toBlock": "0x" + strconv.FormatUint(toBlock, 16),
+	}
+	if err := c.call(ctx, "eth_getLogs", []interface{}{filter}, &logs); err != nil {
+		return nil, err
+	}
+	var hashes []string
+	for _, l := range logs {
+		if !l.Removed && l.TransactionHash != "" {
+			hashes = append(hashes, strings.ToLower(l.TransactionHash))
+		}
+	}
+	return hashes, nil
 }
 
 func (c *HTTPRPCClient) BlockNumber(ctx context.Context) (uint64, error) {

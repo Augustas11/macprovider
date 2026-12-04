@@ -1,6 +1,6 @@
 # SPEC-050 - MALIBU Stake Allowance
 
-**Version:** 0.1.3
+**Version:** 0.1.4
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/1062
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/1062
 {
   "spec_id": "SPEC-050",
   "title": "MALIBU Stake Allowance",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "path": "specs/SPEC-050-malibu-stake-allowance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -30,6 +30,8 @@ Issue: https://github.com/Augustas11/macprovider/issues/1062
   }
 }
 ```
+
+**Change log v0.1.4 (2026-12-04):** §2 names SPEC-052, which reuses this admission.
 
 **Change log v0.1.3 (2026-11-21):** SPEC-050-R007's two refusals,
 `allowance_exhausted` and `quota_exhausted`, carry error type
@@ -88,6 +90,11 @@ Consumed contracts, owned elsewhere:
 - **SPEC-006** owns the gateway quota ledger and buyer error envelope. The paid
   balance of an account is its SPEC-006 daily token quota (and, for D1a
   partners, its postpaid statement).
+- **SPEC-052** reuses the chat-hop admission: a request past the paid quota that
+  the allowance refuses may be funded from a prepaid balance, and is answered to
+  the gateway as `allowance` funding. The gateway also forwards such a request
+  (SPEC-050-R007, R014) for an account that paid in, on any day, until a
+  coordinator serves one without funding it.
 - **SPEC-022** owns USDC earnings. Allowance funding never changes a
   SPEC-022/SPEC-005 settlement row (SPEC-050-R009).
 - **SPEC-016** owns provider payout addresses; **SPEC-034** owns referral

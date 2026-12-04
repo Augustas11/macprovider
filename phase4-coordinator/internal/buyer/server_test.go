@@ -3043,9 +3043,8 @@ func TestSuccessfulNonStreamingBillingClampsInflatedProviderCompletion(t *testin
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 	}
 	row := queryLatestBillingRow(t, dbPath)
-	// SPEC-005 §5.3: the non-streaming ceiling is the body length (one byte
-	// per token); an inflated report is still clamped to it.
-	wantEstimate := int64(len(responseBody))
+	// SPEC-005 §6.8: an inflated report is clamped to the text's ceiling.
+	wantEstimate := buyer.NonStreamCompletionCeilingForTest([]byte(responseBody))
 	if row.UsageSource != "byte_estimated" {
 		t.Fatalf("usage_source=%q want byte_estimated", row.UsageSource)
 	}
