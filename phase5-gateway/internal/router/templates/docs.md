@@ -147,6 +147,16 @@ Streaming failover is transparent only before response bytes are committed. Afte
 
 Each model includes `compute_integrity`. Until live sanitized telemetry is wired into the buyer models surface, the status is explicitly `unavailable` with `live_telemetry_available: false` and `settlement_effect: not_evaluated`. Compute integrity is sampled/overt distribution-drift readiness telemetry; it is not proof of honest computation, hardware integrity, runtime binary integrity, private inference, or malicious-provider resistance.
 
+### Pay as you go
+
+Free daily tokens are used first. To keep going after them, add USDC on Base from a wallet, on the account page or with any x402 client. 1 USDC is 1 USD of usage at the listed prices, and you pay only for verified work.
+
+- `POST /v1/balance/account` gives you an API key without signing in. Save it: it is the only way to its balance.
+- `POST /v1/balance/topup?amount=5` answers 402 with x402 payment terms; send the same request again with the signed payment in `PAYMENT-SIGNATURE`.
+- `GET /v1/balance` shows what is available, held by running requests, and spent.
+
+A request holds its maximum cost until it is settled. `402 insufficient_balance` means the balance cannot cover that maximum: add funds or lower `max_tokens`. A balance cannot be withdrawn.
+
 ### Usage
 
 `GET /v1/usage` returns account quota, key, model, rating summary, and `settlement_disclosure` fields for signed-in API-key users. `daily_tokens_reserved` can include pending verification reservations after a request completes; non-verified terminal outcomes release or refund that reservation.
@@ -248,6 +258,7 @@ Common codes:
 | `missing_bearer_token` | Add `Authorization: Bearer mp_...` |
 | `invalid_demo_token` | Refresh the browser demo session |
 | `quota_exhausted` | Daily or request quota is exhausted |
+| `insufficient_balance` | The prepaid balance cannot cover the request |
 | `unsupported_content_shape` | Use string content; `system` and `user` messages may also use text-only structured content arrays. Multimodal parts are not supported in v1 |
 | `coordinator_unavailable` | The provider pool is temporarily unavailable |
 | `not_found` | The requested route does not exist |

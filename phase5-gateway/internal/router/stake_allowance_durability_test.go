@@ -77,7 +77,7 @@ func TestAllowanceFundingMarkIsRetried(t *testing.T) {
 	seedJournalReservation(t, flaky.Store, "acct_retry", "req-retry", 100)
 	flaky.markFailures = len(markFundingRetryDelays) - 1
 	subject := usageSubject{AccountID: "acct_retry", ReservationCreatedAt: fixedNow()}
-	srv.noteAllowanceResponse(requestWithID("req-retry"), &subject, allowanceResponseHeaders())
+	srv.noteAllowanceResponse(requestWithID("req-retry"), &subject, &http.Response{StatusCode: http.StatusOK, Header: allowanceResponseHeaders()})
 	if !subject.AllowanceFunded {
 		t.Fatal("confirmed allowance not recorded on the subject")
 	}

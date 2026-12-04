@@ -209,26 +209,34 @@ func (s *Server) recordOAuthKeyMint(r *http.Request, accountID string, key stora
 	})
 }
 
-func (s *Server) createSignupAccount(w http.ResponseWriter, ctx context.Context, r *http.Request, identity auth.OAuthIdentity) (storage.Account, error) {
+// admitSignup applies the capacity stop and the per-IP daily limit every new
+// account counts toward. It writes the refusal.
+func (s *Server) admitSignup(w http.ResponseWriter, ctx context.Context, ip string, now time.Time) error {
 	tier, err := s.store.GetCapacityTier(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "capacity_tier_load_failed", "Could not check capacity state")
-		return storage.Account{}, err
+		return err
 	}
 	if tier.Tier >= 1 {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "capacity_signup_closed", "Signup is closed while capacity catches up. Existing keys continue to work.")
-		return storage.Account{}, storage.ErrQuotaExceeded
+		return storage.ErrQuotaExceeded
 	}
-	ip := s.clientIP(r)
-	now := s.now()
 	if err := s.store.ReservePublicIssuance(ctx, storage.PublicIssuanceReservation{
 		Surface: "signup", ClientIP: ip, WindowStart: now.Add(-24 * time.Hour), Limit: s.cfg.Quotas.SignupAccountsPerIPPerDay, CreatedAt: now,
 	}); err != nil {
 		if errors.Is(err, storage.ErrRateLimit) {
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "signup_rate_limited", "Signup limit exceeded")
-			return storage.Account{}, err
+			return err
 		}
 		writeError(w, http.StatusInternalServerError, "server_error", "signup_limit_check_failed", "Could not check signup limit")
+		return err
+	}
+	return nil
+}
+
+func (s *Server) createSignupAccount(w http.ResponseWriter, ctx context.Context, r *http.Request, identity auth.OAuthIdentity) (storage.Account, error) {
+	ip, now := s.clientIP(r), s.now()
+	if err := s.admitSignup(w, ctx, ip, now); err != nil {
 		return storage.Account{}, err
 	}
 	accountID := mustID("acct")

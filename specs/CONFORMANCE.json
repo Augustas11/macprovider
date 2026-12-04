@@ -1588,6 +1588,35 @@
         "issue": "https://github.com/Augustas11/macprovider/issues/2084",
         "rationale": "SPEC-051 v0.2.0 defines single-owner multi-Mac shard groups serving Trusted Pool traffic: pipeline-parallel serving of one pool model across one owner's co-located Macs on one wired LAN, with the head's provider identity as the group identity, minimum-of-members trust, a creator-signed pool_shard_groups/v1 authorization, a framed stage transport, the group wire messages, one head-signed receipt with a group attestation of chained per-member sub-receipts, and explicit failure semantics. Every requirement stays pending until a paid Trusted Pool request is served by a shard group through the gateway and settled at the pool price."
       }
+    },
+    {
+      "spec_id": "SPEC-052",
+      "title": "Prepaid Wallet Balance",
+      "path": "specs/SPEC-052-prepaid-wallet-balance.md",
+      "status": "draft",
+      "owner": "@Augustas11",
+      "authority_domains": [
+        "prepaid-wallet-balance"
+      ],
+      "supersedes": [],
+      "depends_on": [
+        "SPEC-005",
+        "SPEC-006",
+        "SPEC-022",
+        "SPEC-050"
+      ],
+      "implementation_status": "pending-reconciliation",
+      "production_status": "not-deployed",
+      "last_reconciled_commit": null,
+      "last_reconciled_at": null,
+      "evidence": [],
+      "requirement_id_migration": "complete",
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2644",
+        "rationale": "SPEC-052 v0.1.0 lets a buyer pay as they go from a crypto wallet. Every requirement stays pending until a wallet tops up and a paid request is served through the live gateway."
+      }
     }
   ],
   "requirements": [
@@ -3151,7 +3180,7 @@
       "state": "pending",
       "implementation": [
         "phase3-binary/Sources/macprovider-cli/AutotuneRecommend.swift:static func continuousBatchingGainMultiplier(",
-                "phase3-binary/Sources/macprovider-cli/AutotuneRecommend.swift:func recommend(",
+        "phase3-binary/Sources/macprovider-cli/AutotuneRecommend.swift:func recommend(",
         "phase3-binary/app/Sources/Malibu/ModelManagement/RecommendationManagement.swift:knownExactExplanationSummaries",
         "test/network-harness/internal/skuecon/runner.go:func ClassifyI5WithModel",
         "test/network-harness/internal/scenario/schema.go:ExpectedRecommendedModel"
@@ -16384,6 +16413,127 @@
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2338",
         "rationale": "SPEC-002 v1.6.40 (#2338) multi-model providers (a session is multi-model only with at least two warm, hash_verified members, otherwise legacy; a departed member never resolves to the legacy session and a demoted legacy model keeps its open dispatches; a malformed handshake warm_models is dropped and the session proceeds as legacy; the heartbeat warning is rate-limited and a kept set is dropped after three rejections; model_not_loaded strikes survive state changes; scoring keys fold the model id; malformed heartbeat warm_models keeps the previous set; per-member identity pin and refusal hold; repeated model_not_loaded is a breaker fault): strict warm_models decoding, registration, heartbeat, per-entry views, slot accounting, routing, model_not_loaded failover, pool and explorer views and route snapshots per (provider, model), provider earnings per model. Implemented and tested, including a hermetic two-model coordinator and gateway journey with model_not_loaded failover; it stays pending until a live probe in which one provider serves buyer requests for two catalog models through the gateway in the same minute, with no swap between them and with receipts and billing correct for each model."
+      }
+    },
+    {
+      "requirement_id": "SPEC-052-R001",
+      "spec_id": "SPEC-052",
+      "state": "pending",
+      "implementation": [
+        "phase4-coordinator/internal/prepaid/x402.go:requirementsFor",
+        "phase4-coordinator/internal/prepaid/x402.go:parsePayment",
+        "phase4-coordinator/internal/prepaid/service.go:topUp",
+        "phase4-coordinator/internal/config/prepaid.go:validatePrepaid"
+      ],
+      "tests": [
+        "phase4-coordinator/internal/prepaid/service_test.go:TestTopUpRefusesPaymentsItDidNotAskFor",
+        "phase4-coordinator/internal/prepaid/service_test.go:TestClosedAndUnauthorized"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2644",
+        "rationale": "SPEC-052 v0.1.0 lets a buyer pay as they go from a crypto wallet. Every requirement stays pending until a wallet tops up and a paid request is served through the live gateway."
+      }
+    },
+    {
+      "requirement_id": "SPEC-052-R002",
+      "spec_id": "SPEC-052",
+      "state": "pending",
+      "implementation": [
+        "phase4-coordinator/internal/prepaid/chain.go:findPayment",
+        "phase4-coordinator/internal/prepaid/chain.go:paidBy",
+        "phase4-coordinator/internal/prepaid/service.go:reconcile",
+        "phase4-coordinator/internal/billing/prepaid.go:BeginPrepaidPayment",
+        "phase4-coordinator/internal/billing/prepaid.go:CreditPrepaidPayment"
+      ],
+      "tests": [
+        "phase4-coordinator/internal/prepaid/service_test.go:TestTopUpCreditsWhatTheChainShows",
+        "phase4-coordinator/internal/prepaid/service_test.go:TestTopUpIgnoresTheFacilitatorsWord",
+        "phase4-coordinator/internal/prepaid/service_test.go:TestTopUpThatNeverLandsExpires",
+        "phase4-coordinator/internal/prepaid/service_test.go:TestPaidByNeedsItsOwnTransfer",
+        "phase4-coordinator/internal/billing/prepaid_test.go:TestPrepaidPaymentCreditsOnce"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2644",
+        "rationale": "SPEC-052 v0.1.0 lets a buyer pay as they go from a crypto wallet. Every requirement stays pending until a wallet tops up and a paid request is served through the live gateway."
+      }
+    },
+    {
+      "requirement_id": "SPEC-052-R003",
+      "spec_id": "SPEC-052",
+      "state": "pending",
+      "implementation": [
+        "phase4-coordinator/internal/billing/prepaid.go:AdmitPrepaid",
+        "phase4-coordinator/internal/buyer/allowance_hook.go:admitAllowance",
+        "phase4-coordinator/internal/buyer/allowance_hook.go:prepaidCreditBound",
+        "phase5-gateway/internal/router/stake_allowance.go:reserveAllowanceOnly",
+        "phase5-gateway/internal/router/prepaid.go:notePrepaid"
+      ],
+      "tests": [
+        "phase4-coordinator/internal/buyer/prepaid_hook_test.go:TestPrepaidBalanceFundsRequestsPastTheFreeQuota",
+        "phase4-coordinator/internal/billing/prepaid_test.go:TestPrepaidHoldIsChargedFromTheLedger",
+        "phase5-gateway/internal/router/prepaid_test.go:TestPrepaidAccountPaysFromItsBalance"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2644",
+        "rationale": "SPEC-052 v0.1.0 lets a buyer pay as they go from a crypto wallet. Every requirement stays pending until a wallet tops up and a paid request is served through the live gateway."
+      }
+    },
+    {
+      "requirement_id": "SPEC-052-R004",
+      "spec_id": "SPEC-052",
+      "state": "pending",
+      "implementation": [
+        "phase4-coordinator/internal/billing/prepaid.go:ChargePrepaidHolds",
+        "phase4-coordinator/internal/billing/prepaid.go:prepaidRequestFinal",
+        "phase4-coordinator/internal/billing/prepaid.go:chargePrepaidHold"
+      ],
+      "tests": [
+        "phase4-coordinator/internal/billing/prepaid_test.go:TestPrepaidHoldIsChargedFromTheLedger",
+        "phase4-coordinator/internal/billing/prepaid_test.go:TestPrepaidOrphanedHoldIsClosed",
+        "test/integration/prepaid_balance_integration_test.go:TestPrepaidBalancePaysOnlyForVerifiedWork"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2644",
+        "rationale": "SPEC-052 v0.1.0 lets a buyer pay as they go from a crypto wallet. Every requirement stays pending until a wallet tops up and a paid request is served through the live gateway."
+      }
+    },
+    {
+      "requirement_id": "SPEC-052-R005",
+      "spec_id": "SPEC-052",
+      "state": "pending",
+      "implementation": [
+        "phase5-gateway/internal/router/prepaid.go:handleBalance",
+        "phase5-gateway/internal/router/prepaid.go:handlePrepaidAccount",
+        "phase4-coordinator/internal/prepaid/service.go:ServeHTTP"
+      ],
+      "tests": [
+        "phase5-gateway/internal/router/prepaid_test.go:TestPrepaidAccountPaysFromItsBalance",
+        "phase4-coordinator/internal/prepaid/service_test.go:TestClosedAndUnauthorized",
+        "test/integration/prepaid_balance_integration_test.go:TestPrepaidBalancePaysOnlyForVerifiedWork"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2644",
+        "rationale": "SPEC-052 v0.1.0 lets a buyer pay as they go from a crypto wallet. Every requirement stays pending until a wallet tops up and a paid request is served through the live gateway."
       }
     }
   ]

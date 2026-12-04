@@ -277,7 +277,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", swarmErrCode, swarmErrMsg)
 		return
 	}
-	if s.isWholesaleAccount(subject.AccountID) {
+	if s.isWholesaleAccount(subject.AccountID) || isPrepaidAccount(subject.AccountID) {
 		dailyQuota = s.dailyQuotaForAccount(r.Context(), subject.AccountID)
 	}
 	// The encoded envelope needs base64 expansion and bounded clear metadata.
@@ -934,7 +934,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// the closure reads the field after that on every path that reads it
 	// (SPEC-006-R028 served path).
 	defer func() { timing.observeCoordinatorTrailers(resp.Trailer) }()
-	s.noteAllowanceResponse(r, &subject, resp.Header)
+	s.noteAllowanceResponse(r, &subject, resp)
 	if priorProviderDispatch {
 		if resp.Header == nil {
 			resp.Header = http.Header{}

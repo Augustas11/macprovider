@@ -298,6 +298,14 @@ billing:
   quarantine_resolution_force_void_enabled: false
 
 
+# SPEC-052: buyers top up a prepaid balance with USDC on Base. Without pay_to no
+# payment is taken. facilitator_url is an x402 v2 facilitator; rpc_urls needs
+# two or more Base endpoints on different hosts, and all must confirm a payment.
+# prepaid:
+#   pay_to: "0x..."
+#   facilitator_url: "https://..."
+#   rpc_urls: ["https://...", "https://..."]
+
 # SPEC-050 MALIBU stake allowance (#1062). Always on; the budget sets its size.
 # An account locks MALIBU its providers hold and gets a daily inference
 # allowance: min(stake * credits_per_malibu, per_account_daily_cap_credits),

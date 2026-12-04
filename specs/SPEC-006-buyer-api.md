@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.91 (2026-12-04, §5.4.2 adds the `vllm` engine selector)
+**Version:** 0.9.92 (2026-12-04, one pool model name over several builds; prepaid wallet balance)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.92 (2026-12-04):** §5.4.3. A pool model name shared by several builds is served by one of them (SPEC-042-R015). §7.7 and §5.5: the SPEC-052 prepaid balance (`/v1/balance`), `402 insufficient_balance` and `billing_class` `prepaid`. Payment UI and docs for it are allowed.
 
 **Change log v0.9.91 (2026-12-04):** §5.4.2 and §8.3. The engine selector gains `vllm`, mapped to `vllm_loopback` (SPEC-010-R009(h)). It is non-native like the other external engines.
 
@@ -870,7 +872,7 @@ SPEC-007 marketplace or third-party marketplace seller integration remains out o
 
 SPEC-006 MAY record data that later specs use, such as provider contribution counters and user feedback ratings.
 
-SPEC-006 MUST NOT create buyer-visible payout, earning, donation, or payment promises.
+SPEC-006 MUST NOT create buyer-visible payout, earning, donation, or payment promises other than the SPEC-052 balance.
 
 ### 1.9 Critical constraints
 
@@ -1058,7 +1060,7 @@ Tiered escalation requirements:
 
 Not in v1.
 
-Do not include a donation button, "support us" link, or any payment-adjacent UI element.
+Do not include a donation button or "support us" link. The only payment UI is the SPEC-052 balance.
 
 If users ask, operator can point them at a future SPEC-005 rewards discussion.
 
@@ -2418,7 +2420,7 @@ A SPEC-042-R015 pool model is a model a Trusted Pool creator signed into one poo
 
 1. **Default `/v1/models`.** The default response (§5.3), the tier-1 disclosure (§5.3.1), and `GET /v1/openrouter/models` (§5.3.2) MUST NOT contain a pool model.
 2. **Pool view.** An authenticated `GET /v1/models` request carrying an authorized pool selection lists only that pool's current entries, excluding global catalog models, model classes, and entries from any other pool. Each pool model is a model object with `id` equal to its `pool_model_id`, `object: "model"`, and a closed `macprovider_pool_model` object with exactly: `pool_id`; `pool_model_id`; `disclosure_class` (`"pool_attested_unverified"`); `disclosure_text` (`"Pool-attested, not network-verified"` or a localization with the same meaning); `runtime_sources` (the entry's `allowed_runtime_sources`); `artifact_hash_algorithm`; `artifact_hash`; `max_context_tokens`; `price` (exactly `prompt_rate_per_mtok`, `prompt_cache_hit_rate_per_mtok`, `completion_rate_per_mtok`, and the `default` row's `global_multiplier_ppm`, the values a new reservation would use under SPEC-005-R015); `price_source` (`"pool_creator_signed"`); `manifest_version`; and `manifest_core_digest`. The object MUST NOT alias a SPEC-010 canonical id, carry a catalog-verified hash status, or imply global availability. An entry whose bindings are all ineligible is still listed, without `is_ready`-style availability claims.
-3. **Chat requests.** A chat request on that pool's authorized route naming a `pool_model_id` is priced under SPEC-005-R015 and routed under SPEC-042-R004/R005. When no member is eligible the existing `pool_no_eligible_member` applies; there is no spill to a catalog model or to global.
+3. **Chat requests.** A chat request on that pool's authorized route naming a `pool_model_id` is priced under SPEC-005-R015 and routed under SPEC-042-R004/R005. When no member is eligible the existing `pool_no_eligible_member` applies; there is no spill to a catalog model or to global. A request MAY instead name the part of the id before a final `--<build>` suffix (v0.9.92): one of that model's builds serves it, at the price they share (SPEC-042-R015).
 4. **Response disclosure.** Every successful coordinator response served for a pool model carries `X-MacProvider-Model-Disclosure: pool_attested_unverified` and `X-MacProvider-Pool-Manifest-Core-Digest` set to the route snapshot's 64-lowercase-hex `manifest_core_digest`, next to the existing `X-MacProvider-Engine` (§5.4.2). The gateway forwards each only when it is byte-exactly that literal or 64 lowercase hex respectively, and drops any other value. The disclosure is committed at the first successful response write, only after actual provider dispatch, using that attempt's immutable route snapshot. A refused response, including a refusal after selection but before the first successful write, carries neither header. A response for any other model never carries either header. Once a successful streaming response is committed, a later stream failure does not retroactively change its headers.
 5. **Copy.** Buyer docs MUST say that a pool model's identity and price are signed by the pool creator, that the artifact hash names the bytes the provider's CLI hashed and not proof that the serving process loaded them, and that the network does not verify the model (SPEC-042-R004 administrative trust).
 
@@ -2725,7 +2727,8 @@ Implemented fields (v0.9.83). `window` echoes the resolved window and
 `window_start` its RFC 3339 start: the UTC day for `today`, else 7 or 30 days
 back, clamped to the oldest demand row the gateway keeps (14 days).
 `billing_class` is `donation` for public accounts (SPEC-005 D1) and
-`wholesale_postpaid` for wholesale accounts (D1a). `quota` carries
+`wholesale_postpaid` for wholesale accounts (D1a) and `prepaid` for accounts
+issued by SPEC-052-R005. `quota` carries
 `daily_tokens_limit` (the limit chat admission enforces for this account),
 `daily_tokens_used`, `daily_tokens_reserved`, `daily_tokens_remaining`,
 `window_date`, `resets_at`, `concurrency_limit` and `request_rate_per_second`.
@@ -3495,6 +3498,10 @@ coordinator cannot answer and the account's last known overage setting is off,
 it returns `503 api_error` with code `allowance_unavailable`. SPEC-050-R007 and
 SPEC-050-R014 own both.
 
+When an account has a SPEC-052 balance that cannot cover a request past its free
+quota, the gateway returns `402 insufficient_quota` with code
+`insufficient_balance` (`retryable` `false`).
+
 ### 7.8 Bounded slot queueing
 
 The gateway MUST NOT queue requests indefinitely waiting for provider slots.
@@ -3976,7 +3983,7 @@ Docs MUST include the model identity caveat from Section 13.5.
 
 Docs MUST avoid premium inference positioning.
 
-Docs MUST not include donation or payment links.
+Docs MUST not include donation links. Payment docs cover only the SPEC-052 balance.
 
 ### 12.6 Signup disclosure contract
 

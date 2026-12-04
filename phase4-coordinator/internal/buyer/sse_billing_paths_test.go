@@ -470,8 +470,14 @@ func TestCompletionEstimateBasis(t *testing.T) {
 	if got := *a.completionEstimate(s, r, &forwardState{}, nil); got != base {
 		t.Fatalf("unreported completion estimate=%d, want the byte estimate %d", got, base)
 	}
-	if got, want := *a.completionEstimate(s, r, &forwardState{}, &reported), base+int64(len("Hello")); got != want {
-		t.Fatalf("text ceiling=%d, want %d", got, want)
+	if got := *a.completionEstimate(s, r, &forwardState{}, &reported); got != completionCeilingAllowance+2 {
+		t.Fatalf("text ceiling=%d, want the delivered text's", got)
+	}
+	// A cancelled stream's delivered count is bounded the same way.
+	var cancelled requestLogAttempt
+	a.applyUsage(s, r, &forwardState{}, &cancelled, sseUsage{completion: &reported})
+	if cancelled.EstimatedCompTokens == nil || *cancelled.EstimatedCompTokens != completionCeilingAllowance+2 {
+		t.Fatalf("cancelled ceiling=%v", cancelled.EstimatedCompTokens)
 	}
 	// A held tool selection sends no reasoning, so the output limit bounds it.
 	if got := *a.completionEstimate(s, r, &forwardState{toolSelection: &toolSelectionPolicy{mode: "none"}}, &reported); got != 4096 {

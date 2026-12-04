@@ -83,13 +83,13 @@ func nonStreamCeilingCases(t *testing.T, bytesPerToken int64) []nonStreamCeiling
 	inflated := chatBodyOfSize(t, 1800, 5000)
 	unreported := chatBodyOfSize(t, 1800, -1)
 	return []nonStreamCeilingCase{
-		{name: "honest report under the body ceiling bills the report", body: honest, reported: 400, wantEstimate: 1800, wantBilledComp: 400},
-		{name: "inflated report clamps to body bytes", body: inflated, reported: 5000, wantEstimate: 1800, wantBilledComp: 1800},
+		{name: "honest report under the text ceiling bills the report", body: honest, reported: 400, wantEstimate: buyer.NonStreamCompletionCeilingForTest(honest), wantBilledComp: 400},
+		{name: "inflated report clamps to the text ceiling", body: inflated, reported: 5000, wantEstimate: buyer.NonStreamCompletionCeilingForTest(inflated), wantBilledComp: buyer.NonStreamCompletionCeilingForTest(inflated)},
 		{name: "unreported completion keeps the /16 estimate", body: unreported, reported: -1, wantEstimate: (1800 + bytesPerToken - 1) / bytesPerToken, wantBilledComp: (1800 + bytesPerToken - 1) / bytesPerToken},
 	}
 }
 
-func TestNonStreamingCompletionCeilingIsBodyBytes(t *testing.T) {
+func TestNonStreamingCompletionCeilingIsTheText(t *testing.T) {
 	for _, tc := range nonStreamCeilingCases(t, 16) {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -144,7 +144,7 @@ func TestNonStreamingCompletionCeilingIsBodyBytes(t *testing.T) {
 	}
 }
 
-func TestWSNonStreamingCompletionCeilingIsBodyBytes(t *testing.T) {
+func TestWSNonStreamingCompletionCeilingIsTheText(t *testing.T) {
 	// The settlement harness configures no output ceiling, so the unreported
 	// estimate uses the defensive 4-byte fallback; only its basis is unchanged.
 	for _, tc := range nonStreamCeilingCases(t, 4) {
@@ -176,8 +176,8 @@ func TestWSNonStreamingCompletionCeilingIsBodyBytes(t *testing.T) {
 	}
 }
 
-// The streaming ceiling is ceil(SSE bytes / 16) plus the delivered text bytes,
-// not the whole body length, and is attached to a reported-usage row.
+// The streaming ceiling follows the delivered text, not the body length, and is
+// attached to a reported-usage row.
 func TestStreamingCompletionEstimateIsNotTheNonStreamCeiling(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -208,9 +208,9 @@ func TestStreamingCompletionEstimateIsNotTheNonStreamCeiling(t *testing.T) {
 	}
 	row := latestCeilingLedgerRow(t, dbPath)
 	delivered := int64(rr.Body.Len())
-	want := (delivered+15)/16 + int64(len("ok"))
+	want := buyer.NonStreamCompletionCeilingForTest([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
 	if !row.estimate.Valid || row.estimate.Int64 != want {
-		t.Fatalf("streaming estimated_completion_tokens=%v want ceil(%d/16)+2=%d", row.estimate, delivered, want)
+		t.Fatalf("streaming estimated_completion_tokens=%v want the delivered text's %d (%d bytes delivered)", row.estimate, want, delivered)
 	}
 	if !row.completion.Valid || row.completion.Int64 != 1 {
 		t.Fatalf("streaming completion=%v want 1", row.completion)
@@ -232,18 +232,22 @@ func toolCallJSONOfSize(t *testing.T, size int, completion int64) []byte {
 }
 
 // A streaming tool-call request the provider answers with one JSON body is
-// clamped to that body's length, not to /16 of the rendered SSE.
-func TestStreamingToolCallJSONCompletionCeilingIsProviderBodyBytes(t *testing.T) {
+// clamped to that body's text, not to /16 of the rendered SSE.
+func TestStreamingToolCallJSONCompletionCeilingIsProviderText(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		reported       int64
 		wantBilledComp int64
 	}{
 		{name: "honest report bills the report", reported: 400, wantBilledComp: 400},
-		{name: "inflated report clamps to the provider body length", reported: 5000, wantBilledComp: 1800},
+		{name: "inflated report clamps to the provider's text", reported: 5000, wantBilledComp: -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := toolCallJSONOfSize(t, 1800, tc.reported)
+			ceiling := buyer.NonStreamCompletionCeilingForTest(body)
+			if tc.wantBilledComp < 0 {
+				tc.wantBilledComp = ceiling
+			}
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write(body)
@@ -271,8 +275,8 @@ func TestStreamingToolCallJSONCompletionCeilingIsProviderBodyBytes(t *testing.T)
 				t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 			}
 			row := latestCeilingLedgerRow(t, dbPath)
-			if !row.estimate.Valid || row.estimate.Int64 != 1800 {
-				t.Fatalf("estimated_completion_tokens=%v want the provider body length 1800", row.estimate)
+			if !row.estimate.Valid || row.estimate.Int64 != ceiling {
+				t.Fatalf("estimated_completion_tokens=%v want the provider text's %d", row.estimate, ceiling)
 			}
 			if !row.completion.Valid || row.completion.Int64 != tc.reported {
 				t.Fatalf("stored provider completion=%v want %d", row.completion, tc.reported)

@@ -78,6 +78,20 @@ console.log(resp.choices[0].message.content);</code></pre>
 <a href="/docs#disclosures">Disclosures</a>
 </nav>
 </section>
+<section class="panel stake" id="balance-panel" aria-labelledby="balance-title">
+<h2 id="balance-title">Prepaid balance</h2>
+<p class="muted">Add USDC on Base from your wallet. Free daily tokens are used first, then the balance pays for exactly what each request used. 1 USDC is 1 USD of usage.</p>
+{{if not .HasAPIKey}}<div class="key-row"><input class="key-input" id="balance-key" type="password" autocomplete="off" placeholder="Paste your API key" aria-label="API key"><button class="btn" id="balance-load" type="button">Load</button></div>
+<p class="muted">No account? <button class="btn" id="balance-new" type="button">Create an API key without signing in</button></p>{{end}}
+<div id="balance-new-key" hidden><code class="key" id="balance-new-key-text"></code><p class="muted">Save this key now. It is shown once and is the only way to use the balance.</p></div>
+<dl class="stake-fields" id="balance-fields" hidden>
+<dt>Available</dt><dd id="balance-available">-</dd>
+<dt>Held by running requests</dt><dd id="balance-held">-</dd>
+<dt>Spent</dt><dd id="balance-spent">-</dd>
+</dl>
+<div class="key-row"><input class="key-input" id="balance-amount" inputmode="decimal" value="5" aria-label="Amount in USDC"><button class="btn" id="balance-pay" type="button">Add USDC</button></div>
+<p class="muted" id="balance-status" role="status"></p>
+</section>
 <section class="panel stake" id="stake-panel" aria-labelledby="stake-title">
 <h2 id="stake-title">MALIBU stake allowance</h2>
 <p class="muted">{{.StakeDisclosure}}</p>
@@ -110,6 +124,82 @@ set("stake-staked",b.staked_malibu);set("stake-unlocking",b.unlocking_malibu);se
 toggle.addEventListener("click",async()=>{if(overage===null)return;try{const r=await fetch("/v1/stake/overage",{method:"POST",headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},body:JSON.stringify({enabled:!overage})});if(r.ok){await load()}else{status.textContent="Could not change overage"}}catch(e){status.textContent="Could not change overage"}});
 const loadBtn=document.getElementById("stake-load");if(loadBtn){loadBtn.addEventListener("click",()=>{key=document.getElementById("stake-key").value.trim();load()})}
 load()})();
+(() => {
+  const el = id => document.getElementById("balance-" + id);
+  const shown = document.getElementById("api-key");
+  let key = shown ? shown.textContent.trim() : "";
+  const say = text => { el("status").textContent = text; };
+  const message = (body, fallback) => (body.error && (body.error.message || body.error)) || fallback;
+  async function call(path, options = {}) {
+    const response = await fetch("/v1/balance" + path, {
+      cache: "no-store", ...options, headers: { Authorization: "Bearer " + key, ...options.headers },
+    });
+    return { response, body: await response.json() };
+  }
+  function show(body) {
+    for (const name of ["available", "held", "spent"]) el(name).textContent = body[name] + " USDC";
+    el("fields").hidden = false;
+  }
+  async function load() {
+    if (!key) return;
+    const { response, body } = await call("");
+    if (!response.ok) return say(message(body, "Could not load the balance"));
+    show(body);
+    say(body.payments_open ? "" : "Wallet payments are not open yet.");
+  }
+  async function pay() {
+    if (!key) return say("Paste or create an API key first.");
+    if (!window.ethereum) return say("No browser wallet found.");
+    const path = "/topup?amount=" + encodeURIComponent(el("amount").value.trim());
+    const asked = await call(path, { method: "POST" });
+    if (asked.response.status !== 402) return say(message(asked.body, "Could not start the payment"));
+    const terms = asked.body.accepts[0];
+    const [from] = await ethereum.request({ method: "eth_requestAccounts" });
+    await ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: "0x2105" }] });
+    const nonce = "0x" + [...crypto.getRandomValues(new Uint8Array(32))].map(b => b.toString(16).padStart(2, "0")).join("");
+    const authorization = {
+      from, to: terms.payTo, value: terms.amount, validAfter: "0",
+      validBefore: String(Math.floor(Date.now() / 1000) + terms.maxTimeoutSeconds), nonce,
+    };
+    const field = (name, type) => ({ name, type });
+    say("Confirm the payment in your wallet.");
+    const signature = await ethereum.request({ method: "eth_signTypedData_v4", params: [from, JSON.stringify({
+      types: {
+        EIP712Domain: [field("name", "string"), field("version", "string"), field("chainId", "uint256"), field("verifyingContract", "address")],
+        TransferWithAuthorization: [field("from", "address"), field("to", "address"), field("value", "uint256"),
+          field("validAfter", "uint256"), field("validBefore", "uint256"), field("nonce", "bytes32")],
+      },
+      primaryType: "TransferWithAuthorization",
+      domain: { name: terms.extra.name, version: terms.extra.version, chainId: 8453, verifyingContract: terms.asset },
+      message: authorization,
+    })] });
+    say("Waiting for the payment to settle...");
+    const payment = btoa(JSON.stringify({ x402Version: 2, resource: asked.body.resource, accepted: terms, payload: { signature, authorization } }));
+    const paid = await call(path, { method: "POST", headers: { "PAYMENT-SIGNATURE": payment } });
+    if (!paid.response.ok) return say(message(paid.body, "The payment failed"));
+    show(paid.body);
+    say(paid.body.payment === "credited" ? "Added." : "The payment is settling. It is added to your balance automatically.");
+  }
+  async function create() {
+    const response = await fetch("/v1/balance/account", { method: "POST" });
+    const body = await response.json();
+    if (!response.ok) return say(message(body, "Could not create a key"));
+    key = body.api_key;
+    el("new-key-text").textContent = key;
+    el("new-key").hidden = false;
+    el("new").disabled = true;
+    await load();
+  }
+  const guard = (button, action) => button && button.addEventListener("click", async () => {
+    button.disabled = true;
+    try { await action(); } catch (error) { say((error && error.message) || "Something went wrong"); }
+    if (action !== create || !key) button.disabled = false;
+  });
+  guard(el("pay"), pay);
+  guard(el("new"), create);
+  guard(el("load"), async () => { key = el("key").value.trim(); await load(); });
+  load().catch(() => say("Could not load the balance"));
+})();
 </script>
 </body>
 </html>

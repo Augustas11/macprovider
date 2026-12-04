@@ -132,6 +132,7 @@ type Config struct {
 	Onboarding                   OnboardingConfig             `yaml:"onboarding"`
 	MalibuEmission               MalibuEmissionConfig         `yaml:"malibu_emission"`
 	StakeAllowance               StakeAllowanceConfig         `yaml:"stake_allowance"`
+	Prepaid                      PrepaidConfig                `yaml:"prepaid"`
 	AutotuneFeeds                AutotuneFeedsConfig          `yaml:"autotune"`
 	ProofOfWeights               ProofOfWeightsConfig         `yaml:"proof_of_weights"`
 	AdmissionCanaryHarness       AdmissionCanaryHarnessConfig `yaml:"admission_canary_harness"`
@@ -3444,6 +3445,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateBillingRetention(); err != nil {
+		return err
+	}
+	if err := c.validatePrepaid(); err != nil {
 		return err
 	}
 	if err := c.validateStakeAllowance(); err != nil {

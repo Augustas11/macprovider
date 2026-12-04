@@ -273,6 +273,9 @@ func (s *Server) Handler() http.Handler {
 	// SPEC-050-R011 MALIBU stake allowance account surface.
 	mux.HandleFunc("/v1/stake", s.handleStakeProxy)
 	mux.HandleFunc("/v1/stake/", s.handleStakeProxy)
+	// SPEC-052 prepaid wallet balance.
+	mux.HandleFunc("/v1/balance", s.handleBalance)
+	mux.HandleFunc("/v1/balance/", s.handleBalance)
 	mux.Handle("/v1/relay-blind/route-reservations", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleRelayBlindRouteReservations)))
 	mux.Handle(privacyDirectoryRoute, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePrivacyDirectory)))
 	mux.Handle(privacyDirectoryLogRoute, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePrivacyDirectoryLog)))
@@ -1036,6 +1039,8 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	billingClass := "donation"
 	if s.isWholesaleAccount(validation.AccountID) {
 		billingClass = "wholesale_postpaid"
+	} else if isPrepaidAccount(validation.AccountID) {
+		billingClass = "prepaid"
 	}
 	remaining := limit - used - reserved
 	if remaining < 0 {
@@ -2060,7 +2065,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"creator_upstream_error": true, "creator_identity_lookup_failed": true,
 	"demo_creator_forbidden": true, "wallet_session_creator_forbidden": true,
 	// SPEC-050-R011 /v1/stake proxy.
-	"stake_upstream_error": true, "stake_identity_lookup_failed": true,
+	"stake_upstream_error": true, "balance_upstream_error": true, "stake_identity_lookup_failed": true,
 	"demo_stake_forbidden": true, "wallet_session_stake_forbidden": true,
 	// SPEC-006-R016 buyer engine selection: the named engine cannot serve the
 	// same request on this route later, and a bad selector is a client error.

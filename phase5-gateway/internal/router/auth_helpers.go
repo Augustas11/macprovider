@@ -107,6 +107,9 @@ func (s *Server) dailyQuotaForAccount(ctx context.Context, accountID string) int
 	if s.isWholesaleAccount(accountID) {
 		return wholesaleAccountDailyQuota
 	}
+	if isPrepaidAccount(accountID) {
+		return 0
+	}
 	return s.effectiveAccountDailyQuota(ctx)
 }
 

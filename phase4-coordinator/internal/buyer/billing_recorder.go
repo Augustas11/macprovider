@@ -218,6 +218,8 @@ type billingRecorder struct {
 	// "" otherwise). An allowance funding runs the SPEC-050-R010
 	// self-dealing check before the ledger insert.
 	allowanceFunding string
+	// prepaid marks a request the SPEC-052 balance pays for.
+	prepaid bool
 }
 
 type pendingSettlementReceipt struct {

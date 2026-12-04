@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 )
 
 // SPEC-050 allowance admission on the coordinator chat hop. The gateway sends
@@ -75,6 +76,31 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), allowanceHookTimeout)
 	defer cancel()
+	// SPEC-052: a retry of a request the prepaid balance already pays for stays
+	// on it; a new one uses the balance only after the free sources refused.
+	prepaid := func(canStart bool) (decided, ok bool) {
+		d, err := billingStore.AdmitPrepaid(ctx, accountID, externalRequestID, model, s.prepaidCreditBound(model, input, output), canStart, s.now())
+		switch {
+		case err != nil:
+			s.log.Warn().Err(err).Str("request_id", externalRequestID).Msg("prepaid admission failed")
+			return true, unavailable("prepaid store error")
+		case d.Held:
+			// The gateway treats it as an allowance: paid for outside the
+			// daily quota.
+			w.Header().Set(allowanceFundingHeader, billing.AllowanceFundingAllowance)
+			rec.prepaid = true
+			return true, true
+		case d.Short:
+			msg := "Prepaid balance is too low for this request; add funds at /v1/balance/topup or lower max_tokens"
+			rec.logBuyerFailure(http.StatusPaymentRequired, msg)
+			writeErrorTyped(w, http.StatusPaymentRequired, "insufficient_quota", "insufficient_balance", msg)
+			return true, false
+		}
+		return false, false
+	}
+	if decided, ok := prepaid(false); decided {
+		return ok
+	}
 	decision, err := billingStore.AdmitAllowance(ctx, billing.AllowanceAdmission{
 		AccountID: accountID, RequestID: externalRequestID, Model: model,
 		BoundCredits: s.AllowanceCreditBound(model, input, output), Required: required, Now: s.now(),
@@ -90,6 +116,11 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 	}
 	w.Header().Set(allowanceActiveHeader, active)
 	if decision.Funding == billing.AllowanceFundingRefused {
+		if required && decision.OverageEnabled {
+			if decided, ok := prepaid(true); decided {
+				return ok
+			}
+		}
 		code, msg := "allowance_exhausted", "Daily allowance exhausted and overage is off"
 		if required && decision.OverageEnabled {
 			code, msg = "quota_exhausted", "Quota exhausted"
@@ -109,11 +140,29 @@ func (s *Server) admitAllowance(w http.ResponseWriter, r *http.Request, rec *bil
 	return true
 }
 
+// prepaidCreditBound prices a pool model at its signed entry, not at the global
+// rate card.
+func (s *Server) prepaidCreditBound(model string, input, output int64) int64 {
+	poolID, _, ok := poolmanifest.ParsePoolModelID(model)
+	if !ok || s.trustPools == nil {
+		return s.AllowanceCreditBound(model, input, output)
+	}
+	builds := poolModelBuilds(model, poolID, s.trustPools.Snapshot(poolID))
+	if len(builds) == 0 {
+		return s.AllowanceCreditBound(model, input, output)
+	}
+	price := builds[0].Pricing
+	return billing.AllowanceCreditBound(billing.RateCardEntry{
+		PromptCreditsPerMtok:     int64(price.PromptRatePerMtok),
+		CompletionCreditsPerMtok: int64(price.CompletionRatePerMtok),
+	}, s.economicsSnapshotForModel(model).multiplierPPM, input, output)
+}
+
 // closeAllowance records the request's per-attempt split and allowance spend
 // once the handler is done with every attempt (SPEC-050-R008). A failure is
 // left to the reaper, which closes stale holds.
 func (s *Server) closeAllowance(rec *billingRecorder, accountID, externalRequestID string) {
-	if rec.allowanceFunding == "" {
+	if rec.allowanceFunding == "" && !rec.prepaid {
 		return
 	}
 	billingStore, _, _ := s.billingState()
@@ -122,6 +171,12 @@ func (s *Server) closeAllowance(rec *billingRecorder, accountID, externalRequest
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), allowanceHookTimeout)
 	defer cancel()
+	if rec.prepaid {
+		if err := billingStore.ClosePrepaidHold(ctx, accountID, externalRequestID, s.now()); err != nil {
+			s.log.Warn().Err(err).Str("request_id", externalRequestID).Msg("prepaid close failed; it is closed when this process ends")
+		}
+		return
+	}
 	if err := billingStore.CloseAllowanceReservation(ctx, accountID, externalRequestID, s.now()); err != nil {
 		s.log.Warn().Err(err).Str("request_id", externalRequestID).Msg("allowance close failed; the reaper will close it")
 	}

@@ -432,6 +432,14 @@ malibu_emission:
   # Optional Base USDC dual-RPC URLs for E2 wallet-balance unlock checks (SPEC-026 §5.2).
   # base_usdc_balance_rpc_urls: []
 
+# SPEC-052: buyers top up a prepaid balance with USDC on Base. Without pay_to no
+# payment is taken. facilitator_url is an x402 v2 facilitator; rpc_urls needs
+# two or more Base endpoints on different hosts, and all must confirm a payment.
+# prepaid:
+#   pay_to: "0x..."
+#   facilitator_url: "https://..."
+#   rpc_urls: ["https://...", "https://..."]
+
 # Auto-update recommendation surface. The coordinator forwards
 # `latest_binary_version` as `recommended_binary_version` in its
 # `hello_ack` / `auth_response` frame.

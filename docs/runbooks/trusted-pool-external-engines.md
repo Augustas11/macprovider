@@ -176,6 +176,15 @@ or `omlx_loopback` (v0.20.0) must not be cut before every consumer reads it
    `X-MacProvider-Engine: <runtime_source>` and a receipt, and the settlement
    records `pool_operator_attested` usage.
 
+## One model name over several builds
+
+To serve one model from different engines or file formats, sign one entry per
+build and end each id with `--<build>`, for example
+`pool/<pool-id>/qwen3-8b--gguf` and `pool/<pool-id>/qwen3-8b--mlx`. Give them
+the same three rates. Buyers then request `pool/<pool-id>/qwen3-8b`, and the
+coordinator picks a build that is online and has a free slot. Receipts and
+billing name the build that served the request.
+
 ## Linux with an NVIDIA GPU
 
 `malibu-connector` does the CLI's job on Linux for a `llama-server`,

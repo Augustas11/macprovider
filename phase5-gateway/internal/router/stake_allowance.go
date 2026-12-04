@@ -160,7 +160,7 @@ func setAllowanceRequestHeaders(h http.Header, model, day string, inputUpperBoun
 // allowance funding, so a lost answer, a crash, or a coordinator without
 // SPEC-050 leaves it charged to the paid quota (SPEC-050-R014).
 func (s *Server) reserveAllowanceOnly(ctx context.Context, subject *usageSubject, req storage.ReservationRequest) (storage.QuotaDecision, error, bool) {
-	if !s.allowanceActive(ctx, subject.AccountID, req.WindowDate) {
+	if !s.allowanceActive(ctx, subject.AccountID, req.WindowDate) && !s.allowanceActive(ctx, subject.AccountID, prepaidMarker) {
 		return storage.QuotaDecision{}, nil, false
 	}
 	req.AllowanceOnly = true
@@ -178,7 +178,8 @@ func (s *Server) reserveAllowanceOnly(ctx context.Context, subject *usageSubject
 // allowance-only request the coordinator did not fund (a coordinator without
 // SPEC-050, or one rolled back) is put back on the paid quota and charged
 // there, even past its limit, so it is never served unfunded (SPEC-050-R014).
-func (s *Server) noteAllowanceResponse(r *http.Request, subject *usageSubject, h http.Header) {
+func (s *Server) noteAllowanceResponse(r *http.Request, subject *usageSubject, resp *http.Response) {
+	h := resp.Header
 	if h == nil {
 		return
 	}
@@ -195,6 +196,10 @@ func (s *Server) noteAllowanceResponse(r *http.Request, subject *usageSubject, h
 	}
 	if subject.AllowanceRequired && funding != allowanceFundingAllowance {
 		s.noteAllowanceDay(subject.AccountID, day, false)
+		if resp.StatusCode/100 == 2 {
+			// Served unfunded: this coordinator knows no SPEC-052 balance.
+			s.noteAllowanceDay(subject.AccountID, prepaidMarker, false)
+		}
 		subject.AllowanceFunded = false
 		if err := s.markFundingWithRetry(subject.AccountID, requestID(r), storage.FundingSourceQuota); err != nil {
 			slog.Error("allowance-only request not funded by the coordinator; its reservation stays on the paid quota",
@@ -253,17 +258,17 @@ func settlementFundingSource(subject usageSubject) string {
 
 const allowanceFundingAllowance = "allowance"
 
-// newStakeUpstreamRequest builds a request to the coordinator's internal
-// stake/allowance mount from an empty header set. Like the creator proxy it
-// is assembled from a parsed URL so the target can be pinned to the mount,
+// newInternalUpstreamRequest builds a request to one of the coordinator's
+// internal account mounts (stake, prepaid balance) from an empty header set.
+// Like the creator proxy it is assembled from a parsed URL so the target can be pinned to the mount,
 // never a chat route.
-func newStakeUpstreamRequest(ctx context.Context, method, target string, body []byte) (*http.Request, error) {
+func newInternalUpstreamRequest(ctx context.Context, method, target, prefix string, body []byte) (*http.Request, error) {
 	u, err := url.Parse(target)
 	if err != nil {
 		return nil, err
 	}
-	if !strings.HasPrefix(u.Path, stakeUpstreamPrefix) {
-		return nil, errors.New("stake proxy: upstream target outside the stake mount")
+	if !strings.HasPrefix(u.Path, prefix) {
+		return nil, errors.New("upstream target outside its internal mount")
 	}
 	req := (&http.Request{
 		Method:     method,
@@ -341,7 +346,7 @@ func (s *Server) handleStakeProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.CoordinatorTimeout())
 	defer cancel()
-	upReq, err := newStakeUpstreamRequest(ctx, method, s.stakeUpstreamTarget(route), body)
+	upReq, err := newInternalUpstreamRequest(ctx, method, s.stakeUpstreamTarget(route), stakeUpstreamPrefix, body)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "api_error", "stake_upstream_error", "Could not reach the stake service")
 		return

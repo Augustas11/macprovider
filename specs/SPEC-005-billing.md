@@ -1,7 +1,12 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.30 (2026-12-04, cached tokens are creditable under any conversation key)
+**Version:** 0.6.31 (2026-12-04, public buyers may prepay; a reported completion is bounded by its text)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.31 (2026-12-04):** (1) D1b (§2.1c): a public buyer may prepay
+from a wallet (SPEC-052). (2) §5.3 and §6.8: a reported completion is bounded by
+the text the attempt generated and by the request's output limit, not by the size
+of the response, so padding a response no longer raises what a provider is paid.
 
 **Change log v0.6.30 (2026-12-04):** §5.3.1 and `SPEC-005-R014`: a valid
 first-attempt cached count is creditable whenever the provider received the
@@ -749,7 +754,7 @@ It emits `ledger_payout_ready` rows that a future payout-rail spec may later con
 ### 1.3 Out of scope for v1
 
 - AntFeed USDC payment rail.
-- On-chain settlement of any kind.
+- On-chain settlement of any kind (buyer top-ups: SPEC-052).
 - Stripe, checkout, credit cards, fiat invoices, refunds, or buyer revenue.
 - Billing logic in the Phase 5 gateway.
 - SPEC-001 wire-format changes.
@@ -823,19 +828,23 @@ It is read-only except for the v0.6.7 **D3 storage and authoring-path** reopen (
 
 **Operator decision:** **D** - donation-only; no tip jar in v1; SPEC-005 ledger tracks provider credits only, not buyer revenue; no Stripe, no checkout, no credit card collection.
 **Normative effect:** Implementations MUST satisfy D1 exactly as written for public buyers.
-**Reference discipline:** Later sections may cite D1; they MUST NOT weaken it. D1a is the only approved exception and applies only to named wholesale partner accounts.
+**Reference discipline:** Later sections may cite D1; they MUST NOT weaken it. D1a (named wholesale partners) and D1b (prepaid wallet balance) are the only approved exceptions.
 
 ### 2.1a D1a - Wholesale partner postpaid USD statement (SCOPE reopen)
 
 **Operator decision:** Public D1 remains **D**. A named wholesale partner class (OpenRouter join on the live pool) MAY be billed by an operator-issued monthly postpaid USD statement derived from metered settled usage on **paid** SKUs. Free SKUs are $0 to the partner. Provider credits still follow D3/D5 `ComputeCredits` at 90% `provider_share` for both free and paid SKU work; Malibu absorbs free-SKU partner cost the same way it absorbs donation-tier public usage. Still no Stripe, no checkout, no card collection, no auto top-up.
 **Normative effect:**
-- Public buyers MUST remain donation-only under D1.
+- Public buyers remain under D1 and D1b.
 - Wholesale statements MUST be generated from coordinator `request_log` settled usage keyed by partner `account_id` + UTC calendar month. Identifiers MUST be `wholesale_statement_id` / `wholesale_period_statements` (not `invoice_id`, not `buyer_invoice`).
 - Paid SKU line items MUST convert rate-card credits to USD using the existing `usd_per_million_credits` peg (1 credit = $0.000001 when the peg is 1.0). Free SKU (`-free` alias) line items MUST be $0.
 - Live wholesale inference MUST NOT return HTTP 402. Unpaid statements are an operator kill-switch (disable the partner account or `kill_switch.all_public_api`), not a mid-request 402.
 - Billing logic MUST stay in `phase4-coordinator/internal/billing`. The Phase 5 gateway MUST NOT grow a billing package.
 **Reference discipline:** Later sections may cite D1a; they MUST NOT extend it to public buyers or introduce Stripe.
 **SPEC-050 allowance (v0.6.21).** Requests funded by a SPEC-050 MALIBU stake allowance are not partner-paid usage and are left off wholesale statements; SPEC-050-R008 owns that rule. Their provider credits follow D3/D5 unchanged (SPEC-050-R009).
+
+### 2.1c D1b - Prepaid wallet balance (SCOPE reopen, v0.6.31)
+
+**Operator decision (2026-12-04):** A public buyer MAY pay as they go from a balance they filled with USDC from a crypto wallet. SPEC-052 owns it. Free daily usage stays free. Still no Stripe, no cards, no automatic top-up. Provider credits follow D3/D5 unchanged.
 
 ### 2.1b request_log retention and the D1a usage fold (v0.6.24)
 
@@ -1510,18 +1519,10 @@ provider credit over 35 days), so v0.6 documents the shipped `/16` divisor and c
 reverting it; any future change to the divisor or the clamp direction is a money-path decision that
 MUST re-run the G1 probe and append a `beta/DECISION_CRITERIA.md` entry.
 
-**Streaming ceiling basis (v0.6.29).** `/16` alone falls below an honest count when output does
-not arrive one token per event; §6.8 defines the ceiling of a reported completed stream.
-
-**Non-streaming ceiling basis (v0.6.18, `beta/DECISION_CRITERIA.md` Entry 250).** The G1 rationale
-above holds for streaming, where `wire_bytes` are delivered SSE bytes and `/16` stays above the
-token count. For a whole non-streaming JSON body, `ceil(body_bytes/16)` is a lower bound on the
-completion, so used as a ceiling it clamped honest reports; since verified-receipt re-pricing
-applies the stored ceiling (§7.5b), it under-credited most non-streaming verified rows. A
-successful non-streaming attempt that reports its completion therefore records `body_bytes` as its
-ceiling: every non-special token decodes to at least one byte, so the body length is a sound upper
-bound that still clamps an inflated report. The clamp direction and the `/16` divisor are
-unchanged; the G1 probe was re-run for the new basis (Entry 250).
+**Ceiling of a reported completion (v0.6.31).** `/16` applies only to an attempt that reports no
+completion count. A reported count is bounded by the generated text (§6.8). Generated text is never
+stored, so the probe behind this basis counts text with the served models' own tokenizers: 5,136
+samples of prose, code, JSON and 22 other kinds of text in 4 tokenizers, none clamped.
 
 ### 5.3.1 Cache-eligibility gating and NULL semantics (SPEC-024 §14, folded in)
 
@@ -1794,21 +1795,15 @@ If a reconciliation summary needs to count provider-not-reached requests, it doe
 **Byte-estimate formula (reconciled to shipped code, v0.6).** The completion byte estimate is
 `ceil(bytes_emitted_so_far / tier2.output_bytes_per_token_ceiling)`, floored at 1 token and
 capped at the request-log usage cap (`estimatedCompletionTokensFromBytes`,
-`internal/buyer/server.go`). **Non-streaming basis (v0.6.18).** A successful non-streaming
-attempt (HTTP or WebSocket relay) that reports its completion records `body_bytes` (one byte
-per token, same floor and cap) as its completion ceiling
-(`nonStreamCompletionCeilingFromBytes`); one with no reported completion keeps the
-`/tier2.output_bytes_per_token_ceiling` estimate above. A streaming tool-call request that the
-provider answers with one JSON body (rendered to buyer SSE by the coordinator) uses the same
-basis over the provider's own JSON body, excluding SSE framing. Per-token SSE streaming is
-unchanged. **Reported completed streams (v0.6.29).** A completed SSE stream
-that reports its completion records, as its ceiling, the estimate above plus one token per
-delivered byte of text and of tool-call id, name, and arguments (`completionEstimate`,
-`internal/buyer/delivered_sse_accounting.go`). When the stream was fully delivered, the estimate
-uses the larger of the delivered bytes and the provider's original bytes, and the ceiling adds one
-token per byte of reasoning text the provider sent. For a request with a
-tool-selection policy, whose provider sends no reasoning, the ceiling is at least the request's
-authenticated output limit. A stream with no reported completion keeps the estimate above. The ceiling is a coordinator config knob with **default 16**; a
+`internal/buyer/server.go`). **Reported completions (v0.6.31).** When an attempt reports its
+completion count, streamed or not, completed or cancelled, the ceiling follows the text it
+generated (content, reasoning, refusal, tool-call names and arguments): the SPEC-006 §7.2.1 upper
+estimate of that text, at least one token per word of one or two letters, 24 per tool call, plus 64, and at most the
+request's authenticated output limit (`reportedCompletionCeiling`,
+`internal/buyer/completion_ceiling.go`). Response framing, padding and extra JSON fields do not
+raise it. A fully delivered stream also counts text the provider sent and the rendering dropped. A
+request with a tool-selection policy, whose provider sends no reasoning, is bounded by the output
+limit alone. The ceiling is a coordinator config knob with **default 16**; a
 non-positive ceiling falls back to a `4` divisor defensively (never the normal path). **This
 supersedes the prior `ceil(bytes/4)` text** (runbook item 2). The historical `ceil(bytes/4)` in
 **SPEC-006 v0.9.8 §17.7** is a documented **cross-spec drift** — SPEC-005 billing is authoritative

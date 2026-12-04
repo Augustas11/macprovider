@@ -46,6 +46,9 @@ type poolModelFixture struct {
 	noBounds   bool   // no configured pricing bounds
 	staleEvent bool   // the binding is for an older manifest version
 	routeErr   error  // the durable pool_manifest verdict (nil = supported)
+	slug       string // the entry's slug ("" = creator-model)
+	// otherBuild is a second signed entry that no provider serves.
+	otherBuild func(poolmanifest.PoolModelEntry) poolmanifest.PoolModelEntry
 	// midFlight runs while the provider holds the dispatched request
 	// (between routing and settlement, #1816 F2).
 	midFlight func(*poolModelHarness)
@@ -130,9 +133,16 @@ func newPoolModelHarness(t *testing.T, fx poolModelFixture) *poolModelHarness {
 		Pricing:         poolmanifest.PoolModelPricing{PromptRatePerMtok: 3000000, PromptCacheHitRatePerMtok: 300000, CompletionRatePerMtok: 7000000},
 		DisclosureClass: poolmanifest.PoolModelDisclosureClass, MaxContextTokens: 32768,
 	}
+	if fx.slug != "" {
+		entry.PoolModelID = "pool/" + poolID + "/" + fx.slug
+	}
 	if !native {
 		entry.ArtifactHashAlgorithm, entry.ArtifactHash = modelidentity.GGUFFileV1, poolModelGGUFHash
 		entry.AllowedRuntimeSources = []string{fx.runtime}
+	}
+	entries := []poolmanifest.PoolModelEntry{entry}
+	if fx.otherBuild != nil {
+		entries = []poolmanifest.PoolModelEntry{fx.otherBuild(entry), entry}
 	}
 
 	registry := pool.NewRegistry(nil)
@@ -220,7 +230,7 @@ func newPoolModelHarness(t *testing.T, fx poolModelFixture) *poolModelHarness {
 	routeable := trustpool.RouteableSnapshot{
 		PoolID: poolID, CreatorAccountID: externalRuntimeCreator, Members: []string{"p1"},
 		BuyerAccounts: []string{externalRuntimePoolAccount}, SettlementMode: billing.RouteSnapshotModeEnforce,
-		ModelEntries: []poolmanifest.PoolModelEntry{entry}, Routeable: true, Generation: externalRuntimeGeneration,
+		ModelEntries: entries, Routeable: true, Generation: externalRuntimeGeneration,
 		RouteableUntilUTC: time.Now().UTC().Add(time.Hour), ManifestVersion: poolModelVersion, ManifestCoreDigest: poolModelDigest,
 		LaunchEnvironment: "candidate",
 	}
@@ -409,6 +419,59 @@ func TestSPEC1816PoolModelRoutesSettlesAndDiscloses(t *testing.T) {
 			}
 			if ledger.usageSource != wantSource {
 				t.Fatalf("usage source = %q want %q", ledger.usageSource, wantSource)
+			}
+		})
+	}
+}
+
+// One buyer-facing name is served by whichever of its builds has a live
+// member, and the settled attempt names that exact build.
+func TestPoolModelNameSharedByBuilds(t *testing.T) {
+	for name, tc := range map[string]struct {
+		other      func(*poolmanifest.PoolModelEntry)
+		request    string
+		engine     string
+		wantStatus int
+	}{
+		"served build wins":        {request: "creator-model", wantStatus: http.StatusOK},
+		"exact build":              {request: "creator-model--mlx", wantStatus: http.StatusOK},
+		"exact build has no spill": {request: "creator-model--gguf", wantStatus: http.StatusServiceUnavailable},
+		"unknown name":             {request: "creator", wantStatus: http.StatusNotFound},
+		"engine of one build":      {request: "creator-model", engine: "llamacpp_loopback", wantStatus: http.StatusServiceUnavailable},
+		"engine of no build":       {request: "creator-model", engine: "omlx_loopback", wantStatus: http.StatusServiceUnavailable},
+		"builds at different prices": {
+			other:   func(e *poolmanifest.PoolModelEntry) { e.Pricing.CompletionRatePerMtok++ },
+			request: "creator-model", wantStatus: http.StatusNotFound,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newPoolModelHarness(t, poolModelFixture{slug: "creator-model--mlx", otherBuild: func(e poolmanifest.PoolModelEntry) poolmanifest.PoolModelEntry {
+				e.PoolModelID = strings.TrimSuffix(e.PoolModelID, "mlx") + "gguf"
+				e.ArtifactHashAlgorithm, e.ArtifactHash = modelidentity.GGUFFileV1, poolModelGGUFHash
+				e.AllowedRuntimeSources = []string{"llamacpp_loopback"}
+				if tc.other != nil {
+					tc.other(&e)
+				}
+				return e
+			}})
+			body := []byte(`{"model":"pool/` + h.poolID + `/` + tc.request + `","messages":[{"role":"user","content":"hi"}]}`)
+			headers := externalRuntimePoolHeaders(h.poolID)
+			if tc.engine != "" {
+				headers.Set("X-MacProvider-Internal-Engine", tc.engine)
+			}
+			rec := postChat(t, h.server, body, headers)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status=%d want %d body=%s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantStatus != http.StatusOK {
+				return
+			}
+			snapshot := queryRouteSnapshotBYOMBinding(t, h.dbPath)
+			if snapshot["model_id"] != h.modelID || snapshot["pool_model_id"] != h.modelID || snapshot["expected_catalog_model_hash"] != h.entry.ArtifactHash {
+				t.Fatalf("route snapshot = %v, want build %s", snapshot, h.modelID)
+			}
+			if ledger := queryPoolModelLedger(t, h.dbPath); ledger.quarantined != 0 || ledger.gross != 10 {
+				t.Fatalf("ledger = %+v", ledger)
 			}
 		})
 	}
