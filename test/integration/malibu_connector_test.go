@@ -62,7 +62,7 @@ func TestMalibuConnectorPaidRequest(t *testing.T) {
 		{name: "non-streaming", want: "from llama"},
 		// The gateway's limit must hold against a negative buyer limit.
 		{name: "streaming", fields: `"stream":true,"max_completion_tokens":-1,`, want: "from llama"},
-		{name: "tool call, then text", fields: `"stream":true,` + tools, want: `"lookup"`},
+		{name: "tool call, then text", fields: `"stream":true,"max_completion_tokens":16.0,` + tools, want: `"lookup"`},
 		{name: "stopped mid-request", fields: `"stream":true,"seed":7,`, want: "from llama", before: func() {
 			time.AfterFunc(time.Second, func() { _ = connector.Process.Signal(os.Interrupt) })
 		}},
@@ -148,9 +148,12 @@ func stubLlamaServer(t *testing.T, ggufPath string) http.Handler {
 		const tail = head + `"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":5,"total_tokens":13},"timings":{"predicted_per_second":42.5}}` + "\n\ndata: [DONE]\n\n"
 		_, _ = io.WriteString(w, head+`"choices":[{"index":0,"delta":{"role":"assistant","content":null},"finish_reason":null}]}`+"\n\n")
 		if req["tools"] != nil {
+			if req["max_tokens"] != 16.0 {
+				t.Errorf("llama-server got max_tokens=%v, want the buyer's 16", req["max_tokens"])
+			}
 			_, _ = io.WriteString(w, head+`"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":null}]}`+"\n\n"+
 				head+`"choices":[{"index":0,"delta":{"content":"I will check that."},"finish_reason":null}]}`+"\n\n"+
-				head+`"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`+"\n\n"+tail)
+				head+`"choices":[{"index":0,"finish_reason":"tool_calls"}]}`+"\n\n"+tail)
 			return
 		}
 		if req["seed"] != nil {

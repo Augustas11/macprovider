@@ -133,7 +133,7 @@ func (l *llamaServer) get(ctx context.Context, path string, out any) error {
 func (l *llamaServer) check(ctx context.Context) error {
 	now, err := os.Stat(l.path)
 	if err != nil || !os.SameFile(l.stat, now) || now.Size() != l.stat.Size() || !now.ModTime().Equal(l.stat.ModTime()) {
-		return errModelNotLoaded
+		return fmt.Errorf("%w: the file changed; restart llama-server, then the connector", errModelNotLoaded)
 	}
 	var props struct {
 		ModelPath  string `json:"model_path"`
@@ -291,7 +291,9 @@ func (l *llamaServer) complete(ctx context.Context, request map[string]any, onEv
 			// The coordinator refuses or drops text once a tool call has
 			// started, so it is neither sent nor signed.
 			if len(out.tools) > 0 || len(choice.Delta.ToolCalls) > 0 {
-				delete(event["choices"].([]any)[i].(map[string]any)["delta"].(map[string]any), "content")
+				sent, _ := event["choices"].([]any)[i].(map[string]any)
+				delta, _ := sent["delta"].(map[string]any)
+				delete(delta, "content")
 			} else {
 				out.content += choice.Delta.Content
 			}

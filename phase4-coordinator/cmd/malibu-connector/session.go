@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,8 @@ const (
 	readTimeout = 60 * time.Second
 	// drainTimeout is how long a stopping connector lets requests finish.
 	drainTimeout = 80 * time.Second
+	// closeTimeout is how long the coordinator gets to close a drained session.
+	closeTimeout = 5 * time.Second
 )
 
 // lockedConn makes each Write whole: the heartbeat, every request and the pong
@@ -289,7 +292,7 @@ func (s *session) heartbeat() error {
 // one only once llama-server serves the pinned model.
 func (s *session) renewal(ctx context.Context, started time.Time) error {
 	s.mu.Lock()
-	idle := len(s.active) == 0
+	idle := len(s.active) == 0 && !s.draining
 	s.mu.Unlock()
 	if !idle {
 		return nil
@@ -308,22 +311,23 @@ func (s *session) run(stop context.Context) error {
 	defer cancel(nil)
 	defer s.conn.Close()
 	context.AfterFunc(ctx, func() { s.conn.Close() })
-	defer context.AfterFunc(stop, func() {
-		timer := time.AfterFunc(drainTimeout, func() { cancel(errors.New("stopped with requests active")) })
-		defer timer.Stop()
+	leave := func(reason error) {
+		log.Printf("leaving: %v", reason)
+		time.AfterFunc(drainTimeout, func() { cancel(reason) })
 		s.drain()
-		cancel(errors.New("stopped"))
-	})()
+		// The coordinator closes first, so the last response is never cut off.
+		time.AfterFunc(closeTimeout, func() { cancel(reason) })
+	}
+	defer context.AfterFunc(stop, func() { leave(errors.New("stopped")) })()
 	started := time.Now()
 	go func() {
 		tick := time.NewTicker(heartbeatInterval)
 		defer tick.Stop()
 		for {
-			err := s.renewal(ctx, started)
-			if err == nil {
-				err = s.heartbeat()
+			if err := s.renewal(ctx, started); err != nil {
+				go leave(err)
 			}
-			if err != nil {
+			if err := s.heartbeat(); err != nil {
 				cancel(err)
 				return
 			}
@@ -502,15 +506,15 @@ func (s *session) serve(ctx context.Context, req *inferenceRequest) ws.Inference
 		body["max_tokens"] = body["max_completion_tokens"]
 	}
 	// llama-server reads a negative limit as no limit.
-	asked, err := json.Number(fmt.Sprint(body["max_tokens"])).Int64()
-	if err != nil || asked < 1 {
-		asked = math.MaxInt64
+	asked, err := strconv.ParseFloat(fmt.Sprint(body["max_tokens"]), 64)
+	if err != nil || !(asked >= 1) {
+		asked = math.MaxInt32
 	}
 	if limit := req.MaxOutputTokens; limit != nil {
-		asked = min(asked, int64(*limit))
+		asked = min(asked, float64(*limit))
 	}
-	if delete(body, "max_tokens"); asked != math.MaxInt64 {
-		body["max_tokens"] = asked
+	if delete(body, "max_tokens"); asked < math.MaxInt32 {
+		body["max_tokens"] = int(asked)
 	}
 	if err := s.rt.check(ctx); err != nil {
 		return fail(err)
