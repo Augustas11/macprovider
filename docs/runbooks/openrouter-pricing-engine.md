@@ -253,7 +253,11 @@ residency, and projected TPS. Unknown snapshot models remain visible as
 A recommendable key with no OpenRouter market goes in `class_priced_models`
 (`{canonical_model_id, catalog_key, rate_class, reason}`) instead of `models`
 (SPEC-023 §3.3.2 rule 3). Compute skips it; `catalog-release` requires its rate
-row to equal its class rates.
+row to equal its class rates. An entry may carry `operator_rates` (the three
+credit rates): that operator-set price replaces the class rates. The uncensored
+builds use it. To move one, change the entry and the `rate-card-source.json`
+row together. A test requires every uncensored rate to be at least its base
+model's, so a reprice that raises the base above it must raise it too.
 
 A variant or exact alias of a mapped model with no market of its own goes in
 `derived_rate_rows` (`{model_id, base_model_id, reason}`, SPEC-023 §3.3.2

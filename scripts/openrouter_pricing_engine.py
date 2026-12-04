@@ -77,6 +77,10 @@ LISTING_ENTRY_KEYS = frozenset({"provider_name", "endpoint_model_id", "prompt_us
 # keys cover the recommendable catalog exactly, disjointly.
 CLASS_PRICED_POLICY_KEY = "class_priced_models"
 CLASS_PRICED_ENTRY_KEYS = frozenset({"canonical_model_id", "catalog_key", "rate_class", "reason"})
+# Optional operator-set price of a class-priced key (SPEC-023 §3.3.2 rule 3):
+# it replaces the class rates for that key.
+OPERATOR_RATES_KEY = "operator_rates"
+OPERATOR_RATE_FIELDS = frozenset({"prompt_rate_per_mtok", "prompt_cache_hit_rate_per_mtok", "completion_rate_per_mtok"})
 # A derived rate row (a variant or exact alias of a mapped model) is priced at
 # its base model's proposed rates, so a market move on the base carries to it.
 DERIVED_RATE_ROWS_POLICY_KEY = "derived_rate_rows"
@@ -1536,8 +1540,16 @@ def class_priced_index(policy: Mapping[str, Any]) -> dict[str, Mapping[str, Any]
     rate_rows: set[str] = set()
     for index, entry in enumerate(entries):
         label = f"policy.class_priced_models[{index}]"
-        if not isinstance(entry, dict) or set(entry) != CLASS_PRICED_ENTRY_KEYS:
-            raise SchemaError(f"{label} must have exactly {sorted(CLASS_PRICED_ENTRY_KEYS)}")
+        if not isinstance(entry, dict) or set(entry) - {OPERATOR_RATES_KEY} != CLASS_PRICED_ENTRY_KEYS:
+            raise SchemaError(f"{label} must have exactly {sorted(CLASS_PRICED_ENTRY_KEYS)} and optionally {OPERATOR_RATES_KEY}")
+        if OPERATOR_RATES_KEY in entry:
+            rates = entry[OPERATOR_RATES_KEY]
+            if not isinstance(rates, dict) or set(rates) != OPERATOR_RATE_FIELDS:
+                raise SchemaError(f"{label}.{OPERATOR_RATES_KEY} must have exactly {sorted(OPERATOR_RATE_FIELDS)}")
+            if any(isinstance(rate, bool) or not isinstance(rate, int) or rate <= 0 for rate in rates.values()):
+                raise SchemaError(f"{label}.{OPERATOR_RATES_KEY} must be positive integer credits")
+            if rates["prompt_cache_hit_rate_per_mtok"] > rates["prompt_rate_per_mtok"]:
+                raise SchemaError(f"{label}.{OPERATOR_RATES_KEY} cache-hit rate exceeds its prompt rate")
         catalog_key = entry["catalog_key"]
         canonical_id = entry["canonical_model_id"]
         for field, value in (("catalog_key", catalog_key), ("canonical_model_id", canonical_id)):

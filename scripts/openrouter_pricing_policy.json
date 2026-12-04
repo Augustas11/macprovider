@@ -404,15 +404,37 @@
       "canonical_model_id": "openuncensored/inkling-2-mini-uncensored",
       "catalog_key": "openuncensored/inkling-2-mini-uncensored",
       "rate_class": "class-30b-moe",
-      "reason": "#2467 uncensored Inkling-2-Mini (inkling2 port, oQ4e-mtp splice); priced by its own class-30b-moe catalog row at the thinkingmachines/inkling-2-mini rates, so it is not market-pegged."
+      "reason": "#2636 uncensored build; OpenRouter lists no market for it. Operator-set price from the 2026-12-03/04 uncensored-market comparison in the issue.",
+      "operator_rates": {
+        "prompt_rate_per_mtok": 90000,
+        "prompt_cache_hit_rate_per_mtok": 15000,
+        "completion_rate_per_mtok": 420000
+      }
+    },
+    {
+      "canonical_model_id": "deepseek/deepseek-v4-flash-abliterated",
+      "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
+      "rate_class": "class-120b-moe",
+      "reason": "#2636 uncensored build; OpenRouter lists no market for it. Operator-set price from the 2026-12-03/04 uncensored-market comparison in the issue.",
+      "operator_rates": {
+        "prompt_rate_per_mtok": 120000,
+        "prompt_cache_hit_rate_per_mtok": 24000,
+        "completion_rate_per_mtok": 480000
+      }
+    },
+    {
+      "canonical_model_id": "zai-org/glm-5.3-flash-uncensored",
+      "catalog_key": "zai-org/glm-5.3-flash-uncensored",
+      "rate_class": "class-120b-moe",
+      "reason": "#2636 uncensored build; OpenRouter lists no market for it. Operator-set price from the 2026-12-03/04 uncensored-market comparison in the issue.",
+      "operator_rates": {
+        "prompt_rate_per_mtok": 120000,
+        "prompt_cache_hit_rate_per_mtok": 24000,
+        "completion_rate_per_mtok": 520000
+      }
     }
   ],
   "derived_rate_rows": [
-    {
-      "model_id": "deepseek/deepseek-v4-flash-abliterated",
-      "base_model_id": "deepseek/deepseek-v4-flash",
-      "reason": "Abliterated DeepSeek-V4-Flash build (MIT, aug11/DeepSeek-V4-Flash-0731-MXFP4-MLX-abliterated); OpenRouter lists no market for it, so it is priced at the deepseek/deepseek-v4-flash rates."
-    },
     {
       "model_id": "gemma-4-26b-a4b-it",
       "base_model_id": "google-gemma-4-26b-a4b-it",
@@ -422,11 +444,6 @@
       "model_id": "hygaard/sage-s2.1-flash-oq4e-mtp",
       "base_model_id": "zai-org/glm-5.3-flash",
       "reason": "Sage S2.1 Flash, a GLM-5.3-Flash fine-tune (oQ4e-MTP build); OpenRouter lists no market for it, so it is priced at the zai-org/glm-5.3-flash rates."
-    },
-    {
-      "model_id": "zai-org/glm-5.3-flash-uncensored",
-      "base_model_id": "zai-org/glm-5.3-flash",
-      "reason": "Uncensored GLM-5.3-Flash build (MIT, Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2); OpenRouter lists no market for it, so it is priced at the zai-org/glm-5.3-flash rates."
     }
   ]
 }

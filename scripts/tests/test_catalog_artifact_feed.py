@@ -1081,6 +1081,29 @@ class CoordinatorParityTest(unittest.TestCase):
                 self.assertEqual(published[key][field], published[base_key][field], (key, field))
             self.assertEqual(coordinator_rows[key], coordinator_rows[base_key], key)
 
+    def test_uncensored_rows_are_explicit_and_never_below_their_base(self):
+        """#2636: an uncensored build has its own source row, priced at or above
+        its censored base, and its policy `operator_rates` match that row."""
+        source_rows = json.loads(RATE_CARD_SOURCE_BYTES)["rows"]
+        bases = {
+            "deepseek/deepseek-v4-flash-abliterated": "deepseek/deepseek-v4-flash",
+            "minimaxai/minimax-m3.1-flash-abliterated": "minimaxai/minimax-m3.1-flash",
+            "openuncensored/inkling-2-mini-uncensored": "thinkingmachines/inkling-2-mini",
+            "zai-org/glm-5.3-flash-uncensored": "zai-org/glm-5.3-flash",
+        }
+        uncensored = {key for key in CANDIDATE_OBJ["rows"]
+                      if any(word in key for word in ("uncensored", "abliterated", "heretic"))}
+        self.assertEqual(uncensored, set(bases))
+        for key, base in bases.items():
+            self.assertIn(key, source_rows)
+            for field in catalog_release.RATE_CREDIT_FIELDS:
+                self.assertGreaterEqual(source_rows[key][field], self.rate_card["rows"][base][field], (key, field))
+        policy = json.loads(openrouter_pricing_engine.DEFAULT_POLICY_PATH.read_text())
+        operator_set = {key: entry["operator_rates"] for key, entry in openrouter_pricing_engine.class_priced_index(policy).items()
+                        if "operator_rates" in entry}
+        self.assertEqual(operator_set, {key: source_rows[key] for key in operator_set})
+        self.assertEqual(set(operator_set), {key for key in bases if CANDIDATE_OBJ["rows"][key]["runtime_status"] == "recommendable"})
+
     def test_changed_credit_value_on_either_side_fails_closed(self):
         published = copy.deepcopy(self.rate_card)
         published["rows"]["qwen3-8b"]["completion_rate_per_mtok"] += 1
@@ -2356,6 +2379,17 @@ class MarketPegReplayTest(unittest.TestCase):
                 pathlib.Path(raw), published={**self.CLASS_3B, "completion_rate_per_mtok": 30000},
             )
             with self.assertRaisesRegex(catalog_release.CatalogError, "does not equal 'class-3b' rates"):
+                self.validate_class_priced(inputs)
+
+    def test_market_peg_checks_class_priced_row_against_its_operator_rates(self):
+        operator_rates = {"prompt_rate_per_mtok": 90000, "prompt_cache_hit_rate_per_mtok": 15000, "completion_rate_per_mtok": 420000}
+        with tempfile.TemporaryDirectory() as raw:
+            self.validate_class_priced(self.class_priced_market_inputs(
+                pathlib.Path(raw), published=operator_rates, entry_overrides={"operator_rates": operator_rates}))
+        with tempfile.TemporaryDirectory() as raw:
+            # The class rates no longer price a key that carries operator rates.
+            inputs = self.class_priced_market_inputs(pathlib.Path(raw), entry_overrides={"operator_rates": operator_rates})
+            with self.assertRaisesRegex(catalog_release.CatalogError, "does not equal its operator rates"):
                 self.validate_class_priced(inputs)
 
     def test_market_peg_rejects_class_priced_rate_class_not_matching_artifact_feed(self):
