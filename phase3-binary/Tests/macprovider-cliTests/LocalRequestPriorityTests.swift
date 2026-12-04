@@ -349,6 +349,21 @@ final class LocalRequestPriorityTests: XCTestCase {
         try await assertBuyerPreemptsRunningLocal(shape: .continuousBatching, stream: true)
     }
 
+    /// The scheduler knows a row is local only through this task-local lease.
+    func testOnlyLocalHTTPRequestsCarryTheirLeaseIntoTheRuntime() async throws {
+        let probe = SlotProbe()
+        let runtime = SlotFixtureRuntime(slots: 2, shape: .continuousBatching, probe: probe)
+        let status = makeStatus(slots: 2, queueWaitMS: 200)
+        try await withPriorityHTTPServer(runtime: runtime, status: status) { port in
+            for stream in [false, true] {
+                _ = try await post(port: port, content: "local-\(stream)", stream: stream)
+                _ = try await post(port: port, content: "buyer-\(stream)", stream: stream, network: true)
+                XCTAssertEqual(probe.ranWithLease("local-\(stream)"), true)
+                XCTAssertEqual(probe.ranWithLease("buyer-\(stream)"), false)
+            }
+        }
+    }
+
     func testContinuousBatchingPathReservesABuyerSlotAndPreemptsOnlyTheNewestLocal() async throws {
         let probe = SlotProbe()
         let runtime = SlotFixtureRuntime(slots: 4, shape: .continuousBatching, probe: probe)
@@ -833,7 +848,7 @@ final class LocalRequestPriorityTests: XCTestCase {
 
     /// Finding 3: a local row never takes the native-MTP row, and a buyer
     /// arriving beside local work keeps native eligibility (its row count
-    /// ignores local rows) and preempts the local work.
+    /// ignores local rows). Without a scheduler it preempts the local work.
     func testLocalNeverTakesTheNativeMTPRowAndBuyerKeepsIt() async throws {
         let recorder = NativeAdmissionRecorder()
         let release = AsyncSemaphore(value: 0)
@@ -1088,6 +1103,7 @@ private final class SlotProbe: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String: UInt64] = [:]
     private var requestIDs: [String: String?] = [:]
+    private var leases: [String: Bool] = [:]
     private var cancelled = 0
     private var buyersReleased = false
 
@@ -1102,7 +1118,14 @@ private final class SlotProbe: @unchecked Sendable {
     func recordRequestID(_ content: String, _ requestID: String?) {
         lock.lock()
         requestIDs[content] = requestID
+        leases[content] = LocalPreemptionLease.current != nil
         lock.unlock()
+    }
+
+    func ranWithLease(_ content: String) -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return leases[content]
     }
 
     /// The request id the runtime saw for `content`: nil if it never ran,

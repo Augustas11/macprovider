@@ -48,16 +48,51 @@ struct LocalPriorityPolicy: Sendable, Equatable {
 
 /// One admitted (or waiting) local request. A buyer arrival that needs the
 /// slot calls `preempt()`, which runs every registered cancellation once.
-final class LocalPreemptionLease: @unchecked Sendable {
+final class LocalPreemptionLease: @unchecked Sendable, Equatable {
+    /// The local request being served by this task, nil for network work.
+    /// The continuous-batch scheduler reads it at submission.
+    @TaskLocal static var current: LocalPreemptionLease?
+
     let id = UUID()
     private let lock = NSLock()
     private var preempted = false
+    private var waitingForBuyer = false
+    private var waitProgress = 0
+    private var waitProgressAt = ContinuousClock.now
+    /// A wait with no scheduler progress for this long no longer keeps the
+    /// client's stream open.
+    static let waitStallLimit: Duration = .seconds(120)
     private var handlers: [@Sendable () -> Void] = []
 
     var isPreempted: Bool {
         lock.lock()
         defer { lock.unlock() }
         return preempted
+    }
+
+    /// The scheduler holds this request while a buyer runs native MTP. It
+    /// continues by itself; its stream stays open meanwhile.
+    var isWaitingForBuyer: Bool { isWaitingForBuyer(at: ContinuousClock.now) }
+
+    func isWaitingForBuyer(at now: ContinuousClock.Instant) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return waitingForBuyer && now - waitProgressAt < Self.waitStallLimit
+    }
+
+    /// `progress` is any value that changes while the scheduler works.
+    func setWaitingForBuyer(_ waiting: Bool, progress: Int) {
+        lock.lock()
+        if !waitingForBuyer || progress != waitProgress {
+            waitProgress = progress
+            waitProgressAt = ContinuousClock.now
+        }
+        waitingForBuyer = waiting
+        lock.unlock()
+    }
+
+    static func == (lhs: LocalPreemptionLease, rhs: LocalPreemptionLease) -> Bool {
+        lhs === rhs
     }
 
     /// Runs `handler` on preemption, or at once if preemption already fired.

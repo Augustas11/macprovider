@@ -1,6 +1,13 @@
 # SPEC-001 — Phase 3 Binary: Mac Provider Inference CLI
 
-**Version:** 1.9.65 (2026-11-17, local requests without `X-Request-ID` run under a provider-generated id)
+**Version:** 1.9.66 (2026-12-04, a local reply waits for a native-MTP buyer and continues by itself)
+
+**Change log v1.9.66 (2026-12-04, Related: #2646):** §SPEC-001-R011: a network
+request admitted native no longer preempts local work that runs on continuous
+batching. The local request waits in the scheduler while the buyer runs native
+MTP, then continues by itself. It also waits while a network request is short
+of memory or KV blocks, and it never goes ahead of a queued network request.
+Local work outside the scheduler is still preempted. No trust tier or attestation label changes.
 
 **Change log v1.9.65 (2026-11-17, Related: #2420):** §SPEC-001-R011: a local
 request that carries no `X-Request-ID` runs under the provider-generated
@@ -2888,8 +2895,19 @@ engine path:
    does not escalate the next hold's drain bound. A pause ends the hold under SPEC-038,
    after which the operator's ordinary local-use permission remains intact.
 6. A local request is never native-MTP eligible. A network request's
-   native-MTP active-row count excludes local rows; when one is admitted
-   native while local rows are active, the provider preempts the local work.
+   native-MTP active-row count excludes local rows. While a network request
+   runs or is queued for native MTP on continuous batching, or is short of
+   memory or KV blocks, local rows MUST wait: they hold no decode row, no KV
+   blocks (a retained conversation prefix included) and no shared-memory
+   charge, and they do not count against the network queue limit. A waiting
+   local request MUST continue by itself, without losing or repeating a token,
+   once no network request is queued and the need has been gone for a short
+   calm period. A drain skips the calm period. While it waits, its stream
+   carries a keepalive comment and an empty content delta at the keepalive
+   interval, so clients keep it open; this stops when the scheduler makes no
+   progress. A local request that runs outside the scheduler cannot wait; the
+   provider preempts it when a network request is, or already was, admitted
+   native.
    While more than one slot is served and the provider is not operator-paused,
    at most one local request is admitted at a time.
 7. Network direct-HTTP requests keep the pre-R011 order: handle acquisition
@@ -2899,7 +2917,8 @@ engine path:
 
 Contract tests MUST cover counter separation including the heartbeat,
 reservation, queueing, preemption and the preemption window on serial-shaped
-and continuous-batching-shaped admission, and the 503 `local_preempted`
+and continuous-batching-shaped admission, a local row that waits for a
+native-MTP network row and continues, and the 503 `local_preempted`
 semantics. Fixtures alone MUST NOT promote this requirement to live
 conformance.
 

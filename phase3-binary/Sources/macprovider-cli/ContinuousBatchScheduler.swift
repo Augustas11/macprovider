@@ -588,8 +588,8 @@ struct ContinuousBatchSchedulerRequest: Sendable, Equatable, Encodable {
     let topP: Double
     let presencePenalty: Double
     let frequencyPenalty: Double
-    let cachedPromptTokens: Int
-    let retainedPagedKVSequence: PagedKVRetainedSequence?
+    private(set) var cachedPromptTokens: Int
+    private(set) var retainedPagedKVSequence: PagedKVRetainedSequence?
     /// Prompt positions (`ConversationCache.recurrentCheckpointPositions`) at which
     /// a keyed hybrid row snapshots its recurrent state during prefill. A
     /// reply-end checkpoint is added at terminal when cache is retained or
@@ -621,7 +621,7 @@ struct ContinuousBatchSchedulerRequest: Sendable, Equatable, Encodable {
     /// `cachedPromptTokens` is installed with the retained paged KV; any others
     /// that sit on this prompt's checkpoint positions carry forward into the
     /// row's own checkpoints. Empty for every non-hybrid request.
-    let retainedRecurrentCheckpoints: [RecurrentStateCheckpoint]
+    private(set) var retainedRecurrentCheckpoints: [RecurrentStateCheckpoint]
     /// SPEC-024-R005 / SPEC-038 AC-26: the GLM-5-Next prompt snapshot a
     /// positive-cached turn resumes from (`tokenCount == cachedPromptTokens`).
     /// The row installs it at admission and prefills the rest of the prompt.
@@ -693,6 +693,10 @@ struct ContinuousBatchSchedulerRequest: Sendable, Equatable, Encodable {
     /// A forward never holds rows of two routes. Runtime-only; excluded from
     /// the idempotency fingerprint.
     let smallMRoute: SmallMRoute
+    /// SPEC-001-R011: set on a local request, nil on every buyer row. A local
+    /// row waits while a buyer runs native MTP. Runtime-only; excluded from
+    /// the idempotency fingerprint.
+    let localLease: LocalPreemptionLease?
 
     init(
         id: String,
@@ -732,7 +736,8 @@ struct ContinuousBatchSchedulerRequest: Sendable, Equatable, Encodable {
         selfCheckProbe: Bool = false,
         selfCheckCohort: ContinuousBatchSelfCheckCohort? = nil,
         ingestProvenance: KVIngestProvenance = .unknown,
-        smallMRoute: SmallMRoute? = nil
+        smallMRoute: SmallMRoute? = nil,
+        localLease: LocalPreemptionLease? = nil
     ) {
         self.id = id
         self.conversationKey = conversationKey
@@ -777,6 +782,16 @@ struct ContinuousBatchSchedulerRequest: Sendable, Equatable, Encodable {
         self.selfCheckCohort = selfCheckProbe ? selfCheckCohort : nil
         self.ingestProvenance = ingestProvenance
         self.smallMRoute = smallMRoute ?? SmallMRoute.requestRoute(nativeAdmitted: self.decodePath == .nativeMTP)
+        self.localLease = localLease
+    }
+
+    /// The caller releases the retained blocks; the request then runs cold.
+    mutating func takeRetainedPagedKV() -> PagedKVRetainedSequence? {
+        guard let retained = retainedPagedKVSequence else { return nil }
+        retainedPagedKVSequence = nil
+        retainedRecurrentCheckpoints = []
+        cachedPromptTokens = 0
+        return retained
     }
 
     enum CodingKeys: String, CodingKey {
@@ -2115,9 +2130,17 @@ final class ContinuousBatchDecodeWindowControl: @unchecked Sendable {
     private let lock = NSLock()
     private let requestIDs: Set<String>
     private var cancelled: Set<String> = []
+    private var ended = false
 
     init(requestIDs: [String]) {
         self.requestIDs = Set(requestIDs)
+    }
+
+    /// Ends the window at its next step; the tokens it produced still count.
+    func end() {
+        lock.lock()
+        defer { lock.unlock() }
+        ended = true
     }
 
     func markCancelled(_ requestID: String) {
@@ -2130,7 +2153,7 @@ final class ContinuousBatchDecodeWindowControl: @unchecked Sendable {
     var shouldContinue: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return cancelled.count < requestIDs.count
+        return !ended && cancelled.count < requestIDs.count
     }
 }
 
@@ -2822,6 +2845,16 @@ actor ContinuousBatchScheduler {
     private var resourceDeferredRequests: Set<String> = []
     private var queueWaitTimeoutTasks: [String: Task<Void, Never>] = [:]
     private var pendingBindingChecks = 0
+    private var pendingLocalBindingChecks = 0
+    /// SPEC-001-R011: local rows wait until this uptime; see `refreshLocalHold`.
+    private var localHoldUntilNanoseconds: UInt64 = 0
+    private var localRowsHeld = false
+    /// The last window ended early for a buyer: its rows' KV ends before their
+    /// block tables, so they are parked, never decoded further or retained.
+    private var localWindowEndedEarly = false
+    private var localWakeTask: Task<Void, Never>?
+    /// Back-to-back buyers do not each cost a local row its prefill.
+    private static let localResumeCalmNanoseconds: UInt64 = 2_000_000_000
     private var pendingBindingTokenCount = 0
     private var nextAdmissionSequence: UInt64 = 0
     private var currentAdmissionSequence: UInt64 = 0
@@ -3106,15 +3139,19 @@ actor ContinuousBatchScheduler {
         }
         let admissionSequence = nextAdmissionSequence
         nextAdmissionSequence += 1
+        // Local requests never use up the buyers' queue limits.
+        let queuedTokenCost = request.localLease == nil ? retainedTokenCost : 0
         pendingBindingChecks += 1
-        pendingBindingTokenCount += retainedTokenCost
+        pendingLocalBindingChecks += request.localLease == nil ? 0 : 1
+        pendingBindingTokenCount += queuedTokenCost
         CBTrace.log(request.id, "sch_submit seq=\(admissionSequence) cur=\(currentAdmissionSequence) active=\(activeDecode.count)")
         let bindingsAreValid = await localBindingsAreValid()
         CBTrace.log(request.id, "sch_bindings")
         await waitForAdmissionTurn(admissionSequence)
         CBTrace.log(request.id, "sch_turn")
         pendingBindingChecks -= 1
-        pendingBindingTokenCount -= retainedTokenCost
+        pendingLocalBindingChecks -= request.localLease == nil ? 0 : 1
+        pendingBindingTokenCount -= queuedTokenCost
         guard bindingsAreValid else {
             record(.localCapabilityMissing)
             finishAdmissionTurn(admissionSequence)
@@ -3503,9 +3540,9 @@ actor ContinuousBatchScheduler {
             slotsTotal: configuration.maxActiveRows,
             slotsFree: max(0, configuration.maxActiveRows - occupiedSlots),
             waitingCount: waiting.count + pendingBindingChecks,
-            activeDecodeRows: activeDecode.count + preemptedRows.filter(\.isRecomputingDecodePrefix).count,
+            activeDecodeRows: activeDecode.count + preemptedBuyerRows.filter(\.isRecomputingDecodePrefix).count,
             activePromptRows: activePrompt.count + admittingRequests.count
-                + preemptedRows.filter { !$0.isRecomputingDecodePrefix }.count,
+                + preemptedBuyerRows.filter { !$0.isRecomputingDecodePrefix }.count,
             sharedForwardCalls: sharedForwardCalls,
             prefillCalls: prefillCalls,
             maxObservedBatchDepth: maxObservedBatchDepth,
@@ -3720,6 +3757,7 @@ actor ContinuousBatchScheduler {
         if case .configuredTimeout = admissionWaitPolicy {
             beginQueueWait(requestID: request.id)
         }
+        if request.localLease == nil, request.decodePath == .nativeMTP { yieldLocalRowsToNativeMTPBuyer() }
         ensurePump()
     }
 
@@ -3783,7 +3821,8 @@ actor ContinuousBatchScheduler {
               let index = waiting.firstIndex(where: { $0.id == requestID }),
               !waiting[index].selfCheckProbe else { return false }
         let limit = min(configuration.maxActiveRows, buyerRowLimit ?? configuration.maxActiveRows)
-        return occupiedSlots + index < limit
+        let buyersAhead = waiting[..<index].filter { $0.localLease == nil }.count
+        return occupiedSlots + buyersAhead < limit
     }
 
     /// Bounded admission wait expiry. The request never reached a slot, so it
@@ -3837,8 +3876,9 @@ actor ContinuousBatchScheduler {
             waiter.delivery.finish()
             waiter.continuation.resume(throwing: ContinuousBatchSchedulerError.queueWaitTimedOut)
         }
-        // The expired request may have held up admissible rows behind it.
-        if !waiting.isEmpty { ensurePump() }
+        // The expired request may have held up admissible rows behind it, or
+        // parked local rows.
+        if !waiting.isEmpty || !preemptedRows.isEmpty { ensurePump() }
     }
 
     private func cancelWaiter(requestID: String, waiterID: UUID) async {
@@ -3977,10 +4017,11 @@ actor ContinuousBatchScheduler {
         defer {
             reportSharedMemoryCommitment()
             pumpRunning = false
+            scheduleLocalWakeIfNeeded()
             if pumpRestartRequested {
                 pumpRestartRequested = false
                 ensurePump()
-            } else if !activePrompt.isEmpty || !activeDecode.isEmpty || !preemptedRows.isEmpty {
+            } else if !activePrompt.isEmpty || !activeDecode.isEmpty || !preemptedBuyerRows.isEmpty {
                 // Nothing restarts the pump until another request or event
                 // arrives, so rows left here wait. Say so loudly.
                 let nativeRows = activeDecode.values.filter(\.usesNativeMTP).count
@@ -4009,9 +4050,10 @@ actor ContinuousBatchScheduler {
             }
             await processCancellations()
             if await failClosedIfNeeded() { break }
+            var madeProgress = await parkLocalRowsForBuyer()
+            if await failClosedIfNeeded() { break }
             // SPEC-001-R017: finished rows release their shared-budget charge.
             reportSharedMemoryCommitment()
-            var madeProgress = false
             let holdCohortDecode = admissionOrPrefillProgressed && selfCheckCohortDecodeHeld
             admissionOrPrefillProgressed = false
             if !activeDecode.isEmpty && !holdCohortDecode {
@@ -4043,10 +4085,16 @@ actor ContinuousBatchScheduler {
                 admissionOrPrefillProgressed = true
             }
             if await failClosedIfNeeded() { break }
+            // A buyer admitted just now does not share its first prefill turn.
+            if await parkLocalRowsForBuyer() { madeProgress = true }
+            if await failClosedIfNeeded() { break }
             if await runPrefillStep() {
                 madeProgress = true
                 admissionOrPrefillProgressed = true
             }
+            if await failClosedIfNeeded() { break }
+            // Local rows give up their blocks before any buyer row does.
+            if await parkLocalRowsForBuyer() { madeProgress = true }
             if await failClosedIfNeeded() { break }
             if await resolveCapacityDeadlockIfNeeded() {
                 madeProgress = true
@@ -4234,11 +4282,12 @@ actor ContinuousBatchScheduler {
     private func lockstepDecodeWindowSteps(for rows: [Row]) -> Int {
         // Grammar state advances per committed token, never beyond a stop boundary.
         guard !rows.contains(where: { $0.request.grammarConstraint != nil }) else { return 1 }
-        let joinPending = !waiting.isEmpty
-            || pendingBindingChecks > 0
+        // A queued or parked local row never shortens the buyers' window.
+        let joinPending = waiting.contains { $0.localLease == nil }
+            || pendingBindingChecks > pendingLocalBindingChecks
             || !admittingRequests.isEmpty
             || !capacitySuspendedIDs.isEmpty
-            || !preemptedRows.isEmpty
+            || !preemptedBuyerRows.isEmpty
         guard !joinPending else { return 1 }
         // A prompt mid-prefill joins only after its last chunk, so decode may
         // take a bounded window between chunks (FR-CB2) instead of one token.
@@ -6700,7 +6749,8 @@ actor ContinuousBatchScheduler {
                 : "continuous_batching_cleanup_failed", serialConversationCache: row.promptSnapshot)
             return
         }
-        if let retainedCache = await retainTerminalCache(
+        let windowEndedEarly = localWindowEndedEarly && row.request.localLease != nil
+        if !windowEndedEarly, let retainedCache = await retainTerminalCache(
             for: row,
             targetLogicalTokens: row.canonicalRetainedLogicalTokenCount
         ) {
@@ -6715,7 +6765,7 @@ actor ContinuousBatchScheduler {
             finish(row, status: status, errorCode: nil, retainedCache: retainedCache)
             return
         }
-        if contiguousCacheBridge != nil, row.request.modelHasRecurrentLayers {
+        if windowEndedEarly || (contiguousCacheBridge != nil && row.request.modelHasRecurrentLayers) {
             let released = await release(row.handle)
             if cancelledIDs.remove(row.request.id) != nil {
                 finish(row, status: released ? .cancelled : .requestFailed, errorCode: released
@@ -6799,6 +6849,7 @@ actor ContinuousBatchScheduler {
     /// under pool pressure, excluding any conversation key currently queued,
     /// admitting, active, or parked so no in-flight reattach is disturbed.
     private func reclaimIdleRetainedPagedKVForPressure() async -> Bool {
+        if await releaseWaitingLocalPagedKV() { return true }
         guard let reclaimer = reclaimIdleRetainedPagedKV else { return false }
         var protectedKeys: Set<String> = []
         for req in waiting where !req.conversationKey.isEmpty { protectedKeys.insert(req.conversationKey) }
@@ -6869,6 +6920,33 @@ actor ContinuousBatchScheduler {
                 finish(candidate, status: .cancelled, errorCode: "request_cancelled")
                 madeProgress = true
                 continue
+            }
+            if candidate.request.localLease != nil {
+                guard localRowMayResume(candidate) else {
+                    index += 1
+                    continue
+                }
+                // A drain waits for this row, so it resumes as queued rows do then.
+                if !draining, let refusal = mlxMemoryAdmissionRefusal(
+                    for: candidate.request, recomputeTokens: candidate.prefillTokens.count
+                ) {
+                    if refusal.shared?.neverFits == true {
+                        preemptedRows.remove(at: index)
+                        finish(
+                            candidate,
+                            status: .requestFailed,
+                            errorCode: "continuous_batching_pool_capacity_preempted"
+                        )
+                        madeProgress = true
+                        continue
+                    }
+                    // As for a queued row: an idle scheduler still runs it,
+                    // unless a sibling runtime's rows hold the memory.
+                    guard activeDecode.isEmpty, activePrompt.isEmpty, refusal.shared?.holdWhenIdle != true else {
+                        index += 1
+                        continue
+                    }
+                }
             }
             let recomputeTokens = candidate.prefillTokens
             let maxLogical = candidate.request.promptTokens.count + candidate.request.maxOutputTokens
@@ -7054,29 +7132,8 @@ actor ContinuousBatchScheduler {
                 guard let removed = activeDecode.removeValue(forKey: chosen.id) else { return false }
                 victim = removed
             }
-            capacitySuspendedIDs.remove(chosen.id)
-            let released = await release(victim.handle)
-            guard released else {
-                finish(victim, status: .requestFailed, errorCode: "continuous_batching_cleanup_failed")
-                return true
-            }
-            backend.finish(requestID: victim.request.id)
             victim.preemptionCount += 1
-            victim.prefillCursor = 0
-            victim.recurrentCheckpoints = []
-            victim.promptSnapshot = nil
-            if victim.generatedTokens.isEmpty {
-                victim.recomputePrefixTokens = nil
-            } else {
-                victim.recomputePrefixTokens = victim.request.promptTokens + victim.generatedTokens.dropLast()
-                victim.decodePath = .ordinary
-                victim.nativeMTPAdaptation = nil
-                victim.nativeMTPFusedOrdinaryDecode = false
-            }
-            preemptedRows.append(victim)
-            preemptedRows.sort { admissionPrecedes($0.request.id, $1.request.id) }
-            record(.rowPreempted)
-            rowProgressEvents &+= 1
+            await park(victim)
             return true
         }
 
@@ -7108,6 +7165,167 @@ actor ContinuousBatchScheduler {
         return true
     }
 
+    /// Parks a row just removed from prefill or decode: frees its KV and
+    /// queues it in `preemptedRows` to recompute its prefix and continue.
+    private func park(_ row: Row) async {
+        var parked = row
+        capacitySuspendedIDs.remove(parked.request.id)
+        guard await release(parked.handle) else {
+            finish(parked, status: .requestFailed, errorCode: "continuous_batching_cleanup_failed")
+            return
+        }
+        backend.finish(requestID: parked.request.id)
+        parked.prefillCursor = 0
+        parked.recurrentCheckpoints = []
+        if parked.generatedTokens.isEmpty {
+            parked.promptSnapshot = nil
+            parked.recomputePrefixTokens = nil
+        } else {
+            parked.recomputePrefixTokens = parked.request.promptTokens + parked.generatedTokens.dropLast()
+            parked.decodePath = .ordinary
+            parked.nativeMTPAdaptation = nil
+            parked.nativeMTPFusedOrdinaryDecode = false
+        }
+        preemptedRows.append(parked)
+        preemptedRows.sort { admissionPrecedes($0.request.id, $1.request.id) }
+        record(.rowPreempted)
+        rowProgressEvents &+= 1
+    }
+
+    /// SPEC-001-R011: local rows wait while a buyer runs or is queued for
+    /// native MTP, or while a buyer row is short of memory or KV blocks.
+    private var buyerNeedsLocalRowsToWait: Bool {
+        func native(_ row: Row) -> Bool { row.request.localLease == nil && row.usesNativeMTP }
+        func queuedNative(_ request: ContinuousBatchSchedulerRequest) -> Bool {
+            request.localLease == nil && request.decodePath == .nativeMTP
+        }
+        return activePrompt.values.contains(where: native)
+            || activeDecode.values.contains(where: native)
+            || waiting.contains(where: queuedNative)
+            || admittingRequests.values.contains(where: queuedNative)
+            || buyerIsShortOfMemory
+    }
+
+    private var buyerIsShortOfMemory: Bool {
+        waiting.contains { $0.localLease == nil && resourceDeferredRequests.contains($0.id) }
+            || !preemptedBuyerRows.isEmpty
+            || (!capacitySuspendedIDs.isEmpty && hasActiveBuyerRow)
+    }
+
+    private var hasActiveBuyerRow: Bool {
+        activePrompt.values.contains { $0.request.localLease == nil }
+            || activeDecode.values.contains { $0.request.localLease == nil }
+    }
+
+    /// The hold ends `localResumeCalmNanoseconds` after the last buyer need.
+    private func refreshLocalHold() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        if buyerNeedsLocalRowsToWait {
+            localHoldUntilNanoseconds = now + Self.localResumeCalmNanoseconds
+        }
+        // A drain waits for the local rows, so it skips the calm period.
+        localRowsHeld = draining ? buyerNeedsLocalRowsToWait : now < localHoldUntilNanoseconds
+    }
+
+    /// A parked local row resumes only when no buyer is queued. One that was
+    /// parked for memory also waits for the running buyers.
+    private func localRowMayResume(_ row: Row) -> Bool {
+        refreshLocalHold()
+        return !localRowsHeld
+            && !waiting.contains { $0.localLease == nil }
+            && !admittingRequests.values.contains { $0.localLease == nil }
+            && (row.preemptionCount == 0 || !hasActiveBuyerRow)
+            && headMayTakeRow(row.request)
+    }
+
+    /// A native-MTP buyer was admitted: local rows wait from now on, and a
+    /// running decode window that holds only local rows ends at its next step.
+    func yieldLocalRowsToNativeMTPBuyer() {
+        localHoldUntilNanoseconds = DispatchTime.now().uptimeNanoseconds + Self.localResumeCalmNanoseconds
+        guard let decodeWindowControl,
+              streamedWindowRows.keys.allSatisfy({ activeDecode[$0]?.request.localLease != nil }) else { return }
+        localWindowEndedEarly = true
+        decodeWindowControl.end()
+    }
+
+    /// Parks every running local row while a buyer needs it to wait, and tells
+    /// each local request whether it is waiting. True when a row was parked.
+    private func parkLocalRowsForBuyer() async -> Bool {
+        refreshLocalHold()
+        let localActive = (Array(activePrompt.values) + Array(activeDecode.values))
+            .filter { $0.request.localLease != nil }
+        // The wait signal expires unless the scheduler keeps making progress.
+        let progress = rowProgressEvents &+ prefillCalls
+        for row in localActive {
+            row.request.localLease?.setWaitingForBuyer(localRowsHeld, progress: progress)
+        }
+        for row in preemptedRows {
+            row.request.localLease?.setWaitingForBuyer(true, progress: progress)
+        }
+        for request in waiting {
+            request.localLease?.setWaitingForBuyer(localRowsHeld, progress: progress)
+        }
+        let mustPark = localRowsHeld || localWindowEndedEarly
+        localWindowEndedEarly = false
+        guard mustPark else { return false }
+        _ = await releaseWaitingLocalPagedKV()
+        let shortOfMemory = buyerIsShortOfMemory
+        var parkedAny = false
+        for id in localActive.map(\.request.id) {
+            guard !cleanupFailedClosed,
+                  var row = removePromptRow(id) ?? activeDecode.removeValue(forKey: id) else { continue }
+            if shortOfMemory { row.preemptionCount += 1 }
+            await park(row)
+            parkedAny = true
+        }
+        return parkedAny
+    }
+
+    /// A queued local request gives its retained prefix back to the pool and
+    /// runs cold later, so it never costs a buyer a block.
+    private func releaseWaitingLocalPagedKV() async -> Bool {
+        var released = false
+        while let index = waiting.firstIndex(where: { $0.localLease != nil && $0.retainedPagedKVSequence != nil }),
+              let retained = waiting[index].takeRetainedPagedKV() {
+            await discardRetainedCache(retained)
+            released = true
+        }
+        if released { rowProgressEvents &+= 1 }
+        return released
+    }
+
+    /// Frees the prompt snapshots parked local rows keep for their next turn.
+    private func dropParkedLocalSnapshots() -> Bool {
+        var dropped = false
+        for index in preemptedRows.indices
+        where preemptedRows[index].request.localLease != nil && preemptedRows[index].promptSnapshot != nil {
+            preemptedRows[index].promptSnapshot = nil
+            _ = preemptedRows[index].request.promptSnapshotHandoff?.take()
+            dropped = true
+        }
+        return dropped
+    }
+
+    /// Nothing else restarts an idle pump for a local row that is still held.
+    private func scheduleLocalWakeIfNeeded() {
+        guard localWakeTask == nil, !cleanupFailedClosed, hasHeldLocalRow else { return }
+        localWakeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.localResumeCalmNanoseconds)
+            await self?.wakeForLocalRows()
+        }
+    }
+
+    private func wakeForLocalRows() {
+        localWakeTask = nil
+        // The row may have ended meanwhile; a pump with no work looks busy to a probe.
+        if hasHeldLocalRow { ensurePump() }
+    }
+
+    private var hasHeldLocalRow: Bool {
+        preemptedRows.contains(where: { $0.request.localLease != nil })
+            || waiting.contains(where: { $0.localLease != nil })
+    }
+
     private func admitWaitingRows() async -> Bool {
         var madeProgress = await admitPreemptedRows()
         guard !draining,
@@ -7124,6 +7342,15 @@ actor ContinuousBatchScheduler {
             if !selfCheckCohortComplete(waiting[0]),
                let ready = waiting.firstIndex(where: { selfCheckCohortComplete($0) }) {
                 waiting.insert(waiting.remove(at: ready), at: 0)
+            }
+            // Buyers are admitted before any local request.
+            if waiting[0].localLease != nil {
+                if let buyer = waiting.firstIndex(where: { $0.localLease == nil && selfCheckCohortComplete($0) }) {
+                    waiting.insert(waiting.remove(at: buyer), at: 0)
+                } else {
+                    refreshLocalHold()
+                    if localRowsHeld { break }
+                }
             }
             // A buyer head waits (in the bounded queue, with its own timeout)
             // while the served limit is full or self-check rows are active.
@@ -7164,6 +7391,11 @@ actor ContinuousBatchScheduler {
             // An idle scheduler still admits it: MLX's limit then paces its
             // evaluation, as before, and continuous batching stays on.
             if !draining, let refusal = mlxMemoryAdmissionRefusal(for: request) {
+                if request.localLease == nil, dropParkedLocalSnapshots() {
+                    waiting.insert(request, at: 0)
+                    armQueueWaitTimeout(requestID: request.id)
+                    continue
+                }
                 // SPEC-001-R017: a row over the shared budget even with every
                 // runtime's rows finished can never be admitted; it is refused
                 // now, as a row the pool can never hold is, instead of waiting
@@ -7182,7 +7414,7 @@ actor ContinuousBatchScheduler {
                 }
                 // SPEC-001-R017: an idle scheduler still waits while a sibling
                 // runtime's rows hold the shared budget.
-                let idle = activeDecode.isEmpty && activePrompt.isEmpty && preemptedRows.isEmpty && admittingRequests.isEmpty
+                let idle = activeDecode.isEmpty && activePrompt.isEmpty && preemptedBuyerRows.isEmpty && admittingRequests.isEmpty
                     && refusal.shared?.holdWhenIdle != true
                 if idle, refusal.shared?.overSharedBudget == true, let memberID = sharedMemoryMemberID {
                     SharedModelMemoryBudget.shared.recordAdmittedPastBudget(memberID: memberID)
@@ -7370,7 +7602,15 @@ actor ContinuousBatchScheduler {
                 admittingRequests.removeValue(forKey: request.id)
                 if draining {
                     await finishQueued(request, status: .rejected, errorCode: "continuous_batching_draining")
-                } else if activeDecode.isEmpty && activePrompt.isEmpty && preemptedRows.isEmpty && admittingRequests.isEmpty {
+                } else if request.localLease == nil, await releaseWaitingLocalPagedKV() {
+                    if draining {
+                        // A drain that began during the release has emptied the queue.
+                        await finishQueued(request, status: .rejected, errorCode: "continuous_batching_draining")
+                    } else {
+                        waiting.insert(request, at: 0)
+                        armQueueWaitTimeout(requestID: request.id)
+                    }
+                } else if activeDecode.isEmpty && activePrompt.isEmpty && preemptedBuyerRows.isEmpty && admittingRequests.isEmpty {
                     record(.poolCapacityRejected)
                     let poolTokens = configuration.descriptor.blockSizeTokens * configuration.descriptor.maxPhysicalBlocks
                     // SPEC-049-R010: no request ID or token counts for a
@@ -7520,7 +7760,7 @@ actor ContinuousBatchScheduler {
             // a decode window follows every chunk, so a running row waits one
             // chunk, not the whole budget, per decode window.
             let headID = head.row.request.id
-            let arrivalAwaitsAdmission = !waiting.isEmpty && occupiedSlots < configuration.maxActiveRows
+            let arrivalAwaitsAdmission = waiting.contains { $0.localLease == nil } && occupiedSlots < configuration.maxActiveRows
             if continuation.isEmpty, continuationTokens > 0, !arrivalAwaitsAdmission, activeDecode.isEmpty,
                group.contains(where: { $0.row.request.id == headID }),
                activePrompt[headID] != nil {
@@ -8509,8 +8749,14 @@ actor ContinuousBatchScheduler {
         }
     }
 
+    /// A parked local row holds no slot and no memory charge, so it never
+    /// delays a buyer (SPEC-001-R011).
+    private var preemptedBuyerRows: [Row] {
+        preemptedRows.filter { $0.request.localLease == nil }
+    }
+
     private var occupiedSlots: Int {
-        admittingRequests.count + activePrompt.count + activeDecode.count + preemptedRows.count
+        admittingRequests.count + activePrompt.count + activeDecode.count + preemptedBuyerRows.count
     }
 
     /// SPEC-038-R011: buyer rows never exceed the served slot count (the
@@ -8771,7 +9017,8 @@ actor ContinuousBatchScheduler {
     /// Rows still prefilling have not allocated their KV yet, so their
     /// remaining initial footprint counts on top of MLX's active memory.
     private func mlxMemoryAdmissionRefusal(
-        for request: ContinuousBatchSchedulerRequest
+        for request: ContinuousBatchSchedulerRequest,
+        recomputeTokens: Int? = nil
     ) -> (sample: MLXMemoryAdmissionSample, requestedBytes: Int, pendingBytes: Int, pendingIncludesPrivacyRow: Bool,
           shared: SharedModelMemoryRules.RowDecision?)? {
         guard let sample = configuration.mlxMemoryAdmissionProbe.sample() else { return nil }
@@ -8780,14 +9027,15 @@ actor ContinuousBatchScheduler {
         let memberID = sharedMemoryMemberID
         let perToken = memberID.flatMap { SharedModelMemoryBudget.shared.kvBytesPerTokenOverride(memberID: $0) }
             ?? sample.kvBytesPerToken
-        let requestedTokens = ((try? initialReservation(for: request))?.initialCapacityTokens ?? 0)
-            - request.cachedPromptTokens
+        // A parked row prefills its whole prefix again, cached tokens included.
+        let requestedTokens = recomputeTokens.map { $0 + configuration.decodeHeadroomTokens }
+            ?? ((try? initialReservation(for: request))?.initialCapacityTokens ?? 0) - request.cachedPromptTokens
         let requested = MLXMemoryBudget.kvBytes(tokens: requestedTokens, bytesPerToken: perToken)
         var pending = 0
         var pendingIncludesPrivacyRow = false
         for row in activePrompt.values {
             if !row.request.ingestProvenance.mayPersistRequestDerivedState { pendingIncludesPrivacyRow = true }
-            let remaining = row.request.promptTokens.count + configuration.decodeHeadroomTokens - row.prefillCursor
+            let remaining = row.prefillTokens.count + configuration.decodeHeadroomTokens - row.prefillCursor
             let (sum, overflow) = pending.addingReportingOverflow(
                 MLXMemoryBudget.kvBytes(tokens: remaining, bytesPerToken: perToken))
             pending = overflow ? Int.max : sum
@@ -8826,7 +9074,7 @@ actor ContinuousBatchScheduler {
         var total = 0
         for row in activePrompt.values { total = SharedModelMemoryRules.saturatingAdd(total, sharedMemoryRowTokens(row.request)) }
         for row in activeDecode.values { total = SharedModelMemoryRules.saturatingAdd(total, sharedMemoryRowTokens(row.request)) }
-        for row in preemptedRows { total = SharedModelMemoryRules.saturatingAdd(total, sharedMemoryRowTokens(row.request)) }
+        for row in preemptedBuyerRows { total = SharedModelMemoryRules.saturatingAdd(total, sharedMemoryRowTokens(row.request)) }
         return total
     }
 
@@ -8921,10 +9169,13 @@ actor ContinuousBatchScheduler {
     }
 
     private func queueHasCapacity(addingTokenCost tokenCost: Int) -> Bool {
-        let (queuedCount, countOverflow) = waiting.count.addingReportingOverflow(pendingBindingChecks)
+        let queuedBuyers = waiting.filter { $0.localLease == nil }
+        let (queuedCount, countOverflow) = queuedBuyers.count.addingReportingOverflow(
+            pendingBindingChecks - pendingLocalBindingChecks
+        )
         guard !countOverflow, queuedCount < configuration.queueLimit else { return false }
         var waitingTokens = 0
-        for request in waiting {
+        for request in queuedBuyers {
             guard let cost = validatedRetainedTokenCost(for: request) else { return false }
             let (next, overflow) = waitingTokens.addingReportingOverflow(cost)
             guard !overflow else { return false }

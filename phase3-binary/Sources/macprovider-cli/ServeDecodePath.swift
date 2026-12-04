@@ -839,7 +839,8 @@ extension ModelRuntime {
                 nativeMTPTupleFence: schedulerAdmission?.tupleFence,
                 nativeMTPAdaptationConfig: schedulerAdmission?.adaptationConfig,
                 ingestProvenance: request.ingestProvenance,
-                smallMRoute: schedulerSmallMRoute
+                smallMRoute: schedulerSmallMRoute,
+                localLease: LocalPreemptionLease.current
             )
         )
     }
