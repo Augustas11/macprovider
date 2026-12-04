@@ -1696,7 +1696,9 @@ func TestQueryCoordinatorUsesLedgerChargedPromptTokens(t *testing.T) {
 		prompt_tokens                   INTEGER NULL,
 		charged_prompt_tokens           INTEGER NULL,
 		provider_reported_prompt_tokens INTEGER NULL,
-		completion_tokens               INTEGER NULL
+		completion_tokens               INTEGER NULL,
+		estimated_completion_tokens     INTEGER NULL,
+		settlement_policy_mode          TEXT NULL
 	)`); err != nil {
 		t.Fatalf("create ledger_request_credits: %v", err)
 	}
@@ -1705,8 +1707,9 @@ func TestQueryCoordinatorUsesLedgerChargedPromptTokens(t *testing.T) {
 	}
 	if _, err := db.Exec(`INSERT INTO ledger_request_credits(
 		request_id, attempt_n, provider_id, ts_utc, model, status,
-		prompt_tokens, charged_prompt_tokens, provider_reported_prompt_tokens, completion_tokens
-	) VALUES ('coord-internal', 0, 'provider-A', ?, 'test-model', 200, 100, 8, 100, 7)`, now.Format(time.RFC3339Nano)); err != nil {
+		prompt_tokens, charged_prompt_tokens, provider_reported_prompt_tokens, completion_tokens,
+		estimated_completion_tokens, settlement_policy_mode
+	) VALUES ('coord-internal', 0, 'provider-A', ?, 'test-model', 200, 100, 8, 100, 40, 7, 'enforce')`, now.Format(time.RFC3339Nano)); err != nil {
 		t.Fatalf("insert ledger_request_credits: %v", err)
 	}
 	if err := db.Close(); err != nil {
@@ -1728,7 +1731,7 @@ func TestQueryCoordinatorUsesLedgerChargedPromptTokens(t *testing.T) {
 		t.Fatalf("joined metadata = external %q account %q, want gw-request/acct-A", got.ExternalRequestID, got.AccountID)
 	}
 	if got.PromptTokens != 8 || got.CompletionTokens != 7 || got.TotalTokens != 15 {
-		t.Fatalf("tokens = prompt %d completion %d total %d, want charged prompt 8 + completion 7 = 15", got.PromptTokens, got.CompletionTokens, got.TotalTokens)
+		t.Fatalf("tokens = prompt %d completion %d total %d, want charged prompt 8 + clamped completion 7 = 15", got.PromptTokens, got.CompletionTokens, got.TotalTokens)
 	}
 }
 

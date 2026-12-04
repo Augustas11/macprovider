@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 	providerws "github.com/augstar/macprovider-coordinator/internal/ws"
 	"github.com/rs/zerolog"
@@ -198,6 +199,7 @@ func sseBillingPaths() []sseBillingPath {
 				go func() { time.Sleep(150 * time.Millisecond); cancel() }()
 			}
 			server := NewServer(pool.NewRegistry(nil), zerolog.Nop(), time.Now())
+			server.tier2.OutputBytesPerTokenCeiling = 16
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`)).WithContext(ctx)
 			provider := pool.Provider{ProviderID: "provider-1", AssignedID: "route-1", EndpointURL: upstream.URL}
 			_, _, attempt := server.forwardStreaming(sseBillingWriter(sc, nl), req, "req-1", sseBillingBody, provider, "llama", 5*time.Second, nil, &forwardState{}, 0)
@@ -211,6 +213,7 @@ func sseBillingPaths() []sseBillingPath {
 				body = io.MultiReader(body, errReader{context.Canceled})
 			}
 			server := NewServer(pool.NewRegistry(nil), zerolog.Nop(), time.Now())
+			server.tier2.OutputBytesPerTokenCeiling = 16
 			resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body), Trailer: http.Header{}}
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 			_, _, attempt := server.forwardStreamingBuffered(sseBillingWriter(sc, nl), req, "req-1", resp, pool.Provider{ProviderID: "provider-1"}, "llama", streamingModeBufferedKillSwitch, "buyer", &forwardState{}, 0)
@@ -220,14 +223,14 @@ func sseBillingPaths() []sseBillingPath {
 			relay, ctx, cancel := sseBillingRelay(sc, nl, false)
 			defer cancel()
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
-			_, attempt := (&Server{}).forwardWSStreaming(sseBillingWriter(sc, nl), req, "req-ws", pool.Provider{ProviderID: "provider-a"}, relay, &forwardState{}, 0)
+			_, attempt := (&Server{tier2: config.Tier2Config{OutputBytesPerTokenCeiling: 16}}).forwardWSStreaming(sseBillingWriter(sc, nl), req, "req-ws", pool.Provider{ProviderID: "provider-a"}, relay, &forwardState{}, 0)
 			return attempt
 		}},
 		{name: "ws-buffered", buffered: true, run: func(t *testing.T, sc sseBillingScenario, nl string) requestLogAttempt {
 			relay, ctx, cancel := sseBillingRelay(sc, nl, true)
 			defer cancel()
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
-			_, attempt := (&Server{}).forwardWSStreamingBuffered(sseBillingWriter(sc, nl), req, "req-ws", pool.Provider{ProviderID: "provider-a"}, relay, streamingModeBufferedKillSwitch, "buyer", &forwardState{}, 0)
+			_, attempt := (&Server{tier2: config.Tier2Config{OutputBytesPerTokenCeiling: 16}}).forwardWSStreamingBuffered(sseBillingWriter(sc, nl), req, "req-ws", pool.Provider{ProviderID: "provider-a"}, relay, streamingModeBufferedKillSwitch, "buyer", &forwardState{}, 0)
 			return attempt
 		}},
 		{name: "http-json-sse", json: true, run: func(t *testing.T, sc sseBillingScenario, nl string) requestLogAttempt {
@@ -238,6 +241,7 @@ func sseBillingPaths() []sseBillingPath {
 			}))
 			defer upstream.Close()
 			server := NewServer(pool.NewRegistry(nil), zerolog.Nop(), time.Now())
+			server.tier2.OutputBytesPerTokenCeiling = 16
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 			provider := pool.Provider{ProviderID: "provider-1", AssignedID: "route-1", EndpointURL: upstream.URL}
 			_, _, attempt := server.forwardStreaming(sseBillingWriter(sc, nl), req, "req-1", sseBillingToolsBody, provider, "llama", 5*time.Second, nil, &forwardState{}, 0)
@@ -381,6 +385,97 @@ func TestDeliveredSSEAccountingKeepsPromptOfPartlyDeliveredUsageEvent(t *testing
 	}
 	if u.completion != nil {
 		t.Fatalf("completion=%d, want none: its event was not delivered", *u.completion)
+	}
+}
+
+// The recorded ceiling clamps both the provider credit and the buyer debit,
+// so on every path it must cover an honest count, however the provider frames
+// its output.
+func TestCompletedStreamCeilingCoversHonestCompletionOnEveryPath(t *testing.T) {
+	usage := func(completion string) string {
+		return `data: {"id":"c","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":` + completion + `,"total_tokens":9}}`
+	}
+	var reasoning []string
+	for i := 0; i < 300; i++ {
+		reasoning = append(reasoning, `data: {"id":"c","choices":[{"delta":{"reasoning_content":"hm"}}]}`)
+	}
+	big := strings.Repeat("a b ", 1000)
+	scenarios := []sseBillingScenario{
+		{name: "held text", events: []string{`data: {"id":"c","choices":[{"delta":{"content":"` + big + `"},"finish_reason":"stop"}]}`, usage("2000"), sseDONE}, completion: 2000},
+		{name: "held tool call", events: []string{strings.Replace(sseT1, "Makefile", big, 1), sseTF, usage("2000"), sseDONE}, completion: 2000},
+		{name: "held reasoning", events: []string{`data: {"id":"c","choices":[{"delta":{"reasoning_content":"` + big + `"}}]}`, sseE1, usage("2001"), sseDONE}, completion: 2001},
+		{name: "held reasoning then tool call", events: []string{`data: {"id":"c","choices":[{"delta":{"reasoning_content":"` + big + `"}}]}`, sseT1, sseTF, usage("2045"), sseDONE}, completion: 2045},
+		{name: "reasoning then tool call", events: append(reasoning, sseT1, sseTF, usage("345"), sseDONE), completion: 345},
+	}
+	for _, sc := range scenarios {
+		for _, path := range sseBillingPaths() {
+			if path.json {
+				continue // a JSON body has its own body-length ceiling
+			}
+			t.Run(sc.name+"/"+path.name, func(t *testing.T) {
+				attempt := path.run(t, sc, "\n")
+				assertSSEBillingTokens(t, "completion_tokens", attempt.CompletionTokens, sc.completion)
+				if attempt.EstimatedCompTokens == nil || *attempt.EstimatedCompTokens < sc.completion {
+					t.Fatalf("ceiling=%v, below the honest completion %d", attempt.EstimatedCompTokens, sc.completion)
+				}
+			})
+		}
+	}
+}
+
+// A cancel that reaches the provider after it completed settles the stream as
+// completed, with the same ceiling.
+func TestLateCancelCeilingCoversHonestCompletion(t *testing.T) {
+	const honest = 2000
+	chunks := make(chan providerws.InferenceResponseChunk)
+	errs := make(chan error, 1)
+	terminal := make(chan providerws.InferenceResponseEnd, 1)
+	terminal <- providerws.InferenceResponseEnd{Type: "inference_response_end", RequestID: "req-ws", Status: "complete", ChunksSent: 2}
+	relay := providerws.NewRelayStreamForTest(providerws.RelayStream{
+		RequestID: "req-ws", Chunks: chunks, Done: make(chan providerws.InferenceResponseEnd), Errors: errs, CancelTerminal: terminal,
+	}, func(string, *int64) {})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		chunks <- providerws.InferenceResponseChunk{Type: "inference_response_chunk", RequestID: "req-ws", Data: `data: {"id":"c","choices":[{"delta":{"content":"` + strings.Repeat("a b ", 1000) + `"},"finish_reason":"stop"}]}` + "\n\n" +
+			`data: {"id":"c","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2000,"total_tokens":2005}}` + "\n\n" + sseDONE + "\n\n"}
+		// Taken only once the [DONE] block was written.
+		chunks <- providerws.InferenceResponseChunk{Type: "inference_response_chunk", RequestID: "req-ws", Seq: 1}
+		cancel()
+		errs <- providerws.ErrRelayClosed
+	}()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+	server := &Server{tier2: config.Tier2Config{OutputBytesPerTokenCeiling: 16}}
+	result, attempt := server.forwardWSStreaming(httptest.NewRecorder(), req, "req-ws", pool.Provider{ProviderID: "provider-a"}, relay, &forwardState{}, 0)
+	if result != wsForwardCancelled {
+		t.Fatalf("result=%v, want the late-cancel path", result)
+	}
+	assertSSEBillingTokens(t, "completion_tokens", attempt.CompletionTokens, honest)
+	if attempt.EstimatedCompTokens == nil || *attempt.EstimatedCompTokens < honest {
+		t.Fatalf("ceiling=%v, below the honest completion %d", attempt.EstimatedCompTokens, honest)
+	}
+}
+
+func TestCompletionEstimateBasis(t *testing.T) {
+	s := &Server{tier2: config.Tier2Config{OutputBytesPerTokenCeiling: 16}}
+	a := newDeliveredSSEAccounting()
+	event := []byte(sseE1 + "\n\n")
+	a.provider(event)
+	a.render(event)
+	a.written(event)
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	r.Header.Set(effectiveMaxOutputTokensHeader, "4096")
+	base := *s.observedCompletionTokensFromBytes(a.deliveredBytes())
+	reported := int64(100000)
+	if got := *a.completionEstimate(s, r, &forwardState{}, nil); got != base {
+		t.Fatalf("unreported completion estimate=%d, want the byte estimate %d", got, base)
+	}
+	if got, want := *a.completionEstimate(s, r, &forwardState{}, &reported), base+int64(len("Hello")); got != want {
+		t.Fatalf("text ceiling=%d, want %d", got, want)
+	}
+	// A held tool selection sends no reasoning, so the output limit bounds it.
+	if got := *a.completionEstimate(s, r, &forwardState{toolSelection: &toolSelectionPolicy{mode: "none"}}, &reported); got != 4096 {
+		t.Fatalf("tool-selection ceiling=%d, want the output limit 4096", got)
 	}
 }
 

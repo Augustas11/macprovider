@@ -653,6 +653,14 @@ class TrustedPoolModelCaptureTests(CaptureCase):
                               environment=evidence["environment"], steps=evidence["steps"])
         self.assertEqual([], validate(signed))
 
+    def test_clamped_row_debits_the_billed_completion(self) -> None:
+        ledger = next(p for p in sorted(self.capture.rglob("ledger.json")) if p.read_text().strip() and json.loads(p.read_text())[0]["payable"] == 1)
+        base = ledger.parent.relative_to(self.capture)
+        self.mutate_rows(f"{base}/ledger.json", completion_tokens=2 * COMPLETION, estimated_completion_tokens=COMPLETION, usage_source="byte_estimated")
+        self.build()
+        self.mutate_rows(f"{base}/usage_events.json", completion_tokens=2 * COMPLETION)
+        self.assert_rejected("tokens must be equal")
+
     def test_r016_needs_the_attestation_removal_inflight_request(self) -> None:
         shutil.rmtree(self.capture / "rotation/attestation-removal/inflight")
         evidence = self.build()

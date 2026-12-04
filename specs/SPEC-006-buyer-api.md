@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.88 (2026-12-03, OpenRouter document follows the live network)
+**Version:** 0.9.89 (2026-12-04, §17.7 points to the SPEC-005 verified completion debit)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.89 (2026-12-04):** §17.7 states that a verified request's completion debit is the coordinator finality's, clamped as SPEC-005 §6.1 clamps the provider credit. No gateway change.
 
 **Change log v0.9.88 (2026-12-03):** §5.3.2. `/v1/openrouter/models` follows the live network. Two rows are always listed, paid, with no free alias: `Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2` (slug `z-ai/glm-5.3-flash-uncensored`, never the standard model's `z-ai/glm-5.3-flash`) and `aug11/Inkling-2-Mini-oQ4e-mtp-uncensored`. Every other model a provider serves is listed while it is served and has its own positive rate-card row, so a new model needs no gateway release. Rows with no capacity omit `capacity` instead of declaring 0, which schema 2.4 rejects. This supersedes the v0.9.40 rule that only an operator-chosen set is listed.
 
@@ -4493,6 +4495,10 @@ The gateway MUST reserve quota before forwarding as defined in Section 7.2 and s
 | Client disconnect (pre-v1.2.4 provider, usage absent) | byte-estimated | prompt + `ceil(bytes_emitted_so_far / 4)` completion, estimated with +/-5 tokens typical | Fallback when usage is not yet normatively guaranteed |
 
 The gateway MUST debit only work the provider actually performed.
+
+Under SPEC-022 enforce mode a verified request's completion debit is the coordinator finality's
+completion, which SPEC-005 §6.1 clamps exactly as it clamps the provider credit, subject to the
+SPEC-022 R-5.6 buyer-delivered bound.
 
 SPEC-001 null-usage errors are distinguished from 502/504 with 0 completion (which DO debit prompt only) because the null-usage error states indicate the provider returned a structured "did not even start work" signal. SPEC-005 v0.3 § 6.9 mirrors this row with zero provider credit. H-005 reconciliation requires both sides to agree: buyer 0, provider 0.
 

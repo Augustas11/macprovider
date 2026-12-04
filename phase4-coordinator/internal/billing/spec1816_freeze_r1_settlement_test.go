@@ -204,6 +204,48 @@ func TestFreezeR1ReceiptCompletionNeverExceedsByteCeiling(t *testing.T) {
 	if gross != 1 || usageSource != UsageByteEstimated || estimate != 1 {
 		t.Fatalf("receipt-synced gross=%d usage_source=%s estimate=%d, want the clamped 1 credit as byte_estimated", gross, usageSource, estimate)
 	}
+	// The buyer is debited the completion the provider is credited for, not
+	// the larger reported count the row keeps.
+	finality, found, err := store.RequestSettlementFinality(context.Background(), input.AccountScope, input.RequestID, input.ReceiptReceivedUnixMS)
+	if err != nil || !found {
+		t.Fatalf("finality found=%v err=%v", found, err)
+	}
+	if finality.Outcome != SettlementOutcomeVerified || finality.CompletionTokens != 1 || finality.TotalTokens != finality.PromptTokens+1 {
+		t.Fatalf("finality outcome=%s completion=%d total=%d, want verified with the clamped completion 1", finality.Outcome, finality.CompletionTokens, finality.TotalTokens)
+	}
+}
+
+// A breaker-fault row credits nothing, and its buyer owes no more completion
+// than the delivered-byte ceiling allows.
+func TestBreakerFaultReceiptKeepsTheCompletionCeiling(t *testing.T) {
+	input := r012SettlementInput(t, "receipt_tuple_v4_normal_done", false)
+	_, store := newRequestAndBillingStores(t)
+	createSettlementReceiptAuditLog(t, store.db)
+	seedSettlementReceiptEvidence(t, store, input)
+	insertSPEC022LedgerCredit(t, store.db, input, 700)
+	if _, err := store.db.Exec(`UPDATE ledger_request_credits
+   SET fault_flag = 'breaker_qualifying', gross_credits = 0, provider_credits = 0, estimated_completion_tokens = 1
+ WHERE request_id = ?`, input.RequestID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.IngestSettlementReceipt(context.Background(), SettlementReceiptIngestionInput{
+		SettlementReceiptIdentity: settlementIdentityFromInput(input),
+		Header:                    input.Header,
+		ProviderReceiptPubkey:     input.ProviderReceiptPubkey,
+		receiptReceivedUnixMS:     input.ReceiptReceivedUnixMS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	finality, found, err := store.RequestSettlementFinality(context.Background(), input.AccountScope, input.RequestID, input.ReceiptReceivedUnixMS)
+	if err != nil || !found {
+		t.Fatalf("finality found=%v err=%v", found, err)
+	}
+	if finality.Outcome != SettlementOutcomeVerified || finality.CompletionTokens != 1 {
+		t.Fatalf("finality outcome=%s completion=%d, want verified with completion 1", finality.Outcome, finality.CompletionTokens)
+	}
+	if credits, _, _ := ledgerCreditState(t, store, input.RequestID); credits != 0 {
+		t.Fatalf("provider credits=%d, want 0", credits)
+	}
 }
 
 // CODE H1: a loopback pool-model attempt is both pool_operator_attested and

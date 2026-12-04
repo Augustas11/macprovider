@@ -69,6 +69,14 @@ now_ms = int(time.time() * 1000)
 rows, fails = [], []
 
 
+def billed_completion(c):
+    """The clamped completion an enforce-mode credit and debit use."""
+    reported, estimate = c["completion_tokens"] or 0, c["estimated_completion_tokens"]
+    if c["settlement_policy_mode"] == "enforce" and estimate is not None:
+        return min(reported, estimate)
+    return reported
+
+
 def fail(inv, rid, msg):
     fails.append({"inv": inv, "rid": rid, "msg": msg})
 
@@ -88,7 +96,7 @@ for rid in ids:
             verdicts.append(dict(v))
         for s in co.execute("SELECT request_id, attempt_n, provider_id, terminal_state, usage_source, output_prefix_end_byte FROM settlement_attempt_outputs WHERE request_id = ?", (cid,)):
             saos.append(dict(s))
-    pay_tokens = sum((c["charged_prompt_tokens"] if c["charged_prompt_tokens"] is not None else (c["prompt_tokens"] or 0)) + (c["completion_tokens"] or 0)
+    pay_tokens = sum((c["charged_prompt_tokens"] if c["charged_prompt_tokens"] is not None else (c["prompt_tokens"] or 0)) + billed_completion(c)
                      for c in credits if c["payable"])
     row = {"rid": rid, "kind": kind, "http": http.get(rid), "coord_ids": sorted(cids),
            "res_status": r.get("status"), "hold": r.get("settlement_hold"), "reserved": r.get("reserved_tokens"),
