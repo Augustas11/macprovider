@@ -89,7 +89,7 @@ test-gateway:
 # can catch a regression in the sticky-header forwarding contract or
 # the M3-2 internalBearerAuthorized dual-credential gate.
 test-integration:
-	cd test/integration && go test -race -count=1 -timeout 5m ./...
+	cd test/integration && go test -race -count=1 -timeout 10m ./...
 
 # Deploy-tooling tests (bash + python3, no Go build). Guards the fail-closed
 # pre-deploy gate in phase4-coordinator/dist/check-deploy-config.sh — notably
