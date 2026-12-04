@@ -175,6 +175,35 @@ native_mtp_release_preflight() {
 # NativeMTPAdmissionSidecar.serialNativeFamilyAdapters.
 SERIAL_NATIVE_MTP_FAMILIES="inkling2_dspark_v1"
 
+# serial_canary_ok STATUS_JSON RELEASE_ID
+# Succeeds for a connected canary on RELEASE_ID that is configured for one row
+# and serves it serially. scheduler.slots_total is the configured row count: a
+# Mac that should batch but fell back after a crash also reports single_row, and
+# keeps its higher slots_total. The policy conditions are the ones
+# cli-release.sh canary_smoke requires. Never when the operator requires a
+# native-MTP forward.
+serial_canary_ok() {
+  [ "${CATALOG_REQUIRE_NATIVE_MTP_FORWARD:-}" != true ] || return 1
+  python3 - "$1" "$2" 2>/dev/null <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+cb = d["continuous_batching"]
+policy = cb["policy"]
+slots = cb["scheduler"]["slots_total"]
+ok = (d["catalog"]["release_id"] == sys.argv[2]
+      and d["coordinator"]["connected"] is True
+      and d["native_mtp"]["enabled"] is False
+      and cb["active"] is False
+      and type(slots) is int and slots == 1
+      and cb["self_check"]["decision"] == "single_row"
+      and cb["paged_kv_decision"] == "attached"
+      and policy["load_status"] == "live_verified"
+      and policy["local_proof_result"] == "passed"
+      and policy["emergency_off_override"] is False)
+sys.exit(0 if ok else 1)
+PY
+}
+
 # live_probe_serving_path_ok CB_ACTIVE MTP_ENABLED MTP_MODE MTP_FAMILY
 # Succeeds when the provider's /v1/status shows the serving path the
 # activation needs: CB active plus native MTP (or an explicit CB-only proof),
@@ -690,7 +719,7 @@ PY
   fact revocation_coverage_days "$coverage_days"
 
   # Provider (canary/Studio) status, read-only over ssh when configured.
-  local p_rid="" p_digest="" p_mtp_enabled="" p_mtp_mode="" p_mtp_family="" p_cb_active="" p_connected="" p_lifecycle="" p_paused=false
+  local p_rid="" p_digest="" p_mtp_enabled="" p_mtp_mode="" p_mtp_family="" p_cb_active="" p_connected="" p_lifecycle="" p_provider_id="" p_paused=false
   if [ -n "${STUDIO_SSH:-}" ] && [ -n "${STUDIO_STATUS_PORT:-}" ]; then
     p_rid="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["catalog"]["release_id"]')"
     p_digest="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["catalog"]["digest"]')"
@@ -698,6 +727,7 @@ PY
     p_mtp_mode="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["native_mtp"]["mode"]')"
     p_mtp_family="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["native_mtp"]["family"]')"
     p_cb_active="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["continuous_batching"]["active"]')"
+    p_provider_id="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["provider_id"]')"
     p_connected="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["coordinator"]["connected"]')"
     p_lifecycle="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["lifecycle"]["state"]')"
   fi
@@ -970,7 +1000,11 @@ for i in \$(seq 1 24); do curl -sf -m 5 \"\$COORDINATOR_URL/healthz\" && exit 0;
   # Dense CB-only models have no native-MTP heads. An explicit CB-only proof
   # must not require that unrelated capability. Preserve the historical native
   # probe when unset; the gateway proof still requires shared-forward movement.
-  if live_probe_serving_path_ok "$p_cb_active" "$p_mtp_enabled" "$p_mtp_mode" "$p_mtp_family"; then
+  local p_serial=false
+  serial_canary_ok "$OPS_TMP_DIR/pstatus.json" "$R" && p_serial=true
+  if [ "$p_serial" = true ]; then
+    step live_probe "done" "serial canary: it is configured for one row, so it proves the release join and serving, not continuous batching or native MTP"
+  elif live_probe_serving_path_ok "$p_cb_active" "$p_mtp_enabled" "$p_mtp_mode" "$p_mtp_family"; then
     if [ "$p_cb_active" = true ]; then
       step live_probe "done" "continuous_batching active, native_mtp $p_mtp_mode (forward requirement=${CATALOG_REQUIRE_NATIVE_MTP_FORWARD:-default})"
     else
@@ -1064,7 +1098,7 @@ ssh \"\$STUDIO_SSH\" 'set -e; c=~/.config/macprovider/config.yaml; cp -p \"\$c\"
     refuse "Qwen3.6 proof requires CATALOG_REQUIRE_NATIVE_MTP_FORWARD=true"
   fi
   if gateway_proof_marker_valid "$OPS_SCOPE" "$p_cb_active" "$require_mtp" \
-       "${PROBE_MODEL:-}" "$R" "$p_digest"; then
+       "${PROBE_MODEL:-}" "$R" "$p_digest" "$p_serial" "$p_provider_id"; then
     step gateway_proof "done" "$(marker_field "$OPS_SCOPE" gateway_proof 'd.get("evidence")')"
   else
     step gateway_proof pending "$(marker_done "$OPS_SCOPE" gateway_proof && echo 'previous proof older than 24 h or lacks active-path scheduler evidence' || true)"
@@ -1327,13 +1361,13 @@ PY
 }
 
 gateway_proof_marker_valid() {
-  local scope="$1" cb_active="$2" require_mtp="$3" expected_model="${4:-}" expected_release="${5:-}" expected_digest="${6:-}" path
+  local scope="$1" cb_active="$2" require_mtp="$3" expected_model="${4:-}" expected_release="${5:-}" expected_digest="${6:-}" serial="${7:-false}" provider_id="${8:-}" path
   path="$(marker_path "$scope" gateway_proof)"
   [ -f "$path" ] || return 1
   [ -n "$(find "$path" -mmin -1440 2>/dev/null)" ] || return 1
-  python3 - "$path" "$cb_active" "$require_mtp" "$expected_model" "$expected_release" "$expected_digest" <<'PY' || return 1
+  python3 - "$path" "$cb_active" "$require_mtp" "$expected_model" "$expected_release" "$expected_digest" "$serial" "$provider_id" <<'PY' || return 1
 import json, pathlib, sys
-path, cb_active, require_mtp, model, release, digest = sys.argv[1:7]
+path, cb_active, require_mtp, model, release, digest, serial, provider_id = sys.argv[1:9]
 try:
     d = json.load(open(path))
 except Exception:
@@ -1344,6 +1378,13 @@ if not isinstance(d.get("request_id"), str) or not d.get("request_id"):
     sys.exit(1)
 if cb_active == "true":
     delta = d.get("cb_shared_forward_calls_delta")
+elif serial == "true":
+    # requests_total moves on every successful proof, so this branch also ties
+    # the record to this canary and this catalog.
+    for key, want in (("provider_id", provider_id), ("catalog_release_id", release), ("catalog_digest", digest)):
+        if not want or d.get(key) != want:
+            sys.exit(1)
+    delta = d.get("requests_total_delta")
 else:
     delta = d.get("mtp_forwards_delta")
 if type(delta) is not int or delta <= 0:
@@ -1762,7 +1803,7 @@ gateway_proof() {
   local evidence="HTTP 200 model=$model request_id=$rid served_by=canary mtp_forwards+$((a_mtp - b_mtp)) requests_total+$((a_req - b_req)) cb_shared_forward_calls+$((a_shared - b_shared)) cb_active=$a_cb serial=$a_serial"
   log "gateway proof: $evidence"
   mark_done "$OPS_SCOPE" gateway_proof "$evidence" \
-    "$(python3 -c 'import json,sys; import hashlib; print(json.dumps({"request_id": sys.argv[1], "sent_request_id": sys.argv[2], "mtp_forwards_delta": int(sys.argv[3]), "requests_total_delta": int(sys.argv[4]), "cb_shared_forward_calls_delta": int(sys.argv[5]), "native_mtp_forward_required": sys.argv[6] == "true", "served_by_canary": True, "served_session_sha256": hashlib.sha256(sys.argv[7].encode()).hexdigest(), "proof_model": sys.argv[8], "catalog_release_id": sys.argv[9], "catalog_digest": sys.argv[10]}))' "$rid" "$sent_rid" "$((a_mtp - b_mtp))" "$((a_req - b_req))" "$((a_shared - b_shared))" "$require_mtp" "$served_sid" "$model" "$catalog_release" "$catalog_digest")"
+    "$(python3 -c 'import json,sys; import hashlib; print(json.dumps({"request_id": sys.argv[1], "sent_request_id": sys.argv[2], "mtp_forwards_delta": int(sys.argv[3]), "requests_total_delta": int(sys.argv[4]), "cb_shared_forward_calls_delta": int(sys.argv[5]), "native_mtp_forward_required": sys.argv[6] == "true", "served_by_canary": True, "served_session_sha256": hashlib.sha256(sys.argv[7].encode()).hexdigest(), "proof_model": sys.argv[8], "catalog_release_id": sys.argv[9], "catalog_digest": sys.argv[10], "provider_id": sys.argv[11]}))' "$rid" "$sent_rid" "$((a_mtp - b_mtp))" "$((a_req - b_req))" "$((a_shared - b_shared))" "$require_mtp" "$served_sid" "$model" "$catalog_release" "$catalog_digest" "$(json_field "$OPS_TMP_DIR/before.json" 'd["provider_id"]')")"
   if [ "$model" = "$QWEN_NATIVE_MODEL" ]; then
     fsync_file_and_parent "$(marker_path "$OPS_SCOPE" gateway_proof)" ||
       refuse "successful Qwen proof marker could not be made durable"

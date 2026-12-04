@@ -2304,6 +2304,66 @@ open(p, "w").write(json.dumps(d))
 PYCBONLY
 CATALOG_REQUIRE_NATIVE_MTP_FORWARD=false run_rc 0 "CB-only live probe refuses inactive CB" scripts/ops/catalog-activate.sh status
 if [ "$(state_of live_probe)" = pending ]; then ok; else bad "CB-only live probe accepted inactive CB"; fi
+# A serial canary (configured for one row) has neither CB nor native-MTP
+# counters: the probe and its recorded proof count, unless a native-MTP forward
+# is required.
+python3 - "$tmp/svc/status.json" "$R" <<'PYSERIAL'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["native_mtp"]["enabled"] = False
+d["catalog"] = {"release_id": sys.argv[2], "digest": "d" * 64}
+cb = d["continuous_batching"]
+cb["self_check"] = {"decision": "single_row", "served_slots": 1}
+cb["scheduler"]["slots_total"] = 1
+open(p, "w").write(json.dumps(d))
+PYSERIAL
+cp "$tmp/svc/status.json" "$tmp/serial-status.json"
+mkdir -p "$tmp/state/catalog-$R"
+serial_marker() { # REQUESTS_DELTA [PROVIDER_ID] [RELEASE_ID] [DIGEST]
+  printf '{"step":"gateway_proof","evidence":"serial","request_id":"ops-proof-serial","mtp_forwards_delta":0,"cb_shared_forward_calls_delta":0,"requests_total_delta":%s,"served_by_canary":true,"provider_id":"%s","catalog_release_id":"%s","catalog_digest":"%s"}\n' \
+    "$1" "${2:-canary-test-id}" "${3:-$R}" "${4:-$(printf 'd%.0s' $(seq 64))}" > "$tmp/state/catalog-$R/gateway_proof.json"
+}
+serial_marker 1
+run_rc 0 "catalog status accepts a serial canary" scripts/ops/catalog-activate.sh status
+if [ "$(state_of live_probe)" = done ]; then ok; else bad "serial canary live probe: $(state_of live_probe)"; fi
+if [ "$(state_of gateway_proof)" = done ]; then ok; else bad "serial canary proof: $(state_of gateway_proof)"; fi
+expect_serial_proof_pending() { # LABEL
+  run_rc 0 "catalog status rejects a serial proof: $1" scripts/ops/catalog-activate.sh status
+  if [ "$(state_of gateway_proof)" = pending ]; then ok; else bad "serial proof counted: $1"; fi
+}
+serial_marker 0; expect_serial_proof_pending "nothing served"
+serial_marker 1 other-provider; expect_serial_proof_pending "another provider"
+serial_marker 1 canary-test-id other-release; expect_serial_proof_pending "another release"
+serial_marker 1 canary-test-id "$R" other-digest; expect_serial_proof_pending "another digest"
+serial_marker 1
+CATALOG_REQUIRE_NATIVE_MTP_FORWARD=true run_rc 0 "required native-MTP proof refuses a serial canary" scripts/ops/catalog-activate.sh status
+if [ "$(state_of live_probe)" = pending ] && [ "$(state_of gateway_proof)" = pending ]; then ok; else bad "serial canary passed a required native-MTP proof"; fi
+# Each of these is a canary that should batch, is unhealthy, or is not on this release.
+while IFS= read -r change; do
+  python3 - "$tmp/serial-status.json" "$tmp/svc/status.json" "$change" <<'PYCHANGE'
+import json, sys
+d = json.load(open(sys.argv[1]))
+path, value = sys.argv[3].split("=", 1)
+*parents, key = path.split(".")
+node = d
+for name in parents:
+    node = node[name]
+node[key] = json.loads(value)
+open(sys.argv[2], "w").write(json.dumps(d))
+PYCHANGE
+  run_rc 0 "catalog status with $change" scripts/ops/catalog-activate.sh status
+  if [ "$(state_of live_probe)" = pending ]; then ok; else bad "serial live probe accepted $change"; fi
+done <<'CHANGES'
+continuous_batching.scheduler.slots_total=2
+continuous_batching.policy.load_status="absent_fallback"
+continuous_batching.policy.local_proof_result="failed"
+continuous_batching.policy.emergency_off_override=true
+continuous_batching.paged_kv_decision="detached"
+catalog.release_id="other-release"
+coordinator.connected=false
+CHANGES
+rm -f "$tmp/state/catalog-$R/gateway_proof.json"
 status_doc $CAND true
 mkdir -p "$tmp/state/catalog-$R"
 printf '{"step":"gateway_proof","evidence":"legacy generic proof","request_id":"ops-proof-old","mtp_forwards_delta":1,"requests_total_delta":1,"served_by_canary":true}
