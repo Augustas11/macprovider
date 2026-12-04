@@ -167,6 +167,7 @@ The exploratory goal matrix does not constitute admission qualification.
 - [PR 2631](https://github.com/Augustas11/macprovider/pull/2631) (Related: #2574), merged 2026-12-04 as `17c1666a3`: Malibu.app redesign with a flat workspace, command palette and menu-bar popover. Live step: the first CLI and Malibu.app release after 1.8.312. Then click through the popover and the pause confirmation once in the released app.
 - [PR 2632](https://github.com/Augustas11/macprovider/pull/2632), merged 2026-12-04 as `1735dbb7a`: swift-nio 2.105.2 in the provider CLI. Live step: the first CLI release after 1.8.312.
 - [PR 2633](https://github.com/Augustas11/macprovider/pull/2633), merged 2026-12-04 as `9e0500bdb`: swift-jinja 3.2.1, so chat templates render as Python Jinja2 does. Live step: the first CLI release after 1.8.312. Live check: one request with tools to GLM and one to Inkling return a tool call.
+- [PR 2637](https://github.com/Augustas11/macprovider/pull/2637), merged 2026-12-04 as `308dcd048`: the release CLI is built without test-coverage code, and packaging fails if it comes back. Live step: the first CLI release after 1.8.312; its candidate run is the first real build with the new setting.
 
 ## CLI releases 1.8.305, 1.8.308 and 1.8.312 (tracked from 2026-12-01)
 
