@@ -167,6 +167,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ensureAccountsPrivacyRequiredColumn(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureSwarmUsageLatencyColumn(ctx); err != nil {
+		return err
+	}
 	// usage_events table + auxiliary DDL (indexes + append-only
 	// triggers) are kept in shared constants so the in-place upgrade
 	// path (ensureUsageEventsCompositePK) creates them with identical

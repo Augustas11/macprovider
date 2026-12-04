@@ -38,10 +38,14 @@ func TestSwarmsAvailableDiscovery(t *testing.T) {
 	var body struct {
 		SchemaVersion string         `json:"schema_version"`
 		SwarmTypes    []string       `json:"swarm_types"`
+		Caps          []string       `json:"caps"`
 		Limits        map[string]int `json:"limits"`
 	}
 	if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode /v1/swarms/available: %v", err)
+	}
+	if strings.Join(body.Caps, ",") != "max_total_tokens,max_total_usd_micro" {
+		t.Fatalf("caps=%v", body.Caps)
 	}
 	if body.SchemaVersion != "malibu.swarms.v1" || len(body.SwarmTypes) < 6 {
 		t.Fatalf("unexpected discovery payload: %+v", body)

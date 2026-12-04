@@ -1,0 +1,104 @@
+{
+  "council": {
+    "agents": [
+      {
+        "agent_name": "a",
+        "model_name": "malibu/test-model",
+        "role": "worker",
+        "seat_id": "a",
+        "system_prompt": "You are careful.\n\nCheck the facts.",
+        "temperature": 0.5
+      },
+      {
+        "agent_name": "b",
+        "model_name": "malibu/test-model",
+        "role": "worker",
+        "seat_id": "b",
+        "system_prompt": "You are careful.\n\nCheck the logic.",
+        "temperature": 0.5
+      }
+    ],
+    "name": "Fixture",
+    "swarm_type": "CouncilAsAJudge",
+    "task": "Review the plan."
+  },
+  "flow": {
+    "agents": [
+      {
+        "agent_name": "a",
+        "model_name": "malibu/test-model",
+        "role": "worker",
+        "seat_id": "a",
+        "system_prompt": "You are careful.\n\nCheck the facts.",
+        "temperature": 0.5
+      },
+      {
+        "agent_name": "b",
+        "model_name": "malibu/test-model",
+        "role": "worker",
+        "seat_id": "b",
+        "system_prompt": "You are careful.\n\nCheck the logic.",
+        "temperature": 0.5
+      }
+    ],
+    "name": "Fixture",
+    "rearrange_flow": "a -> b",
+    "swarm_type": "Flow",
+    "task": "Review the plan."
+  },
+  "panel": {
+    "agents": [
+      {
+        "agent_name": "a",
+        "model_name": "malibu/test-model",
+        "role": "worker",
+        "seat_id": "a",
+        "system_prompt": "You are careful.\n\nCheck the facts.",
+        "temperature": 0.5
+      },
+      {
+        "agent_name": "b",
+        "model_name": "malibu/test-model",
+        "role": "worker",
+        "seat_id": "b",
+        "system_prompt": "You are careful.\n\nCheck the logic.",
+        "temperature": 0.5
+      }
+    ],
+    "name": "Fixture",
+    "swarm_type": "ConcurrentWorkflow",
+    "task": "Review the plan."
+  },
+  "team": {
+    "agents": [
+      {
+        "agent_name": "plan",
+        "model_name": "malibu/test-model",
+        "role": "lead",
+        "seat_id": "plan",
+        "system_prompt": "You are careful.\n\nCheck the facts.\n\nWrite a concise plan assigning concrete responsibilities to each worker seat: b.",
+        "temperature": 0.5
+      },
+      {
+        "agent_name": "a",
+        "model_name": "malibu/test-model",
+        "role": "lead",
+        "seat_id": "a",
+        "system_prompt": "You are careful.\n\nCheck the facts.\n\nSynthesize the final answer for the task from the worker reports.",
+        "temperature": 0.5
+      },
+      {
+        "agent_name": "b",
+        "model_name": "malibu/test-model",
+        "role": "worker",
+        "seat_id": "b",
+        "system_prompt": "You are careful.\n\nCheck the logic.\n\nYou are worker seat b. Complete your assigned part of the plan.",
+        "temperature": 0.5
+      }
+    ],
+    "name": "Fixture",
+    "rearrange_flow": "plan -> b -> a",
+    "swarm_type": "Flow",
+    "task": "Review the plan."
+  }
+}

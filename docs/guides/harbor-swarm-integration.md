@@ -63,6 +63,7 @@ Example response:
       "complete_total_tokens": 9200,
       "cache_hit_ratio": 0.7,
       "usage_complete": true,
+      "latency_ms": 8400,
       "models": ["qwen3-coder-30b-a3b-instruct"],
       "receipt_ids": ["rcpt_..."]
     }
@@ -71,6 +72,17 @@ Example response:
 ```
 
 **Fail-closed invariant:** If *any* request in the swarm fails, times out, or ends incomplete, `usage_complete` is `false` and `complete_total_tokens` is `null` (both on the affected seat and on the swarm total) so harnesses never report an understated total.
+
+`latency_ms` is the seat's total request time. It is `null` when any of its requests has no recorded time.
+
+## Spending Cap on Hosted Swarms
+
+`POST /v1/swarm/completions` and `POST /v1/swarm/batch/completions` accept `max_total_usd_micro`, in millionths of a US dollar (`50000` is $0.05). It covers one call, or one whole batch, and works alongside `max_total_tokens`.
+
+- A seat does not start if it could cost more than what is left. The response then has `budget_reached: true`.
+- Seats run one at a time while a cap is set.
+- Every model needs a price in `/v1/rate-card`. Pool models have none, so they are refused.
+- Check that `GET /v1/swarms/available` lists `max_total_usd_micro` in `caps` before relying on it.
 
 ## Harbor / `harbor-multiagent` Configuration Example
 

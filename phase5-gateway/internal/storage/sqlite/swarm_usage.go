@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"sort"
 	"strings"
@@ -20,6 +21,24 @@ const (
 
 var _ storage.SwarmUsageStore = (*Store)(nil)
 
+// ensureSwarmUsageLatencyColumn adds the SPEC-006-R029 latency to fresh and
+// existing tables alike. Rows written before it stay NULL.
+func (s *Store) ensureSwarmUsageLatencyColumn(ctx context.Context) error {
+	var existing int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('swarm_usage_events') WHERE name = 'latency_ms'`).Scan(&existing); err != nil {
+		return err
+	}
+	if existing > 0 {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `ALTER TABLE swarm_usage_events ADD COLUMN latency_ms INTEGER CHECK (latency_ms IS NULL OR latency_ms >= 0)`)
+	// A second gateway migrating the same database can add the column first.
+	if err != nil && !strings.Contains(err.Error(), "duplicate column name: latency_ms") {
+		return fmt.Errorf("add swarm_usage_events.latency_ms: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) InsertSwarmUsageEvent(ctx context.Context, event storage.SwarmUsageEvent) error {
 	if strings.TrimSpace(event.AccountID) == "" || strings.TrimSpace(event.SwarmID) == "" || strings.TrimSpace(event.RequestID) == "" {
 		return fmt.Errorf("swarm usage event requires account_id, swarm_id, and request_id")
@@ -33,6 +52,9 @@ func (s *Store) InsertSwarmUsageEvent(ctx context.Context, event storage.SwarmUs
 	}
 	if event.CachedPromptTokens > event.PromptTokens {
 		return fmt.Errorf("swarm usage cached_prompt_tokens exceeds prompt_tokens")
+	}
+	if event.LatencyMS != nil && *event.LatencyMS < 0 {
+		return fmt.Errorf("swarm usage latency_ms must be non-negative")
 	}
 	total := event.TotalTokens
 	if total == 0 {
@@ -50,8 +72,8 @@ func (s *Store) InsertSwarmUsageEvent(ctx context.Context, event storage.SwarmUs
 		INSERT OR IGNORE INTO swarm_usage_events (
 			account_id, request_id, swarm_id, seat_id, model, provider_id, receipt_id,
 			outcome, usage_complete, prompt_tokens, cached_prompt_tokens,
-			completion_tokens, total_tokens, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			completion_tokens, total_tokens, latency_ms, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		event.AccountID,
 		event.RequestID,
@@ -66,6 +88,7 @@ func (s *Store) InsertSwarmUsageEvent(ctx context.Context, event storage.SwarmUs
 		event.CachedPromptTokens,
 		event.CompletionTokens,
 		total,
+		event.LatencyMS,
 		encodeTime(createdAt),
 	)
 	return err
@@ -82,7 +105,7 @@ func (s *Store) GetSwarmUsageSummary(ctx context.Context, accountID, swarmID str
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT seat_id, model, receipt_id, usage_complete,
-		       prompt_tokens, cached_prompt_tokens, completion_tokens, total_tokens, created_at
+		       prompt_tokens, cached_prompt_tokens, completion_tokens, total_tokens, latency_ms, created_at
 		FROM swarm_usage_events
 		WHERE account_id = ? AND swarm_id = ?
 		ORDER BY created_at DESC, request_id DESC
@@ -94,9 +117,11 @@ func (s *Store) GetSwarmUsageSummary(ctx context.Context, accountID, swarmID str
 	defer rows.Close()
 
 	type seatAccum struct {
-		usage      storage.SwarmSeatUsage
-		modelSeen  map[string]struct{}
-		receiptSet map[string]struct{}
+		usage          storage.SwarmSeatUsage
+		modelSeen      map[string]struct{}
+		receiptSet     map[string]struct{}
+		latencyMS      int64
+		latencyMissing bool
 	}
 	seatMap := make(map[string]*seatAccum)
 	allComplete := true
@@ -113,9 +138,10 @@ func (s *Store) GetSwarmUsageSummary(ctx context.Context, accountID, swarmID str
 		var seatID, model, receiptID, createdRaw string
 		var usageCompleteInt int
 		var promptTokens, cachedPromptTokens, completionTokens, totalTokens int64
+		var latencyMS sql.NullInt64
 		if err := rows.Scan(
 			&seatID, &model, &receiptID, &usageCompleteInt,
-			&promptTokens, &cachedPromptTokens, &completionTokens, &totalTokens, &createdRaw,
+			&promptTokens, &cachedPromptTokens, &completionTokens, &totalTokens, &latencyMS, &createdRaw,
 		); err != nil {
 			return storage.SwarmUsageSummary{}, err
 		}
@@ -181,6 +207,8 @@ func (s *Store) GetSwarmUsageSummary(ctx context.Context, accountID, swarmID str
 		acc.usage.CachedPromptTokens += cachedPromptTokens
 		acc.usage.CompletionTokens += completionTokens
 		acc.usage.TotalTokens += totalTokens
+		acc.latencyMS += latencyMS.Int64
+		acc.latencyMissing = acc.latencyMissing || !latencyMS.Valid
 		if model != "" {
 			if _, seen := acc.modelSeen[model]; !seen && len(acc.usage.Models) < swarmUsageMaxModelsPerSeat {
 				acc.modelSeen[model] = struct{}{}
@@ -209,7 +237,11 @@ func (s *Store) GetSwarmUsageSummary(ctx context.Context, accountID, swarmID str
 	sort.Strings(seatIDs)
 	summary.Seats = make([]storage.SwarmSeatUsage, 0, len(seatIDs))
 	for _, id := range seatIDs {
-		u := seatMap[id].usage
+		acc := seatMap[id]
+		u := acc.usage
+		if !rowsTruncated && !acc.latencyMissing {
+			u.LatencyMS = &acc.latencyMS
+		}
 		sort.Strings(u.Models)
 		if rowsTruncated {
 			u.UsageComplete = false

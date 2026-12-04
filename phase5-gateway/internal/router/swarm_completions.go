@@ -59,30 +59,32 @@ type swarmCouncilThresholds struct {
 }
 
 type swarmCompletionRequest struct {
-	Name           string                  `json:"name,omitempty"`
-	Description    string                  `json:"description,omitempty"`
-	SwarmID        string                  `json:"swarm_id,omitempty"`
-	SwarmType      string                  `json:"swarm_type"`
-	Agents         []swarmAgentSpec        `json:"agents"`
-	Task           string                  `json:"task"`
-	MaxLoops       int                     `json:"max_loops,omitempty"`
-	RearrangeFlow  string                  `json:"rearrange_flow,omitempty"`
-	MaxTotalTokens int64                   `json:"max_total_tokens,omitempty"`
-	Thresholds     *swarmCouncilThresholds `json:"thresholds,omitempty"`
+	Name             string                  `json:"name,omitempty"`
+	Description      string                  `json:"description,omitempty"`
+	SwarmID          string                  `json:"swarm_id,omitempty"`
+	SwarmType        string                  `json:"swarm_type"`
+	Agents           []swarmAgentSpec        `json:"agents"`
+	Task             string                  `json:"task"`
+	MaxLoops         int                     `json:"max_loops,omitempty"`
+	RearrangeFlow    string                  `json:"rearrange_flow,omitempty"`
+	MaxTotalTokens   int64                   `json:"max_total_tokens,omitempty"`
+	MaxTotalUSDMicro int64                   `json:"max_total_usd_micro,omitempty"`
+	Thresholds       *swarmCouncilThresholds `json:"thresholds,omitempty"`
 }
 
 type swarmBatchCompletionRequest struct {
-	Name           string                  `json:"name,omitempty"`
-	Description    string                  `json:"description,omitempty"`
-	SwarmID        string                  `json:"swarm_id,omitempty"`
-	SwarmType      string                  `json:"swarm_type"`
-	Agents         []swarmAgentSpec        `json:"agents"`
-	Tasks          []string                `json:"tasks"`
-	MaxLoops       int                     `json:"max_loops,omitempty"`
-	RearrangeFlow  string                  `json:"rearrange_flow,omitempty"`
-	MaxConcurrency int                     `json:"max_concurrency,omitempty"`
-	MaxTotalTokens int64                   `json:"max_total_tokens,omitempty"`
-	Thresholds     *swarmCouncilThresholds `json:"thresholds,omitempty"`
+	Name             string                  `json:"name,omitempty"`
+	Description      string                  `json:"description,omitempty"`
+	SwarmID          string                  `json:"swarm_id,omitempty"`
+	SwarmType        string                  `json:"swarm_type"`
+	Agents           []swarmAgentSpec        `json:"agents"`
+	Tasks            []string                `json:"tasks"`
+	MaxLoops         int                     `json:"max_loops,omitempty"`
+	RearrangeFlow    string                  `json:"rearrange_flow,omitempty"`
+	MaxConcurrency   int                     `json:"max_concurrency,omitempty"`
+	MaxTotalTokens   int64                   `json:"max_total_tokens,omitempty"`
+	MaxTotalUSDMicro int64                   `json:"max_total_usd_micro,omitempty"`
+	Thresholds       *swarmCouncilThresholds `json:"thresholds,omitempty"`
 }
 
 type swarmSeatExecution struct {
@@ -101,6 +103,7 @@ type swarmSeatExecution struct {
 	CompletionTokens   int64  `json:"completion_tokens"`
 	TotalTokens        int64  `json:"total_tokens"`
 	UsageComplete      bool   `json:"usage_complete"`
+	USDMicro           *int64 `json:"usd_micro,omitempty"`
 	LatencyMS          int64  `json:"latency_ms"`
 	Error              string `json:"error,omitempty"`
 }
@@ -130,16 +133,17 @@ type swarmCouncilSummary struct {
 }
 
 type swarmRollupSummary struct {
-	SeatExecutions       int      `json:"seat_executions"`
-	PromptTokens         int64    `json:"prompt_tokens"`
-	UncachedPromptTokens int64    `json:"uncached_prompt_tokens"`
-	CachedPromptTokens   int64    `json:"cached_prompt_tokens"`
-	CompletionTokens     int64    `json:"completion_tokens"`
-	TotalTokens          int64    `json:"total_tokens"`
-	CompleteTotalTokens  *int64   `json:"complete_total_tokens"`
-	CacheHitRatio        float64  `json:"cache_hit_ratio"`
-	UsageComplete        bool     `json:"usage_complete"`
-	ReceiptIDs           []string `json:"receipt_ids"`
+	SeatExecutions        int      `json:"seat_executions"`
+	PromptTokens          int64    `json:"prompt_tokens"`
+	UncachedPromptTokens  int64    `json:"uncached_prompt_tokens"`
+	CachedPromptTokens    int64    `json:"cached_prompt_tokens"`
+	CompletionTokens      int64    `json:"completion_tokens"`
+	TotalTokens           int64    `json:"total_tokens"`
+	CompleteTotalTokens   *int64   `json:"complete_total_tokens"`
+	CompleteTotalUSDMicro *int64   `json:"complete_total_usd_micro,omitempty"`
+	CacheHitRatio         float64  `json:"cache_hit_ratio"`
+	UsageComplete         bool     `json:"usage_complete"`
+	ReceiptIDs            []string `json:"receipt_ids"`
 }
 
 type swarmCompletionResponse struct {
@@ -155,15 +159,20 @@ type swarmCompletionResponse struct {
 }
 
 type normalizedSwarmSpec struct {
-	SwarmID        string
-	SwarmType      string
-	Agents         []swarmAgentSpec
-	AgentByName    map[string]swarmAgentSpec
-	FlowStages     [][]string
-	Task           string
-	MaxLoops       int
-	MaxTotalTokens int64
-	Thresholds     swarmCouncilThresholds
+	SwarmID          string
+	SwarmType        string
+	Agents           []swarmAgentSpec
+	AgentByName      map[string]swarmAgentSpec
+	FlowStages       [][]string
+	Task             string
+	MaxLoops         int
+	MaxTotalTokens   int64
+	MaxTotalUSDMicro int64
+	Thresholds       swarmCouncilThresholds
+}
+
+func (spec *normalizedSwarmSpec) capped() bool {
+	return spec.MaxTotalTokens > 0 || spec.MaxTotalUSDMicro > 0
 }
 
 func normalizeSwarmType(raw string) (string, bool) {
@@ -272,7 +281,7 @@ func validateSwarmSpecCommon(
 	agentsIn []swarmAgentSpec,
 	maxLoopsIn int,
 	rearrangeFlow string,
-	maxTotalTokens int64,
+	maxTotalTokens, maxTotalUSDMicro int64,
 	thresholdsIn *swarmCouncilThresholds,
 ) (*normalizedSwarmSpec, string, string) {
 	swarmType, ok := normalizeSwarmType(swarmTypeRaw)
@@ -295,6 +304,9 @@ func validateSwarmSpecCommon(
 	}
 	if maxTotalTokens < 0 {
 		return nil, "invalid_swarm_spec", "max_total_tokens must be >= 0"
+	}
+	if maxTotalUSDMicro < 0 {
+		return nil, "invalid_swarm_spec", "max_total_usd_micro must be >= 0"
 	}
 	maxLoops := maxLoopsIn
 	if maxLoops == 0 {
@@ -371,14 +383,15 @@ func validateSwarmSpecCommon(
 	}
 
 	return &normalizedSwarmSpec{
-		SwarmID:        swarmID,
-		SwarmType:      swarmType,
-		Agents:         agents,
-		AgentByName:    agentByName,
-		FlowStages:     stages,
-		MaxLoops:       maxLoops,
-		MaxTotalTokens: maxTotalTokens,
-		Thresholds:     thresholds,
+		SwarmID:          swarmID,
+		SwarmType:        swarmType,
+		Agents:           agents,
+		AgentByName:      agentByName,
+		FlowStages:       stages,
+		MaxLoops:         maxLoops,
+		MaxTotalTokens:   maxTotalTokens,
+		MaxTotalUSDMicro: maxTotalUSDMicro,
+		Thresholds:       thresholds,
 	}, "", ""
 }
 
@@ -433,6 +446,8 @@ func clampStringBytes(s string, maxBytes int) string {
 	return s[:maxBytes]
 }
 
+// executeSwarmSeat runs one seat. The second result is true when the seat could
+// cost more than is left of the dollar cap, and did not run.
 func (s *Server) executeSwarmSeat(
 	ctx context.Context,
 	parentReq *http.Request,
@@ -443,7 +458,8 @@ func (s *Server) executeSwarmSeat(
 	loop int,
 	seq int64,
 	remainingBudget int64,
-) swarmSeatExecution {
+	usd *swarmUSDBudget,
+) (swarmSeatExecution, bool) {
 	start := s.now()
 	res := swarmSeatExecution{
 		SeatID:    agent.SeatID,
@@ -459,7 +475,7 @@ func (s *Server) executeSwarmSeat(
 		res.HTTPStatus = http.StatusRequestTimeout
 		res.Error = "request canceled"
 		res.LatencyMS = s.now().Sub(start).Milliseconds()
-		return res
+		return res, false
 	}
 
 	messages := make([]map[string]string, 0, 2)
@@ -479,13 +495,14 @@ func (s *Server) executeSwarmSeat(
 		"stream":   false,
 	}
 	effectiveMaxTokens := agent.MaxTokens
+	if effectiveMaxTokens == 0 && (remainingBudget <= 0 || usd.max > 0) {
+		effectiveMaxTokens = int(minInt64(defaultSwarmSeatMaxTokens, s.cfg.Limits.MaxTokensPerRequest))
+	}
 	if remainingBudget > 0 {
 		budgetCap := int(minInt64(remainingBudget, math.MaxInt32))
 		if effectiveMaxTokens == 0 || effectiveMaxTokens > budgetCap {
 			effectiveMaxTokens = budgetCap
 		}
-	} else if effectiveMaxTokens == 0 {
-		effectiveMaxTokens = int(minInt64(defaultSwarmSeatMaxTokens, s.cfg.Limits.MaxTokensPerRequest))
 	}
 	if effectiveMaxTokens > 0 {
 		payload["max_tokens"] = effectiveMaxTokens
@@ -497,7 +514,24 @@ func (s *Server) executeSwarmSeat(
 	if err != nil {
 		res.Error = "failed to encode seat request"
 		res.LatencyMS = s.now().Sub(start).Milliseconds()
-		return res
+		return res, false
+	}
+
+	var price swarmSeatPrice
+	if usd.max > 0 {
+		var status int
+		price, status, err = s.swarmSeatPrice(ctx, parentReq, usd, agent.ModelName)
+		if err != nil {
+			res.HTTPStatus = status
+			res.Error = err.Error()
+			res.LatencyMS = s.now().Sub(start).Milliseconds()
+			return res, false
+		}
+		maxOutput := minInt64(int64(effectiveMaxTokens), s.cfg.Limits.MaxOutputTokensForModel(agent.ModelName))
+		if price.upperBoundUSDMicro(promptCapTokens(rawBody), maxOutput) > usd.max-usd.consumed.Load() {
+			return res, true
+		}
+		usd.card = nil // The next seat reads current prices.
 	}
 
 	var (
@@ -550,13 +584,13 @@ func (s *Server) executeSwarmSeat(
 		res.HTTPStatus = http.StatusServiceUnavailable
 		res.Error = "Public API is temporarily paused while capacity catches up"
 		res.LatencyMS = s.now().Sub(start).Milliseconds()
-		return res
+		return res, false
 	}
 	if s.buyerHeld(subReq) {
 		res.HTTPStatus = http.StatusServiceUnavailable
 		res.Error = "Buyer requests are temporarily held during rollout"
 		res.LatencyMS = s.now().Sub(start).Milliseconds()
-		return res
+		return res, false
 	}
 
 	rec := newBoundedResponseRecorder(maxSwarmSeatResponseBody)
@@ -571,7 +605,7 @@ func (s *Server) executeSwarmSeat(
 
 	if rec.truncated {
 		res.Error = "seat response exceeded size limit"
-		return res
+		return res, false
 	}
 	if res.HTTPStatus != http.StatusOK {
 		var errEnv struct {
@@ -585,7 +619,7 @@ func (s *Server) executeSwarmSeat(
 		} else {
 			res.Error = fmt.Sprintf("seat request failed with HTTP %d", res.HTTPStatus)
 		}
-		return res
+		return res, false
 	}
 
 	var chatResp struct {
@@ -607,11 +641,11 @@ func (s *Server) executeSwarmSeat(
 	}
 	if err := json.Unmarshal(rec.body.Bytes(), &chatResp); err != nil {
 		res.Error = "invalid seat completion JSON"
-		return res
+		return res, false
 	}
 	if len(chatResp.Choices) == 0 {
 		res.Error = "empty seat completion choices"
-		return res
+		return res, false
 	}
 	res.Content = clampStringBytes(chatResp.Choices[0].Message.Content, maxSwarmSeatContentBytes)
 
@@ -652,13 +686,17 @@ func (s *Server) executeSwarmSeat(
 		res.TotalTokens = p + o
 		res.UsageComplete = false
 	}
+	if usd.max > 0 && res.UsageComplete {
+		cost := price.usdMicro(res.PromptTokens, res.CompletionTokens)
+		res.USDMicro = &cost
+	}
 	res.Status = "succeeded"
 	if chatResp.Choices[0].FinishReason == "length" {
 		// Billed and returned, but incomplete: never feed it to another seat or a council.
 		res.Status = "truncated"
 		res.Error = "seat output was cut off at its token limit; raise max_tokens, or max_total_tokens if the swarm has one"
 	}
-	return res
+	return res, false
 }
 
 func saturatingAddInt(a, b int) int {
@@ -672,21 +710,26 @@ func formatAttributedBlock(exec swarmSeatExecution) string {
 	return fmt.Sprintf("[%s (%s)]:\n%s", exec.AgentName, exec.Role, strings.TrimSpace(exec.Content))
 }
 
-func buildSwarmRollup(execs []swarmSeatExecution) swarmRollupSummary {
-	if len(execs) == 0 {
-		return swarmRollupSummary{ReceiptIDs: []string{}}
-	}
+// buildSwarmRollup totals the seats that ran; none is a complete total of zero.
+func buildSwarmRollup(execs []swarmSeatExecution, dollarCap bool) swarmRollupSummary {
 	var (
 		promptSum     int64
 		cachedSum     int64
 		completionSum int64
+		usdMicroSum   int64
 		allComplete   = true
+		allPriced     = dollarCap
 		receiptSeen   = make(map[string]struct{}, len(execs))
 		receipts      = make([]string, 0, len(execs))
 	)
 	for _, e := range execs {
 		if !e.UsageComplete {
 			allComplete = false
+		}
+		if e.USDMicro == nil {
+			allPriced = false
+		} else {
+			usdMicroSum = saturatingAddInt64(usdMicroSum, *e.USDMicro)
 		}
 		p := maxInt64(e.PromptTokens, 0)
 		c := maxInt64(e.CachedPromptTokens, 0)
@@ -710,21 +753,26 @@ func buildSwarmRollup(execs []swarmSeatExecution) swarmRollupSummary {
 		v := total
 		completeTotal = &v
 	}
+	var completeUSDMicro *int64
+	if allPriced {
+		completeUSDMicro = &usdMicroSum
+	}
 	ratio := 0.0
 	if promptSum > 0 {
 		ratio = float64(cachedSum) / float64(promptSum)
 	}
 	return swarmRollupSummary{
-		SeatExecutions:       len(execs),
-		PromptTokens:         promptSum,
-		UncachedPromptTokens: promptSum - cachedSum,
-		CachedPromptTokens:   cachedSum,
-		CompletionTokens:     completionSum,
-		TotalTokens:          total,
-		CompleteTotalTokens:  completeTotal,
-		CacheHitRatio:        ratio,
-		UsageComplete:        allComplete,
-		ReceiptIDs:           receipts,
+		SeatExecutions:        len(execs),
+		PromptTokens:          promptSum,
+		UncachedPromptTokens:  promptSum - cachedSum,
+		CachedPromptTokens:    cachedSum,
+		CompletionTokens:      completionSum,
+		TotalTokens:           total,
+		CompleteTotalTokens:   completeTotal,
+		CompleteTotalUSDMicro: completeUSDMicro,
+		CacheHitRatio:         ratio,
+		UsageComplete:         allComplete,
+		ReceiptIDs:            receipts,
 	}
 }
 
@@ -917,6 +965,7 @@ func (s *Server) runSwarmSpec(
 	spec *normalizedSwarmSpec,
 	seqCounter *atomic.Int64,
 	sharedBudgetConsumed *atomic.Int64,
+	usd *swarmUSDBudget,
 	sharedBudgetIncomplete *atomic.Bool,
 	seatSem chan struct{},
 ) swarmCompletionResponse {
@@ -928,16 +977,16 @@ func (s *Server) runSwarmSpec(
 	}
 
 	budgetExceeded := func() bool {
-		if spec.MaxTotalTokens <= 0 {
+		if !spec.capped() {
 			return false
 		}
 		if sharedBudgetIncomplete != nil && sharedBudgetIncomplete.Load() {
 			return true
 		}
-		if sharedBudgetConsumed != nil && sharedBudgetConsumed.Load() >= spec.MaxTotalTokens {
+		if spec.MaxTotalTokens > 0 && sharedBudgetConsumed != nil && sharedBudgetConsumed.Load() >= spec.MaxTotalTokens {
 			return true
 		}
-		return false
+		return usd.max > 0 && usd.consumed.Load() >= usd.max
 	}
 	remainingBudget := func() int64 {
 		if spec.MaxTotalTokens <= 0 || sharedBudgetConsumed == nil {
@@ -956,6 +1005,10 @@ func (s *Server) runSwarmSpec(
 		if sharedBudgetIncomplete != nil && !exec.UsageComplete {
 			sharedBudgetIncomplete.Store(true)
 		}
+		if exec.USDMicro != nil {
+			// A dollar cap runs one seat at a time, so load and store cannot race.
+			usd.consumed.Store(saturatingAddInt64(usd.consumed.Load(), *exec.USDMicro))
+		}
 	}
 
 	runOneSeat := func(agent swarmAgentSpec, prompt string, stage int, loop int) (swarmSeatExecution, bool) {
@@ -972,7 +1025,12 @@ func (s *Server) runSwarmSpec(
 				Error:      "request canceled",
 			}, false
 		}
+		running := false
 		defer func() {
+			// A panicking seat may have been billed: stop the caps before the next seat can start.
+			if running && sharedBudgetIncomplete != nil {
+				sharedBudgetIncomplete.Store(true)
+			}
 			if seatSem != nil {
 				<-seatSem
 			}
@@ -981,9 +1039,13 @@ func (s *Server) runSwarmSpec(
 			return swarmSeatExecution{}, true
 		}
 		seq := seqCounter.Add(1)
-		exec := s.executeSwarmSeat(ctx, parentReq, spec.SwarmID, agent, prompt, stage, loop, seq, remainingBudget())
-		recordBudget(exec)
-		return exec, false
+		running = true
+		exec, overCap := s.executeSwarmSeat(ctx, parentReq, spec.SwarmID, agent, prompt, stage, loop, seq, remainingBudget(), usd)
+		if !overCap {
+			recordBudget(exec)
+		}
+		running = false
+		return exec, overCap
 	}
 
 	runParallel := func(agents []swarmAgentSpec, prompt string, stage int, loop int) ([]swarmSeatExecution, bool) {
@@ -1281,6 +1343,9 @@ func (s *Server) runSwarmSpec(
 			resp.Status = "budget_exceeded"
 		}
 		council := aggregateSwarmCouncil(laneExecs, spec.Thresholds)
+		if hitBudget || len(laneExecs) < len(judges) {
+			council.Passed, council.Verdict = false, "FAIL"
+		}
 		resp.Council = council
 		resp.Output = fmt.Sprintf("VERDICT: %s (%d CRITICAL, %d HIGH, %d MEDIUM, %d LOW, %d INFO)",
 			council.Verdict, council.Totals["critical"], council.Totals["high"], council.Totals["medium"], council.Totals["low"], council.Totals["info"])
@@ -1294,7 +1359,7 @@ func (s *Server) runSwarmSpec(
 
 	// Post-run fail-closed budget check so single-stage/final-stage overshoots
 	// are always surfaced to the caller.
-	if spec.MaxTotalTokens > 0 && budgetExceeded() {
+	if budgetExceeded() {
 		resp.BudgetReached = true
 		if resp.Status == "completed" {
 			resp.Status = "budget_exceeded"
@@ -1312,7 +1377,7 @@ func (s *Server) runSwarmSpec(
 		resp.Status = "failed"
 	}
 
-	resp.Usage = buildSwarmRollup(resp.Seats)
+	resp.Usage = buildSwarmRollup(resp.Seats, usd.max > 0)
 	return resp
 }
 
@@ -1348,6 +1413,7 @@ func (s *Server) handleSwarmsAvailable(w http.ResponseWriter, r *http.Request) {
 			"MultiAgentRouter",
 			"CouncilAsAJudge",
 		},
+		"caps": []string{"max_total_tokens", "max_total_usd_micro"},
 		"limits": map[string]int{
 			"max_agents":                maxSwarmAgents,
 			"max_loops":                 maxSwarmLoops,
@@ -1411,7 +1477,7 @@ func (s *Server) handleSwarmCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 
 	spec, errCode, errMsg := validateSwarmSpecCommon(
-		req.SwarmID, req.SwarmType, req.Agents, req.MaxLoops, req.RearrangeFlow, req.MaxTotalTokens, req.Thresholds,
+		req.SwarmID, req.SwarmType, req.Agents, req.MaxLoops, req.RearrangeFlow, req.MaxTotalTokens, req.MaxTotalUSDMicro, req.Thresholds,
 	)
 	if errCode != "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", errCode, errMsg)
@@ -1419,18 +1485,19 @@ func (s *Server) handleSwarmCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 	spec.Task = req.Task
 
-	// Serialize seat execution when max_total_tokens > 0 so parallel seats cannot
-	// overshoot the buyer's token cap via concurrent TOCTOU.
+	// Serialize seat execution when a cap is set so parallel seats cannot
+	// overshoot it via concurrent TOCTOU.
 	semSize := s.swarmSeatLimit(buyer.AccountID)
-	if spec.MaxTotalTokens > 0 {
+	if spec.capped() {
 		semSize = 1
 	}
 	seatSem := make(chan struct{}, semSize)
 
 	var seq atomic.Int64
 	var consumed atomic.Int64
+	usd := swarmUSDBudget{max: spec.MaxTotalUSDMicro}
 	var incomplete atomic.Bool
-	result := s.runSwarmSpec(r.Context(), r, spec, &seq, &consumed, &incomplete, seatSem)
+	result := s.runSwarmSpec(r.Context(), r, spec, &seq, &consumed, &usd, &incomplete, seatSem)
 	httpStatus := http.StatusOK
 	if result.Status == "failed" {
 		httpStatus = swarmTotalFailureHTTPStatus(result.Seats)
@@ -1490,7 +1557,7 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 	}
 
 	baseSpec, errCode, errMsg := validateSwarmSpecCommon(
-		req.SwarmID, req.SwarmType, req.Agents, req.MaxLoops, req.RearrangeFlow, req.MaxTotalTokens, req.Thresholds,
+		req.SwarmID, req.SwarmType, req.Agents, req.MaxLoops, req.RearrangeFlow, req.MaxTotalTokens, req.MaxTotalUSDMicro, req.Thresholds,
 	)
 	if errCode != "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", errCode, errMsg)
@@ -1514,7 +1581,7 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	seatSemSize := s.swarmSeatLimit(buyer.AccountID)
-	if baseSpec.MaxTotalTokens > 0 {
+	if baseSpec.capped() {
 		conc = 1
 		seatSemSize = 1
 	}
@@ -1523,6 +1590,7 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 	var (
 		seq        atomic.Int64
 		consumed   atomic.Int64
+		usd        = swarmUSDBudget{max: baseSpec.MaxTotalUSDMicro}
 		incomplete atomic.Bool
 		taskSem    = make(chan struct{}, conc)
 		seatSem    = make(chan struct{}, seatSemSize)
@@ -1557,7 +1625,7 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 			}()
 			specCopy := *baseSpec
 			specCopy.Task = taskStr
-			results[idx] = s.runSwarmSpec(r.Context(), r, &specCopy, &seq, &consumed, &incomplete, seatSem)
+			results[idx] = s.runSwarmSpec(r.Context(), r, &specCopy, &seq, &consumed, &usd, &incomplete, seatSem)
 		}(i, task)
 	}
 	wg.Wait()
@@ -1586,6 +1654,11 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 		status = "partial"
 	}
 
+	usage := buildSwarmRollup(allExecs, usd.max > 0)
+	if incomplete.Load() {
+		// A task that panicked lists no seats, but one may have been billed.
+		usage.UsageComplete, usage.CompleteTotalTokens, usage.CompleteTotalUSDMicro = false, nil, nil
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"swarm_id":       baseSpec.SwarmID,
 		"swarm_type":     baseSpec.SwarmType,
@@ -1593,6 +1666,6 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 		"budget_reached": budgetReached,
 		"task_count":     len(req.Tasks),
 		"results":        results,
-		"usage":          buildSwarmRollup(allExecs),
+		"usage":          usage,
 	})
 }
