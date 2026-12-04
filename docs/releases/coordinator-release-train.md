@@ -1,15 +1,11 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
-## Next Pearl runtime — after `v1.8.311`
+## Pearl runtime `v1.8.313` — LIVE (2026-12-04)
 
-- [PR 2632](https://github.com/Augustas11/macprovider/pull/2632), merged 2026-12-04 as `1735dbb7a`: Go dependency updates in the coordinator and gateway. Live step: the next Pearl runtime after `v1.8.311`.
-- [PR 2634](https://github.com/Augustas11/macprovider/pull/2634) (Related: #2560), merged 2026-12-04 as `da52d33be`: requests with `reasoning_effort` reach GLM and Inkling again instead of getting HTTP 400. Live step: the next Pearl runtime after `v1.8.311`. Live check: a `reasoning_effort` request and a `/v1/messages` request with thinking on, for both models.
-
-## Hosted Swarms API (Related: #2601) — merged, waiting for the next Pearl runtime
-
-- [PR 2604](https://github.com/Augustas11/macprovider/pull/2604), merged 2026-12-03 as `51e9cdf1c`: the gateway runs a whole swarm from one request (`POST /v1/swarm/completions`, `POST /v1/swarm/batch/completions`, `GET /v1/swarms/available`).
-- [PR 2629](https://github.com/Augustas11/macprovider/pull/2629), merged 2026-12-03 as `21d45aa43`: a Council judge passes only with one exact verdict line. Ship it in the same runtime as PR 2604, which on its own can pass a judge that reported findings.
-- **Live step:** the first Pearl runtime after `v1.8.311`, through `scripts/ops/pearl-runtime.sh status`, then `next --run`. Live check: `GET /v1/swarms/available` lists the swarm types, and one `POST /v1/swarm/completions` with a buyer key returns an answer and its usage.
+- **Deployed:** `2a507ac30`, release run `47232384144`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.313`, no buyer hold. Buyers were cut off for at most 70 s.
+- [PR 2634](https://github.com/Augustas11/macprovider/pull/2634) (Related: #2560): requests with `reasoning_effort` reach GLM and Inkling again instead of getting HTTP 400. Live check: a `reasoning_effort` request and a `/v1/messages` request with thinking on both succeed on both models.
+- [PR 2604](https://github.com/Augustas11/macprovider/pull/2604) and [PR 2629](https://github.com/Augustas11/macprovider/pull/2629) (Related: #2601): the gateway runs a whole swarm from one request. Live check: `GET /v1/swarms/available` lists six swarm types, and a two-agent `POST /v1/swarm/completions` returns its answer and token counts. Open: with `max_total_tokens` set, a swarm stops after its first agent with `budget_exceeded`, because the gateway confirms token counts only after the answer (`usage_complete` stays false).
+- [PR 2632](https://github.com/Augustas11/macprovider/pull/2632): Go dependency updates in the coordinator and gateway.
 
 ## Pearl runtime `v1.8.311` — LIVE (2026-12-03)
 
