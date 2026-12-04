@@ -171,6 +171,16 @@
       "model": "qwen/qwen3.8-27b-uncensored",
       "from_row": "default",
       "to_row": "qwen3.8-27b-uncensored"
+    },
+    {
+      "model": "mlx-community/Dolphin-Mistral-24B-Venice-Edition-4bit",
+      "from_row": "default",
+      "to_row": "cognitivecomputations/dolphin-mistral-24b-venice-edition"
+    },
+    {
+      "model": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+      "from_row": "default",
+      "to_row": "cognitivecomputations/dolphin-mistral-24b-venice-edition"
     }
   ]
 }

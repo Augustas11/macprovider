@@ -1,5 +1,30 @@
 {
   "models": {
+    "cognitivecomputations/dolphin-mistral-24b-venice-edition": {
+      "artifacts": {
+        "mlx-4bit": {
+          "allowed_runtime_sources": [
+            "mlx_cache"
+          ],
+          "hash": "9da0962af509549e89f357c44f6b0206219eadc9cbe0098de1bc832c4c30c948",
+          "hash_algorithm": "macprovider.snapshot-manifest.v1",
+          "min_ram_gb": 24,
+          "notes": "Venice Uncensored 24B (Dolphin Mistral, Apache-2.0), 4-bit, 32K context, no tools; its default system prompt declares the model uncensored.",
+          "quantization": "4bit",
+          "runtime_format": "mlx_safetensors",
+          "size_bytes": 13277600187,
+          "source_ref": {
+            "kind": "huggingface_revision",
+            "repo_id": "mlx-community/Dolphin-Mistral-24B-Venice-Edition-4bit",
+            "revision": "7674b37fe24022cf79e77d204fac5b9582b0dc40"
+          },
+          "verification_status": "verified",
+          "verified_at": "2026-12-04"
+        }
+      },
+      "primary_artifact_id": "mlx-4bit",
+      "rate_class": "class-32b"
+    },
     "deepseek/deepseek-v4-flash": {
       "artifacts": {
         "mlx-mxfp4": {

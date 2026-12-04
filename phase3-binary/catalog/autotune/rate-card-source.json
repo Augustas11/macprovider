@@ -26,11 +26,16 @@
       "prompt_rate_per_mtok": 13500
     }
   },
-  "generated_at": "2026-12-04T16:23:00Z",
+  "generated_at": "2026-12-04T16:29:00Z",
   "global_multiplier_ppm": 1000000,
   "policy_version": "autotune-policy-v1",
   "provider_share_bps": 9000,
   "rows": {
+    "cognitivecomputations/dolphin-mistral-24b-venice-edition": {
+      "completion_rate_per_mtok": 720000,
+      "prompt_cache_hit_rate_per_mtok": 40000,
+      "prompt_rate_per_mtok": 160000
+    },
     "deepseek/deepseek-v4-flash": {
       "completion_rate_per_mtok": 220000,
       "prompt_cache_hit_rate_per_mtok": 24000,

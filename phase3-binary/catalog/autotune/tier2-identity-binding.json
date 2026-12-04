@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "e614b8722b6db146ce137fe25560c766baefa552fb1935034733e9f91d1a58f2",
-  "generated_at": "2026-12-04T16:23:00Z",
+  "autotune_candidates_sha256": "6b9093b48ce1438fb6e4cb9380be3be9aa8666f246f981245d9cab44141a0abe",
+  "generated_at": "2026-12-04T16:29:00Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -64,6 +64,13 @@
       "model_id": "mlx-community/DaisyRose-27B-4bit",
       "model_revision": "895983ea8d4244e855f6fbde2c3fa8261af202ef",
       "sha256": "996b96eef24ee8f7923fabc4fb1b9da5772c0d6bc3234536d1cdace81b7ba23f"
+    },
+    {
+      "catalog_key": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+      "min_ram_gb": 24,
+      "model_id": "mlx-community/Dolphin-Mistral-24B-Venice-Edition-4bit",
+      "model_revision": "7674b37fe24022cf79e77d204fac5b9582b0dc40",
+      "sha256": "9da0962af509549e89f357c44f6b0206219eadc9cbe0098de1bc832c4c30c948"
     },
     {
       "catalog_key": "google-gemma-4-26b-a4b-it",
@@ -242,6 +249,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-04-qwen38-27b-uncensored-v304",
+  "release_id": "published-2026-12-04-venice-uncensored-24b-v305",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }

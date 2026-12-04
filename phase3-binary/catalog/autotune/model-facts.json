@@ -1,5 +1,12 @@
 {
   "rows": {
+    "cognitivecomputations/dolphin-mistral-24b-venice-edition": {
+      "capabilities": [],
+      "context_length": 32768,
+      "context_length_source": "max_position_embeddings",
+      "model_id": "mlx-community/Dolphin-Mistral-24B-Venice-Edition-4bit",
+      "model_revision": "7674b37fe24022cf79e77d204fac5b9582b0dc40"
+    },
     "deepseek/deepseek-v4-flash": {
       "capabilities": [
         "reasoning",

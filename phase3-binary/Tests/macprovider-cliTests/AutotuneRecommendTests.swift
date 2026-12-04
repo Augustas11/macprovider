@@ -7606,6 +7606,10 @@ final class AutotuneRecommendTests: XCTestCase {
     /// `config.json` (Hugging Face `<model_id>@<model_revision>`), the only
     /// fields `AutotuneModelContextCap` reads. Keyed by catalog key.
     static let signedCandidateConfigGeometry: [String: (revision: String, json: String)] = [
+        "cognitivecomputations/dolphin-mistral-24b-venice-edition": (
+            revision: "7674b37fe24022cf79e77d204fac5b9582b0dc40",
+            json: #"{"max_position_embeddings":32768,"num_hidden_layers":40,"hidden_size":5120,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128}"#
+        ),
         "deepseek/deepseek-v4-flash": (
             revision: "d6be051ae238b2021de56cf098d8f0206328754a",
             json: #"{"max_position_embeddings":1048576,"num_hidden_layers":43,"hidden_size":4096,"num_attention_heads":64,"num_key_value_heads":1,"head_dim":512}"#

@@ -3,11 +3,11 @@
     {
       "action": "admit_listed",
       "admission_clause": "coldstart_slot",
-      "as_of": "2026-12-04T16:23:00Z",
+      "as_of": "2026-12-04T16:29:00Z",
       "coldstart_slot_used": true,
       "fit_clause": "tier_target",
       "listed_since": null,
-      "model_key": "qwen/qwen3.8-27b-uncensored",
+      "model_key": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
       "observation_window_end": null,
       "observation_window_start": null,
       "operator_decision": "admitted",
@@ -15,7 +15,7 @@
       "promotion": null,
       "signals": {
         "demand_rank_absent_reason": "unranked",
-        "demand_rank_source_sha256": "b4e556b347b07ee603fc1d3d2be1e2c7994112643f1de0261318c01cfe449574",
+        "demand_rank_source_sha256": "0d73af24ede7cd5e3fa82e804dc7cccde5ca213ab4c2beb65cc50cc792e0a475",
         "distinct_provider_offer_absent_reason": "source_unavailable",
         "distinct_provider_offer_count": null,
         "distinct_provider_offer_source_sha256": null,
@@ -38,8 +38,8 @@
       }
     }
   ],
-  "generated_at": "2026-12-04T16:23:00Z",
-  "release_id": "published-2026-12-04-qwen38-27b-uncensored-v304",
+  "generated_at": "2026-12-04T16:29:00Z",
+  "release_id": "published-2026-12-04-venice-uncensored-24b-v305",
   "schema_version": "macprovider.intake-decision.v1",
   "thresholds": {
     "INTAKE_BUYER_REQUEST_FLOOR": 250,

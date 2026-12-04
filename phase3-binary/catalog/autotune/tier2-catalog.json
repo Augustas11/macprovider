@@ -1,7 +1,7 @@
 {
-  "catalog_id": "macprovider-tier2-model-catalog-2026-12-04-qwen38-27b-uncensored-v1",
+  "catalog_id": "macprovider-tier2-model-catalog-2026-12-04-venice-uncensored-24b-v1",
   "expires_at": "2027-01-01T00:00:00Z",
-  "issued_at": "2026-12-04T16:24:00Z",
+  "issued_at": "2026-12-04T16:29:00Z",
   "models": [
     {
       "artifact_kind": "mlx_weight_file",
@@ -100,6 +100,15 @@
       "min_ram_gb": 24,
       "notes": "Buyer-serving candidate radixark/daisyrose-27b; identity from signed SPEC-023 row.",
       "sha256": "996b96eef24ee8f7923fabc4fb1b9da5772c0d6bc3234536d1cdace81b7ba23f",
+      "source": "operator-curated"
+    },
+    {
+      "artifact_kind": "mlx_weight_file",
+      "hash_scope": "macprovider.snapshot-manifest.v1",
+      "model_id": "mlx-community/Dolphin-Mistral-24B-Venice-Edition-4bit",
+      "min_ram_gb": 24,
+      "notes": "Buyer-serving candidate cognitivecomputations/dolphin-mistral-24b-venice-edition; identity from signed SPEC-023 row.",
+      "sha256": "9da0962af509549e89f357c44f6b0206219eadc9cbe0098de1bc832c4c30c948",
       "source": "operator-curated"
     },
     {
@@ -313,7 +322,7 @@
   "signature": {
     "alg": "Ed25519",
     "key_id": "catalog-key-2026q2",
-    "sig": "4ofFQKGjY--8OGrczY-wXTZ124SpRb6SMvSDc0X9C8YEDfb-7Q0a0MexHqWn7DhNq0EUjP_MJ2zuFgc6YHdBBQ"
+    "sig": "WeWQKogIzrtJew-uYc-scOGr_1-j6a9RXVoRrJXKqDg89-Z55L_EgpvggMwLRagZOZZpz5FkUxZFRzqkFo0cDQ"
   },
   "version": 1
 }

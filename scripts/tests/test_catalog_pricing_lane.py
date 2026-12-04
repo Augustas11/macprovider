@@ -456,6 +456,8 @@ class EffectiveDiffTests(unittest.TestCase):
                 ("thinkingmachines/inkling-2-mini", "default", "thinkingmachines/inkling-2-mini"),
                 ("aug11/Inkling-2-Mini-oQ4e-mtp-uncensored", "default", "openuncensored/inkling-2-mini-uncensored"),
                 ("openuncensored/inkling-2-mini-uncensored", "default", "openuncensored/inkling-2-mini-uncensored"),
+                ("mlx-community/Dolphin-Mistral-24B-Venice-Edition-4bit", "default", "cognitivecomputations/dolphin-mistral-24b-venice-edition"),
+                ("cognitivecomputations/dolphin-mistral-24b-venice-edition", "default", "cognitivecomputations/dolphin-mistral-24b-venice-edition"),
                 ("AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit", "default", "qwen3.8-27b-uncensored"),
                 ("qwen/qwen3.8-27b-uncensored", "default", "qwen3.8-27b-uncensored"),
                 ("mlx-community/DaisyRose-27B-4bit", "default", "radixark/daisyrose-27b"),
