@@ -399,8 +399,8 @@ const prepaidRequestRowsSQL = ` lrc.id > (SELECT after_credit_id FROM prepaid_ho
    AND lrc.request_id IN (SELECT request_id FROM request_log WHERE account_id = ?1 AND external_request_id = ?2)`
 
 // prepaidRequestFinal reports whether no ledger row of the request can still
-// change between payable and not payable: none waits for its receipt, and none
-// is under a compute-integrity hold.
+// change between payable and not payable: none waits for its receipt or its
+// route snapshot, and none is under a compute-integrity hold.
 func (s *Store) prepaidRequestFinal(ctx context.Context, accountID, requestID string, now time.Time) (bool, error) {
 	var open int
 	err := s.db.QueryRowContext(ctx, `
@@ -418,8 +418,11 @@ SELECT EXISTS(
           AND srv.attempt_n = srs.attempt_n AND srv.provider_id = srs.provider_id
         WHERE srs.request_id = lrc.request_id AND srs.attempt_n = lrc.attempt_n AND srs.provider_id = lrc.provider_id
           AND COALESCE(srv.closed, 0) = 0
-          AND COALESCE(srv.pending_deadline_unix_ms, COALESCE(sao.terminal_state_ts_unix_ms, strftime('%s', lrc.created_at_utc) * 1000) + srs.pending_deadline_seconds * 1000) >= ?3))))`,
-		accountID, requestID, now.UnixMilli()).Scan(&open)
+          AND COALESCE(srv.pending_deadline_unix_ms, COALESCE(sao.terminal_state_ts_unix_ms, strftime('%s', lrc.created_at_utc) * 1000) + srs.pending_deadline_seconds * 1000) >= ?3))
+       OR (lrc.settlement_policy_mode = 'enforce' AND strftime('%s', lrc.created_at_utc) * 1000 + ?4 >= ?3 AND NOT EXISTS(
+         SELECT 1 FROM settlement_route_snapshots srs
+          WHERE srs.request_id = lrc.request_id AND srs.attempt_n = lrc.attempt_n AND srs.provider_id = lrc.provider_id))))`,
+		accountID, requestID, now.UnixMilli(), enforceEvidenceMissingGrace.Milliseconds()).Scan(&open)
 	if err != nil {
 		return false, fmt.Errorf("finality: %w", err)
 	}

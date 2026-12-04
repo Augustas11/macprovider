@@ -36,6 +36,17 @@ func TestReportedCompletionCeiling(t *testing.T) {
 	if got := sseGeneratedText([]byte(`data: {"choices":[{"message":{"content":"` + hidden + `"},"delta":{"content":"Hi"}}]}`)); got != "Hi" {
 		t.Fatalf("hidden message counted: %d bytes", len(got))
 	}
+	for _, body := range []string{
+		`{"choices":[{"message":{"content":"Hello there"}}],"Choices":[{"message":{"content":"` + hidden + `"}}]}`,
+		`{"choices":[{"message":{"content":"Hello there","Content":"` + hidden + `"}}]}`,
+	} {
+		if got := ceiling(body); got != plain {
+			t.Fatalf("a misspelled key raised the ceiling to %d", got)
+		}
+	}
+	if got := sseGeneratedText([]byte(`data: {"choices":[{"index":1,"delta":{"content":"` + hidden + `"}}]}`)); got != "" {
+		t.Fatalf("a second choice counted: %d bytes", len(got))
+	}
 	// Many small parallel calls: about 24 tokens each in the XML tool format.
 	call := `{"function":{"name":"get_time","arguments":"{\"tz\":\"UTC\"}"}}`
 	if got := ceiling(`{"choices":[{"message":{"tool_calls":[` + strings.Repeat(call+",", 49) + call + `]}}]}`); got < 50*36 {

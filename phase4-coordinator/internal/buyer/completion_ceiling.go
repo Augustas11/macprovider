@@ -59,60 +59,61 @@ func requestOutputLimit(r *http.Request) (int64, bool) {
 	return int64(limit), err == nil && ok && limit > 0
 }
 
-// generatedMessage holds the fields of a chat message or stream delta that
-// carry generated text.
-type generatedMessage struct {
-	Content          string `json:"content"`
-	ReasoningContent string `json:"reasoning_content"`
-	Reasoning        string `json:"reasoning"`
-	Refusal          string `json:"refusal"`
-	ToolCalls        []struct {
-		Function generatedFunction `json:"function"`
-	} `json:"tool_calls"`
-	FunctionCall generatedFunction `json:"function_call"`
+// jsonObject decodes an object by exact key. A struct would also take "Content"
+// for "content", which a client never reads.
+func jsonObject(raw json.RawMessage) map[string]json.RawMessage {
+	var object map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &object)
+	return object
 }
 
-type generatedFunction struct {
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"`
+// jsonField returns the field as T, or its zero value when it has another type.
+func jsonField[T any](object map[string]json.RawMessage, key string) T {
+	var value T
+	if json.Unmarshal(object[key], &value) != nil {
+		var zero T
+		return zero
+	}
+	return value
 }
 
 // generatedText is the generated text one chat response or stream chunk
 // carries. Engines that send reasoning under both names send it once here. Only
 // the object a client reads counts: delta in a stream, message otherwise.
 func generatedText(data []byte, stream bool) string {
-	var body struct {
-		Choices []struct {
-			Message generatedMessage `json:"message"`
-			Delta   generatedMessage `json:"delta"`
-		} `json:"choices"`
+	// A request has one choice (n is 1), with index 0.
+	choices := jsonField[[]json.RawMessage](jsonObject(data), "choices")
+	if len(choices) == 0 {
+		return ""
 	}
-	// A field of an unexpected type is skipped; the rest still decodes.
-	_ = json.Unmarshal(data, &body)
+	choice := jsonObject(choices[0])
+	if index := string(choice["index"]); index != "" && index != "0" && index != "null" {
+		return ""
+	}
+	m := jsonObject(choice["message"])
+	if stream {
+		m = jsonObject(choice["delta"])
+	}
 	var b strings.Builder
-	// A request has one choice (n is 1).
-	for _, choice := range body.Choices[:min(len(body.Choices), 1)] {
-		m := choice.Message
-		if stream {
-			m = choice.Delta
-		}
-		reasoning := m.ReasoningContent
-		if len(m.Reasoning) > len(reasoning) {
-			reasoning = m.Reasoning
-		}
-		b.WriteString(reasoning)
-		b.WriteString(m.Content)
-		b.WriteString(m.Refusal)
-		for _, call := range m.ToolCalls {
-			if call.Function.Name != "" {
-				b.WriteString(toolCallMarkup)
-			}
-			b.WriteString(call.Function.Name)
-			b.WriteString(call.Function.Arguments)
-		}
-		b.WriteString(m.FunctionCall.Name)
-		b.WriteString(m.FunctionCall.Arguments)
+	reasoning := jsonField[string](m, "reasoning_content")
+	if other := jsonField[string](m, "reasoning"); len(other) > len(reasoning) {
+		reasoning = other
 	}
+	b.WriteString(reasoning)
+	b.WriteString(jsonField[string](m, "content"))
+	b.WriteString(jsonField[string](m, "refusal"))
+	for _, call := range jsonField[[]json.RawMessage](m, "tool_calls") {
+		function := jsonObject(jsonObject(call)["function"])
+		name := jsonField[string](function, "name")
+		if name != "" {
+			b.WriteString(toolCallMarkup)
+		}
+		b.WriteString(name)
+		b.WriteString(jsonField[string](function, "arguments"))
+	}
+	function := jsonObject(m["function_call"])
+	b.WriteString(jsonField[string](function, "name"))
+	b.WriteString(jsonField[string](function, "arguments"))
 	return b.String()
 }
 

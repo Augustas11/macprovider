@@ -234,7 +234,6 @@ func TestPrepaidChargeWaitsForFinality(t *testing.T) {
 	if d, err := store.AdmitPrepaid(ctx, "acct", "r", "m", 10_000, true, ended); err != nil || !d.Held {
 		t.Fatalf("admission %+v err %v", d, err)
 	}
-	seedSettlementReceiptEvidence(t, store, input)
 	insertSPEC022LedgerCredit(t, store.db, input, 700)
 	if err := reqStore.Insert(ctx, requestlog.Row{TSUtc: ended, RequestID: input.RequestID, ExternalRequestID: "r", AccountID: "acct", Model: "m", ProviderAssignedID: "a", Status: 200, BuyerIP: "127.0.0.1"}); err != nil {
 		t.Fatal(err)
@@ -248,6 +247,9 @@ func TestPrepaidChargeWaitsForFinality(t *testing.T) {
 			t.Fatalf("final %v err %v, want %v", got, err, want)
 		}
 	}
+	final(ended, false) // The route snapshot is still missing.
+	final(ended.Add(enforceEvidenceMissingGrace+time.Second), true)
+	seedSettlementReceiptEvidence(t, store, input)
 	deadline := ended.Add(time.Duration(input.RouteSnapshot.PendingDeadlineSeconds) * time.Second)
 	final(deadline, false)
 	final(deadline.Add(time.Millisecond), true)
