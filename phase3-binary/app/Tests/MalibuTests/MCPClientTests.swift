@@ -167,9 +167,10 @@ final class MCPClientTests: XCTestCase {
     }
 
     func testServerLifetimeIsBoundedAndQuitKillsAll() async throws {
-        let (client, _) = try server(lifetime: 0.2)
+        // The lifetime starts at launch, so it must outlast a slow runner's handshake.
+        let (client, _) = try server(lifetime: 2)
         _ = try await client.start()
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(2300))
         XCTAssertEqual(client.processIdentifier, 0)
         let (other, _) = try server()
         _ = try await other.start()
