@@ -2304,6 +2304,29 @@ open(p, "w").write(json.dumps(d))
 PYCBONLY
 CATALOG_REQUIRE_NATIVE_MTP_FORWARD=false run_rc 0 "CB-only live probe refuses inactive CB" scripts/ops/catalog-activate.sh status
 if [ "$(state_of live_probe)" = pending ]; then ok; else bad "CB-only live probe accepted inactive CB"; fi
+# A serial canary (self-check measured one row) has neither CB nor native-MTP
+# counters: the probe and its recorded proof count, unless a native-MTP forward
+# is required.
+python3 - "$tmp/svc/status.json" <<'PYSERIAL'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["continuous_batching"]["self_check"] = {"decision": "single_row", "served_slots": 1}
+open(p, "w").write(json.dumps(d))
+PYSERIAL
+mkdir -p "$tmp/state/catalog-$R"
+serial_marker() { printf '{"step":"gateway_proof","evidence":"serial","request_id":"ops-proof-serial","mtp_forwards_delta":0,"cb_shared_forward_calls_delta":0,"requests_total_delta":%s,"served_by_canary":true}\n' "$1" > "$tmp/state/catalog-$R/gateway_proof.json"; }
+serial_marker 1
+run_rc 0 "catalog status accepts a serial canary" scripts/ops/catalog-activate.sh status
+if [ "$(state_of live_probe)" = done ]; then ok; else bad "serial canary live probe: $(state_of live_probe)"; fi
+if [ "$(state_of gateway_proof)" = done ]; then ok; else bad "serial canary proof: $(state_of gateway_proof)"; fi
+serial_marker 0
+run_rc 0 "catalog status rejects a serial proof that served nothing" scripts/ops/catalog-activate.sh status
+if [ "$(state_of gateway_proof)" = pending ]; then ok; else bad "serial proof without a served request counted"; fi
+serial_marker 1
+CATALOG_REQUIRE_NATIVE_MTP_FORWARD=true run_rc 0 "required native-MTP proof refuses a serial canary" scripts/ops/catalog-activate.sh status
+if [ "$(state_of live_probe)" = pending ] && [ "$(state_of gateway_proof)" = pending ]; then ok; else bad "serial canary passed a required native-MTP proof"; fi
+rm -f "$tmp/state/catalog-$R/gateway_proof.json"
 status_doc $CAND true
 mkdir -p "$tmp/state/catalog-$R"
 printf '{"step":"gateway_proof","evidence":"legacy generic proof","request_id":"ops-proof-old","mtp_forwards_delta":1,"requests_total_delta":1,"served_by_canary":true}

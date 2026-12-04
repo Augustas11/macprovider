@@ -175,6 +175,15 @@ native_mtp_release_preflight() {
 # NativeMTPAdmissionSidecar.serialNativeFamilyAdapters.
 SERIAL_NATIVE_MTP_FAMILIES="inkling2_dspark_v1"
 
+# serial_canary_ok CB_ACTIVE MTP_ENABLED SELF_CHECK POLICY_LOAD
+# A canary whose own self-check measured one row (a Mac with no CB headroom)
+# serves serially by design, as cli-release.sh canary_smoke accepts it. Never
+# when the operator requires a native-MTP forward.
+serial_canary_ok() {
+  [ "$1" = false ] && [ "$2" = false ] && [ "$3" = single_row ] && [ "$4" = live_verified ] &&
+    [ "${CATALOG_REQUIRE_NATIVE_MTP_FORWARD:-}" != true ]
+}
+
 # live_probe_serving_path_ok CB_ACTIVE MTP_ENABLED MTP_MODE MTP_FAMILY
 # Succeeds when the provider's /v1/status shows the serving path the
 # activation needs: CB active plus native MTP (or an explicit CB-only proof),
@@ -690,7 +699,7 @@ PY
   fact revocation_coverage_days "$coverage_days"
 
   # Provider (canary/Studio) status, read-only over ssh when configured.
-  local p_rid="" p_digest="" p_mtp_enabled="" p_mtp_mode="" p_mtp_family="" p_cb_active="" p_connected="" p_lifecycle="" p_paused=false
+  local p_rid="" p_digest="" p_mtp_enabled="" p_mtp_mode="" p_mtp_family="" p_cb_active="" p_connected="" p_lifecycle="" p_self_check="" p_policy_load="" p_paused=false
   if [ -n "${STUDIO_SSH:-}" ] && [ -n "${STUDIO_STATUS_PORT:-}" ]; then
     p_rid="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["catalog"]["release_id"]')"
     p_digest="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["catalog"]["digest"]')"
@@ -698,6 +707,8 @@ PY
     p_mtp_mode="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["native_mtp"]["mode"]')"
     p_mtp_family="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["native_mtp"]["family"]')"
     p_cb_active="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["continuous_batching"]["active"]')"
+    p_self_check="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["continuous_batching"]["self_check"]["decision"]')"
+    p_policy_load="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["continuous_batching"]["policy"]["load_status"]')"
     p_connected="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["coordinator"]["connected"]')"
     p_lifecycle="$(json_field "$OPS_TMP_DIR/pstatus.json" 'd["lifecycle"]["state"]')"
   fi
@@ -970,7 +981,11 @@ for i in \$(seq 1 24); do curl -sf -m 5 \"\$COORDINATOR_URL/healthz\" && exit 0;
   # Dense CB-only models have no native-MTP heads. An explicit CB-only proof
   # must not require that unrelated capability. Preserve the historical native
   # probe when unset; the gateway proof still requires shared-forward movement.
-  if live_probe_serving_path_ok "$p_cb_active" "$p_mtp_enabled" "$p_mtp_mode" "$p_mtp_family"; then
+  local p_serial=false
+  serial_canary_ok "$p_cb_active" "$p_mtp_enabled" "$p_self_check" "$p_policy_load" && p_serial=true
+  if [ "$p_serial" = true ]; then
+    step live_probe "done" "serial canary: its self-check measured one row, so it proves the release join and serving, not continuous batching or native MTP"
+  elif live_probe_serving_path_ok "$p_cb_active" "$p_mtp_enabled" "$p_mtp_mode" "$p_mtp_family"; then
     if [ "$p_cb_active" = true ]; then
       step live_probe "done" "continuous_batching active, native_mtp $p_mtp_mode (forward requirement=${CATALOG_REQUIRE_NATIVE_MTP_FORWARD:-default})"
     else
@@ -1064,7 +1079,7 @@ ssh \"\$STUDIO_SSH\" 'set -e; c=~/.config/macprovider/config.yaml; cp -p \"\$c\"
     refuse "Qwen3.6 proof requires CATALOG_REQUIRE_NATIVE_MTP_FORWARD=true"
   fi
   if gateway_proof_marker_valid "$OPS_SCOPE" "$p_cb_active" "$require_mtp" \
-       "${PROBE_MODEL:-}" "$R" "$p_digest"; then
+       "${PROBE_MODEL:-}" "$R" "$p_digest" "$p_serial"; then
     step gateway_proof "done" "$(marker_field "$OPS_SCOPE" gateway_proof 'd.get("evidence")')"
   else
     step gateway_proof pending "$(marker_done "$OPS_SCOPE" gateway_proof && echo 'previous proof older than 24 h or lacks active-path scheduler evidence' || true)"
@@ -1327,13 +1342,13 @@ PY
 }
 
 gateway_proof_marker_valid() {
-  local scope="$1" cb_active="$2" require_mtp="$3" expected_model="${4:-}" expected_release="${5:-}" expected_digest="${6:-}" path
+  local scope="$1" cb_active="$2" require_mtp="$3" expected_model="${4:-}" expected_release="${5:-}" expected_digest="${6:-}" serial="${7:-false}" path
   path="$(marker_path "$scope" gateway_proof)"
   [ -f "$path" ] || return 1
   [ -n "$(find "$path" -mmin -1440 2>/dev/null)" ] || return 1
-  python3 - "$path" "$cb_active" "$require_mtp" "$expected_model" "$expected_release" "$expected_digest" <<'PY' || return 1
+  python3 - "$path" "$cb_active" "$require_mtp" "$expected_model" "$expected_release" "$expected_digest" "$serial" <<'PY' || return 1
 import json, pathlib, sys
-path, cb_active, require_mtp, model, release, digest = sys.argv[1:7]
+path, cb_active, require_mtp, model, release, digest, serial = sys.argv[1:8]
 try:
     d = json.load(open(path))
 except Exception:
@@ -1344,6 +1359,9 @@ if not isinstance(d.get("request_id"), str) or not d.get("request_id"):
     sys.exit(1)
 if cb_active == "true":
     delta = d.get("cb_shared_forward_calls_delta")
+elif serial == "true":
+    # A serial canary has neither counter; proof_moved required this one.
+    delta = d.get("requests_total_delta")
 else:
     delta = d.get("mtp_forwards_delta")
 if type(delta) is not int or delta <= 0:
