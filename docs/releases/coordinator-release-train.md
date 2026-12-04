@@ -3,12 +3,22 @@
 ## Next Pearl runtime after `v1.8.317` (tracked from 2026-12-05)
 
 - [PR 2649](https://github.com/Augustas11/macprovider/pull/2649) (Related: #2601), merged 2026-12-05 as `a227189a9`: dollar caps for hosted swarms, `latency_ms` per seat in the usage read, and councils that fail when a cap skipped a judge. Live check: a capped two-seat `POST /v1/swarm/completions` through the gateway returns `complete_total_usd_micro`, and `GET /v1/swarms/{swarm_id}/usage` shows `latency_ms` for both seats.
+- Gateway page cleanup: the old `api.malibu.tech/account` page loses its top-up panel, because buyers top up at `https://malibu.tech/console/?view=balance`. Live check: the page has no "Prepaid balance" panel.
+
+## Pearl runtime `v1.8.317` — LIVE (2026-12-05)
+
+- **Deployed:** `02eb6ec35`, release run `47346509700`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.317`, no buyer hold. Buyers were held for 87 s.
+- [PR 2644](https://github.com/Augustas11/macprovider/pull/2644), merged 2026-12-04 as `0c30c163c`: `malibu-connector` can serve vLLM, and bills cached prompts and cancelled requests.
+- [PR 2647](https://github.com/Augustas11/macprovider/pull/2647), merged 2026-12-04 as `a80776371`: buyers can prepay with USDC on Base (SPEC-052), one pool model name can cover several builds, and a reported token count is bounded by the generated text. Live checks passed: `GET /v1/balance` reports payments open, a top-up request returns the payment terms, and a paid GLM request settled as verified under the new bound.
+- **Open:** no real top-up has run, and no pool with two builds under one name has been online.
+- **Rollback:** an older gateway gives accounts whose id starts with `prepaid_` the normal free quota. After rolling forward, an account whose prepaid marker was cleared must open its balance once.
+- **Connector engines:** a pool manifest may now allow `tensorfold_loopback`. `vllm_loopback` waits until the rollback target is `v1.8.317` or newer.
 
 ## Pearl runtime `v1.8.315` — LIVE (2026-12-04)
 
 - **Deployed:** `dcb4915eb`, release run `47299336469`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.315`, no buyer hold. Buyers were held for 63 s.
 - [PR 2643](https://github.com/Augustas11/macprovider/pull/2643), merged 2026-12-04 as `dcb4915eb`: `malibu-connector` can serve a Trusted Pool through TensorFold (`tensorfold_loopback`). Live checks passed: a paid GLM request settled as verified, and a TensorFold selection outside a pool is refused.
-- **Open:** no paid TensorFold request has run on the live network. No pool manifest may allow `tensorfold_loopback` until the rollback target is `v1.8.315` or newer, because `v1.8.314` cannot replay it. That holds once the next runtime release is live. Then: one API-key request through the live gateway, served by TensorFold, ends in a verified receipt, a provider credit and a quota debit.
+- **Open:** no paid TensorFold request has run on the live network. No pool manifest may allow `tensorfold_loopback` until the rollback target is `v1.8.315` or newer, because `v1.8.314` cannot replay it. That holds since `v1.8.317`. Next: one API-key request through the live gateway, served by TensorFold, ends in a verified receipt, a provider credit and a quota debit.
 
 ## Pearl runtime `v1.8.314` — LIVE (2026-12-04)
 
