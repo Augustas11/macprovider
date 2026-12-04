@@ -12,12 +12,10 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/ws"
 )
 
-const runtimeSource = "llamacpp_loopback"
-
 // authorized is the SPEC-015 §N.12 decision (items 2 and 8): a loopback runtime
 // signs only a request whose authorization names this exact attempt, provider
 // and model.
-func authorized(m *ws.SettlementReceiptMetadata, requestID string, o options, modelHash string) bool {
+func authorized(m *ws.SettlementReceiptMetadata, requestID string, o options, rt *engine) bool {
 	if m == nil || m.PoolRuntimeAuthorization == nil {
 		return false
 	}
@@ -33,8 +31,8 @@ func authorized(m *ws.SettlementReceiptMetadata, requestID string, o options, mo
 		return false
 	}
 	a := m.PoolRuntimeAuthorization
-	return m.RequestID == requestID && model == o.model && m.ProviderID == o.providerID && m.ExpectedCatalogModelHash == modelHash &&
-		a.PoolID != "" && a.ManifestCoreDigest != "" && a.RuntimeSource == runtimeSource &&
+	return m.RequestID == requestID && model == o.model && m.ProviderID == o.providerID && m.ExpectedCatalogModelHash == rt.hash &&
+		a.PoolID != "" && a.ManifestCoreDigest != "" && a.RuntimeSource == rt.runtimeSource &&
 		a.RequestID == m.RequestID && a.AttemptN == m.AttemptN && a.ProviderID == m.ProviderID &&
 		a.RouteSnapshotDigest == m.RouteSnapshotDigest
 }
@@ -42,7 +40,7 @@ func authorized(m *ws.SettlementReceiptMetadata, requestID string, o options, mo
 // signReceipt builds the v0.4 receipt for one completed response.
 func signReceipt(key ed25519.PrivateKey, m *ws.SettlementReceiptMetadata, modelHash string, c *completion, terminalMS int64) (string, error) {
 	if c.promptTokens < 1 || c.completionTokens < 1 {
-		return "", errors.New("llama-server reported no usage")
+		return "", errors.New("the engine reported no usage")
 	}
 	content := strings.ReplaceAll(strings.ReplaceAll(c.content, "\r\n", "\n"), "\r", "\n")
 	content = norm.NFC.String(content)

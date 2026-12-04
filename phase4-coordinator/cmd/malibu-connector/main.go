@@ -1,7 +1,7 @@
-// Command malibu-connector serves one local llama-server model to a Malibu
-// Trusted Pool from a machine that cannot run the macOS provider CLI. It keeps
+// Command malibu-connector serves one local model to a Malibu Trusted
+// Pool from a machine that cannot run the macOS provider CLI. It keeps
 // one outbound WebSocket session to the coordinator, runs each request on the
-// loopback llama-server, and signs the SPEC-015 §N.12 receipt.
+// loopback llama-server or TensorFold, and signs the SPEC-015 §N.12 receipt.
 package main
 
 import (
@@ -54,11 +54,11 @@ func run() error {
 	flag.StringVar(&o.model, "model", "", "model name to offer, e.g. qwen2.5-7b-instruct-q4")
 	tokenFile := flag.String("token-file", "", "file holding the provider token")
 	stateDir := flag.String("state-dir", "", "directory for this provider's signing keys")
-	gguf := flag.String("gguf", "", "the GGUF file llama-server was started with")
-	llama := flag.String("llama-server", "http://127.0.0.1:8080", "loopback llama-server origin")
+	modelPath := flag.String("model-path", "", "the GGUF file llama-server serves, or the model directory TensorFold serves")
+	engineURL := flag.String("engine", "http://127.0.0.1:8080", "the engine's loopback origin")
 	flag.StringVar(&o.releaseID, "release-id", releaseID, "compatibility_set_id of the release this binary was built from")
 	flag.Parse()
-	for name, value := range map[string]string{"provider-id": o.providerID, "model": o.model, "token-file": *tokenFile, "state-dir": *stateDir, "gguf": *gguf} {
+	for name, value := range map[string]string{"provider-id": o.providerID, "model": o.model, "token-file": *tokenFile, "state-dir": *stateDir, "model-path": *modelPath} {
 		if value == "" {
 			return fmt.Errorf("-%s is required", name)
 		}
@@ -91,18 +91,18 @@ func run() error {
 	defer stop()
 	// A second signal ends the process at once.
 	context.AfterFunc(ctx, stop)
-	log.Printf("hashing %s", *gguf)
-	rt, err := newLlamaServer(ctx, *llama, *gguf)
+	log.Printf("hashing %s", *modelPath)
+	rt, err := newEngine(ctx, *engineURL, *modelPath)
 	if err != nil {
 		return err
 	}
-	log.Printf("llama-server ready: sha256=%s context=%d slots=%d tps=%.1f", rt.hash, rt.capacity().contextTokens, rt.capacity().slots, rt.capacity().tps)
+	log.Printf("engine ready: sha256=%s context=%d slots=%d tps=%.1f", rt.hash, rt.capacity().contextTokens, rt.capacity().slots, rt.capacity().tps)
 	return serve(ctx, o, rt)
 }
 
 // serve reconnects until ctx ends. The model offer follows the first accepted
 // session, because that session enrolls the identity key it signs with.
-func serve(ctx context.Context, o options, rt *llamaServer) error {
+func serve(ctx context.Context, o options, rt *engine) error {
 	var offer sync.Once
 	for backoff := time.Second; ; backoff = min(2*backoff, 30*time.Second) {
 		s, err := connect(ctx, o, rt)

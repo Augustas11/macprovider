@@ -1,7 +1,7 @@
 # SPEC-010 — Provider Model Catalog
 
-**Version:** 1.20
-**Status:** v1.20 canonical model-id spelling (R-3.1.7, #2338, 2026-11-16) over v1.19 identity pin per warm member (R007(c), #2338, 2026-11-16) over v1.18 multi-model warm set (L-3 lifted, #2338, 2026-11-13) over v1.17 event-reporting catalog preparation command (R008, 2026-10-20) over v1.16 pool-scoped identity boundary (R007(j), #1816,
+**Version:** 1.21
+**Status:** v1.21 snapshot identity leg for `tensorfold_loopback` (R009(g), 2026-12-04) over v1.20 canonical model-id spelling (R-3.1.7, #2338, 2026-11-16) over v1.19 identity pin per warm member (R007(c), #2338, 2026-11-16) over v1.18 multi-model warm set (L-3 lifted, #2338, 2026-11-13) over v1.17 event-reporting catalog preparation command (R008, 2026-10-20) over v1.16 pool-scoped identity boundary (R007(j), #1816,
 2026-10-01; v1.15 draft amended before landing) over v1.14 MLX-snapshot identity leg for `omlx_loopback` (R009(f),
 #1690 M9, 2026-09-25) over v1.13 serving-time GGUF binding for
 `lmstudio_loopback` (R007(i), #1690 M9, 2026-09-25) over v1.12 MLX-snapshot identity leg for
@@ -46,6 +46,11 @@ SPEC-023 owns candidate-catalog `bench_gate` provenance, including
   artifact-derived identity across a scheduled catalog re-stamp by resolving
   in its own release's set (slice-4 implementation). Bounded
   `model-catalog-identity` amendment.
+
+**Change log v1.21 (2026-12-04 — TensorFold serving):**
+- New R009(g): TensorFold (`tensorfold_loopback`) behind `malibu-connector`
+  reports the connector-computed `macprovider.snapshot-manifest.v1` pair of
+  its model directory. It binds only SPEC-042-R015 pool entries.
 
 **Change log v1.20 (2026-11-16, Related: #2338 — canonical model-id spelling):**
 R-3.1.7 names the canonical form of a model id (trimmed, Unicode NFC, then
@@ -1459,6 +1464,15 @@ algorithm.
   off loopback, is not usable (its status surface refuses the CLI). The
   process's weights are administrative trust (SPEC-042-R004), exactly as
   for every loopback runtime.
+  (g) **TensorFold (v1.21).** `malibu-connector` reports a TensorFold server
+  as `tensorfold_loopback` with the `macprovider.snapshot-manifest.v1` pair it
+  computes over the model directory, under (a). In place of (b), at startup
+  and before every request, the connector requires `GET /v1/models` to list
+  exactly one model, owned by `tensorfold`, named after that directory (the
+  name TensorFold gives a model by default), with its prompt cache off. No
+  catalog artifact may allow this class, so the pair binds only a SPEC-042-R015
+  pool entry and settles only on that pool's route. The process's weights are
+  administrative trust (SPEC-042-R004).
 
 ### 3.8 Operator artifact diagnostics (v1.10 amendment)
 

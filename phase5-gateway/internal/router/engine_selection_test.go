@@ -86,6 +86,7 @@ func TestEngineSelection_EmitsMappedRuntimeClass(t *testing.T) {
 		{"ollama", testPoolID, "ollama_loopback"},
 		{"lmstudio", testPoolID, "lmstudio_loopback"},
 		{"omlx", testPoolID, "omlx_loopback"},
+		{"tensorfold", testPoolID, "tensorfold_loopback"},
 	} {
 		h, cap, key := newEngineHarness(t, "")
 		headers := map[string]string{engineSelectHeader: tc.selector}
@@ -108,7 +109,7 @@ func TestEngineSelection_EmitsMappedRuntimeClass(t *testing.T) {
 // SPEC-006-R016 rule 3 / SPEC-042-R014 (a): a non-native engine on a global
 // route fails closed before dispatch; it is never served natively.
 func TestEngineSelection_NonNativeOnGlobalRouteFailsClosed(t *testing.T) {
-	for _, selector := range []string{"llamacpp", "lmstudio", "mlxlm", "ollama", "omlx"} {
+	for _, selector := range []string{"llamacpp", "lmstudio", "mlxlm", "ollama", "omlx", "tensorfold"} {
 		h, cap, key := newEngineHarness(t, "")
 		resp := postChat(t, h, key, poolChatBody, map[string]string{engineSelectHeader: selector})
 		if resp.Code != http.StatusServiceUnavailable {
@@ -187,6 +188,7 @@ func TestEngineSelection_ResponseHeaderDisclosedWithClosedVocabulary(t *testing.
 		{"mlxlm_loopback", "mlxlm_loopback"},
 		{"lmstudio_loopback", "lmstudio_loopback"},
 		{"omlx_loopback", "omlx_loopback"},
+		{"tensorfold_loopback", "tensorfold_loopback"},
 		{"openai_compatible_loopback", ""},
 		{"llamacpp_loopback\r\nX-Evil: 1", ""},
 		{" mlx_cache", ""},

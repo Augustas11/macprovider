@@ -1,6 +1,6 @@
 # SPEC-032 — Autotune Hardware-Evidence Admission Gate, OPoI & Proof-of-Weights Boundary
 
-**Status:** v0.3.7-draft
+**Status:** v0.3.8-draft
 **Amendment (v0.3.7, #1938 — no calendar expiry on live features):** Verified
 hardware evidence has no age-based expiry. FR-HG2's lookup drops the
 `generated_at ≥ now − autotune_evidence_ttl_days` cutoff; evidence stays current
@@ -419,7 +419,7 @@ proof-of-weights hello gate (FR-HG2–FR-HG4) governs admission of models the pr
 claims from the **signed autotune/model catalog** for catalog/earning routing. A hello
 whose `runtime_source` is a SPEC-046 bring-your-own-model **loopback adapter**
 (`ollama_loopback`, `lmstudio_loopback`, `llamacpp_loopback`,
-`openai_compatible_loopback`, (v0.3.1) `mlxlm_loopback`, or (v0.3.4) `omlx_loopback`) advertises a BYOM candidate that is, **by SPEC-046/047
+`openai_compatible_loopback`, (v0.3.1) `mlxlm_loopback`, (v0.3.4) `omlx_loopback`), or (v0.3.8) `tensorfold_loopback`, advertises a BYOM candidate that is, **by SPEC-046/047
 design, not expected to be in the signed catalog** — treating "not in the catalog" as
 the `autotune_model_uncatalogued` hard-close (FR-HG4) for such a hello contradicts the
 entire purpose of BYOM. Therefore, when the gate is active, a hello bearing a BYOM
@@ -824,6 +824,8 @@ smaller box), which is why v0.2.2 ships no automatic buyer-routable probation.
 
 ## Changelog
 
+- **v0.3.8-draft (2026-12-04)** — FR-HG8 lists `tensorfold_loopback`
+  (SPEC-010-R009(g)), sandboxed like the other loopback adapters.
 - **v0.3.4-draft (2026-09-25, #1690 M9)** — FR-HG8 lists `omlx_loopback`
   (oMLX, SPEC-046 v0.5.0). Its hello is sandboxed exactly like the other
   loopback adapters. Docs-only.

@@ -67,7 +67,7 @@ func (c *lockedConn) Read(b []byte) (int, error) {
 
 type session struct {
 	o    options
-	rt   *llamaServer
+	rt   *engine
 	conn *lockedConn
 	// assignedID and keys belong to this connection's encrypted leg.
 	assignedID string
@@ -87,7 +87,7 @@ type session struct {
 }
 
 // connect dials the coordinator and completes the auth v2 exchange.
-func connect(ctx context.Context, o options, rt *llamaServer) (*session, error) {
+func connect(ctx context.Context, o options, rt *engine) (*session, error) {
 	if err := rt.check(ctx); err != nil {
 		return nil, err
 	}
@@ -126,7 +126,7 @@ func (s *session) authenticate() error {
 		"hostname":                      hostname,
 		"binary_version":                s.o.version,
 		"compatibility_set_id":          s.o.releaseID,
-		"runtime_source":                runtimeSource,
+		"runtime_source":                s.rt.runtimeSource,
 		"provider_ecdh_public_key":      base64.RawURLEncoding.EncodeToString(public),
 		"provider_receipt_public_key":   base64.StdEncoding.EncodeToString(s.o.receiptKey.Public().(ed25519.PublicKey)),
 		"provider_admission_public_key": base64.StdEncoding.EncodeToString(s.o.identityKey.Public().(ed25519.PublicKey)),
@@ -242,7 +242,7 @@ func transcriptSHA256(frame []byte) (string, error) {
 func (s *session) metrics() map[string]any {
 	limits := s.rt.capacity()
 	return map[string]any{
-		"model_id": s.o.model, "model_hash": s.rt.hash, "model_hash_algorithm": ggufHashAlgorithm,
+		"model_id": s.o.model, "model_hash": s.rt.hash, "model_hash_algorithm": s.rt.hashAlgorithm,
 		"model_params_b": s.rt.paramsB, "ram_gb": ramGB(),
 		"max_context_tokens": limits.contextTokens, "max_concurrency": limits.slots,
 		"throughput_tps_estimate": limits.tps,
@@ -289,7 +289,7 @@ func (s *session) heartbeat() error {
 }
 
 // renewal reports why an idle session should be replaced: connect starts a new
-// one only once llama-server serves the pinned model.
+// one only once the engine serves the pinned model.
 func (s *session) renewal(ctx context.Context, started time.Time) error {
 	s.mu.Lock()
 	idle := len(s.active) == 0 && !s.draining
@@ -479,7 +479,7 @@ func (s *session) accept(ctx context.Context, frame []byte) error {
 func (s *session) serve(ctx context.Context, req *inferenceRequest) ws.InferenceResponseEnd {
 	sent := 0
 	fail := func(err error) ws.InferenceResponseEnd {
-		end := ws.InferenceResponseEnd{Status: "error_internal", Error: "llama-server request failed", ChunksSent: sent}
+		end := ws.InferenceResponseEnd{Status: "error_internal", Error: "the engine failed the request", ChunksSent: sent}
 		switch {
 		case ctx.Err() != nil:
 			end.Status, end.Error = "cancelled", ""
@@ -566,7 +566,7 @@ func (s *session) serve(ctx context.Context, req *inferenceRequest) ws.Inference
 		return fail(err)
 	}
 	end := ws.InferenceResponseEnd{Status: "complete", ChunksSent: sent, Usage: usage, TerminalStateTSUnixMS: time.Now().UnixMilli()}
-	if authorized(req.Settlement, req.RequestID, s.o, s.rt.hash) {
+	if authorized(req.Settlement, req.RequestID, s.o, s.rt) {
 		if end.Receipt, err = signReceipt(s.o.receiptKey, req.Settlement, s.rt.hash, out, end.TerminalStateTSUnixMS); err != nil {
 			log.Printf("request %s: no receipt: %v", req.RequestID, err)
 		} else {

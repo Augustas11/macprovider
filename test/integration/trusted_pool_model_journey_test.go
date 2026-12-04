@@ -110,7 +110,7 @@ func TestTrustedPoolModelJourney(t *testing.T) {
 
 // poolModelJourneyOpts is a scenario with trusted pools on and the journey
 // pool active before any provider connects.
-func poolModelJourneyOpts(t *testing.T, keysDir, poolID, providerID, creator, poolModelID, ggufHash string) scenarioOpts {
+func poolModelJourneyOpts(t *testing.T, keysDir, poolID, providerID, creator, poolModelID, artifactHash string, members ...poolModelJourneyMember) scenarioOpts {
 	return scenarioOpts{
 		seedAccount:               true,
 		settlementReceiptProvider: true,
@@ -141,7 +141,7 @@ func poolModelJourneyOpts(t *testing.T, keysDir, poolID, providerID, creator, po
 			}
 		},
 		beforeProviders: func(sc *scenario) {
-			setUpPoolModelJourneyPool(t, sc, keysDir, poolID, providerID, creator, poolModelID, ggufHash)
+			setUpPoolModelJourneyPool(t, sc, keysDir, poolID, providerID, creator, poolModelID, artifactHash, members...)
 		},
 	}
 }
@@ -191,6 +191,10 @@ func setUpPoolModelJourneyPool(t *testing.T, s *scenario, keysDir, poolID, provi
 	member := poolModelJourneyMember{}
 	if len(opts) > 0 {
 		member = opts[0]
+	}
+	hashAlgorithm, runtimeSource := "macprovider.gguf-file.v1", "llamacpp_loopback"
+	if member.tensorFold {
+		hashAlgorithm, runtimeSource = "macprovider.snapshot-manifest.v1", "tensorfold_loopback"
 	}
 	attestedMembers := []any{}
 	if member.attestedAccount != "" {
@@ -254,9 +258,9 @@ func setUpPoolModelJourneyPool(t *testing.T, s *scenario, keysDir, poolID, provi
 	poolModels := writeJSONFile(t, "pool-models.json", map[string]any{
 		"model_entries": []any{map[string]any{
 			"pool_model_id":           poolModelID,
-			"artifact_hash_algorithm": "macprovider.gguf-file.v1",
+			"artifact_hash_algorithm": hashAlgorithm,
 			"artifact_hash":           ggufHash,
-			"allowed_runtime_sources": []string{"llamacpp_loopback"},
+			"allowed_runtime_sources": []string{runtimeSource},
 			"license":                 "Apache-2.0",
 			"paid_serving_attested":   true,
 			"pricing": map[string]any{
@@ -281,7 +285,7 @@ func setUpPoolModelJourneyPool(t *testing.T, s *scenario, keysDir, poolID, provi
 		"--manifest-authority-key", filepath.Join(keysDir, "manifest-authority-key.pem"),
 		"--policy-signer-key", filepath.Join(keysDir, "policy-signer-key.pem"),
 		"--operation-id", "journey-manifest-1", "--encoding", "2", "--signer-set-version", "1",
-		"--settlement-mode", "enforce", "--runtime-allowlist", "llamacpp_loopback", "--pool-models", poolModels,
+		"--settlement-mode", "enforce", "--runtime-allowlist", runtimeSource, "--pool-models", poolModels,
 		"--models", "journey-unused-model", "--min-binary-version", "1.0.0", "--min-attestation-tier", "self_signed",
 		"--retention-policy-id", "standard", "--min-eligible-members", "1",
 		"--not-before", notBefore.Format(time.RFC3339), "--expires-at", expiresAt.Format(time.RFC3339),

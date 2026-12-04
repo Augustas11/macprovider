@@ -178,8 +178,9 @@ or `omlx_loopback` (v0.20.0) must not be cut before every consumer reads it
 
 ## Linux with an NVIDIA GPU
 
-`malibu-connector` does the CLI's job on Linux for a `llama-server` model. The
-pool creator lists the GGUF in the pool's own manifest
+`malibu-connector` does the CLI's job on Linux for a `llama-server` or
+[TensorFold](https://github.com/ashhart/TensorFold) model. The pool creator
+lists the model's hash in the pool's own manifest
 ([pool-scoped model admission](pool-scoped-model-admission.md)), so no catalog
 release is involved.
 
@@ -190,15 +191,33 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o malibu-connector \
 
 llama-server -m /models/model.gguf --host 127.0.0.1 --port 8080 -c 32768 -np 4 -ngl 99 --jinja
 malibu-connector -provider-id <id> -token-file token -state-dir ~/.malibu-connector \
-  -model <name> -gguf /models/model.gguf
+  -model <name> -model-path /models/model.gguf
 ```
+
+For TensorFold, start it on a model directory and give the connector the same
+directory:
+
+```bash
+hf download <owner/model> --local-dir /models/<model> && rm -rf /models/<model>/.cache
+tensorfold serve /models/<model> --host 127.0.0.1 --port 8080 --context 32768 --max-tokens 32768 --parallel 4 --prompt-cache-gib 0
+malibu-connector ... -model-path /models/<model>
+```
+
+`--max-tokens` is the reply limit TensorFold uses when the buyer's does not fit;
+its default is 4096. TensorFold ignores `logit_bias`, and on some models it
+refuses presence and frequency penalties.
+
+On an RTX 5080 with four requests at once, TensorFold 1.3.8 produced more
+tokens/s than llama.cpp b12973 from 4-bit builds of the same models: 1438
+against 786 for Qwen3.5-2B and 249 against 155 for Gemma 4 12B. With one
+request, llama.cpp was up to 9% faster on Gemma.
 
 - `releaseID` is the release the binary was built from. The coordinator checks
   it like the CLI's.
-- It offers the model when it first connects. If the pool lists the GGUF
+- It offers the model when it first connects. If the pool lists the model
   later, restart the connector.
 - Keep the state directory: it holds the keys that identify this provider.
-- After replacing the GGUF file, restart `llama-server` and then the connector.
+- After changing the model files, restart the engine and then the connector.
 - A cancelled request is not billed, and prompt caching is off.
 
 ## Buyer disconnects

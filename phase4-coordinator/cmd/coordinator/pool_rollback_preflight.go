@@ -33,12 +33,12 @@ func runPoolRollbackPreflightIO(args []string, stdout, stderr io.Writer, now fun
 	configPath := fs.String("config", "coordinator.yaml", "path to coordinator YAML config")
 	configOverlay := fs.String("config-overlay", "", "optional coordinator YAML config overlay")
 	timeout := fs.Duration("timeout", 5*time.Minute, "max time the preflight may run")
-	targetTier := fs.String("target-tier", trustpool.RollbackTierV1Only, "rollback target tier (v1-only, m8, m9, p1816, p1880; trusted-pool-production-launch runbook section 9 step 4b); the default is the oldest")
+	targetTier := fs.String("target-tier", trustpool.RollbackTierV1Only, "rollback target tier (v1-only, m8, m9, p1816, p1880, tensorfold; trusted-pool-production-launch runbook section 9 step 4b); the default is the oldest")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if !trustpool.ValidRollbackTier(*targetTier) {
-		fmt.Fprintf(stderr, "STOP: unknown --target-tier %q (v1-only, m8, m9, p1816, p1880)\n", *targetTier)
+		fmt.Fprintf(stderr, "STOP: unknown --target-tier %q (v1-only, m8, m9, p1816, p1880, tensorfold)\n", *targetTier)
 		return 2
 	}
 	cfg, err := config.LoadWithOverlay(*configPath, *configOverlay)
@@ -89,7 +89,7 @@ func runPoolRollbackPreflightIO(args []string, stdout, stderr io.Writer, now fun
 	if len(replay.CannotReplay) > 0 {
 		fmt.Fprintf(stderr, "STOP: a %s coordinator cannot replay the pool manifest history (%s) and would disable every pool; roll forward instead\n",
 			*targetTier, strings.Join(replay.CannotReplay, ", "))
-		if len(replay.SupersededWindows) > 0 && *targetTier != trustpool.RollbackTierP1880 {
+		if len(replay.SupersededWindows) > 0 && !trustpool.RollbackTierSupportsP1880(*targetTier) {
 			fmt.Fprintf(stderr, "STOP: superseded policy windows (%s) stay in each pool's history for good; only a p1880 or newer coordinator replays them: roll forward\n",
 				strings.Join(replay.SupersededWindows, "; "))
 		}

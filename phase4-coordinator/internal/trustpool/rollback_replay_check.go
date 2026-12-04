@@ -24,6 +24,8 @@ const (
 	// supersession (a later policy window overlapping an earlier one) and
 	// honors a model-admission offer's requested_pool_model_id.
 	RollbackTierP1880 = "p1880"
+	// RollbackTierTensorFold also replays tensorfold_loopback allowlists.
+	RollbackTierTensorFold = "tensorfold"
 )
 
 var (
@@ -42,21 +44,25 @@ var (
 			poolmanifest.RuntimeSourceMLXLMLoopback,
 			poolmanifest.RuntimeSourceOllamaLoopback,
 		},
-		RollbackTierM9:    rollbackTierM9Classes,
-		RollbackTierP1816: rollbackTierM9Classes,
-		RollbackTierP1880: rollbackTierM9Classes,
+		RollbackTierM9:         rollbackTierM9Classes,
+		RollbackTierP1816:      rollbackTierM9Classes,
+		RollbackTierP1880:      rollbackTierM9Classes,
+		RollbackTierTensorFold: append(slices.Clone(rollbackTierM9Classes), poolmanifest.RuntimeSourceTensorFoldLoopback),
 	}
 	rollbackTierExtensions = map[string][]string{
-		RollbackTierP1816: {poolmanifest.ExtensionPoolAttestedMembersV1, poolmanifest.ExtensionPoolModelEntriesV1},
-		RollbackTierP1880: {poolmanifest.ExtensionPoolAttestedMembersV1, poolmanifest.ExtensionPoolModelEntriesV1},
+		RollbackTierP1816:      {poolmanifest.ExtensionPoolAttestedMembersV1, poolmanifest.ExtensionPoolModelEntriesV1},
+		RollbackTierP1880:      {poolmanifest.ExtensionPoolAttestedMembersV1, poolmanifest.ExtensionPoolModelEntriesV1},
+		RollbackTierTensorFold: {poolmanifest.ExtensionPoolAttestedMembersV1, poolmanifest.ExtensionPoolModelEntriesV1, poolmanifest.ExtensionPoolShardGroupsV1},
 	}
 )
 
-// rollbackTierSupportsP1880 reports whether the target replays overlapping
+// RollbackTierSupportsP1880 reports whether the target replays overlapping
 // (superseding) policy windows and reads requested_pool_model_id. Every tier
 // before p1880 rejects an overlapping window while rebuilding a pool's
 // history (disabling the pool) and ignores the selector column.
-func rollbackTierSupportsP1880(tier string) bool { return tier == RollbackTierP1880 }
+func RollbackTierSupportsP1880(tier string) bool {
+	return tier == RollbackTierP1880 || tier == RollbackTierTensorFold
+}
 
 // ManifestReplayCheck is the result of CheckManifestHistoryReplay.
 type ManifestReplayCheck struct {
@@ -153,7 +159,7 @@ func CheckManifestHistoryReplay(ctx context.Context, db *sql.DB, tier string) (M
 	out.RuntimeClasses = slices.Sorted(maps.Keys(classes))
 	out.Extensions = slices.Sorted(maps.Keys(extensions))
 	out.SupersededWindows = slices.Sorted(maps.Keys(superseded))
-	if !rollbackTierSupportsP1880(tier) {
+	if !RollbackTierSupportsP1880(tier) {
 		for _, w := range out.SupersededWindows {
 			out.CannotReplay = append(out.CannotReplay, "superseded policy window in "+w)
 		}
@@ -222,6 +228,6 @@ SELECT e.provider_id, e.candidate_id, e.requested_pool_model_id
 	if err := rows.Err(); err != nil {
 		return out, err
 	}
-	out.Blocked = len(out.LiveSelectorOffers) > 0 && !rollbackTierSupportsP1880(tier)
+	out.Blocked = len(out.LiveSelectorOffers) > 0 && !RollbackTierSupportsP1880(tier)
 	return out, nil
 }

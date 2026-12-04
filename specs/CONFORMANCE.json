@@ -9615,7 +9615,7 @@
     {
       "requirement_id": "SPEC-042-R013",
       "spec_id": "SPEC-042",
-      "state": "conformant",
+      "state": "pending",
       "implementation": [
         "phase4-coordinator/internal/poolmanifest/manifest.go:func (pc PolicyCore) ValidateAcceptance",
         "phase4-coordinator/internal/buyer/pool_external_runtime.go:func (v poolRouteView) externalRuntimeCandidate",
@@ -9654,7 +9654,12 @@
           "expires_at": "2026-10-14"
         }
       ],
-      "gap": null
+      "gap": {
+        "verdict": "UNKNOWN",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/1880",
+        "rationale": "SPEC-042 0.0.45 adds tensorfold_loopback to the mapped runtime-class list. The signed journey evidence attests the earlier list; the row waits for a fresh signed capture. Tests and a paid TensorFold request cover the new class."
+      }
     },
     {
       "requirement_id": "SPEC-042-R014",

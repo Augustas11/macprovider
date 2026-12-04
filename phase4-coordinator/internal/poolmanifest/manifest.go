@@ -47,11 +47,12 @@ const (
 // for llama.cpp, LM Studio and Ollama, the MLX snapshot for mlx_lm.server and
 // oMLX). Native MLX (mlx_cache) is always allowed and is never listed.
 const (
-	RuntimeSourceLlamacppLoopback = "llamacpp_loopback"
-	RuntimeSourceLMStudioLoopback = "lmstudio_loopback"
-	RuntimeSourceMLXLMLoopback    = "mlxlm_loopback"
-	RuntimeSourceOllamaLoopback   = "ollama_loopback"
-	RuntimeSourceOMLXLoopback     = "omlx_loopback"
+	RuntimeSourceLlamacppLoopback   = "llamacpp_loopback"
+	RuntimeSourceLMStudioLoopback   = "lmstudio_loopback"
+	RuntimeSourceMLXLMLoopback      = "mlxlm_loopback"
+	RuntimeSourceOllamaLoopback     = "ollama_loopback"
+	RuntimeSourceOMLXLoopback       = "omlx_loopback"
+	RuntimeSourceTensorFoldLoopback = "tensorfold_loopback"
 )
 
 // extensionIDPattern is the SPEC-042-R001 extension_id grammar.
@@ -162,7 +163,7 @@ func (pc PolicyCore) AllowsRuntimeSource(runtimeSource string) bool {
 func ValidRuntimeAllowlistSource(runtimeSource string) bool {
 	switch runtimeSource {
 	case RuntimeSourceLlamacppLoopback, RuntimeSourceLMStudioLoopback, RuntimeSourceMLXLMLoopback,
-		RuntimeSourceOllamaLoopback, RuntimeSourceOMLXLoopback:
+		RuntimeSourceOllamaLoopback, RuntimeSourceOMLXLoopback, RuntimeSourceTensorFoldLoopback:
 		return true
 	default:
 		return false

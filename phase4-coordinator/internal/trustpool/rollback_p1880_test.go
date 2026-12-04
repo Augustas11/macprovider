@@ -15,10 +15,10 @@ import (
 
 // #1880 round-2 audit (Arch M1): a pre-#1880 coordinator rejects an
 // overlapping policy window while rebuilding a pool's history, so a history
-// with a SPEC-042 0.0.42 supersession blocks every rollback tier but p1880.
+// with a SPEC-042 0.0.42 supersession blocks every rollback tier older than p1880.
 func TestManifestReplayCheckBlocksSupersessionBeforeP1880(t *testing.T) {
 	ctx := context.Background()
-	build := func(supersede bool) *sql.DB {
+	build := func(supersede bool, allow ...string) *sql.DB {
 		path := filepath.Join(t.TempDir(), "coordinator.db")
 		db, err := sql.Open("sqlite", sqliteutil.WithPragmas(path))
 		if err != nil {
@@ -38,6 +38,9 @@ func TestManifestReplayCheckBlocksSupersessionBeforeP1880(t *testing.T) {
 		})
 		v2 := signedManifestExtendingWithPolicyCoreMutation(t, "op-manifest-2", ts.Add(3*time.Second), v1, root, func(core *poolmanifest.PolicyCore) {
 			allowLlamacpp(core)
+			if allow != nil {
+				core.RuntimeAllowlist = allow
+			}
 			if supersede {
 				// Start inside v1's window: v2 supersedes v1 from here on.
 				core.NotBeforeUnix -= 10
@@ -56,7 +59,7 @@ func TestManifestReplayCheckBlocksSupersessionBeforeP1880(t *testing.T) {
 	}
 
 	superseding := build(true)
-	for _, tier := range []string{trustpool.RollbackTierM8, trustpool.RollbackTierM9, trustpool.RollbackTierP1816, trustpool.RollbackTierP1880} {
+	for _, tier := range []string{trustpool.RollbackTierM8, trustpool.RollbackTierM9, trustpool.RollbackTierP1816, trustpool.RollbackTierP1880, trustpool.RollbackTierTensorFold} {
 		got, err := trustpool.CheckManifestHistoryReplay(ctx, superseding, tier)
 		if err != nil {
 			t.Fatalf("tier %s: %v", tier, err)
@@ -70,8 +73,16 @@ func TestManifestReplayCheckBlocksSupersessionBeforeP1880(t *testing.T) {
 				blocked = true
 			}
 		}
-		if want := tier != trustpool.RollbackTierP1880; blocked != want {
+		if want := tier != trustpool.RollbackTierP1880 && tier != trustpool.RollbackTierTensorFold; blocked != want {
 			t.Fatalf("tier %s: blocked by supersession=%v want %v (%v)", tier, blocked, want, got.CannotReplay)
+		}
+	}
+
+	tensorFold := build(false, poolmanifest.RuntimeSourceTensorFoldLoopback)
+	for tier, replays := range map[string]bool{trustpool.RollbackTierP1880: false, trustpool.RollbackTierTensorFold: true} {
+		got, err := trustpool.CheckManifestHistoryReplay(ctx, tensorFold, tier)
+		if err != nil || (len(got.CannotReplay) == 0) != replays {
+			t.Fatalf("tier %s on a TensorFold manifest: cannot_replay=%v err=%v", tier, got.CannotReplay, err)
 		}
 	}
 
