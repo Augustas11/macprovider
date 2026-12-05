@@ -427,13 +427,17 @@ jobs:
           esac
           # Fail open: only an explicit false skips the shard, or a version-only
           # staging PR (release shard only) or catalog-only PR (catalog1,
-          # catalog2, release shards only).
+          # catalog2, python1, python2, release shards only). The python
+          # shards hold the scripts/tests modules that read catalog files.
           if [ "$gate" = "false" ]; then
             run=false
           elif [ "$VERSION_ONLY_GATE" = "true" ] && [ "$SHARD" != "release" ]; then
             run=false
-          elif [ "$CATALOG_ONLY_GATE" = "true" ] && [ "$SHARD" != "catalog1" ] && [ "$SHARD" != "catalog2" ] && [ "$SHARD" != "release" ]; then
-            run=false
+          elif [ "$CATALOG_ONLY_GATE" = "true" ]; then
+            case "$SHARD" in
+              catalog1|catalog2|python1|python2|release) run=true ;;
+              *) run=false ;;
+            esac
           else
             run=true
           fi

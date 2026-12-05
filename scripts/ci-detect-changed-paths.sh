@@ -118,12 +118,14 @@ service_read() {
 }
 
 # The catalog shard (decode-path digest, catalog/content release, static feed
-# sync, pricing preflight, autotune gate matrix) reads the catalog, Swift
-# sources, scripts, ops keys, specs and the service paths above. It does not
-# read the Malibu app or the Swift tests.
+# sync, pricing preflight, autotune gate matrix, Swift fixture keys) reads the
+# catalog, Swift sources, scripts, ops keys, specs and the service paths above.
+# It does not read the Malibu app or the Swift tests, except the one test file
+# whose fixture keys check-catalog-swift-fixtures.py compares to the catalog.
 catalog_exempt() {
   service_read "$1" && return 1
   case "$1" in
+    phase3-binary/Tests/macprovider-cliTests/AutotuneRecommendTests.swift) return 1 ;;
     phase4-coordinator/*|phase5-gateway/*|phase7-verify/*|test/integration/*|\
     frontdoor/*|phase3-binary/app/*|phase3-binary/Tests/*) return 0 ;;
   esac

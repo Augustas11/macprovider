@@ -138,6 +138,7 @@ test-dist-catalog2:
 	bash scripts/test-catalog-release.sh
 	python3 scripts/catalog-pricing-preflight.py
 	bash scripts/test-autotune-gate-matrix.sh
+	python3 scripts/check-catalog-swift-fixtures.py
 
 # Every scripts/tests/test_*.py module, split into two shards CI runs in
 # parallel. scripts/ci-python-test-shard.py runs the same discovery as
