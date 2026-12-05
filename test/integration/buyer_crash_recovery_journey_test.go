@@ -265,13 +265,18 @@ func (s *scenario) waitForStartupScanFinished(before int, timeout time.Duration)
 	}
 }
 
+// latestStartupScan returns the newest startup_scan's status and the row counts
+// of all startup scans together. A scan that a locked database interrupts is
+// resumed after the restart, so an older run can hold the recovered rows.
 func (s *scenario) latestStartupScan() startupScanRow {
 	s.t.Helper()
 	db := s.openCoordDB()
 	defer db.Close()
 	var row startupScanRow
 	if err := db.QueryRow(`
-SELECT status, missing_credit_rows_created, orphan_credit_rows_quarantined
+SELECT status,
+       SUM(missing_credit_rows_created) OVER (),
+       SUM(orphan_credit_rows_quarantined) OVER ()
   FROM ledger_reconciliation_runs
  WHERE run_type = 'startup_scan'
  ORDER BY id DESC LIMIT 1`).Scan(&row.Status, &row.MissingCreditRowsCreated, &row.OrphanCreditRowsQuarantined); err != nil {
