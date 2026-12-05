@@ -7994,7 +7994,7 @@ func boolString(b bool) string {
 
 func startOAuth(t *testing.T, h http.Handler, redirectURI string) (string, *http.Cookie) {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, "/auth/github/start?redirect_uri="+url.QueryEscape(redirectURI), nil)
+	req := httptest.NewRequest(http.MethodGet, "/auth/github/start?return_to="+url.QueryEscape(testReturnTo)+"&redirect_uri="+url.QueryEscape(redirectURI), nil)
 	resp := httptest.NewRecorder()
 	h.ServeHTTP(resp, req)
 	if resp.Code != http.StatusFound {
@@ -8090,11 +8090,20 @@ func createAccountAndKey(t *testing.T, store *sqlite.Store, cfg config.Config, a
 	}); err != nil {
 		t.Fatalf("CreateAccount: %v", err)
 	}
-	fullKey, _, err := auth.NewKeyManager(cfg.Auth.KeyPrefix, cfg.Auth.KeyHash, cfg.Auth.KeyHashSecret).Issue(context.Background(), store, accountID)
-	if err != nil {
-		t.Fatalf("Issue: %v", err)
-	}
+	fullKey, _ := issueKey(t, store, cfg, accountID)
 	return fullKey
+}
+
+func issueKey(t *testing.T, store *sqlite.Store, cfg config.Config, accountID string) (string, storage.APIKey) {
+	t.Helper()
+	fullKey, summary, err := auth.NewKeyManager(cfg.Auth.KeyPrefix, cfg.Auth.KeyHash, cfg.Auth.KeyHashSecret).Generate(accountID)
+	if err == nil {
+		err = store.CreateAPIKey(context.Background(), summary)
+	}
+	if err != nil {
+		t.Fatalf("issue key: %v", err)
+	}
+	return fullKey, summary
 }
 
 func usageEventOutcome(t *testing.T, dbPath, accountID string) (string, string) {
@@ -8329,6 +8338,7 @@ listen:
   port: 9443
 public:
   base_url: https://api.malibu.tech
+  account_path: /account # retired: must still load
 coordinator:
   buyer_url: http://coordinator.test
   operator_url: http://operator.test
@@ -8428,15 +8438,6 @@ func assertBodyRetryable(t *testing.T, raw string, want bool) {
 	if body.Error.Retryable != want {
 		t.Fatalf("retryable=%v want=%v body=%s", body.Error.Retryable, want, raw)
 	}
-}
-
-func findCookie(resp *httptest.ResponseRecorder, name string) string {
-	for _, cookie := range resp.Result().Cookies() {
-		if cookie.Name == name {
-			return cookie.Value
-		}
-	}
-	return ""
 }
 
 // TestWriteErrorEnvelopeShape verifies the gateway writeError emits the

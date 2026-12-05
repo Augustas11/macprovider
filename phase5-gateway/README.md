@@ -9,7 +9,6 @@ Phase 5 gateway implementation for SPEC-006 v0.9.13. The gateway is intentionall
 - Storage interfaces in `internal/storage` for auth, accounts, keys, usage/quota, feedback, audit, and capacity.
 - SQLite v1 backend with WAL mode, lookup indexes, append-only triggers, and transactional quota reservation via `BEGIN IMMEDIATE`.
 - GitHub OAuth start/callback with stored state-bound redirect URI, callback allowlist at OAuth start, scope minimization, signup rate limit, Tier 1 signup closure, and one-time API key issuance.
-- Minimal `/account` handoff page that displays a newly issued key once and clears the handoff cookie.
 - HMAC/SHA API key generation, hash-only storage, validation, rotation, revocation, and account-history preservation.
 - HMAC demo-session token issuance/validation with per-IP issuance limits and demo-only kill switch.
 - `/v1/models`, `/v1/usage`, `/v1/chat/completions`, `/v1/status`, `/v1/feedback`, `/healthz`; experimental `/v1/messages` only when `features.anthropic_messages_enabled` is set.
@@ -31,9 +30,8 @@ Known gaps before production are documented in `docs/AC_STATUS.md`: live GitHub 
 OAuth `return_to` redirects carry a five-minute, single-use handoff token. The
 database stores its hash and account-bound issuance intent, not an API key.
 Exchange generates the key in memory and atomically stores only its hash while
-consuming the intent. The handoff callback does not also deliver a key cookie.
-Direct `/account` delivery remains available, including when intent persistence
-fails; failed or expired handoffs require a fresh OAuth flow with `action=mint`.
+consuming the intent. A failed or expired handoff needs a fresh OAuth flow with
+`action=mint`. A start without `return_to` redirects to the console's sign-in.
 
 Schema version 12 invalidates every legacy plaintext handoff, including consumed
 rows, and replaces the table without its `api_key` column. Stop the old gateway
@@ -236,7 +234,7 @@ nginx -t
 curl -i https://api.malibu.tech/v1/status
 ```
 
-The API nginx site proxies public `/v1/*`, `/auth/*`, `/account`, and `/healthz` to `127.0.0.1:9443`, except `/v1/pool/check` returns a JSON 404 envelope. Operator `/admin/*` endpoints stay off the public API nginx site and should be reached only through a trusted operator path such as loopback or a private tunnel. Coordinator `/poolz` is not exposed on `api.malibu.tech`. The `/ws/provider` route is present only with SPEC-002 PG-2 nginx `limit_req` and `limit_conn` controls before the WebSocket upgrade.
+The API nginx site proxies public `/v1/*`, `/auth/*`, and `/healthz` to `127.0.0.1:9443`, except `/v1/pool/check` returns a JSON 404 envelope. Operator `/admin/*` endpoints stay off the public API nginx site and should be reached only through a trusted operator path such as loopback or a private tunnel. Coordinator `/poolz` is not exposed on `api.malibu.tech`. The `/ws/provider` route is present only with SPEC-002 PG-2 nginx `limit_req` and `limit_conn` controls before the WebSocket upgrade.
 
 The gateway trusts nginx-set `X-Real-IP` only when the TCP peer is inside `proxy.trusted_cidrs` for buyer identity and rate-limit binding. The nginx site must overwrite `X-Forwarded-For` and set `X-Real-IP`; if the gateway is reached directly, from an untrusted peer, or nginx is misconfigured, raw buyer-supplied forwarding headers are ignored and the TCP remote address is used.
 

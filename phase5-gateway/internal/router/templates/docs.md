@@ -2,8 +2,8 @@
 
 Mac Provider exposes an OpenAI-compatible API at `https://api.malibu.tech/v1`.
 
-1. Sign up with GitHub at `/auth/github/start`.
-2. Save your `mp_` key on the one-shot account page.
+1. Sign in with GitHub in the console at `https://malibu.tech/console`.
+2. Copy your `mp_` key from the console's API keys page.
 3. Use any OpenAI SDK with `base_url=https://api.malibu.tech/v1`.
 
 ## Quickstart code samples

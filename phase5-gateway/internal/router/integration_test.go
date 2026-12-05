@@ -747,7 +747,7 @@ func TestOAuthMintActionDoesNotSetCookie(t *testing.T) {
 	h, _, _, _ := newTestHarness(t, fakeOAuth{identity: auth.OAuthIdentity{
 		ProviderUserID: "no-action-cookie", Scopes: []string{"read:user"},
 	}})
-	startURL := "/auth/github/start?action=mint&redirect_uri=" + url.QueryEscape("https://api.malibu.tech/auth/github/callback")
+	startURL := "/auth/github/start?action=mint&return_to=" + url.QueryEscape(testReturnTo) + "&redirect_uri=" + url.QueryEscape("https://api.malibu.tech/auth/github/callback")
 	req := httptest.NewRequest(http.MethodGet, startURL, nil)
 	resp := httptest.NewRecorder()
 	h.ServeHTTP(resp, req)
@@ -779,7 +779,7 @@ func TestOAuthMintActionIsBoundToStateAcrossInterleavedFlows(t *testing.T) {
 	}
 
 	// Tab A: start mint flow but never complete callback.
-	mintStartReq := httptest.NewRequest(http.MethodGet, "/auth/github/start?action=mint&redirect_uri="+url.QueryEscape("https://api.malibu.tech/auth/github/callback"), nil)
+	mintStartReq := httptest.NewRequest(http.MethodGet, "/auth/github/start?action=mint&return_to="+url.QueryEscape(testReturnTo)+"&redirect_uri="+url.QueryEscape("https://api.malibu.tech/auth/github/callback"), nil)
 	mintStartResp := httptest.NewRecorder()
 	h.ServeHTTP(mintStartResp, mintStartReq)
 	if mintStartResp.Code != http.StatusFound {
@@ -799,7 +799,7 @@ func TestOAuthMintActionIsBoundToStateAcrossInterleavedFlows(t *testing.T) {
 // none).
 func completeOAuth(t *testing.T, h http.Handler, action, redirectURI string) string {
 	t.Helper()
-	startPath := "/auth/github/start?redirect_uri=" + url.QueryEscape(redirectURI)
+	startPath := "/auth/github/start?return_to=" + url.QueryEscape(testReturnTo) + "&redirect_uri=" + url.QueryEscape(redirectURI)
 	if action != "" {
 		startPath += "&action=" + url.QueryEscape(action)
 	}
@@ -832,7 +832,7 @@ func completeOAuth(t *testing.T, h http.Handler, action, redirectURI string) str
 
 func TestPublicEndpointAllowlistDoesNotExposeCoordinatorInternals(t *testing.T) {
 	h, _, _, _ := newTestHarness(t, fakeOAuth{}, WithHTTPClient(noopClient()))
-	for _, path := range []string{"/admin/foo", "/poolz", "/ws/provider"} {
+	for _, path := range []string{"/admin/foo", "/poolz", "/ws/provider", "/account"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		resp := httptest.NewRecorder()
 		h.ServeHTTP(resp, req)

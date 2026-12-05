@@ -24,17 +24,6 @@ func NewKeyManager(prefix, mode, secret string) KeyManager {
 	return KeyManager{prefix: prefix, mode: mode, secret: []byte(secret)}
 }
 
-func (m KeyManager) Issue(ctx context.Context, store storage.KeyStore, accountID string) (fullKey string, summary storage.APIKey, err error) {
-	fullKey, summary, err = m.Generate(accountID)
-	if err != nil {
-		return "", storage.APIKey{}, err
-	}
-	if err := store.CreateAPIKey(ctx, summary); err != nil {
-		return "", storage.APIKey{}, err
-	}
-	return fullKey, summary, nil
-}
-
 func (m KeyManager) Generate(accountID string) (fullKey string, summary storage.APIKey, err error) {
 	random, err := randomBytes(32)
 	if err != nil {

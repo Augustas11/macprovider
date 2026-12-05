@@ -3,7 +3,7 @@
 **Version:** 0.9.94 (2026-12-05, the gateway account page is removed)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
 
-**Change log v0.9.94 (2026-12-05):** §5.9, §6.1, §15 and the OAuth acceptance cases. The gateway no longer serves `/account`; the console at `https://malibu.tech/console` is the account UI. A GitHub sign-in always returns to an address in `auth.oauth.return_to_allowlist`, and `public.account_path` is gone.
+**Change log v0.9.94 (2026-12-05):** §5.9, §6.1, §12, §15 and the OAuth acceptance cases. The gateway no longer serves `/account`; the console at `https://malibu.tech/console` is the account UI. A GitHub sign-in starts in the console and always returns to an address in `auth.oauth.return_to_allowlist`, and `public.account_path` is gone.
 
 **Change log v0.9.93 (2026-12-04, Related: #2601):** Add SPEC-006-R029. `POST /v1/swarm/completions` and `POST /v1/swarm/batch/completions` accept an optional `max_total_usd_micro`, a fail-closed dollar cap next to `max_total_tokens`, and report `usd_micro` per seat and `complete_total_usd_micro` when it is set. `GET /v1/swarms/{swarm_id}/usage` reports `latency_ms` per seat. `GET /v1/swarms/available` lists the supported `caps`. Two results change for calls that use only `max_total_tokens`: a council whose judges were skipped by the cap now fails instead of passing, and a task where no seat ran reports complete totals of 0 instead of null.
 
@@ -973,7 +973,7 @@ This section is read-only design input and MUST NOT be treated as a place to pro
   - `GET /v1/network-stats` (compatibility alias for `/v1/stats/overview`)
   - `POST /v1/feedback`
   - OAuth callbacks at `/auth/github/callback` (and `/auth/email/callback` if email magic link is implemented)
-  - Signup/key-management UI at `/account` (or operator-chosen path consistent with the Vercel demo's structure)
+  - Signup/key-management UI in the console at `https://malibu.tech/console`
   - Public privacy and retention page at `/privacy`
 - Endpoints NOT exposed at `api.malibu.tech` (kept internal):
   - `/admin/*`, `/poolz`, `/healthz`, `/ws/provider` -- all remain on coordinator port.
@@ -1058,7 +1058,7 @@ Tiered escalation requirements:
 - **Rating scale: 1-4** (1=bad, 2=average, 3=good, 4=excellent).
 - **Capture mechanisms (both required for v1):**
   - **(B) API endpoint `POST /v1/feedback`** -- optional, per-session or per-request. Request body: `{ "rating": 1-4, "comment": "optional free text", "request_id": "optional reference to a prior completion" }`. Authenticated (bearer token required). Idempotent if `request_id` is provided.
-  - **(C) Dashboard widget at `/v1/usage` (or front-door /account page)** -- persistent 1-4 rating widget, captures "how is your experience overall" not per-request.
+  - **(C) Dashboard widget at `/v1/usage` (or the console)** -- persistent 1-4 rating widget, captures "how is your experience overall" not per-request.
 - **Chat playground bonus capture (not normative but recommended):** the existing Vercel demo MAY prompt the user for a 1-4 rating after N exchanges. Implementation deferred to front-door work.
 - **Aggregation:** ratings are stored as append-only events with timestamp, account_id (or anonymous for chat playground), rating, comment. Operator-readable aggregation endpoint at `/admin/feedback-summary`.
 - **Iteration signal:** if the 7-day rolling distribution shifts toward 1-2 (bad/average) for any 2-week window, the operator MUST review root cause. The mechanical threshold is specified in Section 11.6. No MUST-pivot trigger (operator chose iteration), but the rating data is the primary feedback channel replacing the falsification framework's "deprecate" clause.
@@ -2990,7 +2990,7 @@ The `comment` field MUST be treated as untrusted input.
 
 Storage writes preserve raw UTF-8 bytes.
 
-Rendering surfaces, including dashboard, account page, and admin views, MUST escape HTML entities at output time.
+Rendering surfaces, including dashboard, console, and admin views, MUST escape HTML entities at output time.
 
 The gateway's JSON responses MUST NOT include pre-rendered HTML for feedback content.
 
@@ -3127,7 +3127,7 @@ Local development MUST use a separate OAuth app when using `http://localhost:{po
 
 The allowlist MUST be configured at `auth.oauth.callback_allowlist`, and an empty list MUST fail gateway startup.
 
-A sign-in MUST end at an address in `auth.oauth.return_to_allowlist`. Without a `return_to` parameter it is the first entry; an address not in the list MUST be refused. The redirect carries a single-use handoff token, and the API key is created only when that token is exchanged.
+A sign-in MUST end at an address in `auth.oauth.return_to_allowlist`. A start without a `return_to` parameter MUST redirect to the console's sign-in, which shows the §12.6 disclosure; an address not in the list MUST be refused. The redirect carries a single-use handoff token, and the API key is created only when that token is exchanged.
 
 ### 6.2 Email magic link
 
@@ -3932,7 +3932,7 @@ The front door MUST be able to consume:
 - `POST /auth/demo-session` to obtain HMAC-signed demo tokens.
 - `POST /v1/chat/completions` with `X-Demo-Token` for demo chat.
 - GitHub OAuth start URL for "Get API key".
-- `/account` or account API endpoints for usage and keys.
+- account API endpoints for usage and keys.
 - `GET /v1/usage` for authenticated usage.
 - `POST /v1/feedback` for rating widget.
 
@@ -3956,9 +3956,9 @@ The token MUST be tiny enough for browser headers.
 
 The token MUST not be a bearer API key.
 
-### 12.4 Account page contract
+### 12.4 Account UI contract
 
-The account page MUST show:
+The console MUST show:
 
 - identity provider.
 - key creation result once.
@@ -4633,7 +4633,7 @@ Verification:
 3. Confirm account is created.
 4. Confirm one active API key is issued.
 5. Confirm full key is displayed once.
-6. Refresh account page.
+6. Refresh the console.
 
 Pass condition:
 
@@ -4842,9 +4842,9 @@ Pass condition:
 
 Verification:
 
-1. Load account page.
+1. Load the console.
 2. Submit overall rating.
-3. Refresh account page.
+3. Refresh the console.
 4. Call feedback summary as operator.
 
 Pass condition:
@@ -5273,7 +5273,7 @@ Most decisions are locked.
 The following implementation details remain genuinely open:
 
 1. Which email provider, if any, has the lowest practical free-tier operator cost for v1 magic links?
-2. Should `/account` be served by the gateway or entirely by the Vercel front door using gateway JSON endpoints?
+2. (Answered in v0.9.94: the console is the account UI.)
 3. Should token estimation use a lightweight tokenizer package in Go or a deterministic byte/word heuristic until provider usage is reliable?
 4. Should runtime kill-switch toggling use config file reload, SQLite runtime config, or an operator admin endpoint first?
 5. What exact public copy should the beta-paused and signup-closed states use?

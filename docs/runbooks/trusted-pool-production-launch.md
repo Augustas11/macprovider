@@ -562,7 +562,7 @@ settled, so traffic stops and holds drain first:
    `api.streamvc.live`), replace the body of every `location` that
    `proxy_pass`es to `127.0.0.1:9443`, except `location = /healthz`, with
    `return 503;` (on `api.malibu.tech` today: `/v1/`, `/auth/`,
-   `= /account`, `= /docs`, `= /privacy`). Then `sudo nginx -t && sudo
+   `= /docs`, `= /privacy`). Then `sudo nginx -t && sudo
    systemctl reload nginx`, and verify from outside Pearl:
    `curl -s -o /dev/null -w '%{http_code}\n' -X POST
    https://api.malibu.tech/v1/chat/completions` prints `503`. The gateway

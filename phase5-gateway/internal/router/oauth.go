@@ -14,6 +14,10 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
+// consoleSignInURL opens the console's sign-in dialog, which shows the Tier 1
+// disclosure and ties the sign-in to the browser tab that started it.
+const consoleSignInURL = "https://malibu.tech/console/?auth=retry"
+
 func (s *Server) handleGitHubStart(w http.ResponseWriter, r *http.Request) {
 	if !s.cfg.Auth.GitHubOAuthEnabled {
 		http.Error(w, "oauth_disabled", http.StatusServiceUnavailable)
@@ -42,8 +46,9 @@ func (s *Server) handleGitHubStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	returnTo := strings.TrimSpace(r.URL.Query().Get("return_to"))
-	if returnTo == "" && len(s.cfg.Auth.OAuth.ReturnToAllowlist) > 0 {
-		returnTo = s.cfg.Auth.OAuth.ReturnToAllowlist[0]
+	if returnTo == "" {
+		http.Redirect(w, r, consoleSignInURL, http.StatusFound)
+		return
 	}
 	if !s.returnToAllowed(returnTo) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "OAuth return URL is not allowed")
@@ -146,7 +151,7 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The key is created when the console exchanges the handoff, so a failure
-	// here leaves nothing to recover: the buyer signs in again.
+	// here leaves no key behind.
 	if err := s.redirectOAuthHandoff(r.Context(), w, r, returnTo, account.AccountID, keyAction); err != nil {
 		s.redirectOAuthReturn(w, r, returnTo, "handoff_failed")
 	}

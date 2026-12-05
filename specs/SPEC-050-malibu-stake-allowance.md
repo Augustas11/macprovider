@@ -62,7 +62,7 @@ In scope for v0.1:
 - allowance-first spend ordering at gateway admission, a per-account overage
   setting, and a per-request allowance/paid split;
 - excluding self-dealt allowance traffic from MALIBU rewards;
-- the account API and the account page fields.
+- the account API fields.
 
 Out of scope for v0.1:
 
