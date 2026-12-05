@@ -93,6 +93,16 @@ limits:
   model_max_output_tokens:
     zai-org/glm-5.3-flash: 65536
     zai-org/glm-5.3-flash-uncensored: 65536
+  # Reserve a model's slots for some accounts: all other accounts together may
+  # have at most max_in_flight requests running on it. Others wait up to 10
+  # seconds for a place (swarm seats longer), then get a retryable 429. Keys match like
+  # model_max_output_tokens. Read at startup; a change needs a restart. Do not
+  # limit a model that is in the coordinator's routing.model_classes.
+  # model_shared_concurrency:
+  #   example-org/example-model:
+  #     max_in_flight: 2
+  #     exempt_account_ids: [acct_example]
+  model_shared_concurrency: {}
 
 kill_switch:
   demo_only: false

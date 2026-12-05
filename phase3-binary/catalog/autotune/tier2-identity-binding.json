@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "6b9093b48ce1438fb6e4cb9380be3be9aa8666f246f981245d9cab44141a0abe",
-  "generated_at": "2026-12-04T16:29:00Z",
+  "autotune_candidates_sha256": "943020ece0cb30e0f6aae39154116b660b0f5d0b2310e19b22557602c099c061",
+  "generated_at": "2026-12-05T02:05:00Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -249,6 +249,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-04-venice-uncensored-24b-v305",
+  "release_id": "published-2026-12-05-glm-uncensored-price-v306",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }

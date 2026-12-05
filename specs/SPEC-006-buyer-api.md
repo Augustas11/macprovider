@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.95 (2026-12-05, the gateway account and docs pages are removed)
+**Version:** 0.9.96 (2026-12-05, per-model slots reserved for listed accounts)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.96 (2026-12-05):** Amend §5.4 gateway request caps. `limits.model_shared_concurrency` limits how many requests the accounts it does not list may together have in flight on one model. No entry means no change.
 
 **Change log v0.9.95 (2026-12-05):** §5.9, §6.1, §12, §15 and the OAuth acceptance cases. The gateway no longer serves `/account`; the console at `https://malibu.tech/console` is the account UI. A GitHub sign-in starts in the console and always returns to an address in `auth.oauth.return_to_allowlist`, and `public.account_path` is gone. §1.6, §12.5, §13: the docs live at `https://malibu.tech/docs`, and the gateway's `/docs` redirects there. The buyer disclosure rules apply to that console, which is maintained and checked in its own repository.
 
@@ -2106,6 +2108,7 @@ Gateway request caps:
 - (v0.9.73) A model with a `limits.model_max_output_tokens` entry MUST be capped at that value instead, on Chat Completions `max_tokens`, Responses `max_output_tokens` and `/v1/messages` `max_tokens` alike. Entry keys MUST match request model ids by the coordinator's model equivalence (`NormalizeModelKey`), so the catalog id, its OpenRouter slug and its served artifact id resolve to one entry; values MUST be 1..262144, and two keys naming one model MUST fail config validation. A model without an entry MUST keep `limits.max_tokens_per_request`. When `max_tokens` is omitted the resolved budget (reservation, forwarded `X-MacProvider-Internal-Max-Output-Tokens`, stream ceiling) MUST stay `limits.max_tokens_per_request`, or the model limit when lower. The quota reservation and the #760 stream ceiling MUST be derived from the accepted `max_tokens`, so a larger accepted value reserves and allows proportionally more, up to `timeouts.stream_ceiling_max_seconds`.
 - Demo `max_tokens` SHOULD be further capped by `demo.max_tokens_per_request`, default 512.
 - (v0.9.84) On a plaintext request, a `max_tokens` (Responses `max_output_tokens`) above the cap that applies to the request MUST be clamped to that cap, not refused. Relay-blind envelopes keep refusing a value above the cap. The clamped value is the accepted `max_tokens` for the reservation, the forwarded `X-MacProvider-Internal-Max-Output-Tokens`, the #760 stream ceiling and the usage bounds; the request body is forwarded unchanged. A negative value MUST receive `400` `max_tokens_exceeded`.
+- (v0.9.96) For a model with a `limits.model_shared_concurrency` entry, accounts outside `exempt_account_ids` MUST together hold at most `max_in_flight` requests in flight, on every inference route (hosted swarm seats, demo and relay-blind requests included). Listed accounts are not counted. Keys match as for `limits.model_max_output_tokens`. A request over the limit waits up to 10 seconds, before any quota reservation, then MUST receive the §7.8 capacity `429` `no_provider_available` with `Retry-After`. A hosted swarm seat instead keeps waiting until its own request time limit, and MUST rejoin the back of the queue every 10 seconds. An account's waiting and running requests on the model together MUST NOT exceed its concurrency limit; a request above it MUST receive the account concurrency `429` at once. A limited model MUST NOT be a member of a coordinator `routing.model_classes` entry, because a class name is not limited. A request holds its place until its response, streamed or not, has ended.
 
 The gateway MUST match model IDs ASCII case-insensitively when interpreting coordinator availability.
 
@@ -4263,6 +4266,7 @@ limits:
   max_tokens_per_request: 32768
   demo_max_tokens_per_request: 512
   model_max_output_tokens: {}
+  model_shared_concurrency: {}
   max_feedback_comment_bytes: 2000
   request_body_bytes: 1048576
 

@@ -426,11 +426,11 @@
       "canonical_model_id": "zai-org/glm-5.3-flash-uncensored",
       "catalog_key": "zai-org/glm-5.3-flash-uncensored",
       "rate_class": "class-120b-moe",
-      "reason": "#2636 uncensored build; OpenRouter lists no market for it. Operator-set price from the 2026-12-03/04 uncensored-market comparison in the issue.",
+      "reason": "#2636 uncensored build; OpenRouter lists no market for it. Operator-set price, equal to zai-org/glm-5.3-flash (2026-12-05).",
       "operator_rates": {
-        "prompt_rate_per_mtok": 120000,
+        "prompt_rate_per_mtok": 96000,
         "prompt_cache_hit_rate_per_mtok": 24000,
-        "completion_rate_per_mtok": 520000
+        "completion_rate_per_mtok": 320000
       }
     }
   ],

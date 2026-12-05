@@ -37,6 +37,11 @@ func withSwarmSeatUsageObserver(ctx context.Context, fn func(swarmSeatUsageObser
 	return context.WithValue(ctx, swarmSeatUsageObserverKey{}, fn)
 }
 
+// isHostedSwarmSeat reports whether the request is a seat the gateway runs itself.
+func isHostedSwarmSeat(ctx context.Context) bool {
+	return ctx.Value(swarmSeatUsageObserverKey{}) != nil
+}
+
 func validSwarmTag(raw string) bool {
 	if len(raw) == 0 || len(raw) > maxSwarmTagLen {
 		return false

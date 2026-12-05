@@ -592,6 +592,34 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "token_limit_overflow", "Requested token reservation overflows")
 		return
 	}
+	concurrencyLimit := s.concurrencyLimitForAccount(subject.AccountID)
+	concurrencyErrCode := "account_concurrency_exceeded"
+	concurrencyErrMsg := "Account concurrency limit exceeded"
+	if authn.Demo {
+		concurrencyLimit = s.cfg.Quotas.DemoConcurrency
+		concurrencyErrCode = "demo_concurrency_exceeded"
+		concurrencyErrMsg = "Demo concurrency limit exceeded"
+	}
+	releaseModelSlot, slotErr := s.acquireModelSlot(upCtx, model, subject.AccountID, concurrencyLimit)
+	if slotErr != nil {
+		// Nothing ran. A swarm row here would block the row of a retry, or of
+		// an in-flight original, with the same request ID. A hosted seat has
+		// its own request ID, so its failure is recorded.
+		swarmRecordEligible = swarmRecordEligible && isHostedSwarmSeat(r.Context())
+		if r.Context().Err() != nil {
+			return
+		}
+		if errors.Is(slotErr, errAccountConcurrency) {
+			setConcurrencyRateLimitHeaders(w, concurrencyLimit, 0, concurrencyRetryAfterSeconds, s.now())
+			demand.markGatewayFailure(http.StatusTooManyRequests, concurrencyErrCode)
+			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", concurrencyErrCode, concurrencyErrMsg)
+			return
+		}
+		demand.markGatewayFailure(http.StatusTooManyRequests, "no_provider_available")
+		writeModelAtCapacity(w, model)
+		return
+	}
+	defer releaseModelSlot()
 	subject.ReservationCreatedAt = s.now().UTC()
 	window := subject.ReservationCreatedAt.Format("2006-01-02")
 	reservationMaxAge := time.Duration(s.cfg.Quotas.ReservationMaxAgeHours) * time.Hour
@@ -680,14 +708,6 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// subject.AccountID is already "demo:<ip>" with IPv6 normalized to /64
 	// (see auth.normalizeDemoIP), so the existing per-AccountID reservation
 	// machinery keys correctly without further per-IP tracking.
-	concurrencyLimit := s.concurrencyLimitForAccount(subject.AccountID)
-	concurrencyErrCode := "account_concurrency_exceeded"
-	concurrencyErrMsg := "Account concurrency limit exceeded"
-	if authn.Demo {
-		concurrencyLimit = s.cfg.Quotas.DemoConcurrency
-		concurrencyErrCode = "demo_concurrency_exceeded"
-		concurrencyErrMsg = "Demo concurrency limit exceeded"
-	}
 	// #760 R4: the lease must outlive the request's own bound, or a long
 	// streaming generation releases its concurrency slot while still running
 	// and reopens the M1-8 / PERF-6 pool-saturation regression. requestBound
