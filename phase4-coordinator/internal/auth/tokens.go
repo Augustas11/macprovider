@@ -39,11 +39,14 @@ import (
 // reject was replaced with admit-tokenless in v0.8.3 (Entry 66).
 var ErrActiveTokenAlreadyExists = errors.New("provider_token: active token already exists for provider_id")
 
-// ErrProviderTokenRevokedHistory is returned by the self-serve mint paths
-// (IssueSelfServeToken, MintSelfServeAdmissionTokenAndPairOT) when the
-// provider_id already has a revoked token row. A revoked identity is not
-// re-claimable by a tokenless connect; only an operator issue (IssueToken)
-// may give it a new credential (SPEC-003 FR-C9.4(e)).
+// ErrProviderTokenRevokedHistory is returned by every mint that carries no
+// proof of an existing token (IssueSelfServeToken,
+// MintSelfServeAdmissionTokenAndPairOT, and the app-track register mints when
+// no active row exists) when the provider_id already has a revoked token row.
+// Only an operator issue (coordinator-cli issue-token, MintScopedProviderToken)
+// may give that provider_id a new credential (SPEC-003 FR-C9.4(e)). IssueToken
+// and IssueTokenWithReferral skip this check; do not wire them to an
+// unauthenticated path.
 var ErrProviderTokenRevokedHistory = errors.New("provider_token: provider_id has revoked token history; operator recovery required")
 
 var ErrOwnershipExists = errors.New("provider ownership already exists")
