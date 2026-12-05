@@ -801,6 +801,7 @@ final class MalibuAgent: ObservableObject {
             health: await healthTask,
             expectedProviderID: ProviderConfig.readProviderID(),
             launchdPID: InstalledProviderMonitor.launchdServicePID(),
+            enginePID: InstalledProviderMonitor.launchdEnginePID(),
             liveCodeMatches: ProviderCredentialHandoffRunner.validatedInstalledProcessMatches(pid:)
         )
         refreshLatestReleaseIfNeeded()
@@ -813,6 +814,7 @@ final class MalibuAgent: ObservableObject {
         health: InstalledProviderMonitor.HealthSnapshot?,
         expectedProviderID: String?,
         launchdPID: Int?,
+        enginePID: Int? = nil,
         liveCodeMatches: (pid_t) -> Bool
     ) async {
         let healthReady = applyHealthCounters(health)
@@ -839,11 +841,14 @@ final class MalibuAgent: ObservableObject {
         } ?? false
         var hardFailClosed = false
         let identityMismatch = status != nil && !identityMatched
+        let effectiveEnginePID = enginePID ?? status?.engineRuntime?.pid ?? snapshot.engineRuntime?.pid
         if let status, identityMatched, isLocalOnly, expectedProviderID == nil {
             providerStartFailure = nil
             localStatusMissStartedAt = nil
             snapshot.serviceInstanceID = status.serviceInstanceID
             snapshot.servicePID = status.servicePID
+            snapshot.engineRuntime = status.engineRuntime
+            ProviderConfig.updateSplitEnginePort(status.engineRuntime?.enginePort)
             snapshot.currentModelID = status.modelID ?? ProviderConfig.readModel()
             snapshot.currentModelIDFromStatus = status.modelID != nil
             snapshot.currentModelLoaded = status.modelLoaded
@@ -854,6 +859,10 @@ final class MalibuAgent: ObservableObject {
         if let status, let expectedProviderID, identityMatched {
             let serviceChanged = snapshot.serviceInstanceID != status.serviceInstanceID
                 || snapshot.servicePID != status.servicePID
+            let preservingWarmEngine = snapshot.engineRuntime != nil
+                && status.engineRuntime != nil
+                && snapshot.engineRuntime?.instanceID == status.engineRuntime?.instanceID
+                && snapshot.engineRuntime?.pid == status.engineRuntime?.pid
             if serviceChanged {
                 // A connection to the previous service must not hold the new
                 // service's metrics/referral channel open or deliver old frames.
@@ -865,13 +874,17 @@ final class MalibuAgent: ObservableObject {
                 metricsPoller?.cancel()
                 metricsPoller = nil
                 markReferralControlDisconnected()
-                lastRequestsRateSample = nil
-                snapshot.invalidateLocalStatusObservation()
+                if !preservingWarmEngine {
+                    lastRequestsRateSample = nil
+                }
+                snapshot.invalidateLocalStatusObservation(preserveWarmEngine: preservingWarmEngine)
                 snapshot.diagnosticFindings = []
                 if let previousControl {
                     Task { await previousControl.close() }
                 }
             }
+            snapshot.engineRuntime = status.engineRuntime
+            ProviderConfig.updateSplitEnginePort(status.engineRuntime?.enginePort)
             providerStartFailure = nil
             localStatusMissStartedAt = nil
             applyLocalProviderIdentity(expectedProviderID)
@@ -969,14 +982,19 @@ final class MalibuAgent: ObservableObject {
             fetchedStatus: status != nil,
             identityMatched: identityMatched,
             missStartedAt: localStatusMissStartedAt,
-            launchdPID: launchdPID
+            launchdPID: launchdPID,
+            engineAlive: effectiveEnginePID != nil
         ) {
             // Identity mismatch and a missing launchd pid are hard fails.
-            // HTTP misses with a live pid keep last-confirmed Live.
+            // HTTP misses with a live pid (or warm split engine inside grace) keep last-confirmed Live.
             let pidGone = launchdPID == nil
-            hardFailClosed = pidGone || identityMismatch
-            snapshot.invalidateLocalStatusObservation(clearBuyerServingHold: hardFailClosed)
+            hardFailClosed = (pidGone && effectiveEnginePID == nil) || identityMismatch
+            snapshot.invalidateLocalStatusObservation(
+                clearBuyerServingHold: hardFailClosed,
+                preserveWarmEngine: effectiveEnginePID != nil && !hardFailClosed
+            )
             if hardFailClosed {
+                ProviderConfig.updateSplitEnginePort(nil)
                 invalidateProviderProjectionFreshness()
             }
         } else {
@@ -1248,7 +1266,7 @@ final class MalibuAgent: ObservableObject {
     /// adds one throttled earnings refresh over the control socket.
     func runLiveActivityPolling(intervalNanoseconds: UInt64 = 1_000_000_000) async {
         while !Task.isCancelled {
-            if !isShuttingDown, let port = ProviderConfig.readHTTPPort() {
+            if !isShuttingDown, let port = ProviderConfig.readDirectInferencePort() {
                 let health = await InstalledProviderMonitor.fetchHealth(port: port, timeout: 1)
                 guard !Task.isCancelled else { return }
                 applyLiveHealth(health)

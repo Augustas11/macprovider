@@ -93,7 +93,7 @@ struct QuickAskView: View {
         .onAppear { promptFocused = true }
         .task {
             while !Task.isCancelled {
-                await store.refresh(port: ProviderConfig.readHTTPPort())
+                await store.refresh(port: ProviderConfig.readDirectInferencePort())
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
             }
         }

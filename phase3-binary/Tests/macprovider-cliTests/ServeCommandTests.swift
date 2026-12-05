@@ -1195,6 +1195,47 @@ final class ServeCommandTests: XCTestCase {
         }
     }
 
+    func testAttachEngineReusesMatchingEngineVerifiedArtifactSHA256AndFailsClosedOnMismatch() async throws {
+        let emptyDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("attach-engine-sha-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: emptyDir) }
+
+        let expectedSHA = String(repeating: "b", count: 64)
+        var config = AppConfig.defaults()
+        config.model = "test-public-model"
+        config.modelArtifactPath = emptyDir.path
+        config.modelArtifactSHA256 = expectedSHA
+        config.poolModelID = "pool/AbCdEfGhIjKlMnOpQrStUv/test-model"
+        let inputs = AutotuneStaticInputs(fetch: { _ in
+            throw AutotuneRecommendError.invalidStaticJSON("offline")
+        })
+
+        let reused = try await ServeCommand.runModelArtifactPreflightOutcome(
+            &config,
+            joiningCoordinator: true,
+            staticInputs: inputs,
+            attachEngine: true,
+            engineVerifiedArtifactSHA256: expectedSHA
+        )
+        XCTAssertEqual(reused.runtimeBinding?.authoritySHA256, expectedSHA)
+        XCTAssertEqual(reused.runtimeBinding?.loadPath, emptyDir.path)
+
+        var mismatchedConfig = config
+        do {
+            _ = try await ServeCommand.runModelArtifactPreflightOutcome(
+                &mismatchedConfig,
+                joiningCoordinator: true,
+                staticInputs: inputs,
+                attachEngine: true,
+                engineVerifiedArtifactSHA256: String(repeating: "c", count: 64)
+            )
+            XCTFail("mismatched engine SHA must fall back to disk verification and fail on empty dir")
+        } catch {
+            // expected
+        }
+    }
+
     func testCoordinatorJoinRequiresVerifiedModelArtifactMetadata() async throws {
         var config = AppConfig.defaults()
         config.model = "test-public-model"

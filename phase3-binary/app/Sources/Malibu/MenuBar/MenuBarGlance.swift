@@ -39,6 +39,14 @@ struct MenuBarGlance: View {
                         Text(EarnLivePresentation.strip(snapshot, activity: agent.liveActivity).headline)
                     }
                 }
+                if let engine = snapshot.engineRuntime {
+                    GridRow {
+                        Text("Engine").foregroundStyle(.secondary)
+                        Text(ProviderScreenPresentation.engineSummaryLine(engine))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
                 if let speed = liveSpeed.line(average: stats.snapshot?.session.avgDecodeTokPerSec) {
                     GridRow {
                         Text("Decode").foregroundStyle(.secondary)
@@ -86,7 +94,7 @@ struct MenuBarGlance: View {
     private func pollLiveSpeed() async {
         while !Task.isCancelled {
             var status: InstalledProviderMonitor.StatusSnapshot?
-            if let port = ProviderConfig.readHTTPPort() {
+            if let port = ProviderConfig.readDirectInferencePort() {
                 status = await InstalledProviderMonitor.fetchStatus(port: port, timeout: 2)
             }
             guard !Task.isCancelled else { return }

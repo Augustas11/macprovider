@@ -191,6 +191,26 @@ enum ProviderConfig {
         return snapshot.warmModels
     }
 
+    private static let splitEnginePortLock = NSLock()
+    private static var cachedSplitEnginePort: Int?
+
+    static func updateSplitEnginePort(_ port: Int?) {
+        splitEnginePortLock.lock()
+        if let port, (1024...65535).contains(port) {
+            cachedSplitEnginePort = port
+        } else {
+            cachedSplitEnginePort = nil
+        }
+        splitEnginePortLock.unlock()
+    }
+
+    static func readDirectInferencePort(paths: ProviderPaths = .current) -> Int? {
+        splitEnginePortLock.lock()
+        let splitPort = cachedSplitEnginePort
+        splitEnginePortLock.unlock()
+        return splitPort ?? readHTTPPort(paths: paths)
+    }
+
     static func readHTTPPort(paths: ProviderPaths = .current) -> Int? {
         guard let contents = readTrustedConfigContents(paths: paths),
               let value = parseTopLevelValue(named: "port", from: contents),

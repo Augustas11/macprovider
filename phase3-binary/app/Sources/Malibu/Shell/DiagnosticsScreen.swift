@@ -86,6 +86,10 @@ enum DiagnosticsPresentation {
             rows.append(Row(title: String(localized: "Provider status", comment: "Diagnostics row"), value: lifecycle))
         }
         rows.append(Row(title: String(localized: "Customer slots", comment: "Diagnostics row"), value: AgentSnapshotPresenter.advertisedCapacityLine(s, activity: activity)))
+        if let engine = s.engineRuntime {
+            rows.append(Row(title: String(localized: "Engine", comment: "Diagnostics split engine row"), value: ProviderScreenPresentation.engineSummaryLine(engine)))
+            rows.append(Row(title: String(localized: "Control plane", comment: "Diagnostics control plane row"), value: ProviderScreenPresentation.controlPlaneSummaryLine(s)))
+        }
         return rows
     }
 
