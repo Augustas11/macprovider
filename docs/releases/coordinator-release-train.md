@@ -1,5 +1,11 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
+## Pearl runtime `v1.8.319` — LIVE (2026-12-05)
+
+- **Deployed:** `152a735e8`, release run `47473858956`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.319`. Buyers were held for about 90 s.
+- [PR 2655](https://github.com/Augustas11/macprovider/pull/2655), merged 2026-12-05 as `152a735e8`: `limits.model_shared_concurrency` caps the requests that all unlisted accounts may have running on one model (SPEC-006 v0.9.96). Pearl's `gateway.yaml` sets it for `zai-org/glm-5.3-flash-uncensored`. Live check passed: six parallel requests from one unlisted account ran four and refused two with the capacity 429 after 10 s.
+- The same PR carries catalog `published-2026-12-05-glm-uncensored-price-v306`, activated before this runtime through `scripts/ops/catalog-activate.sh` (pricing-only): `zai-org/glm-5.3-flash-uncensored` is $0.096 / $0.024 / $0.32 per 1M tokens, equal to `zai-org/glm-5.3-flash`. `https://api.malibu.tech/v1/rate-card` serves it.
+
 ## Next Pearl runtime after `v1.8.317` (tracked from 2026-12-05)
 
 - [PR 2649](https://github.com/Augustas11/macprovider/pull/2649) (Related: #2601), merged 2026-12-05 as `a227189a9`: dollar caps for hosted swarms, `latency_ms` per seat in the usage read, and councils that fail when a cap skipped a judge. Live check: a capped two-seat `POST /v1/swarm/completions` through the gateway returns `complete_total_usd_micro`, and `GET /v1/swarms/{swarm_id}/usage` shows `latency_ms` for both seats.
