@@ -158,7 +158,7 @@ run_build() {
   local cell rc
   for cell in $CELLS; do
     log "$build $cell begin"
-    /usr/bin/python3 -I $DRIVER --port $LAB_PORT --model $MODEL_ID --cell $cell --run-id $build-$cell \
+    /usr/bin/python3 -I $DRIVER --port $LAB_PORT --model $MODEL_ID --cell $cell --run-id $build-$cell-${W##*/window-} \
       --long-tokens $LONG_TOKENS > $out/$cell.json 2> $out/$cell.err &
     DRIVER_PID=$!
     wait $DRIVER_PID

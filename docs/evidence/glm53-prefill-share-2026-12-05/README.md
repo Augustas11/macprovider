@@ -91,16 +91,22 @@ Per-phase split (sum of `hop_prefill` / `hop_decode` trace lines in the cell):
 
 ## Main cells reused from the first window
 
-In this window the main build returned an empty `200` stream for its five
-idle probes and for its `long-alone` and `long-probes` requests: each was
-prepared and enqueued, then the response ended with no event, no finish
-reason and no logged error. Its 16K, 64K and sustained-decode requests
-served normally, and cand4 served every request in the same cell order. The
-main binary (`253de82d`), prompts (seeded by cell name) and weights are the
-same as in the first window of the day, so the main `idle-probe`,
-`long-alone` and `long-probes` rows above are that window's outputs; the
-other main rows are from this window. The harness now records SSE error
-events, so a repeat shows its cause.
+In this window the main build's five idle probes and its `long-alone` and
+`long-probes` requests were refused at enqueue. Each request ID was
+`<build>-<cell>-<n>`, and the first window of the day had already used the same
+IDs on the same main binary. The provider records every request ID it has run,
+across restarts (SPEC-038 AC-25), so it refused these as duplicates. The SSE
+stream had already started, so the refusal came as an `error` event followed
+by `[DONE]`; the harness then dropped events without `choices`, so the
+responses looked empty. All seven refused requests, and only those, log
+`sch_enqueued waiting=0`. Every other request ID in the window was new, and
+those requests served normally, including all of cand4's.
+
+The main binary (`253de82d`), prompts (seeded by cell name) and weights are
+the same as in the first window, so the main `idle-probe`, `long-alone` and
+`long-probes` rows above are that window's outputs; the other main rows are
+from this window. The harness now records SSE error events, which fail the
+gate, and the window driver adds the window timestamp to every request ID.
 
 ## Gate
 
