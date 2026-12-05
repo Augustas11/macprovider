@@ -5,9 +5,9 @@
 
 **Change log v0.6.32 (2026-12-05):** §6.8: a streamed request with a
 tool-selection policy (`tool_choice` none, required or named) is bounded by the
-text it delivered plus 2,048 tokens for reasoning the provider generated and did
-not send, and by the request's output limit, instead of by the output limit
-alone.
+text the buyer received plus 2,048 tokens for reasoning the provider generated
+and did not send (none when reasoning was delivered), and by the request's
+output limit, instead of by the output limit alone.
 
 **Change log v0.6.31 (2026-12-04):** (1) D1b (§2.1c): a public buyer may prepay
 from a wallet (SPEC-052). (2) §5.3 and §6.8: a reported completion is bounded by
@@ -1808,9 +1808,11 @@ estimate of that text, at least one token per word of one or two letters, 24 per
 request's authenticated output limit (`reportedCompletionCeiling`,
 `internal/buyer/completion_ceiling.go`). Response framing, padding and extra JSON fields do not
 raise it. A fully delivered stream also counts text the provider sent and the rendering dropped. A
-request with a tool-selection policy, whose provider holds the completion and sends no reasoning,
-adds 2,048 tokens for that reasoning (`heldReasoningAllowance`); the output limit still caps the
-sum. The ceiling is a coordinator config knob with **default 16**; a
+request with a tool-selection policy is bounded by the text the buyer received only (the
+coordinator renders the validated answer or calls, so provider output it dropped does not count).
+Its provider holds the completion and sends no reasoning, so it adds 2,048 tokens for that
+reasoning (`heldReasoningAllowance`), none when reasoning was delivered; the output limit still
+caps the sum. The ceiling is a coordinator config knob with **default 16**; a
 non-positive ceiling falls back to a `4` divisor defensively (never the normal path). **This
 supersedes the prior `ceil(bytes/4)` text** (runbook item 2). The historical `ceil(bytes/4)` in
 **SPEC-006 v0.9.8 §17.7** is a documented **cross-spec drift** — SPEC-005 billing is authoritative

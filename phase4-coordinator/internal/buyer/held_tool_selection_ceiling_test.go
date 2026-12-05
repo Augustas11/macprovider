@@ -21,7 +21,7 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// heldSelectionLedger streams a held tool-selection request through a native
+// heldSelectionBilledCompletion streams a held tool-selection request through a native
 // provider that answers "ok" and signs a normal_done receipt for the reported
 // usage, and returns the completion the buyer is debited and the provider
 // credited (SPEC-005 §5.3, §6.8).

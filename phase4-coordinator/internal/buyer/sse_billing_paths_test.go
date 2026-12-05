@@ -487,6 +487,12 @@ func TestCompletionEstimateBasis(t *testing.T) {
 			t.Fatalf("%s tool-selection ceiling=%d, want %d", mode, got, want)
 		}
 	}
+	// A held stream cut off after delivering text is bounded the same way.
+	var heldCancelled requestLogAttempt
+	a.applyUsage(s, r, &forwardState{toolSelection: &toolSelectionPolicy{mode: "required"}}, &heldCancelled, sseUsage{completion: &reported})
+	if want := int64(completionCeilingAllowance + 2 + heldReasoningAllowance); heldCancelled.EstimatedCompTokens == nil || *heldCancelled.EstimatedCompTokens != want {
+		t.Fatalf("held cancelled ceiling=%v, want %d", heldCancelled.EstimatedCompTokens, want)
+	}
 	// The output limit still caps the sum.
 	r.Header.Set(effectiveMaxOutputTokensHeader, "512")
 	if got := *a.completionEstimate(s, r, &forwardState{toolSelection: &toolSelectionPolicy{mode: "required"}}, &reported); got != 512 {
@@ -583,5 +589,45 @@ func TestHasDuplicateJSONKeysReturnsOnTruncatedArray(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("duplicate-key scan did not return on a truncated array")
+	}
+}
+
+// Under a tool-selection policy, provider output the rendering dropped (a
+// repeated call name, hidden reasoning) does not raise the ceiling; delivered
+// reasoning replaces the held-reasoning allowance.
+func TestHeldSelectionCeilingIgnoresUndeliveredProviderText(t *testing.T) {
+	s := &Server{tier2: config.Tier2Config{OutputBytesPerTokenCeiling: 16}}
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	r.Header.Set(effectiveMaxOutputTokensHeader, "32768")
+	reported := int64(32768)
+	state := &forwardState{toolSelection: &toolSelectionPolicy{mode: "named", name: "read"}}
+	delivered := []byte(sseT1 + "\n\n" + sseTF + "\n\n")
+	want := *reportedCompletionCeiling(nil, toolCallMarkup+`read{"path":"Makefile"}`) + heldReasoningAllowance
+
+	repeatedName := `data: {"id":"c","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read"}}]}}]}` + "\n\n"
+	hidden := `data: {"id":"c","choices":[{"index":0,"delta":{"reasoning_content":"` + strings.Repeat("x ", 30000) + `"}}]}` + "\n\n"
+	for name, padding := range map[string]string{"repeated_name": strings.Repeat(repeatedName, 2000), "hidden_reasoning": hidden} {
+		a := newDeliveredSSEAccounting()
+		a.provider([]byte(padding))
+		a.provider(delivered)
+		a.render(delivered)
+		a.written(delivered)
+		if !a.fullyDelivered() {
+			t.Fatalf("%s: stream not fully delivered", name)
+		}
+		if got := *a.completionEstimate(s, r, state, &reported); got != want {
+			t.Fatalf("%s: held ceiling=%d, want %d from the delivered calls", name, got, want)
+		}
+	}
+
+	// Reasoning the buyer received is counted as text, without the allowance.
+	reasoning := []byte(`data: {"id":"c","choices":[{"index":0,"delta":{"reasoning_content":"hm"}}]}` + "\n\n" + sseE1 + "\n\n")
+	a := newDeliveredSSEAccounting()
+	a.provider(reasoning)
+	a.render(reasoning)
+	a.written(reasoning)
+	none := &forwardState{toolSelection: &toolSelectionPolicy{mode: "none"}}
+	if got, want := *a.completionEstimate(s, r, none, &reported), *reportedCompletionCeiling(nil, "hmHello"); got != want {
+		t.Fatalf("delivered reasoning ceiling=%d, want %d without the allowance", got, want)
 	}
 }

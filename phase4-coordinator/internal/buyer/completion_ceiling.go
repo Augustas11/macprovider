@@ -16,6 +16,15 @@ const completionCeilingAllowance = 64
 // top of the text it sent; the request's output limit still applies.
 const heldReasoningAllowance = 2048
 
+// heldReasoningTokens is the allowance for reasoning an attempt generated and
+// did not send: heldReasoningAllowance for a held tool selection, else none.
+func heldReasoningTokens(state *forwardState) int64 {
+	if state != nil && state.toolSelection != nil {
+		return heldReasoningAllowance
+	}
+	return 0
+}
+
 // toolCallMarkup stands in for the markup around one tool call, which the
 // provider strips: tokens the model generated that no field carries.
 var toolCallMarkup = strings.Repeat("\n", 24)
@@ -127,6 +136,20 @@ func generatedText(data []byte, stream bool) string {
 	b.WriteString(jsonField[string](function, "name"))
 	b.WriteString(jsonField[string](function, "arguments"))
 	return b.String()
+}
+
+// sseReasoningText is the reasoning one stream line carries.
+func sseReasoningText(line []byte) string {
+	data, ok := settlementSSEDataValue(strings.TrimRight(string(line), "\r\n"))
+	if !ok || !strings.Contains(data, `"choices"`) {
+		return ""
+	}
+	choices := jsonField[[]json.RawMessage](jsonObject([]byte(data)), "choices")
+	if len(choices) == 0 {
+		return ""
+	}
+	delta := jsonObject(jsonObject(choices[0])["delta"])
+	return jsonField[string](delta, "reasoning_content") + jsonField[string](delta, "reasoning")
 }
 
 func sseGeneratedText(line []byte) string {
