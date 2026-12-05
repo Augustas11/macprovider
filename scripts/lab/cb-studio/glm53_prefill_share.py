@@ -8,9 +8,15 @@ Cells (`--cell`), each one JSON document on stdout:
   long-alone   the long prompt alone: its TTFT and output.
   long-probes  the long prompt, and a probe (330 prompt tokens, max_tokens 1)
                sent every PROBE_INTERVAL s until the long prompt's first token.
+  long-alone-16k, long-alone-64k
+               the long-alone cell at about 16K and 64K prompt tokens.
   long-decode  a short-prompt row generating DECODE_TOKENS tokens, already
                decoding when the long prompt is sent: its tok/s while the long
                prompt prefills, and the long prompt's TTFT beside it.
+  sustained-decode
+               ROWS rows each generating ROW_TOKENS (8192) tokens, all
+               decoding when the long prompt is sent and through its whole
+               prefill: each row's tok/s while it prefills, and its TTFT.
 Every request streams; send, first-token and end times are CLOCK_UPTIME_RAW
 milliseconds, the clock of the serve's `cbtrace t=` lines.
 
@@ -52,6 +58,15 @@ PROBE_PROMPT = (
     + "Context: the harbor lamp was lit at dusk and the keeper noted calm seas. " * 9
 )
 DECODE_PROMPT = "Write a long, detailed story about a lighthouse keeper and a winter storm."
+ROW_PROMPTS = (
+    "Count from 1 to 6000 in English words, one number per line, skipping none.",
+    "Write out the full multiplication tables from 1 x 1 to 60 x 60, one line per product.",
+    "List the numbers from 6000 down to 1 in English words, one per line, skipping none.",
+    "Write a very long, detailed travel diary of a ship sailing around the world, day by day for a year.",
+)
+LONG_ALONE_TOKENS = {"long-alone-16k": 16_000, "long-alone-64k": 64_000}
+CELLS = ("idle-probe", "long-alone-16k", "long-alone-64k", "long-alone", "long-probes", "long-decode",
+         "sustained-decode")
 
 
 def now_ms() -> float:
@@ -137,8 +152,8 @@ def run_cell(args: argparse.Namespace) -> dict:
         for index in range(args.probes):
             send(PROBE_PROMPT, 1, f"probe-{index}", "probe")
             time.sleep(1)
-    elif cell == "long-alone":
-        send(long_prompt(cell, args.long_tokens), args.long_output, "long", "long")
+    elif cell == "long-alone" or cell in LONG_ALONE_TOKENS:
+        send(long_prompt(cell, LONG_ALONE_TOKENS.get(cell, args.long_tokens)), args.long_output, "long", "long")
     elif cell == "long-probes":
         done = threading.Event()
         long_live: dict = {}
@@ -170,6 +185,21 @@ def run_cell(args: argparse.Namespace) -> dict:
             time.sleep(0.05)
         send(long_prompt(cell, args.long_tokens), args.long_output, "long", "long")
         decode_thread.join()
+    elif cell == "sustained-decode":
+        lives = [{"token_ms": []} for _ in range(args.rows)]
+        threads = [threading.Thread(target=send, args=(
+            ROW_PROMPTS[index % len(ROW_PROMPTS)], args.row_tokens, f"row-{index}", "row", lives[index]))
+            for index in range(args.rows)]
+        for thread in threads:
+            thread.start()
+        # The long prompt goes in once every row has streamed DECODE_LEAD
+        # tokens (each is past its own prefill and decoding).
+        while (any(t.is_alive() for t in threads)
+               and min(len(live.get("token_ms") or []) for live in lives) < args.decode_lead):
+            time.sleep(0.05)
+        send(long_prompt(cell, args.long_tokens), args.long_output, "long", "long")
+        for thread in threads:
+            thread.join()
     else:
         raise SystemExit(f"unknown cell {cell}")
     return {
@@ -219,6 +249,24 @@ def cell_metrics(document: dict) -> dict:
         alone = [t for t in decode["token_ms"] if t < start]
         if len(alone) > 1:
             out["decode_tok_s_before_long"] = round((len(alone) - 1) / max(1e-9, (alone[-1] - alone[0]) / 1000), 2)
+    rows = sorted((r for r in requests if r["role"] == "row"), key=lambda r: r["key"])
+    if rows and longs:
+        long = longs[0]
+        start, end = long["send_ms"], long["first_ms"]
+        window = max(1e-9, (end - start) / 1000)
+        during = [len([t for t in r["token_ms"] if start <= t <= end]) / window for r in rows]
+        out["rows_n"] = len(rows)
+        out["rows_decoding_through_prefill"] = sum(1 for r in rows if r["end_ms"] >= end)
+        out["row_tok_s_during_prefill_each"] = [round(v, 2) for v in during]
+        out["row_tok_s_during_prefill_sum"] = round(sum(during), 2)
+        out["row_completion_tokens_each"] = [(r.get("usage") or {}).get("completion_tokens") for r in rows]
+        before = []
+        for r in rows:
+            alone = [t for t in r["token_ms"] if t < start]
+            if len(alone) > 1:
+                before.append((len(alone) - 1) / max(1e-9, (alone[-1] - alone[0]) / 1000))
+        if before:
+            out["row_tok_s_before_long_sum"] = round(sum(before), 2)
     return out
 
 
@@ -233,8 +281,12 @@ def output_of(record: dict) -> dict:
 
 
 def compare(main_dir: str, cand_dir: str) -> int:
-    cells = ["idle-probe", "long-alone", "long-probes", "long-decode"]
-    checks: dict[str, bool] = {}
+    present = {build: {c for c in CELLS if os.path.exists(os.path.join(d, f"{c}.json"))}
+               for build, d in (("main", main_dir), ("candidate", cand_dir))}
+    cells = [c for c in CELLS if c in present["main"] | present["candidate"]]
+    checks: dict[str, bool] = {f"{c}.present_in_both": c in present["main"] and c in present["candidate"]
+                               for c in cells}
+    cells = [c for c in cells if checks[f"{c}.present_in_both"]]
     metrics: dict = {}
     docs: dict = {}
     for build, directory in (("main", main_dir), ("candidate", cand_dir)):
@@ -319,6 +371,8 @@ def main() -> int:
     parser.add_argument("--probe-interval", type=float, default=5.0)
     parser.add_argument("--decode-tokens", type=int, default=512)
     parser.add_argument("--decode-lead", type=int, default=32)
+    parser.add_argument("--rows", type=int, default=4)
+    parser.add_argument("--row-tokens", type=int, default=8192)
     args = parser.parse_args()
     json.dump(run_cell(args), sys.stdout, indent=1, sort_keys=True)
     sys.stdout.write("\n")

@@ -11,19 +11,20 @@
 #
 # Layout: $L/<build>/src (source copy), $L/<build>/src/phase3-binary/.build/
 # release/{macprovider-cli,mlx.metallib} (build.sh). Window dir: $L/window-*.
-# Env: L, BUILDS, CELLS, LAB_PORT (18094), LONG_TOKENS (128000),
-# MIN_FREE_GB (200).
+# Env: L, SRC (the source copy whose lab scripts run, default $L/cand/src),
+# BUILDS, CELLS, LAB_PORT (18094), LONG_TOKENS (128000), MIN_FREE_GB (200).
 export PATH=/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin
 L=${L:-$HOME/lab-prefill-share}
 W=${W:-$L/window-$(date -u +%Y%m%dT%H%M%SZ)}; mkdir -p $W
 echo $W > $L/CURRENT_WINDOW
 BUILDS=(${=BUILDS:-main cand})
-CELLS=(${=CELLS:-idle-probe long-alone long-probes long-decode})
+CELLS=(${=CELLS:-idle-probe long-alone-16k long-alone-64k long-alone long-probes sustained-decode})
 LAB_PORT=${LAB_PORT:-18094}
 LONG_TOKENS=${LONG_TOKENS:-128000}
 MIN_FREE_GB=${MIN_FREE_GB:-200}
-DRIVER=$L/cand/src/scripts/lab/cb-studio/glm53_prefill_share.py
-LIVE_CTL=$L/cand/src/scripts/lab/cb-studio/live-ctl.py
+SRC=${SRC:-$L/cand/src}
+DRIVER=$SRC/scripts/lab/cb-studio/glm53_prefill_share.py
+LIVE_CTL=$SRC/scripts/lab/cb-studio/live-ctl.py
 LIVE_BINARY=$HOME/macprovider/macprovider-cli
 LIVE_CONFIG=$HOME/.config/macprovider/config.yaml
 LOCK=$HOME/.glm53-prefill-share-window.lock
@@ -31,6 +32,7 @@ MODEL_ID=zai-org/glm-5.3-flash-uncensored
 uid=$(id -u)
 worst=0
 SERVE_PID=
+DRIVER_PID=
 
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a $W/wrapper.log; }
 
@@ -56,7 +58,9 @@ stop_serve() {
 
 restore() {
   log "restore begin"
-  pkill -TERM -f "glm53_prefill_share\\.py" 2>/dev/null
+  # Only the driver this window started; never a global pkill.
+  [[ -n $DRIVER_PID ]] && kill -TERM $DRIVER_PID 2>/dev/null
+  DRIVER_PID=
   stop_serve
   launchctl print gui/$uid/live.malibu.provider >/dev/null 2>&1 || launchctl bootstrap gui/$uid $HOME/Library/LaunchAgents/live.malibu.provider.plist
   local s= i
@@ -155,8 +159,11 @@ run_build() {
   for cell in $CELLS; do
     log "$build $cell begin"
     /usr/bin/python3 -I $DRIVER --port $LAB_PORT --model $MODEL_ID --cell $cell --run-id $build-$cell \
-      --long-tokens $LONG_TOKENS > $out/$cell.json 2> $out/$cell.err
+      --long-tokens $LONG_TOKENS > $out/$cell.json 2> $out/$cell.err &
+    DRIVER_PID=$!
+    wait $DRIVER_PID
     rc=$?
+    DRIVER_PID=
     /usr/bin/python3 -I $DRIVER --split $out/serve.err $out/$cell.json > $out/$cell.split.json 2>> $out/$cell.err
     log "$build $cell rc=$rc $(cat $out/$cell.split.json 2>/dev/null)"
     (( rc == 0 )) || { log "BLOCKER: $build $cell driver rc=$rc"; return $rc; }

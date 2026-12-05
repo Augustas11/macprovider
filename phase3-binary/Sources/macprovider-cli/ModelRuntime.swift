@@ -2709,6 +2709,9 @@ actor ModelRuntime: ModelRuntimeServing {
     private var signalContinuations: [UUID: AsyncStream<SwapSignal>.Continuation] = [:]
     private var nextInFlightID: Int = 0
     private var inFlightCancellations: [Int: @Sendable () -> Void] = [:]
+    /// Scheduler request id of each registration that has an entry in
+    /// `ContinuousBatchArrivalGauge`, ended by `unregisterInFlight`.
+    private var arrivalRequestIDs: [Int: String] = [:]
     /// SPEC-001-R011: registrations made by `acquireLocalRequestHandle`, the
     /// local-origin admission path (local chat and token utilities).
     private var localRegistrationIDs: Set<Int> = []
@@ -9466,6 +9469,9 @@ maxTokens: 1,
     }
 
     func unregisterInFlight(_ id: Int) {
+        if let requestID = arrivalRequestIDs.removeValue(forKey: id) {
+            continuousBatchScheduler?.arrivalGauge.end(requestID)
+        }
         inFlightCancellations.removeValue(forKey: id)
         localRegistrationIDs.remove(id)
         localSerialRegistrationIDs.remove(id)
@@ -9474,6 +9480,8 @@ maxTokens: 1,
     }
 
     private func cancelAllInFlightForDrainTimeout() {
+        for requestID in arrivalRequestIDs.values { continuousBatchScheduler?.arrivalGauge.end(requestID) }
+        arrivalRequestIDs.removeAll()
         let cancels = Array(inFlightCancellations.values)
         inFlightCancellations.removeAll()
         localRegistrationIDs.removeAll()
@@ -9557,21 +9565,21 @@ maxTokens: 1,
         ModelLivenessTracker.shared.beginInference()
         defer { ModelLivenessTracker.shared.endInference() }
         let capability = try applyContinuousBatchingPolicy(request: request, snapshot: handle.snapshot)
-        // A batched request's preparation here and in the serving path waits
-        // on the model container; the pump holds a long prompt's next forward
-        // for it (`ContinuousBatchArrivalGauge`) until it submits.
-        var arrivalRequestID: String?
-        if capability.isRequested, capability.unsupportedReason == nil, !capability.shouldUseSerialPath,
-           let requestID = Self.schedulerRequestID(for: request) {
-            continuousBatchScheduler?.arrivalGauge.begin(requestID)
-            arrivalRequestID = requestID
-        }
-        // A rejected request never submits; end its entry so the pump does
-        // not hold for it.
+        // A request on the attached batched route prepares here and again in
+        // the serving path, each time waiting on the model container; the
+        // pump holds a long prompt's next forward for it
+        // (`ContinuousBatchArrivalGauge`). The entry begins inside the buyer
+        // permit, is handed off when preflight passes, ends when it throws,
+        // and `unregisterInFlight` ends whatever is left.
+        let arrivalGauge = continuousBatchScheduler?.arrivalGauge
+        let arrivalRequestID = Self.continuousBatchArrivalTracked(
+            capability: capability, attachDecision: pagedKVAttachDecision
+        ) && arrivalGauge?.enabled == true ? Self.schedulerRequestID(for: request) : nil
+        if let arrivalRequestID { arrivalRequestIDs[handle.registrationID] = arrivalRequestID }
         var preflightPassed = false
         defer {
-            if !preflightPassed, let arrivalRequestID {
-                continuousBatchScheduler?.arrivalGauge.end(arrivalRequestID)
+            if let arrivalRequestID {
+                if preflightPassed { arrivalGauge?.handOff(arrivalRequestID) } else { arrivalGauge?.end(arrivalRequestID) }
             }
         }
         if !request.containsNonTextMessageContentPart {
@@ -9595,6 +9603,7 @@ maxTokens: 1,
             // buyer under SPEC-001-R011) releases the gate without preparing.
             try Task.checkCancellation()
             try handle.drainCancelled.check()
+            if let arrivalRequestID { arrivalGauge?.begin(arrivalRequestID) }
             if !request.containsNonTextMessageContentPart,
                let lane = handle.snapshot.continuousBatchTextPreparationLane {
                 if let requestID = Self.schedulerRequestID(for: request) {
@@ -11649,6 +11658,18 @@ maxTokens: 1,
 
     nonisolated static func schedulerRequestID(for request: ChatCompletionRequest) -> String? {
         nonEmpty(request.requestID)
+    }
+
+    /// The serving route `attachedContinuousBatch(Streaming)Completion`
+    /// takes: batching requested and supported, not serial, paged KV
+    /// attached. Only such a request enters `ContinuousBatchArrivalGauge`.
+    nonisolated static func continuousBatchArrivalTracked(
+        capability: ContinuousBatchingCapability,
+        attachDecision: PagedKVAttachDecision
+    ) -> Bool {
+        guard capability.isRequested, capability.unsupportedReason == nil, !capability.shouldUseSerialPath,
+              case .attached = attachDecision else { return false }
+        return true
     }
 
     private func attachedContinuousBatchStreamingCompletion(

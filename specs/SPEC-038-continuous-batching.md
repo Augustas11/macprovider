@@ -1,11 +1,27 @@
 # SPEC-038 — Continuous batching for concurrent provider inference
 
-Version: v0.3.76
+Version: v0.3.77
 Status: draft (normative contract; runtime enablement is default-on per Mac behind the FR-CB10 on-device self-check, v0.3.15)
 Owner: provider runtime / inference scheduler
 Decision source: `docs/research/RESEARCH_232_MULTISTREAM_BATCHING_MEMO.md` (original memo, commit `8d80f6c4`), `docs/research/RESEARCH_232_ADDENDUM_PAGED_REDECISION_2026-07-29.md`, `docs/research/SPIKE_PAGED_ATTN_PHASE0_RESULT_2026-07-29.md` (commit `e5ded571`), `docs/research/SPIKE_PAGED_ATTN_PHASE2_RESULT_2026-07-29.md` (commit `acc30b1e`), and `docs/research/SPIKE_PAGED_ATTN_PHASE3_MOE_RESULT_2026-07-29.md` (commit `da21af53`).
 Audit history: v0.2 is subject to three-lane codex SPEC audit (code / security / architect). Convergence and any carried LOW/INFO findings are recorded in the SPEC PR body and `audits/2026-07-29/SPEC-038-v0_2-rN-audit.md`.
 Depends on: SPEC-005, SPEC-010, SPEC-015, SPEC-023, SPEC-024, SPEC-028, SPEC-032, SPEC-037, SPEC-039.
+**Change log v0.3.77 (2026-12-05, FR-CB2: GLM pagedMLA long prefill shares time with decode and short arrivals):**
+FR-CB2: on the GLM pagedMLA family (`glm5_next`) only, (1) after a prefill
+turn that ran while rows were decoding, those rows are owed decode time of
+half that turn's time (capped at 30 s) before the next prefill turn, so a
+long prompt keeps about two thirds of the GPU; (2) while time is owed, an
+arrival with at most one chunk left (counting what remains, so a cached turn
+counts its uncached part) still prefills first; (3) a wide forward (#2451)
+is taken only with no request waiting for admission and only when the row's
+last measured chunk time times the forward's chunks is at most 2 s (with no
+measurement, only below prompt offset 4096); (4) with no row decoding, a long
+prompt's next turn waits at most 1 s for requests on the attached batched
+route that are still preparing on the model container. Every other family
+schedules as before. Measured on GLM-5.3-Flash, 134K cold prompt: probe
+latency median 20.4 s to 7.5 s, a decoding row 3.05 to 21.9 tok/s at a 1:1
+share; greedy outputs identical.
+
 **Change log v0.3.76 (2026-12-03, FR-CB10 item 7: both leg (a) keys are admitted, Related: #2530):**
 The cold turn of AC-26 leg (a) runs under the same cached-turns admission as
 the warm turn. A GLM-5-Next row gets its SPEC-024-R005 chunk plan only under an
@@ -1916,6 +1932,33 @@ row's reservations.
 
 Only the final prefill chunk samples, and only when the request has a positive
 output budget. Earlier chunks remain cache-only.
+
+Long-prefill time share (v0.3.77, GLM pagedMLA only:
+`ContinuousBatchSchedulerConfiguration.prefillTimeShare`). After a prefill
+turn that ran while rows were decoding and still left rows decoding, the
+scheduler MUST owe those rows decode time equal to
+`decodeSharePerPrefillTimeNumerator / decodeSharePerPrefillTimeDenominator`
+(1/2) of that turn's time, added to what is owed and capped at
+`maxDecodeShareNanoseconds` (30 s), and MUST run decode windows instead of the
+next prefill turn until it is paid. A decode pass that applied no token, or no
+row left decoding, ends the debt. While time is owed, a prompt row that has run
+no prefill forward since admission or since its resume after preemption, and
+whose remaining prompt (`prefillTokens.count - prefillCursor`) fits one chunk,
+MUST still take the prefill turn; a long prompt's own last chunk does not. A wide forward MUST NOT be taken while a request
+waits for admission or binding, and once the row has a measured chunk time
+only when that time times the forward's chunks is at most
+`widePrefillForwardBoundNanoseconds` (2 s); a row with no measurement (reset
+on park and on resume after preemption) MAY go wide only below
+`widePrefillUnmeasuredCursorLimit` (4096). With no row decoding, before a long
+prompt's next prefill turn, the scheduler MAY wait at most
+`arrivalPreparationWaitNanoseconds` (1 s) while `ContinuousBatchArrivalGauge`
+reports a request preparing on the attached batched route: an entry counts
+only while its request holds its buyer permit (from preflight's permit until
+50 ms after preflight returns, and again from the serving path's permit until
+submit) and ends on every exit, at most 30 s after it began. The wait MUST end
+on drain, backend cancellation or fail-closed cleanup. None of this changes a
+row's chunk partition, slices or sampled tokens. Every other family keeps one
+decode window per prefill turn and no wait.
 
 This decode-first split is a v0.3 safety choice. It preserves simple
 per-request accounting, cancellation, and receipt boundaries while adding
