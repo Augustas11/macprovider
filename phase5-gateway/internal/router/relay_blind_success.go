@@ -304,6 +304,14 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 		session = sessionAuth.Session.SessionID
 	}
 	w.Header().Set("X-MacProvider-Relay-Blind-Retry-Action", "new_reservation_and_envelope")
+	releaseModelSlot, ok := s.acquireModelSlot(r.Context(), env.Model, account)
+	if !ok {
+		if r.Context().Err() == nil {
+			writeModelAtCapacity(w, env.Model)
+		}
+		return
+	}
+	defer releaseModelSlot()
 	resp, err := s.relayBlindUpstream(r, http.MethodPost, "/v1/relay-blind/consume", account, session, raw, privacy, poolID, false)
 	if err != nil {
 		writeError(w, 503, "api_error", "relay_blind_required_unavailable", "Relay-blind consumption is unavailable; do not reuse the envelope")

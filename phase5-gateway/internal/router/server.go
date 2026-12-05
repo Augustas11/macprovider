@@ -92,6 +92,10 @@ type Server struct {
 	settlementReconcileCatchupRunning     bool
 	demandRetentionMu                     sync.Mutex
 	demandRetentionStop                   chan struct{}
+	// modelSlots holds the limits.model_shared_concurrency places, keyed by
+	// normalized model id. Read-only after New.
+	modelSlots    map[string]modelSlots
+	modelSlotWait time.Duration
 }
 
 // readStore returns the read-only view of the database. M2-4: this
@@ -219,6 +223,8 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		journal:                  discardSettlementJournal{},
 		journalAttempts:          newSettlementJournalAttempts(),
 		publicFeedCache:          make(map[string]publicFeedCacheEntry),
+		modelSlots:               newModelSlots(cfg.Limits.ModelSharedConcurrency),
+		modelSlotWait:            modelSlotWait,
 	}
 	for _, opt := range opts {
 		opt(s)

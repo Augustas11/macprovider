@@ -164,6 +164,16 @@ type LimitsConfig struct {
 	// does (ModelKeysEquivalent), so one entry covers a model's aliases.
 	// A model without an entry keeps max_tokens_per_request.
 	ModelMaxOutputTokens map[string]int64 `yaml:"model_max_output_tokens"`
+	// ModelSharedConcurrency reserves a model's remaining slots for the
+	// exempt accounts (SPEC-006 §5.4). Keys match like ModelMaxOutputTokens.
+	ModelSharedConcurrency map[string]ModelSharedConcurrency `yaml:"model_shared_concurrency"`
+}
+
+// ModelSharedConcurrency caps the requests that all accounts outside
+// ExemptAccountIDs may together have in flight on one model.
+type ModelSharedConcurrency struct {
+	MaxInFlight      int      `yaml:"max_in_flight"`
+	ExemptAccountIDs []string `yaml:"exempt_account_ids"`
 }
 
 // ModelMaxOutputTokensCeiling bounds limits.model_max_output_tokens values so
@@ -794,6 +804,28 @@ func (c Config) Validate() error {
 			return fmt.Errorf("limits.model_max_output_tokens keys %q and %q name the same model", prior, key)
 		}
 		modelOutputKeys[normalized] = key
+	}
+	modelSharedKeys := make(map[string]string, len(c.Limits.ModelSharedConcurrency))
+	for key, shared := range c.Limits.ModelSharedConcurrency {
+		normalized := NormalizeModelKey(key)
+		if normalized == "" {
+			return fmt.Errorf("limits.model_shared_concurrency keys must be non-empty model ids")
+		}
+		if prior, ok := modelSharedKeys[normalized]; ok {
+			return fmt.Errorf("limits.model_shared_concurrency keys %q and %q name the same model", prior, key)
+		}
+		modelSharedKeys[normalized] = key
+		if shared.MaxInFlight <= 0 {
+			return fmt.Errorf("limits.model_shared_concurrency[%q].max_in_flight must be positive", key)
+		}
+		if len(shared.ExemptAccountIDs) == 0 {
+			return fmt.Errorf("limits.model_shared_concurrency[%q].exempt_account_ids must not be empty", key)
+		}
+		for _, id := range shared.ExemptAccountIDs {
+			if id == "" || id != strings.TrimSpace(id) {
+				return fmt.Errorf("limits.model_shared_concurrency[%q].exempt_account_ids must be account ids without surrounding spaces", key)
+			}
+		}
 	}
 	if c.Limits.MaxFeedbackCommentBytes <= 0 || c.Limits.MaxFeedbackBodyBytes <= 0 || c.Limits.FeedbackRequestsPerIPPerHour <= 0 {
 		return fmt.Errorf("feedback limits must be positive")

@@ -592,6 +592,19 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "token_limit_overflow", "Requested token reservation overflows")
 		return
 	}
+	releaseModelSlot, ok := s.acquireModelSlot(upCtx, model, subject.AccountID)
+	if !ok {
+		// Nothing ran. A swarm row here would block the row of a retry, or of
+		// an in-flight original, with the same request ID.
+		swarmRecordEligible = false
+		if r.Context().Err() != nil {
+			return
+		}
+		demand.markGatewayFailure(http.StatusTooManyRequests, "no_provider_available")
+		writeModelAtCapacity(w, model)
+		return
+	}
+	defer releaseModelSlot()
 	subject.ReservationCreatedAt = s.now().UTC()
 	window := subject.ReservationCreatedAt.Format("2006-01-02")
 	reservationMaxAge := time.Duration(s.cfg.Quotas.ReservationMaxAgeHours) * time.Hour
