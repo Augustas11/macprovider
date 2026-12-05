@@ -113,6 +113,8 @@ def stream(port: int, model: str, prompt: str, max_tokens: int, request_id: str,
                 if data == "[DONE]":
                     break
                 event = json.loads(data)
+                if event.get("error"):
+                    record["error"] = json.dumps(event["error"], sort_keys=True)
                 if event.get("usage"):
                     record["usage"] = event["usage"]
                 for choice in event.get("choices") or []:
