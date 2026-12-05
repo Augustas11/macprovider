@@ -397,6 +397,13 @@ type providerTokenCustodyHistoryStore interface {
 	HasRevokedTokenForProvider(context.Context, string) (bool, error)
 }
 
+// selfServeTokenIssuer is the optional tokenless-mint seam. *auth.Store
+// implements it; it refuses provider_ids with revoked token history inside
+// the mint transaction (SPEC-003 FR-C9.4(e)).
+type selfServeTokenIssuer interface {
+	IssueSelfServeToken(ctx context.Context, providerID, providerName, referralCode string, policy auth.ReferralPolicy) (auth.TokenRecord, string, error)
+}
+
 // TokenIssuer handles SPEC-003 v0.8 FR-C9.1 self-serve provisional token
 // minting plus FR-C9.4 TOFU enforcement. Split from TokenValidator per
 // the codex architect review on PR #44 (interface segregation): a future
@@ -1428,6 +1435,10 @@ func NewServer(cfg config.Config, registry *pool.Registry, logger zerolog.Logger
 	// sweep cadence.
 	if (s.providerTrust != nil || s.rewardsTrust != nil || (s.currentAutotuneCatalog() != nil && s.autotuneEvidence != nil)) && registry != nil {
 		go s.runTrustRevalidationLoop()
+	}
+	if s.issuer != nil && registry != nil {
+		// SPEC-003 FR-C9.4(f): a revoke closes the provider's live sessions.
+		go s.runProviderTokenCustodyLoop()
 	}
 	return s
 }
@@ -2527,6 +2538,10 @@ const (
 //  3. Call HasActiveTokenForProvider; if true, an active row already exists
 //     and any tokenless replacement would mutate credential custody without
 //     proof of the existing token. Return RejectTOFU.
+//     3a. If the provider_id has any revoked token row, return RejectTOFU
+//     (FR-C9.4(e)); only an operator issue can give it a new token. The
+//     self-serve store mints repeat this check inside the insert
+//     transaction.
 //  4. Mint via IssueToken:
 //     - success: return Minted + cleartext + authState=SelfMinted.
 //     - ErrActiveTokenAlreadyExists: a concurrent connect won the race
@@ -2564,8 +2579,24 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 		s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_4_tofu_reject").Msg("FR-C9.4 TOFU: tokenless connect refused; an active token already exists for this provider_id and mutation requires existing-token proof or operator recovery")
 		return provisionalTokenRejectTOFU, "", "", "", ""
 	}
+	// FR-C9.4(e): a provider_id with revoked token history is not
+	// re-claimable by a tokenless connect. This early read gives a clear
+	// log line; the self-serve store mints repeat the check inside their
+	// insert transaction, so a revoke that lands after this read is still
+	// refused.
+	if history, ok := s.issuer.(providerTokenCustodyHistoryStore); ok {
+		revoked, err := history.HasRevokedTokenForProvider(ctx, providerID)
+		if err != nil {
+			s.log.Warn().Err(err).Str("provider_id", providerID).Msg("FR-C9.4 revoked-history evaluation failed; closing tokenless connect (fail closed)")
+			return provisionalTokenRejectTOFU, "", "", "", ""
+		}
+		if revoked {
+			s.logRevokedHistoryReject(providerID)
+			return provisionalTokenRejectTOFU, "", "", "", ""
+		}
+	}
 	if s.cfg.Auth.GitHubOAuth.Enabled && s.authStore != nil {
-		mint, err := s.authStore.MintAdmissionTokenAndPairOTWithReferral(ctx, providerID, providerName, s.now(), referralCode, s.referralPolicy)
+		mint, err := s.authStore.MintSelfServeAdmissionTokenAndPairOT(ctx, providerID, providerName, s.now(), referralCode, s.referralPolicy)
 		if err == nil {
 			claimURL := ""
 			if mint.Paired {
@@ -2578,10 +2609,20 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 			s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_4_race_loss_admit_quarantined").Msg("FR-C9.4 race-loss: concurrent connect won IssueToken; admitting bearer-less-duplicate (non-routable; operator MUST revoke before legitimate provider can reconnect cleanly)")
 			return provisionalTokenSkip, "", "", "", pool.AuthBearerlessDuplicate
 		}
+		if errors.Is(err, auth.ErrProviderTokenRevokedHistory) {
+			s.logRevokedHistoryReject(providerID)
+			return provisionalTokenRejectTOFU, "", "", "", ""
+		}
 		s.log.Warn().Err(err).Str("provider_id", providerID).Msg("FR-C10 pair_ot compound mint failed; falling back to plain FR-C9 provider token mint")
 	}
 	var token string
-	if s.referralPolicy.RequireForRegistration {
+	if selfServe, ok := s.issuer.(selfServeTokenIssuer); ok {
+		code, policy := "", auth.ReferralPolicy{}
+		if s.referralPolicy.RequireForRegistration {
+			code, policy = referralCode, s.referralPolicy
+		}
+		_, token, err = selfServe.IssueSelfServeToken(ctx, providerID, providerName, code, policy)
+	} else if s.referralPolicy.RequireForRegistration {
 		referralIssuer, ok := s.issuer.(interface {
 			IssueTokenWithReferral(context.Context, string, string, string, auth.ReferralPolicy) (auth.TokenRecord, string, error)
 		})
@@ -2594,6 +2635,10 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 		_, token, err = s.issuer.IssueToken(ctx, providerID, providerName)
 	}
 	if err != nil {
+		if errors.Is(err, auth.ErrProviderTokenRevokedHistory) {
+			s.logRevokedHistoryReject(providerID)
+			return provisionalTokenRejectTOFU, "", "", "", ""
+		}
 		if errors.Is(err, auth.ErrActiveTokenAlreadyExists) {
 			// SPEC-003 v0.8.4 race-loss path: a concurrent tokenless
 			// connect won the IssueToken race after our active-token
@@ -2617,6 +2662,10 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 	}
 	s.log.Info().Str("provider_id", providerID).Msg("FR-C9.1 self-serve provisional token minted on first tokenless admission")
 	return provisionalTokenMinted, token, "", "", pool.AuthSelfMinted
+}
+
+func (s *Server) logRevokedHistoryReject(providerID string) {
+	s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_4_revoked_history_reject").Msg("FR-C9.4 TOFU: tokenless connect refused; this provider_id has a revoked token and needs operator recovery (coordinator-cli issue-token)")
 }
 
 func (s *Server) resolveSandboxAuthState(conn net.Conn, authParam providerAuth, providerID string) (pool.AuthState, bool) {

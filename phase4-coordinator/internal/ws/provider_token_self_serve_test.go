@@ -304,6 +304,10 @@ func (m mintFailingStore) IssueToken(ctx context.Context, providerID, providerNa
 	return auth.TokenRecord{}, "", errors.New("synthetic mint failure")
 }
 
+func (m mintFailingStore) IssueSelfServeToken(ctx context.Context, providerID, providerName, referralCode string, policy auth.ReferralPolicy) (auth.TokenRecord, string, error) {
+	return auth.TokenRecord{}, "", errors.New("synthetic mint failure")
+}
+
 type validatorOnlyStore struct {
 	store *auth.Store
 }
