@@ -250,6 +250,8 @@ struct KVDiskCacheStoreConfig: Sendable {
     /// Test hook (M-19): simulate a statvfs failure so the free-space floor fails
     /// closed (skip write) rather than assuming headroom.
     var simulateStatvfsFailure: Bool = false
+    /// Keychain service root for epoch master/DEK items (distinct for `malibu-engine`).
+    var keychainServiceRoot: String = KVKeychainNaming.root
 
     static let promotionCeilingHardMax = 1024 * 1024 * 1024  // FR-KVP9; keep equal to KVDiskCacheConfig.hardStagingMaxBytes
     static let writeStagingHardMax = 1024 * 1024 * 1024      // FR-KVP3
@@ -496,8 +498,8 @@ actor KVDiskCacheStore {
          memoryBudget: ConversationCacheMemoryBudget? = nil) {
         self.memoryBudget = memoryBudget
         self.config = config
-        self.keys = KVKeyManager(keychain: keychain, namespaceID: config.namespaceID)
-        self.naming = KVKeychainNaming(namespaceID: config.namespaceID)
+        self.keys = KVKeyManager(keychain: keychain, namespaceID: config.namespaceID, serviceRoot: config.keychainServiceRoot)
+        self.naming = KVKeychainNaming(namespaceID: config.namespaceID, serviceRoot: config.keychainServiceRoot)
         self.sink = sink
         self.metadata = KVNamespaceMetadata(
             providerNamespaceID: config.namespaceID,

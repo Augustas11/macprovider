@@ -11,9 +11,17 @@ let package = Package(
             name: "MacProviderCore",
             targets: ["MacProviderCore"]
         ),
+        .library(
+            name: "MalibuEngineProtocol",
+            targets: ["MalibuEngineProtocol"]
+        ),
         .executable(
             name: "macprovider-cli",
-            targets: ["macprovider-cli"]
+            targets: ["MacProviderCLIMain"]
+        ),
+        .executable(
+            name: "malibu-engine",
+            targets: ["malibu-engine"]
         )
     ],
     dependencies: [
@@ -362,10 +370,23 @@ let package = Package(
                 .enableExperimentalFeature("StrictConcurrency")
             ]
         ),
-        .executableTarget(
+        .target(
+            name: "MalibuEngineProtocol",
+            dependencies: [
+                "MacProviderCore",
+                .product(name: "NIO", package: "swift-nio"),
+                .product(name: "NIOHTTP1", package: "swift-nio"),
+            ],
+            path: "Sources/MalibuEngineProtocol",
+            swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency")
+            ]
+        ),
+        .target(
             name: "macprovider-cli",
             dependencies: [
                 "MacProviderCore",
+                "MalibuEngineProtocol",
                 "MacProviderImageGen",
                 .product(name: "MLXLLM", package: "mlx-swift-lm"),
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
@@ -386,6 +407,29 @@ let package = Package(
                 .enableExperimentalFeature("StrictConcurrency"),
                 // SPEC-049 privacy fixture seams compile only into debug/test builds.
                 .define("MACPROVIDER_TEST_FIXTURES", .when(configuration: .debug))
+            ]
+        ),
+        .executableTarget(
+            name: "MacProviderCLIMain",
+            dependencies: [
+                "macprovider-cli",
+            ],
+            path: "Sources/macprovider-cli-main",
+            swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency")
+            ]
+        ),
+        .executableTarget(
+            name: "malibu-engine",
+            dependencies: [
+                "macprovider-cli",
+                "MacProviderCore",
+                "MalibuEngineProtocol",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+            ],
+            path: "Sources/malibu-engine",
+            swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency")
             ]
         ),
         .testTarget(
@@ -417,6 +461,16 @@ let package = Package(
                 "MacProviderCore",
             ],
             path: "Tests/MacProviderCoreTests"
+        ),
+        .testTarget(
+            name: "MalibuEngineProtocolTests",
+            dependencies: [
+                "MalibuEngineProtocol",
+                "MacProviderCore",
+                .product(name: "NIO", package: "swift-nio"),
+                .product(name: "NIOEmbedded", package: "swift-nio"),
+            ],
+            path: "Tests/MalibuEngineProtocolTests"
         ),
         .testTarget(
             name: "mlx-stage-spikeTests",

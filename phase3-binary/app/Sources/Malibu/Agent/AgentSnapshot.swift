@@ -147,6 +147,8 @@ struct AgentSnapshot: Equatable {
     var advertisedMaxConcurrency: Int?
     /// Continuous batching and native MTP state (#2054 Provider screen).
     var providerEngine: ProviderEngineStatus? = nil
+    /// Split-engine (`malibu-engine`) telemetry reported via `/v1/status`.
+    var engineRuntime: InstalledProviderMonitor.EngineRuntimeStatus? = nil
     var localImageGenerationState: String? = nil
     var catalogState: String?
     var catalogReleaseID: String?
@@ -348,9 +350,15 @@ struct AgentSnapshot: Equatable {
             && localProviderID != nil
     }
 
-    mutating func invalidateLocalStatusObservation(clearBuyerServingHold: Bool = true) {
+    mutating func invalidateLocalStatusObservation(
+        clearBuyerServingHold: Bool = true,
+        preserveWarmEngine: Bool = false
+    ) {
         if clearBuyerServingHold {
             lastBuyerServingAt = nil
+        }
+        if !preserveWarmEngine {
+            engineRuntime = nil
         }
         if localStatusCapabilities.contains("status_observation_v1") {
             statusObservationFresh = false
@@ -1386,9 +1394,12 @@ enum AgentSnapshotPresenter {
     }
 
     /// True while the local provider is starting/restarting or has not yet
-    /// reported a loaded model (#2589). Used so the sidebar pill, footer, and
-    /// Chat never display green "Serving" alongside "No model loaded".
+    /// reported a loaded model (#2589). When split `malibu-engine` reports the
+    /// model warm & loaded, control-plane reconnects never flash "Loading model…".
     static func isStartingOrLoadingModel(_ s: AgentSnapshot) -> Bool {
+        if let engine = s.engineRuntime, engine.modelLoaded == true, engine.state == "warm" {
+            return false
+        }
         if s.state == .starting { return true }
         guard s.state == .serving || s.state == .reconnecting else { return false }
         return (s.currentModelID ?? "").isEmpty || s.currentModelLoaded == false

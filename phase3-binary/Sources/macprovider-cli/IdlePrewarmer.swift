@@ -289,7 +289,7 @@ actor IdlePrewarmer {
         let task = Task { [modelRuntime, providerStatus, weak self, token] in
             // Internal prewarm drives the MLX generation path; a SPEC-046
             // loopback serving runtime has no local model to warm (#1569).
-            guard let modelRuntime = modelRuntime as? ModelRuntime else {
+            guard let modelRuntime = modelRuntime as? any EngineControlProviding else {
                 await self?.clearWarmup(id: id)
                 return
             }

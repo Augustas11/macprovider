@@ -78,8 +78,15 @@ protocol KVKeychain: Sendable {
 struct KVKeychainNaming: Sendable {
     /// Product-wide root for all KV disk-cache Keychain items.
     static let root = "live.malibu.provider.kv-cache.v1"
+    static let engineRoot = "live.malibu.engine.kv-cache.v1"
 
     let namespaceID: String
+    let serviceRoot: String
+
+    init(namespaceID: String, serviceRoot: String = KVKeychainNaming.root) {
+        self.namespaceID = namespaceID
+        self.serviceRoot = serviceRoot
+    }
 
     /// Fixed-length digest of the namespace ID (M-15). Using a 32-hex digest plus a
     /// terminating delimiter makes the enumeration prefix unambiguous — namespace
@@ -91,7 +98,7 @@ struct KVKeychainNaming: Sendable {
 
     /// Prefix covering every item (masters + DEKs) for this namespace. The trailing
     /// `;` terminates the namespace field so no other namespace's items can share it.
-    var servicePrefix: String { "\(Self.root).ns:\(namespaceDigest);" }
+    var servicePrefix: String { "\(serviceRoot).ns:\(namespaceDigest);" }
 
     func masterService(epoch: Int) -> String { "\(servicePrefix)epoch:\(epoch);master" }
     func dekService(epoch: Int) -> String { "\(servicePrefix)epoch:\(epoch);dek" }
@@ -111,9 +118,9 @@ struct KVKeyManager: Sendable {
     /// Literal HKDF salt (FR-KVP6). Fixed forever for v1.
     static let hkdfSalt = Data("macprovider-kv-v1".utf8)
 
-    init(keychain: any KVKeychain, namespaceID: String) {
+    init(keychain: any KVKeychain, namespaceID: String, serviceRoot: String = KVKeychainNaming.root) {
         self.keychain = keychain
-        self.naming = KVKeychainNaming(namespaceID: namespaceID)
+        self.naming = KVKeychainNaming(namespaceID: namespaceID, serviceRoot: serviceRoot)
     }
 
     // MARK: Epoch master
@@ -329,11 +336,14 @@ enum KVChunkCrypto {
 struct KVSecItemKeychain: KVKeychain {
     /// Distinguishes MacProvider KV items from other login-keychain passwords.
     static let itemLabel = "MacProvider KV disk-cache"
+    static let engineItemLabel = "MacProvider Engine KV disk-cache"
 
     let accessGroup: String?
+    let itemLabelValue: String
 
-    init(accessGroup: String? = nil) {
+    init(accessGroup: String? = nil, itemLabel: String = KVSecItemKeychain.itemLabel) {
         self.accessGroup = MacProviderKeychainAccessGroup.resolve(accessGroup)
+        self.itemLabelValue = itemLabel
     }
 
     var usesDataProtectionKeychain: Bool { accessGroup != nil }
@@ -354,7 +364,7 @@ struct KVSecItemKeychain: KVKeychain {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrLabel as String: Self.itemLabel,
+            kSecAttrLabel as String: itemLabelValue,
             kSecAttrSynchronizable as String: false,
             kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
         ]
@@ -425,7 +435,7 @@ struct KVSecItemKeychain: KVKeychain {
         // (never dump unlabeled login-keychain items) and filter by prefix.
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrLabel as String: Self.itemLabel,
+            kSecAttrLabel as String: itemLabelValue,
             kSecAttrSynchronizable as String: false,
             kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
             kSecReturnAttributes as String: true,

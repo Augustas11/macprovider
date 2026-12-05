@@ -53,6 +53,7 @@ final class KVDiskTier: @unchecked Sendable {
         namespaceID: String,
         eligibilityTTLSeconds: Int = 12 * 60 * 60,
         keychain: any KVKeychain = KVSecItemKeychain(),
+        keychainServiceRoot: String = KVKeychainNaming.root,
         sink: any KVEventSink = KVStderrEventSink()
     ) {
         self.config = config
@@ -72,6 +73,7 @@ final class KVDiskTier: @unchecked Sendable {
             eligibilityTTLSeconds: eligibilityTTLSeconds)
         storeConfig.adaptiveStaging = config.adaptiveStaging
         storeConfig.adaptiveWriteStaging = config.adaptiveWriteStaging
+        storeConfig.keychainServiceRoot = keychainServiceRoot
         // M-12: run a background retention sweep every 5 minutes while active.
         storeConfig.retentionSweepSeconds = 300
         self.store = KVDiskCacheStore(config: storeConfig, keychain: keychain, sink: sink, memoryBudget: .system)

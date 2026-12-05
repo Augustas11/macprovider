@@ -1,0 +1,539 @@
+import Darwin
+import Foundation
+import NIOCore
+import NIOPosix
+
+public enum EngineIPCClientError: Error, CustomStringConvertible, Sendable {
+    case notConnected
+    case handshakeRejected(String)
+    case controlFailed(code: String?, message: String?)
+    case controlTimeout
+    case peerAuthFailed(String)
+    case streamClosed
+
+    public var description: String {
+        switch self {
+        case .notConnected: return "Engine IPC client is not connected"
+        case .handshakeRejected(let reason): return "Engine handshake rejected: \(reason)"
+        case .controlFailed(let code, let message):
+            return "Engine control error [\(code ?? "unknown")]: \(message ?? "failed")"
+        case .controlTimeout: return "Engine control RPC timed out"
+        case .peerAuthFailed(let detail): return "Engine peer verification failed: \(detail)"
+        case .streamClosed: return "Engine IPC stream closed unexpectedly"
+        }
+    }
+}
+
+private struct ActiveStreamContinuations {
+    let onAdmitted: @Sendable (EngineInferAdmitted) -> Void
+    let onChunk: @Sendable (EngineInferChunk) -> Void
+    let finish: @Sendable (Result<EngineInferComplete, Error>) -> Void
+}
+
+/// SwiftNIO Unix-domain socket IPC client used by `macprovider-cli --attach-engine`.
+/// Verifies `malibu-engine` via `LOCAL_PEERTOKEN`, supports multiplexed concurrent
+/// inference streams, control RPCs, event push updates, and clean `detach(keepWarm: true)`.
+public final class EngineIPCClient: @unchecked Sendable {
+    private let socketURL: URL
+    private let nonceURL: URL
+    private let cliVersion: String
+    private let expectedEngineIdentifier: String
+    private let localTeamIDOverride: String??
+
+    private let lock = NSLock()
+    private var group: MultiThreadedEventLoopGroup?
+    private var channel: Channel?
+    private var controllerEpoch: UInt64 = 0
+    private var nextStreamID: UInt64 = 1
+    private var cachedSnapshot: EngineRuntimeSnapshot?
+    private var pendingHello: CheckedContinuation<EngineHelloAck, Error>?
+    private var pendingControl: [String: CheckedContinuation<EngineControlResponse, Error>] = [:]
+    private var activeStreams: [UInt64: ActiveStreamContinuations] = [:]
+    private var eventHandler: (@Sendable (EngineEventPush) -> Void)?
+
+    public init(
+        socketURL: URL = EngineProtocolConstants.defaultSocketURL(),
+        nonceURL: URL? = nil,
+        cliVersion: String,
+        expectedEngineIdentifier: String = EnginePeerSigningIdentifiers.engine,
+        localTeamIDOverride: String?? = nil
+    ) {
+        self.socketURL = socketURL.standardizedFileURL
+        self.nonceURL = (nonceURL ?? EngineProtocolConstants.defaultNonceURL(forSocket: socketURL)).standardizedFileURL
+        self.cliVersion = cliVersion
+        self.expectedEngineIdentifier = expectedEngineIdentifier
+        self.localTeamIDOverride = localTeamIDOverride
+    }
+
+    public func setEventHandler(_ handler: (@Sendable (EngineEventPush) -> Void)?) {
+        lock.lock()
+        eventHandler = handler
+        lock.unlock()
+    }
+
+    public func latestSnapshot() -> EngineRuntimeSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedSnapshot
+    }
+
+    public var currentEpoch: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return controllerEpoch
+    }
+
+    public var isConnected: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return channel?.isActive == true
+    }
+
+    @discardableResult
+    public func connect() async throws -> EngineHelloAck {
+        try EnginePeerAuthenticator.verifyPrivateDirectory(socketURL.deletingLastPathComponent())
+
+        let team = localTeamIDOverride ?? EnginePeerAuthenticator.ownTeamID()
+        let devNonce: String? = (team == nil)
+            ? try EnginePeerAuthenticator.readEphemeralNonce(at: nonceURL)
+            : nil
+
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 2)
+        let bootstrap = ClientBootstrap(group: group)
+            .channelInitializer { [weak self] channel in
+                guard let self else { return channel.close() }
+                return channel.pipeline.addHandlers([
+                    ByteToMessageHandler(EngineFrameDecoder()),
+                    MessageToByteHandler(EngineFrameEncoder()),
+                    EngineIPCClientChannelHandler(client: self)
+                ])
+            }
+
+        let connectedChannel: Channel
+        do {
+            connectedChannel = try await bootstrap.connect(unixDomainSocketPath: socketURL.path).get()
+        } catch {
+            try? await group.shutdownGracefully()
+            throw error
+        }
+
+        // Verify engine server identity via LOCAL_PEERTOKEN.
+        do {
+            guard let socketProvider = connectedChannel as? SocketOptionProvider else {
+                throw EnginePeerAuthError.auditTokenUnavailable
+            }
+            let level = NIOBSDSocket.OptionLevel(rawValue: 0)
+            let name = NIOBSDSocket.Option(rawValue: 0x006)
+            let token: audit_token_t = try await socketProvider.unsafeGetSocketOption(level: level, name: name).get()
+            let identity = try EnginePeerAuthenticator.verifyAuditToken(
+                token,
+                expectedSignedIdentifier: expectedEngineIdentifier,
+                localTeamIDOverride: localTeamIDOverride
+            )
+            if !identity.isDeveloperIDSigned, devNonce == nil {
+                throw EnginePeerAuthError.nonceMismatch
+            }
+        } catch {
+            try? await connectedChannel.close().get()
+            try? await group.shutdownGracefully()
+            throw EngineIPCClientError.peerAuthFailed(String(describing: error))
+        }
+
+        lock.lock()
+        self.group = group
+        self.channel = connectedChannel
+        lock.unlock()
+
+        let hello = EngineHelloRequest(cliVersion: cliVersion, authNonceHex: devNonce)
+        let helloPayload = try EngineJSONCodec.encode(hello)
+        let timeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            self?.resumeHello(with: .failure(EngineIPCClientError.controlTimeout))
+        }
+        defer { timeoutTask.cancel() }
+        let ack: EngineHelloAck = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                let isActive = connectedChannel.isActive
+                if isActive {
+                    self.pendingHello = continuation
+                }
+                lock.unlock()
+                guard isActive else {
+                    continuation.resume(throwing: EngineIPCClientError.streamClosed)
+                    return
+                }
+                let promise = connectedChannel.eventLoop.makePromise(of: Void.self)
+                promise.futureResult.whenFailure { [weak self] error in
+                    self?.resumeHello(with: .failure(error))
+                }
+                connectedChannel.writeAndFlush(
+                    EngineWireFrame(streamID: 0, opcode: .hello, payload: helloPayload),
+                    promise: promise
+                )
+            }
+        } onCancel: { [weak self] in
+            self?.resumeHello(with: .failure(CancellationError()))
+        }
+
+        guard ack.accepted else {
+            await close()
+            throw EngineIPCClientError.handshakeRejected(ack.rejectionReason ?? "rejected")
+        }
+
+        lock.lock()
+        self.controllerEpoch = ack.controllerEpoch
+        self.cachedSnapshot = ack.snapshot
+        lock.unlock()
+        return ack
+    }
+
+    public func detach(keepWarm: Bool = true) async {
+        lock.lock()
+        let activeChannel = channel
+        let epoch = controllerEpoch
+        lock.unlock()
+        if let activeChannel, activeChannel.isActive,
+           let data = try? EngineJSONCodec.encode(EngineDetachRequest(controllerEpoch: epoch, keepWarm: keepWarm)) {
+            _ = try? await activeChannel.writeAndFlush(
+                EngineWireFrame(streamID: 0, opcode: .detach, payload: data)
+            ).get()
+        }
+        await close()
+    }
+
+    public func close() async {
+        lock.lock()
+        let activeChannel = channel
+        let activeGroup = group
+        channel = nil
+        group = nil
+        let helloCont = pendingHello
+        pendingHello = nil
+        let controlConts = pendingControl
+        pendingControl.removeAll()
+        let streamConts = activeStreams
+        activeStreams.removeAll()
+        lock.unlock()
+
+        helloCont?.resume(throwing: EngineIPCClientError.streamClosed)
+        for (_, cont) in controlConts {
+            cont.resume(throwing: EngineIPCClientError.streamClosed)
+        }
+        for (_, stream) in streamConts {
+            stream.finish(.failure(EngineIPCClientError.streamClosed))
+        }
+        if let activeChannel {
+            try? await activeChannel.close().get()
+        }
+        if let activeGroup {
+            try? await activeGroup.shutdownGracefully()
+        }
+    }
+
+    public func control(
+        action: String,
+        argumentsData: Data? = nil,
+        timeoutSeconds: TimeInterval = 15
+    ) async throws -> EngineControlResponse {
+        let reqID = UUID().uuidString.lowercased()
+        let epoch: UInt64 = lock.withLock { controllerEpoch }
+        let request = EngineControlRequest(
+            requestID: reqID,
+            controllerEpoch: epoch,
+            action: action,
+            argumentsJSON: argumentsData
+        )
+        let payload = try EngineJSONCodec.encode(request)
+
+        let timeoutNS = UInt64(max(0.1, timeoutSeconds) * 1_000_000_000)
+        let timeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: timeoutNS)
+            self?.resumeControl(reqID, with: .failure(EngineIPCClientError.controlTimeout))
+        }
+        defer { timeoutTask.cancel() }
+
+        let response: EngineControlResponse = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                guard let activeChannel = channel, activeChannel.isActive else {
+                    lock.unlock()
+                    continuation.resume(throwing: EngineIPCClientError.notConnected)
+                    return
+                }
+                pendingControl[reqID] = continuation
+                lock.unlock()
+                let promise = activeChannel.eventLoop.makePromise(of: Void.self)
+                promise.futureResult.whenFailure { [weak self] error in
+                    self?.resumeControl(reqID, with: .failure(error))
+                }
+                activeChannel.writeAndFlush(
+                    EngineWireFrame(streamID: 0, opcode: .controlRequest, payload: payload),
+                    promise: promise
+                )
+            }
+        } onCancel: { [weak self] in
+            self?.resumeControl(reqID, with: .failure(CancellationError()))
+        }
+        if !response.ok {
+            throw EngineIPCClientError.controlFailed(code: response.errorCode, message: response.errorMessage)
+        }
+        return response
+    }
+
+    private func resumeHello(with result: Result<EngineHelloAck, Error>) {
+        lock.lock()
+        let cont = pendingHello
+        pendingHello = nil
+        lock.unlock()
+        cont?.resume(with: result)
+    }
+
+    private func resumeControl(_ reqID: String, with result: Result<EngineControlResponse, Error>) {
+        lock.lock()
+        let cont = pendingControl.removeValue(forKey: reqID)
+        lock.unlock()
+        cont?.resume(with: result)
+    }
+
+    private func finishStream(_ streamID: UInt64, with result: Result<EngineInferComplete, Error>) {
+        lock.lock()
+        let callbacks = activeStreams.removeValue(forKey: streamID)
+        lock.unlock()
+        callbacks?.finish(result)
+    }
+
+    public func runInferenceStream(
+        tier: EngineAdmissionTier,
+        tenantID: String? = nil,
+        isLocal: Bool,
+        stream: Bool,
+        requestID: String?,
+        model: String,
+        rawRequestJSON: Data,
+        conversationKey: String?,
+        conversationCacheOnly: Bool,
+        ingestProvenance: String,
+        isRelayBlind: Bool,
+        onAdmitted: @escaping @Sendable (EngineInferAdmitted) -> Void,
+        onChunk: @escaping @Sendable (EngineInferChunk) -> Void,
+        shouldCancel: @escaping @Sendable () -> Bool
+    ) async throws -> EngineInferComplete {
+        let (streamID, epoch): (UInt64, UInt64) = try lock.withLock {
+            guard channel?.isActive == true else {
+                throw EngineIPCClientError.notConnected
+            }
+            let id = nextStreamID
+            nextStreamID += 1
+            return (id, controllerEpoch)
+        }
+
+        let wireReq = EngineInferRequest(
+            controllerEpoch: epoch,
+            tier: tier,
+            tenantID: tenantID,
+            isLocal: isLocal,
+            stream: stream,
+            requestID: requestID,
+            model: model,
+            rawRequestJSON: rawRequestJSON,
+            conversationKey: conversationKey,
+            conversationCacheOnly: conversationCacheOnly,
+            ingestProvenance: ingestProvenance,
+            isRelayBlind: isRelayBlind
+        )
+        let payload = try EngineJSONCodec.encode(wireReq)
+
+        let cancelTask = Task { [weak self] in
+            while !Task.isCancelled {
+                if shouldCancel() {
+                    let active: Channel? = self?.lock.withLock { self?.channel }
+                    if let active, active.isActive,
+                       let data = try? EngineJSONCodec.encode(EngineInferCancel(reason: "caller_cancelled")) {
+                        active.writeAndFlush(
+                            EngineWireFrame(streamID: streamID, opcode: .inferCancel, payload: data),
+                            promise: nil
+                        )
+                    }
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+        }
+        defer { cancelTask.cancel() }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let callbacks = ActiveStreamContinuations(
+                    onAdmitted: onAdmitted,
+                    onChunk: onChunk,
+                    finish: { result in
+                        continuation.resume(with: result)
+                    }
+                )
+                lock.lock()
+                guard let activeChannel = channel, activeChannel.isActive else {
+                    lock.unlock()
+                    continuation.resume(throwing: EngineIPCClientError.notConnected)
+                    return
+                }
+                activeStreams[streamID] = callbacks
+                lock.unlock()
+                let promise = activeChannel.eventLoop.makePromise(of: Void.self)
+                promise.futureResult.whenFailure { [weak self] error in
+                    self?.finishStream(streamID, with: .failure(error))
+                }
+                activeChannel.writeAndFlush(
+                    EngineWireFrame(streamID: streamID, opcode: .inferStart, payload: payload),
+                    promise: promise
+                )
+            }
+        } onCancel: { [weak self] in
+            let active: Channel? = self?.lock.withLock { self?.channel }
+            if let active, active.isActive,
+               let data = try? EngineJSONCodec.encode(EngineInferCancel(reason: "caller_cancelled")) {
+                active.writeAndFlush(
+                    EngineWireFrame(streamID: streamID, opcode: .inferCancel, payload: data),
+                    promise: nil
+                )
+            }
+        }
+    }
+
+    fileprivate func handleInboundFrame(_ frame: EngineWireFrame) {
+        switch frame.opcode {
+        case .helloAck:
+            lock.lock()
+            let cont = pendingHello
+            pendingHello = nil
+            lock.unlock()
+            do {
+                let ack = try EngineJSONCodec.decode(EngineHelloAck.self, from: frame.payload)
+                cont?.resume(returning: ack)
+            } catch {
+                cont?.resume(throwing: error)
+            }
+
+        case .controlResponse:
+            guard let resp = try? EngineJSONCodec.decode(EngineControlResponse.self, from: frame.payload) else {
+                return
+            }
+            lock.lock()
+            let cont = pendingControl.removeValue(forKey: resp.requestID)
+            lock.unlock()
+            cont?.resume(returning: resp)
+
+        case .eventPush:
+            guard let event = try? EngineJSONCodec.decode(EngineEventPush.self, from: frame.payload) else {
+                return
+            }
+            lock.lock()
+            if let snap = event.snapshot {
+                cachedSnapshot = snap
+            }
+            let handler = eventHandler
+            lock.unlock()
+            handler?(event)
+
+        case .inferAdmitted:
+            guard let admitted = try? EngineJSONCodec.decode(EngineInferAdmitted.self, from: frame.payload) else {
+                return
+            }
+            lock.lock()
+            let callbacks = activeStreams[frame.streamID]
+            lock.unlock()
+            callbacks?.onAdmitted(admitted)
+
+        case .inferChunk:
+            guard let chunk = try? EngineJSONCodec.decode(EngineInferChunk.self, from: frame.payload) else {
+                return
+            }
+            lock.lock()
+            let callbacks = activeStreams[frame.streamID]
+            lock.unlock()
+            callbacks?.onChunk(chunk)
+
+        case .inferComplete:
+            lock.lock()
+            let callbacks = activeStreams.removeValue(forKey: frame.streamID)
+            lock.unlock()
+            guard let callbacks else { return }
+            do {
+                let complete = try EngineJSONCodec.decode(EngineInferComplete.self, from: frame.payload)
+                if let snap = complete.snapshot {
+                    lock.lock()
+                    cachedSnapshot = snap
+                    lock.unlock()
+                }
+                callbacks.finish(.success(complete))
+            } catch {
+                callbacks.finish(.failure(error))
+            }
+
+        case .inferError:
+            lock.lock()
+            let callbacks = activeStreams.removeValue(forKey: frame.streamID)
+            lock.unlock()
+            guard let callbacks else { return }
+            if let inferErr = try? EngineJSONCodec.decode(EngineInferError.self, from: frame.payload) {
+                if inferErr.cancelled {
+                    callbacks.finish(.failure(CancellationError()))
+                } else {
+                    callbacks.finish(.failure(inferErr))
+                }
+            } else {
+                callbacks.finish(.failure(EngineIPCClientError.streamClosed))
+            }
+
+        default:
+            break
+        }
+    }
+
+    fileprivate func handleChannelInactive() {
+        lock.lock()
+        let helloCont = pendingHello
+        pendingHello = nil
+        let controlConts = pendingControl
+        pendingControl.removeAll()
+        let streamConts = activeStreams
+        activeStreams.removeAll()
+        if var snap = cachedSnapshot {
+            snap.modelLoaded = false
+            snap.state = "disconnected"
+            cachedSnapshot = snap
+        }
+        lock.unlock()
+
+        helloCont?.resume(throwing: EngineIPCClientError.streamClosed)
+        for (_, cont) in controlConts {
+            cont.resume(throwing: EngineIPCClientError.streamClosed)
+        }
+        for (_, stream) in streamConts {
+            stream.finish(.failure(EngineIPCClientError.streamClosed))
+        }
+    }
+}
+
+private final class EngineIPCClientChannelHandler: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = EngineWireFrame
+
+    private weak var client: EngineIPCClient?
+
+    init(client: EngineIPCClient) {
+        self.client = client
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let frame = unwrapInboundIn(data)
+        client?.handleInboundFrame(frame)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        client?.handleChannelInactive()
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        context.close(promise: nil)
+    }
+}
