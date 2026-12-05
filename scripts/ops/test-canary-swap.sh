@@ -399,7 +399,7 @@ eval "$(python3 - "$REPO_ROOT/phase3-binary/dist/static/autotune-candidates.json
 import hashlib, json, re, sys
 raw = open(sys.argv[1], "rb").read(); d = json.loads(raw)
 for k, r in sorted(d["rows"].items()):
-    if (k != "zai-org/glm-5.3-flash" and r["model_id"] != "Jundot/GLM-5.3-Flash-oQ4e-mtp"
+    if (r.get("runtime_status") == "recommendable" and k != "zai-org/glm-5.3-flash" and r["model_id"] != "Jundot/GLM-5.3-Flash-oQ4e-mtp"
             and re.fullmatch(r"[a-z0-9][a-z0-9._/-]*", k) and re.fullmatch(r"[A-Za-z0-9._/-]+", r["model_id"])
             and re.fullmatch(r"[0-9a-f]{64}", r.get("model_sha256") or "") and re.fullmatch(r"[A-Za-z0-9._-]+", r.get("model_revision") or "")):
         print("KEY=%s ROW_ID=%s ROW_REV=%s ROW_SHA=%s CAT_VER=%s CAT_HASH=%s" % (k, r["model_id"], r["model_revision"], r["model_sha256"], d["version"], hashlib.sha256(raw).hexdigest()))
