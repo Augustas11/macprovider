@@ -6,7 +6,7 @@ so nothing is cached).
 Cells (`--cell`), each one JSON document on stdout:
   idle-probe   PROBES probes alone: the probe latency with nothing else running.
   long-alone   the long prompt alone: its TTFT and output.
-  long-probes  the long prompt, and a probe (173 prompt tokens, max_tokens 1)
+  long-probes  the long prompt, and a probe (330 prompt tokens, max_tokens 1)
                sent every PROBE_INTERVAL s until the long prompt's first token.
   long-decode  a short-prompt row generating DECODE_TOKENS tokens, already
                decoding when the long prompt is sent: its tok/s while the long
