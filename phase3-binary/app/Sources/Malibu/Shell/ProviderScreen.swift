@@ -20,7 +20,9 @@ enum ProviderScreenPresentation {
         if engine.continuousBatchingActive == true {
             var line = String(localized: "On", comment: "Continuous batching on")
             if let total = engine.slotsTotal, total > 0, let free = engine.slotsFree {
-                line += " · " + String(localized: "\(free) of \(total) rows free", comment: "Continuous batching rows")
+                // The engine's batching rows, which are not customer slots.
+                let used = min(max(0, total - free), total)
+                line += " · " + String(localized: "\(used) of \(total) batching rows in use", comment: "Continuous batching rows")
             }
             if let waiting = engine.waitingRequests, waiting > 0 {
                 line += " · " + String(localized: "\(waiting) waiting", comment: "Continuous batching waiting")
@@ -97,12 +99,12 @@ enum ProviderScreenPresentation {
         return "\(time) · \(restartReason(restart.reason)) · \(version)"
     }
 
-    static func rows(_ s: AgentSnapshot) -> [Row] {
+    static func rows(_ s: AgentSnapshot, activity: EarnLiveActivity? = nil) -> [Row] {
         var rows: [Row] = []
         if let lifecycle = AgentSnapshotPresenter.lifecycleLine(s) {
             rows.append(Row(title: String(localized: "Provider status", comment: "Provider row"), value: lifecycle))
         }
-        rows.append(Row(title: String(localized: "Customer slots", comment: "Provider row"), value: AgentSnapshotPresenter.advertisedCapacityLine(s)))
+        rows.append(Row(title: String(localized: "Customer slots", comment: "Provider row"), value: AgentSnapshotPresenter.advertisedCapacityLine(s, activity: activity)))
         if let cb = continuousBatchingLine(s.providerEngine) {
             rows.append(Row(title: String(localized: "Continuous batching", comment: "Provider row"), value: cb))
         }
@@ -181,7 +183,7 @@ struct ProviderDetailsContent: View {
         VStack(alignment: .leading, spacing: 16) {
             StatusPillView(pill: AgentSnapshotPresenter.statusPill(agent.snapshot))
                 ShellPanel {
-                    ForEach(ProviderScreenPresentation.rows(agent.snapshot), id: \.title) { row in
+                    ForEach(ProviderScreenPresentation.rows(agent.snapshot, activity: agent.liveActivity), id: \.title) { row in
                         MetricRow(title: row.title, value: row.value)
                     }
                     HStack(spacing: 12) {

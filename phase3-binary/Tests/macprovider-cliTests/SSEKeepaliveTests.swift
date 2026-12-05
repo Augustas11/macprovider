@@ -42,6 +42,30 @@ final class SSEKeepaliveTests: XCTestCase {
         XCTAssertEqual(sink.count, 2)
     }
 
+    func testAReplyWaitingForABuyerIsKeptOpenPastTheQuietLimit() {
+        let sink = Sink()
+        let lease = LocalPreemptionLease()
+        let keepalive = SSEKeepalive(interval: .seconds(10), quietLimit: .seconds(300), emit: {
+            sink.append(SSEKeepalive.comment)
+        }, isWaiting: { lease.isWaitingForBuyer })
+        let start = ContinuousClock.now
+        keepalive.noteOutput(at: start)
+        lease.setWaitingForBuyer(true, progress: 1)
+        XCTAssertTrue(keepalive.tick(now: start.advanced(by: .seconds(900))))
+        lease.setWaitingForBuyer(false, progress: 1)
+        XCTAssertTrue(keepalive.tick(now: start.advanced(by: .seconds(1_190))), "The quiet clock starts when the wait ends")
+        XCTAssertFalse(keepalive.tick(now: start.advanced(by: .seconds(1_201))))
+        XCTAssertEqual(sink.count, 2)
+    }
+
+    func testAWaitWithoutSchedulerProgressStopsCountingAsAWait() {
+        let lease = LocalPreemptionLease()
+        lease.setWaitingForBuyer(true, progress: 1)
+        let start = ContinuousClock.now
+        XCTAssertTrue(lease.isWaitingForBuyer(at: start.advanced(by: .seconds(60))))
+        XCTAssertFalse(lease.isWaitingForBuyer(at: start.advanced(by: .seconds(121))))
+    }
+
     func testHeartbeatRunsOnlyWhileTheStreamIsOpen() async throws {
         let sink = Sink()
         let keepalive = SSEKeepalive(interval: .milliseconds(50)) { sink.append(SSEKeepalive.comment) }

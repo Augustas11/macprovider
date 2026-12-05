@@ -1,0 +1,32 @@
+name: pr-cache-cleanup
+
+# A pull request's build caches are readable only by that pull request. Once it
+# closes they only fill the repository's 10 GB limit, which evicts the CLI
+# release caches (#2620).
+on:
+  pull_request:
+    types: [closed]
+
+# The CI run's own group: a run still going is cancelled first, so it cannot
+# save a cache after the delete.
+concurrency:
+  group: ci-refs/pull/${{ github.event.pull_request.number }}/merge
+  cancel-in-progress: true
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    name: delete the closed PR's caches
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # A fork's token is read-only here, and forks save few caches.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - name: Delete caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF: refs/pull/${{ github.event.pull_request.number }}/merge
+        run: gh cache delete --all --ref "$REF" --succeed-on-no-caches

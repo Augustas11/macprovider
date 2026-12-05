@@ -94,8 +94,7 @@ struct ModelsHubScreen: View {
                 ModelDownloadBanner(store: store)
                 let recent = ModelsHubPresentation.recentDownloads(store.history)
                 if store.download == nil && store.downloadResult == nil && recent.isEmpty {
-                    Text(ModelsHubPresentation.emptyDownloads)
-                        .foregroundStyle(.secondary)
+                    MalibuEmptyState(systemImage: "arrow.down.circle", message: ModelsHubPresentation.emptyDownloads)
                         .accessibilityIdentifier("malibu.models.downloads.empty")
                 }
                 ForEach(recent) { entry in

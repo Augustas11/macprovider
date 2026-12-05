@@ -45,6 +45,62 @@ struct MalibuSegmentedPicker<SelectionValue: Hashable, Content: View>: View {
     }
 }
 
+/// What a screen or pane shows when it has nothing to list yet.
+struct MalibuEmptyState<Actions: View>: View {
+    let systemImage: String
+    let title: String?
+    let message: String
+    let note: String?
+    @ViewBuilder let actions: () -> Actions
+
+    init(
+        systemImage: String,
+        title: String? = nil,
+        message: String,
+        note: String? = nil,
+        @ViewBuilder actions: @escaping () -> Actions
+    ) {
+        self.systemImage = systemImage
+        self.title = title
+        self.message = message
+        self.note = note
+        self.actions = actions
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: systemImage)
+                .font(.system(size: 32))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            if let title {
+                Text(title)
+                    .font(.title3.weight(.semibold))
+            }
+            Text(message)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let note {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            actions()
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: 480)
+        .padding(MalibuDesign.pagePadding)
+        .frame(maxWidth: .infinity)
+    }
+}
+
+extension MalibuEmptyState where Actions == EmptyView {
+    init(systemImage: String, title: String? = nil, message: String, note: String? = nil) {
+        self.init(systemImage: systemImage, title: title, message: message, note: note) { EmptyView() }
+    }
+}
+
 /// Compact toggle chip for the Chat composer bar (replaces stacked header rows).
 struct MalibuComposerChip: View {
     let title: String

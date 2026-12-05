@@ -34,9 +34,10 @@ struct AgentsScreen: View {
             if let selected {
                 conversation(selected)
             } else {
-                ContentUnavailableView("Choose an agent", systemImage: "person.crop.rectangle.stack",
-                                       description: Text("Create an agent with instructions, a model and the tools it can use."))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                MalibuEmptyState(systemImage: "person.crop.rectangle.stack", title: "Choose an agent",
+                                 message: "Create an agent with instructions, a model and the tools it can use.")
+                    // A split pane is measured at its minimum width, where text would wrap into a tall column.
+                    .frame(minWidth: 340, minHeight: 0, maxHeight: .infinity)
             }
         }
         .sheet(item: $editing) { agent in
@@ -66,13 +67,12 @@ struct AgentsScreen: View {
                 }
             }
             Divider()
-            ScrollView {
-                if session.transcript.isEmpty {
-                    Text("Send a message to start a conversation.")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    ChatAnswerView(text: session.transcript)
-                }
+            if session.transcript.isEmpty {
+                MalibuEmptyState(systemImage: "bubble.left.and.bubble.right",
+                                 message: "Send a message to start a conversation.")
+                    .frame(maxHeight: .infinity)
+            } else {
+                ScrollView { ChatAnswerView(text: session.transcript) }
             }
             if let approval = session.pendingApproval {
                 AgentToolApprovalView(server: approval.server, tool: approval.tool, arguments: approval.arguments,

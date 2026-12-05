@@ -6,6 +6,7 @@ struct MenuBarGlance: View {
     @ObservedObject var agent: MalibuAgent
     @ObservedObject private var models = ModelManagementStore.shared
     @StateObject private var stats = LocalServingStatsStore()
+    @State private var liveSpeed = LiveDecodeSpeed()
     let onAction: (MenuBarController.Action) -> Void
 
     private var snapshot: AgentSnapshot { agent.snapshot }
@@ -38,10 +39,13 @@ struct MenuBarGlance: View {
                         Text(EarnLivePresentation.strip(snapshot, activity: agent.liveActivity).headline)
                     }
                 }
-                if let rate = stats.snapshot?.session.avgDecodeTokPerSec {
+                if let speed = liveSpeed.line(average: stats.snapshot?.session.avgDecodeTokPerSec) {
                     GridRow {
                         Text("Decode").foregroundStyle(.secondary)
-                        Text(LocalServingStatsFormatter.tokPerSec(rate) + " average").monospacedDigit()
+                        Text(speed)
+                            .monospacedDigit()
+                            .help("Now: every request on this Mac together. Average: one request.")
+                            .accessibilityIdentifier("malibu.menubar.decode")
                     }
                 }
             }
@@ -73,7 +77,21 @@ struct MenuBarGlance: View {
             )
         }
         .task { await agent.runLiveActivityPolling() }
+        .task { await pollLiveSpeed() }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("malibu.menubar.glance")
+    }
+
+    /// Runs only while the popover is open.
+    private func pollLiveSpeed() async {
+        while !Task.isCancelled {
+            var status: InstalledProviderMonitor.StatusSnapshot?
+            if let port = ProviderConfig.readHTTPPort() {
+                status = await InstalledProviderMonitor.fetchStatus(port: port, timeout: 2)
+            }
+            guard !Task.isCancelled else { return }
+            liveSpeed.observe(tokens: status?.modelProgressTokens, serviceInstanceID: status?.serviceInstanceID, at: Date())
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+        }
     }
 }

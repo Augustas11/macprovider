@@ -530,23 +530,22 @@ struct DiscoverScreen: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if DiscoverPresentation.catalogRows(store.rows).isEmpty {
-                    Text(store.listState == .checking
-                         ? String(localized: "Loading the catalog…", comment: "Discover loading")
-                         : DiscoverPresentation.emptyCatalog)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(12)
+                    MalibuEmptyState(
+                        systemImage: "square.stack.3d.up",
+                        message: store.listState == .checking
+                            ? String(localized: "Loading the catalog…", comment: "Discover loading")
+                            : DiscoverPresentation.emptyCatalog
+                    )
                 } else if visible.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(mode == .recommended ? DiscoverPresentation.emptyRecommended : DiscoverPresentation.emptyFilter)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                    MalibuEmptyState(
+                        systemImage: "magnifyingglass",
+                        message: mode == .recommended ? DiscoverPresentation.emptyRecommended : DiscoverPresentation.emptyFilter
+                    ) {
                         if mode == .recommended, let browseModels {
                             Button("Browse all models", action: browseModels)
                                 .accessibilityIdentifier("malibu.models.recommended.browse")
                         }
                     }
-                    .padding(12)
                 } else {
                     // SPEC-044-R004: visible once at the top of the scroll
                     // container that holds every rate.

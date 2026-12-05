@@ -54,8 +54,8 @@ struct TerminalScreen: View {
                     }
                     .id(session.id)
                 } else {
-                    Text("Open a Shell or coding harness with +.").foregroundStyle(.secondary)
-                    Spacer()
+                    MalibuEmptyState(systemImage: "terminal", message: "Open a Shell or coding harness with +.")
+                        .frame(maxHeight: .infinity)
                 }
             }
         }

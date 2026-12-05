@@ -213,6 +213,217 @@ final class SwarmPhase3Tests: XCTestCase {
         }
     }
 
+    func testYAMLSpecRoundTripsAndReadsHandWrittenFiles() throws {
+        let agent = AgentDefinition(name: "Ana: \"lead\" # 1\u{2028}", target: .network)
+        for tpl in SwarmStarterTemplate.allCases {
+            let spec = SwarmSpecPortable.from(definition: tpl.makeDefinition(defaultAgentID: agent.id), agentsLookup: [agent.id: agent])
+            let yaml = try SwarmSpecYAML.text(for: spec)
+            XCTAssertEqual(try SwarmSpecPortable.decode(Data(yaml.utf8)), spec, yaml)
+            for text in [yaml, try spec.encodePrettyJSON()] {
+                XCTAssertEqual(try SwarmSpecPortable.decode(Data([0xEF, 0xBB, 0xBF]) + Data(text.utf8)), spec, text)
+            }
+        }
+        let written = """
+        ---
+        # A panel
+        schema_version: malibu.swarms.v1
+        name: 'Ana''s panel'
+        swarm_type: ConcurrentWorkflow
+        council_enabled: false
+        max_concurrency: 2
+
+        agents:
+        - agent_name: Reviewer
+          seat_id: code
+          role: worker
+          runtime: namedAgent
+        """
+        let definition = try SwarmSpecPortable.decode(Data(written.replacingOccurrences(of: "\n", with: "\r\n").utf8)).makeDefinition(agents: [])
+        XCTAssertEqual(definition.name, "Ana's panel")
+        XCTAssertEqual(definition.maxConcurrency, 2)
+        XCTAssertEqual(definition.seats.map(\.seatID), ["code"])
+    }
+
+    func testSpecImportRefusesYAMLOutsideTheSubsetAndDeepJSON() {
+        for yaml in [
+            "name: &a x", "name: *a", "name: !!python/object x", "agents: [a]", "name: {a: b}", "name: |", "name: yes", "name: 1.5",
+            "name: a: b", "name: \"a\" # note", "name: 'a'b'", "name: \"a", "\tname: a", "name", "- name: a", "a:\n  b: c",
+            "agents:\n  - seat_id: a\n      role: b", "agents:\n  - seat_id: a\n - seat_id: b",
+        ] {
+            XCTAssertThrowsError(try SwarmSpecPortable.decode(Data(yaml.utf8)), yaml) { XCTAssertTrue($0 is SwarmSpecYAMLError, yaml) }
+        }
+        XCTAssertThrowsError(try SwarmSpecPortable.decode(Data("name: a\nname: b".utf8))) {
+            XCTAssertEqual(($0 as? SwarmSpecYAMLError)?.line, 2)
+        }
+        let deep = "{\"a\":" + String(repeating: "[", count: 100_000)
+        for json in [deep, "{\"name\":\"a\",\"name\":\"b\"}"] {
+            XCTAssertThrowsError(try SwarmSpecPortable.decode(Data(json.utf8))) {
+                XCTAssertEqual($0 as? SwarmSpecImportError, .malformed)
+            }
+        }
+    }
+
+    func testHostedExportMatchesTheSharedFixture() throws {
+        var agent = AgentDefinition(name: "Worker", instructions: "You are careful.", target: .network, model: "malibu/test-model")
+        agent.sampling.temperature = 0.5
+        func swarm(_ topology: SwarmTopology, council: Bool = false) -> SwarmDefinition {
+            SwarmDefinition(
+                name: "Fixture", topology: topology,
+                seats: [
+                    SwarmSeatDefinition(seatID: "a", agentID: agent.id, isLead: true, instructions: "Check the facts."),
+                    SwarmSeatDefinition(seatID: "b", agentID: agent.id, instructions: "Check the logic."),
+                ],
+                flowExpression: topology == .flow ? "a -> b" : nil, councilEnabled: council
+            )
+        }
+        func request(_ swarm: SwarmDefinition) throws -> Any {
+            let data = try SwarmHostedRequest.make(from: swarm, agents: [agent], task: " Review the plan.\n").encodePrettyJSON()
+            return try JSONSerialization.jsonObject(with: data)
+        }
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0 ..< 5 { root.deleteLastPathComponent() }
+        let fixture = try Data(contentsOf: root.appendingPathComponent("test/fixtures/swarm-hosted-requests.json"))
+        let exported: [String: Any] = [
+            "panel": try request(swarm(.panel)),
+            "council": try request(swarm(.panel, council: true)),
+            "flow": try request(swarm(.flow)),
+            "team": try request(swarm(.team)),
+        ]
+        XCTAssertEqual(exported as NSDictionary, try XCTUnwrap(JSONSerialization.jsonObject(with: fixture) as? NSDictionary))
+
+        func assertRefused(_ swarm: SwarmDefinition, task: String = "Go", line: UInt = #line) {
+            XCTAssertThrowsError(try SwarmHostedRequest.make(from: swarm, agents: [agent], task: task), line: line) {
+                XCTAssertTrue($0 is SwarmHostedExportError, line: line)
+            }
+        }
+        assertRefused(SwarmStarterTemplate.legionTestDrivenFix.makeDefinition(defaultAgentID: agent.id))
+        assertRefused(swarm(.flow, council: true))
+        assertRefused(swarm(.panel), task: " ")
+        var supporting = swarm(.panel)
+        supporting.seats[1].underTest = false
+        assertRefused(supporting)
+        let original = agent
+        for change: (inout AgentSampling) -> Void in [{ $0.stop = ["END"] }, { $0.seed = 1 }, { $0.topK = 40 }, { $0.topP = 0.5 }] {
+            change(&agent.sampling)
+            assertRefused(swarm(.panel))
+            agent = original
+        }
+        agent.target = .thisMac
+        assertRefused(swarm(.panel))
+    }
+
+    func testHostedExportKeepsTextAsWrittenAndRefusesKeys() throws {
+        var agent = AgentDefinition(name: "Worker", target: .network, model: "malibu/test-model")
+        let swarm = SwarmDefinition(name: "Plain", seats: [SwarmSeatDefinition(seatID: "a", agentID: agent.id)])
+        for text in [
+            "Write a basic calculator in Swift", "risk-management-plan", "sk-learn-pipeline-for-the-2026-forecast",
+            "Explain bearer authentication-tokens", "Rename mp_session_cookie_name_v2",
+        ] {
+            agent.instructions = text
+            let request = try SwarmHostedRequest.make(from: swarm, agents: [agent], task: text)
+            XCTAssertEqual(request.task, text)
+            XCTAssertEqual(request.agents[0].systemPrompt, text)
+        }
+        // Built here so that no scanner takes the test for a leaked key.
+        let random = "aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY"
+        for key in ["sk-" + random, "sk-proj-" + random, "mp_" + random, "ghp_" + random, "Bearer " + random] {
+            agent.instructions = "Help."
+            XCTAssertThrowsError(try SwarmHostedRequest.make(from: swarm, agents: [agent], task: "Use \(key) now"), key)
+            agent.instructions = "Use \(key)."
+            XCTAssertThrowsError(try SwarmHostedRequest.make(from: swarm, agents: [agent], task: "Go"), key)
+        }
+    }
+
+    func testLegionJudgesPickTheBestDiffAndNeverPassAnUnreadableReview() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("swarm-judges-\(UUID().uuidString)", isDirectory: true)
+        let repo = tmp.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: tmp) }
+        try "base\n".write(to: repo.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+        for arguments in [["init"], ["add", "a.txt"], ["-c", "user.name=T", "-c", "user.email=t@malibu.local", "commit", "-m", "init"]] {
+            let result = try await SwarmSubprocessRunner.run(
+                executablePath: "/usr/bin/git", arguments: ["-C", repo.path] + arguments, workingDirectory: nil, timeoutSeconds: 10
+            )
+            XCTAssertEqual(result.exitCode, 0, result.stderr)
+        }
+        var agent = AgentDefinition(name: "Judge", target: .network)
+        agent.workspaceTools = true
+        agent.servers = [MCPServerConfiguration(name: "Tools", command: "/usr/bin/true")]
+        var reviewer: AgentDefinition?
+        let candidates = ["crash", "good", "best", "mute", "bug", "same"]
+        var swarm = SwarmDefinition(
+            name: "Judged", topology: .legion,
+            seats: candidates.map { SwarmSeatDefinition(seatID: $0, runtime: .cliHarness, cliHarness: TerminalHarness.codex.rawValue) }
+                + ["judge-1", "judge-2"].map { SwarmSeatDefinition(seatID: $0, agentID: agent.id, isJudge: true) },
+            workspacePath: repo.path
+        )
+        let runner = SwarmRunner(
+            store: SwarmStore(directory: tmp.appendingPathComponent("store", isDirectory: true)),
+            executeSeat: { judge, prompt, _, _, seatID in
+                XCTAssertFalse(judge.workspaceTools)
+                XCTAssertTrue(judge.servers.isEmpty)
+                reviewer = judge
+                func review(_ score: String, _ verdict: String) -> String { "Agent: Notes.\nSCORE: \(score)\nVERDICT: \(verdict)" }
+                let clean = "PASS (0 CRITICAL, 0 HIGH, 0 MEDIUM, 0 LOW)"
+                if prompt.contains("> +good") { return review("60", clean) }
+                if prompt.contains("> +best") { return review("90", clean) }
+                if seatID == "judge-1" { return review("100", clean) }
+                if prompt.contains("> +crash") { throw ChatFailure.unavailable }
+                if prompt.contains("> +mute") { return "Agent: Looks perfect.\n" + "VERDICT: \(clean)" }
+                return review("99", "FAIL (0 CRITICAL, 1 HIGH, 0 MEDIUM, 0 LOW)")
+            },
+            executeCLISeat: { _, _, _, worktree, _, seatID in
+                if seatID != "same" {
+                    try "\(seatID)\n".write(to: worktree.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
+                }
+                return "done"
+            },
+            fetchUsage: { _ in throw ChatFailure.unavailable }
+        )
+        runner.start(swarm: swarm, agents: [agent], goal: "Edit a.txt")
+        while runner.isRunning { try await Task.sleep(for: .milliseconds(20)) }
+
+        let body = SwarmRunner.reviewBody(
+            agent: try XCTUnwrap(reviewer), prompt: "the diff", capability: ChatCapability(model: "m", generation: nil, guaranteedTools: true)
+        )
+        XCTAssertNil(body["tools"])
+        let messages = try XCTUnwrap(body["messages"] as? [[String: String]])
+        XCTAssertEqual(messages.map { $0["role"] }, ["system", "user"])
+        XCTAssertTrue(messages[0]["content"]?.hasSuffix(SwarmLegionCouncil.reviewRequest) == true)
+        XCTAssertEqual(messages[1]["content"], "the diff")
+
+        XCTAssertEqual(runner.winnerSeatID, "best")
+        let passed = runner.gradeResults.values.filter(\.passed).map(\.seatID).sorted()
+        XCTAssertEqual(passed, ["best", "good"])
+        XCTAssertEqual(runner.gradeResults.count, candidates.count)
+        XCTAssertEqual(runner.gradeResults.values.first { $0.seatID == "best" }?.score, 90)
+        // The first diff's failed review still shows after later reviews succeed.
+        XCTAssertEqual(runner.seatStates.first { $0.seatID == "judge-2" }?.status, .failed)
+        XCTAssertFalse(SwarmLegionCouncil.grade(seatID: "x", diff: "d", judges: [], durationSeconds: 0).passed)
+        XCTAssertNotNil(SwarmLegionCouncil.refusal(of: String(repeating: "x", count: SwarmLegionCouncil.maxDiffBytes + 1)))
+
+        let spec = SwarmSpecPortable.from(definition: swarm, agentsLookup: [agent.id: agent])
+        XCTAssertEqual(try spec.makeDefinition(agents: [agent]).judgeSeatIDs, ["judge-1", "judge-2"])
+        swarm.gradeCommand = "true"
+        XCTAssertTrue(swarm.judgeSeatIDs.isEmpty)
+        swarm.seats.removeFirst(candidates.count)
+        XCTAssertThrowsError(try swarm.validate())
+    }
+
+    func testCodingSwarmIsOfferedTheProjectFolderOnlyWhenItHasNone() {
+        var swarm = SwarmStarterTemplate.legionTestDrivenFix.makeDefinition(defaultAgentID: nil)
+        swarm.offerWorkspace(nil)
+        XCTAssertNil(swarm.workspacePath)
+        swarm.offerWorkspace("/project")
+        XCTAssertEqual(swarm.workspacePath, "/project")
+        swarm.offerWorkspace("/other")
+        XCTAssertEqual(swarm.workspacePath, "/project")
+
+        var panel = SwarmStarterTemplate.fourLaneAudit.makeDefinition(defaultAgentID: nil)
+        panel.offerWorkspace("/project")
+        XCTAssertNil(panel.workspacePath)
+    }
+
     func testCouncilLaneSummaryNeverShowsZerosWithoutAVerdict() {
         XCTAssertEqual(lane("VERDICT: FAIL (1 CRITICAL, 2 HIGH, 3 MEDIUM, 4 LOW)").severitySummary, "1 CRITICAL · 2 HIGH · 3 MEDIUM · 4 LOW")
         XCTAssertEqual(lane("Looks fine.").severitySummary, "No readable verdict")

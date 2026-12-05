@@ -1,6 +1,12 @@
 # SPEC-025 — Native Mac App (signed `.dmg`, native Mac app with menu-bar presence)
 
-Status: DRAFT v0.49.0 · Owner: @Augustas11 · Target: 2026 Q3
+Status: DRAFT v0.50.0 · Owner: @Augustas11 · Target: 2026 Q3
+
+**Change log v0.50.0 (2026-12-04, Related: #2574, #2646):**
+R001 adds the project switcher, which R011 and R016 read. R002, R004, R007 and
+R008 show slots in use out of the total with one wording. R004 adds a Keep
+loaded switch to model rows. R009 and R010 add the optional ⌥Space
+quick ask, off by default. §3.2 shows the live decode speed. Existing requirement IDs remain stable.
 
 **Change log v0.49.0 (2026-12-03, Related: #2574):**
 R001, R002, R004, R009 and R020 follow the flat, workspace-first layout: a
@@ -758,8 +764,9 @@ time (60–240 s for the first model) in the background.
   (`MalibuAgent.swift:307-355`). Steady-state health poll
   every 15 s (`:381-407`); first-attach polls every 2 s up to 600 s (`:188-226`).
 - Menu: a left-click on the menu-bar icon opens a small popover with the status
-  pill, the model, its approximate memory, current activity, the average decode
-  speed when reported, Pause or Resume, Quick Chat and Open Malibu. It shows
+  pill, the model, its approximate memory, current activity, the
+  decode speed (live while tokens are generated, else the reported average),
+  Pause or Resume, Quick Chat and Open Malibu. It shows
   reported values only and no earnings. A right-click opens the menu.
 - Earn (the Earn section of the main window, §3.2.1): one **status pill** (Serving, Paused,
   Setting up, Not receiving work, Needs attention, Not running) describing
@@ -838,18 +845,29 @@ projections (SPEC-044-R004), colour never the only signal.
   Cmd-K MUST open a palette that goes to any screen, saved swarm or Settings
   group, starts a chat with a network model, and offers a model switch only
   where the Models section offers one, behind the same confirmation.
+  The sidebar MUST offer a project switcher: the user picks one folder, recent
+  folders, or no project. The choice persists as a path only, and Chat Agent
+  mode (R011) and new Terminal tabs (R016) start in it. The
+  Legion swarm editor fills an empty folder from the active project; saved swarms
+  do not change. A project whose folder is missing counts as no project and is
+  marked as missing.
   The minimum content size is 820 × 560 pt, and no section may grow the
   window past its frame. Chat follows the capability-gated local-use requirements in §3.2.2.
 - **SPEC-025-R002 Sidebar header and footer.** The sidebar header MUST show
   the brand tile, "Malibu" and the §3.2 status pill. The footer MUST show the
   model the provider reports in its local status (last path component; the
-  full id as help text) and, when reported, the slot count and thermal state;
+  full id as help text) and, when reported, the slots and thermal state;
   it shows "No model loaded" rather than a guess. While the provider starts or
   loads a model, the footer MUST say so and hide the slot count and thermal
   state; only then MAY it name the configured model, as "Loading <model>…". The
   status pill MUST NOT read Serving until the provider reports a loaded model. Text that comes from the provider (model ids, reasons,
   log lines) is shown as one plain line with control, format and separator
   characters removed and its length capped.
+  Customer slots MUST read "N of M slots in use" wherever the app shows them,
+  from the provider's running-request count. N never exceeds M and leaves out
+  local chats. Without a fresh read only the total shows. With several
+  loaded models, a model's count shows only when the used slots of all loaded
+  models add up to the running-request count; otherwise only its total shows.
 - **SPEC-025-R003 Earn.** Earn MUST keep the Phase 1 status
   pill, status notice and Earnings card (§3.2) and add: a **Your model** card
   with the served model, the switching line (R004), and, for a trusted current
@@ -895,7 +913,7 @@ projections (SPEC-044-R004), colour never the only signal.
   *Also loaded (v0.47.0).* When the local status lists more than one loaded
   model (`warm_models`, SPEC-001 §6.16), On this Mac MUST show an **Also
   loaded** section with each model loaded beside the current one: its
-  readable title and exact identifier, and its slots and context ("Loading…"
+  readable title and exact identifier, and its slots (R002 wording) and context ("Loading…"
   or "Unloading…" while it loads or unloads). Each such model offers
   **Keep loaded** (`models warm load <model> --save`, offered only while
   config.yaml does not already load it at start) and **Unload**
@@ -910,6 +928,14 @@ projections (SPEC-044-R004), colour never the only signal.
   rejected), and a model loaded beside the current one is listed like any
   other row, not as the current model. With one model loaded there is no
   such section.
+  *Keep loaded switch (v0.50.0).* Each row whose model the provider can load
+  from weights on this Mac MUST offer a **Keep loaded** switch that runs the
+  same two commands. It is on while config.yaml loads the model at start, on and
+  disabled for the served model, and disabled while the provider is not running,
+  while the model loads or unloads, while another such action runs, and when the
+  model does not fit. A model that config.yaml loads at start but the running
+  provider does not list as loaded MUST read "Not loaded now" with a **Load**
+  action. Models of other local runtimes have no switch.
 - **SPEC-025-R005 Switch confirmation and progress.** Before a switch or
   revert, Malibu MUST state: the from and to models; that customers get a
   "provider loading" response (HTTP 503) while the new model loads and
@@ -932,8 +958,8 @@ projections (SPEC-044-R004), colour never the only signal.
   limited to letters, digits, space, dot, dash and underscore, never starting
   with a dash.
 - **SPEC-025-R007 Provider.** Provider details inside Earn MUST show the status pill, the
-  lifecycle line, customer slots, continuous batching state (on with free rows
-  and waiting requests, off, or not active), native MTP state (on with mean
+  lifecycle line, customer slots (R002 wording), continuous batching state (on with
+  batching rows in use and waiting requests, off, or not active), native MTP state (on with mean
   accepted tokens per step, ready, paused after a fallback, off, or not
   available), the current queue/thermal/GPU/latency chips, requests, tokens,
   the current run and restarts, and the loopback endpoints with a note that
@@ -958,13 +984,15 @@ projections (SPEC-044-R004), colour never the only signal.
   repair state), Logs (the redacted recent provider log tail, at most 300
   lines of at most 500 characters each, with idle-warm-up lines collapsed into
   a count and a Problems filter) and Status (app and provider software
-  versions, status contract, lifecycle, slots).
+  versions, status contract, lifecycle, slots with the R002 wording).
 - **SPEC-025-R009 Settings.** Settings MUST group its content as General &
   Startup, Local API & Connected Apps, Models & Storage, Payouts & Invites, and
   Updates & About. Settings MUST host the payout wallet with the
   cooling-off rule (§3.2), the invite panel (§3.2), an "Open Malibu at login"
   toggle backed by `SMAppService.mainApp`, persisted menu-bar visibility and
   Dock presence controls that apply immediately without restarting the app,
+  a toggle, off by default, for the R010 quick ask with a plain note when macOS refuses its
+  shortcut,
   provider software update status with the
   install action when an update is available, the model settings (local
   runtimes, background recommendations) and About (app and provider software
@@ -996,11 +1024,18 @@ projections (SPEC-044-R004), colour never the only signal.
   SPEC-001-R011. Do not send buyer keys,
   settlement metadata or privacy headers to the loopback endpoint. The
   loopback trust policy is SPEC-001-R009, not an authentication assertion.
+  *Quick ask (v0.50.0).* ⌥Space opens a small panel over any app that asks the
+  loaded model under the same rules, and always on this Mac. It has no tools,
+  saves nothing, and Esc or ⌥Space closes it and stops the reply. The shortcut
+  MUST need no Accessibility or Input Monitoring permission. It is off by
+  default and registered exclusively, so one press never opens Malibu and another
+  app together; when macOS refuses it, the rest of the app is unaffected.
 - **SPEC-025-R011 Bounded Agent mode.** Agent mode MUST be explicit and
   available only when the current loaded runtime advertises guaranteed tool
   selection under SPEC-018. Tools MUST come from a fixed app-owned registry
-  of read-only workspace operations. The user selects the workspace root;
-  a model cannot select or widen it. No shell, file mutation, arbitrary
+  of read-only workspace operations. The user selects the workspace root, in
+  Chat or as the R001 project; a model cannot select or widen it. A project is
+  taken automatically only by a chat with no turns and no attachments. No shell, file mutation, arbitrary
   network access or executable tool registration is permitted. Validate
   names and argument schemas before execution. Root and intermediate file
   access MUST use descriptor-relative no-follow checks at open time, so
@@ -1145,8 +1180,8 @@ projections (SPEC-044-R004), colour never the only signal.
   absolute, nonempty entries (no `.` or relative entries), and MUST be carried
   into every harness launch environment, including managed launchers, so
   env-based interpreters resolve consistently. Missing entries say "Not installed". Shell runs
-  `$SHELL -l` (fallback `/bin/zsh`) in the home directory; users may choose
-  a working folder per tab.
+  `$SHELL -l` (fallback `/bin/zsh`) in the R001 project folder, else the home directory;
+  users may choose a working folder per tab.
   Harnesses MUST use the Malibu gateway and saved R012 Keychain buyer key,
   never the loopback provider. Terminal MUST make no privacy claim and MUST
   NOT show a privacy warning. The R012 buyer-key disclosure sentence remains

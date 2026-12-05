@@ -276,11 +276,18 @@ final class TerminalTabs: ObservableObject {
     static let limit = 8
     @Published private(set) var sessions: [TerminalSession] = []
     @Published var selection: UUID?
+    private let projectFolder: @MainActor () -> URL?
+
+    /// New tabs start in the active project, else in the home directory.
+    init(projectFolder: @escaping @MainActor () -> URL? = { ProjectFolderStore.shared.activeFolder }) {
+        self.projectFolder = projectFolder
+    }
 
     @discardableResult
     func add(_ harness: TerminalHarness) -> TerminalSession? {
         guard sessions.count < Self.limit else { return nil }
         let session = TerminalSession(harness: harness)
+        if let folder = projectFolder() { session.workingDirectory = folder }
         sessions.append(session)
         selection = session.id
         return session

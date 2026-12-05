@@ -1511,7 +1511,9 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     CBTrace.log(auditRequestID, "http_runtime_call")
                     let requestTimeline = timeline
                     var (completion, servedSnapshot) = try await RequestTimeline.$current.withValue(requestTimeline) {
-                        try await modelRuntime.completeWithServedSnapshot(request, with: handle, shouldCancel: { disconnect.isDisconnected || localLease?.isPreempted == true })
+                        try await LocalPreemptionLease.$current.withValue(localLease) {
+                            try await modelRuntime.completeWithServedSnapshot(request, with: handle, shouldCancel: { disconnect.isDisconnected || localLease?.isPreempted == true })
+                        }
                     }
                     CBTrace.log(auditRequestID, "http_runtime_returned")
                     requestTimeline.noteResponseComplete(completion)
@@ -1950,8 +1952,25 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 let requestTimeline = timeline
                 // A quiet stream (a tool call being buffered, a long prefill)
                 // still sends a comment every 10 s so clients do not time out.
-                let keepalive = SSEKeepalive { writer.writeRawSSE(SSEKeepalive.comment) }
+                // SPEC-001-R011: a local reply waiting for a buyer also sends
+                // an empty content delta, because clients end a stream that
+                // carries no data events for minutes. The Messages and
+                // Responses adapters drop that delta, not the comment.
+                let keepalive = SSEKeepalive(emit: {
+                    writer.writeRawSSE(SSEKeepalive.comment)
+                    guard localLease?.isWaitingForBuyer == true else { return }
+                    writer.writeSSEJSON(
+                        Self.chatCompletionChunk(
+                            id: id,
+                            created: created,
+                            model: request.model,
+                            delta: ["content": ""],
+                            finishReason: NSNull()
+                        )
+                    )
+                }, isWaiting: { localLease?.isWaitingForBuyer == true })
                 var completion = try await keepalive.during {
+                  try await LocalPreemptionLease.$current.withValue(localLease) {
                   try await RequestTimeline.$current.withValue(requestTimeline) {
                     try await modelRuntime.stream(request, with: handle, shouldCancel: { disconnect.isDisconnected || localLease?.isPreempted == true }) { chunk in
                         // SPEC-001-R015: progress is a relay-only signal; the
@@ -2000,6 +2019,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                             break
                         }
                     }
+                  }
                   }
                 }
                 completion.timeline = requestTimeline

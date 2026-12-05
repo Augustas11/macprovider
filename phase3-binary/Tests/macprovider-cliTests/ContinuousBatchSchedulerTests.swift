@@ -11574,6 +11574,289 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
         XCTAssertEqual(buyerResult.terminalStatus, .length)
     }
 
+    /// SPEC-001-R011 (issue #2646): a local row that is decoding waits while a
+    /// buyer runs native MTP, then continues with nothing lost or repeated.
+    func testLocalRowWaitsForANativeMTPBuyerAndContinues() async throws {
+        let decodeGate = AsyncGate()
+        let backend = ScriptedBackend(
+            scripts: ["local": [1, 2, 3, 4, 5, 6, 7, 8], "buyer": Array(100..<120)],
+            prefillTokens: ["buyer": 99],
+            decodeGate: decodeGate
+        )
+        let scheduler = try await makeScheduler(
+            maxActiveRows: 2, tokenDeliveryBufferLimit: 64, backend: backend
+        )
+        let lease = LocalPreemptionLease()
+        let recorder = TokenEventRecorder()
+        let local = Task {
+            try await scheduler.submit(.init(
+                id: "local", conversationKey: "", promptTokens: [1], maxOutputTokens: 8, localLease: lease
+            ), tokenSink: { recorder.append($0) })
+        }
+        try await eventually { await backend.decodeCallCount() == 1 }
+        let buyer = Task {
+            try await scheduler.submit(Self.nativeRequest(
+                id: "buyer", promptTokens: [10], maxOutputTokens: 8,
+                proposals: [], maximumDepth: 1, maximumActiveRows: 1
+            ))
+        }
+        try await eventually { await scheduler.metrics().waitingCount == 1 }
+        await decodeGate.open()
+
+        let buyerResult = try await buyer.value
+        let localResult = try await local.value
+        XCTAssertEqual(buyerResult.outputTokens.count, 8)
+        XCTAssertEqual(buyerResult.terminalStatus, .length)
+        XCTAssertEqual(localResult.outputTokens, [1, 2, 3, 4, 5, 6, 7, 8])
+        XCTAssertEqual(localResult.terminalStatus, .length)
+        XCTAssertEqual(recorder.events().map(\.token), [1, 2, 3, 4, 5, 6, 7, 8], "each token is delivered once")
+        XCTAssertFalse(lease.isPreempted)
+        XCTAssertFalse(lease.isWaitingForBuyer)
+        try await assertBuyerRanNativeAlone(backend)
+    }
+
+    /// The same for a local request that arrives while the buyer is running.
+    func testLocalRequestArrivingBesideANativeMTPBuyerWaitsForIt() async throws {
+        let verifyGate = AsyncGate()
+        let backend = ScriptedBackend(
+            scripts: ["local": [1, 2, 3], "buyer": Array(100..<120)],
+            prefillTokens: ["buyer": 99],
+            nativeVerifyGate: verifyGate
+        )
+        let scheduler = try await makeScheduler(
+            maxActiveRows: 2, tokenDeliveryBufferLimit: 64, backend: backend
+        )
+        let buyer = Task {
+            try await scheduler.submit(Self.nativeRequest(
+                id: "buyer", promptTokens: [10], maxOutputTokens: 8,
+                proposals: [], maximumDepth: 1, maximumActiveRows: 1
+            ))
+        }
+        try await eventually { await backend.nativeVerifyBatches().count == 1 }
+        let lease = LocalPreemptionLease()
+        let local = Task {
+            try await scheduler.submit(.init(
+                id: "local", conversationKey: "", promptTokens: [1], maxOutputTokens: 3, localLease: lease
+            ))
+        }
+        try await eventually { await scheduler.metrics().waitingCount == 1 }
+        await verifyGate.open()
+
+        _ = try await buyer.value
+        let localResult = try await local.value
+        XCTAssertEqual(localResult.outputTokens, [1, 2, 3])
+        XCTAssertFalse(lease.isPreempted)
+        try await assertBuyerRanNativeAlone(backend)
+    }
+
+    /// A buyer ends a running local decode window at its next step, and the
+    /// tokens that window produced are kept.
+    func testNativeMTPBuyerDoesNotWaitForAFullLocalDecodeWindow() async throws {
+        let script = Array(10..<22)
+        let (result, tokens) = try await runLocalWindowEndedByABuyer(script: script, stopTokenSequences: [])
+        XCTAssertEqual(result.terminalStatus, .length)
+        XCTAssertEqual(result.outputTokens, script)
+        XCTAssertEqual(tokens, script, "each token is delivered once")
+    }
+
+    /// A reply that stops inside the shortened window ends normally, but its
+    /// KV is incomplete and is not kept for the next turn.
+    func testLocalReplyThatStopsInAWindowEndedByABuyerKeepsNoCache() async throws {
+        let (result, tokens) = try await runLocalWindowEndedByABuyer(
+            script: Array(10..<22), stopTokenSequences: [[12]]
+        )
+        XCTAssertEqual(result.terminalStatus, .stop)
+        XCTAssertEqual(tokens, result.outputTokens)
+        XCTAssertNil(result.retainedCache)
+    }
+
+    private func runLocalWindowEndedByABuyer(
+        script: [Int], stopTokenSequences: [[Int]]
+    ) async throws -> (ContinuousBatchSchedulerResult, [Int]) {
+        let gate = AsyncGate()
+        let recorder = TokenEventRecorder()
+        let backend = StreamingWindowBackend(
+            scripts: ["local": script, "buyer": Array(100..<120)], gateAfterStep: 0, gate: gate
+        )
+        let scheduler = try await makeScheduler(
+            maxActiveRows: 2,
+            tokenDeliveryBufferLimit: 64,
+            maxDecodeLockstepWindow: 8,
+            backend: backend,
+            contiguousCacheBridge: HeadlessRetainedCacheBridge()
+        )
+        let local = Task {
+            try await scheduler.submit(.init(
+                id: "local", conversationKey: "chat", promptTokens: [1], maxOutputTokens: script.count,
+                stopTokenSequences: stopTokenSequences, localLease: LocalPreemptionLease()
+            ), tokenSink: { recorder.append($0) })
+        }
+        try await eventually { await backend.blockedAtGate() }
+        let buyer = Task {
+            try await scheduler.submit(Self.nativeRequest(
+                id: "buyer", promptTokens: [10], maxOutputTokens: 4,
+                proposals: [], maximumDepth: 1, maximumActiveRows: 1
+            ))
+        }
+        try await eventually { await scheduler.metrics().waitingCount == 1 }
+        await gate.open()
+        let buyerResult = try await buyer.value
+        XCTAssertEqual(buyerResult.terminalStatus, .length)
+        let result = try await local.value
+        // The first step was already past its check when the buyer arrived.
+        let steps = await backend.stepsRunPerWindow()
+        XCTAssertEqual(steps.first, 2, "8 steps were planned")
+        return (result, recorder.events().map(\.token))
+    }
+
+    private struct ParkedLocal {
+        let scheduler: ContinuousBatchScheduler
+        let backend: ScriptedBackend
+        let verifyGate: AsyncGate
+        let local: Task<ContinuousBatchSchedulerResult, any Error>
+        let buyer: Task<ContinuousBatchSchedulerResult, any Error>
+    }
+
+    /// One slot: a decoding local row is parked, and the native-MTP buyer that
+    /// took its place is held in its first verify call.
+    private func makeParkedLocal() async throws -> ParkedLocal {
+        let decodeGate = AsyncGate()
+        let verifyGate = AsyncGate()
+        let backend = ScriptedBackend(
+            scripts: ["local": [1, 2, 3, 4, 5, 6, 7, 8], "buyer": Array(100..<120), "next": [50, 51]],
+            prefillTokens: ["buyer": 99],
+            decodeGate: decodeGate,
+            nativeVerifyGate: verifyGate
+        )
+        let scheduler = try await makeScheduler(maxActiveRows: 1, tokenDeliveryBufferLimit: 64, backend: backend)
+        let local = Task {
+            try await scheduler.submit(.init(
+                id: "local", conversationKey: "", promptTokens: [1], maxOutputTokens: 8,
+                localLease: LocalPreemptionLease()
+            ))
+        }
+        try await eventually { await backend.decodeCallCount() == 1 }
+        let buyer = Task {
+            try await scheduler.submit(Self.nativeRequest(
+                id: "buyer", promptTokens: [10], maxOutputTokens: 8,
+                proposals: [], maximumDepth: 1, maximumActiveRows: 1
+            ))
+        }
+        try await eventually { await scheduler.metrics().waitingCount == 1 }
+        await decodeGate.open()
+        try await eventually { await backend.nativeVerifyBatches().count == 1 }
+        return ParkedLocal(scheduler: scheduler, backend: backend, verifyGate: verifyGate, local: local, buyer: buyer)
+    }
+
+    func testParkedLocalRowIsNotCountedAsARunningRow() async throws {
+        let fixture = try await makeParkedLocal()
+        let metrics = await fixture.scheduler.metrics()
+        XCTAssertEqual(metrics.activeDecodeRows + metrics.activePromptRows, 1)
+        XCTAssertEqual(metrics.slotsFree, 0)
+        await fixture.verifyGate.open()
+        _ = try await fixture.buyer.value
+        _ = try await fixture.local.value
+    }
+
+    func testParkedLocalRowCanBeCancelled() async throws {
+        let fixture = try await makeParkedLocal()
+        await fixture.scheduler.cancel(requestID: "local")
+        await fixture.verifyGate.open()
+        let localResult = try await fixture.local.value
+        let buyerResult = try await fixture.buyer.value
+        XCTAssertEqual(localResult.terminalStatus, .cancelled)
+        XCTAssertEqual(buyerResult.terminalStatus, .length)
+        XCTAssertEqual(buyerResult.outputTokens.count, 8)
+    }
+
+    func testDrainFinishesAParkedLocalRow() async throws {
+        let fixture = try await makeParkedLocal()
+        let drain = Task { try await fixture.scheduler.drain() }
+        try await eventually { await fixture.scheduler.metrics().diagnostics.contains(.drained) }
+        await fixture.verifyGate.open()
+        let buyerResult = try await fixture.buyer.value
+        let localResult = try await fixture.local.value
+        let permit = try await drain.value
+        let permitIsValid = await fixture.scheduler.validatesQuiescentDrainPermit(permit)
+        XCTAssertEqual(buyerResult.terminalStatus, .length)
+        XCTAssertEqual(localResult.outputTokens, [1, 2, 3, 4, 5, 6, 7, 8])
+        XCTAssertTrue(permitIsValid)
+    }
+
+    func testBuyerQueuedWhenALocalRowCouldResumeGoesFirst() async throws {
+        let fixture = try await makeParkedLocal()
+        let next = Task {
+            try await fixture.scheduler.submit(.init(
+                id: "next", conversationKey: "", promptTokens: [2], maxOutputTokens: 2
+            ))
+        }
+        try await eventually { await fixture.scheduler.metrics().waitingCount == 1 }
+        await fixture.verifyGate.open()
+        _ = try await fixture.buyer.value
+        let nextResult = try await next.value
+        let localResult = try await fixture.local.value
+        XCTAssertEqual(nextResult.outputTokens, [50, 51])
+        XCTAssertEqual(localResult.outputTokens, [1, 2, 3, 4, 5, 6, 7, 8])
+        let events = await fixture.backend.events()
+        let firstBuyer = try XCTUnwrap(events.firstIndex { $0.contains("buyer") })
+        let lastNext = try XCTUnwrap(events.lastIndex { $0.contains("next") })
+        XCTAssertFalse(events[firstBuyer...lastNext].contains { $0.contains("local") }, "\(events)")
+    }
+
+    /// A local follow-up that waits gives its retained blocks back, then runs
+    /// cold, and takes no place in the buyers' queue.
+    func testWaitingLocalRequestHoldsNoBlocksAndNoQueuePlace() async throws {
+        let verifyGate = AsyncGate()
+        let allocator = try PagedKVBlockAllocator(blockSizeTokens: 4, maxPhysicalBlocks: 16)
+        let backend = ScriptedBackend(
+            scripts: ["local": [5], "buyer": Array(100..<120), "next": [50]],
+            prefillTokens: ["buyer": 99],
+            nativeVerifyGate: verifyGate
+        )
+        let scheduler = try await makeScheduler(
+            maxActiveRows: 1, queueLimit: 1, tokenDeliveryBufferLimit: 64, backend: backend, allocator: allocator
+        )
+        let buyer = Task {
+            try await scheduler.submit(Self.nativeRequest(
+                id: "buyer", promptTokens: [10], maxOutputTokens: 8,
+                proposals: [], maximumDepth: 1, maximumActiveRows: 1
+            ))
+        }
+        try await eventually { await backend.nativeVerifyBatches().count == 1 }
+        let retained = try await makeRetainedSequence(allocator: allocator)
+        let local = Task {
+            try await scheduler.submit(.init(
+                id: "local", conversationKey: "conversation-1", promptTokens: Array(0..<8), maxOutputTokens: 1,
+                cachedPromptTokens: 6, retainedPagedKVSequence: retained, localLease: LocalPreemptionLease()
+            ))
+        }
+        try await eventually { await scheduler.metrics().waitingCount == 1 }
+        let next = Task {
+            try await scheduler.submit(.init(id: "next", conversationKey: "", promptTokens: [2], maxOutputTokens: 1))
+        }
+        try await eventually { await scheduler.metrics().waitingCount == 2 }
+        await verifyGate.open()
+
+        _ = try await buyer.value
+        let nextResult = try await next.value
+        let localResult = try await local.value
+        XCTAssertEqual(nextResult.terminalStatus, .length)
+        // This scheduler has no cache bridge, so only a cold run can succeed.
+        XCTAssertEqual(localResult.terminalStatus, .length)
+        XCTAssertEqual(localResult.cachedPromptTokens, 0)
+        try await assertRetainedDiscarded(retained, allocator: allocator, expectedFreeBlockCount: 16)
+    }
+
+    private func assertBuyerRanNativeAlone(_ backend: ScriptedBackend) async throws {
+        let events = await backend.events()
+        let first = try XCTUnwrap(events.firstIndex { $0.contains("buyer") })
+        let last = try XCTUnwrap(events.lastIndex { $0.contains("buyer") })
+        XCTAssertFalse(events[first...last].contains { $0.contains("local") }, "\(events)")
+        let depths = await backend.nativeProposalBatches().flatMap { $0.map(\.maximumProposalDepth) }
+        XCTAssertFalse(depths.isEmpty)
+        XCTAssertTrue(depths.dropLast().allSatisfy { $0 == 1 }, "\(depths)")
+    }
+
     private func makeScheduler(
         descriptor: PagedKVDescriptor = descriptor(),
         tuple: ContinuousBatchingRequestedTuple = tuple(),
@@ -12192,6 +12475,21 @@ private actor StreamingWindowBackend: ContinuousBatchSchedulerBackend {
     func cancelInFlight() async {
         await gate?.open()
     }
+
+    func verifyNativeMTPPackedRound(
+        rows: [ContinuousBatchNativeMTPVerifyInput]
+    ) async throws -> [NativeMTPVerifiedRow] {
+        rows.map { row in
+            NativeMTPVerifiedRow(
+                schedulerRowID: row.requestID,
+                packedRowIndex: row.packedRowIndex,
+                proposedTokenIDs: row.proposalTokens,
+                targetTopTokenIDs: row.proposalTokens + [99]
+            )
+        }
+    }
+
+    func finalizeNativeMTPPackedRound(rows: [ContinuousBatchNativeMTPFinalizeInput]) async throws {}
 
     func stepsRunPerWindow() -> [Int] { stepsRun }
     func blockedAtGate() -> Bool { waitingAtGate }

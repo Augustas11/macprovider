@@ -63,7 +63,9 @@ struct CreateScreen: View {
                 if let notice = store.notice { Text(notice).foregroundStyle(.secondary).textSelection(.enabled) }
                 Text("Gallery").font(.headline)
                 Text("Saved to Pictures/Malibu").font(.caption).foregroundStyle(.secondary)
-                if store.images.isEmpty { Text("Your images will appear here.").foregroundStyle(.secondary) }
+                if store.images.isEmpty {
+                    MalibuEmptyState(systemImage: "photo.on.rectangle", message: "Your images will appear here.")
+                }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), alignment: .top)], alignment: .leading, spacing: 18) {
                     ForEach(store.images) { image in
                         VStack(alignment: .leading, spacing: 8) {

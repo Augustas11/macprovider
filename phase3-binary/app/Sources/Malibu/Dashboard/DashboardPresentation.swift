@@ -236,7 +236,7 @@ extension AgentSnapshotPresenter {
     }
 
     /// One line for the Mac's health, from reported values only.
-    static func macHealthLine(_ s: AgentSnapshot) -> String? {
+    static func macHealthLine(_ s: AgentSnapshot, activity: EarnLiveActivity? = nil) -> String? {
         guard s.state == .serving || s.state == .paused || s.state == .reconnecting else { return nil }
         var parts: [String] = []
         if let thermal = s.thermalState {
@@ -251,9 +251,7 @@ extension AgentSnapshotPresenter {
         if let recent = s.restartCount7d {
             parts.append("\(recent) restart\(recent == 1 ? "" : "s") in 7 days")
         }
-        if let slots = s.advertisedMaxConcurrency {
-            parts.append("\(slots) customer slot\(slots == 1 ? "" : "s")")
-        }
+        if let slots = SlotUse.servedModelLine(s, activity: activity) { parts.append(slots) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }

@@ -228,22 +228,73 @@ enum ModelsPresentation {
         }
     }
 
+    /// The Keep loaded switch on a model row.
+    struct KeepLoadedSwitch: Equatable {
+        let modelID: String
+        let isOn: Bool
+        let isEnabled: Bool
+        let isWorking: Bool
+        let help: String
+        /// Saved to stay loaded, but the provider does not have it loaded: it
+        /// was unloaded to free memory, or did not load at start.
+        var isNotLoadedNow = false
+    }
+
+    static let notLoadedNow = String(localized: "Not loaded now", comment: "Model saved as Keep loaded but not loaded")
+
+    /// nil when the provider cannot keep this row's model loaded.
+    static func keepLoadedSwitch(
+        _ row: MalibuModelRow,
+        engine: ProviderEngineStatus?,
+        saved: Set<String>,
+        working: String?
+    ) -> KeepLoadedSwitch? {
+        guard let modelID = row.warmLoadModelID else { return nil }
+        func matches(_ other: String) -> Bool { other.caseInsensitiveCompare(modelID) == .orderedSame }
+        let isWorking = working.map(matches) ?? false
+        let loadedState = engine?.loadedModels?.first(where: { matches($0.modelID) })?.state
+        func make(isOn: Bool, isEnabled: Bool, help: String) -> KeepLoadedSwitch {
+            KeepLoadedSwitch(modelID: modelID, isOn: isOn, isEnabled: isEnabled && working == nil, isWorking: isWorking, help: help)
+        }
+        if row.category == .current {
+            return make(isOn: true, isEnabled: false, help: String(localized: "This Mac is serving this model, so it stays loaded.", comment: "Keep loaded switch help, served model"))
+        }
+        let isOn = saved.contains(modelID.lowercased(with: nil))
+        guard engine?.loadedModels != nil else {
+            return make(isOn: isOn, isEnabled: false, help: engine == nil
+                ? String(localized: "Start the provider to change which models stay loaded.", comment: "Keep loaded switch help, provider offline")
+                : String(localized: "This provider cannot keep extra models loaded.", comment: "Keep loaded switch help, not supported"))
+        }
+        if !isOn, row.fit == "wont_fit" {
+            return make(isOn: false, isEnabled: false, help: String(localized: "Needs more memory than this Mac has.", comment: "Keep loaded switch help, does not fit"))
+        }
+        var control = make(
+            isOn: isOn,
+            isEnabled: loadedState == nil || loadedState == "warm",
+            help: isOn
+                ? String(localized: "Unload this model and stop loading it at start.", comment: "Unload help")
+                : String(localized: "Load this model beside the one being served, also after a restart.", comment: "Keep loaded switch help")
+        )
+        control.isNotLoadedNow = isOn && loadedState == nil && !isWorking
+        return control
+    }
+
     static let alsoLoadedTitle = String(localized: "Also loaded", comment: "Models section: models loaded beside the served one")
 
     /// Slots and context of a model loaded beside the served one, or what it
     /// is doing while it loads or unloads.
-    static func alsoLoadedDetail(_ model: ProviderEngineStatus.LoadedModel) -> String {
+    static func alsoLoadedDetail(
+        _ model: ProviderEngineStatus.LoadedModel,
+        among models: [ProviderEngineStatus.LoadedModel] = [],
+        activity: EarnLiveActivity? = nil
+    ) -> String {
         switch model.state {
         case "loading": return String(localized: "Loading…", comment: "Also loaded model state")
         case "evicting": return String(localized: "Unloading…", comment: "Also loaded model state")
         default: break
         }
         var parts: [String] = []
-        if let slots = model.slotsTotal, slots > 0 {
-            parts.append(slots == 1
-                ? String(localized: "1 slot", comment: "Also loaded model slots")
-                : String(localized: "\(slots) slots", comment: "Also loaded model slots"))
-        }
+        if let slots = SlotUse.loadedModelLine(model, among: models, activity: activity) { parts.append(slots) }
         if let context = model.maxContextTokens, context > 0 {
             parts.append(String(localized: "\(context.formatted()) tokens of context", comment: "Also loaded model context"))
         }
@@ -435,6 +486,13 @@ struct ModelsScreen: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let line = store.loadedModelActionLine {
+                Text(line)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("malibu.models.keep-loaded.result")
+            }
         }
     }
 
@@ -443,15 +501,13 @@ struct ModelsScreen: View {
         let localRows = ModelsPresentation.onThisMacRows(store.rows)
         let sections = ModelsPresentation.sections(localRows, filter: filter)
         if localRows.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(store.listState == .checking
-                     ? String(localized: "Loading models…", comment: "Models empty while loading")
-                     : String(localized: "No models are on this Mac yet. Download one from Recommended or Browse.", comment: "Models empty"))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-            .padding(20)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            MalibuEmptyState(
+                systemImage: "shippingbox",
+                message: store.listState == .checking
+                    ? String(localized: "Loading models…", comment: "Models empty while loading")
+                    : String(localized: "No models are on this Mac yet. Download one from Recommended or Browse.", comment: "Models empty")
+            )
+            .frame(maxHeight: .infinity)
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -527,8 +583,11 @@ struct ModelsScreen: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            actionCell(row)
-                .fixedSize()
+            VStack(alignment: .trailing, spacing: 6) {
+                actionCell(row)
+                keepLoadedToggle(row)
+            }
+            .fixedSize()
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 8)
@@ -586,6 +645,45 @@ struct ModelsScreen: View {
         }
     }
 
+    @ViewBuilder
+    private func keepLoadedToggle(_ row: MalibuModelRow) -> some View {
+        if let control = ModelsPresentation.keepLoadedSwitch(
+            row,
+            engine: agent.snapshot.providerEngine,
+            saved: store.savedLoadedModelIDs,
+            working: store.loadedModelActionTarget
+        ) {
+            HStack(spacing: 6) {
+                if control.isWorking { ProgressView().controlSize(.mini) }
+                Toggle(String(localized: "Keep loaded", comment: "Model row switch"), isOn: Binding(
+                    get: { control.isOn },
+                    set: { on in Task { await store.runLoadedModelAction(on ? .keep : .unload, modelID: control.modelID) } }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.caption)
+                .disabled(!control.isEnabled)
+                .help(control.help)
+                .accessibilityLabel(Text(String(localized: "Keep \(ModelsPresentation.title(row)) loaded", comment: "Keep loaded switch accessibility label")))
+                .accessibilityIdentifier("malibu.models.keep-loaded")
+            }
+            if control.isNotLoadedNow {
+                HStack(spacing: 6) {
+                    Text(ModelsPresentation.notLoadedNow)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button(String(localized: "Load", comment: "Loads a model saved as Keep loaded")) {
+                        Task { await store.runLoadedModelAction(.keep, modelID: control.modelID) }
+                    }
+                    .controlSize(.small)
+                    .disabled(!control.isEnabled)
+                    .accessibilityLabel(Text(String(localized: "Load \(ModelsPresentation.title(row))", comment: "Load action accessibility label")))
+                    .accessibilityIdentifier("malibu.models.load-now")
+                }
+            }
+        }
+    }
+
     /// Models loaded beside the served one, with their slots and context.
     private func alsoLoadedSection(_ models: [ProviderEngineStatus.LoadedModel]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -606,9 +704,14 @@ struct ModelsScreen: View {
                             .textSelection(.enabled)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(ModelsPresentation.alsoLoadedDetail(model))
+                    Text(ModelsPresentation.alsoLoadedDetail(
+                        model,
+                        among: agent.snapshot.providerEngine?.loadedModels ?? [],
+                        activity: agent.liveActivity
+                    ))
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .help(SlotUse.help)
                     HStack(spacing: 6) {
                         if !store.savedLoadedModelIDs.contains(model.modelID.lowercased(with: nil)) {
                             Button(String(localized: "Keep loaded", comment: "Also loaded action")) {
@@ -628,14 +731,6 @@ struct ModelsScreen: View {
                 .padding(.vertical, 8)
                 .accessibilityElement(children: .contain)
                 Divider().padding(.leading, 20)
-            }
-            if let line = store.loadedModelActionLine {
-                Text(line)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 6)
             }
         }
         .accessibilityIdentifier("malibu.models.alsoLoaded")

@@ -7,6 +7,7 @@ struct ChatScreen: View {
     @ObservedObject var agent: MalibuAgent
     /// Owned by the main window so the open chat survives switching tabs.
     @ObservedObject var store: ChatStore
+    @ObservedObject private var projects = ProjectFolderStore.shared
     @State private var draft = ""
     @State private var showingHistory = false
     @State private var showingSettings = false
@@ -48,6 +49,11 @@ struct ChatScreen: View {
             speaker.stop()
             announcedAnswer = ""
             editingTurn = nil
+            // The project may have changed while the previous chat had turns.
+            store.useProjectFolder(projects.activeFolder)
+        }
+        .onChange(of: projects.selected) { _, _ in
+            store.useProjectFolder(projects.activeFolder)
         }
         // Text typed for one chat is not carried into a new one.
         .onChange(of: store.newChatCount) { _, _ in draft = "" }
@@ -173,21 +179,15 @@ struct ChatScreen: View {
         ScrollViewReader { proxy in
             ScrollView {
                 if store.turns.isEmpty {
-                    VStack(spacing: 14) {
-                        Image(systemName: store.agentMode ? "folder.badge.questionmark" : "bubble.left.and.bubble.right")
-                            .font(.system(size: 36)).foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-                        Text(store.agentMode ? "Explore a folder, safely" : "A conversation on your Mac")
-                            .font(.title3.weight(.semibold))
-                        Text(store.agentMode
-                             ? "Choose a folder, then ask for a summary or help finding something."
-                             : "Ask a question using the model already loaded by your provider.")
-                            .foregroundStyle(.secondary).multilineTextAlignment(.center)
-                        Text("Chats are saved on this Mac only. Local usage is separate from earnings.")
-                            .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: 480).padding(40)
-                    .frame(maxWidth: .infinity)
+                    MalibuEmptyState(
+                        systemImage: store.agentMode ? "folder.badge.questionmark" : "bubble.left.and.bubble.right",
+                        title: store.agentMode ? "Explore a folder, safely" : "A conversation on your Mac",
+                        message: store.agentMode
+                            ? "Choose a folder, then ask for a summary or help finding something."
+                            : "Ask a question using the model already loaded by your provider.",
+                        note: "Chats are saved on this Mac only. Local usage is separate from earnings."
+                    )
+                    .padding(.vertical, 20)
                 } else {
                     LazyVStack(alignment: .leading, spacing: 22) {
                         ForEach(store.turns) { turn in
@@ -345,6 +345,7 @@ struct ChatScreen: View {
                     disabled: store.isRunning || !store.agentToolsAvailable
                 ) {
                     store.agentMode.toggle()
+                    store.useProjectFolder(projects.activeFolder)
                 }
                 .accessibilityIdentifier("malibu.chat.agent-mode")
                 if store.agentMode {
@@ -484,8 +485,8 @@ struct ChatScreen: View {
             Text("Saved on this Mac").font(.headline).padding(12)
             Divider()
             if store.history.isEmpty {
-                Text("No saved chats yet.").foregroundStyle(.secondary)
-                    .frame(width: 320).padding(.vertical, 24)
+                MalibuEmptyState(systemImage: "clock.arrow.circlepath", message: "No saved chats yet.")
+                    .frame(width: 320)
             } else {
                 List(store.history) { chat in
                     HStack(spacing: 8) {
@@ -592,6 +593,7 @@ struct ChatScreen: View {
     private func chooseFolder() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = true
+        panel.directoryURL = projects.activeFolder
         panel.prompt = "Choose folder"
         if panel.runModal() == .OK { store.selectFolders(panel.urls) }
     }

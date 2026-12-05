@@ -1864,7 +1864,7 @@ actor ModelRuntime: ModelRuntimeServing {
     /// SPEC-001-R011: the other active rows a request's native-MTP admission
     /// resolves against (the caller's own handle is registered). A local row
     /// never takes the native row; a buyer's count leaves local rows out,
-    /// because they are preempted for it.
+    /// because they wait for it in the scheduler or are preempted.
     static func nativeMTPOtherActiveRows(isLocal: Bool, registeredRows: Int, localRows: Int) -> Int {
         isLocal ? Int.max : max(0, registeredRows - 1 - localRows)
     }
@@ -1879,8 +1879,7 @@ actor ModelRuntime: ModelRuntimeServing {
         handle: RequestHandle
     ) -> NativeMTPRuntimeAdmission {
         // SPEC-001-R011: local rows never take a native-MTP row, and a
-        // buyer's row count ignores them (the scheduler's load gate covers
-        // the overlap until the preempted local rows leave).
+        // buyer's row count ignores them (they wait while it runs).
         let isLocal = localRegistrationIDs.contains(handle.registrationID)
         let localRows = localRegistrationIDs.count
         let otherActiveRows = Self.nativeMTPOtherActiveRows(
@@ -1911,9 +1910,14 @@ actor ModelRuntime: ModelRuntimeServing {
             testNativeMTPAdmissionRequestObserver?(request.requestID, admission, otherActiveRows)
             return admission
         }
-        if Self.nativeMTPBuyerPreemptsLocal(admission, isLocal: isLocal, localRows: localRows) {
-            // A buyer that can run native MTP must not wait at depth zero
-            // behind local rows: preempt them.
+        if admission.usesNativeMTP { nativeMTPBuyerRegistrationIDs.insert(handle.registrationID) }
+        // The scheduler parks its local rows for a native buyer and resumes
+        // them afterwards. Only a local request it cannot park is preempted.
+        if admission.usesNativeMTP, localRows > 0, let scheduler = continuousBatchScheduler {
+            Task { await scheduler.yieldLocalRowsToNativeMTPBuyer() }
+        }
+        let unparkableLocalRows = continuousBatchScheduler == nil ? localRows : localSerialRegistrationIDs.count
+        if Self.nativeMTPBuyerPreemptsLocal(admission, isLocal: isLocal, localRows: unparkableLocalRows) {
             let providerStatus = providerStatus
             Task { await providerStatus?.preemptAdmittedLocalWork() }
         }
@@ -2708,6 +2712,11 @@ actor ModelRuntime: ModelRuntimeServing {
     /// SPEC-001-R011: registrations made by `acquireLocalRequestHandle`, the
     /// local-origin admission path (local chat and token utilities).
     private var localRegistrationIDs: Set<Int> = []
+    /// The local registrations running on the serial path, outside the
+    /// scheduler: a buyer cannot make them wait, only preempt them.
+    private var localSerialRegistrationIDs: Set<Int> = []
+    /// Network registrations admitted native MTP.
+    private var nativeMTPBuyerRegistrationIDs: Set<Int> = []
     private let loader: @Sendable (String) async throws -> (ModelContainer, String, String?)
     private let testLoader: (@Sendable (String) async throws -> (String, String?))?
     private let testCompletion: (@Sendable (RuntimeSnapshot, ChatCompletionRequest) async throws -> CompletionResult)?
@@ -9445,9 +9454,22 @@ maxTokens: 1,
         return id
     }
 
+    /// A local request that leaves the scheduler for the serial path can no
+    /// longer wait for a native-MTP buyer, so it yields to one at once.
+    private func noteLocalRequestRunsSerial(_ handle: RequestHandle) throws {
+        guard localRegistrationIDs.contains(handle.registrationID) else { return }
+        localSerialRegistrationIDs.insert(handle.registrationID)
+        if !nativeMTPBuyerRegistrationIDs.isEmpty, let lease = LocalPreemptionLease.current {
+            lease.preempt()
+            throw CancellationError()
+        }
+    }
+
     func unregisterInFlight(_ id: Int) {
         inFlightCancellations.removeValue(forKey: id)
         localRegistrationIDs.remove(id)
+        localSerialRegistrationIDs.remove(id)
+        nativeMTPBuyerRegistrationIDs.remove(id)
         SharedModelMemoryBudget.shared.setInFlightRows(memberID: memoryBudgetMemberID, inFlightCancellations.count)
     }
 
@@ -9455,6 +9477,8 @@ maxTokens: 1,
         let cancels = Array(inFlightCancellations.values)
         inFlightCancellations.removeAll()
         localRegistrationIDs.removeAll()
+        localSerialRegistrationIDs.removeAll()
+        nativeMTPBuyerRegistrationIDs.removeAll()
         SharedModelMemoryBudget.shared.setInFlightRows(memberID: memoryBudgetMemberID, 0)
         for cancel in cancels {
             cancel()
@@ -9622,6 +9646,7 @@ maxTokens: 1,
 
     func localTokenUtility(_ request: LocalTokenUtilityRequest, shouldCancel: @escaping @Sendable () -> Bool) async throws -> LocalTokenUtilityResult {
         let handle = try acquireLocalRequestHandle(request.admissionRequest())
+        localSerialRegistrationIDs.insert(handle.registrationID)
         let generation = selfCheckGeneration
         defer { unregisterInFlight(handle.registrationID) }
         if request.operation == .applyTemplate, currentChatTemplateSHA256 == nil {
@@ -12367,6 +12392,7 @@ maxTokens: boundedMaxTokens,
         // The request runs serial from here: it is no longer a row-invariant
         // CB request that ordinary admissions should join.
         smallMRouteReservation?.end()
+        try noteLocalRequestRunsSerial(handle)
         CBTrace.log(request.requestID, "rt_serial_path")
         if speculativeCacheWrapValidated,
            let testSpeculativeCompletion,
@@ -13469,6 +13495,7 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
         }
         // The request runs serial from here (see the non-streaming path).
         smallMRouteReservation?.end()
+        try noteLocalRequestRunsSerial(handle)
         if speculativeCacheWrapValidated,
            let testSpeculativeStream,
            Self.speculativeRoute(
@@ -19216,6 +19243,11 @@ maxTokens: maxTokens,
             group.addTask {
                 while !idleState.isFinished {
                     try await Task.sleep(nanoseconds: pollNanoseconds)
+                    // SPEC-001-R011: a local reply waiting for a buyer is not idle.
+                    if LocalPreemptionLease.current?.isWaitingForBuyer == true {
+                        idleState.noteContent()
+                        continue
+                    }
                     if idleState.hasTimedOut(timeout: timeout) {
                         idleState.markTimedOut()
                         idleCancellation.fire()

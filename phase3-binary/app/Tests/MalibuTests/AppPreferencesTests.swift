@@ -25,6 +25,17 @@ final class AppPreferencesTests: XCTestCase {
         XCTAssertEqual(preferences.updateChannel, .stable)
         XCTAssertTrue(preferences.showsMenuBarIcon)
         XCTAssertFalse(preferences.keepsDockIcon)
+        XCTAssertFalse(preferences.quickAskEnabled, "quick ask is optional")
+    }
+
+    func testQuickAskChoicePersistsButARefusedShortcutDoesNot() {
+        let preferences = AppPreferences(fileURL: fileURL)
+        preferences.setQuickAskShortcutUnavailable(true)
+        preferences.setQuickAskEnabled(true)
+        let reloaded = AppPreferences(fileURL: fileURL)
+        XCTAssertTrue(reloaded.quickAskEnabled)
+        XCTAssertFalse(reloaded.quickAskShortcutUnavailable)
+        XCTAssertEqual(SettingsPresentation.quickAskLine(shortcutUnavailable: true), SettingsPresentation.quickAskUnavailable)
     }
 
     func testAppearancePreferencesPersistAndAlwaysKeepOneShortcutVisible() {

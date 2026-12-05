@@ -4076,7 +4076,7 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
                            ])
         #endif
         if endedEarly {
-            // Every row is cancelled and about to be released. Its KV now ends
+            // Every row is cancelled, or parked to recompute. Its KV now ends
             // before its block table (extended for the full window), so it
             // must not be recorded for retention or reused as a session.
             storeDecodeSession(nil)

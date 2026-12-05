@@ -986,6 +986,19 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
         }
     }
 
+    func testProductionSchedulerSubmissionCarriesTheLocalLease() throws {
+        let request = try Self.chatRequest(modelID: "mlx-community/Qwen-Test", maxTokens: 1)
+            .withRequestID("local-request-2646")
+        func submittedLease() throws -> LocalPreemptionLease? {
+            try ModelRuntime.continuousBatchSubmission(for: request, promptTokens: [1, 2], maxOutputTokens: 1)
+                .schedulerRequest.localLease
+        }
+        XCTAssertNil(try submittedLease())
+        let lease = LocalPreemptionLease()
+        let submitted = try LocalPreemptionLease.$current.withValue(lease) { try submittedLease() }
+        XCTAssertTrue(submitted === lease)
+    }
+
     func testProductionSchedulerRequestIDUsesIngressIdentityWhenPresent() throws {
         let request = try Self.chatRequest(modelID: "mlx-community/Qwen-Test", maxTokens: 1)
             .withRequestID("relay-request-1500")
@@ -8296,6 +8309,113 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
         XCTAssertGreaterThan(cbNativeFinalizeCalls, 0)
     }
 
+    /// SPEC-001-R011 (issue #2646): with a slot free for both, a buyer that
+    /// runs native MTP does not stop a local reply.
+    func testNativeMTPBuyerDoesNotPreemptALocalReplyWithAFreeSlot() async throws {
+        try requireMetal()
+        let modelID = "mlx-community/Inkling-2-Mini-oQ4e-mtp"
+        let hash = String(repeating: "a", count: 64)
+        let admission = Self.inklingAdmission(modelID: modelID, hash: hash)
+        let decodeGate = RuntimeBridgeTestGate()
+        let backend = RuntimeBridgeScriptedBackend(
+            scripts: ["local-1": (0..<48).map { 4 + $0 % 4 }, "buyer-1": [4, 5]],
+            nativeProposalScripts: ["buyer-1": [[5]]],
+            decodeGate: decodeGate
+        )
+        let runtime = Self.inklingRuntime(
+            modelID: modelID, hash: hash, admission: admission,
+            capability: Self.inklingCapability(admission: admission),
+            drafter: MTPDrafterContainer(context: MTPDrafterContext(
+                configuration: ModelConfiguration(id: "inkling-drafter"),
+                model: RuntimeBridgeRecordingMTPDrafter())),
+            backend: backend, attachesPagedKV: true
+        )
+        let status = ProviderStatus(
+            modelID: modelID,
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: 2)
+        )
+        await runtime.setProviderStatus(status)
+        let lease = LocalPreemptionLease()
+        guard case .admitted = await status.beginLocalRequest(lease) else { return XCTFail("local not admitted") }
+        // Longer than one 16-step decode window.
+        let localRequest = try Self.chatRequest(modelID: modelID, maxTokens: 48).withRequestID("local-1")
+        let localHandle = try await runtime.acquireLocalRequestHandle(localRequest)
+        let local = Task {
+            try await LocalPreemptionLease.$current.withValue(lease) {
+                try await runtime.completeWithServedSnapshot(
+                    localRequest, with: localHandle, shouldCancel: { lease.isPreempted }
+                ).0
+            }
+        }
+        try await Self.eventually { await backend.decodeCallCount() == 1 }
+
+        _ = await status.beginRequest()
+        let buyerRequest = try Self.chatRequest(modelID: modelID, maxTokens: 8).withRequestID("buyer-1")
+        let buyer = Task { try await runtime.complete(buyerRequest) }
+        try await Self.eventually {
+            await runtime.currentSnapshot().continuousBatching?.scheduler?.waitingCount == 1
+        }
+        await decodeGate.open()
+
+        _ = try await buyer.value
+        let localResult = try await local.value
+        XCTAssertFalse(lease.isPreempted)
+        XCTAssertEqual(localResult.completionTokens, 48)
+        let nativeRounds = await backend.nativeFinalizeInputs().count
+        XCTAssertGreaterThan(nativeRounds, 0, "the buyer keeps native MTP")
+        let events = await backend.events()
+        let firstBuyer = try XCTUnwrap(events.firstIndex { $0.contains("buyer-1") })
+        let lastBuyer = try XCTUnwrap(events.lastIndex { $0.contains("buyer-1") })
+        XCTAssertFalse(events[firstBuyer...lastBuyer].contains { $0.contains("local-1") }, "\(events)")
+        XCTAssertTrue(events[lastBuyer...].contains("prefill:local-1"), "the local row was parked and resumed")
+        await runtime.unregisterInFlight(localHandle.registrationID)
+        await status.finishLocalRequest(lease, completion: localResult, failed: false)
+    }
+
+    /// A local request that runs outside the scheduler cannot wait, so it
+    /// yields even when the native-MTP buyer was admitted first.
+    func testLocalRequestThatTurnsSerialYieldsToARunningNativeMTPBuyer() async throws {
+        try requireMetal()
+        let modelID = "mlx-community/Inkling-2-Mini-oQ4e-mtp"
+        let hash = String(repeating: "a", count: 64)
+        let admission = Self.inklingAdmission(modelID: modelID, hash: hash)
+        let verifyGate = RuntimeBridgeTestGate()
+        let backend = RuntimeBridgeScriptedBackend(
+            scripts: ["buyer-1": [4, 5]],
+            nativeProposalScripts: ["buyer-1": [[5]]],
+            nativeVerifyGate: verifyGate
+        )
+        let runtime = Self.inklingRuntime(
+            modelID: modelID, hash: hash, admission: admission,
+            capability: Self.inklingCapability(admission: admission),
+            drafter: MTPDrafterContainer(context: MTPDrafterContext(
+                configuration: ModelConfiguration(id: "inkling-drafter"),
+                model: RuntimeBridgeRecordingMTPDrafter())),
+            backend: backend, attachesPagedKV: true, continuousBatchingMode: .canary
+        )
+        let buyerRequest = try Self.chatRequest(modelID: modelID, maxTokens: 8).withRequestID("buyer-1")
+        let buyer = Task { try await runtime.complete(buyerRequest) }
+        try await Self.eventually { await verifyGate.waitingCount() == 1 }
+
+        // Canary mode serves a request without a request id on the serial path.
+        let lease = LocalPreemptionLease()
+        let localRequest = try Self.chatRequest(modelID: modelID, maxTokens: 4)
+        let localHandle = try await runtime.acquireLocalRequestHandle(localRequest)
+        do {
+            _ = try await LocalPreemptionLease.$current.withValue(lease) {
+                try await runtime.completeWithServedSnapshot(
+                    localRequest, with: localHandle, shouldCancel: { lease.isPreempted }
+                )
+            }
+            XCTFail("the local request must yield")
+        } catch is CancellationError {}
+        XCTAssertTrue(lease.isPreempted)
+        await runtime.unregisterInFlight(localHandle.registrationID)
+        await verifyGate.open()
+        _ = try await buyer.value
+    }
+
     /// A warm swap to Inkling runs the real swap. A passing self-check publishes
     /// the capability after one scheduler rebuild that still has the drafter.
     /// A failing self-check rebuilds again with the drafter already cleared.
@@ -9707,6 +9827,7 @@ private actor RuntimeBridgeScriptedBackend: ContinuousBatchSchedulerBackend {
     private var nativeFinalizeRows: [ContinuousBatchNativeMTPFinalizeInput] = []
     private var prefillLengths: [Int] = []
     private var batches: [[String]] = []
+    private var eventLog: [String] = []
 
     init(
         scripts: [String: [Int]],
@@ -9729,6 +9850,7 @@ private actor RuntimeBridgeScriptedBackend: ContinuousBatchSchedulerBackend {
     func prefill(rows: [ContinuousBatchPrefillInput]) async throws -> [ContinuousBatchPrefillOutput] {
         prefillCalls += 1
         prefillLengths.append(contentsOf: rows.map(\.promptTokens.count))
+        eventLog.append(contentsOf: rows.map { "prefill:" + $0.requestID })
         if prefillCalls == 1, let prefillGate {
             await prefillGate.wait()
         }
@@ -9761,6 +9883,7 @@ private actor RuntimeBridgeScriptedBackend: ContinuousBatchSchedulerBackend {
         rows: [ContinuousBatchNativeMTPVerifyInput]
     ) async throws -> [NativeMTPVerifiedRow] {
         nativeVerifyCalls += 1
+        eventLog.append(contentsOf: rows.map { "verify:" + $0.requestID })
         if nativeVerifyCalls == nativeVerifyGateCall, let nativeVerifyGate {
             await nativeVerifyGate.wait()
         }
@@ -9783,6 +9906,7 @@ private actor RuntimeBridgeScriptedBackend: ContinuousBatchSchedulerBackend {
     func decode(rows: [ContinuousBatchDecodeInput]) async throws -> [ContinuousBatchDecodeOutcome] {
         decodeCalls += 1
         batches.append(rows.map(\.requestID))
+        eventLog.append(contentsOf: rows.map { "decode:" + $0.requestID })
         if decodeCalls == 1, let decodeGate {
             await decodeGate.wait()
         }
@@ -9812,6 +9936,10 @@ private actor RuntimeBridgeScriptedBackend: ContinuousBatchSchedulerBackend {
 
     func decodeBatches() -> [[String]] {
         batches
+    }
+
+    func events() -> [String] {
+        eventLog
     }
 
     func nativeFinalizeInputs() -> [ContinuousBatchNativeMTPFinalizeInput] {
