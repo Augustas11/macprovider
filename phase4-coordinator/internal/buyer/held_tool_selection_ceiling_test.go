@@ -22,8 +22,12 @@ import (
 	"github.com/rs/zerolog"
 )
 
+// heldSelectionModel has a tool grammar, so a request declaring tools routes.
+const heldSelectionModel = "qwen3-held-selection"
+
 // heldSelectionBilledCompletion streams a held tool-selection request through a native
-// provider that answers "ok", after reasoning when it is non-empty, and signs a
+// provider that answers "ok" (or, unless toolChoice is "none", calls
+// read{"path":"Makefile"}), after reasoning when it is non-empty, and signs a
 // normal_done receipt for the reported usage, and returns the completion the buyer is debited and the provider
 // credited (SPEC-005 §5.3, §6.8).
 func heldSelectionBilledCompletion(t *testing.T, toolChoice, reasoning string, completion int64) (billed, gross int64) {
@@ -31,7 +35,7 @@ func heldSelectionBilledCompletion(t *testing.T, toolChoice, reasoning string, c
 	const prompt, limit = int64(5), int64(4096)
 	tier2.ResetForTest()
 	t.Cleanup(tier2.ResetForTest)
-	raw, pubkey := routeSnapshotCatalogFixture(t, "held-selection-ceiling", time.Now().UTC().Add(time.Hour))
+	raw, pubkey := routeSnapshotCatalogFixtureForModel(t, "held-selection-ceiling", heldSelectionModel, time.Now().UTC().Add(time.Hour))
 	if err := tier2.Configure(config.Tier2Config{ObserveEnabled: true, CatalogPath: writeRouteSnapshotCatalog(t, raw), CatalogPublicKey: pubkey, RequireHashVerified: true}, zerolog.Nop()); err != nil {
 		t.Fatal(err)
 	}
@@ -51,12 +55,12 @@ func heldSelectionBilledCompletion(t *testing.T, toolChoice, reasoning string, c
 	registry := pool.NewRegistry(nil)
 	now := time.Now().UTC()
 	registry.Register(&pool.Provider{
-		ProviderID: "p1", AssignedID: "session-1", Hostname: "p1.local", ModelID: "model-a", ModelParamsB: 7, RAMGB: 16,
+		ProviderID: "p1", AssignedID: "session-1", Hostname: "p1.local", ModelID: heldSelectionModel, ModelParamsB: 7, RAMGB: 16,
 		MaxContextTokens: 20000, MaxConcurrency: 1, SlotsFree: 1, SlotsTotal: 1, ThroughputTPSEstimate: 20,
 		EndpointURL: "ws://provider.local", Tier: pool.TierPinned, InferencePath: pool.InferencePathWSTunneled, State: pool.StateReady,
 		LastHeartbeatAt: now, ConnectedAt: now, BinaryVersion: "0.1.0", ModelHash: buyerTestHash, ModelHashAlgorithm: modelidentity.SnapshotManifestV1,
 		ExpectedModelHash: buyerTestHash, HashStatus: pool.HashStatusVerified, ReceiptPubkey: pub,
-		ToolSelectionCapabilities: []pool.ToolSelectionCapability{{ModelID: "model-a", Runtime: "mlx_cache", Modes: []string{"none", "required", "named"}, Validation: "schema-holdback-v1", SchemaProfiles: []string{"ordinary-parameters-v1"}}},
+		ToolSelectionCapabilities: []pool.ToolSelectionCapability{{ModelID: heldSelectionModel, Runtime: "mlx_cache", Modes: []string{"none", "required", "named"}, Validation: "schema-holdback-v1", SchemaProfiles: []string{"ordinary-parameters-v1"}}},
 	}, nil)
 	slots := 1
 	registry.ApplyStateUpdate("p1", "session-1", pool.StateUpdate{State: pool.StateReady, SlotsFree: &slots, At: now})
@@ -71,6 +75,14 @@ func heldSelectionBilledCompletion(t *testing.T, toolChoice, reasoning string, c
 			finish := "stop"
 			out := billing.SettlementOutput{Content: "ok", Available: true, FinishReason: &finish, OutputPrefixStartByte: meta.OutputPrefixStartByte,
 				OutputPrefixEndByte: meta.OutputPrefixStartByte + billing.SettlementDeliveredOutputBytes("ok"), TerminalState: billing.TerminalStateNormalDone}
+			answer := `data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}` + "\n\n"
+			if toolChoice != `"none"` {
+				finish = "tool_calls"
+				out.Content, out.OutputPrefixEndByte = "", meta.OutputPrefixStartByte
+				out.ToolCalls = []billing.SettlementToolCall{{ID: "call_0123456789abcdef", Type: "function", Name: "read", Arguments: `{"path":"Makefile"}`}}
+				answer = `data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0123456789abcdef","type":"function","function":{"name":"read","arguments":"{\"path\":\"Makefile\"}"}}]},"finish_reason":null}]}` + "\n\n" +
+					`data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n"
+			}
 			usage := fmt.Sprintf(`{"prompt_tokens":%d,"completion_tokens":%d,"total_tokens":%d}`, prompt, completion, prompt+completion)
 			ch := make(chan providerws.InferenceResponseChunk, 1)
 			var held string
@@ -78,7 +90,7 @@ func heldSelectionBilledCompletion(t *testing.T, toolChoice, reasoning string, c
 				delta, _ := json.Marshal(map[string]string{"reasoning_content": reasoning})
 				held = `data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":` + string(delta) + `,"finish_reason":null}]}` + "\n\n"
 			}
-			ch <- providerws.InferenceResponseChunk{Type: "inference_response_chunk", RequestID: requestID, Data: held + `data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}` + "\n\n" +
+			ch <- providerws.InferenceResponseChunk{Type: "inference_response_chunk", RequestID: requestID, Data: held + answer +
 				`data: {"id":"c","object":"chat.completion.chunk","choices":[],"usage":` + usage + `}` + "\n\ndata: [DONE]\n\n"}
 			close(ch)
 			done := make(chan providerws.InferenceResponseEnd, 1)
@@ -88,14 +100,18 @@ func heldSelectionBilledCompletion(t *testing.T, toolChoice, reasoning string, c
 			}()
 			return &providerws.RelayStream{RequestID: requestID, Chunks: ch, Done: done, Errors: make(chan error, 1)}, nil
 		}))
-	body := `{"model":"model-a","stream":true,"max_tokens":4096,"messages":[{"role":"user","content":"hi"}],"temperature":0.000001,"top_p":0.5,"presence_penalty":0,"frequency_penalty":0,"tool_choice":` + toolChoice + `}`
+	body := `{"model":"` + heldSelectionModel + `","stream":true,"max_tokens":4096,"messages":[{"role":"user","content":"hi"}],"temperature":0.000001,"top_p":0.5,"presence_penalty":0,"frequency_penalty":0,"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}],"tool_choice":` + toolChoice + `}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader([]byte(body)))
 	req.Header.Set("Authorization", "Bearer operator-key")
 	req.Header.Set("X-MacProvider-Account", "acct_gateway")
 	req.Header.Set("X-MacProvider-Internal-Max-Output-Tokens", fmt.Sprint(limit))
 	rr := httptest.NewRecorder()
 	server.Handler().ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK || !bytes.Contains(rr.Body.Bytes(), []byte(`"ok"`)) {
+	want := []byte(`"ok"`)
+	if toolChoice != `"none"` {
+		want = []byte("Makefile")
+	}
+	if rr.Code != http.StatusOK || !bytes.Contains(rr.Body.Bytes(), want) || (reasoning != "" && !bytes.Contains(rr.Body.Bytes(), []byte(`"reasoning_content"`))) {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body)
 	}
 	ev := queryBuyerCancelEvidence(t, dbPath)
@@ -145,24 +161,32 @@ func TestHeldToolSelectionCompletionIsBoundedByText(t *testing.T) {
 // raises the ceiling by exactly that text; a count past it is clamped.
 func TestHeldToolSelectionReasoningIsBilledAsDeliveredText(t *testing.T) {
 	reasoning := strings.Repeat("think about the answer ", 40)
-	plain := buyer.TextCompletionCeilingForTest("ok")
-	ceiling := buyer.TextCompletionCeilingForTest(reasoning + "ok")
-	if ceiling <= plain || ceiling >= 4096 {
-		t.Fatalf("ceiling with reasoning=%d, want between %d and the output limit", ceiling, plain)
-	}
-	for _, tc := range []struct {
-		name     string
-		reported int64
-		want     int64
-	}{
-		{name: "honest", reported: ceiling - 1, want: ceiling - 1},
-		{name: "inflated_to_limit", reported: 4096, want: ceiling},
-		{name: "forged_past_limit", reported: 1 << 40, want: ceiling},
+	for _, mode := range []struct{ name, choice, answer string }{
+		{name: "none", choice: `"none"`, answer: "ok"},
+		{name: "required", choice: `"required"`, answer: buyer.ToolCallMarkupForTest + `read{"path":"Makefile"}`},
+		{name: "named", choice: `{"type":"function","function":{"name":"read"}}`, answer: buyer.ToolCallMarkupForTest + `read{"path":"Makefile"}`},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got, _ := heldSelectionBilledCompletion(t, `"none"`, reasoning, tc.reported); got != tc.want {
-				t.Fatalf("billed completion=%d, want %d (reported %d)", got, tc.want, tc.reported)
-			}
-		})
+		plain := buyer.TextCompletionCeilingForTest(mode.answer)
+		ceiling := buyer.TextCompletionCeilingForTest(reasoning + mode.answer)
+		if ceiling <= plain || ceiling >= 4096 {
+			t.Fatalf("%s: ceiling with reasoning=%d, want between %d and the output limit", mode.name, ceiling, plain)
+		}
+		for _, tc := range []struct {
+			name      string
+			reasoning string
+			reported  int64
+			want      int64
+		}{
+			{name: "honest", reasoning: reasoning, reported: ceiling - 1, want: ceiling - 1},
+			{name: "inflated_to_limit", reasoning: reasoning, reported: 4096, want: ceiling},
+			{name: "forged_past_limit", reasoning: reasoning, reported: 1 << 40, want: ceiling},
+			{name: "no_reasoning_sent", reported: 4096, want: plain},
+		} {
+			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
+				if got, _ := heldSelectionBilledCompletion(t, mode.choice, tc.reasoning, tc.reported); got != tc.want {
+					t.Fatalf("billed completion=%d, want %d (reported %d)", got, tc.want, tc.reported)
+				}
+			})
+		}
 	}
 }

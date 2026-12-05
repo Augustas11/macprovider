@@ -6186,14 +6186,18 @@ func consolidatedToolCallSSEForSelection(raw []byte, guaranteed bool) ([]byte, e
 			"finish_reason": nil,
 		}}}}, events...)
 	}
+	// No HTML escaping: it would grow each <, > and & sixfold, and the
+	// rendered stream must stay within the delivered-accounting buffer.
 	var out bytes.Buffer
 	for _, event := range events {
-		data, err := json.Marshal(event)
-		if err != nil {
+		var data bytes.Buffer
+		enc := json.NewEncoder(&data)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(event); err != nil {
 			return nil, err
 		}
 		out.WriteString("data: ")
-		out.Write(data)
+		out.Write(bytes.TrimRight(data.Bytes(), "\n"))
 		out.WriteString("\n\n")
 	}
 	// One synthesized usage-only event carries the provider's terminated

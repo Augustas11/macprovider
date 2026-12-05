@@ -667,3 +667,27 @@ func TestSSEReasoningDeltaReadsChoiceZero(t *testing.T) {
 		}
 	}
 }
+
+// A buffered tool-call stream without a selection policy (kill switch or
+// provider downgrade) also delivers the reasoning ahead of its calls, as the
+// incremental stream does; HTML characters are not escaped on the way.
+func TestBufferedToolCallConsolidationKeepsReasoning(t *testing.T) {
+	stream := []byte(`data: {"choices":[{"index":0,"delta":{"reasoning_content":"a < b && c > d"}}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0123456789abcdef","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"<ab>\"}"}}]}}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+`)
+	out, err := consolidatedToolCallSSE(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := bytes.Index(out, []byte(`"reasoning_content":"a < b && c > d"`))
+	c := bytes.Index(out, []byte(`"tool_calls"`))
+	if r < 0 || c < 0 || r > c || bytes.Contains(out, []byte(`\u003c`)) {
+		t.Fatalf("reasoning not delivered unescaped ahead of the calls: %s", out)
+	}
+}
