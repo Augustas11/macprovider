@@ -16,7 +16,8 @@
 # docs/runbooks/pearl-coordinator-rollout.md "Catalog activation";
 # docs/runbooks/catalog-release-decision-tree.md "Content lane"):
 #   1 catalog_verify          committed release passes catalog-release.py verify;
-#                             a native-bound release's self-test bank names its release_id
+#                             a native-bound release's self-test bank names its release_id;
+#                             blocked without running verify while HEAD is behind origin/main
 #  1a native_mtp_release_match every signed entry matches the verified release payload
 #                             and its source pin, compatibility tuple, digest and metallib
 #   2 revocation_slots        native-bound: publish revocations when no signed slot
@@ -426,8 +427,20 @@ else:
 
 gather() {
   local main_sha head_sha R native_bound=false bank_rid verify_ok=false qwen_lock_purpose="" qwen_local_intent=false
+  # origin_main_sha fetches origin main first (best-effort, non-fatal).
   main_sha="$(origin_main_sha)"
   head_sha="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+  # A checkout behind origin/main verifies a stale release against origin's
+  # newer ledger and reports a misleading ledger error. Say so plainly
+  # instead of running verify; never merge or reset here.
+  local behind=0 behind_why=""
+  if [ -n "$main_sha" ]; then
+    behind="$(git -C "$REPO_ROOT" rev-list --count "HEAD..$main_sha" 2>/dev/null || echo 0)"
+  fi
+  if [ "${behind:-0}" -gt 0 ] 2>/dev/null; then
+    behind_why="this checkout is $behind commit(s) behind origin/main; fast-forward it (git merge --ff-only origin/main)"
+  fi
+  fact checkout_commits_behind_origin_main "${behind:-0}"
   # A remote Qwen profile journal is authoritative. No catalog step, proof, or
   # activation is allowed to run ahead of restoration.
   qwen_lock_purpose="$(live_lock_purpose 2>/dev/null || true)"
@@ -568,7 +581,10 @@ gather() {
   fi
 
   (
-    if MACPROVIDER_REQUIRED_CB_BASELINE=studio-qwen3.6-a3b-v1 python3 "$REPO_ROOT/scripts/catalog-release.py" verify > "$OPS_TMP_DIR/verify.out" 2>&1; then
+    if [ -n "$behind_why" ]; then
+      printf '%s\n' "$behind_why" > "$OPS_TMP_DIR/verify.out"
+      echo false
+    elif MACPROVIDER_REQUIRED_CB_BASELINE=studio-qwen3.6-a3b-v1 python3 "$REPO_ROOT/scripts/catalog-release.py" verify > "$OPS_TMP_DIR/verify.out" 2>&1; then
       echo true
     else
       echo false
@@ -751,7 +767,10 @@ PY
   # ---- decide, in runbook order ----
   NEXT_RUNBOOK="$MTP_DOC"
 
-  if [ "$verify_ok" = true ] && { [ "$native_bound" = false ] || [ "$bank_rid" = "$R" ]; }; then
+  if [ -n "$behind_why" ]; then
+    step catalog_verify blocked "$behind_why"
+    set_next catalog_verify blocked "Fast-forward this checkout to origin/main" "git merge --ff-only origin/main" "$behind_why"
+  elif [ "$verify_ok" = true ] && { [ "$native_bound" = false ] || [ "$bank_rid" = "$R" ]; }; then
     step catalog_verify "done" "catalog-release.py verify ok"
   else
     step catalog_verify blocked "$(tail -n 1 "$OPS_TMP_DIR/verify.out")"

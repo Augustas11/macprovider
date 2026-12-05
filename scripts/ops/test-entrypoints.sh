@@ -2279,6 +2279,22 @@ case "$(next_field reason)" in
   *"fixture signed release mismatch"*) ok ;;
   *) bad "catalog release mismatch reason: $(next_field reason)" ;;
 esac
+# A checkout behind origin/main reports that plainly instead of running verify
+# (which reports a misleading release-ledger error), and never moves HEAD.
+behind_head="$(git -C "$W" rev-parse HEAD)"
+git -C "$W" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m "test: origin moves ahead"
+git -C "$W" push -q origin HEAD:refs/heads/main
+git -C "$W" reset -q --hard "$behind_head"
+run_rc 0 "catalog status on a checkout behind origin/main" scripts/ops/catalog-activate.sh status
+expect_next catalog_verify:blocked
+case "$(next_field reason)" in
+  *"this checkout is 1 commit(s) behind origin/main; fast-forward it (git merge --ff-only origin/main)"*) ok ;;
+  *) bad "behind-origin reason: $(next_field reason)" ;;
+esac
+if [ "$(fact_of checkout_commits_behind_origin_main)" = 1 ]; then ok; else bad "behind fact: $(fact_of checkout_commits_behind_origin_main)"; fi
+if [ "$(git -C "$W" rev-parse HEAD)" = "$behind_head" ]; then ok; else bad "catalog status moved HEAD"; fi
+git -C "$W" push -q --force origin "$behind_head:refs/heads/main"
+git -C "$W" fetch -q origin
 # CB-only admission must not require absent MTP heads, but neither an unset
 # requirement nor an explicitly native proof may silently become CB-only.
 python3 - "$tmp/svc/status.json" <<'PYCBONLY'
