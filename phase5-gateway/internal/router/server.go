@@ -257,7 +257,6 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("/auth/wallet-sessions", s.withWalletSessionCORS([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleWalletSessions)))
 		mux.Handle("/auth/wallet-sessions/", s.withWalletSessionCORS([]string{http.MethodGet, http.MethodDelete}, http.HandlerFunc(s.handleWalletSessionItem)))
 	}
-	mux.HandleFunc("/account", s.handleAccount)
 	mux.HandleFunc("/docs", s.handleDocs)
 	mux.HandleFunc("/privacy", s.handlePrivacy)
 	mux.Handle("/v1/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleModels)))

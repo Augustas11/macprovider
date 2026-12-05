@@ -23,7 +23,6 @@ import (
 )
 
 // failingHandoffStore wraps a Store and forces StoreOAuthHandoff to fail.
-// Recovery issues directly to /account only after intent persistence fails.
 type failingHandoffStore struct {
 	Store
 }
@@ -190,10 +189,9 @@ func TestOAuthHandoffFlowRoundTrip(t *testing.T) {
 	}
 }
 
-// TestOAuthHandoffPersistenceFailureRedirectsToAccount pins the recovery
-// contract when intent persistence fails: issue once to the gateway cookie
-// and redirect to /account, without requiring a handoff exchange.
-func TestOAuthHandoffPersistenceFailureRedirectsToAccount(t *testing.T) {
+// When the handoff cannot be stored, no key exists yet: the buyer returns to the
+// console with an error and signs in again.
+func TestOAuthHandoffPersistenceFailureReturnsWithoutKey(t *testing.T) {
 	identity := auth.OAuthIdentity{ProviderUserID: "handoff-fail-user", Scopes: []string{"read:user"}}
 	cfg := config.Default()
 	cfg.Auth.KeyHashSecret = "test-key-hash-secret"
@@ -237,11 +235,31 @@ func TestOAuthHandoffPersistenceFailureRedirectsToAccount(t *testing.T) {
 	if callbackResp.Code != http.StatusFound {
 		t.Fatalf("callback status=%d body=%s", callbackResp.Code, callbackResp.Body.String())
 	}
-	if got := callbackResp.Header().Get("Location"); got != cfg.Public.AccountPath {
-		t.Fatalf("failure redirect Location=%q want %q — recovery must anchor to gateway /account, not Malibu", got, cfg.Public.AccountPath)
+	if got := callbackResp.Header().Get("Location"); got != returnTo+"?error=handoff_failed" {
+		t.Fatalf("failure redirect Location=%q", got)
 	}
-	if findCookie(callbackResp, "mp_new_api_key") == "" {
-		t.Fatal("mp_new_api_key cookie missing on handoff-failure redirect — /account cannot deliver the key without it")
+	account, err := realStore.LookupAccountByIdentity(context.Background(), "github", identity.ProviderUserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keys, err := realStore.ListAPIKeys(context.Background(), account.AccountID); err != nil || len(keys) != 0 {
+		t.Fatalf("keys after failed handoff=%d err=%v", len(keys), err)
+	}
+}
+
+// A sign-in without return_to ends in the first allowed console page, and is
+// refused when none is configured.
+func TestOAuthStartWithoutReturnTo(t *testing.T) {
+	identity := auth.OAuthIdentity{ProviderUserID: "no-return-to", Scopes: []string{"read:user"}}
+	h, _, _, _ := newTestHarness(t, fakeOAuth{identity: identity})
+	if key := completeOAuth(t, h, "", "https://api.malibu.tech/auth/github/callback"); !strings.HasPrefix(key, "mp_") {
+		t.Fatalf("key=%q", key)
+	}
+	h, _, _, _ = newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) { cfg.Auth.OAuth.ReturnToAllowlist = nil })
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/auth/github/start", nil))
+	if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "oauth_return_to_not_allowed") {
+		t.Fatalf("start without a return URL status=%d body=%s", resp.Code, resp.Body.String())
 	}
 }
 

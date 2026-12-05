@@ -1,6 +1,6 @@
 # SPEC-050 - MALIBU Stake Allowance
 
-**Version:** 0.1.4
+**Version:** 0.1.5
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/1062
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/1062
 {
   "spec_id": "SPEC-050",
   "title": "MALIBU Stake Allowance",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "path": "specs/SPEC-050-malibu-stake-allowance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -30,6 +30,8 @@ Issue: https://github.com/Augustas11/macprovider/issues/1062
   }
 }
 ```
+
+**Change log v0.1.5 (2026-12-05):** SPEC-050-R011 no longer names the gateway account page, which is removed.
 
 **Change log v0.1.4 (2026-12-04):** §2 names SPEC-052, which reuses this admission.
 
@@ -326,7 +328,6 @@ addresses of the account's owned providers (`linked_wallets`), and the
 disclosure text of SPEC-050-R012. A stake source that is not configured
 or cannot answer MUST make the view `503 stake_source_unavailable`, never a
 zero stake.
-The gateway account page MUST show these fields.
 
 ### SPEC-050-R012 - Disclosure without yield language
 

@@ -57,11 +57,11 @@ func TestOAuthCallbackAllowlist(t *testing.T) {
 	req.AddCookie(cookie)
 	resp = httptest.NewRecorder()
 	h.ServeHTTP(resp, req)
-	if resp.Code != http.StatusFound || resp.Header().Get("Location") != "/account" {
+	if resp.Code != http.StatusFound || !strings.HasPrefix(resp.Header().Get("Location"), "https://malibu.tech/console/auth/callback.html?handoff=") {
 		t.Fatalf("matching callback status=%d location=%q body=%s", resp.Code, resp.Header().Get("Location"), resp.Body.String())
 	}
-	if !strings.HasPrefix(findCookie(resp, "mp_new_api_key"), "mp_") {
-		t.Fatalf("new key cookie missing")
+	if !strings.HasPrefix(exchangeHandoff(t, h, resp), "mp_") {
+		t.Fatalf("handoff did not issue a key")
 	}
 }
 
@@ -646,7 +646,7 @@ var buyerDisclosureSpecIDPattern = regexp.MustCompile(`(?i)\bspec-\d+`)
 func assertBuyerDisclosureHasNoInternalIdentifiers(t *testing.T, text string) {
 	t.Helper()
 	for _, host := range buyerDisclosureHostPattern.FindAllString(text, -1) {
-		if !strings.EqualFold(host, "api.malibu.tech") {
+		if !strings.EqualFold(host, "api.malibu.tech") && !strings.EqualFold(host, "malibu.tech") {
 			t.Fatalf("buyer disclosure contains hostname %q", host)
 		}
 	}
@@ -8017,6 +8017,30 @@ func startOAuth(t *testing.T, h http.Handler, redirectURI string) (string, *http
 	return "", nil
 }
 
+// exchangeHandoff redeems the handoff in a sign-in redirect and returns the
+// API key, or "" when the redirect carries none.
+func exchangeHandoff(t *testing.T, h http.Handler, callback *httptest.ResponseRecorder) string {
+	t.Helper()
+	location, err := url.Parse(callback.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse location: %v", err)
+	}
+	handoff := location.Query().Get("handoff")
+	if handoff == "" {
+		return ""
+	}
+	body, _ := json.Marshal(map[string]string{"handoff": handoff})
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/auth/handoff/exchange", bytes.NewReader(body)))
+	var reply struct {
+		APIKey string `json:"api_key"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &reply); err != nil || resp.Code != http.StatusOK {
+		t.Fatalf("exchange status=%d err=%v", resp.Code, err)
+	}
+	return reply.APIKey
+}
+
 func newTestHarness(t *testing.T, oauth auth.OAuthProvider, opts ...Option) (http.Handler, *sqlite.Store, string, config.Config) {
 	t.Helper()
 	return newTestHarnessConfig(t, oauth, nil, opts...)
@@ -8041,6 +8065,7 @@ func newTestHarnessConfig(t *testing.T, oauth auth.OAuthProvider, mutate func(*c
 	cfg.Explorer.Enabled = true
 	cfg.Proxy.TrustedCIDRs = []string{"127.0.0.0/8", "::1/128", "192.0.2.0/24"}
 	cfg.Auth.OAuth.CallbackAllowlist = []string{"https://api.malibu.tech/auth/github/callback"}
+	withMalibuReturnTo(&cfg)
 	cfg.Storage.DBPath = filepath.Join(t.TempDir(), "gateway.db")
 	if mutate != nil {
 		mutate(&cfg)
@@ -8304,7 +8329,6 @@ listen:
   port: 9443
 public:
   base_url: https://api.malibu.tech
-  account_path: /account
 coordinator:
   buyer_url: http://coordinator.test
   operator_url: http://operator.test

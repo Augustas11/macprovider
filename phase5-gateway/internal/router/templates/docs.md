@@ -149,7 +149,7 @@ Each model includes `compute_integrity`. Until live sanitized telemetry is wired
 
 ### Pay as you go
 
-Free daily tokens are used first. To keep going after them, add USDC on Base from a wallet, on the account page or with any x402 client. 1 USDC is 1 USD of usage at the listed prices, and you pay only for verified work.
+Free daily tokens are used first. To keep going after them, add USDC on Base from a wallet, in the [console](https://malibu.tech/console/?view=balance) or with any x402 client. 1 USDC is 1 USD of usage at the listed prices, and you pay only for verified work.
 
 - `POST /v1/balance/account` gives you an API key without signing in. Save it: it is the only way to its balance.
 - `POST /v1/balance/topup?amount=5` answers 402 with x402 payment terms; send the same request again with the signed payment in `PAYMENT-SIGNATURE`.

@@ -32,9 +32,7 @@ func (s *Server) handleGitHubStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// `?action=mint` opts the flow into issuing a fresh API key for an
-	// existing account on callback. Without this, the existing-account branch
-	// of handleGitHubCallback is a no-op (signup-only key issuance), which
-	// makes the /account page's "sign in again to mint a new one" copy a lie.
+	// existing account on callback. Without this, only a new account gets a key.
 	// The action is bound to the OAuthState row (not a sibling cookie) so it
 	// is single-use, state-linked, and impossible to leak across parallel
 	// flows or stick around after an early callback failure.
@@ -44,7 +42,10 @@ func (s *Server) handleGitHubStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	returnTo := strings.TrimSpace(r.URL.Query().Get("return_to"))
-	if returnTo != "" && !s.returnToAllowed(returnTo) {
+	if returnTo == "" && len(s.cfg.Auth.OAuth.ReturnToAllowlist) > 0 {
+		returnTo = s.cfg.Auth.OAuth.ReturnToAllowlist[0]
+	}
+	if !s.returnToAllowed(returnTo) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "OAuth return URL is not allowed")
 		return
 	}
@@ -106,6 +107,10 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_callback_not_allowed", "OAuth callback URL is not allowed")
 		return
 	}
+	if !s.returnToAllowed(returnTo) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "OAuth return URL is not allowed")
+		return
+	}
 	identity, err := s.oauth.Exchange(r.Context(), code, redirectURI)
 	if errors.Is(err, auth.ErrForbiddenScope) || (err == nil && !auth.ScopesAllowed(identity.Scopes)) {
 		_ = s.store.InsertAuditEvent(r.Context(), storage.AuditEvent{
@@ -136,32 +141,15 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		issueKey = true
 		keyAction = "mint"
 	}
-	if returnTo != "" {
-		if !issueKey {
-			s.redirectOAuthReturn(w, r, returnTo, "no_key")
-			return
-		}
-		if err := s.redirectOAuthHandoff(r.Context(), w, r, returnTo, account.AccountID, keyAction); err == nil {
-			return
-		}
-		// No key exists yet. If intent persistence fails, issue directly to
-		// the gateway's one-shot /account cookie instead of persisting a key.
+	if !issueKey {
+		s.redirectOAuthReturn(w, r, returnTo, "no_key")
+		return
 	}
-	if issueKey {
-		fullKey, summary, err := s.keyMgr.Issue(r.Context(), s.store, account.AccountID)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "server_error", "api_key_issuance_failed", "Could not issue API key")
-			return
-		}
-		if keyAction == "mint" {
-			s.recordOAuthKeyMint(r, account.AccountID, summary)
-		}
-		http.SetCookie(w, &http.Cookie{
-			Name: "mp_new_api_key", Value: fullKey, Path: "/account", HttpOnly: true,
-			Secure: s.secureCookies(), SameSite: http.SameSiteLaxMode, MaxAge: 300,
-		})
+	// The key is created when the console exchanges the handoff, so a failure
+	// here leaves nothing to recover: the buyer signs in again.
+	if err := s.redirectOAuthHandoff(r.Context(), w, r, returnTo, account.AccountID, keyAction); err != nil {
+		s.redirectOAuthReturn(w, r, returnTo, "handoff_failed")
 	}
-	http.Redirect(w, r, s.cfg.Public.AccountPath, http.StatusFound)
 }
 
 func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
@@ -395,14 +383,12 @@ func (s *Server) redirectOAuthHandoff(ctx context.Context, w http.ResponseWriter
 func (s *Server) redirectOAuthReturn(w http.ResponseWriter, r *http.Request, returnTo, errCode string) {
 	target, err := url.Parse(returnTo)
 	if err != nil {
-		http.Redirect(w, r, s.cfg.Public.AccountPath, http.StatusFound)
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "OAuth return URL is not allowed")
 		return
 	}
-	if errCode != "" {
-		values := target.Query()
-		values.Set("error", errCode)
-		target.RawQuery = values.Encode()
-	}
+	values := target.Query()
+	values.Set("error", errCode)
+	target.RawQuery = values.Encode()
 	http.Redirect(w, r, target.String(), http.StatusFound)
 }
 

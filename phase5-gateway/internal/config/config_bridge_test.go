@@ -112,7 +112,6 @@ proxy:
     - 127.0.0.1/32
 public:
   base_url: https://example.com
-  account_path: /account
 storage:
   driver: sqlite
   db_path: /tmp/test.db

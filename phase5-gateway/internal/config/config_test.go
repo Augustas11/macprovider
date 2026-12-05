@@ -231,7 +231,7 @@ func TestWalletSessionsEnvResolution(t *testing.T) {
 	path := writeTempConfig(t, `
 listen: {bind_address: "127.0.0.1", port: 9443}
 proxy: {trusted_cidrs: ["127.0.0.1"]}
-public: {base_url: "https://api.example.test", account_path: "/account"}
+public: {base_url: "https://api.example.test"}
 coordinator:
   buyer_url: "https://coordinator-buyer.example.test"
   operator_url: "https://coordinator-operator.example.test"
@@ -498,7 +498,6 @@ listen:
   port: 9443
 public:
   base_url: https://api.malibu.tech
-  account_path: /account
 coordinator:
   buyer_url: http://127.0.0.1:8443
   operator_url: http://127.0.0.1:8444

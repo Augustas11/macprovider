@@ -1052,7 +1052,6 @@ proxy:
     - 127.0.0.1/32
 public:
   base_url: https://example.com
-  account_path: /account
 coordinator:
   buyer_url: https://buyer.example
   operator_url: https://op.example

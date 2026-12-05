@@ -1163,8 +1163,7 @@ func (s *scenario) writeGatewayYAML(gwPort int, stickyEnabled bool, serviceToken
 			"trusted_cidrs": []string{"127.0.0.0/8", "::1/128"},
 		},
 		"public": map[string]any{
-			"base_url":     fmt.Sprintf("http://127.0.0.1:%d", gwPort),
-			"account_path": "/account",
+			"base_url": fmt.Sprintf("http://127.0.0.1:%d", gwPort),
 		},
 		"coordinator": map[string]any{
 			"buyer_url":             s.coordBuyerURL,

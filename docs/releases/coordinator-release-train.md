@@ -3,7 +3,7 @@
 ## Next Pearl runtime after `v1.8.317` (tracked from 2026-12-05)
 
 - [PR 2649](https://github.com/Augustas11/macprovider/pull/2649) (Related: #2601), merged 2026-12-05 as `a227189a9`: dollar caps for hosted swarms, `latency_ms` per seat in the usage read, and councils that fail when a cap skipped a judge. Live check: a capped two-seat `POST /v1/swarm/completions` through the gateway returns `complete_total_usd_micro`, and `GET /v1/swarms/{swarm_id}/usage` shows `latency_ms` for both seats.
-- Gateway page cleanup: the old `api.malibu.tech/account` page loses its top-up panel, because buyers top up at `https://malibu.tech/console/?view=balance`. Live check: the page has no "Prepaid balance" panel.
+- The old `api.malibu.tech/account` page is removed (SPEC-006 v0.9.94): the console at `https://malibu.tech/console` is the account UI. Live check: `https://api.malibu.tech/account` answers 404, and a GitHub sign-in started at `https://api.malibu.tech/auth/github/start` ends in the console.
 
 ## Pearl runtime `v1.8.317` — LIVE (2026-12-05)
 
@@ -559,7 +559,7 @@ Use `scripts/ops/pearl-runtime.sh status`, then `next` / `next --run`, following
 live runtime and consumed tag identities before selecting the release tag and
 state the expected downtime before applying it.
 
-After deployment, inspect the public `/privacy`, `/docs`, and `/account` pages.
+After deployment, inspect the public `/privacy` and `/docs` pages.
 Confirm they distinguish default plaintext access from opt-in, chat-completions-only
 privacy using the encrypting `relay-blind-client`; the gateway and coordinator
 cannot read privacy-class request or response content, while the provider runtime

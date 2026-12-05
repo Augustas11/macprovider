@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.93 (2026-12-04, SPEC-006-R029 hosted swarm caps and per-seat latency)
+**Version:** 0.9.94 (2026-12-05, the gateway account page is removed)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.94 (2026-12-05):** §5.9, §6.1, §15 and the OAuth acceptance cases. The gateway no longer serves `/account`; the console at `https://malibu.tech/console` is the account UI. A GitHub sign-in always returns to an address in `auth.oauth.return_to_allowlist`, and `public.account_path` is gone.
 
 **Change log v0.9.93 (2026-12-04, Related: #2601):** Add SPEC-006-R029. `POST /v1/swarm/completions` and `POST /v1/swarm/batch/completions` accept an optional `max_total_usd_micro`, a fail-closed dollar cap next to `max_total_tokens`, and report `usd_micro` per seat and `complete_total_usd_micro` when it is set. `GET /v1/swarms/{swarm_id}/usage` reports `latency_ms` per seat. `GET /v1/swarms/available` lists the supported `caps`. Two results change for calls that use only `max_total_tokens`: a council whose judges were skipped by the cap now fails instead of passing, and a task where no seat ran reports complete totals of 0 instead of null.
 
@@ -314,7 +316,7 @@ not enforce it, so the money-path gate is not complete until all three are live.
 - Registers `SPEC-006-R016` (pending). Not promoted.
 
 **Change log v0.9.33 (2026-09-24, issue #1697 — buyer disclosure copy):**
-- Authenticated `GET /v1/models` `tier1_disclosure`, authenticated `GET /v1/usage` `settlement_disclosure`, `/docs`, `/account`, and the front-door console MUST describe excluded paid paths as legacy direct provider tunnels and the coordinator buyer listener that bypass the gateway paid ledger. They MUST NOT name provider hostnames, internal coordinator URLs, or spec document IDs.
+- Authenticated `GET /v1/models` `tier1_disclosure`, authenticated `GET /v1/usage` `settlement_disclosure`, `/docs`, and the console MUST describe excluded paid paths as legacy direct provider tunnels and the coordinator buyer listener that bypass the gateway paid ledger. They MUST NOT name provider hostnames, internal coordinator URLs, or spec document IDs.
 - Verified-model settlement and compute-integrity behavior is unchanged: enforce mode is still receipt-bound for covered paid entrypoints, observe mode is still disclosure-only, and buyer-visible compute-integrity settlement effect stays unavailable until live policy activation. The legacy direct-tunnel paths are not retired.
 - Amends the buyer copy under `SPEC-006-R004` and `SPEC-006-R005`. No new requirement. Not promoted. The relay-blind disclosure version token is unchanged.
 
@@ -342,7 +344,7 @@ not enforce it, so the money-path gate is not complete until all three are live.
 - Authenticated non-demo `POST /v1/chat/completions` (including translated `/v1/messages` and `/v1/responses` paths that share `handleChat`) MUST derive a prefix-cache conversation tag when no sticky buyer tag produced a key. The tag is `auto.prefix.` + `hex(sha256(canonical_messages_prefix)[:16])` where the prefix is messages from the start through and including the first `role=="user"` message (case-insensitive).
 - Gateway derives the tag and calls the existing `deriveConversationKey` HMAC (same `spec006-v0.8-sticky-conversation-v1` scope from §1.3). Sticky-path keys (buyer `X-MacProvider-Conversation` when sticky is on) still travel as `X-MacProvider-Internal-Conv`. Auto-prefix keys travel as `X-MacProvider-Internal-Conv-Cache` so coordinator `applySticky` / `stickyStore` never see them.
 - This MUST NOT enable SPEC-004 sticky affinity by itself. Coordinator `applySticky` remains gated on `routing.sticky_enabled` **and** reads only `X-MacProvider-Internal-Conv`. The auto-prefix key flows through ConversationCache only; it does not pin a provider.
-- Buyer-facing disclosure: `/v1/models tier1_disclosure.prefix_cache`, `/privacy`, `/docs`, `/account`, and the front-door console MUST state that authenticated non-demo chat sends the serving Mac an opaque HMAC conversation identifier for KV reuse. This closes the v0.9.8 SPEC-024 FR-CI10a gap for auto-prefix traffic (provider receipt of the identifier and independent TTL). Cross-provider linkability of a sticky-path `conv:` key remains the tracked residual when sticky is later enabled.
+- Buyer-facing disclosure: `/v1/models tier1_disclosure.prefix_cache`, `/privacy`, `/docs`, and the console MUST state that authenticated non-demo chat sends the serving Mac an opaque HMAC conversation identifier for KV reuse. This closes the v0.9.8 SPEC-024 FR-CI10a gap for auto-prefix traffic (provider receipt of the identifier and independent TTL). Cross-provider linkability of a sticky-path `conv:` key remains the tracked residual when sticky is later enabled.
 - Registers `SPEC-006-R012`.
 - Demo traffic MUST NOT receive a prefix-cache key (unchanged demo isolation).
 - When `routing.sticky_enabled=true` and the buyer sent a valid `X-MacProvider-Conversation` tag and coordinator sticky metadata agrees, the sticky key wins; auto-prefix is a fallback only when no sticky key is derived.
@@ -901,7 +903,7 @@ SPEC-006 authors and implementers MUST NOT inspect d-inference source while draf
 
 Buyer-facing responses MUST NOT include provider hostnames, internal coordinator URLs, operator keys, signing keys, stable provider IDs, or any other buyer-visible secret.
 
-Buyer-facing disclosure prose on `/v1/models` `tier1_disclosure`, `/v1/usage` `settlement_disclosure`, `/docs`, `/account`, and the front-door console MUST NOT name provider hostnames, internal coordinator URLs, or spec document IDs. Describe excluded legacy direct-tunnel paths, verified-model settlement, and compute integrity in plain language. Spec document IDs remain in implementer comments and in non-buyer sections of this spec. This amendment does not rename the pre-existing relay-blind compatibility token `spec-041-v0.1`.
+Buyer-facing disclosure prose on `/v1/models` `tier1_disclosure`, `/v1/usage` `settlement_disclosure`, `/docs`, and the console MUST NOT name provider hostnames, internal coordinator URLs, or spec document IDs. Describe excluded legacy direct-tunnel paths, verified-model settlement, and compute integrity in plain language. Spec document IDs remain in implementer comments and in non-buyer sections of this spec. This amendment does not rename the pre-existing relay-blind compatibility token `spec-041-v0.1`.
 
 The gateway MUST be horizontally scalable from day 1.
 
@@ -1258,7 +1260,6 @@ The gateway MUST be restartable independently of the coordinator.
 - `POST /v1/feedback`
 - `/auth/github/callback`
 - `/auth/email/callback` if email magic link ships
-- `/account` or equivalent account UI path
 - `/privacy`
 
 `https://api.malibu.tech` MUST NOT expose:
@@ -2763,7 +2764,7 @@ are capped per account at a burst of 30 refilling at 30 a minute (429
 `usage_rate_limited`, retryable, with `Retry-After`). A wholesale account's
 `daily_tokens_limit` is the sentinel 4611686018427387904 (2^62): no daily cap.
 
-The endpoint MUST provide enough data for the `/account` page to show usage, remaining quota, key status, and rating widget state.
+The endpoint MUST provide enough data for the console to show usage, remaining quota, key status, and rating widget state.
 
 The response MUST include `settlement_disclosure` when SPEC-022 settlement
 labels or reservations are exposed. That disclosure MUST explain pending
@@ -3048,11 +3049,9 @@ The callback allowlist MUST be defined in `gateway.yaml` under `auth.oauth.callb
 
 An empty callback allowlist MUST cause startup failure.
 
-### 5.9 `/account`
+### 5.9 Account UI
 
-The account UI path is part of the public surface.
-
-The implementation MAY serve it from the gateway or front door, but the contract MUST support:
+The console at `https://malibu.tech/console` is the account UI. The gateway MUST NOT serve an account page. Its API MUST support:
 
 - current account identity.
 - default active key shown only at creation.
@@ -3063,8 +3062,6 @@ The implementation MAY serve it from the gateway or front door, but the contract
 - quota remaining.
 - rating widget.
 - capacity/signup closed banner.
-
-If the front door owns rendering, the gateway MUST provide API endpoints sufficient for these functions.
 
 ### 5.10 `GET /privacy`
 
@@ -3129,6 +3126,8 @@ The gateway MUST reject callbacks whose `redirect_uri` does not exactly match an
 Local development MUST use a separate OAuth app when using `http://localhost:{port}/auth/github/callback`.
 
 The allowlist MUST be configured at `auth.oauth.callback_allowlist`, and an empty list MUST fail gateway startup.
+
+A sign-in MUST end at an address in `auth.oauth.return_to_allowlist`. Without a `return_to` parameter it is the first entry; an address not in the list MUST be refused. The redirect carries a single-use handoff token, and the API key is created only when that token is exchanged.
 
 ### 6.2 Email magic link
 
@@ -4218,7 +4217,6 @@ listen:
 
 public:
   base_url: https://api.malibu.tech
-  account_path: /account
 
 coordinators:
   - name: pearl-local
@@ -4921,8 +4919,8 @@ Branches:
 
 - Branch A, matching callback:
   - Action: `GET /auth/github/callback?code=<valid-code>&state=<valid-state>&redirect_uri=https://api.malibu.tech/auth/github/callback`
-  - Expected: HTTP 302 redirect response with `Location: /account`; body MAY be empty and MUST NOT contain an OpenAI error envelope.
-  - Verification: `curl -i -o /dev/null -w "%{http_code} %{redirect_url}\n" "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<valid-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -Eq '^302 .*/account'`
+  - Expected: HTTP 302 redirect response whose `Location` is the sign-in's return address with a `handoff` or `error` parameter; body MAY be empty and MUST NOT contain an OpenAI error envelope.
+  - Verification: `curl -i -o /dev/null -w "%{http_code} %{redirect_url}\n" "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<valid-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -Eq '^302 .*/console/auth/callback.html'`
 - Branch B, mismatched callback:
   - Action: `GET /auth/github/callback?code=<valid-code>&state=<valid-state>&redirect_uri=https://evil.example/callback`
   - Expected: HTTP 400 with JSON `{"error":{"type":"invalid_request_error","code":"oauth_callback_not_allowed"}}`; no account or key is issued.
@@ -4991,8 +4989,8 @@ Branches:
   - Verification: `curl -si "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<forged-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -q "HTTP/.* 400" && curl -s "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<forged-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | jq -e '.error.type == "invalid_request_error" and .error.code == "oauth_state_invalid"'`
 - Branch B, valid session-bound state:
   - Action: `GET /auth/github/callback?code=<valid-code>&state=<stored-state>&redirect_uri=https://api.malibu.tech/auth/github/callback`
-  - Expected: HTTP 302 redirect response with `Location: /account`; body MAY be empty and MUST NOT contain `oauth_state_invalid`.
-  - Verification: `curl -i -o /dev/null -w "%{http_code} %{redirect_url}\n" "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<stored-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -Eq '^302 .*/account'`
+  - Expected: HTTP 302 redirect response whose `Location` is the sign-in's return address with a `handoff` or `error` parameter; body MAY be empty and MUST NOT contain `oauth_state_invalid`.
+  - Verification: `curl -i -o /dev/null -w "%{http_code} %{redirect_url}\n" "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<stored-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -Eq '^302 .*/console/auth/callback.html'`
 
 Go verification: `go test ./phase5-gateway/... -run TestOAuthStateCSRF`
 
@@ -5006,8 +5004,8 @@ Branches:
 
 - Branch A, allowed `read:user` scope:
   - Action: simulate a callback with granted scope exactly `read:user`.
-  - Expected: HTTP 302 redirect response with `Location: /account`; body MAY be empty and MUST NOT contain an OpenAI error envelope.
-  - Verification: `curl -i -o /dev/null -w "%{http_code} %{redirect_url}\n" "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<valid-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -Eq '^302 .*/account'`
+  - Expected: HTTP 302 redirect response whose `Location` is the sign-in's return address with a `handoff` or `error` parameter; body MAY be empty and MUST NOT contain an OpenAI error envelope.
+  - Verification: `curl -i -o /dev/null -w "%{http_code} %{redirect_url}\n" "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<valid-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -Eq '^302 .*/console/auth/callback.html'`
 - Branch B, elevated repository, organization, gist, or write scope:
   - Action: simulate a callback whose granted scope includes an elevated scope.
   - Expected: HTTP 403 with JSON `{"error":{"type":"permission_error","code":"oauth_scope_forbidden"}}` and an audit event with `event_type: "oauth_scope_rejected"`.
