@@ -101,7 +101,17 @@ func (c Client) User(ctx context.Context, accessToken string) (User, error) {
 }
 
 func AuthorizeURL(clientID, redirectURI, state string) string {
+	return AuthorizeURLWithPrompt(clientID, redirectURI, state, false)
+}
+
+// AuthorizeURLWithPrompt asks GitHub to show its account picker when
+// selectAccount is set, so a person signed in to GitHub can pick another
+// account instead of being sent straight back as the same one.
+func AuthorizeURLWithPrompt(clientID, redirectURI, state string, selectAccount bool) string {
 	q := url.Values{}
+	if selectAccount {
+		q.Set("prompt", "select_account")
+	}
 	q.Set("client_id", clientID)
 	q.Set("redirect_uri", redirectURI)
 	q.Set("scope", "read:user")

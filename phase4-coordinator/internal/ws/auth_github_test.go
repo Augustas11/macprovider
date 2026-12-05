@@ -103,9 +103,7 @@ func TestGitHubCallback_StateRace_OneSucceedsOneInvalid(t *testing.T) {
 	s, store := newSpec014AuthTestServer(t, true)
 	now := time.Date(2026, 6, 21, 12, 0, 0, 0, time.UTC)
 	s.now = func() time.Time { return now }
-	if err := store.CreateOAuthState(context.Background(), "race-state", "/", nil, now); err != nil {
-		t.Fatalf("CreateOAuthState: %v", err)
-	}
+	browser := createBrowserOAuthState(t, s, store, "race-state", now)
 	handler := s.Handler()
 	codes := make(chan int, 2)
 	var wg sync.WaitGroup
@@ -114,6 +112,7 @@ func TestGitHubCallback_StateRace_OneSucceedsOneInvalid(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			req := httptest.NewRequest(http.MethodGet, "/v1/auth/github/callback?state=race-state&code=ok", nil)
+			req.AddCookie(browser)
 			rr := httptest.NewRecorder()
 			handler.ServeHTTP(rr, req)
 			codes <- rr.Code
@@ -131,30 +130,59 @@ func TestGitHubCallback_StateRace_OneSucceedsOneInvalid(t *testing.T) {
 	}
 }
 
-func TestGitHubCallbackRejectsOriginHashMismatch(t *testing.T) {
+// The browser nonce, not the client address, ties a state to its browser: a
+// client whose address changes mid sign-in still finishes, and another
+// browser at the same address and User-Agent cannot.
+func TestGitHubCallbackBindsBrowserNotAddress(t *testing.T) {
 	s, _ := newSpec014AuthTestServer(t, true)
-	start := httptest.NewRequest(http.MethodGet, "/v1/auth/github/start", nil)
-	start.RemoteAddr = "198.51.100.10:1234"
-	start.Header.Set("User-Agent", "origin-a")
-	startRR := httptest.NewRecorder()
-	s.Handler().ServeHTTP(startRR, start)
-	if startRR.Code != http.StatusFound {
-		t.Fatalf("start status=%d body=%s", startRR.Code, startRR.Body.String())
-	}
-	redirect, err := url.Parse(startRR.Header().Get("Location"))
-	if err != nil {
-		t.Fatalf("parse redirect: %v", err)
-	}
-	state := redirect.Query().Get("state")
-	if state == "" {
-		t.Fatalf("missing state in redirect %q", redirect.String())
-	}
+	handler := s.Handler()
+	state, starter := startOAuthInBrowser(t, handler, "")
+	_, other := startOAuthInBrowser(t, handler, "")
+	assertAuthError(t, oauthCallback(handler, state, other), http.StatusBadRequest, "state_invalid")
 	callback := httptest.NewRequest(http.MethodGet, "/v1/auth/github/callback?state="+url.QueryEscape(state)+"&code=ok", nil)
 	callback.RemoteAddr = "198.51.100.11:5678"
-	callback.Header.Set("User-Agent", "origin-a")
-	callbackRR := httptest.NewRecorder()
-	s.Handler().ServeHTTP(callbackRR, callback)
-	assertAuthError(t, callbackRR, http.StatusBadRequest, "state_invalid")
+	callback.Header.Set("User-Agent", "another-agent")
+	callback.AddCookie(starter)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, callback)
+	if rr.Code != http.StatusFound {
+		t.Fatalf("starting browser at a new address: status=%d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+// Behind the trusted proxy, the cap on outstanding starts is per client: 20
+// starts from one client with a common User-Agent do not lock out another
+// client with the same User-Agent.
+func TestGitHubStartCapIsPerClientBehindTrustedProxy(t *testing.T) {
+	s, _ := newSpec014AuthTestServer(t, true)
+	handler := s.Handler()
+	start := func(client string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/v1/auth/github/start", nil)
+		req.RemoteAddr = "127.0.0.1:4321" // the proxy (default trusted_proxies)
+		req.Header.Set("X-Real-IP", client)
+		req.Header.Set("User-Agent", "common-agent")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr
+	}
+	for i := 0; i < 20; i++ {
+		if rr := start("203.0.113.50"); rr.Code != http.StatusFound {
+			t.Fatalf("start %d status=%d body=%s", i, rr.Code, rr.Body.String())
+		}
+	}
+	assertAuthError(t, start("203.0.113.50"), http.StatusTooManyRequests, "rate_limited")
+	// A hop the client prepends to X-Forwarded-For does not move it to
+	// another bucket: the proxy appends the real address, which is used.
+	spoof := httptest.NewRequest(http.MethodGet, "/v1/auth/github/start", nil)
+	spoof.RemoteAddr = "127.0.0.1:4321"
+	spoof.Header.Set("X-Forwarded-For", "203.0.113.99, 203.0.113.50")
+	spoof.Header.Set("User-Agent", "common-agent")
+	spoofRR := httptest.NewRecorder()
+	handler.ServeHTTP(spoofRR, spoof)
+	assertAuthError(t, spoofRR, http.StatusTooManyRequests, "rate_limited")
+	if rr := start("203.0.113.51"); rr.Code != http.StatusFound {
+		t.Fatalf("another client with the same User-Agent: status=%d body=%s", rr.Code, rr.Body.String())
+	}
 }
 
 func TestGitHubStartRateLimitsOAuthStatesByOrigin(t *testing.T) {
@@ -332,11 +360,10 @@ func TestGitHubCallback_RotatesAndRevokesPriorSession(t *testing.T) {
 	now := time.Date(2026, 6, 21, 12, 0, 0, 0, time.UTC)
 	s.now = func() time.Time { return now }
 	priorID, _ := seedSpec014HTTPBindState(t, store, now)
-	if err := store.CreateOAuthState(context.Background(), "rotate-state", "/", nil, now); err != nil {
-		t.Fatalf("CreateOAuthState: %v", err)
-	}
+	browser := createBrowserOAuthState(t, s, store, "rotate-state", now)
 	req := httptest.NewRequest(http.MethodGet, "/v1/auth/github/callback?state=rotate-state&code=ok", nil)
 	req.AddCookie(&http.Cookie{Name: session.Name, Value: priorID})
+	req.AddCookie(browser)
 	rr := httptest.NewRecorder()
 
 	s.Handler().ServeHTTP(rr, req)
@@ -344,7 +371,7 @@ func TestGitHubCallback_RotatesAndRevokesPriorSession(t *testing.T) {
 	if rr.Code != http.StatusFound {
 		t.Fatalf("status = %d body=%s", rr.Code, rr.Body.String())
 	}
-	got := rr.Header().Get("Set-Cookie")
+	got := sessionSetCookie(rr)
 	if !strings.HasPrefix(got, "__Host-mp_session=") || strings.Contains(got, priorID) {
 		t.Fatalf("Set-Cookie = %q, want a fresh __Host- session id", got)
 	}
@@ -633,10 +660,9 @@ func TestAuthErrorTaxonomy_DeclaredErrors(t *testing.T) {
 		s, store := newSpec014AuthTestServerWithClient(t, true, zerolog.Nop(), client)
 		now := time.Date(2026, 6, 21, 12, 0, 0, 0, time.UTC)
 		s.now = func() time.Time { return now }
-		if err := store.CreateOAuthState(context.Background(), "state", "/", nil, now); err != nil {
-			t.Fatalf("CreateOAuthState: %v", err)
-		}
+		browser := createBrowserOAuthState(t, s, store, "state", now)
 		req := httptest.NewRequest(http.MethodGet, "/v1/auth/github/callback?state=state&code=ok", nil)
+		req.AddCookie(browser)
 		rr := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rr, req)
 		assertAuthError(t, rr, http.StatusBadGateway, "github_token_exchange_failed")
@@ -859,4 +885,299 @@ func TestAuthorizeProviderSessionReadRequiresOwnership(t *testing.T) {
 	assertAuthError(t, read(sessionID, "provider-b"), http.StatusForbidden, "forbidden")
 	assertAuthError(t, read("", "provider-a"), http.StatusUnauthorized, "session_invalid")
 	assertAuthError(t, read("tampered", "provider-a"), http.StatusUnauthorized, "session_invalid")
+}
+
+// createBrowserOAuthState records a state as a sign-in start in one browser
+// would, and returns that browser's nonce cookie.
+func createBrowserOAuthState(t *testing.T, s *Server, store *auth.Store, state string, now time.Time) *http.Cookie {
+	t.Helper()
+	nonce, err := randomState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateOAuthStateForBrowser(context.Background(), state, "/", nil, "", s.oauthBrowserHash(nonce), now); err != nil {
+		t.Fatalf("CreateOAuthStateForBrowser: %v", err)
+	}
+	return &http.Cookie{Name: oauthBrowserCookie, Value: nonce}
+}
+
+func sessionSetCookie(rr *httptest.ResponseRecorder) string {
+	for _, v := range rr.Header().Values("Set-Cookie") {
+		if strings.HasPrefix(v, session.Name+"=") {
+			return v
+		}
+	}
+	return ""
+}
+
+// startOAuthInBrowser runs a sign-in start and returns its state and the
+// browser cookie it set.
+func startOAuthInBrowser(t *testing.T, handler http.Handler, query string, cookies ...*http.Cookie) (string, *http.Cookie) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/v1/auth/github/start"+query, nil)
+	req.RemoteAddr = "198.51.100.40:1234"
+	req.Header.Set("User-Agent", "browser")
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusFound {
+		t.Fatalf("start status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	redirect, err := url.Parse(rr.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse redirect: %v", err)
+	}
+	var browser *http.Cookie
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == oauthBrowserCookie {
+			browser = c
+		}
+	}
+	if browser == nil {
+		t.Fatalf("start set no %s cookie: %q", oauthBrowserCookie, rr.Header().Values("Set-Cookie"))
+	}
+	return redirect.Query().Get("state"), &http.Cookie{Name: browser.Name, Value: browser.Value}
+}
+
+func oauthCallback(handler http.Handler, state string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "/v1/auth/github/callback?state="+url.QueryEscape(state)+"&code=ok", nil)
+	req.RemoteAddr = "198.51.100.40:1234"
+	req.Header.Set("User-Agent", "browser")
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	return rr
+}
+
+func TestGitHubStartSetsBrowserCookie(t *testing.T) {
+	s, _ := newSpec014AuthTestServer(t, true)
+	req := httptest.NewRequest(http.MethodGet, "/v1/auth/github/start", nil)
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusFound {
+		t.Fatalf("start status=%d", rr.Code)
+	}
+	var got string
+	for _, v := range rr.Header().Values("Set-Cookie") {
+		if strings.HasPrefix(v, oauthBrowserCookie+"=") {
+			got = v
+		}
+	}
+	for _, part := range []string{"HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age=600"} {
+		if !strings.Contains(got, part) {
+			t.Fatalf("Set-Cookie %q missing %q", got, part)
+		}
+	}
+	if strings.Contains(strings.ToLower(got), "domain=") {
+		t.Fatalf("Set-Cookie %q must be host-only", got)
+	}
+	value := strings.TrimPrefix(strings.SplitN(got, ";", 2)[0], oauthBrowserCookie+"=")
+	if !oauthBrowserNoncePattern.MatchString(value) {
+		t.Fatalf("cookie value %q is not a 32-byte hex nonce", value)
+	}
+}
+
+// A sign-in started in one browser cannot be finished in another: the
+// callback needs the cookie the start set in the starting browser.
+func TestGitHubCallbackRequiresStartingBrowser(t *testing.T) {
+	s, _ := newSpec014AuthTestServer(t, true)
+	handler := s.Handler()
+	state, starter := startOAuthInBrowser(t, handler, "")
+	_, other := startOAuthInBrowser(t, handler, "")
+
+	for name, cookies := range map[string][]*http.Cookie{
+		"no_cookie":       nil,
+		"other_browser":   {other},
+		"forged_nonce":    {{Name: oauthBrowserCookie, Value: strings.Repeat("0", 64)}},
+		"malformed_nonce": {{Name: oauthBrowserCookie, Value: "not-hex"}},
+		"empty_nonce":     {{Name: oauthBrowserCookie, Value: ""}},
+	} {
+		rr := oauthCallback(handler, state, cookies...)
+		assertAuthError(t, rr, http.StatusBadRequest, "state_invalid")
+		if sessionSetCookie(rr) != "" {
+			t.Fatalf("%s: callback set a session: %q", name, rr.Header().Values("Set-Cookie"))
+		}
+	}
+
+	// A refused attempt does not use up the state: the starting browser
+	// still finishes. The nonce cookie is left to expire, so a second tab's
+	// sign-in in the same browser can finish too.
+	rr := oauthCallback(handler, state, starter)
+	if rr.Code != http.StatusFound {
+		t.Fatalf("starting browser status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if !strings.HasPrefix(sessionSetCookie(rr), session.Name+"=") {
+		t.Fatalf("no session set: %q", rr.Header().Values("Set-Cookie"))
+	}
+	for _, v := range rr.Header().Values("Set-Cookie") {
+		if strings.HasPrefix(v, oauthBrowserCookie+"=") {
+			t.Fatalf("callback changed the browser cookie: %q", v)
+		}
+	}
+	// The state is single use.
+	assertAuthError(t, oauthCallback(handler, state, starter), http.StatusBadRequest, "state_invalid")
+}
+
+// A second start in the same browser keeps its nonce, so both sign-ins
+// finish: start, start, callback, callback, carrying the cookies the
+// responses leave in the browser.
+func TestGitHubStartReusesBrowserNonce(t *testing.T) {
+	s, _ := newSpec014AuthTestServer(t, true)
+	handler := s.Handler()
+	first, browser := startOAuthInBrowser(t, handler, "")
+	second, again := startOAuthInBrowser(t, handler, "", browser)
+	if again.Value != browser.Value {
+		t.Fatalf("second start rotated the nonce")
+	}
+	jar := map[string]*http.Cookie{browser.Name: browser}
+	for _, state := range []string{first, second} {
+		var cookies []*http.Cookie
+		for _, c := range jar {
+			cookies = append(cookies, c)
+		}
+		rr := oauthCallback(handler, state, cookies...)
+		if rr.Code != http.StatusFound {
+			t.Fatalf("state %s status=%d body=%s", state, rr.Code, rr.Body.String())
+		}
+		for _, c := range rr.Result().Cookies() {
+			if c.MaxAge < 0 {
+				delete(jar, c.Name)
+			} else {
+				jar[c.Name] = &http.Cookie{Name: c.Name, Value: c.Value}
+			}
+		}
+	}
+}
+
+func TestGitHubStartSelectAccountPrompt(t *testing.T) {
+	s, _ := newSpec014AuthTestServer(t, true)
+	for query, want := range map[string]string{"": "", "?select_account=1": "select_account"} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/auth/github/start"+query, nil)
+		rr := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rr, req)
+		loc, err := url.Parse(rr.Header().Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := loc.Query().Get("prompt"); got != want {
+			t.Fatalf("start%s prompt=%q, want %q", query, got, want)
+		}
+	}
+}
+
+// Bind and logout refuse browser requests from another site, so a page
+// elsewhere cannot link a Mac or end a session with the portal's cookie.
+func TestBindAndLogoutRefuseCrossSiteRequests(t *testing.T) {
+	s, store := newSpec014AuthTestServer(t, true)
+	now := time.Date(2026, 6, 21, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	sessionID, _ := seedSpec014HTTPBindState(t, store, now)
+	for _, site := range []string{"cross-site", "same-site"} {
+		for _, path := range []string{"/v1/auth/me/providers/bind", "/v1/auth/logout"} {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+			req.AddCookie(&http.Cookie{Name: session.Name, Value: sessionID})
+			req.Header.Set("Sec-Fetch-Site", site)
+			rr := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rr, req)
+			assertAuthError(t, rr, http.StatusForbidden, "forbidden")
+		}
+	}
+	if _, ok, err := store.LoadMPSession(context.Background(), sessionID, now); err != nil || !ok {
+		t.Fatalf("session revoked by a cross-site request (ok=%v err=%v)", ok, err)
+	}
+}
+
+// A state stored without a browser binding (one created before this change)
+// cannot be finished by the callback.
+func TestGitHubCallbackRefusesUnboundState(t *testing.T) {
+	s, store := newSpec014AuthTestServer(t, true)
+	now := time.Date(2026, 6, 21, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	if err := store.CreateOAuthState(context.Background(), "legacy-state", "/", nil, now); err != nil {
+		t.Fatalf("CreateOAuthState: %v", err)
+	}
+	_, browser := startOAuthInBrowser(t, s.Handler(), "")
+	assertAuthError(t, oauthCallback(s.Handler(), "legacy-state", browser), http.StatusBadRequest, "state_invalid")
+}
+
+// The portal names the signed-in GitHub account before it links a Mac.
+func TestAuthMeProvidersReturnsGitHubLogin(t *testing.T) {
+	s, store := newSpec014AuthTestServer(t, true)
+	now := time.Date(2026, 6, 21, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	sessionID, _ := seedSpec014HTTPBindState(t, store, now)
+	req := httptest.NewRequest(http.MethodGet, "/v1/auth/me/providers", nil)
+	req.AddCookie(&http.Cookie{Name: session.Name, Value: sessionID})
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var body struct {
+		GitHubLogin string `json:"github_login"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	sess, ok, err := store.LoadMPSession(context.Background(), sessionID, now)
+	if err != nil || !ok {
+		t.Fatalf("LoadMPSession ok=%v err=%v", ok, err)
+	}
+	if body.GitHubLogin == "" || body.GitHubLogin != sess.GitHubLogin {
+		t.Fatalf("github_login=%q, want %q", body.GitHubLogin, sess.GitHubLogin)
+	}
+}
+
+// A session carrying a pending claim names the Mac it would link; a used or
+// absent claim names none.
+func TestAuthMeProvidersNamesPendingMac(t *testing.T) {
+	s, store := newSpec014AuthTestServer(t, true)
+	now := time.Date(2026, 6, 21, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	ctx := context.Background()
+	if err := store.UpsertGitHubIdentity(ctx, 42, "octo", now); err != nil {
+		t.Fatal(err)
+	}
+	mint, err := store.MintPairOT(ctx, "provider-a", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := store.CreateMPSession(ctx, 42, sql.NullString{String: mint.PairOT, Valid: true}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := store.CreateMPSession(ctx, 42, sql.NullString{}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(sessionID string) map[string]any {
+		req := httptest.NewRequest(http.MethodGet, "/v1/auth/me/providers", nil)
+		req.AddCookie(&http.Cookie{Name: session.Name, Value: sessionID})
+		rr := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	if got := read(pending)["pending_provider_id"]; got != "provider-a" {
+		t.Fatalf("pending_provider_id=%v, want provider-a", got)
+	}
+	if got, ok := read(plain)["pending_provider_id"]; ok {
+		t.Fatalf("session without a claim named %v", got)
+	}
+	if _, err := store.BindPairOT(ctx, plain, mint.PairOT, now, func(auth.BindResult) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := read(pending)["pending_provider_id"]; ok {
+		t.Fatalf("used claim still named %v", got)
+	}
 }

@@ -19,6 +19,7 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
 	mpgithub "github.com/augstar/macprovider-coordinator/internal/github"
+	"github.com/augstar/macprovider-coordinator/internal/onboarding"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 	"github.com/augstar/macprovider-coordinator/internal/session"
 )
@@ -29,6 +30,13 @@ type githubOAuthClient interface {
 }
 
 var pairOTQueryPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,256}$`)
+var oauthBrowserNoncePattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// oauthBrowserCookie holds a random nonce set when a sign-in starts. Only the
+// browser that started the sign-in can finish it: the callback must present
+// the same nonce (SPEC-014).
+const oauthBrowserCookie = "__Host-mp_oauth"
+
 var returnToPattern = regexp.MustCompile(`^/[A-Za-z0-9._~\-/?=&%:]*$`)
 
 func (s *Server) handleGitHubStart(w http.ResponseWriter, r *http.Request) {
@@ -65,9 +73,18 @@ func (s *Server) handleGitHubStart(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
+	// One nonce per browser: a second start in the same browser keeps it, so
+	// two sign-in tabs both finish. The callback leaves the cookie to expire.
+	nonce := oauthBrowserNonce(r)
+	if nonce == "" {
+		if nonce, err = randomState(); err != nil {
+			writeAuthError(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
+	}
 	returnTo := normalizeReturnTo(q.Get("return_to"))
 	originHash := s.oauthStateOriginHash(r)
-	if err := s.authStore.CreateOAuthStateBound(r.Context(), state, returnTo, pending, originHash, s.now()); err != nil {
+	if err := s.authStore.CreateOAuthStateForBrowser(r.Context(), state, returnTo, pending, originHash, s.oauthBrowserHash(nonce), s.now()); err != nil {
 		if errors.Is(err, auth.ErrOAuthStateRateLimited) {
 			writeAuthError(w, http.StatusTooManyRequests, "rate_limited")
 			return
@@ -76,8 +93,10 @@ func (s *Server) handleGitHubStart(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
+	setOAuthBrowserCookie(w, nonce)
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	http.Redirect(w, r, mpgithub.AuthorizeURL(s.cfg.Auth.GitHubOAuth.ClientID, s.cfg.Auth.GitHubOAuth.RedirectURI, state), http.StatusFound)
+	selectAccount := q.Get("select_account") == "1"
+	http.Redirect(w, r, mpgithub.AuthorizeURLWithPrompt(s.cfg.Auth.GitHubOAuth.ClientID, s.cfg.Auth.GitHubOAuth.RedirectURI, state, selectAccount), http.StatusFound)
 }
 
 func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
@@ -96,7 +115,15 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusBadRequest, "state_invalid")
 		return
 	}
-	consumed, ok, err := s.authStore.ConsumeOAuthStateBound(r.Context(), state, s.oauthStateOriginHash(r), s.now())
+	nonce := oauthBrowserNonce(r)
+	if nonce == "" {
+		writeAuthError(w, http.StatusBadRequest, "state_invalid")
+		return
+	}
+	// The nonce binds the state to the browser. The origin hash only limits
+	// outstanding starts: a client whose address changes mid sign-in still
+	// finishes.
+	consumed, ok, err := s.authStore.ConsumeOAuthStateForBrowser(r.Context(), state, "", s.oauthBrowserHash(nonce), s.now())
 	if err != nil {
 		s.log.Warn().Err(err).Msg("oauth state consume failed")
 		writeAuthError(w, http.StatusInternalServerError, "internal_error")
@@ -150,12 +177,47 @@ func (s *Server) oauthStateOriginHash(r *http.Request) string {
 	if secret == "" {
 		return ""
 	}
-	ipHash := sha256.Sum256([]byte(oauthStatePeerIP(r)))
+	ipHash := sha256.Sum256([]byte(s.oauthStateClientIP(r)))
 	uaHash := sha256.Sum256([]byte(r.UserAgent()))
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(ipHash[:])
 	_, _ = mac.Write(uaHash[:])
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// oauthBrowserHash binds a state to the browser nonce. The nonce is secret to
+// that browser, so the stored hash names it without revealing it.
+func (s *Server) oauthBrowserHash(nonce string) string {
+	secret := strings.TrimSpace(s.cfg.Auth.OperatorKey)
+	if secret == "" {
+		secret = strings.TrimSpace(s.cfg.Auth.GitHubOAuth.ClientSecret)
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte("oauth-browser-v1\x00"))
+	_, _ = mac.Write([]byte(nonce))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func oauthBrowserNonce(r *http.Request) string {
+	cookie, err := r.Cookie(oauthBrowserCookie)
+	if err != nil || !oauthBrowserNoncePattern.MatchString(cookie.Value) {
+		return ""
+	}
+	return cookie.Value
+}
+
+// The cookie lives as long as a state (10 minutes). SameSite=Lax still sends
+// it on GitHub's top-level redirect back to the callback.
+func setOAuthBrowserCookie(w http.ResponseWriter, nonce string) {
+	w.Header().Add("Set-Cookie", oauthBrowserCookie+"="+nonce+"; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600")
+}
+
+// crossSiteRequest reports a browser request from another site or origin. A
+// bind or logout must come from the portal page itself; clients that send no
+// Sec-Fetch-Site (non-browser callers) are not affected.
+func crossSiteRequest(r *http.Request) bool {
+	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	return sfs != "" && sfs != "same-origin"
 }
 
 func (s *Server) handleAuthMeProviders(w http.ResponseWriter, r *http.Request) {
@@ -207,7 +269,21 @@ func (s *Server) handleAuthMeProviders(w http.ResponseWriter, r *http.Request) {
 		}
 		views = append(views, v)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"providers": views})
+	// The portal shows the signed-in account, and the Mac a pending claim
+	// would link, before it links one.
+	body := map[string]any{"providers": views, "github_login": sess.GitHubLogin}
+	if sess.PendingPairOT.Valid {
+		pendingProvider, ok, err := s.authStore.PairOTProvider(r.Context(), sess.PendingPairOT.String, s.now())
+		if err != nil {
+			s.log.Warn().Err(err).Msg("pending pair_ot lookup failed")
+			writeAuthError(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
+		if ok {
+			body["pending_provider_id"] = pendingProvider
+		}
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) handleAuthMeProvidersBind(w http.ResponseWriter, r *http.Request) {
@@ -218,6 +294,10 @@ func (s *Server) handleAuthMeProvidersBind(w http.ResponseWriter, r *http.Reques
 	}
 	if s.authStore == nil {
 		writeAuthError(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	if crossSiteRequest(r) {
+		writeAuthError(w, http.StatusForbidden, "forbidden")
 		return
 	}
 	sess, ok := s.authenticateMPSession(w, r)
@@ -316,6 +396,10 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if crossSiteRequest(r) {
+		writeAuthError(w, http.StatusForbidden, "forbidden")
 		return
 	}
 	s.revokeRequestSessions(r)
@@ -545,12 +629,17 @@ func remoteIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-func oauthStatePeerIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
+// oauthStateClientIP is the client address the outstanding-state cap is
+// keyed on: the forwarded client address when the peer is a trusted proxy
+// (proxy.trusted_proxies), else the peer itself. Behind the portal's proxy
+// the peer alone is the same for everyone, so one shared User-Agent could
+// use up every client's starts.
+func (s *Server) oauthStateClientIP(r *http.Request) string {
+	trusted, err := s.cfg.TrustedProxyPrefixes()
+	if err != nil {
+		trusted = nil
 	}
-	return r.RemoteAddr
+	return onboarding.ClientIP(r, trusted)
 }
 
 func (s *Server) redactedRequestLogMiddleware(next http.Handler) http.Handler {

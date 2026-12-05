@@ -14,8 +14,24 @@
       const u = new URL(location.href);
       const ot = u.searchParams.get("ot");
       history.replaceState({}, "", "/claim");
+      // Kept for this tab only, for as long as a claim link lasts (10
+      // minutes), so signing in again before linking does not lose the claim.
+      try {
+        if (ot) sessionStorage.setItem("mp_claim_ot", JSON.stringify({ ot: ot, at: Date.now() }));
+      } catch (e) {}
       return ot;
     })();
+    function storedClaimOT() {
+      try {
+        var saved = JSON.parse(sessionStorage.getItem("mp_claim_ot") || "null");
+        if (saved && typeof saved.ot === "string" && Date.now() - saved.at < 600000) return saved.ot;
+        sessionStorage.removeItem("mp_claim_ot");
+      } catch (e) {}
+      return null;
+    }
+    function forgetClaimOT() {
+      try { sessionStorage.removeItem("mp_claim_ot"); } catch (e) {}
+    }
     var PORTAL_SESSION_CAPTURED = (function() {
       const u = new URL(location.href);
       const ps = (u.searchParams.get("ps") || "").trim();
@@ -270,6 +286,12 @@
     .github-btn:hover { filter:brightness(1.08); text-decoration:none; }
     .claim-card h1 { color:var(--text); }
     .claim-card .claim-ok { color:var(--ok); font-size:13px; margin-top:10px; }
+    .claim-card .claim-account { color:var(--text); font-weight:600; }
+    .claim-card .claim-switch {
+      display:block; width:100%; margin-top:10px;
+      background:transparent; border:1px solid var(--muted); color:var(--text);
+      padding:10px; border-radius:12px; font-weight:500; text-align:center;
+    }
     .provider-list { display:flex; flex-direction:column; gap:10px; }
     .provider-row {
       display:flex; justify-content:space-between; align-items:center; gap:12px;
@@ -926,8 +948,10 @@
       return url;
     }
 
-    function startGitHubOAuth(returnTo, pairOT) {
-      location.assign(githubStartURL(returnTo, pairOT));
+    function startGitHubOAuth(returnTo, pairOT, selectAccount) {
+      var url = githubStartURL(returnTo, pairOT);
+      if (selectAccount) url += "&select_account=1";
+      location.assign(url);
     }
 
     function initializeGitHubMode() {
@@ -1010,7 +1034,7 @@
       return cookieJSON("/v1/auth/me/providers", { method: "GET" })
         .then(function (r) {
           if (r.status === 401) {
-            startGitHubOAuth("/claim", PAIR_OT_CAPTURED);
+            startGitHubOAuth("/claim", PAIR_OT_CAPTURED || storedClaimOT());
             return;
           }
           if (!r.ok) {
@@ -1023,12 +1047,31 @@
             render();
             return;
           }
-          return bindClaim();
+          var b = r.body || {};
+          confirmClaim(typeof b.github_login === "string" ? b.github_login : "",
+            !PAIR_OT_CAPTURED && typeof b.pending_provider_id === "string" ? b.pending_provider_id : "");
         })
         .catch(function () {
           state.claim = { phase: "error", error: "network", result: null };
           render();
         });
+    }
+
+    // A Mac is linked only after the person sees which GitHub account is
+    // signed in and confirms it.
+    function confirmClaim(login, providerId) {
+      state.claim = { phase: "confirm", error: null, result: null, login: login || "", providerId: providerId || "" };
+      render();
+    }
+
+    function switchClaimAccount() {
+      state.claim = { phase: "checking", error: null, result: null };
+      render();
+      // GitHub shows its account picker, so a person signed in to GitHub
+      // can choose another account instead of returning as the same one.
+      cookieJSON("/v1/auth/logout", { method: "POST", body: "{}" })
+        .catch(function () { return null; })
+        .then(function () { startGitHubOAuth("/claim", PAIR_OT_CAPTURED || storedClaimOT(), true); });
     }
 
     function bindClaim() {
@@ -1040,13 +1083,14 @@
         body: JSON.stringify(body),
       }).then(function (r) {
         if (r.ok) {
+          forgetClaimOT();
           state.claim = { phase: "success", error: null, result: r.body || {} };
           render();
           setTimeout(function () { location.assign("/"); }, 2000);
           return;
         }
         if (r.status === 401) {
-          startGitHubOAuth("/claim", PAIR_OT_CAPTURED);
+          startGitHubOAuth("/claim", PAIR_OT_CAPTURED || storedClaimOT());
           return;
         }
         if (isProxyMisconfigurationStatus(r.status)) {
@@ -1056,6 +1100,7 @@
           return;
         }
         var code = r.body && r.body.error ? r.body.error : "bad_request";
+        if (code === "pair_ot_invalid" || code === "already_owned") forgetClaimOT();
         state.claim = { phase: "error", error: code, result: null };
         render();
       }).catch(function () {
@@ -1207,6 +1252,18 @@
       }
       if (phase === "checking" || phase === "binding") {
         cardKids.push(el("p", { class: "h-sub" }, phase === "checking" ? "Checking your GitHub session…" : "Linking this Mac to your account…"));
+      } else if (phase === "confirm") {
+        var login = state.claim.login;
+        cardKids.push(
+          el("p", { class: "h-sub" },
+            "You are signed in to GitHub as ",
+            el("span", { class: "claim-account" }, login ? "@" + login : "an unnamed account"),
+            ". Link this Mac to that account?"),
+          state.claim.providerId
+            ? el("p", { class: "h-sub" }, "Mac: ", el("span", { class: "claim-account" }, state.claim.providerId))
+            : null,
+          el("button", { class: "github-btn", onclick: bindClaim }, login ? "Link to @" + login : "Link this Mac"),
+          el("button", { class: "claim-switch", onclick: switchClaimAccount }, "Not you? Use a different GitHub account"));
       } else if (phase === "success") {
         var result = state.claim.result || {};
         cardKids.push(

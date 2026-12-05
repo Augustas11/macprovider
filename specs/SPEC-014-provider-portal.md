@@ -1,8 +1,19 @@
 # SPEC-014 — Provider Portal (seller-facing web surface)
 
-**Version:** 0.13
+**Version:** 0.14
 **Status:** Draft (v0.10 operator-minted portal read session)
 **Date drafted:** 2026-06-21 (v0.10 operator-minted session 2026-08-22)
+**Change log v0.14 (2026-12-05):** §2.5.4: the OAuth `state` is also bound to
+  the browser that started sign-in. `/v1/auth/github/start` sets a random
+  `__Host-mp_oauth` cookie (HttpOnly, Secure, SameSite=Lax, `Path=/`, 10
+  minutes), and the callback consumes the state only with that cookie; the
+  outstanding-state cap is keyed on the trusted-proxy client address. Bind and
+  logout refuse a browser request whose `Sec-Fetch-Site` is not `same-origin`.
+  §2.5.5: `/v1/auth/me/providers` also returns `github_login` and, when the
+  session carries an unused pending `pair_ot`, `pending_provider_id`; `/claim`
+  shows the signed-in GitHub account and binds only after the user confirms it;
+  "Use a different GitHub account" restarts sign-in with GitHub's account picker
+  (`select_account=1` on the start URL, `prompt=select_account` to GitHub).
 **Change log v0.13 (2026-11-16, Related: #2338):**
   `GET /providers/{id}/earnings` now returns `credits_by_model`, the
     provider's credited total per model (SPEC-005 §11.4). The portal's
@@ -726,7 +737,8 @@ shipped handlers, not inferred):**
 
 - `GET /v1/auth/me/providers` returns a **`{"providers": <array>}` envelope**
   (object root, key `providers`), **not** a bare array — the portal reads
-  `body.providers` (`auth_github.go`, `index.html`). Each element is
+  `body.providers` (`auth_github.go`, `index.html`). Since v0.14 the envelope
+  also carries `github_login`, the session's GitHub login. Each element is
   `{provider_id, claimed_at, last_seen_at}`; the chooser renders `last_seen_at` as
   "last seen …" (§2.5.5 chooser state; §5.1 field-source row). **Edge case (reconciled v0.9):** with **zero** owned
   providers the value serializes as `null`, i.e. `{"providers":null}` (Go returns a
@@ -805,6 +817,27 @@ SPEC-003 FR-C10's.
   operator key (fallback OAuth client secret). The callback consumes it single-use
   and rejects a mismatch. `Referrer-Policy: no-referrer` is set on the start
   redirect.
+  - **Browser binding (v0.14).** The start also sets `__Host-mp_oauth`, a random
+    32-byte nonce cookie (HttpOnly, Secure, SameSite=Lax, `Path=/`, `Max-Age`
+    600), and stores an HMAC of the nonce with the state. A start from a browser
+    that already holds a valid nonce reuses it, and the callback leaves the cookie
+    to expire, so two sign-ins in one browser both finish. The callback consumes
+    the state only when the request carries the same nonce; a missing, malformed
+    or different nonce is `400 state_invalid` and leaves the state for the
+    browser that started it. A state stored without a nonce (one created before
+    v0.14 was deployed) is never consumed, so a sign-in in progress at that
+    deploy fails once. The callback no longer checks the origin hash: the nonce
+    is what ties a state to one browser, so the residual described next is
+    closed by it, and a client whose address changes mid sign-in still finishes.
+    The origin hash now only keys the outstanding-state cap, and its address is
+    the forwarded client address when the peer is in `proxy.trusted_proxies`
+    (else the peer), so one shared User-Agent behind the proxy no longer uses up
+    every client's starts. The cap protects honest clients only: a client that
+    varies its User-Agent (or IPv6 address) can still create states, bounded by
+    their 10-minute expiry.
+    Residual: each start renews the nonce's 10 minutes, so on a shared browser a
+    nonce set by an earlier user stays valid while later users keep starting
+    sign-ins there; the `/claim` confirm step names the account before a bind.
   - **The origin binding degrades to near-useless behind the mandated reverse
     proxy (reconciled v0.9 — carried security residual).** `oauthStatePeerIP` reads
     `r.RemoteAddr` directly (`auth_github.go`) — it does **not** parse a trusted
@@ -872,7 +905,10 @@ SPEC-003 FR-C10's.
   `dashboard`.
 - `/claim` route: captures `?ot=<pair_ot>` and immediately `history.replaceState`
   to strip it from the URL; `GET /v1/auth/me/providers` (401 → OAuth start with
-  `return_to=/claim` **and `pair_ot` carried on the start URL**); then binds.
+  `return_to=/claim` **and `pair_ot` carried on the start URL**); then shows the
+  signed-in GitHub login (`github_login` from `me/providers`, v0.14) and binds
+  only when the user confirms. "Use a different GitHub account" logs out and
+  restarts sign-in with the same `pair_ot`, kept in `sessionStorage` for the tab.
   **Two shipped bind bodies (reconciled v0.9):**
   - *Already signed in* → `POST /v1/auth/me/providers/bind {"pair_ot": "<ot>"}`
     (body-provided).
@@ -1830,7 +1866,8 @@ Layered, NOT a flat checklist. Six required groups.
       routes to `signin` and **waits for a click**, it does NOT auto-redirect
       (§2.5.5).
 - [ ] `/claim?ot=<pair_ot>` strips `?ot=` from the URL via `history.replaceState`
-      before any render, then binds via `POST /v1/auth/me/providers/bind` — with a
+      before any render, shows the signed-in GitHub login and, once the user
+      confirms (v0.14), binds via `POST /v1/auth/me/providers/bind` — with a
       `{"pair_ot": …}` body when already signed in, or a JSON `{}` body (serialized empty object, not a raw-empty body — §2.5.2)
       (session-pending `pair_ot`, §2.5.5) after a logged-out OAuth round-trip.
       `410 pair_ot_invalid` / `409 already_owned` render claim-error copy; a `401`
