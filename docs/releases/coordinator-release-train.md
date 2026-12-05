@@ -1,5 +1,10 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
+## Merged, waiting for the next Pearl runtime
+
+- [PR 2667](https://github.com/Augustas11/macprovider/pull/2667) (Related: #2617), merged 2026-12-05 as `2751a42ce`: payout transactions are signed over the nine EIP-1559 fields (SPEC-016 v0.1.27 §6.3.1), the runner lease heartbeat keeps running during a cycle and a lost lease stops the cycle, each broadcast skips an abandoned attempt, and confirming a payout fills an empty `broadcast_at_utc` so the daily cap counts it. Inactive today because `payout.enabled` is false; it rides the next runtime through `scripts/ops/pearl-runtime.sh`.
+- **Open (epic #2617):** turn payouts on. SPEC-016 §9 first: a funded payout wallet with a tested backup, two independent RPC providers, payout limits and alerts. Done when `payout.enabled` is true and a provider has received a USDC payout confirmed on Base.
+
 ## Pearl runtime `v1.8.319` — LIVE (2026-12-05)
 
 - **Deployed:** `152a735e8`, release run `47473858956`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.319`. Buyers were held for about 90 s.
