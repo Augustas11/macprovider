@@ -20,9 +20,12 @@ measurement, only below prompt offset 4096); (4) with no row decoding and a
 free row slot, a long
 prompt's next turn waits at most 1 s for requests on the attached batched
 route that are still preparing on the model container. Every other family
-schedules as before. Measured on GLM-5.3-Flash, 134K cold prompt: probe
-latency median 20.4 s to 7.5 s, a decoding row 3.05 to 21.9 tok/s at a 1:1
-share; greedy outputs identical.
+schedules as before. Measured on GLM-5.3-Flash with a 134K cold prompt:
+probe latency median 20.4 s to 7.5 s; four rows decoding 8K tokens each go
+from 9.7 to 25.9 tok/s combined during the prefill, and the prompt's
+first token moves from 433 s to 606 s with them; alone it takes 371 s
+instead of 401 s (16K and 64K prompts: within 1.5%). Greedy outputs are
+identical.
 
 **Change log v0.3.76 (2026-12-03, FR-CB10 item 7: both leg (a) keys are admitted, Related: #2530):**
 The cold turn of AC-26 leg (a) runs under the same cached-turns admission as
