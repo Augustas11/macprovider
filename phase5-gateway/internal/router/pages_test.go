@@ -62,25 +62,11 @@ var tier1DisclosureText = []disclosureItem{
 	},
 }
 
-func TestDocsRouteRendersMarkdown(t *testing.T) {
+func TestDocsRedirectsToTheSite(t *testing.T) {
 	h, _, _, _ := newTestHarness(t, fakeOAuth{})
-	resp := assertStatus(t, h, http.MethodGet, "/docs", "", "", "", http.StatusOK)
-	body := resp.Body.String()
-	for _, want := range []string{
-		`<h1 id="getting-started">Getting started</h1>`,
-		`id="api-reference"`,
-		`id="disclosures"`,
-		`id="quotas-and-limits"`,
-		`/v1/feedback`,
-		`Chat completions`,
-		`deployment-configured`,
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("docs body missing %q", want)
-		}
-	}
-	if strings.Contains(body, "120s") {
-		t.Fatalf("docs body hard-codes stale timeout: %s", body)
+	resp := assertStatus(t, h, http.MethodGet, "/docs", "", "", "", http.StatusFound)
+	if got := resp.Header().Get("Location"); got != "https://malibu.tech/docs/getting-started/api-key" {
+		t.Fatalf("location=%q", got)
 	}
 }
 
@@ -111,7 +97,7 @@ func TestPrivacyRouteRendersHonestRetention(t *testing.T) {
 
 func TestPublicPagesDistinguishPrivacyModes(t *testing.T) {
 	h, _, _, _ := newTestHarness(t, fakeOAuth{})
-	for _, path := range []string{"/privacy", "/docs"} {
+	for _, path := range []string{"/privacy"} {
 		t.Run(path, func(t *testing.T) {
 			resp := assertStatus(t, h, http.MethodGet, path, "", "", "", http.StatusOK)
 			text := strings.ToLower(normalizeDisclosureText(pageVisibleText(resp.Body.String())))
@@ -127,7 +113,7 @@ func TestPublicPagesDistinguishPrivacyModes(t *testing.T) {
 			}
 		})
 	}
-	for _, path := range []string{"/privacy", "/docs"} {
+	for _, path := range []string{"/privacy"} {
 		resp := assertStatus(t, h, http.MethodGet, path, "", "", "", http.StatusOK)
 		text := strings.ToLower(normalizeDisclosureText(pageVisibleText(resp.Body.String())))
 		for _, want := range []string{
@@ -161,44 +147,12 @@ func TestTier1DisclosureMatchesSpecSection16(t *testing.T) {
 		}
 	}
 
-	docsRaw, err := pageFS.ReadFile("templates/docs.md")
-	if err != nil {
-		t.Fatalf("read docs markdown: %v", err)
-	}
-	docs := normalizeDisclosureText(string(docsRaw))
-	for _, item := range tier1DisclosureText {
-		if !strings.Contains(docs, normalizeDisclosureText(item.Text)) {
-			t.Fatalf("%s disclosure missing from docs surface", item.Key)
-		}
-	}
-	for _, want := range []string{
-		"before response bytes are committed",
-		"provider_disconnected",
-		"new request",
-		"separate billable request",
-		"cross-request overlapping output is not deduplicated",
-		"must not double-charge overlapping output",
-	} {
-		if !strings.Contains(docs, want) {
-			t.Fatalf("docs surface missing streaming failover disclosure %q", want)
-		}
-	}
-	if strings.Contains(docs, "Transparent streaming failover bills") {
-		t.Fatal("docs surface contains stale transparent streaming failover claim")
-	}
-	assertBuyerDisclosureHasNoInternalIdentifiers(t, stripFencedCode(string(docsRaw)))
 	var disclosureProse strings.Builder
 	for _, item := range tier1DisclosureText {
 		disclosureProse.WriteString(item.Text)
 		disclosureProse.WriteByte('\n')
 	}
 	assertBuyerDisclosureHasNoInternalIdentifiers(t, disclosureProse.String())
-}
-
-var fencedCodePattern = regexp.MustCompile("(?s)```.*?```")
-
-func stripFencedCode(text string) string {
-	return fencedCodePattern.ReplaceAllString(text, "")
 }
 
 func TestProviderPartnerDocsIncludeLateReceiptDeadlineDisclosure(t *testing.T) {

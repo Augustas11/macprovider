@@ -1,9 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.94 (2026-12-05, the gateway account page is removed)
+**Version:** 0.9.94 (2026-12-05, the gateway account and docs pages are removed)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
 
-**Change log v0.9.94 (2026-12-05):** §5.9, §6.1, §12, §15 and the OAuth acceptance cases. The gateway no longer serves `/account`; the console at `https://malibu.tech/console` is the account UI. A GitHub sign-in starts in the console and always returns to an address in `auth.oauth.return_to_allowlist`, and `public.account_path` is gone.
+**Change log v0.9.94 (2026-12-05):** §5.9, §6.1, §12, §15 and the OAuth acceptance cases. The gateway no longer serves `/account`; the console at `https://malibu.tech/console` is the account UI. A GitHub sign-in starts in the console and always returns to an address in `auth.oauth.return_to_allowlist`, and `public.account_path` is gone. §1.6, §12.5, §13: the docs live at `https://malibu.tech/docs`, and the gateway's `/docs` redirects there.
 
 **Change log v0.9.93 (2026-12-04, Related: #2601):** Add SPEC-006-R029. `POST /v1/swarm/completions` and `POST /v1/swarm/batch/completions` accept an optional `max_total_usd_micro`, a fail-closed dollar cap next to `max_total_tokens`, and report `usd_micro` per seat and `complete_total_usd_micro` when it is set. `GET /v1/swarms/{swarm_id}/usage` reports `latency_ms` per seat. `GET /v1/swarms/available` lists the supported `caps`. Two results change for calls that use only `max_total_tokens`: a council whose judges were skipped by the cap now fails instead of passing, and a task where no seat ran reports complete totals of 0 instead of null.
 
@@ -855,7 +855,7 @@ These limitations are deliberate. Tier 2, a future SPEC-008 milestone and not in
 Production gate: this disclosure MUST appear in substantively equivalent language in:
 
 - The front-door signup flow before the user receives an API key: one prominent paragraph.
-- The single-page docs: the curl plus SDK examples page.
+- The docs at `https://malibu.tech/docs`: the API key page, which has the curl and SDK examples.
 - The `/v1/models` response as a top-level `tier1_disclosure` field with the same plaintext-to-provider wording.
 - The README.md of any client SDK distributed by the operator.
 
@@ -903,7 +903,7 @@ SPEC-006 authors and implementers MUST NOT inspect d-inference source while draf
 
 Buyer-facing responses MUST NOT include provider hostnames, internal coordinator URLs, operator keys, signing keys, stable provider IDs, or any other buyer-visible secret.
 
-Buyer-facing disclosure prose on `/v1/models` `tier1_disclosure`, `/v1/usage` `settlement_disclosure`, `/docs`, and the console MUST NOT name provider hostnames, internal coordinator URLs, or spec document IDs. Describe excluded legacy direct-tunnel paths, verified-model settlement, and compute integrity in plain language. Spec document IDs remain in implementer comments and in non-buyer sections of this spec. This amendment does not rename the pre-existing relay-blind compatibility token `spec-041-v0.1`.
+Buyer-facing disclosure prose on `/v1/models` `tier1_disclosure`, `/v1/usage` `settlement_disclosure`, the docs, and the console MUST NOT name provider hostnames, internal coordinator URLs, or spec document IDs. Describe excluded legacy direct-tunnel paths, verified-model settlement, and compute integrity in plain language. Spec document IDs remain in implementer comments and in non-buyer sections of this spec. This amendment does not rename the pre-existing relay-blind compatibility token `spec-041-v0.1`.
 
 The gateway MUST be horizontally scalable from day 1.
 
@@ -3973,7 +3973,7 @@ The console MUST show:
 
 ### 12.5 Docs section contract
 
-The front door MUST include a single-page docs section.
+The docs live at `https://malibu.tech/docs`. The gateway's `/docs` MUST redirect there.
 
 Docs MUST include curl, Python, and JavaScript examples.
 
@@ -4015,7 +4015,7 @@ The signup flow MUST NOT describe Tier 1 as provider-private, attested, encrypte
 
 ### 13.1 Required docs content
 
-The single-page docs MUST include:
+The docs MUST include:
 
 - how to get a key.
 - OAuth flow walkthrough.
@@ -4090,13 +4090,13 @@ Docs MUST map:
 
 ### 13.5 Tier 1 and model identity caveats
 
-The single-page docs MUST include a "Tier 1 disclosure" subsection explaining that buyer prompts and provider responses are processed as plaintext on provider hardware; providers can technically observe prompts and outputs routed through their machine; hardware attestation is not performed; model identity is provider-reported; verified settlement language is constrained by the provider-reported-hash caveat; settlement-integrity labels are receipt-bound for covered paid entrypoints while verified-model settlement is in enforce mode and disclosure-only in observe mode; compute integrity is sampled distribution-drift gate logic whose buyer-visible settlement effect remains unavailable until live policy activation, conformance reconciliation, and production verification explicitly make it available; and Tier 1 makes no private-inference, hardware-attestation, runtime-binary-attestation, provider-private-prompt, untrusted-provider, malicious-output-prevention, provider-falsified-model-measurement detection, honest-computation-proof, hardware-integrity-proof, or binary-integrity-proof claims.
+The docs MUST include a "Tier 1 disclosure" subsection explaining that buyer prompts and provider responses are processed as plaintext on provider hardware; providers can technically observe prompts and outputs routed through their machine; hardware attestation is not performed; model identity is provider-reported; verified settlement language is constrained by the provider-reported-hash caveat; settlement-integrity labels are receipt-bound for covered paid entrypoints while verified-model settlement is in enforce mode and disclosure-only in observe mode; compute integrity is sampled distribution-drift gate logic whose buyer-visible settlement effect remains unavailable until live policy activation, conformance reconciliation, and production verification explicitly make it available; and Tier 1 makes no private-inference, hardware-attestation, runtime-binary-attestation, provider-private-prompt, untrusted-provider, malicious-output-prevention, provider-falsified-model-measurement detection, honest-computation-proof, hardware-integrity-proof, or binary-integrity-proof claims.
 
-When `routing.sticky_enabled: true`, the single-page docs MUST include a "Sticky affinity" subsection explaining `X-MacProvider-Conversation`, `DELETE /v1/sticky`, the configured `sticky_ttl_s`, and the privacy tradeoff that related requests may be preferentially routed to the same provider during the TTL. When `routing.sticky_enabled: false`, this subsection is optional and, if present, MUST clearly state sticky affinity is disabled.
+When `routing.sticky_enabled: true`, the docs MUST include a "Sticky affinity" subsection explaining `X-MacProvider-Conversation`, `DELETE /v1/sticky`, the configured `sticky_ttl_s`, and the privacy tradeoff that related requests may be preferentially routed to the same provider during the TTL. When `routing.sticky_enabled: false`, this subsection is optional and, if present, MUST clearly state sticky affinity is disabled.
 
-The single-page docs MUST include a "Model identity caveat" subsection explaining that model `id` is provider-reported, catalog-known hash status is distinct from settlement enforcement, and neither detects a provider falsifying its own loaded-model hash measurement.
+The docs MUST include a "Model identity caveat" subsection explaining that model `id` is provider-reported, catalog-known hash status is distinct from settlement enforcement, and neither detects a provider falsifying its own loaded-model hash measurement.
 
-The single-page docs MUST avoid wording that invites buyers to infer provider-private prompts from statements about avoiding AWS, GCP, Azure, or other hyperscalers.
+The docs MUST avoid wording that invites buyers to infer provider-private prompts from statements about avoiding AWS, GCP, Azure, or other hyperscalers.
 
 Any README.md for an operator-distributed client SDK MUST include the same Tier 1 disclosure and model identity caveat before its first sensitive-prompt example. When `routing.sticky_enabled: true`, that README MUST also include the sticky affinity disclosure before its first `X-MacProvider-Conversation` example.
 

@@ -5,7 +5,7 @@ needs answered before and after joining the Mac Provider network. All numbers ar
 extracted directly from source; none are rounded or paraphrased.
 
 Audience: Mac owners running `macprovider-cli`. For buyer-facing network limits
-see `phase5-gateway/internal/router/templates/docs.md:130` ("provider availability
+see <https://malibu.tech/docs/getting-started/api-key> ("provider availability
 can change as Macs sleep, wake, or disconnect from the network").
 
 ---
@@ -264,8 +264,8 @@ to other pool members.
 
 ## 7. Consistency cross-link
 
-The buyer-facing availability sentence in the deployed gateway docs
-(`phase5-gateway/internal/router/templates/docs.md:130`):
+The buyer-facing availability sentence in the API docs
+(<https://malibu.tech/docs/getting-started/api-key>):
 
 > "Known limitations: provider availability can change as Macs sleep, wake,
 > or disconnect from the network."

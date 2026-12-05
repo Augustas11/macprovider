@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://malibu.tech/console"><strong>Console</strong></a> &middot;
   <a href="https://portal.malibu.tech"><strong>Provider Portal</strong></a> &middot;
-  <a href="https://api.malibu.tech/docs#api-reference"><strong>API Docs</strong></a> &middot;
+  <a href="https://malibu.tech/docs/getting-started/api-key"><strong>API Docs</strong></a> &middot;
   <a href="https://github.com/augustas11/macprovider/releases"><strong>Releases</strong></a>
 </p>
 
