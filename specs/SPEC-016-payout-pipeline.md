@@ -76,11 +76,17 @@ different sender. Payout and cancel transactions share the encoding; the
 IMPL test locks payload, signing hash, signed bytes, tx hash and sender
 against an independent (ethers) vector. (2) §4.8b — the heartbeat runs on
 its own schedule, not between cycles, so a cycle longer than
-`3 × run_interval` cannot let the lease go stale; a failed heartbeat stops
-the in-flight cycle before its next row and cancels its pending RPC waits.
-(3) §4.3 step 6 — immediately before each broadcast (fresh or persisted-
-bytes rebroadcast) the runner re-reads the attempt and does not broadcast
-an abandoned one. (4) §5.3 — the step 7 confirm UPDATE sets
+`3 × run_interval` cannot let the lease go stale. A takeover, or
+heartbeat errors lasting `run_interval`, marks the lease lost: the runner
+broadcasts nothing further, stops the in-flight cycle before its next row
+(a cadence cycle's pending RPC waits are also cancelled), refuses further
+cycles until restart, and admin run-now answers `409 lease_lost`.
+(3) §4.3 step 6 — immediately before each broadcast (fresh, persisted-
+bytes rebroadcast, or cancel rebroadcast) the runner re-checks the lease;
+for payout attempts it also re-reads the attempt and skips an abandoned
+one. The re-read is defence in depth: it is not atomic with the
+broadcast, and the guarantee remains the §4.6 gate refusing an abandon
+while the heartbeat is fresh. (4) §5.3 — the step 7 confirm UPDATE sets
 `broadcast_at_utc = COALESCE(broadcast_at_utc, now)` so a confirmed
 payout whose post-broadcast stamp failed still counts against the daily
 cap. Payouts stay off (`payout.enabled=false`).
@@ -1552,7 +1558,10 @@ any step on error and logging structurally:
    abandon can commit after the row was loaded), invokes
    `eth_sendRawTransaction` on BOTH RPCs and stamps
    `broadcast_at_utc = now()` on the row. The same re-read
-   precedes the §4.3 step 5 persisted-bytes rebroadcast. A process
+   precedes the §4.3 step 5 persisted-bytes rebroadcast. The
+   re-read is defence in depth (it is not atomic with the
+   broadcast); the guarantee is the §4.6 runner-active gate,
+   which refuses while the §4.8b heartbeat is fresh. A process
    crash between persistence and broadcast leaves the row
    eligible for retry (§4.5) without nonce loss; the next
    holder picks up the persisted bytes and rebroadcasts.
@@ -2991,9 +3000,11 @@ CREATE TABLE IF NOT EXISTS payout_runner_lease (
   independently of the cycle, default every
   `run_interval / 3`; a heartbeat that only runs between
   cycles lets a long cycle look inactive to the §4.6
-  abandon gate). A failed heartbeat MUST stop the in-flight
-  cycle before its next row and refuse further cycles until
-  restart. The heartbeat
+  abandon gate). A takeover, or heartbeat errors that
+  persist for `run_interval`, MUST mark the lease lost: no
+  further broadcast, the in-flight cycle stops before its
+  next row, and further cycles are refused until restart.
+  The heartbeat
   UPDATE MUST be a `BEGIN IMMEDIATE` transaction that ALSO
   re-asserts `WHERE holder_token = <this process's
   acquired token>`; if the UPDATE affects 0 rows, this
@@ -4014,7 +4025,8 @@ operator-key endpoints log actor=operator_key):
 | `payout_balance_queried` | `from_address, actor=operator_key, ts_utc` |
 | `payout_allowed_changed` | `provider_id, old_allowed, new_allowed, reason, actor=operator_key, ts_utc` |
 | `payout_signer_unavailable` | `from_address, error_class, ts_utc` |
-| `payout_invariant_violation` (severity=PAGE) | `where (enum: 'amount_credit_mismatch' (NEW v0.1.20 round-20 C3 closure), 'attempt_row_missing_during_sign', 'attempt_state_changed_during_sign', 'duplicate live attempt', 'runtime_flag missing', 'runtime_flags_bootstrap_sentinel_missing', 'stale_unbroadcast_attempt', 'trigger missing'), detail, ts_utc` |
+| `payout_broadcast_skipped_abandoned` (NEW v0.1.27; WARN log, no severity field) | `run_id, payout_id, attempt_seq, ts_utc` |
+| `payout_invariant_violation` (severity=PAGE) | `where (enum: 'amount_credit_mismatch' (NEW v0.1.20 round-20 C3 closure), 'attempt_row_missing_before_broadcast' (NEW v0.1.27), 'attempt_row_missing_during_sign', 'attempt_state_changed_during_sign', 'duplicate live attempt', 'runtime_flag missing', 'runtime_flags_bootstrap_sentinel_missing', 'stale_unbroadcast_attempt', 'trigger missing'), detail, ts_utc` |
 | `provider_payout_address_changed` | per §3.4 |
 | `provider_payout_address_change_rejected` | `reason, provider_id, src_ip, submitted_fingerprint, ts_utc` |
 | `provider_payout_address_rejected_unknown_provider` | `provider_id, submitted_fingerprint, src_ip, ts_utc` |

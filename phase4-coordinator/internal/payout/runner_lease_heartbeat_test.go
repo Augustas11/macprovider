@@ -213,3 +213,82 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	defer s.mu.Unlock()
 	return s.w.Write(p)
 }
+
+// TestRunner_RunNowCycleStopsBetweenRowsOnLeaseLoss: a run-now cycle
+// runs on the request context, which the heartbeat cannot cancel. A
+// lease lost while row 1 is in flight must still stop row 2.
+func TestRunner_RunNowCycleStopsBetweenRowsOnLeaseLoss(t *testing.T) {
+	s := setupRunnerForTest(t)
+	insertPayoutAddress(t, s.db, "p1", s.hotAddr)
+	insertPayoutAddress(t, s.db, "p2", s.hotAddr)
+	_ = insertReadyRow(t, s.db, "p1", "settle:p1:w1")
+	_ = insertReadyRow(t, s.db, "p2", "settle:p2:w1")
+	var sends atomic.Int32
+	s.primary.sendFn = func(_ context.Context, raw []byte) (string, error) {
+		// The heartbeat goroutine finds the lease lost while row 1
+		// is being sent.
+		sends.Add(1)
+		s.runner.leaseLost.Store(true)
+		return TxHash(raw), nil
+	}
+	s.secondary.sendFn = func(_ context.Context, raw []byte) (string, error) { return TxHash(raw), nil }
+
+	_, err := s.runner.RunOnce(boundedContext(t))
+	if err == nil || !strings.Contains(err.Error(), ErrLeaseLost.Error()) {
+		t.Fatalf("RunOnce err = %v, want ErrLeaseLost", err)
+	}
+	if n := sends.Load(); n != 1 {
+		t.Fatalf("primary broadcasts = %d, want 1 (row 2 must not be sent)", n)
+	}
+}
+
+// TestRunner_NoRebroadcastOfAbandonedPersistedAttempt: bytes persisted
+// by an earlier cycle and abandoned after this cycle loaded the row
+// must not be rebroadcast.
+func TestRunner_NoRebroadcastOfAbandonedPersistedAttempt(t *testing.T) {
+	s := setupRunnerForTest(t)
+	insertPayoutAddress(t, s.db, "p1", s.hotAddr)
+	payoutID := insertReadyRow(t, s.db, "p1", "settle:p1:w1")
+	ctx := boundedContext(t)
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("conn: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatalf("BEGIN: %v", err)
+	}
+	now := NowUTC()
+	raw := []byte{0x02, 0xc0}
+	if err := InsertAttempt(ctx, conn, payoutID, 1, s.hotAddr, "0x000000000000000000000000000000000000dEaD", 900_000, 0, now); err != nil {
+		t.Fatalf("InsertAttempt: %v", err)
+	}
+	if err := CASPersistSignedTx(ctx, conn, payoutID, 1, raw, TxHash(raw), now); err != nil {
+		t.Fatalf("CASPersistSignedTx: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		t.Fatalf("COMMIT: %v", err)
+	}
+	_ = conn.Close()
+
+	attempt, err := LookupExistingLatest(ctx, s.db, payoutID)
+	if err != nil || attempt == nil || attempt.AbandonedAtUtc.Valid {
+		t.Fatalf("LookupExistingLatest = %+v, %v", attempt, err)
+	}
+	// The operator abandon commits after the row was loaded.
+	if _, err := s.db.Exec(`UPDATE payout_attempts SET abandoned_at_utc = ?, abandoned_reason = 'test'
+ WHERE payout_id = ? AND attempt_seq = 1`, NowUTC(), payoutID); err != nil {
+		t.Fatalf("abandon: %v", err)
+	}
+	var sends atomic.Int32
+	s.primary.sendFn = func(_ context.Context, r []byte) (string, error) { sends.Add(1); return TxHash(r), nil }
+	s.secondary.sendFn = s.primary.sendFn
+
+	outcome, err := s.runner.rebroadcastAndPoll(ctx, "run", ReadyRow{PayoutID: payoutID}, attempt)
+	if err != nil || outcome != rowOutcomeSkipped {
+		t.Fatalf("rebroadcastAndPoll = %v, %v; want skipped", outcome, err)
+	}
+	if n := sends.Load(); n != 0 {
+		t.Fatalf("rebroadcasts of an abandoned attempt = %d, want 0", n)
+	}
+}

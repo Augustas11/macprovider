@@ -381,12 +381,19 @@ func (r *Runner) LeaseLost() bool {
 // heartbeatLoop keeps the §4.8b lease fresh on its own goroutine so a
 // cycle longer than 3 × run_interval (slow rows, receipt polling) does
 // not make the runner look inactive to the §4.6 abandon gate. It runs
-// until the cadence loop has fully exited, so a cycle that is still
-// finishing after Stop keeps its lease. On a failed heartbeat it marks
-// the lease lost and cancels the loop context, which stops the cycle.
+// until the cadence loop exits.
+//
+// A takeover (ErrLeaseLost) marks the lease lost at once. Any other
+// heartbeat error (e.g. SQLite busy) is retried on the next tick, but
+// once the last good heartbeat is RunInterval old — a third of the
+// stale window — the lease is treated as lost too, so the runner stops
+// well before the abandon gate could see it as inactive. Losing the
+// lease cancels the loop context, which stops a cadence cycle; a
+// run-now cycle stops at its next row or broadcast gate.
 func (r *Runner) heartbeatLoop(ctx context.Context, cancelLoop context.CancelFunc) {
 	ticker := time.NewTicker(r.opts.HeartbeatInterval)
 	defer ticker.Stop()
+	lastOK := time.Now()
 	for {
 		select {
 		case <-r.done:
@@ -394,15 +401,22 @@ func (r *Runner) heartbeatLoop(ctx context.Context, cancelLoop context.CancelFun
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := Heartbeat(ctx, r.opts.DB, r.state, r.opts.Logger); err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				r.leaseLost.Store(true)
-				r.opts.Logger.Error().Err(err).Msg("payout runner heartbeat failed — self-halting")
-				cancelLoop()
+			err := Heartbeat(ctx, r.opts.DB, r.state, r.opts.Logger)
+			if err == nil {
+				lastOK = time.Now()
+				continue
+			}
+			if ctx.Err() != nil {
 				return
 			}
+			if !errors.Is(err, ErrLeaseLost) && time.Since(lastOK) < r.opts.RunInterval {
+				r.opts.Logger.Warn().Err(err).Msg("payout runner heartbeat failed — retrying next tick")
+				continue
+			}
+			r.leaseLost.Store(true)
+			r.opts.Logger.Error().Err(err).Msg("payout runner heartbeat failed — self-halting")
+			cancelLoop()
+			return
 		}
 	}
 }
@@ -1137,6 +1151,9 @@ func (r *Runner) rebroadcastAndPoll(ctx context.Context, runID string, row Ready
 	if r.halted.Load() {
 		return rowOutcomeSkipped, nil
 	}
+	if r.leaseLost.Load() {
+		return rowOutcomeFailed, ErrLeaseLost
+	}
 	if skip, err := r.attemptAbandonedBeforeBroadcast(ctx, runID, row.PayoutID, attempt.AttemptSeq); skip || err != nil {
 		return rowOutcomeSkipped, err
 	}
@@ -1497,6 +1514,9 @@ func (r *Runner) allocateBuildSignBroadcast(ctx context.Context, runID string, r
 	if r.halted.Load() {
 		return rowOutcomeSkipped, nil
 	}
+	if r.leaseLost.Load() {
+		return rowOutcomeFailed, ErrLeaseLost
+	}
 	if skip, err := r.attemptAbandonedBeforeBroadcast(ctx, runID, row.PayoutID, attemptSeq); skip || err != nil {
 		return rowOutcomeSkipped, err
 	}
@@ -1732,6 +1752,14 @@ func (r *Runner) rebroadcastCancel(ctx context.Context, runID string, cancel Att
 		r.opts.Logger.Warn().Int64("payout_id", cancel.PayoutID).Msg("cancel row missing raw_signed_tx")
 		return
 	}
+	// Same pre-broadcast gates as the payout paths: never send after
+	// a halt or a lost lease.
+	if r.halted.Load() || r.leaseLost.Load() {
+		return
+	}
+	if err := SelfFence(ctx, r.opts.DB, r.state); err != nil {
+		return
+	}
 	acceptedAny, _, _, _, _ := r.opts.RPCs.BroadcastBoth(ctx, cancel.RawSignedTx)
 	if acceptedAny {
 		now := r.opts.NowFn().UTC().Format(time.RFC3339Nano)
@@ -1740,13 +1768,15 @@ func (r *Runner) rebroadcastCancel(ctx context.Context, runID string, cancel Att
 	_ = runID
 }
 
-// buildEIP1559 builds the EIP-1559 tx for a USDC transfer.
 // attemptAbandonedBeforeBroadcast re-reads the attempt immediately
 // before a broadcast. An operator abandon (§4.6) can commit after the
 // row was loaded; broadcasting the abandoned attempt anyway could pay
 // twice once a replacement is sent. Returns skip=true when the attempt
 // is abandoned (or gone) and must not be broadcast. A read error is
-// returned so the row fails closed without broadcasting.
+// returned so the row fails closed without broadcasting. The read and
+// the broadcast are not atomic; this is a second line of defence. The
+// guarantee is the §4.6 abandon gate, which refuses while the lease
+// heartbeat is fresh.
 func (r *Runner) attemptAbandonedBeforeBroadcast(ctx context.Context, runID string, payoutID int64, attemptSeq int) (bool, error) {
 	var abandonedAt sql.NullString
 	err := r.opts.DB.QueryRowContext(ctx,
@@ -1773,6 +1803,7 @@ func (r *Runner) attemptAbandonedBeforeBroadcast(ctx context.Context, runID stri
 	return false, nil
 }
 
+// buildEIP1559 builds the EIP-1559 tx for a USDC transfer.
 func (r *Runner) buildEIP1559(nonce int64, effectiveAddress string, amount int64) (EIP1559Tx, error) {
 	calldata, err := USDCTransferCalldata(effectiveAddress, amount)
 	if err != nil {
