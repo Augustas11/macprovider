@@ -1,6 +1,16 @@
 # SPEC-002 — Phase 4 Coordinator: Mac Provider Request Router
 
-**Version:** 1.6.46 (2026-12-05, WebSocket output ceiling is at least 2)
+**Version:** 1.6.47 (2026-12-05, established provider tokens get a pre-login overflow pool)
+
+**Change log v1.6.47 (2026-12-05):** R-7.9.6a. When the shared pre-login pool
+(`ws.max_unauthenticated_conn`) is full, an upgrade carrying an established
+provider token may take one of 8 credential overflow slots. Established means
+the token has the issued shape (64 lowercase hex), is active, has been used,
+and is at least 24 hours old, checked by one read-only lookup; tokens anyone
+can mint through tokenless provisional bootstrap do not qualify. Each provider
+ID holds at most one slot and gets at most one overflow admission per 30 s,
+and an overflow socket must finish its whole handshake within 3 s. Idle tokenless sockets can
+no longer lock out established providers. Per-IP limits are unchanged.
 
 **Change log v1.6.46 (2026-12-05):** A WebSocket dispatch raises an output
 ceiling of 0 or 1 to 2. Older provider CLIs do not accept 0 or 1 in that field.
@@ -4250,6 +4260,48 @@ from the existing close-code registry. The current unauthenticated
 connection cap (`ws.max_unauthenticated_conn`, default 64 at
 `phase4-coordinator/internal/config/config.go:269`) remains an
 additional operational bound.
+
+R-7.9.6a When the unauthenticated connection cap is full, the coordinator
+MUST NOT refuse a provider upgrade that carries an established provider
+token solely because idle unauthenticated sockets hold every slot. It keeps
+a separate credential overflow pool of 8 slots for this case. Admission
+runs in this order:
+
+1. The `Authorization: Bearer` token MUST have the issued shape (64
+   lowercase hex characters, `auth.IsProviderTokenShape`, no I/O);
+   otherwise the upgrade is refused with
+   `too_many_unauthenticated_connections` as before, with no token-store
+   work.
+2. An overflow slot MUST be free; otherwise the same refusal.
+3. While holding the slot, one read-only query by token hash
+   (`auth.Store.EstablishedProviderToken`, no write transaction) MUST find
+   an active token that has been used (`last_used_at` set) and was created
+   at least 24 hours earlier. Tokens minted through tokenless provisional
+   bootstrap (SPEC-003 FR-C9) are new or unused, so freshly minted
+   tokens cannot fill the pool; tokens aged past 24 hours remain bounded
+   by item 4. A token that fails this
+   check releases the slot and gets the same refusal, so unknown and
+   provisional tokens never take the SQLite write lock on this path.
+4. A provider ID MUST hold at most one overflow slot and get at most one
+   overflow admission per 30 s; otherwise the upgrade is closed with
+   `too_many_unauthenticated_connections`. A re-dial loop by one provider
+   ID therefore holds a slot for at most 3 s of every 30 s.
+5. The token then goes through the normal validation
+   (`ValidateAndMarkTokenUsed`). If it fails, or resolves to a different
+   provider ID, the upgrade is closed with `invalid_token`, and the
+   failed attempt does not start that provider's 30 s re-dial wait.
+6. A valid token proceeds to the handshake holding the overflow slot until
+   the session is accepted. The whole handshake (hello, and for v2 the
+   auth_request and proof) MUST finish within 3 s of overflow admission;
+   later handshake reads never extend this deadline to
+   `ws.handshake_timeout_s`.
+
+The 24-hour rule does not stop a client that prepares many aged
+provider IDs in advance: keeping all 8 slots held continuously needs about 80
+such IDs (8 slots, each ID holding one for at most 3 s of every 30 s).
+
+The per-IP cap (`ws.max_unauthenticated_conn_per_ip`) applies before
+either pool.
 
 #### 7.9.3. Release implementation
 

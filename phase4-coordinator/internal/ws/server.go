@@ -215,7 +215,18 @@ type Server struct {
 	// burn the global 64-slot semaphore without per-IP shaping (M1-4 / SECU-1).
 	unauthPerIPMu sync.Mutex
 	unauthPerIP   map[string]int
-	version       string
+	// credentialOverflow is a small pre-login pool used only when `unauth` is
+	// full and the upgrade carries an established provider token. A slot is
+	// held while that token is checked and, if it is valid, until hello is
+	// handled, so idle tokenless sockets cannot lock out real providers.
+	// credentialOverflowByProvider caps holders to one per provider ID and
+	// credentialOverflowLastAdmit allows one admission per provider ID per
+	// providerWSCredentialOverflowRedialInterval.
+	credentialOverflow           chan struct{}
+	credentialOverflowMu         sync.Mutex
+	credentialOverflowByProvider map[string]bool
+	credentialOverflowLastAdmit  map[string]time.Time
+	version                      string
 	// SPEC-002 v1.3.5 §7.9 — auth-attempt retention store, 1024 bound
 	authAttempts *authAttemptStore
 	// catalog holds an explicitly-injected tier2.Catalog for tests that
@@ -458,6 +469,10 @@ type providerAuth struct {
 	token      string
 	tokenScope string
 	sourceIP   string
+	// handshakeDeadline, when set, is an absolute wall-clock bound on the
+	// whole pre-session handshake. Overflow-admitted connections use it so
+	// the v2 handshake cannot extend the short overflow deadline.
+	handshakeDeadline time.Time
 }
 
 type IdentitySignatureStore interface {
@@ -1338,6 +1353,9 @@ func NewServer(cfg config.Config, registry *pool.Registry, logger zerolog.Logger
 		started:                       time.Now().UTC(),
 		unauth:                        make(chan struct{}, cfg.ProviderWSMaxUnauthenticatedConn()),
 		unauthPerIP:                   map[string]int{},
+		credentialOverflow:            make(chan struct{}, providerWSCredentialOverflowSlots),
+		credentialOverflowByProvider:  map[string]bool{},
+		credentialOverflowLastAdmit:   map[string]time.Time{},
 		losslessnessProfiles:          map[LosslessnessProfileKey]LosslessnessProfileRecord{},
 		losslessnessDraftAdmissions:   map[losslessnessDraftAdmissionKey]LosslessnessDraftAdmissionRecord{},
 		losslessnessTargetGenerations: map[string]int{},
@@ -2289,6 +2307,13 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.reserveUnauthenticatedConn() {
+		// The shared pool is full (possibly with idle tokenless sockets). A
+		// connection presenting a well-formed bearer token may still enter
+		// through the small credential overflow pool; anything else is
+		// refused as before.
+		if s.handleProviderCredentialOverflow(conn, r, remoteIP, releasePerIP) {
+			return
+		}
 		s.rememberCloseEvent(conn, closeEventMeta{authStage: providerevents.AuthStageUpgrade, messageFamily: providerevents.MessageFamilyNone})
 		s.close(conn, ClosePoolFull, "too_many_unauthenticated_connections")
 		releasePerIP()
@@ -2320,6 +2345,157 @@ func (s *Server) handleProvider(w http.ResponseWriter, r *http.Request) {
 			releasePerIP()
 		})
 	}()
+}
+
+// Credential overflow pool limits (SPEC-002 R-7.9.6a).
+const (
+	// providerWSCredentialOverflowSlots bounds the pool. It also bounds
+	// concurrent token lookups reaching the store through it.
+	providerWSCredentialOverflowSlots = 8
+	// providerWSCredentialOverflowHelloTimeout is the pre-hello read
+	// deadline for an overflow-admitted connection.
+	providerWSCredentialOverflowHelloTimeout = 3 * time.Second
+	// providerWSCredentialOverflowRedialInterval allows one overflow
+	// admission per provider ID per interval, so a re-dial loop cannot hold
+	// the pool.
+	providerWSCredentialOverflowRedialInterval = 30 * time.Second
+	// providerWSCredentialOverflowMinTokenAge keeps fresh tokens out of the
+	// pool. Tokenless provisional bootstrap lets anyone mint a token, so only
+	// a token that has been used and is older than this counts as an
+	// established provider.
+	providerWSCredentialOverflowMinTokenAge = 24 * time.Hour
+)
+
+// establishedTokenChecker is the read-only lookup the overflow pool uses
+// before any write transaction (*auth.Store implements it). A validator
+// without it gets no overflow admissions.
+type establishedTokenChecker interface {
+	EstablishedProviderToken(ctx context.Context, token string, createdBefore time.Time) (string, bool, error)
+}
+
+// handleProviderCredentialOverflow admits a provider upgrade through the
+// credential overflow pool after the shared unauthenticated pool refused it.
+// It returns false, having taken no slot and done no write-transaction store
+// work, when the upgrade carries no provider-shaped bearer, the pool is full,
+// or a read-only lookup does not find an established token (used, and older
+// than providerWSCredentialOverflowMinTokenAge); the caller then refuses as
+// usual. Otherwise it owns conn and releasePerIP: a provider ID already
+// holding a slot or admitted within providerWSCredentialOverflowRedialInterval
+// is refused, a token that fails full validation is closed with
+// invalid_token, and a valid one proceeds to handleConn holding the overflow
+// slot, with a shorter pre-hello read deadline.
+func (s *Server) handleProviderCredentialOverflow(conn net.Conn, r *http.Request, remoteIP string, releasePerIP func()) bool {
+	if s.tokens == nil {
+		return false
+	}
+	checker, ok := s.tokens.(establishedTokenChecker)
+	if !ok {
+		return false
+	}
+	token, ok := providerBearerToken(r.Header.Get("Authorization"))
+	if !ok || !auth.IsProviderTokenShape(token) {
+		return false
+	}
+	select {
+	case s.credentialOverflow <- struct{}{}:
+	default:
+		return false
+	}
+	releaseSlot := func() {
+		select {
+		case <-s.credentialOverflow:
+		default:
+		}
+	}
+	now := s.now()
+	providerID, established, err := checker.EstablishedProviderToken(r.Context(), token, now.Add(-providerWSCredentialOverflowMinTokenAge))
+	if err != nil {
+		s.log.Warn().Err(err).Msg("provider overflow token lookup failed")
+	}
+	if err != nil || !established || providerID == "" {
+		releaseSlot()
+		return false
+	}
+	refuse := func() bool {
+		s.rememberCloseEvent(conn, closeEventMeta{authStage: providerevents.AuthStageUpgrade, messageFamily: providerevents.MessageFamilyNone})
+		s.close(conn, ClosePoolFull, "too_many_unauthenticated_connections")
+		releaseSlot()
+		releasePerIP()
+		time.AfterFunc(100*time.Millisecond, func() { _ = conn.Close() })
+		return true
+	}
+	s.credentialOverflowMu.Lock()
+	for id, at := range s.credentialOverflowLastAdmit {
+		if now.Sub(at) >= providerWSCredentialOverflowRedialInterval {
+			delete(s.credentialOverflowLastAdmit, id)
+		}
+	}
+	_, held := s.credentialOverflowByProvider[providerID]
+	_, recent := s.credentialOverflowLastAdmit[providerID]
+	if !held && !recent {
+		s.credentialOverflowByProvider[providerID] = true
+		s.credentialOverflowLastAdmit[providerID] = now
+	}
+	s.credentialOverflowMu.Unlock()
+	if held || recent {
+		return refuse()
+	}
+	releaseHeld := func() {
+		s.credentialOverflowMu.Lock()
+		delete(s.credentialOverflowByProvider, providerID)
+		s.credentialOverflowMu.Unlock()
+	}
+	// A failed full validation (for example a transient store error) must not
+	// start the re-dial wait, or a real provider is locked out for the whole
+	// interval while the shared pool is flooded.
+	forgetAdmit := func() {
+		s.credentialOverflowMu.Lock()
+		if at, ok := s.credentialOverflowLastAdmit[providerID]; ok && at.Equal(now) {
+			delete(s.credentialOverflowLastAdmit, providerID)
+		}
+		s.credentialOverflowMu.Unlock()
+	}
+	overflowDeadline := time.Now().Add(providerWSCredentialOverflowHelloTimeout)
+	_ = conn.SetReadDeadline(overflowDeadline)
+	connAuth, ok := s.validateProviderToken(r)
+	if !ok || !connAuth.validated || connAuth.providerID != providerID {
+		s.rememberCloseEvent(conn, closeEventMeta{
+			providerID:       connAuth.providerID,
+			authStage:        providerevents.AuthStageUpgrade,
+			messageFamily:    providerevents.MessageFamilyNone,
+			diagnostic:       "bearer_validation_failed",
+			identityVerified: false,
+		})
+		s.close(conn, CloseInvalidToken, "invalid_token")
+		releaseHeld()
+		forgetAdmit()
+		releaseSlot()
+		releasePerIP()
+		time.AfterFunc(100*time.Millisecond, func() { _ = conn.Close() })
+		return true
+	}
+	connAuth.sourceIP = remoteIP
+	connAuth.handshakeDeadline = overflowDeadline
+	s.providerConnWG.Add(1)
+	go func() {
+		defer s.providerConnWG.Done()
+		s.handleConn(conn, connAuth, func() {
+			releaseHeld()
+			releaseSlot()
+			releasePerIP()
+		})
+	}()
+	return true
+}
+
+// providerBearerToken extracts the token from an Authorization header the
+// same way validateProviderToken does.
+func providerBearerToken(authz string) (string, bool) {
+	const prefix = "Bearer "
+	if !strings.HasPrefix(authz, prefix) {
+		return "", false
+	}
+	return strings.TrimSpace(strings.TrimPrefix(authz, prefix)), true
 }
 
 func (s *Server) validateProviderToken(r *http.Request) (providerAuth, bool) {
@@ -3076,7 +3252,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		return "", ""
 	}
 
-	s.setReadDeadline(conn, s.cfg.ProviderWSHandshakeTimeout())
+	s.setHandshakeReadDeadline(conn, connectionAuth)
 	proofPayload, op, err := s.readClientData(conn, s.directControlReply(conn), s.handshakeMessageLimit())
 	if err != nil {
 		s.close(conn, CloseInvalidHello, "invalid_auth_request: read")
@@ -5115,6 +5291,16 @@ func isLoopbackHost(host string) bool {
 		return false
 	}
 	return ip.IsLoopback()
+}
+
+// setHandshakeReadDeadline sets the normal handshake read deadline, capped
+// by the connection's absolute handshake deadline when it has one.
+func (s *Server) setHandshakeReadDeadline(conn net.Conn, connectionAuth providerAuth) {
+	deadline := time.Now().Add(s.cfg.ProviderWSHandshakeTimeout())
+	if !connectionAuth.handshakeDeadline.IsZero() && connectionAuth.handshakeDeadline.Before(deadline) {
+		deadline = connectionAuth.handshakeDeadline
+	}
+	_ = conn.SetReadDeadline(deadline)
 }
 
 func (s *Server) setReadDeadline(conn net.Conn, timeout time.Duration) {

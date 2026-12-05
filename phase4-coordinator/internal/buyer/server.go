@@ -511,6 +511,9 @@ const (
 	breakerFaultZeroTokenCompletion breakerFault = "zero_token_completion"
 	breakerFaultHTTPStreamDead      breakerFault = "http_stream_disconnected_mid_inference"
 	breakerFaultHTTPStreamTimeout   breakerFault = "http_stream_timed_out_mid_inference"
+	// breakerFaultProviderCancel is a provider that ended a stream
+	// "cancelled" while the buyer was still connected.
+	breakerFaultProviderCancel breakerFault = "provider_cancelled_mid_inference"
 	// breakerFaultRepeatedEntryNotLoaded is a warm-set entry that keeps
 	// answering model_not_loaded while advertised warm (SPEC-002-R011).
 	breakerFaultRepeatedEntryNotLoaded breakerFault = "repeated_warm_entry_model_not_loaded"
@@ -4442,13 +4445,17 @@ func (s *Server) forwardWSNonStreaming(w http.ResponseWriter, r *http.Request, r
 					return wsForwardEntryNotLoaded, requestLogAttempt{Status: status, Error: requestLogEndErrorMessage(end), ErrorCode: end.Status}
 				}
 				markProviderDone()
+				if providerCancelledWhileConnected(r, end) {
+					writeError(w, http.StatusBadGateway, "provider_error", "Selected provider failed; buyer should retry")
+					return wsForwardFailed, s.providerCancelAttempt(provider, requestID, status, nil, settlementOutputUnavailableFor(billing.TerminalStateProviderError))
+				}
 				writeWSEndError(w, end)
 				attempt := requestLogAttempt{Status: status, Error: requestLogEndErrorMessage(end), ErrorCode: spec001EndStatus(end.Status)}
 				if isSpec019ProviderDetailCode(attempt.ErrorCode) {
 					attempt.FaultFlag = billing.FaultBreakerQualifying
 				}
 				if end.Status == "cancelled" {
-					// Nothing reached the buyer.
+					// The buyer had already left; nothing reached it.
 					attempt = withProviderCancelTerminal(attempt, end, newSettlementStreamOutputTracker(), started, providerws.IsBYOMLoopbackRuntimeSource(provider.RuntimeSource), nil)
 				}
 				return wsForwardFailed, attempt
@@ -4977,8 +4984,16 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 				markProviderDone()
 				return wsForwardProviderDisconnected, shardGroupFailedAttempt()
 			}
-			if !committed && end.Status != "complete" && end.Status != "cancelled" {
+			// Read once: the pre- and post-commit branches must agree.
+			providerCancel := providerCancelledWhileConnected(r, end)
+			if !committed && end.Status != "complete" && (end.Status != "cancelled" || providerCancel) {
 				status := wsEndHTTPStatus(end.Status)
+				if providerCancel {
+					// Nothing reached the buyer: fail over like any other
+					// pre-commit provider failure.
+					markProviderDone()
+					return wsForwardFailed, s.providerCancelAttempt(provider, requestID, status, nil, acct.output(billing.TerminalStateProviderError))
+				}
 				if end.Status == "error_queue_full" {
 					markProviderDone()
 					return wsForwardQueueFull, requestLogAttempt{Status: status, Error: requestLogEndErrorMessage(end), ErrorCode: end.Status}
@@ -5012,7 +5027,22 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 			}
 			settlementOutput := acct.outputAt(billing.TerminalStateNormalDone, terminalTS)
 			attempt := requestLogAttempt{Status: http.StatusOK, EstimatedCompTokens: s.observedCompletionTokensFromBytes(acct.deliveredBytes()), SettlementOutput: settlementOutput, SettlementReceipt: receiptValue}
-			if end.Status == "cancelled" {
+			if providerCancel {
+				// A provider-sent cancel after the stream started.
+				writeSSEProviderFailure(w, "provider_cancelled", requestID)
+				if toolFinal.toolOpened && s.streamingDowngrade != nil {
+					s.streamingDowngrade.recordMalformed(streamingBuyer, provider.ProviderID, s.now())
+				}
+				estimate := s.estimatedCompletionTokensFromBytes(acct.deliveredBytes())
+				if !toolFinal.finalCloseOK() {
+					// An unfinalized tool call is unusable output.
+					zero := int64(0)
+					estimate = &zero
+				}
+				attempt = s.providerCancelAttempt(provider, requestID, http.StatusOK, estimate, acct.outputAt(billing.TerminalStateProviderError, terminalTS))
+			} else if end.Status == "cancelled" {
+				// The buyer had already left: a buyer_cancel over the
+				// delivered prefix.
 				attempt = withProviderCancelTerminal(progressAttempt("", billing.FaultNone), end, acct.tracker, started, providerws.IsBYOMLoopbackRuntimeSource(provider.RuntimeSource), nil)
 			} else {
 				usage := acct.completionUsage(end.Usage)
@@ -5259,9 +5289,15 @@ func (s *Server) forwardWSStreamingBuffered(w http.ResponseWriter, r *http.Reque
 					s.streamingDowngrade.recordMalformed(streamingBuyer, provider.ProviderID, s.now())
 				}
 				markProviderDone()
+				if providerCancelledWhileConnected(r, end) {
+					// Nothing of a buffered stream reached the buyer: fail
+					// over like any other pre-commit provider failure.
+					return wsForwardFailed, s.providerCancelAttempt(provider, requestID, wsEndHTTPStatus(end.Status), nil, settlementOutputUnavailableFor(billing.TerminalStateProviderError))
+				}
 				attempt := requestLogAttempt{Status: wsEndHTTPStatus(end.Status), Error: requestLogEndErrorMessage(end), ErrorCode: spec001EndStatus(end.Status), FaultFlag: billing.FaultBreakerQualifying, SettlementOutput: settlementOutputUnavailableFor(billing.TerminalStateProviderError)}
 				if end.Status == "cancelled" {
-					// Nothing of a buffered stream reached the buyer.
+					// The buyer had already left; nothing of a buffered
+					// stream reached it.
 					attempt = withProviderCancelTerminal(attempt, end, acct.tracker, started, providerws.IsBYOMLoopbackRuntimeSource(provider.RuntimeSource), nil)
 				}
 				return wsForwardFailed, attempt
@@ -12374,6 +12410,29 @@ func trustedProviderTerminalStateTSInt(ts int64, requestStartedAt, observedAt ti
 	return ts, true
 }
 
+// providerCancelledWhileConnected reports whether end is a "cancelled"
+// terminal the provider sent on its own. Every coordinator cancel retires the
+// request, so its terminal arrives on CancelTerminal, never on Done: a
+// "cancelled" end on Done while the buyer is still connected is the provider
+// abandoning the attempt.
+func providerCancelledWhileConnected(r *http.Request, end providerws.InferenceResponseEnd) bool {
+	// Race: if the buyer disconnects at the same moment, a context that is
+	// not yet cancelled here books the attempt as the provider's fault. The
+	// provider takes the breaker fault and the buyer pays nothing, which is
+	// the acceptable side to err on.
+	return end.Status == "cancelled" && r.Context().Err() == nil
+}
+
+// providerCancelAttempt books a provider-sent cancel (see
+// providerCancelledWhileConnected) on every forwarding path: terminal state
+// provider_error, a breaker fault, and fault_flag breaker_qualifying, which
+// prices at zero for both parties (SPEC-005 FR-P11a). The end frame's usage
+// and receipt are never adopted (SPEC-022 R-5.6 v0.4.21).
+func (s *Server) providerCancelAttempt(provider pool.Provider, requestID string, status int, estimate *int64, output *billing.SettlementOutput) requestLogAttempt {
+	s.recordBreakerFault(provider, breakerFaultProviderCancel, requestID)
+	return requestLogAttempt{Status: status, Error: "Provider cancelled the request", ErrorCode: "provider_cancelled", FaultFlag: billing.FaultBreakerQualifying, EstimatedCompTokens: estimate, SettlementOutput: output}
+}
+
 // awaitBuyerCancelTerminal waits, after relay.Cancel, for the provider's
 // "cancelled" terminal frame and binds attempt to it. Without one the attempt
 // stays as recorded and its receipt is missing (SPEC-015 §N.7).
@@ -12388,7 +12447,11 @@ func awaitBuyerCancelTerminal(attempt requestLogAttempt, relay *providerws.Relay
 // withProviderCancelTerminal records a buyer-cancelled attempt with the
 // terminal state the provider signs, buyer_cancel, over the output that
 // actually reached the buyer, and carries the provider's receipt into
-// settlement (SPEC-015 §N.4, §N.7; SPEC-022 R-5.6). The provider's usage is
+// settlement (SPEC-015 §N.4, §N.7; SPEC-022 R-5.6). It is only for a cancel
+// the buyer caused: the provider's answer to a buyer_disconnected cancel, or a
+// "cancelled" end that arrived after the buyer had left. A "cancelled" end the
+// provider sent while the buyer was connected never comes here
+// (providerCancelAttempt). The provider's usage is
 // used only when its receipt claims exactly the delivered byte count:
 //   - delivered prefix: the ledger bills that usage and the receipt settles it;
 //   - nothing delivered: the ledger bills nothing and the usage stays evidence,
@@ -12410,9 +12473,9 @@ func awaitBuyerCancelTerminal(attempt requestLogAttempt, relay *providerws.Relay
 //     token ceiling, which includes its fixed allowance (SPEC-022 R-5.6
 //     v0.4.20).
 //
-// A native attempt without a ceiling (a provider-ended or buffered stream), or
-// whose end frame reports usage the ledger cannot record, keeps the byte
-// estimate and its receipt cannot verify.
+// A native attempt without a ceiling (a buffered stream, or a stream whose
+// "cancelled" end arrived after the buyer had left), or whose end frame reports usage the
+// ledger cannot record, keeps the byte estimate and its receipt cannot verify.
 func withProviderCancelTerminal(attempt requestLogAttempt, end providerws.InferenceResponseEnd, delivered *settlementStreamOutputTracker, started time.Time, adoptUsage bool, deliveredCeiling *int64) requestLogAttempt {
 	// Only a "cancelled" terminal answers a buyer cancel: a "complete" frame
 	// that lost the race with the cancel signs normal_done, which the

@@ -89,21 +89,35 @@ func TestForwardWSStreamingBufferedBuyerCancelCarriesCancelReceipt(t *testing.T)
 	}
 }
 
-// Audit R1 CODE M2: a provider "cancelled" end on a buffered stream is the
-// provider's buyer_cancel, not a generic provider_error without its receipt.
+// Audit R1 CODE M2: a "cancelled" end on a buffered stream that arrives after
+// the buyer left is the provider's buyer_cancel and carries its receipt, not a
+// generic provider_error without it. Sent while the buyer is still connected,
+// it is the provider abandoning the attempt (SPEC-022 R-5.6 v0.4.21): a
+// provider_error with a breaker fault and no receipt.
 func TestForwardWSStreamingBufferedCancelledEndCarriesReceipt(t *testing.T) {
-	requestID := "req-ws-buffered-cancelled-end"
-	done := make(chan providerws.InferenceResponseEnd, 1)
-	done <- providerws.InferenceResponseEnd{Type: "inference_response_end", RequestID: requestID, Status: "cancelled", Receipt: "tuple.signature"}
-	relay := &providerws.RelayStream{RequestID: requestID, Chunks: make(chan providerws.InferenceResponseChunk), Done: done, Errors: make(chan error, 1)}
-	req := httptest.NewRequest("POST", "/v1/chat/completions", nil)
-	server := &Server{}
-	_, attempt := server.forwardWSStreamingBuffered(httptest.NewRecorder(), req, requestID, pool.Provider{ProviderID: "provider-a"}, relay, streamingModeBufferedKillSwitch, "buyer", &forwardState{}, 0)
-	if attempt.SettlementReceipt != "tuple.signature" {
-		t.Fatalf("receipt=%q, want the provider's cancel receipt", attempt.SettlementReceipt)
-	}
-	if attempt.SettlementOutput == nil || attempt.SettlementOutput.TerminalState != billing.TerminalStateBuyerCancel {
-		t.Fatalf("settlement output=%+v, want buyer_cancel", attempt.SettlementOutput)
+	for _, buyerGone := range []bool{true, false} {
+		requestID := "req-ws-buffered-cancelled-end"
+		done := make(chan providerws.InferenceResponseEnd, 1)
+		done <- providerws.InferenceResponseEnd{Type: "inference_response_end", RequestID: requestID, Status: "cancelled", Receipt: "tuple.signature"}
+		relay := &providerws.RelayStream{RequestID: requestID, Chunks: make(chan providerws.InferenceResponseChunk), Done: done, Errors: make(chan error, 1)}
+		ctx := newLateCancelContext()
+		ctx.gone.Store(buyerGone)
+		req := httptest.NewRequest("POST", "/v1/chat/completions", nil).WithContext(ctx)
+		server, _ := providerCancelServer(t)
+		result, attempt := server.forwardWSStreamingBuffered(httptest.NewRecorder(), req, requestID, pool.Provider{ProviderID: "provider-a", AssignedID: "session-a"}, relay, streamingModeBufferedKillSwitch, "buyer", &forwardState{}, 0)
+		if !buyerGone {
+			if result != wsForwardFailed || attempt.SettlementReceipt != "" || attempt.FaultFlag != billing.FaultBreakerQualifying ||
+				attempt.SettlementOutput == nil || attempt.SettlementOutput.TerminalState != billing.TerminalStateProviderError {
+				t.Fatalf("buyer connected: result=%q attempt=%+v, want a provider_error fault without the receipt", result, attempt)
+			}
+			continue
+		}
+		if attempt.SettlementReceipt != "tuple.signature" {
+			t.Fatalf("receipt=%q, want the provider's cancel receipt", attempt.SettlementReceipt)
+		}
+		if attempt.SettlementOutput == nil || attempt.SettlementOutput.TerminalState != billing.TerminalStateBuyerCancel {
+			t.Fatalf("settlement output=%+v, want buyer_cancel", attempt.SettlementOutput)
+		}
 	}
 }
 

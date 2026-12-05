@@ -1,11 +1,32 @@
 # SPEC-022 - Verified model settlement
 
-Version: v0.4.20
+Version: v0.4.21
 Status: Draft, lock-ready after round-4 closure
 Date drafted: 2026-06-30
 Depends on: SPEC-001, SPEC-002, SPEC-005, SPEC-006, SPEC-008, SPEC-010, SPEC-011, SPEC-015, SPEC-016, SPEC-042, SPEC-046, SPEC-047
 
 ## Change log
+
+### v0.4.21 (2026-12-05)
+
+R-5.6 settles a `cancelled` end that the provider sent while the buyer was
+still connected as a provider failure, not a `buyer_cancel`, on the streaming,
+buffered-stream and non-streaming paths. Such an attempt used to be booked as
+a buyer cancel with no breaker fault and could adopt the provider's usage and
+receipt; a streamed delivered prefix, including an unfinalized tool-call
+fragment, was billable, and a stream that had delivered nothing was committed
+as a 200 error instead of failing over. The coordinator now records it as
+`provider_error` with a breaker fault (`breaker_qualifying`, which SPEC-005
+prices at zero for both parties) and never adopts the provider's usage or
+receipt for it, on native and loopback runtimes alike. A streamed or buffered
+attempt that delivered nothing fails over like any other pre-commit provider
+failure. The guarantee is the coordinator's ledger row; the buyer's final
+debit is zero only when settlement finality is enforced, and otherwise the
+gateway's existing mid-stream provider-error settlement applies. A genuine
+buyer cancel is unchanged. This includes a provider CLI that cancels its own
+in-flight work when a drain times out: that is a provider-side abandon, so it
+is a breaker fault and earns nothing for the prefix it delivered. No wire,
+receipt or schema change.
 
 ### v0.4.20 (2026-12-05)
 
@@ -1378,9 +1399,31 @@ tokens above the prompt) is not adopted. In those cases, and when the
 receipt's delivered bytes differ or the receipt does not verify, the attempt
 keeps the byte estimate and settles nothing (pending, then quarantined). A
 prefix whose canonical content (SPEC-015 §N.5) is empty stays
-`zero_settled`, including one that delivered only reasoning. A `cancelled` end
-the provider sent without a buyer cancel, and a buffered stream, keep the
-byte estimate.
+`zero_settled`, including one that delivered only reasoning. A buffered stream
+keeps the byte estimate.
+(v0.4.21) Provider-ended cancel. A `cancelled` end that the provider sent
+while the buyer was still connected (the coordinator sent no
+`buyer_disconnected` cancel) is a provider failure, not a buyer cancel, on the
+streaming, buffered-stream and non-streaming paths alike. The attempt carries
+terminal state `provider_error` (bound to the delivered prefix on a stream),
+`fault_flag = breaker_qualifying`, and counts as a breaker fault against the
+provider. A provider that cancels its own in-flight work when its drain times
+out is covered by this rule. The end frame's usage and receipt are not adopted, on native and
+loopback runtimes alike, and an unfinalized tool-call fragment in a streamed
+prefix carries a zero completion estimate. When nothing reached the buyer, a
+streamed or buffered attempt fails over like any other pre-commit provider
+failure, and a non-streaming attempt answers `provider_error` like any other
+provider end error. The coordinator guarantees its ledger row: that row
+prices zero for both the buyer debit and the provider credit. The buyer's
+final debit is zero when settlement finality is enforced, because the gateway
+then holds the debit for that row. Otherwise the gateway's existing
+mid-stream `provider_error` settlement applies: without finality trailers it
+debits the prompt and its delivered estimate, at once in legacy mode or
+through its missing-finality-trailer settlement in observe mode. If the buyer
+had already disconnected when that end arrived, it is a `buyer_cancel` as
+above. When the buyer disconnects at the same moment and the coordinator
+still sees it connected, the provider takes the fault and the coordinator row
+prices zero.
 
 R-5.7. Synchronous buyer response completion and asynchronous receipt
 verification MAY be decoupled. Until verification returns `verified`, buyer

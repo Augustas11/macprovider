@@ -1,6 +1,8 @@
 package stats
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -182,8 +184,34 @@ func (m *Mux) dispatch(w http.ResponseWriter, r *http.Request) {
 	// auth-failure tier + §5.4.3 dispatcher. Public endpoints are
 	// §4.3 `Auth: None`; Authorization is ignored.
 	var ar authResult
+	partnerBucketKey := ""
 	if endpoint == "leaderboard" || endpoint == "provider" || endpoint == "intake" {
 		authStarted := time.Now()
+		// Partner success bucket, checked BEFORE the key lookup so
+		// a key that already spent its window is refused without a
+		// database query. The bucket is keyed by the bearer's
+		// sha256, which maps 1:1 to a partner_keys row; only a
+		// successful partner auth ever creates the bucket, so an
+		// unknown bearer never matches here and still runs the
+		// auth-failure tier below.
+		if tok, ok := bearerFromContext(r.Context()); ok && tok != "" {
+			sum := sha256.Sum256([]byte(tok))
+			partnerBucketKey = "partner|" + hex.EncodeToString(sum[:]) + "|" + endpoint
+			if spent, keyID := m.partnerLimit.exhausted(partnerBucketKey, now); spent {
+				// Label and shape this 429 like the post-auth
+				// partner 429: tier="partner" plus
+				// PartnerKeyRequestTotal via obs, and the partner
+				// Vary row (Authorization) via the projection.
+				if obs := requestObsFromContext(r.Context()); obs != nil {
+					obs.PartnerKeyID = keyID
+				}
+				r = r.WithContext(withPartnerProjectionContext(r.Context()))
+				retry := 60
+				writeError(w, r, http.StatusTooManyRequests, codeRateLimited, "rate limited", now, &retry)
+				return
+			}
+		}
+
 		// Layer 4 — auth-failure tier (Authorization-present
 		// only). Round-3 CODE H1: only schedule the refund
 		// AFTER allow returns true.
@@ -280,32 +308,6 @@ func (m *Mux) dispatch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Round-1 freshness pre-check for overview (must run BEFORE
-	// post-auth success-bucket debit).
-	if endpoint == "overview" {
-		if stale, snapshotGen, perr := m.h.overviewStaleProbe(r.Context(), now); perr != nil {
-			writeError(w, r, http.StatusInternalServerError, codeInternal, "overview probe failed", now, nil)
-			return
-		} else if stale {
-			retry := 30
-			writeError(w, r, http.StatusServiceUnavailable, codeStatsStale, "overview is stale", snapshotGen, &retry)
-			return
-		}
-	}
-	if endpoint == "routability" || endpoint == "models" || endpoint == "providers" {
-		if stale, snapshotGen, perr := m.h.routabilityStaleProbe(r.Context(), now); perr != nil {
-			writeError(w, r, http.StatusInternalServerError, codeInternal, "routability probe failed", now, nil)
-			return
-		} else if stale {
-			if snapshotGen.IsZero() {
-				snapshotGen = now
-			}
-			retry := 30
-			writeError(w, r, http.StatusServiceUnavailable, codeStatsStale, "routability is stale", snapshotGen, &retry)
-			return
-		}
-	}
-
 	// Layer 6 — post-auth success bucket. Round-3 CODE H1 fix:
 	// only schedule the refund AFTER allow returned true; a
 	// rejected bucket call must NOT decrement the existing
@@ -320,8 +322,15 @@ func (m *Mux) dispatch(w http.ResponseWriter, r *http.Request) {
 		if ar.matchedKey != nil && ar.matchedKey.RateLimitRPM > 0 {
 			limit = ar.matchedKey.RateLimitRPM
 		}
-		key := "partner|" + strconv.FormatInt(ar.matchedKey.ID, 10) + "|" + endpoint
-		allowed = m.partnerLimit.allow(key, now, limit)
+		key := partnerBucketKey
+		if key == "" {
+			key = "partner|" + strconv.FormatInt(ar.matchedKey.ID, 10) + "|" + endpoint
+		}
+		var keyID int64
+		if ar.matchedKey != nil {
+			keyID = ar.matchedKey.ID
+		}
+		allowed = m.partnerLimit.allowOwned(key, now, limit, keyID)
 		if allowed {
 			refundKey = key
 			refundLimiter = m.partnerLimit
@@ -356,6 +365,35 @@ func (m *Mux) dispatch(w http.ResponseWriter, r *http.Request) {
 			refundLimiter.refund(refundKey, now)
 		}
 	}()
+
+	// Freshness probes run AFTER the success-bucket debit so a
+	// request the bucket refuses never touches the database. A
+	// stale 503 or probe 500 is non-2xx, so the deferred refund
+	// above returns the slot: stale responses still never count
+	// against the success bucket.
+	if endpoint == "overview" {
+		if stale, snapshotGen, perr := m.h.overviewStaleProbe(r.Context(), now); perr != nil {
+			writeError(rec, r, http.StatusInternalServerError, codeInternal, "overview probe failed", now, nil)
+			return
+		} else if stale {
+			retry := 30
+			writeError(rec, r, http.StatusServiceUnavailable, codeStatsStale, "overview is stale", snapshotGen, &retry)
+			return
+		}
+	}
+	if endpoint == "routability" || endpoint == "models" || endpoint == "providers" {
+		if stale, snapshotGen, perr := m.h.routabilityStaleProbe(r.Context(), now); perr != nil {
+			writeError(rec, r, http.StatusInternalServerError, codeInternal, "routability probe failed", now, nil)
+			return
+		} else if stale {
+			if snapshotGen.IsZero() {
+				snapshotGen = now
+			}
+			retry := 30
+			writeError(rec, r, http.StatusServiceUnavailable, codeStatsStale, "routability is stale", snapshotGen, &retry)
+			return
+		}
+	}
 
 	// Layer 7 — handler.
 	switch endpoint {

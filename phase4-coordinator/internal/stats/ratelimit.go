@@ -45,7 +45,12 @@ type limiter struct {
 type bucketEntry struct {
 	windowMinute int64
 	count        int
-	lastSeen     time.Time
+	limit        int
+	// ownerID is the partner_keys.id recorded by allowOwned (0 when
+	// unset), so a refusal before the key lookup can still be
+	// attributed to the key.
+	ownerID  int64
+	lastSeen time.Time
 }
 
 func newLimiterWithBounds(maxBuckets int, idleTTL time.Duration) *limiter {
@@ -67,6 +72,12 @@ func newLimiterWithBounds(maxBuckets int, idleTTL time.Duration) *limiter {
 // window evicts the previous count, and new buckets trigger
 // idle/max-cardinality sweeps to bound memory use.
 func (l *limiter) allow(key string, now time.Time, limit int) bool {
+	return l.allowOwned(key, now, limit, 0)
+}
+
+// allowOwned is allow that also records ownerID on the bucket for
+// exhausted to report.
+func (l *limiter) allowOwned(key string, now time.Time, limit int, ownerID int64) bool {
 	if limit <= 0 {
 		return false
 	}
@@ -75,16 +86,34 @@ func (l *limiter) allow(key string, now time.Time, limit int) bool {
 	defer l.mu.Unlock()
 	b, ok := l.windows[key]
 	if !ok || b.windowMinute != min {
-		l.windows[key] = &bucketEntry{windowMinute: min, count: 1, lastSeen: now}
+		l.windows[key] = &bucketEntry{windowMinute: min, count: 1, limit: limit, ownerID: ownerID, lastSeen: now}
 		l.sweepLocked(now)
 		return true
 	}
 	b.lastSeen = now
+	b.limit = limit
+	b.ownerID = ownerID
 	if b.count >= limit {
 		return false
 	}
 	b.count++
 	return true
+}
+
+// exhausted reports, without debiting, whether `key` has already
+// used the limit recorded by its last allow call in the active
+// window, and the owner ID that allowOwned recorded. A key with no
+// bucket in this window is never exhausted. The mux uses it to
+// refuse a request before any database work.
+func (l *limiter) exhausted(key string, now time.Time) (bool, int64) {
+	min := now.Unix() / 60
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, ok := l.windows[key]
+	if ok && b.windowMinute == min && b.limit > 0 && b.count >= b.limit {
+		return true, b.ownerID
+	}
+	return false, 0
 }
 
 func (l *limiter) sweepLocked(now time.Time) {
