@@ -98,6 +98,9 @@ CATALOG_OPENROUTER_ROWS = (
     ("thinkingmachines/inkling-2-mini", "mlx-community/Inkling-2-Mini-oQ4e-mtp", "thinkingmachines/inkling-2-mini", False),
     # #2467 uncensored Inkling-2-Mini (inkling2 port); listed (SPEC-006 v0.9.88).
     ("openuncensored/inkling-2-mini-uncensored", "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored", "openuncensored/inkling-2-mini-uncensored", False),
+    # #2636 uncensored Qwen3.8-27B and Venice Uncensored 24B; not always listed.
+    ("qwen/qwen3.8-27b-uncensored", "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit", "qwen/qwen3.8-27b-uncensored", False),
+    ("cognitivecomputations/dolphin-mistral-24b-venice-edition", "mlx-community/Dolphin-Mistral-24B-Venice-Edition-4bit", "cognitivecomputations/dolphin-mistral-24b-venice-edition", False),
     # #2016 native image input; not always listed.
     ("mlx-community/qwen2-vl-2b-instruct-4bit", "mlx-community/Qwen2-VL-2B-Instruct-4bit", "qwen/qwen2-vl-2b-instruct", False),
 )

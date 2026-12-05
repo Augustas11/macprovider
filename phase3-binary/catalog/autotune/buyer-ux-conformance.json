@@ -1,5 +1,9 @@
 {
   "owed": {
+    "cognitivecomputations/dolphin-mistral-24b-venice-edition": {
+      "model": "mlx-community/Dolphin-Mistral-24B-Venice-Edition-4bit",
+      "release_id": "published-2026-12-05-uncensored-qwen-venice-recommendable-v307"
+    },
     "deepseek/deepseek-v4-flash": {
       "model": "TensorFold/DeepSeek-V4-Flash-0731-MXFP4-MLX",
       "release_id": "published-2026-10-23-deepseek-v4-flash-recommendable-v1"
@@ -15,6 +19,10 @@
     "openuncensored/inkling-2-mini-uncensored": {
       "model": "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored",
       "release_id": "published-2026-12-03-inkling-2-mini-uncensored-recommendable-v302"
+    },
+    "qwen/qwen3.8-27b-uncensored": {
+      "model": "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit",
+      "release_id": "published-2026-12-05-uncensored-qwen-venice-recommendable-v307"
     },
     "thinkingmachines/inkling-2-mini": {
       "model": "mlx-community/Inkling-2-Mini-oQ4e-mtp",

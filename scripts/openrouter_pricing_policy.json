@@ -432,6 +432,28 @@
         "prompt_cache_hit_rate_per_mtok": 24000,
         "completion_rate_per_mtok": 320000
       }
+    },
+    {
+      "canonical_model_id": "qwen3.8-27b-uncensored",
+      "catalog_key": "qwen/qwen3.8-27b-uncensored",
+      "rate_class": "class-32b",
+      "reason": "#2636 uncensored build. Operator-set price from the 2026-12-03/04 uncensored-market comparison in the issue.",
+      "operator_rates": {
+        "prompt_rate_per_mtok": 150000,
+        "prompt_cache_hit_rate_per_mtok": 30000,
+        "completion_rate_per_mtok": 1600000
+      }
+    },
+    {
+      "canonical_model_id": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+      "catalog_key": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+      "rate_class": "class-32b",
+      "reason": "#2636 uncensored build. Operator-set price, 20% below the OpenRouter price of $0.20 / $0.90 per 1M tokens (2026-12-04).",
+      "operator_rates": {
+        "prompt_rate_per_mtok": 160000,
+        "prompt_cache_hit_rate_per_mtok": 40000,
+        "completion_rate_per_mtok": 720000
+      }
     }
   ],
   "derived_rate_rows": [

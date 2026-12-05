@@ -691,10 +691,6 @@ class RateCardSourceTest(unittest.TestCase):
             # #2466: Sage S2.1 Flash, class-120b-moe, priced by an explicit row
             # at the zai-org/glm-5.3-flash rates.
             "hygaard/sage-s2.1-flash-oq4e-mtp",
-            # Venice Uncensored 24B, class-32b, priced by an explicit row.
-            "cognitivecomputations/dolphin-mistral-24b-venice-edition",
-            # Uncensored Qwen3.8-27B, class-32b, priced by an explicit row.
-            "qwen/qwen3.8-27b-uncensored",
         }
         for key in listed_priced:
             self.assertEqual(CANDIDATE_OBJ["rows"][key]["runtime_status"], "listed")
@@ -1108,7 +1104,9 @@ class CoordinatorParityTest(unittest.TestCase):
         operator_set = {key: entry["operator_rates"] for key, entry in openrouter_pricing_engine.class_priced_index(policy).items()
                         if "operator_rates" in entry}
         self.assertEqual(operator_set, {key: source_rows[catalog_release.normalize_model_key(key)] for key in operator_set})
-        self.assertEqual(set(operator_set), {key for key in bases if CANDIDATE_OBJ["rows"][key]["runtime_status"] == "recommendable"})
+        # Venice's censored base (Mistral Small 24B) is not in the catalog.
+        uncensored_keys = set(bases) | {"cognitivecomputations/dolphin-mistral-24b-venice-edition"}
+        self.assertEqual(set(operator_set), {key for key in uncensored_keys if CANDIDATE_OBJ["rows"][key]["runtime_status"] == "recommendable"})
 
     def test_changed_credit_value_on_either_side_fails_closed(self):
         published = copy.deepcopy(self.rate_card)
