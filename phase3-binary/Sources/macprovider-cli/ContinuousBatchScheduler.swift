@@ -2565,7 +2565,7 @@ extension ContinuousBatchSchedulerError {
         case .idempotencyWindowExpired:
             return APIError(
                 status: 409,
-                message: "Request id is outside the idempotency retention window",
+                message: "Request id already ran on this provider, and its result is no longer kept for replay; send a new request id",
                 type: "invalid_request_error",
                 code: "continuous_batching_idempotency_window_expired",
                 inferenceRan: false,
