@@ -10,6 +10,12 @@ import (
 // delivered text: reasoning and tool-call markers, stop tokens, trimmed space.
 const completionCeilingAllowance = 64
 
+// heldReasoningAllowance covers reasoning a held tool-selection stream
+// generated and never sent: the provider runs the whole completion, then
+// emits only the calls or the answer. It bounds what a provider can claim on
+// top of the text it sent; the request's output limit still applies.
+const heldReasoningAllowance = 2048
+
 // toolCallMarkup stands in for the markup around one tool call, which the
 // provider strips: tokens the model generated that no field carries.
 var toolCallMarkup = strings.Repeat("\n", 24)
@@ -19,7 +25,13 @@ var toolCallMarkup = strings.Repeat("\n", 24)
 // and by the request's authenticated output limit (SPEC-005 §6.8). Padding a
 // response with whitespace or extra JSON fields does not raise it.
 func reportedCompletionCeiling(r *http.Request, text string) *int64 {
-	ceiling := ceilDiv(promptTokenClassTextMilli(text, promptTokenUpperWeights)+shortWordMilli(text), 1000) + completionCeilingAllowance
+	return reportedCompletionCeilingWithAllowance(r, text, 0)
+}
+
+// reportedCompletionCeilingWithAllowance is reportedCompletionCeiling plus
+// extra tokens for output the provider generated and did not send.
+func reportedCompletionCeilingWithAllowance(r *http.Request, text string, extra int64) *int64 {
+	ceiling := ceilDiv(promptTokenClassTextMilli(text, promptTokenUpperWeights)+shortWordMilli(text), 1000) + completionCeilingAllowance + max(extra, 0)
 	if limit, ok := requestOutputLimit(r); ok {
 		ceiling = min(ceiling, limit)
 	}

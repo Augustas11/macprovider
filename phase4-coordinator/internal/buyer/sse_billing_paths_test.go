@@ -479,9 +479,41 @@ func TestCompletionEstimateBasis(t *testing.T) {
 	if cancelled.EstimatedCompTokens == nil || *cancelled.EstimatedCompTokens != completionCeilingAllowance+2 {
 		t.Fatalf("cancelled ceiling=%v", cancelled.EstimatedCompTokens)
 	}
-	// A held tool selection sends no reasoning, so the output limit bounds it.
-	if got := *a.completionEstimate(s, r, &forwardState{toolSelection: &toolSelectionPolicy{mode: "none"}}, &reported); got != 4096 {
-		t.Fatalf("tool-selection ceiling=%d, want the output limit 4096", got)
+	// A held tool selection sends no reasoning: the delivered text plus the
+	// held-reasoning allowance bounds it, in every mode, below the output limit.
+	for _, mode := range []string{"none", "required", "named"} {
+		got := *a.completionEstimate(s, r, &forwardState{toolSelection: &toolSelectionPolicy{mode: mode}}, &reported)
+		if want := int64(completionCeilingAllowance + 2 + heldReasoningAllowance); got != want {
+			t.Fatalf("%s tool-selection ceiling=%d, want %d", mode, got, want)
+		}
+	}
+	// The output limit still caps the sum.
+	r.Header.Set(effectiveMaxOutputTokensHeader, "512")
+	if got := *a.completionEstimate(s, r, &forwardState{toolSelection: &toolSelectionPolicy{mode: "required"}}, &reported); got != 512 {
+		t.Fatalf("tool-selection ceiling=%d, want the output limit 512", got)
+	}
+}
+
+// A held tool call is bounded by its name and arguments plus the
+// held-reasoning allowance, not by the request's output limit.
+func TestHeldToolCallCeilingFollowsCallText(t *testing.T) {
+	s := &Server{tier2: config.Tier2Config{OutputBytesPerTokenCeiling: 16}}
+	a := newDeliveredSSEAccounting()
+	events := []byte(sseT1 + "\n\n" + sseTF + "\n\n")
+	a.provider(events)
+	a.render(events)
+	a.written(events)
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	r.Header.Set(effectiveMaxOutputTokensHeader, "32768")
+	reported := int64(32768)
+	state := &forwardState{toolSelection: &toolSelectionPolicy{mode: "named", name: "read"}}
+	got := *a.completionEstimate(s, r, state, &reported)
+	want := *reportedCompletionCeiling(nil, toolCallMarkup+`read{"path":"Makefile"}`) + heldReasoningAllowance
+	if got != want {
+		t.Fatalf("held tool-call ceiling=%d, want %d", got, want)
+	}
+	if got >= reported {
+		t.Fatalf("held tool-call ceiling=%d, want it below the output limit %d", got, reported)
 	}
 }
 

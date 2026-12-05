@@ -1,7 +1,13 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.31 (2026-12-04, public buyers may prepay; a reported completion is bounded by its text)
+**Version:** 0.6.32 (2026-12-05, a held tool selection's completion is bounded by its text)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.32 (2026-12-05):** §6.8: a streamed request with a
+tool-selection policy (`tool_choice` none, required or named) is bounded by the
+text it delivered plus 2,048 tokens for reasoning the provider generated and did
+not send, and by the request's output limit, instead of by the output limit
+alone.
 
 **Change log v0.6.31 (2026-12-04):** (1) D1b (§2.1c): a public buyer may prepay
 from a wallet (SPEC-052). (2) §5.3 and §6.8: a reported completion is bounded by
@@ -1802,8 +1808,9 @@ estimate of that text, at least one token per word of one or two letters, 24 per
 request's authenticated output limit (`reportedCompletionCeiling`,
 `internal/buyer/completion_ceiling.go`). Response framing, padding and extra JSON fields do not
 raise it. A fully delivered stream also counts text the provider sent and the rendering dropped. A
-request with a tool-selection policy, whose provider sends no reasoning, is bounded by the output
-limit alone. The ceiling is a coordinator config knob with **default 16**; a
+request with a tool-selection policy, whose provider holds the completion and sends no reasoning,
+adds 2,048 tokens for that reasoning (`heldReasoningAllowance`); the output limit still caps the
+sum. The ceiling is a coordinator config knob with **default 16**; a
 non-positive ceiling falls back to a `4` divisor defensively (never the normal path). **This
 supersedes the prior `ceil(bytes/4)` text** (runbook item 2). The historical `ceil(bytes/4)` in
 **SPEC-006 v0.9.8 §17.7** is a documented **cross-spec drift** — SPEC-005 billing is authoritative
