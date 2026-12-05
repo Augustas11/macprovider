@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -4202,7 +4203,7 @@ func TestStickyConversationDerivesInternalHeaderAndStripsInjection(t *testing.T)
 		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
 	}
 	got := captured.Get("X-MacProvider-Internal-Conv")
-	if want := expectedConversationKey("test-key-hash-secret", "acct_sticky", "thread-1"); got != want {
+	if want := expectedConversationKey("test-key-hash-secret", "acct_sticky", keyCacheScope(t, store, cfg, fullKey), "thread-1"); got != want {
 		t.Fatalf("internal conversation key = %q, want %q", got, want)
 	}
 	if got := captured.Get("X-MacProvider-Internal-Source"); got != "" {
@@ -4374,11 +4375,26 @@ func TestStickyGetReportsPendingWithoutStartingPurge(t *testing.T) {
 	}
 }
 
-func expectedConversationKey(secret, accountID, tag string) string {
-	const scope = "spec006-v0.8-sticky-conversation-v1"
+func expectedConversationKey(secret, accountID, cacheScope, tag string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
-	_, _ = mac.Write([]byte(scope + "\n" + accountID + "\n" + tag))
+	for _, field := range []string{"spec006-v0.8-sticky-conversation-v2", accountID, cacheScope, tag} {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(field)))
+		_, _ = mac.Write(n[:])
+		_, _ = mac.Write([]byte(field))
+	}
 	return "conv:" + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// keyCacheScope returns the cache scope the gateway assigns to requests sent
+// with fullKey.
+func keyCacheScope(t *testing.T, store *sqlite.Store, cfg config.Config, fullKey string) string {
+	t.Helper()
+	v, err := auth.NewKeyManager(cfg.Auth.KeyPrefix, cfg.Auth.KeyHash, cfg.Auth.KeyHashSecret).Validate(context.Background(), store, fullKey)
+	if err != nil {
+		t.Fatalf("validate key: %v", err)
+	}
+	return "key:" + v.KeyID
 }
 
 func TestStickyConversationIgnoredWhenDisabled(t *testing.T) {
@@ -4413,7 +4429,7 @@ func TestStickyConversationIgnoredWhenDisabled(t *testing.T) {
 	if !ok {
 		t.Fatal("prefixConversationTag should succeed for [{user:hi}]")
 	}
-	want := expectedConversationKey("test-key-hash-secret", "acct_sticky_disabled", prefixTag)
+	want := expectedConversationKey("test-key-hash-secret", "acct_sticky_disabled", keyCacheScope(t, store, cfg, fullKey), prefixTag)
 	if got := captured.Get("X-MacProvider-Internal-Conv-Cache"); got != want {
 		t.Fatalf("internal conversation cache key = %q, want %q (auto-prefix)", got, want)
 	}
@@ -4462,7 +4478,7 @@ func TestPrefixCacheConversationForwardedWhenStickyDisabled(t *testing.T) {
 	if !ok {
 		t.Fatal("prefixConversationTag should succeed")
 	}
-	want := expectedConversationKey("test-key-hash-secret", "acct_prefix_no_buyer_header", prefixTag)
+	want := expectedConversationKey("test-key-hash-secret", "acct_prefix_no_buyer_header", keyCacheScope(t, store, cfg, fullKey), prefixTag)
 	if got != want {
 		t.Fatalf("Internal-Conv-Cache = %q, want %q", got, want)
 	}
@@ -4674,14 +4690,14 @@ func TestPrefixCacheBuyerTagWinsWhenStickyEnabled(t *testing.T) {
 		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
 	}
 	got := captured.Get("X-MacProvider-Internal-Conv")
-	wantSticky := expectedConversationKey("test-key-hash-secret", "acct_prefix_buyer_tag_wins", "my-thread-99")
+	wantSticky := expectedConversationKey("test-key-hash-secret", "acct_prefix_buyer_tag_wins", keyCacheScope(t, store, cfg, fullKey), "my-thread-99")
 	if got != wantSticky {
 		t.Fatalf("Internal-Conv = %q, want sticky key %q (buyer tag should win over auto-prefix)", got, wantSticky)
 	}
 	// confirm it is NOT the auto-prefix key
 	msgs := []json.RawMessage{json.RawMessage(`{"role":"user","content":"hi"}`)}
 	prefixTag, _ := prefixConversationTag(msgs, nil)
-	autoKey := expectedConversationKey("test-key-hash-secret", "acct_prefix_buyer_tag_wins", prefixTag)
+	autoKey := expectedConversationKey("test-key-hash-secret", "acct_prefix_buyer_tag_wins", keyCacheScope(t, store, cfg, fullKey), prefixTag)
 	if got == autoKey {
 		t.Fatalf("Internal-Conv matched auto-prefix key; buyer sticky tag should win: %q", got)
 	}
@@ -4736,7 +4752,7 @@ func TestAutoPrefixKeyDoesNotActivateStickyWhenStickyEnabled(t *testing.T) {
 	if !ok {
 		t.Fatal("prefixConversationTag must succeed")
 	}
-	want := expectedConversationKey("test-key-hash-secret", "acct_auto_prefix_sticky_isolation", prefixTag)
+	want := expectedConversationKey("test-key-hash-secret", "acct_auto_prefix_sticky_isolation", keyCacheScope(t, store, cfg, fullKey), prefixTag)
 	if cacheHdr != want {
 		t.Fatalf("Internal-Conv-Cache = %q, want %q", cacheHdr, want)
 	}
@@ -4805,8 +4821,8 @@ func TestAutoPrefixKeyPartitionsByPromptCacheKey(t *testing.T) {
 	if !ok {
 		t.Fatal("prefixConversationTag must succeed")
 	}
-	unpartitioned := expectedConversationKey("test-key-hash-secret", account, scaffoldTag)
-	sessionA := expectedConversationKey("test-key-hash-secret", account, partitionPrefixConversationTag(scaffoldTag, "session-a"))
+	unpartitioned := expectedConversationKey("test-key-hash-secret", account, keyCacheScope(t, store, cfg, fullKey), scaffoldTag)
+	sessionA := expectedConversationKey("test-key-hash-secret", account, keyCacheScope(t, store, cfg, fullKey), partitionPrefixConversationTag(scaffoldTag, "session-a"))
 	if captured[0] != sessionA || captured[1] != sessionA {
 		t.Fatalf("session-a turns = %q, %q; want both %q", captured[0], captured[1], sessionA)
 	}
@@ -9498,24 +9514,37 @@ func TestConversationKeyIsAccountScoped(t *testing.T) {
 	s := &Server{cfg: cfg}
 
 	tag := "thread-1"
-	a := s.deriveConversationKey("acct_alpha", tag)
-	b := s.deriveConversationKey("acct_beta", tag)
+	a := s.deriveConversationKey("acct_alpha", "key:k1", tag)
+	b := s.deriveConversationKey("acct_beta", "key:k1", tag)
 	if a == b {
 		t.Fatalf("cross-account collision: acct_alpha and acct_beta produce same production conv key %q — account_id missing from HMAC msg?", a)
 	}
 	// Same account + same tag → deterministic (sanity).
-	if s.deriveConversationKey("acct_alpha", tag) != a {
+	if s.deriveConversationKey("acct_alpha", "key:k1", tag) != a {
 		t.Fatal("same inputs produced different production keys — derivation is non-deterministic")
 	}
 	// Different tag on same account → different key (tag in HMAC msg).
-	if s.deriveConversationKey("acct_alpha", "thread-2") == a {
+	if s.deriveConversationKey("acct_alpha", "key:k1", "thread-2") == a {
 		t.Fatal("different tag on same account produced same production key — tag missing from HMAC msg?")
 	}
 	// Cross-check: production output matches the test helper's expectation
 	// (so a regression in production's HMAC scheme breaks BOTH this test
 	// AND TestStickyConversationDerivesInternalHeaderAndStripsInjection).
-	if a != expectedConversationKey("test-key-hash-secret", "acct_alpha", tag) {
+	if a != expectedConversationKey("test-key-hash-secret", "acct_alpha", "key:k1", tag) {
 		t.Fatalf("production deriveConversationKey diverged from expectedConversationKey helper — scheme drift")
+	}
+	// Different credential on the same account → different key, so two API
+	// keys (or wallet sessions) of one account never share provider cache.
+	if s.deriveConversationKey("acct_alpha", "key:k2", tag) == a {
+		t.Fatal("different credential on same account produced same production key — cache scope missing from HMAC msg?")
+	}
+	if s.deriveConversationKey("acct_alpha", "wallet_session:k1", tag) == a {
+		t.Fatal("wallet session and API key with the same id produced the same key")
+	}
+	// Field boundaries are length-prefixed: moving bytes between fields must
+	// not collide.
+	if s.deriveConversationKey("acct_alpha\nkey:k1", "", tag) == a || s.deriveConversationKey("acct_alpha", "key:k1\nthread-1", "") == a {
+		t.Fatal("conversation key fields are not unambiguously separated")
 	}
 }
 

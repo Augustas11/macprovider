@@ -51,8 +51,8 @@ func TestSwarmHeaderValidationAndIdlessDedupeSeparation(t *testing.T) {
 	// Two seats sending the exact same prompt body must produce distinct
 	// idless-dedupe fingerprints so concurrent Legion/Panel seats never collide.
 	raw := []byte(body)
-	fp1 := swarmIdlessRequestFingerprint(idlessDedupeEntrypointChat, "acct", "", "", "", "", "", "swarm-1", "seat-1", raw)
-	fp2 := swarmIdlessRequestFingerprint(idlessDedupeEntrypointChat, "acct", "", "", "", "", "", "swarm-1", "seat-2", raw)
+	fp1 := swarmIdlessRequestFingerprint(idlessDedupeEntrypointChat, "acct", "", "", "", "", "", "", "swarm-1", "seat-1", raw)
+	fp2 := swarmIdlessRequestFingerprint(idlessDedupeEntrypointChat, "acct", "", "", "", "", "", "", "swarm-1", "seat-2", raw)
 	fpNone := idlessRequestFingerprint(idlessDedupeEntrypointChat, "acct", "", "", "", "", "", raw)
 	if fp1 == fp2 {
 		t.Fatalf("different seats in same swarm collided on idless fingerprint: %s", fp1)

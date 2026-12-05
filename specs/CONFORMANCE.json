@@ -7398,6 +7398,8 @@
         "phase5-gateway/internal/router/chat_proxy.go:chatConversationKey"
       ],
       "tests": [
+        "phase5-gateway/internal/router/prompt_cache_scope_test.go:TestAutoPrefixCacheKeyIsolatedPerCredentialAndEndUser",
+        "phase5-gateway/internal/router/prompt_cache_scope_test.go:TestIdlessReplayIsolatedPerAPIKey",
         "phase5-gateway/internal/router/server_test.go:TestStickyConversationIgnoredWhenDisabled",
         "phase5-gateway/internal/router/server_test.go:TestPrefixCacheConversationForwardedWhenStickyDisabled",
         "phase5-gateway/internal/router/server_test.go:TestPrefixCacheConversationStableAcrossToolTurn",

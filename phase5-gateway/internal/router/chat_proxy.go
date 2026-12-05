@@ -7,6 +7,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -36,6 +37,7 @@ type chatRequest struct {
 	ResponseFormat json.RawMessage   `json:"response_format"`
 	Tools          json.RawMessage   `json:"tools"`
 	PromptCacheKey json.RawMessage   `json:"prompt_cache_key"`
+	User           json.RawMessage   `json:"user"`
 }
 
 type tokenUsage struct {
@@ -68,10 +70,15 @@ func observedCachedTokensFromCounts(billed, nested int64) int64 {
 }
 
 type usageSubject struct {
-	AccountID            string
-	DemoIdentity         string
-	DemoTokenHash        string
-	WalletSessionID      string
+	AccountID       string
+	DemoIdentity    string
+	DemoTokenHash   string
+	WalletSessionID string
+	// CacheScope names the credential that sent the request: one API key or
+	// one wallet session. Provider prompt-cache keys are derived per scope so
+	// two credentials of one account never share cached prefixes, which would
+	// let one holder test guesses about the other's prompts.
+	CacheScope           string
 	ReservationCreatedAt time.Time
 	// AllowanceFunded marks a request the coordinator admitted against the
 	// account's SPEC-050 allowance; its quota reservation does not draw on
@@ -265,9 +272,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		dailyQuota = s.cfg.Quotas.DemoDailyTokensPerIP
 		maxAllowed = s.cfg.Limits.DemoMaxTokensPerRequest
 	} else if authn.WalletSession != nil {
-		subject = usageSubject{AccountID: authn.WalletSession.Session.AccountID, WalletSessionID: authn.WalletSession.Session.SessionID}
+		subject = usageSubject{
+			AccountID:       authn.WalletSession.Session.AccountID,
+			WalletSessionID: authn.WalletSession.Session.SessionID,
+			CacheScope:      "wallet_session:" + authn.WalletSession.Session.SessionID,
+		}
 	} else {
-		subject = usageSubject{AccountID: authn.Bearer.AccountID}
+		subject = usageSubject{AccountID: authn.Bearer.AccountID, CacheScope: "key:" + authn.Bearer.KeyID}
 	}
 	accountID = subject.AccountID
 	demand.setSubject(subject, s.cfg.Auth.KeyHashSecret)
@@ -466,6 +477,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		dedupeFingerprint = swarmIdlessRequestFingerprint(
 			dedupeEntrypoint,
 			subject.AccountID,
+			subject.CacheScope,
 			subject.DemoTokenHash,
 			strings.TrimSpace(r.Header.Get("X-MacProvider-Conversation")),
 			strings.TrimSpace(r.Header.Get("X-MacProvider-Retry")),
@@ -763,7 +775,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.promptCacheKey != "" {
 			cacheKey = adapter.promptCacheKey
 		}
-		internalConversation, convIsAutoPrefix, invalidConvTag = s.chatConversationKey(upCtx, r, subject, authn.Demo, chat.Messages, chat.Tools, cacheKey)
+		internalConversation, convIsAutoPrefix, invalidConvTag = s.chatConversationKey(upCtx, r, subject, authn.Demo, chat.Messages, chat.Tools, cacheKey, promptCacheKeyString(chat.User))
 	}
 	if invalidConvTag {
 		s.refundWalletAwareReservation(subject, requestID(r))
@@ -3830,14 +3842,21 @@ func validConversationTag(tag string) bool {
 	return true
 }
 
-func (s *Server) deriveConversationKey(accountID, tag string) string {
-	const scope = "spec006-v0.8-sticky-conversation-v1"
+// deriveConversationKey binds a conversation tag to the account and to the
+// credential that sent it (usageSubject.CacheScope). Providers reuse cached
+// prefixes only within one key, so holders of different API keys or wallet
+// sessions on one account cannot read cache hits or timing off each other's
+// prompts. Each field is length-prefixed so no two (account, scope, tag)
+// triples hash the same input.
+func (s *Server) deriveConversationKey(accountID, cacheScope, tag string) string {
+	const domain = "spec006-v0.8-sticky-conversation-v2"
 	mac := hmac.New(sha256.New, []byte(s.cfg.Auth.KeyHashSecret))
-	_, _ = mac.Write([]byte(scope))
-	_, _ = mac.Write([]byte("\n"))
-	_, _ = mac.Write([]byte(accountID))
-	_, _ = mac.Write([]byte("\n"))
-	_, _ = mac.Write([]byte(tag))
+	for _, field := range []string{domain, accountID, cacheScope, tag} {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(field)))
+		_, _ = mac.Write(n[:])
+		_, _ = mac.Write([]byte(field))
+	}
 	return "conv:" + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
@@ -3926,6 +3945,19 @@ func partitionPrefixConversationTag(tag, promptCacheKey string) string {
 	return "auto.prefix." + hex.EncodeToString(sum[:16])
 }
 
+// partitionPrefixConversationTagByEndUser folds the OpenAI end-user id
+// ("user") into an auto.prefix.* tag, so an app that serves many people
+// through one key and names them keeps their cached prefixes apart. The
+// label differs from the prompt_cache_key one, so equal values in the two
+// fields give different tags.
+func partitionPrefixConversationTagByEndUser(tag, endUser string) string {
+	if endUser == "" {
+		return tag
+	}
+	sum := sha256.Sum256([]byte(tag + "\nend_user\n" + endUser))
+	return "auto.prefix." + hex.EncodeToString(sum[:16])
+}
+
 func normalizeAutoPrefixTools(tools json.RawMessage) json.RawMessage {
 	trimmed := bytes.TrimSpace(tools)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -3964,7 +3996,11 @@ func normalizeAutoPrefixTools(tools json.RawMessage) json.RawMessage {
 // (SPEC-006-R014): agent clients send one key per session, and sessions that
 // share a scaffold must not share one provider conversation, which serializes
 // their turns and evicts each other's prefix.
-func (s *Server) chatConversationKey(ctx context.Context, r *http.Request, subject usageSubject, demo bool, messages []json.RawMessage, tools json.RawMessage, promptCacheKey string) (key string, isAutoPrefix bool, invalidTag bool) {
+//
+// endUser is the buyer's OpenAI "user" field, bounded like promptCacheKey. It
+// partitions the auto-prefix tag as well. Every key is also scoped to the
+// sending credential (subject.CacheScope) by deriveConversationKey.
+func (s *Server) chatConversationKey(ctx context.Context, r *http.Request, subject usageSubject, demo bool, messages []json.RawMessage, tools json.RawMessage, promptCacheKey, endUser string) (key string, isAutoPrefix bool, invalidTag bool) {
 	if s.cfg.Routing.StickyEnabled && !demo {
 		if raw := r.Header.Get("X-MacProvider-Conversation"); raw != "" {
 			tag := strings.TrimSpace(raw)
@@ -3972,7 +4008,7 @@ func (s *Server) chatConversationKey(ctx context.Context, r *http.Request, subje
 				return "", false, true
 			}
 			if metadata, ok := s.coordinatorRoutingMetadata(ctx); ok && metadata.Sticky.Enabled && metadata.Sticky.TTLSeconds == s.cfg.Routing.StickyTTLS {
-				return s.deriveConversationKey(subject.AccountID, tag), false, false
+				return s.deriveConversationKey(subject.AccountID, subject.CacheScope, tag), false, false
 			}
 		}
 	}
@@ -3985,7 +4021,8 @@ func (s *Server) chatConversationKey(ctx context.Context, r *http.Request, subje
 	// the coordinator sticky paths never see it.
 	if !demo && subject.AccountID != "" && strings.TrimSpace(s.cfg.Auth.KeyHashSecret) != "" {
 		if tag, ok := prefixConversationTag(messages, tools); ok {
-			return s.deriveConversationKey(subject.AccountID, partitionPrefixConversationTag(tag, promptCacheKey)), true, false
+			tag = partitionPrefixConversationTagByEndUser(partitionPrefixConversationTag(tag, promptCacheKey), endUser)
+			return s.deriveConversationKey(subject.AccountID, subject.CacheScope, tag), true, false
 		}
 	}
 	return "", false, false
