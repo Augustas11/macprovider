@@ -102,3 +102,30 @@ test("github mode: a 401 from /v1/auth/me/providers still asks to sign in", asyn
   await vm.runInContext("loadGitHubHome()", context);
   assert.equal(context.state.githubAuthState, "signin");
 });
+
+// Switching GitHub accounts on /claim keeps the claim without browser
+// storage: logout (keep_claim=1) hands the session's claim back and the new
+// sign-in carries it; with nothing handed back the page's own claim is used.
+for (const [name, logoutStatus, logoutBody, pageClaim, want] of [
+  ["claim handed back by logout", 200, { pair_ot: "OT_FROM_SESSION" }, null, "OT_FROM_SESSION"],
+  ["claim captured by the page", 204, undefined, "OT_FROM_LINK", "OT_FROM_LINK"],
+  ["page claim over the session's", 200, { pair_ot: "OT_FROM_SESSION" }, "OT_FROM_LINK", "OT_FROM_LINK"],
+]) {
+  test(`github mode: account switch keeps the ${name}`, async () => {
+    const assigned = [];
+    const calls = [];
+    const context = loadPortal((url, opts) => {
+      calls.push([String(url), opts && opts.method]);
+      return response(logoutStatus, logoutBody);
+    }, assigned);
+    context.state.cfg = { github_oauth_enabled: true };
+    vm.runInContext(`claimOT = ${JSON.stringify(pageClaim)}`, context);
+    vm.runInContext("switchClaimAccount()", context);
+    for (let i = 0; i < 10; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(calls.some(([u, m]) => u.endsWith("/v1/auth/logout?keep_claim=1") && m === "POST"), JSON.stringify(calls));
+    assert.equal(assigned.length, 1, JSON.stringify(assigned));
+    const start = new URL(assigned[0], "https://portal.example/");
+    assert.equal(start.searchParams.get("pair_ot"), want);
+    assert.equal(start.searchParams.get("select_account"), "1");
+  });
+}

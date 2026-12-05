@@ -1181,3 +1181,83 @@ func TestAuthMeProvidersNamesPendingMac(t *testing.T) {
 		t.Fatalf("used claim still named %v", got)
 	}
 }
+
+// Logging out with keep_claim=1 returns the session's unused claim so the
+// portal can carry it into the next sign-in; without it, or with no unused
+// claim, logout is unchanged.
+func TestLogoutKeepClaimReturnsPendingClaim(t *testing.T) {
+	s, store := newSpec014AuthTestServer(t, true)
+	now := time.Date(2026, 6, 21, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	ctx := context.Background()
+	if err := store.UpsertGitHubIdentity(ctx, 42, "octo", now); err != nil {
+		t.Fatal(err)
+	}
+	mint, err := store.MintPairOT(ctx, "provider-a", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newSession := func(pending bool) string {
+		ot := sql.NullString{}
+		if pending {
+			ot = sql.NullString{String: mint.PairOT, Valid: true}
+		}
+		id, err := store.CreateMPSession(ctx, 42, ot, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	logout := func(sessionID, query string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/auth/logout"+query, nil)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		if sessionID != "" {
+			req.AddCookie(&http.Cookie{Name: session.Name, Value: sessionID})
+		}
+		rr := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rr, req)
+		return rr
+	}
+	pending := newSession(true)
+	rr := logout(pending, "?keep_claim=1")
+	var body map[string]string
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &body) != nil || body["pair_ot"] != mint.PairOT {
+		t.Fatalf("status=%d body=%s, want the pending claim", rr.Code, rr.Body.String())
+	}
+	if rr.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control=%q, want no-store", rr.Header().Get("Cache-Control"))
+	}
+	if _, ok, err := store.LoadMPSession(ctx, pending, now); err != nil || ok {
+		t.Fatalf("session still valid after logout ok=%v err=%v", ok, err)
+	}
+	for name, tc := range map[string]struct {
+		session string
+		query   string
+	}{
+		"no_keep_claim": {session: newSession(true), query: ""},
+		"no_claim":      {session: newSession(false), query: "?keep_claim=1"},
+		"no_session":    {query: "?keep_claim=1"},
+		"stale_session": {session: "stale", query: "?keep_claim=1"},
+	} {
+		if rr := logout(tc.session, tc.query); rr.Code != http.StatusNoContent || rr.Body.Len() != 0 {
+			t.Fatalf("%s: status=%d body=%s, want 204", name, rr.Code, rr.Body.String())
+		}
+	}
+	// A used claim is not handed back.
+	used := newSession(true)
+	if _, err := store.BindPairOT(ctx, newSession(false), mint.PairOT, now, func(auth.BindResult) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if rr := logout(used, "?keep_claim=1"); rr.Code != http.StatusNoContent {
+		t.Fatalf("used claim: status=%d body=%s, want 204", rr.Code, rr.Body.String())
+	}
+	// Another site cannot read it.
+	req := httptest.NewRequest(http.MethodPost, "/v1/auth/logout?keep_claim=1", nil)
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	req.AddCookie(&http.Cookie{Name: session.Name, Value: newSession(true)})
+	cross := httptest.NewRecorder()
+	s.Handler().ServeHTTP(cross, req)
+	if cross.Code != http.StatusForbidden || strings.Contains(cross.Body.String(), mint.PairOT) {
+		t.Fatalf("cross-site logout status=%d body=%s", cross.Code, cross.Body.String())
+	}
+}

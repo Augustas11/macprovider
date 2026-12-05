@@ -402,10 +402,43 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusForbidden, "forbidden")
 		return
 	}
+	// keep_claim=1 hands an unused claim the session was about to link back
+	// to the portal page, which keeps it in memory and passes it to the next
+	// sign-in, so switching GitHub accounts does not lose the claim.
+	keptClaim := ""
+	if r.URL.Query().Get("keep_claim") == "1" {
+		keptClaim = s.pendingClaimForLogout(r)
+	}
 	s.revokeRequestSessions(r)
 	session.ClearCookie(w)
 	s.clearLegacySessionCookie(w, r)
+	if keptClaim != "" {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]string{"pair_ot": keptClaim})
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// pendingClaimForLogout is the unused, unexpired claim the request's session
+// carries, or "".
+func (s *Server) pendingClaimForLogout(r *http.Request) string {
+	if s.authStore == nil {
+		return ""
+	}
+	cookie, err := r.Cookie(session.Name)
+	if err != nil || cookie.Value == "" {
+		return ""
+	}
+	now := s.now()
+	sess, ok, err := s.authStore.LoadMPSession(r.Context(), cookie.Value, now)
+	if err != nil || !ok || !sess.PendingPairOT.Valid {
+		return ""
+	}
+	if _, ok, err := s.authStore.PairOTProvider(r.Context(), sess.PendingPairOT.String, now); err != nil || !ok {
+		return ""
+	}
+	return sess.PendingPairOT.String
 }
 
 func (s *Server) handleInstallPairRefresh(w http.ResponseWriter, r *http.Request) {

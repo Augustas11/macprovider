@@ -14,24 +14,12 @@
       const u = new URL(location.href);
       const ot = u.searchParams.get("ot");
       history.replaceState({}, "", "/claim");
-      // Kept for this tab only, for as long as a claim link lasts (10
-      // minutes), so signing in again before linking does not lose the claim.
-      try {
-        if (ot) sessionStorage.setItem("mp_claim_ot", JSON.stringify({ ot: ot, at: Date.now() }));
-      } catch (e) {}
       return ot;
     })();
-    function storedClaimOT() {
-      try {
-        var saved = JSON.parse(sessionStorage.getItem("mp_claim_ot") || "null");
-        if (saved && typeof saved.ot === "string" && Date.now() - saved.at < 600000) return saved.ot;
-        sessionStorage.removeItem("mp_claim_ot");
-      } catch (e) {}
-      return null;
-    }
-    function forgetClaimOT() {
-      try { sessionStorage.removeItem("mp_claim_ot"); } catch (e) {}
-    }
+    // The claim this page would pass to a new sign-in. It lives in memory
+    // only: after sign-in the server keeps it with the session, and an
+    // account switch gets it back from logout (keep_claim=1).
+    var claimOT = PAIR_OT_CAPTURED;
     var PORTAL_SESSION_CAPTURED = (function() {
       const u = new URL(location.href);
       const ps = (u.searchParams.get("ps") || "").trim();
@@ -1034,7 +1022,7 @@
       return cookieJSON("/v1/auth/me/providers", { method: "GET" })
         .then(function (r) {
           if (r.status === 401) {
-            startGitHubOAuth("/claim", PAIR_OT_CAPTURED || storedClaimOT());
+            startGitHubOAuth("/claim", claimOT);
             return;
           }
           if (!r.ok) {
@@ -1069,9 +1057,13 @@
       render();
       // GitHub shows its account picker, so a person signed in to GitHub
       // can choose another account instead of returning as the same one.
-      cookieJSON("/v1/auth/logout", { method: "POST", body: "{}" })
+      cookieJSON("/v1/auth/logout?keep_claim=1", { method: "POST", body: "{}" })
         .catch(function () { return null; })
-        .then(function () { startGitHubOAuth("/claim", PAIR_OT_CAPTURED || storedClaimOT(), true); });
+        .then(function (r) {
+          // The claim this page opened wins; the session's is the fallback.
+          if (!claimOT && r && r.body && typeof r.body.pair_ot === "string" && r.body.pair_ot) claimOT = r.body.pair_ot;
+          startGitHubOAuth("/claim", claimOT, true);
+        });
     }
 
     function bindClaim() {
@@ -1083,14 +1075,14 @@
         body: JSON.stringify(body),
       }).then(function (r) {
         if (r.ok) {
-          forgetClaimOT();
+          claimOT = null;
           state.claim = { phase: "success", error: null, result: r.body || {} };
           render();
           setTimeout(function () { location.assign("/"); }, 2000);
           return;
         }
         if (r.status === 401) {
-          startGitHubOAuth("/claim", PAIR_OT_CAPTURED || storedClaimOT());
+          startGitHubOAuth("/claim", claimOT);
           return;
         }
         if (isProxyMisconfigurationStatus(r.status)) {
@@ -1100,7 +1092,7 @@
           return;
         }
         var code = r.body && r.body.error ? r.body.error : "bad_request";
-        if (code === "pair_ot_invalid" || code === "already_owned") forgetClaimOT();
+        if (code === "pair_ot_invalid" || code === "already_owned") claimOT = null;
         state.claim = { phase: "error", error: code, result: null };
         render();
       }).catch(function () {

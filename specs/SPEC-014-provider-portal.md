@@ -14,6 +14,10 @@
   shows the signed-in GitHub account and binds only after the user confirms it;
   "Use a different GitHub account" restarts sign-in with GitHub's account picker
   (`select_account=1` on the start URL, `prompt=select_account` to GitHub).
+  `POST /v1/auth/logout?keep_claim=1` returns `{"pair_ot": …}` (200,
+  `Cache-Control: no-store`) when the session carried an unused, unexpired
+  pending claim, else 204 as before; the page holds the claim in memory only
+  (no browser storage, §8(b) guard) and passes it to the new sign-in.
 **Change log v0.13 (2026-11-16, Related: #2338):**
   `GET /providers/{id}/earnings` now returns `credits_by_model`, the
     provider's credited total per model (SPEC-005 §11.4). The portal's
@@ -691,7 +695,7 @@ calls exactly this closed set and no others (AUTH-2 allowlist):
 | `GET /v1/auth/github/callback?state=&code=` | OAuth callback; sets session cookie; 302 to `return_to` | validated `state` |
 | `GET /v1/auth/me/providers` | List providers owned by the session's GitHub identity | `__Host-mp_session` cookie |
 | `POST /v1/auth/me/providers/bind` | Bind a `pair_ot` to the session identity | `__Host-mp_session` cookie |
-| `POST /v1/auth/logout` | Best-effort delete session row, clear cookie, 204 | `__Host-mp_session` cookie **optional** (see below) |
+| `POST /v1/auth/logout` | Best-effort delete session row, clear cookie, 204 (200 `{"pair_ot"}` with `keep_claim=1` and an unused pending claim, v0.14) | `__Host-mp_session` cookie **optional** (see below) |
 
 **Logout auth is an optional session selector, not a requirement (reconciled
 v0.9).** `handleAuthLogout` reads the cookie only to pick which session row to
@@ -907,8 +911,11 @@ SPEC-003 FR-C10's.
   to strip it from the URL; `GET /v1/auth/me/providers` (401 → OAuth start with
   `return_to=/claim` **and `pair_ot` carried on the start URL**); then shows the
   signed-in GitHub login (`github_login` from `me/providers`, v0.14) and binds
-  only when the user confirms. "Use a different GitHub account" logs out and
-  restarts sign-in with the same `pair_ot`, kept in `sessionStorage` for the tab.
+  only when the user confirms. "Use a different GitHub account" logs out with
+  `keep_claim=1` and restarts sign-in with the `pair_ot` the page captured, or
+  else the one logout returns; the page keeps it in memory only. A session that expires
+  between sign-in and bind loses a claim the page no longer holds: the user
+  opens the claim link again.
   **Two shipped bind bodies (reconciled v0.9):**
   - *Already signed in* → `POST /v1/auth/me/providers/bind {"pair_ot": "<ot>"}`
     (body-provided).
