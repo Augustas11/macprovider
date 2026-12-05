@@ -691,6 +691,10 @@ class RateCardSourceTest(unittest.TestCase):
             # #2466: Sage S2.1 Flash, class-120b-moe, priced by an explicit row
             # at the zai-org/glm-5.3-flash rates.
             "hygaard/sage-s2.1-flash-oq4e-mtp",
+            # Venice Uncensored 24B, class-32b, priced by an explicit row.
+            "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+            # Uncensored Qwen3.8-27B, class-32b, priced by an explicit row.
+            "qwen/qwen3.8-27b-uncensored",
         }
         for key in listed_priced:
             self.assertEqual(CANDIDATE_OBJ["rows"][key]["runtime_status"], "listed")
@@ -1089,19 +1093,21 @@ class CoordinatorParityTest(unittest.TestCase):
             "deepseek/deepseek-v4-flash-abliterated": "deepseek/deepseek-v4-flash",
             "minimaxai/minimax-m3.1-flash-abliterated": "minimaxai/minimax-m3.1-flash",
             "openuncensored/inkling-2-mini-uncensored": "thinkingmachines/inkling-2-mini",
+            "qwen/qwen3.8-27b-uncensored": "qwen/qwen3.8-27b",
             "zai-org/glm-5.3-flash-uncensored": "zai-org/glm-5.3-flash",
         }
         uncensored = {key for key in CANDIDATE_OBJ["rows"]
                       if any(word in key for word in ("uncensored", "abliterated", "heretic"))}
         self.assertEqual(uncensored, set(bases))
         for key, base in bases.items():
-            self.assertIn(key, source_rows)
+            row, base_row = catalog_release.normalize_model_key(key), catalog_release.normalize_model_key(base)
+            self.assertIn(row, source_rows)
             for field in catalog_release.RATE_CREDIT_FIELDS:
-                self.assertGreaterEqual(source_rows[key][field], self.rate_card["rows"][base][field], (key, field))
+                self.assertGreaterEqual(source_rows[row][field], self.rate_card["rows"][base_row][field], (key, field))
         policy = json.loads(openrouter_pricing_engine.DEFAULT_POLICY_PATH.read_text())
         operator_set = {key: entry["operator_rates"] for key, entry in openrouter_pricing_engine.class_priced_index(policy).items()
                         if "operator_rates" in entry}
-        self.assertEqual(operator_set, {key: source_rows[key] for key in operator_set})
+        self.assertEqual(operator_set, {key: source_rows[catalog_release.normalize_model_key(key)] for key in operator_set})
         self.assertEqual(set(operator_set), {key for key in bases if CANDIDATE_OBJ["rows"][key]["runtime_status"] == "recommendable"})
 
     def test_changed_credit_value_on_either_side_fails_closed(self):

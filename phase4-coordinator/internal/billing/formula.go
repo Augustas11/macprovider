@@ -136,6 +136,14 @@ var exactModelKeyAliases = map[string]string{
 	"inkling-2-mini":                           "thinkingmachines/inkling-2-mini",
 	"aug11/inkling-2-mini-oq4e-mtp-uncensored": "openuncensored/inkling-2-mini-uncensored",
 	"inkling-2-mini-uncensored":                "openuncensored/inkling-2-mini-uncensored",
+	// The abliterated Qwen3.8-27B build is its own labelled catalog key,
+	// qwen/qwen3.8-27b-uncensored (the qwen/ namespace is stripped): its served
+	// artifact (the "-4bit" suffix is already stripped) bills as that key,
+	// never as qwen/qwen3.8-27b.
+	"autisticaf/huihui-qwen3.8-27b-abliterated-mlx": "qwen3.8-27b-uncensored",
+	// Venice Uncensored's served mlx-community artifact normalizes to the bare
+	// name, which bills as its catalog key.
+	"dolphin-mistral-24b-venice-edition": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
 	// DaisyRose-27B's served mlx-community artifact normalizes to the bare
 	// name, which bills as its catalog key (#2465).
 	"daisyrose-27b": "radixark/daisyrose-27b",

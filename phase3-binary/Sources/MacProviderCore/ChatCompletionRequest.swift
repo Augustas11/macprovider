@@ -113,6 +113,9 @@ public struct ChatCompletionRequest: Sendable {
         case "qwen/qwen3.8-27b", "qwen3.8-27b", "mlx-community/qwen3.8-27b-4bit": return true
         // DaisyRose-27B (#2465) ships the Qwen3.8-27B chat template byte for byte.
         case "radixark/daisyrose-27b", "daisyrose-27b", "mlx-community/daisyrose-27b-4bit": return true
+        // The uncensored Qwen3.8-27B build ships the same template byte for byte.
+        case "qwen/qwen3.8-27b-uncensored", "qwen3.8-27b-uncensored",
+             "autisticaf/huihui-qwen3.8-27b-abliterated-mlx-4bit": return true
         default: return false
         }
     }

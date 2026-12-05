@@ -96,6 +96,12 @@ final class Qwen38OfficialTemplateTests: XCTestCase {
         }
     }
 
+    func testUncensoredBuildUsesQwen38EffortLevels() throws {
+        for model in ["qwen/qwen3.8-27b-uncensored", "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit"] {
+            XCTAssertEqual(try request(model: model, effort: "high").templateReasoningEffort, "xhigh")
+        }
+    }
+
     func testConfiguredCatalogIdentityKeepsQwen38PromptProfileUnderLocalLoad() throws {
         let configured = "configured-model"
         let identity = ModelRuntime.toolSelectionModelID(
