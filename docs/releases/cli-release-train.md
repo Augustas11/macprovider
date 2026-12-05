@@ -161,7 +161,13 @@ The exploratory goal matrix does not constitute admission qualification.
 
 ## Next CLI release — after 1.8.316 (tracked from 2026-12-04)
 
-No provider-side change has merged since 1.8.316.
+- [PR 2650](https://github.com/Augustas11/macprovider/pull/2650) (Related: #2574, #2600, #2620, #2646), merged 2026-12-05 as `c9cf4a2dd`: a local chat reply waits for a paying customer's request instead of stopping, and the app shows slots in use. Malibu.app gains a "Keep loaded" switch per model, a project folder, an optional ⌥Space quick question, YAML swarm specs, Legion judges and export to the hosted Swarms API. The decode-path digest changes; no qualification is affected.
+
+Live checks after the cut:
+
+- In the released Malibu.app: ⌥Space, the "Keep loaded" switch and the project menu.
+- A local chat message sent while a customer request runs: it waits, then continues by itself.
+- Record the release build time, to compare with the 1850 s cold and 562 s cached `swift build` measured for #2620.
 
 ## CLI release 1.8.316 (2026-12-04)
 
