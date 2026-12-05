@@ -4449,7 +4449,7 @@ func (s *Server) forwardWSNonStreaming(w http.ResponseWriter, r *http.Request, r
 				}
 				if end.Status == "cancelled" {
 					// Nothing reached the buyer.
-					attempt = withProviderCancelTerminal(attempt, end, newSettlementStreamOutputTracker(), started, providerws.IsBYOMLoopbackRuntimeSource(provider.RuntimeSource))
+					attempt = withProviderCancelTerminal(attempt, end, newSettlementStreamOutputTracker(), started, providerws.IsBYOMLoopbackRuntimeSource(provider.RuntimeSource), nil)
 				}
 				return wsForwardFailed, attempt
 			}
@@ -4677,7 +4677,7 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 			completed.EstimatedCompTokens = acct.completionEstimate(s, r, state, usage.completion)
 			return completed
 		}
-		return withProviderCancelTerminal(attempt, end, acct.tracker, started, providerws.IsBYOMLoopbackRuntimeSource(provider.RuntimeSource))
+		return withProviderCancelTerminal(attempt, end, acct.tracker, started, providerws.IsBYOMLoopbackRuntimeSource(provider.RuntimeSource), acct.deliveredCompletionCeiling(r))
 	}
 	streamFailureAttempt := requestLogAttempt{}
 	hasStreamFailureAttempt := false
@@ -5013,7 +5013,7 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 			settlementOutput := acct.outputAt(billing.TerminalStateNormalDone, terminalTS)
 			attempt := requestLogAttempt{Status: http.StatusOK, EstimatedCompTokens: s.observedCompletionTokensFromBytes(acct.deliveredBytes()), SettlementOutput: settlementOutput, SettlementReceipt: receiptValue}
 			if end.Status == "cancelled" {
-				attempt = withProviderCancelTerminal(progressAttempt("", billing.FaultNone), end, acct.tracker, started, providerws.IsBYOMLoopbackRuntimeSource(provider.RuntimeSource))
+				attempt = withProviderCancelTerminal(progressAttempt("", billing.FaultNone), end, acct.tracker, started, providerws.IsBYOMLoopbackRuntimeSource(provider.RuntimeSource), nil)
 			} else {
 				usage := acct.completionUsage(end.Usage)
 				attempt.PromptTokens, attempt.CachedPromptTokens, attempt.CompletionTokens = usage.prompt, usage.cached, usage.completion
@@ -5262,7 +5262,7 @@ func (s *Server) forwardWSStreamingBuffered(w http.ResponseWriter, r *http.Reque
 				attempt := requestLogAttempt{Status: wsEndHTTPStatus(end.Status), Error: requestLogEndErrorMessage(end), ErrorCode: spec001EndStatus(end.Status), FaultFlag: billing.FaultBreakerQualifying, SettlementOutput: settlementOutputUnavailableFor(billing.TerminalStateProviderError)}
 				if end.Status == "cancelled" {
 					// Nothing of a buffered stream reached the buyer.
-					attempt = withProviderCancelTerminal(attempt, end, acct.tracker, started, providerws.IsBYOMLoopbackRuntimeSource(provider.RuntimeSource))
+					attempt = withProviderCancelTerminal(attempt, end, acct.tracker, started, providerws.IsBYOMLoopbackRuntimeSource(provider.RuntimeSource), nil)
 				}
 				return wsForwardFailed, attempt
 			}
@@ -12364,7 +12364,7 @@ func awaitBuyerCancelTerminal(attempt requestLogAttempt, relay *providerws.Relay
 	if !ok {
 		return attempt
 	}
-	return withProviderCancelTerminal(attempt, end, delivered, started, adoptUsage)
+	return withProviderCancelTerminal(attempt, end, delivered, started, adoptUsage, nil)
 }
 
 // withProviderCancelTerminal records a buyer-cancelled attempt with the
@@ -12378,15 +12378,24 @@ func awaitBuyerCancelTerminal(attempt requestLogAttempt, relay *providerws.Relay
 //
 // Any other receipt keeps the byte estimate and fails verification.
 //
-// A delivered prefix adopts the provider's usage only when adoptUsage is set,
-// i.e. for a loopback runtime, where the ledger write further requires the
-// receipt bound to the attempt. SPEC-015 N.7 and SPEC-022 R-5.6 bill a
-// buyer_cancel only for the verified delivered prefix, with partial usage
-// cross-checked against the coordinator-observed prefix, but define no
-// delivered-completion count; the native receipt signs every generated token
-// (including stop-string holdback). So a native partial cancel keeps its
-// pre-#1690 billing (byte estimate) and its receipt cannot verify.
-func withProviderCancelTerminal(attempt requestLogAttempt, end providerws.InferenceResponseEnd, delivered *settlementStreamOutputTracker, started time.Time, adoptUsage bool) requestLogAttempt {
+// A delivered prefix adopts the provider's usage:
+//   - loopback runtime (adoptUsage): the runtime reports usage for the
+//     delivered prefix only, and the ledger write further requires the
+//     receipt bound to the attempt;
+//   - native runtime: only when the caller passes deliveredCeiling, the
+//     completion ceiling of the generated text the buyer received. The native
+//     receipt signs every generated token (stop-string holdback and tokens in
+//     flight at the cancel included), so the ledger records that usage with
+//     the delivered-text ceiling as its estimate. The hot path and the
+//     verified receipt re-pricing both bill the lower of the two, so the buyer
+//     debit and the provider credit stay bounded by the delivered text's
+//     token ceiling, which includes its fixed allowance (SPEC-022 R-5.6
+//     v0.4.20).
+//
+// A native attempt without a ceiling (a provider-ended or buffered stream), or
+// whose end frame reports usage the ledger cannot record, keeps the byte
+// estimate and its receipt cannot verify.
+func withProviderCancelTerminal(attempt requestLogAttempt, end providerws.InferenceResponseEnd, delivered *settlementStreamOutputTracker, started time.Time, adoptUsage bool, deliveredCeiling *int64) requestLogAttempt {
 	// Only a "cancelled" terminal answers a buyer cancel: a "complete" frame
 	// that lost the race with the cancel signs normal_done, which the
 	// buyer_cancel row cannot match. A stream the buyer read to [DONE] settles
@@ -12418,11 +12427,30 @@ func withProviderCancelTerminal(attempt requestLogAttempt, end providerws.Infere
 		output.ObservedInputTokens, output.ObservedOutputTokens = prompt, completion
 		return attempt
 	}
-	if !adoptUsage {
+	if adoptUsage {
+		attempt.PromptTokens, attempt.CachedPromptTokens, attempt.CompletionTokens = prompt, cached, completion
 		return attempt
 	}
+	if deliveredCeiling == nil || *deliveredCeiling <= 0 || !validCancelFrameUsage(prompt, cached, completion) {
+		return attempt
+	}
+	// The delivered-text ceiling alone is the estimate: the byte-derived
+	// estimate the attempt carried is a lower bound on tokens and would bill
+	// an honest provider below the delivered prefix.
+	ceiling := *deliveredCeiling
 	attempt.PromptTokens, attempt.CachedPromptTokens, attempt.CompletionTokens = prompt, cached, completion
+	attempt.EstimatedCompTokens = &ceiling
 	return attempt
+}
+
+// validCancelFrameUsage reports whether an end frame's usage is a count the
+// ledger can record. Anything else keeps the byte estimate, which settles
+// nothing in enforce mode, instead of failing the ledger write.
+func validCancelFrameUsage(prompt, cached, completion *int64) bool {
+	if *prompt < 0 || *prompt > maxRequestLogUsageTokens || *completion < 0 || *completion > maxRequestLogUsageTokens {
+		return false
+	}
+	return cached == nil || (*cached >= 0 && *cached <= *prompt)
 }
 
 // receiptDeliveredOutputBytes reads usage.delivered_output_bytes from an

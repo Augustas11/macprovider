@@ -1,11 +1,25 @@
 # SPEC-022 - Verified model settlement
 
-Version: v0.4.19
+Version: v0.4.20
 Status: Draft, lock-ready after round-4 closure
 Date drafted: 2026-06-30
 Depends on: SPEC-001, SPEC-002, SPEC-005, SPEC-006, SPEC-008, SPEC-010, SPEC-011, SPEC-015, SPEC-016, SPEC-042, SPEC-046, SPEC-047
 
 ## Change log
+
+### v0.4.20 (2026-12-05)
+
+R-5.6 settles a streamed native `buyer_cancel` over its delivered prefix. The
+native receipt signs every token the provider generated, so its usage can
+exceed what reached the buyer, and the coordinator used to keep the byte
+estimate, which no receipt matches: the attempt was quarantined, the buyer was
+refunded and the provider was unpaid for output the buyer received. The
+coordinator now records the signed usage when the receipt's
+`delivered_output_bytes` equals the delivered prefix and the usage is a
+recordable count, with the delivered text's completion ceiling as the
+estimate, so the receipt verifies and both the buyer debit and the provider
+credit are the lower of the signed completion and that ceiling. No wire,
+receipt or schema change.
 
 ### v0.4.19 (2026-12-04)
 
@@ -1347,6 +1361,26 @@ completion is the provider-reported completion when the provider's usage
 chunk was already forwarded; otherwise it is the gateway's byte-based
 estimate, ceil(forwarded bytes / 4), capped at the request's completion
 limit.
+
+(v0.4.20) Streamed native `buyer_cancel`. The native receipt binds the
+delivered prefix the coordinator fixed (SPEC-015 §N.7 boundary) but signs
+every token the provider generated, which can exceed what reached the buyer.
+When the receipt's `delivered_output_bytes` equals the coordinator's delivered
+prefix, the coordinator records the signed usage as the attempt's usage and,
+as its completion estimate, the completion ceiling of the generated text
+(content, reasoning and tool calls) that the delivered events carried: the
+text-class token ceiling plus its fixed allowance, capped at the request's
+authenticated output limit and the request-log maximum. The buyer debit and the provider credit are the
+verified usage with the completion clamped to that estimate and the prompt
+bounded as on every attempt. End-frame usage the ledger cannot record (a
+negative count, a count above the request-log maximum, or cached prompt
+tokens above the prompt) is not adopted. In those cases, and when the
+receipt's delivered bytes differ or the receipt does not verify, the attempt
+keeps the byte estimate and settles nothing (pending, then quarantined). A
+prefix whose canonical content (SPEC-015 §N.5) is empty stays
+`zero_settled`, including one that delivered only reasoning. A `cancelled` end
+the provider sent without a buyer cancel, and a buffered stream, keep the
+byte estimate.
 
 R-5.7. Synchronous buyer response completion and asynchronous receipt
 verification MAY be decoupled. Until verification returns `verified`, buyer

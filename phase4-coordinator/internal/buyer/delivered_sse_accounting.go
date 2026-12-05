@@ -239,6 +239,17 @@ func (a *deliveredSSEAccounting) completionEstimate(s *Server, r *http.Request, 
 	return reportedCompletionCeiling(r, string(text))
 }
 
+// deliveredCompletionCeiling bounds the completion a partially delivered
+// stream may bill: the ceiling of the generated text the delivered events
+// carried. Unlike completionEstimate it never falls back to the request's
+// output limit. Nil when no generated text was delivered.
+func (a *deliveredSSEAccounting) deliveredCompletionCeiling(r *http.Request) *int64 {
+	if a.delivered <= 0 || len(a.deliveredText) == 0 {
+		return nil
+	}
+	return reportedCompletionCeiling(r, string(a.deliveredText))
+}
+
 // deliveredOutputBytes is the canonical byte length of the delivered content
 // (SPEC-015 §N.5), the delivered_output_bytes the settlement output binds.
 func (a *deliveredSSEAccounting) deliveredOutputBytes() int64 {
