@@ -1,6 +1,9 @@
 # SPEC-002 — Phase 4 Coordinator: Mac Provider Request Router
 
-**Version:** 1.6.45 (2026-12-01, provider slot ceiling 32)
+**Version:** 1.6.46 (2026-12-05, WebSocket output ceiling is at least 2)
+
+**Change log v1.6.46 (2026-12-05):** A WebSocket dispatch raises an output
+ceiling of 0 or 1 to 2. Older provider CLIs do not accept 0 or 1 in that field.
 
 **Change log v1.6.45 (2026-12-01, Related: #2548):** `pool.max_concurrency_ceiling`
 defaults to 32, the provider CLI's own row ceiling, instead of 8. The clamp
@@ -1306,7 +1309,9 @@ coordinator. Works behind any NAT, firewall, or hotspot.
 When an authenticated gateway supplies
 `X-MacProvider-Internal-Max-Output-Tokens`, both paths MUST carry that exact
 non-negative ceiling to the selected provider using the SPEC-001 transport
-field/header. The coordinator MUST reject a malformed value before dispatch,
+field/header, except that the WebSocket path MUST send 2 when the ceiling is
+0 or 1. The provider still applies a lower `max_tokens` in the buyer body.
+The coordinator MUST reject a malformed value before dispatch,
 MUST NOT copy an unauthenticated buyer value, and MUST NOT insert or rewrite
 `max_tokens` in the buyer body because that would change the receipt prompt
 hash.
