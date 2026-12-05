@@ -11,11 +11,13 @@ FR-CB2: on the GLM pagedMLA family (`glm5_next`) only, (1) after a prefill
 turn that ran while rows were decoding, those rows are owed decode time of
 half that turn's time (capped at 30 s) before the next prefill turn, so a
 long prompt keeps about two thirds of the GPU; (2) while time is owed, an
-arrival with at most one chunk left (counting what remains, so a cached turn
-counts its uncached part) still prefills first; (3) a wide forward (#2451)
+arrival below prompt offset 4096 with at most one chunk left (counting what
+remains, so a shallow cached turn counts its uncached part) still prefills
+first; (3) a wide forward (#2451)
 is taken only with no request waiting for admission and only when the row's
 last measured chunk time times the forward's chunks is at most 2 s (with no
-measurement, only below prompt offset 4096); (4) with no row decoding, a long
+measurement, only below prompt offset 4096); (4) with no row decoding and a
+free row slot, a long
 prompt's next turn waits at most 1 s for requests on the attached batched
 route that are still preparing on the model container. Every other family
 schedules as before. Measured on GLM-5.3-Flash, 134K cold prompt: probe
@@ -1942,15 +1944,17 @@ scheduler MUST owe those rows decode time equal to
 `maxDecodeShareNanoseconds` (30 s), and MUST run decode windows instead of the
 next prefill turn until it is paid. A decode pass that applied no token, or no
 row left decoding, ends the debt. While time is owed, a prompt row that has run
-no prefill forward since admission or since its resume after preemption, and
-whose remaining prompt (`prefillTokens.count - prefillCursor`) fits one chunk,
-MUST still take the prefill turn; a long prompt's own last chunk does not. A wide forward MUST NOT be taken while a request
+no prefill forward since admission or since its resume after preemption, whose
+prompt offset is below `shortArrivalPrefillOffsetLimit` (4096), and whose
+remaining prompt (`prefillTokens.count - prefillCursor`) fits one chunk, MUST
+still take the prefill turn; a long prompt's own last chunk and a deep cached
+follow-up do not. A wide forward MUST NOT be taken while a request
 waits for admission or binding, and once the row has a measured chunk time
 only when that time times the forward's chunks is at most
 `widePrefillForwardBoundNanoseconds` (2 s); a row with no measurement (reset
 on park and on resume after preemption) MAY go wide only below
-`widePrefillUnmeasuredCursorLimit` (4096). With no row decoding, before a long
-prompt's next prefill turn, the scheduler MAY wait at most
+`widePrefillUnmeasuredCursorLimit` (4096). With no row decoding and a free
+row slot, before a long prompt's next prefill turn, the scheduler MAY wait at most
 `arrivalPreparationWaitNanoseconds` (1 s) while `ContinuousBatchArrivalGauge`
 reports a request preparing on the attached batched route: an entry counts
 only while its request holds its buyer permit (from preflight's permit until

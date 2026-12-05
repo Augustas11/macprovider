@@ -564,6 +564,10 @@ struct ContinuousBatchSchedulerConfiguration: Sendable, Equatable {
     /// below this prompt offset: a cached turn or a resumed row starting
     /// deep in its prompt runs one measured chunk first.
     static let widePrefillUnmeasuredCursorLimit = 4_096
+    /// A short arrival (`shortPromptLeadsPrefill`) prefills below this prompt
+    /// offset only: one chunk at a deep offset (a long cached follow-up) is
+    /// a long forward and waits for the decode share like any other.
+    static let shortArrivalPrefillOffsetLimit = 4_096
     /// Longest a long prompt's next prefill turn waits for requests still in
     /// runtime preparation (`ContinuousBatchArrivalGauge`) to submit. They
     /// need the model container for a few milliseconds, which the next
@@ -8258,6 +8262,7 @@ actor ContinuousBatchScheduler {
     /// ahead of the long prompt's next chunk. `prefillTimeShare` only.
     private func waitForPreparingArrivals() async {
         guard configuration.prefillTimeShare, activeDecode.isEmpty, !activePrompt.isEmpty, waiting.isEmpty,
+              occupiedSlots < configuration.maxActiveRows,
               holdMayContinue(until: .max), arrivalGauge.pending, !shortPromptLeadsPrefill() else { return }
         let deadline = clock.now() &+ ContinuousBatchSchedulerConfiguration.arrivalPreparationWaitNanoseconds
         while holdMayContinue(until: deadline), arrivalGauge.pending, waiting.isEmpty, pendingBindingChecks == 0 {
@@ -8269,17 +8274,30 @@ actor ContinuousBatchScheduler {
     }
 
     private func holdMayContinue(until deadline: UInt64) -> Bool {
-        !draining && !backendCancellationPending && !cleanupFailedClosed && clock.now() < deadline
+        Self.preparationHoldMayContinue(
+            draining: draining, backendCancellationPending: backendCancellationPending,
+            cleanupFailedClosed: cleanupFailedClosed, now: clock.now(), deadline: deadline)
+    }
+
+    /// The preparation hold ends on drain, backend cancellation, fail-closed
+    /// cleanup or its deadline.
+    nonisolated static func preparationHoldMayContinue(
+        draining: Bool, backendCancellationPending: Bool, cleanupFailedClosed: Bool, now: UInt64, deadline: UInt64
+    ) -> Bool {
+        !draining && !backendCancellationPending && !cleanupFailedClosed && now < deadline
     }
 
     /// The row that would lead the next prefill turn is a short arrival: it
     /// has run no prefill forward since admission (or since its resume after
-    /// preemption) and has at most one chunk of its prompt left, counting
-    /// what remains, so a cached turn counts its uncached part. A long
-    /// prompt's own last chunk is not one.
+    /// preemption), starts below `shortArrivalPrefillOffsetLimit`, and has at
+    /// most one chunk of its prompt left, counting what remains, so a shallow
+    /// cached turn counts its uncached part. A long prompt's own last chunk
+    /// and a deep cached follow-up are not.
     private func shortPromptLeadsPrefill() -> Bool {
         guard let head = prefillCandidateOrder().first, let row = activePrompt[head],
-              row.lastPrefillChunkNanoseconds == nil else { return false }
+              row.lastPrefillChunkNanoseconds == nil,
+              row.prefillCursor < ContinuousBatchSchedulerConfiguration.shortArrivalPrefillOffsetLimit
+        else { return false }
         return row.prefillTokens.count - row.prefillCursor
             <= min(configuration.maxPromptChunkTokens, configuration.maxPrefillTokensPerIteration)
     }
