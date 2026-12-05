@@ -283,6 +283,9 @@ func ConversationCacheOnlyFromContext(ctx context.Context) bool {
 	return key != "" && marked == key
 }
 
+// minWireMaxOutputTokens is the lowest max_output_tokens sent to a provider.
+const minWireMaxOutputTokens = 2
+
 type maxOutputTokensContextKey struct{}
 
 func ContextWithMaxOutputTokens(ctx context.Context, limit int) context.Context {
@@ -2068,6 +2071,9 @@ func (s *Server) dispatchInference(ctx context.Context, provider pool.Provider, 
 	s.extendProviderReadDeadlineForActive(provider)
 	var maxOutputTokens *int
 	if limit, ok := MaxOutputTokensFromContext(ctx); ok {
+		// Older provider CLIs do not accept a ceiling of 0 or 1. The provider
+		// takes the lower of this and the body's own max_tokens.
+		limit = max(limit, minWireMaxOutputTokens)
 		maxOutputTokens = &limit
 	}
 	// Probe before sealing, then seal and queue in one tier2Mu section, so a

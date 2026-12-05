@@ -31,6 +31,47 @@ final class Tier2ProviderSessionTests: XCTestCase {
         XCTAssertEqual(payload.maxOutputTokens, 4096)
     }
 
+    // JSON 0 and 1 bridge to Bool in Swift, so a limit of 0 or 1 must still be
+    // read as a number.
+    func testEncryptedRequestAcceptsOutputLimitsThatBridgeToBool() throws {
+        let session = try Tier2ProviderSession(
+            providerID: "provider-test",
+            assignedID: "assigned-test",
+            selectedAEAD: Tier2ProviderSession.aeadSuite,
+            keyID: "kid-test",
+            c2pKey: Data(repeating: 0x31, count: 32),
+            p2cKey: Data(repeating: 0x42, count: 32),
+            c2pNonceBase: Data([0x01, 0x02, 0x03, 0x04]),
+            p2cNonceBase: Data([0x05, 0x06, 0x07, 0x08])
+        )
+        for (index, limit) in [2, 1, 0].enumerated() {
+            let requestID = "req-output-limit-\(limit)"
+            let request = try Tier2ProviderSession.sealRequestForTest(
+                session: session,
+                requestID: requestID,
+                stream: false,
+                plaintext: "request-body",
+                maxOutputTokens: limit,
+                seq: UInt64(index)
+            )
+            XCTAssertEqual(
+                try session.openRequestPayload(message: request, requestID: requestID, stream: false).maxOutputTokens,
+                limit,
+                "max_output_tokens \(limit)"
+            )
+        }
+    }
+
+    func testNonNegativeJSONIntegerRejectsBooleansAndNonIntegers() throws {
+        let values = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data("[0, 1, 4096, true, false, -1, 1.5, \"1\", null]".utf8)) as? [Any]
+        )
+        XCTAssertEqual(
+            values.map { Tier2ProviderSession.nonNegativeJSONInteger($0) },
+            [0, 1, 4096, nil, nil, nil, nil, nil, nil]
+        )
+    }
+
     func testEncryptedRequestCarriesFleetGrantInsideAuthenticatedPlaintext() throws {
         let session = try Tier2ProviderSession(
             providerID: "provider-test",
