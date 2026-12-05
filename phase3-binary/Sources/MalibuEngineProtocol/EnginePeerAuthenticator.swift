@@ -232,7 +232,28 @@ public enum EnginePeerAuthenticator {
                 attributes: [.posixPermissions: 0o700]
             )
         }
-        _ = chmod(directory.path, 0o700)
+        let fd = directory.path.withCString {
+            Darwin.open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        }
+        guard fd >= 0 else {
+            throw EnginePeerAuthError.unsafeDirectory("open failed for \(directory.path) (errno \(errno))")
+        }
+        defer { _ = Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            throw EnginePeerAuthError.unsafeDirectory("fstat failed for \(directory.path)")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw EnginePeerAuthError.unsafeDirectory("\(directory.path) is not a directory")
+        }
+        guard st.st_uid == geteuid() else {
+            throw EnginePeerAuthError.unsafeDirectory("\(directory.path) owner mismatch")
+        }
+        if (st.st_mode & 0o777) != 0o700 {
+            guard Darwin.fchmod(fd, 0o700) == 0 else {
+                throw EnginePeerAuthError.unsafeDirectory("fchmod failed for \(directory.path) (errno \(errno))")
+            }
+        }
         try verifyPrivateDirectory(directory)
     }
 

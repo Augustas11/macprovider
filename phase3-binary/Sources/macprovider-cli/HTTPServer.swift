@@ -309,6 +309,7 @@ struct HTTPServer: Sendable {
     let localUsageStore: LocalUsageStore?
     let externalTenantStore: EngineExternalTenantStore?
     let admissionArbiter: EngineAdmissionArbiter?
+    let onExternalSlotsChanged: (@Sendable (Int) async -> Void)?
     let engineRuntimeStatusProvider: (@Sendable () async -> EngineRuntimeSnapshot?)?
     let images: LocalImageGeneration?
     let onListening: @Sendable () throws -> Void
@@ -332,6 +333,7 @@ struct HTTPServer: Sendable {
         localUsageStore: LocalUsageStore? = nil,
         externalTenantStore: EngineExternalTenantStore? = nil,
         admissionArbiter: EngineAdmissionArbiter? = nil,
+        onExternalSlotsChanged: (@Sendable (Int) async -> Void)? = nil,
         engineRuntimeStatusProvider: (@Sendable () async -> EngineRuntimeSnapshot?)? = nil,
         onListening: @escaping @Sendable () throws -> Void = {}
     ) {
@@ -372,6 +374,7 @@ struct HTTPServer: Sendable {
         self.localUsageStore = localUsageStore
         self.externalTenantStore = externalTenantStore
         self.admissionArbiter = admissionArbiter
+        self.onExternalSlotsChanged = onExternalSlotsChanged
         self.engineRuntimeStatusProvider = engineRuntimeStatusProvider
         self.onListening = onListening
         self.catalogStatus = ProviderCatalogStatusContext(
@@ -425,6 +428,7 @@ struct HTTPServer: Sendable {
                             localUsageStore: localUsageStore,
                             externalTenantStore: externalTenantStore,
                             admissionArbiter: admissionArbiter,
+                            onExternalSlotsChanged: onExternalSlotsChanged,
                             engineRuntimeStatusProvider: engineRuntimeStatusProvider
                         )
                     )
@@ -593,6 +597,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
     private let localUsageStore: LocalUsageStore?
     private let externalTenantStore: EngineExternalTenantStore?
     private let admissionArbiter: EngineAdmissionArbiter?
+    private let onExternalSlotsChanged: (@Sendable (Int) async -> Void)?
     private let engineRuntimeStatusProvider: (@Sendable () async -> EngineRuntimeSnapshot?)?
     private var requestHead: HTTPRequestHead?
     private var bodyBuffer: ByteBuffer?
@@ -645,6 +650,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         localUsageStore: LocalUsageStore? = nil,
         externalTenantStore: EngineExternalTenantStore? = nil,
         admissionArbiter: EngineAdmissionArbiter? = nil,
+        onExternalSlotsChanged: (@Sendable (Int) async -> Void)? = nil,
         engineRuntimeStatusProvider: (@Sendable () async -> EngineRuntimeSnapshot?)? = nil
     ) {
         self.images = images
@@ -671,6 +677,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         self.localUsageStore = localUsageStore
         self.externalTenantStore = externalTenantStore
         self.admissionArbiter = admissionArbiter
+        self.onExternalSlotsChanged = onExternalSlotsChanged
         self.engineRuntimeStatusProvider = engineRuntimeStatusProvider
     }
 
@@ -759,19 +766,23 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         }
 
         let requestPath = path(from: requestHead.uri)
+        let peerLoopback = Self.isLoopbackPeer(context.remoteAddress)
+        let hasValidLocalKey = Self.hasValidLocalAPIKey(headers: requestHead.headers, expectedKey: localAPIKey)
+        let externalTenant = hasValidLocalKey
+            ? nil
+            : authenticatedExternalTenant(headers: requestHead.headers, peerIsLoopback: peerLoopback)
         if localOnlyMode {
             do {
-                guard Self.isLoopbackPeer(context.remoteAddress) else {
+                guard peerLoopback else {
                     throw APIError(status: 403, message: "Local-only mode accepts only loopback connections.", code: "local_only_loopback_required")
                 }
                 try Self.validateLoopbackHostHeader(requestHead.headers, requireHostHeader: true)
                 try Self.validateBrowserRequestHeaders(requestHead.headers)
                 let isUnauthenticatedProbe = requestHead.method == .GET
                     && (requestPath == "/v1/health" || requestPath == "/v1/status" || requestPath == "/v1/capabilities")
-                let peerLoopback = Self.isLoopbackPeer(context.remoteAddress)
                 if !isUnauthenticatedProbe,
-                   !Self.hasValidLocalAPIKey(headers: requestHead.headers, expectedKey: localAPIKey),
-                   authenticatedExternalTenant(headers: requestHead.headers, peerIsLoopback: peerLoopback) == nil {
+                   !hasValidLocalKey,
+                   externalTenant == nil {
                     throw APIError(
                         status: 401,
                         message: "Local-only mode requires a valid local API bearer key.",
@@ -783,6 +794,29 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 return
             } catch {
                 writeAPIError(context: context, APIError(status: 403, message: "Forbidden local request.", code: "local_request_forbidden"))
+                return
+            }
+        }
+        if !hasValidLocalKey, externalTenant != nil {
+            let allowedExternalRoute: Bool
+            switch (requestHead.method, requestPath) {
+            case (.POST, "/v1/chat/completions"),
+                 (.POST, "/v1/responses"),
+                 (.POST, "/v1/messages"),
+                 (.GET, "/v1/models"):
+                allowedExternalRoute = true
+            default:
+                allowedExternalRoute = false
+            }
+            guard allowedExternalRoute else {
+                writeAPIError(
+                    context: context,
+                    APIError(
+                        status: 403,
+                        message: "External tenant tokens are restricted to inference and model-list endpoints.",
+                        code: "external_tenant_route_forbidden"
+                    )
+                )
                 return
             }
         }
@@ -1219,8 +1253,8 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         let warmModels = warmModels
         let engineRuntimeStatusProvider = engineRuntimeStatusProvider
         Task.detached { @Sendable [images, providerStatus, tablePrimaryRuntime, bootRuntime, warmModels, warmSwapEnabled, writer, providerID, coordinatorURL, catalogStatus, credentialStatusRuntime, admissionIdentityStatusRuntime, lifecycleStateStore, lifecycleLeaseStore, compatibilitySetManifest, engineRuntimeStatusProvider] in
-            let snapshot = await providerStatus.snapshot()
             let engineRuntimeSnapshot = await engineRuntimeStatusProvider?()
+            let snapshot = await providerStatus.snapshot()
             // The member the snapshot names primary, as the heartbeat reads it.
             let modelRuntime = snapshot.primaryWarmMemberKey.flatMap { warmModels?.servingRuntime(memberKey: $0) } ?? tablePrimaryRuntime
             let credentialStatus = await credentialStatusRuntime.snapshot()
@@ -1356,10 +1390,30 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         let rawInboundRequestID = requestHead?.headers.first(name: "X-Request-ID")
         let inboundRequestID = rawInboundRequestID.flatMap(ChatCompletionRequest.normalizedRequestID)
         let auditRequestID = inboundRequestID ?? UUID().uuidString
-        let settlementMetadata = Self.settlementMetadata(from: requestHead?.headers.first(name: Self.settlementMetadataHeaderName))
+        let headers = requestHead?.headers ?? HTTPHeaders()
         let peerIsLoopback = Self.isLoopbackPeer(context.remoteAddress)
-        let externalTenant = settlementMetadata == nil
-            ? authenticatedExternalTenant(headers: requestHead?.headers ?? HTTPHeaders(), peerIsLoopback: peerIsLoopback)
+        let hasValidLocalKey = Self.hasValidLocalAPIKey(headers: headers, expectedKey: localAPIKey)
+        let externalTenant = hasValidLocalKey
+            ? nil
+            : authenticatedExternalTenant(headers: headers, peerIsLoopback: peerIsLoopback)
+        if let _ = externalTenant {
+            let markers = headers[Self.requestOriginHeaderName].map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+            if !headers[Self.settlementMetadataHeaderName].isEmpty || markers.contains(Self.coordinatorOriginValue) {
+                writeAPIError(
+                    context: context,
+                    APIError(
+                        status: 403,
+                        message: "External tenant requests must not supply internal settlement or coordinator origin headers.",
+                        code: "external_tenant_header_forbidden"
+                    )
+                )
+                return
+            }
+        }
+        let settlementMetadata = externalTenant == nil
+            ? Self.settlementMetadata(from: headers.first(name: Self.settlementMetadataHeaderName))
             : nil
         // SPEC-001-R011: local is classified positively (see `requestOrigin`).
         // Anything else, including coordinator probes that carry no
@@ -1367,7 +1421,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         let origin: RequestOrigin = externalTenant != nil
             ? .local
             : Self.requestOrigin(
-                headers: requestHead?.headers ?? HTTPHeaders(),
+                headers: headers,
                 settlementMetadata: settlementMetadata,
                 peerIsLoopback: peerIsLoopback,
                 localAPIKey: localAPIKey
@@ -1482,7 +1536,8 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             let idlePrewarmer = idlePrewarmer
             let localUsageStore = localUsageStore
             let admissionArbiter = admissionArbiter
-            let task = Task.detached { @Sendable [modelRuntime = servingRuntime, servingLease, providerStatus, admissionArbiter, externalTenant, request, writer, warmSwapEnabled, receiptBuilder, providerID, auditRequestID, logRequestID, settlementMetadata, idlePrewarmer, requestAcceptedAt, disconnect, localLease] in
+            let onExternalSlotsChanged = onExternalSlotsChanged
+            let task = Task.detached { @Sendable [modelRuntime = servingRuntime, servingLease, providerStatus, admissionArbiter, onExternalSlotsChanged, externalTenant, request, writer, warmSwapEnabled, receiptBuilder, providerID, auditRequestID, logRequestID, settlementMetadata, idlePrewarmer, requestAcceptedAt, disconnect, localLease] in
                 defer { servingLease?.release() }
                 let warmMember = servingLease?.memberKey
                 var startedAt = requestAcceptedAt
@@ -1492,14 +1547,29 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 var externalCompleted = false
                 var externalPromptTokens = 0
                 var externalCompletionTokens = 0
+                func releaseArbiterIfNeeded() async {
+                    guard let lease = arbiterLease, let arbiter = admissionArbiter else { return }
+                    arbiterLease = nil
+                    await arbiter.release(
+                        lease,
+                        completed: externalCompleted,
+                        promptTokens: externalPromptTokens,
+                        completionTokens: externalCompletionTokens
+                    )
+                    let occupied = await arbiter.externalSlotsOccupied
+                    await providerStatus.setExternalSlotsOccupied(occupied)
+                    await onExternalSlotsChanged?(occupied)
+                }
                 defer {
-                    if let arbiterLease, let admissionArbiter {
+                    if let lease = arbiterLease, let arbiter = admissionArbiter {
                         let done = externalCompleted
                         let pTok = externalPromptTokens
                         let cTok = externalCompletionTokens
                         Task {
-                            await admissionArbiter.release(arbiterLease, completed: done, promptTokens: pTok, completionTokens: cTok)
-                            await providerStatus.setExternalSlotsOccupied(await admissionArbiter.externalSlotsOccupied)
+                            await arbiter.release(lease, completed: done, promptTokens: pTok, completionTokens: cTok)
+                            let occupied = await arbiter.externalSlotsOccupied
+                            await providerStatus.setExternalSlotsOccupied(occupied)
+                            await onExternalSlotsChanged?(occupied)
                         }
                     }
                 }
@@ -1519,7 +1589,9 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                             ) {
                             case .admitted(let lease):
                                 arbiterLease = lease
-                                await providerStatus.setExternalSlotsOccupied(await admissionArbiter.externalSlotsOccupied)
+                                let occupied = await admissionArbiter.externalSlotsOccupied
+                                await providerStatus.setExternalSlotsOccupied(occupied)
+                                await onExternalSlotsChanged?(occupied)
                             case .rejected(let reason):
                                 writer.writeAPIError(Self.externalRejectAPIError(reason))
                                 return
@@ -1531,7 +1603,13 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         CBTrace.log(auditRequestID, "http_handle")
                     } else if let localLease {
                         if let admissionArbiter {
-                            arbiterLease = await admissionArbiter.admitLocal()
+                            guard let lease = await admissionArbiter.admitLocal() else {
+                                writer.writeAPIError(
+                                    APIError(status: 503, message: "Engine slots full", type: "server_error", code: "capacity_busy")
+                                )
+                                return
+                            }
+                            arbiterLease = lease
                         }
                         // SPEC-001-R011: local admission and buyer preemption
                         // precede runtime registration, so queued local work
@@ -1539,6 +1617,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         // actual swap state.
                         let admission = await providerStatus.beginLocalRequest(localLease, isCancelled: { disconnect.isDisconnected })
                         guard case .admitted(let admittedAt) = admission else {
+                            await releaseArbiterIfNeeded()
                             Self.writeLocalAdmissionRefusal(admission, writer: writer, retryAfterSeconds: await providerStatus.selfCheckAdmissionHoldRetryAfterSeconds())
                             return
                         }
@@ -1550,9 +1629,15 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         CBTrace.log(auditRequestID, "http_handle")
                     } else {
                         if let admissionArbiter {
-                            arbiterLease = await admissionArbiter.admitMalibu(
+                            guard let lease = await admissionArbiter.admitMalibu(
                                 preemptLocal: { Task { await providerStatus.preemptAdmittedLocalWork() } }
-                            )
+                            ) else {
+                                writer.writeAPIError(
+                                    APIError(status: 503, message: "Engine slots full", type: "server_error", code: "capacity_busy")
+                                )
+                                return
+                            }
+                            arbiterLease = lease
                         }
                         // Network buyers keep the pre-R011 order: the
                         // swap-snapshot handle first (a warm swap's old model
@@ -1563,6 +1648,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         let admission = await providerStatus.admitRequest(warmMember: warmMember)
                         guard case .admitted(let admittedAt) = admission else {
                             Task { await modelRuntime.unregisterInFlight(handle.registrationID) }
+                            await releaseArbiterIfNeeded()
                             writer.writeAPIError(
                                 Self.admissionRefusalError(admission),
                                 retryAfterSecondsOverride: await providerStatus.selfCheckAdmissionHoldRetryAfterSeconds()
@@ -1786,6 +1872,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         writer.writeAPIError(apiError)
                     }
                 }
+                await releaseArbiterIfNeeded()
             }
             if let localLease {
                 // Buyers keep the pre-R011 disconnect contract (`shouldCancel`).
@@ -1965,9 +2052,10 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         let providerStatus = providerStatus
         let localUsageStore = localUsageStore
         let admissionArbiter = admissionArbiter
+        let onExternalSlotsChanged = onExternalSlotsChanged
         let logRequestID = externalTenant.map { "ext:\($0.tenantID):\(requestID)" }
             ?? Self.logRequestID(requestID, localLease: localLease)
-        let task = Task.detached { @Sendable [modelRuntime, servingLease, providerStatus, localUsageStore, admissionArbiter, externalTenant, request, writer, warmSwapEnabled, receiptBuilder, providerID, requestID, logRequestID, settlementMetadata, idlePrewarmer, disconnect, localLease, origin] in
+        let task = Task.detached { @Sendable [modelRuntime, servingLease, providerStatus, localUsageStore, admissionArbiter, onExternalSlotsChanged, externalTenant, request, writer, warmSwapEnabled, receiptBuilder, providerID, requestID, logRequestID, settlementMetadata, idlePrewarmer, disconnect, localLease, origin] in
             defer { servingLease?.release() }
             let warmMember = servingLease?.memberKey
             var startedAt = Date()
@@ -1978,14 +2066,29 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             var externalCompleted = false
             var externalPromptTokens = 0
             var externalCompletionTokens = 0
+            func releaseArbiterIfNeeded() async {
+                guard let lease = arbiterLease, let arbiter = admissionArbiter else { return }
+                arbiterLease = nil
+                await arbiter.release(
+                    lease,
+                    completed: externalCompleted,
+                    promptTokens: externalPromptTokens,
+                    completionTokens: externalCompletionTokens
+                )
+                let occupied = await arbiter.externalSlotsOccupied
+                await providerStatus.setExternalSlotsOccupied(occupied)
+                await onExternalSlotsChanged?(occupied)
+            }
             defer {
-                if let arbiterLease, let admissionArbiter {
+                if let lease = arbiterLease, let arbiter = admissionArbiter {
                     let done = externalCompleted
                     let pTok = externalPromptTokens
                     let cTok = externalCompletionTokens
                     Task {
-                        await admissionArbiter.release(arbiterLease, completed: done, promptTokens: pTok, completionTokens: cTok)
-                        await providerStatus.setExternalSlotsOccupied(await admissionArbiter.externalSlotsOccupied)
+                        await arbiter.release(lease, completed: done, promptTokens: pTok, completionTokens: cTok)
+                        let occupied = await arbiter.externalSlotsOccupied
+                        await providerStatus.setExternalSlotsOccupied(occupied)
+                        await onExternalSlotsChanged?(occupied)
                     }
                 }
             }
@@ -2002,7 +2105,9 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         ) {
                         case .admitted(let lease):
                             arbiterLease = lease
-                            await providerStatus.setExternalSlotsOccupied(await admissionArbiter.externalSlotsOccupied)
+                            let occupied = await admissionArbiter.externalSlotsOccupied
+                            await providerStatus.setExternalSlotsOccupied(occupied)
+                            await onExternalSlotsChanged?(occupied)
                         case .rejected(let reason):
                             writer.writeAPIError(Self.externalRejectAPIError(reason))
                             return
@@ -2013,13 +2118,20 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     handle = try await modelRuntime.acquireRequestHandle(request)
                 } else if let localLease {
                     if let admissionArbiter {
-                        arbiterLease = await admissionArbiter.admitLocal()
+                        guard let lease = await admissionArbiter.admitLocal() else {
+                            writer.writeAPIError(
+                                APIError(status: 503, message: "Engine slots full", type: "server_error", code: "capacity_busy")
+                            )
+                            return
+                        }
+                        arbiterLease = lease
                     }
                     // SPEC-001-R011: local admission and buyer preemption
                     // precede runtime registration, so queued local work holds
                     // nothing, and a new local request sees the actual swap state.
                     let admission = await providerStatus.beginLocalRequest(localLease, isCancelled: { disconnect.isDisconnected })
                     guard case .admitted(let admittedAt) = admission else {
+                        await releaseArbiterIfNeeded()
                         Self.writeLocalAdmissionRefusal(admission, writer: writer, retryAfterSeconds: await providerStatus.selfCheckAdmissionHoldRetryAfterSeconds())
                         return
                     }
@@ -2030,9 +2142,15 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     handle = try await modelRuntime.acquireLocalRequestHandle(request)
                 } else {
                     if let admissionArbiter {
-                        arbiterLease = await admissionArbiter.admitMalibu(
+                        guard let lease = await admissionArbiter.admitMalibu(
                             preemptLocal: { Task { await providerStatus.preemptAdmittedLocalWork() } }
-                        )
+                        ) else {
+                            writer.writeAPIError(
+                                APIError(status: 503, message: "Engine slots full", type: "server_error", code: "capacity_busy")
+                            )
+                            return
+                        }
+                        arbiterLease = lease
                     }
                     // Network buyers keep the pre-R011 order: the swap-snapshot
                     // handle first, then provider admission.
@@ -2040,6 +2158,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     let admission = await providerStatus.admitRequest(warmMember: warmMember)
                     guard case .admitted(let admittedAt) = admission else {
                         Task { await modelRuntime.unregisterInFlight(handle.registrationID) }
+                        await releaseArbiterIfNeeded()
                         writer.writeAPIError(
                             Self.admissionRefusalError(admission),
                             retryAfterSecondsOverride: await providerStatus.selfCheckAdmissionHoldRetryAfterSeconds()
@@ -2354,6 +2473,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     writer.writeAPIError(apiError)
                 }
             }
+            await releaseArbiterIfNeeded()
         }
         if let localLease {
             // Buyers keep the pre-R011 disconnect contract (`shouldCancel`).
@@ -3311,7 +3431,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         // model-thread progress values without blocking on the model thread.
         let modelLiveness = ModelLivenessTracker.shared.snapshot()
         let effectiveModelID = runtimeSnapshot?.modelID ?? snapshot.modelID
-        let effectiveModelLoaded = runtimeSnapshot.map { $0.container != nil || $0.modelID != nil } ?? snapshot.modelLoaded
+        let effectiveModelLoaded = runtimeSnapshot.map { $0.container != nil || ($0.state == .ready && $0.modelID != nil) } ?? snapshot.modelLoaded
         let capabilitiesList = engineRuntimeSnapshot == nil
             ? localStatusCapabilities
             : localStatusCapabilities + ["split_engine_v1"]

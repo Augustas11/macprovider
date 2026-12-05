@@ -136,7 +136,12 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             tenantStore: externalTenantStore
         )
 
-        let loadPath = resolved.modelArtifactPath ?? modelID
+        let effectiveCatalogAlias = catalogModelAlias ?? PoolModelServe.requestAlias(
+            catalogModelID: resolved.modelCatalogModelID,
+            poolModelID: resolved.poolModelID
+        )
+        let effectiveModelLoadPath = modelLoadPath ?? resolved.modelArtifactPath
+        let loadPath = effectiveModelLoadPath ?? modelID
         if let family = ModelRuntime.localModelFamily(loadPath),
            let mb = ModelRuntime.applyMLXCommandBufferBudget(modelFamily: family) {
             FileHandle.standardError.write(Data("malibu-engine mlx_max_mb_per_buffer=\(mb) family=\(family)\n".utf8))
@@ -153,7 +158,7 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
 
         let modelRuntime = try await ModelRuntime(
             modelID: modelID,
-            modelLoadPath: modelLoadPath ?? resolved.modelArtifactPath,
+            modelLoadPath: effectiveModelLoadPath,
             draftModelID: resolved.draftModel,
             draftModelLoadPath: nil,
             numDraftTokens: resolved.numDraftTokens,
@@ -181,7 +186,7 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             nativeMTPMode: resolved.nativeMTPMode,
             warmSwapEnabled: resolved.enableWarmSwap,
             swapDrainTimeoutSeconds: resolved.swapDrainTimeoutSeconds,
-            catalogModelIDAlias: catalogModelAlias,
+            catalogModelIDAlias: effectiveCatalogAlias,
             verifiedModelArtifactSHA256: resolved.modelArtifactSHA256,
             verifiedModelLoadSHA256: resolved.modelArtifactSHA256,
             verifiedModelCatalogRevision: resolved.modelCatalogRevision,
@@ -252,10 +257,12 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             kvDiskTier: kvDiskTier,
             admissionArbiter: admissionArbiter,
             throughputEstimate: throughputEstimate,
-            verifiedArtifactSHA256: resolved.modelArtifactSHA256
+            verifiedArtifactSHA256: resolved.modelArtifactSHA256,
+            verifiedArtifactPath: effectiveModelLoadPath
         )
 
         let ipcServer = EngineIPCServer(socketURL: socketURL, delegate: bridge)
+        bridge.ipcServer = ipcServer
         try ipcServer.start()
         FileHandle.standardError.write(Data(
             "malibu-engine listening pid=\(getpid()) socket=\(socketURL.path) http=127.0.0.1:\(enginePort) model=\(modelID) slots=\(servedSlots)\n".utf8
@@ -268,11 +275,14 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             providerStatus: providerStatus,
             receiptBuilder: nil,
             idlePrewarmer: nil,
-            catalogModelIDAlias: catalogModelAlias,
+            catalogModelIDAlias: effectiveCatalogAlias,
             localAPIKey: localAPIKey,
             localUsageStore: nil,
             externalTenantStore: externalTenantStore,
             admissionArbiter: admissionArbiter,
+            onExternalSlotsChanged: { _ in
+                await bridge.broadcastSnapshotUpdate()
+            },
             engineRuntimeStatusProvider: {
                 await bridge.currentEngineSnapshot()
             }
@@ -324,7 +334,10 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
     let kvDiskTier: KVDiskTier?
     let admissionArbiter: EngineAdmissionArbiter
     let throughputEstimate: Double
-    let verifiedArtifactSHA256: String?
+    private let artifactLock = NSLock()
+    private var verifiedArtifactSHA256: String?
+    private var verifiedArtifactPath: String?
+    weak var ipcServer: EngineIPCServer?
 
     init(
         enginePort: Int,
@@ -333,7 +346,8 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         kvDiskTier: KVDiskTier?,
         admissionArbiter: EngineAdmissionArbiter,
         throughputEstimate: Double,
-        verifiedArtifactSHA256: String? = nil
+        verifiedArtifactSHA256: String? = nil,
+        verifiedArtifactPath: String? = nil
     ) {
         self.enginePort = enginePort
         self.modelRuntime = modelRuntime
@@ -342,6 +356,24 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         self.admissionArbiter = admissionArbiter
         self.throughputEstimate = throughputEstimate
         self.verifiedArtifactSHA256 = verifiedArtifactSHA256
+        self.verifiedArtifactPath = verifiedArtifactPath
+    }
+
+    func broadcastSnapshotUpdate() async {
+        guard let ipcServer else { return }
+        let snap = await currentEngineSnapshot()
+        ipcServer.broadcastEvent(EngineEventPush(kind: "snapshot_update", snapshot: snap))
+    }
+
+    private func currentVerifiedArtifact() -> (sha256: String?, path: String?) {
+        artifactLock.withLock { (verifiedArtifactSHA256, verifiedArtifactPath) }
+    }
+
+    private func clearVerifiedArtifact() {
+        artifactLock.withLock {
+            verifiedArtifactSHA256 = nil
+            verifiedArtifactPath = nil
+        }
     }
 
     func currentEngineSnapshot() async -> EngineRuntimeSnapshot {
@@ -364,6 +396,8 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         case .failed: stateLabel = "disconnected"
         }
 
+        let artifact = currentVerifiedArtifact()
+        let isSwappingOrFailed = !isLoaded
         return EngineRuntimeSnapshot(
             instanceID: instanceID,
             pid: Int(getpid()),
@@ -386,7 +420,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
             externalRequestsInFlight: extInFlight,
             externalSlotsOccupied: extSlotsOccupied,
             enginePort: enginePort,
-            decodePathDigest: nil,
+            decodePathDigest: DecodePathIdentity.digest,
             engineCDHash: EnginePeerAuthenticator.ownCDHashHex(),
             maxContextTokens: statusSnap.capacity.maxContextTokens,
             slotsTotal: statusSnap.capacity.maxConcurrency,
@@ -396,13 +430,15 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
             continuousBatchingActive: runtimeSnap.continuousBatching?.active,
             nativeMTPSupported: nil,
             nativeMTPMode: nil,
-            kvDiskActivated: kvDiskTier != nil,
+            kvDiskActivated: diskInspection != nil,
+            kvDiskEnabled: kvDiskTier != nil,
             kvDiskBytesUsed: diskInspection.map { Int64($0.totalBytesUsed) },
             kvDiskMaxBytes: diskInspection.map { Int64($0.maxBytes) },
             modelProgressTokens: statusSnap.outputTokensAllTime,
             isSettlementReceiptEligible: true,
             settlementRuntimeSource: "mlx",
-            verifiedArtifactSHA256: isLoaded ? verifiedArtifactSHA256 : nil
+            verifiedArtifactSHA256: isSwappingOrFailed ? nil : artifact.sha256,
+            verifiedArtifactPath: isSwappingOrFailed ? nil : artifact.path
         )
     }
 
@@ -419,14 +455,21 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                 let data = try JSONEncoder().encode(list)
                 return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: data)
 
+            case "conversation_cache_counters":
+                let counters = await modelRuntime.conversationCacheCounters()
+                let data = try JSONSerialization.data(withJSONObject: counters.jsonObject)
+                return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: data)
+
             case "switch_model":
                 guard let args = request.argumentsJSON,
                       let obj = try? JSONSerialization.jsonObject(with: args) as? [String: Any],
                       let target = obj["target_model_id"] as? String else {
                     return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "invalid_arguments", errorMessage: "target_model_id required")
                 }
+                clearVerifiedArtifact()
                 let task = try await modelRuntime.beginSwap(targetModelID: target)
                 try await task.value
+                await broadcastSnapshotUpdate()
                 return EngineControlResponse(requestID: request.requestID, ok: true)
 
             case "local_token_utility":
@@ -520,12 +563,12 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                 var detail: String?
                 switch result {
                 case .ok(let entries, let bytes):
-                    statusStr = "ok"
+                    statusStr = "purge_ok"
                     entriesRemoved = entries
                     bytesFreed = bytes
                 case .failed(let reason):
-                    statusStr = "failed"
-                    detail = "\(reason)"
+                    statusStr = "purge_failed"
+                    detail = reason.rawValue
                 }
                 var dict: [String: Any] = [
                     "status": statusStr,
@@ -613,106 +656,123 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         var malibuRequestStartedAt: Date?
         var completedResult: CompletionResult?
         var failed = true
-        defer {
-            let finalCompletion = completedResult
-            let wasFailed = failed
-            let started = malibuRequestStartedAt
-            let lLease = localLease
-            Task { [admissionArbiter, providerStatus] in
-                await admissionArbiter.release(
-                    admittedLease,
-                    completed: !wasFailed,
-                    promptTokens: finalCompletion?.promptTokens ?? 0,
-                    completionTokens: finalCompletion?.completionTokens ?? 0
-                )
-                await providerStatus.setExternalSlotsOccupied(await admissionArbiter.externalSlotsOccupied)
-                if let lLease {
-                    await providerStatus.finishLocalRequest(lLease, completion: finalCompletion, failed: wasFailed)
-                } else if let started {
-                    await providerStatus.finishRequest(startedAt: started, completion: finalCompletion, failed: wasFailed, requestID: request.requestID)
-                }
+        var registeredHandleID: Int?
+        var cleanedUp = false
+        func cleanupResources() async {
+            guard !cleanedUp else { return }
+            cleanedUp = true
+            if let regID = registeredHandleID {
+                registeredHandleID = nil
+                await modelRuntime.unregisterInFlight(regID)
             }
+            await admissionArbiter.release(
+                admittedLease,
+                completed: !failed,
+                promptTokens: completedResult?.promptTokens ?? 0,
+                completionTokens: completedResult?.completionTokens ?? 0
+            )
+            await providerStatus.setExternalSlotsOccupied(await admissionArbiter.externalSlotsOccupied)
+            if let lLease = localLease {
+                await providerStatus.finishLocalRequest(lLease, completion: completedResult, failed: failed)
+            } else if let started = malibuRequestStartedAt {
+                await providerStatus.finishRequest(startedAt: started, completion: completedResult, failed: failed, requestID: request.requestID)
+            }
+            await broadcastSnapshotUpdate()
         }
 
-        let cancelCheck: @Sendable () -> Bool
-        if request.tier == .localInteractive {
-            let lLease = LocalPreemptionLease()
-            localLease = lLease
-            let statusResult = await providerStatus.beginLocalRequest(lLease, isCancelled: shouldCancel)
-            switch statusResult {
-            case .admitted:
-                break
-            case .preempted:
-                throw EngineInferError(status: 503, message: "Local request preempted by paid buyer work", type: "server_error", code: "local_preempted", retryable: true, inferenceRan: false)
-            case .cancelled:
-                throw EngineInferError(status: 499, message: "Local request cancelled", type: "cancelled", code: "request_cancelled", inferenceRan: false, cancelled: true)
-            default:
-                throw EngineInferError(status: 503, message: "Local request unavailable", type: "server_error", code: "local_unavailable", retryable: true, inferenceRan: false)
-            }
-            cancelCheck = { shouldCancel() || lLease.isPreempted }
-        } else {
-            malibuRequestStartedAt = await providerStatus.beginRequest(requestID: request.requestID)
-            cancelCheck = shouldCancel
-        }
-
-        let handle: RequestHandle
         do {
             if request.tier == .localInteractive {
-                handle = try await modelRuntime.acquireLocalRequestHandle(chatReq)
+                let lLease = LocalPreemptionLease()
+                localLease = lLease
+                let statusResult = await providerStatus.beginLocalRequest(lLease, isCancelled: shouldCancel)
+                switch statusResult {
+                case .admitted:
+                    break
+                case .preempted:
+                    throw EngineInferError(status: 503, message: "Local request preempted by paid buyer work", type: "server_error", code: "local_preempted", retryable: true, inferenceRan: false)
+                case .cancelled:
+                    throw EngineInferError(status: 499, message: "Local request cancelled", type: "cancelled", code: "request_cancelled", inferenceRan: false, cancelled: true)
+                default:
+                    throw EngineInferError(status: 503, message: "Local request unavailable", type: "server_error", code: "local_unavailable", retryable: true, inferenceRan: false)
+                }
             } else {
-                handle = try await modelRuntime.acquireRequestHandle(chatReq)
+                malibuRequestStartedAt = await providerStatus.beginRequest(requestID: request.requestID)
             }
-            try await modelRuntime.preflight(chatReq, with: handle)
-        } catch let apiError as APIError {
-            throw EngineInferError(status: apiError.status, message: apiError.message, type: apiError.type, code: apiError.code, retryable: nil, inferenceRan: apiError.inferenceRan)
-        } catch {
-            throw EngineInferError(status: 503, message: error.localizedDescription, type: "server_error", code: "preflight_failed", retryable: true, inferenceRan: false)
-        }
-
-        await onAdmitted(EngineInferAdmitted(
-            modelID: handle.snapshot.modelID,
-            modelHash: handle.snapshot.modelHash,
-            modelHashAlgorithm: handle.snapshot.modelHashAlgorithm,
-            weightsManifestSHA256: handle.snapshot.weightsManifestSHA256,
-            weightsManifestAlgorithm: handle.snapshot.weightsManifestAlgorithm
-        ))
-
-        let (chunkStream, chunkContinuation) = AsyncStream<EngineInferChunk>.makeStream()
-        let forwardTask = Task {
-            for await wireChunk in chunkStream {
-                await onChunk(wireChunk)
+            let cancelCheck: @Sendable () -> Bool
+            if let lLease = localLease {
+                cancelCheck = { shouldCancel() || lLease.isPreempted }
+            } else {
+                cancelCheck = shouldCancel
             }
-        }
-        let seqCounter = EngineChunkSeqCounter()
 
-        do {
-            let result = try await LocalPreemptionLease.$current.withValue(localLease) {
-                try await modelRuntime.stream(chatReq, with: handle, shouldCancel: cancelCheck) { chunk in
-                    let seq = seqCounter.next()
+            let handle: RequestHandle
+            do {
+                if request.tier == .localInteractive {
+                    handle = try await modelRuntime.acquireLocalRequestHandle(chatReq)
+                } else {
+                    handle = try await modelRuntime.acquireRequestHandle(chatReq)
+                }
+                registeredHandleID = handle.registrationID
+                try await modelRuntime.preflight(chatReq, with: handle)
+            } catch let apiError as APIError {
+                throw EngineInferError(status: apiError.status, message: apiError.message, type: apiError.type, code: apiError.code, retryable: nil, inferenceRan: apiError.inferenceRan)
+            } catch let inferErr as EngineInferError {
+                throw inferErr
+            } catch {
+                throw EngineInferError(status: 503, message: error.localizedDescription, type: "server_error", code: "preflight_failed", retryable: true, inferenceRan: false)
+            }
 
-                    switch chunk {
-                    case .content(let text):
-                        chunkContinuation.yield(EngineInferChunk(seq: seq, kind: .content, text: text))
-                    case .reasoning(let text):
-                        chunkContinuation.yield(EngineInferChunk(seq: seq, kind: .reasoning, text: text))
-                    case .toolCallDelta(let delta):
-                        chunkContinuation.yield(EngineInferChunk(
-                            seq: seq,
-                            kind: .toolCallDelta,
-                            toolCallIndex: delta.index,
-                            toolCallID: delta.id,
-                            toolCallName: delta.functionName,
-                            toolCallArgumentsDelta: delta.arguments
-                        ))
-                    case .progress:
-                        chunkContinuation.yield(EngineInferChunk(seq: seq, kind: .progress))
-                    }
+            await onAdmitted(EngineInferAdmitted(
+                modelID: handle.snapshot.modelID,
+                modelHash: handle.snapshot.modelHash,
+                modelHashAlgorithm: handle.snapshot.modelHashAlgorithm,
+                weightsManifestSHA256: handle.snapshot.weightsManifestSHA256,
+                weightsManifestAlgorithm: handle.snapshot.weightsManifestAlgorithm
+            ))
+
+            let (chunkStream, chunkContinuation) = AsyncStream<EngineInferChunk>.makeStream()
+            let forwardTask = Task {
+                for await wireChunk in chunkStream {
+                    await onChunk(wireChunk)
                 }
             }
-            chunkContinuation.finish()
-            await forwardTask.value
+            let seqCounter = EngineChunkSeqCounter()
+
+            let result: CompletionResult
+            do {
+                result = try await LocalPreemptionLease.$current.withValue(localLease) {
+                    try await modelRuntime.stream(chatReq, with: handle, shouldCancel: cancelCheck) { chunk in
+                        let seq = seqCounter.next()
+
+                        switch chunk {
+                        case .content(let text):
+                            chunkContinuation.yield(EngineInferChunk(seq: seq, kind: .content, text: text))
+                        case .reasoning(let text):
+                            chunkContinuation.yield(EngineInferChunk(seq: seq, kind: .reasoning, text: text))
+                        case .toolCallDelta(let delta):
+                            chunkContinuation.yield(EngineInferChunk(
+                                seq: seq,
+                                kind: .toolCallDelta,
+                                toolCallIndex: delta.index,
+                                toolCallID: delta.id,
+                                toolCallName: delta.functionName,
+                                toolCallArgumentsDelta: delta.arguments
+                            ))
+                        case .progress:
+                            chunkContinuation.yield(EngineInferChunk(seq: seq, kind: .progress))
+                        }
+                    }
+                }
+                chunkContinuation.finish()
+                await forwardTask.value
+            } catch {
+                chunkContinuation.finish()
+                await forwardTask.value
+                throw error
+            }
             completedResult = result
             failed = false
+            await cleanupResources()
 
             let wireTools = result.toolCalls?.map {
                 EngineWireToolCall(id: $0.id, functionName: $0.functionName, arguments: $0.arguments)
@@ -741,17 +801,17 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                 reasoningTokens: result.reasoningTokens,
                 snapshot: updatedSnapshot
             )
+        } catch let inferErr as EngineInferError {
+            await cleanupResources()
+            throw inferErr
         } catch let apiError as APIError {
-            chunkContinuation.finish()
-            await forwardTask.value
+            await cleanupResources()
             throw EngineInferError(status: apiError.status, message: apiError.message, type: apiError.type, code: apiError.code, retryable: nil, inferenceRan: apiError.inferenceRan)
         } catch is CancellationError {
-            chunkContinuation.finish()
-            await forwardTask.value
+            await cleanupResources()
             throw EngineInferError(status: 499, message: "Request cancelled", type: "cancelled", code: "request_cancelled", cancelled: true)
         } catch {
-            chunkContinuation.finish()
-            await forwardTask.value
+            await cleanupResources()
             throw EngineInferError(status: 500, message: error.localizedDescription, type: "server_error", code: "engine_inference_failed")
         }
     }

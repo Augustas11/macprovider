@@ -2650,11 +2650,7 @@ actor ModelRuntime: ModelRuntimeServing {
     private let continuousBatchingAcceptanceCoverage: ContinuousBatchingAcceptanceCoverage
     /// Verified SPEC-023 signed policy provenance. Coverage remains a separate
     /// exact-tuple gate so policy authorization cannot replace local proofs.
-    private var continuousBatchingPolicyLoadResult: ContinuousBatchingPolicyLoadResult
-
-    func reloadContinuousBatchingPolicy(_ result: ContinuousBatchingPolicyLoadResult) {
-        continuousBatchingPolicyLoadResult = result
-    }
+    private let continuousBatchingPolicyLoadResult: ContinuousBatchingPolicyLoadResult
     private let continuousBatchingModeExplicitlyConfigured: Bool
     private let continuousBatchingEmergencyOffOverride: Bool
     /// SPEC-038 v0.3.15: the on-device self-check's decision for the loaded

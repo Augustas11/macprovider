@@ -1451,7 +1451,7 @@ actor ProviderStatus {
         let slots = max(1, capacity.maxConcurrency)
         let limit = operatorPauseFence ? slots : localPriorityPolicy.localSlotLimit(forServedSlots: slots)
         return localLeases.count < limit
-            && primaryInFlight + localLeases.count < slots
+            && primaryInFlight + externalSlotsOccupied + localLeases.count < slots
     }
 
     /// Preempts every admitted local request (a self-check hold, a runtime
@@ -1579,7 +1579,7 @@ actor ProviderStatus {
     private func localExcess() -> Int {
         let slots = max(1, capacity.maxConcurrency)
         let active = localLeases.filter { !$0.isPreempted }
-        return primaryInFlight + active.count - slots
+        return primaryInFlight + externalSlotsOccupied + active.count - slots
     }
 
     /// A buyer must never wait on local work: when buyers plus local

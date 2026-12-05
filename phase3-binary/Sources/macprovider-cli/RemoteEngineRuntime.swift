@@ -120,14 +120,45 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         shouldCancel: @escaping @Sendable () -> Bool
     ) async throws -> (CompletionResult, RuntimeSnapshot) {
         let admittedSnapshot = BoxedSnapshot(initial: handle.snapshot)
-        let result = try await stream(request, with: handle, shouldCancel: shouldCancel) { _ in }
-        return (result, admittedSnapshot.snapshot)
+        let result = try await streamInternal(
+            request,
+            with: handle,
+            shouldCancel: shouldCancel,
+            onAdmitted: { admitted in
+                let updated = RuntimeSnapshot(
+                    state: .ready,
+                    container: nil,
+                    modelID: admitted.modelID ?? handle.snapshot.modelID,
+                    modelHash: admitted.modelHash ?? handle.snapshot.modelHash,
+                    modelHashAlgorithm: admitted.modelHashAlgorithm ?? handle.snapshot.modelHashAlgorithm,
+                    weightsManifestSHA256: admitted.weightsManifestSHA256 ?? handle.snapshot.weightsManifestSHA256,
+                    weightsManifestAlgorithm: admitted.weightsManifestAlgorithm ?? handle.snapshot.weightsManifestAlgorithm,
+                    templateSupportsThinkingToggle: handle.snapshot.templateSupportsThinkingToggle,
+                    templateSupportsPreserveThinking: handle.snapshot.templateSupportsPreserveThinking,
+                    specDecodeGeneration: handle.snapshot.specDecodeGeneration,
+                    continuousBatching: handle.snapshot.continuousBatching
+                )
+                admittedSnapshot.set(updated)
+            },
+            onChunk: { _ in }
+        )
+        return (result, admittedSnapshot.get())
     }
 
     func stream(
         _ request: ChatCompletionRequest,
         with handle: RequestHandle,
         shouldCancel: @escaping @Sendable () -> Bool,
+        onChunk: @escaping @Sendable (StreamChunk) -> Void
+    ) async throws -> CompletionResult {
+        try await streamInternal(request, with: handle, shouldCancel: shouldCancel, onAdmitted: { _ in }, onChunk: onChunk)
+    }
+
+    private func streamInternal(
+        _ request: ChatCompletionRequest,
+        with handle: RequestHandle,
+        shouldCancel: @escaping @Sendable () -> Bool,
+        onAdmitted: @escaping @Sendable (EngineInferAdmitted) -> Void,
         onChunk: @escaping @Sendable (StreamChunk) -> Void
     ) async throws -> CompletionResult {
         try handle.drainCancelled.check()
@@ -149,7 +180,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 conversationCacheOnly: request.conversationCacheOnly,
                 ingestProvenance: request.ingestProvenance.rawValue,
                 isRelayBlind: request.isRelayBlind,
-                onAdmitted: { _ in },
+                onAdmitted: onAdmitted,
                 onChunk: { chunk in
                     switch chunk.kind {
                     case .content:
@@ -250,18 +281,22 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     }
 
     func currentSnapshot() async -> RuntimeSnapshot {
-        if let res = try? await client.control(action: "snapshot"),
-           let data = res.payloadJSON,
-           let snap = try? EngineJSONCodec.decode(EngineRuntimeSnapshot.self, from: data) {
-            latestEngineSnapshot = snap
-            await providerStatus?.setExternalSlotsOccupied(snap.externalSlotsOccupied)
+        do {
+            let res = try await client.control(action: "snapshot")
+            if let data = res.payloadJSON,
+               let snap = try? EngineJSONCodec.decode(EngineRuntimeSnapshot.self, from: data) {
+                latestEngineSnapshot = snap
+                await providerStatus?.setExternalSlotsOccupied(snap.externalSlotsOccupied)
+            }
+        } catch {
+            markLatestSnapshotDisconnected()
         }
         return Self.toRuntimeSnapshot(currentEngineSnapshotSync())
     }
 
     func kvDiskTierSnapshot() async -> RuntimeKVDiskTierSnapshot? {
         guard let snap = currentEngineSnapshotSync() else { return nil }
-        let enabled = snap.kvDiskActivated != nil
+        let enabled = snap.kvDiskEnabled ?? (snap.kvDiskActivated == true)
         return RuntimeKVDiskTierSnapshot(
             enabled: enabled,
             activated: snap.kvDiskActivated ?? false,
@@ -272,15 +307,39 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     }
 
     func conversationCacheCounters() async -> ConversationCacheCountersSnapshot {
-        if let res = try? await client.control(action: "conversation_cache_counters"),
-           let data = res.payloadJSON,
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let entries = json["entries"] as? Int,
-           let tokens = json["tokens"] as? Int,
-           let model = latestEngineSnapshot?.modelID {
-            _ = (entries, tokens, model)
+        guard let res = try? await client.control(action: "conversation_cache_counters"),
+              let data = res.payloadJSON,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawModels = json["models"] as? [[String: Any]] else {
+            return ConversationCacheCountersSnapshot()
         }
-        return ConversationCacheCountersSnapshot()
+        let parsedModels: [ConversationCacheModelCounters] = rawModels.compactMap { m in
+            guard let modelID = m["model_id"] as? String else { return nil }
+            func u64Dict(_ raw: Any?) -> [String: UInt64] {
+                guard let dict = raw as? [String: Any] else { return [:] }
+                var out: [String: UInt64] = [:]
+                for (k, v) in dict {
+                    if let n = v as? NSNumber { out[k] = n.uint64Value }
+                }
+                return out
+            }
+            return ConversationCacheModelCounters(
+                modelID: modelID,
+                lookups: (m["lookups"] as? NSNumber)?.uint64Value ?? 0,
+                hits: (m["hits"] as? NSNumber)?.uint64Value ?? 0,
+                cachedPromptTokens: (m["cached_prompt_tokens"] as? NSNumber)?.uint64Value ?? 0,
+                misses: u64Dict(m["misses"]),
+                evictions: u64Dict(m["evictions"]),
+                coldSnapshotSkips: (m["cold_snapshot_skips"] as? NSNumber)?.uint64Value ?? 0,
+                diskHits: (m["disk_hits"] as? NSNumber)?.uint64Value ?? 0,
+                diskWrites: (m["disk_writes"] as? NSNumber)?.uint64Value ?? 0,
+                entries: (m["entries"] as? NSNumber)?.intValue ?? 0,
+                tokens: (m["tokens"] as? NSNumber)?.intValue ?? 0,
+                bytes: (m["bytes"] as? NSNumber)?.intValue ?? 0,
+                hotByteLimit: (m["hot_byte_limit"] as? NSNumber)?.intValue ?? 0
+            )
+        }
+        return ConversationCacheCountersSnapshot(models: parsedModels)
     }
 
     var loadedModelHash: String? {
@@ -415,8 +474,27 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         creativeRestore: Bool
     ) async throws -> Task<Void, Error> {
         let args = try JSONSerialization.data(withJSONObject: ["target_model_id": targetModelID])
-        _ = try await client.control(action: "switch_model", argumentsData: args)
-        return Task {}
+        do {
+            _ = try await client.control(action: "switch_model", argumentsData: args, timeoutSeconds: 300)
+            let snap = await currentEngineRuntimeSnapshot()
+            let signal = SwapSignal(
+                targetModelID: targetModelID,
+                outcome: .completed(newModelID: snap?.modelID ?? targetModelID, newModelHash: snap?.modelHash)
+            )
+            for cont in signalContinuations.values {
+                cont.yield(signal)
+            }
+            return Task {}
+        } catch {
+            let signal = SwapSignal(
+                targetModelID: targetModelID,
+                outcome: .failed(reason: error.localizedDescription)
+            )
+            for cont in signalContinuations.values {
+                cont.yield(signal)
+            }
+            throw error
+        }
     }
 
     func servedContext() async -> (tokens: Int, source: MaxContextSource)? {
@@ -509,16 +587,28 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     }
 
     func currentEngineRuntimeSnapshot() async -> EngineRuntimeSnapshot? {
-        if let res = try? await client.control(action: "snapshot"),
-           let data = res.payloadJSON,
-           let snap = try? EngineJSONCodec.decode(EngineRuntimeSnapshot.self, from: data) {
-            latestEngineSnapshot = snap
-            await providerStatus?.setExternalSlotsOccupied(snap.externalSlotsOccupied)
+        do {
+            let res = try await client.control(action: "snapshot")
+            if let data = res.payloadJSON,
+               let snap = try? EngineJSONCodec.decode(EngineRuntimeSnapshot.self, from: data) {
+                latestEngineSnapshot = snap
+                await providerStatus?.setExternalSlotsOccupied(snap.externalSlotsOccupied)
+            }
+        } catch {
+            markLatestSnapshotDisconnected()
         }
         return currentEngineSnapshotSync()
     }
 
     // MARK: - Helpers
+
+    private func markLatestSnapshotDisconnected() {
+        if var existing = latestEngineSnapshot ?? client.latestSnapshot() {
+            existing.modelLoaded = false
+            existing.state = "disconnected"
+            latestEngineSnapshot = existing
+        }
+    }
 
     private func currentEngineSnapshotSync() -> EngineRuntimeSnapshot? {
         latestEngineSnapshot ?? client.latestSnapshot()
@@ -583,6 +673,9 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
 }
 
 private final class BoxedSnapshot: @unchecked Sendable {
-    var snapshot: RuntimeSnapshot
+    private let lock = NSLock()
+    private var snapshot: RuntimeSnapshot
     init(initial: RuntimeSnapshot) { self.snapshot = initial }
+    func set(_ updated: RuntimeSnapshot) { lock.withLock { snapshot = updated } }
+    func get() -> RuntimeSnapshot { lock.withLock { snapshot } }
 }

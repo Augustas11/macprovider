@@ -1684,6 +1684,17 @@ final class ProviderStatusTests: XCTestCase {
         XCTAssertNotNil(splitBody["engine_runtime"] as? [String: Any])
     }
 
+    func testExternalSlotsOccupiedCountsAgainstLocalAdmission() async {
+        let cap = ProviderCapacity(maxContextOverride: 8192, maxConcurrencyOverride: 2)
+        let status = ProviderStatus(modelID: "m", modelLoaded: true, capacity: cap)
+        await status.setExternalSlotsOccupied(2)
+        let lease = LocalPreemptionLease()
+        let admission = await status.beginLocalRequest(lease, isCancelled: { false })
+        guard case .preempted = admission else {
+            return XCTFail("Expected local request to be preempted/refused when externalSlotsOccupied saturates slots, got \(admission)")
+        }
+    }
+
     func testStatusDoesNotCallOfflineFallbackBuyerServing() async {
         let status = ProviderStatus(modelID: "m", modelLoaded: true, capacity: makeCapacity())
         await status.setCoordinatorSession(connected: true)

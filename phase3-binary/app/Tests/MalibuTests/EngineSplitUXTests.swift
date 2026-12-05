@@ -176,5 +176,33 @@ final class EngineSplitUXTests: XCTestCase {
         let diagRows = DiagnosticsPresentation.statusRows(agent.snapshot, appVersion: "3.33.0")
         XCTAssertTrue(diagRows.contains { $0.title == "Engine" && $0.value.contains(":18180") })
         XCTAssertTrue(diagRows.contains { $0.title == "Control plane" && $0.value.contains("PID 1002") })
+
+        // Verify demotion when CLI dies past 5s grace while engine PID stays alive.
+        agent.localStatusMissStartedAt = Date().addingTimeInterval(-6)
+        await agent.applyInstalledProviderObservation(
+            status: nil,
+            health: nil,
+            expectedProviderID: "provider-split",
+            launchdPID: nil,
+            enginePID: 8800,
+            liveCodeMatches: { _ in false }
+        )
+        XCTAssertNotEqual(agent.snapshot.state, .serving)
+        XCTAssertEqual(agent.snapshot.engineRuntime?.pid, 8800)
+        XCTAssertEqual(ProviderConfig.readDirectInferencePort(), 18180)
+
+        // Verify stale cached engineRuntime and port clear completely when BOTH CLI and engine stop.
+        await agent.applyInstalledProviderObservation(
+            status: nil,
+            health: nil,
+            expectedProviderID: "provider-split",
+            launchdPID: nil,
+            enginePID: nil,
+            liveCodeMatches: { _ in false }
+        )
+        XCTAssertNil(agent.snapshot.engineRuntime)
+        XCTAssertNotEqual(ProviderConfig.readDirectInferencePort(), 18180)
+        XCTAssertEqual(ProviderConfig.readDirectInferencePort(), ProviderConfig.readHTTPPort())
+        XCTAssertNotEqual(agent.snapshot.state, .serving)
     }
 }

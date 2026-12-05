@@ -8619,8 +8619,10 @@ actor CoordinatorClient {
     }
 
     private func buildHeartbeatPayload(resetWindow: Bool) async throws -> BuiltHeartbeat {
+        let prelimSnapshot = await providerStatus.snapshot()
+        let modelRuntime = topLevelRuntime(for: prelimSnapshot)
+        let engineRuntimeSnapshot = await modelRuntime.currentSnapshot()
         let snapshot = await providerStatus.snapshot(resetWindow: resetWindow)
-        let modelRuntime = topLevelRuntime(for: snapshot)
         let snapshotWireModelID = coordinatorWireModelID(for: snapshot.modelID)
         var payload: [String: Any] = [
             "type": "heartbeat",
@@ -8649,7 +8651,6 @@ actor CoordinatorClient {
         // SPEC-038 v0.3.15: the on-device CB self-check state, for the release
         // canary and operators. Absent until a self-check exists.
         payload["conversation_cache"] = await modelRuntime.conversationCacheCounters().jsonObject
-        let engineRuntimeSnapshot = await modelRuntime.currentSnapshot()
         let heartbeatWireModelID = coordinatorWireModelID(for: engineRuntimeSnapshot.modelID)
         let heartbeatToolCaps = Self.toolSelectionCapabilities(
             wireModelID: heartbeatWireModelID,

@@ -1500,6 +1500,7 @@ struct ServeCommand: AsyncParsableCommand {
         shardStage: ShardStageScope? = nil,
         attachEngine: Bool = false,
         engineVerifiedArtifactSHA256: String? = nil,
+        engineVerifiedArtifactPath: String? = nil,
         labStaticFeedActive: Bool = StaticFeedOrigin.labOverride != nil,
         resolveNativeMTP: ((_ config: AppConfig, _ trust: CatalogRuntimeTrust, _ authorityPath: String, _ authoritySHA256: String) async -> NativeMTPAdmissionResolution)? = nil
     ) async throws -> ModelArtifactPreflightOutcome {
@@ -1580,11 +1581,19 @@ struct ServeCommand: AsyncParsableCommand {
         let authorityPath: String
         let privateRuntime = usesBuild1PrivateRuntimeVariant(resolved)
         do {
+            let durableRootPath = artifactResolver.durableRoot.standardizedFileURL.path
+            let standardizedConfiguredPath = URL(fileURLWithPath: configuredPath).standardizedFileURL.path
+            let enginePathMatches = engineVerifiedArtifactPath.map {
+                URL(fileURLWithPath: $0).standardizedFileURL.path == standardizedConfiguredPath
+            } ?? false
             if attachEngine,
                !privateRuntime,
                let engineSHA = engineVerifiedArtifactSHA256,
                engineSHA == expected,
-               isExistingDirectory(configuredPath) {
+               enginePathMatches,
+               standardizedConfiguredPath.hasPrefix(durableRootPath + "/"),
+               isExistingDirectory(configuredPath),
+               (try? artifactResolver.durableStore.validatedContainedDirectory(configuredPath)) != nil {
                 try requireContainedDurablePathIfOwned(configuredPath, artifactResolver: artifactResolver)
                 FileHandle.standardError.write(Data("event=startup_phase phase=preflight_hash_reused_from_engine ms=0\n".utf8))
                 persistFrom = nil
@@ -3210,8 +3219,11 @@ struct ServeCommand: AsyncParsableCommand {
             localAPIKey = nil
         }
 
-        if attachEngine && resolved.privacyClassBeta {
-            throw ValidationError("privacy_class is not supported with --attach-engine in Phase 1")
+        if attachEngine {
+            if resolved.privacyClassBeta {
+                throw ValidationError("privacy_class is not supported with --attach-engine in Phase 1")
+            }
+            resolved.relayBlindEnabled = false
         }
 
         let privacyLabIdentityScope = try Self.validatePrivacyLabIdentityScopeIfRequested(
@@ -3526,7 +3538,7 @@ struct ServeCommand: AsyncParsableCommand {
                         allowAdoptedHandoffRecovery: startupReloadFenceAuthorized
                     )
                 },
-                resolveEngineVerifiedArtifactSHA256: attachEngine ? { [engineSocket] in
+                resolveEngineVerifiedArtifact: attachEngine ? { [engineSocket] in
                     let socketURL: URL
                     if let rawSocket = engineSocket?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSocket.isEmpty {
                         let expanded = (rawSocket as NSString).expandingTildeInPath
@@ -3548,7 +3560,7 @@ struct ServeCommand: AsyncParsableCommand {
                     preconnectedEngineClient = client
                     preconnectedEngineAck = ack
                     preconnectedEngineSocketURL = socketURL
-                    return ack.snapshot?.verifiedArtifactSHA256
+                    return (ack.snapshot?.verifiedArtifactSHA256, ack.snapshot?.verifiedArtifactPath)
                 } : nil,
                 staticInputs: serveStartStaticInputs
             )
@@ -5965,7 +5977,7 @@ struct ServeCommand: AsyncParsableCommand {
             try Self.acquireProviderServeLock(config)
         },
         afterServeLockAcquired: () throws -> Void = {},
-        resolveEngineVerifiedArtifactSHA256: (() async throws -> String?)? = nil,
+        resolveEngineVerifiedArtifact: (() async throws -> (sha256: String?, path: String?))? = nil,
         staticInputs: AutotuneStaticInputs = AutotuneStaticInputs(),
         artifactResolver: CachedModelArtifactResolver = CachedModelArtifactResolver()
     ) async throws -> ServeStartupPreflightResult {
@@ -5977,7 +5989,7 @@ struct ServeCommand: AsyncParsableCommand {
         )
         do {
             try afterServeLockAcquired()
-            let engineVerifiedArtifactSHA256 = try await resolveEngineVerifiedArtifactSHA256?()
+            let engineVerifiedArtifact = try await resolveEngineVerifiedArtifact?()
             let modelPreflight: ModelArtifactPreflightOutcome
             do {
                 modelPreflight = try await Self.runModelArtifactPreflightOutcome(
@@ -5989,7 +6001,8 @@ struct ServeCommand: AsyncParsableCommand {
                     persistConfigMigration: true,
                     shardStage: shardStage,
                     attachEngine: attachEngine,
-                    engineVerifiedArtifactSHA256: engineVerifiedArtifactSHA256
+                    engineVerifiedArtifactSHA256: engineVerifiedArtifact?.sha256,
+                    engineVerifiedArtifactPath: engineVerifiedArtifact?.path
                 )
             } catch where joiningCoordinator || resolved.donorMode {
                 throw ServeCatalogPreflightError(underlying: error)

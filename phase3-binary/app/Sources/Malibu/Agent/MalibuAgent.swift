@@ -64,7 +64,7 @@ final class MalibuAgent: ObservableObject {
     static let liveEarningsRefreshMinimumInterval: TimeInterval = 5
     /// First timestamp of the current local health/status miss streak.
     /// Cleared on a successful `/v1/status` refresh.
-    private var localStatusMissStartedAt: Date?
+    var localStatusMissStartedAt: Date?
     private var dashboardObservationFileURLForTest: URL?
     private var latestReleaseFetchedAt: Date?
     /// No latest-release fetch before this time (#2036): set after a failure
@@ -841,7 +841,7 @@ final class MalibuAgent: ObservableObject {
         } ?? false
         var hardFailClosed = false
         let identityMismatch = status != nil && !identityMatched
-        let effectiveEnginePID = enginePID ?? status?.engineRuntime?.pid ?? snapshot.engineRuntime?.pid
+        let effectiveEnginePID = enginePID ?? status?.engineRuntime?.pid
         if let status, identityMatched, isLocalOnly, expectedProviderID == nil {
             providerStartFailure = nil
             localStatusMissStartedAt = nil
@@ -985,16 +985,22 @@ final class MalibuAgent: ObservableObject {
             launchdPID: launchdPID,
             engineAlive: effectiveEnginePID != nil
         ) {
-            // Identity mismatch and a missing launchd pid are hard fails.
-            // HTTP misses with a live pid (or warm split engine inside grace) keep last-confirmed Live.
+            // Identity mismatch and a missing launchd pid are hard fails for the control plane.
+            // Preserve warm engine state only while the engine PID/status is genuinely observed alive
+            // and identity matched, so stale engine state is cleared if both processes stop.
             let pidGone = launchdPID == nil
-            hardFailClosed = (pidGone && effectiveEnginePID == nil) || identityMismatch
+            let engineGone = effectiveEnginePID == nil
+            let controlPlaneHardFail = pidGone || identityMismatch
+            hardFailClosed = controlPlaneHardFail
+            let preserveWarmEngine = !engineGone && !identityMismatch
             snapshot.invalidateLocalStatusObservation(
-                clearBuyerServingHold: hardFailClosed,
-                preserveWarmEngine: effectiveEnginePID != nil && !hardFailClosed
+                clearBuyerServingHold: controlPlaneHardFail,
+                preserveWarmEngine: preserveWarmEngine
             )
-            if hardFailClosed {
+            if !preserveWarmEngine {
                 ProviderConfig.updateSplitEnginePort(nil)
+            }
+            if controlPlaneHardFail {
                 invalidateProviderProjectionFreshness()
             }
         } else {
@@ -1266,7 +1272,7 @@ final class MalibuAgent: ObservableObject {
     /// adds one throttled earnings refresh over the control socket.
     func runLiveActivityPolling(intervalNanoseconds: UInt64 = 1_000_000_000) async {
         while !Task.isCancelled {
-            if !isShuttingDown, let port = ProviderConfig.readDirectInferencePort() {
+            if !isShuttingDown, let port = ProviderConfig.readHTTPPort() {
                 let health = await InstalledProviderMonitor.fetchHealth(port: port, timeout: 1)
                 guard !Task.isCancelled else { return }
                 applyLiveHealth(health)

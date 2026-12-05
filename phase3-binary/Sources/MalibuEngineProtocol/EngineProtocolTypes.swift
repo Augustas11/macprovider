@@ -61,12 +61,30 @@ public struct EngineTenantSpec: Codable, Sendable, Equatable {
         tpmCap: Int? = nil,
         enabled: Bool = true
     ) {
-        self.tenantID = tenantID
+        self.tenantID = tenantID.trimmingCharacters(in: .whitespacesAndNewlines)
         self.tokenSHA256 = tokenSHA256.lowercased()
         self.maxSlots = max(1, maxSlots)
         self.rpmCap = rpmCap
         self.tpmCap = tpmCap
         self.enabled = enabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawTenant = try c.decode(String.self, forKey: .tenantID)
+        let rawTokenSHA = try c.decode(String.self, forKey: .tokenSHA256)
+        let rawMaxSlots = try c.decodeIfPresent(Int.self, forKey: .maxSlots) ?? 1
+        let rawRPM = try c.decodeIfPresent(Int.self, forKey: .rpmCap)
+        let rawTPM = try c.decodeIfPresent(Int.self, forKey: .tpmCap)
+        let rawEnabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.init(
+            tenantID: rawTenant,
+            tokenSHA256: rawTokenSHA,
+            maxSlots: rawMaxSlots,
+            rpmCap: rawRPM,
+            tpmCap: rawTPM,
+            enabled: rawEnabled
+        )
     }
 }
 
@@ -150,12 +168,14 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
     public var nativeMTPSupported: Bool?
     public var nativeMTPMode: String?
     public var kvDiskActivated: Bool?
+    public var kvDiskEnabled: Bool?
     public var kvDiskBytesUsed: Int64?
     public var kvDiskMaxBytes: Int64?
     public var modelProgressTokens: Int64?
     public var isSettlementReceiptEligible: Bool
     public var settlementRuntimeSource: String?
     public var verifiedArtifactSHA256: String?
+    public var verifiedArtifactPath: String?
 
     enum CodingKeys: String, CodingKey {
         case instanceID = "instance_id"
@@ -190,12 +210,14 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         case nativeMTPSupported = "native_mtp_supported"
         case nativeMTPMode = "native_mtp_mode"
         case kvDiskActivated = "kv_disk_activated"
+        case kvDiskEnabled = "kv_disk_enabled"
         case kvDiskBytesUsed = "kv_disk_bytes_used"
         case kvDiskMaxBytes = "kv_disk_max_bytes"
         case modelProgressTokens = "model_progress_tokens"
         case isSettlementReceiptEligible = "is_settlement_receipt_eligible"
         case settlementRuntimeSource = "settlement_runtime_source"
         case verifiedArtifactSHA256 = "verified_artifact_sha256"
+        case verifiedArtifactPath = "verified_artifact_path"
     }
 
     public init(
@@ -231,12 +253,14 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         nativeMTPSupported: Bool? = nil,
         nativeMTPMode: String? = nil,
         kvDiskActivated: Bool? = nil,
+        kvDiskEnabled: Bool? = nil,
         kvDiskBytesUsed: Int64? = nil,
         kvDiskMaxBytes: Int64? = nil,
         modelProgressTokens: Int64? = nil,
         isSettlementReceiptEligible: Bool = true,
         settlementRuntimeSource: String? = nil,
-        verifiedArtifactSHA256: String? = nil
+        verifiedArtifactSHA256: String? = nil,
+        verifiedArtifactPath: String? = nil
     ) {
         self.instanceID = instanceID
         self.pid = pid
@@ -270,12 +294,14 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         self.nativeMTPSupported = nativeMTPSupported
         self.nativeMTPMode = nativeMTPMode
         self.kvDiskActivated = kvDiskActivated
+        self.kvDiskEnabled = kvDiskEnabled
         self.kvDiskBytesUsed = kvDiskBytesUsed
         self.kvDiskMaxBytes = kvDiskMaxBytes
         self.modelProgressTokens = modelProgressTokens
         self.isSettlementReceiptEligible = isSettlementReceiptEligible
         self.settlementRuntimeSource = settlementRuntimeSource
         self.verifiedArtifactSHA256 = verifiedArtifactSHA256
+        self.verifiedArtifactPath = verifiedArtifactPath
     }
 
     public func statusJSONObject() -> [String: Any] {
@@ -304,6 +330,7 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         if let slotsTotal { dict["slots_total"] = slotsTotal }
         if let slotsFree { dict["slots_free"] = slotsFree }
         if let verifiedArtifactSHA256 { dict["verified_artifact_sha256"] = verifiedArtifactSHA256 }
+        if let verifiedArtifactPath { dict["verified_artifact_path"] = verifiedArtifactPath }
         return dict
     }
 }

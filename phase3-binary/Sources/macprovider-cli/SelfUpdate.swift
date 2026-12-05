@@ -1459,15 +1459,6 @@ struct SelfUpdate {
                 launchedExecutableURL: Bundle.main.executableURL
             ))
             : nil
-        let controlPlaneBinaryUnchanged: Bool = {
-            guard replaceBinary == nil,
-                  let current,
-                  let prevSHA = try? AutoUpdateMarkerStore.sha256(file: current),
-                  let nextSHA = try? AutoUpdateMarkerStore.sha256(file: newBinary) else {
-                return false
-            }
-            return prevSHA == nextSHA
-        }()
         if replaceBinary == nil {
             guard let current else { throw UpdateError.currentBinaryUnknown }
             let updateID = UUID().uuidString.lowercased()
@@ -1558,7 +1549,7 @@ struct SelfUpdate {
         do {
             if let restartLaunchd {
                 try restartLaunchd()
-            } else if !controlPlaneBinaryUnchanged {
+            } else {
                 try restartLaunchdIfInstalled()
             }
         } catch let restartError {

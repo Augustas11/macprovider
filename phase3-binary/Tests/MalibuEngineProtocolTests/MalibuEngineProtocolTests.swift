@@ -72,8 +72,14 @@ final class MalibuEngineProtocolTests: XCTestCase {
         let tenantsURL = dir.appendingPathComponent("external-tenants.json")
         let token = "antseed_secret_token_123"
         let hash = EngineExternalTenantStore.sha256Hex(token: token)
+        let hashUpper = hash.uppercased()
+        let disabledToken = "disabled_secret_token"
+        let disabledHash = EngineExternalTenantStore.sha256Hex(token: disabledToken)
         let json = """
-        {"tenants":[{"tenant_id":"antseed","token_sha256":"\(hash)","max_slots":2,"rpm_cap":10,"enabled":true}]}
+        {"tenants":[
+          {"tenant_id":" antseed ","token_sha256":"\(hashUpper)","max_slots":0,"rpm_cap":10,"enabled":true},
+          {"tenant_id":"disabled-t","token_sha256":"\(disabledHash)","max_slots":1,"enabled":false}
+        ]}
         """
         try json.write(to: tenantsURL, atomically: true, encoding: .utf8)
 
@@ -81,16 +87,67 @@ final class MalibuEngineProtocolTests: XCTestCase {
         _ = chmod(tenantsURL.path, 0o644)
         XCTAssertThrowsError(try EngineExternalTenantStore.loadIfPresent(at: tenantsURL))
 
-        // 0600 loads cleanly and authenticates constant-time.
+        // 0600 loads cleanly, normalizes specs, and rejects disabled tenants.
         _ = chmod(tenantsURL.path, 0o600)
         let store = try EngineExternalTenantStore.loadIfPresent(at: tenantsURL)
         let tenant = try XCTUnwrap(store.authenticate(bearerToken: token))
         XCTAssertEqual(tenant.tenantID, "antseed")
+        XCTAssertEqual(tenant.maxSlots, 1)
+        XCTAssertNil(store.authenticate(bearerToken: disabledToken))
         XCTAssertNil(store.authenticate(bearerToken: "wrong_token"))
-        XCTAssertEqual(
-            EngineExternalTenantStore.namespacedConversationKey("conv_abc", tenantID: "antseed"),
-            "ext:antseed:conv_abc"
+
+        let key1 = EngineExternalTenantStore.namespacedConversationKey("conv_abc", tenantID: "antseed")
+        XCTAssertNotNil(key1)
+        XCTAssertTrue(key1?.hasPrefix("conv:ext-") == true)
+        XCTAssertTrue(key1?.hasSuffix(":conv_abc") == true)
+        XCTAssertNotEqual(
+            EngineExternalTenantStore.namespacedConversationKey("x", tenantID: "a:b"),
+            EngineExternalTenantStore.namespacedConversationKey("x", tenantID: "a_b")
         )
+    }
+
+    func testStaleControllerEpochIsRejectedByServer() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let delegate = MockEngineIPCDelegate()
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client1 = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack1 = try await client1.connect()
+        XCTAssertEqual(ack1.controllerEpoch, 1)
+
+        let client2 = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack2 = try await client2.connect()
+        XCTAssertEqual(ack2.controllerEpoch, 2)
+        defer { Task { await client2.detach(keepWarm: true) } }
+
+        // Superseded client1 cannot run control commands or streams anymore.
+        do {
+            _ = try await client1.control(action: "snapshot", timeoutSeconds: 2)
+            XCTFail("superseded client1 must fail")
+        } catch {
+            // expected streamClosed or stale_controller_epoch
+        }
     }
 
     func testThreeTierAdmissionArbiterPolicies() async throws {

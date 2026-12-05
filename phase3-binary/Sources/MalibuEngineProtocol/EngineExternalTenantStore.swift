@@ -53,13 +53,16 @@ public final class EngineExternalTenantStore: @unchecked Sendable {
     }
 
     /// Strict KV conversation key prefix for Tier-1 tenants so prompts/KV never collide across tenants or Malibu.
+    /// Uses `conv:` prefix so `ChatCompletionRequest.validConversationKey` accepts it, while `ext-<16hex>-`
+    /// prevents collisions across tenants (`a:b` vs `a_b`) and never matches `conv:kvs-synth:`.
     public static func namespacedConversationKey(_ rawKey: String?, tenantID: String) -> String? {
         guard let trimmed = rawKey?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
             return nil
         }
-        let safeTenant = tenantID.replacingOccurrences(of: ":", with: "_")
-        return "ext:\(safeTenant):\(trimmed)"
+        let trimmedTenant = tenantID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tenantHash = sha256Hex(token: trimmedTenant).prefix(16)
+        return "conv:ext-\(tenantHash):\(trimmed)"
     }
 
     public static func loadIfPresent(at url: URL) throws -> EngineExternalTenantStore {
@@ -124,7 +127,15 @@ public final class EngineExternalTenantStore: @unchecked Sendable {
         for spec in specs {
             let trimmedID = spec.tenantID.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedID.isEmpty, spec.tokenSHA256.count == 64 else { continue }
-            nextSpecs[trimmedID] = spec
+            let normalized = EngineTenantSpec(
+                tenantID: trimmedID,
+                tokenSHA256: spec.tokenSHA256,
+                maxSlots: spec.maxSlots,
+                rpmCap: spec.rpmCap,
+                tpmCap: spec.tpmCap,
+                enabled: spec.enabled
+            )
+            nextSpecs[trimmedID] = normalized
             if usageByID[trimmedID] == nil {
                 usageByID[trimmedID] = EngineTenantUsageSnapshot(tenantID: trimmedID)
             }
@@ -141,7 +152,7 @@ public final class EngineExternalTenantStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         for spec in specsByID.values {
-            if EnginePeerAuthenticator.constantTimeEqual(presentedHash, spec.tokenSHA256) {
+            if spec.enabled, EnginePeerAuthenticator.constantTimeEqual(presentedHash, spec.tokenSHA256) {
                 return spec
             }
         }

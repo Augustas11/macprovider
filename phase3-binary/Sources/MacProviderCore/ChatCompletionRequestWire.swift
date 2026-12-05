@@ -236,6 +236,9 @@ public struct ChatCompletionRequestWire: Codable, Sendable {
             promptSource: promptSource,
             conversationKey: conversationKey,
             conversationCacheOnly: conversationCacheOnly,
+            // Phase 1 invariant (SPEC-037-R014): `macprovider-cli --attach-engine` returns
+            // `isFleetCachePurgeReady() == false` so fleet-cache grants stay off in Phase 1;
+            // `malibu-engine` keeps `fleetCacheGrant: nil` and fails closed on `.relay`/`.tier2` disk cache writes.
             fleetCacheGrant: nil,
             requestID: requestID,
             topLevelKeys: Set(topLevelKeys),

@@ -203,6 +203,10 @@ public final class EngineIPCServer: @unchecked Sendable {
             return
         }
 
+        let isCurrentActiveController: Bool = lock.withLock {
+            activeController?.id == state.id
+        }
+
         switch frame.opcode {
         case .detach:
             let req = try? EngineJSONCodec.decode(EngineDetachRequest.self, from: frame.payload)
@@ -210,15 +214,31 @@ public final class EngineIPCServer: @unchecked Sendable {
             state.channel.writeAndFlush(ack).whenComplete { _ in
                 state.channel.close(promise: nil)
             }
-            if let delegate, let epoch = state.controllerEpoch {
+            if let delegate,
+               isCurrentActiveController,
+               let epoch = state.controllerEpoch,
+               req == nil || req?.controllerEpoch == epoch {
                 Task {
                     await delegate.handleControllerDetach(controllerEpoch: epoch, keepWarm: req?.keepWarm ?? true)
                 }
             }
 
         case .controlRequest:
-            guard let delegate,
-                  let req = try? EngineJSONCodec.decode(EngineControlRequest.self, from: frame.payload) else {
+            guard let delegate else { return }
+            guard let req = try? EngineJSONCodec.decode(EngineControlRequest.self, from: frame.payload) else {
+                let err = EngineControlResponse(requestID: "", ok: false, errorCode: "invalid_request", errorMessage: "Malformed control request payload")
+                if let payload = try? EngineJSONCodec.encode(err) {
+                    state.channel.writeAndFlush(EngineWireFrame(streamID: 0, opcode: .controlResponse, payload: payload), promise: nil)
+                }
+                return
+            }
+            guard isCurrentActiveController,
+                  let epoch = state.controllerEpoch,
+                  req.controllerEpoch == epoch else {
+                let err = EngineControlResponse(requestID: req.requestID, ok: false, errorCode: "stale_controller_epoch", errorMessage: "Controller epoch superseded or inactive")
+                if let payload = try? EngineJSONCodec.encode(err) {
+                    state.channel.writeAndFlush(EngineWireFrame(streamID: 0, opcode: .controlResponse, payload: payload), promise: nil)
+                }
                 return
             }
             Task {
@@ -229,9 +249,27 @@ public final class EngineIPCServer: @unchecked Sendable {
             }
 
         case .inferStart:
-            guard frame.streamID > 0,
-                  let delegate,
-                  let req = try? EngineJSONCodec.decode(EngineInferRequest.self, from: frame.payload) else {
+            guard frame.streamID > 0, let delegate else { return }
+            guard let req = try? EngineJSONCodec.decode(EngineInferRequest.self, from: frame.payload) else {
+                let err = EngineInferError(status: 400, message: "Malformed infer request payload", code: "invalid_request", inferenceRan: false)
+                if let data = try? EngineJSONCodec.encode(err) {
+                    state.channel.writeAndFlush(
+                        EngineWireFrame(streamID: frame.streamID, opcode: .inferError, flags: [.endOfStream], payload: data),
+                        promise: nil
+                    )
+                }
+                return
+            }
+            guard isCurrentActiveController,
+                  let epoch = state.controllerEpoch,
+                  req.controllerEpoch == epoch else {
+                let err = EngineInferError(status: 409, message: "Controller epoch superseded or inactive", code: "stale_controller_epoch", retryable: true, inferenceRan: false)
+                if let data = try? EngineJSONCodec.encode(err) {
+                    state.channel.writeAndFlush(
+                        EngineWireFrame(streamID: frame.streamID, opcode: .inferError, flags: [.endOfStream], payload: data),
+                        promise: nil
+                    )
+                }
                 return
             }
             let streamID = frame.streamID
@@ -312,6 +350,17 @@ public final class EngineIPCServer: @unchecked Sendable {
     }
 
     private func handleHello(_ frame: EngineWireFrame, state: EngineServerConnectionState) {
+        if state.helloCompleted {
+            let ack = EngineHelloAck(accepted: false, rejectionReason: "duplicate_hello")
+            if let data = try? EngineJSONCodec.encode(ack) {
+                state.channel.writeAndFlush(EngineWireFrame(streamID: 0, opcode: .helloAck, payload: data)).whenComplete { _ in
+                    state.channel.close(promise: nil)
+                }
+            } else {
+                state.channel.close(promise: nil)
+            }
+            return
+        }
         guard let req = try? EngineJSONCodec.decode(EngineHelloRequest.self, from: frame.payload),
               req.protocolVersion == EngineProtocolConstants.protocolVersion,
               let peer = state.peerIdentity else {
