@@ -326,6 +326,11 @@ struct ContinuousBatchSchedulerConfiguration: Sendable, Equatable {
     /// a backend whose model runs the slices bit-identically sets it
     /// (`glm5_next`, `ModelRuntime.schedulerWidePrefillChunkTokens`).
     let widePrefillChunkTokens: Int?
+    /// The decode time-share, the wide-forward time bound and the preparation
+    /// hold (SPEC-038 FR-CB2). Set only for GLM pagedMLA (`glm5_next`,
+    /// `ModelRuntime.schedulerPrefillTimeShare`), the one family they were
+    /// measured on; every other family schedules prefill and decode as before.
+    let prefillTimeShare: Bool
     /// Whether one prefill group may hold rows at different prompt offsets
     /// (SPEC-038 FR-CB2 ragged shared prefill). Set only when the backend runs
     /// that shape in one forward (`PagedKVSharedForwardBackend
@@ -408,6 +413,7 @@ struct ContinuousBatchSchedulerConfiguration: Sendable, Equatable {
         serialPrefillStride: Bool = false,
         serialPrefillReservesLastToken: Bool = false,
         widePrefillChunkTokens: Int? = nil,
+        prefillTimeShare: Bool = false,
         allowsRaggedPrefillOffsets: Bool = false,
         nativeMTPPromptRowsJoinRaggedPrefill: Bool = false,
         nativeMTPDrafterPromptWindow: Int? = nil,
@@ -454,6 +460,7 @@ struct ContinuousBatchSchedulerConfiguration: Sendable, Equatable {
         // stride and the reference partition keep their own.
         self.widePrefillChunkTokens = serialPrefillStride || referencePrefillStepSize != nil
             ? nil : widePrefillChunkTokens.map { max(1, $0) }
+        self.prefillTimeShare = prefillTimeShare
         self.maxPrefillRowsPerIteration = referencePrefillStepSize == nil ? max(1, maxPrefillRowsPerIteration) : 1
         self.prefillGrouping = prefillGrouping
         self.maxPromptChunkTokens = max(1, maxPromptChunkTokens)
@@ -532,6 +539,40 @@ struct ContinuousBatchSchedulerConfiguration: Sendable, Equatable {
     /// 308 ms per token while a prompt prefilled, against 100 ms at 8.
     /// Larger chunks scale in `ModelRuntime.decodeStepsWhilePrefilling`.
     static let defaultDecodeStepsWhilePrefilling = 8
+
+    /// Decode time owed to rows already decoding per unit of prefill time a
+    /// turn spent while they waited, as numerator / denominator: after a
+    /// prefill turn of T the decoding rows run decode windows for at least
+    /// T / 2 before the next prefill turn, so a long prompt keeps about two
+    /// thirds of the GPU and the decoding rows about one third. Before this a
+    /// 2048-token GLM-5.3-Flash chunk at a 100K+ offset (about 6.5 s on the
+    /// M3 Ultra) was followed by one 16-step window (about 0.5 s): running
+    /// rows got about 3 tok/s. Every share ends in a prefill turn, so the
+    /// prompt still advances at least one chunk per period.
+    /// `prefillTimeShare` families only.
+    static let decodeSharePerPrefillTimeNumerator: UInt64 = 1
+    static let decodeSharePerPrefillTimeDenominator: UInt64 = 2
+    /// Bound on decode time owed after one prefill turn, so a slow or stalled
+    /// prefill measurement never holds the prompt back longer than this.
+    static let maxDecodeShareNanoseconds: UInt64 = 30_000_000_000
+    /// A wide prefill forward (#2451) is taken only when the row's measured
+    /// chunk time predicts it ends within this bound. A request that arrives
+    /// mid-forward waits for the forward to end; a 4096-token GLM forward at
+    /// a long offset is about 13 s, a single chunk half of that.
+    static let widePrefillForwardBoundNanoseconds: UInt64 = 2_000_000_000
+    /// With no chunk time measured yet, a row's forward may be wide only
+    /// below this prompt offset: a cached turn or a resumed row starting
+    /// deep in its prompt runs one measured chunk first.
+    static let widePrefillUnmeasuredCursorLimit = 4_096
+    /// A short arrival (`shortPromptLeadsPrefill`) prefills below this prompt
+    /// offset only: one chunk at a deep offset (a long cached follow-up) is
+    /// a long forward and waits for the decode share like any other.
+    static let shortArrivalPrefillOffsetLimit = 4_096
+    /// Longest a long prompt's next prefill turn waits for requests still in
+    /// runtime preparation (`ContinuousBatchArrivalGauge`) to submit. They
+    /// need the model container for a few milliseconds, which the next
+    /// forward would hold for seconds.
+    static let arrivalPreparationWaitNanoseconds: UInt64 = 1_000_000_000
     static let defaultDecodeHeadroomTokens = 128
     static let defaultPrefillRowsPerIteration = 4
     // Prefill per-iteration token budget when the operator sets no
@@ -2625,7 +2666,81 @@ extension ContinuousBatchSchedulerError {
     }
 }
 
+/// The uptime clock the decode time-share, the wide-forward bound and the
+/// preparation hold read and sleep on. Tests inject a manual clock.
+struct ContinuousBatchSchedulerClock: Sendable {
+    let now: @Sendable () -> UInt64
+    let sleep: @Sendable (UInt64) async -> Void
+
+    static let system = ContinuousBatchSchedulerClock(
+        now: { DispatchTime.now().uptimeNanoseconds },
+        sleep: { try? await Task.sleep(nanoseconds: $0) }
+    )
+}
+
+/// Requests that can join the scheduler next but are still in runtime
+/// preparation (rendering and tokenizing on the model container). A prefill
+/// forward holds the container, so a request arriving during one waits for
+/// it, and the pump would start the next long forward before the request
+/// submits. The pump holds a long prompt's next turn briefly while one is
+/// pending (`arrivalPreparationWaitNanoseconds`).
+///
+/// An entry counts only while its request holds its buyer permit on the
+/// attached batched route: `begin` inside the permit, `handOff` when
+/// preflight releases it (the entry then counts for `handOffGraceNanoseconds`
+/// only, until the serving path begins again inside its own permit), `end`
+/// at submit and on every exit. `entryLifetimeNanoseconds` bounds an entry
+/// no exit ended. A disabled gauge (`prefillTimeShare` off) records nothing.
+final class ContinuousBatchArrivalGauge: @unchecked Sendable {
+    static let entryLifetimeNanoseconds: UInt64 = 30_000_000_000
+    static let handOffGraceNanoseconds: UInt64 = 50_000_000
+    let enabled: Bool
+    private let clock: ContinuousBatchSchedulerClock
+    private let lock = NSLock()
+    private var deadlines: [String: UInt64] = [:]
+
+    init(enabled: Bool, clock: ContinuousBatchSchedulerClock = .system) {
+        self.enabled = enabled
+        self.clock = clock
+    }
+
+    func begin(_ requestID: String) {
+        guard enabled else { return }
+        let deadline = clock.now() &+ Self.entryLifetimeNanoseconds
+        lock.lock()
+        deadlines[requestID] = deadline
+        lock.unlock()
+    }
+
+    func handOff(_ requestID: String) {
+        guard enabled else { return }
+        let deadline = clock.now() &+ Self.handOffGraceNanoseconds
+        lock.lock()
+        if let current = deadlines[requestID] { deadlines[requestID] = min(current, deadline) }
+        lock.unlock()
+    }
+
+    func end(_ requestID: String) {
+        guard enabled else { return }
+        lock.lock()
+        deadlines.removeValue(forKey: requestID)
+        lock.unlock()
+    }
+
+    var pending: Bool {
+        guard enabled else { return false }
+        let now = clock.now()
+        lock.lock()
+        defer { lock.unlock() }
+        deadlines = deadlines.filter { $0.value > now }
+        return !deadlines.isEmpty
+    }
+}
+
 actor ContinuousBatchScheduler {
+    /// Requests in runtime preparation, not yet submitted.
+    nonisolated let arrivalGauge: ContinuousBatchArrivalGauge
+    private let clock: ContinuousBatchSchedulerClock
     /// Operator log line for a submit-time context rejection; the relay
     /// collapses it into `error_context_exceeded`, so the numbers live here.
     /// The provider log is a file on disk, so a privacy-class request
@@ -2701,6 +2816,10 @@ actor ContinuousBatchScheduler {
         /// Prefill turns a row with less prompt left led while this row stood
         /// ahead of it (`ContinuousBatchPrefillOrder`). Never reset.
         var prefillBypassTurns = 0
+        /// Wall time per balanced chunk of this row's last prefill forward,
+        /// nil before its first. Decides whether its next forward may be wide
+        /// (`widePrefillFitsBound`).
+        var lastPrefillChunkNanoseconds: UInt64?
         var snapshot: ContinuousBatchSchedulerSnapshot
         /// Keyed hybrid rows: recurrent state at each reached prompt checkpoint
         /// plus the terminal covered-token checkpoint.
@@ -2874,6 +2993,9 @@ actor ContinuousBatchScheduler {
     /// Consecutive pump passes that ran a decode step yet applied no token
     /// and finished no row.
     private var decodePassesWithoutProgress = 0
+    /// Decode time the decoding rows are still owed for the last prefill turn
+    /// that ran while they waited (`decodeSharePerPrefillTimeNumerator`).
+    private var decodeShareOwedNanoseconds: UInt64 = 0
     /// A pump that keeps stepping active rows without a token or terminal
     /// result for this many passes fails them instead of spinning.
     static let decodePassesWithoutProgressLimit = 64
@@ -3002,7 +3124,8 @@ actor ContinuousBatchScheduler {
         backend: any ContinuousBatchSchedulerBackend,
         replayAuthority: any ContinuousBatchSchedulerReplayAuthority,
         contiguousCacheBridge: (any ContinuousBatchRetainedCacheBridge)? = nil,
-        reclaimIdleRetainedPagedKV: IdleRetainedPagedKVReclaimer? = nil
+        reclaimIdleRetainedPagedKV: IdleRetainedPagedKVReclaimer? = nil,
+        clock: ContinuousBatchSchedulerClock = .system
     ) {
         // SPEC-038 FR-CB9: the one place every batching path passes through.
         // Serve and the lab commands refuse earlier with a clean error; this
@@ -3018,6 +3141,8 @@ actor ContinuousBatchScheduler {
         self.replayAuthority = replayAuthority
         self.contiguousCacheBridge = contiguousCacheBridge
         self.reclaimIdleRetainedPagedKV = reclaimIdleRetainedPagedKV
+        self.clock = clock
+        self.arrivalGauge = ContinuousBatchArrivalGauge(enabled: configuration.prefillTimeShare, clock: clock)
     }
 
     static func localCapabilityReason(
@@ -3040,6 +3165,7 @@ actor ContinuousBatchScheduler {
         tokenSink: @escaping ContinuousBatchSchedulerTokenSink = { _ in },
         onStarted: (@Sendable () -> Void)? = nil
     ) async throws -> ContinuousBatchSchedulerResult {
+        arrivalGauge.end(request.id)
         do {
             try Task.checkCancellation()
         } catch {
@@ -4056,9 +4182,14 @@ actor ContinuousBatchScheduler {
             reportSharedMemoryCommitment()
             let holdCohortDecode = admissionOrPrefillProgressed && selfCheckCohortDecodeHeld
             admissionOrPrefillProgressed = false
+            var decodeProgressed = false
             if !activeDecode.isEmpty && !holdCohortDecode {
                 let progressBefore = rowProgressEvents
+                let decodeStartedNs = clock.now()
                 await runDecodeStep()
+                let decodeNs = clock.now() &- decodeStartedNs
+                decodeShareOwedNanoseconds -= min(decodeShareOwedNanoseconds, decodeNs)
+                decodeProgressed = rowProgressEvents != progressBefore
                 madeProgress = true
                 if rowProgressEvents == progressBefore, !activeDecode.isEmpty {
                     decodePassesWithoutProgress += 1
@@ -4077,6 +4208,7 @@ actor ContinuousBatchScheduler {
             // Progress for the hold: a row reached prefill or decode, or a
             // prefill chunk ran. A pool-capacity bounce back to the queue is
             // not progress, so held decode then runs and frees blocks.
+            await waitForPreparingArrivals()
             let rowsBeforeAdmission = activePrompt.count + activeDecode.count
             if await admitWaitingRows() {
                 madeProgress = true
@@ -4088,9 +4220,26 @@ actor ContinuousBatchScheduler {
             // A buyer admitted just now does not share its first prefill turn.
             if await parkLocalRowsForBuyer() { madeProgress = true }
             if await failClosedIfNeeded() { break }
-            if await runPrefillStep() {
-                madeProgress = true
-                admissionOrPrefillProgressed = true
+            // A decode pass that moved no row, or no row left decoding, ends
+            // the share: prefill never waits on decode that cannot run.
+            // Owed time stays zero unless `prefillTimeShare` is on.
+            if !decodeProgressed || activeDecode.isEmpty { decodeShareOwedNanoseconds = 0 }
+            let prefillYields = decodeShareOwedNanoseconds > 0 && Self.prefillYieldsToDecode(
+                owedNanoseconds: decodeShareOwedNanoseconds,
+                shortPromptLeads: shortPromptLeadsPrefill()
+            )
+            if !prefillYields {
+                let rowsDecoding = !activeDecode.isEmpty
+                let prefillStartedNs = clock.now()
+                if await runPrefillStep() {
+                    madeProgress = true
+                    admissionOrPrefillProgressed = true
+                    if configuration.prefillTimeShare, rowsDecoding, !activeDecode.isEmpty {
+                        decodeShareOwedNanoseconds = Self.decodeShareNanoseconds(
+                            owed: decodeShareOwedNanoseconds,
+                            prefillNanoseconds: clock.now() &- prefillStartedNs)
+                    }
+                }
             }
             if await failClosedIfNeeded() { break }
             // Local rows give up their blocks before any buyer row does.
@@ -7055,6 +7204,7 @@ actor ContinuousBatchScheduler {
             var resumed = preemptedRows.remove(at: currentIndex)
             resumed.handle = handle
             resumed.prefillCursor = 0
+            resumed.lastPrefillChunkNanoseconds = nil
             activePrompt[resumed.request.id] = resumed
             promptOrder.append(resumed.request.id)
             madeProgress = true
@@ -7176,6 +7326,7 @@ actor ContinuousBatchScheduler {
         }
         backend.finish(requestID: parked.request.id)
         parked.prefillCursor = 0
+        parked.lastPrefillChunkNanoseconds = nil
         parked.recurrentCheckpoints = []
         if parked.generatedTokens.isEmpty {
             parked.promptSnapshot = nil
@@ -7930,9 +8081,12 @@ actor ContinuousBatchScheduler {
             }
         }
         let outputs: [ContinuousBatchPrefillOutput]
+        let forwardStartedNs = clock.now()
+        var forwardNanoseconds: UInt64 = 0
         do {
             let prefillStartedNs = DispatchTime.now().uptimeNanoseconds
             outputs = try await onRoute(prefillRoute) { try await backend.prefill(rows: prepared.map(\.input)) }
+            forwardNanoseconds = clock.now() &- forwardStartedNs
             CBTrace.log(nil, "hop_prefill rows=\(prepared.count) tokens=\(prepared.reduce(0) { $0 + $1.chunkCount }) ms=\((DispatchTime.now().uptimeNanoseconds - prefillStartedNs) / 1_000_000) decode_rows=\(activeDecode.count)")
             try validatePrefillOutputStructure(outputs, expectedRequestIDs: prepared.map { $0.row.request.id })
         } catch {
@@ -7952,6 +8106,11 @@ actor ContinuousBatchScheduler {
         await endPrefillDecodePause(pauseContinuation, consumer: pauseConsumer, armed: !pauseInputs.isEmpty)
         if cleanupFailedClosed { return true }
 
+        // Per balanced chunk across the whole call (a group's rows may run in
+        // back-to-back forwards that return together), measured when the
+        // backend returns, before the host-side decode-pause completions.
+        let forwardChunks = prepared.reduce(0) { $0 + max(1, $1.input.prefillSliceTokens?.count ?? 1) }
+        let chunkNanoseconds = forwardNanoseconds / UInt64(max(1, forwardChunks))
         let byID = Dictionary(uniqueKeysWithValues: outputs.map { ($0.requestID, $0) })
         for item in prepared {
             let id = item.row.request.id
@@ -7970,6 +8129,7 @@ actor ContinuousBatchScheduler {
                 continue
             }
             row.prefillCursor += item.chunkCount
+            row.lastPrefillChunkNanoseconds = chunkNanoseconds
             let checkpointDue = !row.isRecomputingDecodePrefix
                 && pendingRecurrentCheckpointPositions(for: row).contains(row.prefillCursor)
             let promptSnapshotDue = !row.isRecomputingDecodePrefix
@@ -8074,6 +8234,72 @@ actor ContinuousBatchScheduler {
         let (cohort, overflow) = chunk.multipliedReportingOverflow(by: configuration.maxPrefillRowsPerIteration)
         guard !overflow else { return budget }
         return max(budget, min(cohort, ContinuousBatchSchedulerConfiguration.maximumPrefillTokensPerIteration))
+    }
+
+    /// The decode time owed after a prefill turn of `prefillNanoseconds` ran
+    /// while rows decoded, added to what is still owed, bounded.
+    nonisolated static func decodeShareNanoseconds(owed: UInt64, prefillNanoseconds: UInt64) -> UInt64 {
+        typealias C = ContinuousBatchSchedulerConfiguration
+        let cap = C.maxDecodeShareNanoseconds
+        let (scaled, overflow) = prefillNanoseconds.multipliedReportingOverflow(by: C.decodeSharePerPrefillTimeNumerator)
+        guard !overflow else { return cap }
+        let (total, sumOverflow) = owed.addingReportingOverflow(scaled / C.decodeSharePerPrefillTimeDenominator)
+        return sumOverflow ? cap : min(total, cap)
+    }
+
+    /// The pump skips this pass's prefill turn while the decoding rows are
+    /// still owed decode time, unless the row leading prefill is a prompt of
+    /// one chunk: a short arrival prefills before the long prompt's next
+    /// chunk and adds its own time to the share.
+    nonisolated static func prefillYieldsToDecode(owedNanoseconds: UInt64, shortPromptLeads: Bool) -> Bool {
+        owedNanoseconds > 0 && !shortPromptLeads
+    }
+
+    /// Before a long prompt's next prefill turn, with no row decoding (the
+    /// hold never stalls decode), while requests are still in runtime
+    /// preparation and none waits here yet, sleep in short steps (bounded) so
+    /// their container work runs first and they are admitted and ordered
+    /// ahead of the long prompt's next chunk. `prefillTimeShare` only.
+    private func waitForPreparingArrivals() async {
+        guard configuration.prefillTimeShare, activeDecode.isEmpty, !activePrompt.isEmpty, waiting.isEmpty,
+              occupiedSlots < configuration.maxActiveRows,
+              holdMayContinue(until: .max), arrivalGauge.pending, !shortPromptLeadsPrefill() else { return }
+        let deadline = clock.now() &+ ContinuousBatchSchedulerConfiguration.arrivalPreparationWaitNanoseconds
+        while holdMayContinue(until: deadline), arrivalGauge.pending, waiting.isEmpty, pendingBindingChecks == 0 {
+            await clock.sleep(2_000_000)
+        }
+        while holdMayContinue(until: deadline), pendingBindingChecks > 0 {
+            await clock.sleep(1_000_000)
+        }
+    }
+
+    private func holdMayContinue(until deadline: UInt64) -> Bool {
+        Self.preparationHoldMayContinue(
+            draining: draining, backendCancellationPending: backendCancellationPending,
+            cleanupFailedClosed: cleanupFailedClosed, now: clock.now(), deadline: deadline)
+    }
+
+    /// The preparation hold ends on drain, backend cancellation, fail-closed
+    /// cleanup or its deadline.
+    nonisolated static func preparationHoldMayContinue(
+        draining: Bool, backendCancellationPending: Bool, cleanupFailedClosed: Bool, now: UInt64, deadline: UInt64
+    ) -> Bool {
+        !draining && !backendCancellationPending && !cleanupFailedClosed && now < deadline
+    }
+
+    /// The row that would lead the next prefill turn is a short arrival: it
+    /// has run no prefill forward since admission (or since its resume after
+    /// preemption), starts below `shortArrivalPrefillOffsetLimit`, and has at
+    /// most one chunk of its prompt left, counting what remains, so a shallow
+    /// cached turn counts its uncached part. A long prompt's own last chunk
+    /// and a deep cached follow-up are not.
+    private func shortPromptLeadsPrefill() -> Bool {
+        guard let head = prefillCandidateOrder().first, let row = activePrompt[head],
+              row.lastPrefillChunkNanoseconds == nil,
+              row.prefillCursor < ContinuousBatchSchedulerConfiguration.shortArrivalPrefillOffsetLimit
+        else { return false }
+        return row.prefillTokens.count - row.prefillCursor
+            <= min(configuration.maxPromptChunkTokens, configuration.maxPrefillTokensPerIteration)
     }
 
     /// Prompt rows in the order this turn offers them to a group
@@ -8262,10 +8488,45 @@ actor ContinuousBatchScheduler {
     /// chunk: only while no row decodes, so a decoding row never waits more
     /// than one chunk per decode window, and never for a native-MTP row, whose
     /// drafter is seeded from each forward's hidden states.
+    /// It is also nil while a buyer request waits to be admitted, and when the
+    /// row's last forward predicts a wide one would run past
+    /// `widePrefillForwardBoundNanoseconds`: a request arriving mid-forward
+    /// then waits at most one chunk (`widePrefillFitsBound`).
     private func widePrefillTokens(for row: Row) -> Int? {
         guard let wide = configuration.widePrefillChunkTokens, activeDecode.isEmpty, !row.usesNativeMTP
         else { return nil }
+        guard configuration.prefillTimeShare else { return wide }
+        let arrivalWaiting = pendingBindingChecks > pendingLocalBindingChecks
+            || !admittingRequests.isEmpty
+            || (waiting.contains { $0.localLease == nil } && occupiedSlots < configuration.maxActiveRows)
+        let chunk = min(configuration.maxPromptChunkTokens, configuration.maxPrefillTokensPerIteration)
+        guard Self.widePrefillFitsBound(
+            lastChunkNanoseconds: row.lastPrefillChunkNanoseconds,
+            chunksPerForward: (wide + chunk - 1) / max(1, chunk),
+            arrivalWaiting: arrivalWaiting,
+            prefillCursor: row.prefillCursor
+        ) else { return nil }
         return wide
+    }
+
+    /// A wide forward of `chunksPerForward` chunks is taken only with no
+    /// request waiting for admission and, once the row has a measured chunk
+    /// time, only when that many chunks fit `widePrefillForwardBoundNanoseconds`.
+    /// With no measurement yet it may be wide only below
+    /// `widePrefillUnmeasuredCursorLimit`.
+    nonisolated static func widePrefillFitsBound(
+        lastChunkNanoseconds: UInt64?,
+        chunksPerForward: Int,
+        arrivalWaiting: Bool,
+        prefillCursor: Int
+    ) -> Bool {
+        guard !arrivalWaiting else { return false }
+        guard let lastChunkNanoseconds else {
+            return prefillCursor < ContinuousBatchSchedulerConfiguration.widePrefillUnmeasuredCursorLimit
+        }
+        let (predicted, overflow) = lastChunkNanoseconds.multipliedReportingOverflow(
+            by: UInt64(max(1, chunksPerForward)))
+        return !overflow && predicted <= ContinuousBatchSchedulerConfiguration.widePrefillForwardBoundNanoseconds
     }
 
     /// The row's next balanced chunks (`balancedPrefillChunkEnd`, one after
@@ -8777,6 +9038,12 @@ actor ContinuousBatchScheduler {
 
     func buyerRowLimitForTest() -> Int {
         buyerRowLimit ?? configuration.maxActiveRows
+    }
+
+    /// Requests submitted and not yet prefilling: queued, admitting, or in
+    /// their binding check.
+    func arrivingCountForTest() -> Int {
+        waiting.count + admittingRequests.count + pendingBindingChecks
     }
 
     /// Whether the FCFS head may take a row now.

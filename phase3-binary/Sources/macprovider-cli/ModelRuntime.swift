@@ -2709,6 +2709,9 @@ actor ModelRuntime: ModelRuntimeServing {
     private var signalContinuations: [UUID: AsyncStream<SwapSignal>.Continuation] = [:]
     private var nextInFlightID: Int = 0
     private var inFlightCancellations: [Int: @Sendable () -> Void] = [:]
+    /// Scheduler request id of each registration that has an entry in
+    /// `ContinuousBatchArrivalGauge`, ended by `unregisterInFlight`.
+    private var arrivalRequestIDs: [Int: String] = [:]
     /// SPEC-001-R011: registrations made by `acquireLocalRequestHandle`, the
     /// local-origin admission path (local chat and token utilities).
     private var localRegistrationIDs: Set<Int> = []
@@ -9466,6 +9469,9 @@ maxTokens: 1,
     }
 
     func unregisterInFlight(_ id: Int) {
+        if let requestID = arrivalRequestIDs.removeValue(forKey: id) {
+            continuousBatchScheduler?.arrivalGauge.end(requestID)
+        }
         inFlightCancellations.removeValue(forKey: id)
         localRegistrationIDs.remove(id)
         localSerialRegistrationIDs.remove(id)
@@ -9474,6 +9480,8 @@ maxTokens: 1,
     }
 
     private func cancelAllInFlightForDrainTimeout() {
+        for requestID in arrivalRequestIDs.values { continuousBatchScheduler?.arrivalGauge.end(requestID) }
+        arrivalRequestIDs.removeAll()
         let cancels = Array(inFlightCancellations.values)
         inFlightCancellations.removeAll()
         localRegistrationIDs.removeAll()
@@ -9556,13 +9564,31 @@ maxTokens: 1,
         // lane; serial and vision snapshots retain container isolation.
         ModelLivenessTracker.shared.beginInference()
         defer { ModelLivenessTracker.shared.endInference() }
-        _ = try applyContinuousBatchingPolicy(request: request, snapshot: handle.snapshot)
+        let capability = try applyContinuousBatchingPolicy(request: request, snapshot: handle.snapshot)
+        // A request on the attached batched route prepares here and again in
+        // the serving path, each time waiting on the model container; the
+        // pump holds a long prompt's next forward for it
+        // (`ContinuousBatchArrivalGauge`). The entry begins inside the buyer
+        // permit, is handed off when preflight passes, ends when it throws,
+        // and `unregisterInFlight` ends whatever is left.
+        let arrivalGauge = continuousBatchScheduler?.arrivalGauge
+        let arrivalRequestID = Self.continuousBatchArrivalTracked(
+            capability: capability, attachDecision: pagedKVAttachDecision
+        ) && arrivalGauge?.enabled == true ? Self.schedulerRequestID(for: request) : nil
+        if let arrivalRequestID { arrivalRequestIDs[handle.registrationID] = arrivalRequestID }
+        var preflightPassed = false
+        defer {
+            if let arrivalRequestID {
+                if preflightPassed { arrivalGauge?.handOff(arrivalRequestID) } else { arrivalGauge?.end(arrivalRequestID) }
+            }
+        }
         if !request.containsNonTextMessageContentPart {
             try Self.enforcePagedKVPreflight(pagedKVAttachDecision)
         }
         try handle.drainCancelled.check()
         guard let container = handle.snapshot.container else {
             if testCompletion != nil {
+                preflightPassed = true
                 return
             }
             throw APIError(status: 503, message: "Model not loaded", type: "server_error", code: "model_not_loaded")
@@ -9577,6 +9603,7 @@ maxTokens: 1,
             // buyer under SPEC-001-R011) releases the gate without preparing.
             try Task.checkCancellation()
             try handle.drainCancelled.check()
+            if let arrivalRequestID { arrivalGauge?.begin(arrivalRequestID) }
             if !request.containsNonTextMessageContentPart,
                let lane = handle.snapshot.continuousBatchTextPreparationLane {
                 if let requestID = Self.schedulerRequestID(for: request) {
@@ -9615,6 +9642,7 @@ maxTokens: 1,
                 try Self.validatePromptTokenCount(lmInput.text.tokens.size, maxContextTokens: maxContextTokens)
             }
         }
+        preflightPassed = true
     }
 
 
@@ -11050,6 +11078,10 @@ maxTokens: 1,
             ? stopTokenFilter : NativeVisionProfile.stopTokenFilter
         let selectionModelID = toolSelectionModelID(snapshot)
         let timeline = RequestTimeline.current ?? RequestTimeline()
+        // The pump holds a long prompt's next forward for this request's
+        // container work (`ContinuousBatchArrivalGauge`); submit ends it.
+        scheduler.arrivalGauge.begin(schedulerRequestID)
+        defer { scheduler.arrivalGauge.end(schedulerRequestID) }
         CBTrace.logPreparation(schedulerRequestID, "rt_cb_prepare_begin path=complete")
         let (prepared, detokenizer) = try await Self.prepareContinuousBatchRequest(
             request,
@@ -11628,6 +11660,18 @@ maxTokens: 1,
         nonEmpty(request.requestID)
     }
 
+    /// The serving route `attachedContinuousBatch(Streaming)Completion`
+    /// takes: batching requested and supported, not serial, paged KV
+    /// attached. Only such a request enters `ContinuousBatchArrivalGauge`.
+    nonisolated static func continuousBatchArrivalTracked(
+        capability: ContinuousBatchingCapability,
+        attachDecision: PagedKVAttachDecision
+    ) -> Bool {
+        guard capability.isRequested, capability.unsupportedReason == nil, !capability.shouldUseSerialPath,
+              case .attached = attachDecision else { return false }
+        return true
+    }
+
     private func attachedContinuousBatchStreamingCompletion(
         request: ChatCompletionRequest,
         snapshot: RuntimeSnapshot,
@@ -11698,6 +11742,10 @@ maxTokens: 1,
             ? stopTokenFilter : NativeVisionProfile.stopTokenFilter
         let selectionModelID = toolSelectionModelID(snapshot)
         let requestStops = request.stop
+        // The pump holds a long prompt's next forward for this request's
+        // container work (`ContinuousBatchArrivalGauge`); submit ends it.
+        scheduler.arrivalGauge.begin(schedulerRequestID)
+        defer { scheduler.arrivalGauge.end(schedulerRequestID) }
         CBTrace.logPreparation(schedulerRequestID, "rt_cb_prepare_begin path=stream")
         let (prepared, detokenizer) = try await Self.prepareContinuousBatchRequest(
             request,

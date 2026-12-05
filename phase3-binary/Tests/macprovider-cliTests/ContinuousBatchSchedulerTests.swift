@@ -7439,6 +7439,502 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
         XCTAssertEqual(chunks, [2_048, 2_048, 2_048])
     }
 
+    /// Decode time-share and wide-forward bound decisions: the share is half
+    /// the prefill time added to what is owed, capped; prefill yields only
+    /// while time is owed and the leading prompt has more than one chunk left;
+    /// a wide forward needs no waiting arrival and a measured chunk time that
+    /// fits the bound for every chunk it carries (none measured yet: wide only
+    /// below `widePrefillUnmeasuredCursorLimit`).
+    func testDecodeShareAndWidePrefillBoundDecisions() {
+        typealias S = ContinuousBatchScheduler
+        typealias C = ContinuousBatchSchedulerConfiguration
+        let cap = C.maxDecodeShareNanoseconds
+        XCTAssertEqual(C.decodeSharePerPrefillTimeNumerator, 1)
+        XCTAssertEqual(C.decodeSharePerPrefillTimeDenominator, 2)
+        XCTAssertEqual(S.decodeShareNanoseconds(owed: 0, prefillNanoseconds: 6_500_000_000), 3_250_000_000)
+        XCTAssertEqual(S.decodeShareNanoseconds(owed: 1_000, prefillNanoseconds: 2_000), 2_000)
+        XCTAssertEqual(S.decodeShareNanoseconds(owed: cap - 1, prefillNanoseconds: 4), cap)
+        XCTAssertEqual(S.decodeShareNanoseconds(owed: UInt64.max, prefillNanoseconds: 2), cap)
+        XCTAssertEqual(S.decodeShareNanoseconds(owed: 0, prefillNanoseconds: UInt64.max), cap)
+
+        XCTAssertTrue(S.prefillYieldsToDecode(owedNanoseconds: 1, shortPromptLeads: false))
+        XCTAssertFalse(S.prefillYieldsToDecode(owedNanoseconds: 1, shortPromptLeads: true))
+        XCTAssertFalse(S.prefillYieldsToDecode(owedNanoseconds: 0, shortPromptLeads: false))
+
+        let bound = C.widePrefillForwardBoundNanoseconds
+        let limit = C.widePrefillUnmeasuredCursorLimit
+        XCTAssertEqual(bound, 2_000_000_000)
+        XCTAssertTrue(S.widePrefillFitsBound(lastChunkNanoseconds: nil, chunksPerForward: 2, arrivalWaiting: false, prefillCursor: 0))
+        XCTAssertTrue(S.widePrefillFitsBound(lastChunkNanoseconds: nil, chunksPerForward: 2, arrivalWaiting: false, prefillCursor: limit - 1))
+        // A cached turn or resumed row deep in its prompt measures a chunk first.
+        XCTAssertFalse(S.widePrefillFitsBound(lastChunkNanoseconds: nil, chunksPerForward: 2, arrivalWaiting: false, prefillCursor: limit))
+        XCTAssertFalse(S.widePrefillFitsBound(lastChunkNanoseconds: nil, chunksPerForward: 2, arrivalWaiting: true, prefillCursor: 0))
+        XCTAssertTrue(S.widePrefillFitsBound(lastChunkNanoseconds: bound / 2, chunksPerForward: 2, arrivalWaiting: false, prefillCursor: 50_000))
+        XCTAssertFalse(S.widePrefillFitsBound(lastChunkNanoseconds: bound / 2 + 1, chunksPerForward: 2, arrivalWaiting: false, prefillCursor: 0))
+        // A 2048-token GLM chunk at a 100K+ offset (about 6.5 s) never goes wide.
+        XCTAssertFalse(S.widePrefillFitsBound(lastChunkNanoseconds: 6_500_000_000, chunksPerForward: 2, arrivalWaiting: false, prefillCursor: 100_000))
+        XCTAssertFalse(S.widePrefillFitsBound(lastChunkNanoseconds: UInt64.max, chunksPerForward: 2, arrivalWaiting: false, prefillCursor: 0))
+        XCTAssertFalse(S.widePrefillFitsBound(lastChunkNanoseconds: 1, chunksPerForward: 2, arrivalWaiting: true, prefillCursor: 0))
+    }
+
+    /// Only the attached batched route enters the arrival gauge: a serial,
+    /// unsupported or detached (fallback, rejected, disabled paged KV)
+    /// request never does.
+    func testOnlyTheAttachedBatchedRouteEntersTheArrivalGauge() {
+        let descriptor = Self.descriptor(blockSizeTokens: 256, maxPhysicalBlocks: 128)
+        let batched = ContinuousBatchingCapability(
+            mode: .canary, maxActiveRows: 8, queueLimit: 16, descriptor: descriptor, unsupportedReason: nil)
+        let off = ContinuousBatchingCapability(
+            mode: .off, maxActiveRows: 8, queueLimit: 16, descriptor: descriptor, unsupportedReason: nil)
+        let unsupported = ContinuousBatchingCapability(
+            mode: .canary, maxActiveRows: 8, queueLimit: 16, descriptor: descriptor,
+            unsupportedReason: .cachedTurnsNotAccepted)
+        typealias R = ModelRuntime
+        XCTAssertTrue(R.continuousBatchArrivalTracked(capability: batched, attachDecision: .attached(descriptor)))
+        XCTAssertFalse(R.continuousBatchArrivalTracked(capability: batched, attachDecision: .fallback(.kernel)))
+        XCTAssertFalse(R.continuousBatchArrivalTracked(capability: batched, attachDecision: .rejected(.allocator)))
+        XCTAssertFalse(R.continuousBatchArrivalTracked(capability: batched, attachDecision: .disabled))
+        XCTAssertFalse(R.continuousBatchArrivalTracked(capability: off, attachDecision: .attached(descriptor)))
+        XCTAssertFalse(R.continuousBatchArrivalTracked(capability: unsupported, attachDecision: .attached(descriptor)))
+    }
+
+    /// Gauge lifetimes: an entry counts while its request prepares inside its
+    /// permit; after preflight hands it off it counts only for the grace, so
+    /// a request cancelled after preflight, or waiting for the serving
+    /// permit, stops counting; `end` clears it at once; an entry no exit
+    /// ended expires; a disabled gauge (other families) records nothing.
+    func testArrivalGaugeHandOffEndAndExpiry() {
+        let clock = ManualUptimeClock()
+        let gauge = ContinuousBatchArrivalGauge(enabled: true, clock: clock.schedulerClock)
+        typealias G = ContinuousBatchArrivalGauge
+        XCTAssertFalse(gauge.pending)
+
+        gauge.begin("a")
+        XCTAssertTrue(gauge.pending)
+        gauge.handOff("a")
+        clock.advance(by: G.handOffGraceNanoseconds - 1)
+        XCTAssertTrue(gauge.pending)
+        clock.advance(by: 1)
+        XCTAssertFalse(gauge.pending, "a handed-off entry the serving path never resumed still counts")
+
+        // The serving path begins again inside its permit and ends at submit.
+        gauge.begin("b")
+        gauge.handOff("b")
+        gauge.begin("b")
+        clock.advance(by: G.handOffGraceNanoseconds * 2)
+        XCTAssertTrue(gauge.pending)
+        gauge.end("b")
+        XCTAssertFalse(gauge.pending)
+
+        gauge.handOff("never-begun")
+        XCTAssertFalse(gauge.pending)
+
+        gauge.begin("c")
+        clock.advance(by: G.entryLifetimeNanoseconds - 1)
+        XCTAssertTrue(gauge.pending)
+        clock.advance(by: 1)
+        XCTAssertFalse(gauge.pending)
+
+        let disabled = ContinuousBatchArrivalGauge(enabled: false, clock: clock.schedulerClock)
+        disabled.begin("d")
+        XCTAssertFalse(disabled.pending)
+    }
+
+    /// A row already decoding while a long GLM prompt prefills gets decode
+    /// time of at least half each prefill chunk's time before the next chunk
+    /// (paid in whole 16-step windows), instead of one 16-step window per
+    /// chunk; the prompt keeps its 2048-token chunks.
+    func testDecodingRowGetsHalfOfEachPrefillChunksTimeBeforeTheNextChunk() async throws {
+        let clock = ManualUptimeClock()
+        let backend = TimedShareBackend(
+            scripts: ["active": Array(repeating: 5, count: 4_000), "long": [200]],
+            prefillNanoseconds: 120_000_000, stepNanoseconds: 1_000_000, clock: clock
+        )
+        let scheduler = try Self.glmTimedShareScheduler(backend: backend, clock: clock)
+        let active = Task {
+            try await scheduler.submit(.init(
+                id: "active", conversationKey: "", promptTokens: [1], maxOutputTokens: 4_000,
+                temperature: 0.0, topP: 1.0
+            ))
+        }
+        try await eventually { await backend.decodeWindowCount() >= 1 }
+        let longResult = try await scheduler.submit(.init(
+            id: "long", conversationKey: "", promptTokens: Array(1 ... 6_144), maxOutputTokens: 1,
+            temperature: 0.0, topP: 1.0
+        ))
+        XCTAssertEqual(longResult.outputTokens, [200])
+        await scheduler.cancel(requestID: "active")
+        _ = try? await active.value
+        let events = await backend.events()
+        let chunks = events.filter { $0.kind == .prefill && $0.id == "long" }
+        XCTAssertEqual(chunks.map(\.tokens), [2_048, 2_048, 2_048])
+        for (previous, next) in zip(chunks, chunks.dropFirst()) {
+            let decodeBetween = Self.decodeNanoseconds(events, from: previous.end, to: next.start)
+            let half = (previous.end - previous.start) / 2
+            XCTAssertGreaterThanOrEqual(decodeBetween, half)
+            XCTAssertLessThan(decodeBetween, half + 16 * 1_000_000 + 1)
+        }
+    }
+
+    /// Every family but GLM pagedMLA schedules as before: one decode window
+    /// per prefill chunk, no share, and its gauge records nothing.
+    func testOtherFamiliesKeepOneDecodeWindowPerPrefillChunk() async throws {
+        let clock = ManualUptimeClock()
+        let backend = TimedShareBackend(
+            scripts: ["active": Array(repeating: 5, count: 4_000), "long": [200]],
+            prefillNanoseconds: 120_000_000, stepNanoseconds: 1_000_000, clock: clock
+        )
+        let scheduler = try Self.glmTimedShareScheduler(backend: backend, clock: clock, prefillTimeShare: false)
+        scheduler.arrivalGauge.begin("ghost")
+        XCTAssertFalse(scheduler.arrivalGauge.pending)
+        let active = Task {
+            try await scheduler.submit(.init(
+                id: "active", conversationKey: "", promptTokens: [1], maxOutputTokens: 4_000,
+                temperature: 0.0, topP: 1.0
+            ))
+        }
+        try await eventually { await backend.decodeWindowCount() >= 1 }
+        _ = try await scheduler.submit(.init(
+            id: "long", conversationKey: "", promptTokens: Array(1 ... 6_144), maxOutputTokens: 1,
+            temperature: 0.0, topP: 1.0
+        ))
+        await scheduler.cancel(requestID: "active")
+        _ = try? await active.value
+        let events = await backend.events()
+        let chunks = events.filter { $0.kind == .prefill && $0.id == "long" }
+        XCTAssertEqual(chunks.count, 3)
+        for (previous, next) in zip(chunks, chunks.dropFirst()) {
+            XCTAssertLessThanOrEqual(Self.decodeNanoseconds(events, from: previous.end, to: next.start), 16 * 1_000_000)
+        }
+    }
+
+    /// A one-chunk prompt that arrives while a long prompt prefills beside a
+    /// decoding row prefills right after the current chunk, before the
+    /// decode share and before the long prompt's next chunk.
+    func testShortArrivalPrefillsBeforeTheDecodeShareAndTheLongPromptsNextChunk() async throws {
+        let (events, prefills) = try await Self.arrivalDuringLongPrefill(
+            arrival: .init(id: "short", conversationKey: "", promptTokens: Array(1 ... 173), maxOutputTokens: 1,
+                           temperature: 0.0, topP: 1.0))
+        XCTAssertEqual(prefills.map(\.id), ["long", "short", "long", "long"])
+        guard prefills.count == 4 else { return }
+        // The share would be 60 ms of decode; the bypass waits at most a window.
+        XCTAssertLessThanOrEqual(Self.decodeNanoseconds(events, from: prefills[0].end, to: prefills[1].start), 16 * 1_000_000)
+    }
+
+    /// A shallow cached turn whose uncached part is one chunk counts as short
+    /// by what it has left to prefill, not by its whole prompt; a deep cached
+    /// follow-up (a long forward at its offset) waits for the decode share.
+    func testShallowCachedTurnWithOneChunkLeftLeadsAndADeepOneWaitsForTheShare() async throws {
+        func run(cached: Int) async throws -> (UInt64, Int, [String], UInt64) {
+            let stored = ContinuousBatchSerialConversationCache(
+                layers: [KVCacheSimple()], recurrentCheckpoints: [], tokenCount: cached, promptSnapshot: true)
+            let (events, prefills) = try await Self.arrivalDuringLongPrefill(
+                arrival: .init(id: "cached", conversationKey: "conv:cached", promptTokens: Array(1 ... cached + 173),
+                               maxOutputTokens: 1, temperature: 0.0, cachedPromptTokens: cached,
+                               promptSnapshotCache: stored))
+            guard prefills.count == 4 else { return (0, 0, prefills.map(\.id), 0) }
+            return (Self.decodeNanoseconds(events, from: prefills[0].end, to: prefills[1].start),
+                    prefills[1].tokens, prefills.map(\.id), prefills[0].end - prefills[0].start)
+        }
+        let shallow = try await run(cached: 1_024)
+        XCTAssertEqual(shallow.2, ["long", "cached", "long", "long"])
+        XCTAssertEqual(shallow.1, 173)
+        XCTAssertLessThanOrEqual(shallow.0, 16 * 1_000_000)
+
+        let deep = try await run(cached: 6_144)
+        XCTAssertEqual(deep.2, ["long", "cached", "long", "long"])
+        XCTAssertEqual(deep.1, 173)
+        XCTAssertGreaterThanOrEqual(deep.0, deep.3 / 2)
+    }
+
+    /// A request still in runtime preparation when a long prompt's forward
+    /// ends (it waits on the model container, which the next forward would
+    /// hold) is admitted and prefilled before that prompt's next forward: the
+    /// pump holds the long prompt's turn until the request submits.
+    func testLongPromptsNextForwardWaitsForARequestStillInPreparation() async throws {
+        let clock = ManualUptimeClock()
+        let backend = TimedShareBackend(
+            scripts: ["long": [200], "short": [300]],
+            prefillNanoseconds: 120_000_000, stepNanoseconds: 1_000_000, clock: clock, holdFirstPrefillOf: "long"
+        )
+        let scheduler = try Self.glmTimedShareScheduler(backend: backend, clock: clock)
+        let long = Task {
+            try await scheduler.submit(.init(
+                id: "long", conversationKey: "", promptTokens: Array(1 ... 6_144), maxOutputTokens: 1,
+                temperature: 0.0, topP: 1.0
+            ))
+        }
+        try await eventually { await backend.prefillsStarted(id: "long") == 1 }
+        scheduler.arrivalGauge.begin("short")
+        await backend.releaseHeldPrefill()
+        // The pump now holds the long prompt's next turn on the clock.
+        try await eventually { clock.sleeperCount == 1 }
+        let holdStarted = clock.now()
+        let short = Task {
+            try await scheduler.submit(.init(
+                id: "short", conversationKey: "", promptTokens: Array(1 ... 173), maxOutputTokens: 1,
+                temperature: 0.0, topP: 1.0
+            ))
+        }
+        try await eventually {
+            clock.advance(by: 2_000_000)
+            return await backend.prefillsStarted(id: "short") == 1
+        }
+        let shortResult = try await short.value
+        XCTAssertEqual(shortResult.outputTokens, [300])
+        _ = try await long.value
+        let order = await backend.events().filter { $0.kind == .prefill }.map(\.id)
+        XCTAssertEqual(order, ["long", "short", "long"])
+        XCTAssertLessThan(clock.now() - holdStarted,
+                          ContinuousBatchSchedulerConfiguration.arrivalPreparationWaitNanoseconds)
+        XCTAssertFalse(scheduler.arrivalGauge.pending)
+    }
+
+    /// The preparation hold never stalls decode: with a row decoding, a
+    /// pending entry does not hold the long prompt (the pump never sleeps).
+    func testPreparationHoldNeverRunsWhileARowDecodes() async throws {
+        let clock = ManualUptimeClock()
+        let backend = TimedShareBackend(
+            scripts: ["active": Array(repeating: 5, count: 4_000), "long": [200]],
+            prefillNanoseconds: 120_000_000, stepNanoseconds: 1_000_000, clock: clock
+        )
+        let scheduler = try Self.glmTimedShareScheduler(backend: backend, clock: clock)
+        let active = Task {
+            try await scheduler.submit(.init(
+                id: "active", conversationKey: "", promptTokens: [1], maxOutputTokens: 4_000,
+                temperature: 0.0, topP: 1.0
+            ))
+        }
+        try await eventually { await backend.decodeWindowCount() >= 1 }
+        scheduler.arrivalGauge.begin("ghost")
+        let long = Task {
+            try await scheduler.submit(.init(
+                id: "long", conversationKey: "", promptTokens: Array(1 ... 6_144), maxOutputTokens: 1,
+                temperature: 0.0, topP: 1.0
+            ))
+        }
+        try await eventually {
+            if clock.sleepCallCount > 0 { return true }
+            return await backend.prefillsStarted(id: "long") == 3
+        }
+        XCTAssertEqual(clock.sleepCallCount, 0)
+        guard clock.sleepCallCount == 0 else {
+            clock.advance(by: 10_000_000_000)
+            await scheduler.cancel(requestID: "active")
+            await scheduler.cancel(requestID: "long")
+            return
+        }
+        let longResult = try await long.value
+        XCTAssertEqual(longResult.outputTokens, [200])
+        await scheduler.cancel(requestID: "active")
+        _ = try? await active.value
+    }
+
+    /// The preparation hold needs a free row slot: with every slot taken, an
+    /// arrival could not be admitted anyway, so the long prompt never waits.
+    func testPreparationHoldNeedsAFreeRowSlot() async throws {
+        let clock = ManualUptimeClock()
+        let backend = TimedShareBackend(
+            scripts: ["long": [200]], prefillNanoseconds: 120_000_000, stepNanoseconds: 1_000_000, clock: clock
+        )
+        let scheduler = try Self.glmTimedShareScheduler(backend: backend, clock: clock, maxBatch: 1)
+        scheduler.arrivalGauge.begin("ghost")
+        let long = Task {
+            try await scheduler.submit(.init(
+                id: "long", conversationKey: "", promptTokens: Array(1 ... 6_144), maxOutputTokens: 1,
+                temperature: 0.0, topP: 1.0
+            ))
+        }
+        try await eventually {
+            if clock.sleepCallCount > 0 { return true }
+            return await backend.prefillsStarted(id: "long") == 2
+        }
+        XCTAssertEqual(clock.sleepCallCount, 0)
+        guard clock.sleepCallCount == 0 else {
+            clock.advance(by: 10_000_000_000)
+            await scheduler.cancel(requestID: "long")
+            return
+        }
+        let longResult = try await long.value
+        XCTAssertEqual(longResult.outputTokens, [200])
+    }
+
+    /// The preparation hold ends on drain, backend cancellation, fail-closed
+    /// cleanup or its deadline; a drain started during a hold ends it at the
+    /// next wake, not at the deadline.
+    func testPreparationHoldEndsOnDrainCancellationOrFailClosed() async throws {
+        typealias S = ContinuousBatchScheduler
+        XCTAssertTrue(S.preparationHoldMayContinue(
+            draining: false, backendCancellationPending: false, cleanupFailedClosed: false, now: 1, deadline: 2))
+        XCTAssertFalse(S.preparationHoldMayContinue(
+            draining: true, backendCancellationPending: false, cleanupFailedClosed: false, now: 1, deadline: 2))
+        XCTAssertFalse(S.preparationHoldMayContinue(
+            draining: false, backendCancellationPending: true, cleanupFailedClosed: false, now: 1, deadline: 2))
+        XCTAssertFalse(S.preparationHoldMayContinue(
+            draining: false, backendCancellationPending: false, cleanupFailedClosed: true, now: 1, deadline: 2))
+        XCTAssertFalse(S.preparationHoldMayContinue(
+            draining: false, backendCancellationPending: false, cleanupFailedClosed: false, now: 2, deadline: 2))
+
+        let clock = ManualUptimeClock()
+        let backend = TimedShareBackend(
+            scripts: ["long": [200]], prefillNanoseconds: 120_000_000, stepNanoseconds: 1_000_000, clock: clock,
+            holdFirstPrefillOf: "long"
+        )
+        let scheduler = try Self.glmTimedShareScheduler(backend: backend, clock: clock)
+        let long = Task {
+            try await scheduler.submit(.init(
+                id: "long", conversationKey: "", promptTokens: Array(1 ... 6_144), maxOutputTokens: 1,
+                temperature: 0.0, topP: 1.0
+            ))
+        }
+        try await eventually { await backend.prefillsStarted(id: "long") == 1 }
+        scheduler.arrivalGauge.begin("ghost")
+        await backend.releaseHeldPrefill()
+        try await eventually { clock.sleeperCount == 1 }
+        let holdStarted = clock.now()
+        let drain = Task { try await scheduler.drain() }
+        try await eventually {
+            clock.advance(by: 2_000_000)
+            return await backend.prefillsStarted(id: "long") == 2
+        }
+        let next = await backend.events().filter { $0.kind == .prefill }.dropFirst().first
+        XCTAssertLessThan((next?.start ?? .max) - holdStarted, 100_000_000)
+        XCTAssertTrue(scheduler.arrivalGauge.pending)
+        _ = try await long.value
+        _ = try? await drain.value
+    }
+
+    /// A wide forward is taken while the row's measured chunk time fits the
+    /// bound and stops once a forward shows it would not.
+    func testWideForwardStopsAfterASlowChunk() async throws {
+        func forwards(prefillNanoseconds: UInt64) async throws -> [Int] {
+            let clock = ManualUptimeClock()
+            let backend = TimedShareBackend(
+                scripts: ["long": [200]], prefillNanoseconds: prefillNanoseconds, stepNanoseconds: 1_000_000,
+                clock: clock
+            )
+            let scheduler = try Self.glmTimedShareScheduler(backend: backend, clock: clock)
+            _ = try await scheduler.submit(.init(
+                id: "long", conversationKey: "", promptTokens: Array(1 ... 8_192), maxOutputTokens: 1,
+                temperature: 0.0, topP: 1.0
+            ))
+            return await backend.events().filter { $0.kind == .prefill }.map(\.tokens)
+        }
+        // 4096 tokens in 100 ms: 50 ms a chunk, two fit 2 s.
+        let fast = try await forwards(prefillNanoseconds: 100_000_000)
+        XCTAssertEqual(fast, [4_096, 4_096])
+        // 4096 tokens in 5 s: 2.5 s a chunk, so the rest goes one chunk a forward.
+        let slow = try await forwards(prefillNanoseconds: 5_000_000_000)
+        XCTAssertEqual(slow, [4_096, 2_048, 2_048])
+    }
+
+    /// Parking a row resets its chunk measurement: after its resume at offset
+    /// 0 its first forward may be wide again even though its forwards before
+    /// the park were slow.
+    func testParkAndResumeResetTheChunkMeasurement() async throws {
+        let clock = ManualUptimeClock()
+        let backend = TimedShareBackend(
+            scripts: ["local": [200]], prefillNanoseconds: 5_000_000_000, stepNanoseconds: 1_000_000,
+            clock: clock, holdFirstPrefillOf: "local"
+        )
+        let scheduler = try Self.glmTimedShareScheduler(backend: backend, clock: clock)
+        let lease = LocalPreemptionLease()
+        let local = Task {
+            try await scheduler.submit(.init(
+                id: "local", conversationKey: "", promptTokens: Array(1 ... 8_192), maxOutputTokens: 1,
+                temperature: 0.0, topP: 1.0, localLease: lease
+            ))
+        }
+        try await eventually { await backend.prefillsStarted(id: "local") == 1 }
+        // A native-MTP buyer arrived: local rows park at the next pump pass.
+        await scheduler.yieldLocalRowsToNativeMTPBuyer()
+        await backend.releaseHeldPrefill()
+        let result = try await local.value
+        XCTAssertEqual(result.outputTokens, [200])
+        let forwards = await backend.events().filter { $0.kind == .prefill }.map(\.tokens)
+        // Wide (unmeasured), park; after the resume wide again (measurement
+        // reset), then one chunk a forward (measured slow).
+        XCTAssertEqual(forwards, [4_096, 4_096, 2_048, 2_048])
+    }
+
+    /// Runs `arrival` while a long prompt's first chunk is in its forward
+    /// beside a decoding row, and returns the backend events and the
+    /// non-decoding prefills in order.
+    private static func arrivalDuringLongPrefill(
+        arrival: ContinuousBatchSchedulerRequest
+    ) async throws -> ([TimedShareBackend.Event], [TimedShareBackend.Event]) {
+        let clock = ManualUptimeClock()
+        let backend = TimedShareBackend(
+            scripts: ["active": Array(repeating: 5, count: 4_000), "long": [200], arrival.id: [300]],
+            prefillNanoseconds: 120_000_000, stepNanoseconds: 1_000_000, clock: clock, holdFirstPrefillOf: "long"
+        )
+        let scheduler = try glmTimedShareScheduler(backend: backend, clock: clock, maxBatch: 3)
+        let active = Task {
+            try await scheduler.submit(.init(
+                id: "active", conversationKey: "", promptTokens: [1], maxOutputTokens: 4_000,
+                temperature: 0.0, topP: 1.0
+            ))
+        }
+        try await eventually { await backend.decodeWindowCount() >= 1 }
+        let long = Task {
+            try await scheduler.submit(.init(
+                id: "long", conversationKey: "", promptTokens: Array(1 ... 6_144), maxOutputTokens: 1,
+                temperature: 0.0, topP: 1.0
+            ))
+        }
+        try await eventually { await backend.prefillsStarted(id: "long") == 1 }
+        let arriving = Task { try await scheduler.submit(arrival) }
+        try await eventually { await scheduler.arrivingCountForTest() == 1 }
+        await backend.releaseHeldPrefill()
+        let result = try await arriving.value
+        XCTAssertEqual(result.outputTokens, [300])
+        _ = try await long.value
+        await scheduler.cancel(requestID: "active")
+        _ = try? await active.value
+        let events = await backend.events()
+        return (events, events.filter { $0.kind == .prefill && $0.id != "active" })
+    }
+
+    private static func decodeNanoseconds(_ events: [TimedShareBackend.Event], from: UInt64, to: UInt64) -> UInt64 {
+        events.filter { $0.kind == .decode && $0.start >= from && $0.end <= to }
+            .reduce(UInt64(0)) { $0 + ($1.end - $1.start) }
+    }
+
+    private static func glmTimedShareScheduler(
+        backend: TimedShareBackend,
+        clock: ManualUptimeClock,
+        maxBatch: Int = 2,
+        prefillTimeShare: Bool = true
+    ) throws -> ContinuousBatchScheduler {
+        let configuration = ModelRuntime.productionContinuousBatchSchedulerConfiguration(
+            descriptor: Self.descriptor(blockSizeTokens: 256, maxPhysicalBlocks: 128),
+            tuple: Self.tuple(),
+            maxBatch: maxBatch,
+            queueLimit: nil,
+            queueWaitTimeoutMS: nil,
+            prefillTokensPerIteration: nil,
+            maxContextTokens: 16_384,
+            modelID: Self.modelID,
+            modelSHA256: Self.modelSHA,
+            weightsGeneration: 3,
+            prefillStepSize: nil,
+            maxDecodeLockstepWindow: ContinuousBatchSchedulerConfiguration.defaultDecodeLockstepWindow,
+            nativeMTPRoundByteCapacity: nil,
+            nativeMTPStatusSink: nil,
+            prefillGrouping: .ungrouped,
+            promptChunkCeiling: ModelRuntime.pagedMLAPromptChunkTokens,
+            widePrefillChunkTokens: ModelRuntime.pagedMLAWidePrefillTokens,
+            prefillTimeShare: prefillTimeShare
+        )
+        return ContinuousBatchScheduler(
+            configuration: configuration,
+            allocator: try PagedKVBlockAllocator(blockSizeTokens: 256, maxPhysicalBlocks: 128),
+            backend: backend,
+            replayAuthority: TestReplayAuthority(),
+            clock: clock.schedulerClock
+        )
+    }
+
     /// #2402 / SPEC-038 FR-CB2: four equal 4,096-token prompts arriving
     /// together on an idle hybrid Qwen MoE scheduler (2048-token chunk, idle
     /// cohort sized by 512) prefill one row per forward: no forward carries
@@ -12310,6 +12806,150 @@ private actor PrefillPauseBackend: ContinuousBatchSchedulerBackend {
     func armedRequestIDs() -> [[String]] { armedIDs }
     func prefillRoute(id: String) -> macprovider_cli.SmallMRoute?? { prefillRouteLog[id] }
     func prefillChunks(id: String) -> [Int] { prefillLog.filter { $0.id == id }.map(\.tokens) }
+}
+
+/// A manual uptime clock: `advance` moves it and wakes sleepers that are due;
+/// `sleep` suspends until the clock is advanced past its wake time.
+private final class ManualUptimeClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var time: UInt64 = 1_000_000_000
+    private var sleepers: [(wake: UInt64, continuation: CheckedContinuation<Void, Never>)] = []
+    private var sleepCalls = 0
+
+    func now() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return time
+    }
+
+    func advance(by nanoseconds: UInt64) {
+        lock.lock()
+        time += nanoseconds
+        let now = time
+        let due = sleepers.filter { $0.wake <= now }.map(\.continuation)
+        sleepers.removeAll { $0.wake <= now }
+        lock.unlock()
+        due.forEach { $0.resume() }
+    }
+
+    func sleep(_ nanoseconds: UInt64) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            sleepCalls += 1
+            sleepers.append((wake: time + max(1, nanoseconds), continuation: continuation))
+            lock.unlock()
+        }
+    }
+
+    var sleeperCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return sleepers.count
+    }
+
+    var sleepCallCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return sleepCalls
+    }
+
+    var schedulerClock: ContinuousBatchSchedulerClock {
+        ContinuousBatchSchedulerClock(now: { [self] in self.now() }, sleep: { [self] in await self.sleep($0) })
+    }
+}
+
+/// Prefill forwards and decode windows that advance a manual clock by fixed
+/// times, logged with their start and end, for the decode time-share tests.
+/// `holdFirstPrefillOf` parks that row's first forward until
+/// `releaseHeldPrefill`, so a test can act while it runs.
+private actor TimedShareBackend: ContinuousBatchSchedulerBackend {
+    enum Kind { case prefill, decode }
+    struct Event { let kind: Kind; let id: String; let tokens: Int; let start: UInt64; let end: UInt64 }
+    private let scripts: [String: [Int]]
+    private let prefillNanoseconds: UInt64
+    private let stepNanoseconds: UInt64
+    private let clock: ManualUptimeClock
+    private var heldID: String?
+    private var heldContinuation: CheckedContinuation<Void, Never>?
+    private var released = false
+    private var log: [Event] = []
+    private var started: [String: Int] = [:]
+
+    init(scripts: [String: [Int]], prefillNanoseconds: UInt64, stepNanoseconds: UInt64,
+         clock: ManualUptimeClock, holdFirstPrefillOf heldID: String? = nil) {
+        self.scripts = scripts
+        self.prefillNanoseconds = prefillNanoseconds
+        self.stepNanoseconds = stepNanoseconds
+        self.clock = clock
+        self.heldID = heldID
+    }
+
+    func prefill(rows: [ContinuousBatchPrefillInput]) async throws -> [ContinuousBatchPrefillOutput] {
+        let start = clock.now()
+        for row in rows { started[row.requestID, default: 0] += 1 }
+        if let heldID, rows.contains(where: { $0.requestID == heldID }) {
+            self.heldID = nil
+            if !released {
+                await withCheckedContinuation { heldContinuation = $0 }
+            }
+        }
+        clock.advance(by: prefillNanoseconds)
+        let end = clock.now()
+        for row in rows {
+            log.append(Event(kind: .prefill, id: row.requestID,
+                             tokens: row.targetKVTokenCount - row.committedKVTokenCount, start: start, end: end))
+        }
+        return rows.map { row in
+            ContinuousBatchPrefillOutput(
+                requestID: row.requestID,
+                sampledToken: row.sampleFirstToken ? scripts[row.requestID]?.first ?? 0 : nil
+            )
+        }
+    }
+
+    func releaseHeldPrefill() {
+        released = true
+        heldContinuation?.resume()
+        heldContinuation = nil
+    }
+
+    func decode(rows: [ContinuousBatchDecodeInput]) async throws -> [ContinuousBatchDecodeOutcome] {
+        try await decodeLockstepWindow(rows: rows, steps: 1, onStep: nil)
+    }
+
+    func decodeLockstepWindow(
+        rows: [ContinuousBatchDecodeInput],
+        steps: Int,
+        onStep: ContinuousBatchDecodeWindowStepObserver?
+    ) async throws -> [ContinuousBatchDecodeOutcome] {
+        let start = clock.now()
+        clock.advance(by: stepNanoseconds * UInt64(steps))
+        // Pacing only, so a decoding row outlives the test's setup; every
+        // time a test asserts on comes from the manual clock.
+        try await Task.sleep(nanoseconds: 2_000_000)
+        log.append(Event(kind: .decode, id: rows.map(\.requestID).joined(separator: ","), tokens: steps,
+                         start: start, end: clock.now()))
+        return rows.map { row in
+            let script = scripts[row.requestID] ?? []
+            let first = row.generatedTokens.count
+            let last = min(first + steps, script.count)
+            guard first < last else { return .rowFailure(requestID: row.requestID) }
+            return .output(ContinuousBatchDecodeOutput(requestID: row.requestID, tokens: Array(script[first..<last])))
+        }
+    }
+
+    func installPromptSnapshotCache(
+        requestID: String,
+        snapshot: ContinuousBatchSerialConversationCache,
+        binding: PagedKVStorageBinding,
+        restoreNativeMTPDrafter: Bool
+    ) async throws {}
+
+    func cancelInFlight() async {}
+
+    func events() -> [Event] { log }
+    func decodeWindowCount() -> Int { log.filter { $0.kind == .decode }.count }
+    func prefillsStarted(id: String) -> Int { started[id] ?? 0 }
 }
 
 private actor WindowRecordingBackend: ContinuousBatchSchedulerBackend {

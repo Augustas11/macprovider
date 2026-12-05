@@ -40,7 +40,8 @@ extension ModelRuntime {
         referencePrefillStepSize: Int? = nil,
         serialPrefillStride: Bool = false,
         serialPrefillReservesLastToken: Bool = false,
-        widePrefillChunkTokens: Int? = nil
+        widePrefillChunkTokens: Int? = nil,
+        prefillTimeShare: Bool = false
     ) -> ContinuousBatchSchedulerConfiguration {
         // The family ceiling is the chunk unless the operator set
         // `prefill_step_size`, which may only lower it (SPEC-038 FR-CB2).
@@ -71,6 +72,7 @@ extension ModelRuntime {
             // At most two chunks per forward, so a lowered `prefill_step_size` also
             // lowers the wide forward's activation peak instead of packing more slices.
             widePrefillChunkTokens: widePrefillChunkTokens.map { min($0, 2 * promptChunkTokens) },
+            prefillTimeShare: prefillTimeShare,
             allowsRaggedPrefillOffsets: allowsRaggedPrefillOffsets,
             nativeMTPPromptRowsJoinRaggedPrefill: nativeMTPPromptRowsJoinRaggedPrefill,
             nativeMTPDrafterPromptWindow: nativeMTPDrafterPromptWindow,
@@ -119,6 +121,16 @@ extension ModelRuntime {
               backend.cacheKinds.contains(where: \.isPagedMLA)
         else { return nil }
         return pagedMLAWidePrefillTokens
+    }
+
+    /// SPEC-038 FR-CB2 decode time-share, wide-forward time bound and
+    /// preparation hold (`ContinuousBatchSchedulerConfiguration.prefillTimeShare`):
+    /// GLM pagedMLA only, the family they were measured on (2026-12-05 lab).
+    nonisolated static func schedulerPrefillTimeShare(
+        backend: (any ContinuousBatchSchedulerBackend)?
+    ) -> Bool {
+        guard let backend = backend as? PagedKVSharedForwardBackend else { return false }
+        return backend.cacheKinds.contains(where: \.isPagedMLA)
     }
 
     /// CB prompt chunk ceiling of a hybrid Qwen MoE backend. M3 Ultra,
@@ -452,7 +464,8 @@ extension ModelRuntime {
                 referencePrefillStepSize: backend is DeepseekV4ContinuousBatchBackend ? DeepseekV4ContinuousBatchBackend.prefillChunkTokens : nil,
                 serialPrefillStride: schedulerFollowsSerialPrefillStride(backend: backend),
                 serialPrefillReservesLastToken: schedulerSerialPrefillReservesLastToken(backend: backend),
-                widePrefillChunkTokens: schedulerWidePrefillChunkTokens(backend: backend)
+                widePrefillChunkTokens: schedulerWidePrefillChunkTokens(backend: backend),
+                prefillTimeShare: schedulerPrefillTimeShare(backend: backend)
             ),
             allocator: allocator,
             backend: backend,
