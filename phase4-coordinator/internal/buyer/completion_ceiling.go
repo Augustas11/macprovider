@@ -148,7 +148,11 @@ func sseReasoningText(line []byte) string {
 	if len(choices) == 0 {
 		return ""
 	}
-	delta := jsonObject(jsonObject(choices[0])["delta"])
+	choice := jsonObject(choices[0])
+	if index := string(choice["index"]); index != "" && index != "0" && index != "null" {
+		return ""
+	}
+	delta := jsonObject(choice["delta"])
 	return jsonField[string](delta, "reasoning_content") + jsonField[string](delta, "reasoning")
 }
 
