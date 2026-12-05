@@ -4958,10 +4958,69 @@ class IntakeDecisionManifestTest(unittest.TestCase):
         self.validate(self.manifest([self.promote_entry()]), previous_tiers=previous)
         self.rejects(self.manifest([]), "no entry for admitted/promoted key(s) ['qwen3-8b']", previous_tiers=previous)
         self.rejects(self.manifest([self.admit_entry()]), "action must be promote_recommendable", previous_tiers=previous)
-        previous[self.KEY] = 0  # absent → recommendable directly is refused
-        self.rejects(self.manifest([self.promote_entry()]), "reaches recommendable without being listed in a prior release", previous_tiers=previous)
+        previous[self.KEY] = 0  # absent → recommendable takes admit_recommendable
+        self.rejects(self.manifest([self.promote_entry()]), "action must be admit_recommendable", previous_tiers=previous)
         other = catalog_release.candidate_admission_tiers(CANDIDATE_OBJ)
         self.rejects(self.manifest([self.admit_entry()]), "is not admitted or promoted by this release", previous_tiers=other)
+
+    def one_release_entry(self) -> dict:
+        """SPEC-023 §16.3 [v0.22.61]: list and promote a new key in one release."""
+        entry = self.admit_entry()
+        entry["action"] = "admit_recommendable"
+        entry["promotion"] = self.promote_entry()["promotion"]
+        entry["operator_decision"] = "promoted"
+        return entry
+
+    def test_one_release_intake_lists_and_promotes_a_new_key(self):
+        previous = catalog_release.candidate_admission_tiers(CANDIDATE_OBJ)
+        previous[self.KEY] = 0  # absent → recommendable in this release
+        # (a) full admission + promotion data verifies, with and without previous tiers.
+        self.validate(self.manifest([self.one_release_entry()]), previous_tiers=previous)
+        self.validate(self.manifest([self.one_release_entry()]))
+        # A listed-only or promotion-only entry is not enough for 0 → 2.
+        self.rejects(self.manifest([self.admit_entry()]), "action must be admit_recommendable", previous_tiers=previous)
+        # (b) the admission half is required and validated.
+        entry = self.one_release_entry()
+        entry["signals"] = None
+        self.rejects(self.manifest([entry]), "signals: must be an object", previous_tiers=previous)
+        entry = self.one_release_entry()
+        entry["admission_clause"] = None
+        self.rejects(self.manifest([entry]), "admission_clause must be one of", previous_tiers=previous)
+        entry = self.one_release_entry()
+        entry["signals"]["distinct_provider_offer_count"] = 2
+        self.rejects(self.manifest([entry]), "distinct_provider_offer_count does not match the retained source", previous_tiers=previous)
+        entry = self.one_release_entry()
+        entry["listed_since"] = "2026-08-15T00:00:00Z"
+        self.rejects(self.manifest([entry]), "listed_since must be null for admit_recommendable", previous_tiers=previous)
+        # (c) the promotion half is required and validated.
+        entry = self.one_release_entry()
+        entry["promotion"] = None
+        self.rejects(self.manifest([entry]), "promotion: must be an object", previous_tiers=previous)
+        entry = self.one_release_entry()
+        del entry["promotion"]["rate_row_resolved"]
+        self.rejects(self.manifest([entry]), "missing key(s) ['rate_row_resolved']", previous_tiers=previous)
+        entry = self.one_release_entry()
+        entry["promotion"]["bench_provenance_source"] = "omlx_seeded"
+        self.rejects(self.manifest([entry]), "not be omlx_seeded", previous_tiers=previous)
+        entry = self.one_release_entry()
+        entry["operator_decision"] = "admitted"
+        self.rejects(self.manifest([entry]), "operator_decision must be 'promoted' for admit_recommendable", previous_tiers=previous)
+        # (d) 1 → 2 still takes promote_recommendable, not the one-release action.
+        previous[self.KEY] = 1
+        self.rejects(self.manifest([self.one_release_entry()]), "action must be promote_recommendable", previous_tiers=previous)
+        self.clear_sources()
+        self.validate(self.manifest([self.promote_entry()]), previous_tiers=previous)
+
+    def test_demotion_needs_no_intake_entry(self):
+        """(e) Demotion rules are unchanged: 2 → 1 and 2 → 0 need no entry, and
+        an entry for a demoted key fails closed."""
+        self.clear_sources()
+        current = catalog_release.candidate_admission_tiers(CANDIDATE_OBJ)
+        self.assertEqual(current[self.KEY], 2)
+        previous = dict(current)
+        previous["retired-model"] = 2  # recommendable before, absent now
+        self.validate(self.manifest([]), previous_tiers=previous)
+        self.rejects(self.manifest([self.promote_entry()]), "is not admitted or promoted by this release", previous_tiers=previous)
 
     def test_source_hardening_rules(self):
         # More than three windows is not a SPEC-017 response.
