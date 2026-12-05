@@ -105,6 +105,9 @@ enum ToolCallParser {
         allowedFunctionNames: Set<String>?,
         schemas: [String: JSONValue]?
     ) -> ParsedToolCalls {
+        // Qwen and GLM call syntax quoted in code or a quotation is data
+        // (`QuotedCallMarkup`); the stream emitter reads the same marks.
+        let rawOutput = QuotedCallMarkup.marking(rawOutput, grammar: grammar)
         let none = ParsedToolCalls(cleanedContent: nilIfBlank(rawOutput), toolCalls: [], leadingContent: nil)
         let result: (cleanedContent: String?, toolCalls: [ToolCall])
         switch grammar {

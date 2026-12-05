@@ -189,10 +189,12 @@ final class BuyerUXConformanceRegressionTests: XCTestCase {
     }
 
     /// Audit r1: call markup inside a bare body's argument string is data.
+    /// The parser may carry `QuotedCallMarkup` marks inside the string; the
+    /// runtime boundary strips them, so the buyer gets the bytes as written.
     func testQwenBareBodyKeepsMarkerTextInArguments() throws {
         let raw = #"{"name": "read_file", "arguments": {"path": "notes <tool_call> and <function=x>"}}"#
         let parsed = parse(raw)
-        XCTAssertEqual(parsed.toolCalls.map(\.arguments), [#"{"path":"notes <tool_call> and <function=x>"}"#])
+        XCTAssertEqual(parsed.toolCalls.map { $0.strippingControlTextMarks().arguments }, [#"{"path":"notes <tool_call> and <function=x>"}"#])
         var emitter = NativeToolCallStreamEmitter(modelID: "qwen2.5-coder-32b-instruct", grammar: .qwen, allowedFunctionNames: ["read_file"])
         XCTAssertTrue(emitter.observe(raw).isEmpty, "no incremental delta from marker text inside a held body")
         XCTAssertEqual(emitter.visibleContentPrefix(of: raw), "")
