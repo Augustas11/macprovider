@@ -23,7 +23,6 @@ import (
 )
 
 // failingHandoffStore wraps a Store and forces StoreOAuthHandoff to fail.
-// Recovery issues directly to /account only after intent persistence fails.
 type failingHandoffStore struct {
 	Store
 }
@@ -32,12 +31,12 @@ func (f *failingHandoffStore) StoreOAuthHandoff(ctx context.Context, handoff sto
 	return errors.New("induced handoff persistence failure")
 }
 
+const testReturnTo = "https://malibu.tech/console/auth/callback.html"
+
 // withMalibuReturnTo wires the return_to allowlist + CORS entries used by the
 // Malibu handoff tests so the tests exercise the same shape as production.
 func withMalibuReturnTo(cfg *config.Config) {
-	cfg.Auth.OAuth.ReturnToAllowlist = []string{
-		"https://malibu.tech/console/auth/callback.html",
-	}
+	cfg.Auth.OAuth.ReturnToAllowlist = []string{testReturnTo}
 	cfg.CORS.AllowedOrigins = append(cfg.CORS.AllowedOrigins, "https://malibu.tech")
 }
 
@@ -49,6 +48,7 @@ func TestReturnToAllowedRejectsPrefixAndTraversal(t *testing.T) {
 		allowed bool
 	}{
 		{"exact", "https://malibu.tech/console/auth/callback.html", true},
+		{"query_kept", "https://malibu.tech/console/auth/callback.html?signin=x", true},
 		{"case_insensitive_host", "https://MALIBU.TECH/console/auth/callback.html", true},
 		{"scheme_mismatch", "http://malibu.tech/console/auth/callback.html", false},
 		{"host_mismatch", "https://malibu.tech.attacker.example/console/auth/callback.html", false},
@@ -126,7 +126,7 @@ func TestOAuthHandoffFlowRoundTrip(t *testing.T) {
 	if got := callbackResp.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("Cache-Control=%q want no-store", got)
 	}
-	if findCookie(callbackResp, "mp_new_api_key") != "" {
+	if len(callbackResp.Result().Cookies()) != 0 {
 		t.Fatal("handoff callback must not issue or expose a key before exchange")
 	}
 	account, err := store.LookupAccountByIdentity(context.Background(), "github", identity.ProviderUserID)
@@ -190,10 +190,9 @@ func TestOAuthHandoffFlowRoundTrip(t *testing.T) {
 	}
 }
 
-// TestOAuthHandoffPersistenceFailureRedirectsToAccount pins the recovery
-// contract when intent persistence fails: issue once to the gateway cookie
-// and redirect to /account, without requiring a handoff exchange.
-func TestOAuthHandoffPersistenceFailureRedirectsToAccount(t *testing.T) {
+// When the handoff cannot be stored, no key exists yet: the buyer returns to the
+// console with an error and signs in again.
+func TestOAuthHandoffPersistenceFailureReturnsWithoutKey(t *testing.T) {
 	identity := auth.OAuthIdentity{ProviderUserID: "handoff-fail-user", Scopes: []string{"read:user"}}
 	cfg := config.Default()
 	cfg.Auth.KeyHashSecret = "test-key-hash-secret"
@@ -237,11 +236,44 @@ func TestOAuthHandoffPersistenceFailureRedirectsToAccount(t *testing.T) {
 	if callbackResp.Code != http.StatusFound {
 		t.Fatalf("callback status=%d body=%s", callbackResp.Code, callbackResp.Body.String())
 	}
-	if got := callbackResp.Header().Get("Location"); got != cfg.Public.AccountPath {
-		t.Fatalf("failure redirect Location=%q want %q — recovery must anchor to gateway /account, not Malibu", got, cfg.Public.AccountPath)
+	if got := callbackResp.Header().Get("Location"); got != returnTo+"?error=handoff_failed" {
+		t.Fatalf("failure redirect Location=%q", got)
 	}
-	if findCookie(callbackResp, "mp_new_api_key") == "" {
-		t.Fatal("mp_new_api_key cookie missing on handoff-failure redirect — /account cannot deliver the key without it")
+	account, err := realStore.LookupAccountByIdentity(context.Background(), "github", identity.ProviderUserID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keys, err := realStore.ListAPIKeys(context.Background(), account.AccountID); err != nil || len(keys) != 0 {
+		t.Fatalf("keys after failed handoff=%d err=%v", len(keys), err)
+	}
+}
+
+// A sign-in without return_to starts over in the console.
+func TestOAuthStartWithoutReturnTo(t *testing.T) {
+	h, _, _, _ := newTestHarness(t, fakeOAuth{})
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/auth/github/start?action=mint", nil))
+	if resp.Code != http.StatusFound || resp.Header().Get("Location") != consoleSignInURL || len(resp.Result().Cookies()) != 0 {
+		t.Fatalf("start status=%d location=%q", resp.Code, resp.Header().Get("Location"))
+	}
+}
+
+func TestOAuthCallbackRefusesUnlistedReturnTo(t *testing.T) {
+	for _, returnTo := range []string{"", "https://evil.example/callback"} {
+		h, store, _, _ := newTestHarness(t, fakeOAuth{identity: auth.OAuthIdentity{ProviderUserID: "unlisted", Scopes: []string{"read:user"}}})
+		if err := store.StoreOAuthStateWithCap(context.Background(), storage.OAuthState{
+			StateHash: auth.StateHash("state"), SessionID: "session", RedirectURI: "https://api.malibu.tech/auth/github/callback",
+			ReturnTo: returnTo, ClientIP: "192.0.2.1", CreatedAt: fixedNow(), ExpiresAt: auth.OAuthStateExpiry(fixedNow()),
+		}, 20, fixedNow()); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/auth/github/callback?code=ok&state=state", nil)
+		req.AddCookie(&http.Cookie{Name: "mp_oauth_session", Value: "session"})
+		resp := httptest.NewRecorder()
+		h.ServeHTTP(resp, req)
+		if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), "oauth_return_to_not_allowed") {
+			t.Fatalf("return_to=%q status=%d body=%s", returnTo, resp.Code, resp.Body.String())
+		}
 	}
 }
 
@@ -363,7 +395,7 @@ func TestOAuthHandoffExistingAccountIntent(t *testing.T) {
 			}
 			response := httptest.NewRecorder()
 			h.ServeHTTP(response, callback)
-			if response.Code != http.StatusFound || findCookie(response, "mp_new_api_key") != "" {
+			if response.Code != http.StatusFound || len(response.Result().Cookies()) != 0 {
 				t.Fatalf("callback status=%d or premature key cookie", response.Code)
 			}
 			if keys, err := store.ListAPIKeys(ctx, account.AccountID); err != nil || len(keys) != 1 {

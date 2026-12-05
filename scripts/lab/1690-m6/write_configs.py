@@ -98,7 +98,7 @@ def main():
     gateway = {
         "listen": {"bind_address": "127.0.0.1", "port": PORTS["gateway"]},
         "proxy": {"trusted_cidrs": ["127.0.0.0/8", "::1/128"]},
-        "public": {"base_url": f"http://127.0.0.1:{PORTS['gateway']}", "account_path": "/account"},
+        "public": {"base_url": f"http://127.0.0.1:{PORTS['gateway']}"},
         "coordinator": {"buyer_url": f"http://127.0.0.1:{PORTS['coord_buyer']}", "operator_url": f"http://127.0.0.1:{PORTS['coord_provider']}",
                         "operator_key": s["operator_key"], "service_token": s["gateway_service_token"], "poolz_poll_interval_s": 60},
         "storage": {"driver": "sqlite", "db_path": str(gw_db)},

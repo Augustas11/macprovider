@@ -49,7 +49,7 @@ func TestSensitiveIssuanceResponsesAreNoStore(t *testing.T) {
 
 func TestHTMLRoutesSetBrowserSecurityHeaders(t *testing.T) {
 	h, _, _, _ := newTestHarness(t, fakeOAuth{})
-	for _, path := range []string{"/account", "/docs", "/privacy"} {
+	for _, path := range []string{"/privacy"} {
 		resp := assertStatus(t, h, http.MethodGet, path, "", "", "", http.StatusOK)
 		if got := resp.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 			t.Fatalf("%s nosniff=%q", path, got)
@@ -66,29 +66,6 @@ func TestHTMLRoutesSetBrowserSecurityHeaders(t *testing.T) {
 		if got := resp.Header().Get("Content-Security-Policy"); strings.Contains(got, "script-src 'unsafe-inline'") {
 			t.Fatalf("%s csp allows inline script: %q", path, got)
 		}
-	}
-}
-
-func TestAccountPageScriptUsesCSPNonce(t *testing.T) {
-	h, _, _, _ := newTestHarness(t, fakeOAuth{})
-	resp := assertStatus(t, h, http.MethodGet, "/account", "", "", "", http.StatusOK)
-	csp := resp.Header().Get("Content-Security-Policy")
-	marker := "script-src 'nonce-"
-	start := strings.Index(csp, marker)
-	if start < 0 {
-		t.Fatalf("account csp missing nonce: %q", csp)
-	}
-	nonceStart := start + len(marker)
-	nonceEnd := strings.Index(csp[nonceStart:], "'")
-	if nonceEnd < 0 {
-		t.Fatalf("account csp malformed nonce: %q", csp)
-	}
-	nonce := csp[nonceStart : nonceStart+nonceEnd]
-	if nonce == "" {
-		t.Fatalf("account csp empty nonce: %q", csp)
-	}
-	if !strings.Contains(resp.Body.String(), `<script nonce="`+nonce+`">`) {
-		t.Fatalf("account script nonce does not match csp nonce %q", nonce)
 	}
 }
 

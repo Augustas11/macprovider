@@ -3,7 +3,6 @@ package router
 import (
 	"html"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,75 +10,63 @@ import (
 	"testing"
 )
 
-func TestAccountTemplateDisplaysKeyAndSnippets(t *testing.T) {
-	h, _, _, _ := newTestHarness(t, fakeOAuth{})
-	fullKey := "mp_test_key_once"
-	req := httptest.NewRequest(http.MethodGet, "/account", nil)
-	req.AddCookie(&http.Cookie{Name: "mp_new_api_key", Value: fullKey, Path: "/account"})
-	resp := httptest.NewRecorder()
-	h.ServeHTTP(resp, req)
-	if resp.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
-	}
-	body := resp.Body.String()
-	for _, want := range []string{
-		`<code class="key" id="api-key">` + fullKey + `</code>`,
-		`type="checkbox" id="saved" required`,
-		`id="tab-curl"`,
-		`id="tab-python"`,
-		`id="tab-node"`,
-		`curl https://api.malibu.tech/v1/chat/completions`,
-		`OpenAI(`,
-		`new OpenAI`,
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("account body missing %q", want)
-		}
-	}
-	disclosureIndex := strings.Index(body, `<details class="disclosure-panel" open>`)
-	keyIndex := strings.Index(body, `<code class="key" id="api-key">`+fullKey+`</code>`)
-	if disclosureIndex < 0 {
-		t.Fatalf("account disclosure is not visibly open before key")
-	}
-	if keyIndex < 0 || disclosureIndex > keyIndex {
-		t.Fatalf("account disclosure must render before one-shot key")
-	}
-	if findCookie(resp, "mp_new_api_key") != "" {
-		t.Fatalf("one-shot cookie was not unset")
-	}
+type disclosureItem struct {
+	Key  string
+	Text string
 }
 
-func TestAccountTemplateWithoutCookieDoesNotLeakKey(t *testing.T) {
-	h, _, _, _ := newTestHarness(t, fakeOAuth{})
-	resp := assertStatus(t, h, http.MethodGet, "/account", "", "", "", http.StatusOK)
-	body := resp.Body.String()
-	if !strings.Contains(body, "No new API key to display") {
-		t.Fatalf("state B body missing copy: %s", body)
-	}
-	if strings.Contains(body, "mp_") || strings.Contains(body, "mp_test_key_once") {
-		t.Fatalf("state B leaked key-looking text: %s", body)
-	}
+var tier1DisclosureText = []disclosureItem{
+	{
+		Key:  "plaintext_to_provider",
+		Text: "In default mode, buyer prompts and provider responses are plaintext to the gateway and the serving Mac. Providers can technically observe prompts and outputs that route through their machine. This is acceptable for cooperative deployments where buyer and provider have an established trust relationship; it is NOT a private-inference guarantee.",
+	},
+	{
+		Key:  "hardware_attestation",
+		Text: "Default mode provides no hardware attestation or runtime integrity check on providers. The coordinator admits providers based on `provider_id` match (pinned tier) or rate-limited provisional admission. Once admitted, the provider runtime is trusted to faithfully serve requests; this API does NOT cryptographically verify this.",
+	},
+	{
+		Key:  "model_identity",
+		Text: "Model identity is provider-reported. `/v1/models` distinguishes provider-reported model IDs, catalog-known hash status, and settlement-enforced receipt matching. Settlement enforcement applies only to included paid entrypoints in enforce mode after a receipt matches the route-time catalog snapshot; excluded paths are legacy direct provider tunnels and the coordinator buyer listener that bypass the gateway paid ledger, unless those paths are separately disabled or migrated behind the gateway paid ledger. Mixed pools are not described as fully verified.",
+	},
+	{
+		Key:  "model_verification_limit",
+		Text: modelVerificationLimitDisclosure,
+	},
+	{
+		Key:  "settlement_integrity",
+		Text: settlementIntegrityReceiptBindingDisclosure + " " + settlementIntegrityComputeDisclosure + " " + settlementIntegrityClaimLimitDisclosure,
+	},
+	{
+		Key:  "settlement_mode",
+		Text: settlementObserveModeDisclosure + " " + settlementEnforceModeDisclosure,
+	},
+	{
+		Key:  "settlement_outcomes",
+		Text: settlementPendingReservationDisclosure + " " + settlementPendingOutcomeDisclosure + " " + settlementVerifiedOutcomeDisclosure + " " + settlementQuarantinedOutcomeDisclosure + " " + settlementZeroSettledOutcomeDisclosure + " " + settlementRelayBlindSettledOutcomeDisclosure,
+	},
+	{
+		Key:  "streaming_partial_settlement",
+		Text: settlementPartialChargeDisclosure + " " + settlementStreamingFailoverDisclosure,
+	},
+	{
+		Key:  "buyer_receipt_status",
+		Text: settlementBuyerReceiptStatusDisclosure,
+	},
+	{
+		Key:  "tier2_milestone",
+		Text: "Default mode makes NO private-inference, hardware-attestation, runtime-binary-attestation, provider-private-prompt, untrusted-provider, malicious-output-prevention, or provider-falsified-model-measurement detection claims. The opt-in privacy class has the separate, limited protections described on /privacy. Any buyer-facing language, including front-door copy, docs, error messages, API responses, marketing material, and this spec, MUST be consistent with these limitations.",
+	},
+	{
+		Key:  "prefix_cache",
+		Text: prefixCacheDisclosureText,
+	},
 }
 
-func TestDocsRouteRendersMarkdown(t *testing.T) {
+func TestDocsRedirectsToTheSite(t *testing.T) {
 	h, _, _, _ := newTestHarness(t, fakeOAuth{})
-	resp := assertStatus(t, h, http.MethodGet, "/docs", "", "", "", http.StatusOK)
-	body := resp.Body.String()
-	for _, want := range []string{
-		`<h1 id="getting-started">Getting started</h1>`,
-		`id="api-reference"`,
-		`id="disclosures"`,
-		`id="quotas-and-limits"`,
-		`/v1/feedback`,
-		`Chat completions`,
-		`deployment-configured`,
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("docs body missing %q", want)
-		}
-	}
-	if strings.Contains(body, "120s") {
-		t.Fatalf("docs body hard-codes stale timeout: %s", body)
+	resp := assertStatus(t, h, http.MethodGet, "/docs", "", "", "", http.StatusFound)
+	if got := resp.Header().Get("Location"); got != "https://malibu.tech/docs/getting-started/api-key" {
+		t.Fatalf("location=%q", got)
 	}
 }
 
@@ -110,10 +97,10 @@ func TestPrivacyRouteRendersHonestRetention(t *testing.T) {
 
 func TestPublicPagesDistinguishPrivacyModes(t *testing.T) {
 	h, _, _, _ := newTestHarness(t, fakeOAuth{})
-	for _, path := range []string{"/privacy", "/docs", "/account"} {
+	for _, path := range []string{"/privacy"} {
 		t.Run(path, func(t *testing.T) {
 			resp := assertStatus(t, h, http.MethodGet, path, "", "", "", http.StatusOK)
-			text := strings.ToLower(normalizeDisclosureText(accountVisibleText(resp.Body.String())))
+			text := strings.ToLower(normalizeDisclosureText(pageVisibleText(resp.Body.String())))
 			for _, want := range []string{"default mode", "plaintext to the gateway and the serving mac", "opt-in privacy class"} {
 				if !strings.Contains(text, want) {
 					t.Errorf("missing privacy-mode disclosure %q", want)
@@ -126,9 +113,9 @@ func TestPublicPagesDistinguishPrivacyModes(t *testing.T) {
 			}
 		})
 	}
-	for _, path := range []string{"/privacy", "/docs"} {
+	for _, path := range []string{"/privacy"} {
 		resp := assertStatus(t, h, http.MethodGet, path, "", "", "", http.StatusOK)
-		text := strings.ToLower(normalizeDisclosureText(accountVisibleText(resp.Body.String())))
+		text := strings.ToLower(normalizeDisclosureText(pageVisibleText(resp.Body.String())))
 		for _, want := range []string{
 			"chat completions only", "relay-blind-client",
 			"gateway and coordinator cannot read request or response content",
@@ -160,57 +147,12 @@ func TestTier1DisclosureMatchesSpecSection16(t *testing.T) {
 		}
 	}
 
-	renderedRaw := renderAccountForDisclosureTest(t)
-	rendered := accountVisibleText(renderedRaw)
-	for _, item := range tier1DisclosureText {
-		if !strings.Contains(normalizeDisclosureText(rendered), normalizeDisclosureText(item.Text)) {
-			t.Fatalf("%s disclosure missing from rendered account page", item.Key)
-		}
-	}
-	panel := accountDisclosureText(renderedRaw)
-	if panel == "" {
-		t.Fatal("account disclosure panel missing")
-	}
-	assertBuyerDisclosureHasNoInternalIdentifiers(t, panel)
-
-	docsRaw, err := pageFS.ReadFile("templates/docs.md")
-	if err != nil {
-		t.Fatalf("read docs markdown: %v", err)
-	}
-	docs := normalizeDisclosureText(string(docsRaw))
-	for _, item := range tier1DisclosureText {
-		if !strings.Contains(docs, normalizeDisclosureText(item.Text)) {
-			t.Fatalf("%s disclosure missing from docs surface", item.Key)
-		}
-	}
-	for _, want := range []string{
-		"before response bytes are committed",
-		"provider_disconnected",
-		"new request",
-		"separate billable request",
-		"cross-request overlapping output is not deduplicated",
-		"must not double-charge overlapping output",
-	} {
-		if !strings.Contains(docs, want) {
-			t.Fatalf("docs surface missing streaming failover disclosure %q", want)
-		}
-	}
-	if strings.Contains(docs, "Transparent streaming failover bills") {
-		t.Fatal("docs surface contains stale transparent streaming failover claim")
-	}
-	assertBuyerDisclosureHasNoInternalIdentifiers(t, stripFencedCode(string(docsRaw)))
 	var disclosureProse strings.Builder
 	for _, item := range tier1DisclosureText {
 		disclosureProse.WriteString(item.Text)
 		disclosureProse.WriteByte('\n')
 	}
 	assertBuyerDisclosureHasNoInternalIdentifiers(t, disclosureProse.String())
-}
-
-var fencedCodePattern = regexp.MustCompile("(?s)```.*?```")
-
-func stripFencedCode(text string) string {
-	return fencedCodePattern.ReplaceAllString(text, "")
 }
 
 func TestProviderPartnerDocsIncludeLateReceiptDeadlineDisclosure(t *testing.T) {
@@ -237,44 +179,9 @@ func TestProviderPartnerDocsIncludeLateReceiptDeadlineDisclosure(t *testing.T) {
 	}
 }
 
-func renderAccountForDisclosureTest(t *testing.T) string {
-	t.Helper()
-	h, _, _, _ := newTestHarness(t, fakeOAuth{})
-	req := httptest.NewRequest(http.MethodGet, "/account", nil)
-	req.AddCookie(&http.Cookie{Name: "mp_new_api_key", Value: "mp_test_key_once", Path: "/account"})
-	resp := httptest.NewRecorder()
-	h.ServeHTTP(resp, req)
-	if resp.Code != http.StatusOK {
-		t.Fatalf("account status=%d body=%s", resp.Code, resp.Body.String())
-	}
-	return resp.Body.String()
-}
-
-func accountVisibleText(raw string) string {
+func pageVisibleText(raw string) string {
 	re := regexp.MustCompile(`<[^>]+>`)
 	return html.UnescapeString(re.ReplaceAllString(raw, ""))
-}
-
-func accountDisclosureText(raw string) string {
-	var b strings.Builder
-	rest := raw
-	for {
-		start := strings.Index(rest, `<ol class="disclosure">`)
-		if start < 0 {
-			break
-		}
-		rest = rest[start:]
-		end := strings.Index(rest, `</ol>`)
-		if end < 0 {
-			break
-		}
-		b.WriteString(rest[:end])
-		rest = rest[end+5:]
-	}
-	if b.Len() == 0 {
-		return ""
-	}
-	return accountVisibleText(b.String())
 }
 
 func specSection(spec, heading string) string {

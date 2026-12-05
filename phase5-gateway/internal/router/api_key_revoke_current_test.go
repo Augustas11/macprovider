@@ -56,10 +56,7 @@ func TestRevokeOtherAccountKeyLeavesBearerValid(t *testing.T) {
 	h, store, _, cfg := newTestHarness(t, fakeOAuth{}, WithHTTPClient(modelsOKClient()))
 	currentKey := createAccountAndKey(t, store, cfg, "acct_other_revoke")
 	km := auth.NewKeyManager(cfg.Auth.KeyPrefix, cfg.Auth.KeyHash, cfg.Auth.KeyHashSecret)
-	otherKey, otherSummary, err := km.Issue(context.Background(), store, "acct_other_revoke")
-	if err != nil {
-		t.Fatalf("Issue second key: %v", err)
-	}
+	otherKey, otherSummary := issueKey(t, store, cfg, "acct_other_revoke")
 
 	resp := postRevoke(t, h, currentKey, otherSummary.KeyID)
 	if resp.Code != http.StatusOK {

@@ -162,6 +162,8 @@ The exploratory goal matrix does not constitute admission qualification.
 ## Next CLI release — after 1.8.316 (tracked from 2026-12-04)
 
 - [PR 2650](https://github.com/Augustas11/macprovider/pull/2650) (Related: #2574, #2600, #2620, #2646), merged 2026-12-05 as `c9cf4a2dd`: a local chat reply waits for a paying customer's request instead of stopping, and the app shows slots in use. Malibu.app gains a "Keep loaded" switch per model, a project folder, an optional ⌥Space quick question, YAML swarm specs, Legion judges and export to the hosted Swarms API. The decode-path digest changes; no qualification is affected.
+- [PR 2651](https://github.com/Augustas11/macprovider/pull/2651) (Related: #2636), merged 2026-12-05 as `af56c9ed0`: catalog rows for Qwen3.8-27B Uncensored and Venice Uncensored 24B, and thinking levels for the uncensored Qwen.
+- [PR 2652](https://github.com/Augustas11/macprovider/pull/2652), merged 2026-12-05 as `b1c64a611`: the provider reads `max_output_tokens` values of 0 and 1 as numbers.
 
 Live checks after the cut:
 

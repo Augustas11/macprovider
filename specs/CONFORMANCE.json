@@ -228,13 +228,12 @@
       "spec_id": "SPEC-009",
       "title": "MacProvider Console v2",
       "path": "specs/SPEC-009-console-v2.md",
-      "status": "normative",
+      "status": "deprecated",
       "owner": "@Augustas11",
-      "authority_domains": [
-        "provider-console"
-      ],
+      "authority_domains": [],
       "supersedes": [],
       "depends_on": [],
+      "deprecation_rationale": "The static console was removed and console.malibu.tech is offline; the buyer console is maintained in its own repository.",
       "implementation_status": "pending-reconciliation",
       "production_status": "pending-verification",
       "last_reconciled_commit": null,
@@ -14596,13 +14595,11 @@
       "implementation": [
         "phase5-gateway/internal/router/stake_allowance.go:handleStakeProxy",
         "phase4-coordinator/internal/stakeallowance/handler.go:handleAccount",
-        "phase4-coordinator/internal/stakeallowance/ownership.go:PayoutAddressLookup",
-        "phase5-gateway/internal/router/pages.go:handleAccount"
+        "phase4-coordinator/internal/stakeallowance/ownership.go:PayoutAddressLookup"
       ],
       "tests": [
         "phase5-gateway/internal/router/stake_allowance_test.go:TestStakeProxyForwardsOnlyTheVerifiedPrincipal",
         "phase4-coordinator/internal/stakeallowance/handler_test.go:TestStakeHandlerAccountViewAndOverage",
-        "phase5-gateway/internal/router/stake_allowance_page_test.go:TestAccountPageShowsStakePanelWithDisclosure",
         "test/integration/stake_allowance_integration_test.go:TestStakeAllowancePlainRequestsSpendAllowanceFirst",
         "phase4-coordinator/internal/stakeallowance/handler_test.go:TestStakeAccountViewReportsUnavailableLedger",
         "phase4-coordinator/internal/stakeallowance/handler_test.go:TestStakeAccountViewWithoutLedgerIsUnavailable"
@@ -14621,14 +14618,11 @@
       "spec_id": "SPEC-050",
       "state": "pending",
       "implementation": [
-        "phase4-coordinator/internal/stakeallowance/handler.go:Disclosure",
-        "phase5-gateway/internal/router/pages.go:stakeAllowanceDisclosure"
+        "phase4-coordinator/internal/stakeallowance/handler.go:Disclosure"
       ],
       "tests": [
         "phase4-coordinator/internal/stakeallowance/handler_test.go:TestStakeSurfacesCarryNoYieldLanguage",
         "phase4-coordinator/internal/stakeallowance/handler_test.go:TestDisclosureMatchesSpec",
-        "phase5-gateway/internal/router/stake_allowance_page_test.go:TestStakeDisclosureMatchesSpec",
-        "phase5-gateway/internal/router/stake_allowance_page_test.go:TestAccountPageShowsStakePanelWithDisclosure",
         "phase4-coordinator/internal/config/stake_allowance_test.go:TestCoordinatorYAMLExamplesCarryConservativeStakeAllowance"
       ],
       "journeys": [],
