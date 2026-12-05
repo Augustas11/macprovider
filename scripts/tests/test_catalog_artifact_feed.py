@@ -2606,10 +2606,15 @@ class IntakeDecisionTest(unittest.TestCase):
             catalog_release.previous_candidate_admission(CANDIDATE_OBJ, history, None),
             catalog_release.candidate_admission_tiers(CANDIDATE_OBJ),
         )
+        self.assertEqual(
+            catalog_release.previous_candidate_statuses(CANDIDATE_OBJ, history, None),
+            {key: row["runtime_status"] for key, row in CANDIDATE_OBJ["rows"].items()},
+        )
         # A candidate catalog that changed in any other way no longer matches the
         # recorded digest, so prior state is reported unavailable.
         changed = self.candidate_with("qwen3-8b", "listed")
         self.assertIsNone(catalog_release.previous_candidate_admission(changed, history, None))
+        self.assertIsNone(catalog_release.previous_candidate_statuses(changed, history, None))
 
 
 HISTORICAL_CB_POLICY_EXPIRES_AT = "2026-12-25T00:00:00Z"
@@ -4518,16 +4523,18 @@ class IntakeDecisionManifestTest(unittest.TestCase):
             "decisions": decisions,
         }
 
-    def validate(self, manifest: dict, previous_tiers=None, audit_dir="default") -> dict:
+    def validate(self, manifest: dict, previous_tiers=None, audit_dir="default", previous_statuses=None,
+                 candidate_obj=None) -> dict:
         return catalog_release.validate_intake_decision(
             json.dumps(manifest).encode(),
             release_id=CANDIDATE_OBJ["version"],
-            candidate_obj=CANDIDATE_OBJ,
+            candidate_obj=CANDIDATE_OBJ if candidate_obj is None else candidate_obj,
             artifact_obj=self.artifact_obj,
             demand_obj=self.demand_obj,
             demand_bytes=DEMAND_BYTES,
             previous_tiers=previous_tiers,
             audit_dir=self.audit_dir if audit_dir == "default" else audit_dir,
+            previous_statuses=previous_statuses,
         )
 
     def rejects(self, manifest: dict, fragment: str, **kwargs) -> None:
@@ -4958,10 +4965,113 @@ class IntakeDecisionManifestTest(unittest.TestCase):
         self.validate(self.manifest([self.promote_entry()]), previous_tiers=previous)
         self.rejects(self.manifest([]), "no entry for admitted/promoted key(s) ['qwen3-8b']", previous_tiers=previous)
         self.rejects(self.manifest([self.admit_entry()]), "action must be promote_recommendable", previous_tiers=previous)
-        previous[self.KEY] = 0  # absent → recommendable directly is refused
-        self.rejects(self.manifest([self.promote_entry()]), "reaches recommendable without being listed in a prior release", previous_tiers=previous)
+        del previous[self.KEY]  # absent → recommendable takes admit_recommendable
+        self.rejects(self.manifest([self.promote_entry()]), "action must be admit_recommendable", previous_tiers=previous)
         other = catalog_release.candidate_admission_tiers(CANDIDATE_OBJ)
         self.rejects(self.manifest([self.admit_entry()]), "is not admitted or promoted by this release", previous_tiers=other)
+
+    def one_release_entry(self) -> dict:
+        """SPEC-023 §16.3 [v0.22.61]: list and promote a new key in one release."""
+        entry = self.admit_entry()
+        entry["action"] = "admit_recommendable"
+        entry["promotion"] = self.promote_entry()["promotion"]
+        entry["operator_decision"] = "promoted"
+        return entry
+
+    def test_one_release_intake_lists_and_promotes_a_new_key(self):
+        previous = catalog_release.candidate_admission_tiers(CANDIDATE_OBJ)
+        del previous[self.KEY]  # truly absent from the previous release
+        # (a) full admission + promotion data verifies, with and without previous tiers.
+        self.validate(self.manifest([self.one_release_entry()]), previous_tiers=previous)
+        self.validate(self.manifest([self.one_release_entry()]))
+        # A listed-only or promotion-only entry is not enough for absent → recommendable.
+        self.rejects(self.manifest([self.admit_entry()]), "action must be admit_recommendable", previous_tiers=previous)
+        # (b) the admission half is required and validated.
+        entry = self.one_release_entry()
+        entry["signals"] = None
+        self.rejects(self.manifest([entry]), "signals: must be an object", previous_tiers=previous)
+        entry = self.one_release_entry()
+        entry["admission_clause"] = None
+        self.rejects(self.manifest([entry]), "admission_clause must be one of", previous_tiers=previous)
+        entry = self.one_release_entry()
+        entry["signals"]["distinct_provider_offer_count"] = 2
+        self.rejects(self.manifest([entry]), "distinct_provider_offer_count does not match the retained source", previous_tiers=previous)
+        entry = self.one_release_entry()
+        entry["listed_since"] = "2026-08-15T00:00:00Z"
+        self.rejects(self.manifest([entry]), "listed_since must be null for admit_recommendable", previous_tiers=previous)
+        # (c) the promotion half is required and validated.
+        entry = self.one_release_entry()
+        entry["promotion"] = None
+        self.rejects(self.manifest([entry]), "promotion: must be an object", previous_tiers=previous)
+        entry = self.one_release_entry()
+        del entry["promotion"]["rate_row_resolved"]
+        self.rejects(self.manifest([entry]), "missing key(s) ['rate_row_resolved']", previous_tiers=previous)
+        entry = self.one_release_entry()
+        entry["promotion"]["bench_provenance_source"] = "omlx_seeded"
+        self.rejects(self.manifest([entry]), "not be omlx_seeded", previous_tiers=previous)
+        entry = self.one_release_entry()
+        entry["operator_decision"] = "admitted"
+        self.rejects(self.manifest([entry]), "operator_decision must be 'promoted' for admit_recommendable", previous_tiers=previous)
+        # (d) 1 → 2 still takes promote_recommendable, not the one-release action.
+        previous[self.KEY] = 1
+        self.rejects(self.manifest([self.one_release_entry()]), "action must be promote_recommendable", previous_tiers=previous)
+        self.clear_sources()
+        self.validate(self.manifest([self.promote_entry()]), previous_tiers=previous)
+
+    def test_one_release_intake_needs_an_absent_or_candidate_previous_row(self):
+        """SPEC-023 §16.3 [v0.22.61]: `blocked` and `candidate` share tier 0;
+        only `candidate` (or absence) may go straight to recommendable."""
+        previous = catalog_release.candidate_admission_tiers(CANDIDATE_OBJ)
+        previous[self.KEY] = 0
+        statuses = {key: row["runtime_status"] for key, row in CANDIDATE_OBJ["rows"].items()}
+        statuses[self.KEY] = "candidate"
+        self.validate(self.manifest([self.one_release_entry()]), previous_tiers=previous, previous_statuses=statuses)
+        statuses[self.KEY] = "blocked"
+        self.rejects(self.manifest([self.one_release_entry()]), "'qwen3-8b' was blocked in the previous release",
+                     previous_tiers=previous, previous_statuses=statuses)
+        # A present tier-0 row whose status is unknown fails closed.
+        self.rejects(self.manifest([self.one_release_entry()]), "was of unknown status in the previous release",
+                     previous_tiers=previous)
+        # blocked → listed via admit_listed is unchanged.
+        listed = copy.deepcopy(CANDIDATE_OBJ)
+        listed["rows"][self.KEY]["runtime_status"] = "listed"
+        self.validate(self.manifest([self.admit_entry()]), previous_tiers=previous, previous_statuses=statuses,
+                      candidate_obj=listed)
+
+    def test_one_release_intake_counts_coldstart_and_checks_pool_evidence(self):
+        entry = self.one_release_entry()
+        entry["coldstart_slot_used"] = True
+        entry["admission_clause"] = "coldstart_slot"
+        self.validate(self.manifest([entry]))
+        self.thresholds["INTAKE_COLDSTART_SLOTS"] = 0
+        self.rejects(self.manifest([entry]), "exceed INTAKE_COLDSTART_SLOTS")
+        self.thresholds["INTAKE_COLDSTART_SLOTS"] = 1
+        data = self.write_pool_proven()
+        entry = self.one_release_entry()
+        entry["admission_clause"] = "pool_proven"
+        entry["pool_proven_evidence"] = self.pool_proven_value(data)
+        self.validate(self.manifest_v2([entry]))
+        entry["pool_proven_evidence"]["paid_request_count"] = 121
+        self.rejects(self.manifest_v2([entry]), "disagrees with the retained source on ['paid_request_count']")
+        entry = self.one_release_entry()
+        entry["pool_proven_evidence"] = self.pool_proven_value(data)
+        self.rejects(self.manifest_v2([entry]), "non-null exactly when admission_clause is pool_proven")
+
+    def test_one_release_intake_without_previous_tiers_checks_the_current_tier(self):
+        listed = copy.deepcopy(CANDIDATE_OBJ)
+        listed["rows"][self.KEY]["runtime_status"] = "listed"
+        self.rejects(self.manifest([self.one_release_entry()]), "is not at the tier its action implies", candidate_obj=listed)
+
+    def test_demotion_needs_no_intake_entry(self):
+        """(e) Demotion rules are unchanged: 2 → 1 and 2 → 0 need no entry, and
+        an entry for a demoted key fails closed."""
+        self.clear_sources()
+        current = catalog_release.candidate_admission_tiers(CANDIDATE_OBJ)
+        self.assertEqual(current[self.KEY], 2)
+        previous = dict(current)
+        previous["retired-model"] = 2  # recommendable before, absent now
+        self.validate(self.manifest([]), previous_tiers=previous)
+        self.rejects(self.manifest([self.promote_entry()]), "is not admitted or promoted by this release", previous_tiers=previous)
 
     def test_source_hardening_rules(self):
         # More than three windows is not a SPEC-017 response.

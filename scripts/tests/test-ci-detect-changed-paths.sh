@@ -312,6 +312,9 @@ assert_one_path "Malibu app (skip catalog)" phase3-binary/app/Sources/Malibu/App
   "dist=true catalog=false ops=true"
 assert_one_path "Swift test (skip catalog)" phase3-binary/Tests/macprovider-cliTests/XTests.swift true true \
   "dist=true catalog=false ops=true"
+# check-catalog-swift-fixtures.py (catalog2) reads this test's fixture keys.
+assert_one_path "Swift fixture test (run catalog)" phase3-binary/Tests/macprovider-cliTests/AutotuneRecommendTests.swift true true \
+  "dist=true catalog=true ops=true"
 
 # Every docs/ page a non-doc file refers to must run the dist shards. Joined
 # path forms ("docs" / "runbooks") count as references too.

@@ -1,8 +1,8 @@
 # Catalog monthly intake release runbook (SPEC-023 §16, BYOM v0.2 slice 5)
 
 This is the §16.5 cadence runbook: once a month, evaluate the three intake
-signals, decide which keys enter `listed` (and which `listed` keys are
-promoted), write the §16.8 `intake-decision.json`, and cut the release with
+signals, decide which keys enter `listed` or go straight to
+`recommendable` (and which `listed` keys are promoted), write the §16.8 `intake-decision.json`, and cut the release with
 `scripts/catalog-release.py`. Nothing here ranks or promotes automatically:
 every signal is a floor test, and the operator takes every decision.
 
@@ -148,10 +148,29 @@ For each key you consider admitting to `listed`:
    - `tier_target`: the key's best-fitting verified artifact satisfies
      `min_ram_gb + 4 <= <tier GB>`.
 
-For a promotion (`listed` → `recommendable`): the key was `listed` in a
-prior release, with `listed_since` (when it entered `listed`, not after
-`as_of`) recorded; there is no minimum listed duration (SPEC-023 v0.22.25).
-The key's `rate_class` exactly
+**New model: price, list and promote in one cut (default, SPEC-023
+v0.22.61).** This applies to a key absent from the previous release or
+`candidate` in it. A key `blocked` in the previous release is excluded: it
+takes `admit_listed` first, and the generator refuses `admit_recommendable`
+for it. A `listed` row cannot serve buyers (the provider refuses to
+start a non-recommendable row), so listing a new model first and promoting
+it a month later collects no evidence. For a new model, do all of it in one
+release: add its rate row (price), add the candidate row as
+`recommendable`, and write ONE `admit_recommendable` decision. That entry
+carries everything an `admit_listed` entry carries (signals, clauses,
+`coldstart_slot_used`, windows, `pool_proven_evidence` in v2,
+`listed_since: null`) AND the `promotion` object below, with
+`operator_decision: "promoted"`. The generator validates both halves;
+missing either fails closed. Use `admit_listed` only when you want the key
+discoverable but not yet sold.
+
+For a promotion of a key that is already `listed` (`listed` →
+`recommendable`): write a `promote_recommendable` entry with `listed_since`
+(when it entered `listed`, not after `as_of`); there is no minimum listed
+duration (SPEC-023 v0.22.25).
+
+Every promotion (`promote_recommendable` or `admit_recommendable`) needs:
+the key's `rate_class` exactly
 as declared on its artifact-feed model entry, resolving to a published
 rate row; `recommendable: true` in `demand-rank.json`;
 bench provenance other than `omlx_seeded`; and your explicit admission
@@ -160,11 +179,13 @@ reference (release-notes anchor or ticket id, no identity).
 ### 2a. Buyer-UX conformance (every promotion, SPEC-023 v0.22.34 §16.11)
 
 The suite runs through the gateway, so it needs the model served there. Which
-case applies depends on whether the key already has a record:
+case applies depends on whether the key already has a record. "Promotion"
+here covers both `promote_recommendable` and the one-release
+`admit_recommendable` entry:
 
 - **The key has a record** (it was promoted before, or a provider already
   serves it through the gateway): re-run it before you write the
-  `promote_recommendable` entry and commit the record with the release, as
+  `promote_recommendable` or `admit_recommendable` entry and commit the record with the release, as
   below. A record that fails blocks the promotion.
 - **First promotion, no record yet** (a `listed` row cannot serve gateway
   traffic, so no gateway record can exist): promote with the record owed
@@ -214,7 +235,8 @@ then applies them again the same way.
 
 #### Conformance owed (first promotion, §16.11 rule 4)
 
-1. In the `promote_recommendable` entry's `promotion` object, add
+1. In the `promote_recommendable` or `admit_recommendable` entry's
+   `promotion` object, add
    `"conformance_owed": true`.
 2. In `buyer-ux-conformance.json`, add a top-level `owed` entry for the key:
 
@@ -412,7 +434,10 @@ Until then, check 2 cannot run.
 
 `phase3-binary/catalog/autotune/intake-decision.json`, schema
 `macprovider.intake-decision.v1`, closed at every level (SPEC-023 §16.8).
-One `decisions` entry per key admitted or promoted, none for any other key;
+One `decisions` entry per key admitted or promoted, none for any other key
+(`admit_listed` absent → `listed`; `admit_recommendable` absent or
+`candidate` → `recommendable`, the default for a new model; `promote_recommendable`
+`listed` → `recommendable`);
 `thresholds` carries every §16.4 knob at the value in force
 (`INTAKE_K_ANONYMITY_MIN` is fixed at 3); per-signal windows and digests
 exactly as read from the retained bytes; `observation_window_start/end` =
@@ -456,8 +481,11 @@ SPEC-023-R019).
   from an open, incomplete, or non-latest window; a signal window ending
   more than 31 days before `as_of`; an absent signal without its reason, or
   a reason on a present signal.
-- More `coldstart_slot_used` entries than `INTAKE_COLDSTART_SLOTS`; a
-  promotion of a key that was not `listed` in a prior release, without a
+- More `coldstart_slot_used` entries than `INTAKE_COLDSTART_SLOTS`; an
+  action that does not match the key's tier move (`promote_recommendable`
+  for a new key, `admit_recommendable` for an already-listed key); an
+  `admit_recommendable` entry missing its admission fields or its
+  `promotion` object, or for a key `blocked` in the previous release; a promotion without a
   resolving rate row, or from an `omlx_seeded` row; a manifest still
   carrying the removed `INTAKE_MIN_LISTED_DAYS` or `listed_days_elapsed`.
 - Any provider id, pseudonym, hardware fingerprint, buyer account, API key,

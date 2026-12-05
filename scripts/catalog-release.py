@@ -4923,8 +4923,31 @@ def previous_candidate_admission(
     Any other state returns `None`: prior admission is unavailable and the caller
     fails closed rather than assuming no transition occurred.
     """
+    previous = previous_candidate_catalog(candidate_obj, history, previous_release)
+    return None if previous is None else candidate_admission_tiers(previous)
+
+
+def previous_candidate_statuses(
+    candidate_obj: dict,
+    history: dict[str, dict],
+    previous_release: dict | None,
+) -> dict[str, str] | None:
+    """The previous release's per-key runtime_status, from the same proof as
+    previous_candidate_admission. SPEC-023 §16.3 [v0.22.61] needs it because
+    `blocked` and `candidate` share admission tier 0."""
+    previous = previous_candidate_catalog(candidate_obj, history, previous_release)
+    return None if previous is None else {key: row["runtime_status"] for key, row in previous["rows"].items()}
+
+
+def previous_candidate_catalog(
+    candidate_obj: dict,
+    history: dict[str, dict],
+    previous_release: dict | None,
+) -> dict | None:
+    """The previous release's candidate catalog under previous_candidate_admission's
+    two proofs, or `None` when unknown."""
     if previous_release is not None:
-        return candidate_admission_tiers(previous_release["candidate_obj"])
+        return previous_release["candidate_obj"]
     latest = latest_release(history)
     if latest is None:
         return None
@@ -4937,7 +4960,7 @@ def previous_candidate_admission(
     restamped["generated_at"] = record["generated_at"]
     if sha256(canonical_bytes(restamped)) != binding["sha256"]:
         return None
-    return candidate_admission_tiers(candidate_obj)
+    return candidate_obj
 
 
 def intake_transitions(previous_tiers: dict[str, int], current_tiers: dict[str, int]) -> list[str]:
@@ -5211,6 +5234,9 @@ INTAKE_PROMOTION_KEYS = frozenset({
     "demand_rank_recommendable", "demand_rank_source_sha256", "bench_provenance_source",
     "operator_admission_reference",
 })
+# SPEC-023 §16.8 rule 1 [v0.22.61]: admit_recommendable lists and promotes a
+# new key in one release and carries both the admission and promotion halves.
+INTAKE_ACTIONS = ("admit_listed", "promote_recommendable", "admit_recommendable")
 INTAKE_ADMISSION_CLAUSES = ("demand_rank", "provider_offer", "buyer_request", "coldstart_slot")
 INTAKE_ADMISSION_CLAUSES_V2 = INTAKE_ADMISSION_CLAUSES + ("pool_proven",)
 INTAKE_FIT_CLAUSES = ("fleet_fit", "tier_target")
@@ -5699,13 +5725,17 @@ def validate_intake_admit_entry(entry: dict, thresholds: dict, candidate_obj: di
                                 demand_obj: dict, demand_digest: str, sources: IntakeSources, cited: set[str], label: str,
                                 v2: bool = False, release_generated: _dt.datetime | None = None) -> None:
     key = entry["model_key"]
+    action = entry["action"]
     as_of = _intake_rfc3339(entry["as_of"], f"{label}.as_of")
     if entry["listed_since"] is not None:
-        fail(f"{label}.listed_since must be null for admit_listed")
-    if entry["promotion"] is not None:
-        fail(f"{label}.promotion must be null for admit_listed")
-    if entry["operator_decision"] != "admitted":
-        fail(f"{label}.operator_decision must be 'admitted' for admit_listed")
+        fail(f"{label}.listed_since must be null for {action}")
+    # SPEC-023 §16.3 [v0.22.61]: admit_recommendable lists and promotes in one
+    # release, so it carries the promotion object, validated separately.
+    if action == "admit_listed":
+        if entry["promotion"] is not None:
+            fail(f"{label}.promotion must be null for admit_listed")
+        if entry["operator_decision"] != "admitted":
+            fail(f"{label}.operator_decision must be 'admitted' for admit_listed")
     signals = _intake_closed(entry["signals"], INTAKE_SIGNAL_KEYS, f"{label}.signals")
     clauses = INTAKE_ADMISSION_CLAUSES_V2 if v2 else INTAKE_ADMISSION_CLAUSES
     if entry["admission_clause"] not in clauses:
@@ -5874,17 +5904,23 @@ def validate_intake_admit_entry(entry: dict, thresholds: dict, candidate_obj: di
 def validate_intake_promote_entry(entry: dict, candidate_obj: dict, artifact_obj: dict | None, demand_obj: dict, demand_digest: str, label: str,
                                   release_id: str | None = None) -> None:
     key = entry["model_key"]
+    action = entry["action"]
     as_of = _intake_rfc3339(entry["as_of"], f"{label}.as_of")
-    for field in ("signals", "admission_clause", "fit_clause", "pool_proven_evidence"):
-        if entry.get(field) is not None:
-            fail(f"{label}.{field} must be null for promote_recommendable")
-    if _intake_bool(entry["coldstart_slot_used"], f"{label}.coldstart_slot_used"):
-        fail(f"{label}.coldstart_slot_used must be false for promote_recommendable")
     if entry["operator_decision"] != "promoted":
-        fail(f"{label}.operator_decision must be 'promoted' for promote_recommendable")
-    if entry["observation_window_start"] is not None or entry["observation_window_end"] is not None:
-        fail(f"{label}.observation_window_* must be null for promote_recommendable")
-    listed_since = _intake_rfc3339(entry["listed_since"], f"{label}.listed_since")
+        fail(f"{label}.operator_decision must be 'promoted' for {action}")
+    # admit_recommendable: the admission half (signals, clauses, windows,
+    # listed_since null) is validated by validate_intake_admit_entry.
+    if action == "promote_recommendable":
+        for field in ("signals", "admission_clause", "fit_clause", "pool_proven_evidence"):
+            if entry.get(field) is not None:
+                fail(f"{label}.{field} must be null for promote_recommendable")
+        if _intake_bool(entry["coldstart_slot_used"], f"{label}.coldstart_slot_used"):
+            fail(f"{label}.coldstart_slot_used must be false for promote_recommendable")
+        if entry["observation_window_start"] is not None or entry["observation_window_end"] is not None:
+            fail(f"{label}.observation_window_* must be null for promote_recommendable")
+        listed_since = _intake_rfc3339(entry["listed_since"], f"{label}.listed_since")
+        if listed_since > as_of:
+            fail(f"{label}.listed_since must not be after as_of")
     # SPEC-023 §16.11 rule 4: `conformance_owed` is the one optional promotion
     # key, and only `true` is a value (absent means the record is required now).
     promotion_keys = INTAKE_PROMOTION_KEYS
@@ -5894,8 +5930,6 @@ def validate_intake_promote_entry(entry: dict, candidate_obj: dict, artifact_obj
     conformance_owed = "conformance_owed" in promotion
     if conformance_owed and promotion["conformance_owed"] is not True:
         fail(f"{label}.promotion.conformance_owed must be true when present")
-    if listed_since > as_of:
-        fail(f"{label}.listed_since must not be after as_of")
     if promotion["rate_class"] not in RATE_CLASSES:
         fail(f"{label}.promotion.rate_class must be a §3.3.1 rate class")
     # §3.7 / v0.10.1 rule 2: the key's rate_class lives on its artifact-feed
@@ -5950,6 +5984,7 @@ def validate_intake_decision(
     demand_bytes: bytes,
     previous_tiers: dict[str, int] | None,
     audit_dir: pathlib.Path | None,
+    previous_statuses: dict[str, str] | None = None,
 ) -> dict:
     """SPEC-023 §16.8 / AC-CAT-21: the closed manifest, one entry per tier
     change, every signal re-derived from the retained sources, and the
@@ -5972,9 +6007,22 @@ def validate_intake_decision(
         for key in intake_transitions(previous_tiers, current_tiers):
             previous = previous_tiers.get(key, 0)
             tier = current_tiers[key]
-            if tier == 2 and previous != 1:
-                fail(f"intake-decision: {key!r} reaches recommendable without being listed in a prior release (SPEC-023 §16.3)")
-            expected_actions[key] = "promote_recommendable" if tier == 2 else "admit_listed"
+            if tier == 2 and previous == 1:
+                expected_actions[key] = "promote_recommendable"
+            elif tier == 2:
+                # SPEC-023 §16.3 [v0.22.61]: a key absent from the previous
+                # release, or `candidate` in it, may be listed and promoted in
+                # one release (admit_recommendable). A `blocked` key, or one
+                # whose previous status is unknown, is listed first.
+                if key in previous_tiers:
+                    status = None if previous_statuses is None else previous_statuses.get(key)
+                    if status != "candidate":
+                        fail(f"intake-decision: {key!r} was {status or 'of unknown status'} in the previous release; "
+                             "admit_recommendable needs a key absent from it or `candidate` in it, so admit it as "
+                             "listed first (SPEC-023 §16.3)")
+                expected_actions[key] = "admit_recommendable"
+            else:
+                expected_actions[key] = "admit_listed"
     demand_digest = sha256(demand_bytes)
     sources = IntakeSources(audit_dir, release_id)
     cited: set[str] = set()
@@ -5989,23 +6037,23 @@ def validate_intake_decision(
         seen.add(key)
         if key not in candidate_obj["rows"]:
             fail(f"{label}: {key!r} is not a candidate-catalog row")
-        if e["action"] not in ("admit_listed", "promote_recommendable"):
-            fail(f"{label}.action must be admit_listed or promote_recommendable")
+        if e["action"] not in INTAKE_ACTIONS:
+            fail(f"{label}.action must be one of {INTAKE_ACTIONS}")
         if previous_tiers is not None:
             if key not in expected_actions:
                 fail(f"{label}: {key!r} is not admitted or promoted by this release (SPEC-023 §16.8 rule 1)")
             if expected_actions[key] != e["action"]:
                 fail(f"{label}.action must be {expected_actions[key]} for {key!r}")
-        elif current_tiers[key] < (2 if e["action"] == "promote_recommendable" else 1):
+        elif current_tiers[key] < (1 if e["action"] == "admit_listed" else 2):
             fail(f"{label}: {key!r} is not at the tier its action implies")
         if not isinstance(e["operator_role"], str) or not e["operator_role"].strip():
             fail(f"{label}.operator_role must be a non-empty string")
-        if e["action"] == "admit_listed":
+        if e["action"] in ("admit_listed", "admit_recommendable"):
             validate_intake_admit_entry(e, thresholds, candidate_obj, artifact_obj, demand_obj, demand_digest, sources, cited, label,
                                         v2=v2, release_generated=release_generated)
             if e["coldstart_slot_used"]:
                 coldstart += 1
-        else:
+        if e["action"] in ("promote_recommendable", "admit_recommendable"):
             validate_intake_promote_entry(e, candidate_obj, artifact_obj, demand_obj, demand_digest, label, release_id=release_id)
     if previous_tiers is not None:
         missing = sorted(set(expected_actions) - seen)
@@ -6049,6 +6097,7 @@ def check_intake_decision_manifest(
     demand_bytes: bytes,
     previous_tiers: dict[str, int] | None,
     audit_dir: pathlib.Path | None,
+    previous_statuses: dict[str, str] | None = None,
 ) -> None:
     """Generate/verify hook: when the manifest is committed, validate it
     against the release inputs; a release whose manifest is absent is
@@ -6064,6 +6113,7 @@ def check_intake_decision_manifest(
         demand_bytes=demand_bytes,
         previous_tiers=previous_tiers,
         audit_dir=audit_dir,
+        previous_statuses=previous_statuses,
     )
 
 
@@ -6167,6 +6217,7 @@ def generate(
         check_intake_decision_manifest(
             candidate_obj, artifact_obj, demand_obj, demand_path.read_bytes(), previous_tiers,
             intake_audit_dir if intake_audit_dir is not None else default_intake_audit_dir(),
+            previous_statuses=previous_candidate_statuses(candidate_obj, history, previous_release),
         )
         bindings = artifact_bindings(artifact_obj)
     binding_bytes = derive_tier2_identity_binding(candidate, candidate_obj)
@@ -6519,6 +6570,7 @@ def verify(
             check_intake_decision_manifest(
                 candidate_obj, artifact_obj, demand_obj, demand, previous_tiers,
                 intake_audit_dir if intake_audit_dir is not None else default_intake_audit_dir(),
+                previous_statuses=previous_candidate_statuses(candidate_obj, history, previous_release),
             )
             print(
                 f"verified intake-decision transitions for {release_id} against "
