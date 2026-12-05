@@ -1,12 +1,11 @@
 # SPEC-016 — Provider payout pipeline (USDC on Base)
 
-**Version:** 0.1.26 (2026-08-08, draft — #954 registration-only carve-out:
-mount SPEC-016 §3.3 payout-address challenge/register routes whenever
-`payout.security.hot_wallet_address` is configured, even when
-`payout.enabled=false`. Execution pipeline (runner, signer/KEK, RPC,
-lease, admin `/admin/payout/*`, provider `/providers/{id}/payouts`) remains
-gated on `payout.enabled=true`. Prior: 0.1.25 (2026-08-01, §9.5b.1
-assertion-set reconciliation to SPEC-005 `POST /admin/ledger/payout-ready`).)
+**Version:** 0.1.27 (2026-12-05, draft — #2617 pre-enable payout fixes:
+§6.3.1 signing payload is the nine-field EIP-1559 form; §4.8b heartbeat
+runs independently of the cycle and a lost lease stops the cycle; §4.3
+step 6 re-reads the attempt for an abandon before broadcast; §5.3 confirm
+fills a missing `broadcast_at_utc`. Prior: 0.1.26 (2026-08-08, #954
+registration-only carve-out).)
 **Status:** Draft (IMPL merged via PR #164, default-off — `payout.enabled=false`
 everywhere until the operator funds the hot wallet and discharges the eight
 §9 prerequisites; flipping the flag is an operator decision gated on §9.
@@ -66,6 +65,31 @@ git-history-only). The change-log entries below are one-liners per
 version pointing at the corresponding audit file. Per
 [[feedback-spec-audit-file-convention]], audit narrative does NOT
 live in this SPEC body.
+
+**v0.1.27 (2026-12-05, draft — #2617 pre-enable payout fixes):**
+Normative: (1) §6.3.1 — `unsignedTxBytes` is the nine-field EIP-1559
+payload `0x02 || rlp([chain_id, nonce, max_priority_fee_per_gas,
+max_fee_per_gas, gas_limit, to, value, data, access_list])` with NO
+signature fields. v0.1.3–v0.1.26 wrongly specified "empty signature fields
+(V, R, S = 0)"; a twelve-field signing payload makes the chain recover a
+different sender. Payout and cancel transactions share the encoding; the
+IMPL test locks payload, signing hash, signed bytes, tx hash and sender
+against an independent (ethers) vector. (2) §4.8b — the heartbeat runs on
+its own schedule, not between cycles, so a cycle longer than
+`3 × run_interval` cannot let the lease go stale. A takeover, or
+heartbeat errors lasting `run_interval`, marks the lease lost: the runner
+broadcasts nothing further, stops the in-flight cycle before its next row
+(a cadence cycle's pending RPC waits are also cancelled), refuses further
+cycles until restart, and admin run-now answers `409 lease_lost`.
+(3) §4.3 step 6 — immediately before each broadcast (fresh, persisted-
+bytes rebroadcast, or cancel rebroadcast) the runner re-checks the lease;
+for payout attempts it also re-reads the attempt and skips an abandoned
+one. The re-read is defence in depth: it is not atomic with the
+broadcast, and the guarantee remains the §4.6 gate refusing an abandon
+while the heartbeat is fresh. (4) §5.3 — the step 7 confirm UPDATE sets
+`broadcast_at_utc = COALESCE(broadcast_at_utc, now)` so a confirmed
+payout whose post-broadcast stamp failed still counts against the daily
+cap. Payouts stay off (`payout.enabled=false`).
 
 **v0.1.26 (2026-08-08, draft — #954 registration-only carve-out):**
 Normative: `payout.enabled` gates the **execution pipeline** only
@@ -1529,8 +1553,15 @@ any step on error and logging structurally:
    stamps `broadcast_at_utc = now()` in a follow-up update.
 
    ONLY if the post-COMMIT lease check passes, the current
-   holder invokes `eth_sendRawTransaction` on BOTH RPCs and
-   stamps `broadcast_at_utc = now()` on the row. A process
+   holder re-reads the attempt row and, ONLY if
+   `abandoned_at_utc IS NULL` (v0.1.27 — an operator §4.6
+   abandon can commit after the row was loaded), invokes
+   `eth_sendRawTransaction` on BOTH RPCs and stamps
+   `broadcast_at_utc = now()` on the row. The same re-read
+   precedes the §4.3 step 5 persisted-bytes rebroadcast. The
+   re-read is defence in depth (it is not atomic with the
+   broadcast); the guarantee is the §4.6 runner-active gate,
+   which refuses while the §4.8b heartbeat is fresh. A process
    crash between persistence and broadcast leaves the row
    eligible for retry (§4.5) without nonce loss; the next
    holder picks up the persisted bytes and rebroadcasts.
@@ -2964,8 +2995,16 @@ CREATE TABLE IF NOT EXISTS payout_runner_lease (
 
 - **Heartbeat.** While running, the IMPL MUST update
   `heartbeat_at_utc = now` on the lease row at least
-  every `payout.tuning.run_interval` (the heartbeat
-  cadence and the run cadence are the same). The heartbeat
+  every `payout.tuning.run_interval`, INCLUDING while a
+  §4.3 cycle is in flight (v0.1.27: the heartbeat runs
+  independently of the cycle, default every
+  `run_interval / 3`; a heartbeat that only runs between
+  cycles lets a long cycle look inactive to the §4.6
+  abandon gate). A takeover, or heartbeat errors that
+  persist for `run_interval`, MUST mark the lease lost: no
+  further broadcast, the in-flight cycle stops before its
+  next row, and further cycles are refused until restart.
+  The heartbeat
   UPDATE MUST be a `BEGIN IMMEDIATE` transaction that ALSO
   re-asserts `WHERE holder_token = <this process's
   acquired token>`; if the UPDATE affects 0 rows, this
@@ -3297,6 +3336,13 @@ config + restart. v0.1 does NOT auto-split.
 
 ### 5.3 Per-day cap
 
+**Confirm fills `broadcast_at_utc` (NORMATIVE, v0.1.27).** A
+confirmed transfer was broadcast. The §4.3 step 7 confirm
+UPDATE MUST set `broadcast_at_utc = COALESCE(broadcast_at_utc,
+<confirm time>)`, so a payout whose post-broadcast stamp failed
+is still counted by the window query below instead of falling
+out of both of its disjuncts.
+
 `payout.security.per_day_cap_usdc_base_units` — default
 `5_000_000_000` (i.e. $5,000). Computed against a rolling
 24h window using `broadcast_at_utc` (NOT `confirmed_at_utc`)
@@ -3564,10 +3610,17 @@ type Signer interface {
     // and returns (rawSignedTx, txHash). MUST NOT broadcast.
     //
     // unsignedTxBytes format: EIP-2718 type-prefixed RLP-
-    // encoded unsigned EIP-1559 transaction (txType 0x02)
-    // with empty signature fields (V, R, S = 0). I.e. the
-    // exact bytes that, when keccak256-hashed and signed,
-    // produce the signing-hash for an EIP-1559 tx. KMS
+    // encoded unsigned EIP-1559 payload (txType 0x02) of
+    // exactly NINE fields and NO signature fields:
+    //   0x02 || rlp([chain_id, nonce,
+    //     max_priority_fee_per_gas, max_fee_per_gas,
+    //     gas_limit, to, value, data, access_list])
+    // I.e. the exact bytes that, when keccak256-hashed and
+    // signed, produce the signing-hash for an EIP-1559 tx.
+    // (v0.1.27: earlier versions wrongly said "with empty
+    // signature fields (V, R, S = 0)"; appending them hashes
+    // a payload the chain does not sign over.) The signer
+    // MUST refuse any other field count. KMS
     // implementations that require a 32-byte digest input
     // MUST keccak256 the unsignedTxBytes themselves; the
     // SPEC-016 caller does NOT pre-hash.
@@ -3972,7 +4025,8 @@ operator-key endpoints log actor=operator_key):
 | `payout_balance_queried` | `from_address, actor=operator_key, ts_utc` |
 | `payout_allowed_changed` | `provider_id, old_allowed, new_allowed, reason, actor=operator_key, ts_utc` |
 | `payout_signer_unavailable` | `from_address, error_class, ts_utc` |
-| `payout_invariant_violation` (severity=PAGE) | `where (enum: 'amount_credit_mismatch' (NEW v0.1.20 round-20 C3 closure), 'attempt_row_missing_during_sign', 'attempt_state_changed_during_sign', 'duplicate live attempt', 'runtime_flag missing', 'runtime_flags_bootstrap_sentinel_missing', 'stale_unbroadcast_attempt', 'trigger missing'), detail, ts_utc` |
+| `payout_broadcast_skipped_abandoned` (NEW v0.1.27; WARN log, no severity field) | `run_id, payout_id, attempt_seq, ts_utc` |
+| `payout_invariant_violation` (severity=PAGE) | `where (enum: 'amount_credit_mismatch' (NEW v0.1.20 round-20 C3 closure), 'attempt_row_missing_before_broadcast' (NEW v0.1.27), 'attempt_row_missing_during_sign', 'attempt_state_changed_during_sign', 'duplicate live attempt', 'runtime_flag missing', 'runtime_flags_bootstrap_sentinel_missing', 'stale_unbroadcast_attempt', 'trigger missing'), detail, ts_utc` |
 | `provider_payout_address_changed` | per §3.4 |
 | `provider_payout_address_change_rejected` | `reason, provider_id, src_ip, submitted_fingerprint, ts_utc` |
 | `provider_payout_address_rejected_unknown_provider` | `provider_id, submitted_fingerprint, src_ip, ts_utc` |

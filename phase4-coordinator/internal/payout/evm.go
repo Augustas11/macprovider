@@ -127,23 +127,30 @@ func (t EIP1559Tx) Validate() error {
 }
 
 // UnsignedRLP returns the EIP-2718 type-prefixed RLP encoding of
-// the unsigned EIP-1559 transaction with empty signature fields
-// (v, r, s = 0). This is the exact byte sequence the Signer
-// receives per §6.3.1 contract — caller does NOT pre-hash.
+// the unsigned EIP-1559 transaction: the payload whose keccak256 is
+// the signing hash. This is the exact byte sequence the Signer
+// receives per the §6.3.1 contract — caller does NOT pre-hash.
 //
-// Wire format (from EIP-1559 / EIP-2718):
+// EIP-1559 signs NINE fields, with no signature slots:
 //
 //	0x02 || rlp([chain_id, nonce, max_priority_fee_per_gas,
 //	             max_fee_per_gas, gas_limit, to, value, data,
-//	             access_list, v, r, s])
+//	             access_list])
 //
-// For UNSIGNED the trailing v/r/s are zero. For SIGNED they are
-// the signature components (y_parity 0/1, r, s).
+// The signed envelope (SignedRLP) appends y_parity, r, s. Appending
+// empty signature fields here would hash a different payload, and
+// the chain would recover a different sender from the signature.
 func (t EIP1559Tx) UnsignedRLP() ([]byte, error) {
 	if err := t.Validate(); err != nil {
 		return nil, err
 	}
-	list := [][]byte{
+	return prependEIP2718(0x02, rlpList(t.payloadFields())), nil
+}
+
+// payloadFields returns the nine RLP-encoded EIP-1559 payload fields
+// shared by the unsigned (signing) and signed encodings.
+func (t EIP1559Tx) payloadFields() [][]byte {
+	return [][]byte{
 		rlpUint(t.ChainID),
 		rlpUint(t.Nonce),
 		rlpBigInt(t.MaxPriorityFeePerGas),
@@ -153,12 +160,7 @@ func (t EIP1559Tx) UnsignedRLP() ([]byte, error) {
 		rlpBigInt(t.Value),
 		rlpBytes(t.Data),
 		rlpList(nil), // empty access list
-		// Trailing zero signature fields (unsigned).
-		rlpUint(0), // y_parity
-		rlpBytes(nil),
-		rlpBytes(nil),
 	}
-	return prependEIP2718(0x02, rlpList(list)), nil
 }
 
 // SignedRLP returns the EIP-2718 type-prefixed RLP encoding of a
@@ -175,20 +177,11 @@ func (t EIP1559Tx) SignedRLP(yParity uint8, r, s []byte) ([]byte, error) {
 	if len(r) == 0 || len(r) > 32 || len(s) == 0 || len(s) > 32 {
 		return nil, errors.New("EIP1559Tx.SignedRLP: r and s must be 1-32 bytes each")
 	}
-	list := [][]byte{
-		rlpUint(t.ChainID),
-		rlpUint(t.Nonce),
-		rlpBigInt(t.MaxPriorityFeePerGas),
-		rlpBigInt(t.MaxFeePerGas),
-		rlpUint(t.GasLimit),
-		rlpBytes(t.To[:]),
-		rlpBigInt(t.Value),
-		rlpBytes(t.Data),
-		rlpList(nil),
+	list := append(t.payloadFields(),
 		rlpUint(uint64(yParity)),
 		rlpBytes(trimLeadingZeros(r)),
 		rlpBytes(trimLeadingZeros(s)),
-	}
+	)
 	return prependEIP2718(0x02, rlpList(list)), nil
 }
 
@@ -290,9 +283,9 @@ func DecodeSignedEIP1559(signedTxBytes []byte) (tx EIP1559Tx, yParity uint8, r, 
 	return tx, yParity, r, s, nil
 }
 
-// SigningHash returns the keccak256 of the unsigned EIP-2718
-// envelope — the digest the Signer signs over. Useful for tests
-// that need to drive ecrecover against an in-process signer.
+// SigningHash returns the EIP-1559 signing hash: keccak256 of the
+// nine-field unsigned EIP-2718 payload (UnsignedRLP). The Signer
+// signs this digest and RecoverTxSender recovers against it.
 func (t EIP1559Tx) SigningHash() ([32]byte, error) {
 	unsigned, err := t.UnsignedRLP()
 	if err != nil {

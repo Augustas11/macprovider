@@ -97,6 +97,12 @@ type RunnerOptions struct {
 	// two-RPC discipline.
 	ChronicOutage *ChronicOutageTracker
 
+	// HeartbeatInterval is how often the lease heartbeat runs. It runs
+	// on its own goroutine, independent of the cycle, so a long cycle
+	// cannot let the lease go stale (§4.8b). 0 → RunInterval/3, which
+	// keeps three heartbeats inside every 3 × RunInterval stale window.
+	HeartbeatInterval time.Duration
+
 	// Test/instrumentation hooks. Production wiring leaves these nil.
 	SleepAfterPostCommitLeaseReread time.Duration
 	NowFn                           func() time.Time
@@ -122,6 +128,13 @@ type Runner struct {
 	halted      atomic.Bool
 	haltReason  atomic.Value // string
 	haltedAtUTC atomic.Value // string (RFC3339Nano)
+
+	// leaseLost is set by the heartbeat goroutine when a heartbeat
+	// fails (taken over, or the lease can no longer be re-asserted).
+	// RunOnce stops at the next row and refuses new cycles; the
+	// cadence loop's cycle context is cancelled so in-flight RPC
+	// waits end promptly.
+	leaseLost atomic.Bool
 
 	// activeSnap is the §6.5 tuning snapshot captured at the top
 	// of RunOnce. Single-threaded under mu+inFlight (only one
@@ -305,6 +318,9 @@ func NewRunner(opts RunnerOptions, state LeaseState) (*Runner, error) {
 	if opts.ReceiptPollInterval == 0 {
 		opts.ReceiptPollInterval = 5 * time.Second
 	}
+	if opts.HeartbeatInterval <= 0 {
+		opts.HeartbeatInterval = opts.RunInterval / 3
+	}
 	if opts.ReceiptPollTimeout == 0 {
 		opts.ReceiptPollTimeout = 5 * time.Minute
 	}
@@ -324,10 +340,13 @@ func NewRunner(opts RunnerOptions, state LeaseState) (*Runner, error) {
 	return r, nil
 }
 
-// Start spawns the cadence loop goroutine. SPEC §4.2: default
-// every 6 hours; the actual cadence comes from opts.RunInterval.
+// Start spawns the cadence loop goroutine and the lease heartbeat
+// goroutine. SPEC §4.2: default every 6 hours; the actual cadence
+// comes from opts.RunInterval.
 func (r *Runner) Start(ctx context.Context) {
-	go r.loop(ctx)
+	loopCtx, cancelLoop := context.WithCancel(ctx)
+	go r.heartbeatLoop(loopCtx, cancelLoop)
+	go r.loop(loopCtx, cancelLoop)
 }
 
 // Stop halts the cadence loop and waits for any in-flight cycle
@@ -350,10 +369,61 @@ func (r *Runner) Stop(ctx context.Context) bool {
 	}
 }
 
-func (r *Runner) loop(ctx context.Context) {
+// LeaseLost reports whether a heartbeat has failed. Once set, the
+// runner runs no further rows or cycles.
+func (r *Runner) LeaseLost() bool {
+	if r == nil {
+		return false
+	}
+	return r.leaseLost.Load()
+}
+
+// heartbeatLoop keeps the §4.8b lease fresh on its own goroutine so a
+// cycle longer than 3 × run_interval (slow rows, receipt polling) does
+// not make the runner look inactive to the §4.6 abandon gate. It runs
+// until the cadence loop exits.
+//
+// A takeover (ErrLeaseLost) marks the lease lost at once. Any other
+// heartbeat error (e.g. SQLite busy) is retried on the next tick, but
+// once the last good heartbeat is RunInterval old — a third of the
+// stale window — the lease is treated as lost too, so the runner stops
+// well before the abandon gate could see it as inactive. Losing the
+// lease cancels the loop context, which stops a cadence cycle; a
+// run-now cycle stops at its next row or broadcast gate.
+func (r *Runner) heartbeatLoop(ctx context.Context, cancelLoop context.CancelFunc) {
+	ticker := time.NewTicker(r.opts.HeartbeatInterval)
+	defer ticker.Stop()
+	lastOK := time.Now()
+	for {
+		select {
+		case <-r.done:
+			return
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			err := Heartbeat(ctx, r.opts.DB, r.state, r.opts.Logger)
+			if err == nil {
+				lastOK = time.Now()
+				continue
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if !errors.Is(err, ErrLeaseLost) && time.Since(lastOK) < r.opts.RunInterval {
+				r.opts.Logger.Warn().Err(err).Msg("payout runner heartbeat failed — retrying next tick")
+				continue
+			}
+			r.leaseLost.Store(true)
+			r.opts.Logger.Error().Err(err).Msg("payout runner heartbeat failed — self-halting")
+			cancelLoop()
+			return
+		}
+	}
+}
+
+func (r *Runner) loop(ctx context.Context, cancelLoop context.CancelFunc) {
 	defer close(r.done)
-	heartbeatTicker := time.NewTicker(r.opts.RunInterval)
-	defer heartbeatTicker.Stop()
+	defer cancelLoop()
 	cycleTicker := time.NewTicker(r.opts.RunInterval)
 	defer cycleTicker.Stop()
 	// Run once immediately to drain any backlog at startup.
@@ -366,11 +436,6 @@ func (r *Runner) loop(ctx context.Context) {
 			return
 		case <-ctx.Done():
 			return
-		case <-heartbeatTicker.C:
-			if err := Heartbeat(ctx, r.opts.DB, r.state, r.opts.Logger); err != nil {
-				r.opts.Logger.Error().Err(err).Msg("payout runner heartbeat failed — self-halting")
-				return
-			}
 		case <-cycleTicker.C:
 			if _, err := r.RunOnce(ctx); err != nil {
 				r.opts.Logger.Warn().Err(err).Msg("payout runner cycle errored")
@@ -446,6 +511,9 @@ func (r *Runner) RunOnce(ctx context.Context) (string, error) {
 			Str("ts_utc", r.opts.NowFn().UTC().Format(time.RFC3339Nano)).
 			Send()
 		return "", ErrRunnerHalted
+	}
+	if r.leaseLost.Load() {
+		return "", ErrLeaseLost
 	}
 	r.mu.Lock()
 	if r.inFlight {
@@ -628,6 +696,11 @@ rowLoop:
 				Send()
 			break rowLoop
 		}
+		// The heartbeat goroutine found the lease lost mid-cycle:
+		// stop before the next row (§4.8b self-fencing).
+		if r.leaseLost.Load() {
+			return runID, ErrLeaseLost
+		}
 		if !row.EffectiveAddress.Valid {
 			// §4.3 step 1: NULL effective_address is a hard
 			// invariant violation (impossible given WHERE).
@@ -647,6 +720,9 @@ rowLoop:
 			// runner cycle.
 			if errors.Is(perr, ErrLeaseLost) {
 				return runID, perr
+			}
+			if r.leaseLost.Load() {
+				return runID, ErrLeaseLost
 			}
 			continue
 		}
@@ -1075,6 +1151,12 @@ func (r *Runner) rebroadcastAndPoll(ctx context.Context, runID string, row Ready
 	if r.halted.Load() {
 		return rowOutcomeSkipped, nil
 	}
+	if r.leaseLost.Load() {
+		return rowOutcomeFailed, ErrLeaseLost
+	}
+	if skip, err := r.attemptAbandonedBeforeBroadcast(ctx, runID, row.PayoutID, attempt.AttemptSeq); skip || err != nil {
+		return rowOutcomeSkipped, err
+	}
 	acceptedAny, _, _, primErr, secErr := r.opts.RPCs.BroadcastBoth(ctx, attempt.RawSignedTx)
 	if !acceptedAny {
 		// Both rejected — leave broadcast_at_utc NULL; the next
@@ -1432,6 +1514,12 @@ func (r *Runner) allocateBuildSignBroadcast(ctx context.Context, runID string, r
 	if r.halted.Load() {
 		return rowOutcomeSkipped, nil
 	}
+	if r.leaseLost.Load() {
+		return rowOutcomeFailed, ErrLeaseLost
+	}
+	if skip, err := r.attemptAbandonedBeforeBroadcast(ctx, runID, row.PayoutID, attemptSeq); skip || err != nil {
+		return rowOutcomeSkipped, err
+	}
 
 	// Broadcast on both RPCs.
 	acceptedAny, _, _, primErr, secErr := r.opts.RPCs.BroadcastBoth(ctx, signed)
@@ -1664,12 +1752,55 @@ func (r *Runner) rebroadcastCancel(ctx context.Context, runID string, cancel Att
 		r.opts.Logger.Warn().Int64("payout_id", cancel.PayoutID).Msg("cancel row missing raw_signed_tx")
 		return
 	}
+	// Same pre-broadcast gates as the payout paths: never send after
+	// a halt or a lost lease.
+	if r.halted.Load() || r.leaseLost.Load() {
+		return
+	}
+	if err := SelfFence(ctx, r.opts.DB, r.state); err != nil {
+		return
+	}
 	acceptedAny, _, _, _, _ := r.opts.RPCs.BroadcastBoth(ctx, cancel.RawSignedTx)
 	if acceptedAny {
 		now := r.opts.NowFn().UTC().Format(time.RFC3339Nano)
 		_ = StampBroadcastAt(ctx, r.opts.DB, cancel.PayoutID, cancel.AttemptSeq, now)
 	}
 	_ = runID
+}
+
+// attemptAbandonedBeforeBroadcast re-reads the attempt immediately
+// before a broadcast. An operator abandon (§4.6) can commit after the
+// row was loaded; broadcasting the abandoned attempt anyway could pay
+// twice once a replacement is sent. Returns skip=true when the attempt
+// is abandoned (or gone) and must not be broadcast. A read error is
+// returned so the row fails closed without broadcasting. The read and
+// the broadcast are not atomic; this is a second line of defence. The
+// guarantee is the §4.6 abandon gate, which refuses while the lease
+// heartbeat is fresh.
+func (r *Runner) attemptAbandonedBeforeBroadcast(ctx context.Context, runID string, payoutID int64, attemptSeq int) (bool, error) {
+	var abandonedAt sql.NullString
+	err := r.opts.DB.QueryRowContext(ctx,
+		`SELECT abandoned_at_utc FROM payout_attempts WHERE payout_id = ? AND attempt_seq = ?`,
+		payoutID, attemptSeq,
+	).Scan(&abandonedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		r.emitInvariantViolation(payoutID, "attempt_row_missing_before_broadcast", fmt.Sprintf("attempt_seq=%d", attemptSeq))
+		return true, nil
+	}
+	if err != nil {
+		return true, fmt.Errorf("pre-broadcast abandon check: %w", err)
+	}
+	if abandonedAt.Valid {
+		r.opts.Logger.Warn().
+			Str("event", "payout_broadcast_skipped_abandoned").
+			Str("run_id", runID).
+			Int64("payout_id", payoutID).
+			Int("attempt_seq", attemptSeq).
+			Str("ts_utc", r.opts.NowFn().UTC().Format(time.RFC3339Nano)).
+			Send()
+		return true, nil
+	}
+	return false, nil
 }
 
 // buildEIP1559 builds the EIP-1559 tx for a USDC transfer.

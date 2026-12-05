@@ -24,6 +24,7 @@
 # literal	reason
 payout_attempts	db-table
 payout_balance_probe_rpc_error	info-event
+payout_broadcast_skipped_abandoned	info-event
 payout_chain_balance_db_error	info-event
 payout_chain_balance_decode_error	info-event
 payout_chain_balance_ok	info-event
