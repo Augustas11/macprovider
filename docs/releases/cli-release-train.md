@@ -161,7 +161,9 @@ The exploratory goal matrix does not constitute admission qualification.
 
 ## Next CLI release — after 1.8.320 (tracked from 2026-12-05)
 
-Nothing merged yet.
+| PR | Change | Status |
+|---|---|---|
+| [PR 2673](https://github.com/Augustas11/macprovider/pull/2673) (`09e949b14`) | Qwen and GLM call syntax quoted in Markdown code, a blockquote or an open quotation is text, not a tool call (SPEC-018 v0.3.27). Decode-path digest regenerated; token generation unchanged. | merged |
 
 ## CLI release 1.8.320 (2026-12-05)
 
