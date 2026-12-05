@@ -359,6 +359,52 @@ func TestRelayDispatchCarriesConversationKeyFromContext(t *testing.T) {
 	}
 }
 
+// Older provider CLIs do not accept a max_output_tokens of 0 or 1.
+func TestDispatchNeverSendsOutputCeilingBelowTwo(t *testing.T) {
+	serverConn, providerConn := net.Pipe()
+	defer serverConn.Close()
+	defer providerConn.Close()
+	registry := pool.NewRegistry(nil)
+	provider := &pool.Provider{
+		ProviderID:     "p1",
+		AssignedID:     "s1",
+		ModelID:        "model-a",
+		Tier:           pool.TierProvisional,
+		InferencePath:  pool.InferencePathWSTunneled,
+		State:          pool.StateReady,
+		SlotsFree:      4,
+		SlotsTotal:     4,
+		MaxConcurrency: 4,
+	}
+	registry.Register(provider, serverConn)
+	s := NewServer(config.Default(), registry, zerolog.Nop())
+	session := newProviderSession("p1", "s1", serverConn, 4)
+	s.sessions.Store(sessionKey("p1", "s1"), session)
+	go session.runWriter()
+
+	for _, tc := range []struct{ limit, want int }{{0, 2}, {1, 2}, {2, 2}, {3, 3}} {
+		ctx := ContextWithMaxOutputTokens(context.Background(), tc.limit)
+		body := []byte(`{"model":"model-a","max_tokens":1}`)
+		if _, err := s.DispatchInference(ctx, *provider, fmt.Sprintf("req-%d", tc.limit), body, false); err != nil {
+			t.Fatalf("dispatch limit %d: %v", tc.limit, err)
+		}
+		payload, _, err := wsutil.ReadServerData(providerConn)
+		if err != nil {
+			t.Fatalf("read inference_request: %v", err)
+		}
+		var req InferenceRequest
+		if err := json.Unmarshal(payload, &req); err != nil {
+			t.Fatalf("request json: %v", err)
+		}
+		if req.MaxOutputTokens == nil || *req.MaxOutputTokens != tc.want {
+			t.Fatalf("limit %d: max_output_tokens=%v want %d", tc.limit, req.MaxOutputTokens, tc.want)
+		}
+		if req.Body != string(body) {
+			t.Fatalf("limit %d: body=%s want the buyer's own", tc.limit, req.Body)
+		}
+	}
+}
+
 func TestRelayWriteFailureMarksProviderUnavailable(t *testing.T) {
 	serverConn, providerConn := net.Pipe()
 	defer serverConn.Close()

@@ -150,7 +150,7 @@ actor InferenceRelay {
         } else if let cleartextBody = message["body"] as? String {
             body = cleartextBody
             if let rawLimit = message["max_output_tokens"] {
-                guard !(rawLimit is Bool), let limit = rawLimit as? Int, limit >= 0 else {
+                guard let limit = Tier2ProviderSession.nonNegativeJSONInteger(rawLimit) else {
                     try await sendNAK(inReplyTo: requestID, code: "invalid_max_output_tokens", message: "inference_request max_output_tokens must be a non-negative integer")
                     return
                 }
