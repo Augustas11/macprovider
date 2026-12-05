@@ -583,6 +583,14 @@ if ! publish_lock; then
   say "took over stale canary-swap lock (pid $holder)"
 fi
 LOCKED=1
+# Keep this Mac awake for the whole swap or rollback. The provider holds its
+# own caffeinate only once it connects, so between stopping the old process
+# and the new one serving nothing prevents sleep: a closed-lid Air slept at
+# once and the candidate loaded in 30 s dark wakes until the ready timeout
+# rolled it back (1.8.320, 2026-12-05). Ends with this script (-w).
+if command -v caffeinate >/dev/null 2>&1; then
+  caffeinate -ims -w $$ >/dev/null 2>&1 </dev/null &
+fi
 if [ "$MODE" = swap ] && [ -n "$AIR_PROVIDER_SHA" ] && [ "$AIR_ACTION" = recover-air ] &&
    [ -f "$(dirname "$RESULT_FILE")/result.restored" ]; then
   refuse "this Air dispatch was cancelled/restored before its worker started"

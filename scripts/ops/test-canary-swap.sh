@@ -174,13 +174,26 @@ if [ "$mode" = hang ] && [ "$v" = "$FAKE_CAND" ]; then
   [ ! -f "$s/answered" ] || exit 7
   touch "$s/answered"
 fi
+# clamshell: a closed-lid laptop sleeps unless something holds caffeinate, so
+# the candidate never gets to answer while no caffeinate runs.
+if [ "$mode" = clamshell ] && [ "$v" = "$FAKE_CAND" ]; then
+  c="$(cat "$s/caffeinate" 2>/dev/null || true)"
+  [ -n "$c" ] && kill -0 "$c" 2>/dev/null || exit 7
+fi
 # dead: the candidate crashes, and the restored version never answers again.
 if [ "$mode" = dead ] && [ -f "$s/swapped" ]; then exit 7; fi
 paused=false; state=serving_buyers; net=buyer_serving
 if [ -f "$s/paused" ]; then paused=true; state=paused_by_operator; net=paused; fi
 printf '{"binary_version":"%s","model_loaded":true,"network_state":"%s","requests_in_flight":0,"lifecycle":{"state":"%s","operator_paused":%s}}\n' "$v" "$net" "$state" "$paused"
 SH
-chmod +x "$T/bin/launchctl" "$T/bin/curl"
+# fake caffeinate -ims -w PID: holds the "awake" flag until PID exits.
+cat >"$T/bin/caffeinate" <<'SH'
+#!/bin/bash
+[ "$1 $2" = "-ims -w" ] || exit 64
+echo $$ >"$FAKE_STATE/caffeinate"
+while kill -0 "$3" 2>/dev/null; do sleep 0.2; done
+SH
+chmod +x "$T/bin/launchctl" "$T/bin/curl" "$T/bin/caffeinate"
 
 # fake control socket: records frames; pause/resume toggle the paused flag.
 python3 - "$CANARY_CTL_SOCKET" "$T/state" <<'PY' &
@@ -328,6 +341,14 @@ echo silent >"$T/state/mode"
 run_rc 5 "a candidate that never answers is bounded by the ready timeout" env CANARY_READY_TIMEOUT_S=8 "$SWAP" swap --version "$CAND"
 grep -q "not buyer_serving within 8s" "$T/err" || die "ready timeout not named"
 [ "$(installed)" = "$OLD" ] || die "a silent candidate was left installed"
+# 4a. The swap keeps the Mac awake from stop to serving: the old provider's
+#     caffeinate ends with it, the candidate's starts only once it connects
+#     (1.8.320 on a closed-lid Air slept through its ready timeout).
+reset_install
+verify_bytes "$T/good.tar.gz"
+echo clamshell >"$T/state/mode"
+run_rc 0 "the swap holds caffeinate until the candidate serves" env CANARY_READY_TIMEOUT_S=8 "$SWAP" swap --version "$CAND"
+[ "$(installed)" = "$CAND" ] || die "a sleeping Mac rolled the candidate back"
 
 # 5. a rollback whose previous version does not come back serving needs the operator.
 reset_install
