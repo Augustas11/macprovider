@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "test": "node test_digest.mjs",
-    "sign": "node roundtrip_sign.mjs"
+    "sign": "node roundtrip_sign.mjs",
+    "eip1559": "node eip1559_vector.mjs"
   },
   "dependencies": {
     "ethers": "6.17.0"
