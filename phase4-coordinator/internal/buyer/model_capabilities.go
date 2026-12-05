@@ -193,6 +193,20 @@ const onRequestReasoningProviderMinVersion = "1.8.285"
 // history, effort levels; #2465): the next cut after 1.8.296.
 const daisyRoseProviderMinVersion = "1.8.297"
 
+// qwen38UncensoredProviderMinVersion is the first provider CLI that maps the
+// uncensored Qwen3.8-27B ids to the Qwen3.8 effort levels: the next cut after
+// 1.8.316. The template rejects an older CLI's "high", so that CLI answers
+// without thinking.
+const qwen38UncensoredProviderMinVersion = "1.8.317"
+
+func isQwen38Uncensored(model string) bool {
+	switch strings.ToLower(model) {
+	case "qwen/qwen3.8-27b-uncensored", "qwen3.8-27b-uncensored", "autisticaf/huihui-qwen3.8-27b-abliterated-mlx-4bit":
+		return true
+	}
+	return false
+}
+
 // sageProviderMinVersion is the first provider CLI that maps the Sage S2.1
 // Flash ids to the GLM template rules (tool grammar, reasoning_effort none
 // turns thinking off; #2466): the next cut after 1.8.300.
@@ -220,6 +234,9 @@ func providerServesOnRequestReasoning(p pool.Provider) bool {
 	}
 	if isDaisyRose27B(p.ModelID) {
 		return providerAtLeast(p, daisyRoseProviderMinVersion)
+	}
+	if isQwen38Uncensored(p.ModelID) {
+		return providerAtLeast(p, qwen38UncensoredProviderMinVersion)
 	}
 	return providerAtLeast(p, onRequestReasoningProviderMinVersion)
 }

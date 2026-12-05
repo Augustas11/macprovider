@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.93 (2026-12-04, SPEC-006-R029 hosted swarm caps and per-seat latency)
+**Version:** 0.9.94 (2026-12-05, reasoning floors for same-template Qwen3.8 builds)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.94 (2026-12-05):** Amend §5.3 `/v1/models` `capabilities.reasoning`. Two builds that ship the Qwen3.8-27B template have their own provider floor for `reasoning`: DaisyRose-27B needs CLI 1.8.297 or later, and the uncensored Qwen3.8-27B needs CLI 1.8.317 or later. An older CLI answers a `high` request without thinking.
 
 **Change log v0.9.93 (2026-12-04, Related: #2601):** Add SPEC-006-R029. `POST /v1/swarm/completions` and `POST /v1/swarm/batch/completions` accept an optional `max_total_usd_micro`, a fail-closed dollar cap next to `max_total_tokens`, and report `usd_micro` per seat and `complete_total_usd_micro` when it is set. `GET /v1/swarms/{swarm_id}/usage` reports `latency_ms` per seat. `GET /v1/swarms/available` lists the supported `caps`. Two results change for calls that use only `max_total_tokens`: a council whose judges were skipped by the cap now fails instead of passing, and a task where no seat ran reports complete totals of 0 instead of null.
 

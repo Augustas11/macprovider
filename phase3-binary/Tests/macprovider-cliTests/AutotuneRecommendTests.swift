@@ -7606,6 +7606,10 @@ final class AutotuneRecommendTests: XCTestCase {
     /// `config.json` (Hugging Face `<model_id>@<model_revision>`), the only
     /// fields `AutotuneModelContextCap` reads. Keyed by catalog key.
     static let signedCandidateConfigGeometry: [String: (revision: String, json: String)] = [
+        "cognitivecomputations/dolphin-mistral-24b-venice-edition": (
+            revision: "7674b37fe24022cf79e77d204fac5b9582b0dc40",
+            json: #"{"max_position_embeddings":32768,"num_hidden_layers":40,"hidden_size":5120,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128}"#
+        ),
         "deepseek/deepseek-v4-flash": (
             revision: "d6be051ae238b2021de56cf098d8f0206328754a",
             json: #"{"max_position_embeddings":1048576,"num_hidden_layers":43,"hidden_size":4096,"num_attention_heads":64,"num_key_value_heads":1,"head_dim":512}"#
@@ -7727,6 +7731,11 @@ final class AutotuneRecommendTests: XCTestCase {
         "qwen3-coder-30b-a3b-instruct": (
             revision: "6e302ea604ad9ab206367e2c501d1571023e7b6d",
             json: #"{"max_position_embeddings":262144,"num_hidden_layers":48,"hidden_size":2048,"num_attention_heads":32,"num_key_value_heads":4,"head_dim":128}"#
+        ),
+        // Same KV geometry as the Qwen3.8-27B row.
+        "qwen/qwen3.8-27b-uncensored": (
+            revision: "38be24605816962135f58d9ee8649891b1c78637",
+            json: #"{"text_config":{"max_position_embeddings":262144,"num_hidden_layers":64,"hidden_size":5120,"num_attention_heads":24,"num_key_value_heads":4,"head_dim":256,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention","linear_attention","linear_attention","linear_attention","full_attention"]}}"#
         ),
         // Same config as the Qwen3.8-27B row except dtype (#2465).
         "radixark/daisyrose-27b": (
