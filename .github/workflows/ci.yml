@@ -958,9 +958,10 @@ jobs:
       - name: Prove governance validator rejects seeded drift
         # These modules also run in the dist-tooling python1/python2 shards
         # (scripts/ci-python-test-shard.py), which run whenever the detector's
-        # `dist` output is not 'false'. Run them here only when those shards
-        # skip, so governance tests still run on every change set.
-        if: ${{ needs.changes.outputs.dist == 'false' || needs.changes.outputs.version_only == 'true' || needs.changes.outputs.catalog_only == 'true' }}
+        # `dist` output is not 'false', except on version-only staging PRs.
+        # Catalog-only PRs run both python shards. Run them here only when
+        # those shards skip, so governance tests run exactly once per change set.
+        if: ${{ needs.changes.outputs.dist == 'false' || needs.changes.outputs.version_only == 'true' }}
         run: python3 -m unittest -v scripts.tests.test_spec_governance scripts.tests.test_spec_pr_declaration scripts.tests.test_byom_contract_lock scripts.tests.test_buyer_paid_path_journey_result scripts.tests.test_trusted_pool_external_runtime_journey_result scripts.tests.test_trusted_pool_model_journey_result scripts.tests.test_local_consumer_endpoint_evidence_capture scripts.tests.test_local_consumer_endpoint_journey_result
 
   ci-required:

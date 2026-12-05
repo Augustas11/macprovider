@@ -2293,6 +2293,18 @@ case "$(next_field reason)" in
 esac
 if [ "$(fact_of checkout_commits_behind_origin_main)" = 1 ]; then ok; else bad "behind fact: $(fact_of checkout_commits_behind_origin_main)"; fi
 if [ "$(git -C "$W" rev-parse HEAD)" = "$behind_head" ]; then ok; else bad "catalog status moved HEAD"; fi
+# Ahead and behind: a fast-forward cannot work, so the advice is a rebase.
+git -C "$W" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m "test: local-only commit"
+diverged_head="$(git -C "$W" rev-parse HEAD)"
+run_rc 0 "catalog status on a checkout ahead of and behind origin/main" scripts/ops/catalog-activate.sh status
+expect_next catalog_verify:blocked
+case "$(next_field reason)" in
+  *"this checkout is 1 commit(s) behind and 1 commit(s) ahead of origin/main; rebase it onto origin/main (git rebase origin/main)"*) ok ;;
+  *) bad "diverged reason: $(next_field reason)" ;;
+esac
+case "$(next_field command)" in "git rebase origin/main") ok ;; *) bad "diverged command: $(next_field command)" ;; esac
+if [ "$(git -C "$W" rev-parse HEAD)" = "$diverged_head" ]; then ok; else bad "catalog status moved a diverged HEAD"; fi
+git -C "$W" reset -q --hard "$behind_head"
 git -C "$W" push -q --force origin "$behind_head:refs/heads/main"
 git -C "$W" fetch -q origin
 # CB-only admission must not require absent MTP heads, but neither an unset

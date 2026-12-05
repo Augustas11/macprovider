@@ -25,23 +25,26 @@ ARTIFACTS_SOURCE = pathlib.Path("phase3-binary/catalog/autotune/autotune-artifac
 
 GEOMETRY_START = re.compile(r"^(\s*)static let signedCandidateConfigGeometry\b.*= \[\s*$")
 GEOMETRY_KEY = re.compile(r'^\s*"([^"]+)":\s*\(\s*$')
+BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 
 
-def geometry_keys(swift_text: str) -> set[str]:
-    """Keys of the `signedCandidateConfigGeometry` dictionary literal."""
+def geometry_keys(swift_text: str) -> list[str]:
+    """Keys of the `signedCandidateConfigGeometry` dictionary literal, in order
+    and with repeats, after dropping /* */ block comments (line numbers kept)."""
+    swift_text = BLOCK_COMMENT.sub(lambda m: "\n" * m.group(0).count("\n"), swift_text)
     lines = swift_text.splitlines()
     for index, line in enumerate(lines):
         start = GEOMETRY_START.match(line)
         if start is None:
             continue
         indent = start.group(1)
-        keys: set[str] = set()
+        keys: list[str] = []
         for body in lines[index + 1:]:
             if body == f"{indent}]":
                 return keys
             key = GEOMETRY_KEY.match(body)
             if key is not None:
-                keys.add(key.group(1))
+                keys.append(key.group(1))
         raise ValueError("signedCandidateConfigGeometry has no closing bracket")
     raise ValueError("signedCandidateConfigGeometry not found in the Swift test source")
 
@@ -67,9 +70,13 @@ def artifact_size_keys(artifacts_obj: dict) -> tuple[set[str], list[str]]:
 
 def check(root: pathlib.Path) -> list[str]:
     rows = set(json.loads((root / CANDIDATES).read_text())["rows"])
-    geometry = geometry_keys((root / SWIFT_TEST).read_text())
+    geometry_list = geometry_keys((root / SWIFT_TEST).read_text())
+    geometry = set(geometry_list)
     artifacts_obj = json.loads((root / ARTIFACTS_SOURCE).read_text())
     sized, errors = artifact_size_keys(artifacts_obj)
+    for key in sorted({k for k in geometry_list if geometry_list.count(k) > 1}):
+        errors.append(f"{key}: signedCandidateConfigGeometry lists it {geometry_list.count(key)} times in {SWIFT_TEST} "
+                      "(a duplicate dictionary key traps at run time)")
     for key in sorted(rows - geometry):
         errors.append(f"{key}: catalog row has no signedCandidateConfigGeometry entry in {SWIFT_TEST}")
     for key in sorted(geometry - rows):

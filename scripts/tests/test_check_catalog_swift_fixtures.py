@@ -66,9 +66,26 @@ class CheckCatalogSwiftFixturesTest(unittest.TestCase):
         return code, err.getvalue()
 
     def test_geometry_keys_reads_only_the_geometry_literal(self):
-        self.assertEqual(fixtures.geometry_keys(SWIFT), {"org/model-a", "model-b"})
+        self.assertEqual(fixtures.geometry_keys(SWIFT), ["org/model-a", "model-b"])
         with self.assertRaises(ValueError):
             fixtures.geometry_keys("final class X {}\n")
+
+    def test_block_comments_are_ignored(self):
+        commented = SWIFT.replace('        // A comment between entries.\n',
+                                  '        /* A retired row:\n        "old/model": (\n            revision: "o",\n'
+                                  '            json: "{}"\n        ),\n        */\n')
+        self.assertIn('"old/model": (', commented)
+        self.assertEqual(fixtures.geometry_keys(commented), ["org/model-a", "model-b"])
+        self.write_tree(["org/model-a", "model-b"], commented, {"org/model-a": 10, "model-b": 20})
+        self.assertEqual(fixtures.check(self.root), [])
+
+    def test_duplicate_geometry_key_fails(self):
+        duplicated = SWIFT.replace('        // A comment between entries.\n',
+                                   '        "model-b": (\n            revision: "x",\n            json: "{}"\n        ),\n')
+        self.write_tree(["org/model-a", "model-b"], duplicated, {"org/model-a": 10, "model-b": 20})
+        code, err = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertIn("model-b: signedCandidateConfigGeometry lists it 2 times", err)
 
     def test_matching_tree_passes(self):
         self.assertEqual(fixtures.check(self.root), [])
