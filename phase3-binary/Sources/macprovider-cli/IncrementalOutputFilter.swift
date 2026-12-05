@@ -1104,6 +1104,8 @@ struct IncrementalToolStopText {
         reasoningSplit.restartCount + miniMaxReasoningSplit.restartCount + inklingReasoningSplit.restartCount + toolText.restartCount
     }
     var maxUncommittedUTF8: Int { toolText.maxUncommittedUTF8 }
+    /// The prose state the last observed text starts from (`IncrementalToolText.reducedStart`).
+    var reducedStart: QuotedCallMarkup.ProseState? { toolText.reducedStart }
     /// Bytes the tool-text cut search read (test hook).
     var scannedUTF8: Int { toolText.scannedUTF8 }
 
@@ -1159,6 +1161,12 @@ struct IncrementalToolText {
     /// negative marker search, not repeated while they stay as they are).
     private var markerFreeThrough = 0
     private(set) var restartCount = 0
+    /// `QuotedCallMarkup` state of the committed text, through `cut`.
+    private var proseAtCut = QuotedCallMarkup.ProseState()
+    /// The prose state after the first scalar of the last `reduced` text
+    /// (the committed text's last scalar), for `QuotedCallMarkup.marking`;
+    /// nil when `reduced` is the whole text.
+    private(set) var reducedStart: QuotedCallMarkup.ProseState?
     /// UTF-8 bytes the cut search decoded or searched for markers, summed
     /// over calls (test hook; byte copies and `<` byte scans not counted).
     private(set) var scannedUTF8 = 0
@@ -1185,6 +1193,7 @@ struct IncrementalToolText {
             cut = 0
             frozenThrough = nil
             markerFreeThrough = 0
+            proseAtCut = QuotedCallMarkup.ProseState()
         }
         if let frozen = frozenThrough, !ModelRuntime.IncrementalStreamFilter.sharesPrefix(previous, text, utf8Count: frozen) {
             frozenThrough = nil
@@ -1195,11 +1204,13 @@ struct IncrementalToolText {
         previous = text
         maxUncommittedUTF8 = max(maxUncommittedUTF8, text.utf8.count - cut)
         guard text.utf8.count <= ToolCallParser.SPEC018_ARGUMENTS_PER_RESPONSE_BYTE_CAP else {
+            reducedStart = nil
             return (text[text.startIndex..<text.startIndex], text)
         }
         let cutIndex = IncrementalEmitterText.index(text, utf8Offset: cut)
-        let reducedStart = cut > 0 ? text.unicodeScalars.index(before: cutIndex) : cutIndex
-        let result = (text[..<reducedStart], String(text[reducedStart...]))
+        let reducedIndex = cut > 0 ? text.unicodeScalars.index(before: cutIndex) : cutIndex
+        reducedStart = cut > 0 ? proseAtCut : nil
+        let result = (text[..<reducedIndex], String(text[reducedIndex...]))
         if frozenThrough == nil {
             commitIfPossible(text[cutIndex...])
         }
@@ -1287,6 +1298,8 @@ struct IncrementalToolText {
                 frozenThrough = cut + segment.utf8.count
                 return
             }
+            // Each committed segment is read once into the prose state.
+            for scalar in segment.unicodeScalars { proseAtCut.consume(scalar) }
             cut += segment.utf8.count
             return
         }

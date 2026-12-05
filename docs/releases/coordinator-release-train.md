@@ -2,10 +2,14 @@
 
 ## Merged, waiting for the next Pearl runtime
 
-- [PR 2667](https://github.com/Augustas11/macprovider/pull/2667) (Related: #2617), merged 2026-12-05 as `2751a42ce`: payout transactions are signed over the nine EIP-1559 fields (SPEC-016 v0.1.27 §6.3.1), the runner lease heartbeat keeps running during a cycle and a lost lease stops the cycle, each broadcast skips an abandoned attempt, and confirming a payout fills an empty `broadcast_at_utc` so the daily cap counts it. Inactive today because `payout.enabled` is false; it rides the next runtime through `scripts/ops/pearl-runtime.sh`.
-- [PR 2663](https://github.com/Augustas11/macprovider/pull/2663), merged 2026-12-05 as `0bffc7ab6`: provider reconnect overflow slots, stats rate limits ahead of database work, and settlement of provider-ended cancels. It rides the next runtime through `scripts/ops/pearl-runtime.sh`; the stats nginx snippet change ships with it.
-- [PR 2670](https://github.com/Augustas11/macprovider/pull/2670), merged 2026-12-05 as `9c4f0d06e`: gateway prompt-cache keys and duplicate-request replay are scoped per credential; all Go modules on Go 1.26.11. Rides the next runtime through `scripts/ops/pearl-runtime.sh`; the first request per conversation after deploy is a prefix-cache miss.
 - **Open (epic #2617):** turn payouts on. SPEC-016 §9 first: a funded payout wallet with a tested backup, two independent RPC providers, payout limits and alerts. Done when `payout.enabled` is true and a provider has received a USDC payout confirmed on Base.
+
+## Pearl runtime `v1.8.321` — LIVE (2026-12-05)
+
+- **Deployed:** `e7e7d3abe`, release run `47577354955`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.321`, no stats migrations pending. Measured apply downtime 75 s; buyers held 84 s. Live check passed: one buyer chat completion through the gateway returned 200 (request `245ecc15-b18c-4087-8ea7-658aa0d91ae7`).
+- [PR 2667](https://github.com/Augustas11/macprovider/pull/2667) (Related: #2617), merged 2026-12-05 as `2751a42ce`: payout transactions are signed over the nine EIP-1559 fields (SPEC-016 v0.1.27 §6.3.1), the runner lease heartbeat keeps running during a cycle and a lost lease stops the cycle, each broadcast skips an abandoned attempt, and confirming a payout fills an empty `broadcast_at_utc` so the daily cap counts it. Inactive while `payout.enabled` is false.
+- [PR 2663](https://github.com/Augustas11/macprovider/pull/2663), merged 2026-12-05 as `0bffc7ab6`: provider reconnect overflow slots, stats rate limits ahead of database work, and settlement of provider-ended cancels. The stats nginx snippets and the no-store 429 header were installed on Pearl by hand after the apply (the updater does not ship nginx): `nginx -t` passed, nginx reloaded, stats endpoints answer 200.
+- [PR 2670](https://github.com/Augustas11/macprovider/pull/2670), merged 2026-12-05 as `9c4f0d06e`: gateway prompt-cache keys and duplicate-request replay are scoped per credential; all Go modules on Go 1.26.11. The first request per conversation after deploy is a prefix-cache miss.
 
 ## Pearl runtime `v1.8.319` — LIVE (2026-12-05)
 
