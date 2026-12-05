@@ -10,21 +10,6 @@ import (
 // delivered text: reasoning and tool-call markers, stop tokens, trimmed space.
 const completionCeilingAllowance = 64
 
-// heldReasoningAllowance covers reasoning a held tool-selection stream
-// generated and never sent: the provider runs the whole completion, then
-// emits only the calls or the answer. It bounds what a provider can claim on
-// top of the text it sent; the request's output limit still applies.
-const heldReasoningAllowance = 2048
-
-// heldReasoningTokens is the allowance for reasoning an attempt generated and
-// did not send: heldReasoningAllowance for a held tool selection, else none.
-func heldReasoningTokens(state *forwardState) int64 {
-	if state != nil && state.toolSelection != nil {
-		return heldReasoningAllowance
-	}
-	return 0
-}
-
 // toolCallMarkup stands in for the markup around one tool call, which the
 // provider strips: tokens the model generated that no field carries.
 var toolCallMarkup = strings.Repeat("\n", 24)
@@ -34,13 +19,7 @@ var toolCallMarkup = strings.Repeat("\n", 24)
 // and by the request's authenticated output limit (SPEC-005 §6.8). Padding a
 // response with whitespace or extra JSON fields does not raise it.
 func reportedCompletionCeiling(r *http.Request, text string) *int64 {
-	return reportedCompletionCeilingWithAllowance(r, text, 0)
-}
-
-// reportedCompletionCeilingWithAllowance is reportedCompletionCeiling plus
-// extra tokens for output the provider generated and did not send.
-func reportedCompletionCeilingWithAllowance(r *http.Request, text string, extra int64) *int64 {
-	ceiling := ceilDiv(promptTokenClassTextMilli(text, promptTokenUpperWeights)+shortWordMilli(text), 1000) + completionCeilingAllowance + max(extra, 0)
+	ceiling := ceilDiv(promptTokenClassTextMilli(text, promptTokenUpperWeights)+shortWordMilli(text), 1000) + completionCeilingAllowance
 	if limit, ok := requestOutputLimit(r); ok {
 		ceiling = min(ceiling, limit)
 	}
@@ -138,8 +117,9 @@ func generatedText(data []byte, stream bool) string {
 	return b.String()
 }
 
-// sseReasoningText is the reasoning one stream line carries.
-func sseReasoningText(line []byte) string {
+// sseReasoningDelta is the reasoning one stream line carries for choice 0,
+// counted once when an engine sends it under both names.
+func sseReasoningDelta(line []byte) string {
 	data, ok := settlementSSEDataValue(strings.TrimRight(string(line), "\r\n"))
 	if !ok || !strings.Contains(data, `"choices"`) {
 		return ""
@@ -153,7 +133,11 @@ func sseReasoningText(line []byte) string {
 		return ""
 	}
 	delta := jsonObject(choice["delta"])
-	return jsonField[string](delta, "reasoning_content") + jsonField[string](delta, "reasoning")
+	reasoning := jsonField[string](delta, "reasoning_content")
+	if other := jsonField[string](delta, "reasoning"); len(other) > len(reasoning) {
+		reasoning = other
+	}
+	return reasoning
 }
 
 func sseGeneratedText(line []byte) string {

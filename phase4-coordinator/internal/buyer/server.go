@@ -6172,8 +6172,22 @@ func consolidatedToolCallSSEForSelection(raw []byte, guaranteed bool) ([]byte, e
 		"delta":         map[string]any{},
 		"finish_reason": "tool_calls",
 	}}}
+	events := []map[string]any{chunk, finish}
+	// The reasoning the provider sent before its calls reaches the buyer, in
+	// one event ahead of them: the buyer receives what it pays for, and the
+	// completion is bounded by delivered text (SPEC-005 §6.8).
+	var reasoning strings.Builder
+	for _, line := range bytes.SplitAfter(raw[:completeSSEEventsLen(raw)], []byte("\n")) {
+		reasoning.WriteString(sseReasoningDelta(line))
+	}
+	if reasoning.Len() > 0 {
+		events = append([]map[string]any{{"choices": []map[string]any{{
+			"delta":         map[string]any{"reasoning_content": reasoning.String()},
+			"finish_reason": nil,
+		}}}}, events...)
+	}
 	var out bytes.Buffer
-	for _, event := range []map[string]any{chunk, finish} {
+	for _, event := range events {
 		data, err := json.Marshal(event)
 		if err != nil {
 			return nil, err

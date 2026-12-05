@@ -470,6 +470,39 @@ data: [DONE]
 	}
 }
 
+// Reasoning sent before held calls reaches the buyer in one event ahead of
+// them.
+func TestToolSelectionConsolidationKeepsReasoningBeforeCalls(t *testing.T) {
+	stream := []byte(`data: {"choices":[{"index":0,"delta":{"reasoning_content":"look "}}]}
+
+data: {"choices":[{"index":0,"delta":{"reasoning_content":"it up"}}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0123456789abcdef","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"ab\"}"}}]}}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+`)
+	policy := selectionRequest(t, `"required"`).toolSelection
+	if err := validateToolSelectionOutput(policy, stream, true); err != nil {
+		t.Fatalf("reasoning before held calls refused: %v", err)
+	}
+	out, err := consolidatedToolCallSSEForSelection(stream, true)
+	if err != nil || validateToolSelectionOutput(policy, out, true) != nil {
+		t.Fatalf("consolidated output err=%v: %s", err, out)
+	}
+	r := bytes.Index(out, []byte(`"reasoning_content":"look it up"`))
+	c := bytes.Index(out, []byte(`"tool_calls"`))
+	if r < 0 || c < 0 || r > c || bytes.Count(out, []byte("reasoning_content")) != 1 {
+		t.Fatalf("reasoning not delivered once ahead of the calls: %s", out)
+	}
+	plain, err := consolidatedToolCallSSEForSelection(bytes.Replace(stream, []byte("reasoning_content"), []byte("x"), -1), true)
+	if err != nil || bytes.Contains(plain, []byte("reasoning_content")) {
+		t.Fatalf("reasoning event without reasoning err=%v: %s", err, plain)
+	}
+}
+
 func TestToolSelectionHTTPGeneratedFailureEnvelope(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -616,5 +649,21 @@ func TestToolSelectionNonStrictSchemaNeedsOrdinaryParametersProfile(t *testing.T
 				t.Fatalf("queued revalidation status %v", status)
 			}
 		})
+	}
+}
+
+func TestSSEReasoningDeltaReadsChoiceZero(t *testing.T) {
+	for _, tc := range []struct{ line, want string }{
+		{`data: {"choices":[{"index":0,"delta":{"reasoning_content":"a"}}]}`, "a"},
+		{`data: {"choices":[{"delta":{"reasoning":"bb","reasoning_content":"a"}}]}`, "bb"},
+		{`data: {"choices":[{"index":1,"delta":{"reasoning_content":"a"}}]}`, ""},
+		{`data: {"choices":[{"index":0,"delta":{"content":"a"}}]}`, ""},
+		{`data: {"choices":[]}`, ""},
+		{`data: [DONE]`, ""},
+		{`event: ping`, ""},
+	} {
+		if got := sseReasoningDelta([]byte(tc.line + "\n")); got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.line, got, tc.want)
+		}
 	}
 }

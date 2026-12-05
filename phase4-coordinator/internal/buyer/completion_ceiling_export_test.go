@@ -6,8 +6,8 @@ func NonStreamCompletionCeilingForTest(body []byte) int64 {
 	return *reportedCompletionCeiling(nil, generatedText(body, false))
 }
 
-// HeldSelectionCeilingForTest is the ceiling of a held tool-selection stream
-// that delivered text, without an authenticated output limit.
-func HeldSelectionCeilingForTest(text string) int64 {
-	return *reportedCompletionCeilingWithAllowance(nil, text, heldReasoningAllowance)
+// TextCompletionCeilingForTest is the ceiling of delivered text, without an
+// authenticated output limit.
+func TextCompletionCeilingForTest(text string) int64 {
+	return *reportedCompletionCeiling(nil, text)
 }

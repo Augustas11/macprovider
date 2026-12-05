@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,10 +23,10 @@ import (
 )
 
 // heldSelectionBilledCompletion streams a held tool-selection request through a native
-// provider that answers "ok" and signs a normal_done receipt for the reported
-// usage, and returns the completion the buyer is debited and the provider
+// provider that answers "ok", after reasoning when it is non-empty, and signs a
+// normal_done receipt for the reported usage, and returns the completion the buyer is debited and the provider
 // credited (SPEC-005 §5.3, §6.8).
-func heldSelectionBilledCompletion(t *testing.T, toolChoice string, completion int64) (billed, gross int64) {
+func heldSelectionBilledCompletion(t *testing.T, toolChoice, reasoning string, completion int64) (billed, gross int64) {
 	t.Helper()
 	const prompt, limit = int64(5), int64(4096)
 	tier2.ResetForTest()
@@ -72,7 +73,12 @@ func heldSelectionBilledCompletion(t *testing.T, toolChoice string, completion i
 				OutputPrefixEndByte: meta.OutputPrefixStartByte + billing.SettlementDeliveredOutputBytes("ok"), TerminalState: billing.TerminalStateNormalDone}
 			usage := fmt.Sprintf(`{"prompt_tokens":%d,"completion_tokens":%d,"total_tokens":%d}`, prompt, completion, prompt+completion)
 			ch := make(chan providerws.InferenceResponseChunk, 1)
-			ch <- providerws.InferenceResponseChunk{Type: "inference_response_chunk", RequestID: requestID, Data: `data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}` + "\n\n" +
+			var held string
+			if reasoning != "" {
+				delta, _ := json.Marshal(map[string]string{"reasoning_content": reasoning})
+				held = `data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":` + string(delta) + `,"finish_reason":null}]}` + "\n\n"
+			}
+			ch <- providerws.InferenceResponseChunk{Type: "inference_response_chunk", RequestID: requestID, Data: held + `data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}` + "\n\n" +
 				`data: {"id":"c","object":"chat.completion.chunk","choices":[],"usage":` + usage + `}` + "\n\ndata: [DONE]\n\n"}
 			close(ch)
 			done := make(chan providerws.InferenceResponseEnd, 1)
@@ -103,15 +109,15 @@ func heldSelectionBilledCompletion(t *testing.T, toolChoice string, completion i
 	return fin.CompletionTokens, ev.ledgerGross
 }
 
-// A held tool selection's billed completion follows the text the provider
-// sent plus a bounded allowance for reasoning it held, not the output limit.
+// A held tool selection's billed completion follows the text the buyer
+// received, not the output limit.
 func TestHeldToolSelectionCompletionIsBoundedByText(t *testing.T) {
-	ceiling := buyer.HeldSelectionCeilingForTest("ok")
+	ceiling := buyer.TextCompletionCeilingForTest("ok")
 	if ceiling >= 4096 {
 		t.Fatalf("held ceiling for \"ok\"=%d, want it below the output limit", ceiling)
 	}
 	// The provider credit is priced on the same clamped count as the debit.
-	_, cappedGross := heldSelectionBilledCompletion(t, `"none"`, ceiling)
+	_, cappedGross := heldSelectionBilledCompletion(t, `"none"`, "", ceiling)
 	for _, tc := range []struct {
 		name     string
 		reported int64
@@ -119,17 +125,43 @@ func TestHeldToolSelectionCompletionIsBoundedByText(t *testing.T) {
 	}{
 		{name: "zero", reported: 0, want: 0},
 		{name: "honest", reported: 1, want: 1},
-		{name: "honest_with_held_reasoning", reported: ceiling, want: ceiling},
+		{name: "honest_at_ceiling", reported: ceiling, want: ceiling},
 		{name: "inflated_to_limit", reported: 4096, want: ceiling},
 		{name: "forged_past_limit", reported: 1 << 40, want: ceiling},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, gross := heldSelectionBilledCompletion(t, `"none"`, tc.reported)
+			got, gross := heldSelectionBilledCompletion(t, `"none"`, "", tc.reported)
 			if got != tc.want {
 				t.Fatalf("billed completion=%d, want %d (reported %d)", got, tc.want, tc.reported)
 			}
 			if tc.want == ceiling && gross != cappedGross {
 				t.Fatalf("gross credits=%d, want %d: the credit follows the clamped count", gross, cappedGross)
+			}
+		})
+	}
+}
+
+// Reasoning the provider sends on a held selection reaches the buyer and
+// raises the ceiling by exactly that text; a count past it is clamped.
+func TestHeldToolSelectionReasoningIsBilledAsDeliveredText(t *testing.T) {
+	reasoning := strings.Repeat("think about the answer ", 40)
+	plain := buyer.TextCompletionCeilingForTest("ok")
+	ceiling := buyer.TextCompletionCeilingForTest(reasoning + "ok")
+	if ceiling <= plain || ceiling >= 4096 {
+		t.Fatalf("ceiling with reasoning=%d, want between %d and the output limit", ceiling, plain)
+	}
+	for _, tc := range []struct {
+		name     string
+		reported int64
+		want     int64
+	}{
+		{name: "honest", reported: ceiling - 1, want: ceiling - 1},
+		{name: "inflated_to_limit", reported: 4096, want: ceiling},
+		{name: "forged_past_limit", reported: 1 << 40, want: ceiling},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, _ := heldSelectionBilledCompletion(t, `"none"`, reasoning, tc.reported); got != tc.want {
+				t.Fatalf("billed completion=%d, want %d (reported %d)", got, tc.want, tc.reported)
 			}
 		})
 	}

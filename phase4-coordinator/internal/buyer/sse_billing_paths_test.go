@@ -479,29 +479,29 @@ func TestCompletionEstimateBasis(t *testing.T) {
 	if cancelled.EstimatedCompTokens == nil || *cancelled.EstimatedCompTokens != completionCeilingAllowance+2 {
 		t.Fatalf("cancelled ceiling=%v", cancelled.EstimatedCompTokens)
 	}
-	// A held tool selection sends no reasoning: the delivered text plus the
-	// held-reasoning allowance bounds it, in every mode, below the output limit.
+	// A held tool selection is bounded by the delivered text in every mode,
+	// not by the output limit.
 	for _, mode := range []string{"none", "required", "named"} {
 		got := *a.completionEstimate(s, r, &forwardState{toolSelection: &toolSelectionPolicy{mode: mode}}, &reported)
-		if want := int64(completionCeilingAllowance + 2 + heldReasoningAllowance); got != want {
+		if want := int64(completionCeilingAllowance + 2); got != want {
 			t.Fatalf("%s tool-selection ceiling=%d, want %d", mode, got, want)
 		}
 	}
 	// A held stream cut off after delivering text is bounded the same way.
 	var heldCancelled requestLogAttempt
 	a.applyUsage(s, r, &forwardState{toolSelection: &toolSelectionPolicy{mode: "required"}}, &heldCancelled, sseUsage{completion: &reported})
-	if want := int64(completionCeilingAllowance + 2 + heldReasoningAllowance); heldCancelled.EstimatedCompTokens == nil || *heldCancelled.EstimatedCompTokens != want {
+	if want := int64(completionCeilingAllowance + 2); heldCancelled.EstimatedCompTokens == nil || *heldCancelled.EstimatedCompTokens != want {
 		t.Fatalf("held cancelled ceiling=%v, want %d", heldCancelled.EstimatedCompTokens, want)
 	}
-	// The output limit still caps the sum.
-	r.Header.Set(effectiveMaxOutputTokensHeader, "512")
-	if got := *a.completionEstimate(s, r, &forwardState{toolSelection: &toolSelectionPolicy{mode: "required"}}, &reported); got != 512 {
-		t.Fatalf("tool-selection ceiling=%d, want the output limit 512", got)
+	// The output limit still caps it.
+	r.Header.Set(effectiveMaxOutputTokensHeader, "8")
+	if got := *a.completionEstimate(s, r, &forwardState{toolSelection: &toolSelectionPolicy{mode: "required"}}, &reported); got != 8 {
+		t.Fatalf("tool-selection ceiling=%d, want the output limit 8", got)
 	}
 }
 
-// A held tool call is bounded by its name and arguments plus the
-// held-reasoning allowance, not by the request's output limit.
+// A held tool call is bounded by its name and arguments, not by the request's
+// output limit.
 func TestHeldToolCallCeilingFollowsCallText(t *testing.T) {
 	s := &Server{tier2: config.Tier2Config{OutputBytesPerTokenCeiling: 16}}
 	a := newDeliveredSSEAccounting()
@@ -514,7 +514,7 @@ func TestHeldToolCallCeilingFollowsCallText(t *testing.T) {
 	reported := int64(32768)
 	state := &forwardState{toolSelection: &toolSelectionPolicy{mode: "named", name: "read"}}
 	got := *a.completionEstimate(s, r, state, &reported)
-	want := *reportedCompletionCeiling(nil, toolCallMarkup+`read{"path":"Makefile"}`) + heldReasoningAllowance
+	want := *reportedCompletionCeiling(nil, toolCallMarkup+`read{"path":"Makefile"}`)
 	if got != want {
 		t.Fatalf("held tool-call ceiling=%d, want %d", got, want)
 	}
@@ -593,8 +593,8 @@ func TestHasDuplicateJSONKeysReturnsOnTruncatedArray(t *testing.T) {
 }
 
 // Under a tool-selection policy, provider output the rendering dropped (a
-// repeated call name, hidden reasoning) does not raise the ceiling; delivered
-// reasoning replaces the held-reasoning allowance.
+// repeated call name, reasoning not rendered) does not raise the ceiling;
+// delivered reasoning counts as text.
 func TestHeldSelectionCeilingIgnoresUndeliveredProviderText(t *testing.T) {
 	s := &Server{tier2: config.Tier2Config{OutputBytesPerTokenCeiling: 16}}
 	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -602,7 +602,7 @@ func TestHeldSelectionCeilingIgnoresUndeliveredProviderText(t *testing.T) {
 	reported := int64(32768)
 	state := &forwardState{toolSelection: &toolSelectionPolicy{mode: "named", name: "read"}}
 	delivered := []byte(sseT1 + "\n\n" + sseTF + "\n\n")
-	want := *reportedCompletionCeiling(nil, toolCallMarkup+`read{"path":"Makefile"}`) + heldReasoningAllowance
+	want := *reportedCompletionCeiling(nil, toolCallMarkup+`read{"path":"Makefile"}`)
 
 	repeatedName := `data: {"id":"c","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read"}}]}}]}` + "\n\n"
 	hidden := `data: {"id":"c","choices":[{"index":0,"delta":{"reasoning_content":"` + strings.Repeat("x ", 30000) + `"}}]}` + "\n\n"
@@ -620,7 +620,7 @@ func TestHeldSelectionCeilingIgnoresUndeliveredProviderText(t *testing.T) {
 		}
 	}
 
-	// Reasoning the buyer received is counted as text, without the allowance.
+	// Reasoning the buyer received is counted as text.
 	reasoning := []byte(`data: {"id":"c","choices":[{"index":0,"delta":{"reasoning_content":"hm"}}]}` + "\n\n" + sseE1 + "\n\n")
 	a := newDeliveredSSEAccounting()
 	a.provider(reasoning)
@@ -628,6 +628,6 @@ func TestHeldSelectionCeilingIgnoresUndeliveredProviderText(t *testing.T) {
 	a.written(reasoning)
 	none := &forwardState{toolSelection: &toolSelectionPolicy{mode: "none"}}
 	if got, want := *a.completionEstimate(s, r, none, &reported), *reportedCompletionCeiling(nil, "hmHello"); got != want {
-		t.Fatalf("delivered reasoning ceiling=%d, want %d without the allowance", got, want)
+		t.Fatalf("delivered reasoning ceiling=%d, want %d", got, want)
 	}
 }

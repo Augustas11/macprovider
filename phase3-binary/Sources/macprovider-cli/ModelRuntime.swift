@@ -13409,6 +13409,15 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
             try Task.checkCancellation()
             if shouldCancel() { throw CancellationError() }
             let validated = try Self.validateStructuredCompletion(completion, request: request)
+            // The reasoning the held completion generated goes first, as in an
+            // unheld stream: the buyer receives what it pays for, and the
+            // coordinator bounds the completion by the text it delivered
+            // (SPEC-005 §6.8).
+            if let reasoning = validated.reasoningContent, !reasoning.isEmpty {
+                try handle.drainCancelled.check()
+                if shouldCancel() { throw CancellationError() }
+                onChunk(.reasoning(reasoning))
+            }
             if let calls = validated.toolCalls, !calls.isEmpty {
                 for (index, call) in calls.enumerated() {
                     try handle.drainCancelled.check()

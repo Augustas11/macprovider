@@ -53,7 +53,6 @@ type deliveredSSEAccounting struct {
 	pending        []byte // accepted bytes after the last delivered event boundary
 	delivered      int    // accepted bytes through the last delivered event boundary
 	deliveredText  []byte // generated text the delivered events carry
-	sentReasoning  bool   // a delivered event carried reasoning text
 	usage          sseUsage
 	reached        sseUsage // prompt of pinned events the buyer began to receive
 	overflow       bool     // a buffer passed maxDeliveredSSEBuffer
@@ -198,7 +197,6 @@ func (a *deliveredSSEAccounting) written(accepted []byte) {
 	_ = a.tracker.observeBlock(a.pending[:end])
 	for _, line := range bytes.SplitAfter(a.pending[:end], []byte("\n")) {
 		a.deliveredText = append(a.deliveredText, sseGeneratedText(line)...)
-		a.sentReasoning = a.sentReasoning || sseReasoningText(line) != ""
 	}
 	a.notifyFirstContent()
 	a.delivered += end
@@ -224,11 +222,8 @@ func (a *deliveredSSEAccounting) deliveredBytes() int {
 // credit and the buyer debit (SPEC-005 §6.8). It follows the delivered text,
 // not the stream framing. A fully delivered stream also counts text the
 // provider sent and the rendering dropped, except under a tool-selection
-// policy: there the coordinator renders the validated answer or calls, and
-// anything else the provider sent never reaches the buyer. A held tool
-// selection sends no reasoning, so it adds heldReasoningAllowance for the
-// reasoning it generated, unless reasoning was delivered; the request's
-// output limit still caps the sum.
+// policy: there the coordinator renders the validated answer, the calls and
+// the reasoning before them, and only what the buyer received counts.
 func (a *deliveredSSEAccounting) completionEstimate(s *Server, r *http.Request, state *forwardState, reported *int64) *int64 {
 	if reported == nil || a.delivered <= 0 {
 		return s.observedCompletionTokensFromBytes(a.delivered)
@@ -238,11 +233,7 @@ func (a *deliveredSSEAccounting) completionEstimate(s *Server, r *http.Request, 
 	if !held && a.fullyDelivered() && len(a.providerText) > len(text) {
 		text = a.providerText
 	}
-	var allowance int64
-	if !a.sentReasoning {
-		allowance = heldReasoningTokens(state)
-	}
-	return reportedCompletionCeilingWithAllowance(r, string(text), allowance)
+	return reportedCompletionCeiling(r, string(text))
 }
 
 // deliveredCompletionCeiling bounds the completion a partially delivered
