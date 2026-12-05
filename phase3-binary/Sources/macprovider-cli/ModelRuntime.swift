@@ -9556,13 +9556,31 @@ maxTokens: 1,
         // lane; serial and vision snapshots retain container isolation.
         ModelLivenessTracker.shared.beginInference()
         defer { ModelLivenessTracker.shared.endInference() }
-        _ = try applyContinuousBatchingPolicy(request: request, snapshot: handle.snapshot)
+        let capability = try applyContinuousBatchingPolicy(request: request, snapshot: handle.snapshot)
+        // A batched request's preparation here and in the serving path waits
+        // on the model container; the pump holds a long prompt's next forward
+        // for it (`ContinuousBatchArrivalGauge`) until it submits.
+        var arrivalRequestID: String?
+        if capability.isRequested, capability.unsupportedReason == nil, !capability.shouldUseSerialPath,
+           let requestID = Self.schedulerRequestID(for: request) {
+            continuousBatchScheduler?.arrivalGauge.begin(requestID)
+            arrivalRequestID = requestID
+        }
+        // A rejected request never submits; end its entry so the pump does
+        // not hold for it.
+        var preflightPassed = false
+        defer {
+            if !preflightPassed, let arrivalRequestID {
+                continuousBatchScheduler?.arrivalGauge.end(arrivalRequestID)
+            }
+        }
         if !request.containsNonTextMessageContentPart {
             try Self.enforcePagedKVPreflight(pagedKVAttachDecision)
         }
         try handle.drainCancelled.check()
         guard let container = handle.snapshot.container else {
             if testCompletion != nil {
+                preflightPassed = true
                 return
             }
             throw APIError(status: 503, message: "Model not loaded", type: "server_error", code: "model_not_loaded")
@@ -9615,6 +9633,7 @@ maxTokens: 1,
                 try Self.validatePromptTokenCount(lmInput.text.tokens.size, maxContextTokens: maxContextTokens)
             }
         }
+        preflightPassed = true
     }
 
 
@@ -11050,6 +11069,10 @@ maxTokens: 1,
             ? stopTokenFilter : NativeVisionProfile.stopTokenFilter
         let selectionModelID = toolSelectionModelID(snapshot)
         let timeline = RequestTimeline.current ?? RequestTimeline()
+        // The pump holds a long prompt's next forward for this request's
+        // container work (`ContinuousBatchArrivalGauge`); submit ends it.
+        scheduler.arrivalGauge.begin(schedulerRequestID)
+        defer { scheduler.arrivalGauge.end(schedulerRequestID) }
         CBTrace.logPreparation(schedulerRequestID, "rt_cb_prepare_begin path=complete")
         let (prepared, detokenizer) = try await Self.prepareContinuousBatchRequest(
             request,
@@ -11698,6 +11721,10 @@ maxTokens: 1,
             ? stopTokenFilter : NativeVisionProfile.stopTokenFilter
         let selectionModelID = toolSelectionModelID(snapshot)
         let requestStops = request.stop
+        // The pump holds a long prompt's next forward for this request's
+        // container work (`ContinuousBatchArrivalGauge`); submit ends it.
+        scheduler.arrivalGauge.begin(schedulerRequestID)
+        defer { scheduler.arrivalGauge.end(schedulerRequestID) }
         CBTrace.logPreparation(schedulerRequestID, "rt_cb_prepare_begin path=stream")
         let (prepared, detokenizer) = try await Self.prepareContinuousBatchRequest(
             request,

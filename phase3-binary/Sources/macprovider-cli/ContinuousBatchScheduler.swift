@@ -550,6 +550,11 @@ struct ContinuousBatchSchedulerConfiguration: Sendable, Equatable {
     /// mid-forward waits for the forward to end; a 4096-token GLM forward at
     /// a long offset is about 13 s, a single chunk half of that.
     static let widePrefillForwardBoundNanoseconds: UInt64 = 2_000_000_000
+    /// Longest a long prompt's next prefill turn waits for requests still in
+    /// runtime preparation (`ContinuousBatchArrivalGauge`) to submit. They
+    /// need the model container for a few milliseconds, which the next
+    /// forward would hold for seconds.
+    static let arrivalPreparationWaitNanoseconds: UInt64 = 1_000_000_000
     static let defaultDecodeHeadroomTokens = 128
     static let defaultPrefillRowsPerIteration = 4
     // Prefill per-iteration token budget when the operator sets no
@@ -2643,7 +2648,43 @@ extension ContinuousBatchSchedulerError {
     }
 }
 
+/// Requests the runtime is preparing (rendering and tokenizing on the model
+/// container) and has not yet submitted. A prefill forward holds the
+/// container, so a request that arrives during one waits for it, and the
+/// pump would start the next long forward before the request submits. The
+/// pump holds a long prompt's next turn briefly while one is pending
+/// (`arrivalPreparationWaitNanoseconds`). An entry the runtime never ends
+/// expires after `entryLifetimeNanoseconds`.
+final class ContinuousBatchArrivalGauge: @unchecked Sendable {
+    static let entryLifetimeNanoseconds: UInt64 = 30_000_000_000
+    private let lock = NSLock()
+    private var started: [String: UInt64] = [:]
+
+    func begin(_ requestID: String) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        if started[requestID] == nil { started[requestID] = now }
+        lock.unlock()
+    }
+
+    func end(_ requestID: String) {
+        lock.lock()
+        started.removeValue(forKey: requestID)
+        lock.unlock()
+    }
+
+    var pending: Bool {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        defer { lock.unlock() }
+        started = started.filter { now &- $0.value < Self.entryLifetimeNanoseconds }
+        return !started.isEmpty
+    }
+}
+
 actor ContinuousBatchScheduler {
+    /// Requests in runtime preparation, not yet submitted.
+    nonisolated let arrivalGauge = ContinuousBatchArrivalGauge()
     /// Operator log line for a submit-time context rejection; the relay
     /// collapses it into `error_context_exceeded`, so the numbers live here.
     /// The provider log is a file on disk, so a privacy-class request
@@ -3065,6 +3106,7 @@ actor ContinuousBatchScheduler {
         tokenSink: @escaping ContinuousBatchSchedulerTokenSink = { _ in },
         onStarted: (@Sendable () -> Void)? = nil
     ) async throws -> ContinuousBatchSchedulerResult {
+        arrivalGauge.end(request.id)
         do {
             try Task.checkCancellation()
         } catch {
@@ -4107,6 +4149,7 @@ actor ContinuousBatchScheduler {
             // Progress for the hold: a row reached prefill or decode, or a
             // prefill chunk ran. A pool-capacity bounce back to the queue is
             // not progress, so held decode then runs and frees blocks.
+            await waitForPreparingArrivals()
             let rowsBeforeAdmission = activePrompt.count + activeDecode.count
             if await admitWaitingRows() {
                 madeProgress = true
@@ -8142,6 +8185,25 @@ actor ContinuousBatchScheduler {
     /// chunk and adds its own time to the share.
     nonisolated static func prefillYieldsToDecode(owedNanoseconds: UInt64, shortPromptLeads: Bool) -> Bool {
         owedNanoseconds > 0 && !shortPromptLeads
+    }
+
+    /// Before a long prompt's next prefill turn, while requests are still in
+    /// runtime preparation and none waits here yet, sleep in short steps
+    /// (bounded) so their container work runs first and they are admitted and
+    /// ordered ahead of the long prompt's next chunk.
+    private func waitForPreparingArrivals() async {
+        guard !activePrompt.isEmpty, waiting.isEmpty, !draining, decodeShareOwedNanoseconds == 0,
+              arrivalGauge.pending, !shortPromptLeadsPrefill() else { return }
+        let deadline = DispatchTime.now().uptimeNanoseconds
+            &+ ContinuousBatchSchedulerConfiguration.arrivalPreparationWaitNanoseconds
+        while arrivalGauge.pending, waiting.isEmpty, pendingBindingChecks == 0,
+              !backendCancellationPending, !cleanupFailedClosed,
+              DispatchTime.now().uptimeNanoseconds < deadline {
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        while pendingBindingChecks > 0, DispatchTime.now().uptimeNanoseconds < deadline {
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
     }
 
     /// The row that would lead the next prefill turn has a whole prompt of at

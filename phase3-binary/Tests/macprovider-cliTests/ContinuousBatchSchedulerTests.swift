@@ -7555,6 +7555,39 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
             "short waited \(decodeBeforeShort) ns of decode share")
     }
 
+    /// A request still in runtime preparation when a long prompt's forward
+    /// ends (it waits on the model container, which the next forward would
+    /// hold) is admitted and prefilled before that prompt's next forward: the
+    /// pump holds the long prompt's turn until the request submits.
+    func testLongPromptsNextForwardWaitsForARequestStillInPreparation() async throws {
+        let backend = TimedShareBackend(
+            scripts: ["long": [200], "short": [300]],
+            prefillNanoseconds: 120_000_000,
+            stepNanoseconds: 1_000_000
+        )
+        let scheduler = try Self.glmTimedShareScheduler(backend: backend)
+        let long = Task {
+            try await scheduler.submit(.init(
+                id: "long", conversationKey: "", promptTokens: Array(1 ... 6_144), maxOutputTokens: 1,
+                temperature: 0.0, topP: 1.0
+            ))
+        }
+        try await eventually { await backend.prefillsStarted(id: "long") == 1 }
+        scheduler.arrivalGauge.begin("short")
+        // The request finishes preparing 50 ms after the forward ends.
+        try await eventually { await backend.events().contains { $0.id == "long" } }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let shortResult = try await scheduler.submit(.init(
+            id: "short", conversationKey: "", promptTokens: Array(1 ... 173), maxOutputTokens: 1,
+            temperature: 0.0, topP: 1.0
+        ))
+        XCTAssertEqual(shortResult.outputTokens, [300])
+        _ = try await long.value
+        let order = await backend.events().filter { $0.kind == .prefill }.map(\.id)
+        XCTAssertEqual(order, ["long", "short", "long"])
+        XCTAssertFalse(scheduler.arrivalGauge.pending)
+    }
+
     private static func glmTimedShareScheduler(
         backend: TimedShareBackend,
         maxBatch: Int = 2
