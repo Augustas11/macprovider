@@ -158,7 +158,7 @@ var _ http.ResponseWriter = (*tornWriter)(nil)
 // terminal, so the attempt stays as recorded (no receipt bound).
 func TestWithProviderCancelTerminalIgnoresACompleteFrame(t *testing.T) {
 	attempt := requestLogAttempt{Status: http.StatusOK, Error: "Buyer disconnected during streaming"}
-	got := withProviderCancelTerminal(attempt, providerws.InferenceResponseEnd{Status: "complete", Receipt: "a.b"}, newSettlementStreamOutputTracker(), time.Now(), false)
+	got := withProviderCancelTerminal(attempt, providerws.InferenceResponseEnd{Status: "complete", Receipt: "a.b"}, newSettlementStreamOutputTracker(), time.Now(), false, nil)
 	if got.SettlementReceipt != "" || got.SettlementOutput != nil {
 		t.Fatalf("a complete frame was bound as the buyer-cancel terminal: %+v", got)
 	}
