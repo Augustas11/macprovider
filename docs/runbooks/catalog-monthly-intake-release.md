@@ -149,7 +149,10 @@ For each key you consider admitting to `listed`:
      `min_ram_gb + 4 <= <tier GB>`.
 
 **New model: price, list and promote in one cut (default, SPEC-023
-v0.22.61).** A `listed` row cannot serve buyers (the provider refuses to
+v0.22.61).** This applies to a key absent from the previous release or
+`candidate` in it. A key `blocked` in the previous release is excluded: it
+takes `admit_listed` first, and the generator refuses `admit_recommendable`
+for it. A `listed` row cannot serve buyers (the provider refuses to
 start a non-recommendable row), so listing a new model first and promoting
 it a month later collects no evidence. For a new model, do all of it in one
 release: add its rate row (price), add the candidate row as
@@ -432,8 +435,8 @@ Until then, check 2 cannot run.
 `phase3-binary/catalog/autotune/intake-decision.json`, schema
 `macprovider.intake-decision.v1`, closed at every level (SPEC-023 §16.8).
 One `decisions` entry per key admitted or promoted, none for any other key
-(`admit_listed` absent → `listed`; `admit_recommendable` absent →
-`recommendable`, the default for a new model; `promote_recommendable`
+(`admit_listed` absent → `listed`; `admit_recommendable` absent or
+`candidate` → `recommendable`, the default for a new model; `promote_recommendable`
 `listed` → `recommendable`);
 `thresholds` carries every §16.4 knob at the value in force
 (`INTAKE_K_ANONYMITY_MIN` is fixed at 3); per-signal windows and digests
@@ -482,7 +485,7 @@ SPEC-023-R019).
   action that does not match the key's tier move (`promote_recommendable`
   for a new key, `admit_recommendable` for an already-listed key); an
   `admit_recommendable` entry missing its admission fields or its
-  `promotion` object; a promotion without a
+  `promotion` object, or for a key `blocked` in the previous release; a promotion without a
   resolving rate row, or from an `omlx_seeded` row; a manifest still
   carrying the removed `INTAKE_MIN_LISTED_DAYS` or `listed_days_elapsed`.
 - Any provider id, pseudonym, hardware fingerprint, buyer account, API key,

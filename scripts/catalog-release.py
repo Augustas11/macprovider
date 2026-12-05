@@ -4923,8 +4923,31 @@ def previous_candidate_admission(
     Any other state returns `None`: prior admission is unavailable and the caller
     fails closed rather than assuming no transition occurred.
     """
+    previous = previous_candidate_catalog(candidate_obj, history, previous_release)
+    return None if previous is None else candidate_admission_tiers(previous)
+
+
+def previous_candidate_statuses(
+    candidate_obj: dict,
+    history: dict[str, dict],
+    previous_release: dict | None,
+) -> dict[str, str] | None:
+    """The previous release's per-key runtime_status, from the same proof as
+    previous_candidate_admission. SPEC-023 §16.3 [v0.22.61] needs it because
+    `blocked` and `candidate` share admission tier 0."""
+    previous = previous_candidate_catalog(candidate_obj, history, previous_release)
+    return None if previous is None else {key: row["runtime_status"] for key, row in previous["rows"].items()}
+
+
+def previous_candidate_catalog(
+    candidate_obj: dict,
+    history: dict[str, dict],
+    previous_release: dict | None,
+) -> dict | None:
+    """The previous release's candidate catalog under previous_candidate_admission's
+    two proofs, or `None` when unknown."""
     if previous_release is not None:
-        return candidate_admission_tiers(previous_release["candidate_obj"])
+        return previous_release["candidate_obj"]
     latest = latest_release(history)
     if latest is None:
         return None
@@ -4937,7 +4960,7 @@ def previous_candidate_admission(
     restamped["generated_at"] = record["generated_at"]
     if sha256(canonical_bytes(restamped)) != binding["sha256"]:
         return None
-    return candidate_admission_tiers(candidate_obj)
+    return candidate_obj
 
 
 def intake_transitions(previous_tiers: dict[str, int], current_tiers: dict[str, int]) -> list[str]:
@@ -5961,6 +5984,7 @@ def validate_intake_decision(
     demand_bytes: bytes,
     previous_tiers: dict[str, int] | None,
     audit_dir: pathlib.Path | None,
+    previous_statuses: dict[str, str] | None = None,
 ) -> dict:
     """SPEC-023 §16.8 / AC-CAT-21: the closed manifest, one entry per tier
     change, every signal re-derived from the retained sources, and the
@@ -5983,10 +6007,20 @@ def validate_intake_decision(
         for key in intake_transitions(previous_tiers, current_tiers):
             previous = previous_tiers.get(key, 0)
             tier = current_tiers[key]
-            if tier == 2:
-                # SPEC-023 §16.3 [v0.22.61]: a new key may be listed and
-                # promoted in one release (admit_recommendable).
-                expected_actions[key] = "promote_recommendable" if previous == 1 else "admit_recommendable"
+            if tier == 2 and previous == 1:
+                expected_actions[key] = "promote_recommendable"
+            elif tier == 2:
+                # SPEC-023 §16.3 [v0.22.61]: a key absent from the previous
+                # release, or `candidate` in it, may be listed and promoted in
+                # one release (admit_recommendable). A `blocked` key, or one
+                # whose previous status is unknown, is listed first.
+                if key in previous_tiers:
+                    status = None if previous_statuses is None else previous_statuses.get(key)
+                    if status != "candidate":
+                        fail(f"intake-decision: {key!r} was {status or 'of unknown status'} in the previous release; "
+                             "admit_recommendable needs a key absent from it or `candidate` in it, so admit it as "
+                             "listed first (SPEC-023 §16.3)")
+                expected_actions[key] = "admit_recommendable"
             else:
                 expected_actions[key] = "admit_listed"
     demand_digest = sha256(demand_bytes)
@@ -6063,6 +6097,7 @@ def check_intake_decision_manifest(
     demand_bytes: bytes,
     previous_tiers: dict[str, int] | None,
     audit_dir: pathlib.Path | None,
+    previous_statuses: dict[str, str] | None = None,
 ) -> None:
     """Generate/verify hook: when the manifest is committed, validate it
     against the release inputs; a release whose manifest is absent is
@@ -6078,6 +6113,7 @@ def check_intake_decision_manifest(
         demand_bytes=demand_bytes,
         previous_tiers=previous_tiers,
         audit_dir=audit_dir,
+        previous_statuses=previous_statuses,
     )
 
 
@@ -6181,6 +6217,7 @@ def generate(
         check_intake_decision_manifest(
             candidate_obj, artifact_obj, demand_obj, demand_path.read_bytes(), previous_tiers,
             intake_audit_dir if intake_audit_dir is not None else default_intake_audit_dir(),
+            previous_statuses=previous_candidate_statuses(candidate_obj, history, previous_release),
         )
         bindings = artifact_bindings(artifact_obj)
     binding_bytes = derive_tier2_identity_binding(candidate, candidate_obj)
@@ -6533,6 +6570,7 @@ def verify(
             check_intake_decision_manifest(
                 candidate_obj, artifact_obj, demand_obj, demand, previous_tiers,
                 intake_audit_dir if intake_audit_dir is not None else default_intake_audit_dir(),
+                previous_statuses=previous_candidate_statuses(candidate_obj, history, previous_release),
             )
             print(
                 f"verified intake-decision transitions for {release_id} against "
