@@ -30,8 +30,11 @@ func TestProviderBoundKeyCannotUseBroadPartnerLeaderboard(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status=%d want 403 body=%s", rec.Code, rec.Body.String())
 	}
-	if got := rec.Header().Get("Cache-Control"); got != "private, max-age=30, s-maxage=30" {
-		t.Fatalf("Cache-Control=%q want private partner error row", got)
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control=%q want no-store on error", got)
+	}
+	if got := rec.Header().Get("Vary"); got != "Accept-Encoding, Origin, Authorization" {
+		t.Fatalf("Vary=%q want partner vary row", got)
 	}
 }
 

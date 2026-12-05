@@ -41,13 +41,10 @@ type errorBody struct {
 // body bytes per §4.3 (CRITICAL per round-1 CODE C1). 304 is
 // a separate path and never goes through this writer.
 //
-// Round-2 CODE H1 fix: writeError now derives the response's
-// Cache-Control + Vary from the request path, so every non-304
-// `/v1/stats/*` error response carries the endpoint's locked
-// header row instead of a blanket `no-store`. The locked SPEC
-// header table applies to BOTH success and error responses;
-// §5.9 exempts only 304 from carrying a JSON body, not the
-// per-endpoint Cache-Control.
+// Every error response carries `Cache-Control: no-store` (SPEC-017
+// §5.9 v0.2.3): a 429, 503 or 4xx is about one caller or one moment
+// and must never be stored by a CDN or browser and replayed to other
+// callers. Vary still follows the endpoint's projection.
 //
 // `now` is the request time used for `X-Stats-Generated-At` so
 // every non-304 response carries the header per BUILD §2 Step 3
@@ -74,49 +71,25 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, code, messag
 	_, _ = w.Write([]byte{'\n'})
 }
 
-// errorHeadersForRequest picks the Cache-Control + Vary row
-// that matches the request's endpoint AND projection. Errors
-// carry the same row as the corresponding endpoint success
-// response so the edge cache key is stable across stale-503,
-// rate-limit-429, bad-request-400 and the eventual 200 from
-// the same path.
-//
-// Round-3 CODE H2 fix: post-auth partner-key requests that
-// produce 4xx/5xx errors after the dispatcher succeeded MUST
-// use the partner Cache-Control row (`private, max-age=30,
-// s-maxage=30`) + partner Vary (`Accept-Encoding, Origin,
-// Authorization`). The mux tags r.Context with the partner
-// projection marker after dispatchAuth returns success; the
-// auth-failed 401 path leaves the marker unset and falls
-// through to the public row.
-//
-// Public projection is used for: row 1 anonymous, any 4xx/5xx
-// before/during auth dispatch (including 401), and all error
-// paths on Auth: None endpoints.
+// errorHeadersForRequest returns the Cache-Control + Vary pair for an
+// error response. Cache-Control is always `no-store`. Vary keeps the
+// endpoint's projection row: partner-keyed errors on /leaderboard and
+// every /provider error vary on Authorization (Round-3 CODE H2); all
+// other errors use the public row.
 func errorHeadersForRequest(r *http.Request, status int) (string, string) {
+	const cc = "no-store"
 	if r == nil {
-		return "no-store", "Accept-Encoding, Origin"
+		return cc, "Accept-Encoding, Origin"
 	}
-	partner := partnerProjectionFromContext(r.Context())
 	switch trimEndpointFromPath(r.URL.Path) {
-	case "overview", "routability", "models", "providers":
-		return "public, max-age=30, s-maxage=30, stale-while-revalidate=60",
-			"Accept-Encoding, Origin"
 	case "leaderboard":
-		if partner {
-			return "private, max-age=30, s-maxage=30",
-				"Accept-Encoding, Origin, Authorization"
+		if partnerProjectionFromContext(r.Context()) {
+			return cc, "Accept-Encoding, Origin, Authorization"
 		}
-		return "public, max-age=60, s-maxage=60, stale-while-revalidate=120",
-			"Accept-Encoding, Origin"
 	case "provider":
-		return "private, max-age=30, s-maxage=30",
-			"Accept-Encoding, Origin, Authorization"
-	case "health":
-		return "public, max-age=10, s-maxage=10",
-			"Accept-Encoding, Origin"
+		return cc, "Accept-Encoding, Origin, Authorization"
 	}
-	return "no-store", "Accept-Encoding, Origin"
+	return cc, "Accept-Encoding, Origin"
 }
 
 // itoaPos is a tiny positive-int → string helper that avoids

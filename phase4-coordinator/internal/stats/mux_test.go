@@ -68,15 +68,15 @@ func TestTrimEndpointIncludesPublicRoutabilityViews(t *testing.T) {
 	}
 }
 
-func TestPublicRoutabilityViewErrorHeadersMatchSuccessRows(t *testing.T) {
+func TestPublicRoutabilityViewErrorHeadersAreNoStore(t *testing.T) {
 	for _, path := range []string{"/v1/stats/routability", "/v1/stats/models", "/v1/stats/providers"} {
 		t.Run(path, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
 			rec := httptest.NewRecorder()
 			writeError(rec, req, http.StatusServiceUnavailable, codeStatsStale, "routability is stale", time.Unix(1_700_000_000, 0).UTC(), errorRetry(30))
 
-			if got := rec.Header().Get("Cache-Control"); got != "public, max-age=30, s-maxage=30, stale-while-revalidate=60" {
-				t.Fatalf("Cache-Control=%q want public routability error row", got)
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Fatalf("Cache-Control=%q want no-store on error", got)
 			}
 			if got := rec.Header().Get("Vary"); got != "Accept-Encoding, Origin" {
 				t.Fatalf("Vary=%q want public vary row", got)
@@ -85,7 +85,7 @@ func TestPublicRoutabilityViewErrorHeadersMatchSuccessRows(t *testing.T) {
 	}
 }
 
-func TestMissingRoutabilityRowStaleErrorUsesPublicCacheAndRequestTime(t *testing.T) {
+func TestMissingRoutabilityRowStaleErrorIsNoStoreAndUsesRequestTime(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
@@ -120,8 +120,8 @@ func TestMissingRoutabilityRowStaleErrorUsesPublicCacheAndRequestTime(t *testing
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status=%d want 503 body=%s", rec.Code, rec.Body.String())
 	}
-	if got := rec.Header().Get("Cache-Control"); got != "public, max-age=30, s-maxage=30, stale-while-revalidate=60" {
-		t.Fatalf("Cache-Control=%q want public routability error row", got)
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control=%q want no-store on error", got)
 	}
 	if got := rec.Header().Get("Vary"); got != "Accept-Encoding, Origin" {
 		t.Fatalf("Vary=%q want public vary row", got)

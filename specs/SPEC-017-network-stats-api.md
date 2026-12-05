@@ -1,7 +1,7 @@
 # SPEC-017 — Network Stats API
 
-**Version:** 0.2.2 (2026-11-14 — routability states: busy is not degraded, Related: #2371). v0.2.1 (2026-09-11 — BYOM v0.2 slice 5 (#1453): adopts the SPEC-023 §16.2(a) `unmatched_model_request_count` field contract by amendment and adds the partner-keyed catalog-intake read model `GET /v1/stats/intake` (§5.2b). v0.2.0 (2026-08-19, issue #1063) added the public routability read models. v0.1.9 remains the last locked baseline.)
-**Status:** normative v0.2.2 — v0.2.2 (2026-11-14, PR #2374) narrows the §5.2c routability state rules and adds no field; v0.2.1 LOCKED 2026-09-11 after the #1453 slice 5 SPEC audit reached 0 C / 0 H / 0 M (three codex rounds, an independent cold-context review, three codex closure passes; records in `audits/2026-09-11-byom-v02-slice5/`). `CONFORMANCE.json` records this version, which is what SPEC-023 §16.7 keys the buyer-demand signal on; the v0.2.0 routability read models remain implemented and deployed under it. v0.2.1 adds one partner-keyed endpoint, one rollup component, one request-path-readable table, and an in-process buyer-request aggregator whose only output is that table. It changes no public projection, no buyer routing behavior, and no operator-only `/poolz` semantics.
+**Version:** 0.2.3 (2026-12-05 — a request refused with 429 does no database work, errors are `no-store`, and an unverified `Authorization` header no longer skips edge limiting; §5.6, §5.9). v0.2.2 (2026-11-14 — routability states: busy is not degraded, Related: #2371). v0.2.1 (2026-09-11 — BYOM v0.2 slice 5 (#1453): adopts the SPEC-023 §16.2(a) `unmatched_model_request_count` field contract by amendment and adds the partner-keyed catalog-intake read model `GET /v1/stats/intake` (§5.2b). v0.2.0 (2026-08-19, issue #1063) added the public routability read models. v0.1.9 remains the last locked baseline.)
+**Status:** normative v0.2.3 — v0.2.3 (2026-12-05) tightens §5.6 rate-limit ordering and edge keying and C5/§5.9 error caching; it adds no field and changes no success response. v0.2.2 (2026-11-14, PR #2374) narrows the §5.2c routability state rules and adds no field; v0.2.1 LOCKED 2026-09-11 after the #1453 slice 5 SPEC audit reached 0 C / 0 H / 0 M (three codex rounds, an independent cold-context review, three codex closure passes; records in `audits/2026-09-11-byom-v02-slice5/`). `CONFORMANCE.json` records this version, which is what SPEC-023 §16.7 keys the buyer-demand signal on; the v0.2.0 routability read models remain implemented and deployed under it. v0.2.1 adds one partner-keyed endpoint, one rollup component, one request-path-readable table, and an in-process buyer-request aggregator whose only output is that table. It changes no public projection, no buyer routing behavior, and no operator-only `/poolz` semantics.
 **Depends on:** SPEC-023 v0.10.4 (§16.2(a) `unmatched_model_request_count` field contract, items 1–10 and S1–S5, adopted by v0.2.1 §5.2b at THAT version — a later SPEC-023 edit binds this SPEC only through an explicit SPEC-017 amendment; §16.4 `INTAKE_K_ANONYMITY_MIN`), SPEC-002 v1.4 (coordinator binary hosts the new `/v1/stats/*` mount; §4.2 §7.2 isolation seams), SPEC-005 v0.3 (billing settlement defines `work` $ semantics in §5.1 and tokens-out accounting in §11.4), SPEC-006 v0.9 (version-prefix path style and public-surface conventions; SPEC-017 does NOT claim error-envelope compatibility with SPEC-006 — see §5.9), SPEC-014 v0.8 (provider portal consumes own-provider exact earnings via its own surfaces — visibility-toggle UI is a follow-up SPEC-014 v0.9 candidate, not in this SPEC), SPEC-016 v0.1.19 (payout pipeline; v0.1.19 does NOT normatively define a `rewards` split — SPEC-017 defers that source semantic to operator-defined ledger per §9.1a + Q13).
 
 ---
@@ -13,6 +13,22 @@ Audit-narrative-by-round detail lives in the per-round audit files under
 entries below are one-liners per version pointing at the corresponding
 audit file. Per [[feedback-spec-audit-file-convention]], audit narrative
 does NOT live in this SPEC body.
+
+**v0.2.3 (2026-12-05 — stats rate limits and error caching):**
+§5.6: a request refused with 429 does no database work; freshness
+probes now run after the success-bucket debit and a stale 503 refunds
+the slot. The partner bucket is keyed by the
+bearer's sha256 (1:1 with `partner_keys.id`) so a spent key is refused
+before the key lookup. The nginx Authorization-aware keying rule is
+replaced: Auth: None endpoints key their public zone on client IP
+regardless of `Authorization`, and Authorization-bearing requests on
+partner-capable endpoints are limited per client IP and endpoint in a
+separate `stats_keyed` zone (600 req/min, `burst=599 nodelay`), which
+is a per-IP ceiling on any partner `rate_limit_rpm`. An early partner
+429 is attributed to its key in metrics. C5 and §5.9:
+every error response, the nginx-generated 429 included, carries
+`Cache-Control: no-store`; `Retry-After` is unchanged. Success
+responses keep their cache rows.
 
 **v0.2.2 (2026-11-14, PR #2374, Related: #2371 — routability states:
 busy is not degraded):** §5.2c defines "in service"
@@ -369,6 +385,9 @@ origin on every request. **[amended v0.2.1]** Exempt: an endpoint this
 SPEC marks private to a partner key — `GET /v1/stats/intake` (§5.2b) —
 returns `Cache-Control: private, max-age=900` with no `s-maxage`, and a
 shared cache MUST NOT store it; the exemption is stated at the endpoint.
+**[amended v0.2.3]** Error responses are also exempt: every error status,
+the edge-generated 429 included, carries `Cache-Control: no-store` per
+§5.9. C5 applies to success (2xx/304) responses only.
 
 C6. **No state mutation.** v0.1 has no `POST`/`PUT`/`DELETE`. All
 visibility-toggle writes live on the SPEC-014 portal surface and reach
@@ -1783,7 +1802,10 @@ Field rules:
   rules for how this interacts with browser-side embedding.
 - `rate_limit_rpm` — per-key per-endpoint hard limit. The operator
   MAY set a higher value per key; the API MUST clamp to the
-  configured value from `partner_keys`, not to a global default. There
+  configured value from `partner_keys`, not to a global default.
+  **[v0.2.3]** The nginx `stats_keyed` zone (600 req/min per client
+  IP per endpoint, §5.6) is an edge ceiling: from one IP, a value
+  above 600 has no effect. There
   is NO burst column on the partner-key path in v0.1.8 (dropped to
   match the §5.6 hard-limit/no-burst reconciliation with AC-8;
   earlier drafts had `rate_limit_burst INT DEFAULT 1200` which was
@@ -1939,7 +1961,7 @@ just a tighter accountability surface.
 | Tier | Per-IP limit | Per-key limit | Enforced at |
 |---|---|---|---|
 | Public anon (no `Authorization`) | 60 req/min per IP per endpoint | n/a | nginx `limit_req_zone` (primary), in-process bucket (fallback) |
-| Partner keyed (success) | n/a | 600 req/min per key per endpoint | in-process bucket keyed by `partner_keys.id` |
+| Partner keyed (success) | n/a | 600 req/min per key per endpoint | in-process bucket keyed by the bearer's sha256 (1:1 with `partner_keys.id`), checked BEFORE the §5.4.3 hash+SELECT (v0.2.3); nginx `stats_keyed` zone caps Authorization-bearing traffic at 600 req/min per IP per endpoint |
 | Auth-failure (v0.1.8 — `Authorization` present but produces 401 per §5.4.3 rows 3/5/6/7) | 300 req/min per IP per endpoint (5× public floor) | n/a | in-process bucket keyed on client IP, runs BEFORE the §5.4.3 hash+SELECT |
 
 **v0.2.1 — `GET /v1/stats/intake`.** The endpoint has no public
@@ -1997,7 +2019,23 @@ similarly admits 600 immediate then strict 1/100ms refill;
 sense.
 
 Both tiers MUST return `429 Too Many Requests` on exhaustion, with
-`Retry-After: <seconds>` and a JSON body per §5.9. nginx is the
+`Retry-After: <seconds>`, `Cache-Control: no-store` and a JSON body
+per §5.9.
+
+**Limit before database work (v0.2.3).** A request refused with
+`429` MUST perform no database work: every in-process rate-limit
+decision that can refuse a request runs before that request's first
+database query. Freshness
+probes (§5.8) therefore run after the success-bucket debit; a stale
+503 or probe 500 is non-2xx and refunds the slot, so stale responses
+still never count against the success bucket. A partner key whose
+success bucket is already spent in the current window MUST be refused
+before the §5.4.3 key lookup; the bucket exists only after a
+successful partner auth, so an unknown bearer never matches it and
+still runs the auth-failure tier. The bucket records the key's
+`partner_keys.id`, so this early 429 is counted under
+`tier="partner"` and that key, and varies on `Authorization`, like
+the post-auth partner 429. nginx is the
 primary enforcement layer for the public tier so a misbehaving
 partner cannot starve the coordinator process; the in-process bucket
 exists as a defense-in-depth fallback.
@@ -2007,8 +2045,8 @@ request projection, it MUST use the public CORS branch from §5.7:
 `Access-Control-Allow-Credentials`.
 
 **Auth-failure tier (v0.1.8 binding).** Because the public nginx
-limiter is keyed empty for Authorization-bearing requests (per the
-nginx-keying rule below), the implementation MUST place an
+limiter does not count Authorization-bearing requests on
+partner-capable endpoints (per the nginx-keying rule below), the implementation MUST place an
 in-process per-IP+endpoint bucket on the failed-bearer path BEFORE
 the §5.4.3 hash + SELECT executes. Otherwise a flood of
 syntactically-bearer-shaped invalid/revoked/rejected-origin requests
@@ -2022,32 +2060,46 @@ that would create a timing/cardinality side-channel on key existence
 `rate_limited` envelope on exhaustion. AC-22 (added in v0.1.8 §10)
 verifies this.
 
-**Authorization-aware nginx keying (v0.1.8).** The public-tier
-`limit_req_zone` MUST NOT throttle Authorization-bearing requests at
-the edge — partner-keyed traffic is rate-limited by
-`partner_keys.rate_limit_rpm` in-process (§5.4.7) and would otherwise
-be double-counted. Auth-failure traffic is rate-limited by the
-auth-failure tier above (in-process, pre-hash-SELECT), so it ALSO
-does NOT need to flow through the public-tier nginx limiter. The nginx config MUST either:
+**Authorization-aware nginx keying (v0.2.3; replaces v0.1.8).** nginx
+cannot verify a bearer, so a non-empty `Authorization` header MUST NOT
+exempt a request from per-IP edge limiting. The v0.1.8 map that keyed
+the public zone empty for any `Authorization` value let a junk header
+skip the edge limiter entirely. The nginx config MUST:
 
-- (a) Use an `nginx map` so the public `limit_req_zone` key is empty
-  when `Authorization` is present (effectively bypassing the public
-  limiter for keyed requests):
+- key the public zone of every Auth: None endpoint (`/overview`,
+  `/health`, `/routability`, `/models`, `/providers`) on
+  `$binary_remote_addr`, whatever `Authorization` carries;
+- on partner-capable endpoints (`/leaderboard`, `/provider/*`), keep
+  the public zone for anonymous requests only and count every
+  Authorization-bearing request in a separate zone keyed on client IP
+  and endpoint, at the partner-tier rate:
   ```nginx
   map $http_authorization $public_rl_key {
       ""      $binary_remote_addr;
       default "";
   }
-  limit_req_zone $public_rl_key zone=stats_public:10m rate=60r/m;
+  map $http_authorization $stats_keyed_rl_key {
+      ""      "";
+      default "$binary_remote_addr$stats_partner_endpoint";
+  }
+  limit_req_zone $public_rl_key      zone=stats_leaderboard:10m rate=60r/m;
+  limit_req_zone $stats_keyed_rl_key zone=stats_keyed:10m       rate=600r/m;
+  # in each partner-capable location:
+  limit_req zone=stats_keyed burst=599 nodelay;
   ```
-- (b) Split keyed traffic into a separate location block that does
-  NOT carry the public `limit_req` directive.
 
-The IMPL author picks (a) or (b); the test (AC-8 keyed-bypass
-companion) MUST send 100+ requests with a valid partner key through
-nginx and assert ALL succeed at the edge layer (in-process partner
-bucket may still cap them per §5.6 partner-tier — that's the
-authoritative limit for keyed traffic).
+The `stats_keyed` zone is a ceiling on partner limits: one client IP
+gets at most 600 Authorization-bearing requests per minute per
+partner-capable endpoint at the edge, whatever `rate_limit_rpm` says.
+A `rate_limit_rpm` above 600 takes effect only for a partner spread
+over several client IPs; raising one IP's ceiling needs an nginx
+change.
+
+The AC-8 keyed-bypass companion test still sends 100+ requests with a
+valid partner key through nginx and asserts all succeed; a companion
+asserts that Authorization-bearing traffic beyond the `stats_keyed`
+capacity is refused at the edge and that `Bearer junk` on an Auth:
+None endpoint stays in the per-IP public bucket.
 
 Cloudflare bot-management and CAPTCHA challenges MAY be layered above
 nginx; the SPEC does not mandate them but does not preclude them.
@@ -2179,6 +2231,14 @@ Code vocabulary (closed set for v0.1):
 
 `retry_after_seconds` is present only for `rate_limited` and
 `stats_stale`.
+
+**Error caching (v0.2.3).** Every error response from this surface —
+any 4xx or 5xx, including `429` from nginx or the in-process limiter
+and the `stats_stale` 503 — MUST carry `Cache-Control: no-store`, so
+no CDN or browser stores one caller's refusal and replays it to
+others. `Retry-After` and `Vary` are unchanged. The per-endpoint
+`Cache-Control` rows in §5.1–§5.3 apply to success and 304 responses
+only.
 
 ---
 

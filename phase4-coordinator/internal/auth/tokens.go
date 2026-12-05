@@ -1508,6 +1508,57 @@ SELECT provider_id, bootstrap_issued, bootstrap_expires_at, last_used_at
 	return providerID, true, nil
 }
 
+// providerTokenHexLength is the length of every provider bearer this package
+// issues: 32 random bytes, lowercase hex.
+const providerTokenHexLength = 64
+
+// IsProviderTokenShape reports whether token has the shape every provider
+// token issuer in this package produces (64 lowercase hex characters). It does
+// no I/O, so callers can drop junk before any store work.
+func IsProviderTokenShape(token string) bool {
+	if len(token) != providerTokenHexLength {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// EstablishedProviderToken reports, with one read-only query and no write
+// transaction, whether token is an active provider token that was created
+// before createdBefore and has already been used to connect. A fresh
+// self-serve token and an unconfirmed bootstrap token are not established:
+// last_used_at stays NULL on a bootstrap token until its admission is
+// confirmed. It does not replace ValidateAndMarkTokenUsed; callers still run
+// the full validation afterwards.
+func (s *Store) EstablishedProviderToken(ctx context.Context, token string, createdBefore time.Time) (string, bool, error) {
+	if !IsProviderTokenShape(token) {
+		return "", false, nil
+	}
+	var providerID, createdAt string
+	var lastUsedAt sql.NullString
+	err := s.db.QueryRowContext(ctx, `
+SELECT provider_id, created_at, last_used_at
+  FROM provider_tokens
+ WHERE token_hash = ? AND revoked_at IS NULL AND provider_id <> ''`, tokenHash(token)).Scan(
+		&providerID, &createdAt, &lastUsedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	created, parseErr := time.Parse(time.RFC3339, createdAt)
+	if parseErr != nil || !lastUsedAt.Valid || !created.Before(createdBefore) {
+		return providerID, false, nil
+	}
+	return providerID, true, nil
+}
+
 // LookupBootstrapIdentityPubkey returns the durable receipt-key owner for an
 // installer-generated provider ID. Confirmed ownership is permanent. Before
 // first accepted admission, the binding is usable only while its matching

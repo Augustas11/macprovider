@@ -16,7 +16,10 @@
 #      ensures cache is bypassed; nginx forwards to coordinator).
 #   4. Keyed-bypass companion: 100 valid-keyed
 #      `/v1/stats/leaderboard` requests from one IP do NOT trip
-#      the public limiter.
+#      the public limiter; Authorization-bearing traffic is still
+#      capped per IP by the `stats_keyed` zone (600/min), and
+#      `Bearer junk` on an Auth: None endpoint stays in the public
+#      per-IP bucket.
 #   5. Per-endpoint isolation: 50 `/overview` + 50 `/leaderboard`
 #      from one IP all succeed; per-endpoint zones honored.
 #   6. proxy_no_cache write-suppression: after a keyed request,
@@ -239,6 +242,14 @@ if ! grep -qi '^X-Stats-Rate-Limit: exceeded' <<<"$RESP"; then fail "AC-8: 61st 
 if ! grep -q '"code":"rate_limited"' <<<"$RESP"; then fail "AC-8: 61st response missing rate_limited envelope"; fi
 [ "$FAIL" -eq 0 ] && ok "AC-8: 60 anonymous /overview pass, 61st returns 429 + public CORS + Retry-After + §5.9 envelope"
 
+# Step 4a — SPEC-017 §5.6 v0.2.3: an unverified Authorization header must
+# not bypass the per-IP public limiter on an Auth: None endpoint, and the
+# edge 429 must not be cacheable.
+RESP_J=$(curl -s -i -H "Authorization: Bearer junk" "${BASE}/v1/stats/overview")
+if ! grep -q '^HTTP/1.1 429' <<<"$RESP_J"; then fail "junk-auth bypass: Bearer junk on exhausted /overview did not return 429: $(head -1 <<<"$RESP_J")"; fi
+if ! grep -qi '^Cache-Control: no-store' <<<"$RESP_J"; then fail "junk-auth bypass: edge 429 missing Cache-Control: no-store"; fi
+[ "$FAIL" -eq 0 ] && ok "junk-auth bypass: Bearer junk on /overview stays in the per-IP public bucket (429, no-store)"
+
 # Step 4b — /overview 200 must carry exactly one ACAO (upstream + edge dedup).
 docker restart "$NGINX_CID" >/dev/null
 refresh_base
@@ -261,6 +272,20 @@ for i in $(seq 1 100); do
 done
 if [ "$PASS" -ne 100 ]; then fail "keyed-bypass: 100 keyed /leaderboard passes = $PASS, want 100 (Authorization-aware keying broken)"; fi
 [ "$FAIL" -eq 0 ] && ok "keyed-bypass: 100 valid-keyed /leaderboard pass without edge 429"
+
+# Step 5a — SPEC-017 §5.6 v0.2.3: Authorization-bearing traffic on
+# partner-capable endpoints skips the public zone but is still limited
+# per client IP in the separate `stats_keyed` zone (600 req/min, burst
+# 599). The zone refills 10 tokens/s, so a sequential loop cannot reach
+# its edge; fire 800 keyed requests concurrently and require that most
+# pass and the overflow is refused at the edge with 429.
+seq 1 800 | xargs -P 32 -I{} curl -s -o /dev/null -w '%{http_code}\n' \
+  -H "Authorization: Bearer $TOKEN" "${BASE}/v1/stats/leaderboard?k={}" > "$TMP/keyed-codes.txt"
+KEYED_OK=$(grep -c '^200$' "$TMP/keyed-codes.txt")
+KEYED_429=$(grep -c '^429$' "$TMP/keyed-codes.txt")
+if [ "$KEYED_OK" -lt 400 ]; then fail "keyed zone: only $KEYED_OK/800 concurrent keyed /leaderboard passed, want >= 400"; fi
+if [ "$KEYED_429" -lt 1 ]; then fail "keyed zone: 800 concurrent keyed /leaderboard produced no 429 (Authorization bypasses all edge limiting)"; fi
+[ "$FAIL" -eq 0 ] && ok "keyed zone: Authorization-bearing /leaderboard capped per IP ($KEYED_OK pass, $KEYED_429 x 429 of 800)"
 
 # Step 6 — Per-endpoint isolation: 50 /overview + 50 /leaderboard
 # from a different anonymous IP-equivalent (same connection — nginx
@@ -286,8 +311,8 @@ fi
 [ "$FAIL" -eq 0 ] && ok "per-endpoint isolation: 50 /overview + 50 /leaderboard share no quota"
 
 # Step 6a — SPEC-017 v0.2.0 current-health public views use their own
-# limiter buckets and their nginx-generated 429s carry the same public
-# cache row as origin errors/success responses.
+# limiter buckets; their nginx-generated 429s are `no-store` like every
+# origin error (SPEC-017 §5.9 v0.2.3).
 docker restart "$NGINX_CID" >/dev/null
 refresh_base
 sleep 2
@@ -299,14 +324,14 @@ done
 if [ "$PASS_R" -ne 60 ]; then fail "current-health 429: 60 anonymous /routability passes = $PASS_R, want 60"; fi
 RESP_R=$(curl -s -i "${BASE}/v1/stats/routability")
 if ! grep -q '^HTTP/1.1 429' <<<"$RESP_R"; then fail "current-health 429: 61st request did not return 429: $(head -1 <<<"$RESP_R")"; fi
-if ! grep -qi '^Cache-Control: public, max-age=30, s-maxage=30, stale-while-revalidate=60' <<<"$RESP_R"; then
-  fail "current-health 429: missing public cache row: $(grep -i '^Cache-Control:' <<<"$RESP_R" || true)"
+if ! grep -qi '^Cache-Control: no-store' <<<"$RESP_R"; then
+  fail "current-health 429: want Cache-Control: no-store, got: $(grep -i '^Cache-Control:' <<<"$RESP_R" || true)"
 fi
 if ! grep -qi '^Vary: Accept-Encoding, Origin' <<<"$RESP_R"; then
   fail "current-health 429: missing public Vary row: $(grep -i '^Vary:' <<<"$RESP_R" || true)"
 fi
 if ! grep -q '"code":"rate_limited"' <<<"$RESP_R"; then fail "current-health 429: missing rate_limited envelope"; fi
-[ "$FAIL" -eq 0 ] && ok "current-health 429: /routability returns public cache row + §5.9 envelope"
+[ "$FAIL" -eq 0 ] && ok "current-health 429: /routability returns no-store + §5.9 envelope"
 
 # Step 6b — AC-3 (nginx-tier): `Bearer garbage` reaches upstream,
 # which returns 401. nginx must NOT short-circuit at the edge and
