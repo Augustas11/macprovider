@@ -2584,6 +2584,11 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 	// log line; the self-serve store mints repeat the check inside their
 	// insert transaction, so a revoke that lands after this read is still
 	// refused.
+	selfServe, ok := s.issuer.(selfServeTokenIssuer)
+	if !ok {
+		s.log.Error().Str("provider_id", providerID).Msg("FR-C9.4 token issuer cannot refuse revoked provider_ids; closing tokenless connect (fail closed)")
+		return provisionalTokenRejectTOFU, "", "", "", ""
+	}
 	if history, ok := s.issuer.(providerTokenCustodyHistoryStore); ok {
 		revoked, err := history.HasRevokedTokenForProvider(ctx, providerID)
 		if err != nil {
@@ -2615,25 +2620,11 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 		}
 		s.log.Warn().Err(err).Str("provider_id", providerID).Msg("FR-C10 pair_ot compound mint failed; falling back to plain FR-C9 provider token mint")
 	}
-	var token string
-	if selfServe, ok := s.issuer.(selfServeTokenIssuer); ok {
-		code, policy := "", auth.ReferralPolicy{}
-		if s.referralPolicy.RequireForRegistration {
-			code, policy = referralCode, s.referralPolicy
-		}
-		_, token, err = selfServe.IssueSelfServeToken(ctx, providerID, providerName, code, policy)
-	} else if s.referralPolicy.RequireForRegistration {
-		referralIssuer, ok := s.issuer.(interface {
-			IssueTokenWithReferral(context.Context, string, string, string, auth.ReferralPolicy) (auth.TokenRecord, string, error)
-		})
-		if !ok {
-			err = errors.New("referral-aware token issuer unavailable")
-		} else {
-			_, token, err = referralIssuer.IssueTokenWithReferral(ctx, providerID, providerName, referralCode, s.referralPolicy)
-		}
-	} else {
-		_, token, err = s.issuer.IssueToken(ctx, providerID, providerName)
+	code, policy := "", auth.ReferralPolicy{}
+	if s.referralPolicy.RequireForRegistration {
+		code, policy = referralCode, s.referralPolicy
 	}
+	_, token, err := selfServe.IssueSelfServeToken(ctx, providerID, providerName, code, policy)
 	if err != nil {
 		if errors.Is(err, auth.ErrProviderTokenRevokedHistory) {
 			s.logRevokedHistoryReject(providerID)
@@ -2686,6 +2677,22 @@ func (s *Server) resolveSandboxAuthState(conn net.Conn, authParam providerAuth, 
 	}
 	if hasActive {
 		s.log.Info().Str("provider_id", providerID).Str("event", "sandbox_tofu_reject").Msg("sandbox tokenless connect refused; an active token already exists for this provider_id and mutation requires existing-token proof or operator recovery")
+		s.close(conn, CloseInvalidToken, "invalid_token")
+		return "", false
+	}
+	history, ok := s.issuer.(providerTokenCustodyHistoryStore)
+	if !ok {
+		s.close(conn, CloseInvalidToken, "invalid_token")
+		return "", false
+	}
+	revoked, err := history.HasRevokedTokenForProvider(context.Background(), providerID)
+	if err != nil {
+		s.log.Warn().Err(err).Str("provider_id", providerID).Msg("sandbox revoked-history evaluation failed; closing tokenless connect (fail closed)")
+		s.close(conn, CloseInvalidToken, "invalid_token")
+		return "", false
+	}
+	if revoked {
+		s.logRevokedHistoryReject(providerID)
 		s.close(conn, CloseInvalidToken, "invalid_token")
 		return "", false
 	}
@@ -2815,6 +2822,7 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		entry.Tier = s.commitProviderAdmission(hello, entry.Tier)
 	}
 	entry.AuthState = authState
+	entry.AdmittedTokenHash = admittedTokenHash(connectionAuth, assignedProviderToken)
 	// Unroutable until hello_ack is enqueued (cleared below).
 	entry.HandshakeAckPending = true
 	session, _ := s.registerProviderSession(conn, entry)
@@ -3425,6 +3433,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		entry.Tier = s.commitProviderAdmission(initial.Hello(), entry.Tier)
 	}
 	entry.AuthState = authState
+	entry.AdmittedTokenHash = admittedTokenHash(connectionAuth, assignedProviderToken)
 	// Issue #582 FIX A: no post-mint hardware-trust re-check. Trust was authorized
 	// at the hello gate (checkAutotuneHelloGate) BEFORE resolveProvisionalToken
 	// committed the token/PairOT/referral above; refusing here would strand a

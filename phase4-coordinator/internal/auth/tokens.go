@@ -1189,6 +1189,13 @@ SELECT id, token_hash, token_scope
 		}
 
 		requiresProof := lookupErr == nil
+		if !requiresProof {
+			// No active row: this is a first mint without proof. A revoked
+			// provider_id needs an operator issue (SPEC-003 FR-C9.4(e)).
+			if err := refuseRevokedProviderTokenHistoryTx(ctx, conn, providerID); err != nil {
+				return err
+			}
+		}
 		if requiresProof {
 			if currentBearer == nil || strings.TrimSpace(*currentBearer) == "" || tokenHash(strings.TrimSpace(*currentBearer)) != active.TokenHash {
 				return ErrAppTrackExistingTokenNoProof
@@ -1386,8 +1393,11 @@ func (s *Store) RevokeUnusedTokenForProvider(ctx context.Context, providerID str
 // that has never been used to authenticate and is older than the
 // settling window is safe to invalidate.
 //
-// Historical ordinary credentials for strict installer mp-* principals are
-// revoked but retained as ownership tombstones. MintBootstrapToken relies on
+// Ordinary (non-bootstrap) credentials are revoked but retained as
+// ownership tombstones: a pruned provider_id then has revoked history, so a
+// tokenless connect cannot re-claim it (SPEC-003 FR-C9.4(e)); the operator
+// recovers it with issue-token. For strict installer mp-* principals the
+// same tombstone also blocks the bootstrap track. MintBootstrapToken relies on
 // that durable provenance to prevent a pruned operator-managed identity from
 // being reclaimed through the unauthenticated bootstrap track. Bootstrap
 // token rows can be deleted because provider_bootstrap_identities is their
@@ -1433,7 +1443,7 @@ SELECT id, provider_id, bootstrap_issued
 		}
 		for _, c := range candidates {
 			var res sql.Result
-			if c.bootstrapIssued == 0 && IsCredentialBootstrapPrincipal(c.providerID) {
+			if c.bootstrapIssued == 0 {
 				res, err = conn.ExecContext(ctx, `
 UPDATE provider_tokens
    SET revoked_at = ?
@@ -3280,6 +3290,51 @@ func isHexPrefix(prefix string) bool {
 		return false
 	}
 	return true
+}
+
+// ProviderTokenHash returns the stored hash form of a provider token.
+func ProviderTokenHash(token string) string {
+	return tokenHash(token)
+}
+
+// ActiveProviderTokenHashes returns the subset of hashes that name an
+// unrevoked provider_tokens row. The token custody sweep uses it to find
+// live sessions whose own token was revoked (SPEC-003 FR-C9.4(f)).
+func (s *Store) ActiveProviderTokenHashes(ctx context.Context, hashes []string) (map[string]bool, error) {
+	active := make(map[string]bool, len(hashes))
+	const batch = 500
+	for start := 0; start < len(hashes); start += batch {
+		end := start + batch
+		if end > len(hashes) {
+			end = len(hashes)
+		}
+		chunk := hashes[start:end]
+		args := make([]any, len(chunk))
+		for i, h := range chunk {
+			args[i] = h
+		}
+		query := `SELECT token_hash FROM provider_tokens WHERE revoked_at IS NULL AND token_hash IN (?` + strings.Repeat(",?", len(chunk)-1) + `)`
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var h string
+			if err := rows.Scan(&h); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			active[h] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return active, nil
 }
 
 func tokenHash(token string) string {

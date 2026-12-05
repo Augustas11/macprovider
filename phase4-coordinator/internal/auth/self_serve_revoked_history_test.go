@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -152,5 +153,71 @@ func TestSelfServeMintRacingRevokeNeverMints(t *testing.T) {
 		if active, total := countRevokedHistoryRows(t, store, providerID); active != 0 || total != 1 {
 			t.Fatalf("round %d rows active=%d total=%d, want 0/1", i, active, total)
 		}
+	}
+}
+
+func TestAppTrackMintRefusesRevokedProviderID(t *testing.T) {
+	store := openRevokedHistoryStore(t)
+	ctx := context.Background()
+	const providerID = "p_revokedapptrack"
+	first, err := store.MintProviderTokenAppTrack(ctx, providerID, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkTokenUsed(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	// Proof-carrying rotation still works while a token is active.
+	second, err := store.MintProviderTokenAppTrack(ctx, providerID, &first, nil)
+	if err != nil {
+		t.Fatalf("rotation with proof: %v", err)
+	}
+	if _, err := store.RevokeToken(ctx, second[:tokenDisplayPrefixLength]); err != nil {
+		t.Fatal(err)
+	}
+	candidate := strings.Repeat("e", 64)
+	if _, err := store.MintProviderTokenAppTrack(ctx, providerID, nil, &candidate); !errors.Is(err, ErrProviderTokenRevokedHistory) {
+		t.Fatalf("app-track mint after revoke err = %v, want ErrProviderTokenRevokedHistory", err)
+	}
+
+	policy := coreReferralPolicy()
+	code := seedCoreReferral(t, store, policy, "seedapptrack")
+	attempt := AppTrackRegistrationAttempt{SourceIP: "203.0.113.20", Nonce: strings.Repeat("b", 64), AttemptTS: time.Now().UTC()}
+	if _, err := store.MintProviderTokenAppTrackWithReferralAttempt(ctx, providerID, code, strings.Repeat("f", 64), policy, attempt); !errors.Is(err, ErrProviderTokenRevokedHistory) {
+		t.Fatalf("app-track referral mint after revoke err = %v, want ErrProviderTokenRevokedHistory", err)
+	}
+	if active, _ := countRevokedHistoryRows(t, store, providerID); active != 0 {
+		t.Fatalf("active rows = %d, want 0", active)
+	}
+	// The refused registration did not spend the invite.
+	if _, err := store.MintProviderTokenAppTrackWithReferralAttempt(ctx, "p_freshapptrack", code, strings.Repeat("a", 64), policy, attempt); err != nil {
+		t.Fatalf("invite after refused app-track mint: %v", err)
+	}
+}
+
+func TestActiveProviderTokenHashes(t *testing.T) {
+	store := openRevokedHistoryStore(t)
+	ctx := context.Background()
+	recA, tokA, err := store.IssueToken(ctx, "hash-a", "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tokB, err := store.IssueToken(ctx, "hash-b", "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RevokeToken(ctx, recA.TokenPrefix); err != nil {
+		t.Fatal(err)
+	}
+	hashes := []string{ProviderTokenHash(tokA), ProviderTokenHash(tokB), ProviderTokenHash("missing")}
+	active, err := store.ActiveProviderTokenHashes(ctx, hashes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active[hashes[0]] || !active[hashes[1]] || active[hashes[2]] {
+		t.Fatalf("active = %v, want only hash-b", active)
+	}
+	if got, err := store.ActiveProviderTokenHashes(ctx, nil); err != nil || len(got) != 0 {
+		t.Fatalf("empty input: %v %v", got, err)
 	}
 }

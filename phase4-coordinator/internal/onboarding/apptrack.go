@@ -702,6 +702,8 @@ func writeAppTrackMintError(w http.ResponseWriter, err error) {
 		writeReferralError(w, err)
 	case errors.Is(err, auth.ErrAppTrackExistingTokenNoProof):
 		writeJSONError(w, http.StatusConflict, "existing_active_token_no_proof", "existing active token requires proof")
+	case errors.Is(err, auth.ErrProviderTokenRevokedHistory):
+		writeJSONError(w, http.StatusForbidden, "provider_token_revoked", "provider token was revoked; contact the operator")
 	case errors.Is(err, auth.ErrAppTrackReissueCooldown):
 		w.Header().Set("Retry-After", "300")
 		writeJSONError(w, http.StatusTooManyRequests, "reissue_cooldown", "provider token reissue cooldown active")

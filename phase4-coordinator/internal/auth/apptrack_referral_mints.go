@@ -60,6 +60,9 @@ SELECT COUNT(1) FROM provider_tokens
 		if active != 0 {
 			return ErrAppTrackExistingTokenNoProof
 		}
+		if err := refuseRevokedProviderTokenHistoryTx(ctx, conn, providerID); err != nil {
+			return err
+		}
 
 		now := time.Now().UTC()
 		createdRedemption, err := redeemReferralTx(ctx, conn, policy, referralCode, providerID, now)

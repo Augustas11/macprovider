@@ -478,3 +478,66 @@ func TestRevokeClosesLiveProviderSessions(t *testing.T) {
 		})
 	}
 }
+
+// Revoke T1 and issue T2 for the same provider_id before the sweep runs: the
+// session still on T1 is closed, and a session on T2 is kept.
+func TestRevokeThenReissueClosesSessionOnRevokedToken(t *testing.T) {
+	store := openRevokedIdentityStore(t)
+	h := newProviderHarnessWithServerOptions(t, store, nil, liveBootstrapPosture)
+	defer h.HTTP.Close()
+
+	rec1, tok1 := issueUsedToken(t, store, "reissued-provider")
+	old := dialHello(t, h.HTTP.URL, tok1, validHello("reissued-provider"))
+	if old.closed() {
+		t.Fatalf("T1 connect refused: %d %q", old.closeCode, old.closeReason)
+	}
+	if _, err := store.RevokeToken(context.Background(), rec1.TokenPrefix); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.MintScopedProviderToken(context.Background(), "reissued-provider", "owner-host", auth.TokenScopeProviderFull); err != nil {
+		t.Fatalf("operator issue-token: %v", err)
+	}
+
+	h.Provider.RunProviderTokenCustodySweepForTest()
+	code, reason := waitForServerClose(t, old)
+	if code != providerws.CloseInvalidToken || reason != "invalid_token" {
+		t.Fatalf("T1 session close = %d %q, want %d invalid_token", code, reason, providerws.CloseInvalidToken)
+	}
+	waitUntilNotRoutable(t, h.Registry, "reissued-provider", old.ack.AssignedID)
+}
+
+// A rotation that revokes the session's own token also closes that session
+// (one reconnect with the new token); the provider's new token still admits.
+func TestAppTrackRotationClosesSessionOnRotatedOutToken(t *testing.T) {
+	store := openRevokedIdentityStore(t)
+	h := newProviderHarnessWithServerOptions(t, store, nil, liveBootstrapPosture)
+	defer h.HTTP.Close()
+
+	const providerID = "p_rotatingprovider"
+	first, err := store.MintProviderTokenAppTrack(context.Background(), providerID, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := dialHello(t, h.HTTP.URL, first, validHello(providerID))
+	if live.closed() {
+		t.Fatalf("first connect refused: %d %q", live.closeCode, live.closeReason)
+	}
+	second, err := store.MintProviderTokenAppTrack(context.Background(), providerID, &first, nil)
+	if err != nil {
+		t.Fatalf("rotation: %v", err)
+	}
+	h.Provider.RunProviderTokenCustodySweepForTest()
+	code, reason := waitForServerClose(t, live)
+	if code != providerws.CloseInvalidToken || reason != "invalid_token" {
+		t.Fatalf("rotated-out session close = %d %q", code, reason)
+	}
+	next := dialHello(t, h.HTTP.URL, second, validHello(providerID))
+	if next.closed() {
+		t.Fatalf("rotated token refused: %d %q", next.closeCode, next.closeReason)
+	}
+	h.Provider.RunProviderTokenCustodySweepForTest()
+	time.Sleep(100 * time.Millisecond)
+	if p, ok := h.Registry.Resolve(providerID, next.ack.AssignedID); !ok || p.State == pool.StateDraining {
+		t.Fatalf("session on the new token closed: registered=%v state=%q", ok, p.State)
+	}
+}
