@@ -1335,6 +1335,118 @@ func TestProviderWebSocketRejectsOversizeInitialFrame(t *testing.T) {
 	}
 }
 
+// SPEC-001-R012: the read limit applies to a message, however it is framed.
+func TestProviderWebSocketMessageLimitCountsAllFragments(t *testing.T) {
+	ts := newProviderServer(t, func(cfg *config.Config) {
+		cfg.WS.MaxFrameBytes = 32
+	})
+	defer ts.Close()
+
+	send := func(t *testing.T, fragments ...string) (gobwas.StatusCode, string) {
+		t.Helper()
+		conn, _, _, err := gobwas.Dial(context.Background(), wsURL(ts.URL))
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatalf("set deadline: %v", err)
+		}
+		for i, fragment := range fragments {
+			op := gobwas.OpContinuation
+			if i == 0 {
+				op = gobwas.OpText
+			}
+			frame := gobwas.NewFrame(op, i == len(fragments)-1, []byte(fragment))
+			if err := gobwas.WriteFrame(conn, gobwas.MaskFrameInPlace(frame)); err != nil {
+				t.Fatalf("write fragment %d: %v", i, err)
+			}
+		}
+		frame, err := gobwas.ReadFrame(conn)
+		if err != nil {
+			t.Fatalf("read close: %v", err)
+		}
+		if frame.Header.OpCode != gobwas.OpClose {
+			t.Fatalf("op = %v, want close", frame.Header.OpCode)
+		}
+		return gobwas.ParseCloseFrameData(frame.Payload)
+	}
+
+	// Within the limit in total: read in full, then rejected as not a hello.
+	if code, reason := send(t, strings.Repeat("x", 16), strings.Repeat("x", 16)); code != providerws.CloseUnrecognizedAuthMessage {
+		t.Fatalf("message at the limit: close = %d %q, want %d", code, reason, providerws.CloseUnrecognizedAuthMessage)
+	}
+	// Each fragment is within the limit, the message is not.
+	if code, reason := send(t, strings.Repeat("x", 24), strings.Repeat("x", 24)); code != providerws.CloseInvalidHello {
+		t.Fatalf("message over the limit: close = %d %q, want %d", code, reason, providerws.CloseInvalidHello)
+	}
+}
+
+// SPEC-001-R012: a message read before the session is accepted has its own,
+// smaller limit. It still fits 64 supported and 64 warm models.
+func TestProviderWebSocketHandshakeMessageLimit(t *testing.T) {
+	ts := newProviderServer(t)
+	defer ts.Close()
+
+	send := func(t *testing.T, payload []byte) gobwas.StatusCode {
+		t.Helper()
+		conn, _, _, err := gobwas.Dial(context.Background(), wsURL(ts.URL))
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatalf("set deadline: %v", err)
+		}
+		// The coordinator may close before it has read an over-limit payload.
+		_ = wsutil.WriteClientText(conn, payload)
+		frame, err := gobwas.ReadFrame(conn)
+		if err != nil {
+			t.Fatalf("read close: %v", err)
+		}
+		code, _ := gobwas.ParseCloseFrameData(frame.Payload)
+		return code
+	}
+
+	hash := strings.Repeat("a", 64)
+	models := make([]string, 64)
+	warm := make([]map[string]any, 64)
+	for i := range models {
+		models[i] = fmt.Sprintf("%s%03d", strings.Repeat("m", 253), i)
+		warm[i] = map[string]any{
+			"model_id": models[i], "state": "warm", "primary": i == 0, "pinned": true,
+			"slots_total": 4096, "slots_free": 4096, "max_context_tokens": 10_000_000,
+			"throughput_tps_estimate": 123456.789, "model_params_b": 12345.678,
+			"model_hash": hash, "model_hash_algorithm": "macprovider-model-hash-v1",
+			"weights_manifest_sha256": hash, "weights_manifest_algorithm": "macprovider-weights-manifest-v1",
+			"cb_self_check": map[string]any{
+				"decision": "verified", "served_slots": 4096, "verified_k": 4096, "deferrals": 100,
+				"model_sha256": hash, "metallib_sha256": hash, "kernel_identifier": hash,
+				"hardware_class": hash, "os_build": hash, "runtime_build": hash,
+			},
+			"tool_selection_capabilities": []map[string]any{{
+				"model_id": models[i], "runtime": "mlx_cb", "modes": []string{"none", "required", "named"},
+				"validation": "schema-holdback-v1", "schema_profiles": []string{"ordinary-parameters-v1"},
+			}},
+		}
+	}
+	full, err := json.Marshal(map[string]any{
+		"type": "full_lists", "version": 2, "supported_models": models, "warm_models": warm,
+		"attestation_token": strings.Repeat("t", 32<<10),
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	// Read in full: rejected for its type, not its size.
+	if code := send(t, full); code != providerws.CloseUnrecognizedAuthMessage {
+		t.Fatalf("full message (%d bytes): close = %d, want %d", len(full), code, providerws.CloseUnrecognizedAuthMessage)
+	}
+	if code := send(t, []byte(strings.Repeat("x", 256<<10+1))); code != providerws.CloseInvalidHello {
+		t.Fatalf("over-limit message: close = %d, want %d", code, providerws.CloseInvalidHello)
+	}
+	t.Logf("full message: %d bytes", len(full))
+}
+
 // #1354 / SPEC-002 v1.6.0: the warm-up gate is now fail-open and observe-only.
 // A fresh provider is admitted `ready` and immediately routable; the probe still
 // runs (for a fitness verdict) but never withholds routing. This test replaces
