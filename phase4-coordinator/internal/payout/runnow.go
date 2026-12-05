@@ -184,6 +184,11 @@ func (c *RunNowController) ServeRunNow(w http.ResponseWriter, r *http.Request, a
 			})
 			return
 		}
+		if errors.Is(err, ErrLeaseLost) {
+			c.emitRunNowInvoked(runID, actor, "lease_lost", now)
+			writeError(w, http.StatusConflict, "lease_lost")
+			return
+		}
 		c.emitRunNowInvoked(runID, actor, "cycle_in_flight_or_failed", now)
 		writeError(w, http.StatusConflict, "cycle_in_flight_or_failed")
 		return

@@ -187,3 +187,71 @@ func TestInsertAttempt_PostAbandonReinsertSucceeds(t *testing.T) {
 		t.Errorf("post-abandon fresh INSERT: %v", err)
 	}
 }
+
+// TestMarkConfirmed_FillsMissingBroadcastAt: if StampBroadcastAt failed
+// after a broadcast and the transfer later confirms, the confirm must
+// fill broadcast_at_utc so the §5.3 per-day cap still counts the spend.
+func TestMarkConfirmed_FillsMissingBroadcastAt(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	payoutID := insertReadyRow(t, db, "p1", "settle:p1:1")
+	payoutID2 := insertReadyRow(t, db, "p2", "settle:p2:1")
+	from := "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359"
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("conn: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatalf("BEGIN: %v", err)
+	}
+	defer conn.ExecContext(context.Background(), `ROLLBACK`)
+	now := NowUTC()
+	if err := InsertAttempt(ctx, conn, payoutID, 1, from, "0xto", 900_000, 1, now); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	// broadcast_at_utc stays NULL: the post-broadcast stamp "failed".
+	n, err := MarkConfirmedAtTx(ctx, conn, payoutID, 1, 100, 21000, now)
+	if err != nil || n != 1 {
+		t.Fatalf("MarkConfirmedAtTx: n=%d err=%v", n, err)
+	}
+	var broadcastAt *string
+	if err := conn.QueryRowContext(ctx,
+		`SELECT broadcast_at_utc FROM payout_attempts WHERE payout_id=? AND attempt_seq=1`, payoutID,
+	).Scan(&broadcastAt); err != nil {
+		t.Fatalf("SELECT: %v", err)
+	}
+	if broadcastAt == nil || *broadcastAt != now {
+		t.Fatalf("broadcast_at_utc = %v, want %s", broadcastAt, now)
+	}
+	since := time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339Nano)
+	sum, err := SumAmountWindow(ctx, conn, from, since)
+	if err != nil {
+		t.Fatalf("SumAmountWindow: %v", err)
+	}
+	if sum != 900_000 {
+		t.Fatalf("SumAmountWindow = %d, want 900000 (confirmed payout must count)", sum)
+	}
+
+	// An existing broadcast_at_utc is kept.
+	earlier := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+	if err := InsertAttempt(ctx, conn, payoutID2, 1, from, "0xto", 1, 2, now); err != nil {
+		t.Fatalf("INSERT 2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx,
+		`UPDATE payout_attempts SET broadcast_at_utc=? WHERE payout_id=? AND attempt_seq=1`, earlier, payoutID2,
+	); err != nil {
+		t.Fatalf("stamp: %v", err)
+	}
+	if _, err := MarkConfirmedAtTx(ctx, conn, payoutID2, 1, 101, 21000, now); err != nil {
+		t.Fatalf("MarkConfirmedAtTx 2: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx,
+		`SELECT broadcast_at_utc FROM payout_attempts WHERE payout_id=? AND attempt_seq=1`, payoutID2,
+	).Scan(&broadcastAt); err != nil {
+		t.Fatalf("SELECT 2: %v", err)
+	}
+	if broadcastAt == nil || *broadcastAt != earlier {
+		t.Fatalf("existing broadcast_at_utc overwritten: %v, want %s", broadcastAt, earlier)
+	}
+}

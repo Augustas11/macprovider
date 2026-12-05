@@ -366,3 +366,17 @@ func TestRunNowController_PostRunOnceHaltRaceReturnsHaltedBody(t *testing.T) {
 		t.Errorf("halt race: body missing halt reason; got %s", body)
 	}
 }
+
+// TestRunNowController_LeaseLostReturnsLeaseLostBody: a runner whose
+// heartbeat lost the lease answers run-now with lease_lost.
+func TestRunNowController_LeaseLostReturnsLeaseLostBody(t *testing.T) {
+	runner := newRunNowTestRunner(t)
+	runner.leaseLost.Store(true)
+	ctrl, _ := NewRunNowController(runner, nil, 60*time.Second, zerolog.Nop())
+	ctrl.nowFn = func() time.Time { return time.Now().UTC() }
+	rec := httptest.NewRecorder()
+	ctrl.ServeRunNow(rec, httptest.NewRequest("POST", "/", nil), "operator_key")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "lease_lost") {
+		t.Fatalf("code=%d body=%s, want 409 lease_lost", rec.Code, rec.Body.String())
+	}
+}

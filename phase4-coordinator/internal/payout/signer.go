@@ -39,10 +39,10 @@ type Signer interface {
 	// and returns (rawSignedTx, txHash). MUST NOT broadcast.
 	//
 	// unsignedTxBytes format: EIP-2718 type-prefixed RLP-
-	// encoded unsigned EIP-1559 transaction (txType 0x02) with
-	// empty signature fields (V, R, S = 0). The exact bytes
-	// produced by EIP1559Tx.UnsignedRLP() — caller does NOT
-	// pre-hash; the Signer keccak256s the input internally.
+	// encoded unsigned EIP-1559 payload (txType 0x02): the nine
+	// fields chain_id..access_list, with NO signature fields. The
+	// exact bytes produced by EIP1559Tx.UnsignedRLP() — caller does
+	// NOT pre-hash; the Signer keccak256s the input internally.
 	//
 	// For the same input bytes called twice, the implementation
 	// SHOULD return identical output bytes (deterministic ECDSA
@@ -224,12 +224,21 @@ func (s *LocalFileSigner) SignTx(ctx context.Context, unsignedTxBytes []byte) ([
 	// policy that allowlists chainIds; the local-file signer
 	// pins to Base.
 	body := unsignedTxBytes[1:]
-	items, _, err := rlpDecodeList(body)
+	items, consumed, kinds, err := rlpDecodeListWithKinds(body)
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: rlp decode: %v", ErrSignerUnavailable, err)
 	}
-	if len(items) < 1 {
-		return nil, "", fmt.Errorf("%w: empty rlp list", ErrSignerUnavailable)
+	if consumed != len(body) {
+		return nil, "", fmt.Errorf("%w: trailing %d bytes after unsigned payload", ErrSignerUnavailable, len(body)-consumed)
+	}
+	// EIP-1559 signs exactly nine fields. Any other shape (notably
+	// the twelve-field form with empty signature slots) would hash a
+	// payload the chain does not recognise, so refuse it.
+	if len(items) != 9 {
+		return nil, "", fmt.Errorf("%w: unsigned payload has %d fields, want 9", ErrSignerUnavailable, len(items))
+	}
+	if kinds[8] != rlpKindList || len(items[8]) != 0 {
+		return nil, "", fmt.Errorf("%w: access_list must be the empty RLP list", ErrSignerUnavailable)
 	}
 	chainID, err := rlpItemUint(items[0])
 	if err != nil {
@@ -294,8 +303,8 @@ func deriveEthereumAddress(pub *secp256k1.PublicKey) (string, error) {
 // caller-supplied unsigned envelope has been validated as having
 // the right shape.
 func decodeUnsignedForSigning(items [][]byte) (EIP1559Tx, error) {
-	if len(items) != 12 {
-		return EIP1559Tx{}, fmt.Errorf("decodeUnsignedForSigning: expected 12 fields, got %d", len(items))
+	if len(items) != 9 {
+		return EIP1559Tx{}, fmt.Errorf("decodeUnsignedForSigning: expected 9 fields, got %d", len(items))
 	}
 	chainID, err := rlpItemUint(items[0])
 	if err != nil {

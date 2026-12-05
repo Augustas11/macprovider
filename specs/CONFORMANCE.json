@@ -450,7 +450,7 @@
         "verdict": "UNKNOWN",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/614",
-        "rationale": "PR #164 merged the SPEC-016 USDC-on-Base payout implementation, PR #827 repaired the spec-index drift, and PR #882 added the provider-facing Add Wallet registration flow. SPEC-016 v0.1.26 (#954) mounts §3.3 registration while payout.enabled=false when hot_wallet_address is set; the runner remains default-off and no production activation claim is made. Exhaustive clause-level requirement ID migration, signed journey evidence, §9 operator prerequisites, production deployment, and the remaining per-requirement reconciliations remain pending under the payout-lifecycle domain."
+        "rationale": "PR #164 merged the SPEC-016 USDC-on-Base payout implementation, PR #827 repaired the spec-index drift, and PR #882 added the provider-facing Add Wallet registration flow. SPEC-016 v0.1.26 (#954) mounts §3.3 registration while payout.enabled=false when hot_wallet_address is set; the runner remains default-off and no production activation claim is made. SPEC-016 v0.1.27 (#2617) fixes the EIP-1559 signing payload (nine fields, locked against an ethers vector), keeps the lease heartbeat running during a cycle, skips broadcast of an abandoned attempt, and fills broadcast_at_utc on confirm; still default-off. Exhaustive clause-level requirement ID migration, signed journey evidence, §9 operator prerequisites, production deployment, and the remaining per-requirement reconciliations remain pending under the payout-lifecycle domain."
       }
     },
     {

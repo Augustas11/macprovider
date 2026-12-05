@@ -325,12 +325,19 @@ UPDATE payout_attempts
 // has already passed at the caller; this is the durable record.
 // Returns the rows-affected count so the caller can detect a
 // concurrent abandon (count = 0).
+//
+// A confirmed transfer was necessarily broadcast. If the post-
+// broadcast StampBroadcastAt write failed, broadcast_at_utc is
+// still NULL, and SumAmountWindow (§5.3) would then count the
+// row in neither disjunct; fill it with the confirm time so the
+// per-day cap still sees the spend.
 func MarkConfirmedAtTx(ctx context.Context, conn *sql.Conn, payoutID int64, attemptSeq int,
 	blockNumber int64, gasUsedNativeWei int64, nowUTC string,
 ) (int64, error) {
 	res, err := conn.ExecContext(ctx, `
 UPDATE payout_attempts
    SET confirmed_at_utc = ?,
+       broadcast_at_utc = COALESCE(broadcast_at_utc, ?),
        block_number = ?,
        gas_used_native_wei = ?,
        updated_at_utc = ?,
@@ -339,7 +346,7 @@ UPDATE payout_attempts
    AND attempt_seq = ?
    AND confirmed_at_utc IS NULL
    AND abandoned_at_utc IS NULL`,
-		nowUTC, blockNumber, gasUsedNativeWei, nowUTC, payoutID, attemptSeq)
+		nowUTC, nowUTC, blockNumber, gasUsedNativeWei, nowUTC, payoutID, attemptSeq)
 	if err != nil {
 		return 0, err
 	}
