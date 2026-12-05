@@ -1,9 +1,11 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.94 (2026-12-05, the gateway account and docs pages are removed)
+**Version:** 0.9.95 (2026-12-05, the gateway account and docs pages are removed)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
 
-**Change log v0.9.94 (2026-12-05):** §5.9, §6.1, §12, §15 and the OAuth acceptance cases. The gateway no longer serves `/account`; the console at `https://malibu.tech/console` is the account UI. A GitHub sign-in starts in the console and always returns to an address in `auth.oauth.return_to_allowlist`, and `public.account_path` is gone. §1.6, §12.5, §13: the docs live at `https://malibu.tech/docs`, and the gateway's `/docs` redirects there.
+**Change log v0.9.95 (2026-12-05):** §5.9, §6.1, §12, §15 and the OAuth acceptance cases. The gateway no longer serves `/account`; the console at `https://malibu.tech/console` is the account UI. A GitHub sign-in starts in the console and always returns to an address in `auth.oauth.return_to_allowlist`, and `public.account_path` is gone. §1.6, §12.5, §13: the docs live at `https://malibu.tech/docs`, and the gateway's `/docs` redirects there.
+
+**Change log v0.9.94 (2026-12-05):** Amend §5.3 `/v1/models` `capabilities.reasoning`. Two builds that ship the Qwen3.8-27B template have their own provider floor for `reasoning`: DaisyRose-27B needs CLI 1.8.297 or later, and the uncensored Qwen3.8-27B needs CLI 1.8.317 or later. An older CLI answers a `high` request without thinking.
 
 **Change log v0.9.93 (2026-12-04, Related: #2601):** Add SPEC-006-R029. `POST /v1/swarm/completions` and `POST /v1/swarm/batch/completions` accept an optional `max_total_usd_micro`, a fail-closed dollar cap next to `max_total_tokens`, and report `usd_micro` per seat and `complete_total_usd_micro` when it is set. `GET /v1/swarms/{swarm_id}/usage` reports `latency_ms` per seat. `GET /v1/swarms/available` lists the supported `caps`. Two results change for calls that use only `max_total_tokens`: a council whose judges were skipped by the cap now fails instead of passing, and a task where no seat ran reports complete totals of 0 instead of null.
 
@@ -5273,7 +5275,7 @@ Most decisions are locked.
 The following implementation details remain genuinely open:
 
 1. Which email provider, if any, has the lowest practical free-tier operator cost for v1 magic links?
-2. (Answered in v0.9.94: the console is the account UI.)
+2. (Answered in v0.9.95: the console is the account UI.)
 3. Should token estimation use a lightweight tokenizer package in Go or a deterministic byte/word heuristic until provider usage is reliable?
 4. Should runtime kill-switch toggling use config file reload, SQLite runtime config, or an operator admin endpoint first?
 5. What exact public copy should the beta-paused and signup-closed states use?

@@ -3,7 +3,9 @@
 ## Next Pearl runtime after `v1.8.317` (tracked from 2026-12-05)
 
 - [PR 2649](https://github.com/Augustas11/macprovider/pull/2649) (Related: #2601), merged 2026-12-05 as `a227189a9`: dollar caps for hosted swarms, `latency_ms` per seat in the usage read, and councils that fail when a cap skipped a judge. Live check: a capped two-seat `POST /v1/swarm/completions` through the gateway returns `complete_total_usd_micro`, and `GET /v1/swarms/{swarm_id}/usage` shows `latency_ms` for both seats.
-- The old `api.malibu.tech/account` page is removed (SPEC-006 v0.9.94): the console at `https://malibu.tech/console` is the account UI. Live check: `https://api.malibu.tech/account` answers 404, `https://api.malibu.tech/docs` redirects to `https://malibu.tech/docs/getting-started/api-key`, and `https://api.malibu.tech/auth/github/start` opens the console's sign-in.
+- [PR 2651](https://github.com/Augustas11/macprovider/pull/2651) (Related: #2636), merged 2026-12-05 as `af56c9ed0`: billing and gateway names for Qwen3.8-27B Uncensored and Venice Uncensored 24B. Next: activate catalog v305 with `scripts/ops/catalog-activate.sh`, then promote both to `recommendable` in a later catalog release. Live check: one buyer request per model through the gateway.
+- [PR 2652](https://github.com/Augustas11/macprovider/pull/2652): the coordinator sends a WebSocket output ceiling of at least 2 (SPEC-002 v1.6.46).
+- The old `api.malibu.tech/account` page is removed (SPEC-006 v0.9.95): the console at `https://malibu.tech/console` is the account UI. Live check: `https://api.malibu.tech/account` answers 404, `https://api.malibu.tech/docs` redirects to `https://malibu.tech/docs/getting-started/api-key`, and `https://api.malibu.tech/auth/github/start` opens the console's sign-in.
 
 ## Pearl runtime `v1.8.317` — LIVE (2026-12-05)
 
