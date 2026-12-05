@@ -228,13 +228,12 @@
       "spec_id": "SPEC-009",
       "title": "MacProvider Console v2",
       "path": "specs/SPEC-009-console-v2.md",
-      "status": "normative",
+      "status": "deprecated",
       "owner": "@Augustas11",
-      "authority_domains": [
-        "provider-console"
-      ],
+      "authority_domains": [],
       "supersedes": [],
       "depends_on": [],
+      "deprecation_rationale": "The static console was removed and console.malibu.tech is offline; the buyer console is maintained in its own repository.",
       "implementation_status": "pending-reconciliation",
       "production_status": "pending-verification",
       "last_reconciled_commit": null,

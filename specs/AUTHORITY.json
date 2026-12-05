@@ -178,7 +178,7 @@
       "id": "provider-console",
       "owner_spec": "SPEC-009",
       "consumers": [],
-      "status": "pending-reconciliation",
+      "status": "deprecated",
       "requires_signed_journey_result": false,
       "owner": "@Augustas11",
       "issue": "https://github.com/Augustas11/macprovider/issues/614"

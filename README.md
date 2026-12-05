@@ -180,7 +180,7 @@ current map of normative and draft surfaces.
 | [`phase4-coordinator/`](phase4-coordinator/) | Go coordinator: provider pool, routing, billing ledger, auth, operator APIs |
 | [`phase5-gateway/`](phase5-gateway/) | Go buyer gateway: API keys, quotas, the OpenAI-compatible `/v1` surface |
 | [`phase7-verify/`](phase7-verify/) | `macprovider-verify` receipt verifier CLI and schemas |
-| [`frontdoor/`](frontdoor/) | Console and provider portal web front ends |
+| [`frontdoor/`](frontdoor/) | Provider portal web front end |
 | [`specs/`](specs/) | Normative SPEC documents, `AUTHORITY.json`, and `CONFORMANCE.json` |
 | [`journeys/`](journeys/) | End-to-end journey definitions and their signed evidence |
 | [`schemas/`](schemas/) | JSON schemas for release, journey, and governance artifacts |
