@@ -2635,6 +2635,11 @@ func writeProviderError(w http.ResponseWriter, status int) {
 
 func routeSnapshotCatalogFixture(t *testing.T, catalogID string, expiresAt time.Time) ([]byte, string) {
 	t.Helper()
+	return routeSnapshotCatalogFixtureForModel(t, catalogID, "model-a", expiresAt)
+}
+
+func routeSnapshotCatalogFixtureForModel(t *testing.T, catalogID, modelID string, expiresAt time.Time) ([]byte, string) {
+	t.Helper()
 	seed := bytes.Repeat([]byte{7}, ed25519.SeedSize)
 	privateKey := ed25519.NewKeyFromSeed(seed)
 	publicKey := privateKey.Public().(ed25519.PublicKey)
@@ -2660,7 +2665,7 @@ func routeSnapshotCatalogFixture(t *testing.T, catalogID string, expiresAt time.
 		Models: []catalogModel{{
 			ArtifactKind: "mlx_weight_file",
 			HashScope:    "primary_weight_file",
-			ModelID:      "model-a",
+			ModelID:      modelID,
 			SHA256:       buyerTestHash,
 			Source:       "operator-curated",
 		}},

@@ -221,19 +221,16 @@ func (a *deliveredSSEAccounting) deliveredBytes() int {
 // completion is clamped to it, and the clamped count sets both the provider
 // credit and the buyer debit (SPEC-005 §6.8). It follows the delivered text,
 // not the stream framing. A fully delivered stream also counts text the
-// provider sent and the rendering dropped, and a held tool selection sends no
-// reasoning at all, so only the request's output limit bounds it.
+// provider sent and the rendering dropped, except under a tool-selection
+// policy: there the coordinator renders the validated answer, the calls and
+// the reasoning before them, and only what the buyer received counts.
 func (a *deliveredSSEAccounting) completionEstimate(s *Server, r *http.Request, state *forwardState, reported *int64) *int64 {
 	if reported == nil || a.delivered <= 0 {
 		return s.observedCompletionTokensFromBytes(a.delivered)
 	}
-	if state != nil && state.toolSelection != nil {
-		if limit, ok := requestOutputLimit(r); ok {
-			return &limit
-		}
-	}
+	held := state != nil && state.toolSelection != nil
 	text := a.deliveredText
-	if a.fullyDelivered() && len(a.providerText) > len(text) {
+	if !held && a.fullyDelivered() && len(a.providerText) > len(text) {
 		text = a.providerText
 	}
 	return reportedCompletionCeiling(r, string(text))

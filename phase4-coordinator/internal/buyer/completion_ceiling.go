@@ -81,25 +81,12 @@ func jsonField[T any](object map[string]json.RawMessage, key string) T {
 // carries. Engines that send reasoning under both names send it once here. Only
 // the object a client reads counts: delta in a stream, message otherwise.
 func generatedText(data []byte, stream bool) string {
-	// A request has one choice (n is 1), with index 0.
-	choices := jsonField[[]json.RawMessage](jsonObject(data), "choices")
-	if len(choices) == 0 {
+	m := firstChoiceOutput(data, stream)
+	if m == nil {
 		return ""
-	}
-	choice := jsonObject(choices[0])
-	if index := string(choice["index"]); index != "" && index != "0" && index != "null" {
-		return ""
-	}
-	m := jsonObject(choice["message"])
-	if stream {
-		m = jsonObject(choice["delta"])
 	}
 	var b strings.Builder
-	reasoning := jsonField[string](m, "reasoning_content")
-	if other := jsonField[string](m, "reasoning"); len(other) > len(reasoning) {
-		reasoning = other
-	}
-	b.WriteString(reasoning)
+	b.WriteString(outputReasoning(m))
 	b.WriteString(jsonField[string](m, "content"))
 	b.WriteString(jsonField[string](m, "refusal"))
 	for _, call := range jsonField[[]json.RawMessage](m, "tool_calls") {
@@ -115,6 +102,48 @@ func generatedText(data []byte, stream bool) string {
 	b.WriteString(jsonField[string](function, "name"))
 	b.WriteString(jsonField[string](function, "arguments"))
 	return b.String()
+}
+
+// firstChoiceOutput is the object a client reads for choice 0 of one chat
+// response or stream chunk: delta in a stream, message otherwise. A request
+// has one choice (n is 1), with index 0; any other choice is nil.
+func firstChoiceOutput(data []byte, stream bool) map[string]json.RawMessage {
+	choices := jsonField[[]json.RawMessage](jsonObject(data), "choices")
+	if len(choices) == 0 {
+		return nil
+	}
+	choice := jsonObject(choices[0])
+	if index := string(choice["index"]); index != "" && index != "0" && index != "null" {
+		return nil
+	}
+	if stream {
+		return jsonObject(choice["delta"])
+	}
+	return jsonObject(choice["message"])
+}
+
+// outputReasoning is the reasoning one output object carries. Engines that
+// send it under both names send it once: the longer of the two counts.
+func outputReasoning(m map[string]json.RawMessage) string {
+	reasoning := jsonField[string](m, "reasoning_content")
+	if other := jsonField[string](m, "reasoning"); len(other) > len(reasoning) {
+		reasoning = other
+	}
+	return reasoning
+}
+
+// sseReasoningDelta is the reasoning one stream line carries for choice 0,
+// read the same way as the billed text.
+func sseReasoningDelta(line []byte) string {
+	data, ok := settlementSSEDataValue(strings.TrimRight(string(line), "\r\n"))
+	if !ok || !strings.Contains(data, `"choices"`) {
+		return ""
+	}
+	m := firstChoiceOutput([]byte(data), true)
+	if m == nil {
+		return ""
+	}
+	return outputReasoning(m)
 }
 
 func sseGeneratedText(line []byte) string {

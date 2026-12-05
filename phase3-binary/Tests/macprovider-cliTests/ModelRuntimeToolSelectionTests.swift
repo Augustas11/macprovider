@@ -17,7 +17,7 @@ final class ModelRuntimeToolSelectionTests: XCTestCase {
     }
 
     private func runtime(
-        content: String = "", name: String? = "lookup", arguments: String = #"{"id":3}"#, cancel: Bool = false,
+        content: String = "", name: String? = "lookup", arguments: String = #"{"id":3}"#, reasoning: String? = nil, cancel: Bool = false,
         modelID: String = ToolSelectionPolicy.supportedNativeModel, catalogModelIDAlias: String? = nil,
         warmSwapEnabled: Bool = false
     ) -> ModelRuntime {
@@ -31,7 +31,8 @@ final class ModelRuntimeToolSelectionTests: XCTestCase {
                     content: content, finishReason: name == nil ? "stop" : "tool_calls",
                     promptTokens: 1, completionTokens: 9,
                     toolCalls: name.map { [ToolCall(id: "call_0123456789abcdef", functionName: $0, arguments: arguments)] },
-                    settlementDisposition: .eligibleOwner
+                    settlementDisposition: .eligibleOwner,
+                    reasoningContent: reasoning
                 )
             }
         )
@@ -86,6 +87,49 @@ final class ModelRuntimeToolSelectionTests: XCTestCase {
         } catch is CancellationError {}
         XCTAssertEqual(disconnected.count, 0)
         await runtime.unregisterInFlight(handle.registrationID)
+    }
+
+    // SPEC-005 §6.8: a held selection sends the reasoning it generated ahead
+    // of the validated calls or answer, so the buyer receives what it pays for.
+    func testHeldSelectionSendsReasoningBeforeCallsOrContent() async throws {
+        for (choice, name, content) in [("required", "lookup", ""), ("none", nil, "three")] as [(String, String?, String)] {
+            let runtime = runtime(content: content, name: name, reasoning: "check the id")
+            let request = try request(choice: choice, stream: true)
+            let handle = try await runtime.acquireRequestHandle(request)
+            let chunks = ToolSelectionChunkLog()
+            _ = try await runtime.stream(request, with: handle, onChunk: { chunks.append($0) })
+            let sent = chunks.all
+            XCTAssertEqual(sent.count, 2, choice)
+            guard sent.count == 2, case .reasoning(let reasoning) = sent[0] else {
+                XCTFail("\(choice): reasoning not sent first: \(sent)")
+                await runtime.unregisterInFlight(handle.registrationID)
+                continue
+            }
+            XCTAssertEqual(reasoning, "check the id")
+            switch sent[1] {
+            case .toolCallDelta(let call): XCTAssertEqual(call.functionName, "lookup")
+            case .content(let text): XCTAssertEqual(text, "three")
+            default: XCTFail("\(choice): unexpected chunk \(sent[1])")
+            }
+            await runtime.unregisterInFlight(handle.registrationID)
+        }
+        // No reasoning, no reasoning chunk; a disconnect sends nothing.
+        let plain = runtime()
+        let request = try request(stream: true)
+        let handle = try await plain.acquireRequestHandle(request)
+        let chunks = ToolSelectionChunkLog()
+        _ = try await plain.stream(request, with: handle, onChunk: { chunks.append($0) })
+        XCTAssertEqual(chunks.count, 1)
+        await plain.unregisterInFlight(handle.registrationID)
+        let reasoned = runtime(reasoning: "check the id")
+        let reasonedHandle = try await reasoned.acquireRequestHandle(request)
+        let cancelled = ToolSelectionChunkLog()
+        do {
+            _ = try await reasoned.stream(request, with: reasonedHandle, shouldCancel: { true }, onChunk: { cancelled.append($0) })
+            XCTFail("disconnected request succeeded")
+        } catch is CancellationError {}
+        XCTAssertEqual(cancelled.count, 0)
+        await reasoned.unregisterInFlight(reasonedHandle.registrationID)
     }
 
     func testAdditionalExactProfilesHoldStreamingUntilSchemaAndSelectionValidate() async throws {
@@ -297,5 +341,6 @@ private final class ToolSelectionChunkLog: @unchecked Sendable {
     private let lock = NSLock()
     private var chunks: [StreamChunk] = []
     var count: Int { lock.lock(); defer { lock.unlock() }; return chunks.count }
+    var all: [StreamChunk] { lock.lock(); defer { lock.unlock() }; return chunks }
     func append(_ chunk: StreamChunk) { lock.lock(); defer { lock.unlock() }; chunks.append(chunk) }
 }

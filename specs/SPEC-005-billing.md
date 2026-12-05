@@ -1,7 +1,16 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.31 (2026-12-04, public buyers may prepay; a reported completion is bounded by its text)
+**Version:** 0.6.32 (2026-12-05, a held tool selection's completion is bounded by its text)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.32 (2026-12-05):** §6.8: a streamed request with a
+tool-selection policy (`tool_choice` none, required or named) is bounded by the
+text the buyer received and by the request's output limit, instead of by the
+output limit alone. The provider sends the reasoning it generated before the
+held answer or calls, and the coordinator renders it to the buyer, so that
+reasoning is billed as delivered text. A buffered tool-call stream without a
+policy (kill switch or provider downgrade) also delivers reasoning ahead of its
+calls, as the incremental stream does.
 
 **Change log v0.6.31 (2026-12-04):** (1) D1b (§2.1c): a public buyer may prepay
 from a wallet (SPEC-052). (2) §5.3 and §6.8: a reported completion is bounded by
@@ -1795,15 +1804,21 @@ If a reconciliation summary needs to count provider-not-reached requests, it doe
 **Byte-estimate formula (reconciled to shipped code, v0.6).** The completion byte estimate is
 `ceil(bytes_emitted_so_far / tier2.output_bytes_per_token_ceiling)`, floored at 1 token and
 capped at the request-log usage cap (`estimatedCompletionTokensFromBytes`,
-`internal/buyer/server.go`). **Reported completions (v0.6.31).** When an attempt reports its
+`internal/buyer/server.go`). **Reported completions (v0.6.31, v0.6.32).** When an attempt reports its
 completion count, streamed or not, completed or cancelled, the ceiling follows the text it
 generated (content, reasoning, refusal, tool-call names and arguments): the SPEC-006 §7.2.1 upper
 estimate of that text, at least one token per word of one or two letters, 24 per tool call, plus 64, and at most the
 request's authenticated output limit (`reportedCompletionCeiling`,
 `internal/buyer/completion_ceiling.go`). Response framing, padding and extra JSON fields do not
 raise it. A fully delivered stream also counts text the provider sent and the rendering dropped. A
-request with a tool-selection policy, whose provider sends no reasoning, is bounded by the output
-limit alone. The ceiling is a coordinator config knob with **default 16**; a
+request with a tool-selection policy is bounded by the text the buyer received only (the
+coordinator renders the validated answer or calls, so provider output it dropped does not count).
+Its provider holds the completion until it validates, then sends the reasoning it generated
+ahead of the answer or calls. With `tool_choice` none the stream reaches the buyer as sent; with
+required or named the coordinator renders the reasoning in one event before the calls
+(`consolidatedToolCallSSEForSelection`, which does the same for a buffered tool-call stream without
+a policy). Either way it counts as delivered text. A provider that does not send it, or text the
+rendering drops (content beside required or named calls), is not paid for. The ceiling is a coordinator config knob with **default 16**; a
 non-positive ceiling falls back to a `4` divisor defensively (never the normal path). **This
 supersedes the prior `ceil(bytes/4)` text** (runbook item 2). The historical `ceil(bytes/4)` in
 **SPEC-006 v0.9.8 §17.7** is a documented **cross-spec drift** — SPEC-005 billing is authoritative
