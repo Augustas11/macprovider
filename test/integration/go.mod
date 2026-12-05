@@ -1,6 +1,6 @@
 module github.com/augstar/macprovider-integration
 
-go 1.26.9
+go 1.26.11
 
 require (
 	github.com/gobwas/ws v1.4.0

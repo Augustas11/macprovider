@@ -1101,6 +1101,7 @@ func TestIdlessRequestFingerprintIsKeyedOnEveryPart(t *testing.T) {
 		"other entrypoint":    idlessRequestFingerprint(idlessDedupeEntrypointResponses, "acct", "demo-hash", "thread-1", "", "", "", []byte(`{"a":1}`)),
 		"messages entrypoint": idlessRequestFingerprint(idlessDedupeEntrypointMessages, "acct", "demo-hash", "thread-1", "", "", "", []byte(`{"a":1}`)),
 		"other account":       idlessRequestFingerprint(idlessDedupeEntrypointChat, "acct2", "demo-hash", "thread-1", "", "", "", []byte(`{"a":1}`)),
+		"other credential":    swarmIdlessRequestFingerprint(idlessDedupeEntrypointChat, "acct", "key:k2", "demo-hash", "thread-1", "", "", "", "", "", []byte(`{"a":1}`)),
 		"other demo token":    idlessRequestFingerprint(idlessDedupeEntrypointChat, "acct", "demo-hash-2", "thread-1", "", "", "", []byte(`{"a":1}`)),
 		"other conversation":  idlessRequestFingerprint(idlessDedupeEntrypointChat, "acct", "demo-hash", "thread-2", "", "", "", []byte(`{"a":1}`)),
 		"retry hint present":  idlessRequestFingerprint(idlessDedupeEntrypointChat, "acct", "demo-hash", "thread-1", "1", "", "", []byte(`{"a":1}`)),

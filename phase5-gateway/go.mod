@@ -1,6 +1,6 @@
 module github.com/augstar/macprovider-gateway
 
-go 1.26.9
+go 1.26.11
 
 require (
 	github.com/augstar/macprovider-relayblind v0.0.0

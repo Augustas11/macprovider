@@ -1,8 +1,14 @@
 # SPEC-024 - Prefix-cache billing and provider-local cache isolation
 
-**Version:** 0.2.21 (2026-12-04, reuse under any conversation key is creditable)
+**Version:** 0.2.22 (2026-12-05, conversation keys scoped per credential)
 **Status:** **Billing arithmetic (§4 ledger / §5 rate card / §6 formula) MOVED to SPEC-005 v0.6** (canonical). SPEC-024 **retains** the `cached_prompt_tokens` **wire field** (§3, a SPEC-002 addendum), the **buyer-visible** mirror field (§8, a SPEC-006 addendum), the fraud model (§7), and the provider-local cache-**isolation** baseline (§11–§16) — none of which SPEC-005 **re-owns** (SPEC-005 §5.3.1 does fold in the §14 coordinator cross-check *gates* as billing-eligibility rules, but SPEC-024 remains their canonical home).
 **Depends on:** SPEC-002 v1.5.2 (coordinator-provider wire), SPEC-004 v0.3.2 (sticky affinity; FR-SR-2 provider-visibility carve-out), SPEC-005 v0.6.10 (billing — the canonical owner of prefix-cache billing arithmetic, formula, ledger columns, and rate-card keys), SPEC-006 v0.9.39 (buyer API; §1.3 conversation-key derivation + survivability (b) carve-out + OpenAI nested usage), SPEC-008 v0.4.1 (Tier-2 trust; §2.2 invariant (b) carve-out permitting the provider-visible derived conversation_key), SPEC-018 v0.2.4 (tool calling)
+
+**Change log v0.2.22 (2026-12-05):**
+- **§12 FR-CI5.** The shipped key derivation follows SPEC-006 v0.9.97 §1.3: the
+  HMAC also covers the credential that sent the request, with length-prefixed
+  fields, so two API keys or wallet sessions of one account never share a
+  provider cache entry.
 
 **Change log v0.2.21 (2026-12-04):**
 - **§3.** Reuse under an authenticated sticky key is creditable on a sticky miss
@@ -704,13 +710,16 @@ re-own it. For clarity, the **byte-exact** shipped algorithm
 (`phase5-gateway/internal/router/chat_proxy.go` `deriveConversationKey`) is:
 
 ```
-scope = "spec006-v0.8-sticky-conversation-v1"
-conversation_key = "conv:" + base64url_unpadded( HMAC-SHA256(secret, scope + "\n" + account_id + "\n" + tag) )
+domain = "spec006-v0.8-sticky-conversation-v2"
+cache_scope = "key:" + key_id            # or "wallet_session:" + session_id
+lp(x) = uint64_big_endian(len(x)) + x
+conversation_key = "conv:" + base64url_unpadded( HMAC-SHA256(secret, lp(domain) + lp(account_id) + lp(cache_scope) + lp(tag)) )
 ```
 
-Note the **newline (`\n`) field separators** and **unpadded base64url** (`base64.RawURLEncoding`).
-Two accounts using the same buyer-facing tag therefore receive **different** internal keys, and a
-buyer cannot forge another account's key without the secret.
+Note the **8-byte big-endian length prefix** on every field and **unpadded base64url**
+(`base64.RawURLEncoding`). Two accounts, or two credentials of one account, using the same
+buyer-facing tag therefore receive **different** internal keys, and a buyer cannot forge another
+account's or credential's key without the secret.
 
 **FR-CI6 (ingress non-injection + coordinator origin gate).** Buyer-controlled ingress MUST
 NOT be able to set the internal conversation key directly, and the coordinator MUST NOT

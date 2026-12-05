@@ -128,7 +128,7 @@ jobs:
         # when upgrading the action rather than trusting a mutable tag.
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version: "1.22.x"
+          go-version-file: phase7-verify/go.mod
           cache-dependency-path: phase7-verify/go.sum
 
       - name: Build verifier

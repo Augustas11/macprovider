@@ -37,7 +37,7 @@ const (
 	// idlessDedupeFingerprintVersion is mixed into every fingerprint so a
 	// future change to the keying inputs can never collide with entries
 	// computed by an older build.
-	idlessDedupeFingerprintVersion = "mpg-idless-v3"
+	idlessDedupeFingerprintVersion = "mpg-idless-v4"
 
 	idlessDedupeEntrypointChat      = "chat"
 	idlessDedupeEntrypointResponses = "responses"
@@ -90,6 +90,10 @@ const (
 //  1. idlessDedupeFingerprintVersion — the keying-scheme tag.
 //  2. entrypoint — the public API facade whose wire contract is being served.
 //  3. accountID — the billed tenant.
+//     3a. credentialScope — the API key that sent the request
+//     (usageSubject.CacheScope). Two keys of one account are different
+//     callers: a replay across them would hand one caller the other's
+//     answer, so identical bodies from two keys never share an entry.
 //  4. demoTokenHash — distinguishes two demo sessions behind one IP.
 //  5. conversationTag — X-MacProvider-Conversation, which selects sticky
 //     routing and therefore which provider answers.
@@ -116,13 +120,13 @@ const (
 // when one is added to a build that is already deployed, so old and new
 // fingerprints cannot collide.
 func idlessRequestFingerprint(entrypoint, accountID, demoTokenHash, conversationTag, retryHint, poolID, engineClass string, body []byte) string {
-	return swarmIdlessRequestFingerprint(entrypoint, accountID, demoTokenHash, conversationTag, retryHint, poolID, engineClass, "", "", body)
+	return swarmIdlessRequestFingerprint(entrypoint, accountID, "", demoTokenHash, conversationTag, retryHint, poolID, engineClass, "", "", body)
 }
 
-func swarmIdlessRequestFingerprint(entrypoint, accountID, demoTokenHash, conversationTag, retryHint, poolID, engineClass, swarmID, seatID string, body []byte) string {
+func swarmIdlessRequestFingerprint(entrypoint, accountID, credentialScope, demoTokenHash, conversationTag, retryHint, poolID, engineClass, swarmID, seatID string, body []byte) string {
 	bodyDigest := sha256.Sum256(body)
 	h := sha256.New()
-	for _, part := range []string{idlessDedupeFingerprintVersion, entrypoint, accountID, demoTokenHash, conversationTag, retryHint, poolID} {
+	for _, part := range []string{idlessDedupeFingerprintVersion, entrypoint, accountID, credentialScope, demoTokenHash, conversationTag, retryHint, poolID} {
 		h.Write([]byte(part))
 		h.Write([]byte{0})
 	}
