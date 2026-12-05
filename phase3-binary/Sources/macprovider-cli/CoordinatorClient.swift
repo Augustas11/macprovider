@@ -2677,7 +2677,7 @@ actor CoordinatorClient {
             },
             privacyClassBeta: appConfig.privacyClassBeta,
             postureProbe: privacyPostureProbe,
-            fleetCacheAuthority: Self.fleetConversationCacheAuthority,
+            fleetCacheAuthority: (modelRuntime is RemoteEngineRuntime) ? nil : Self.fleetConversationCacheAuthority,
             purgeFleetConversation: { [modelRuntime] conversationKey in
                 guard let runtime = modelRuntime as? any EngineControlProviding else { return false }
                 return await runtime.purgeFleetConversation(conversationKey: conversationKey)

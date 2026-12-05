@@ -6,6 +6,7 @@ import NIOPosix
 public protocol EngineIPCServerDelegate: AnyObject, Sendable {
     func currentEngineSnapshot() async -> EngineRuntimeSnapshot
     func handleControlRequest(_ request: EngineControlRequest) async -> EngineControlResponse
+    func handleControlRequest(_ request: EngineControlRequest, shouldCancel: @escaping @Sendable () -> Bool) async -> EngineControlResponse
     func runInferenceStream(
         _ request: EngineInferRequest,
         streamID: UInt64,
@@ -16,6 +17,57 @@ public protocol EngineIPCServerDelegate: AnyObject, Sendable {
     func handleControllerDetach(controllerEpoch: UInt64, keepWarm: Bool) async
 }
 
+public extension EngineIPCServerDelegate {
+    func handleControlRequest(
+        _ request: EngineControlRequest,
+        shouldCancel: @escaping @Sendable () -> Bool
+    ) async -> EngineControlResponse {
+        _ = shouldCancel
+        return await handleControlRequest(request)
+    }
+}
+
+private final class EngineCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.withLock { cancelled = true }
+    }
+
+    var isCancelled: Bool {
+        lock.withLock { cancelled }
+    }
+}
+
+private final class EngineControlEntry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var task: Task<Void, Never>?
+
+    var isCancelled: Bool {
+        lock.withLock { cancelled }
+    }
+
+    func attach(task: Task<Void, Never>) {
+        let shouldCancelImmediately: Bool = lock.withLock {
+            self.task = task
+            return cancelled
+        }
+        if shouldCancelImmediately {
+            task.cancel()
+        }
+    }
+
+    func cancel() {
+        let attachedTask: Task<Void, Never>? = lock.withLock {
+            cancelled = true
+            return task
+        }
+        attachedTask?.cancel()
+    }
+}
+
 private final class EngineServerConnectionState: @unchecked Sendable {
     let id = UUID()
     let channel: Channel
@@ -23,6 +75,7 @@ private final class EngineServerConnectionState: @unchecked Sendable {
     var controllerEpoch: UInt64?
     var helloCompleted = false
     var streamCancellations: [UInt64: @Sendable () -> Void] = [:]
+    var controlEntries: [String: EngineControlEntry] = [:]
     let lock = NSLock()
 
     init(channel: Channel) {
@@ -54,6 +107,33 @@ private final class EngineServerConnectionState: @unchecked Sendable {
         streamCancellations.removeAll()
         lock.unlock()
         pending.forEach { $0() }
+    }
+
+    func registerControl(requestID: String, entry: EngineControlEntry) {
+        lock.lock()
+        controlEntries[requestID] = entry
+        lock.unlock()
+    }
+
+    func removeControl(_ requestID: String) {
+        lock.lock()
+        controlEntries.removeValue(forKey: requestID)
+        lock.unlock()
+    }
+
+    func cancelControl(_ requestID: String) {
+        lock.lock()
+        let entry = controlEntries[requestID]
+        lock.unlock()
+        entry?.cancel()
+    }
+
+    func cancelAllControls() {
+        lock.lock()
+        let pending = Array(controlEntries.values)
+        controlEntries.removeAll()
+        lock.unlock()
+        pending.forEach { $0.cancel() }
     }
 }
 
@@ -115,13 +195,10 @@ public final class EngineIPCServer: @unchecked Sendable {
                 ])
             }
 
-        let oldUmask = umask(0o177)
         let boundChannel: Channel
         do {
             boundChannel = try bootstrap.bind(unixDomainSocketPath: socketURL.path).wait()
-            umask(oldUmask)
         } catch {
-            umask(oldUmask)
             try? group.syncShutdownGracefully()
             throw error
         }
@@ -146,6 +223,7 @@ public final class EngineIPCServer: @unchecked Sendable {
         lock.unlock()
 
         controller?.cancelAllStreams()
+        controller?.cancelAllControls()
         try? channel?.close().wait()
         try? group?.syncShutdownGracefully()
         try? FileManager.default.removeItem(at: socketURL)
@@ -241,12 +319,30 @@ public final class EngineIPCServer: @unchecked Sendable {
                 }
                 return
             }
-            Task {
-                let response = await delegate.handleControlRequest(req)
+            let entry = EngineControlEntry()
+            state.registerControl(requestID: req.requestID, entry: entry)
+            let controlTask = Task {
+                defer { state.removeControl(req.requestID) }
+                let response = await delegate.handleControlRequest(req) {
+                    entry.isCancelled || Task.isCancelled
+                }
+                guard !entry.isCancelled, !Task.isCancelled else { return }
                 guard let payload = try? EngineJSONCodec.encode(response) else { return }
                 let out = EngineWireFrame(streamID: 0, opcode: .controlResponse, payload: payload)
                 state.channel.writeAndFlush(out, promise: nil)
             }
+            entry.attach(task: controlTask)
+
+        case .controlCancel:
+            guard let cancelReq = try? EngineJSONCodec.decode(EngineControlCancel.self, from: frame.payload) else {
+                return
+            }
+            guard isCurrentActiveController,
+                  let epoch = state.controllerEpoch,
+                  cancelReq.controllerEpoch == epoch else {
+                return
+            }
+            state.cancelControl(cancelReq.requestID)
 
         case .inferStart:
             guard frame.streamID > 0, let delegate else { return }
@@ -273,13 +369,7 @@ public final class EngineIPCServer: @unchecked Sendable {
                 return
             }
             let streamID = frame.streamID
-            final class CancelFlag: @unchecked Sendable {
-                private let lock = NSLock()
-                private var cancelled = false
-                func cancel() { lock.withLock { cancelled = true } }
-                var isCancelled: Bool { lock.withLock { cancelled } }
-            }
-            let cancelFlag = CancelFlag()
+            let cancelFlag = EngineCancelFlag()
             state.registerCancel(streamID: streamID) {
                 cancelFlag.cancel()
             }
@@ -396,6 +486,21 @@ public final class EngineIPCServer: @unchecked Sendable {
         }
 
         lock.lock()
+        if let existing = activeController,
+           existing.id != state.id,
+           existing.channel.isActive,
+           !req.forceTakeover {
+            lock.unlock()
+            let ack = EngineHelloAck(accepted: false, rejectionReason: "controller_already_attached")
+            if let data = try? EngineJSONCodec.encode(ack) {
+                state.channel.writeAndFlush(EngineWireFrame(streamID: 0, opcode: .helloAck, payload: data)).whenComplete { _ in
+                    state.channel.close(promise: nil)
+                }
+            } else {
+                state.channel.close(promise: nil)
+            }
+            return
+        }
         let previousController = activeController
         let epoch = nextEpoch
         nextEpoch += 1
@@ -406,6 +511,7 @@ public final class EngineIPCServer: @unchecked Sendable {
 
         if let previousController, previousController.id != state.id {
             previousController.cancelAllStreams()
+            previousController.cancelAllControls()
             previousController.channel.close(promise: nil)
         }
 
@@ -432,6 +538,7 @@ public final class EngineIPCServer: @unchecked Sendable {
 
     fileprivate func handleDisconnect(state: EngineServerConnectionState) {
         state.cancelAllStreams()
+        state.cancelAllControls()
         lock.lock()
         if activeController?.id == state.id {
             activeController = nil

@@ -239,6 +239,24 @@ public final class EngineExternalTenantStore: @unchecked Sendable {
         usageByID[tenantID] = usage
     }
 
+    /// Rolls back a provisional `tryReserveSlot` when global GPU capacity forces a busy
+    /// rejection, so busy refusals increment only `requestsRejectedBusy` without burning
+    /// an RPM slot or inflating `requestsTotal` / `requestsFailed`.
+    public func rollbackReservationAndNoteBusy(tenantID: String, reservedAt: Date) {
+        lock.lock()
+        defer { lock.unlock() }
+        var usage = usageByID[tenantID] ?? EngineTenantUsageSnapshot(tenantID: tenantID)
+        usage.activeSlots = max(0, usage.activeSlots - 1)
+        usage.requestsTotal = max(0, usage.requestsTotal - 1)
+        usage.requestsRejectedBusy += 1
+        usageByID[tenantID] = usage
+        if var stamps = requestTimestampsByID[tenantID],
+           let idx = stamps.lastIndex(of: reservedAt) {
+            stamps.remove(at: idx)
+            requestTimestampsByID[tenantID] = stamps
+        }
+    }
+
     public var totalActiveSlots: Int {
         lock.lock()
         defer { lock.unlock() }

@@ -725,6 +725,8 @@ actor ProviderStatus {
     private var localUsage = LocalUsageSnapshot()
     private var localQueuedCount = 0
     private var externalSlotsOccupied = 0
+    private var lastExternalSlotsGeneration: UInt64 = 0
+    private var externalRequestsInFlight = 0
     /// Closed by a process-exit or update drain until the provider is reset
     /// to ready; an operator pause never closes it.
     private var localAdmissionClosed = false
@@ -862,6 +864,39 @@ actor ProviderStatus {
         return .admitted(startedAt)
     }
 
+    enum ExternalRequestAdmission: Sendable, Equatable {
+        case admitted(Date)
+        case pausedOrDraining
+        case selfCheckHold
+    }
+
+    /// Admits a Tier 1 external-tenant request only when the provider is loaded,
+    /// not draining/unavailable/paused, and not in a CB self-check admission hold.
+    /// Keeps buyer counters (`requestsTotal`, `windowRequests`, tokens) untouched
+    /// while making the request visible to drain and self-check hold barriers.
+    func admitExternalRequest() async -> ExternalRequestAdmission {
+        guard modelLoaded,
+              !localAdmissionClosed,
+              !localCreativeHold,
+              !restartDrainFence,
+              status != .draining,
+              status != .unavailable else {
+            return .pausedOrDraining
+        }
+        guard !cbAdmissionHold.active else {
+            return .selfCheckHold
+        }
+        externalRequestsInFlight += 1
+        await refreshAvailabilityState()
+        return .admitted(Date())
+    }
+
+    func finishExternalRequest() async {
+        externalRequestsInFlight = max(0, externalRequestsInFlight - 1)
+        wakeLocalCapacityWaiters()
+        await refreshAvailabilityState()
+    }
+
     /// Buyer requests admitted during the active hold and still in flight.
     func selfCheckAdmissionHoldArrivalsInFlight() -> Int {
         cbAdmissionHold.active ? cbAdmissionHoldArrivals.count : 0
@@ -875,7 +910,7 @@ actor ProviderStatus {
     /// Inference work the hold's drain waits for: everything in flight except
     /// buyers admitted during the hold, which queue behind the check instead.
     func hasInferenceWorkPredatingSelfCheckAdmissionHold() -> Bool {
-        hasBuyerWorkPredatingSelfCheckAdmissionHold() || !localLeases.isEmpty
+        hasBuyerWorkPredatingSelfCheckAdmissionHold() || !localLeases.isEmpty || externalRequestsInFlight > 0
     }
 
     func requestsInFlightCount() -> Int { requestsInFlight }
@@ -1567,7 +1602,7 @@ actor ProviderStatus {
     /// work (idle prewarm, the continuous-batching self-check) yields to both;
     /// buyer-facing counters stay buyer-only.
     func hasInferenceWork() -> Bool {
-        requestsInFlight > 0 || !localLeases.isEmpty
+        requestsInFlight > 0 || !localLeases.isEmpty || externalRequestsInFlight > 0
     }
 
     /// Buyer requests completed since start (#2530 item 2.4 re-measure trigger).
@@ -1640,7 +1675,7 @@ actor ProviderStatus {
             localLeases.forEach { $0.preempt() }
             wakeLocalCapacityWaiters()
         }
-        while requestsInFlight > 0 || (preemptingLocal && (!localLeases.isEmpty || localQueuedCount > 0)) {
+        while requestsInFlight > 0 || externalRequestsInFlight > 0 || (preemptingLocal && (!localLeases.isEmpty || localQueuedCount > 0)) {
             if Date() >= deadline || (cancellationAware && Task.isCancelled) {
                 // A drain that timed out leaves the provider serving.
                 if preemptingLocal { localAdmissionClosed = restartDrainFence }
@@ -1679,7 +1714,7 @@ actor ProviderStatus {
         localAdmissionClosed = true
         localLeases.forEach { $0.preempt() }
         wakeLocalCapacityWaiters()
-        while requestsInFlight > 0 || !localLeases.isEmpty || localQueuedCount > 0 {
+        while requestsInFlight > 0 || externalRequestsInFlight > 0 || !localLeases.isEmpty || localQueuedCount > 0 {
             if Task.isCancelled {
                 lowerRestartDrainFence()
                 return .cancelled
@@ -1704,7 +1739,11 @@ actor ProviderStatus {
         restartDrainFence = true
     }
 
-    func setExternalSlotsOccupied(_ count: Int) async {
+    func setExternalSlotsOccupied(_ count: Int, generation: UInt64? = nil) async {
+        if let generation {
+            guard generation > lastExternalSlotsGeneration else { return }
+            lastExternalSlotsGeneration = generation
+        }
         let clamped = max(0, count)
         guard externalSlotsOccupied != clamped else { return }
         externalSlotsOccupied = clamped

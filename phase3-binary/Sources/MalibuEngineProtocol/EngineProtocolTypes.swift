@@ -341,6 +341,7 @@ public struct EngineHelloRequest: Codable, Sendable, Equatable {
     public let cliPID: Int
     public let authNonceHex: String?
     public let requestedCapabilities: [String]
+    public let forceTakeover: Bool
 
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version"
@@ -348,6 +349,7 @@ public struct EngineHelloRequest: Codable, Sendable, Equatable {
         case cliPID = "cli_pid"
         case authNonceHex = "auth_nonce_hex"
         case requestedCapabilities = "requested_capabilities"
+        case forceTakeover = "force_takeover"
     }
 
     public init(
@@ -355,13 +357,25 @@ public struct EngineHelloRequest: Codable, Sendable, Equatable {
         cliVersion: String,
         cliPID: Int = Int(getpid()),
         authNonceHex: String? = nil,
-        requestedCapabilities: [String] = []
+        requestedCapabilities: [String] = [],
+        forceTakeover: Bool = false
     ) {
         self.protocolVersion = protocolVersion
         self.cliVersion = cliVersion
         self.cliPID = cliPID
         self.authNonceHex = authNonceHex
         self.requestedCapabilities = requestedCapabilities
+        self.forceTakeover = forceTakeover
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.protocolVersion = try c.decode(Int.self, forKey: .protocolVersion)
+        self.cliVersion = try c.decode(String.self, forKey: .cliVersion)
+        self.cliPID = try c.decode(Int.self, forKey: .cliPID)
+        self.authNonceHex = try c.decodeIfPresent(String.self, forKey: .authNonceHex)
+        self.requestedCapabilities = try c.decodeIfPresent([String].self, forKey: .requestedCapabilities) ?? []
+        self.forceTakeover = try c.decodeIfPresent(Bool.self, forKey: .forceTakeover) ?? false
     }
 }
 
@@ -460,6 +474,24 @@ public struct EngineControlResponse: Codable, Sendable, Equatable {
         self.errorCode = errorCode
         self.errorMessage = errorMessage
         self.payloadJSON = payloadJSON
+    }
+}
+
+public struct EngineControlCancel: Codable, Sendable, Equatable {
+    public let requestID: String
+    public let controllerEpoch: UInt64
+    public let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case requestID = "request_id"
+        case controllerEpoch = "controller_epoch"
+        case reason
+    }
+
+    public init(requestID: String, controllerEpoch: UInt64, reason: String? = nil) {
+        self.requestID = requestID
+        self.controllerEpoch = controllerEpoch
+        self.reason = reason
     }
 }
 
@@ -749,7 +781,9 @@ public struct EngineInferError: Codable, Sendable, Equatable, Error {
     public let type: String
     public let code: String
     public let retryable: Bool?
+    public let retryableOverride: Bool?
     public let inferenceRan: Bool?
+    public let settlementRan: Bool?
     public let cancelled: Bool
 
     enum CodingKeys: String, CodingKey {
@@ -758,7 +792,9 @@ public struct EngineInferError: Codable, Sendable, Equatable, Error {
         case type
         case code
         case retryable
+        case retryableOverride = "retryable_override"
         case inferenceRan = "inference_ran"
+        case settlementRan = "settlement_ran"
         case cancelled
     }
 
@@ -768,7 +804,9 @@ public struct EngineInferError: Codable, Sendable, Equatable, Error {
         type: String = "server_error",
         code: String = "engine_error",
         retryable: Bool? = nil,
+        retryableOverride: Bool? = nil,
         inferenceRan: Bool? = nil,
+        settlementRan: Bool? = nil,
         cancelled: Bool = false
     ) {
         self.status = status
@@ -776,7 +814,9 @@ public struct EngineInferError: Codable, Sendable, Equatable, Error {
         self.type = type
         self.code = code
         self.retryable = retryable
+        self.retryableOverride = retryableOverride
         self.inferenceRan = inferenceRan
+        self.settlementRan = settlementRan
         self.cancelled = cancelled
     }
 }

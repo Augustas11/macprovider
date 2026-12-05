@@ -50,6 +50,8 @@ public final class EngineIPCClient: @unchecked Sendable {
     private var pendingControl: [String: CheckedContinuation<EngineControlResponse, Error>] = [:]
     private var activeStreams: [UInt64: ActiveStreamContinuations] = [:]
     private var eventHandler: (@Sendable (EngineEventPush) -> Void)?
+    private var disconnectHandler: (@Sendable () -> Void)?
+    private var intentionallyClosed = false
 
     public init(
         socketURL: URL = EngineProtocolConstants.defaultSocketURL(),
@@ -68,6 +70,12 @@ public final class EngineIPCClient: @unchecked Sendable {
     public func setEventHandler(_ handler: (@Sendable (EngineEventPush) -> Void)?) {
         lock.lock()
         eventHandler = handler
+        lock.unlock()
+    }
+
+    public func setDisconnectHandler(_ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        disconnectHandler = handler
         lock.unlock()
     }
 
@@ -90,7 +98,7 @@ public final class EngineIPCClient: @unchecked Sendable {
     }
 
     @discardableResult
-    public func connect() async throws -> EngineHelloAck {
+    public func connect(forceTakeover: Bool = false) async throws -> EngineHelloAck {
         try EnginePeerAuthenticator.verifyPrivateDirectory(socketURL.deletingLastPathComponent())
 
         let team = localTeamIDOverride ?? EnginePeerAuthenticator.ownTeamID()
@@ -140,40 +148,51 @@ public final class EngineIPCClient: @unchecked Sendable {
         }
 
         lock.lock()
+        self.intentionallyClosed = false
         self.group = group
         self.channel = connectedChannel
         lock.unlock()
 
-        let hello = EngineHelloRequest(cliVersion: cliVersion, authNonceHex: devNonce)
-        let helloPayload = try EngineJSONCodec.encode(hello)
-        let timeoutTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 15_000_000_000)
-            self?.resumeHello(with: .failure(EngineIPCClientError.controlTimeout))
-        }
-        defer { timeoutTask.cancel() }
-        let ack: EngineHelloAck = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                lock.lock()
-                let isActive = connectedChannel.isActive
-                if isActive {
-                    self.pendingHello = continuation
-                }
-                lock.unlock()
-                guard isActive else {
-                    continuation.resume(throwing: EngineIPCClientError.streamClosed)
-                    return
-                }
-                let promise = connectedChannel.eventLoop.makePromise(of: Void.self)
-                promise.futureResult.whenFailure { [weak self] error in
-                    self?.resumeHello(with: .failure(error))
-                }
-                connectedChannel.writeAndFlush(
-                    EngineWireFrame(streamID: 0, opcode: .hello, payload: helloPayload),
-                    promise: promise
-                )
+        let ack: EngineHelloAck
+        do {
+            let hello = EngineHelloRequest(
+                cliVersion: cliVersion,
+                authNonceHex: devNonce,
+                forceTakeover: forceTakeover
+            )
+            let helloPayload = try EngineJSONCodec.encode(hello)
+            let timeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                self?.resumeHello(with: .failure(EngineIPCClientError.controlTimeout))
             }
-        } onCancel: { [weak self] in
-            self?.resumeHello(with: .failure(CancellationError()))
+            defer { timeoutTask.cancel() }
+            ack = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    lock.lock()
+                    let isActive = connectedChannel.isActive
+                    if isActive {
+                        self.pendingHello = continuation
+                    }
+                    lock.unlock()
+                    guard isActive else {
+                        continuation.resume(throwing: EngineIPCClientError.streamClosed)
+                        return
+                    }
+                    let promise = connectedChannel.eventLoop.makePromise(of: Void.self)
+                    promise.futureResult.whenFailure { [weak self] error in
+                        self?.resumeHello(with: .failure(error))
+                    }
+                    connectedChannel.writeAndFlush(
+                        EngineWireFrame(streamID: 0, opcode: .hello, payload: helloPayload),
+                        promise: promise
+                    )
+                }
+            } onCancel: { [weak self] in
+                self?.resumeHello(with: .failure(CancellationError()))
+            }
+        } catch {
+            await close()
+            throw error
         }
 
         guard ack.accepted else {
@@ -188,8 +207,15 @@ public final class EngineIPCClient: @unchecked Sendable {
         return ack
     }
 
+    @discardableResult
+    public func reconnect(forceTakeover: Bool = false) async throws -> EngineHelloAck {
+        await close()
+        return try await connect(forceTakeover: forceTakeover)
+    }
+
     public func detach(keepWarm: Bool = true) async {
         lock.lock()
+        intentionallyClosed = true
         let activeChannel = channel
         let epoch = controllerEpoch
         lock.unlock()
@@ -204,6 +230,7 @@ public final class EngineIPCClient: @unchecked Sendable {
 
     public func close() async {
         lock.lock()
+        intentionallyClosed = true
         let activeChannel = channel
         let activeGroup = group
         channel = nil
@@ -234,8 +261,12 @@ public final class EngineIPCClient: @unchecked Sendable {
     public func control(
         action: String,
         argumentsData: Data? = nil,
-        timeoutSeconds: TimeInterval = 15
+        timeoutSeconds: TimeInterval = 15,
+        shouldCancel: (@Sendable () -> Bool)? = nil
     ) async throws -> EngineControlResponse {
+        if shouldCancel?() == true || Task.isCancelled {
+            throw CancellationError()
+        }
         let reqID = UUID().uuidString.lowercased()
         let epoch: UInt64 = lock.withLock { controllerEpoch }
         let request = EngineControlRequest(
@@ -249,13 +280,35 @@ public final class EngineIPCClient: @unchecked Sendable {
         let timeoutNS = UInt64(max(0.1, timeoutSeconds) * 1_000_000_000)
         let timeoutTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: timeoutNS)
-            self?.resumeControl(reqID, with: .failure(EngineIPCClientError.controlTimeout))
+            if self?.resumeControl(reqID, with: .failure(EngineIPCClientError.controlTimeout)) == true {
+                self?.sendControlCancel(requestID: reqID, epoch: epoch, reason: "timeout")
+            }
         }
         defer { timeoutTask.cancel() }
+
+        let cancelPollTask: Task<Void, Never>? = shouldCancel.map { shouldCancelFn in
+            Task { [weak self] in
+                while !Task.isCancelled {
+                    if shouldCancelFn() {
+                        if self?.resumeControl(reqID, with: .failure(CancellationError())) == true {
+                            self?.sendControlCancel(requestID: reqID, epoch: epoch, reason: "caller_cancelled")
+                        }
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 25_000_000)
+                }
+            }
+        }
+        defer { cancelPollTask?.cancel() }
 
         let response: EngineControlResponse = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
+                if Task.isCancelled || shouldCancel?() == true {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 guard let activeChannel = channel, activeChannel.isActive else {
                     lock.unlock()
                     continuation.resume(throwing: EngineIPCClientError.notConnected)
@@ -265,7 +318,7 @@ public final class EngineIPCClient: @unchecked Sendable {
                 lock.unlock()
                 let promise = activeChannel.eventLoop.makePromise(of: Void.self)
                 promise.futureResult.whenFailure { [weak self] error in
-                    self?.resumeControl(reqID, with: .failure(error))
+                    _ = self?.resumeControl(reqID, with: .failure(error))
                 }
                 activeChannel.writeAndFlush(
                     EngineWireFrame(streamID: 0, opcode: .controlRequest, payload: payload),
@@ -273,12 +326,26 @@ public final class EngineIPCClient: @unchecked Sendable {
                 )
             }
         } onCancel: { [weak self] in
-            self?.resumeControl(reqID, with: .failure(CancellationError()))
+            if self?.resumeControl(reqID, with: .failure(CancellationError())) == true {
+                self?.sendControlCancel(requestID: reqID, epoch: epoch, reason: "task_cancelled")
+            }
         }
         if !response.ok {
             throw EngineIPCClientError.controlFailed(code: response.errorCode, message: response.errorMessage)
         }
         return response
+    }
+
+    private func sendControlCancel(requestID: String, epoch: UInt64, reason: String) {
+        let activeChannel: Channel? = lock.withLock { channel }
+        guard let activeChannel, activeChannel.isActive,
+              let data = try? EngineJSONCodec.encode(EngineControlCancel(requestID: requestID, controllerEpoch: epoch, reason: reason)) else {
+            return
+        }
+        activeChannel.writeAndFlush(
+            EngineWireFrame(streamID: 0, opcode: .controlCancel, payload: data),
+            promise: nil
+        )
     }
 
     private func resumeHello(with result: Result<EngineHelloAck, Error>) {
@@ -289,11 +356,13 @@ public final class EngineIPCClient: @unchecked Sendable {
         cont?.resume(with: result)
     }
 
-    private func resumeControl(_ reqID: String, with result: Result<EngineControlResponse, Error>) {
+    @discardableResult
+    private func resumeControl(_ reqID: String, with result: Result<EngineControlResponse, Error>) -> Bool {
         lock.lock()
         let cont = pendingControl.removeValue(forKey: reqID)
         lock.unlock()
         cont?.resume(with: result)
+        return cont != nil
     }
 
     private func finishStream(_ streamID: UInt64, with result: Result<EngineInferComplete, Error>) {
@@ -492,6 +561,8 @@ public final class EngineIPCClient: @unchecked Sendable {
 
     fileprivate func handleChannelInactive() {
         lock.lock()
+        let shouldNotifyDisconnect = !intentionallyClosed
+        let onDisconnect = disconnectHandler
         let helloCont = pendingHello
         pendingHello = nil
         let controlConts = pendingControl
@@ -511,6 +582,9 @@ public final class EngineIPCClient: @unchecked Sendable {
         }
         for (_, stream) in streamConts {
             stream.finish(.failure(EngineIPCClientError.streamClosed))
+        }
+        if shouldNotifyDisconnect {
+            onDisconnect?()
         }
     }
 }

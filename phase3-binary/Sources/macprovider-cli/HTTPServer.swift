@@ -1543,33 +1543,47 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 var startedAt = requestAcceptedAt
                 var timeline = RequestTimeline(admittedAt: requestAcceptedAt)
                 var providerRequestStarted = false
+                var externalProviderRequestStarted = false
                 var arbiterLease: EngineAdmissionLease?
                 var externalCompleted = false
                 var externalPromptTokens = 0
                 var externalCompletionTokens = 0
                 func releaseArbiterIfNeeded() async {
-                    guard let lease = arbiterLease, let arbiter = admissionArbiter else { return }
-                    arbiterLease = nil
-                    await arbiter.release(
-                        lease,
-                        completed: externalCompleted,
-                        promptTokens: externalPromptTokens,
-                        completionTokens: externalCompletionTokens
-                    )
-                    let occupied = await arbiter.externalSlotsOccupied
-                    await providerStatus.setExternalSlotsOccupied(occupied)
-                    await onExternalSlotsChanged?(occupied)
+                    if let lease = arbiterLease, let arbiter = admissionArbiter {
+                        arbiterLease = nil
+                        await arbiter.release(
+                            lease,
+                            completed: externalCompleted,
+                            promptTokens: externalPromptTokens,
+                            completionTokens: externalCompletionTokens
+                        )
+                        let extState = await arbiter.externalSlotsState
+                        await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
+                        await onExternalSlotsChanged?(extState.occupied)
+                    }
+                    if externalProviderRequestStarted {
+                        externalProviderRequestStarted = false
+                        await providerStatus.finishExternalRequest()
+                    }
                 }
                 defer {
-                    if let lease = arbiterLease, let arbiter = admissionArbiter {
+                    let leaseToRelease = arbiterLease
+                    let arbiterToRelease = admissionArbiter
+                    let extStartedToFinish = externalProviderRequestStarted
+                    if leaseToRelease != nil || extStartedToFinish {
                         let done = externalCompleted
                         let pTok = externalPromptTokens
                         let cTok = externalCompletionTokens
                         Task {
-                            await arbiter.release(lease, completed: done, promptTokens: pTok, completionTokens: cTok)
-                            let occupied = await arbiter.externalSlotsOccupied
-                            await providerStatus.setExternalSlotsOccupied(occupied)
-                            await onExternalSlotsChanged?(occupied)
+                            if let leaseToRelease, let arbiterToRelease {
+                                await arbiterToRelease.release(leaseToRelease, completed: done, promptTokens: pTok, completionTokens: cTok)
+                                let extState = await arbiterToRelease.externalSlotsState
+                                await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
+                                await onExternalSlotsChanged?(extState.occupied)
+                            }
+                            if extStartedToFinish {
+                                await providerStatus.finishExternalRequest()
+                            }
                         }
                     }
                 }
@@ -1582,6 +1596,19 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 do {
                     let handle: RequestHandle
                     if let externalTenant {
+                        let extAdmission = await providerStatus.admitExternalRequest()
+                        switch extAdmission {
+                        case .admitted(let admittedAt):
+                            startedAt = admittedAt
+                            timeline = RequestTimeline(admittedAt: admittedAt)
+                            externalProviderRequestStarted = true
+                        case .pausedOrDraining:
+                            writer.writeAPIError(APIError(status: 503, message: "Provider is draining or unavailable", type: "server_error", code: "provider_draining", retryable: true))
+                            return
+                        case .selfCheckHold:
+                            writer.writeAPIError(APIError(status: 503, message: "Provider is temporarily running a self-check", type: "server_error", code: "self_check_hold", retryable: true))
+                            return
+                        }
                         if let admissionArbiter {
                             switch await admissionArbiter.admitExternal(
                                 tenant: externalTenant,
@@ -1589,16 +1616,15 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                             ) {
                             case .admitted(let lease):
                                 arbiterLease = lease
-                                let occupied = await admissionArbiter.externalSlotsOccupied
-                                await providerStatus.setExternalSlotsOccupied(occupied)
-                                await onExternalSlotsChanged?(occupied)
+                                let extState = await admissionArbiter.externalSlotsState
+                                await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
+                                await onExternalSlotsChanged?(extState.occupied)
                             case .rejected(let reason):
+                                await releaseArbiterIfNeeded()
                                 writer.writeAPIError(Self.externalRejectAPIError(reason))
                                 return
                             }
                         }
-                        startedAt = Date()
-                        timeline = RequestTimeline(admittedAt: startedAt)
                         handle = try await modelRuntime.acquireRequestHandle(request)
                         CBTrace.log(auditRequestID, "http_handle")
                     } else if let localLease {
@@ -1684,6 +1710,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         if settlementMetadata != nil {
                             ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: .writeFailed)
                         }
+                        await releaseArbiterIfNeeded()
                         writer.close()
                         return
                     }
@@ -1722,6 +1749,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     // interleaving gap a separately-sampled
                     // `currentSnapshot()` would leave open.
                     if externalTenant != nil {
+                        await releaseArbiterIfNeeded()
                         writer.writeJSON(status: .ok, body: response)
                         return
                     }
@@ -2061,34 +2089,48 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             var startedAt = Date()
             var timeline = RequestTimeline(admittedAt: startedAt)
             var providerRequestStarted = false
+            var externalProviderRequestStarted = false
             var sseStarted = false
             var arbiterLease: EngineAdmissionLease?
             var externalCompleted = false
             var externalPromptTokens = 0
             var externalCompletionTokens = 0
             func releaseArbiterIfNeeded() async {
-                guard let lease = arbiterLease, let arbiter = admissionArbiter else { return }
-                arbiterLease = nil
-                await arbiter.release(
-                    lease,
-                    completed: externalCompleted,
-                    promptTokens: externalPromptTokens,
-                    completionTokens: externalCompletionTokens
-                )
-                let occupied = await arbiter.externalSlotsOccupied
-                await providerStatus.setExternalSlotsOccupied(occupied)
-                await onExternalSlotsChanged?(occupied)
+                if let lease = arbiterLease, let arbiter = admissionArbiter {
+                    arbiterLease = nil
+                    await arbiter.release(
+                        lease,
+                        completed: externalCompleted,
+                        promptTokens: externalPromptTokens,
+                        completionTokens: externalCompletionTokens
+                    )
+                    let extState = await arbiter.externalSlotsState
+                    await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
+                    await onExternalSlotsChanged?(extState.occupied)
+                }
+                if externalProviderRequestStarted {
+                    externalProviderRequestStarted = false
+                    await providerStatus.finishExternalRequest()
+                }
             }
             defer {
-                if let lease = arbiterLease, let arbiter = admissionArbiter {
+                let leaseToRelease = arbiterLease
+                let arbiterToRelease = admissionArbiter
+                let extStartedToFinish = externalProviderRequestStarted
+                if leaseToRelease != nil || extStartedToFinish {
                     let done = externalCompleted
                     let pTok = externalPromptTokens
                     let cTok = externalCompletionTokens
                     Task {
-                        await arbiter.release(lease, completed: done, promptTokens: pTok, completionTokens: cTok)
-                        let occupied = await arbiter.externalSlotsOccupied
-                        await providerStatus.setExternalSlotsOccupied(occupied)
-                        await onExternalSlotsChanged?(occupied)
+                        if let leaseToRelease, let arbiterToRelease {
+                            await arbiterToRelease.release(leaseToRelease, completed: done, promptTokens: pTok, completionTokens: cTok)
+                            let extState = await arbiterToRelease.externalSlotsState
+                            await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
+                            await onExternalSlotsChanged?(extState.occupied)
+                        }
+                        if extStartedToFinish {
+                            await providerStatus.finishExternalRequest()
+                        }
                     }
                 }
             }
@@ -2098,6 +2140,19 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             do {
                 let handle: RequestHandle
                 if let externalTenant {
+                    let extAdmission = await providerStatus.admitExternalRequest()
+                    switch extAdmission {
+                    case .admitted(let admittedAt):
+                        startedAt = admittedAt
+                        timeline = RequestTimeline(admittedAt: admittedAt)
+                        externalProviderRequestStarted = true
+                    case .pausedOrDraining:
+                        writer.writeAPIError(APIError(status: 503, message: "Provider is draining or unavailable", type: "server_error", code: "provider_draining", retryable: true))
+                        return
+                    case .selfCheckHold:
+                        writer.writeAPIError(APIError(status: 503, message: "Provider is temporarily running a self-check", type: "server_error", code: "self_check_hold", retryable: true))
+                        return
+                    }
                     if let admissionArbiter {
                         switch await admissionArbiter.admitExternal(
                             tenant: externalTenant,
@@ -2105,16 +2160,15 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         ) {
                         case .admitted(let lease):
                             arbiterLease = lease
-                            let occupied = await admissionArbiter.externalSlotsOccupied
-                            await providerStatus.setExternalSlotsOccupied(occupied)
-                            await onExternalSlotsChanged?(occupied)
+                            let extState = await admissionArbiter.externalSlotsState
+                            await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
+                            await onExternalSlotsChanged?(extState.occupied)
                         case .rejected(let reason):
+                            await releaseArbiterIfNeeded()
                             writer.writeAPIError(Self.externalRejectAPIError(reason))
                             return
                         }
                     }
-                    startedAt = Date()
-                    timeline = RequestTimeline(admittedAt: startedAt)
                     handle = try await modelRuntime.acquireRequestHandle(request)
                 } else if let localLease {
                     if let admissionArbiter {

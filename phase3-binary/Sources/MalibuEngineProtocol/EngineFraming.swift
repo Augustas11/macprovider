@@ -18,6 +18,7 @@ public enum EngineFrameOpcode: UInt8, Sendable, Equatable, CaseIterable {
     case controlRequest = 0x10
     case controlResponse = 0x11
     case eventPush = 0x12
+    case controlCancel = 0x13
 
     case inferStart = 0x20
     case inferAdmitted = 0x21

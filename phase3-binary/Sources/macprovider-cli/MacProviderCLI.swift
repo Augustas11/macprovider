@@ -3538,7 +3538,15 @@ struct ServeCommand: AsyncParsableCommand {
                         allowAdoptedHandoffRecovery: startupReloadFenceAuthorized
                     )
                 },
-                resolveEngineVerifiedArtifact: attachEngine ? { [engineSocket] in
+                resolveEngineVerifiedArtifact: attachEngine ? { [
+                    engineSocket,
+                    configuredModel = resolved.model,
+                    catalogModelID = resolved.modelCatalogModelID,
+                    poolModelID = resolved.poolModelID,
+                    configuredArtifactPath = resolved.modelArtifactPath,
+                    configuredArtifactSHA256 = resolved.modelArtifactSHA256,
+                    joiningCoordinator = !effectiveNoJoin
+                ] in
                     let socketURL: URL
                     if let rawSocket = engineSocket?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSocket.isEmpty {
                         let expanded = (rawSocket as NSString).expandingTildeInPath
@@ -3554,6 +3562,20 @@ struct ServeCommand: AsyncParsableCommand {
                         "event=attach_engine stage=connecting socket=\(socketURL.path)\n".utf8
                     ))
                     let ack = try await client.connect()
+                    do {
+                        try Self.validateAttachedEngineModel(
+                            configuredModel: configuredModel,
+                            catalogModelID: catalogModelID,
+                            poolModelID: poolModelID,
+                            configuredArtifactPath: configuredArtifactPath,
+                            configuredArtifactSHA256: configuredArtifactSHA256,
+                            joiningCoordinator: joiningCoordinator,
+                            engineSnapshot: ack.snapshot
+                        )
+                    } catch {
+                        await client.detach(keepWarm: true)
+                        throw error
+                    }
                     FileHandle.standardError.write(Data(
                         "event=attach_engine stage=connected epoch=\(ack.controllerEpoch) model=\(ack.snapshot?.modelID ?? "unknown")\n".utf8
                     ))
@@ -4184,12 +4206,49 @@ struct ServeCommand: AsyncParsableCommand {
                         "event=attach_engine stage=connected epoch=\(ack.controllerEpoch) model=\(ack.snapshot?.modelID ?? "unknown")\n".utf8
                     ))
                 }
+                let attachExpectedModel = resolved.model
+                let attachCatalogModelID = resolved.modelCatalogModelID
+                let attachPoolModelID = resolved.poolModelID
+                let attachExpectedArtifactPath = resolved.modelArtifactPath
+                let attachExpectedSHA256 = startupPreflight.runtimeBinding?.loadSHA256 ?? resolved.modelArtifactSHA256
+                let attachJoiningCoordinator = !effectiveNoJoin
+                do {
+                    try Self.validateAttachedEngineModel(
+                        configuredModel: attachExpectedModel,
+                        catalogModelID: attachCatalogModelID,
+                        poolModelID: attachPoolModelID,
+                        configuredArtifactPath: attachExpectedArtifactPath,
+                        configuredArtifactSHA256: attachExpectedSHA256,
+                        joiningCoordinator: attachJoiningCoordinator,
+                        engineSnapshot: ack.snapshot
+                    )
+                } catch {
+                    await client.detach(keepWarm: true)
+                    throw error
+                }
                 let remote = RemoteEngineRuntime(
                     socketURL: socketURL,
                     cliVersion: CoordinatorClient.binaryVersion,
                     initialSnapshot: ack.snapshot,
                     client: client
                 )
+                await remote.setExpectedModelValidator { snap in
+                    try Self.validateAttachedEngineModel(
+                        configuredModel: attachExpectedModel,
+                        catalogModelID: attachCatalogModelID,
+                        poolModelID: attachPoolModelID,
+                        configuredArtifactPath: attachExpectedArtifactPath,
+                        configuredArtifactSHA256: attachExpectedSHA256,
+                        joiningCoordinator: attachJoiningCoordinator,
+                        engineSnapshot: snap
+                    )
+                }
+                await remote.setConnectionLostHandler {
+                    FileHandle.standardError.write(Data(
+                        "event=attach_engine stage=disconnected action=exiting_for_supervisor_restart\n".utf8
+                    ))
+                    _ = Darwin.kill(getpid(), SIGTERM)
+                }
                 await remote.attachEventObserver()
                 if (resolved.model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty,
                    let remoteModel = ack.snapshot?.modelID, !remoteModel.isEmpty {
@@ -5054,7 +5113,7 @@ struct ServeCommand: AsyncParsableCommand {
             )
         }()
         let admissionIdentityStatusRuntime = ProviderAdmissionIdentityStatusRuntime(admissionIdentityStatus)
-        let installedCompatibilityManifest: CompatibilitySetManifest? = (autotuneCandidate || isolateLifecycle || isolateNoJoinLab)
+        let installedCompatibilityManifest: CompatibilitySetManifest? = autotuneCandidate
             ? nil
             : try { () throws -> CompatibilitySetManifest? in
                 let launched = Bundle.main.executableURL
@@ -5963,6 +6022,69 @@ struct ServeCommand: AsyncParsableCommand {
         let verifiedDraftModelLoadPath: String?
         let catalogTrust: CatalogRuntimeTrust?
         let runtimeBinding: VerifiedModelRuntimeBinding?
+    }
+
+    static func validateAttachedEngineModel(
+        configuredModel: String?,
+        catalogModelID: String?,
+        poolModelID: String?,
+        configuredArtifactPath: String? = nil,
+        configuredArtifactSHA256: String?,
+        joiningCoordinator: Bool,
+        engineSnapshot: EngineRuntimeSnapshot?
+    ) throws {
+        guard let snap = engineSnapshot,
+              snap.modelLoaded,
+              let rawEngineModel = snap.modelID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawEngineModel.isEmpty else {
+            throw ValidationError("Attached malibu-engine has no loaded model.")
+        }
+
+        let trimmedConfigured = configuredModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCatalog = catalogModelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let poolAlias = PoolModelServe.requestAlias(catalogModelID: trimmedCatalog, poolModelID: poolModelID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var allowedModels = Set<String>()
+        if let trimmedConfigured, !trimmedConfigured.isEmpty { allowedModels.insert(trimmedConfigured) }
+        if let trimmedCatalog, !trimmedCatalog.isEmpty { allowedModels.insert(trimmedCatalog) }
+        if let poolAlias, !poolAlias.isEmpty { allowedModels.insert(poolAlias) }
+
+        if !allowedModels.isEmpty {
+            var matched = allowedModels.contains(rawEngineModel)
+            if !matched {
+                let candidatePaths: [String] = [trimmedConfigured, configuredArtifactPath]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { $0.hasPrefix("/") }
+                    .map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+                let enginePaths: [String] = [rawEngineModel, snap.verifiedArtifactPath]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { $0.hasPrefix("/") }
+                    .map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+                matched = candidatePaths.contains { enginePaths.contains($0) }
+            }
+            if !matched {
+                let displayConfigured = trimmedConfigured ?? trimmedCatalog ?? "configured model"
+                throw ValidationError(
+                    "Attached malibu-engine is serving '\(rawEngineModel)', which does not match configured model '\(displayConfigured)'. Restart malibu-engine with the configured model or align config.yaml."
+                )
+            }
+        } else if joiningCoordinator {
+            throw ValidationError("Coordinator join requires a configured model matching attached malibu-engine.")
+        }
+
+        if let expectedSHA = configuredArtifactSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !expectedSHA.isEmpty {
+            if let actualSHA = snap.verifiedArtifactSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !actualSHA.isEmpty {
+                if actualSHA != expectedSHA {
+                    throw ValidationError(
+                        "Attached malibu-engine verified_artifact_sha256 '\(actualSHA)' does not match configured model_artifact_sha256 '\(expectedSHA)'."
+                    )
+                }
+            } else if joiningCoordinator {
+                throw ValidationError("Attached malibu-engine did not report verified_artifact_sha256 required for coordinator join.")
+            }
+        }
     }
 
     static func runServeStartupPreflights(

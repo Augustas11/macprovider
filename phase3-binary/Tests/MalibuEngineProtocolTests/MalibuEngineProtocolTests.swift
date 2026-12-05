@@ -131,23 +131,144 @@ final class MalibuEngineProtocolTests: XCTestCase {
         let ack1 = try await client1.connect()
         XCTAssertEqual(ack1.controllerEpoch, 1)
 
+        let client1Disconnected = LockedFlag()
+        client1.setDisconnectHandler {
+            client1Disconnected.set()
+        }
+
+        // M3: A second attaching CLI without explicit forceTakeover must be refused
+        // without disconnecting the active serving controller.
+        let unforcedClient = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        do {
+            _ = try await unforcedClient.connect()
+            XCTFail("Expected controller_already_attached rejection without forceTakeover")
+        } catch let EngineIPCClientError.handshakeRejected(reason) {
+            XCTAssertEqual(reason, "controller_already_attached")
+        }
+        XCTAssertFalse(client1Disconnected.value)
+        _ = try await client1.control(action: "snapshot", timeoutSeconds: 2)
+
+        // Explicit forceTakeover succeeds, takes epoch 2, and disconnects client1 cleanly.
         let client2 = EngineIPCClient(
             socketURL: sockURL,
             nonceURL: nonceURL,
             cliVersion: "1.8.320",
             localTeamIDOverride: .some(nil)
         )
-        let ack2 = try await client2.connect()
+        let ack2 = try await client2.connect(forceTakeover: true)
         XCTAssertEqual(ack2.controllerEpoch, 2)
         defer { Task { await client2.detach(keepWarm: true) } }
 
-        // Superseded client1 cannot run control commands or streams anymore.
+        // Superseded client1 cannot run control commands or streams anymore and saw disconnect.
         do {
             _ = try await client1.control(action: "snapshot", timeoutSeconds: 2)
             XCTFail("superseded client1 must fail")
         } catch {
             // expected streamClosed or stale_controller_epoch
         }
+        for _ in 0..<20 where !client1Disconnected.value {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(client1Disconnected.value)
+    }
+
+    func testSingleSlotExternalTenantYieldsToContendedMalibuBuyer() async throws {
+        let token = "antseed_tok"
+        let spec = EngineTenantSpec(
+            tenantID: "antseed",
+            tokenSHA256: EngineExternalTenantStore.sha256Hex(token: token),
+            maxSlots: 1,
+            rpmCap: 2,
+            enabled: true
+        )
+        let store = EngineExternalTenantStore(specs: [spec])
+        let arbiter = EngineAdmissionArbiter(
+            totalSlots: 1,
+            reservedMalibuSlots: 1,
+            singleSlotMalibuYieldWindowSeconds: 5.0,
+            tenantStore: store
+        )
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        // Idle GPU allows Tier 1 external request.
+        guard case .admitted(let extLease1) = await arbiter.admitExternal(tenant: spec, preemptLocal: {}, now: t0) else {
+            return XCTFail("Expected initial Tier 1 external admission on idle single-slot GPU")
+        }
+
+        // Tier 0 Malibu arrives and contends while Tier 1 holds the sole slot.
+        let malibuContended = await arbiter.admitMalibu(preemptLocal: {}, now: t0.addingTimeInterval(0.5))
+        XCTAssertNil(malibuContended)
+
+        // External finishes at t0 + 1.0 -> single-slot yield window holds until t0 + 6.0.
+        await arbiter.release(extLease1, completed: true, promptTokens: 10, completionTokens: 5, now: t0.addingTimeInterval(1.0))
+
+        // Queued external retry at t0 + 2.0 must be rejected .capacityBusy WITHOUT burning RPM or requestsFailed (L7).
+        let extRetry = await arbiter.admitExternal(tenant: spec, preemptLocal: {}, now: t0.addingTimeInterval(2.0))
+        XCTAssertEqual(extRetry, .rejected(.capacityBusy))
+        let usageAfterYieldReject = try XCTUnwrap(store.usageSnapshot(for: "antseed"))
+        XCTAssertEqual(usageAfterYieldReject.requestsFailed, 0)
+        XCTAssertEqual(usageAfterYieldReject.requestsRejectedBusy, 1)
+
+        // Contended Malibu buyer now acquires the freed slot at t0 + 2.0.
+        let malibuAdmitted = await arbiter.admitMalibu(preemptLocal: {}, now: t0.addingTimeInterval(2.0))
+        XCTAssertNotNil(malibuAdmitted)
+        if let malibuAdmitted {
+            await arbiter.release(malibuAdmitted, now: t0.addingTimeInterval(3.0))
+        }
+
+        // After yield window passes and Malibu is idle (t0 + 7.0), external admits again (proving RPM was not burned).
+        guard case .admitted(let extLease2) = await arbiter.admitExternal(tenant: spec, preemptLocal: {}, now: t0.addingTimeInterval(7.0)) else {
+            return XCTFail("Expected Tier 1 external admission after Malibu released and yield window elapsed")
+        }
+        await arbiter.release(extLease2, completed: true, now: t0.addingTimeInterval(8.0))
+    }
+
+    func testControlRequestCancelReachesServerHandler() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let delegate = MockEngineIPCDelegate()
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        _ = try await client.connect()
+        defer { Task { await client.detach(keepWarm: true) } }
+
+        // Trigger caller cancellation via shouldCancel closure and confirm server sees controlCancel.
+        let callerCancelled = LockedFlag()
+        Task {
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            callerCancelled.set()
+        }
+        do {
+            _ = try await client.control(action: "cancellable_wait", timeoutSeconds: 5, shouldCancel: { callerCancelled.value })
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+        for _ in 0..<40 where !delegate.controlObservedCancel.value {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(delegate.controlObservedCancel.value)
     }
 
     func testThreeTierAdmissionArbiterPolicies() async throws {
@@ -320,6 +441,7 @@ private final class LockedStrings: @unchecked Sendable {
 
 private final class MockEngineIPCDelegate: EngineIPCServerDelegate, @unchecked Sendable {
     var keptWarmOnDetach = false
+    let controlObservedCancel = LockedFlag()
 
     func currentEngineSnapshot() async -> EngineRuntimeSnapshot {
         EngineRuntimeSnapshot(
@@ -340,6 +462,19 @@ private final class MockEngineIPCDelegate: EngineIPCServerDelegate, @unchecked S
 
     func handleControlRequest(_ request: EngineControlRequest) async -> EngineControlResponse {
         EngineControlResponse(requestID: request.requestID, ok: true)
+    }
+
+    func handleControlRequest(_ request: EngineControlRequest, shouldCancel: @escaping @Sendable () -> Bool) async -> EngineControlResponse {
+        if request.action == "cancellable_wait" {
+            for _ in 0..<200 {
+                if shouldCancel() {
+                    controlObservedCancel.set()
+                    return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "cancelled", errorMessage: "cancelled")
+                }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+        }
+        return EngineControlResponse(requestID: request.requestID, ok: true)
     }
 
     func runInferenceStream(

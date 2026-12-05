@@ -13,6 +13,10 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     private var providerStatus: ProviderStatus?
     private var nextHandleID: Int = 1
     private var signalContinuations: [UUID: AsyncStream<SwapSignal>.Continuation] = [:]
+    private var activeSwapTargetID: String?
+    private var connectionLostHandler: (@Sendable () -> Void)?
+    private var expectedModelValidator: (@Sendable (EngineRuntimeSnapshot?) throws -> Void)?
+    private var isHandlingDisconnect = false
 
     init(
         socketURL: URL,
@@ -26,12 +30,67 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         self.client = client
     }
 
+    func setConnectionLostHandler(_ handler: (@Sendable () -> Void)?) {
+        connectionLostHandler = handler
+    }
+
+    func setExpectedModelValidator(_ validator: (@Sendable (EngineRuntimeSnapshot?) throws -> Void)?) {
+        expectedModelValidator = validator
+    }
+
     func attachEventObserver() {
         client.setEventHandler { [weak self] event in
             Task { [weak self] in
                 await self?.handleEventPush(event)
             }
         }
+        client.setDisconnectHandler { [weak self] in
+            Task { [weak self] in
+                await self?.handleChannelDisconnected()
+            }
+        }
+    }
+
+    private func handleChannelDisconnected() async {
+        guard !isHandlingDisconnect else { return }
+        isHandlingDisconnect = true
+        defer { isHandlingDisconnect = false }
+
+        if var snap = latestEngineSnapshot {
+            snap.modelLoaded = false
+            snap.state = "disconnected"
+            latestEngineSnapshot = snap
+        }
+        if let activeTarget = activeSwapTargetID {
+            activeSwapTargetID = nil
+            let signal = SwapSignal(targetModelID: activeTarget, outcome: .failed(reason: "engine_ipc_disconnected"))
+            for cont in signalContinuations.values {
+                cont.yield(signal)
+            }
+        }
+
+        for attempt in 1...2 {
+            try? await Task.sleep(nanoseconds: attempt == 1 ? 250_000_000 : 500_000_000)
+            do {
+                let ack = try await client.reconnect(forceTakeover: false)
+                try expectedModelValidator?(ack.snapshot)
+                latestEngineSnapshot = ack.snapshot
+                if let occupied = ack.snapshot?.externalSlotsOccupied {
+                    await providerStatus?.setExternalSlotsOccupied(occupied)
+                }
+                return
+            } catch {
+                // If validator rejected the reattached engine's loaded model, detach cleanly and surface lost connection.
+                if !client.isConnected {
+                    continue
+                }
+                await client.detach(keepWarm: true)
+                break
+            }
+        }
+
+        await providerStatus?.setState(.unavailable, reason: "engine_ipc_disconnected")
+        connectionLostHandler?()
     }
 
     private func handleEventPush(_ event: EngineEventPush) async {
@@ -48,8 +107,14 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             case "load_finished":
                 outcome = .loadFinished
             case "completed":
+                if activeSwapTargetID == target {
+                    activeSwapTargetID = nil
+                }
                 outcome = .completed(newModelID: obj["new_model_id"] as? String ?? target, newModelHash: obj["new_model_hash"] as? String)
             default:
+                if activeSwapTargetID == target {
+                    activeSwapTargetID = nil
+                }
                 outcome = .failed(reason: obj["reason"] as? String ?? "swap_failed")
             }
             let signal = SwapSignal(targetModelID: target, outcome: outcome)
@@ -97,7 +162,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         if let tokens = request.tokens { payload["tokens"] = tokens }
         if let messages = request.messages { payload["messages"] = messages }
         let args = try JSONSerialization.data(withJSONObject: payload)
-        let response = try await client.control(action: "local_token_utility", argumentsData: args)
+        let response = try await client.control(action: "local_token_utility", argumentsData: args, shouldCancel: shouldCancel)
         guard let data = response.payloadJSON else {
             throw APIError(status: 502, message: "Empty token utility reply from engine", code: "engine_ipc_error")
         }
@@ -207,8 +272,9 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 message: inferErr.message,
                 type: inferErr.type,
                 code: inferErr.code,
-                retryable: inferErr.retryable,
-                inferenceRan: inferErr.inferenceRan ?? false
+                retryable: inferErr.retryableOverride ?? inferErr.retryable,
+                inferenceRan: inferErr.inferenceRan ?? false,
+                settlementRan: inferErr.settlementRan ?? false
             )
         }
 
@@ -439,9 +505,8 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         prompt: String,
         shouldCancel: @escaping @Sendable () -> Bool
     ) async throws -> InternalWarmupResult {
-        _ = shouldCancel
         let args = try JSONSerialization.data(withJSONObject: ["max_tokens": maxTokens, "prompt": prompt])
-        let resp = try await client.control(action: "internal_warmup", argumentsData: args)
+        let resp = try await client.control(action: "internal_warmup", argumentsData: args, shouldCancel: shouldCancel)
         guard let payload = resp.payloadJSON,
               let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
             throw APIError(status: 500, message: "Invalid warmup response from engine", code: "engine_ipc_error")
@@ -475,25 +540,19 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     ) async throws -> Task<Void, Error> {
         let args = try JSONSerialization.data(withJSONObject: ["target_model_id": targetModelID])
         do {
-            _ = try await client.control(action: "switch_model", argumentsData: args, timeoutSeconds: 300)
-            let snap = await currentEngineRuntimeSnapshot()
-            let signal = SwapSignal(
-                targetModelID: targetModelID,
-                outcome: .completed(newModelID: snap?.modelID ?? targetModelID, newModelHash: snap?.modelHash)
-            )
-            for cont in signalContinuations.values {
-                cont.yield(signal)
-            }
+            _ = try await client.control(action: "switch_model", argumentsData: args, timeoutSeconds: 15)
+            activeSwapTargetID = targetModelID
             return Task {}
-        } catch {
-            let signal = SwapSignal(
-                targetModelID: targetModelID,
-                outcome: .failed(reason: error.localizedDescription)
-            )
-            for cont in signalContinuations.values {
-                cont.yield(signal)
+        } catch let EngineIPCClientError.controlFailed(code, message) {
+            switch code {
+            case "runtime_not_ready":
+                let currentState = SwapState(rawValue: currentEngineSnapshotSync()?.state ?? "loading") ?? .loading
+                throw RuntimeStateMachineError.notReady(current: currentState)
+            case "warm_swap_disabled":
+                throw WarmSwapDisabledError()
+            default:
+                throw EngineIPCClientError.controlFailed(code: code, message: message)
             }
-            throw error
         }
     }
 

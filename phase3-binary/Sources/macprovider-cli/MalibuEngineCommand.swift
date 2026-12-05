@@ -263,6 +263,7 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
 
         let ipcServer = EngineIPCServer(socketURL: socketURL, delegate: bridge)
         bridge.ipcServer = ipcServer
+        await bridge.startSwapSignalForwarding()
         try ipcServer.start()
         FileHandle.standardError.write(Data(
             "malibu-engine listening pid=\(getpid()) socket=\(socketURL.path) http=127.0.0.1:\(enginePort) model=\(modelID) slots=\(servedSlots)\n".utf8
@@ -291,6 +292,7 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
         let signalSources = Self.installSignalHandlers(ipcServer: ipcServer, kvDiskTier: kvDiskTier)
         let shutdownKVDiskTier = kvDiskTier
         defer {
+            bridge.stopSwapSignalForwarding()
             ipcServer.stop()
             Task {
                 await shutdownKVDiskTier?.shutdown()
@@ -338,6 +340,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
     private var verifiedArtifactSHA256: String?
     private var verifiedArtifactPath: String?
     weak var ipcServer: EngineIPCServer?
+    private var swapForwarderTask: Task<Void, Never>?
 
     init(
         enginePort: Int,
@@ -357,6 +360,38 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         self.throughputEstimate = throughputEstimate
         self.verifiedArtifactSHA256 = verifiedArtifactSHA256
         self.verifiedArtifactPath = verifiedArtifactPath
+    }
+
+    func startSwapSignalForwarding() async {
+        swapForwarderTask?.cancel()
+        let stream = await modelRuntime.swapSignals()
+        swapForwarderTask = Task { [weak self] in
+            for await signal in stream {
+                guard !Task.isCancelled, let self else { break }
+                var detail: [String: Any] = ["target_model_id": signal.targetModelID]
+                switch signal.outcome {
+                case .loadFinished:
+                    detail["outcome"] = "load_finished"
+                case .completed(let newModelID, let newModelHash):
+                    detail["outcome"] = "completed"
+                    detail["new_model_id"] = newModelID
+                    if let newModelHash {
+                        detail["new_model_hash"] = newModelHash
+                    }
+                case .failed(let reason):
+                    detail["outcome"] = "failed"
+                    detail["reason"] = reason
+                }
+                let detailData = try? JSONSerialization.data(withJSONObject: detail)
+                let snap = await self.currentEngineSnapshot()
+                self.ipcServer?.broadcastEvent(EngineEventPush(kind: "swap_signal", snapshot: snap, detailJSON: detailData))
+            }
+        }
+    }
+
+    func stopSwapSignalForwarding() {
+        swapForwarderTask?.cancel()
+        swapForwarderTask = nil
     }
 
     func broadcastSnapshotUpdate() async {
@@ -443,6 +478,13 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
     }
 
     func handleControlRequest(_ request: EngineControlRequest) async -> EngineControlResponse {
+        await handleControlRequest(request, shouldCancel: { false })
+    }
+
+    func handleControlRequest(
+        _ request: EngineControlRequest,
+        shouldCancel: @escaping @Sendable () -> Bool
+    ) async -> EngineControlResponse {
         do {
             switch request.action {
             case "snapshot":
@@ -466,10 +508,12 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                       let target = obj["target_model_id"] as? String else {
                     return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "invalid_arguments", errorMessage: "target_model_id required")
                 }
+                let swapTask = try await modelRuntime.beginSwap(targetModelID: target)
                 clearVerifiedArtifact()
-                let task = try await modelRuntime.beginSwap(targetModelID: target)
-                try await task.value
-                await broadcastSnapshotUpdate()
+                Task { [weak self] in
+                    _ = try? await swapTask.value
+                    await self?.broadcastSnapshotUpdate()
+                }
                 return EngineControlResponse(requestID: request.requestID, ok: true)
 
             case "local_token_utility":
@@ -487,7 +531,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                     tokens: obj["tokens"] as? [Int],
                     messages: obj["messages"] as? [[String: String]]
                 )
-                let result = try await modelRuntime.localTokenUtility(utilReq, shouldCancel: { false })
+                let result = try await modelRuntime.localTokenUtility(utilReq, shouldCancel: shouldCancel)
                 let data = try JSONEncoder().encode(result)
                 return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: data)
 
@@ -495,7 +539,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                 let obj = (request.argumentsJSON.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
                 let maxTokens = obj["max_tokens"] as? Int ?? 1
                 let prompt = obj["prompt"] as? String ?? "Hi"
-                let result = try await modelRuntime.runInternalWarmup(maxTokens: maxTokens, prompt: prompt, shouldCancel: { false })
+                let result = try await modelRuntime.runInternalWarmup(maxTokens: maxTokens, prompt: prompt, shouldCancel: shouldCancel)
                 let payload = try JSONSerialization.data(withJSONObject: [
                     "tokens_generated": result.tokensGenerated,
                     "first_token_ms": result.firstTokenElapsedMS,
@@ -598,6 +642,20 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                     errorMessage: "Unsupported engine control action: \(request.action)"
                 )
             }
+        } catch let notReadyErr as RuntimeStateMachineError {
+            return EngineControlResponse(
+                requestID: request.requestID,
+                ok: false,
+                errorCode: "runtime_not_ready",
+                errorMessage: "\(notReadyErr)"
+            )
+        } catch is WarmSwapDisabledError {
+            return EngineControlResponse(
+                requestID: request.requestID,
+                ok: false,
+                errorCode: "warm_swap_disabled",
+                errorMessage: "Warm swap is disabled"
+            )
         } catch let apiError as APIError {
             return EngineControlResponse(
                 requestID: request.requestID,
@@ -715,7 +773,16 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                 registeredHandleID = handle.registrationID
                 try await modelRuntime.preflight(chatReq, with: handle)
             } catch let apiError as APIError {
-                throw EngineInferError(status: apiError.status, message: apiError.message, type: apiError.type, code: apiError.code, retryable: nil, inferenceRan: apiError.inferenceRan)
+                throw EngineInferError(
+                    status: apiError.status,
+                    message: apiError.message,
+                    type: apiError.type,
+                    code: apiError.code,
+                    retryable: apiError.retryableOverride,
+                    retryableOverride: apiError.retryableOverride,
+                    inferenceRan: apiError.inferenceRan,
+                    settlementRan: apiError.settlementRan
+                )
             } catch let inferErr as EngineInferError {
                 throw inferErr
             } catch {
@@ -806,7 +873,16 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
             throw inferErr
         } catch let apiError as APIError {
             await cleanupResources()
-            throw EngineInferError(status: apiError.status, message: apiError.message, type: apiError.type, code: apiError.code, retryable: nil, inferenceRan: apiError.inferenceRan)
+            throw EngineInferError(
+                status: apiError.status,
+                message: apiError.message,
+                type: apiError.type,
+                code: apiError.code,
+                retryable: apiError.retryableOverride,
+                retryableOverride: apiError.retryableOverride,
+                inferenceRan: apiError.inferenceRan,
+                settlementRan: apiError.settlementRan
+            )
         } catch is CancellationError {
             await cleanupResources()
             throw EngineInferError(status: 499, message: "Request cancelled", type: "cancelled", code: "request_cancelled", cancelled: true)

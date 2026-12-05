@@ -32,18 +32,24 @@ public enum EngineExternalAdmissionResult: Sendable, Equatable {
 public actor EngineAdmissionArbiter {
     private var totalSlots: Int
     private var reservedMalibuSlots: Int
+    private let singleSlotMalibuYieldWindowSeconds: TimeInterval
+    private var malibuContendedDuringExternal = false
+    private var malibuDemandHoldUntil: Date?
     private var activeMalibu: Set<UUID> = []
     private var activeExternal: [UUID: String] = [:]
+    private var externalSlotsGeneration: UInt64 = 0
     private var activeLocal: Set<UUID> = []
     private let tenantStore: EngineExternalTenantStore
 
     public init(
         totalSlots: Int = 1,
         reservedMalibuSlots: Int = 1,
+        singleSlotMalibuYieldWindowSeconds: TimeInterval = 5.0,
         tenantStore: EngineExternalTenantStore = EngineExternalTenantStore()
     ) {
         self.totalSlots = max(1, totalSlots)
         self.reservedMalibuSlots = max(0, reservedMalibuSlots)
+        self.singleSlotMalibuYieldWindowSeconds = max(0, singleSlotMalibuYieldWindowSeconds)
         self.tenantStore = tenantStore
     }
 
@@ -67,16 +73,27 @@ public actor EngineAdmissionArbiter {
     /// from advertised `slots_free`.
     public var externalSlotsOccupied: Int { activeExternal.count }
 
+    /// Monotonically-ordered `(occupied, generation)` snapshot for race-free external slot propagation.
+    public var externalSlotsState: (occupied: Int, generation: UInt64) {
+        (activeExternal.count, externalSlotsGeneration)
+    }
+
     public var malibuSlotsFree: Int {
         max(0, totalSlots - activeMalibu.count - activeExternal.count)
     }
 
     /// Admits a Tier 0 (`paidMalibu`) request. If Tier 2 local work holds needed slots,
     /// invokes `preemptLocal` immediately; never aborts admitted Tier 1 requests.
-    public func admitMalibu(preemptLocal: @Sendable () -> Void) -> EngineAdmissionLease? {
+    public func admitMalibu(preemptLocal: @Sendable () -> Void, now: Date = Date()) -> EngineAdmissionLease? {
         if activeMalibu.count + activeExternal.count >= totalSlots {
+            if activeExternal.count > 0 {
+                malibuContendedDuringExternal = true
+                malibuDemandHoldUntil = now.addingTimeInterval(singleSlotMalibuYieldWindowSeconds)
+            }
             return nil
         }
+        malibuContendedDuringExternal = false
+        malibuDemandHoldUntil = nil
         if activeMalibu.count + activeExternal.count + activeLocal.count >= totalSlots,
            !activeLocal.isEmpty {
             preemptLocal()
@@ -97,13 +114,16 @@ public actor EngineAdmissionArbiter {
         }
 
         // Unreserved slots available to external traffic:
-        // If totalSlots == 1, external runs only when Malibu is idle.
+        // If totalSlots == 1, external runs only when Malibu is idle AND has not contended
+        // within the single-slot yield window.
         // If totalSlots > 1, external may never take slots reserved for Malibu.
         let occupiedByMalibuOrReserved = max(activeMalibu.count, effectiveReservation)
         let allowedExternalAndMalibu = totalSlots - occupiedByMalibuOrReserved
-        if activeExternal.count >= allowedExternalAndMalibu || activeMalibu.count + activeExternal.count >= totalSlots {
-            tenantStore.releaseSlot(tenantID: tenant.tenantID, completed: false)
-            tenantStore.noteRejectedBusy(tenantID: tenant.tenantID)
+        let singleSlotYieldHeld = totalSlots == 1 && reservedMalibuSlots > 0 && (
+            malibuContendedDuringExternal || (malibuDemandHoldUntil.map { now < $0 } ?? false)
+        )
+        if singleSlotYieldHeld || activeExternal.count >= allowedExternalAndMalibu || activeMalibu.count + activeExternal.count >= totalSlots {
+            tenantStore.rollbackReservationAndNoteBusy(tenantID: tenant.tenantID, reservedAt: now)
             return .rejected(.capacityBusy)
         }
 
@@ -114,6 +134,7 @@ public actor EngineAdmissionArbiter {
 
         let lease = EngineAdmissionLease(tier: .paidExternal, tenantID: tenant.tenantID)
         activeExternal[lease.id] = tenant.tenantID
+        externalSlotsGeneration &+= 1
         return .admitted(lease)
     }
 
@@ -145,6 +166,7 @@ public actor EngineAdmissionArbiter {
             activeMalibu.remove(lease.id)
         case .paidExternal:
             if let tenantID = activeExternal.removeValue(forKey: lease.id) {
+                externalSlotsGeneration &+= 1
                 tenantStore.releaseSlot(
                     tenantID: tenantID,
                     completed: completed,
@@ -152,6 +174,10 @@ public actor EngineAdmissionArbiter {
                     completionTokens: completionTokens,
                     now: now
                 )
+            }
+            if activeExternal.isEmpty && malibuContendedDuringExternal {
+                malibuContendedDuringExternal = false
+                malibuDemandHoldUntil = now.addingTimeInterval(singleSlotMalibuYieldWindowSeconds)
             }
         case .localInteractive:
             activeLocal.remove(lease.id)
