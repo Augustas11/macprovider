@@ -17,7 +17,16 @@ const (
 	// direction and covers the worst-case encoding of a maximum-size request
 	// body (SPEC-001-R012).
 	MaxProviderWSMaxMessageBytes int64 = 64 << 20
+	// maxHandshakeMessageBytes is the largest provider message read before the
+	// session is accepted (SPEC-001-R012), well above any real hello or
+	// auth_request.
+	maxHandshakeMessageBytes int64 = 256 << 10
 )
+
+// handshakeMessageLimit is never above ws.max_frame_bytes.
+func (s *Server) handshakeMessageLimit() int64 {
+	return min(maxHandshakeMessageBytes, s.cfg.ProviderWSMaxFrameBytes())
+}
 
 // ErrProviderFrameTooLarge reports a coordinator-to-provider frame larger than
 // the session's advertised message limit. Nothing was written and the session

@@ -2390,7 +2390,7 @@ func (s *Server) handleConn(conn net.Conn, auth providerAuth, releaseUnauthentic
 		}
 	}()
 
-	payload, op, err := s.readClientData(conn, s.directControlReply(conn))
+	payload, op, err := s.readClientData(conn, s.directControlReply(conn), s.handshakeMessageLimit())
 	if err != nil {
 		s.rememberCloseEvent(conn, closeEventMeta{
 			providerID:    auth.providerID,
@@ -3020,7 +3020,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	}
 
 	s.setReadDeadline(conn, s.cfg.ProviderWSHandshakeTimeout())
-	proofPayload, op, err := s.readClientData(conn, s.directControlReply(conn))
+	proofPayload, op, err := s.readClientData(conn, s.directControlReply(conn), s.handshakeMessageLimit())
 	if err != nil {
 		s.close(conn, CloseInvalidHello, "invalid_auth_request: read")
 		return "", ""
@@ -4832,7 +4832,7 @@ func (s *Server) readProviderLoop(conn net.Conn, providerID, assignedID string) 
 	}
 	for {
 		s.setReadDeadline(conn, s.providerReadTimeout(providerID, assignedID))
-		payload, op, err := s.readClientData(conn, controlReply)
+		payload, op, err := s.readClientData(conn, controlReply, s.cfg.ProviderWSMaxFrameBytes())
 		if err != nil {
 			// Do not log the raw net.OpError: it embeds loopback TCP
 			// tuples (`127.0.0.1:18444->127.0.0.1:N`) which the physical
@@ -5122,7 +5122,7 @@ func (s *Server) writeServerMessage(conn net.Conn, op gobwas.OpCode, payload []b
 // TWO underlying Writes (one for the header, one for the body). Buffering
 // folds them into a single payload runWriter (or directControlReply) can ship
 // with one conn.Write — the unit of atomicity at the WS framing layer.
-func (s *Server) readClientData(conn net.Conn, controlReply func([]byte) error) ([]byte, gobwas.OpCode, error) {
+func (s *Server) readClientData(conn net.Conn, controlReply func([]byte) error, maxMessageBytes int64) ([]byte, gobwas.OpCode, error) {
 	controlHandler := func(hdr gobwas.Header, src io.Reader) error {
 		var buf bytes.Buffer
 		h := wsutil.ControlHandler{
@@ -5153,7 +5153,8 @@ func (s *Server) readClientData(conn net.Conn, controlReply func([]byte) error) 
 		State:           gobwas.StateServerSide,
 		CheckUTF8:       true,
 		SkipHeaderCheck: false,
-		MaxFrameSize:    s.cfg.ProviderWSMaxFrameBytes(),
+		MaxFrameSize:    maxMessageBytes,
+		MaxMessageSize:  maxMessageBytes,
 		OnIntermediate:  controlHandler,
 	}
 	for {

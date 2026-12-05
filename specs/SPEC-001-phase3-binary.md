@@ -1,6 +1,11 @@
 # SPEC-001 — Phase 3 Binary: Mac Provider Inference CLI
 
-**Version:** 1.9.66 (2026-12-04, a local reply waits for a native-MTP buyer and continues by itself)
+**Version:** 1.9.67 (2026-12-05, provider message limits count the whole message)
+
+**Change log v1.9.67 (2026-12-05):** §SPEC-001-R012: the provider-to-coordinator
+limit counts a whole message, however it is fragmented, and a `hello` or
+`auth_request` is at most 256 KiB. No wire field, trust tier or attestation
+label changes.
 
 **Change log v1.9.66 (2026-12-04, Related: #2646):** §SPEC-001-R011: a network
 request admitted native no longer preempts local work that runs on continuous
@@ -5544,7 +5549,10 @@ text messages and are not checked.
 *Provider-to-coordinator frames.* The coordinator's
 `ws.max_frame_bytes` MUST be at least 4 MiB (4,194,304 bytes); configuration
 below that is rejected. A provider MUST keep every provider-to-coordinator frame
-within 4 MiB. Output is bounded by the request's `max_tokens`; a non-streaming
+within 4 MiB. A limit counts the whole message, however it is fragmented. Before
+the session is accepted the coordinator MAY refuse a message larger than
+256 KiB, and a provider MUST keep its `hello` and `auth_request` within that.
+Output is bounded by the request's `max_tokens`; a non-streaming
 response at the gateway's 32,768-token ceiling stays well under 4 MiB after
 JSON escaping and base64.
 
