@@ -119,6 +119,9 @@ func revokeToken(args []string) error {
 		return err
 	}
 	fmt.Printf("revoked token_prefix=%s provider_name=%s\n", record.TokenPrefix, record.ProviderName)
+	if record.ProviderID != "" {
+		fmt.Printf("provider_id=%s: a running coordinator closes sessions on this token within a few seconds; no tokenless or app-track mint can issue a new token for this provider_id, so recover it with issue-token\n", record.ProviderID)
+	}
 	return nil
 }
 

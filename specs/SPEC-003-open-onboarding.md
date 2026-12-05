@@ -1,6 +1,8 @@
 # SPEC-003 — Open Onboarding: Distribution, Lifecycle & Onboarding UX
 
-**Version:** 0.12.4 (2026-10-27, conditional catalog-eligible Bonsai-2 2B default on 8 GB hardware)
+**Version:** 0.12.5 (2026-12-05, revoked provider IDs are not re-claimable tokenless; revoke closes live sessions)
+
+**Change log v0.12.5 (2026-12-05):** FR-C9.4 adds (e) and (f). (e) No mint without proof of an existing token (the WebSocket tokenless mint, both app-track register mints) may issue a token for a `provider_id` that has any revoked `provider_tokens` row; only an operator issue (`coordinator-cli issue-token`) gives that `provider_id` a new token. Each such mint checks this inside its insert transaction. `prune-tokens` now revokes ordinary rows instead of deleting them, so pruned `provider_id`s keep revoked history. (f) The coordinator MUST close a live session once the token row it was admitted on is no longer active, checked every 5 seconds. The flag-flip runbook's revoke-and-reconnect option now ends with an operator issue.
 
 **Change log v0.12.3 (2026-10-17, issue #2036):** SPEC-003-R003: the install.sh consumer-health gate never executes the served installer. It requires the served bytes to equal the release's repository `dist/install.sh` and runs that copy's discovery. `install.sh` and the gate stream every release-host download under a hard byte cap and keep no partial file.
 
@@ -736,6 +738,7 @@ Operator-facing log lines distinguish the paths for post-incident analysis:
 - self-heal fired: `event=fr_c9_4_self_heal provider_id=<id>`
 - strict reject fired: `event=fr_c9_4_tofu_reject provider_id=<id>` (matches the v0.8.1 log fingerprint for backwards-compatible alerting)
 - race-loss admit fired: `event=fr_c9_4_race_loss_admit_quarantined provider_id=<id>`
+- revoked-history reject fired: `event=fr_c9_4_revoked_history_reject provider_id=<id>` (see (e))
 
 The strict-reject path is preserved for the case where a legitimate provider lost its persisted token AFTER having authenticated with it (manual config edit, disk corruption, mismatched binary roll-back, etc.). That case still requires operator judgment because the same connect-shape is the credential-capture attack's signature. The operator runbook stays:
 
@@ -772,7 +775,7 @@ This closes the pool-slot capture vector flagged by the PR #69 codex security re
 
 **Operator flag-flip runbook (normative).** Before flipping `RequireProviderTokens=true`, the operator MUST verify EVERY active token row carries operational provenance evidence — specifically, the `last_used_at` column populated by the `MarkTokenUsed` call on a successful Bearer connect MUST be within an acceptable freshness window (recommended: 24 hours). A row whose `last_used_at IS NULL` proves no binary has ever successfully authenticated with that token; the row was either minted but never persisted by the legitimate provider OR minted by an attacker who never had a binary capable of using it. In either case the operator MUST treat such rows as "unproven" and either:
 
-1. Revoke + ask the legitimate provider to reconnect (they will then race for a fresh mint; if the same `last_used_at IS NULL` outcome repeats, the legitimate provider's binary likely cannot persist tokens and a binary upgrade is required), OR
+1. Revoke, then issue the legitimate provider a fresh token with `coordinator-cli issue-token` (since v0.12.5 a tokenless reconnect cannot mint for a revoked `provider_id`, see (e)); if the new token also stays `last_used_at IS NULL`, the provider's binary likely cannot persist tokens and a binary upgrade is required, OR
 2. Coordinate out-of-band with the legitimate provider to issue them a pinned-tier token via `coordinator-cli issue-token` and have them paste it into their `provider_token` config field manually.
 
 Pure "row existence" is NOT operational evidence under the v0.8.4 contract. The runbook MUST gate the flag flip on `last_used_at` freshness — not on `list-tokens` enumeration alone — to prevent flipping with an attacker-owned bearer in the active set. The operator MUST also verify zero `AuthBearerlessDuplicate` entries and zero unproven `AuthSelfMinted` sessions (those with `last_used_at IS NULL`) in `/poolz` before flipping.
@@ -781,7 +784,25 @@ The `last_used_at` freshness check is automated by `coordinator-cli pre-flip-aud
 
 **What stays unchanged from v0.8.2.** The partial unique index, `ErrActiveTokenAlreadyExists` sentinel, and migration step are all preserved as-is. The credential-capture attack the codex security audit on PR #44 (MAJOR-1) closed remains closed — an attacker still cannot mint a parallel bearer for someone else's `provider_id`, because the INSERT fails on the unique constraint. The v0.8.4 composition adds two further closures: (a) atomic `ValidateAndMarkTokenUsed` removes the brief window where a Bearer-validated provider's row was still `last_used_at IS NULL` and could be self-healed by a concurrent attacker, and (b) extended `pool.Registry.Register` eviction defense refuses non-Bearer-validated sessions from replacing an existing routable Bearer-validated session.
 
-Operator-side bounded-cleanup is unchanged: `coordinator-cli prune-tokens [--older-than 168h] [--apply]` removes rows where `last_used_at IS NULL AND revoked_at IS NULL AND created_at < cutoff`.
+Operator-side bounded-cleanup: `coordinator-cli prune-tokens [--older-than 168h] [--apply]` retires rows where `last_used_at IS NULL AND revoked_at IS NULL AND created_at < cutoff`. Since v0.12.5 ordinary rows are revoked and kept (bootstrap-issued rows are still deleted; `provider_bootstrap_identities` is their custody record). A pruned `provider_id` therefore has revoked history under (e) and needs an operator issue, and (f) closes any live session still on a pruned token.
+
+**(e) Revoked provider IDs are not re-claimable without the operator (v0.12.5).** A mint that does not carry proof of an existing active token MUST NOT issue a token for a `provider_id` that has any row in `provider_tokens` with `revoked_at IS NOT NULL`. This covers the WebSocket tokenless mint (plain and GitHub pair-OT, with or without an invite code) and both app-track register mints when no active row exists. Without this rule, once a revoked provider's session ends, the `provider_id` has no active row and any tokenless connect with an unused invite would be minted a full token for it.
+
+- On the WebSocket path the coordinator MUST close with `CloseInvalidToken / "invalid_token"`, including the sandboxed tokenless admission. The app-track register endpoint answers `403 provider_token_revoked`.
+- The check MUST run inside the same `BEGIN IMMEDIATE` transaction as the token insert, so a revoke that commits before the mint is always seen. The reference store exposes `auth.Store.IssueSelfServeToken` and `auth.Store.MintSelfServeAdmissionTokenAndPairOT`, which return `ErrProviderTokenRevokedHistory`; the app-track mints return the same error. The coordinator also reads `HasRevokedTokenForProvider` before minting, fails closed on a read error, and refuses tokenless minting outright if its token issuer cannot apply this check.
+- A proof-carrying app-track rotation (an active row exists and the caller presents it) is not affected.
+- Any revoked row counts, including ones written by rotation or by `prune-tokens`. Recovery from such a lockout is the same operator issue.
+- A refused mint MUST NOT redeem the invite code.
+- Recovery is an operator action: `coordinator-cli issue-token --provider-id <id>` still issues a token for that `provider_id` (its store path, `auth.Store.MintScopedProviderToken`, does not apply this check). The owner then connects with that bearer. Tokenless minting for that `provider_id` stays closed.
+- Log line: `event=fr_c9_4_revoked_history_reject provider_id=<id>`.
+
+**(f) Revoke closes live sessions (v0.12.5).** Revocation writes the shared token store from outside the coordinator process, so the coordinator MUST re-check live sessions. Each session admitted on a token (`AuthBearerValidated`, `AuthSelfMinted`, `AuthSelfMintedVerified`) records the hash of that token (the validated bearer, or the token minted for it). Every 5 seconds the coordinator reads, in one batched query, which of those hashes are still active rows. For each session whose token is no longer active it MUST mark the session draining (no new routing) and close it with `CloseInvalidToken / "invalid_token"`. This covers `revoke-token`, `revoke-and-kick`, `prune-tokens` and `revoke-bootstrap-identity`, and it holds when the operator issues the provider a new token before the next check.
+
+- A session with no recorded hash falls back to the provider-level check: it is closed when its `provider_id` has no active token.
+- A proof-carrying app-track rotation revokes the old row, so a session still on the old token is closed once; the provider reconnects with the new token.
+- A failed or timed-out read skips that tick and closes nothing.
+- The close acts only on the exact session the sweep observed, so a newer session registered under the same ids is not closed by a stale result.
+- Log line: `event=provider_token_revoked_session_closed provider_id=<id> assigned_id=<id>`.
 
 **FR-C9.5. Compatibility cutoff at flag flip.**
 When the operator flips `auth.require_provider_tokens=true` (Decision log Entry 59 forecast; Entry 60 confirmed), tokenless connects are rejected at `validateProviderToken` BEFORE reaching admission unless `auth.allow_tokenless_provisional_bootstrap=true` is explicitly enabled. After the flip with bootstrap disabled, FR-C9.1's mint path is unreachable for new connects — only providers holding a valid token (operator-issued OR previously self-minted) connect. After the flip with bootstrap enabled, FR-C9.1 remains reachable only for first-claim provisional bootstrap; pinned providers and provider IDs whose active token has already been used continue to reject tokenless reconnects.

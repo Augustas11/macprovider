@@ -167,6 +167,11 @@ type Provider struct {
 	// favor of a bearer-less duplicate; buyer routing + billing use
 	// it to exclude bearer-less duplicates from money paths.
 	AuthState AuthState `json:"auth_state,omitempty"`
+	// AdmittedTokenHash is the SHA-256 hex of the provider token this
+	// session was admitted on (the validated bearer, or the token minted
+	// for it during admission). The token custody sweep closes the session
+	// once that row is revoked (SPEC-003 FR-C9.4(f)). Never serialized.
+	AdmittedTokenHash string `json:"-"`
 	// DurableAdmissionIdentityVerified is true only when this session proved
 	// custody of the pre-existing durable admission identity key. Generic
 	// migration exemptions and first-time key enrollment do not set it.

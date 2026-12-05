@@ -696,10 +696,22 @@ func TestPruneUnusedTokensPreservesOrdinaryInstallerOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// SPEC-003 FR-C9.4(e): ordinary rows are revoked and kept as
+	// tombstones, so the pruned provider_id is not tokenless re-claimable.
+	retained := false
 	for _, candidate := range records {
 		if candidate.ID == ordinaryRecord.ID {
-			t.Fatal("ordinary non-installer prune row was retained")
+			retained = true
+			if !candidate.RevokedAt.Valid {
+				t.Fatal("pruned ordinary non-installer row remained active")
+			}
 		}
+	}
+	if !retained {
+		t.Fatal("pruned ordinary non-installer row was deleted, want revoked tombstone")
+	}
+	if _, _, err := store.IssueSelfServeToken(ctx, "ordinary-prune-control", "intruder", "", auth.ReferralPolicy{}); !errors.Is(err, auth.ErrProviderTokenRevokedHistory) {
+		t.Fatalf("pruned ordinary provider_id self-serve mint err=%v, want ErrProviderTokenRevokedHistory", err)
 	}
 	req := bootstrapRequest("pruned-ordinary-owner", "192.0.2.36", bytes.Repeat([]byte{0x66}, 32), time.Now().UTC())
 	if _, err := store.MintBootstrapToken(ctx, req); !errors.Is(err, auth.ErrBootstrapIdentityMismatch) {

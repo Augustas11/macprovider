@@ -19,3 +19,9 @@ func WithBeforeHandshakeAckSendForTest(fn func()) Option {
 func WithPrivacyPostureChallengeSentForTest(fn func()) Option {
 	return func(s *Server) { s.privacyPostureChallengeSent = fn }
 }
+
+// RunProviderTokenCustodySweepForTest runs one SPEC-003 FR-C9.4(f) sweep
+// without waiting for the ticker.
+func (s *Server) RunProviderTokenCustodySweepForTest() {
+	s.runProviderTokenCustodySweep()
+}

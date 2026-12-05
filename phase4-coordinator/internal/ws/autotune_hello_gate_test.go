@@ -2243,3 +2243,57 @@ func TestAutotuneHelloGateStillHardClosesNonBYOMUncatalogued(t *testing.T) {
 		t.Fatalf("non-BYOM uncatalogued must still hard-close autotune_model_uncatalogued; code=%d reason=%q", code, reason)
 	}
 }
+
+// SPEC-003 FR-C9.4(e): a sandboxed tokenless admission is refused for a
+// provider_id with revoked token history; a fresh id is still sandboxed.
+func TestAutotuneHelloGateSandboxRejectsTokenlessRevokedProviderID(t *testing.T) {
+	store, err := auth.OpenStore(filepath.Join(t.TempDir(), "coordinator.db"))
+	if err != nil {
+		t.Fatalf("open auth store: %v", err)
+	}
+	defer store.Close()
+	rec, token, err := store.IssueToken(context.Background(), "m4-anon", "M4 test provider")
+	if err != nil {
+		t.Fatalf("seed provider token: %v", err)
+	}
+	if err := store.MarkTokenUsed(context.Background(), token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RevokeToken(context.Background(), rec.TokenPrefix); err != nil {
+		t.Fatal(err)
+	}
+	catalog := mustAutotuneCatalog(t)
+	h := newProviderHarnessWithServerOptions(t, store, []providerws.Option{
+		providerws.WithAutotuneHelloGate(catalog, stubAutotuneEvidence{ok: false}),
+		providerws.WithTokenIssuer(store),
+	}, func(cfg *config.Config) {
+		cfg.Providers = nil
+		cfg.Auth.RequireProviderTokens = false
+		cfg.ProofOfWeights.RequireAutotuneHelloGate = true
+		cfg.ProofOfWeights.AutotuneEvidenceTTLDays = 30
+	})
+	defer h.HTTP.Close()
+
+	hello := validHello("m4-anon")
+	hello["model_id"] = "mlx-community/Llama-3.2-3B-Instruct-4bit"
+	addCatalogAdmissionMetadata(t, hello, catalog)
+	code, reason := sendHelloExpectClose(t, h.HTTP.URL, hello)
+	if code != providerws.CloseInvalidToken || reason != "invalid_token" {
+		t.Fatalf("close=(%d,%q), want invalid token", code, reason)
+	}
+	if got := h.Registry.Count(); got != 0 {
+		t.Fatalf("tokenless revoked-id sandbox registered %d providers, want 0", got)
+	}
+
+	// Control: a fresh provider_id takes the same sandbox path and is admitted.
+	fresh := validHello("fresh-sandbox")
+	fresh["model_id"] = "mlx-community/Llama-3.2-3B-Instruct-4bit"
+	addCatalogAdmissionMetadata(t, fresh, catalog)
+	r := dialHello(t, h.HTTP.URL, "", fresh)
+	if r.closed() {
+		t.Fatalf("fresh sandbox connect refused: %d %q", r.closeCode, r.closeReason)
+	}
+	if p, ok := h.Registry.Resolve("fresh-sandbox", r.ack.AssignedID); !ok || !p.AdmissionSandboxed {
+		t.Fatalf("fresh id registered=%v sandboxed=%v, want sandboxed", ok, p.AdmissionSandboxed)
+	}
+}

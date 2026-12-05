@@ -38,6 +38,17 @@ import (
 // preserved in v0.8.3 (PR #69) closes that race; the wire-level
 // reject was replaced with admit-tokenless in v0.8.3 (Entry 66).
 var ErrActiveTokenAlreadyExists = errors.New("provider_token: active token already exists for provider_id")
+
+// ErrProviderTokenRevokedHistory is returned by every mint that carries no
+// proof of an existing token (IssueSelfServeToken,
+// MintSelfServeAdmissionTokenAndPairOT, and the app-track register mints when
+// no active row exists) when the provider_id already has a revoked token row.
+// Only an operator issue (coordinator-cli issue-token, MintScopedProviderToken)
+// may give that provider_id a new credential (SPEC-003 FR-C9.4(e)). IssueToken
+// and IssueTokenWithReferral skip this check; do not wire them to an
+// unauthenticated path.
+var ErrProviderTokenRevokedHistory = errors.New("provider_token: provider_id has revoked token history; operator recovery required")
+
 var ErrOwnershipExists = errors.New("provider ownership already exists")
 var ErrPairOTInvalid = errors.New("pair_ot invalid")
 var ErrPairOTAlreadyOwned = errors.New("pair_ot provider already owned by another account")
@@ -715,16 +726,42 @@ func (s *Store) ensureProviderIDColumn(ctx context.Context) error {
 }
 
 func (s *Store) IssueToken(ctx context.Context, providerID, providerName string) (TokenRecord, string, error) {
-	return s.issueToken(ctx, providerID, providerName, "", ReferralPolicy{})
+	return s.issueToken(ctx, providerID, providerName, "", ReferralPolicy{}, false)
 }
 
 // IssueTokenWithReferral redeems referral capacity in the same SQLite
 // transaction as the token insert.
 func (s *Store) IssueTokenWithReferral(ctx context.Context, providerID, providerName, referralCode string, policy ReferralPolicy) (TokenRecord, string, error) {
-	return s.issueToken(ctx, providerID, providerName, referralCode, policy)
+	return s.issueToken(ctx, providerID, providerName, referralCode, policy, false)
 }
 
-func (s *Store) issueToken(ctx context.Context, providerID, providerName, referralCode string, policy ReferralPolicy) (TokenRecord, string, error) {
+// IssueSelfServeToken is the tokenless self-serve mint (SPEC-003 FR-C9.1).
+// It behaves like IssueTokenWithReferral but refuses with
+// ErrProviderTokenRevokedHistory when the provider_id has any revoked token
+// row. The check runs inside the insert's BEGIN IMMEDIATE transaction, so a
+// revoke that commits before the mint is always seen. Pass an empty
+// referralCode and a zero policy when no referral is required.
+func (s *Store) IssueSelfServeToken(ctx context.Context, providerID, providerName, referralCode string, policy ReferralPolicy) (TokenRecord, string, error) {
+	return s.issueToken(ctx, providerID, providerName, referralCode, policy, true)
+}
+
+// refuseRevokedProviderTokenHistoryTx is the in-transaction guard shared by
+// the self-serve mint paths.
+func refuseRevokedProviderTokenHistoryTx(ctx context.Context, conn *sql.Conn, providerID string) error {
+	var revoked int
+	if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(
+    SELECT 1 FROM provider_tokens WHERE provider_id = ? AND revoked_at IS NOT NULL
+)`, providerID).Scan(&revoked); err != nil {
+		return err
+	}
+	if revoked == 1 {
+		return ErrProviderTokenRevokedHistory
+	}
+	return nil
+}
+
+func (s *Store) issueToken(ctx context.Context, providerID, providerName, referralCode string, policy ReferralPolicy, selfServe bool) (TokenRecord, string, error) {
 	// Issue #274 R1 CODE LOW-1: validate the RAW provider_id before any
 	// normalization so admission paths apply the same gate semantics as WS
 	// paths (which validate as-received). Leading/trailing whitespace is
@@ -748,6 +785,11 @@ func (s *Store) issueToken(ctx context.Context, providerID, providerName, referr
 	createdAt := timeText(now)
 	var record TokenRecord
 	err := sqliteutil.Transact(ctx, s.db, func(ctx context.Context, conn *sql.Conn) error {
+		if selfServe {
+			if err := refuseRevokedProviderTokenHistoryTx(ctx, conn, providerID); err != nil {
+				return err
+			}
+		}
 		if IsCredentialBootstrapPrincipal(providerID) {
 			var bootstrapIdentityExists int
 			if err := conn.QueryRowContext(ctx, `
@@ -1150,6 +1192,13 @@ SELECT id, token_hash, token_scope
 		}
 
 		requiresProof := lookupErr == nil
+		if !requiresProof {
+			// No active row: this is a first mint without proof. A revoked
+			// provider_id needs an operator issue (SPEC-003 FR-C9.4(e)).
+			if err := refuseRevokedProviderTokenHistoryTx(ctx, conn, providerID); err != nil {
+				return err
+			}
+		}
 		if requiresProof {
 			if currentBearer == nil || strings.TrimSpace(*currentBearer) == "" || tokenHash(strings.TrimSpace(*currentBearer)) != active.TokenHash {
 				return ErrAppTrackExistingTokenNoProof
@@ -1347,8 +1396,11 @@ func (s *Store) RevokeUnusedTokenForProvider(ctx context.Context, providerID str
 // that has never been used to authenticate and is older than the
 // settling window is safe to invalidate.
 //
-// Historical ordinary credentials for strict installer mp-* principals are
-// revoked but retained as ownership tombstones. MintBootstrapToken relies on
+// Ordinary (non-bootstrap) credentials are revoked but retained as
+// ownership tombstones: a pruned provider_id then has revoked history, so a
+// tokenless connect cannot re-claim it (SPEC-003 FR-C9.4(e)); the operator
+// recovers it with issue-token. For strict installer mp-* principals the
+// same tombstone also blocks the bootstrap track. MintBootstrapToken relies on
 // that durable provenance to prevent a pruned operator-managed identity from
 // being reclaimed through the unauthenticated bootstrap track. Bootstrap
 // token rows can be deleted because provider_bootstrap_identities is their
@@ -1394,7 +1446,7 @@ SELECT id, provider_id, bootstrap_issued
 		}
 		for _, c := range candidates {
 			var res sql.Result
-			if c.bootstrapIssued == 0 && IsCredentialBootstrapPrincipal(c.providerID) {
+			if c.bootstrapIssued == 0 {
 				res, err = conn.ExecContext(ctx, `
 UPDATE provider_tokens
    SET revoked_at = ?
@@ -2821,14 +2873,22 @@ func (s *Store) HasOwnership(ctx context.Context, providerID string) (bool, erro
 }
 
 func (s *Store) MintAdmissionTokenAndPairOT(ctx context.Context, providerID, providerName string, now time.Time) (AdmissionPairMint, error) {
-	return s.mintAdmissionTokenAndPairOT(ctx, providerID, providerName, now, "", ReferralPolicy{})
+	return s.mintAdmissionTokenAndPairOT(ctx, providerID, providerName, now, "", ReferralPolicy{}, false)
 }
 
 func (s *Store) MintAdmissionTokenAndPairOTWithReferral(ctx context.Context, providerID, providerName string, now time.Time, referralCode string, policy ReferralPolicy) (AdmissionPairMint, error) {
-	return s.mintAdmissionTokenAndPairOT(ctx, providerID, providerName, now, referralCode, policy)
+	return s.mintAdmissionTokenAndPairOT(ctx, providerID, providerName, now, referralCode, policy, false)
 }
 
-func (s *Store) mintAdmissionTokenAndPairOT(ctx context.Context, providerID, providerName string, now time.Time, referralCode string, policy ReferralPolicy) (AdmissionPairMint, error) {
+// MintSelfServeAdmissionTokenAndPairOT is the tokenless self-serve variant of
+// MintAdmissionTokenAndPairOTWithReferral. Like IssueSelfServeToken it
+// refuses with ErrProviderTokenRevokedHistory, inside the mint transaction,
+// when the provider_id has any revoked token row.
+func (s *Store) MintSelfServeAdmissionTokenAndPairOT(ctx context.Context, providerID, providerName string, now time.Time, referralCode string, policy ReferralPolicy) (AdmissionPairMint, error) {
+	return s.mintAdmissionTokenAndPairOT(ctx, providerID, providerName, now, referralCode, policy, true)
+}
+
+func (s *Store) mintAdmissionTokenAndPairOT(ctx context.Context, providerID, providerName string, now time.Time, referralCode string, policy ReferralPolicy, selfServe bool) (AdmissionPairMint, error) {
 	// Issue #274 R1 CODE LOW-1: validate the RAW provider_id before any
 	// normalization so admission paths apply the same gate semantics as WS
 	// paths.
@@ -2852,6 +2912,11 @@ func (s *Store) mintAdmissionTokenAndPairOT(ctx context.Context, providerID, pro
 	nowText := timeText(now)
 	var out AdmissionPairMint
 	err = sqliteutil.Transact(ctx, s.db, func(ctx context.Context, conn *sql.Conn) error {
+		if selfServe {
+			if err := refuseRevokedProviderTokenHistoryTx(ctx, conn, providerID); err != nil {
+				return err
+			}
+		}
 		if IsCredentialBootstrapPrincipal(providerID) {
 			var bootstrapIdentityExists int
 			if err := conn.QueryRowContext(ctx, `
@@ -3228,6 +3293,51 @@ func isHexPrefix(prefix string) bool {
 		return false
 	}
 	return true
+}
+
+// ProviderTokenHash returns the stored hash form of a provider token.
+func ProviderTokenHash(token string) string {
+	return tokenHash(token)
+}
+
+// ActiveProviderTokenHashes returns the subset of hashes that name an
+// unrevoked provider_tokens row. The token custody sweep uses it to find
+// live sessions whose own token was revoked (SPEC-003 FR-C9.4(f)).
+func (s *Store) ActiveProviderTokenHashes(ctx context.Context, hashes []string) (map[string]bool, error) {
+	active := make(map[string]bool, len(hashes))
+	const batch = 500
+	for start := 0; start < len(hashes); start += batch {
+		end := start + batch
+		if end > len(hashes) {
+			end = len(hashes)
+		}
+		chunk := hashes[start:end]
+		args := make([]any, len(chunk))
+		for i, h := range chunk {
+			args[i] = h
+		}
+		query := `SELECT token_hash FROM provider_tokens WHERE revoked_at IS NULL AND token_hash IN (?` + strings.Repeat(",?", len(chunk)-1) + `)`
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var h string
+			if err := rows.Scan(&h); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			active[h] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+	}
+	return active, nil
 }
 
 func tokenHash(token string) string {
