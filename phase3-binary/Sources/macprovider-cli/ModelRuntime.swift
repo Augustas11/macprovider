@@ -18375,7 +18375,7 @@ maxTokens: maxTokens,
         guard !guaranteedSelection else { return false }
         let candidate = filter.update(decoded, unchangedPrefixUTF8: unchangedPrefixUTF8)
         guard let answer = stopText.observedText(candidate.text, reasoningOpen: reasoningOpen) else { return false }
-        _ = observer.observe(answer)
+        _ = observer.observe(answer, prose: stopText.reducedStart)
         return observer.hasCompletedValidToolCall
     }
 
@@ -18456,8 +18456,12 @@ maxTokens: maxTokens,
         )
         guard !parsed.toolCalls.isEmpty else {
             // GLM (#2259): calls that were all dropped leave only the prose
-            // outside them, never their markup.
-            return (parsed.droppedMalformedCalls ? parsed.cleanedContent ?? "" : text, [])
+            // outside them, never their markup. Otherwise the text, with
+            // quoted call syntax marked as the stream marked it
+            // (`QuotedCallMarkup`; the marks are stripped at the boundary).
+            return (parsed.droppedMalformedCalls
+                ? parsed.cleanedContent ?? ""
+                : QuotedCallMarkup.marking(text, grammar: toolGrammar(for: request)), [])
         }
         // Prose the model wrote before its first call is kept as content.
         let prose = parsed.leadingContent ?? ""
@@ -19733,9 +19737,9 @@ struct SerialStreamingTextEmitter {
                 // Every non-empty visible prefix of the whole text starts with
                 // the kept prose; of the reduced text, with its first scalar.
                 let split = toolText.reduce(stableText)
-                let partial = toolStreamer.visibleContentPrefix(of: split.reduced)
+                let partial = toolStreamer.visibleContentPrefix(of: split.reduced, prose: toolText.reducedStart)
                 visibleContent = partial.isEmpty ? "" : String(split.kept) + partial
-                toolEvents = toolStreamer.observe(split.reduced)
+                toolEvents = toolStreamer.observe(split.reduced, prose: toolText.reducedStart)
             }
             defer { toolEvents.forEach(onChunk) }
             emittedVisible = emittedVisible || !toolEvents.isEmpty
@@ -19973,6 +19977,10 @@ struct NativeToolCallStreamEmitter {
     /// call (the same bytes parse the same way).
     private var endScan: IncrementalDelimiterScan
     private var unparsedCandidate: (text: String, start: Int, end: Int)?
+    /// Quoted Qwen/GLM call syntax is data (`QuotedCallMarkup`), read once
+    /// per streamed text. Shared by copies of the emitter; a text that does
+    /// not continue the previous one restarts its scan.
+    private let quotedMarking: QuotedCallMarkup.Incremental
 
     init(
         modelID: String,
@@ -19987,6 +19995,7 @@ struct NativeToolCallStreamEmitter {
         self.enabled = Self.supports(grammar: grammar)
         self.allowsFunctionXML = grammar == .qwen
         self.incremental = grammar == .qwen
+        self.quotedMarking = QuotedCallMarkup.Incremental(grammar: grammar)
         switch grammar {
         case .llama3?:
             startDelimiter = ToolCallParser.pythonTag
@@ -20062,8 +20071,11 @@ struct NativeToolCallStreamEmitter {
     var deliveredArguments: String? { opened ? emittedArguments : nil }
     var deliveredCallID: String? { opened ? callID : nil }
 
-    func visibleContentPrefix(of text: String) -> String {
+    /// `prose`: the reduced view's start state (`IncrementalToolText.reducedStart`);
+    /// nil when `text` is the whole answer.
+    func visibleContentPrefix(of text: String, prose: QuotedCallMarkup.ProseState? = nil) -> String {
         guard enabled else { return text }
+        let text = quotedMarking.marking(text, start: prose)
         if suppressesAssistantContent {
             return ""
         }
@@ -20096,10 +20108,12 @@ struct NativeToolCallStreamEmitter {
         return Self.stripIncompleteOpenDelimiter(from: text, delimiter: startDelimiter, extra: allowsFunctionXML ? ToolCallParser.functionOpen : nil)
     }
 
-    mutating func observe(_ text: String) -> [StreamChunk] {
+    mutating func observe(_ text: String, prose: QuotedCallMarkup.ProseState? = nil) -> [StreamChunk] {
         guard enabled, !closed else {
             return []
         }
+        // Quoted call syntax is data, as in the final parse (`QuotedCallMarkup`).
+        let text = quotedMarking.marking(text, start: prose)
         guard incremental else {
             observeComplete(text)
             return []
