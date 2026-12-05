@@ -1670,3 +1670,43 @@ func lookupTokenRow(ctx context.Context, t *testing.T, store *auth.Store, id int
 	t.Fatalf("token id=%d not found in ListTokens output", id)
 	return auth.TokenRecord{}, nil
 }
+
+func TestConsumeOAuthStateForBrowserRequiresSameBrowser(t *testing.T) {
+	store, err := auth.OpenStore(filepath.Join(t.TempDir(), "coordinator.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	now := time.Date(2026, 6, 21, 12, 0, 0, 0, time.UTC)
+	if err := store.CreateOAuthStateForBrowser(ctx, "s1", "/", nil, "origin", "browser-a", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateOAuthState(ctx, "unbound", "/", nil, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ state, origin, browser string }{
+		{"s1", "origin", ""},
+		{"s1", "origin", "browser-b"},
+		{"s1", "other-origin", "browser-a"},
+		{"unbound", "", ""},
+		{"unbound", "", "browser-a"},
+	} {
+		if _, ok, err := store.ConsumeOAuthStateForBrowser(ctx, tc.state, tc.origin, tc.browser, now); err != nil || ok {
+			t.Fatalf("%+v consumed=%v err=%v, want refused", tc, ok, err)
+		}
+	}
+	if _, ok, err := store.ConsumeOAuthStateBound(ctx, "s1", "origin", now); err != nil || ok {
+		t.Fatalf("unbound consume took a browser-bound state: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := store.ConsumeOAuthStateForBrowser(ctx, "s1", "origin", "browser-a", now.Add(11*time.Minute)); err != nil || ok {
+		t.Fatalf("expired state consumed=%v err=%v", ok, err)
+	}
+	got, ok, err := store.ConsumeOAuthStateForBrowser(ctx, "s1", "origin", "browser-a", now)
+	if err != nil || !ok || got.BrowserHash.String != "browser-a" {
+		t.Fatalf("same browser consumed=%v err=%v state=%+v", ok, err, got)
+	}
+	if _, ok, _ := store.ConsumeOAuthStateForBrowser(ctx, "s1", "origin", "browser-a", now); ok {
+		t.Fatal("state consumed twice")
+	}
+}

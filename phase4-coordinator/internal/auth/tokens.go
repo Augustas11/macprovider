@@ -138,6 +138,7 @@ type OAuthState struct {
 	PendingPairOT sql.NullString
 	ExpiresAt     string
 	OriginHash    sql.NullString
+	BrowserHash   sql.NullString
 }
 
 type MPSession struct {
@@ -374,6 +375,7 @@ func (s *Store) ensureGitHubAuthSchema(ctx context.Context) error {
 			return_to TEXT NOT NULL,
 			pending_pair_ot TEXT,
 			origin_hash TEXT,
+			browser_hash TEXT,
 			expires_at TEXT NOT NULL,
 			created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 		)`,
@@ -516,6 +518,9 @@ func (s *Store) ensureGitHubAuthSchema(ctx context.Context) error {
 		}
 	}
 	if err := ensureColumnTx(ctx, tx, "oauth_states", "origin_hash", `ALTER TABLE oauth_states ADD COLUMN origin_hash TEXT`); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(ctx, tx, "oauth_states", "browser_hash", `ALTER TABLE oauth_states ADD COLUMN browser_hash TEXT`); err != nil {
 		return err
 	}
 	if err := ensureColumnTx(ctx, tx, "provider_tokens", "bootstrap_issued", `ALTER TABLE provider_tokens ADD COLUMN bootstrap_issued INTEGER NOT NULL DEFAULT 0`); err != nil {
@@ -2568,6 +2573,14 @@ func (s *Store) CreateOAuthState(ctx context.Context, state, returnTo string, pe
 }
 
 func (s *Store) CreateOAuthStateBound(ctx context.Context, state, returnTo string, pendingPairOT *string, originHash string, now time.Time) error {
+	return s.CreateOAuthStateForBrowser(ctx, state, returnTo, pendingPairOT, originHash, "", now)
+}
+
+// CreateOAuthStateForBrowser records a sign-in state bound to the browser
+// that started it: browserHash is derived from a random cookie only that
+// browser holds, and ConsumeOAuthStateForBrowser requires the same hash.
+// originHash only rate-limits starts.
+func (s *Store) CreateOAuthStateForBrowser(ctx context.Context, state, returnTo string, pendingPairOT *string, originHash, browserHash string, now time.Time) error {
 	if state == "" || returnTo == "" {
 		return fmt.Errorf("oauth state and return_to are required")
 	}
@@ -2594,10 +2607,14 @@ func (s *Store) CreateOAuthStateBound(ctx context.Context, state, returnTo strin
 			return ErrOAuthStateRateLimited
 		}
 	}
+	var browser any
+	if browserHash != "" {
+		browser = browserHash
+	}
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO oauth_states (state, return_to, pending_pair_ot, origin_hash, expires_at, created_at)
-VALUES (?, ?, ?, ?, ?, ?)`,
-		state, returnTo, pending, origin, timeText(now.Add(10*time.Minute)), timeText(now)); err != nil {
+INSERT INTO oauth_states (state, return_to, pending_pair_ot, origin_hash, browser_hash, expires_at, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		state, returnTo, pending, origin, browser, timeText(now.Add(10*time.Minute)), timeText(now)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -2607,6 +2624,8 @@ func (s *Store) ConsumeOAuthState(ctx context.Context, state string, now time.Ti
 	return s.ConsumeOAuthStateBound(ctx, state, "", now)
 }
 
+// ConsumeOAuthStateBound never consumes a browser-bound state; those go
+// through ConsumeOAuthStateForBrowser.
 func (s *Store) ConsumeOAuthStateBound(ctx context.Context, state, originHash string, now time.Time) (OAuthState, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -2616,17 +2635,17 @@ func (s *Store) ConsumeOAuthStateBound(ctx context.Context, state, originHash st
 	var out OAuthState
 	query := `
 DELETE FROM oauth_states
- WHERE state = ? AND expires_at > ?
-RETURNING return_to, pending_pair_ot, expires_at, origin_hash`
+ WHERE state = ? AND expires_at > ? AND browser_hash IS NULL
+RETURNING return_to, pending_pair_ot, expires_at, origin_hash, browser_hash`
 	args := []any{state, timeText(now)}
 	if originHash != "" {
 		query = `
 DELETE FROM oauth_states
- WHERE state = ? AND expires_at > ? AND (origin_hash = ? OR origin_hash IS NULL OR origin_hash = '')
-RETURNING return_to, pending_pair_ot, expires_at, origin_hash`
+ WHERE state = ? AND expires_at > ? AND browser_hash IS NULL AND (origin_hash = ? OR origin_hash IS NULL OR origin_hash = '')
+RETURNING return_to, pending_pair_ot, expires_at, origin_hash, browser_hash`
 		args = append(args, originHash)
 	}
-	err = tx.QueryRowContext(ctx, query, args...).Scan(&out.ReturnTo, &out.PendingPairOT, &out.ExpiresAt, &out.OriginHash)
+	err = tx.QueryRowContext(ctx, query, args...).Scan(&out.ReturnTo, &out.PendingPairOT, &out.ExpiresAt, &out.OriginHash, &out.BrowserHash)
 	if err == sql.ErrNoRows {
 		return OAuthState{}, false, nil
 	}
@@ -2634,6 +2653,29 @@ RETURNING return_to, pending_pair_ot, expires_at, origin_hash`
 		return OAuthState{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
+		return OAuthState{}, false, err
+	}
+	return out, true, nil
+}
+
+// ConsumeOAuthStateForBrowser consumes a state only for the browser that
+// started it, and, as ConsumeOAuthStateBound, for its origin. A state without
+// a browser hash, or an empty browserHash, never matches.
+func (s *Store) ConsumeOAuthStateForBrowser(ctx context.Context, state, originHash, browserHash string, now time.Time) (OAuthState, bool, error) {
+	if state == "" || browserHash == "" {
+		return OAuthState{}, false, nil
+	}
+	var out OAuthState
+	err := s.db.QueryRowContext(ctx, `
+DELETE FROM oauth_states
+ WHERE state = ? AND expires_at > ? AND browser_hash = ?
+   AND (? = '' OR origin_hash = ? OR origin_hash IS NULL OR origin_hash = '')
+RETURNING return_to, pending_pair_ot, expires_at, origin_hash, browser_hash`,
+		state, timeText(now), browserHash, originHash, originHash).Scan(&out.ReturnTo, &out.PendingPairOT, &out.ExpiresAt, &out.OriginHash, &out.BrowserHash)
+	if err == sql.ErrNoRows {
+		return OAuthState{}, false, nil
+	}
+	if err != nil {
 		return OAuthState{}, false, err
 	}
 	return out, true, nil
@@ -3032,6 +3074,26 @@ func (s *Store) ListPairOTMintLog(ctx context.Context, providerID string) ([]Pai
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// PairOTProvider names the provider an unused, unexpired pair_ot would bind,
+// without using it.
+func (s *Store) PairOTProvider(ctx context.Context, pairOT string, now time.Time) (string, bool, error) {
+	pairOT = strings.TrimSpace(pairOT)
+	if pairOT == "" {
+		return "", false, nil
+	}
+	var providerID string
+	err := s.db.QueryRowContext(ctx, `
+SELECT provider_id FROM pair_ots
+ WHERE id = ? AND used_at IS NULL AND expires_at > ?`, pairOT, timeText(now)).Scan(&providerID)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return providerID, true, nil
 }
 
 func (s *Store) BindPairOT(ctx context.Context, sessionID, pairOT string, now time.Time, enqueue func(BindResult) error) (BindResult, error) {
