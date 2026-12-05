@@ -44,8 +44,7 @@ type ProxyConfig struct {
 }
 
 type PublicConfig struct {
-	BaseURL     string `yaml:"base_url"`
-	AccountPath string `yaml:"account_path"`
+	BaseURL string `yaml:"base_url"`
 }
 
 type CoordinatorConfig struct {
@@ -408,7 +407,7 @@ func Default() Config {
 	return Config{
 		Listen: ListenConfig{BindAddress: "127.0.0.1", Port: 9443},
 		Proxy:  ProxyConfig{TrustedCIDRs: []string{"127.0.0.0/8", "::1/128"}},
-		Public: PublicConfig{BaseURL: "https://api.malibu.tech", AccountPath: "/account"},
+		Public: PublicConfig{BaseURL: "https://api.malibu.tech"},
 		Coordinator: CoordinatorConfig{
 			BuyerURL: "http://127.0.0.1:8443", OperatorURL: "http://127.0.0.1:8444", PoolzPollInterval: 10,
 		},
@@ -659,9 +658,6 @@ func (c Config) Validate() error {
 	}
 	if err := requireURL("public.base_url", c.Public.BaseURL); err != nil {
 		return err
-	}
-	if c.Public.AccountPath == "" || !strings.HasPrefix(c.Public.AccountPath, "/") {
-		return fmt.Errorf("public.account_path must start with /")
 	}
 	if c.Storage.Driver != "sqlite" {
 		return fmt.Errorf("storage.driver must be sqlite for v1")

@@ -1,9 +1,11 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.95 (2026-12-05, per-model slots reserved for listed accounts)
+**Version:** 0.9.96 (2026-12-05, per-model slots reserved for listed accounts)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
 
-**Change log v0.9.95 (2026-12-05):** Amend §5.4 gateway request caps. `limits.model_shared_concurrency` limits how many requests the accounts it does not list may together have in flight on one model. No entry means no change.
+**Change log v0.9.96 (2026-12-05):** Amend §5.4 gateway request caps. `limits.model_shared_concurrency` limits how many requests the accounts it does not list may together have in flight on one model. No entry means no change.
+
+**Change log v0.9.95 (2026-12-05):** §5.9, §6.1, §12, §15 and the OAuth acceptance cases. The gateway no longer serves `/account`; the console at `https://malibu.tech/console` is the account UI. A GitHub sign-in starts in the console and always returns to an address in `auth.oauth.return_to_allowlist`, and `public.account_path` is gone. §1.6, §12.5, §13: the docs live at `https://malibu.tech/docs`, and the gateway's `/docs` redirects there. The buyer disclosure rules apply to that console, which is maintained and checked in its own repository.
 
 **Change log v0.9.94 (2026-12-05):** Amend §5.3 `/v1/models` `capabilities.reasoning`. Two builds that ship the Qwen3.8-27B template have their own provider floor for `reasoning`: DaisyRose-27B needs CLI 1.8.297 or later, and the uncensored Qwen3.8-27B needs CLI 1.8.317 or later. An older CLI answers a `high` request without thinking.
 
@@ -318,7 +320,7 @@ not enforce it, so the money-path gate is not complete until all three are live.
 - Registers `SPEC-006-R016` (pending). Not promoted.
 
 **Change log v0.9.33 (2026-09-24, issue #1697 — buyer disclosure copy):**
-- Authenticated `GET /v1/models` `tier1_disclosure`, authenticated `GET /v1/usage` `settlement_disclosure`, `/docs`, `/account`, and the front-door console MUST describe excluded paid paths as legacy direct provider tunnels and the coordinator buyer listener that bypass the gateway paid ledger. They MUST NOT name provider hostnames, internal coordinator URLs, or spec document IDs.
+- Authenticated `GET /v1/models` `tier1_disclosure`, authenticated `GET /v1/usage` `settlement_disclosure`, `/docs`, and the console MUST describe excluded paid paths as legacy direct provider tunnels and the coordinator buyer listener that bypass the gateway paid ledger. They MUST NOT name provider hostnames, internal coordinator URLs, or spec document IDs.
 - Verified-model settlement and compute-integrity behavior is unchanged: enforce mode is still receipt-bound for covered paid entrypoints, observe mode is still disclosure-only, and buyer-visible compute-integrity settlement effect stays unavailable until live policy activation. The legacy direct-tunnel paths are not retired.
 - Amends the buyer copy under `SPEC-006-R004` and `SPEC-006-R005`. No new requirement. Not promoted. The relay-blind disclosure version token is unchanged.
 
@@ -346,7 +348,7 @@ not enforce it, so the money-path gate is not complete until all three are live.
 - Authenticated non-demo `POST /v1/chat/completions` (including translated `/v1/messages` and `/v1/responses` paths that share `handleChat`) MUST derive a prefix-cache conversation tag when no sticky buyer tag produced a key. The tag is `auto.prefix.` + `hex(sha256(canonical_messages_prefix)[:16])` where the prefix is messages from the start through and including the first `role=="user"` message (case-insensitive).
 - Gateway derives the tag and calls the existing `deriveConversationKey` HMAC (same `spec006-v0.8-sticky-conversation-v1` scope from §1.3). Sticky-path keys (buyer `X-MacProvider-Conversation` when sticky is on) still travel as `X-MacProvider-Internal-Conv`. Auto-prefix keys travel as `X-MacProvider-Internal-Conv-Cache` so coordinator `applySticky` / `stickyStore` never see them.
 - This MUST NOT enable SPEC-004 sticky affinity by itself. Coordinator `applySticky` remains gated on `routing.sticky_enabled` **and** reads only `X-MacProvider-Internal-Conv`. The auto-prefix key flows through ConversationCache only; it does not pin a provider.
-- Buyer-facing disclosure: `/v1/models tier1_disclosure.prefix_cache`, `/privacy`, `/docs`, `/account`, and the front-door console MUST state that authenticated non-demo chat sends the serving Mac an opaque HMAC conversation identifier for KV reuse. This closes the v0.9.8 SPEC-024 FR-CI10a gap for auto-prefix traffic (provider receipt of the identifier and independent TTL). Cross-provider linkability of a sticky-path `conv:` key remains the tracked residual when sticky is later enabled.
+- Buyer-facing disclosure: `/v1/models tier1_disclosure.prefix_cache`, `/privacy`, `/docs`, and the console MUST state that authenticated non-demo chat sends the serving Mac an opaque HMAC conversation identifier for KV reuse. This closes the v0.9.8 SPEC-024 FR-CI10a gap for auto-prefix traffic (provider receipt of the identifier and independent TTL). Cross-provider linkability of a sticky-path `conv:` key remains the tracked residual when sticky is later enabled.
 - Registers `SPEC-006-R012`.
 - Demo traffic MUST NOT receive a prefix-cache key (unchanged demo isolation).
 - When `routing.sticky_enabled=true` and the buyer sent a valid `X-MacProvider-Conversation` tag and coordinator sticky metadata agrees, the sticky key wins; auto-prefix is a fallback only when no sticky key is derived.
@@ -857,7 +859,7 @@ These limitations are deliberate. Tier 2, a future SPEC-008 milestone and not in
 Production gate: this disclosure MUST appear in substantively equivalent language in:
 
 - The front-door signup flow before the user receives an API key: one prominent paragraph.
-- The single-page docs: the curl plus SDK examples page.
+- The docs at `https://malibu.tech/docs`: the API key page, which has the curl and SDK examples.
 - The `/v1/models` response as a top-level `tier1_disclosure` field with the same plaintext-to-provider wording.
 - The README.md of any client SDK distributed by the operator.
 
@@ -905,7 +907,7 @@ SPEC-006 authors and implementers MUST NOT inspect d-inference source while draf
 
 Buyer-facing responses MUST NOT include provider hostnames, internal coordinator URLs, operator keys, signing keys, stable provider IDs, or any other buyer-visible secret.
 
-Buyer-facing disclosure prose on `/v1/models` `tier1_disclosure`, `/v1/usage` `settlement_disclosure`, `/docs`, `/account`, and the front-door console MUST NOT name provider hostnames, internal coordinator URLs, or spec document IDs. Describe excluded legacy direct-tunnel paths, verified-model settlement, and compute integrity in plain language. Spec document IDs remain in implementer comments and in non-buyer sections of this spec. This amendment does not rename the pre-existing relay-blind compatibility token `spec-041-v0.1`.
+Buyer-facing disclosure prose on `/v1/models` `tier1_disclosure`, `/v1/usage` `settlement_disclosure`, the docs, and the console MUST NOT name provider hostnames, internal coordinator URLs, or spec document IDs. Describe excluded legacy direct-tunnel paths, verified-model settlement, and compute integrity in plain language. Spec document IDs remain in implementer comments and in non-buyer sections of this spec. This amendment does not rename the pre-existing relay-blind compatibility token `spec-041-v0.1`.
 
 The gateway MUST be horizontally scalable from day 1.
 
@@ -975,7 +977,7 @@ This section is read-only design input and MUST NOT be treated as a place to pro
   - `GET /v1/network-stats` (compatibility alias for `/v1/stats/overview`)
   - `POST /v1/feedback`
   - OAuth callbacks at `/auth/github/callback` (and `/auth/email/callback` if email magic link is implemented)
-  - Signup/key-management UI at `/account` (or operator-chosen path consistent with the Vercel demo's structure)
+  - Signup/key-management UI in the console at `https://malibu.tech/console`
   - Public privacy and retention page at `/privacy`
 - Endpoints NOT exposed at `api.malibu.tech` (kept internal):
   - `/admin/*`, `/poolz`, `/healthz`, `/ws/provider` -- all remain on coordinator port.
@@ -1060,7 +1062,7 @@ Tiered escalation requirements:
 - **Rating scale: 1-4** (1=bad, 2=average, 3=good, 4=excellent).
 - **Capture mechanisms (both required for v1):**
   - **(B) API endpoint `POST /v1/feedback`** -- optional, per-session or per-request. Request body: `{ "rating": 1-4, "comment": "optional free text", "request_id": "optional reference to a prior completion" }`. Authenticated (bearer token required). Idempotent if `request_id` is provided.
-  - **(C) Dashboard widget at `/v1/usage` (or front-door /account page)** -- persistent 1-4 rating widget, captures "how is your experience overall" not per-request.
+  - **(C) Dashboard widget at `/v1/usage` (or the console)** -- persistent 1-4 rating widget, captures "how is your experience overall" not per-request.
 - **Chat playground bonus capture (not normative but recommended):** the existing Vercel demo MAY prompt the user for a 1-4 rating after N exchanges. Implementation deferred to front-door work.
 - **Aggregation:** ratings are stored as append-only events with timestamp, account_id (or anonymous for chat playground), rating, comment. Operator-readable aggregation endpoint at `/admin/feedback-summary`.
 - **Iteration signal:** if the 7-day rolling distribution shifts toward 1-2 (bad/average) for any 2-week window, the operator MUST review root cause. The mechanical threshold is specified in Section 11.6. No MUST-pivot trigger (operator chose iteration), but the rating data is the primary feedback channel replacing the falsification framework's "deprecate" clause.
@@ -1262,7 +1264,6 @@ The gateway MUST be restartable independently of the coordinator.
 - `POST /v1/feedback`
 - `/auth/github/callback`
 - `/auth/email/callback` if email magic link ships
-- `/account` or equivalent account UI path
 - `/privacy`
 
 `https://api.malibu.tech` MUST NOT expose:
@@ -2107,7 +2108,7 @@ Gateway request caps:
 - (v0.9.73) A model with a `limits.model_max_output_tokens` entry MUST be capped at that value instead, on Chat Completions `max_tokens`, Responses `max_output_tokens` and `/v1/messages` `max_tokens` alike. Entry keys MUST match request model ids by the coordinator's model equivalence (`NormalizeModelKey`), so the catalog id, its OpenRouter slug and its served artifact id resolve to one entry; values MUST be 1..262144, and two keys naming one model MUST fail config validation. A model without an entry MUST keep `limits.max_tokens_per_request`. When `max_tokens` is omitted the resolved budget (reservation, forwarded `X-MacProvider-Internal-Max-Output-Tokens`, stream ceiling) MUST stay `limits.max_tokens_per_request`, or the model limit when lower. The quota reservation and the #760 stream ceiling MUST be derived from the accepted `max_tokens`, so a larger accepted value reserves and allows proportionally more, up to `timeouts.stream_ceiling_max_seconds`.
 - Demo `max_tokens` SHOULD be further capped by `demo.max_tokens_per_request`, default 512.
 - (v0.9.84) On a plaintext request, a `max_tokens` (Responses `max_output_tokens`) above the cap that applies to the request MUST be clamped to that cap, not refused. Relay-blind envelopes keep refusing a value above the cap. The clamped value is the accepted `max_tokens` for the reservation, the forwarded `X-MacProvider-Internal-Max-Output-Tokens`, the #760 stream ceiling and the usage bounds; the request body is forwarded unchanged. A negative value MUST receive `400` `max_tokens_exceeded`.
-- (v0.9.95) For a model with a `limits.model_shared_concurrency` entry, accounts outside `exempt_account_ids` MUST together hold at most `max_in_flight` requests in flight, on every inference route (hosted swarm seats, demo and relay-blind requests included). Listed accounts are not counted. Keys match as for `limits.model_max_output_tokens`. A request over the limit waits up to 10 seconds, before any quota reservation, then MUST receive the §7.8 capacity `429` `no_provider_available` with `Retry-After`. A request holds its place until its response, streamed or not, has ended.
+- (v0.9.96) For a model with a `limits.model_shared_concurrency` entry, accounts outside `exempt_account_ids` MUST together hold at most `max_in_flight` requests in flight, on every inference route (hosted swarm seats, demo and relay-blind requests included). Listed accounts are not counted. Keys match as for `limits.model_max_output_tokens`. A request over the limit waits up to 10 seconds, before any quota reservation, then MUST receive the §7.8 capacity `429` `no_provider_available` with `Retry-After`. A hosted swarm seat instead keeps waiting until its own request time limit, and MUST rejoin the back of the queue every 10 seconds. An account's waiting and running requests on the model together MUST NOT exceed its concurrency limit; a request above it MUST receive the account concurrency `429` at once. A limited model MUST NOT be a member of a coordinator `routing.model_classes` entry, because a class name is not limited. A request holds its place until its response, streamed or not, has ended.
 
 The gateway MUST match model IDs ASCII case-insensitively when interpreting coordinator availability.
 
@@ -2768,7 +2769,7 @@ are capped per account at a burst of 30 refilling at 30 a minute (429
 `usage_rate_limited`, retryable, with `Retry-After`). A wholesale account's
 `daily_tokens_limit` is the sentinel 4611686018427387904 (2^62): no daily cap.
 
-The endpoint MUST provide enough data for the `/account` page to show usage, remaining quota, key status, and rating widget state.
+The endpoint MUST provide enough data for the console to show usage, remaining quota, key status, and rating widget state.
 
 The response MUST include `settlement_disclosure` when SPEC-022 settlement
 labels or reservations are exposed. That disclosure MUST explain pending
@@ -2994,7 +2995,7 @@ The `comment` field MUST be treated as untrusted input.
 
 Storage writes preserve raw UTF-8 bytes.
 
-Rendering surfaces, including dashboard, account page, and admin views, MUST escape HTML entities at output time.
+Rendering surfaces, including dashboard, console, and admin views, MUST escape HTML entities at output time.
 
 The gateway's JSON responses MUST NOT include pre-rendered HTML for feedback content.
 
@@ -3053,11 +3054,9 @@ The callback allowlist MUST be defined in `gateway.yaml` under `auth.oauth.callb
 
 An empty callback allowlist MUST cause startup failure.
 
-### 5.9 `/account`
+### 5.9 Account UI
 
-The account UI path is part of the public surface.
-
-The implementation MAY serve it from the gateway or front door, but the contract MUST support:
+The console at `https://malibu.tech/console` is the account UI. The gateway MUST NOT serve an account page. Its API MUST support:
 
 - current account identity.
 - default active key shown only at creation.
@@ -3068,8 +3067,6 @@ The implementation MAY serve it from the gateway or front door, but the contract
 - quota remaining.
 - rating widget.
 - capacity/signup closed banner.
-
-If the front door owns rendering, the gateway MUST provide API endpoints sufficient for these functions.
 
 ### 5.10 `GET /privacy`
 
@@ -3134,6 +3131,8 @@ The gateway MUST reject callbacks whose `redirect_uri` does not exactly match an
 Local development MUST use a separate OAuth app when using `http://localhost:{port}/auth/github/callback`.
 
 The allowlist MUST be configured at `auth.oauth.callback_allowlist`, and an empty list MUST fail gateway startup.
+
+A sign-in MUST end at an address in `auth.oauth.return_to_allowlist`. A start without a `return_to` parameter MUST redirect to the console's sign-in, which shows the §12.6 disclosure; an address not in the list MUST be refused. The redirect carries a single-use handoff token, and the API key is created only when that token is exchanged.
 
 ### 6.2 Email magic link
 
@@ -3938,7 +3937,7 @@ The front door MUST be able to consume:
 - `POST /auth/demo-session` to obtain HMAC-signed demo tokens.
 - `POST /v1/chat/completions` with `X-Demo-Token` for demo chat.
 - GitHub OAuth start URL for "Get API key".
-- `/account` or account API endpoints for usage and keys.
+- account API endpoints for usage and keys.
 - `GET /v1/usage` for authenticated usage.
 - `POST /v1/feedback` for rating widget.
 
@@ -3962,9 +3961,9 @@ The token MUST be tiny enough for browser headers.
 
 The token MUST not be a bearer API key.
 
-### 12.4 Account page contract
+### 12.4 Account UI contract
 
-The account page MUST show:
+The console MUST show:
 
 - identity provider.
 - key creation result once.
@@ -3979,7 +3978,7 @@ The account page MUST show:
 
 ### 12.5 Docs section contract
 
-The front door MUST include a single-page docs section.
+The docs live at `https://malibu.tech/docs`. The gateway's `/docs` MUST redirect there.
 
 Docs MUST include curl, Python, and JavaScript examples.
 
@@ -4021,7 +4020,7 @@ The signup flow MUST NOT describe Tier 1 as provider-private, attested, encrypte
 
 ### 13.1 Required docs content
 
-The single-page docs MUST include:
+The docs MUST include:
 
 - how to get a key.
 - OAuth flow walkthrough.
@@ -4096,13 +4095,13 @@ Docs MUST map:
 
 ### 13.5 Tier 1 and model identity caveats
 
-The single-page docs MUST include a "Tier 1 disclosure" subsection explaining that buyer prompts and provider responses are processed as plaintext on provider hardware; providers can technically observe prompts and outputs routed through their machine; hardware attestation is not performed; model identity is provider-reported; verified settlement language is constrained by the provider-reported-hash caveat; settlement-integrity labels are receipt-bound for covered paid entrypoints while verified-model settlement is in enforce mode and disclosure-only in observe mode; compute integrity is sampled distribution-drift gate logic whose buyer-visible settlement effect remains unavailable until live policy activation, conformance reconciliation, and production verification explicitly make it available; and Tier 1 makes no private-inference, hardware-attestation, runtime-binary-attestation, provider-private-prompt, untrusted-provider, malicious-output-prevention, provider-falsified-model-measurement detection, honest-computation-proof, hardware-integrity-proof, or binary-integrity-proof claims.
+The docs MUST include a "Tier 1 disclosure" subsection explaining that buyer prompts and provider responses are processed as plaintext on provider hardware; providers can technically observe prompts and outputs routed through their machine; hardware attestation is not performed; model identity is provider-reported; verified settlement language is constrained by the provider-reported-hash caveat; settlement-integrity labels are receipt-bound for covered paid entrypoints while verified-model settlement is in enforce mode and disclosure-only in observe mode; compute integrity is sampled distribution-drift gate logic whose buyer-visible settlement effect remains unavailable until live policy activation, conformance reconciliation, and production verification explicitly make it available; and Tier 1 makes no private-inference, hardware-attestation, runtime-binary-attestation, provider-private-prompt, untrusted-provider, malicious-output-prevention, provider-falsified-model-measurement detection, honest-computation-proof, hardware-integrity-proof, or binary-integrity-proof claims.
 
-When `routing.sticky_enabled: true`, the single-page docs MUST include a "Sticky affinity" subsection explaining `X-MacProvider-Conversation`, `DELETE /v1/sticky`, the configured `sticky_ttl_s`, and the privacy tradeoff that related requests may be preferentially routed to the same provider during the TTL. When `routing.sticky_enabled: false`, this subsection is optional and, if present, MUST clearly state sticky affinity is disabled.
+When `routing.sticky_enabled: true`, the docs MUST include a "Sticky affinity" subsection explaining `X-MacProvider-Conversation`, `DELETE /v1/sticky`, the configured `sticky_ttl_s`, and the privacy tradeoff that related requests may be preferentially routed to the same provider during the TTL. When `routing.sticky_enabled: false`, this subsection is optional and, if present, MUST clearly state sticky affinity is disabled.
 
-The single-page docs MUST include a "Model identity caveat" subsection explaining that model `id` is provider-reported, catalog-known hash status is distinct from settlement enforcement, and neither detects a provider falsifying its own loaded-model hash measurement.
+The docs MUST include a "Model identity caveat" subsection explaining that model `id` is provider-reported, catalog-known hash status is distinct from settlement enforcement, and neither detects a provider falsifying its own loaded-model hash measurement.
 
-The single-page docs MUST avoid wording that invites buyers to infer provider-private prompts from statements about avoiding AWS, GCP, Azure, or other hyperscalers.
+The docs MUST avoid wording that invites buyers to infer provider-private prompts from statements about avoiding AWS, GCP, Azure, or other hyperscalers.
 
 Any README.md for an operator-distributed client SDK MUST include the same Tier 1 disclosure and model identity caveat before its first sensitive-prompt example. When `routing.sticky_enabled: true`, that README MUST also include the sticky affinity disclosure before its first `X-MacProvider-Conversation` example.
 
@@ -4223,7 +4222,6 @@ listen:
 
 public:
   base_url: https://api.malibu.tech
-  account_path: /account
 
 coordinators:
   - name: pearl-local
@@ -4641,7 +4639,7 @@ Verification:
 3. Confirm account is created.
 4. Confirm one active API key is issued.
 5. Confirm full key is displayed once.
-6. Refresh account page.
+6. Refresh the console.
 
 Pass condition:
 
@@ -4850,9 +4848,9 @@ Pass condition:
 
 Verification:
 
-1. Load account page.
+1. Load the console.
 2. Submit overall rating.
-3. Refresh account page.
+3. Refresh the console.
 4. Call feedback summary as operator.
 
 Pass condition:
@@ -4927,8 +4925,8 @@ Branches:
 
 - Branch A, matching callback:
   - Action: `GET /auth/github/callback?code=<valid-code>&state=<valid-state>&redirect_uri=https://api.malibu.tech/auth/github/callback`
-  - Expected: HTTP 302 redirect response with `Location: /account`; body MAY be empty and MUST NOT contain an OpenAI error envelope.
-  - Verification: `curl -i -o /dev/null -w "%{http_code} %{redirect_url}\n" "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<valid-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -Eq '^302 .*/account'`
+  - Expected: HTTP 302 redirect response whose `Location` is the sign-in's return address with a `handoff` or `error` parameter; body MAY be empty and MUST NOT contain an OpenAI error envelope.
+  - Verification: `curl -i -o /dev/null -w "%{http_code} %{redirect_url}\n" "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<valid-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -Eq '^302 .*/console/auth/callback.html'`
 - Branch B, mismatched callback:
   - Action: `GET /auth/github/callback?code=<valid-code>&state=<valid-state>&redirect_uri=https://evil.example/callback`
   - Expected: HTTP 400 with JSON `{"error":{"type":"invalid_request_error","code":"oauth_callback_not_allowed"}}`; no account or key is issued.
@@ -4997,8 +4995,8 @@ Branches:
   - Verification: `curl -si "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<forged-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -q "HTTP/.* 400" && curl -s "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<forged-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | jq -e '.error.type == "invalid_request_error" and .error.code == "oauth_state_invalid"'`
 - Branch B, valid session-bound state:
   - Action: `GET /auth/github/callback?code=<valid-code>&state=<stored-state>&redirect_uri=https://api.malibu.tech/auth/github/callback`
-  - Expected: HTTP 302 redirect response with `Location: /account`; body MAY be empty and MUST NOT contain `oauth_state_invalid`.
-  - Verification: `curl -i -o /dev/null -w "%{http_code} %{redirect_url}\n" "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<stored-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -Eq '^302 .*/account'`
+  - Expected: HTTP 302 redirect response whose `Location` is the sign-in's return address with a `handoff` or `error` parameter; body MAY be empty and MUST NOT contain `oauth_state_invalid`.
+  - Verification: `curl -i -o /dev/null -w "%{http_code} %{redirect_url}\n" "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<stored-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -Eq '^302 .*/console/auth/callback.html'`
 
 Go verification: `go test ./phase5-gateway/... -run TestOAuthStateCSRF`
 
@@ -5012,8 +5010,8 @@ Branches:
 
 - Branch A, allowed `read:user` scope:
   - Action: simulate a callback with granted scope exactly `read:user`.
-  - Expected: HTTP 302 redirect response with `Location: /account`; body MAY be empty and MUST NOT contain an OpenAI error envelope.
-  - Verification: `curl -i -o /dev/null -w "%{http_code} %{redirect_url}\n" "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<valid-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -Eq '^302 .*/account'`
+  - Expected: HTTP 302 redirect response whose `Location` is the sign-in's return address with a `handoff` or `error` parameter; body MAY be empty and MUST NOT contain an OpenAI error envelope.
+  - Verification: `curl -i -o /dev/null -w "%{http_code} %{redirect_url}\n" "https://api.malibu.tech/auth/github/callback?code=<valid-code>&state=<valid-state>&redirect_uri=https://api.malibu.tech/auth/github/callback" | grep -Eq '^302 .*/console/auth/callback.html'`
 - Branch B, elevated repository, organization, gist, or write scope:
   - Action: simulate a callback whose granted scope includes an elevated scope.
   - Expected: HTTP 403 with JSON `{"error":{"type":"permission_error","code":"oauth_scope_forbidden"}}` and an audit event with `event_type: "oauth_scope_rejected"`.
@@ -5281,7 +5279,7 @@ Most decisions are locked.
 The following implementation details remain genuinely open:
 
 1. Which email provider, if any, has the lowest practical free-tier operator cost for v1 magic links?
-2. Should `/account` be served by the gateway or entirely by the Vercel front door using gateway JSON endpoints?
+2. (Answered in v0.9.95: the console is the account UI.)
 3. Should token estimation use a lightweight tokenizer package in Go or a deterministic byte/word heuristic until provider usage is reliable?
 4. Should runtime kill-switch toggling use config file reload, SQLite runtime config, or an operator admin endpoint first?
 5. What exact public copy should the beta-paused and signup-closed states use?

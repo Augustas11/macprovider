@@ -1284,8 +1284,8 @@ retained.
 telemetry — no upload, no analytics, no remote logging. The machine
 fingerprint (`ram_gb`, `chip`, `os_version`, `binary_version`)
 appears in `tune_runs.machine_*` columns and in the FR-F.2 JSON
-output for local consumption by `console.malibu.tech` (when the
-operator chooses to share that JSON). A classic SPEC-013 benchmark/probe run
+output, which stays on the machine unless the operator chooses to
+share it. A classic SPEC-013 benchmark/probe run
 performs no network egress except the **HuggingFace pre-warm fetch path selected
 by FR-D.1** — i.e. either:
 

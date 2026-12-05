@@ -114,7 +114,7 @@ func TestCORSOriginCaseSensitive(t *testing.T) {
 
 func TestCORSNotAppliedToNonDemoEndpoints(t *testing.T) {
 	h, _, _, _ := newTestHarness(t, fakeOAuth{}, WithHTTPClient(modelsOKClient()))
-	for _, path := range []string{"/account", "/auth/github/callback", "/admin/feedback-summary"} {
+	for _, path := range []string{"/docs", "/auth/github/callback", "/admin/feedback-summary"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		req.Header.Set("Origin", "https://console.malibu.tech")
 		resp := httptest.NewRecorder()

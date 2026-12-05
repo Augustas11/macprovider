@@ -9,7 +9,6 @@ proxy:
 
 public:
   base_url: https://api.malibu.tech
-  account_path: /account
 
 coordinator:
   buyer_url: http://127.0.0.1:8443
@@ -96,8 +95,9 @@ limits:
     zai-org/glm-5.3-flash-uncensored: 65536
   # Reserve a model's slots for some accounts: all other accounts together may
   # have at most max_in_flight requests running on it. Others wait up to 10
-  # seconds for a place, then get a retryable 429. Keys match like
-  # model_max_output_tokens. Read at startup; a change needs a restart.
+  # seconds for a place (swarm seats longer), then get a retryable 429. Keys match like
+  # model_max_output_tokens. Read at startup; a change needs a restart. Do not
+  # limit a model that is in the coordinator's routing.model_classes.
   # model_shared_concurrency:
   #   example-org/example-model:
   #     max_in_flight: 2

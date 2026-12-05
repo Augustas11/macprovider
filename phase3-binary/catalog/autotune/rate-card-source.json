@@ -26,7 +26,7 @@
       "prompt_rate_per_mtok": 13500
     }
   },
-  "generated_at": "2026-12-04T16:29:00Z",
+  "generated_at": "2026-12-05T02:05:00Z",
   "global_multiplier_ppm": 1000000,
   "policy_version": "autotune-policy-v1",
   "provider_share_bps": 9000,
@@ -187,9 +187,9 @@
       "prompt_rate_per_mtok": 96000
     },
     "zai-org/glm-5.3-flash-uncensored": {
-      "completion_rate_per_mtok": 520000,
+      "completion_rate_per_mtok": 320000,
       "prompt_cache_hit_rate_per_mtok": 24000,
-      "prompt_rate_per_mtok": 120000
+      "prompt_rate_per_mtok": 96000
     }
   },
   "schema_version": "macprovider.rate-card-source.v1",

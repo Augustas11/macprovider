@@ -17,7 +17,7 @@ it can no longer drift. Do not hand-edit the table; edit each spec's
 | SPEC-006 | Buyer API Gateway: Mac Provider's first public buyer surface | normative | complete | pending: 29 | [SPEC-006-buyer-api.md](SPEC-006-buyer-api.md) |
 | SPEC-007 | Internal Operator Protocol Explorer | normative | pending | pending corpus migration | [SPEC-007-explorer.md](SPEC-007-explorer.md) |
 | SPEC-008 | Tier-2 Trust Layer | normative | pending | pending: 4 | [SPEC-008-tier2.md](SPEC-008-tier2.md) |
-| SPEC-009 | MacProvider Console v2 | normative | pending | pending corpus migration | [SPEC-009-console-v2.md](SPEC-009-console-v2.md) |
+| SPEC-009 | MacProvider Console v2 | deprecated | pending | pending corpus migration | [SPEC-009-console-v2.md](SPEC-009-console-v2.md) |
 | SPEC-010 | Provider Model Catalog | normative | pending | conformant: 2, pending: 7 | [SPEC-010-model-catalog.md](SPEC-010-model-catalog.md) |
 | SPEC-011 | Operator-Pushed Warm Swap | normative | pending | pending corpus migration | [SPEC-011-operator-pushed-warm-swap.md](SPEC-011-operator-pushed-warm-swap.md) |
 | SPEC-012 | Coordinator Demand-Pull Model Swap and Buyer Cold-Model Visibility | draft | pending | pending corpus migration | [SPEC-012-coordinator-demand-pull.md](SPEC-012-coordinator-demand-pull.md) |

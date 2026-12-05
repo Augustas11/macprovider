@@ -264,7 +264,7 @@ Publish one stable HTTP contract — under `/v1/stats/*` on the
 coordinator — for the macprovider network's read-only summary
 statistics, consumed by three classes of clients:
 
-1. `console.malibu.tech` — buyer-facing public web surface.
+1. `malibu.tech/console` — buyer-facing public web surface.
 2. `portal.malibu.tech` — seller-facing provider portal
    (SPEC-014). The portal consumes the same public contract for
    network stats; own-provider exact earnings come from SPEC-014-owned
@@ -471,7 +471,7 @@ same binary on the same path. No new long-running service.
 
 Any HTTP client reading `/v1/stats/*`. Three classes:
 
-- **Console** — `console.malibu.tech` (buyer-facing public web).
+- **Console** — `malibu.tech/console` (buyer-facing public web).
 - **Portal** — `portal.malibu.tech` (provider portal, SPEC-014).
 - **Partner** — any third-party origin; treated as fully external.
 
@@ -3391,7 +3391,7 @@ challenge each and propose pins for v0.2.
   consumer of `/v1/stats/*` will live at production launch:
   (a) embedded in the buyer console as a new section,
   (b) a new `frontdoor/network-stats/*` mini-app, or (c) lifted from
-  the vercel preview into the in-repo console. v0.1 of the API is
+  the vercel preview into the buyer console. v0.1 of the API is
   agnostic; this is a follow-up SPEC-? UI spec. Surfaced by codex
   round 1, q2.
 - **Q13 — Rewards source semantics.** §9.1a defers `earnings_rewards_*`

@@ -33,7 +33,6 @@ func TestValidateRejectsStructuralMisconfig(t *testing.T) {
 		"listen.port":         func(c *Config) { c.Listen.Port = 70000 },
 		"trusted_cidrs":       func(c *Config) { c.Proxy.TrustedCIDRs = nil },
 		"public.base_url":     func(c *Config) { c.Public.BaseURL = "not-a-url" },
-		"public.account_path": func(c *Config) { c.Public.AccountPath = "account" },
 		"storage.driver":      func(c *Config) { c.Storage.Driver = "postgres" },
 		"storage.db_path":     func(c *Config) { c.Storage.DBPath = "" },
 		"coordinator.buyer_url": func(c *Config) {

@@ -67,7 +67,7 @@ func TestStrangerKeyOpenAIChatUsageFlow(t *testing.T) {
 	if resp.Code != http.StatusFound {
 		t.Fatalf("oauth callback status=%d body=%s", resp.Code, resp.Body.String())
 	}
-	fullKey := findCookie(resp, "mp_new_api_key")
+	fullKey := exchangeHandoff(t, h, resp)
 	if !strings.HasPrefix(fullKey, "mp_") {
 		t.Fatalf("issued key=%q", fullKey)
 	}
@@ -94,48 +94,6 @@ func TestStrangerKeyOpenAIChatUsageFlow(t *testing.T) {
 	}
 	if quota["daily_tokens_reserved"].(float64) != 0 {
 		t.Fatalf("daily_tokens_reserved=%v want 0", quota["daily_tokens_reserved"])
-	}
-}
-
-func TestAccountPageDisplaysNewKeyOnce(t *testing.T) {
-	h, _, _, _ := newTestHarness(t, fakeOAuth{identity: auth.OAuthIdentity{ProviderUserID: "account-once", Scopes: []string{"read:user"}}})
-	state, cookie := startOAuth(t, h, "https://api.malibu.tech/auth/github/callback")
-	req := httptest.NewRequest(http.MethodGet, "/auth/github/callback?code=ok&state="+url.QueryEscape(state), nil)
-	req.AddCookie(cookie)
-	resp := httptest.NewRecorder()
-	h.ServeHTTP(resp, req)
-	if resp.Code != http.StatusFound {
-		t.Fatalf("oauth callback status=%d body=%s", resp.Code, resp.Body.String())
-	}
-	fullKey := findCookie(resp, "mp_new_api_key")
-	if fullKey == "" {
-		t.Fatalf("new key cookie missing")
-	}
-	for _, cookie := range resp.Result().Cookies() {
-		if cookie.Name == "mp_new_api_key" && !cookie.Secure {
-			t.Fatalf("mp_new_api_key cookie is not Secure")
-		}
-	}
-
-	accountReq := httptest.NewRequest(http.MethodGet, "/account", nil)
-	accountReq.AddCookie(&http.Cookie{Name: "mp_new_api_key", Value: fullKey, Path: "/account"})
-	accountResp := httptest.NewRecorder()
-	h.ServeHTTP(accountResp, accountReq)
-	if accountResp.Code != http.StatusOK {
-		t.Fatalf("account status=%d body=%s", accountResp.Code, accountResp.Body.String())
-	}
-	if !strings.Contains(accountResp.Body.String(), fullKey) {
-		t.Fatalf("account page did not display key once")
-	}
-
-	refreshReq := httptest.NewRequest(http.MethodGet, "/account", nil)
-	refreshResp := httptest.NewRecorder()
-	h.ServeHTTP(refreshResp, refreshReq)
-	if refreshResp.Code != http.StatusOK {
-		t.Fatalf("refresh status=%d body=%s", refreshResp.Code, refreshResp.Body.String())
-	}
-	if strings.Contains(refreshResp.Body.String(), fullKey) || strings.Contains(refreshResp.Body.String(), "mp_") {
-		t.Fatalf("refresh redisplayed key: %s", refreshResp.Body.String())
 	}
 }
 
@@ -707,8 +665,7 @@ func TestClientIPDetectionRejectsForgedXFF(t *testing.T) {
 }
 
 // TestOAuthMintActionIssuesFreshKeyForExistingAccount exercises the
-// `?action=mint` flow added so the /account page's "sign in again to mint a
-// new one" copy is actually truthful for existing accounts. Without the
+// `?action=mint` flow that lets an existing account get a new key. Without the
 // action, the existing-account branch of handleGitHubCallback issues no key
 // — which is what dropped us into the chicken-and-egg state where a user
 // who lost their key had no in-product path to recover.
@@ -790,7 +747,7 @@ func TestOAuthMintActionDoesNotSetCookie(t *testing.T) {
 	h, _, _, _ := newTestHarness(t, fakeOAuth{identity: auth.OAuthIdentity{
 		ProviderUserID: "no-action-cookie", Scopes: []string{"read:user"},
 	}})
-	startURL := "/auth/github/start?action=mint&redirect_uri=" + url.QueryEscape("https://api.malibu.tech/auth/github/callback")
+	startURL := "/auth/github/start?action=mint&return_to=" + url.QueryEscape(testReturnTo) + "&redirect_uri=" + url.QueryEscape("https://api.malibu.tech/auth/github/callback")
 	req := httptest.NewRequest(http.MethodGet, startURL, nil)
 	resp := httptest.NewRecorder()
 	h.ServeHTTP(resp, req)
@@ -822,7 +779,7 @@ func TestOAuthMintActionIsBoundToStateAcrossInterleavedFlows(t *testing.T) {
 	}
 
 	// Tab A: start mint flow but never complete callback.
-	mintStartReq := httptest.NewRequest(http.MethodGet, "/auth/github/start?action=mint&redirect_uri="+url.QueryEscape("https://api.malibu.tech/auth/github/callback"), nil)
+	mintStartReq := httptest.NewRequest(http.MethodGet, "/auth/github/start?action=mint&return_to="+url.QueryEscape(testReturnTo)+"&redirect_uri="+url.QueryEscape("https://api.malibu.tech/auth/github/callback"), nil)
 	mintStartResp := httptest.NewRecorder()
 	h.ServeHTTP(mintStartResp, mintStartReq)
 	if mintStartResp.Code != http.StatusFound {
@@ -838,11 +795,11 @@ func TestOAuthMintActionIsBoundToStateAcrossInterleavedFlows(t *testing.T) {
 }
 
 // completeOAuth runs one full /auth/github/start → /auth/github/callback
-// round-trip with an optional action and returns the value of the
-// mp_new_api_key cookie (empty if not set).
+// round-trip with an optional action and returns the issued API key (empty if
+// none).
 func completeOAuth(t *testing.T, h http.Handler, action, redirectURI string) string {
 	t.Helper()
-	startPath := "/auth/github/start?redirect_uri=" + url.QueryEscape(redirectURI)
+	startPath := "/auth/github/start?return_to=" + url.QueryEscape(testReturnTo) + "&redirect_uri=" + url.QueryEscape(redirectURI)
 	if action != "" {
 		startPath += "&action=" + url.QueryEscape(action)
 	}
@@ -870,12 +827,12 @@ func completeOAuth(t *testing.T, h http.Handler, action, redirectURI string) str
 	if callbackResp.Code != http.StatusFound {
 		t.Fatalf("callback status=%d body=%s", callbackResp.Code, callbackResp.Body.String())
 	}
-	return findCookie(callbackResp, "mp_new_api_key")
+	return exchangeHandoff(t, h, callbackResp)
 }
 
 func TestPublicEndpointAllowlistDoesNotExposeCoordinatorInternals(t *testing.T) {
 	h, _, _, _ := newTestHarness(t, fakeOAuth{}, WithHTTPClient(noopClient()))
-	for _, path := range []string{"/admin/foo", "/poolz", "/ws/provider"} {
+	for _, path := range []string{"/admin/foo", "/poolz", "/ws/provider", "/account"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		resp := httptest.NewRecorder()
 		h.ServeHTTP(resp, req)

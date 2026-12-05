@@ -545,7 +545,6 @@ func assertBuyerDisclosureSurfaces(t *testing.T) {
 	for _, rel := range []string{
 		"specs/SPEC-006-buyer-api.md",
 		"phase5-gateway/internal/router/disclosure.go",
-		"phase5-gateway/internal/router/templates/docs.md",
 	} {
 		raw, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {

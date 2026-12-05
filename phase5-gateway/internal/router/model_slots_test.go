@@ -299,7 +299,8 @@ func TestModelSlotsReleasedOnErrorAndPanic(t *testing.T) {
 }
 
 func TestModelSlotsSwarmSeatsWaitTheirTurn(t *testing.T) {
-	sh := newSlotHarness(t, 1, 20*time.Second)
+	// Every seat runs longer than the wait an ordinary request gets.
+	sh := newSlotHarness(t, 1, 10*time.Millisecond)
 	key := sh.key("acct_a")
 	agent := func(name string) string {
 		return fmt.Sprintf(`{"agent_name":%q,"model_name":%q,"max_tokens":8}`, name, slotModel)
@@ -322,6 +323,79 @@ func TestModelSlotsSwarmSeatsWaitTheirTurn(t *testing.T) {
 	sh.waitFree()
 }
 
+func TestModelSlotsOneAccountCannotFillTheQueue(t *testing.T) {
+	sh := newSlotHarness(t, 1, 20*time.Second)
+	flood := sh.key("acct_a")
+	var admitted []<-chan *httptest.ResponseRecorder
+	admitted = append(admitted, sh.chat(flood, slotModel))
+	sh.waitStarted(1)
+	slots := sh.s.modelSlots[config.NormalizeModelKey(slotModel)]
+	pending := func(want int) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			slots.mu.Lock()
+			n := slots.accounts["acct_a"]
+			slots.mu.Unlock()
+			if n == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("acct_a has %d requests, want %d", n, want)
+			}
+		}
+	}
+	for range 7 {
+		admitted = append(admitted, sh.chat(flood, slotModel))
+	}
+	pending(8) // newSlotHarness sets AccountConcurrency to 8.
+	refused := slotRecv(t, sh.chat(flood, slotModel), "request over the account limit")
+	if refused.Code != http.StatusTooManyRequests || !strings.Contains(refused.Body.String(), "account_concurrency_exceeded") {
+		t.Fatalf("status=%d body=%s", refused.Code, refused.Body.String())
+	}
+	if sh.reservations() != 1 {
+		t.Fatalf("reservations=%d, want only the running request's", sh.reservations())
+	}
+	admitted = append(admitted, sh.chat(sh.key("acct_b"), slotModel))
+	for i := range admitted {
+		if i > 0 {
+			sh.waitStarted(1)
+		}
+		sh.finish <- struct{}{}
+	}
+	for _, done := range admitted {
+		if resp := slotRecv(t, done, "admitted request"); resp.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+		}
+	}
+	pending(0)
+}
+
+func TestModelSlotsSwarmSeatsDoNotKeepOthersOut(t *testing.T) {
+	sh := newSlotHarness(t, 1, 2*time.Second)
+	hold, err := sh.s.acquireModelSlot(context.Background(), slotModel, "acct_a", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	order := make(chan string, 2)
+	wait := func(ctx context.Context, name string) {
+		release, err := sh.s.acquireModelSlot(ctx, slotModel, name, 8)
+		if err != nil {
+			order <- name + " refused"
+			return
+		}
+		order <- name
+		release()
+	}
+	go wait(withSwarmSeatUsageObserver(context.Background(), func(swarmSeatUsageObservation) {}), "seat")
+	time.Sleep(time.Second)
+	go wait(context.Background(), "ordinary")
+	time.Sleep(1500 * time.Millisecond) // The seat's first wait has ended, the ordinary one has not.
+	hold()
+	if first, second := slotRecv(t, order, "first"), slotRecv(t, order, "second"); first != "ordinary" || second != "seat" {
+		t.Fatalf("served %q then %q, want the ordinary request first", first, second)
+	}
+}
+
 func TestModelSlotsRelayBlindRefusedBeforeConsume(t *testing.T) {
 	res, _ := pilotReservationFixture(t, false)
 	raw := pilotEnvelopeFixture(t, res)
@@ -337,8 +411,8 @@ func TestModelSlotsRelayBlindRefusedBeforeConsume(t *testing.T) {
 		return responseWithBody(http.StatusNotFound, nil, `{}`), nil
 	})}))
 	s.modelSlotWait = 10 * time.Millisecond
-	release, ok := s.acquireModelSlot(context.Background(), "test-model", "acct_b")
-	if !ok {
+	release, err := s.acquireModelSlot(context.Background(), "test-model", "acct_b", 1)
+	if err != nil {
 		t.Fatal("first place refused")
 	}
 	defer release()

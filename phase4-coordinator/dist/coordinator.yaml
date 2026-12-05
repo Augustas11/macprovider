@@ -513,10 +513,10 @@ rewards:
       prompt_credits_per_mtok: 96000         # $0.096/M
       prompt_cache_hit_credits_per_mtok: 24000 # $0.024/M prefix-cache hit
       completion_credits_per_mtok: 320000     # $0.32/M
-    zai-org/glm-5.3-flash-uncensored: # #2636 uncensored build, operator-set price 2026-12-04 (no OpenRouter market)
-      prompt_credits_per_mtok: 120000         # $0.12/M
+    zai-org/glm-5.3-flash-uncensored: # #2636 uncensored build, operator-set price 2026-12-05, equal to zai-org/glm-5.3-flash
+      prompt_credits_per_mtok: 96000         # $0.096/M
       prompt_cache_hit_credits_per_mtok: 24000 # $0.024/M prefix-cache hit
-      completion_credits_per_mtok: 520000    # $0.52/M
+      completion_credits_per_mtok: 320000    # $0.32/M
     hygaard/sage-s2.1-flash-oq4e-mtp:      # derived rate row, follows zai-org/glm-5.3-flash (policy derived_rate_rows); operator-approved market reprice 2026-11-30
       prompt_credits_per_mtok: 96000         # $0.096/M
       prompt_cache_hit_credits_per_mtok: 24000 # $0.024/M prefix-cache hit
