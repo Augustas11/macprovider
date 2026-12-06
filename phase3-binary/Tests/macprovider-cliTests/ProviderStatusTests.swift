@@ -1,5 +1,6 @@
 import Foundation
 import MacProviderCore
+import MalibuEngineProtocol
 import XCTest
 @testable import macprovider_cli
 
@@ -1655,6 +1656,45 @@ final class ProviderStatusTests: XCTestCase {
         XCTAssertTrue(RouterHandler.localStatusCapabilities.contains("buyer_serving_hold_v1"))
     }
 
+    func testStatusIncludesSplitEngineArchitectureModeOnlyWithEngineSnapshot() async {
+        let status = ProviderStatus(modelID: "m", modelLoaded: true, capacity: makeCapacity())
+        let snapshot = await status.snapshot()
+
+        let monoBody = RouterHandler.statusResponse(snapshot, providerID: "provider-a", coordinatorURL: nil)
+        XCTAssertNil(monoBody["architecture_mode"])
+        XCTAssertNil(monoBody["engine_runtime"])
+
+        let engineSnapshot = EngineRuntimeSnapshot(
+            instanceID: "engine-1",
+            pid: 1234,
+            binaryVersion: "1.8.320",
+            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            uptimeSeconds: 10,
+            state: "warm",
+            modelID: "m",
+            modelLoaded: true
+        )
+        let splitBody = RouterHandler.statusResponse(
+            snapshot,
+            providerID: "provider-a",
+            coordinatorURL: nil,
+            engineRuntimeSnapshot: engineSnapshot
+        )
+        XCTAssertEqual(splitBody["architecture_mode"] as? String, "split_engine_v1")
+        XCTAssertNotNil(splitBody["engine_runtime"] as? [String: Any])
+    }
+
+    func testExternalSlotsOccupiedCountsAgainstLocalAdmission() async {
+        let cap = ProviderCapacity(maxContextOverride: 8192, maxConcurrencyOverride: 2)
+        let status = ProviderStatus(modelID: "m", modelLoaded: true, capacity: cap)
+        await status.setExternalSlotsOccupied(2)
+        let lease = LocalPreemptionLease()
+        let admission = await status.beginLocalRequest(lease, isCancelled: { false })
+        guard case .preempted = admission else {
+            return XCTFail("Expected local request to be preempted/refused when externalSlotsOccupied saturates slots, got \(admission)")
+        }
+    }
+
     func testStatusDoesNotCallOfflineFallbackBuyerServing() async {
         let status = ProviderStatus(modelID: "m", modelLoaded: true, capacity: makeCapacity())
         await status.setCoordinatorSession(connected: true)
@@ -2668,6 +2708,52 @@ final class ProviderStatusTests: XCTestCase {
         let supportedAgain = await activeRuntime.kvDiskTierSnapshot()
         XCTAssertNil(supportedAgain?.unsupportedReason)
         await activeTier.shutdown()
+    }
+
+    func testExternalRequestAdmissionHonorsDrainAndSelfCheckHoldWithoutBuyerStats() async {
+        let status = ProviderStatus(
+            modelID: "model-a",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: 2)
+        )
+
+        // Admitted while ready: visible to hasInferenceWork() & drain, invisible to buyer stats.
+        let admitted = await status.admitExternalRequest()
+        guard case .admitted = admitted else {
+            return XCTFail("Expected external request admission when ready, got \(admitted)")
+        }
+        var hasWork = await status.hasInferenceWork()
+        var predating = await status.hasInferenceWorkPredatingSelfCheckAdmissionHold()
+        XCTAssertTrue(hasWork)
+        XCTAssertTrue(predating)
+
+        // Draining refuses new external requests and waits for in-flight external work to finish.
+        await status.setState(.draining, reason: "test_drain")
+        let whileDraining = await status.admitExternalRequest()
+        XCTAssertEqual(whileDraining, .pausedOrDraining)
+        let drainedQuickly = await status.waitUntilDrained(timeoutSeconds: 0)
+        XCTAssertFalse(drainedQuickly)
+
+        await status.finishExternalRequest()
+        hasWork = await status.hasInferenceWork()
+        predating = await status.hasInferenceWorkPredatingSelfCheckAdmissionHold()
+        XCTAssertFalse(hasWork)
+        XCTAssertFalse(predating)
+        let drainedAfterFinish = await status.waitUntilDrained(timeoutSeconds: 0)
+        XCTAssertTrue(drainedAfterFinish)
+
+        // Returning to ready then entering CB self-check hold refuses new external requests.
+        await status.setState(.ready, reason: "test_ready")
+        let holdSkipReason = await status.beginSelfCheckAdmissionHold(expectedEndAt: Date().addingTimeInterval(5))
+        XCTAssertNil(holdSkipReason)
+        let whileHeld = await status.admitExternalRequest()
+        XCTAssertEqual(whileHeld, .selfCheckHold)
+        await status.endSelfCheckAdmissionHold(outcome: "pass")
+
+        // External work never increments buyer stats.
+        let snap = await status.snapshot()
+        XCTAssertEqual(snap.requestsTotal, 0)
+        XCTAssertEqual(snap.requestsToday, 0)
     }
 }
 

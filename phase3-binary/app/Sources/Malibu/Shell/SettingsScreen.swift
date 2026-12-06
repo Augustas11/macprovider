@@ -22,10 +22,14 @@ enum SettingsPresentation {
     static let invitesTitle = String(localized: "Invites", comment: "Settings section")
 
     static func aboutRows(_ s: AgentSnapshot, appVersion: String) -> [(String, String)] {
-        [
+        var rows: [(String, String)] = [
             (String(localized: "Malibu app", comment: "Settings about row"), appVersion),
             (String(localized: "Provider software", comment: "Settings about row"), AgentSnapshotPresenter.compatibilitySetLine(s)),
         ]
+        if let engine = s.engineRuntime {
+            rows.append((String(localized: "Engine", comment: "Settings about row"), ProviderScreenPresentation.engineSummaryLine(engine)))
+        }
+        return rows
     }
 
     @MainActor

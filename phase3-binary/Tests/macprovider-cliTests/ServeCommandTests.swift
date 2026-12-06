@@ -2,6 +2,7 @@ import ArgumentParser
 import Darwin
 import Foundation
 import MacProviderCore
+import MalibuEngineProtocol
 import XCTest
 @testable import macprovider_cli
 
@@ -1195,6 +1196,89 @@ final class ServeCommandTests: XCTestCase {
         }
     }
 
+    func testAttachEngineReusesMatchingEngineVerifiedArtifactSHA256AndFailsClosedOnMismatch() async throws {
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("attach-engine-root-\(UUID().uuidString)", isDirectory: true)
+        let durableArtifactDir = rootDir.appendingPathComponent("model-snap", isDirectory: true)
+        let outsideDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("attach-engine-outside-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: durableArtifactDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: outsideDir)
+        }
+
+        let expectedSHA = String(repeating: "b", count: 64)
+        var config = AppConfig.defaults()
+        config.model = "test-public-model"
+        config.modelArtifactRoot = rootDir.path
+        config.modelArtifactPath = durableArtifactDir.path
+        config.modelArtifactSHA256 = expectedSHA
+        config.poolModelID = "pool/AbCdEfGhIjKlMnOpQrStUv/test-model"
+        let inputs = AutotuneStaticInputs(fetch: { _ in
+            throw AutotuneRecommendError.invalidStaticJSON("offline")
+        })
+
+        let reused = try await ServeCommand.runModelArtifactPreflightOutcome(
+            &config,
+            joiningCoordinator: true,
+            staticInputs: inputs,
+            attachEngine: true,
+            engineVerifiedArtifactSHA256: expectedSHA,
+            engineVerifiedArtifactPath: durableArtifactDir.path
+        )
+        XCTAssertEqual(reused.runtimeBinding?.authoritySHA256, expectedSHA)
+        XCTAssertEqual(reused.runtimeBinding?.loadPath, durableArtifactDir.path)
+
+        var mismatchedSHA = config
+        do {
+            _ = try await ServeCommand.runModelArtifactPreflightOutcome(
+                &mismatchedSHA,
+                joiningCoordinator: true,
+                staticInputs: inputs,
+                attachEngine: true,
+                engineVerifiedArtifactSHA256: String(repeating: "c", count: 64),
+                engineVerifiedArtifactPath: durableArtifactDir.path
+            )
+            XCTFail("mismatched engine SHA must fall back to disk verification and fail on empty dir")
+        } catch {
+            // expected
+        }
+
+        var mismatchedPath = config
+        do {
+            _ = try await ServeCommand.runModelArtifactPreflightOutcome(
+                &mismatchedPath,
+                joiningCoordinator: true,
+                staticInputs: inputs,
+                attachEngine: true,
+                engineVerifiedArtifactSHA256: expectedSHA,
+                engineVerifiedArtifactPath: outsideDir.path
+            )
+            XCTFail("mismatched engine load path must fall back to disk verification and fail")
+        } catch {
+            // expected
+        }
+
+        var outsideConfig = config
+        outsideConfig.modelArtifactPath = outsideDir.path
+        do {
+            _ = try await ServeCommand.runModelArtifactPreflightOutcome(
+                &outsideConfig,
+                joiningCoordinator: true,
+                staticInputs: inputs,
+                attachEngine: true,
+                engineVerifiedArtifactSHA256: expectedSHA,
+                engineVerifiedArtifactPath: outsideDir.path
+            )
+            XCTFail("non-durable path outside durableRoot must not skip disk hash")
+        } catch {
+            // expected
+        }
+    }
+
     func testCoordinatorJoinRequiresVerifiedModelArtifactMetadata() async throws {
         var config = AppConfig.defaults()
         config.model = "test-public-model"
@@ -2329,6 +2413,294 @@ final class ServeCommandTests: XCTestCase {
             launchdServiceProcessID: { _ in launchdServiceProcessID }
         )
     }
+
+    func testRemoteEngineSwitchModelForwardsRealSwapSignalsAndRejectsOverlap() async throws {
+        let dir = URL(fileURLWithPath: "/tmp/mp-swp-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let delegate = SwitchTestEngineDelegate()
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack = try await client.connect()
+        let remote = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack.snapshot,
+            client: client
+        )
+        await remote.attachEventObserver()
+        defer { Task { await client.detach(keepWarm: true) } }
+
+        let stream = await remote.swapSignals()
+        var iterator = stream.makeAsyncIterator()
+
+        // 1. Accepted swap starts asynchronously; an overlapping request gets .notReady WITHOUT
+        //    polluting the first switch's stream with .failed (M6).
+        delegate.nextSwitchResponse = .accepted
+        _ = try await remote.beginSwap(targetModelID: "model-b")
+
+        delegate.nextSwitchResponse = .notReady
+        do {
+            _ = try await remote.beginSwap(targetModelID: "model-b")
+            XCTFail("Expected RuntimeStateMachineError.notReady on overlapping switch")
+        } catch let RuntimeStateMachineError.notReady(state) {
+            XCTAssertEqual(state, .loading)
+        }
+
+        // 2. Real engine failure signal propagates as .failed rather than synthetic .completed (M5).
+        let failedDetail = try JSONSerialization.data(withJSONObject: [
+            "target_model_id": "model-b",
+            "outcome": "failed",
+            "reason": "hash_mismatch"
+        ])
+        server.broadcastEvent(EngineEventPush(kind: "swap_signal", snapshot: await delegate.currentEngineSnapshot(), detailJSON: failedDetail))
+        let firstSignal = await iterator.next()
+        guard case .failed(let reason) = firstSignal?.outcome else {
+            return XCTFail("Expected .failed swap signal after engine broadcast, got \(String(describing: firstSignal))")
+        }
+        XCTAssertEqual(reason, "hash_mismatch")
+
+        // 3. Successful swap signal completes cleanly.
+        delegate.nextSwitchResponse = .accepted
+        _ = try await remote.beginSwap(targetModelID: "model-b")
+        let completedDetail = try JSONSerialization.data(withJSONObject: [
+            "target_model_id": "model-b",
+            "outcome": "completed",
+            "new_model_id": "model-b",
+            "new_model_hash": "hash-b"
+        ])
+        server.broadcastEvent(EngineEventPush(kind: "swap_signal", snapshot: await delegate.currentEngineSnapshot(), detailJSON: completedDetail))
+        let secondSignal = await iterator.next()
+        guard case .completed(let newModelID, let newModelHash) = secondSignal?.outcome else {
+            return XCTFail("Expected .completed swap signal, got \(String(describing: secondSignal))")
+        }
+        XCTAssertEqual(newModelID, "model-b")
+        XCTAssertEqual(newModelHash, "hash-b")
+    }
+
+    func testValidateAttachedEngineModelRejectsMismatchAndAcceptsAliasOrMatch() throws {
+        let shaA = String(repeating: "a", count: 64)
+        let shaB = String(repeating: "b", count: 64)
+        func snapshot(modelID: String?, modelLoaded: Bool = true, sha: String? = shaA) -> EngineRuntimeSnapshot {
+            EngineRuntimeSnapshot(
+                instanceID: "engine-1",
+                pid: 123,
+                binaryVersion: "1.8.320",
+                startedAt: Date(),
+                uptimeSeconds: 1,
+                state: "warm",
+                modelID: modelID,
+                modelLoaded: modelLoaded,
+                verifiedArtifactSHA256: sha
+            )
+        }
+
+        // Exact model + SHA match succeeds.
+        XCTAssertNoThrow(try ServeCommand.validateAttachedEngineModel(
+            configuredModel: "org/model-a",
+            catalogModelID: nil,
+            poolModelID: nil,
+            configuredArtifactSHA256: shaA,
+            joiningCoordinator: true,
+            engineSnapshot: snapshot(modelID: "org/model-a")
+        ))
+
+        // Catalog alias match succeeds.
+        XCTAssertNoThrow(try ServeCommand.validateAttachedEngineModel(
+            configuredModel: "org/model-a",
+            catalogModelID: "cat/model-a",
+            poolModelID: nil,
+            configuredArtifactSHA256: shaA,
+            joiningCoordinator: true,
+            engineSnapshot: snapshot(modelID: "cat/model-a")
+        ))
+
+        // Pool alias match succeeds.
+        XCTAssertNoThrow(try ServeCommand.validateAttachedEngineModel(
+            configuredModel: "org/model-a",
+            catalogModelID: nil,
+            poolModelID: "pool-model-a",
+            configuredArtifactSHA256: shaA,
+            joiningCoordinator: true,
+            engineSnapshot: snapshot(modelID: "pool-model-a")
+        ))
+
+        // Unloaded engine is rejected.
+        XCTAssertThrowsError(try ServeCommand.validateAttachedEngineModel(
+            configuredModel: "org/model-a",
+            catalogModelID: nil,
+            poolModelID: nil,
+            configuredArtifactSHA256: shaA,
+            joiningCoordinator: true,
+            engineSnapshot: snapshot(modelID: "org/model-a", modelLoaded: false)
+        ))
+
+        // Mismatched model ID is rejected (M7).
+        XCTAssertThrowsError(try ServeCommand.validateAttachedEngineModel(
+            configuredModel: "org/model-b",
+            catalogModelID: nil,
+            poolModelID: nil,
+            configuredArtifactSHA256: shaB,
+            joiningCoordinator: true,
+            engineSnapshot: snapshot(modelID: "org/model-a", sha: shaA)
+        ))
+
+        // Mismatched SHA on same model ID is rejected (M7).
+        XCTAssertThrowsError(try ServeCommand.validateAttachedEngineModel(
+            configuredModel: "org/model-a",
+            catalogModelID: nil,
+            poolModelID: nil,
+            configuredArtifactSHA256: shaB,
+            joiningCoordinator: true,
+            engineSnapshot: snapshot(modelID: "org/model-a", sha: shaA)
+        ))
+
+        // Joining coordinator requires verified_artifact_sha256 when configured SHA is expected.
+        XCTAssertThrowsError(try ServeCommand.validateAttachedEngineModel(
+            configuredModel: "org/model-a",
+            catalogModelID: nil,
+            poolModelID: nil,
+            configuredArtifactSHA256: shaA,
+            joiningCoordinator: true,
+            engineSnapshot: snapshot(modelID: "org/model-a", sha: nil)
+        ))
+    }
+
+    func testEngineServerBridgeRestoresVerifiedArtifactAfterSameModelReloadOrFailedSwap() async throws {
+        let runtime = try await ModelRuntime(modelID: nil)
+        let status = ProviderStatus(
+            modelID: "org/model-a",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: 1)
+        )
+        let arbiter = EngineAdmissionArbiter(totalSlots: 1, reservedMalibuSlots: 1)
+        let shaA = String(repeating: "a", count: 64)
+        let manifestA = String(repeating: "m", count: 64)
+        let pathA = "/var/tmp/models/model-a"
+        let bridge = EngineServerBridge(
+            enginePort: 18080,
+            modelRuntime: runtime,
+            providerStatus: status,
+            kvDiskTier: nil,
+            admissionArbiter: arbiter,
+            throughputEstimate: 0,
+            verifiedArtifactSHA256: shaA,
+            verifiedArtifactPath: pathA,
+            bootModelID: "org/model-a",
+            bootModelHash: "hash-a",
+            bootWeightsManifestSHA256: manifestA
+        )
+
+        XCTAssertEqual(bridge.currentVerifiedArtifact().sha256, shaA)
+        XCTAssertEqual(bridge.currentVerifiedArtifact().path, pathA)
+
+        // Accepted switch clears verified artifact while swap is in flight.
+        bridge.clearVerifiedArtifact()
+        XCTAssertNil(bridge.currentVerifiedArtifact().sha256)
+        XCTAssertNil(bridge.currentVerifiedArtifact().path)
+
+        // If runtime finishes unloaded or swapped to different model/hash, restore stays fail-closed (nil).
+        bridge.restoreBootVerifiedArtifactIfUnchanged(
+            modelID: "org/model-b",
+            modelHash: "hash-b",
+            weightsManifestSHA256: manifestA,
+            state: .ready,
+            isLoaded: true
+        )
+        XCTAssertNil(bridge.currentVerifiedArtifact().sha256)
+
+        bridge.restoreBootVerifiedArtifactIfUnchanged(
+            modelID: "org/model-a",
+            modelHash: "hash-changed",
+            weightsManifestSHA256: manifestA,
+            state: .ready,
+            isLoaded: true
+        )
+        XCTAssertNil(bridge.currentVerifiedArtifact().sha256)
+
+        bridge.restoreBootVerifiedArtifactIfUnchanged(
+            modelID: "org/model-a",
+            modelHash: "hash-a",
+            weightsManifestSHA256: manifestA,
+            state: .loading,
+            isLoaded: true
+        )
+        XCTAssertNil(bridge.currentVerifiedArtifact().sha256)
+
+        // Same-model reload or failed swap rolling back to boot model/hash/manifest restores SHA and path cleanly.
+        bridge.restoreBootVerifiedArtifactIfUnchanged(
+            modelID: "org/model-a",
+            modelHash: "hash-a",
+            weightsManifestSHA256: manifestA,
+            state: .ready,
+            isLoaded: true
+        )
+        XCTAssertEqual(bridge.currentVerifiedArtifact().sha256, shaA)
+        XCTAssertEqual(bridge.currentVerifiedArtifact().path, pathA)
+    }
+}
+
+private final class SwitchTestEngineDelegate: EngineIPCServerDelegate, @unchecked Sendable {
+    enum SwitchReply { case accepted, notReady }
+    private let lock = NSLock()
+    private var _nextSwitchResponse: SwitchReply = .accepted
+    var nextSwitchResponse: SwitchReply {
+        get { lock.withLock { _nextSwitchResponse } }
+        set { lock.withLock { _nextSwitchResponse = newValue } }
+    }
+
+    func currentEngineSnapshot() async -> EngineRuntimeSnapshot {
+        EngineRuntimeSnapshot(
+            instanceID: "engine-switch-test",
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 1,
+            state: "loading",
+            modelID: "model-a",
+            modelLoaded: true
+        )
+    }
+
+    func handleControlRequest(_ request: EngineControlRequest) async -> EngineControlResponse {
+        if request.action == "switch_model" {
+            switch nextSwitchResponse {
+            case .accepted:
+                return EngineControlResponse(requestID: request.requestID, ok: true)
+            case .notReady:
+                return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "runtime_not_ready", errorMessage: "busy")
+            }
+        }
+        return EngineControlResponse(requestID: request.requestID, ok: true)
+    }
+
+    func runInferenceStream(
+        _ request: EngineInferRequest,
+        streamID: UInt64,
+        onAdmitted: @escaping @Sendable (EngineInferAdmitted) async -> Void,
+        onChunk: @escaping @Sendable (EngineInferChunk) async -> Void,
+        shouldCancel: @escaping @Sendable () -> Bool
+    ) async throws -> EngineInferComplete {
+        EngineInferComplete(content: "", finishReason: "stop", promptTokens: 0, completionTokens: 0, settlementDisposition: "eligible_owner")
+    }
+
+    func handleControllerDetach(controllerEpoch: UInt64, keepWarm: Bool) async {}
 }
 
 private final class LoopbackFetchCounter: @unchecked Sendable {

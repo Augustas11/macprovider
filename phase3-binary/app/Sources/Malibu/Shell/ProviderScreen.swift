@@ -130,7 +130,35 @@ enum ProviderScreenPresentation {
         rows.append(Row(title: String(localized: "Requests", comment: "Provider row"), value: AgentSnapshotPresenter.requestsLine(s)))
         rows.append(Row(title: String(localized: "Tokens", comment: "Provider row"), value: AgentSnapshotPresenter.tokenLine(s)))
         rows.append(Row(title: String(localized: "Current run", comment: "Provider row"), value: AgentSnapshotPresenter.runLine(s)))
+        if let engine = s.engineRuntime {
+            rows.append(Row(title: String(localized: "Engine", comment: "Provider split engine row"), value: engineSummaryLine(engine)))
+            rows.append(Row(title: String(localized: "Control plane", comment: "Provider control plane row"), value: controlPlaneSummaryLine(s)))
+        }
         return rows
+    }
+
+    static func engineSummaryLine(_ engine: InstalledProviderMonitor.EngineRuntimeStatus) -> String {
+        var parts: [String] = []
+        if let pid = engine.pid { parts.append("PID \(pid)") }
+        if let state = engine.state { parts.append(state) }
+        if let uptime = engine.uptimeSeconds { parts.append("\(uptime)s uptime") }
+        if let warm = engine.kvCacheWarm {
+            let entries = engine.kvCacheEntries ?? 0
+            parts.append(warm ? "KV warm (\(entries))" : "KV cold")
+        }
+        if let extSlots = engine.externalSlotsOccupied, extSlots > 0 {
+            parts.append("external slots \(extSlots)")
+        }
+        if let port = engine.enginePort { parts.append(":\(port)") }
+        return parts.isEmpty ? "Connected" : parts.joined(separator: " · ")
+    }
+
+    static func controlPlaneSummaryLine(_ s: AgentSnapshot) -> String {
+        var parts: [String] = []
+        if let pid = s.servicePID { parts.append("PID \(pid)") }
+        if let version = s.cliVersion { parts.append("v\(version)") }
+        parts.append(s.coordinatorConnected == true ? "coordinator connected" : "local")
+        return parts.joined(separator: " · ")
     }
 
     static let endpoints = ["POST /v1/chat/completions", "POST /v1/responses"]

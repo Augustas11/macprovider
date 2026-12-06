@@ -1295,7 +1295,7 @@ public enum ControlSocketConnectionError: Error, Equatable {
 
 actor ControlSocketServer {
     private let socketPath: URL
-    private let modelRuntime: ModelRuntime
+    private let modelRuntime: any EngineControlProviding
     private let supportedModels: [String]?
     private let receiptRotator: (@Sendable () async throws -> Void)?
     private let receiptRotationProviderID: String?
@@ -1321,7 +1321,7 @@ actor ControlSocketServer {
     /// SPEC-011 R-3.10.3: the warm set's current primary. Switch, status and
     /// adoption frames go to it; nil (no warm set) means `modelRuntime`. The
     /// KV disk tier frames stay on `modelRuntime`, which holds the tier.
-    private let primaryRuntime: (@Sendable () -> ModelRuntime?)?
+    private let primaryRuntime: (@Sendable () -> (any EngineControlProviding)?)?
     private let tracker = ControlSocketSwitchTracker()
     private var listenerFD: Int32?
     private var acceptTask: Task<Void, Never>?
@@ -1330,7 +1330,7 @@ actor ControlSocketServer {
 
     init(
         socketPath: URL,
-        modelRuntime: ModelRuntime,
+        modelRuntime: any EngineControlProviding,
         supportedModels: [String]? = nil,
         receiptRotator: (@Sendable () async throws -> Void)? = nil,
         receiptRotationProviderID: String? = nil,
@@ -1347,7 +1347,7 @@ actor ControlSocketServer {
         watchdogCleanup: ControlSocketWatchdogCleanup? = nil,
         kvDiskTier: KVDiskTier? = nil,
         warmSet: (any WarmSetControl)? = nil,
-        primaryRuntime: (@Sendable () -> ModelRuntime?)? = nil
+        primaryRuntime: (@Sendable () -> (any EngineControlProviding)?)? = nil
     ) {
         self.primaryRuntime = primaryRuntime
         self.socketPath = socketPath
@@ -1509,7 +1509,7 @@ actor ControlSocketServer {
 
     private nonisolated static func acceptLoop(
         listenerFD: Int32,
-        modelRuntime: ModelRuntime,
+        modelRuntime: any EngineControlProviding,
         tracker: ControlSocketSwitchTracker,
         supportedModels: [String]?,
         receiptRotator: (@Sendable () async throws -> Void)?,
@@ -1526,7 +1526,7 @@ actor ControlSocketServer {
         resumeProvider: (@Sendable () async -> ProviderControlCommandResult)?,
         kvDiskTier: KVDiskTier?,
         warmSet: (any WarmSetControl)?,
-        primaryRuntime: (@Sendable () -> ModelRuntime?)?,
+        primaryRuntime: (@Sendable () -> (any EngineControlProviding)?)?,
         server: ControlSocketServer
     ) async {
         while !Task.isCancelled {
@@ -1577,7 +1577,7 @@ actor ControlSocketServer {
 
     private nonisolated static func handleClient(
         descriptor: ControlSocketDescriptor,
-        modelRuntime bootRuntime: ModelRuntime,
+        modelRuntime bootRuntime: any EngineControlProviding,
         tracker: ControlSocketSwitchTracker,
         supportedModels: [String]?,
         receiptRotator: (@Sendable () async throws -> Void)?,
@@ -1594,10 +1594,10 @@ actor ControlSocketServer {
         resumeProvider: (@Sendable () async -> ProviderControlCommandResult)? = nil,
         kvDiskTier: KVDiskTier? = nil,
         warmSet: (any WarmSetControl)? = nil,
-        primaryRuntime: (@Sendable () -> ModelRuntime?)? = nil
+        primaryRuntime: (@Sendable () -> (any EngineControlProviding)?)? = nil
     ) async {
         let connection = ControlSocketConnection(descriptor: descriptor)
-        let currentRuntime: @Sendable () -> ModelRuntime = { primaryRuntime?() ?? bootRuntime }
+        let currentRuntime: @Sendable () -> any EngineControlProviding = { primaryRuntime?() ?? bootRuntime }
 
         while !Task.isCancelled {
             do {
@@ -1772,10 +1772,21 @@ actor ControlSocketServer {
                     await connection.close()
                     return
                 case let .warmSetRequest(action, modelID, contextTokens, slots):
-                    try await connection.send(.warmSetResponse(
-                        await handleWarmSetRequest(
-                            action: action, modelID: modelID, warmSet: warmSet,
-                            contextTokens: contextTokens, slots: slots)))
+                    if let warmSet {
+                        try await connection.send(.warmSetResponse(
+                            await handleWarmSetRequest(
+                                action: action, modelID: modelID, warmSet: warmSet,
+                                contextTokens: contextTokens, slots: slots)))
+                    } else if let remote = await bootRuntime.remoteWarmSetAction(
+                        action: action, modelID: modelID, contextTokens: contextTokens, slots: slots
+                    ) {
+                        try await connection.send(.warmSetResponse(remote))
+                    } else {
+                        try await connection.send(.warmSetResponse(
+                            await handleWarmSetRequest(
+                                action: action, modelID: modelID, warmSet: nil,
+                                contextTokens: contextTokens, slots: slots)))
+                    }
                 default:
                     FileHandle.standardError.write(Data("control socket received unexpected frame type; closing connection\n".utf8))
                     await connection.close()
@@ -1854,8 +1865,13 @@ actor ControlSocketServer {
     /// return early and skip the only code that deletes on-disk ciphertext + DEKs left
     /// behind by a prior enabled run.
     private nonisolated static func handleKVCachePurge(
-        mode: String, key: String?, tier: KVDiskTier?, modelRuntime: ModelRuntime, connection: ControlSocketConnection
+        mode: String, key: String?, tier: KVDiskTier?, modelRuntime: any EngineControlProviding, connection: ControlSocketConnection
     ) async {
+        if let remote = await modelRuntime.remoteKVDiskPurge(mode: mode, key: key) {
+            try? await connection.send(.kvCachePurgeResponse(
+                status: remote.status, entriesRemoved: remote.entriesRemoved, bytesFreed: remote.bytesFreed, detail: remote.detail))
+            return
+        }
         guard let tier else {
             // Clear RAM hot residency (correct half — do not keep serving a purged
             // prefix from RAM), then delegate the disk shred to the standalone CLI.
@@ -1941,8 +1957,12 @@ actor ControlSocketServer {
     }
 
     private nonisolated static func handleKVCacheStatus(
-        tier: KVDiskTier?, modelRuntime: ModelRuntime, connection: ControlSocketConnection
+        tier: KVDiskTier?, modelRuntime: any EngineControlProviding, connection: ControlSocketConnection
     ) async {
+        if let remoteJSON = await modelRuntime.remoteKVDiskStatusJSON() {
+            try? await connection.send(.kvCacheStatusResponse(payloadJSON: remoteJSON))
+            return
+        }
         guard let tier else {
             let object: [String: Any] = [
                 "status": "unavailable",
@@ -2050,8 +2070,8 @@ actor ControlSocketServer {
         targetModelID: String,
         requestedAtMs: Int64,
         connection: ControlSocketConnection,
-        modelRuntime: ModelRuntime,
-        currentRuntime: @Sendable () -> ModelRuntime,
+        modelRuntime: any EngineControlProviding,
+        currentRuntime: @Sendable () -> any EngineControlProviding,
         tracker: ControlSocketSwitchTracker,
         supportedModels: [String]?
     ) async {
@@ -2125,7 +2145,7 @@ actor ControlSocketServer {
     private nonisolated static func handlePrepareModelAdoptionRequest(
         request: ModelAdoptionAuthorityWire,
         connection: ControlSocketConnection,
-        modelRuntime: ModelRuntime,
+        modelRuntime: any EngineControlProviding,
         supportedModels: [String]?
     ) async {
         do {
@@ -2164,7 +2184,7 @@ actor ControlSocketServer {
         transactionID: String,
         requestedAtMs: Int64,
         connection: ControlSocketConnection,
-        modelRuntime: ModelRuntime,
+        modelRuntime: any EngineControlProviding,
         tracker: ControlSocketSwitchTracker
     ) async {
         let preparedForFailure = await modelRuntime.preparedModelAdoption(transactionID: transactionID)

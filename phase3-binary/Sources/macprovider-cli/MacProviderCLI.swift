@@ -4,6 +4,7 @@ import Darwin
 import Dispatch
 import Foundation
 import MacProviderCore
+import MalibuEngineProtocol
 
 enum AdmissionIdentityStartupTopology: Equatable {
     case currentOnly
@@ -34,15 +35,20 @@ enum AdmissionIdentityStartupTopology: Equatable {
     }
 }
 
-@main
-struct MacProviderCLI: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(
+public struct MacProviderCLI: AsyncParsableCommand {
+    public static let configuration = CommandConfiguration(
         commandName: "malibu-cli",
         abstract: "OpenAI-compatible Malibu (Mac Provider) inference CLI.",
         version: CoordinatorClient.binaryVersion,
         subcommands: [ServeCommand.self, SelfTestCommand.self, ProbeCommand.self, StatusCommand.self, ProviderCommand.self, ClaimCommand.self, CreatorCommand.self, RestartCommand.self, UpdateCommand.self, UninstallCommand.self, ModelsCommand.self, AutotuneCommand.self, BootstrapAuthCommand.self, RotateKeyCommand.self, CredentialsCommand.self, LifecycleStateCommand.self, RecoverUpdateCommand.self, LifecycleLeaseCommand.self, Spec028CanaryCommand.self, Spec028BenchmarkCommand.self, LegacySpec028CanaryCommand.self, LegacySpec028BenchmarkCommand.self, DecodeBenchCommand.self, NativeMTPQualificationCommand.self] + labSubcommands() + [MSBThroughputCommand.self, MSBLoopbackCommand.self, MSBComputeScoreCommand.self, EnrollCommand.self, ReleasePayloadPreflightCommand.self, KVCacheCommand.self, DoctorCommand.self, SkillCommand.self, PayoutAddressCommand.self, ConsumeCommand.self, RelayBlindKeyCommand.self] + fixtureSubcommands() + [PrivacyClassCommand.self, AppAttestCommand.self],
         defaultSubcommand: ServeCommand.self
     )
+
+    public init() {}
+
+    public static func runCLI() async {
+        await main()
+    }
 
     /// The relay-blind fixture exists only in debug/test builds
     /// (MACPROVIDER_TEST_FIXTURES); a release binary registers none.
@@ -557,6 +563,15 @@ struct ServeCommand: AsyncParsableCommand {
     // throughput measurement for these non-joining subprocesses.
     @Flag(name: .customLong("autotune-candidate"), help: .private)
     var autotuneCandidate = false
+
+    @Flag(name: .customLong("attach-engine"), help: "Attach to a running malibu-engine over authenticated local IPC instead of loading MLX weights in-process.")
+    var attachEngine = false
+
+    @Option(name: .customLong("engine-socket"), help: "Path to malibu-engine Unix domain socket. Defaults to ~/Library/Application Support/macprovider/engine/engine.sock.")
+    var engineSocket: String?
+
+    @Option(name: .customLong("engine-port"), help: "Loopback HTTP port advertised by the attached malibu-engine.")
+    var enginePort: Int?
 
     @Option(name: .customLong("shard-group"), help: ArgumentHelp("Serve as the head (stage 0) of a SPEC-051 shard group described by this macprovider.shard-group-config.v1 file. Start the members first.", visibility: .hidden))
     var shardGroup: String?
@@ -1244,6 +1259,7 @@ struct ServeCommand: AsyncParsableCommand {
         runtime: any ModelRuntimeServing
     ) async throws {
         guard resolved.continuousBatching == .on else { return }
+        if runtime is RemoteEngineRuntime { return }
         let capability: ContinuousBatchingCapability
         if let mlxRuntime = runtime as? ModelRuntime {
             capability = await mlxRuntime.continuousBatchingStrictStartupCapability()
@@ -1482,6 +1498,9 @@ struct ServeCommand: AsyncParsableCommand {
         artifactResolver: CachedModelArtifactResolver = CachedModelArtifactResolver(),
         persistConfigMigration: Bool = false,
         shardStage: ShardStageScope? = nil,
+        attachEngine: Bool = false,
+        engineVerifiedArtifactSHA256: String? = nil,
+        engineVerifiedArtifactPath: String? = nil,
         labStaticFeedActive: Bool = StaticFeedOrigin.labOverride != nil,
         resolveNativeMTP: ((_ config: AppConfig, _ trust: CatalogRuntimeTrust, _ authorityPath: String, _ authoritySHA256: String) async -> NativeMTPAdmissionResolution)? = nil
     ) async throws -> ModelArtifactPreflightOutcome {
@@ -1562,26 +1581,52 @@ struct ServeCommand: AsyncParsableCommand {
         let authorityPath: String
         let privateRuntime = usesBuild1PrivateRuntimeVariant(resolved)
         do {
-            // The one content hash of this start: the path check, the
-            // runtime scope, the post-load check and the weights manifest all
-            // use this inspection's per-file records.
-            let resolvedLoad = try resolveVerifiedLoadPath(
-                configuredPath: configuredPath,
-                expectedSHA256: expected,
-                resolved: resolved,
-                artifactResolver: artifactResolver,
-                scopedSubdirectory: privateRuntime ? Build1PrivatePrepareProfile.runtimeVariantDirectory : nil
-            )
-            persistFrom = resolvedLoad.persistFrom
-            authorityPath = resolvedLoad.path
-            let inspection = resolvedLoad.inspection
-            actual = inspection.sha256
-            loadPath = try runtimeModelLoadPath(
-                verifiedArtifactPath: resolvedLoad.path,
-                config: resolved,
-                artifactResolver: artifactResolver
-            )
-            runtimeLoadSHA256 = inspection.scopedSHA256 ?? actual
+            let durableRootPath = artifactResolver.durableRoot.standardizedFileURL.path
+            let standardizedConfiguredPath = URL(fileURLWithPath: configuredPath).standardizedFileURL.path
+            let enginePathMatches = engineVerifiedArtifactPath.map {
+                URL(fileURLWithPath: $0).standardizedFileURL.path == standardizedConfiguredPath
+            } ?? false
+            if attachEngine,
+               !privateRuntime,
+               let engineSHA = engineVerifiedArtifactSHA256,
+               engineSHA == expected,
+               enginePathMatches,
+               standardizedConfiguredPath.hasPrefix(durableRootPath + "/"),
+               isExistingDirectory(configuredPath),
+               (try? artifactResolver.durableStore.validatedContainedDirectory(configuredPath)) != nil {
+                try requireContainedDurablePathIfOwned(configuredPath, artifactResolver: artifactResolver)
+                FileHandle.standardError.write(Data("event=startup_phase phase=preflight_hash_reused_from_engine ms=0\n".utf8))
+                persistFrom = nil
+                authorityPath = configuredPath
+                actual = expected
+                loadPath = try runtimeModelLoadPath(
+                    verifiedArtifactPath: configuredPath,
+                    config: resolved,
+                    artifactResolver: artifactResolver
+                )
+                runtimeLoadSHA256 = expected
+            } else {
+                // The one content hash of this start: the path check, the
+                // runtime scope, the post-load check and the weights manifest all
+                // use this inspection's per-file records.
+                let resolvedLoad = try resolveVerifiedLoadPath(
+                    configuredPath: configuredPath,
+                    expectedSHA256: expected,
+                    resolved: resolved,
+                    artifactResolver: artifactResolver,
+                    scopedSubdirectory: privateRuntime ? Build1PrivatePrepareProfile.runtimeVariantDirectory : nil
+                )
+                persistFrom = resolvedLoad.persistFrom
+                authorityPath = resolvedLoad.path
+                let inspection = resolvedLoad.inspection
+                actual = inspection.sha256
+                loadPath = try runtimeModelLoadPath(
+                    verifiedArtifactPath: resolvedLoad.path,
+                    config: resolved,
+                    artifactResolver: artifactResolver
+                )
+                runtimeLoadSHA256 = inspection.scopedSHA256 ?? actual
+            }
         } catch let exit as ExitCode {
             throw exit
         } catch {
@@ -1663,7 +1708,7 @@ struct ServeCommand: AsyncParsableCommand {
                     artifactResolver: artifactResolver
                 )
                 let nativeMTPResolution: NativeMTPAdmissionResolution
-                if candidate.nativeMTPMode == .auto {
+                if !attachEngine && candidate.nativeMTPMode == .auto {
                     if let resolveNativeMTP {
                         nativeMTPResolution = await resolveNativeMTP(candidate, catalogTrust, canonicalAuthorityPath, actual)
                     } else {
@@ -3064,6 +3109,7 @@ struct ServeCommand: AsyncParsableCommand {
         let serveMarkerStore = AutoUpdateMarkerStore()
         let isolateLifecycleForPrivacy = isolateLifecycle
         let labIdentityScopeForPrivacy = labIdentityScope
+        let attachEngineForValidation = attachEngine
         let labConfigChangeCheckpoint: PrivacyLabConfigChangeCheckpoint?
         if let checkpointFD = privacyLabConfigChangeCheckpointFD {
             guard checkpointFD >= 3, checkpointFD <= Int(Int32.max) else {
@@ -3091,6 +3137,9 @@ struct ServeCommand: AsyncParsableCommand {
                 )
             },
             canonicalReexec: { loaded in
+                if attachEngineForValidation && loaded.privacyClassBeta {
+                    throw ValidationError("privacy_class is not supported with --attach-engine in Phase 1")
+                }
                 // #616/#610: repair a stale PATH regular-file entrypoint to install
                 // authority, then re-exec into that canonical binary when this process
                 // was launched from a non-canonical path. PATH repair alone does not
@@ -3124,9 +3173,9 @@ struct ServeCommand: AsyncParsableCommand {
                 }
             },
             // SPEC-049-R024: automatic mode only for a serving provider that
-            // joins the coordinator; autotune candidates, --no-join and
-            // --local-only stay off.
-            automatic: autotuneCandidate || noJoin || localOnly ? nil : PrivacyAutoEnrollment.liveHooks(
+            // joins the coordinator; autotune candidates, --no-join, --local-only,
+            // and --attach-engine (Phase 1 unsupported for privacy_class) stay off.
+            automatic: autotuneCandidate || noJoin || localOnly || attachEngineForValidation ? nil : PrivacyAutoEnrollment.liveHooks(
                 labIdentityScope: { config in
                     try PrivacyLabIdentityScope.validatedIfRequested(
                         config: config,
@@ -3168,6 +3217,13 @@ struct ServeCommand: AsyncParsableCommand {
             localAPIKey = try LocalAPIKeyStore.loadOrCreate(path: explicitKeyPath)
         } else {
             localAPIKey = nil
+        }
+
+        if attachEngine {
+            if resolved.privacyClassBeta {
+                throw ValidationError("privacy_class is not supported with --attach-engine in Phase 1")
+            }
+            resolved.relayBlindEnabled = false
         }
 
         let privacyLabIdentityScope = try Self.validatePrivacyLabIdentityScopeIfRequested(
@@ -3452,6 +3508,9 @@ struct ServeCommand: AsyncParsableCommand {
         let startupProviderID = resolved.providerID
         let allowStartupHandoff = consumerUpdaterLifecycleAllowed
         var acquiredStartupLease: ProviderLifecycleLeaseRecord?
+        var preconnectedEngineClient: EngineIPCClient?
+        var preconnectedEngineAck: EngineHelloAck?
+        var preconnectedEngineSocketURL: URL?
         // SPEC-023 §3.8 rule 7: every feed this start reads (catalog, demand,
         // rate card, artifact feed, CB policy) skips the local HTTP cache.
         let serveStartStaticInputs = AutotuneStaticInputs().bypassingLocalCache()
@@ -3461,6 +3520,7 @@ struct ServeCommand: AsyncParsableCommand {
                 joiningCoordinator: !effectiveNoJoin,
                 isolateLifecycle: isolateLifecycle,
                 shardStage: shardStageScope,
+                attachEngine: attachEngine,
                 acquireServeLock: { candidateConfig in
                     try Self.acquireProviderServeLock(
                         candidateConfig,
@@ -3478,9 +3538,56 @@ struct ServeCommand: AsyncParsableCommand {
                         allowAdoptedHandoffRecovery: startupReloadFenceAuthorized
                     )
                 },
+                resolveEngineVerifiedArtifact: attachEngine ? { [
+                    engineSocket,
+                    configuredModel = resolved.model,
+                    catalogModelID = resolved.modelCatalogModelID,
+                    poolModelID = resolved.poolModelID,
+                    configuredArtifactPath = resolved.modelArtifactPath,
+                    configuredArtifactSHA256 = resolved.modelArtifactSHA256,
+                    joiningCoordinator = !effectiveNoJoin
+                ] in
+                    let socketURL: URL
+                    if let rawSocket = engineSocket?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSocket.isEmpty {
+                        let expanded = (rawSocket as NSString).expandingTildeInPath
+                        socketURL = URL(fileURLWithPath: expanded).standardizedFileURL
+                    } else {
+                        socketURL = EngineProtocolConstants.defaultSocketURL().standardizedFileURL
+                    }
+                    let client = EngineIPCClient(
+                        socketURL: socketURL,
+                        cliVersion: CoordinatorClient.binaryVersion
+                    )
+                    FileHandle.standardError.write(Data(
+                        "event=attach_engine stage=connecting socket=\(socketURL.path)\n".utf8
+                    ))
+                    let ack = try await client.connect()
+                    do {
+                        try Self.validateAttachedEngineModel(
+                            configuredModel: configuredModel,
+                            catalogModelID: catalogModelID,
+                            poolModelID: poolModelID,
+                            configuredArtifactPath: configuredArtifactPath,
+                            configuredArtifactSHA256: configuredArtifactSHA256,
+                            joiningCoordinator: joiningCoordinator,
+                            engineSnapshot: ack.snapshot
+                        )
+                    } catch {
+                        await client.detach(keepWarm: true)
+                        throw error
+                    }
+                    FileHandle.standardError.write(Data(
+                        "event=attach_engine stage=connected epoch=\(ack.controllerEpoch) model=\(ack.snapshot?.modelID ?? "unknown")\n".utf8
+                    ))
+                    preconnectedEngineClient = client
+                    preconnectedEngineAck = ack
+                    preconnectedEngineSocketURL = socketURL
+                    return (ack.snapshot?.verifiedArtifactSHA256, ack.snapshot?.verifiedArtifactPath)
+                } : nil,
                 staticInputs: serveStartStaticInputs
             )
         } catch {
+            await preconnectedEngineClient?.detach(keepWarm: true)
             let lifecycleState: ProviderLifecycleState
             let lifecycleReason: String
             if error is ProviderLifecycleLeaseError {
@@ -3523,10 +3630,17 @@ struct ServeCommand: AsyncParsableCommand {
         }
         let verifiedDraftModelLoadPath = startupPreflight.verifiedDraftModelLoadPath
 
-        let continuousBatchingPolicy = await Self.loadContinuousBatchingPolicy(
-            catalogTrust: startupPreflight.catalogTrust,
-            staticInputs: serveStartStaticInputs
-        )
+        let continuousBatchingPolicy: ContinuousBatchingPolicyLoadResult = attachEngine
+            ? ContinuousBatchingPolicyLoadResult(
+                selection: .emptyOff,
+                status: .absentFallback,
+                policySHA256: nil,
+                signerKeyID: nil
+            )
+            : await Self.loadContinuousBatchingPolicy(
+                catalogTrust: startupPreflight.catalogTrust,
+                staticInputs: serveStartStaticInputs
+            )
         let policyEntries = continuousBatchingPolicy.selection.entries
         let currentPolicyKeys = Set([resolved.modelCatalogKey, resolved.model].compactMap { $0 })
         let emergencyOffOverride = resolved.continuousBatchingExplicitlyConfigured
@@ -3550,6 +3664,60 @@ struct ServeCommand: AsyncParsableCommand {
         FileHandle.standardError.write(Data(
             "event=continuous_batching_policy action=resolved status=\(continuousBatchingPolicy.status.rawValue) entries=\(policyEntries.count) revocations=\(continuousBatchingPolicy.selection.revocations.count) emergency_off=\(emergencyOffOverride)\n".utf8
         ))
+        let servedWeightsBytes: UInt64?
+        var autoServedSlots: AutoServedSlots.Plan? = nil
+        var rowsBeforePolicyCeiling: Int? = nil
+        var configuredSlotsForProvisional: Int? = nil
+        var allowInklingContextRaise = false
+        let catalogModelIDAlias: String? = PoolModelServe.requestAlias(
+            catalogModelID: resolved.modelCatalogModelID,
+            poolModelID: resolved.poolModelID
+        )
+        var targetResolver = CachedModelArtifactResolver()
+        let targetAuthorities: [String: ModelRuntimeTargetAuthority]
+        var memberCatalogKeys: [String: String] = [:]
+        let authorizedSwitchModelIDs: [String]
+        let switchMaxContextByTarget: [String: Int]
+        let switchMaxBatchByTarget: [String: Int]
+        let switchContextProvenanceModelIDs: Set<String>
+        let cbSelfCheckStore = ContinuousBatchingSelfCheckStore(configPath: resolved.configPath)
+        let smallMRouteVerdictStore = SmallMRouteVerdictStore(selfCheckStore: cbSelfCheckStore)
+        let localModelFamily: String?
+        let startupPagedKVConfig: PagedKVConfig
+        let smallMRouteStartupIdentity: String?
+        let smallMRouteInputs: SmallMRoute.Inputs
+        let nativeMTPLoaderSlotCount: Int
+        let appliedSmallMRoute: SmallMRoute
+        let smallMRouteVerdictRecorder: SmallMRouteVerdictRecorder?
+        if attachEngine {
+            servedWeightsBytes = nil
+            targetAuthorities = [:]
+            authorizedSwitchModelIDs = []
+            switchMaxContextByTarget = [:]
+            switchMaxBatchByTarget = [:]
+            switchContextProvenanceModelIDs = []
+            localModelFamily = nil
+            startupPagedKVConfig = resolved.pagedKV
+            smallMRouteStartupIdentity = nil
+            smallMRouteInputs = SmallMRoute.Inputs(
+                continuousBatching: resolved.continuousBatching,
+                continuousBatchingExplicitlyConfigured: resolved.continuousBatchingExplicitlyConfigured,
+                nativeMTPMode: .off,
+                nativeMTPAdmission: .none,
+                draftConfigured: false,
+                shardGroupRole: false,
+                autotuneCandidate: autotuneCandidate,
+                otherSwitchTargets: false,
+                selfCheckVerdict: .absent,
+                stockOrderFallback: nil,
+                operatorForcesRowInvariant: false,
+                naxGPU: false,
+                inheritedPartialSums: SmallMRoute.keepsInheritedPartialSums
+            )
+            nativeMTPLoaderSlotCount = ProviderCapacity.servedSlotCount(maxConcurrencyOverride: resolved.maxConcurrencyOverride)
+            appliedSmallMRoute = .stockOrder
+            smallMRouteVerdictRecorder = nil
+        } else {
         // Facts shared by the automatic slot count and the R018 item 9 bound.
         let servedFitArtifactPath = startupPreflight.runtimeBinding?.loadPath ?? resolved.modelArtifactPath
         let servedConfigJSONData = servedFitArtifactPath.flatMap {
@@ -3564,19 +3732,15 @@ struct ServeCommand: AsyncParsableCommand {
                 .compactMap { ModelArtifactSignedRowResolver.lookup($0, in: catalog)?.1.minRAMGB }
                 .first
         }
-        let servedWeightsBytes = ProviderContextWorkflow.liveModelFacts(
+        servedWeightsBytes = ProviderContextWorkflow.liveModelFacts(
             artifactPath: servedFitArtifactPath
         ).weightsBytes
         // SPEC-023-R009 / SPEC-038-R011 (v0.3.15): scheduler rows are the
         // memory-fit recommendation for this Mac; the served count starts at
         // one (or a provisional grant) and the on-device self-check sets it.
         // Loopback runtimes and autotune children keep their configured count.
-        var autoServedSlots: AutoServedSlots.Plan?
         // The plan's rows without the startup model's signed ceiling: a warm
         // swap applies only the target model's own ceiling (SPEC-038 FR-CB11).
-        var rowsBeforePolicyCeiling: Int?
-        var configuredSlotsForProvisional: Int?
-        var allowInklingContextRaise = false
         let startupLoadSHA256 = startupPreflight.runtimeBinding?.loadSHA256 ?? resolved.modelArtifactSHA256
         let startupMetallibSHA256 = ModelRuntime.nativeMTPRuntimeMetallibSHA256()
         if !autotuneCandidate, resolved.model.flatMap({ LoopbackServeSelection.select($0) }) == nil {
@@ -3673,11 +3837,6 @@ struct ServeCommand: AsyncParsableCommand {
         // nil/empty → no alias.
         // #1816: with no catalog id, a configured pool_model_id is the alias
         // (validated by the startup preflight; never both).
-        let catalogModelIDAlias: String? = PoolModelServe.requestAlias(
-            catalogModelID: resolved.modelCatalogModelID,
-            poolModelID: resolved.poolModelID
-        )
-        var targetResolver = CachedModelArtifactResolver()
         if let root = resolved.modelArtifactRoot, root.hasPrefix("/") {
             targetResolver.durableRoot = URL(fileURLWithPath: root, isDirectory: true).standardizedFileURL
         }
@@ -3689,7 +3848,6 @@ struct ServeCommand: AsyncParsableCommand {
         var switchTargets: [(ids: [String], recomputed: Int, slots: Int, poolTokens: Int)] = []
         // SPEC-001-R019: each verified target's signed catalog key, for a
         // further warm member's own native-MTP admission.
-        var memberCatalogKeys: [String: String] = [:]
         // Each verified switch target gets its own planned rows. The startup
         // model's signed ceiling does not travel with the switch (SPEC-038
         // FR-CB11 v0.3.22). One row keeps that target's context; further rows
@@ -3698,7 +3856,7 @@ struct ServeCommand: AsyncParsableCommand {
         // signature-verified catalog the adoption check reads, so a row
         // added live between CLI cuts is a target too.
         let switchTargetCatalog = await serveStartStaticInputs.loadCandidateCatalog().value
-        let targetAuthorities = Self.localRuntimeTargetAuthorities(
+        targetAuthorities = Self.localRuntimeTargetAuthorities(
             supportedModels: resolved.supportedModels,
             catalog: switchTargetCatalog,
             artifactResolver: targetResolver,
@@ -3805,19 +3963,19 @@ struct ServeCommand: AsyncParsableCommand {
                 allowInklingRaise: allowInklingContextRaise,
                 ramTierDefaultContext: ramTierDefaultContext
             )
-        let switchMaxContextByTarget = ModelSwitchContext.serveContextsByTarget(
+        switchMaxContextByTarget = ModelSwitchContext.serveContextsByTarget(
             config: resolved,
             configuredModelIDs: [resolved.model, catalogModelIDAlias].compactMap { $0 },
             targets: switchTargets.map { ($0.ids, $0.recomputed) },
             configuredContext: startupBound?.context
         )
-        let switchMaxBatchByTarget = ModelSwitchContext.serveSlotsByTarget(
+        switchMaxBatchByTarget = ModelSwitchContext.serveSlotsByTarget(
             config: resolved,
             configuredModelIDs: [resolved.model, catalogModelIDAlias].compactMap { $0 },
             targets: switchTargets.map { ($0.ids, $0.slots) },
             configuredSlots: startupBound?.slots ?? servedSlots
         )
-        let switchContextProvenanceModelIDs = ModelSwitchContext.provenanceModelIDs(
+        switchContextProvenanceModelIDs = ModelSwitchContext.provenanceModelIDs(
             config: resolved,
             configuredModelIDs: [resolved.model, catalogModelIDAlias].compactMap { $0 },
             targets: switchTargets.map { ($0.ids, $0.recomputed) }
@@ -3852,21 +4010,19 @@ struct ServeCommand: AsyncParsableCommand {
             }
             resolved.maxContextOverride = startupBound.context
         }
-        let authorizedSwitchModelIDs = Self.localRuntimeTargetModelIDs(
+        authorizedSwitchModelIDs = Self.localRuntimeTargetModelIDs(
             supportedModels: resolved.supportedModels,
             authorities: targetAuthorities
         )
         // SPEC-038 FR-CB9 (#2335): decided from resolved state before any
         // model load, so the MLX core reads the small-row route this process
         // keeps for its whole life.
-        let cbSelfCheckStore = ContinuousBatchingSelfCheckStore(configPath: resolved.configPath)
-        let smallMRouteVerdictStore = SmallMRouteVerdictStore(selfCheckStore: cbSelfCheckStore)
         let startupLoadPath = startupPreflight.runtimeBinding?.loadPath ?? resolved.modelArtifactPath ?? resolved.model
         // The paged-KV pool the MLX runtime is built with; it bounds the
         // FR-CB10 exactness probe, so the startup identity keys it. The cap
         // covers the rows this process promises, including each warm-switch
         // target, so a row cannot fail after output has started.
-        let localModelFamily = startupLoadPath.flatMap(ModelRuntime.localModelFamily)
+        localModelFamily = startupLoadPath.flatMap(ModelRuntime.localModelFamily)
         let finalContextTokens = ProviderCapacity(
             maxContextOverride: resolved.maxContextOverride,
             maxConcurrencyOverride: nil
@@ -3887,10 +4043,10 @@ struct ServeCommand: AsyncParsableCommand {
         for target in switchTargets {
             poolTokens = max(poolTokens, target.poolTokens)
         }
-        let startupPagedKVConfig = resolved.pagedKV.withFamilyDefaults(modelFamily: localModelFamily ?? "").sizedToCover(
+        startupPagedKVConfig = resolved.pagedKV.withFamilyDefaults(modelFamily: localModelFamily ?? "").sizedToCover(
             contextTokens: poolTokens
         )
-        let smallMRouteStartupIdentity: String? = startupLoadSHA256.flatMap { sha in
+        smallMRouteStartupIdentity = startupLoadSHA256.flatMap { sha in
             guard !sha.isEmpty, autoServedSlots != nil else { return nil }
             let machine = MachineFingerprinter().sample()
             return SmallMRouteVerdictStore.startupIdentity([
@@ -3918,7 +4074,7 @@ struct ServeCommand: AsyncParsableCommand {
             ])
         }
         let startupModelIDs = Set([resolved.model, catalogModelIDAlias, resolved.modelCatalogKey].compactMap { $0?.lowercased() })
-        let smallMRouteInputs = SmallMRoute.Inputs(
+        smallMRouteInputs = SmallMRoute.Inputs(
             continuousBatching: resolved.continuousBatching,
             continuousBatchingExplicitlyConfigured: resolved.continuousBatchingExplicitlyConfigured,
             nativeMTPMode: resolved.nativeMTPMode,
@@ -3962,8 +4118,8 @@ struct ServeCommand: AsyncParsableCommand {
         #endif
         // SPEC-048-R013 pickup: the slot count the startup loader matches an
         // admission tuple on, read before the self-check lowers the served count.
-        let nativeMTPLoaderSlotCount = ProviderCapacity.servedSlotCount(maxConcurrencyOverride: resolved.maxConcurrencyOverride)
-        let appliedSmallMRoute = SmallMRoute.apply(smallMRoute.route, reason: smallMRoute.reason, mixed: smallMRoute.mixed)
+        nativeMTPLoaderSlotCount = ProviderCapacity.servedSlotCount(maxConcurrencyOverride: resolved.maxConcurrencyOverride)
+        appliedSmallMRoute = SmallMRoute.apply(smallMRoute.route, reason: smallMRoute.reason, mixed: smallMRoute.mixed)
         FileHandle.standardError.write(Data(SmallMRoute.event(
             SmallMRoute.Decision(
                 route: appliedSmallMRoute,
@@ -3981,7 +4137,7 @@ struct ServeCommand: AsyncParsableCommand {
         // A one-row verdict this batching process applies moves the next
         // start of the same configuration to the serial route; a failure
         // measured on stock order moves it to the row-invariant route.
-        let smallMRouteVerdictRecorder: SmallMRouteVerdictRecorder? = {
+        smallMRouteVerdictRecorder = {
             // A `mixed` process records a stock order failure as a
             // `stock_order` process does (v0.3.61): its next start then
             // keeps the row-invariant route process-wide.
@@ -3998,6 +4154,7 @@ struct ServeCommand: AsyncParsableCommand {
                 log: { line in FileHandle.standardError.write(Data((line + "\n").utf8)) }
             )
         }()
+        }
         _ = try lifecycleStateStore.transition(
             to: .loadingModel,
             reasonCode: "catalog_preflight_passed",
@@ -4010,6 +4167,7 @@ struct ServeCommand: AsyncParsableCommand {
         // configuration the primary is built from below.
         let warmSetConfig = resolved
         let modelRuntime: any ModelRuntimeServing
+        var remoteEngineRuntime: RemoteEngineRuntime? = nil
         // Non-nil only when a SPEC-046 loopback adapter serves (issue #1569);
         // threaded to the coordinator hello as `runtime_source`.
         let helloRuntimeSource: String?
@@ -4018,7 +4176,90 @@ struct ServeCommand: AsyncParsableCommand {
         // execution and advertised heartbeat capability until the tagged fix and
         // cache-wrap parity gate are green.
         do {
-            if shardHeadConfig != nil || shardMemberConfig != nil {
+            if attachEngine {
+                helloRuntimeSource = nil
+                let socketURL: URL
+                let client: EngineIPCClient
+                let ack: EngineHelloAck
+                if let preClient = preconnectedEngineClient,
+                   let preAck = preconnectedEngineAck,
+                   let preSocketURL = preconnectedEngineSocketURL {
+                    socketURL = preSocketURL
+                    client = preClient
+                    ack = preAck
+                } else {
+                    if let rawSocket = engineSocket?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSocket.isEmpty {
+                        let expanded = (rawSocket as NSString).expandingTildeInPath
+                        socketURL = URL(fileURLWithPath: expanded).standardizedFileURL
+                    } else {
+                        socketURL = EngineProtocolConstants.defaultSocketURL().standardizedFileURL
+                    }
+                    client = EngineIPCClient(
+                        socketURL: socketURL,
+                        cliVersion: CoordinatorClient.binaryVersion
+                    )
+                    FileHandle.standardError.write(Data(
+                        "event=attach_engine stage=connecting socket=\(socketURL.path)\n".utf8
+                    ))
+                    ack = try await client.connect()
+                    FileHandle.standardError.write(Data(
+                        "event=attach_engine stage=connected epoch=\(ack.controllerEpoch) model=\(ack.snapshot?.modelID ?? "unknown")\n".utf8
+                    ))
+                }
+                let attachExpectedModel = resolved.model
+                let attachCatalogModelID = resolved.modelCatalogModelID
+                let attachPoolModelID = resolved.poolModelID
+                let attachExpectedArtifactPath = resolved.modelArtifactPath
+                let attachExpectedSHA256 = startupPreflight.runtimeBinding?.loadSHA256 ?? resolved.modelArtifactSHA256
+                let attachJoiningCoordinator = !effectiveNoJoin
+                do {
+                    try Self.validateAttachedEngineModel(
+                        configuredModel: attachExpectedModel,
+                        catalogModelID: attachCatalogModelID,
+                        poolModelID: attachPoolModelID,
+                        configuredArtifactPath: attachExpectedArtifactPath,
+                        configuredArtifactSHA256: attachExpectedSHA256,
+                        joiningCoordinator: attachJoiningCoordinator,
+                        engineSnapshot: ack.snapshot
+                    )
+                } catch {
+                    await client.detach(keepWarm: true)
+                    throw error
+                }
+                let remote = RemoteEngineRuntime(
+                    socketURL: socketURL,
+                    cliVersion: CoordinatorClient.binaryVersion,
+                    initialSnapshot: ack.snapshot,
+                    client: client
+                )
+                await remote.setExpectedModelValidator { snap in
+                    try Self.validateAttachedEngineModel(
+                        configuredModel: attachExpectedModel,
+                        catalogModelID: attachCatalogModelID,
+                        poolModelID: attachPoolModelID,
+                        configuredArtifactPath: attachExpectedArtifactPath,
+                        configuredArtifactSHA256: attachExpectedSHA256,
+                        joiningCoordinator: attachJoiningCoordinator,
+                        engineSnapshot: snap
+                    )
+                }
+                await remote.setConnectionLostHandler {
+                    FileHandle.standardError.write(Data(
+                        "event=attach_engine stage=disconnected action=exiting_for_supervisor_restart\n".utf8
+                    ))
+                    _ = Darwin.kill(getpid(), SIGTERM)
+                }
+                await remote.attachEventObserver()
+                if (resolved.model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty,
+                   let remoteModel = ack.snapshot?.modelID, !remoteModel.isEmpty {
+                    resolved.model = remoteModel
+                }
+                if let slots = ack.snapshot?.slotsTotal, slots > 0 {
+                    resolved.maxConcurrencyOverride = slots
+                }
+                modelRuntime = remote
+                remoteEngineRuntime = remote
+            } else if shardHeadConfig != nil || shardMemberConfig != nil {
                 guard let shardModelID = resolved.model, LoopbackServeSelection.select(shardModelID) == nil else {
                     throw ValidationError("a shard group serves an MLX model; set --model to it")
                 }
@@ -4408,6 +4649,9 @@ struct ServeCommand: AsyncParsableCommand {
                     loopbackProbeSucceeded = outcome.tps > 0
                     return outcome.tps
                 }
+                if let remote = modelRuntime as? RemoteEngineRuntime {
+                    return await remote.cachedEngineSnapshot()?.throughputTPSEstimate ?? 0
+                }
                 return 0
             }
         )
@@ -4460,6 +4704,10 @@ struct ServeCommand: AsyncParsableCommand {
             await providerStatus.setState(.unavailable, reason: "operator_pause_restored")
         }
         await modelRuntime.setProviderStatus(providerStatus)
+        if let remoteEngineRuntime,
+           let extSlots = await remoteEngineRuntime.cachedEngineSnapshot()?.externalSlotsOccupied {
+            await providerStatus.setExternalSlotsOccupied(extSlots)
+        }
         if let mlxRuntime = modelRuntime as? ModelRuntime {
             // #2530: a target verified after startup resolves on demand.
             let lateSupportedModels = resolved.supportedModels
@@ -5021,7 +5269,7 @@ struct ServeCommand: AsyncParsableCommand {
                 await coordinatorClient.sendIdlePrewarmEvent(event: event, reason: reason)
             }
         }
-        let idlePrewarmer = IdlePrewarmer(
+        let idlePrewarmer: IdlePrewarmer? = attachEngine ? nil : IdlePrewarmer(
             modelRuntime: modelRuntime,
             providerStatus: providerStatus,
             thermalGate: thermalGate,
@@ -5033,7 +5281,7 @@ struct ServeCommand: AsyncParsableCommand {
         // Issue #2364: a provider whose admitted requests get no first token
         // within a prompt-sized bound leaves routing until a one-token forward
         // on the loaded model succeeds. Loopback runtimes have no local model.
-        let firstTokenStallMonitor: FirstTokenStallMonitor? = (modelRuntime as? ModelRuntime).map { mlxRuntime in
+        let firstTokenStallMonitor: FirstTokenStallMonitor? = (modelRuntime as? any EngineControlProviding).map { controlRuntime in
             FirstTokenStallMonitor(
                 isEligible: { await providerStatus.isServingForFirstTokenStallWatch() },
                 setHeld: { held in
@@ -5041,7 +5289,7 @@ struct ServeCommand: AsyncParsableCommand {
                     await coordinatorClient?.publishFirstTokenStallState(held: held)
                 },
                 probe: { isCancelled in
-                    let result = try await mlxRuntime.runInternalWarmup(maxTokens: 1, prompt: "Hi", shouldCancel: isCancelled)
+                    let result = try await controlRuntime.runInternalWarmup(maxTokens: 1, prompt: "Hi", shouldCancel: isCancelled)
                     guard result.tokensGenerated > 0 else { throw CancellationError() }
                     return result.firstTokenElapsedMS
                 }
@@ -5140,10 +5388,10 @@ struct ServeCommand: AsyncParsableCommand {
 	        let malibuAccrualClient = try? MalibuAccrualClient(coordinatorURL: resolved.coordinatorURL)
 	        let providerWalletStatusClient = try? ProviderWalletStatusClient(coordinatorURL: resolved.coordinatorURL)
 	        let providerRewardAuditClient = try? ProviderRewardAuditClient(coordinatorURL: resolved.coordinatorURL)
-	        if let mlxRuntime = modelRuntime as? ModelRuntime {
+	        if let controlRuntime = modelRuntime as? any EngineControlProviding {
 	        controlSocket = ControlSocketServer(
             socketPath: socketURL,
-            modelRuntime: mlxRuntime,
+            modelRuntime: controlRuntime,
             supportedModels: resolved.supportedModels,
             receiptRotator: receiptRotator,
             receiptRotationProviderID: resolved.providerID?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -5177,7 +5425,7 @@ struct ServeCommand: AsyncParsableCommand {
             }
             throw ExitCode(1)
         }
-        await idlePrewarmer.start()
+        await idlePrewarmer?.start()
         await firstTokenStallMonitor?.start()
         let lifecycleProviderID = resolved.providerID
         let lifecycleModelID = resolved.model
@@ -5208,6 +5456,11 @@ struct ServeCommand: AsyncParsableCommand {
             lifecycleLeaseStore: lifecycleLeaseStore,
             localAPIKey: localAPIKey,
             localUsageStore: localUsageStore,
+            engineRuntimeStatusProvider: remoteEngineRuntime.map { remote in
+                {
+                    await remote.currentEngineRuntimeSnapshot()
+                }
+            },
             onListening: {
                 _ = try lifecycleStateStore.transition(
                     to: lifecycleReadyState,
@@ -5303,16 +5556,18 @@ struct ServeCommand: AsyncParsableCommand {
             coordinatorClient: coordinatorClient, controlSocket: controlSocket,
             idlePrewarmer: idlePrewarmer, kvDiskTier: kvDiskTier,
             cbSelfCheckTask: cbSelfCheckTask,
-            warmSet: warmSet, warmSetIdleTimeoutSeconds: resolved.drainTimeoutSeconds
+            warmSet: warmSet, warmSetIdleTimeoutSeconds: resolved.drainTimeoutSeconds,
+            remoteEngineRuntime: remoteEngineRuntime
         )
         defer {
             modelUpgradeTask?.cancel()
-            Task { [kvDiskTier, warmSet, warmSetIdleTimeoutSeconds = resolved.drainTimeoutSeconds] in
-                await idlePrewarmer.stop()
+            Task { [kvDiskTier, warmSet, remoteEngineRuntime, idlePrewarmer, warmSetIdleTimeoutSeconds = resolved.drainTimeoutSeconds] in
+                await idlePrewarmer?.stop()
                 await firstTokenStallMonitor?.stop()
                 await controlSocket?.stop()
                 await coordinatorClient?.stop()
                 await warmSet?.shutdown(idleTimeoutSeconds: warmSetIdleTimeoutSeconds)
+                await remoteEngineRuntime?.detach(keepWarm: true)
                 // M-A: flush queued cold writes + release the namespace lock on the
                 // normal serve-teardown path as well.
                 await kvDiskTier?.shutdown()
@@ -5769,17 +6024,82 @@ struct ServeCommand: AsyncParsableCommand {
         let runtimeBinding: VerifiedModelRuntimeBinding?
     }
 
+    static func validateAttachedEngineModel(
+        configuredModel: String?,
+        catalogModelID: String?,
+        poolModelID: String?,
+        configuredArtifactPath: String? = nil,
+        configuredArtifactSHA256: String?,
+        joiningCoordinator: Bool,
+        engineSnapshot: EngineRuntimeSnapshot?
+    ) throws {
+        guard let snap = engineSnapshot,
+              snap.modelLoaded,
+              let rawEngineModel = snap.modelID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawEngineModel.isEmpty else {
+            throw ValidationError("Attached malibu-engine has no loaded model.")
+        }
+
+        let trimmedConfigured = configuredModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCatalog = catalogModelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let poolAlias = PoolModelServe.requestAlias(catalogModelID: trimmedCatalog, poolModelID: poolModelID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var allowedModels = Set<String>()
+        if let trimmedConfigured, !trimmedConfigured.isEmpty { allowedModels.insert(trimmedConfigured) }
+        if let trimmedCatalog, !trimmedCatalog.isEmpty { allowedModels.insert(trimmedCatalog) }
+        if let poolAlias, !poolAlias.isEmpty { allowedModels.insert(poolAlias) }
+
+        if !allowedModels.isEmpty {
+            var matched = allowedModels.contains(rawEngineModel)
+            if !matched {
+                let candidatePaths: [String] = [trimmedConfigured, configuredArtifactPath]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { $0.hasPrefix("/") }
+                    .map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+                let enginePaths: [String] = [rawEngineModel, snap.verifiedArtifactPath]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { $0.hasPrefix("/") }
+                    .map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+                matched = candidatePaths.contains { enginePaths.contains($0) }
+            }
+            if !matched {
+                let displayConfigured = trimmedConfigured ?? trimmedCatalog ?? "configured model"
+                throw ValidationError(
+                    "Attached malibu-engine is serving '\(rawEngineModel)', which does not match configured model '\(displayConfigured)'. Restart malibu-engine with the configured model or align config.yaml."
+                )
+            }
+        } else if joiningCoordinator {
+            throw ValidationError("Coordinator join requires a configured model matching attached malibu-engine.")
+        }
+
+        if let expectedSHA = configuredArtifactSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !expectedSHA.isEmpty {
+            if let actualSHA = snap.verifiedArtifactSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !actualSHA.isEmpty {
+                if actualSHA != expectedSHA {
+                    throw ValidationError(
+                        "Attached malibu-engine verified_artifact_sha256 '\(actualSHA)' does not match configured model_artifact_sha256 '\(expectedSHA)'."
+                    )
+                }
+            } else if joiningCoordinator {
+                throw ValidationError("Attached malibu-engine did not report verified_artifact_sha256 required for coordinator join.")
+            }
+        }
+    }
+
     static func runServeStartupPreflights(
         _ resolved: inout AppConfig,
         joiningCoordinator: Bool,
         isolateLifecycle: Bool = false,
         shardStage: ShardStageScope? = nil,
+        attachEngine: Bool = false,
         coordinatorAcceptsSpecDecodeTelemetry: Bool = Self.bundledCoordinatorAcceptsSpecDecodeTelemetry,
         portIsOpen: (Int) -> Bool = MacProviderPortProbe.isOpen,
         acquireServeLock: (AppConfig) throws -> ProviderServeLock = { config in
             try Self.acquireProviderServeLock(config)
         },
         afterServeLockAcquired: () throws -> Void = {},
+        resolveEngineVerifiedArtifact: (() async throws -> (sha256: String?, path: String?))? = nil,
         staticInputs: AutotuneStaticInputs = AutotuneStaticInputs(),
         artifactResolver: CachedModelArtifactResolver = CachedModelArtifactResolver()
     ) async throws -> ServeStartupPreflightResult {
@@ -5791,6 +6111,7 @@ struct ServeCommand: AsyncParsableCommand {
         )
         do {
             try afterServeLockAcquired()
+            let engineVerifiedArtifact = try await resolveEngineVerifiedArtifact?()
             let modelPreflight: ModelArtifactPreflightOutcome
             do {
                 modelPreflight = try await Self.runModelArtifactPreflightOutcome(
@@ -5800,7 +6121,10 @@ struct ServeCommand: AsyncParsableCommand {
                     staticInputs: staticInputs,
                     artifactResolver: artifactResolver,
                     persistConfigMigration: true,
-                    shardStage: shardStage
+                    shardStage: shardStage,
+                    attachEngine: attachEngine,
+                    engineVerifiedArtifactSHA256: engineVerifiedArtifact?.sha256,
+                    engineVerifiedArtifactPath: engineVerifiedArtifact?.path
                 )
             } catch where joiningCoordinator || resolved.donorMode {
                 throw ServeCatalogPreflightError(underlying: error)
@@ -6397,7 +6721,8 @@ private func installTerminationHandlers(
     kvDiskTier: KVDiskTier?,
     cbSelfCheckTask: Task<Void, Never>?,
     warmSet: (any WarmSetShutdown)?,
-    warmSetIdleTimeoutSeconds: Int
+    warmSetIdleTimeoutSeconds: Int,
+    remoteEngineRuntime: RemoteEngineRuntime? = nil
 ) -> [DispatchSourceSignal] {
     let latch = TerminationLatch()
     return [SIGTERM, SIGINT].map { signalNumber in
@@ -6438,6 +6763,7 @@ private func installTerminationHandlers(
                 // waited for) and unload every further member before the
                 // primary's teardown below.
                 await warmSet?.shutdown(idleTimeoutSeconds: warmSetIdleTimeoutSeconds)
+                await remoteEngineRuntime?.detach(keepWarm: true)
                 // M-A: drain queued cold writes (bounded by shutdownDrainSeconds) and
                 // release the namespace lock BEFORE exit, on the signal path too.
                 await kvDiskTier?.shutdown()

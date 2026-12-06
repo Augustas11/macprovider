@@ -564,7 +564,7 @@ public struct ChatCompletionRequest: Sendable {
         return normalizedRequestID(id)
     }
 
-    private init(
+    init(
         model: String,
         messages: [ChatMessage],
         maxTokens: Int?,

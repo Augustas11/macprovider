@@ -32,6 +32,25 @@ enum InstalledProviderMonitor {
         var requestsInFlight: Int? = nil
     }
 
+    struct EngineRuntimeStatus: Equatable, Sendable {
+        let instanceID: String?
+        let pid: Int?
+        let binaryVersion: String?
+        let startedAt: Date?
+        let uptimeSeconds: Int?
+        let state: String?
+        let modelID: String?
+        let modelLoaded: Bool?
+        let kvCacheWarm: Bool?
+        let kvCacheEntries: Int?
+        let kvRamBytes: Int?
+        let externalRequestsInFlight: Int?
+        let externalSlotsOccupied: Int?
+        let enginePort: Int?
+        let slotsTotal: Int?
+        let slotsFree: Int?
+    }
+
     struct StatusSnapshot: Equatable {
         let binaryVersion: String?
         let compatibilitySetID: String?
@@ -110,6 +129,8 @@ enum InstalledProviderMonitor {
         /// Model progress counter (`model_liveness_token_v1`): one per
         /// generated token, across every request; restarts with the service.
         var modelProgressTokens: Int64? = nil
+        var engineRuntime: EngineRuntimeStatus? = nil
+        var supportsSplitEngine: Bool = false
     }
 
     static func readHTTPPort(paths: ProviderPaths = .current) -> Int? {
@@ -162,6 +183,22 @@ enum InstalledProviderMonitor {
     }
 
     static let providerLaunchdLabel = "live.malibu.provider"
+    static let engineLaunchdLabel = "live.malibu.engine"
+
+    static func launchdEnginePID(
+        uid: uid_t = getuid(),
+        launchctlURL: URL = URL(fileURLWithPath: "/bin/launchctl")
+    ) -> Int? {
+        guard let inspection = inspectLaunchdService(
+            uid: uid,
+            label: engineLaunchdLabel,
+            launchctlURL: launchctlURL
+        ),
+              inspection.loaded else {
+            return nil
+        }
+        return parseLaunchdServicePID(inspection.output)
+    }
     static let watchdogLaunchdLabel = "live.malibu.provider-watchdog"
     static let legacyProviderLaunchdLabel = "live.streamvc.macprovider"
     static let legacyWatchdogLaunchdLabel = "live.streamvc.macprovider-watchdog"
@@ -994,7 +1031,33 @@ enum InstalledProviderMonitor {
                 : nil,
             modelProgressTokens: trustTypedFields && capabilities.contains("model_liveness_token_v1")
                 ? int64Value((object["model_liveness"] as? [String: Any])?["token"])
-                : nil
+                : nil,
+            engineRuntime: (trustTypedFields && capabilities.contains("split_engine_v1"))
+                ? decodeEngineRuntime(object["engine_runtime"] as? [String: Any])
+                : nil,
+            supportsSplitEngine: trustContractFields && capabilities.contains("split_engine_v1")
+        )
+    }
+
+    private static func decodeEngineRuntime(_ raw: [String: Any]?) -> EngineRuntimeStatus? {
+        guard let raw else { return nil }
+        return EngineRuntimeStatus(
+            instanceID: stringValue(raw["instance_id"]),
+            pid: intValue(raw["pid"]),
+            binaryVersion: stringValue(raw["binary_version"]),
+            startedAt: dateValue(raw["started_at"]),
+            uptimeSeconds: intValue(raw["uptime_s"]),
+            state: stringValue(raw["state"]),
+            modelID: stringValue(raw["model_id"]),
+            modelLoaded: raw["model_loaded"] as? Bool,
+            kvCacheWarm: raw["kv_cache_warm"] as? Bool,
+            kvCacheEntries: intValue(raw["kv_cache_entries"]),
+            kvRamBytes: intValue(raw["kv_ram_bytes"]),
+            externalRequestsInFlight: intValue(raw["external_requests_in_flight"]),
+            externalSlotsOccupied: intValue(raw["external_slots_occupied"]),
+            enginePort: intValue(raw["engine_port"]),
+            slotsTotal: intValue(raw["slots_total"]),
+            slotsFree: intValue(raw["slots_free"])
         )
     }
 

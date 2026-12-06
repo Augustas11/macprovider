@@ -1313,15 +1313,15 @@ actor CoordinatorClient {
         self.computeScoreReference = config.computeScoreReference
         if let computeScoreExecutor {
             self.computeScoreExecutor = computeScoreExecutor
-        } else if let bootRuntime = modelRuntime as? ModelRuntime {
+        } else if let bootRuntime = modelRuntime as? any EngineControlProviding {
             self.computeScoreExecutor = { request in
-                await ((primaryRuntime() as? ModelRuntime) ?? bootRuntime).runComputeScore(request)
+                await ((primaryRuntime() as? any EngineControlProviding) ?? bootRuntime).runComputeScore(request)
             }
         } else {
             self.computeScoreExecutor = nil
         }
         self.nativeMTPCanaryExecutor = nativeMTPCanaryExecutor ?? { request in
-            if let runtime = primaryRuntime() as? ModelRuntime {
+            if let runtime = primaryRuntime() as? any EngineControlProviding {
                 return await runtime.runNativeMTPCanary(request)
             }
             return Self.inconclusiveNativeMTPCanaryResult(
@@ -1330,7 +1330,7 @@ actor CoordinatorClient {
             )
         }
         self.nativeMTPTupleDisableHandler = nativeMTPTupleDisableHandler ?? { payload in
-            guard let runtime = primaryRuntime() as? ModelRuntime else { return }
+            guard let runtime = primaryRuntime() as? any EngineControlProviding else { return }
             if payload.reason == "bank_mismatch" {
                 // SPEC-048-R016 v0.1.48: fenced, kept for a re-offer.
                 await runtime.parkNativeMTPTupleForReoffer(
@@ -1348,7 +1348,7 @@ actor CoordinatorClient {
             }
         }
         self.nativeMTPTupleRestoreHandler = nativeMTPTupleRestoreHandler ?? { offer in
-            guard let runtime = primaryRuntime() as? ModelRuntime else { return .gone }
+            guard let runtime = primaryRuntime() as? any EngineControlProviding else { return .gone }
             return await runtime.restoreParkedNativeMTPTuple(offer)
         }
         self.nativeMTPServedBankDigest = nativeMTPServedBankDigest ?? {
@@ -1630,7 +1630,7 @@ actor CoordinatorClient {
         // (SPEC-046 adapters) never swap, so there is nothing to consume.
         // A promotion (SPEC-011 R-3.10.3) hands this subscription to the new
         // primary, so it keeps hearing the primary's swaps.
-        guard let signalSource = modelRuntime as? ModelRuntime else { return }
+        guard let signalSource = modelRuntime as? any EngineControlProviding else { return }
         let stream = await signalSource.swapSignals()
         for await signal in stream {
             if Task.isCancelled {
@@ -2677,9 +2677,9 @@ actor CoordinatorClient {
             },
             privacyClassBeta: appConfig.privacyClassBeta,
             postureProbe: privacyPostureProbe,
-            fleetCacheAuthority: Self.fleetConversationCacheAuthority,
+            fleetCacheAuthority: (modelRuntime is RemoteEngineRuntime) ? nil : Self.fleetConversationCacheAuthority,
             purgeFleetConversation: { [modelRuntime] conversationKey in
-                guard let runtime = modelRuntime as? ModelRuntime else { return false }
+                guard let runtime = modelRuntime as? any EngineControlProviding else { return false }
                 return await runtime.purgeFleetConversation(conversationKey: conversationKey)
             },
             localUsageStore: localUsageStore,
@@ -3829,7 +3829,7 @@ actor CoordinatorClient {
         try? await send(result.wireObject)
     }
 
-    private static func inconclusiveNativeMTPCanaryResult(
+    static func inconclusiveNativeMTPCanaryResult(
         request: NativeMTPCanaryRequestPayload,
         diagnostic: String
     ) -> NativeMTPCanaryResultPayload {
@@ -8619,8 +8619,10 @@ actor CoordinatorClient {
     }
 
     private func buildHeartbeatPayload(resetWindow: Bool) async throws -> BuiltHeartbeat {
+        let prelimSnapshot = await providerStatus.snapshot()
+        let modelRuntime = topLevelRuntime(for: prelimSnapshot)
+        let engineRuntimeSnapshot = await modelRuntime.currentSnapshot()
         let snapshot = await providerStatus.snapshot(resetWindow: resetWindow)
-        let modelRuntime = topLevelRuntime(for: snapshot)
         let snapshotWireModelID = coordinatorWireModelID(for: snapshot.modelID)
         var payload: [String: Any] = [
             "type": "heartbeat",
@@ -8649,7 +8651,6 @@ actor CoordinatorClient {
         // SPEC-038 v0.3.15: the on-device CB self-check state, for the release
         // canary and operators. Absent until a self-check exists.
         payload["conversation_cache"] = await modelRuntime.conversationCacheCounters().jsonObject
-        let engineRuntimeSnapshot = await modelRuntime.currentSnapshot()
         let heartbeatWireModelID = coordinatorWireModelID(for: engineRuntimeSnapshot.modelID)
         let heartbeatToolCaps = Self.toolSelectionCapabilities(
             wireModelID: heartbeatWireModelID,
@@ -9016,8 +9017,10 @@ actor CoordinatorClient {
         let snapshot = await modelRuntime.currentSnapshot()
         guard connectionEpoch == epoch, coordinatorSessionAccepted else { return }
         let publishedBox = (modelRuntime as? ModelRuntime)?.nativeMTPPublishedTupleOffer
-        var publishedGeneration = publishedBox?.current().generation
-        var published = snapshot.nativeMTPTupleOffer
+        let publishedTuple = publishedBox?.current()
+        let publishedOffer = await (modelRuntime as? any EngineControlProviding)?.currentNativeMTPPublishedTupleOffer()
+        var publishedGeneration: Int? = publishedTuple?.generation ?? publishedOffer.map { Int($0.targetGeneration) }
+        var published = snapshot.nativeMTPTupleOffer ?? publishedTuple?.offer
         if let published, let parked = nativeMTPTupleReofferGate.parked?.offer, parked != published {
             // A new load published its own tuple: the parked one is gone.
             nativeMTPTupleReofferGate.clear()
@@ -9046,7 +9049,7 @@ actor CoordinatorClient {
             nativeMTPTupleReofferGate.markRestored()
             stopNativeMTPServedBankPoll()
             published = due
-            publishedGeneration = publishedBox?.current().generation
+            publishedGeneration = publishedBox?.current().generation ?? Int(due.targetGeneration)
             Self.logNativeMTPTupleOffer(action: "restored", detail: "target_generation=\(due.targetGeneration)")
             // The restored tuple is the runtime's published offer now; a
             // session that ended meanwhile offers it from its successor.
@@ -9239,7 +9242,7 @@ actor CoordinatorClient {
 
     private func registerNativeMTPParkedTupleDiscardHandlerIfNeeded() async {
         guard !nativeMTPParkedTupleDiscardHandlerRegistered,
-              let runtime = modelRuntime as? ModelRuntime else { return }
+              let runtime = modelRuntime as? any EngineControlProviding else { return }
         nativeMTPParkedTupleDiscardHandlerRegistered = true
         await runtime.setNativeMTPParkedTupleDiscardHandler { [weak self] offer in
             await self?.nativeMTPParkedTupleDiscarded(offer)
@@ -9697,7 +9700,7 @@ actor CoordinatorClient {
 
     private func advertisesFleetCacheProtocol() async -> Bool {
         guard Self.fleetConversationCacheAuthority.isAvailable,
-              let runtime = modelRuntime as? ModelRuntime
+              let runtime = modelRuntime as? any EngineControlProviding
         else { return false }
         return await runtime.isFleetCachePurgeReady()
     }

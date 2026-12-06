@@ -12,6 +12,9 @@ enum LocalStatusObservationPolicy {
     /// Margin beyond the poll interval so a healthy observation remains
     /// display-current until the next successful refresh.
     static let pollMarginSeconds: TimeInterval = 5
+    /// Phase 1 split mode: grace period while `malibu-engine` stays alive across
+    /// a fast (<2s) `macprovider-cli` control-plane restart.
+    static let controlPlaneRestartGraceSeconds: TimeInterval = 5.0
 
     static var pollIntervalNanoseconds: UInt64 {
         UInt64(pollIntervalSeconds * 1_000_000_000)
@@ -26,26 +29,38 @@ enum LocalStatusObservationPolicy {
     }
 
     /// First local `/v1/health` or `/v1/status` miss must not wipe a trusted
-    /// observation while launchd still owns a pid. Invalidate only when the
-    /// service is gone or misses span the display retention window.
+    /// observation while launchd still owns a pid, or while a split `malibu-engine`
+    /// remains alive inside the 5s control-plane restart grace window.
     static func shouldInvalidateAfterLocalPollMiss(
         missStartedAt: Date?,
         now: Date = Date(),
-        launchdPID: Int?
+        launchdPID: Int?,
+        engineAlive: Bool = false
     ) -> Bool {
+        if engineAlive {
+            guard let missStartedAt else { return false }
+            let elapsed = now.timeIntervalSince(missStartedAt)
+            if elapsed < controlPlaneRestartGraceSeconds {
+                return false
+            }
+            if launchdPID == nil { return true }
+            return elapsed >= displayRetentionSeconds
+        }
         if launchdPID == nil { return true }
         guard let missStartedAt else { return false }
         return now.timeIntervalSince(missStartedAt) >= displayRetentionSeconds
     }
 
     /// A fetched `/v1/status` whose service identity does not match is a hard
-    /// fail. Only a missing HTTP response may hold through display retention.
+    /// fail. Only a missing HTTP response may hold through display retention
+    /// or the split-engine control-plane restart grace window.
     static func shouldInvalidateAfterLocalStatusRefreshFailure(
         fetchedStatus: Bool,
         identityMatched: Bool,
         missStartedAt: Date?,
         now: Date = Date(),
-        launchdPID: Int?
+        launchdPID: Int?,
+        engineAlive: Bool = false
     ) -> Bool {
         if fetchedStatus {
             return !identityMatched
@@ -53,7 +68,8 @@ enum LocalStatusObservationPolicy {
         return shouldInvalidateAfterLocalPollMiss(
             missStartedAt: missStartedAt,
             now: now,
-            launchdPID: launchdPID
+            launchdPID: launchdPID,
+            engineAlive: engineAlive
         )
     }
 

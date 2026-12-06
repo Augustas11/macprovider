@@ -64,7 +64,7 @@ final class MalibuAgent: ObservableObject {
     static let liveEarningsRefreshMinimumInterval: TimeInterval = 5
     /// First timestamp of the current local health/status miss streak.
     /// Cleared on a successful `/v1/status` refresh.
-    private var localStatusMissStartedAt: Date?
+    var localStatusMissStartedAt: Date?
     private var dashboardObservationFileURLForTest: URL?
     private var latestReleaseFetchedAt: Date?
     /// No latest-release fetch before this time (#2036): set after a failure
@@ -801,6 +801,7 @@ final class MalibuAgent: ObservableObject {
             health: await healthTask,
             expectedProviderID: ProviderConfig.readProviderID(),
             launchdPID: InstalledProviderMonitor.launchdServicePID(),
+            enginePID: InstalledProviderMonitor.launchdEnginePID(),
             liveCodeMatches: ProviderCredentialHandoffRunner.validatedInstalledProcessMatches(pid:)
         )
         refreshLatestReleaseIfNeeded()
@@ -813,6 +814,7 @@ final class MalibuAgent: ObservableObject {
         health: InstalledProviderMonitor.HealthSnapshot?,
         expectedProviderID: String?,
         launchdPID: Int?,
+        enginePID: Int? = nil,
         liveCodeMatches: (pid_t) -> Bool
     ) async {
         let healthReady = applyHealthCounters(health)
@@ -839,11 +841,14 @@ final class MalibuAgent: ObservableObject {
         } ?? false
         var hardFailClosed = false
         let identityMismatch = status != nil && !identityMatched
+        let effectiveEnginePID = enginePID ?? status?.engineRuntime?.pid
         if let status, identityMatched, isLocalOnly, expectedProviderID == nil {
             providerStartFailure = nil
             localStatusMissStartedAt = nil
             snapshot.serviceInstanceID = status.serviceInstanceID
             snapshot.servicePID = status.servicePID
+            snapshot.engineRuntime = status.engineRuntime
+            ProviderConfig.updateSplitEnginePort(status.engineRuntime?.enginePort)
             snapshot.currentModelID = status.modelID ?? ProviderConfig.readModel()
             snapshot.currentModelIDFromStatus = status.modelID != nil
             snapshot.currentModelLoaded = status.modelLoaded
@@ -854,6 +859,10 @@ final class MalibuAgent: ObservableObject {
         if let status, let expectedProviderID, identityMatched {
             let serviceChanged = snapshot.serviceInstanceID != status.serviceInstanceID
                 || snapshot.servicePID != status.servicePID
+            let preservingWarmEngine = snapshot.engineRuntime != nil
+                && status.engineRuntime != nil
+                && snapshot.engineRuntime?.instanceID == status.engineRuntime?.instanceID
+                && snapshot.engineRuntime?.pid == status.engineRuntime?.pid
             if serviceChanged {
                 // A connection to the previous service must not hold the new
                 // service's metrics/referral channel open or deliver old frames.
@@ -865,13 +874,17 @@ final class MalibuAgent: ObservableObject {
                 metricsPoller?.cancel()
                 metricsPoller = nil
                 markReferralControlDisconnected()
-                lastRequestsRateSample = nil
-                snapshot.invalidateLocalStatusObservation()
+                if !preservingWarmEngine {
+                    lastRequestsRateSample = nil
+                }
+                snapshot.invalidateLocalStatusObservation(preserveWarmEngine: preservingWarmEngine)
                 snapshot.diagnosticFindings = []
                 if let previousControl {
                     Task { await previousControl.close() }
                 }
             }
+            snapshot.engineRuntime = status.engineRuntime
+            ProviderConfig.updateSplitEnginePort(status.engineRuntime?.enginePort)
             providerStartFailure = nil
             localStatusMissStartedAt = nil
             applyLocalProviderIdentity(expectedProviderID)
@@ -969,14 +982,25 @@ final class MalibuAgent: ObservableObject {
             fetchedStatus: status != nil,
             identityMatched: identityMatched,
             missStartedAt: localStatusMissStartedAt,
-            launchdPID: launchdPID
+            launchdPID: launchdPID,
+            engineAlive: effectiveEnginePID != nil
         ) {
-            // Identity mismatch and a missing launchd pid are hard fails.
-            // HTTP misses with a live pid keep last-confirmed Live.
+            // Identity mismatch and a missing launchd pid are hard fails for the control plane.
+            // Preserve warm engine state only while the engine PID/status is genuinely observed alive
+            // and identity matched, so stale engine state is cleared if both processes stop.
             let pidGone = launchdPID == nil
-            hardFailClosed = pidGone || identityMismatch
-            snapshot.invalidateLocalStatusObservation(clearBuyerServingHold: hardFailClosed)
-            if hardFailClosed {
+            let engineGone = effectiveEnginePID == nil
+            let controlPlaneHardFail = pidGone || identityMismatch
+            hardFailClosed = controlPlaneHardFail
+            let preserveWarmEngine = !engineGone && !identityMismatch
+            snapshot.invalidateLocalStatusObservation(
+                clearBuyerServingHold: controlPlaneHardFail,
+                preserveWarmEngine: preserveWarmEngine
+            )
+            if !preserveWarmEngine {
+                ProviderConfig.updateSplitEnginePort(nil)
+            }
+            if controlPlaneHardFail {
                 invalidateProviderProjectionFreshness()
             }
         } else {

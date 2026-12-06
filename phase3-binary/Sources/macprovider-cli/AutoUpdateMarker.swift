@@ -1801,6 +1801,10 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
 
     private func isOwnedReleaseResource(_ url: URL) -> Bool {
         let name = url.lastPathComponent
+        // Preserve `engine/` subdirectory alongside live control plane during Phase 1 swaps.
+        if name == "engine" {
+            return false
+        }
         return name == "mlx.metallib"
             || name == "THIRD-PARTY-NOTICES.txt"
             || name == CompatibilitySetManifest.fileName

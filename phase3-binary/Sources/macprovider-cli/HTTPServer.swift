@@ -1,6 +1,7 @@
 import Foundation
 import MacProviderCore
 import MacProviderImageGen
+import MalibuEngineProtocol
 import Darwin
 @preconcurrency import NIO
 @preconcurrency import NIOHTTP1
@@ -306,6 +307,10 @@ struct HTTPServer: Sendable {
     let lifecycleLeaseStore: ProviderLifecycleLeaseStore
     let localAPIKey: String?
     let localUsageStore: LocalUsageStore?
+    let externalTenantStore: EngineExternalTenantStore?
+    let admissionArbiter: EngineAdmissionArbiter?
+    let onExternalSlotsChanged: (@Sendable (Int) async -> Void)?
+    let engineRuntimeStatusProvider: (@Sendable () async -> EngineRuntimeSnapshot?)?
     let images: LocalImageGeneration?
     let onListening: @Sendable () throws -> Void
 
@@ -326,6 +331,10 @@ struct HTTPServer: Sendable {
         lifecycleLeaseStore: ProviderLifecycleLeaseStore = ProviderLifecycleLeaseStore(),
         localAPIKey: String? = nil,
         localUsageStore: LocalUsageStore? = nil,
+        externalTenantStore: EngineExternalTenantStore? = nil,
+        admissionArbiter: EngineAdmissionArbiter? = nil,
+        onExternalSlotsChanged: (@Sendable (Int) async -> Void)? = nil,
+        engineRuntimeStatusProvider: (@Sendable () async -> EngineRuntimeSnapshot?)? = nil,
         onListening: @escaping @Sendable () throws -> Void = {}
     ) {
         if let mlx = modelRuntime as? ModelRuntime {
@@ -363,6 +372,10 @@ struct HTTPServer: Sendable {
         self.lifecycleLeaseStore = lifecycleLeaseStore
         self.localAPIKey = localAPIKey
         self.localUsageStore = localUsageStore
+        self.externalTenantStore = externalTenantStore
+        self.admissionArbiter = admissionArbiter
+        self.onExternalSlotsChanged = onExternalSlotsChanged
+        self.engineRuntimeStatusProvider = engineRuntimeStatusProvider
         self.onListening = onListening
         self.catalogStatus = ProviderCatalogStatusContext(
             trust: catalogTrust,
@@ -412,7 +425,11 @@ struct HTTPServer: Sendable {
                             images: images,
                             localOnlyMode: config.localOnly,
                             localAPIKey: localAPIKey,
-                            localUsageStore: localUsageStore
+                            localUsageStore: localUsageStore,
+                            externalTenantStore: externalTenantStore,
+                            admissionArbiter: admissionArbiter,
+                            onExternalSlotsChanged: onExternalSlotsChanged,
+                            engineRuntimeStatusProvider: engineRuntimeStatusProvider
                         )
                     )
                 }
@@ -578,6 +595,10 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
     private let localOnlyMode: Bool
     private let localAPIKey: String?
     private let localUsageStore: LocalUsageStore?
+    private let externalTenantStore: EngineExternalTenantStore?
+    private let admissionArbiter: EngineAdmissionArbiter?
+    private let onExternalSlotsChanged: (@Sendable (Int) async -> Void)?
+    private let engineRuntimeStatusProvider: (@Sendable () async -> EngineRuntimeSnapshot?)?
     private var requestHead: HTTPRequestHead?
     private var bodyBuffer: ByteBuffer?
     private var bodyTooLarge = false
@@ -626,7 +647,11 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         images: LocalImageGeneration? = nil,
         localOnlyMode: Bool = false,
         localAPIKey: String? = nil,
-        localUsageStore: LocalUsageStore? = nil
+        localUsageStore: LocalUsageStore? = nil,
+        externalTenantStore: EngineExternalTenantStore? = nil,
+        admissionArbiter: EngineAdmissionArbiter? = nil,
+        onExternalSlotsChanged: (@Sendable (Int) async -> Void)? = nil,
+        engineRuntimeStatusProvider: (@Sendable () async -> EngineRuntimeSnapshot?)? = nil
     ) {
         self.images = images
         self.queueWaitRetryAfterSeconds = Self.queueWaitRetryAfterSeconds(continuousBatchQueueWaitTimeoutMS)
@@ -650,6 +675,10 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         self.localOnlyMode = localOnlyMode
         self.localAPIKey = localAPIKey
         self.localUsageStore = localUsageStore
+        self.externalTenantStore = externalTenantStore
+        self.admissionArbiter = admissionArbiter
+        self.onExternalSlotsChanged = onExternalSlotsChanged
+        self.engineRuntimeStatusProvider = engineRuntimeStatusProvider
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
@@ -737,9 +766,14 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         }
 
         let requestPath = path(from: requestHead.uri)
+        let peerLoopback = Self.isLoopbackPeer(context.remoteAddress)
+        let hasValidLocalKey = Self.hasValidLocalAPIKey(headers: requestHead.headers, expectedKey: localAPIKey)
+        let externalTenant = hasValidLocalKey
+            ? nil
+            : authenticatedExternalTenant(headers: requestHead.headers, peerIsLoopback: peerLoopback)
         if localOnlyMode {
             do {
-                guard Self.isLoopbackPeer(context.remoteAddress) else {
+                guard peerLoopback else {
                     throw APIError(status: 403, message: "Local-only mode accepts only loopback connections.", code: "local_only_loopback_required")
                 }
                 try Self.validateLoopbackHostHeader(requestHead.headers, requireHostHeader: true)
@@ -747,7 +781,8 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 let isUnauthenticatedProbe = requestHead.method == .GET
                     && (requestPath == "/v1/health" || requestPath == "/v1/status" || requestPath == "/v1/capabilities")
                 if !isUnauthenticatedProbe,
-                   !Self.hasValidLocalAPIKey(headers: requestHead.headers, expectedKey: localAPIKey) {
+                   !hasValidLocalKey,
+                   externalTenant == nil {
                     throw APIError(
                         status: 401,
                         message: "Local-only mode requires a valid local API bearer key.",
@@ -759,6 +794,29 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 return
             } catch {
                 writeAPIError(context: context, APIError(status: 403, message: "Forbidden local request.", code: "local_request_forbidden"))
+                return
+            }
+        }
+        if !hasValidLocalKey, externalTenant != nil {
+            let allowedExternalRoute: Bool
+            switch (requestHead.method, requestPath) {
+            case (.POST, "/v1/chat/completions"),
+                 (.POST, "/v1/responses"),
+                 (.POST, "/v1/messages"),
+                 (.GET, "/v1/models"):
+                allowedExternalRoute = true
+            default:
+                allowedExternalRoute = false
+            }
+            guard allowedExternalRoute else {
+                writeAPIError(
+                    context: context,
+                    APIError(
+                        status: 403,
+                        message: "External tenant tokens are restricted to inference and model-list endpoints.",
+                        code: "external_tenant_route_forbidden"
+                    )
+                )
                 return
             }
         }
@@ -1193,7 +1251,9 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         let lifecycleLeaseStore = lifecycleLeaseStore
         let compatibilitySetManifest = compatibilitySetManifest
         let warmModels = warmModels
-        Task.detached { @Sendable [images, providerStatus, tablePrimaryRuntime, bootRuntime, warmModels, warmSwapEnabled, writer, providerID, coordinatorURL, catalogStatus, credentialStatusRuntime, admissionIdentityStatusRuntime, lifecycleStateStore, lifecycleLeaseStore, compatibilitySetManifest] in
+        let engineRuntimeStatusProvider = engineRuntimeStatusProvider
+        Task.detached { @Sendable [images, providerStatus, tablePrimaryRuntime, bootRuntime, warmModels, warmSwapEnabled, writer, providerID, coordinatorURL, catalogStatus, credentialStatusRuntime, admissionIdentityStatusRuntime, lifecycleStateStore, lifecycleLeaseStore, compatibilitySetManifest, engineRuntimeStatusProvider] in
+            let engineRuntimeSnapshot = await engineRuntimeStatusProvider?()
             let snapshot = await providerStatus.snapshot()
             // The member the snapshot names primary, as the heartbeat reads it.
             let modelRuntime = snapshot.primaryWarmMemberKey.flatMap { warmModels?.servingRuntime(memberKey: $0) } ?? tablePrimaryRuntime
@@ -1247,7 +1307,8 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     lifecycleLeaseInspection: lifecycleLeaseStore.inspect(),
                     compatibilitySetManifest: compatibilitySetManifest,
                     localImageStatus: await images?.status(),
-                    warmModels: warmModels?.views.value
+                    warmModels: warmModels?.views.value,
+                    engineRuntimeSnapshot: engineRuntimeSnapshot
                 )
             )
         }
@@ -1329,16 +1390,42 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         let rawInboundRequestID = requestHead?.headers.first(name: "X-Request-ID")
         let inboundRequestID = rawInboundRequestID.flatMap(ChatCompletionRequest.normalizedRequestID)
         let auditRequestID = inboundRequestID ?? UUID().uuidString
-        let settlementMetadata = Self.settlementMetadata(from: requestHead?.headers.first(name: Self.settlementMetadataHeaderName))
+        let headers = requestHead?.headers ?? HTTPHeaders()
+        let peerIsLoopback = Self.isLoopbackPeer(context.remoteAddress)
+        let hasValidLocalKey = Self.hasValidLocalAPIKey(headers: headers, expectedKey: localAPIKey)
+        let externalTenant = hasValidLocalKey
+            ? nil
+            : authenticatedExternalTenant(headers: headers, peerIsLoopback: peerIsLoopback)
+        if let _ = externalTenant {
+            let markers = headers[Self.requestOriginHeaderName].map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+            if !headers[Self.settlementMetadataHeaderName].isEmpty || markers.contains(Self.coordinatorOriginValue) {
+                writeAPIError(
+                    context: context,
+                    APIError(
+                        status: 403,
+                        message: "External tenant requests must not supply internal settlement or coordinator origin headers.",
+                        code: "external_tenant_header_forbidden"
+                    )
+                )
+                return
+            }
+        }
+        let settlementMetadata = externalTenant == nil
+            ? Self.settlementMetadata(from: headers.first(name: Self.settlementMetadataHeaderName))
+            : nil
         // SPEC-001-R011: local is classified positively (see `requestOrigin`).
         // Anything else, including coordinator probes that carry no
         // settlement metadata, is network work with buyer priority.
-        let origin = Self.requestOrigin(
-            headers: requestHead?.headers ?? HTTPHeaders(),
-            settlementMetadata: settlementMetadata,
-            peerIsLoopback: Self.isLoopbackPeer(context.remoteAddress),
-            localAPIKey: localAPIKey
-        )
+        let origin: RequestOrigin = externalTenant != nil
+            ? .local
+            : Self.requestOrigin(
+                headers: headers,
+                settlementMetadata: settlementMetadata,
+                peerIsLoopback: peerIsLoopback,
+                localAPIKey: localAPIKey
+            )
         if origin == .local {
             do {
                 try Self.validateLoopbackHostHeader(requestHead?.headers ?? HTTPHeaders())
@@ -1350,10 +1437,11 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 return
             }
         }
-        let localLease: LocalPreemptionLease? = origin == .local ? LocalPreemptionLease() : nil
+        let localLease: LocalPreemptionLease? = (origin == .local && externalTenant == nil) ? LocalPreemptionLease() : nil
         // Receipt-audit and KV-cache log lines tag local work so it never
         // reads as buyer traffic; receipts keep the inbound request id.
-        let logRequestID = Self.logRequestID(auditRequestID, localLease: localLease)
+        let logRequestID = externalTenant.map { "ext:\($0.tenantID):\(auditRequestID)" }
+            ?? Self.logRequestID(auditRequestID, localLease: localLease)
         var parsedRequest: ChatCompletionRequest?
 
         do {
@@ -1365,9 +1453,13 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 )
             }
             try Self.validateContentEncoding(requestHead?.headers["Content-Encoding"] ?? [])
+            let rawConvKey = requestHead?.headers.first(name: "X-MacProvider-Provider-Conversation")
+            let scopedConvKey = externalTenant.flatMap {
+                EngineExternalTenantStore.namespacedConversationKey(rawConvKey, tenantID: $0.tenantID)
+            } ?? rawConvKey
             var request = try ChatCompletionRequest.parse(data: data)
                 .withConversationKey(
-                    requestHead?.headers.first(name: "X-MacProvider-Provider-Conversation"),
+                    scopedConvKey,
                     cacheOnly: Self.directHTTPConversationCacheOnly(requestHead?.headers ?? HTTPHeaders())
                 )
                 .withRequestID(Self.effectiveRequestID(inbound: inboundRequestID, audit: auditRequestID, origin: origin))
@@ -1418,7 +1510,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             inflightDisconnects.append(disconnect)
 
             if request.stream {
-                if settlementMetadata == nil {
+                if settlementMetadata == nil && externalTenant == nil {
                     ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: .streamingRequest)
                 }
                 handleStreamingChatCompletions(
@@ -1433,6 +1525,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     requestID: auditRequestID,
                     settlementMetadata: settlementMetadata,
                     localLease: localLease,
+                    externalTenant: externalTenant,
                     origin: origin,
                     idlePrewarmer: idlePrewarmer
                 )
@@ -1442,23 +1535,58 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             let providerStatus = providerStatus
             let idlePrewarmer = idlePrewarmer
             let localUsageStore = localUsageStore
-            let task = Task.detached { @Sendable [modelRuntime = servingRuntime, servingLease, providerStatus, request, writer, warmSwapEnabled, receiptBuilder, providerID, auditRequestID, logRequestID, settlementMetadata, idlePrewarmer, requestAcceptedAt, disconnect, localLease] in
+            let admissionArbiter = admissionArbiter
+            let onExternalSlotsChanged = onExternalSlotsChanged
+            let task = Task.detached { @Sendable [modelRuntime = servingRuntime, servingLease, providerStatus, admissionArbiter, onExternalSlotsChanged, externalTenant, request, writer, warmSwapEnabled, receiptBuilder, providerID, auditRequestID, logRequestID, settlementMetadata, idlePrewarmer, requestAcceptedAt, disconnect, localLease] in
                 defer { servingLease?.release() }
                 let warmMember = servingLease?.memberKey
                 var startedAt = requestAcceptedAt
                 var timeline = RequestTimeline(admittedAt: requestAcceptedAt)
                 var providerRequestStarted = false
-                // SPEC-015 §M.2.2 atomic-read invariant — capture
-                // the pre-snapshot for warm-swap validation, then
-                // call `completeWithServedSnapshot` which returns
-                // the actor-isolated snapshot the runtime used to
-                // drive generation. Binding `model_hash` to the
-                // SERVED snapshot (not the pre-snapshot) closes the
-                // interleaving gap a separately-sampled
-                // `currentSnapshot()` would leave open. Error /
-                // catch paths fall back to the pre-snapshot for the
-                // §7.6 / AC-31 error-receipt hash inheritance
-                // (no served snapshot exists when complete() throws).
+                var externalProviderRequestStarted = false
+                var arbiterLease: EngineAdmissionLease?
+                var externalCompleted = false
+                var externalPromptTokens = 0
+                var externalCompletionTokens = 0
+                func releaseArbiterIfNeeded() async {
+                    if let lease = arbiterLease, let arbiter = admissionArbiter {
+                        arbiterLease = nil
+                        await arbiter.release(
+                            lease,
+                            completed: externalCompleted,
+                            promptTokens: externalPromptTokens,
+                            completionTokens: externalCompletionTokens
+                        )
+                        let extState = await arbiter.externalSlotsState
+                        await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
+                        await onExternalSlotsChanged?(extState.occupied)
+                    }
+                    if externalProviderRequestStarted {
+                        externalProviderRequestStarted = false
+                        await providerStatus.finishExternalRequest()
+                    }
+                }
+                defer {
+                    let leaseToRelease = arbiterLease
+                    let arbiterToRelease = admissionArbiter
+                    let extStartedToFinish = externalProviderRequestStarted
+                    if leaseToRelease != nil || extStartedToFinish {
+                        let done = externalCompleted
+                        let pTok = externalPromptTokens
+                        let cTok = externalCompletionTokens
+                        Task {
+                            if let leaseToRelease, let arbiterToRelease {
+                                await arbiterToRelease.release(leaseToRelease, completed: done, promptTokens: pTok, completionTokens: cTok)
+                                let extState = await arbiterToRelease.externalSlotsState
+                                await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
+                                await onExternalSlotsChanged?(extState.occupied)
+                            }
+                            if extStartedToFinish {
+                                await providerStatus.finishExternalRequest()
+                            }
+                        }
+                    }
+                }
                 CBTrace.log(auditRequestID, "http_task_start")
                 let preSnapshot = await modelRuntime.currentSnapshot()
                 let fallbackHashSource = Self.resolveModelHashSource(
@@ -1467,13 +1595,55 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 )
                 do {
                     let handle: RequestHandle
-                    if let localLease {
+                    if let externalTenant {
+                        let extAdmission = await providerStatus.admitExternalRequest()
+                        switch extAdmission {
+                        case .admitted(let admittedAt):
+                            startedAt = admittedAt
+                            timeline = RequestTimeline(admittedAt: admittedAt)
+                            externalProviderRequestStarted = true
+                        case .pausedOrDraining:
+                            writer.writeAPIError(APIError(status: 503, message: "Provider is draining or unavailable", type: "server_error", code: "provider_draining", retryable: true))
+                            return
+                        case .selfCheckHold:
+                            writer.writeAPIError(APIError(status: 503, message: "Provider is temporarily running a self-check", type: "server_error", code: "self_check_hold", retryable: true))
+                            return
+                        }
+                        if let admissionArbiter {
+                            switch await admissionArbiter.admitExternal(
+                                tenant: externalTenant,
+                                preemptLocal: { Task { await providerStatus.preemptAdmittedLocalWork() } }
+                            ) {
+                            case .admitted(let lease):
+                                arbiterLease = lease
+                                let extState = await admissionArbiter.externalSlotsState
+                                await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
+                                await onExternalSlotsChanged?(extState.occupied)
+                            case .rejected(let reason):
+                                await releaseArbiterIfNeeded()
+                                writer.writeAPIError(Self.externalRejectAPIError(reason))
+                                return
+                            }
+                        }
+                        handle = try await modelRuntime.acquireRequestHandle(request)
+                        CBTrace.log(auditRequestID, "http_handle")
+                    } else if let localLease {
+                        if let admissionArbiter {
+                            guard let lease = await admissionArbiter.admitLocal() else {
+                                writer.writeAPIError(
+                                    APIError(status: 503, message: "Engine slots full", type: "server_error", code: "capacity_busy")
+                                )
+                                return
+                            }
+                            arbiterLease = lease
+                        }
                         // SPEC-001-R011: local admission and buyer preemption
                         // precede runtime registration, so queued local work
                         // holds nothing, and a new local request sees the
                         // actual swap state.
                         let admission = await providerStatus.beginLocalRequest(localLease, isCancelled: { disconnect.isDisconnected })
                         guard case .admitted(let admittedAt) = admission else {
+                            await releaseArbiterIfNeeded()
                             Self.writeLocalAdmissionRefusal(admission, writer: writer, retryAfterSeconds: await providerStatus.selfCheckAdmissionHoldRetryAfterSeconds())
                             return
                         }
@@ -1484,6 +1654,17 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         handle = try await modelRuntime.acquireLocalRequestHandle(request)
                         CBTrace.log(auditRequestID, "http_handle")
                     } else {
+                        if let admissionArbiter {
+                            guard let lease = await admissionArbiter.admitMalibu(
+                                preemptLocal: { Task { await providerStatus.preemptAdmittedLocalWork() } }
+                            ) else {
+                                writer.writeAPIError(
+                                    APIError(status: 503, message: "Engine slots full", type: "server_error", code: "capacity_busy")
+                                )
+                                return
+                            }
+                            arbiterLease = lease
+                        }
                         // Network buyers keep the pre-R011 order: the
                         // swap-snapshot handle first (a warm swap's old model
                         // still serves), then provider admission, so
@@ -1493,6 +1674,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         let admission = await providerStatus.admitRequest(warmMember: warmMember)
                         guard case .admitted(let admittedAt) = admission else {
                             Task { await modelRuntime.unregisterInFlight(handle.registrationID) }
+                            await releaseArbiterIfNeeded()
                             writer.writeAPIError(
                                 Self.admissionRefusalError(admission),
                                 retryAfterSecondsOverride: await providerStatus.selfCheckAdmissionHoldRetryAfterSeconds()
@@ -1522,21 +1704,31 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         // The buyer left while generation ran: a buyer
                         // disconnect, not a completion. No usage, receipt,
                         // or completion telemetry, and nothing is written.
-                        await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: false, localLease: localLease, warmMember: warmMember)
+                        if providerRequestStarted {
+                            await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: false, localLease: localLease, warmMember: warmMember)
+                        }
                         if settlementMetadata != nil {
                             ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: .writeFailed)
                         }
+                        await releaseArbiterIfNeeded()
                         writer.close()
                         return
                     }
+                    externalCompleted = true
+                    externalPromptTokens = completion.promptTokens
+                    externalCompletionTokens = completion.completionTokens
                     let modelHashSource = Self.resolveModelHashSource(
                         warmSwapEnabled: warmSwapEnabled,
                         snapshot: servedSnapshot,
                         settlementMetadata: settlementMetadata
                     )
                     let unixTsSeconds = Int64(Date().timeIntervalSince1970)
-                    await providerStatus.finishRequest(startedAt: startedAt, completion: completion, failed: false, localLease: localLease, warmMember: warmMember)
-                    Self.recordLocalUsage(into: localUsageStore, model: request.model, origin: origin, completion: completion)
+                    if providerRequestStarted {
+                        await providerStatus.finishRequest(startedAt: startedAt, completion: completion, failed: false, localLease: localLease, warmMember: warmMember)
+                    }
+                    if externalTenant == nil {
+                        Self.recordLocalUsage(into: localUsageStore, model: request.model, origin: origin, completion: completion)
+                    }
                     KVCacheTelemetry.emitRequestCompleted(
                         providerID: providerID,
                         requestID: logRequestID,
@@ -1556,6 +1748,11 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     // registration, container.perform), closing the
                     // interleaving gap a separately-sampled
                     // `currentSnapshot()` would leave open.
+                    if externalTenant != nil {
+                        await releaseArbiterIfNeeded()
+                        writer.writeJSON(status: .ok, body: response)
+                        return
+                    }
                     let receipt = try Self.receiptHeaderResult(
                         providerID: providerID,
                         receiptBuilder: receiptBuilder,
@@ -1703,6 +1900,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         writer.writeAPIError(apiError)
                     }
                 }
+                await releaseArbiterIfNeeded()
             }
             if let localLease {
                 // Buyers keep the pre-R011 disconnect contract (`shouldCancel`).
@@ -1872,6 +2070,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         requestID: String,
         settlementMetadata: SettlementReceiptMetadata?,
         localLease: LocalPreemptionLease?,
+        externalTenant: EngineTenantSpec? = nil,
         origin: RequestOrigin,
         idlePrewarmer: IdlePrewarmer?
     ) {
@@ -1880,25 +2079,113 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
 
         let providerStatus = providerStatus
         let localUsageStore = localUsageStore
-        let logRequestID = Self.logRequestID(requestID, localLease: localLease)
-        let task = Task.detached { @Sendable [modelRuntime, servingLease, providerStatus, localUsageStore, request, writer, warmSwapEnabled, receiptBuilder, providerID, requestID, logRequestID, settlementMetadata, idlePrewarmer, disconnect, localLease, origin] in
+        let admissionArbiter = admissionArbiter
+        let onExternalSlotsChanged = onExternalSlotsChanged
+        let logRequestID = externalTenant.map { "ext:\($0.tenantID):\(requestID)" }
+            ?? Self.logRequestID(requestID, localLease: localLease)
+        let task = Task.detached { @Sendable [modelRuntime, servingLease, providerStatus, localUsageStore, admissionArbiter, onExternalSlotsChanged, externalTenant, request, writer, warmSwapEnabled, receiptBuilder, providerID, requestID, logRequestID, settlementMetadata, idlePrewarmer, disconnect, localLease, origin] in
             defer { servingLease?.release() }
             let warmMember = servingLease?.memberKey
             var startedAt = Date()
             var timeline = RequestTimeline(admittedAt: startedAt)
             var providerRequestStarted = false
+            var externalProviderRequestStarted = false
             var sseStarted = false
+            var arbiterLease: EngineAdmissionLease?
+            var externalCompleted = false
+            var externalPromptTokens = 0
+            var externalCompletionTokens = 0
+            func releaseArbiterIfNeeded() async {
+                if let lease = arbiterLease, let arbiter = admissionArbiter {
+                    arbiterLease = nil
+                    await arbiter.release(
+                        lease,
+                        completed: externalCompleted,
+                        promptTokens: externalPromptTokens,
+                        completionTokens: externalCompletionTokens
+                    )
+                    let extState = await arbiter.externalSlotsState
+                    await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
+                    await onExternalSlotsChanged?(extState.occupied)
+                }
+                if externalProviderRequestStarted {
+                    externalProviderRequestStarted = false
+                    await providerStatus.finishExternalRequest()
+                }
+            }
+            defer {
+                let leaseToRelease = arbiterLease
+                let arbiterToRelease = admissionArbiter
+                let extStartedToFinish = externalProviderRequestStarted
+                if leaseToRelease != nil || extStartedToFinish {
+                    let done = externalCompleted
+                    let pTok = externalPromptTokens
+                    let cTok = externalCompletionTokens
+                    Task {
+                        if let leaseToRelease, let arbiterToRelease {
+                            await arbiterToRelease.release(leaseToRelease, completed: done, promptTokens: pTok, completionTokens: cTok)
+                            let extState = await arbiterToRelease.externalSlotsState
+                            await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
+                            await onExternalSlotsChanged?(extState.occupied)
+                        }
+                        if extStartedToFinish {
+                            await providerStatus.finishExternalRequest()
+                        }
+                    }
+                }
+            }
             // SPEC-038 AC-25 (`:621`): the before/after boundary is the first
             // buyer-visible token, not the SSE head.
             let emittedBuyerToken = StreamedFlag()
             do {
                 let handle: RequestHandle
-                if let localLease {
+                if let externalTenant {
+                    let extAdmission = await providerStatus.admitExternalRequest()
+                    switch extAdmission {
+                    case .admitted(let admittedAt):
+                        startedAt = admittedAt
+                        timeline = RequestTimeline(admittedAt: admittedAt)
+                        externalProviderRequestStarted = true
+                    case .pausedOrDraining:
+                        writer.writeAPIError(APIError(status: 503, message: "Provider is draining or unavailable", type: "server_error", code: "provider_draining", retryable: true))
+                        return
+                    case .selfCheckHold:
+                        writer.writeAPIError(APIError(status: 503, message: "Provider is temporarily running a self-check", type: "server_error", code: "self_check_hold", retryable: true))
+                        return
+                    }
+                    if let admissionArbiter {
+                        switch await admissionArbiter.admitExternal(
+                            tenant: externalTenant,
+                            preemptLocal: { Task { await providerStatus.preemptAdmittedLocalWork() } }
+                        ) {
+                        case .admitted(let lease):
+                            arbiterLease = lease
+                            let extState = await admissionArbiter.externalSlotsState
+                            await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
+                            await onExternalSlotsChanged?(extState.occupied)
+                        case .rejected(let reason):
+                            await releaseArbiterIfNeeded()
+                            writer.writeAPIError(Self.externalRejectAPIError(reason))
+                            return
+                        }
+                    }
+                    handle = try await modelRuntime.acquireRequestHandle(request)
+                } else if let localLease {
+                    if let admissionArbiter {
+                        guard let lease = await admissionArbiter.admitLocal() else {
+                            writer.writeAPIError(
+                                APIError(status: 503, message: "Engine slots full", type: "server_error", code: "capacity_busy")
+                            )
+                            return
+                        }
+                        arbiterLease = lease
+                    }
                     // SPEC-001-R011: local admission and buyer preemption
                     // precede runtime registration, so queued local work holds
                     // nothing, and a new local request sees the actual swap state.
                     let admission = await providerStatus.beginLocalRequest(localLease, isCancelled: { disconnect.isDisconnected })
                     guard case .admitted(let admittedAt) = admission else {
+                        await releaseArbiterIfNeeded()
                         Self.writeLocalAdmissionRefusal(admission, writer: writer, retryAfterSeconds: await providerStatus.selfCheckAdmissionHoldRetryAfterSeconds())
                         return
                     }
@@ -1908,12 +2195,24 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     try Task.checkCancellation()
                     handle = try await modelRuntime.acquireLocalRequestHandle(request)
                 } else {
+                    if let admissionArbiter {
+                        guard let lease = await admissionArbiter.admitMalibu(
+                            preemptLocal: { Task { await providerStatus.preemptAdmittedLocalWork() } }
+                        ) else {
+                            writer.writeAPIError(
+                                APIError(status: 503, message: "Engine slots full", type: "server_error", code: "capacity_busy")
+                            )
+                            return
+                        }
+                        arbiterLease = lease
+                    }
                     // Network buyers keep the pre-R011 order: the swap-snapshot
                     // handle first, then provider admission.
                     handle = try await modelRuntime.acquireRequestHandle(request)
                     let admission = await providerStatus.admitRequest(warmMember: warmMember)
                     guard case .admitted(let admittedAt) = admission else {
                         Task { await modelRuntime.unregisterInFlight(handle.registrationID) }
+                        await releaseArbiterIfNeeded()
                         writer.writeAPIError(
                             Self.admissionRefusalError(admission),
                             retryAfterSecondsOverride: await providerStatus.selfCheckAdmissionHoldRetryAfterSeconds()
@@ -2023,8 +2322,15 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                   }
                 }
                 completion.timeline = requestTimeline
-                await providerStatus.finishRequest(startedAt: startedAt, completion: completion, failed: false, localLease: localLease, warmMember: warmMember)
-                Self.recordLocalUsage(into: localUsageStore, model: request.model, origin: origin, completion: completion)
+                externalCompleted = true
+                externalPromptTokens = completion.promptTokens
+                externalCompletionTokens = completion.completionTokens
+                if providerRequestStarted {
+                    await providerStatus.finishRequest(startedAt: startedAt, completion: completion, failed: false, localLease: localLease, warmMember: warmMember)
+                }
+                if externalTenant == nil {
+                    Self.recordLocalUsage(into: localUsageStore, model: request.model, origin: origin, completion: completion)
+                }
                 // The buyer left after generation finished: the relay's
                 // cancelled-after-completion case. The tokens were generated,
                 // but nothing (usage, [DONE], receipt) can reach the buyer, so
@@ -2221,6 +2527,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     writer.writeAPIError(apiError)
                 }
             }
+            await releaseArbiterIfNeeded()
         }
         if let localLease {
             // Buyers keep the pre-R011 disconnect contract (`shouldCancel`).
@@ -2541,6 +2848,42 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 return false
             }
             return true
+        }
+    }
+
+    static func extractBearerOrAPIKey(headers: HTTPHeaders) -> String? {
+        for rawAuth in headers["Authorization"] {
+            let trimmed = rawAuth.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count > 7, trimmed.prefix(7).lowercased() == "bearer " {
+                return String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        for rawKey in headers["x-api-key"] {
+            let token = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !token.isEmpty {
+                return token
+            }
+        }
+        return nil
+    }
+
+    private func authenticatedExternalTenant(headers: HTTPHeaders, peerIsLoopback: Bool) -> EngineTenantSpec? {
+        guard peerIsLoopback,
+              let externalTenantStore,
+              let token = Self.extractBearerOrAPIKey(headers: headers) else {
+            return nil
+        }
+        return externalTenantStore.authenticate(bearerToken: token)
+    }
+
+    private static func externalRejectAPIError(_ reason: EngineExternalRejectReason) -> APIError {
+        switch reason {
+        case .unauthorized:
+            return APIError(status: 401, message: "Invalid external tenant token.", code: "unauthorized")
+        case .tenantDisabled:
+            return APIError(status: 403, message: "External tenant is disabled.", code: reason.rawValue)
+        case .slotLimitReached, .rateLimitRPM, .rateLimitTPM, .capacityBusy:
+            return APIError(status: 429, message: "External tenant capacity or rate limit reached.", code: reason.rawValue, retryable: true)
         }
     }
 
@@ -3133,7 +3476,8 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         lifecycleLeaseInspection: ProviderLifecycleLeaseInspection = .missing,
         compatibilitySetManifest: CompatibilitySetManifest? = nil,
         localImageStatus: [String: Any]? = nil,
-        warmModels: [WarmModelMemberView]? = nil
+        warmModels: [WarmModelMemberView]? = nil,
+        engineRuntimeSnapshot: EngineRuntimeSnapshot? = nil
     ) -> [String: Any] {
         let observedAt = Date()
         let observationID = UUID().uuidString.lowercased()
@@ -3141,7 +3485,10 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         // model-thread progress values without blocking on the model thread.
         let modelLiveness = ModelLivenessTracker.shared.snapshot()
         let effectiveModelID = runtimeSnapshot?.modelID ?? snapshot.modelID
-        let effectiveModelLoaded = runtimeSnapshot.map { $0.container != nil || $0.modelID != nil } ?? snapshot.modelLoaded
+        let effectiveModelLoaded = runtimeSnapshot.map { $0.container != nil || ($0.state == .ready && $0.modelID != nil) } ?? snapshot.modelLoaded
+        let capabilitiesList = engineRuntimeSnapshot == nil
+            ? localStatusCapabilities
+            : localStatusCapabilities + ["split_engine_v1"]
         var body: [String: Any] = [
             "local_image_generation": localImageStatus ?? [
                 "state": "idle", "available": false, "progress": 0,
@@ -3163,7 +3510,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 "version": localStatusContractVersion,
                 "minimum_reader_version": localStatusMinimumReaderVersion,
                 "lifecycle_owner": "macprovider_cli",
-                "capabilities": localStatusCapabilities,
+                "capabilities": capabilitiesList,
             ],
             "observation": [
                 "id": observationID,
@@ -3395,6 +3742,10 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 primaryMemberKey: snapshot.primaryWarmMemberKey,
                 views: warmModels
             )
+        }
+        if let engineRuntimeSnapshot {
+            body["architecture_mode"] = "split_engine_v1"
+            body["engine_runtime"] = engineRuntimeSnapshot.statusJSONObject()
         }
         return body
     }

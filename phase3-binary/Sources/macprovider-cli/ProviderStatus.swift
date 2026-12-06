@@ -496,6 +496,10 @@ struct ProviderSnapshot: Sendable {
     var primaryWarmMemberKey: String? = nil
     /// SPEC-048-R013: a native-MTP admission waiting for this process to restart.
     var nativeMTPAdmissionPending: NativeMTPAdmissionPendingStatus? = nil
+    /// Tier-1 external marketplace slots currently occupied on `malibu-engine`.
+    /// Excluded from Malibu buyer stats, but subtracted from advertised `slotsFree`
+    /// so the coordinator never double-books the GPU.
+    var externalSlotsOccupied: Int = 0
 
     /// Network requests in flight on the primary, the model every top-level
     /// capacity field describes.
@@ -507,7 +511,7 @@ struct ProviderSnapshot: Sendable {
     /// them (R016 *Primary model*).
     var slotsFree: Int {
         if thermallyThrottled || cbSelfCheckAdmissionHold?.active == true || firstTokenStallHeld { return 0 }
-        return max(0, capacity.maxConcurrency - primaryRequestsInFlight)
+        return max(0, capacity.maxConcurrency - primaryRequestsInFlight - externalSlotsOccupied)
     }
 
     var slotsTotal: Int {
@@ -720,6 +724,9 @@ actor ProviderStatus {
     private var localPreemptionScheduled = Set<UUID>()
     private var localUsage = LocalUsageSnapshot()
     private var localQueuedCount = 0
+    private var externalSlotsOccupied = 0
+    private var lastExternalSlotsGeneration: UInt64 = 0
+    private var externalRequestsInFlight = 0
     /// Closed by a process-exit or update drain until the provider is reset
     /// to ready; an operator pause never closes it.
     private var localAdmissionClosed = false
@@ -857,6 +864,39 @@ actor ProviderStatus {
         return .admitted(startedAt)
     }
 
+    enum ExternalRequestAdmission: Sendable, Equatable {
+        case admitted(Date)
+        case pausedOrDraining
+        case selfCheckHold
+    }
+
+    /// Admits a Tier 1 external-tenant request only when the provider is loaded,
+    /// not draining/unavailable/paused, and not in a CB self-check admission hold.
+    /// Keeps buyer counters (`requestsTotal`, `windowRequests`, tokens) untouched
+    /// while making the request visible to drain and self-check hold barriers.
+    func admitExternalRequest() async -> ExternalRequestAdmission {
+        guard modelLoaded,
+              !localAdmissionClosed,
+              !localCreativeHold,
+              !restartDrainFence,
+              status != .draining,
+              status != .unavailable else {
+            return .pausedOrDraining
+        }
+        guard !cbAdmissionHold.active else {
+            return .selfCheckHold
+        }
+        externalRequestsInFlight += 1
+        await refreshAvailabilityState()
+        return .admitted(Date())
+    }
+
+    func finishExternalRequest() async {
+        externalRequestsInFlight = max(0, externalRequestsInFlight - 1)
+        wakeLocalCapacityWaiters()
+        await refreshAvailabilityState()
+    }
+
     /// Buyer requests admitted during the active hold and still in flight.
     func selfCheckAdmissionHoldArrivalsInFlight() -> Int {
         cbAdmissionHold.active ? cbAdmissionHoldArrivals.count : 0
@@ -870,7 +910,7 @@ actor ProviderStatus {
     /// Inference work the hold's drain waits for: everything in flight except
     /// buyers admitted during the hold, which queue behind the check instead.
     func hasInferenceWorkPredatingSelfCheckAdmissionHold() -> Bool {
-        hasBuyerWorkPredatingSelfCheckAdmissionHold() || !localLeases.isEmpty
+        hasBuyerWorkPredatingSelfCheckAdmissionHold() || !localLeases.isEmpty || externalRequestsInFlight > 0
     }
 
     func requestsInFlightCount() -> Int { requestsInFlight }
@@ -1396,6 +1436,7 @@ actor ProviderStatus {
         snapshot.secondaryRequestsInFlight = secondaryInFlight
         snapshot.primaryWarmMemberKey = primaryMemberKey
         snapshot.nativeMTPAdmissionPending = nativeMTPAdmissionPending
+        snapshot.externalSlotsOccupied = externalSlotsOccupied
         if resetWindow {
             windowStartedAt = Date()
             windowRequests = 0
@@ -1445,7 +1486,7 @@ actor ProviderStatus {
         let slots = max(1, capacity.maxConcurrency)
         let limit = operatorPauseFence ? slots : localPriorityPolicy.localSlotLimit(forServedSlots: slots)
         return localLeases.count < limit
-            && primaryInFlight + localLeases.count < slots
+            && primaryInFlight + externalSlotsOccupied + localLeases.count < slots
     }
 
     /// Preempts every admitted local request (a self-check hold, a runtime
@@ -1561,7 +1602,7 @@ actor ProviderStatus {
     /// work (idle prewarm, the continuous-batching self-check) yields to both;
     /// buyer-facing counters stay buyer-only.
     func hasInferenceWork() -> Bool {
-        requestsInFlight > 0 || !localLeases.isEmpty
+        requestsInFlight > 0 || !localLeases.isEmpty || externalRequestsInFlight > 0
     }
 
     /// Buyer requests completed since start (#2530 item 2.4 re-measure trigger).
@@ -1573,7 +1614,7 @@ actor ProviderStatus {
     private func localExcess() -> Int {
         let slots = max(1, capacity.maxConcurrency)
         let active = localLeases.filter { !$0.isPreempted }
-        return primaryInFlight + active.count - slots
+        return primaryInFlight + externalSlotsOccupied + active.count - slots
     }
 
     /// A buyer must never wait on local work: when buyers plus local
@@ -1634,7 +1675,7 @@ actor ProviderStatus {
             localLeases.forEach { $0.preempt() }
             wakeLocalCapacityWaiters()
         }
-        while requestsInFlight > 0 || (preemptingLocal && (!localLeases.isEmpty || localQueuedCount > 0)) {
+        while requestsInFlight > 0 || externalRequestsInFlight > 0 || (preemptingLocal && (!localLeases.isEmpty || localQueuedCount > 0)) {
             if Date() >= deadline || (cancellationAware && Task.isCancelled) {
                 // A drain that timed out leaves the provider serving.
                 if preemptingLocal { localAdmissionClosed = restartDrainFence }
@@ -1673,7 +1714,7 @@ actor ProviderStatus {
         localAdmissionClosed = true
         localLeases.forEach { $0.preempt() }
         wakeLocalCapacityWaiters()
-        while requestsInFlight > 0 || !localLeases.isEmpty || localQueuedCount > 0 {
+        while requestsInFlight > 0 || externalRequestsInFlight > 0 || !localLeases.isEmpty || localQueuedCount > 0 {
             if Task.isCancelled {
                 lowerRestartDrainFence()
                 return .cancelled
@@ -1698,6 +1739,17 @@ actor ProviderStatus {
         restartDrainFence = true
     }
 
+    func setExternalSlotsOccupied(_ count: Int, generation: UInt64? = nil) async {
+        if let generation {
+            guard generation > lastExternalSlotsGeneration else { return }
+            lastExternalSlotsGeneration = generation
+        }
+        let clamped = max(0, count)
+        guard externalSlotsOccupied != clamped else { return }
+        externalSlotsOccupied = clamped
+        await refreshAvailabilityState()
+    }
+
     private func refreshAvailabilityState() async {
         guard modelLoaded, status == .ready || status == .busy else {
             return
@@ -1707,14 +1759,14 @@ actor ProviderStatus {
             return
         }
         let held = cbAdmissionHold.active
-        let capacityFull = held || primaryInFlight >= capacity.maxConcurrency
+        let capacityFull = held || primaryInFlight + externalSlotsOccupied >= capacity.maxConcurrency
         let nextState: ProviderHealthState = capacityFull ? .busy : .ready
         let reason = lastObservedThermalThrottle
             ? "thermal_throttled"
             : (held ? "cb_self_check_admission_hold" : (capacityFull ? "request_capacity_full" : "request_capacity_available"))
         let stateChanged = transition(to: nextState, reason: reason)
         let emittedState = lastObservedThermalThrottle ? .busy : nextState
-        let slotsFree = (lastObservedThermalThrottle || held) ? 0 : max(0, capacity.maxConcurrency - primaryInFlight)
+        let slotsFree = (lastObservedThermalThrottle || held) ? 0 : max(0, capacity.maxConcurrency - primaryInFlight - externalSlotsOccupied)
         let baselineSlotsFree = pendingRequestCapacitySlotsFree ?? lastPublishedRequestCapacitySlotsFree
         let baselineSlotsTotal = pendingRequestCapacitySlotsTotal ?? lastPublishedRequestCapacitySlotsTotal
         let slotsChanged = baselineSlotsFree != slotsFree

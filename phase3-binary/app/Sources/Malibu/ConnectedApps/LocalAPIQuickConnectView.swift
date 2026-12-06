@@ -12,7 +12,7 @@ struct LocalAPIQuickConnectView: View {
     @State private var localKey: String? = LocalAPIKeyReader.readLocalKey()
     @State private var copiedTarget: String?
 
-    private var port: Int { ProviderConfig.readHTTPPort() ?? 8080 }
+    private var port: Int { ProviderConfig.readDirectInferencePort() ?? 8080 }
     private var baseURL: String { "http://127.0.0.1:\(port)" }
     private var modelID: String {
         capabilities?.model ?? ProviderConfig.readModel() ?? LocalStarterModel.recommended().id
