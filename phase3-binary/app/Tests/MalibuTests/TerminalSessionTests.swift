@@ -233,10 +233,10 @@ final class TerminalSessionTests: XCTestCase {
         let workspace = TerminalWorkspace()
         let navigation = MalibuNavigation()
         let tab = workspace.tabs.add(.shell)!
-        navigation.show(.terminal)
+        navigation.show(.apps)
         _ = TerminalScreen(workspace: workspace)
         navigation.show(.chat)
-        navigation.show(.terminal)
+        navigation.show(.apps)
         _ = TerminalScreen(workspace: workspace)
         XCTAssertTrue(workspace.tabs.sessions.first === tab)
         workspace.tabs.close(tab)

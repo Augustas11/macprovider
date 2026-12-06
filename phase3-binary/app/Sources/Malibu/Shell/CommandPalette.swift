@@ -140,7 +140,11 @@ struct CommandPalette: View {
         }
         items += swarms.map { swarm in
             Item(id: "swarm.\(swarm.id)", title: ShellText.display(swarm.name), kind: "Swarm",
-                 systemImage: MalibuSection.swarms.systemImage) { navigation.showSwarm(swarm.id) }
+                 systemImage: MalibuSection.automations.systemImage) { navigation.showSwarm(swarm.id) }
+        }
+        items += MalibuNavigation.AutomationsTab.allCases.map { tab in
+            Item(id: "automations.\(tab.rawValue)", title: tab.title, kind: "Automations",
+                 systemImage: MalibuSection.automations.systemImage) { navigation.showAutomations(tab) }
         }
         if canSwitchModel {
             items += models.filter { $0.action == .switchModel }.map { row in
@@ -155,9 +159,9 @@ struct CommandPalette: View {
                 chatWith(.network(id))
             }
         }
-        items += SettingsGroup.allCases.map { group in
-            Item(id: "settings.\(group.rawValue)", title: group.title, kind: "Settings",
-                 systemImage: MalibuSection.settings.systemImage, keywords: group.keywords) { navigation.showSettings(group) }
+        items += SettingsTab.allCases.map { tab in
+            Item(id: "settings.\(tab.rawValue)", title: tab.title, kind: "Settings",
+                 systemImage: MalibuSection.settings.systemImage, keywords: tab.keywords) { navigation.showSettings(tab) }
         }
         return items
     }

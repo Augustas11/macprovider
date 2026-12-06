@@ -143,15 +143,18 @@ enum DashboardCopy {
 struct DashboardView: View {
     @ObservedObject var agent: MalibuAgent
     let navigate: (MalibuSection) -> Void
+    var openDiagnostics: (() -> Void)? = nil
     let onExportDiagnostics: () -> Void
     let onResetProvider: () -> Void
     var browseModels: (() -> Void)? = nil
     var onThisMacModels: (() -> Void)? = nil
+    var openInvites: (() -> Void)? = nil
     var includesProviderDetails = false
     @State var providerDetailsExpanded = false
     @State private var showAddWalletSheet = false
     @State private var rewardActivityExpanded = false
     @State private var earlierModelsExpanded = false
+    @State private var malibuDetailsExpanded = false
     @ObservedObject private var modelStore = ModelManagementStore.shared
 
     var body: some View {
@@ -167,14 +170,7 @@ struct DashboardView: View {
 
             earningsPanel
 
-            if EarnLivePresentation.showsActivityPanel(agent.snapshot, activity: agent.liveActivity) {
-                EarnActivityPanel(agent: agent)
-            }
-
-            HStack(alignment: .top, spacing: 16) {
-                yourModelPanel
-                macHealthPanel
-            }
+            yourModelPanel
 
             if let recommendation = modelStore.recommendation,
                recommendation.isRecommendationResult,
@@ -197,13 +193,24 @@ struct DashboardView: View {
                     Text(DashboardCopy.invitesNudge)
                         .font(.callout)
                     Spacer()
-                    Button(DashboardCopy.openInvites) { navigate(.settings) }
+                    Button(DashboardCopy.openInvites) { (openInvites ?? { navigate(.settings) })() }
                 }
                 .padding(.horizontal, 4)
             }
             if includesProviderDetails {
                 DisclosureGroup("Provider details", isExpanded: $providerDetailsExpanded) {
-                    ProviderDetailsContent(agent: agent, navigate: navigate)
+                    VStack(alignment: .leading, spacing: 14) {
+                        macHealthPanel
+                        ProviderDetailsContent(
+                            agent: agent,
+                            navigate: navigate,
+                            openDiagnostics: openDiagnostics
+                        )
+                        if EarnLivePresentation.showsActivityPanel(agent.snapshot, activity: agent.liveActivity) {
+                            EarnActivityPanel(agent: agent)
+                        }
+                    }
+                    .padding(.top, 8)
                 }
                 .accessibilityIdentifier("malibu.earn.provider-details")
             }
@@ -303,30 +310,79 @@ struct DashboardView: View {
                 .font(.callout)
                 .help(SlotUse.help)
                 .fixedSize(horizontal: false, vertical: true)
-            Button(DashboardCopy.openDiagnostics) { navigate(.diagnostics) }
-                .accessibilityIdentifier("malibu.dashboard.open-diagnostics")
+            Button(DashboardCopy.openDiagnostics) {
+                (openDiagnostics ?? { navigate(.settings) })()
+            }
+            .accessibilityIdentifier("malibu.dashboard.open-diagnostics")
         }
         .accessibilityIdentifier("malibu.dashboard.mac-health")
     }
 
     private var earningsPanel: some View {
         let card = AgentSnapshotPresenter.earningsCard(agent.snapshot)
-        return VStack(alignment: .leading, spacing: 10) {
-            Text(DashboardCopy.earningsTitle)
-                .font(.headline)
-            Text(card.usdcSummary)
-                .font(.title3.weight(.semibold))
-                .fixedSize(horizontal: false, vertical: true)
-            ForEach(Array(card.modelLines.prefix(card.servingModelLineCount).enumerated()), id: \.offset) { _, line in
-                Text(line)
-                    .font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("malibu.earn.serving-model")
+        let lastRequestDate = agent.liveActivity.lastRequestFinishedAt ?? agent.liveActivity.recentRequests.first?.finishedAt
+        let lastRequestText = lastRequestDate.map {
+            $0.formatted(.relative(presentation: .numeric, unitsStyle: .abbreviated))
+        } ?? String(localized: "None yet", comment: "Earn last request empty")
+        let malibuBinding = Binding(
+            get: { malibuDetailsExpanded || card.hardwareBlocker != nil },
+            set: { malibuDetailsExpanded = $0 }
+        )
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(DashboardCopy.earningsTitle)
+                    .font(.headline)
+                Spacer()
+                walletRow
             }
+
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 135), spacing: 10)], alignment: .leading, spacing: 10) {
+                earnKPITile(
+                    title: String(localized: "Today", comment: "Earn KPI today"),
+                    value: card.todayUSDC,
+                    subtitle: AgentSnapshotPresenter.todayLabel(agent.snapshot)
+                )
+                earnKPITile(
+                    title: String(localized: "This week", comment: "Earn KPI week"),
+                    value: card.weekUSDC,
+                    subtitle: nil
+                )
+                earnKPITile(
+                    title: String(localized: "Lifetime", comment: "Earn KPI lifetime"),
+                    value: card.lifetimeUSDC,
+                    subtitle: nil
+                )
+                earnKPITile(
+                    title: String(localized: "Last request", comment: "Earn KPI last request"),
+                    value: lastRequestText,
+                    subtitle: nil
+                )
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(card.usdcSummary)
+
+            if let note = card.usdcStatusNote {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if card.servingModelLineCount > 0 {
+                ForEach(Array(card.modelLines.prefix(card.servingModelLineCount).enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("malibu.earn.serving-model")
+                }
+            }
+
+            let remainingModelLines = Array(card.modelLines.dropFirst(card.servingModelLineCount))
+            if !remainingModelLines.isEmpty {
                 DisclosureGroup(DashboardCopy.earlierModelsTitle, isExpanded: $earlierModelsExpanded) {
                     VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(card.modelLines.dropFirst(card.servingModelLineCount).enumerated()), id: \.offset) { _, line in
+                        ForEach(Array(remainingModelLines.enumerated()), id: \.offset) { _, line in
                             Text(line)
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
@@ -337,44 +393,45 @@ struct DashboardView: View {
                 }
                 .font(.callout)
                 .accessibilityIdentifier("malibu.earn.earlier-models")
-            } else {
-                ForEach(Array(card.modelLines.enumerated()), id: \.offset) { _, line in
-                    Text(line)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
             }
-            if let payout = card.payoutLine {
-                Text(payout)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            walletRow
-            Divider()
-            Text(DashboardCopy.malibuTitle)
-                .font(.headline)
-            ForEach(Array(card.malibuLines.enumerated()), id: \.offset) { _, line in
-                Text(line)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let trust = card.trustLine {
-                Text(trust)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("malibu.dashboard.trust-progress")
-            }
-            if let blocker = card.hardwareBlocker {
+
+            DisclosureGroup(
+                String(localized: "MALIBU points, trust tier & beta payouts", comment: "Earn disclosure"),
+                isExpanded: malibuBinding
+            ) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(blocker)
-                        .font(.caption)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button(DashboardCopy.exportDiagnosticsTitle) { onExportDiagnostics() }
+                    if let payout = card.payoutLine {
+                        Text(payout)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(card.malibuLines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let trust = card.trustLine {
+                        Text(trust)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("malibu.dashboard.trust-progress")
+                    }
+                    if let blocker = card.hardwareBlocker {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(blocker)
+                                .font(.caption)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button(DashboardCopy.exportDiagnosticsTitle) { onExportDiagnostics() }
+                        }
+                    }
                 }
+                .padding(.top, 6)
             }
+            .font(.callout)
+            .accessibilityIdentifier("malibu.earn.malibu-details")
+
             RewardActivityPanel(
                 agent: agent,
                 isExpanded: $rewardActivityExpanded
@@ -383,6 +440,26 @@ struct DashboardView: View {
         .flatSection()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("malibu.dashboard.earnings")
+    }
+
+    private func earnKPITile(title: String, value: String, subtitle: String?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.title3.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            if let subtitle {
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(10)
+        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
     }
 
     @ViewBuilder

@@ -180,13 +180,22 @@ public final class LocalUsageStore: @unchecked Sendable {
     private let lock = NSLock()
     private var db: OpaquePointer?
     private let calendar: Calendar
+    private let isReadOnly: Bool
     private var sessionByModelScope: [String: [String: Accumulator]] = [:]
     private var lastPrunedDay: String?
 
     public static func resolvedURL(path: String? = nil) -> URL {
         let raw = (path?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? defaultPath
-        let expanded = (raw as NSString).expandingTildeInPath
-        return URL(fileURLWithPath: expanded).standardizedFileURL
+        if raw == "~" {
+            return FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+        }
+        if raw.hasPrefix("~/") {
+            let relative = String(raw.dropFirst(2))
+            return FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(relative)
+                .standardizedFileURL
+        }
+        return URL(fileURLWithPath: raw).standardizedFileURL
     }
 
     private static func ensureOwnerOnlyRegularFile(at url: URL) throws {
@@ -220,6 +229,7 @@ public final class LocalUsageStore: @unchecked Sendable {
 
     public init(path: String? = nil, calendar: Calendar = .current) throws {
         self.calendar = calendar
+        self.isReadOnly = false
         let url = Self.resolvedURL(path: path)
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(
@@ -265,6 +275,153 @@ public final class LocalUsageStore: @unchecked Sendable {
         pruneLocked(now: Date())
     }
 
+    /// Read-only opener for Malibu.app (#2669) when the local inference HTTP
+    /// server is not running yet. Verifies an owner-only regular file without
+    /// following symlinks and never creates, migrates, or prunes the database.
+    public init?(readOnlyPath: String? = nil, calendar: Calendar = .current) {
+        self.calendar = calendar
+        self.isReadOnly = true
+        let url = Self.resolvedURL(path: readOnlyPath)
+        let parentDir = url.deletingLastPathComponent()
+        var parentInfo = stat()
+        guard Darwin.lstat(parentDir.path, &parentInfo) == 0,
+              (parentInfo.st_mode & S_IFMT) == S_IFDIR,
+              parentInfo.st_uid == getuid(),
+              (parentInfo.st_mode & (S_IWGRP | S_IWOTH)) == 0 else {
+            return nil
+        }
+
+        let fd = url.path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(),
+              (info.st_mode & (S_IRWXG | S_IRWXO)) == 0,
+              info.st_nlink == 1,
+              Self.hasNoExtendedACL(fd) else {
+            return nil
+        }
+
+        let sidecarPaths = [url.path + "-wal", url.path + "-shm", url.path + "-journal"]
+        var heldSidecars: [(path: String, fd: Int32, dev: dev_t, ino: ino_t)] = []
+        defer {
+            for sidecar in heldSidecars where sidecar.fd >= 0 {
+                _ = Darwin.close(sidecar.fd)
+            }
+        }
+        for sidecarPath in sidecarPaths {
+            guard let openedSidecar = Self.openAndValidateReadOnlySidecar(at: sidecarPath) else {
+                return nil
+            }
+            heldSidecars.append(openedSidecar)
+        }
+
+        var handle: OpaquePointer?
+        let allSidecarsAbsent = heldSidecars.allSatisfy { $0.fd < 0 }
+        let openTarget: String
+        let flags: Int32
+        if allSidecarsAbsent {
+            let uriPath = url.path
+                .replacingOccurrences(of: "%", with: "%25")
+                .replacingOccurrences(of: "?", with: "%3F")
+                .replacingOccurrences(of: "#", with: "%23")
+            openTarget = "file:\(uriPath)?immutable=1"
+            flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX
+        } else {
+            openTarget = url.path
+            flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+        }
+        guard sqlite3_open_v2(openTarget, &handle, flags, nil) == SQLITE_OK, let opened = handle else {
+            if let handle { sqlite3_close(handle) }
+            return nil
+        }
+        self.db = opened
+        do {
+            try exec("PRAGMA trusted_schema=OFF;")
+            try exec("PRAGMA query_only=ON;")
+            try exec("PRAGMA busy_timeout=1000;")
+            var tableStmt: OpaquePointer?
+            let tableCheckSQL = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_hourly' LIMIT 1;"
+            guard sqlite3_prepare_v2(opened, tableCheckSQL, -1, &tableStmt, nil) == SQLITE_OK, let tableStmt else {
+                throw NSError(domain: "Malibu.LocalUsageStore", code: 3, userInfo: nil)
+            }
+            defer { sqlite3_finalize(tableStmt) }
+            guard sqlite3_step(tableStmt) == SQLITE_ROW else {
+                throw NSError(domain: "Malibu.LocalUsageStore", code: 4, userInfo: nil)
+            }
+            var pathInfo = stat()
+            guard Darwin.lstat(url.path, &pathInfo) == 0,
+                  pathInfo.st_dev == info.st_dev,
+                  pathInfo.st_ino == info.st_ino else {
+                throw NSError(domain: "Malibu.LocalUsageStore", code: 5, userInfo: nil)
+            }
+            for sidecar in heldSidecars {
+                var sideInfo = stat()
+                if sidecar.fd >= 0 {
+                    guard Darwin.lstat(sidecar.path, &sideInfo) == 0,
+                          sideInfo.st_dev == sidecar.dev,
+                          sideInfo.st_ino == sidecar.ino else {
+                        throw NSError(domain: "Malibu.LocalUsageStore", code: 6, userInfo: nil)
+                    }
+                } else if !allSidecarsAbsent && sidecar.path.hasSuffix("-shm"),
+                          Darwin.lstat(sidecar.path, &sideInfo) == 0 {
+                    // SQLite in non-immutable WAL mode may create -shm on read-only open
+                    // when -wal exists without an existing -shm. Validate it strictly.
+                    let shmFD = sidecar.path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
+                    guard shmFD >= 0 else {
+                        throw NSError(domain: "Malibu.LocalUsageStore", code: 6, userInfo: nil)
+                    }
+                    defer { _ = Darwin.close(shmFD) }
+                    var shmInfo = stat()
+                    guard Darwin.fstat(shmFD, &shmInfo) == 0,
+                          (shmInfo.st_mode & S_IFMT) == S_IFREG,
+                          shmInfo.st_uid == getuid(),
+                          (shmInfo.st_mode & (S_IWGRP | S_IWOTH)) == 0,
+                          shmInfo.st_nlink == 1,
+                          Self.hasNoExtendedACL(shmFD) else {
+                        throw NSError(domain: "Malibu.LocalUsageStore", code: 6, userInfo: nil)
+                    }
+                    _ = Darwin.fchmod(shmFD, 0o600)
+                } else if Darwin.lstat(sidecar.path, &sideInfo) == 0 || errno != ENOENT {
+                    throw NSError(domain: "Malibu.LocalUsageStore", code: 6, userInfo: nil)
+                }
+            }
+        } catch {
+            sqlite3_close(opened)
+            self.db = nil
+            return nil
+        }
+    }
+
+    private static func openAndValidateReadOnlySidecar(at path: String) -> (path: String, fd: Int32, dev: dev_t, ino: ino_t)? {
+        let fd = path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) }
+        if fd < 0 {
+            return errno == ENOENT ? (path, -1, 0, 0) : nil
+        }
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(),
+              (info.st_mode & (S_IRWXG | S_IRWXO)) == 0,
+              info.st_nlink == 1,
+              hasNoExtendedACL(fd) else {
+            _ = Darwin.close(fd)
+            return nil
+        }
+        return (path, fd, info.st_dev, info.st_ino)
+    }
+
+    private static func hasNoExtendedACL(_ fd: Int32) -> Bool {
+        errno = 0
+        guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else {
+            return errno == 0 || errno == ENOENT
+        }
+        acl_free(UnsafeMutableRawPointer(acl))
+        return false
+    }
+
     deinit {
         if let db {
             sqlite3_close(db)
@@ -281,6 +438,7 @@ public final class LocalUsageStore: @unchecked Sendable {
         decodeMS: Int?,
         at date: Date = Date()
     ) {
+        guard !isReadOnly else { return }
         let safePrompt = Int64(max(0, promptTokens))
         let safeCached = Int64(min(max(0, cachedTokens), max(0, promptTokens)))
         let safeOutput = Int64(max(0, outputTokens))
@@ -349,6 +507,7 @@ public final class LocalUsageStore: @unchecked Sendable {
     }
 
     public func clearSession() {
+        guard !isReadOnly else { return }
         lock.lock()
         sessionByModelScope.removeAll()
         lock.unlock()
@@ -565,7 +724,7 @@ public final class LocalUsageStore: @unchecked Sendable {
     }
 
     private func pruneLocked(now: Date) {
-        guard let db,
+        guard !isReadOnly, let db,
               let cutoffDate = calendar.date(byAdding: .day, value: -Self.retentionDays, to: now) else {
             return
         }

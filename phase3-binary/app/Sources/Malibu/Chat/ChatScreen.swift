@@ -8,12 +8,15 @@ struct ChatScreen: View {
     /// Owned by the main window so the open chat survives switching tabs.
     @ObservedObject var store: ChatStore
     @ObservedObject private var projects = ProjectFolderStore.shared
+    @ObservedObject private var preferences = AppPreferences.shared
     @State private var draft = ""
     @State private var showingHistory = false
     @State private var showingSettings = false
     @State private var pendingDelete: ChatSummary?
     /// The turn whose prompt is in the composer, waiting to be sent again.
     @State private var editingTurn: UUID?
+    @State private var hoveredTurnID: UUID?
+    @State private var expandedThinkingTurns: Set<UUID> = []
     @FocusState private var composerFocused: Bool
     @StateObject private var dictation = ChatDictation()
     @StateObject private var speaker = ChatSpeaker()
@@ -153,6 +156,16 @@ struct ChatScreen: View {
                         .accessibilityHidden(true)
                         .frame(width: 0, height: 0)
                         .opacity(0)
+                    Button("Read latest answer") {
+                        if let target = store.turns.last(where: { $0.complete && !$0.answer.isEmpty }) {
+                            speaker.toggle(target.answer, id: target.id)
+                        }
+                    }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .disabled(store.isRunning || store.turns.last(where: { $0.complete && !$0.answer.isEmpty }) == nil)
+                    .accessibilityHidden(true)
+                    .frame(width: 0, height: 0)
+                    .opacity(0)
                 }
                 .buttonStyle(.borderless)
             }
@@ -189,62 +202,29 @@ struct ChatScreen: View {
                     )
                     .padding(.vertical, 20)
                 } else {
-                    LazyVStack(alignment: .leading, spacing: 22) {
+                    LazyVStack(alignment: .leading, spacing: 24) {
                         ForEach(store.turns) { turn in
-                            VStack(alignment: .leading, spacing: 12) {
-                                if !turn.prompt.isEmpty { message(label: "You", text: turn.prompt, user: true) }
+                            VStack(alignment: .leading, spacing: 10) {
+                                if !turn.prompt.isEmpty { message(text: turn.prompt, user: true) }
                                 ForEach(turn.attachments) { item in
                                     Label(item.name, systemImage: item.imageDataURL == nil ? "doc" : "photo")
                                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                         .accessibilityIdentifier("malibu.chat.attachment")
                                 }
-                                if turn.complete && !store.isRunning {
-                                    HStack(spacing: 12) {
-                                        Button("Edit", systemImage: "pencil") {
-                                            editingTurn = turn.id
-                                            draft = turn.prompt
-                                            store.stageForEdit(turn.attachments)
-                                            composerFocused = true
-                                        }
-                                        .accessibilityIdentifier("malibu.chat.edit")
-                                        Button("Regenerate", systemImage: "arrow.clockwise") {
-                                            editingTurn = nil
-                                            store.regenerate(turn.id)
-                                        }
-                                        .disabled(!store.canAddressModel)
-                                        .accessibilityIdentifier("malibu.chat.regenerate")
-                                        if turn.versions.count > 1 {
-                                            Button { store.selectVersion(turn.id, index: turn.activeVersion - 1) } label: {
-                                                Image(systemName: "chevron.left")
-                                            }
-                                            .disabled(turn.activeVersion <= 0)
-                                            .accessibilityLabel("Previous answer")
-                                            .accessibilityIdentifier("malibu.chat.branch.previous")
-                                            Text("\(turn.activeVersion + 1) / \(turn.versions.count)")
-                                                .font(.caption.monospaced())
-                                                .accessibilityIdentifier("malibu.chat.branch")
-                                            Button { store.selectVersion(turn.id, index: turn.activeVersion + 1) } label: {
-                                                Image(systemName: "chevron.right")
-                                            }
-                                            .disabled(turn.activeVersion + 1 >= turn.versions.count)
-                                            .accessibilityLabel("Next answer")
-                                            .accessibilityIdentifier("malibu.chat.branch.next")
-                                        }
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .font(.caption)
-                                }
                                 if !turn.reasoning.isEmpty {
-                                    DisclosureGroup("Thinking") {
-                                        ChatAnswerView(text: turn.reasoning, showsCopy: false)
-                                    }
-                                    .accessibilityIdentifier("malibu.chat.thinking")
+                                    thinkingBlock(for: turn)
                                 }
                                 if !turn.tools.isEmpty { ChatToolActivity(lines: turn.tools) }
                                 if !turn.answer.isEmpty {
-                                    message(label: "Malibu", text: turn.answer, user: false, streaming: !turn.complete)
+                                    message(text: turn.answer, user: false, streaming: !turn.complete)
+                                        .contextMenu {
+                                            Button("Copy") {
+                                                NSPasteboard.general.clearContents()
+                                                NSPasteboard.general.setString(turn.answer, forType: .string)
+                                            }
+                                            readAloud(turn)
+                                        }
                                 }
-                                readAloud(turn)
                                 ForEach(Array(turn.citations.enumerated()), id: \.offset) { _, name in
                                     Text(name)
                                         .font(.caption)
@@ -252,7 +232,8 @@ struct ChatScreen: View {
                                         .lineLimit(1)
                                         .accessibilityIdentifier("malibu.chat.citation")
                                 }
-                                if let stats = ChatStats.line(completionTokens: turn.completionTokens, tokensPerSecond: turn.tokensPerSecond) {
+                                if preferences.developerModeEnabled,
+                                   let stats = ChatStats.line(completionTokens: turn.completionTokens, tokensPerSecond: turn.tokensPerSecond) {
                                     Text(stats).font(.caption.monospaced()).foregroundStyle(.secondary)
                                         .accessibilityIdentifier("malibu.chat.stats")
                                 }
@@ -266,10 +247,20 @@ struct ChatScreen: View {
                                         .disabled(!store.canAddressModel)
                                         .accessibilityIdentifier("malibu.chat.continue")
                                 }
-                            }.id(turn.id)
+                                turnFooter(for: turn)
+                            }
+                            .frame(maxWidth: 740, alignment: .leading)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .id(turn.id)
+                            .onHover { hovering in
+                                if hovering { hoveredTurnID = turn.id }
+                                else if hoveredTurnID == turn.id { hoveredTurnID = nil }
+                            }
                         }
                         Color.clear.frame(height: 1).id("chat-bottom")
-                    }.padding(24)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 20)
                 }
             }
             .onChange(of: store.turns.last?.answer) { _, _ in proxy.scrollTo("chat-bottom", anchor: .bottom) }
@@ -278,18 +269,120 @@ struct ChatScreen: View {
         }
     }
 
-    private func message(label: String, text: String, user: Bool, streaming: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+    private func thinkingBlock(for turn: ChatTurn) -> some View {
+        let isExpanded = expandedThinkingTurns.contains(turn.id)
+        let label = (!turn.complete && turn.answer.isEmpty) ? "Thinking…" : "Thought"
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                if isExpanded { expandedThinkingTurns.remove(turn.id) }
+                else { expandedThinkingTurns.insert(turn.id) }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2)
+                    Text(label)
+                        .font(.caption.weight(.medium))
+                }
+                .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityIdentifier("malibu.chat.thinking")
+
+            if isExpanded {
+                HStack(alignment: .top, spacing: 10) {
+                    Rectangle()
+                        .fill(MalibuDesign.hairline)
+                        .frame(width: 2)
+                    ChatAnswerView(text: turn.reasoning, showsCopy: false)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.leading, 4)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func turnFooter(for turn: ChatTurn) -> some View {
+        let ready = turn.complete && !store.isRunning
+        let showActions = ready && (hoveredTurnID == turn.id || NSWorkspace.shared.isVoiceOverEnabled)
+        HStack(spacing: 12) {
+            if ready {
+                HStack(spacing: 12) {
+                    if !turn.answer.isEmpty {
+                        Button("Copy", systemImage: "doc.on.doc") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(turn.answer, forType: .string)
+                        }
+                    }
+                    Button("Edit", systemImage: "pencil") {
+                        editingTurn = turn.id
+                        draft = turn.prompt
+                        store.stageForEdit(turn.attachments)
+                        composerFocused = true
+                    }
+                    .accessibilityIdentifier("malibu.chat.edit")
+                    Button("Regenerate", systemImage: "arrow.clockwise") {
+                        editingTurn = nil
+                        store.regenerate(turn.id)
+                    }
+                    .disabled(!store.canAddressModel)
+                    .accessibilityIdentifier("malibu.chat.regenerate")
+                    if !turn.answer.isEmpty {
+                        Menu {
+                            readAloud(turn)
+                        } label: {
+                            Image(systemName: "ellipsis")
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .accessibilityLabel("More actions")
+                    }
+                }
+                .opacity(showActions ? 1 : 0)
+                .allowsHitTesting(showActions)
+            }
+            if ready && turn.versions.count > 1 {
+                HStack(spacing: 6) {
+                    Button { store.selectVersion(turn.id, index: turn.activeVersion - 1) } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    .disabled(turn.activeVersion <= 0)
+                    .accessibilityLabel("Previous answer")
+                    .accessibilityIdentifier("malibu.chat.branch.previous")
+                    Text("\(turn.activeVersion + 1) / \(turn.versions.count)")
+                        .font(.caption.monospaced())
+                        .accessibilityIdentifier("malibu.chat.branch")
+                    Button { store.selectVersion(turn.id, index: turn.activeVersion + 1) } label: {
+                        Image(systemName: "chevron.right")
+                    }
+                    .disabled(turn.activeVersion + 1 >= turn.versions.count)
+                    .accessibilityLabel("Next answer")
+                    .accessibilityIdentifier("malibu.chat.branch.next")
+                }
+            }
+            Spacer()
+        }
+        .buttonStyle(.borderless)
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .frame(minHeight: 22)
+    }
+
+    private func message(text: String, user: Bool, streaming: Bool = false) -> some View {
+        Group {
             if user {
-                Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                Text(text)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
             } else {
                 // Answers render as markdown. Links stay text and are not opened.
                 ChatAnswerView(text: text)
             }
         }
-        .padding(user ? 12 : 0)
-        .background(user ? Color.accentColor.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .combine)
         .modifier(ChatStreamingTrait(enabled: streaming))
     }
@@ -297,11 +390,7 @@ struct ChatScreen: View {
     @ViewBuilder
     private func readAloud(_ turn: ChatTurn) -> some View {
         if turn.complete && !turn.answer.isEmpty {
-            if turn.id == store.turns.last?.id {
-                speakControl(turn).keyboardShortcut("r", modifiers: [.command, .shift])
-            } else {
-                speakControl(turn)
-            }
+            speakControl(turn)
         }
     }
 

@@ -82,6 +82,110 @@ struct LocalServingSnapshot: Equatable, Codable, Sendable {
         case windowDays = "window_days"
         case retentionDays = "retention_days"
     }
+
+    init(
+        session: LocalServingTotals,
+        allTime: LocalServingTotals,
+        history: LocalServingTotals,
+        models: [LocalServingModelRow],
+        availableModels: [String],
+        hourlyTrend: [Int64],
+        heatmap: [LocalServingDayHeatmap],
+        windowDays: Int,
+        retentionDays: Int
+    ) {
+        self.session = session
+        self.allTime = allTime
+        self.history = history
+        self.models = models
+        self.availableModels = availableModels
+        self.hourlyTrend = hourlyTrend
+        self.heatmap = heatmap
+        self.windowDays = windowDays
+        self.retentionDays = retentionDays
+    }
+
+    init(usageSnapshot: LocalUsageSnapshot) {
+        self.session = LocalServingTotals(usageTotals: usageSnapshot.session)
+        self.allTime = LocalServingTotals(usageTotals: usageSnapshot.allTime)
+        self.history = LocalServingTotals(usageTotals: usageSnapshot.history)
+        self.models = usageSnapshot.models.map {
+            LocalServingModelRow(
+                model: $0.model,
+                requests: $0.requests,
+                promptTokens: $0.promptTokens,
+                outputTokens: $0.outputTokens,
+                cachedTokens: $0.cachedTokens,
+                totalTokens: $0.totalTokens,
+                outputTokPerSec: $0.outputTokPerSec
+            )
+        }
+        self.availableModels = usageSnapshot.availableModels
+        self.hourlyTrend = usageSnapshot.hourlyTrend
+        self.heatmap = usageSnapshot.heatmap.map { LocalServingDayHeatmap(day: $0.day, hours: $0.hours) }
+        self.windowDays = usageSnapshot.windowDays
+        self.retentionDays = usageSnapshot.retentionDays
+    }
+}
+
+private extension LocalServingTotals {
+    init(usageTotals: LocalUsageTotals) {
+        self.init(
+            requests: usageTotals.requests,
+            promptTokens: usageTotals.promptTokens,
+            cachedTokens: usageTotals.cachedTokens,
+            outputTokens: usageTotals.outputTokens,
+            totalTokens: usageTotals.totalTokens,
+            cacheEfficiencyPct: usageTotals.cacheEfficiencyPct,
+            avgPrefillTokPerSec: usageTotals.avgPrefillTokPerSec,
+            avgDecodeTokPerSec: usageTotals.avgDecodeTokPerSec
+        )
+    }
+}
+
+enum EngineUsageLiveState: Equatable, Sendable {
+    case live
+    case loading
+    case paused
+    case stopped
+
+    static func resolve(snapshot: AgentSnapshot?, liveFetchSucceeded: Bool) -> Self {
+        if liveFetchSucceeded { return .live }
+        guard let snapshot else { return .stopped }
+        if AgentSnapshotPresenter.isStartingOrLoadingModel(snapshot) {
+            return .loading
+        }
+        switch snapshot.state {
+        case .paused:
+            return .paused
+        case .serving, .reconnecting, .starting:
+            return snapshot.currentModelLoaded == true ? .stopped : .loading
+        case .idle, .error:
+            return .stopped
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .live: return "Live"
+        case .loading: return "Model loading…"
+        case .paused: return "Serving paused"
+        case .stopped: return "Engine not running"
+        }
+    }
+
+    var liveHint: String {
+        switch self {
+        case .live:
+            return ""
+        case .loading:
+            return "Model is loading on this Mac. Live session counters resume once ready; saved history below stays available."
+        case .paused:
+            return "Provider is paused. Live session counters are idle; saved history below stays available."
+        case .stopped:
+            return "Local engine is not running on this Mac. Start a model in Chat or Models for live session stats; saved history below stays available."
+        }
+    }
 }
 
 enum LocalServingStatsFormatter {
@@ -155,15 +259,20 @@ final class LocalServingStatsStore: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var errorMessage: String?
+    @Published private(set) var isLiveSource = false
+    @Published private(set) var showingPersistedFallback = false
 
     private var refreshGeneration: UInt64 = 0
+    private var didAutoSelectAllTimeOffline = false
     private let fetcher: @Sendable (Int, String?, String?) async throws -> LocalServingSnapshot
     private let clearer: @Sendable () async throws -> Void
+    private let diskFallback: @Sendable (Int, String?, String?) async -> LocalServingSnapshot?
 
     init(
         portProvider: @escaping @Sendable () -> Int = { ProviderConfig.readHTTPPort() ?? 8080 },
         fetcher: (@Sendable (Int, String?, String?) async throws -> LocalServingSnapshot)? = nil,
-        clearer: (@Sendable () async throws -> Void)? = nil
+        clearer: (@Sendable () async throws -> Void)? = nil,
+        diskFallback: (@Sendable (Int, String?, String?) async -> LocalServingSnapshot?)? = nil
     ) {
         self.fetcher = fetcher ?? { days, model, scope in
             let port = portProvider()
@@ -204,6 +313,23 @@ final class LocalServingStatsStore: ObservableObject {
                 throw URLError(.badServerResponse)
             }
         }
+        self.diskFallback = diskFallback ?? { days, model, scope in
+            await Task.detached(priority: .utility) {
+                Self.readPersistedSnapshot(path: nil, days: days, model: model, scope: scope)
+            }.value
+        }
+    }
+
+    nonisolated static func readPersistedSnapshot(
+        path: String?,
+        days: Int,
+        model: String?,
+        scope: String?,
+        now: Date = Date()
+    ) -> LocalServingSnapshot? {
+        guard let store = LocalUsageStore(readOnlyPath: path) else { return nil }
+        let parsedScope = scope.flatMap(LocalUsageScope.init(rawValue:))
+        return LocalServingSnapshot(usageSnapshot: store.snapshot(days: days, model: model, scope: parsedScope, now: now))
     }
 
     var activeTotals: LocalServingTotals {
@@ -220,11 +346,24 @@ final class LocalServingStatsStore: ObservableObject {
                 isLoading = false
             }
         }
+        let modelArg = selectedModel.isEmpty ? nil : selectedModel
+        let scopeArg = scopeFilter.queryValue
+        var preSeededFallback: LocalServingSnapshot?
+        if snapshot == nil, let persisted = await diskFallback(windowDays, modelArg, scopeArg) {
+            guard gen == refreshGeneration else { return }
+            preSeededFallback = persisted
+            snapshot = persisted
+            isLiveSource = false
+            showingPersistedFallback = true
+            errorMessage = nil
+        }
         do {
-            let modelArg = selectedModel.isEmpty ? nil : selectedModel
-            let next = try await fetcher(windowDays, modelArg, scopeFilter.queryValue)
+            let next = try await fetcher(windowDays, modelArg, scopeArg)
             guard gen == refreshGeneration else { return }
             snapshot = next
+            isLiveSource = true
+            showingPersistedFallback = false
+            didAutoSelectAllTimeOffline = false
             lastUpdated = Date()
             errorMessage = nil
         } catch is CancellationError {
@@ -232,8 +371,31 @@ final class LocalServingStatsStore: ObservableObject {
         } catch let error as URLError where error.code == .cancelled {
             return
         } catch {
-            guard gen == refreshGeneration else { return }
-            errorMessage = "Local engine is not running on this Mac. Start a model in Chat or Models to view live serving stats."
+            let persisted: LocalServingSnapshot?
+            if let preSeededFallback {
+                persisted = preSeededFallback
+            } else {
+                persisted = await diskFallback(windowDays, modelArg, scopeArg)
+            }
+            if let persisted {
+                guard gen == refreshGeneration else { return }
+                snapshot = persisted
+                isLiveSource = false
+                showingPersistedFallback = true
+                lastUpdated = Date()
+                errorMessage = nil
+                if !didAutoSelectAllTimeOffline, statsRange == .session, persisted.allTime.requests > 0 {
+                    statsRange = .allTime
+                    didAutoSelectAllTimeOffline = true
+                }
+            } else {
+                guard gen == refreshGeneration else { return }
+                snapshot = nil
+                isLiveSource = false
+                showingPersistedFallback = false
+                didAutoSelectAllTimeOffline = false
+                errorMessage = "Local engine is not running on this Mac. Start a model in Chat or Models to view live serving stats."
+            }
         }
     }
 

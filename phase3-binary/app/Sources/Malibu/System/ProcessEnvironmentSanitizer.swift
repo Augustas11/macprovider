@@ -23,10 +23,35 @@ enum ProcessEnvironmentSanitizer {
             result[key] = value
         }
         for (key, value) in extraEnvironment {
-            guard isSafeValue(value) else { throw Error.unsafeValue(key) }
+            guard isSafeKey(key), isSafeValue(value) else { throw Error.unsafeValue(key) }
             result[key] = value
         }
         return result
+    }
+
+    static func isBlockedEnvironmentKey(_ key: String) -> Bool {
+        let upper = key.uppercased()
+        if upper.hasPrefix("DYLD_") || upper.hasPrefix("LD_") {
+            return true
+        }
+        return ["BASH_ENV", "ENV", "ZDOTDIR", "IFS"].contains(upper)
+    }
+
+    static func isSafeKey(_ key: String) -> Bool {
+        guard !key.isEmpty, key.utf8.count <= 128, !isBlockedEnvironmentKey(key) else {
+            return false
+        }
+        let scalars = Array(key.unicodeScalars)
+        guard let first = scalars.first else { return false }
+        let isAlphaUnderscore: (UnicodeScalar) -> Bool = { s in
+            (s.value >= 0x41 && s.value <= 0x5A)
+                || (s.value >= 0x61 && s.value <= 0x7A)
+                || s == "_"
+        }
+        let isAlnumUnderscore: (UnicodeScalar) -> Bool = { s in
+            isAlphaUnderscore(s) || (s.value >= 0x30 && s.value <= 0x39)
+        }
+        return isAlphaUnderscore(first) && scalars.dropFirst().allSatisfy(isAlnumUnderscore)
     }
 
     static func isSafeValue(_ value: String) -> Bool {

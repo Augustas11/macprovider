@@ -28,11 +28,29 @@ struct LocalServingDashboardView: View {
         .accessibilityIdentifier("malibu.local-serving-dashboard")
     }
 
+    private var liveState: EngineUsageLiveState {
+        EngineUsageLiveState.resolve(snapshot: agent?.snapshot, liveFetchSucceeded: store.isLiveSource)
+    }
+
     private var servingStatsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 10) {
                 Text("Serving Stats")
                     .font(.title2.weight(.semibold))
+                if store.showingPersistedFallback {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(liveState == .loading ? Color.orange : Color.secondary)
+                            .frame(width: 6, height: 6)
+                        Text(liveState.label)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(MalibuDesign.quietFill, in: Capsule())
+                    .accessibilityIdentifier("malibu.usage.engine-state")
+                }
                 Spacer()
                 if let updated = store.lastUpdated {
                     Text("Updated \(updated.formatted(date: .omitted, time: .shortened))")
@@ -51,42 +69,22 @@ struct LocalServingDashboardView: View {
             }
 
             // Compact filter toolbar that fits cleanly at 820px minimum window width.
-            HStack(spacing: 10) {
-                MalibuSegmentedPicker("Range", selection: $store.statsRange) {
-                    ForEach(LocalServingStatsStore.StatsRange.allCases) { range in
-                        Text(range.rawValue).tag(range)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    rangeAndClearControls
+                    Spacer()
+                    scopeAndModelPickers
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        rangeAndClearControls
+                        Spacer()
+                    }
+                    HStack(spacing: 10) {
+                        scopeAndModelPickers
+                        Spacer()
                     }
                 }
-                .fixedSize()
-
-                Button {
-                    Task { await store.clearSession() }
-                } label: {
-                    Label("Clear Session", systemImage: "arrow.counterclockwise").labelStyle(.iconOnly)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled((store.snapshot?.session.requests ?? 0) == 0 || store.isLoading)
-                .help("Reset current session counters (keeps persisted 400-day history)")
-
-                Spacer()
-
-                Picker("Scope", selection: $store.scopeFilter) {
-                    ForEach(LocalServingStatsStore.ScopeFilter.allCases) { scope in
-                        Text(scope.rawValue).tag(scope)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 128)
-
-                Picker("Model", selection: $store.selectedModel) {
-                    Text("All Models").tag("")
-                    ForEach(store.snapshot?.availableModels ?? [], id: \.self) { model in
-                        Text(ShellSidebarPresentation.shortModelName(model)).tag(model)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 176)
             }
 
             if store.isLoading && store.snapshot == nil {
@@ -111,24 +109,49 @@ struct LocalServingDashboardView: View {
                     }
                 }
             } else {
+                if store.showingPersistedFallback {
+                    Text(liveState.liveHint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("malibu.usage.persisted-note")
+                }
+
+                let liveUnavailableForSession = store.showingPersistedFallback && store.statsRange == .session
                 let totals = store.activeTotals
                 HStack(spacing: 12) {
-                    MalibuMetric(title: "Requests", value: LocalServingStatsFormatter.integerWithCommas(totals.requests))
-                    MalibuMetric(title: "Total Prefill Tokens", value: LocalServingStatsFormatter.compactCount(totals.promptTokens))
-                    MalibuMetric(title: "Cached Tokens", value: LocalServingStatsFormatter.compactCount(totals.cachedTokens))
-                    MalibuMetric(title: "Cache Efficiency", value: LocalServingStatsFormatter.percent(totals.cacheEfficiencyPct))
+                    MalibuMetric(
+                        title: "Requests",
+                        value: liveUnavailableForSession ? "—" : LocalServingStatsFormatter.integerWithCommas(totals.requests)
+                    )
+                    MalibuMetric(
+                        title: "Total Prefill Tokens",
+                        value: liveUnavailableForSession ? "—" : LocalServingStatsFormatter.compactCount(totals.promptTokens)
+                    )
+                    MalibuMetric(
+                        title: "Cached Tokens",
+                        value: liveUnavailableForSession ? "—" : LocalServingStatsFormatter.compactCount(totals.cachedTokens)
+                    )
+                    MalibuMetric(
+                        title: "Cache Efficiency",
+                        value: liveUnavailableForSession ? "—" : LocalServingStatsFormatter.percent(totals.cacheEfficiencyPct)
+                    )
                 }
 
                 HStack(spacing: 12) {
-                    MalibuMetric(title: "Average prefill, not counting cached tokens",
-                                 value: LocalServingStatsFormatter.tokPerSec(totals.avgPrefillTokPerSec))
-                    MalibuMetric(title: "Average decode",
-                                 value: LocalServingStatsFormatter.tokPerSec(totals.avgDecodeTokPerSec))
+                    MalibuMetric(
+                        title: "Average prefill, not counting cached tokens",
+                        value: liveUnavailableForSession ? "—" : LocalServingStatsFormatter.tokPerSec(totals.avgPrefillTokPerSec)
+                    )
+                    MalibuMetric(
+                        title: "Average decode",
+                        value: liveUnavailableForSession ? "—" : LocalServingStatsFormatter.tokPerSec(totals.avgDecodeTokPerSec)
+                    )
                 }
 
-                if totals.requests == 0 {
+                if totals.requests == 0 && !(store.showingPersistedFallback && store.statsRange == .session && (store.snapshot?.allTime.requests ?? 0) > 0) {
                     ShellPanel {
-                        Text("No local requests recorded yet. Start a message in Chat or connect Claude Code / Codex in Terminal → Other apps to measure live prefill and decode speeds.")
+                        Text("No local requests recorded yet. Start a message in Chat or connect Claude Code / Codex in Apps to measure live prefill and decode speeds.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -136,6 +159,46 @@ struct LocalServingDashboardView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private var rangeAndClearControls: some View {
+        MalibuSegmentedPicker("Range", selection: $store.statsRange) {
+            ForEach(LocalServingStatsStore.StatsRange.allCases) { range in
+                Text(range.rawValue).tag(range)
+            }
+        }
+        .fixedSize()
+
+        Button {
+            Task { await store.clearSession() }
+        } label: {
+            Label("Clear Session", systemImage: "arrow.counterclockwise").labelStyle(.iconOnly)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(!store.isLiveSource || (store.snapshot?.session.requests ?? 0) == 0 || store.isLoading)
+        .help("Reset current session counters (keeps persisted 400-day history)")
+    }
+
+    @ViewBuilder
+    private var scopeAndModelPickers: some View {
+        Picker("Scope", selection: $store.scopeFilter) {
+            ForEach(LocalServingStatsStore.ScopeFilter.allCases) { scope in
+                Text(scope.rawValue).tag(scope)
+            }
+        }
+        .labelsHidden()
+        .frame(width: 128)
+
+        Picker("Model", selection: $store.selectedModel) {
+            Text("All Models").tag("")
+            ForEach(store.snapshot?.availableModels ?? [], id: \.self) { model in
+                Text(ShellSidebarPresentation.shortModelName(model)).tag(model)
+            }
+        }
+        .labelsHidden()
+        .frame(width: 176)
     }
 
     private var usageHistorySection: some View {

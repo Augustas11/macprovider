@@ -206,8 +206,8 @@ enum BuyerUsagePresentation {
     static let title = "Usage"
     static let subtitle = "Your requests to Malibu models served by other Macs on the network."
     static let noKeyTitle = "Add your Malibu API key to see usage"
-    static let noKeyDetail = "Usage belongs to the API key you use for coding tools. Add it in Terminal; Malibu keeps it in your Keychain."
-    static let openTerminal = "Open Terminal"
+    static let noKeyDetail = "Usage belongs to the API key you use for coding tools. Add it in Apps; Malibu keeps it in your Keychain."
+    static let openTerminal = "Open Apps"
     static let refresh = "Refresh"
     static let quotaTitle = "Daily token quota"
     static let limitsTitle = "Limits"
@@ -376,7 +376,7 @@ enum BuyerUsagePresentation {
     static func errorText(_ error: Error) -> String {
         switch error {
         case ConnectedAppsError.http(401), ConnectedAppsError.http(403):
-            return "The saved API key was refused. Replace it in Terminal."
+            return "The saved API key was refused. Replace it in Apps."
         case ConnectedAppsError.http(429):
             return "Usage is refreshing too often. It retries shortly."
         case ConnectedAppsError.network:
@@ -434,6 +434,8 @@ final class BuyerUsageStore: ObservableObject {
     /// Request-triggered reads keep at least this gap, so a tool loop stays
     /// well inside the gateway's 30 reads a minute.
     static let requestRefreshMinimumGap: TimeInterval = 10
+
+    var hasSavedKey: Bool { hasKey() }
 
     init(
         hasKey: @escaping () -> Bool = { ConnectedBuyerKeychain.exists() },

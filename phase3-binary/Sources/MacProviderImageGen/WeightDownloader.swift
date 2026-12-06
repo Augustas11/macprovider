@@ -1,8 +1,26 @@
+import Darwin
 import Foundation
 
 /// URLSession downloads stream directly to disk. Its resume data preserves partial
 /// transfers without retaining multi-gigabyte weights in process memory.
 enum ImageWeightDownloader {
+    /// Stat-only check for whether every pinned weight file is present on disk
+    /// with its exact byte count. Refuses symlinks and never starts a download.
+    static func isInstalled(in directory: URL) -> Bool {
+        for file in SDXLTurboManifest.files {
+            let target = directory.appendingPathComponent(file.path)
+            let fd = target.path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
+            guard fd >= 0 else { return false }
+            var info = stat()
+            let ok = Darwin.fstat(fd, &info) == 0
+                && (info.st_mode & S_IFMT) == S_IFREG
+                && Int64(info.st_size) == file.size
+            _ = Darwin.close(fd)
+            if !ok { return false }
+        }
+        return true
+    }
+
     static func prepare(
         directory: URL, progress: @escaping @Sendable (ImageDownloadProgress) -> Void
     ) async throws {

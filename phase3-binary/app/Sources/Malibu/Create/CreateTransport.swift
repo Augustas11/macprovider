@@ -34,13 +34,43 @@ enum CreatePhase: String, CaseIterable, Sendable {
     var busy: Bool { ![.idle, .warm, .recoveryRequired].contains(self) }
 }
 
-struct CreateStatus: Equatable, Sendable {
+struct CreateStatus: Equatable, Sendable, Identifiable {
+    static let defaultModelName = "stabilityai/sdxl-turbo"
+    static let defaultModelSizeBytes: Int64 = 6_941_184_574
+
+    var id: String { "\(phase.rawValue)-\(modelName)-\(modelSizeBytes)" }
     let phase: CreatePhase
     let progress: Double?
     let downloadedBytes: Int64?
     let totalBytes: Int64?
     let physicalMemory: UInt64
     let unavailableReason: String?
+    let modelInstalled: Bool?
+    let modelName: String
+    let modelSizeBytes: Int64
+
+    init(
+        phase: CreatePhase,
+        progress: Double?,
+        downloadedBytes: Int64?,
+        totalBytes: Int64?,
+        physicalMemory: UInt64,
+        unavailableReason: String?,
+        modelInstalled: Bool? = nil,
+        modelName: String = CreateStatus.defaultModelName,
+        modelSizeBytes: Int64 = CreateStatus.defaultModelSizeBytes
+    ) {
+        self.phase = phase
+        self.progress = progress
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.physicalMemory = physicalMemory
+        self.unavailableReason = unavailableReason
+        self.modelInstalled = modelInstalled
+        self.modelName = modelName
+        self.modelSizeBytes = modelSizeBytes
+    }
+
     var available: Bool { unavailableReason == nil }
     var supportsLargeImages: Bool { physicalMemory >= 32 * 1_073_741_824 }
     var downloadLabel: String? {
@@ -68,10 +98,14 @@ struct CreateStatus: Equatable, Sendable {
         } else {
             reason = "This Mac does not have enough available memory to create images."
         }
+        let modelInstalled = image["model_installed"] as? Bool
+        let modelName = (image["model_name"] as? String) ?? defaultModelName
+        let modelSizeBytes = (image["model_size_bytes"] as? NSNumber)?.int64Value ?? defaultModelSizeBytes
         return Self(phase: phase, progress: progress,
                     downloadedBytes: (image["downloaded_bytes"] as? NSNumber)?.int64Value,
                     totalBytes: (image["total_bytes"] as? NSNumber)?.int64Value,
-                    physicalMemory: physicalMemory, unavailableReason: reason)
+                    physicalMemory: physicalMemory, unavailableReason: reason,
+                    modelInstalled: modelInstalled, modelName: modelName, modelSizeBytes: modelSizeBytes)
     }
 }
 
@@ -124,12 +158,21 @@ final class LocalCreateTransport: CreateTransport {
     }
     init() { session = URLSession(configuration: Self.sessionConfiguration()) }
     deinit { session.invalidateAndCancel() }
-    static func request(at endpoint: ChatEndpoint, path: String, body: Data?, operationID: UUID? = nil) -> URLRequest {
+    static func request(
+        at endpoint: ChatEndpoint,
+        path: String,
+        body: Data?,
+        operationID: UUID? = nil,
+        localKey: String? = LocalAPIKeyReader.readLocalKey()
+    ) -> URLRequest {
         var request = URLRequest(url: endpoint.url(path))
         request.httpMethod = "POST"
         request.setValue("local-app", forHTTPHeaderField: "X-MacProvider-Origin")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = path == "/v1/images/generations" ? generationTimeout : 60
+        if let localKey, !localKey.isEmpty {
+            request.setValue("Bearer \(localKey)", forHTTPHeaderField: "Authorization")
+        }
         if let operationID { request.setValue(operationID.uuidString, forHTTPHeaderField: "X-MacProvider-Image-Operation-ID") }
         request.httpBody = body
         return request

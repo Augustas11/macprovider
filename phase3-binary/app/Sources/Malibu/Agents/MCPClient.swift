@@ -23,8 +23,8 @@ struct MCPServerConfiguration: Identifiable, Equatable {
                 && arguments.count <= 32
                 && arguments.allSatisfy { $0.utf8.count <= 4096 && !$0.contains("\0") }
                 && environment.count <= 32
-                && environment.keys.allSatisfy { !$0.isEmpty && !$0.contains("=") && !$0.contains("\0") && $0.utf8.count <= 128 }
-                && environment.values.allSatisfy { $0.utf8.count <= 4096 && !$0.contains("\0") }
+                && environment.keys.allSatisfy(ProcessEnvironmentSanitizer.isSafeKey)
+                && environment.values.allSatisfy { $0.utf8.count <= 4096 && ProcessEnvironmentSanitizer.isSafeValue($0) }
         }
         return command.isEmpty && arguments.isEmpty && environment.isEmpty
             && Self.acceptedURL(url) != nil

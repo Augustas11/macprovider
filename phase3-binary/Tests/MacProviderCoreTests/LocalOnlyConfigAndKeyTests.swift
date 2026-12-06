@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SQLite3
 import XCTest
 @testable import MacProviderCore
 
@@ -92,5 +93,93 @@ final class LocalOnlyConfigAndKeyTests: XCTestCase {
         )
         XCTAssertTrue(fromCLI.localOnly)
         XCTAssertEqual(fromCLI.localAPIKeyPath, "/tmp/cli-local.key")
+    }
+
+    func testLocalUsageStoreReadOnlyReadsPersistedHistoryAndRefusesSymlinks() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("malibu-usage-ro-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("usage.sqlite")
+        let writer = try LocalUsageStore(path: dbURL.path)
+        writer.record(
+            model: "mlx-community/Qwen3-8B-4bit",
+            scope: .local,
+            promptTokens: 120,
+            cachedTokens: 60,
+            outputTokens: 30,
+            prefillMS: 100,
+            decodeMS: 500
+        )
+
+        let reader = try XCTUnwrap(LocalUsageStore(readOnlyPath: dbURL.path))
+        let snap = reader.snapshot(days: 7, model: nil, scope: nil)
+        XCTAssertEqual(snap.session.requests, 0, "read-only reader has no in-memory session")
+        XCTAssertEqual(snap.allTime.requests, 1)
+        XCTAssertEqual(snap.allTime.promptTokens, 120)
+        XCTAssertEqual(snap.allTime.cachedTokens, 60)
+        XCTAssertEqual(snap.allTime.outputTokens, 30)
+        XCTAssertEqual(snap.models.map(\.model), ["mlx-community/Qwen3-8B-4bit"])
+
+        // Read-only instance must ignore mutating calls.
+        reader.record(
+            model: "ignored",
+            scope: .local,
+            promptTokens: 10,
+            cachedTokens: 0,
+            outputTokens: 10,
+            prefillMS: 10,
+            decodeMS: 10
+        )
+        XCTAssertEqual(reader.snapshot(days: 7).allTime.requests, 1)
+
+        // Cleanly closed WAL database (sidecar -wal/-shm deleted on close) must still open read-only
+        // via ?immutable=1 without recreating -wal/-shm.
+        let closedDBURL = dir.appendingPathComponent("closed-usage.sqlite")
+        try Self.writeAndCloseUsageRow(at: closedDBURL.path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: closedDBURL.path + "-wal"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: closedDBURL.path + "-shm"))
+        let closedReader = try XCTUnwrap(LocalUsageStore(readOnlyPath: closedDBURL.path))
+        let closedSnap = closedReader.snapshot(days: 7)
+        XCTAssertEqual(closedSnap.allTime.requests, 1)
+        XCTAssertEqual(closedSnap.allTime.promptTokens, 42)
+        XCTAssertEqual(closedSnap.models.map(\.model), ["mlx-community/Qwen3-8B-4bit"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: closedDBURL.path + "-wal"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: closedDBURL.path + "-shm"))
+
+        // Missing path returns nil without creating a file.
+        let missing = dir.appendingPathComponent("missing.sqlite")
+        XCTAssertNil(LocalUsageStore(readOnlyPath: missing.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missing.path))
+
+        // Symlink must be refused by O_NOFOLLOW.
+        let link = dir.appendingPathComponent("link.sqlite")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: dbURL)
+        XCTAssertNil(LocalUsageStore(readOnlyPath: link.path))
+    }
+
+    private static func writeAndCloseUsageRow(at path: String) throws {
+        do {
+            let writer = try LocalUsageStore(path: path)
+            writer.record(
+                model: "mlx-community/Qwen3-8B-4bit",
+                scope: .local,
+                promptTokens: 42,
+                cachedTokens: 10,
+                outputTokens: 8,
+                prefillMS: 50,
+                decodeMS: 200
+            )
+        }
+        var handle: OpaquePointer?
+        if sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let opened = handle {
+            _ = sqlite3_wal_checkpoint_v2(opened, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
+            sqlite3_close(opened)
+        } else if let handle {
+            sqlite3_close(handle)
+        }
+        try? FileManager.default.removeItem(atPath: path + "-wal")
+        try? FileManager.default.removeItem(atPath: path + "-shm")
     }
 }

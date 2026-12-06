@@ -58,10 +58,17 @@ struct LocalHarnessLaunchSpec: Equatable, Sendable {
     let args: [String]
 
     var shellOneLiner: String {
+        let placeholder = LocalAPIHarness.keyFileSubshellPlaceholder
         let envPart = env.keys.sorted().map { key in
             let value = env[key] ?? ""
-            if value == LocalAPIHarness.keyFileSubshellPlaceholder {
+            if value == placeholder {
                 return "\(key)=\"\(value)\""
+            }
+            if value.contains(placeholder) {
+                let segments = value.components(separatedBy: placeholder).map { segment in
+                    segment.isEmpty ? "" : Self.shellQuote(segment)
+                }
+                return "\(key)=\(segments.joined(separator: "\"\(placeholder)\""))"
             }
             return "\(key)=\(Self.shellQuote(value))"
         }.joined(separator: " ")
@@ -138,13 +145,13 @@ enum LocalAPIHarness: String, CaseIterable, Identifiable, Sendable {
                 env: [
                     "ANTHROPIC_BASE_URL": root,
                     "ANTHROPIC_AUTH_TOKEN": token,
-                    "ANTHROPIC_MODEL": model,
-                    "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
-                    "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
-                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+                    "ANTHROPIC_MODEL": cleanModel,
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": cleanModel,
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": cleanModel,
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": cleanModel,
                 ],
                 command: "claude",
-                args: ["--model", model]
+                args: ["--model", cleanModel]
             )
         case .codex:
             return LocalHarnessLaunchSpec(
@@ -156,29 +163,33 @@ enum LocalAPIHarness: String, CaseIterable, Identifiable, Sendable {
                     "-c", "model_providers.malibu_local.wire_api=responses",
                     "-c", "model_providers.malibu_local.env_key=MALIBU_LOCAL_API_KEY",
                     "-c", "model_provider=malibu_local",
-                    "-c", "model=\(model)",
+                    "-c", "model=\(cleanModel)",
                     "-c", "model_context_window=\(contextWindow)",
                 ]
             )
         case .openCode:
             let cfg: [String: Any] = [
-                "model": "malibu-local/\(model)",
-                "small_model": "malibu-local/\(model)",
+                "model": "malibu-local/\(cleanModel)",
+                "small_model": "malibu-local/\(cleanModel)",
                 "provider": [
                     "malibu-local": [
                         "npm": "@ai-sdk/openai-compatible",
                         "name": "Malibu Local",
                         "options": ["baseURL": v1, "apiKey": token],
-                        "models": [model: ["name": model, "limit": ["context": contextWindow, "output": contextWindow]]],
+                        "models": [cleanModel: ["name": cleanModel, "limit": ["context": contextWindow, "output": contextWindow]]],
                     ],
                 ],
             ]
-            let json = (try? JSONSerialization.data(withJSONObject: cfg, options: [.sortedKeys]))
+            let json = (try? JSONSerialization.data(withJSONObject: cfg, options: [.sortedKeys, .withoutEscapingSlashes]))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
             return LocalHarnessLaunchSpec(
-                env: ["OPENCODE_CONFIG_CONTENT": json],
+                env: [
+                    "OPENCODE_CONFIG_CONTENT": json,
+                    "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+                    "OPENCODE_CONFIG_PROJECT_DISABLE": "1",
+                ],
                 command: "opencode",
-                args: ["--model", "malibu-local/\(model)"]
+                args: ["--model", "malibu-local/\(cleanModel)"]
             )
         case .pi:
             return LocalHarnessLaunchSpec(
@@ -187,7 +198,7 @@ enum LocalAPIHarness: String, CaseIterable, Identifiable, Sendable {
                     "OPENAI_API_KEY": token,
                 ],
                 command: "pi",
-                args: ["--model", model]
+                args: ["--model", cleanModel]
             )
         case .hermes:
             return LocalHarnessLaunchSpec(
@@ -195,7 +206,7 @@ enum LocalAPIHarness: String, CaseIterable, Identifiable, Sendable {
                     "OPENAI_BASE_URL": v1,
                     "OPENAI_API_BASE": v1,
                     "OPENAI_API_KEY": token,
-                    "OPENAI_MODEL": model,
+                    "OPENAI_MODEL": cleanModel,
                 ],
                 command: "hermes",
                 args: []
@@ -273,18 +284,61 @@ enum LocalAPISnippetKind: String, CaseIterable, Identifiable {
 }
 
 enum LocalAPIKeyReader {
+    static func keyFileURL(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        configuredPath: String? = nil
+    ) -> URL {
+        let defaultHome = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        let rawConfig: String?
+        if let configuredPath {
+            rawConfig = configuredPath
+        } else if homeDirectory.standardizedFileURL.path == defaultHome {
+            rawConfig = ProviderConfig.readLocalAPIKeyPath()
+        } else {
+            rawConfig = nil
+        }
+        let defaultURL = homeDirectory.appendingPathComponent(".config/macprovider/local-api.key")
+        guard let trimmed = rawConfig?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return defaultURL
+        }
+        if trimmed == "~" {
+            return homeDirectory.standardizedFileURL
+        }
+        if trimmed.hasPrefix("~/") {
+            return homeDirectory.appendingPathComponent(String(trimmed.dropFirst(2))).standardizedFileURL
+        }
+        if trimmed.hasPrefix("/") {
+            return URL(fileURLWithPath: trimmed).standardizedFileURL
+        }
+        return homeDirectory
+            .appendingPathComponent(".config/macprovider")
+            .appendingPathComponent(trimmed)
+            .standardizedFileURL
+    }
+
     static func readLocalKey(
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        configuredPath: String? = nil
     ) -> String? {
-        let url = homeDirectory.appendingPathComponent(".config/macprovider/local-api.key")
+        let url = keyFileURL(homeDirectory: homeDirectory, configuredPath: configuredPath)
         let fd = url.path.withCString { Darwin.open($0, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW) }
         guard fd >= 0 else { return nil }
         defer { _ = Darwin.close(fd) }
         var info = stat()
+        errno = 0
+        let hasACL: Bool = {
+            if let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) {
+                acl_free(UnsafeMutableRawPointer(acl))
+                return true
+            }
+            return errno != 0 && errno != ENOENT
+        }()
         guard Darwin.fstat(fd, &info) == 0,
               (info.st_mode & S_IFMT) == S_IFREG,
               info.st_uid == getuid(),
               (info.st_mode & (S_IRWXG | S_IRWXO)) == 0,
+              info.st_nlink == 1,
+              !hasACL,
               info.st_size > 0, info.st_size <= 4096 else {
             return nil
         }

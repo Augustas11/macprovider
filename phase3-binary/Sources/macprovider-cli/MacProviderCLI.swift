@@ -3205,18 +3205,71 @@ struct ServeCommand: AsyncParsableCommand {
 
         let effectiveLocalOnly = localOnly || resolved.localOnly
         let effectiveNoJoin = noJoin || effectiveLocalOnly
-        let localAPIKey: String?
         if effectiveLocalOnly {
             resolved.localOnly = true
             resolved.coordinatorURL = nil
             resolved.providerID = nil
             resolved.providerToken = nil
             resolved.enableReceipts = false
-            localAPIKey = try LocalAPIKeyStore.loadOrCreate(path: resolved.localAPIKeyPath)
-        } else if let explicitKeyPath = resolved.localAPIKeyPath {
-            localAPIKey = try LocalAPIKeyStore.loadOrCreate(path: explicitKeyPath)
-        } else {
+        }
+        // Provision the 0600 local-api.key so coding agents on this Mac can
+        // authenticate over loopback even in Earn mode (preserving
+        // SPEC-001-R011 buyer-first preemption), except on headless fleet or
+        // isolated lab/autotune launches that must not mutate host config.
+        let explicitCLIFlagKeyPath = localAPIKeyFile?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false
+            ? localAPIKeyFile?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+        let configKeyPath = resolved.localAPIKeyPath?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false
+            ? resolved.localAPIKeyPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+        let headlessTopology = AutoUpdater.defaultHeadlessOperatorManagedTopology(config: resolved)
+        let localAPIKey: String?
+        if autotuneCandidate {
+            resolved.localOnly = false
+            resolved.localAPIKeyPath = nil
             localAPIKey = nil
+        } else if isolateLifecycle {
+            if let cliKey = explicitCLIFlagKeyPath {
+                resolved.localAPIKeyPath = cliKey
+                localAPIKey = try LocalAPIKeyStore.loadOrCreate(path: cliKey)
+            } else if effectiveLocalOnly {
+                throw ValidationError("--local-only with --isolate-lifecycle requires --local-api-key-file")
+            } else {
+                resolved.localAPIKeyPath = nil
+                localAPIKey = nil
+            }
+        } else if headlessTopology {
+            if let cliKey = explicitCLIFlagKeyPath {
+                resolved.localAPIKeyPath = cliKey
+                localAPIKey = try LocalAPIKeyStore.loadOrCreate(path: cliKey)
+            } else if effectiveLocalOnly {
+                if let cfgKey = configKeyPath {
+                    resolved.localAPIKeyPath = cfgKey
+                    localAPIKey = try LocalAPIKeyStore.loadOrCreate(path: cfgKey)
+                } else {
+                    throw ValidationError("--local-only on a headless/operator-managed topology requires --local-api-key-file or local_api_key_path")
+                }
+            } else {
+                resolved.localAPIKeyPath = nil
+                localAPIKey = nil
+            }
+        } else {
+            let targetKeyPath = explicitCLIFlagKeyPath ?? configKeyPath
+            resolved.localAPIKeyPath = targetKeyPath
+            if effectiveLocalOnly {
+                localAPIKey = try LocalAPIKeyStore.loadOrCreate(path: targetKeyPath)
+            } else {
+                do {
+                    localAPIKey = try LocalAPIKeyStore.loadOrCreate(path: targetKeyPath)
+                } catch {
+                    FileHandle.standardError.write(Data("warning: failed to load local API key (continuing in Earn mode): \(error)\n".utf8))
+                    localAPIKey = nil
+                }
+            }
         }
 
         if attachEngine {
@@ -5177,8 +5230,12 @@ struct ServeCommand: AsyncParsableCommand {
             labScopedAttestationGenerator = nil
         }
         if resolved.localOnly {
-            let keyURL = LocalAPIKeyStore.resolvedURL(path: resolved.localAPIKeyPath)
-            FileHandle.standardError.write(Data("LOCAL-ONLY MODE: coordinator join disabled; serving loopback HTTP on port \(resolved.port) (key file: \(keyURL.path)).\n".utf8))
+            if localAPIKey != nil {
+                let keyURL = LocalAPIKeyStore.resolvedURL(path: resolved.localAPIKeyPath)
+                FileHandle.standardError.write(Data("LOCAL-ONLY MODE: coordinator join disabled; serving loopback HTTP on port \(resolved.port) (key file: \(keyURL.path)).\n".utf8))
+            } else {
+                FileHandle.standardError.write(Data("LOCAL-ONLY MODE: coordinator join disabled; serving loopback HTTP on port \(resolved.port).\n".utf8))
+            }
         } else if resolved.donorMode {
             FileHandle.standardError.write(Data("DONOR MODE: coordinator join disabled; serving local HTTP only.\n".utf8))
         }

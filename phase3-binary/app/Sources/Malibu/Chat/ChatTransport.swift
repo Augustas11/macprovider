@@ -363,13 +363,17 @@ final class LocalChatTransport: ChatTransport {
     nonisolated static let originHeader = "X-MacProvider-Origin"
     nonisolated static let localOrigin = "local-app"
 
-    nonisolated static func completionRequest(at endpoint: ChatEndpoint, body: Data) -> URLRequest {
+    nonisolated static func completionRequest(
+        at endpoint: ChatEndpoint,
+        body: Data,
+        localKey: String? = LocalAPIKeyReader.readLocalKey()
+    ) -> URLRequest {
         var request = URLRequest(url: endpoint.url("/v1/chat/completions"))
         request.httpMethod = "POST"; request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.setValue(localOrigin, forHTTPHeaderField: originHeader)
-        if let localKey = LocalAPIKeyReader.readLocalKey() {
+        if let localKey {
             request.setValue("Bearer \(localKey)", forHTTPHeaderField: "Authorization")
         }
         // Continuous batching refuses a request without an id.

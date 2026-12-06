@@ -37,10 +37,17 @@ enum ProviderConfig {
         let homeDirectory = configDirectory
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        guard InstalledProviderMonitor.isSafePrivateDirectoryChain(
-            configDirectory,
-            under: homeDirectory
-        ) else {
+        var homeInfo = stat()
+        let trustedDirectory: Bool
+        if Darwin.lstat(homeDirectory.path, &homeInfo) == 0 && homeInfo.st_uid == getuid() {
+            trustedDirectory = InstalledProviderMonitor.isSafePrivateDirectoryChain(
+                configDirectory,
+                under: homeDirectory
+            )
+        } else {
+            trustedDirectory = isSafeCustomConfigDirectory(configDirectory)
+        }
+        guard trustedDirectory else {
             return nil
         }
         let descriptor = paths.configFile.path.withCString {
@@ -90,11 +97,30 @@ enum ProviderConfig {
     }
 
     private static func hasNoExtendedACL(_ descriptor: Int32) -> Bool {
+        errno = 0
         guard let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else {
             return errno == 0 || errno == ENOENT
         }
         acl_free(UnsafeMutableRawPointer(acl))
         return false
+    }
+
+    private static func isSafeCustomConfigDirectory(_ directory: URL) -> Bool {
+        var info = stat()
+        guard Darwin.lstat(directory.path, &info) == 0 else { return false }
+        return (info.st_mode & S_IFMT) == S_IFDIR
+            && info.st_uid == getuid()
+            && (info.st_mode & (S_IWGRP | S_IWOTH)) == 0
+    }
+
+    private static func isSafeCustomConfigDirectoryAllowingMissing(_ directory: URL) -> Bool {
+        var info = stat()
+        if Darwin.lstat(directory.path, &info) != 0 {
+            return errno == ENOENT
+        }
+        return (info.st_mode & S_IFMT) == S_IFDIR
+            && info.st_uid == getuid()
+            && (info.st_mode & (S_IWGRP | S_IWOTH)) == 0
     }
 
     static func hasProviderToken(paths: ProviderPaths = .current) -> Bool {
@@ -118,6 +144,83 @@ enum ProviderConfig {
             return false
         }
         return parsePolicyBool(raw) == true
+    }
+
+    static func readLocalAPIKeyPath(paths: ProviderPaths = .current) -> String? {
+        guard let contents = readTrustedConfigContents(paths: paths) else { return nil }
+        return parseTopLevelValue(named: "local_api_key_path", from: contents)
+    }
+
+    /// Ensures `~/.config/macprovider/local-api.key` (0600) exists and persists
+    /// `local_api_key_path` in `config.yaml` under the config lock so local
+    /// coding agents can authenticate over loopback even in Earn mode (#2672).
+    @discardableResult
+    static func enableLocalAPIKey(paths: ProviderPaths = .current) throws -> String {
+        let configDir = paths.configFile.deletingLastPathComponent()
+        let homeDir = configDir
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        var homeInfo = stat()
+        let homeOwnedByUser = Darwin.lstat(homeDir.path, &homeInfo) == 0 && homeInfo.st_uid == getuid()
+        let dirSafeBefore = homeOwnedByUser
+            ? InstalledProviderMonitor.isSafePrivateDirectoryChainAllowingMissingLeaf(configDir, under: homeDir)
+            : isSafeCustomConfigDirectoryAllowingMissing(configDir)
+        guard dirSafeBefore else {
+            throw ServeConfigError.invalidField("config_dir")
+        }
+        try FileManager.default.createDirectory(
+            at: configDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let dirSafeAfter = homeOwnedByUser
+            ? InstalledProviderMonitor.isSafePrivateDirectoryChain(configDir, under: homeDir)
+            : isSafeCustomConfigDirectory(configDir)
+        guard dirSafeAfter else {
+            throw ServeConfigError.invalidField("config_dir")
+        }
+        let lockFD = try acquireConfigMutationLock(paths: paths)
+        defer { releaseConfigMutationLock(lockFD) }
+        var configInfo = stat()
+        let existing: String
+        if Darwin.lstat(paths.configFile.path, &configInfo) == 0 {
+            guard let trusted = readTrustedConfigContents(paths: paths) else {
+                throw ServeConfigError.invalidField("config_file")
+            }
+            existing = trusted
+        } else {
+            guard errno == ENOENT else {
+                throw ServeConfigError.invalidField("config_file")
+            }
+            existing = ""
+        }
+        if let configuredPath = parseTopLevelValue(named: "local_api_key_path", from: existing) {
+            let trimmed = configuredPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let targetPath = (trimmed.hasPrefix("~") || trimmed.hasPrefix("/"))
+                    ? trimmed
+                    : configDir.appendingPathComponent(trimmed).path
+                return try LocalAPIKeyStore.loadOrCreate(path: targetPath)
+            }
+        }
+        let keyURL = configDir.appendingPathComponent("local-api.key")
+        let key = try LocalAPIKeyStore.loadOrCreate(path: keyURL.path)
+        let persistedPath: String
+        if paths.configFile.standardizedFileURL.path == ProviderPaths.current.configFile.standardizedFileURL.path {
+            persistedPath = LocalAPIKeyStore.defaultKeyPath
+        } else {
+            persistedPath = keyURL.path
+        }
+        let escapedPath = persistedPath
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let updated = upsertingTopLevelLine(
+            named: "local_api_key_path",
+            line: "local_api_key_path: \"\(escapedPath)\"",
+            into: existing
+        )
+        try atomicWrite0600(Data(updated.utf8), to: paths.configFile)
+        return key
     }
 
     static func writeLocalOnlyConfig(
@@ -1002,7 +1105,7 @@ enum ProviderConfig {
     }
 
     private static func writeExclusive0600(_ data: Data, to destination: URL) throws {
-        let fd = open(destination.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        let fd = open(destination.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
         guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
         var closed = false
         do {
@@ -1023,7 +1126,7 @@ enum ProviderConfig {
     private static func atomicWrite0600(_ data: Data, to destination: URL) throws {
         let temp = destination.deletingLastPathComponent()
             .appendingPathComponent(".\(destination.lastPathComponent).tmp-\(UUID().uuidString)")
-        let fd = open(temp.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        let fd = open(temp.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
         guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
         var closed = false
         do {
@@ -1050,7 +1153,7 @@ enum ProviderConfig {
     private static func acquireConfigMutationLock(paths: ProviderPaths) throws -> Int32 {
         let lockURL = paths.configFile.deletingLastPathComponent()
             .appendingPathComponent(".\(paths.configFile.lastPathComponent).lock")
-        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
         guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
         if fchmod(fd, S_IRUSR | S_IWUSR) != 0 || flock(fd, LOCK_EX) != 0 {
             _ = close(fd)
@@ -1092,7 +1195,7 @@ enum ProviderConfig {
     }
 
     private static func fsyncDirectory(_ url: URL) throws {
-        let fd = open(url.path, O_RDONLY)
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
         var closed = false
         do {

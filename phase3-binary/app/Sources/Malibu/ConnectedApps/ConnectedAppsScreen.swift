@@ -206,6 +206,58 @@ final class ConnectedAppsStore: ObservableObject {
         }
     }
 
+    /// True when either the primary config or launch receipt already exists.
+    func hasExistingManagedSetup(for app: ConnectedApp) -> Bool {
+        (try? transactions.receipt(named: app.slug + "-config")) != nil
+            || (try? transactions.receipt(named: app.slug + "-launch")) != nil
+    }
+
+    /// True only when existing managed receipts pass integrity checks and
+    /// match the currently selected gateway model (if one is chosen).
+    func isManagedSetupReady(for app: ConnectedApp, expectedModelID: String?) -> Bool {
+        guard (try? validateManagedLaunch(app)) != nil else { return false }
+        guard let expectedModelID, !expectedModelID.isEmpty else { return true }
+        guard let config = try? transactions.receipt(named: app.slug + "-config") else {
+            return false
+        }
+        switch app {
+        case .cursor:
+            return false
+        case .codex:
+            let tomlLines = String(decoding: config.installed, as: UTF8.self)
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            guard tomlLines.contains("model = \(ConnectedAppConfiguration.quoted(expectedModelID))"),
+                  let catalog = try? transactions.receipt(named: "codex-catalog"),
+                  let root = try? JSONSerialization.jsonObject(with: catalog.installed) as? [String: Any],
+                  let models = root["models"] as? [[String: Any]] else {
+                return false
+            }
+            return (models.first?["slug"] as? String) == expectedModelID
+        case .openCode:
+            guard let root = try? JSONSerialization.jsonObject(with: config.installed) as? [String: Any],
+                  (root["model"] as? String) == "malibu/\(expectedModelID)",
+                  let providers = root["provider"] as? [String: Any],
+                  let malibu = providers["malibu"] as? [String: Any],
+                  let models = malibu["models"] as? [String: Any] else {
+                return false
+            }
+            return models[expectedModelID] != nil
+        case .goose:
+            guard let root = try? JSONSerialization.jsonObject(with: config.installed) as? [String: Any],
+                  let models = root["models"] as? [[String: Any]] else {
+                return false
+            }
+            return (models.first?["name"] as? String) == expectedModelID
+        case .crush:
+            let crushLines = String(decoding: config.installed, as: UTF8.self)
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            let targetLine = "model large \(ConnectedAppConfiguration.shell("malibu/" + expectedModelID))"
+            return crushLines.contains(targetLine)
+        }
+    }
+
     /// The embedded terminal uses the same receipt and key-handoff gates as Launch.
     func validateManagedLaunch(_ app: ConnectedApp) throws -> (launcher: URL, text: String) {
         guard let launcher = try transactions.receipt(named: app.slug + "-launch"),

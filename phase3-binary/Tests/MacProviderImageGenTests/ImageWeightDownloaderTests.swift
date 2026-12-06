@@ -161,6 +161,40 @@ final class ImageWeightDownloaderTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: download.resume.path))
     }
 
+    func testIsInstalledChecksExactSizesAndRefusesSymlinks() throws {
+        let rootDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let weightsDir = rootDir.appendingPathComponent("sdxl-turbo-\(SDXLTurboManifest.revision)", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: weightsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: rootDir) }
+
+        XCTAssertFalse(ImageWeightDownloader.isInstalled(in: weightsDir))
+        let backend = SDXLTurboBackend(modelDirectory: rootDir)
+        XCTAssertFalse(backend.isInstalledOnDisk())
+
+        // Populate every manifest file as a sparse regular file of exact expected size.
+        for file in SDXLTurboManifest.files {
+            let target = weightsDir.appendingPathComponent(file.path)
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let fd = target.path.withCString { Darwin.open($0, O_CREAT | O_RDWR, 0o600) }
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            XCTAssertEqual(Darwin.ftruncate(fd, off_t(file.size)), 0)
+            _ = Darwin.close(fd)
+        }
+        XCTAssertTrue(ImageWeightDownloader.isInstalled(in: weightsDir))
+        XCTAssertTrue(backend.isInstalledOnDisk())
+
+        // Replace the first manifest file with a symlink -> must refuse.
+        if let first = SDXLTurboManifest.files.first {
+            let firstURL = weightsDir.appendingPathComponent(first.path)
+            let targetCopy = rootDir.appendingPathComponent("symlink-target")
+            try fm.moveItem(at: firstURL, to: targetCopy)
+            try fm.createSymbolicLink(at: firstURL, withDestinationURL: targetCopy)
+            XCTAssertFalse(ImageWeightDownloader.isInstalled(in: weightsDir))
+            XCTAssertFalse(backend.isInstalledOnDisk())
+        }
+    }
+
     private func response(status: Int = 200, headers: [String: String] = [:]) -> HTTPURLResponse {
         HTTPURLResponse(url: source, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
     }

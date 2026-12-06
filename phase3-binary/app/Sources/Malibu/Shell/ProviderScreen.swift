@@ -204,6 +204,7 @@ enum ProviderScreenPresentation {
 struct ProviderDetailsContent: View {
     @ObservedObject var agent: MalibuAgent
     let navigate: (MalibuSection) -> Void
+    var openDiagnostics: (() -> Void)? = nil
     @State private var liveProbeRunning = false
     @State private var liveProbeMessage: String?
 
@@ -256,8 +257,8 @@ struct ProviderDetailsContent: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Button(String(localized: "Logs and events are in Diagnostics", comment: "Provider link to Diagnostics")) {
-                    navigate(.diagnostics)
+                Button(String(localized: "Logs and events are in Settings → Diagnostics", comment: "Provider link to Diagnostics")) {
+                    (openDiagnostics ?? { navigate(.settings) })()
                 }
                 .buttonStyle(.link)
         }
@@ -315,18 +316,6 @@ struct ProviderDetailsContent: View {
                 liveProbeMessage = resultMessage
             }
         }
-    }
-}
-
-struct ProviderScreen: View {
-    @ObservedObject var agent: MalibuAgent
-    let navigate: (MalibuSection) -> Void
-
-    var body: some View {
-        ScrollView {
-            ProviderDetailsContent(agent: agent, navigate: navigate).padding(20)
-        }
-        .accessibilityIdentifier("malibu.provider")
     }
 }
 

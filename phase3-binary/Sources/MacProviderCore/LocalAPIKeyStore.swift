@@ -33,8 +33,15 @@ public enum LocalAPIKeyStore {
 
     public static func resolvedURL(path: String? = nil) -> URL {
         let raw = (path?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? defaultKeyPath
-        let expanded = (raw as NSString).expandingTildeInPath
-        return URL(fileURLWithPath: expanded).standardizedFileURL
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        if raw == "~" {
+            return home.standardizedFileURL
+        }
+        if raw.hasPrefix("~/") {
+            let suffix = String(raw.dropFirst(2))
+            return home.appendingPathComponent(suffix).standardizedFileURL
+        }
+        return URL(fileURLWithPath: raw).standardizedFileURL
     }
 
     public static func generateKey() -> String {
@@ -86,6 +93,16 @@ public enum LocalAPIKeyStore {
         guard (info.st_mode & (S_IRWXG | S_IRWXO)) == 0 else {
             throw StoreError.unsafeFile("permissions too broad on \(url.path); expected 0600")
         }
+        guard info.st_nlink == 1 else {
+            throw StoreError.unsafeFile("unexpected hardlink count on \(url.path)")
+        }
+        errno = 0
+        if let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) {
+            acl_free(UnsafeMutableRawPointer(acl))
+            throw StoreError.unsafeFile("unexpected extended ACL on \(url.path)")
+        } else if errno != 0 && errno != ENOENT {
+            throw StoreError.unsafeFile("failed ACL check on \(url.path)")
+        }
         guard info.st_size > 0, info.st_size <= 4096 else {
             throw StoreError.unreadable("unexpected size \(info.st_size) at \(url.path)")
         }
@@ -120,6 +137,19 @@ public enum LocalAPIKeyStore {
                 )
             } catch {
                 throw StoreError.writeFailed("failed to create directory \(directory.path): \(error.localizedDescription)")
+            }
+        }
+        var dirInfo = stat()
+        guard Darwin.lstat(directory.path, &dirInfo) == 0,
+              (dirInfo.st_mode & S_IFMT) == S_IFDIR,
+              dirInfo.st_uid == getuid() else {
+            throw StoreError.unsafeFile("key directory \(directory.path) is not an owner-owned directory")
+        }
+        if (dirInfo.st_mode & (S_IRWXG | S_IRWXO)) != 0 {
+            guard Darwin.chmod(directory.path, 0o700) == 0,
+                  Darwin.lstat(directory.path, &dirInfo) == 0,
+                  (dirInfo.st_mode & (S_IRWXG | S_IRWXO)) == 0 else {
+                throw StoreError.unsafeFile("key directory \(directory.path) permissions must be 0700")
             }
         }
 

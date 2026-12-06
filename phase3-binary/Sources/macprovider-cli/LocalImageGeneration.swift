@@ -49,13 +49,19 @@ struct LocalImageMemoryDecision: Equatable, Sendable {
 }
 
 protocol LocalImageBackend: Sendable {
+    func isInstalledOnDisk() -> Bool
     func prepare(quantized: Bool, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws
     func generate(_ request: LocalImageRequest) async throws -> Data
     func unload() async
 }
 
+extension LocalImageBackend {
+    func isInstalledOnDisk() -> Bool { false }
+}
+
 struct LocalSDXLBackend: LocalImageBackend {
     let backend: SDXLTurboBackend
+    func isInstalledOnDisk() -> Bool { backend.isInstalledOnDisk() }
     func prepare(quantized: Bool, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
         try await backend.prepare(quantized: quantized) { value in progress(value.completedBytes, value.totalBytes) }
     }
@@ -119,7 +125,10 @@ actor LocalImageGeneration {
         return ["state": state.rawValue, "progress": totalBytes > 0 ? Double(completedBytes) / Double(totalBytes) : 0,
                 "downloaded_bytes": completedBytes, "total_bytes": totalBytes,
                 "available": decision.unavailableReason == nil, "unavailable_reason": decision.unavailableReason as Any? ?? NSNull(),
-                "physical_memory_bytes": physicalBytes, "last_error": lastError as Any? ?? NSNull()]
+                "physical_memory_bytes": physicalBytes, "last_error": lastError as Any? ?? NSNull(),
+                "model_installed": backend.isInstalledOnDisk(),
+                "model_name": SDXLTurboManifest.repository,
+                "model_size_bytes": SDXLTurboManifest.totalBytes]
     }
 
     func generate(_ request: LocalImageRequest, operationID: UUID = UUID()) async throws -> Data {
