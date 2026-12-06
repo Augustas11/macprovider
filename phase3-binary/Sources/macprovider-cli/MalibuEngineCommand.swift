@@ -250,6 +250,7 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             }
         }
 
+        let bootRuntimeSnap = await modelRuntime.currentSnapshot()
         let bridge = EngineServerBridge(
             enginePort: enginePort,
             modelRuntime: modelRuntime,
@@ -258,7 +259,10 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             admissionArbiter: admissionArbiter,
             throughputEstimate: throughputEstimate,
             verifiedArtifactSHA256: resolved.modelArtifactSHA256,
-            verifiedArtifactPath: effectiveModelLoadPath
+            verifiedArtifactPath: effectiveModelLoadPath,
+            bootModelID: bootRuntimeSnap.modelID,
+            bootModelHash: bootRuntimeSnap.modelHash,
+            bootWeightsManifestSHA256: bootRuntimeSnap.weightsManifestSHA256
         )
 
         let ipcServer = EngineIPCServer(socketURL: socketURL, delegate: bridge)
@@ -289,7 +293,13 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             }
         )
 
-        let signalSources = Self.installSignalHandlers(ipcServer: ipcServer, kvDiskTier: kvDiskTier)
+        let signalSources = Self.installSignalHandlers(
+            ipcServer: ipcServer,
+            bridge: bridge,
+            providerStatus: providerStatus,
+            kvDiskTier: kvDiskTier,
+            drainTimeoutSeconds: resolved.drainTimeoutSeconds
+        )
         let shutdownKVDiskTier = kvDiskTier
         defer {
             bridge.stopSwapSignalForwarding()
@@ -305,25 +315,48 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
         }
     }
 
+    private final class EngineSignalLatch: @unchecked Sendable {
+        private let lock = NSLock()
+        private var triggered = false
+        func beginIfFirst() -> Bool {
+            lock.withLock {
+                if triggered { return false }
+                triggered = true
+                return true
+            }
+        }
+    }
+
     private static func installSignalHandlers(
         ipcServer: EngineIPCServer,
-        kvDiskTier: KVDiskTier?
+        bridge: EngineServerBridge,
+        providerStatus: ProviderStatus,
+        kvDiskTier: KVDiskTier?,
+        drainTimeoutSeconds: Int
     ) -> [DispatchSourceSignal] {
-        var sources: [DispatchSourceSignal] = []
-        for sig in [SIGINT, SIGTERM] {
+        let latch = EngineSignalLatch()
+        let drainTimeout = min(30, max(1, drainTimeoutSeconds))
+        return [SIGINT, SIGTERM].map { sig in
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .global(qos: .userInitiated))
             source.setEventHandler {
-                ipcServer.stop()
                 Task {
+                    guard latch.beginIfFirst() else { return }
+                    let exitCode: Int32 = StopIntentMarker.consumeIfValid(currentPID: getpid())
+                        ? 0
+                        : (128 + sig)
+                    await providerStatus.setState(.draining, reason: "engine_signal_shutdown")
+                    _ = await providerStatus.waitUntilDrained(timeoutSeconds: drainTimeout, preemptingLocal: true)
+                    bridge.stopSwapSignalForwarding()
+                    ipcServer.stop()
                     await kvDiskTier?.shutdown()
-                    Darwin.exit(0)
+                    fflush(nil)
+                    Darwin._exit(exitCode)
                 }
             }
             source.resume()
-            sources.append(source)
+            return source
         }
-        return sources
     }
 }
 
@@ -336,6 +369,11 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
     let kvDiskTier: KVDiskTier?
     let admissionArbiter: EngineAdmissionArbiter
     let throughputEstimate: Double
+    private let bootVerifiedArtifactSHA256: String?
+    private let bootVerifiedArtifactPath: String?
+    private let bootModelID: String?
+    private let bootModelHash: String?
+    private let bootWeightsManifestSHA256: String?
     private let artifactLock = NSLock()
     private var verifiedArtifactSHA256: String?
     private var verifiedArtifactPath: String?
@@ -350,7 +388,10 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         admissionArbiter: EngineAdmissionArbiter,
         throughputEstimate: Double,
         verifiedArtifactSHA256: String? = nil,
-        verifiedArtifactPath: String? = nil
+        verifiedArtifactPath: String? = nil,
+        bootModelID: String? = nil,
+        bootModelHash: String? = nil,
+        bootWeightsManifestSHA256: String? = nil
     ) {
         self.enginePort = enginePort
         self.modelRuntime = modelRuntime
@@ -358,6 +399,11 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         self.kvDiskTier = kvDiskTier
         self.admissionArbiter = admissionArbiter
         self.throughputEstimate = throughputEstimate
+        self.bootVerifiedArtifactSHA256 = verifiedArtifactSHA256
+        self.bootVerifiedArtifactPath = verifiedArtifactPath
+        self.bootModelID = bootModelID
+        self.bootModelHash = bootModelHash
+        self.bootWeightsManifestSHA256 = bootWeightsManifestSHA256
         self.verifiedArtifactSHA256 = verifiedArtifactSHA256
         self.verifiedArtifactPath = verifiedArtifactPath
     }
@@ -373,12 +419,14 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                 case .loadFinished:
                     detail["outcome"] = "load_finished"
                 case .completed(let newModelID, let newModelHash):
+                    await self.restoreBootVerifiedArtifactIfUnchanged()
                     detail["outcome"] = "completed"
                     detail["new_model_id"] = newModelID
                     if let newModelHash {
                         detail["new_model_hash"] = newModelHash
                     }
                 case .failed(let reason):
+                    await self.restoreBootVerifiedArtifactIfUnchanged()
                     detail["outcome"] = "failed"
                     detail["reason"] = reason
                 }
@@ -400,14 +448,48 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         ipcServer.broadcastEvent(EngineEventPush(kind: "snapshot_update", snapshot: snap))
     }
 
-    private func currentVerifiedArtifact() -> (sha256: String?, path: String?) {
+    func currentVerifiedArtifact() -> (sha256: String?, path: String?) {
         artifactLock.withLock { (verifiedArtifactSHA256, verifiedArtifactPath) }
     }
 
-    private func clearVerifiedArtifact() {
+    func clearVerifiedArtifact() {
         artifactLock.withLock {
             verifiedArtifactSHA256 = nil
             verifiedArtifactPath = nil
+        }
+    }
+
+    func restoreBootVerifiedArtifactIfUnchanged() async {
+        let runtimeSnap = await modelRuntime.currentSnapshot()
+        let loaded = await modelRuntime.isLoaded
+        restoreBootVerifiedArtifactIfUnchanged(
+            modelID: runtimeSnap.modelID,
+            modelHash: runtimeSnap.modelHash,
+            weightsManifestSHA256: runtimeSnap.weightsManifestSHA256,
+            state: runtimeSnap.state,
+            isLoaded: loaded
+        )
+    }
+
+    func restoreBootVerifiedArtifactIfUnchanged(
+        modelID: String?,
+        modelHash: String?,
+        weightsManifestSHA256: String?,
+        state: SwapState,
+        isLoaded: Bool
+    ) {
+        guard isLoaded,
+              state == .ready,
+              let sha = bootVerifiedArtifactSHA256,
+              let path = bootVerifiedArtifactPath,
+              modelID == bootModelID,
+              modelHash == bootModelHash,
+              weightsManifestSHA256 == bootWeightsManifestSHA256 else {
+            return
+        }
+        artifactLock.withLock {
+            verifiedArtifactSHA256 = sha
+            verifiedArtifactPath = path
         }
     }
 
@@ -512,6 +594,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                 clearVerifiedArtifact()
                 Task { [weak self] in
                     _ = try? await swapTask.value
+                    await self?.restoreBootVerifiedArtifactIfUnchanged()
                     await self?.broadcastSnapshotUpdate()
                 }
                 return EngineControlResponse(requestID: request.requestID, ok: true)

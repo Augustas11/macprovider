@@ -49,6 +49,11 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 await self?.handleChannelDisconnected()
             }
         }
+        if !client.isConnected {
+            Task { [weak self] in
+                await self?.handleChannelDisconnected()
+            }
+        }
     }
 
     private func handleChannelDisconnected() async {
@@ -74,6 +79,9 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             do {
                 let ack = try await client.reconnect(forceTakeover: false)
                 try expectedModelValidator?(ack.snapshot)
+                guard client.isConnected else {
+                    continue
+                }
                 latestEngineSnapshot = ack.snapshot
                 if let occupied = ack.snapshot?.externalSlotsOccupied {
                     await providerStatus?.setExternalSlotsOccupied(occupied)

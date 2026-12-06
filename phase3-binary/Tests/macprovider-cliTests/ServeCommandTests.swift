@@ -2581,6 +2581,79 @@ final class ServeCommandTests: XCTestCase {
             engineSnapshot: snapshot(modelID: "org/model-a", sha: nil)
         ))
     }
+
+    func testEngineServerBridgeRestoresVerifiedArtifactAfterSameModelReloadOrFailedSwap() async throws {
+        let runtime = try await ModelRuntime(modelID: nil)
+        let status = ProviderStatus(
+            modelID: "org/model-a",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: 1)
+        )
+        let arbiter = EngineAdmissionArbiter(totalSlots: 1, reservedMalibuSlots: 1)
+        let shaA = String(repeating: "a", count: 64)
+        let manifestA = String(repeating: "m", count: 64)
+        let pathA = "/var/tmp/models/model-a"
+        let bridge = EngineServerBridge(
+            enginePort: 18080,
+            modelRuntime: runtime,
+            providerStatus: status,
+            kvDiskTier: nil,
+            admissionArbiter: arbiter,
+            throughputEstimate: 0,
+            verifiedArtifactSHA256: shaA,
+            verifiedArtifactPath: pathA,
+            bootModelID: "org/model-a",
+            bootModelHash: "hash-a",
+            bootWeightsManifestSHA256: manifestA
+        )
+
+        XCTAssertEqual(bridge.currentVerifiedArtifact().sha256, shaA)
+        XCTAssertEqual(bridge.currentVerifiedArtifact().path, pathA)
+
+        // Accepted switch clears verified artifact while swap is in flight.
+        bridge.clearVerifiedArtifact()
+        XCTAssertNil(bridge.currentVerifiedArtifact().sha256)
+        XCTAssertNil(bridge.currentVerifiedArtifact().path)
+
+        // If runtime finishes unloaded or swapped to different model/hash, restore stays fail-closed (nil).
+        bridge.restoreBootVerifiedArtifactIfUnchanged(
+            modelID: "org/model-b",
+            modelHash: "hash-b",
+            weightsManifestSHA256: manifestA,
+            state: .ready,
+            isLoaded: true
+        )
+        XCTAssertNil(bridge.currentVerifiedArtifact().sha256)
+
+        bridge.restoreBootVerifiedArtifactIfUnchanged(
+            modelID: "org/model-a",
+            modelHash: "hash-changed",
+            weightsManifestSHA256: manifestA,
+            state: .ready,
+            isLoaded: true
+        )
+        XCTAssertNil(bridge.currentVerifiedArtifact().sha256)
+
+        bridge.restoreBootVerifiedArtifactIfUnchanged(
+            modelID: "org/model-a",
+            modelHash: "hash-a",
+            weightsManifestSHA256: manifestA,
+            state: .loading,
+            isLoaded: true
+        )
+        XCTAssertNil(bridge.currentVerifiedArtifact().sha256)
+
+        // Same-model reload or failed swap rolling back to boot model/hash/manifest restores SHA and path cleanly.
+        bridge.restoreBootVerifiedArtifactIfUnchanged(
+            modelID: "org/model-a",
+            modelHash: "hash-a",
+            weightsManifestSHA256: manifestA,
+            state: .ready,
+            isLoaded: true
+        )
+        XCTAssertEqual(bridge.currentVerifiedArtifact().sha256, shaA)
+        XCTAssertEqual(bridge.currentVerifiedArtifact().path, pathA)
+    }
 }
 
 private final class SwitchTestEngineDelegate: EngineIPCServerDelegate, @unchecked Sendable {

@@ -228,6 +228,54 @@ final class MalibuEngineProtocolTests: XCTestCase {
         await arbiter.release(extLease2, completed: true, now: t0.addingTimeInterval(8.0))
     }
 
+    func testSingleSlotExternalReleaseEnforcesUnconditionalMalibuCooldownWithoutPriorBuyerRefusal() async throws {
+        let token = "antseed_tok_f1"
+        let spec = EngineTenantSpec(
+            tenantID: "antseed",
+            tokenSHA256: EngineExternalTenantStore.sha256Hex(token: token),
+            maxSlots: 1,
+            rpmCap: 2,
+            enabled: true
+        )
+        let store = EngineExternalTenantStore(specs: [spec])
+        let arbiter = EngineAdmissionArbiter(
+            totalSlots: 1,
+            reservedMalibuSlots: 1,
+            singleSlotMalibuYieldWindowSeconds: 5.0,
+            tenantStore: store
+        )
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        guard case .admitted(let extLease1) = await arbiter.admitExternal(tenant: spec, preemptLocal: {}, now: t0) else {
+            return XCTFail("Expected initial Tier 1 external admission on idle single-slot GPU")
+        }
+
+        // External finishes WITHOUT any prior admitMalibu call (the coordinator held off at slotsFree == 0).
+        await arbiter.release(extLease1, completed: true, promptTokens: 12, completionTokens: 6, now: t0.addingTimeInterval(1.0))
+        let freeAfterRelease = await arbiter.malibuSlotsFree
+        XCTAssertEqual(freeAfterRelease, 1)
+
+        // Back-to-back external retry at t0 + 1.1 must be rejected .capacityBusy during cool-off without burning RPM (L7).
+        let extImmediateRetry = await arbiter.admitExternal(tenant: spec, preemptLocal: {}, now: t0.addingTimeInterval(1.1))
+        XCTAssertEqual(extImmediateRetry, .rejected(.capacityBusy))
+        let usage = try XCTUnwrap(store.usageSnapshot(for: "antseed"))
+        XCTAssertEqual(usage.requestsFailed, 0)
+        XCTAssertEqual(usage.requestsRejectedBusy, 1)
+
+        // Newly routed Malibu buyer succeeds on the first try with zero 503 refusals.
+        let malibuFirstTry = await arbiter.admitMalibu(preemptLocal: {}, now: t0.addingTimeInterval(1.2))
+        XCTAssertNotNil(malibuFirstTry)
+        if let malibuFirstTry {
+            await arbiter.release(malibuFirstTry, now: t0.addingTimeInterval(2.0))
+        }
+
+        // Once cool-off expires at t0 + 6.5 (no Malibu waiting), external can admit again cleanly.
+        guard case .admitted(let extLease2) = await arbiter.admitExternal(tenant: spec, preemptLocal: {}, now: t0.addingTimeInterval(6.5)) else {
+            return XCTFail("Expected Tier 1 external admission after single-slot cool-off elapsed")
+        }
+        await arbiter.release(extLease2, completed: true, now: t0.addingTimeInterval(7.0))
+    }
+
     func testControlRequestCancelReachesServerHandler() async throws {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

@@ -175,7 +175,8 @@ public actor EngineAdmissionArbiter {
                     now: now
                 )
             }
-            if activeExternal.isEmpty && malibuContendedDuringExternal {
+            if (totalSlots == 1 && reservedMalibuSlots > 0 && activeExternal.isEmpty)
+                || (activeExternal.isEmpty && malibuContendedDuringExternal) {
                 malibuContendedDuringExternal = false
                 malibuDemandHoldUntil = now.addingTimeInterval(singleSlotMalibuYieldWindowSeconds)
             }
