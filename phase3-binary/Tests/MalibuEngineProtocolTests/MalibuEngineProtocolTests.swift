@@ -961,7 +961,7 @@ final class MalibuEngineProtocolTests: XCTestCase {
             modelLoaded: true
         )
         server.broadcastEvent(EngineEventPush(kind: "snapshot", snapshot: restartedSnap))
-        for _ in 0..<30 {
+        for _ in 0..<100 {
             if client.latestSnapshot()?.instanceID == "engine-test-2" { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }

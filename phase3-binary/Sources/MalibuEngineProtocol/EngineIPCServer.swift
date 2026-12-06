@@ -220,6 +220,7 @@ public final class EngineIPCServer: @unchecked Sendable {
     private var activeNonceHex: String?
     private var nextEpoch: UInt64 = 1
     private var activeController: EngineServerConnectionState?
+    private var snapshotBroadcastGeneration: UInt64 = 0
     private var unauthenticatedConnections: Set<UUID> = []
     private var boundSocketIdentity: (dev: dev_t, ino: ino_t)?
     private var boundNonceIdentity: (dev: dev_t, ino: ino_t)?
@@ -360,9 +361,28 @@ public final class EngineIPCServer: @unchecked Sendable {
         }
     }
 
+    private func consumePostAttachRefreshController(
+        stateID: UUID,
+        expectedGeneration: UInt64
+    ) -> EngineServerConnectionState? {
+        lock.withLock {
+            guard let controller = activeController,
+                  controller.id == stateID,
+                  controller.isHelloCompleted,
+                  snapshotBroadcastGeneration == expectedGeneration else {
+                return nil
+            }
+            snapshotBroadcastGeneration &+= 1
+            return controller
+        }
+    }
+
     public func broadcastEvent(_ event: EngineEventPush) {
         lock.lock()
         let controller = activeController
+        if let controller, controller.isHelloCompleted, event.snapshot != nil {
+            snapshotBroadcastGeneration &+= 1
+        }
         lock.unlock()
         guard let controller, controller.isHelloCompleted,
               let payload = try? EngineJSONCodec.encode(event) else {
@@ -812,6 +832,8 @@ public final class EngineIPCServer: @unchecked Sendable {
                         state.setHelloCompleted(true)
                         self.unauthenticatedConnections.remove(state.id)
                         self.activeController = state
+                        self.snapshotBroadcastGeneration &+= 1
+                        let registeredSnapshotGen = self.snapshotBroadcastGeneration
                         self.lock.unlock()
 
                         state.frameDecoder?.raiseMaxPayloadBytes(EngineWireFrame.maxPayloadBytes)
@@ -829,7 +851,32 @@ public final class EngineIPCServer: @unchecked Sendable {
                                   let refreshed = await self.delegate?.currentEngineSnapshot() else {
                                 return
                             }
-                            self.broadcastEvent(EngineEventPush(kind: "snapshot", snapshot: refreshed))
+                            if let initial = snapshot {
+                                var normalizedInitial = initial
+                                normalizedInitial.startedAt = .distantPast
+                                normalizedInitial.uptimeSeconds = 0
+                                var normalizedRefreshed = refreshed
+                                normalizedRefreshed.startedAt = .distantPast
+                                normalizedRefreshed.uptimeSeconds = 0
+                                if normalizedInitial == normalizedRefreshed {
+                                    return
+                                }
+                            }
+                            guard let controller = self.consumePostAttachRefreshController(
+                                      stateID: state.id,
+                                      expectedGeneration: registeredSnapshotGen
+                                  ),
+                                  let eventPayload = try? EngineJSONCodec.encode(
+                                      EngineEventPush(kind: "snapshot", snapshot: refreshed)
+                                  ) else {
+                                return
+                            }
+                            let frame = EngineWireFrame(
+                                streamID: EngineProtocolConstants.controlStreamID,
+                                opcode: .eventPush,
+                                payload: eventPayload
+                            )
+                            controller.channel.writeAndFlush(frame, promise: nil)
                         }
                     }
                 }
