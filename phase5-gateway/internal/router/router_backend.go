@@ -526,12 +526,32 @@ func (s *Server) handleRoutedChat(
 		return
 	}
 
+	if chat.MaxTokens != nil && *chat.MaxTokens < 0 {
+		demand.markGatewayFailure(http.StatusBadRequest, "max_tokens_exceeded")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens_exceeded", "max_tokens must be non-negative")
+		return
+	}
 	effectiveMaxTokens := s.effectiveRouterMaxOutputTokens(modelCfg, false)
-	if maxTokens > 0 && maxTokens < effectiveMaxTokens {
+	if chat.MaxTokens != nil && *chat.MaxTokens < effectiveMaxTokens {
+		effectiveMaxTokens = *chat.MaxTokens
+	} else if maxTokens > 0 && maxTokens < effectiveMaxTokens {
 		effectiveMaxTokens = maxTokens
 	}
-	if chat.MaxCompletionTokens != nil && *chat.MaxCompletionTokens >= 0 && *chat.MaxCompletionTokens < effectiveMaxTokens {
-		effectiveMaxTokens = *chat.MaxCompletionTokens
+	if mctRaw := bytes.TrimSpace(chat.MaxCompletionTokens); len(mctRaw) > 0 && !bytes.Equal(mctRaw, []byte("null")) {
+		var mct int64
+		if err := json.Unmarshal(mctRaw, &mct); err != nil {
+			demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "max_completion_tokens must be an integer")
+			return
+		}
+		if mct < 0 {
+			demand.markGatewayFailure(http.StatusBadRequest, "max_tokens_exceeded")
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens_exceeded", "max_completion_tokens must be non-negative")
+			return
+		}
+		if (chat.MaxTokens == nil || mct < effectiveMaxTokens) && mct < effectiveMaxTokens {
+			effectiveMaxTokens = mct
+		}
 	}
 	demand.setRequest(chat, "", "", effectiveMaxTokens)
 

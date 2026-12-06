@@ -32,7 +32,7 @@ type chatRequest struct {
 	Model               string            `json:"model"`
 	Messages            []json.RawMessage `json:"messages"`
 	MaxTokens           *int64            `json:"max_tokens"`
-	MaxCompletionTokens *int64            `json:"max_completion_tokens"`
+	MaxCompletionTokens json.RawMessage   `json:"max_completion_tokens"`
 	N                   *int              `json:"n"`
 	Stream              bool              `json:"stream"`
 	StreamOptions       json.RawMessage   `json:"stream_options"`
@@ -395,16 +395,6 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		// stream ceiling and usage bounds all use it.
 		maxTokens = min(*chat.MaxTokens, maxAllowed)
 	}
-	if chat.MaxCompletionTokens != nil {
-		if *chat.MaxCompletionTokens < 0 {
-			demand.markGatewayFailure(http.StatusBadRequest, "max_tokens_exceeded")
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens_exceeded", "max_completion_tokens must be non-negative")
-			return
-		}
-		if chat.MaxTokens == nil || *chat.MaxCompletionTokens < maxTokens {
-			maxTokens = min(*chat.MaxCompletionTokens, maxAllowed)
-		}
-	}
 	demand.setRequest(chat, "", "", maxTokens)
 	// Arm swarm recording only after wallet-session signature verification,
 	// privacy/relay-blind gating, rate-limit admission, and body parsing have
@@ -416,11 +406,6 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if chat.N != nil && *chat.N != 1 {
 		demand.markGatewayFailure(http.StatusBadRequest, "n_must_be_1")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "n_must_be_1", "n must be 1")
-		return
-	}
-	if maxTokens < 0 {
-		demand.markGatewayFailure(http.StatusBadRequest, "max_tokens_exceeded")
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens_exceeded", "max_tokens must be non-negative")
 		return
 	}
 	if s.routerBackend != nil {
