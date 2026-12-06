@@ -889,14 +889,16 @@ enum ToolCallParser {
             break
         }
         // A declared string, nullable or not (`anyOf` included), as for `glm`.
-        let stringAcceptsNull = declaredStringAcceptsNull(schema)
-        if stringAcceptsNull != nil { type = "string" }
+        let declaredString = declaredStringAcceptsNull(schema) != nil
+        if declaredString { type = "string" }
         switch node {
         case .text(let raw):
-            // Strings are written raw, so `null` is JSON null for a nullable
-            // string (as for `glm`) and for a nullable non-string type, and
-            // literal text for a plain string or a mixed union with `string`.
-            if let stringAcceptsNull { return declaredStringValue(raw, acceptsNull: stringAcceptsNull) }
+            // The template omits a None argument and writes strings raw
+            // (MiniMax-M3.1 chat_template `to_xml` and the `_args` loop skip
+            // `v is none`), so `null` for a type that admits text is the
+            // literal text, unlike `glm`; for a nullable non-string type it is
+            // JSON null.
+            if declaredString { return .string(raw) }
             if nullable, type != "string", raw.trimmingCharacters(in: .whitespacesAndNewlines) == "null" { return .null }
             guard raw.isEmpty else { return try glmValue(raw, type: type) }
             switch type {
@@ -1721,49 +1723,11 @@ enum ToolCallParser {
         return type
     }
 
-    /// SPEC-018 v0.3.28 (#2676): a property is a declared string when its
-    /// declared types, less `null`, are exactly `string`. The types come from
-    /// `type` (a name or a list of names), else from the `type` of each
-    /// `anyOf` / `oneOf` branch (Pydantic `Optional[str]`). Returns whether the
-    /// string also accepts null, or nil when the property is not a declared
-    /// string: no schema, a branch without a `type` (`$ref`, `{}`), or a mixed
-    /// union such as `["string", "integer"]`.
+    /// SPEC-018 v0.3.28 (#2676): whether a property is a declared string and
+    /// whether it accepts null (`GrammarTemplates.declaredStringAcceptsNull`,
+    /// the rule the guaranteed-mode grammar also uses).
     static func declaredStringAcceptsNull(_ property: JSONValue?) -> Bool? {
-        guard case .object(let object)? = property else { return nil }
-        var names: Set<String> = []
-        if let type = object["type"] {
-            guard let typeNames = schemaTypeNames(type) else { return nil }
-            names = typeNames
-        } else {
-            for key in ["anyOf", "oneOf"] {
-                guard case .array(let branches)? = object[key] else { continue }
-                for branch in branches {
-                    guard case .object(let branchObject) = branch, let type = branchObject["type"],
-                          let typeNames = schemaTypeNames(type) else { return nil }
-                    names.formUnion(typeNames)
-                }
-            }
-        }
-        let acceptsNull = names.remove("null") != nil
-        guard names == Set(["string"]) else { return nil }
-        return acceptsNull
-    }
-
-    /// The type names of a schema `type` value: one name or a list of names.
-    private static func schemaTypeNames(_ type: JSONValue) -> Set<String>? {
-        switch type {
-        case .string(let name):
-            return [name]
-        case .array(let values):
-            var names: Set<String> = []
-            for value in values {
-                guard case .string(let name) = value else { return nil }
-                names.insert(name)
-            }
-            return names
-        default:
-            return nil
-        }
+        GrammarTemplates.declaredStringAcceptsNull(property)
     }
 
     /// A declared-string value (`declaredStringAcceptsNull`): the literal

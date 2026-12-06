@@ -285,14 +285,17 @@ final class MiniMaxOutputTests: XCTestCase {
         let parsed = ToolCallParser.parseToolCalls(rawOutput: output, grammar: .minimax, modelID: Self.model,
                                                    allowedFunctionNames: ["f"], schemas: schemas)
         XCTAssertEqual(parsed.toolCalls.map(\.arguments), [#"{"code":"42","n":7}"#])
-        // #2676: `null` is JSON null for a nullable type, string or not, as for `glm`.
+        // `null` is literal text for a type that admits a string (the template
+        // omits a None argument), and JSON null for a nullable non-string type.
         let nulls = ToolCallParser.parseToolCalls(rawOutput: Self.wrapper(Self.invoke("f", [("code", "null"), ("n", "null")])), grammar: .minimax,
                                                   modelID: Self.model, allowedFunctionNames: ["f"], schemas: schemas)
-        XCTAssertEqual(nulls.toolCalls.map(\.arguments), [#"{"code":null,"n":null}"#])
+        XCTAssertEqual(nulls.toolCalls.map(\.arguments), [#"{"code":"null","n":null}"#])
     }
 
-    /// #2676: MiniMax applies the `glm` nullable-string rule, `anyOf` included.
-    func testNullableStringsFollowTheGLMRule() {
+    /// #2676: a nullable string (`anyOf` included) is a declared string, so its
+    /// value stays text. Unlike `glm`, `null` stays text too: the MiniMax
+    /// template omits a None argument rather than writing `null`.
+    func testNullableStringsStayText() {
         let schemas: [String: JSONValue] = ["f": .object(["type": .string("object"), "properties": .object([
             "a_any": .object(["anyOf": .array([.object(["type": .string("string")]), .object(["type": .string("null")])])]),
             "b_list": .object(["type": .array([.string("string"), .string("null")])]),
@@ -307,8 +310,7 @@ final class MiniMaxOutputTests: XCTestCase {
         XCTAssertEqual(arguments("12345"), [#"{"a_any":"12345","b_list":"12345","c_plain":"12345","d_mixed":"12345"}"#])
         XCTAssertEqual(arguments("1.10"), [#"{"a_any":"1.10","b_list":"1.10","c_plain":"1.10","d_mixed":"1.10"}"#])
         XCTAssertEqual(arguments("true"), [#"{"a_any":"true","b_list":"true","c_plain":"true","d_mixed":"true"}"#])
-        // A plain string and a mixed union with `string` keep `null` as text, as before.
-        XCTAssertEqual(arguments("null"), [#"{"a_any":null,"b_list":null,"c_plain":"null","d_mixed":"null"}"#])
+        XCTAssertEqual(arguments("null"), [#"{"a_any":"null","b_list":"null","c_plain":"null","d_mixed":"null"}"#])
     }
 
     /// The speculative collectors do not split MiniMax reasoning: a MiniMax

@@ -291,6 +291,63 @@ final class CatalogToolGrammarTests: XCTestCase {
         XCTAssertNil(ToolCallParser.declaredStringAcceptsNull(.object(["anyOf": .array([.object(["$ref": .string("#/defs/S")]), null])])))
         XCTAssertNil(ToolCallParser.declaredStringAcceptsNull(.object([:])))
         XCTAssertNil(ToolCallParser.declaredStringAcceptsNull(nil))
+        // OpenAPI 3.0 `nullable: true` beside `type` (ADV-8).
+        XCTAssertEqual(ToolCallParser.declaredStringAcceptsNull(.object(["type": .string("string"), "nullable": .bool(true)])), true)
+        XCTAssertNil(ToolCallParser.declaredStringAcceptsNull(.object(["type": .string("integer"), "nullable": .bool(true)])))
+    }
+
+    /// ADV-1 (#2676): with tool_choice required or named, the guaranteed-mode
+    /// grammar writes a nullable string raw, as the parser reads it, so the
+    /// grammar's output round-trips to the same values as auto mode. GLM reads
+    /// a raw `null` as JSON null for a nullable string; MiniMax's template
+    /// omits None, so there `null` stays text.
+    func testGuaranteedGrammarWritesNullableStringsRaw() throws {
+        let properties: [String: Any] = [
+            "a_any": ["anyOf": [["type": "string"], ["type": "null"]]],
+            "b_list": ["type": ["string", "null"]],
+            "c_openapi": ["type": "string", "nullable": true],
+            "d_plain": ["type": "string"],
+        ]
+        let keys = properties.keys.sorted()
+        let ns = "]<]minimax[>["
+        func output(_ family: ToolCallGrammar, _ value: String) -> String {
+            switch family {
+            case .minimax:
+                return ns + "<tool_call>\n" + ns + "<invoke name=\"f\">"
+                    + keys.map { ns + "<\($0)>" + value + ns + "</\($0)>" }.joined() + ns + "</invoke>\n" + ns + "</tool_call>"
+            default:
+                return "<tool_call>f" + keys.map { "<arg_key>\($0)</arg_key><arg_value>\(value)</arg_value>" }.joined() + "</tool_call>"
+            }
+        }
+        let expected: [(ToolCallGrammar, String, String)] = [
+            (.glm, "Paris", #"{"a_any":"Paris","b_list":"Paris","c_openapi":"Paris","d_plain":"Paris"}"#),
+            (.glm, "12345", #"{"a_any":"12345","b_list":"12345","c_openapi":"12345","d_plain":"12345"}"#),
+            (.glm, "null", #"{"a_any":null,"b_list":null,"c_openapi":null,"d_plain":"null"}"#),
+            (.minimax, "Paris", #"{"a_any":"Paris","b_list":"Paris","c_openapi":"Paris","d_plain":"Paris"}"#),
+            (.minimax, "12345", #"{"a_any":"12345","b_list":"12345","c_openapi":"12345","d_plain":"12345"}"#),
+            (.minimax, "null", #"{"a_any":"null","b_list":"null","c_openapi":"null","d_plain":"null"}"#),
+        ]
+        for choice: Any in ["required", ["type": "function", "function": ["name": "f"]]] {
+            let request = try ChatCompletionRequest.parse(data: JSONSerialization.data(withJSONObject: [
+                "model": "test-model", "messages": [["role": "user", "content": "Go"]], "tool_choice": choice,
+                "tools": [["type": "function", "function": ["name": "f", "parameters": [
+                    "type": "object", "properties": properties, "required": keys,
+                ]]]],
+            ]))
+            let schemas = try ToolSelectionPolicy.schemas(request)
+            for (family, value, arguments) in expected {
+                let label = "\(family.rawValue) \(choice) \(value)"
+                let dfa = try XCTUnwrap(GrammarTemplates.grammar(for: request, traits: .init(toolGrammar: family)), label).compile()
+                let text = output(family, value)
+                let state = try XCTUnwrap(dfa.transition(state: dfa.initialState, bytes: Array(text.utf8)), label)
+                XCTAssertTrue(dfa.accepting(state: state), label)
+                let calls = try ToolCallParser.parseGuaranteedToolCalls(text, grammar: family, modelID: "test-model", schemas: schemas)
+                XCTAssertEqual(calls.map(\.arguments), [arguments], label)
+                try ToolSelectionPolicy.validateOutput(
+                    calls: calls.map { MacProviderCore.ToolCall(id: $0.id, functionName: $0.functionName, arguments: $0.arguments) },
+                    finishReason: "tool_calls", generatedTokens: 1, request: request)
+            }
+        }
     }
 
     func testGemmaCallsParse() throws {
