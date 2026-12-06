@@ -185,6 +185,9 @@ func (s *Server) RecoverSettlementJournal(ctx context.Context, limit int) (Settl
 // proof (TestSettlementJournal_SettleLandedButSealLost).
 func (s *Server) redriveSettlementEffect(ctx context.Context, rec journal.Record) (string, error) {
 	key := rec.Key()
+	if rec.Effect == journal.EffectRoutedDispatch {
+		return s.redriveRoutedDispatchEffect(ctx, rec)
+	}
 	if rec.Effect != journal.EffectSettle {
 		// A future effect kind written by a newer build. Leave it alone
 		// rather than guessing at its ladder.
@@ -370,6 +373,29 @@ func (s *Server) redriveSettlementEffect(ctx context.Context, rec journal.Record
 		"outcome", rec.Outcome,
 	)
 	return journal.RecoveredUsageEvent, nil
+}
+
+func (s *Server) redriveRoutedDispatchEffect(ctx context.Context, rec journal.Record) (string, error) {
+	key := rec.Key()
+	if rec.RoutedHoldID == "" {
+		return s.quarantineSettlementEffect(key, "routed_hold_id_missing", 0), nil
+	}
+	cErr := s.closeRoutedBilling(ctx, routedBillingCloseRequest{
+		HoldID:       rec.RoutedHoldID,
+		UseBound:     true,
+		SettleReason: "crash_recovery",
+	})
+	if cErr != nil {
+		if cErr.Status == 404 || cErr.Status == 409 {
+			s.sealSettlementEffect(key, journal.SealSettled)
+			s.journalAttempts.clear(key)
+			return journal.RecoveredSettled, nil
+		}
+		return "", cErr
+	}
+	s.sealSettlementEffect(key, journal.SealSettled)
+	s.journalAttempts.clear(key)
+	return journal.RecoveredSettled, nil
 }
 
 func (s *Server) sealSettlementEffect(key journal.Key, result string) {

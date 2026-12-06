@@ -6,6 +6,10 @@ Mac Provider routes buyer prompts to volunteer Apple Silicon Macs. There are two
 
 Ordinary requests without the opt-in privacy class are **plaintext to the gateway and the serving Mac**. Providers can technically observe prompts and outputs that route through their machine. This mode has no private-inference guarantee.
 
+## Router-only models
+
+Router-only catalog models are dispatched through the gateway's outbound router adapter rather than a local Mac provider. Prompts and responses are plaintext to the gateway and the external router backend. External routers provide no hardware attestation and emit no signed provider settlement receipts (`receipt: "none"`, settled as `gateway_metered` from gateway-observed usage). The gateway strips caller `user` labels, sets `store: false`, sends an opaque per-credential rotating HMAC `prompt_cache_key`, and scrubs `usage.prompt_tokens_details.cached_tokens` to `0`.
+
 ## Opt-in privacy class
 
 The Beta privacy class, `operator_constrained_beta_v1` (SPEC-049), is enabled by default on the gateway and coordinator (fail-soft for ordinary requests, with optional account-level enforcement via `accounts.privacy_required`) for **chat completions only**. Buyers use `relay-blind-client`, `macprovider-cli consume` (both default to the privacy class on), or the `malibu-privacy-proxy` loopback sidecar for standard OpenAI-compatible SDKs. Ordinary OpenAI-compatible clients connecting directly do not opt in automatically, and legacy request-only encryption (SPEC-041) is retired while the privacy class is enabled.

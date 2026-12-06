@@ -12,6 +12,7 @@ type buyerReceiptView struct {
 	SchemaVersion             string `json:"schema_version"`
 	RequestID                 string `json:"request_id"`
 	Surface                   string `json:"surface"`
+	Receipt                   string `json:"receipt,omitempty"`
 	PendingQuarantinedVisible bool   `json:"pending_quarantined_visible"`
 	Attempts                  []any  `json:"attempts"`
 }

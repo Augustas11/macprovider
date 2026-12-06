@@ -273,6 +273,24 @@ func (d *demandTelemetryState) markGatewayFailure(status int, code string) {
 	d.eligibleProviderExists = demandEligibleProviderExists(d.failureReason)
 }
 
+func (d *demandTelemetryState) setRoutedPath(path string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.serving.servedPath = path
+}
+
+func (d *demandTelemetryState) markRoutedStreamError(prompt, completion int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.promptTokens = maxInt64(prompt, 0)
+	d.completionTokens = maxInt64(completion, 0)
+	d.cachedPromptTokens = 0
+	d.totalTokens = d.promptTokens + d.completionTokens
+	d.terminalResult = "failure"
+	d.failureReason = "routed_backend_unavailable"
+	d.eligibleProviderExists = true
+}
+
 func (d *demandTelemetryState) snapshot(now time.Time, status int) (storage.DemandEvent, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

@@ -15,23 +15,48 @@ import (
 )
 
 type Config struct {
-	Listen      ListenConfig      `yaml:"listen"`
-	Proxy       ProxyConfig       `yaml:"proxy"`
-	Public      PublicConfig      `yaml:"public"`
-	Coordinator CoordinatorConfig `yaml:"coordinator"`
-	Storage     StorageConfig     `yaml:"storage"`
-	Auth        AuthConfig        `yaml:"auth"`
-	Quotas      QuotasConfig      `yaml:"quotas"`
-	Limits      LimitsConfig      `yaml:"limits"`
-	KillSwitch  KillSwitchConfig  `yaml:"kill_switch"`
-	Capacity    CapacityConfig    `yaml:"capacity"`
-	Timeouts    TimeoutsConfig    `yaml:"timeouts"`
-	Settlement  SettlementConfig  `yaml:"settlement"`
-	CORS        CORSConfig        `yaml:"cors"`
-	Routing     RoutingConfig     `yaml:"routing"`
-	Retry503    Retry503Config    `yaml:"retry_503"`
-	Explorer    ExplorerConfig    `yaml:"explorer"`
-	Features    FeaturesConfig    `yaml:"features"`
+	Listen        ListenConfig        `yaml:"listen"`
+	Proxy         ProxyConfig         `yaml:"proxy"`
+	Public        PublicConfig        `yaml:"public"`
+	Coordinator   CoordinatorConfig   `yaml:"coordinator"`
+	Storage       StorageConfig       `yaml:"storage"`
+	Auth          AuthConfig          `yaml:"auth"`
+	Quotas        QuotasConfig        `yaml:"quotas"`
+	Limits        LimitsConfig        `yaml:"limits"`
+	KillSwitch    KillSwitchConfig    `yaml:"kill_switch"`
+	Capacity      CapacityConfig      `yaml:"capacity"`
+	Timeouts      TimeoutsConfig      `yaml:"timeouts"`
+	Settlement    SettlementConfig    `yaml:"settlement"`
+	CORS          CORSConfig          `yaml:"cors"`
+	Routing       RoutingConfig       `yaml:"routing"`
+	Retry503      Retry503Config      `yaml:"retry_503"`
+	Explorer      ExplorerConfig      `yaml:"explorer"`
+	Features      FeaturesConfig      `yaml:"features"`
+	RouterBackend RouterBackendConfig `yaml:"router_backend"`
+}
+
+type RouterBackendConfig struct {
+	Enabled                 bool                       `yaml:"enabled"`
+	BaseURL                 string                     `yaml:"base_url"`
+	APIKey                  string                     `yaml:"api_key"`
+	TimeoutSeconds          int                        `yaml:"timeout_s"`
+	MaxConcurrency          int                        `yaml:"max_concurrency"`
+	PerModelConcurrency     int                        `yaml:"per_model_concurrency"`
+	CacheKeySecret          string                     `yaml:"cache_key_secret"`
+	BreakerFailureThreshold int                        `yaml:"breaker_failure_threshold"`
+	BreakerCooldownSeconds  int                        `yaml:"breaker_cooldown_s"`
+	Models                  []RouterBackendModelConfig `yaml:"models"`
+}
+
+type RouterBackendModelConfig struct {
+	ID              string `yaml:"id"`
+	UpstreamID      string `yaml:"upstream_id"`
+	OwnedBy         string `yaml:"owned_by"`
+	MaxOutputTokens int64  `yaml:"max_output_tokens"`
+	ContextWindow   int    `yaml:"context_window"`
+	Reasoning       bool   `yaml:"reasoning"`
+	Tools           bool   `yaml:"tools"`
+	ResponseFormat  bool   `yaml:"response_format"`
 }
 
 type ListenConfig struct {
@@ -546,6 +571,14 @@ func Default() Config {
 			ReplayMaxBytesPerAccount:   4 * 1024 * 1024,
 			Algorithms:                 []string{"x25519-hkdf-sha256-a256gcm-v1"},
 		}, PrivacyClass: PrivacyClassConfig{Enabled: true}},
+		RouterBackend: RouterBackendConfig{
+			Enabled:                 false,
+			TimeoutSeconds:          120,
+			MaxConcurrency:          16,
+			PerModelConcurrency:     8,
+			BreakerFailureThreshold: 5,
+			BreakerCooldownSeconds:  30,
+		},
 	}
 }
 
@@ -613,6 +646,8 @@ func (c *Config) resolveEnv() error {
 		{"auth.oauth.github.client_secret", &c.Auth.OAuth.GitHub.ClientSecret},
 		{"auth.demo.signing_secret", &c.Auth.Demo.SigningSecret},
 		{"auth.wallet_sessions.wallet_fingerprint_secret", &c.Auth.WalletSessions.WalletFingerprintSecret},
+		{"router_backend.api_key", &c.RouterBackend.APIKey},
+		{"router_backend.cache_key_secret", &c.RouterBackend.CacheKeySecret},
 	} {
 		v, err := resolveEnvValue(f.field, *f.dst)
 		if err != nil {
@@ -986,6 +1021,60 @@ func (c Config) Validate() error {
 		origin := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 		if _, ok := corsOrigins[origin]; !ok {
 			return fmt.Errorf("auth.oauth.return_to_allowlist[%d] origin %q missing matching cors.allowed_origins entry", i, origin)
+		}
+	}
+	if err := validateRouterBackendConfig(c.RouterBackend); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateRouterBackendConfig(rb RouterBackendConfig) error {
+	if !rb.Enabled {
+		return nil
+	}
+	if err := requireURL("router_backend.base_url", rb.BaseURL); err != nil {
+		return err
+	}
+	if strings.TrimSpace(rb.APIKey) == "" {
+		return fmt.Errorf("router_backend.api_key must be set when router_backend.enabled is true")
+	}
+	if rb.TimeoutSeconds <= 0 {
+		return fmt.Errorf("router_backend.timeout_s must be > 0")
+	}
+	if rb.MaxConcurrency <= 0 || rb.PerModelConcurrency <= 0 {
+		return fmt.Errorf("router_backend concurrency limits must be > 0")
+	}
+	if rb.BreakerFailureThreshold <= 0 || rb.BreakerCooldownSeconds <= 0 {
+		return fmt.Errorf("router_backend breaker settings must be > 0")
+	}
+	if len(rb.Models) == 0 {
+		return fmt.Errorf("router_backend.models must contain at least one model when router_backend.enabled is true")
+	}
+	seenIDs := make(map[string]struct{}, len(rb.Models))
+	seenNorm := make(map[string]string, len(rb.Models))
+	for i, m := range rb.Models {
+		id := strings.TrimSpace(m.ID)
+		norm := NormalizeModelKey(id)
+		if id == "" || norm == "" {
+			return fmt.Errorf("router_backend.models[%d].id must be non-empty", i)
+		}
+		if _, dup := seenIDs[id]; dup {
+			return fmt.Errorf("router_backend.models[%d].id duplicates %q", i, id)
+		}
+		if prev, dup := seenNorm[norm]; dup {
+			return fmt.Errorf("router_backend.models[%d].id %q collides with %q under normalization", i, id, prev)
+		}
+		seenIDs[id] = struct{}{}
+		seenNorm[norm] = id
+		if strings.TrimSpace(m.UpstreamID) == "" {
+			return fmt.Errorf("router_backend.models[%d].upstream_id must be non-empty", i)
+		}
+		if m.MaxOutputTokens <= 0 || m.MaxOutputTokens > ModelMaxOutputTokensCeiling {
+			return fmt.Errorf("router_backend.models[%d].max_output_tokens must be in 1..%d", i, ModelMaxOutputTokensCeiling)
+		}
+		if m.ContextWindow <= 0 {
+			return fmt.Errorf("router_backend.models[%d].context_window must be > 0", i)
 		}
 	}
 	return nil

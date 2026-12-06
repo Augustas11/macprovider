@@ -241,3 +241,23 @@ cors:
     - https://www.malibu.tech
     - http://127.0.0.1:5173
     - http://localhost:5173
+
+# router_backend:
+#   enabled: false
+#   base_url: https://router.example.invalid
+#   api_key: env:MALIBU_ROUTER_API_KEY
+#   timeout_s: 120
+#   max_concurrency: 16
+#   per_model_concurrency: 8
+#   cache_key_secret: env:MALIBU_ROUTER_CACHE_KEY_SECRET
+#   breaker_failure_threshold: 5
+#   breaker_cooldown_s: 30
+#   models:
+#     - id: deepseek/deepseek-v4.1-flash-uncensored
+#       upstream_id: deepseek/deepseek-v4.1-flash-uncensored
+#       owned_by: deepseek
+#       max_output_tokens: 16384
+#       context_window: 131072
+#       reasoning: true
+#       tools: true
+#       response_format: true
