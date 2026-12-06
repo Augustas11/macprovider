@@ -144,6 +144,9 @@ type OverviewRow struct {
 	TokensIn              int64
 	TokensOut             int64
 	Requests              int64
+	RoutedTokensIn        int64
+	RoutedTokensOut       int64
+	RoutedRequests        int64
 	NodesOnline           int
 	NodesHardwareAttested int
 	BandwidthGBPerSec     int64
@@ -166,6 +169,7 @@ func (s *Store) Overview(ctx context.Context) (*OverviewRow, error) {
 	const q = `
         SELECT generated_at,
                tokens_in, tokens_out, requests,
+               routed_tokens_in, routed_tokens_out, routed_requests,
                nodes_online, nodes_hardware_attested,
                bandwidth_gb_per_s, network_power_kw,
                network_utilization_pct,
@@ -181,6 +185,7 @@ func (s *Store) Overview(ctx context.Context) (*OverviewRow, error) {
 	if err := s.db.QueryRowContext(ctx, q).Scan(
 		&r.GeneratedAt,
 		&r.TokensIn, &r.TokensOut, &r.Requests,
+		&r.RoutedTokensIn, &r.RoutedTokensOut, &r.RoutedRequests,
 		&r.NodesOnline, &r.NodesHardwareAttested,
 		&r.BandwidthGBPerSec, &r.NetworkPowerKW,
 		&r.NetworkUtilizationPct,

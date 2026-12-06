@@ -306,21 +306,23 @@ func TestIntakeAndRoutability(t *testing.T) {
 func TestOverviewMapsColumnsAndNoRows(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newFake(t, fixed(fakeResult{
-		cols: make([]string, 15),
-		rows: [][]driver.Value{{t0, int64(10), int64(20), int64(30), int64(4), int64(3), int64(500), float64(1.5),
+		cols: make([]string, 18),
+		rows: [][]driver.Value{{t0, int64(10), int64(20), int64(30), int64(5), int64(6), int64(1), int64(4), int64(3), int64(500), float64(1.5),
 			int64(66), int64(7), int64(8), int64(9), int64(2), int64(40), []byte(`{"x":1}`)}},
 	}))
 	o, err := s.Overview(ctx)
 	if err != nil || o == nil {
 		t.Fatalf("o=%v err=%v", o, err)
 	}
-	if o.TokensIn != 10 || o.TokensOut != 20 || o.Requests != 30 || o.NodesOnline != 4 || o.NodesHardwareAttested != 3 ||
+	if o.TokensIn != 10 || o.TokensOut != 20 || o.Requests != 30 ||
+		o.RoutedTokensIn != 5 || o.RoutedTokensOut != 6 || o.RoutedRequests != 1 ||
+		o.NodesOnline != 4 || o.NodesHardwareAttested != 3 ||
 		o.BandwidthGBPerSec != 500 || o.NetworkPowerKW != 1.5 || o.NetworkUtilizationPct != 66 || o.GPUCoresTotal != 7 ||
 		o.CPUCoresTotal != 8 || o.UnifiedRAMGBTotal != 9 || o.ModelsServing != 2 ||
 		o.IdlePrewarm.PoolPctWithB1Active != 40 || string(o.IdlePrewarm.SkipsByReasonLast1hJSON) != `{"x":1}` {
 		t.Fatalf("bad overview %+v", o)
 	}
-	s, _ = newFake(t, fixed(fakeResult{cols: make([]string, 15)}))
+	s, _ = newFake(t, fixed(fakeResult{cols: make([]string, 18)}))
 	if o, err := s.Overview(ctx); o != nil || err != nil {
 		t.Fatalf("empty overview must be nil,nil got %v %v", o, err)
 	}

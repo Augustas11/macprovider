@@ -55,6 +55,7 @@ func TestEmbeddedMigrationsLoad(t *testing.T) {
 		{32, "malibu_stake_ledger"},
 		{33, "app_attest_public_key"},
 		{34, "app_attest_key_rotation"},
+		{35, "routed_billing_charges"},
 	}
 	if len(all) != len(want) {
 		t.Fatalf("got %d migrations, want %d", len(all), len(want))
@@ -1104,5 +1105,38 @@ func TestAppAttestKeyRotationMigrationShape(t *testing.T) {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("migration 034 must not contain %q", forbidden)
 		}
+	}
+}
+
+func TestRoutedBillingChargesMigrationShape(t *testing.T) {
+	all, err := All()
+	if err != nil {
+		t.Fatalf("All() error: %v", err)
+	}
+	var body string
+	for _, m := range all {
+		if m.Version == 35 {
+			body = m.SQL
+			break
+		}
+	}
+	if body == "" {
+		t.Fatal("migration 035 missing")
+	}
+	for _, want := range []string{
+		"ADD COLUMN IF NOT EXISTS routed_tokens_in",
+		"ADD COLUMN IF NOT EXISTS routed_tokens_out",
+		"ADD COLUMN IF NOT EXISTS routed_requests",
+		"CREATE TABLE IF NOT EXISTS routed_billing_charges",
+		"stats_billing_mirror_upsert_routed_charge",
+		"GRANT SELECT ON routed_billing_charges TO stats_rollup",
+		"REVOKE ALL ON routed_billing_charges FROM provider_portal",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("migration 035 missing %q", want)
+		}
+	}
+	if strings.Contains(body, "account_id") {
+		t.Errorf("migration 035 must not expose account_id in public stats mirror")
 	}
 }

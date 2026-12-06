@@ -32,6 +32,13 @@ func runOverviewTick(ctx context.Context, db *sql.DB, cfg Config, snap SnapshotP
 	if err := queryOverviewCumulatives(ctx, db, cfg.PartialHistorySinceUnix, &tokensIn, &tokensOut, &requests); err != nil {
 		return fmt.Errorf("overview cumulatives: %w", err)
 	}
+	routedTokensIn, routedTokensOut, routedRequests, err := queryRoutedCumulatives(ctx, db, cfg.PartialHistorySinceUnix)
+	if err != nil {
+		return fmt.Errorf("overview routed cumulatives: %w", err)
+	}
+	tokensIn += routedTokensIn
+	tokensOut += routedTokensOut
+	requests += routedRequests
 	days, err := queryDailySeries(ctx, db, cfg.PartialHistorySinceUnix, now)
 	if err != nil {
 		return fmt.Errorf("overview daily: %w", err)
@@ -64,6 +71,7 @@ func runOverviewTick(ctx context.Context, db *sql.DB, cfg Config, snap SnapshotP
         INSERT INTO stats_overview_current (
             singleton, generated_at,
             tokens_in, tokens_out, requests,
+            routed_tokens_in, routed_tokens_out, routed_requests,
             nodes_online, nodes_hardware_attested,
             bandwidth_gb_per_s, network_power_kw,
             network_utilization_pct,
@@ -74,18 +82,22 @@ func runOverviewTick(ctx context.Context, db *sql.DB, cfg Config, snap SnapshotP
         ) VALUES (
             TRUE, $1,
             $2, $3, $4,
-            $5, $6,
-            $7, $8,
-            $9,
+            $5, $6, $7,
+            $8, $9,
             $10, $11,
-            $12, $13,
-            $14, $15::jsonb
+            $12,
+            $13, $14,
+            $15, $16,
+            $17, $18::jsonb
         )
         ON CONFLICT (singleton) DO UPDATE SET
             generated_at = EXCLUDED.generated_at,
             tokens_in = EXCLUDED.tokens_in,
             tokens_out = EXCLUDED.tokens_out,
             requests = EXCLUDED.requests,
+            routed_tokens_in = EXCLUDED.routed_tokens_in,
+            routed_tokens_out = EXCLUDED.routed_tokens_out,
+            routed_requests = EXCLUDED.routed_requests,
             nodes_online = EXCLUDED.nodes_online,
             nodes_hardware_attested = EXCLUDED.nodes_hardware_attested,
             bandwidth_gb_per_s = EXCLUDED.bandwidth_gb_per_s,
@@ -101,6 +113,7 @@ func runOverviewTick(ctx context.Context, db *sql.DB, cfg Config, snap SnapshotP
 	if _, err := tx.ExecContext(ctx, upsert,
 		now,
 		tokensIn, tokensOut, requests,
+		routedTokensIn, routedTokensOut, routedRequests,
 		live.NodesOnline, live.NodesHardwareAttested,
 		live.BandwidthGBPerSec, live.NetworkPowerKW,
 		live.NetworkUtilizationPct,
@@ -157,6 +170,24 @@ func queryOverviewCumulatives(ctx context.Context, db *sql.DB, sinceUnix int64, 
     `
 	row := db.QueryRowContext(ctx, q, sinceUnix)
 	return row.Scan(tokensIn, tokensOut, requests)
+}
+
+func queryRoutedCumulatives(ctx context.Context, db *sql.DB, sinceUnix int64) (tokensIn, tokensOut, requests int64, err error) {
+	var reg sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass('public.routed_billing_charges')`).Scan(&reg); err != nil {
+		return 0, 0, 0, err
+	}
+	if !reg.Valid {
+		return 0, 0, 0, nil
+	}
+	err = db.QueryRowContext(ctx, `
+        SELECT COALESCE(SUM(prompt_tokens), 0)::BIGINT,
+               COALESCE(SUM(completion_tokens), 0)::BIGINT,
+               COUNT(DISTINCT request_id)::BIGINT
+          FROM routed_billing_charges
+         WHERE ($1 = 0 OR EXTRACT(EPOCH FROM charged_at) >= $1)
+    `, sinceUnix).Scan(&tokensIn, &tokensOut, &requests)
+	return tokensIn, tokensOut, requests, err
 }
 
 func pruneIdlePrewarmEvents(ctx context.Context, db *sql.DB) error {

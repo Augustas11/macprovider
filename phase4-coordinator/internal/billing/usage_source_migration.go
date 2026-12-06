@@ -64,7 +64,13 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // credits from the payable view and settlement, which a contract-6 binary
 // would pay. Recorded in the transaction that writes the first hold, so a
 // rollback stays possible until a hold exists and fails closed after.
-const billingCompatContract = billingCompatContractComputeIntegrityHold
+// 8 = SPEC-005 v0.6.33 (D1c): isolated routed billing holds and charges share
+// prepaid and stake-allowance availability checks. Recorded in the transaction
+// that inserts the first routed hold, so rollback stays possible until one exists.
+const billingCompatContract = billingCompatContractRoutedBilling
+
+// billingCompatContractRoutedBilling is contract 8 (SPEC-005 §2.1d, v0.6.33).
+const billingCompatContractRoutedBilling = 8
 
 // billingCompatContractEarlyArchive is contract 5 (SPEC-022 R-15.9, v0.4.5).
 const billingCompatContractEarlyArchive = 5

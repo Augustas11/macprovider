@@ -156,14 +156,21 @@ func allowanceBalance(ctx context.Context, q allowanceDB, accountID, day string)
 	if err = q.QueryRowContext(ctx, `SELECT COALESCE((SELECT granted_credits FROM allowance_grants WHERE account_id = ? AND day = ?), 0)`, accountID, day).Scan(&granted); err != nil {
 		return 0, 0, 0, fmt.Errorf("allowance: grant: %w", err)
 	}
+	var localSpent, localHeld, routedSpent, routedHeld int64
 	if err = q.QueryRowContext(ctx, `
 SELECT COALESCE(SUM(CASE WHEN status = 'closed' THEN spent_credits ELSE 0 END), 0),
        COALESCE(SUM(CASE WHEN status = 'active' THEN spent_credits + bound_credits ELSE 0 END), 0)
   FROM allowance_reservations
- WHERE account_id = ? AND day = ? AND funding = 'allowance'`, accountID, day).Scan(&spent, &held); err != nil {
+ WHERE account_id = ? AND day = ? AND funding = 'allowance'`, accountID, day).Scan(&localSpent, &localHeld); err != nil {
 		return 0, 0, 0, fmt.Errorf("allowance: balance: %w", err)
 	}
-	return granted, spent, held, nil
+	if err = q.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT SUM(gross_credits) FROM routed_billing_charges WHERE account_id = ?1 AND day = ?2 AND funding = 'allowance'), 0),
+       COALESCE((SELECT SUM(bound_credits) FROM routed_holds WHERE account_id = ?1 AND day = ?2 AND funding = 'allowance' AND status = 'active'), 0)`,
+		accountID, day).Scan(&routedSpent, &routedHeld); err != nil {
+		return 0, 0, 0, fmt.Errorf("allowance: routed balance: %w", err)
+	}
+	return granted, localSpent + routedSpent, localHeld + routedHeld, nil
 }
 
 func remainingAllowance(granted, spent, held int64) int64 {

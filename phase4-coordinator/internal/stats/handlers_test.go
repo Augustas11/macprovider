@@ -238,3 +238,69 @@ func providerNoRowHandler(t *testing.T, generatedAt time.Time) *Handler {
 		Now:   func() time.Time { return time.Unix(1_700_000_000, 0).UTC() },
 	}
 }
+
+func TestOverviewIncludesRoutedCounters(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	for _, stmt := range []string{
+		`CREATE TABLE stats_overview_current (
+            singleton BOOLEAN PRIMARY KEY DEFAULT TRUE,
+            generated_at TIMESTAMP,
+            tokens_in INTEGER,
+            tokens_out INTEGER,
+            requests INTEGER,
+            routed_tokens_in INTEGER,
+            routed_tokens_out INTEGER,
+            routed_requests INTEGER,
+            nodes_online INTEGER,
+            nodes_hardware_attested INTEGER,
+            bandwidth_gb_per_s INTEGER,
+            network_power_kw REAL,
+            network_utilization_pct INTEGER,
+            gpu_cores_total INTEGER,
+            cpu_cores_total INTEGER,
+            unified_ram_gb_total INTEGER,
+            models_serving INTEGER,
+            idle_prewarm_pool_pct_with_b1_active INTEGER,
+            idle_prewarm_skips_by_reason_last_1h TEXT
+        )`,
+		`CREATE TABLE stats_timeseries_rpm_30m (bucket_start TIMESTAMP PRIMARY KEY, requests INTEGER)`,
+		`CREATE TABLE stats_timeseries_tpm_30m (bucket_start TIMESTAMP PRIMARY KEY, input_tokens INTEGER, output_tokens INTEGER)`,
+		`CREATE TABLE stats_timeseries_daily (day_start TIMESTAMP PRIMARY KEY, requests INTEGER, input_tokens INTEGER, output_tokens INTEGER)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("exec DDL: %v", err)
+		}
+	}
+	if _, err := db.Exec(`
+        INSERT INTO stats_overview_current VALUES (
+            TRUE, ?, 500, 200, 12, 120, 80, 3,
+            10, 8, 1000, 1.5, 20, 64, 32, 512, 4, 50, '{}'
+        )`, now); err != nil {
+		t.Fatalf("insert overview: %v", err)
+	}
+	h := &Handler{
+		Store: store.New(db),
+		Now:   func() time.Time { return now },
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/stats/overview", nil)
+	rec := httptest.NewRecorder()
+	h.handleOverview(rec, req, authResult{projection: "public"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d want 200 body=%s", rec.Code, rec.Body.String())
+	}
+	var decoded overviewResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+		t.Fatalf("unmarshal overview: %v", err)
+	}
+	if decoded.Network.TokensInTotal != 500 || decoded.Network.TokensOutTotal != 200 || decoded.Network.RequestsTotal != 12 {
+		t.Fatalf("unexpected totals: %+v", decoded.Network)
+	}
+	if decoded.Network.RoutedTokensInTotal != 120 || decoded.Network.RoutedTokensOutTotal != 80 || decoded.Network.RoutedRequestsTotal != 3 {
+		t.Fatalf("unexpected routed totals: %+v", decoded.Network)
+	}
+}

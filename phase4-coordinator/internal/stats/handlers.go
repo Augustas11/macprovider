@@ -95,6 +95,9 @@ type overviewNetwork struct {
 	TokensInTotal           int64                           `json:"tokens_in_total"`
 	TokensOutTotal          int64                           `json:"tokens_out_total"`
 	RequestsTotal           int64                           `json:"requests_total"`
+	RoutedTokensInTotal     int64                           `json:"routed_tokens_in_total"`
+	RoutedTokensOutTotal    int64                           `json:"routed_tokens_out_total"`
+	RoutedRequestsTotal     int64                           `json:"routed_requests_total"`
 	NodesOnline             int                             `json:"nodes_online"`
 	NodesHardwareAttested   int                             `json:"nodes_hardware_attested"`
 	BandwidthGBPerSec       int64                           `json:"bandwidth_gb_per_s"`
@@ -219,6 +222,9 @@ func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request, ar auth
 			TokensInTotal:         ov.TokensIn,
 			TokensOutTotal:        ov.TokensOut,
 			RequestsTotal:         ov.Requests,
+			RoutedTokensInTotal:   ov.RoutedTokensIn,
+			RoutedTokensOutTotal:  ov.RoutedTokensOut,
+			RoutedRequestsTotal:   ov.RoutedRequests,
 			NodesOnline:           ov.NodesOnline,
 			NodesHardwareAttested: ov.NodesHardwareAttested,
 			BandwidthGBPerSec:     ov.BandwidthGBPerSec,

@@ -45,6 +45,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/relayblind"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/augstar/macprovider-coordinator/internal/rewards"
+	"github.com/augstar/macprovider-coordinator/internal/routedbilling"
 	"github.com/augstar/macprovider-coordinator/internal/routing"
 	"github.com/augstar/macprovider-coordinator/internal/shardgroup"
 	"github.com/augstar/macprovider-coordinator/internal/sourceevidence"
@@ -1339,6 +1340,10 @@ func runCoordinator() (exitCode int) {
 	// Split-port rigs must serve that path on the provider listener or the
 	// session fail-closes before the SPEC-047-R003 hold is visible.
 	providerMux.Handle("/v1/pool/check", buyerServer.Handler())
+	routedBillingHandler := newRoutedBillingHandler(&cfg, billingStore, buyerServer, logger)
+	if routedBillingHandler != nil {
+		providerMux.Handle(routedbilling.Prefix, routedBillingHandler)
+	}
 	providerMux.Handle("/internal/", buyerServer.InternalHandler())
 	if cfg.SourceEvidence.Enabled {
 		providerMux.Handle("/admin/evidence/source-exports/coordinator-v1", sourceevidence.NewHandler(cfg.Auth.OperatorKey, sourceEvidenceProducer, cfg.SourceEvidence.MaxBodyBytes))
@@ -1720,6 +1725,7 @@ func runCoordinator() (exitCode int) {
 	buyerHandler = withReferralAdvocacy(buyerHandler, referralStatus, referralChallenge, referralVerify)
 	buyerHandler = withStakeAllowance(buyerHandler, setupStakeAllowance(shutdownCtx, &cfg, reqLogStore.DB(), rewardsDB, billingStore, logger))
 	buyerHandler = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, logger)
+	buyerHandler = withRoutedBilling(buyerHandler, routedBillingHandler)
 	buyerHandler = withMoneySQLiteActivity(buyerHandler, moneySQLiteActivity)
 
 	providerHTTP := newHTTPServer(providerAddr, providerMux)
