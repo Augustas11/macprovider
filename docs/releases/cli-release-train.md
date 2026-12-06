@@ -164,6 +164,7 @@ The exploratory goal matrix does not constitute admission qualification.
 | PR | Change | Status |
 |---|---|---|
 | [#2689](https://github.com/Augustas11/macprovider/pull/2689) | Split-engine Phase 2: Stage B packaging (`COMPATIBILITY_SET_INCLUDE_ENGINE=1`), `malibu-engine` IPC parity/security/auto-update rollback, and `install.sh` split-engine lifecycle (Related: #2610) | merged (`fd1c0b6f6`); Stage B remains off by default until real-Mac acceptance + Stage B packaging flip |
+| [#2694](https://github.com/Augustas11/macprovider/pull/2694) | Engine IPC self-signing fix: detect Apple Silicon ad-hoc/linker-signed binaries via `kSecCodeInfoFlags` (`kSecCodeSignatureAdhoc`) while failing closed when a Team ID or non-ad-hoc signature is present (Related: #2610) | merged (`d15fa36ee`); next CLI cut |
 
 ## CLI release 1.8.323 (2026-12-06)
 
