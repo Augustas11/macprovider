@@ -171,7 +171,7 @@ Published on 2026-12-05 (21:34 local) from `714a32b50`, and the recommended vers
 
 The canary was the 16 GB Mac serving `qwen3-8b`, not the Studio. The first swap rolled back after 30 min because the Mac went to clamshell sleep when the old provider stopped (its `caffeinate` ended with it); PR 2668 makes the swap hold its own `caffeinate`. The retry loaded the model in 66 s and passed the 2-minute crash watch.
 
-**Studio: not updated.** Its config has `auto_update_enabled: false`, so the recommendation does not reach it. The operator supervises its swap from 1.8.312 to 1.8.320 (`MACPROVIDER_OPS_ENV=~/.config/macprovider/ops-studio.env scripts/ops/canary-swap.sh swap --version 1.8.320`, about 6-10 min without GLM plus drain). After it: one GLM request with tools (PR 2633), and the long-prefill checks below.
+**Studio: on 1.8.320 since 2026-12-06 07:43.** Swapped from 1.8.312 under operator supervision with `MACPROVIDER_OPS_ENV=~/.config/macprovider/ops-studio.env scripts/ops/canary-swap.sh swap --version 1.8.320` (auto-update stays off there). Drain took no time (0 in flight), GLM was down from 07:37:51 to 07:43:24 (model load 324 s), and the 2-minute crash watch was clean. After the swap: GLM serving buyers, CB granted at 8 slots, native MTP active, config unchanged. A streamed GLM request with tools through the gateway returned a correct `get_weather` call with `finish_reason: tool_calls` in 5 s (request `24a03145-f850-4721-82e0-3f8b8d0cfbc4`), which is the PR 2633 check. The 1.8.312 payload is kept on the Studio for a manual rollback. Still to read from live traffic: the long-prefill wait times from PR 2664.
 
 Also in 1.8.320:
 
