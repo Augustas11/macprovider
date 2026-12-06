@@ -477,7 +477,10 @@ func TestStreamCeilingFiresOnEndlessStream(t *testing.T) {
 // limit all include the prompt's prefill allowance (SPEC-006 §17.5.1).
 func TestStreamCeilingArmedWithPromptPrefillTime(t *testing.T) {
 	var upstreamDeadline string
-	stream := seamStreamingUpstreamCtx(endlessContentStream(50 * time.Millisecond))
+	// 100 ms per one-byte chunk keeps the content estimate near 11 tokens at
+	// the ~4 s ceiling. At 50 ms it reached ceil(81/4) = 21 > max_tokens 20
+	// and the stream_output_exceeded terminal won the race.
+	stream := seamStreamingUpstreamCtx(endlessContentStream(100 * time.Millisecond))
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		upstreamDeadline = r.Header.Get(gatewayStreamDeadlineHeader)
 		return stream.Transport.RoundTrip(r)
