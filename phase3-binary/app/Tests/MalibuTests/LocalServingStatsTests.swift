@@ -43,7 +43,8 @@ final class LocalServingStatsTests: XCTestCase {
         var cleared = false
         let store = LocalServingStatsStore(
             fetcher: { _, _, _ in sample },
-            clearer: { cleared = true }
+            clearer: { cleared = true },
+            diskFallback: { _, _, _ in nil }
         )
 
         await store.refresh()
@@ -53,5 +54,65 @@ final class LocalServingStatsTests: XCTestCase {
 
         await store.clearSession()
         XCTAssertTrue(cleared)
+    }
+
+    func testPersistedUsageDBRendersAllTimeAndModelRowsWhenFetcherFails() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("malibu-app-usage-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("usage.sqlite")
+        let writer = try LocalUsageStore(path: dbURL.path)
+        writer.record(
+            model: "mlx-community/Qwen3-8B-4bit",
+            scope: .local,
+            promptTokens: 500,
+            cachedTokens: 200,
+            outputTokens: 100,
+            prefillMS: 250,
+            decodeMS: 1000
+        )
+
+        let store = LocalServingStatsStore(
+            fetcher: { _, _, _ in throw URLError(.cannotConnectToHost) },
+            clearer: {},
+            diskFallback: { days, model, scope in
+                LocalServingStatsStore.readPersistedSnapshot(path: dbURL.path, days: days, model: model, scope: scope)
+            }
+        )
+
+        await store.refresh()
+
+        XCTAssertNil(store.errorMessage)
+        XCTAssertFalse(store.isLiveSource)
+        XCTAssertTrue(store.showingPersistedFallback)
+        let snapshot = try XCTUnwrap(store.snapshot)
+        XCTAssertEqual(snapshot.allTime.requests, 1)
+        XCTAssertEqual(snapshot.allTime.promptTokens, 500)
+        XCTAssertEqual(snapshot.allTime.cachedTokens, 200)
+        XCTAssertEqual(snapshot.allTime.outputTokens, 100)
+        XCTAssertEqual(snapshot.allTime.totalTokens, 600)
+        XCTAssertEqual(snapshot.models.map(\.model), ["mlx-community/Qwen3-8B-4bit"])
+        XCTAssertEqual(snapshot.models.first?.requests, 1)
+    }
+
+    func testEngineUsageLiveStateReflectsExactEngineStateWhenOffline() {
+        XCTAssertEqual(EngineUsageLiveState.resolve(snapshot: nil, liveFetchSucceeded: true), .live)
+        XCTAssertEqual(EngineUsageLiveState.resolve(snapshot: nil, liveFetchSucceeded: false), .stopped)
+
+        var loading = AgentSnapshot.empty
+        loading.state = .serving
+        loading.currentModelID = "mlx-community/Qwen3-8B-4bit"
+        loading.currentModelLoaded = false
+        XCTAssertEqual(EngineUsageLiveState.resolve(snapshot: loading, liveFetchSucceeded: false), .loading)
+
+        var paused = AgentSnapshot.empty
+        paused.state = .paused
+        XCTAssertEqual(EngineUsageLiveState.resolve(snapshot: paused, liveFetchSucceeded: false), .paused)
+
+        var stopped = AgentSnapshot.empty
+        stopped.state = .idle
+        XCTAssertEqual(EngineUsageLiveState.resolve(snapshot: stopped, liveFetchSucceeded: false), .stopped)
     }
 }

@@ -241,16 +241,10 @@ private struct OnboardingRootView: View {
                 stageRow(title: "Provider live", detail: "\(OnboardingCopy.liveDetailPrefix) \(model).") {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                 }
-                HStack(spacing: 12) {
-                    metric(title: "USDC", value: "$—")
-                    metric(title: "MALIBU", value: "Locked", footnote: "Unlocks at Trusted")
-                    Button("Add wallet") { }
-                        .buttonStyle(.bordered)
-                        .disabled(true)
-                }
                 Button("Open Malibu") { onDone() }
                     .buttonStyle(.borderedProminent)
                     .tint(MalibuBrand.coral)
+                    .keyboardShortcut(.defaultAction)
             }
         case let .failed(stage, retryable, message):
             stageRow(

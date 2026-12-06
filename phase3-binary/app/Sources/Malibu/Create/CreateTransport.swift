@@ -35,12 +35,41 @@ enum CreatePhase: String, CaseIterable, Sendable {
 }
 
 struct CreateStatus: Equatable, Sendable {
+    static let defaultModelName = "stabilityai/sdxl-turbo"
+    static let defaultModelSizeBytes: Int64 = 6_941_184_574
+
     let phase: CreatePhase
     let progress: Double?
     let downloadedBytes: Int64?
     let totalBytes: Int64?
     let physicalMemory: UInt64
     let unavailableReason: String?
+    let modelInstalled: Bool
+    let modelName: String
+    let modelSizeBytes: Int64
+
+    init(
+        phase: CreatePhase,
+        progress: Double?,
+        downloadedBytes: Int64?,
+        totalBytes: Int64?,
+        physicalMemory: UInt64,
+        unavailableReason: String?,
+        modelInstalled: Bool = false,
+        modelName: String = CreateStatus.defaultModelName,
+        modelSizeBytes: Int64 = CreateStatus.defaultModelSizeBytes
+    ) {
+        self.phase = phase
+        self.progress = progress
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.physicalMemory = physicalMemory
+        self.unavailableReason = unavailableReason
+        self.modelInstalled = modelInstalled
+        self.modelName = modelName
+        self.modelSizeBytes = modelSizeBytes
+    }
+
     var available: Bool { unavailableReason == nil }
     var supportsLargeImages: Bool { physicalMemory >= 32 * 1_073_741_824 }
     var downloadLabel: String? {
@@ -68,10 +97,14 @@ struct CreateStatus: Equatable, Sendable {
         } else {
             reason = "This Mac does not have enough available memory to create images."
         }
+        let modelInstalled = (image["model_installed"] as? Bool) ?? false
+        let modelName = (image["model_name"] as? String) ?? defaultModelName
+        let modelSizeBytes = (image["model_size_bytes"] as? NSNumber)?.int64Value ?? defaultModelSizeBytes
         return Self(phase: phase, progress: progress,
                     downloadedBytes: (image["downloaded_bytes"] as? NSNumber)?.int64Value,
                     totalBytes: (image["total_bytes"] as? NSNumber)?.int64Value,
-                    physicalMemory: physicalMemory, unavailableReason: reason)
+                    physicalMemory: physicalMemory, unavailableReason: reason,
+                    modelInstalled: modelInstalled, modelName: modelName, modelSizeBytes: modelSizeBytes)
     }
 }
 

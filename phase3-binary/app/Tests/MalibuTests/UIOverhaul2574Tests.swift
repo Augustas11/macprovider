@@ -10,12 +10,12 @@ final class UIOverhaul2574Tests: XCTestCase {
         let nav = MalibuNavigation(persistSelection: { persisted.append($0) })
         XCTAssertEqual(nav.selection, .chat)
 
-        nav.show(.swarms)
-        XCTAssertEqual(nav.selection, .swarms)
-        XCTAssertEqual(persisted.last, .swarms)
+        nav.show(.automations)
+        XCTAssertEqual(nav.selection, .automations)
+        XCTAssertEqual(persisted.last, .automations)
 
         let restored = MalibuNavigation(persistedValue: persisted.last?.rawValue)
-        XCTAssertEqual(restored.selection, .swarms)
+        XCTAssertEqual(restored.selection, .automations)
     }
 
     func testNavigationPreservesSelectionWhenReopenedWithoutExplicitSection() {
@@ -85,10 +85,10 @@ final class UIOverhaul2574Tests: XCTestCase {
     // MARK: - #2574 Sidebar groups & Command Palette coverage
 
     func testSidebarGroupsPartitionPrimarySectionsInSpecOrder() {
-        let grouped = MalibuSection.workspace + MalibuSection.automation + MalibuSection.engineAndNetwork
+        let grouped = MalibuSection.workspace + MalibuSection.engineAndNetwork
         XCTAssertEqual(grouped, MalibuSection.primary)
-        XCTAssertTrue(MalibuSection.settings.searchKeywords.contains("local api"))
-        XCTAssertTrue(MalibuSection.swarms.searchKeywords.contains("legion"))
+        XCTAssertTrue(MalibuSection.apps.searchKeywords.contains("local api"))
+        XCTAssertTrue(MalibuSection.automations.searchKeywords.contains("legion"))
     }
 
     func testARestartingProviderIsNotServingUntilItsModelLoads() {
@@ -124,11 +124,12 @@ final class UIOverhaul2574Tests: XCTestCase {
         XCTAssertTrue(CommandPalette.matches(items, query: "nothing like this").isEmpty)
 
         CommandPalette.matches(items, query: "night").first?.run()
-        XCTAssertEqual(navigation.selection, .swarms)
+        XCTAssertEqual(navigation.selection, .automations)
+        XCTAssertEqual(navigation.automationsTab, .swarms)
         XCTAssertEqual(navigation.swarmID, swarm.id)
         CommandPalette.matches(items, query: "wallet").first { $0.kind == "Settings" }?.run()
         XCTAssertEqual(navigation.selection, .settings)
-        XCTAssertEqual(navigation.settingsGroup, .payouts)
+        XCTAssertEqual(navigation.settingsTab, .providerAndPayout)
         XCTAssertEqual(CommandPalette.matches(items, query: "big-model").first?.title, "Chat with big-model")
     }
 

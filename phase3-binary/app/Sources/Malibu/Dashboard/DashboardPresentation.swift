@@ -20,6 +20,12 @@ extension AgentSnapshotPresenter {
     struct EarningsCard: Equatable {
         /// Lifetime, week, and UTC-day USDC, or why they are unavailable.
         let usdcSummary: String
+        /// Formatted KPI values (or `"—"` when absent/unavailable).
+        let todayUSDC: String
+        let weekUSDC: String
+        let lifetimeUSDC: String
+        /// Optional status note when live USDC telemetry is absent or stale.
+        let usdcStatusNote: String?
         /// Lifetime USDC per model, only when more than one model has earned.
         /// The served model comes first; the rest are earlier models.
         let modelLines: [String]
@@ -64,8 +70,13 @@ extension AgentSnapshotPresenter {
     static func earningsCard(_ s: AgentSnapshot, now: Date = Date()) -> EarningsCard {
         let verdict = rewardVerdict(s)
         let models = modelLines(s, verdict: verdict)
+        let kpis = usdcKPIValues(s, verdict: verdict)
         return EarningsCard(
             usdcSummary: usdcSummary(s, verdict: verdict),
+            todayUSDC: kpis.today,
+            weekUSDC: kpis.week,
+            lifetimeUSDC: kpis.lifetime,
+            usdcStatusNote: kpis.note,
             modelLines: models.lines,
             servingModelLineCount: models.servingCount,
             payoutLine: payoutLine(s, verdict: verdict),
@@ -75,6 +86,24 @@ extension AgentSnapshotPresenter {
                 ? "New MALIBU needs verified hardware evidence for this Mac. Export diagnostics for support."
                 : nil
         )
+    }
+
+    private static func usdcKPIValues(_ s: AgentSnapshot, verdict: RewardVerdict) -> (today: String, week: String, lifetime: String, note: String?) {
+        guard canShowLastKnownUSDC(s, verdict: verdict) else {
+            return ("—", "—", "—", isActive(s) ? "USDC earnings are unavailable right now." : "Start the provider to see earnings.")
+        }
+        let today = s.earningsUsdcToday.map { formatUSDC($0) } ?? "—"
+        let week = s.earningsUsdcWeek.map { formatUSDC($0) } ?? "—"
+        let lifetime = s.earningsUsdcLifetime.map { formatUSDC($0) } ?? "—"
+        let note: String?
+        if s.earningsUsdcLifetime == nil && s.earningsUsdcWeek == nil && s.earningsUsdcToday == nil {
+            note = "USDC earnings are unavailable right now."
+        } else if isShowingLastKnownUSDC(s, verdict: verdict) {
+            note = "Showing last known balances while offline."
+        } else {
+            note = nil
+        }
+        return (today, week, lifetime, note)
     }
 
     private static func usdcSummary(_ s: AgentSnapshot, verdict: RewardVerdict) -> String {

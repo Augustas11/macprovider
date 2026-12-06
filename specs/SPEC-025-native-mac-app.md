@@ -1,6 +1,23 @@
 # SPEC-025 — Native Mac App (signed `.dmg`, native Mac app with menu-bar presence)
 
-Status: DRAFT v0.50.0 · Owner: @Augustas11 · Target: 2026 Q3
+Status: DRAFT v0.51.0 · Owner: @Augustas11 · Target: 2026 Q3
+
+**Change log v0.51.0 (2026-12-06, Related: #2672, #2669):**
+Consolidates the sidebar from 11 entries to 7 primary sections (`Chat`, `Apps`,
+`Create`, `Automations` in group 1; `Models`, `Usage`, `Earn` in group 2) plus
+the utility `Settings` destination (R001, R020). Merges `Agents`, `Tasks` and
+`Swarms` into `Automations` with segmented tabs; unifies local and gateway
+coding harnesses and editor configs into `Apps` (`SPEC-025-R012`, `R016`)
+backed by unconditional `0600` local API key setup on serve; folds `Diagnostics`
+and adds `Developer mode` in `Settings` (4 tabs, removing the single-option
+Update channel picker and moving app release notes to a trailing toolbar
+popover, `R008`, `R009`); compacts `Earn` into a 4-KPI grid and collapsed
+disclosures (`R003`); adds stat-only disk weight detection, pre-download
+confirmation and an honest Malibu Network unsupported state to `Create` (`R021`);
+narrows Chat into a 740pt reading column with hover actions and developer-gated
+per-turn stats (`R010`); and adds read-only SQLite persisted `Usage` fallback
+when the local model is unloaded (`#2669`). Existing requirement IDs remain
+stable.
 
 **Change log v0.50.0 (2026-12-04, Related: #2574, #2646):**
 R001 adds the project switcher, which R011 and R016 read. R002, R004, R007 and
@@ -840,19 +857,22 @@ projections (SPEC-044-R004), colour never the only signal.
   "Malibu": a sidebar in the R020 order and a detail pane showing the selected
   section. It opens on the section that was last selected, and on Chat the
   first time. "Open Malibu" keeps the current section; "Quick Chat" opens Chat;
-  the menu-bar "Earn" item opens Earn; "Settings…" (Cmd-,) and the menu-bar Settings item
-  open the same window on Settings; there is no separate settings window.
-  Cmd-K MUST open a palette that goes to any screen, saved swarm or Settings
-  group, starts a chat with a network model, and offers a model switch only
+  the menu-bar "Earn" item opens Earn; "Settings…" (Cmd-,), the menu-bar Settings item,
+  and Diagnostics links open the same window on Settings (or Settings → Diagnostics);
+  there is no separate settings window.
+  Cmd-K MUST open a palette that goes to any screen, Automations tab, saved swarm
+  or Settings tab, starts a chat with a network model, and offers a model switch only
   where the Models section offers one, behind the same confirmation.
   The sidebar MUST offer a project switcher: the user picks one folder, recent
   folders, or no project. The choice persists as a path only, and Chat Agent
-  mode (R011) and new Terminal tabs (R016) start in it. The
+  mode (R011) and new Apps terminal tabs (R016) start in it. The
   Legion swarm editor fills an empty folder from the active project; saved swarms
   do not change. A project whose folder is missing counts as no project and is
   marked as missing.
-  The minimum content size is 820 × 560 pt, and no section may grow the
-  window past its frame. Chat follows the capability-gated local-use requirements in §3.2.2.
+  The window minimum content size is 820 × 560 pt (default 1120 × 760 pt), and no
+  section may grow the window past its frame. The trailing window toolbar MAY host
+  an Updates & News popover trigger tracking unread release-note badges. Chat
+  follows the capability-gated local-use requirements in §3.2.2.
 - **SPEC-025-R002 Sidebar header and footer.** The sidebar header MUST show
   the brand tile, "Malibu" and the §3.2 status pill. The footer MUST show the
   model the provider reports in its local status (last path component; the
@@ -869,18 +889,20 @@ projections (SPEC-044-R004), colour never the only signal.
   loaded models, a model's count shows only when the used slots of all loaded
   models add up to the running-request count; otherwise only its total shows.
 - **SPEC-025-R003 Earn.** Earn MUST keep the Phase 1 status
-  pill, status notice and Earnings card (§3.2) and add: a **Your model** card
-  with the served model, the switching line (R004), and, for a trusted current
-  row, its provider share rate and demand rank with the SPEC-044-R004
-  disclosure beside them, plus links to the Models On this Mac and Browse tabs; a **This Mac**
-  card with the health line and a link to Diagnostics; a recommendation tip
-  only for an actionable recommendation; and an invite nudge only while a
-  current invite link can be copied. Reset and Export appear on Earn
+  pill, status notice and Earnings card (§3.2) presented as a responsive 4-KPI
+  strip (Today, This week, Lifetime, and Last request) alongside the payout
+  wallet control and **Your model** card (served model, switching line from
+  R004, provider share rate and demand rank with the SPEC-044-R004 disclosure
+  for a trusted current row, and links to Models), plus a recommendation tip only
+  for an actionable recommendation and an invite nudge only while a current
+  invite link can be copied. MALIBU points details, trust-tier progress, beta
+  payout status, earlier earning models, reward activity, **This Mac** health
+  (linking to Settings → Diagnostics) and all R007 **Provider details** live in
+  collapsed disclosures by default (auto-expanding MALIBU details only when a
+  hardware-evidence blocker applies). Reset and Export appear on Earn
   only in an error state, except the Export action that accompanies the
-  hardware-evidence blocker in the Earnings card (§3.2).
-  Below this content Earn MUST host a "Provider details" disclosure,
-  collapsed by default, containing all R007 details. Pause/Resume MUST remain
-  visible at the top of Earn, outside the disclosure.
+  hardware-evidence blocker in the MALIBU disclosure (§3.2).
+  Pause/Resume MUST remain visible at the top of Earn, outside disclosures.
 - **SPEC-025-R004 Models.** One Models section MUST offer a segmented control
   in this order: Recommended, Browse, On this Mac, Downloads. Recommended
   shows the pinned recommendation and signed catalog rows fitting this Mac
@@ -977,33 +999,34 @@ projections (SPEC-044-R004), colour never the only signal.
   lifecycle records with time, reason and recorded software version.
   A missing recorded version MUST remain unknown rather than borrowing the
   current version. Historical records MUST NOT imply current health.
-- **SPEC-025-R008 Diagnostics.** Diagnostics MUST always offer Export
-  diagnostics and Reset provider service, and show Findings (humanised, once
-  each), Events & identity (last restart, current setup failure, current
-  update, last recovery, provider access, network verification and their
-  repair state), Logs (the redacted recent provider log tail, at most 300
-  lines of at most 500 characters each, with idle-warm-up lines collapsed into
-  a count and a Problems filter) and Status (app and provider software
-  versions, status contract, lifecycle, slots with the R002 wording).
-- **SPEC-025-R009 Settings.** Settings MUST group its content as General &
-  Startup, Local API & Connected Apps, Models & Storage, Payouts & Invites, and
-  Updates & About. Settings MUST host the payout wallet with the
-  cooling-off rule (§3.2), the invite panel (§3.2), an "Open Malibu at login"
-  toggle backed by `SMAppService.mainApp`, persisted menu-bar visibility and
-  Dock presence controls that apply immediately without restarting the app,
-  a toggle, off by default, for the R010 quick ask with a plain note when macOS refuses its
-  shortcut,
-  provider software update status with the
-  install action when an update is available, the model settings (local
-  runtimes, background recommendations) and About (app and provider software
-  versions).
+- **SPEC-025-R008 Diagnostics.** Diagnostics (hosted in the **Diagnostics** tab
+  of Settings) MUST always offer Export diagnostics and Reset provider service,
+  and show Findings (humanised, once each), Events & identity (last restart,
+  current setup failure, current update, last recovery, provider access,
+  network verification and their repair state), Logs (the redacted recent
+  provider log tail, at most 300 lines of at most 500 characters each, with
+  idle-warm-up lines collapsed into a count and a Problems filter) and Status
+  (app and provider software versions, status contract, lifecycle, slots with the
+  R002 wording).
+- **SPEC-025-R009 Settings.** Settings MUST organize its content into four tabs:
+  **General**, **Tools & MCP**, **Provider & Payout**, and **Diagnostics**.
+  Settings MUST host an "Open Malibu at login" toggle backed by
+  `SMAppService.mainApp`, persisted menu-bar visibility and Dock presence
+  controls that apply immediately without restarting the app, a toggle (off by
+  default) for the R010 quick ask with a plain note when macOS refuses its
+  shortcut, a **Developer mode** toggle (off by default) controlling developer
+  telemetry such as Chat per-turn token/rate stats, About/software summary
+  (`Malibu <version> · Updates automatically`) with provider software update
+  status and install action when an update is available, MCP server configuration
+  shared with Chat and Agents (`R018`), model runtime and background
+  recommendation preferences, and the payout wallet (with cooling-off rule,
+  §3.2) plus invite panel (§3.2). Settings MUST NOT show a single-option Update
+  channel picker; release notes live in the Updates & News popover.
   Defaults retain the menu-bar icon and show Dock/Cmd-Tab while a window is
   open. Keeping Malibu in the Dock MAY be enabled. Hiding the menu-bar icon
   MUST keep Dock presence enabled, so closing the last window cannot hide
-  both entry points. Update-channel selection MUST contain only `Stable`:
-  SPEC-020 does not support user prerelease channels, and private acceptance
-  release metadata is not a user channel. Saving this choice MUST NOT create
-  an independent app feed or change the CLI's signed-set update authority.
+  both entry points. App updates MUST remain governed exclusively by the CLI's
+  signed compatibility set (`SPEC-020`).
 
 ### 3.2.2 Local Chat, Terminal and Other apps
 
@@ -1024,6 +1047,16 @@ projections (SPEC-044-R004), colour never the only signal.
   SPEC-001-R011. Do not send buyer keys,
   settlement metadata or privacy headers to the loopback endpoint. The
   loopback trust policy is SPEC-001-R009, not an authentication assertion.
+  Chat renders turns in a centered editorial reading column (max 740 pt) without
+  redundant sender headers, collapses reasoning cleanly inline, places turn
+  actions in a hover/accessibility footer (keeping multi-version branch switchers
+  visible and Read aloud in the overflow/context menu with `⇧⌘R`), and gates
+  per-turn token/throughput stats behind Settings → Developer mode (`false` by
+  default).
+  Usage (`Usage` section) MUST read persisted hourly local-serving history from
+  the read-only SQLite database on disk whenever the live `/v1/local/usage`
+  endpoint is unreachable (e.g. while a model is loading or the engine is
+  stopped), distinguishing live vs persisted state honestly.
   *Quick ask (v0.50.0).* ⌥Space opens a small panel over any app that asks the
   loaded model under the same rules, and always on this Mac. It has no tools,
   saves nothing, and Esc or ⌥Space closes it and stops the reply. The shortcut
@@ -1045,10 +1078,11 @@ projections (SPEC-044-R004), colour never the only signal.
   unavailable capability and exceeded bounds MUST fail visibly without
   executing extra operations. Tool results are untrusted conversation data,
   never permission to alter the registry, root or limits.
-- **SPEC-025-R012 Connected apps.** Terminal’s "Other apps" sub-view is the
-  existing Connected apps screen, unchanged. All rules below remain normative
-  for it. Connected apps MUST distinguish local
-  Chat from buyer-funded requests to the Malibu gateway. Offer automated
+- **SPEC-025-R012 Connected apps.** Apps unifies local coding clients and
+  Malibu Network integrations in an app-first workflow (pick app, pick
+  `This Mac` or `Malibu Network`, connect just-in-time). All rules below remain
+  normative. Apps MUST distinguish local
+  This Mac requests from buyer-funded requests to the Malibu gateway. Offer automated
   setup only for documented supported client configuration formats. Cursor
   uses a documented manual Settings handoff until a supported configuration
   API exists; do not mutate undocumented stores or claim that a handoff is
@@ -1057,7 +1091,10 @@ projections (SPEC-044-R004), colour never the only signal.
   each other adapter uses its documented endpoint semantics. Never infer
   model capabilities or context limits not provided by trusted metadata.
   Protect the user's buyer key in a dedicated Keychain service or protected
-  user-owned files outside repositories (directories 0700, files 0600).
+  user-owned files outside repositories (directories 0700, files 0600). Local
+  API setup ALWAYS generates/uses a `0600` key file on serve (with customer
+  requests retaining strict SPEC-001-R011 priority) and never forces disabling
+  provider earning just to test locally.
   Never display secrets in previews, logs, diagnostics, subprocess arguments
   or errors. Supply a working documented credential mechanism, not an
   unresolved environment placeholder. A managed launched client receives only the SPEC-045 consumer's local
@@ -1291,17 +1328,22 @@ errors. These surfaces MUST NOT introduce privacy claims.
   MUST state in one plain line that Malibu network runs are billed to the
   buyer key. This Mac runs are local work and MUST never count as earnings.
 - **SPEC-025-R020 Agent and Task navigation.** The sidebar MUST list, in
-  order, **Chat, Swarms, Terminal, Create** (Workspace), **Agents, Tasks**
-  (Automation), **Models, Usage, Earn** (Engine & Network), then the separate
-  **Settings** and **Diagnostics** utility group. Persisted Agents and Tasks selections
-  MUST restore their destinations; existing selection migration and the
-  default Chat destination MUST remain functional. Create MUST restore its
-  own persisted destination. Navigation tests MUST verify order, labels and
-  persisted selection migration.
+  order, **Chat, Apps, Create, Automations** (Workspace & Automation, with
+  **Automations** hosting segmented tabs for **Agents, Tasks, Swarms**), and
+  **Models, Usage, Earn** (Engine & Network), then the separate
+  **Settings** utility item (which hosts **General, Tools & MCP, Provider & Payout,
+  Diagnostics** tabs). Persisted legacy section selections (such as `terminal`,
+  `agents`, `tasks`, `swarms`, `diagnostics`) MUST migrate cleanly to their new
+  unified destinations; the default Chat destination MUST remain functional.
+  Navigation tests MUST verify order, labels and persisted selection migration.
 
 ### 3.2.4 Create
 
-- **SPEC-025-R021 Create.** Create MUST generate images through the provider's
+- **SPEC-025-R021 Create.** Create MUST offer a `This Mac | Malibu Network`
+  target selector. Until a `/v1/images/generations` gateway route exists,
+  `Malibu Network` MUST honestly render an unavailable notice with a one-click
+  switch back to `This Mac` and never claim remote image generation works.
+  On `This Mac`, Create MUST generate images through the provider's
   loopback `POST /v1/images/generations` only when local status advertises
   `local_image_generation_v1` (SPEC-001-R014). Every generation and cancel
   request MUST carry exactly one `X-MacProvider-Origin: local-app`. No image
@@ -1309,9 +1351,15 @@ errors. These surfaces MUST NOT introduce privacy claims.
   An older provider without the capability, an unavailable provider, or
   insufficient physical memory MUST render an unavailable state with a plain
   reason rather than an active Generate action.
+  Before starting the first download on `This Mac`, Create MUST read the
+  provider's stat-only `model_installed` check (`stabilityai/sdxl-turbo` fp16,
+  13 files, ~6.94 GB), surface a banner with model name, size, rough ETA range
+  and available disk space, and confirm explicitly via a pre-download sheet
+  before triggering weights download.
 
   Create MUST offer a required bounded prompt, a size picker for `512x512`
-  and `1024x1024`, steps 1–4 with default 4, an optional seed and Generate.
+  and `1024x1024`, collapsible Options for steps 1–4 (default 4) and an
+  optional seed, and Generate.
   `1024x1024` MUST be unavailable below 32 GiB physical RAM. The selected
   preset is SDXL-Turbo and `n=1`, `response_format=b64_json` are fixed. While
   work is active, the app MUST prevent duplicate submissions and offer Stop

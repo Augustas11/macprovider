@@ -102,11 +102,11 @@ final class ChatSettingsStore {
 struct ChatSettingsForm: View {
     @Binding var settings: ChatSettings
     let save: () -> Void
-    @State private var serverName = ""
-    @State private var serverTarget = ""
+    @State private var samplingExpanded = false
+    @State private var showingAddMCP = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("Chat settings").font(.headline)
             Picker("Preset", selection: presetSelection) {
                 Text("Custom").tag(String?.none)
@@ -116,31 +116,66 @@ struct ChatSettingsForm: View {
             TextEditor(text: $settings.systemPrompt)
                 .font(.body).frame(minHeight: 80, maxHeight: 140)
                 .accessibilityIdentifier("malibu.chat.system-prompt")
-            TextField("Temperature", value: $settings.sampling.temperature, format: .number)
-            TextField("Top P", value: $settings.sampling.topP, format: .number)
-            Stepper("Top K: \(settings.sampling.topK)", value: $settings.sampling.topK, in: 0...100)
-            TextField("Seed", value: $settings.sampling.seed, format: .number)
-            TextField("Stop sequences, comma separated", text: stopText)
-            Stepper("Output tokens: \(settings.sampling.maxTokens)", value: $settings.sampling.maxTokens, in: 256...ChatStore.maxTokens)
-            ForEach(settings.servers ?? []) { server in
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text(server.name)
-                        Text(server.command.isEmpty ? server.url : server.command).font(.caption).lineLimit(1)
+
+            DisclosureGroup("Advanced sampling", isExpanded: $samplingExpanded) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Spacer()
+                        Button("Reset to defaults") {
+                            settings.sampling = AgentSampling()
+                        }
+                        .font(.caption)
                     }
+                    TextField("Temperature", value: $settings.sampling.temperature, format: .number)
+                    TextField("Top P", value: $settings.sampling.topP, format: .number)
+                    Stepper("Top K: \(settings.sampling.topK)", value: $settings.sampling.topK, in: 0...100)
+                    TextField("Seed", value: $settings.sampling.seed, format: .number)
+                    TextField("Stop sequences, comma separated", text: stopText)
+                    Stepper("Output tokens: \(settings.sampling.maxTokens)", value: $settings.sampling.maxTokens, in: 256...ChatStore.maxTokens)
+                }
+                .padding(.top, 6)
+            }
+            .accessibilityIdentifier("malibu.chat.advanced-sampling")
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("MCP servers")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Remove") {
-                        let remaining = (settings.servers ?? []).filter { $0.id != server.id }
-                        settings.servers = remaining.isEmpty ? nil : remaining
+                    Button("Add server…") { showingAddMCP = true }
+                        .disabled((settings.servers ?? []).count >= 8)
+                        .accessibilityIdentifier("malibu.chat.mcp-add")
+                }
+                if (settings.servers ?? []).isEmpty {
+                    Text("No MCP servers configured.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(settings.servers ?? []) { server in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(server.name).font(.callout)
+                                Text(server.command.isEmpty ? server.url : server.command)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button("Remove") {
+                                let remaining = (settings.servers ?? []).filter { $0.id != server.id }
+                                settings.servers = remaining.isEmpty ? nil : remaining
+                            }
+                            .font(.caption)
+                        }
                     }
                 }
             }
-            TextField("Server name", text: $serverName)
-            TextField("Absolute command or URL", text: $serverTarget)
-                .accessibilityIdentifier("malibu.chat.mcp-target")
-            Button("Add server") { addServer() }
-                .disabled(!canAddServer)
-                .accessibilityIdentifier("malibu.chat.mcp-add")
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("malibu.chat.mcp-target")
+
             if !settings.isValid {
                 Text(settings.promptIsValid && settings.sampling.isValid
                      ? "Check the MCP server command or URL."
@@ -151,6 +186,13 @@ struct ChatSettingsForm: View {
         .padding(16)
         .frame(width: 360)
         .onChange(of: settings) { _, _ in save() }
+        .sheet(isPresented: $showingAddMCP) {
+            AddMCPServerSheet(existingCount: (settings.servers ?? []).count) { added in
+                var listed = settings.servers ?? []
+                listed.append(contentsOf: added)
+                settings.servers = listed.isEmpty ? nil : Array(listed.prefix(8))
+            }
+        }
     }
 
     private var presetSelection: Binding<String?> {
@@ -163,25 +205,5 @@ struct ChatSettingsForm: View {
     private var stopText: Binding<String> {
         Binding(get: { settings.sampling.stop.joined(separator: ", ") },
                 set: { settings.sampling.stop = AgentSampling.stops(from: $0) })
-    }
-
-    private var canAddServer: Bool {
-        let name = serverName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, (settings.servers ?? []).count < 8 else { return false }
-        if serverTarget.hasPrefix("/") { return MCPServerConfiguration.acceptedURL(serverTarget) == nil }
-        return MCPServerConfiguration.acceptedURL(serverTarget) != nil
-    }
-
-    private func addServer() {
-        let name = serverName.trimmingCharacters(in: .whitespacesAndNewlines)
-        var server = MCPServerConfiguration(id: UUID(), name: name)
-        if serverTarget.hasPrefix("/") { server.command = serverTarget }
-        else { server.url = serverTarget.trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard server.isAcceptable else { return }
-        var listed = settings.servers ?? []
-        listed.append(server)
-        settings.servers = listed
-        serverName = ""
-        serverTarget = ""
     }
 }

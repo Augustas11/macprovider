@@ -193,7 +193,7 @@ final class BuyerUsageTests: XCTestCase {
 
         fail = ConnectedAppsError.http(401)
         await store.refresh()
-        XCTAssertEqual(store.phase, .failed("The saved API key was refused. Replace it in Terminal."))
+        XCTAssertEqual(store.phase, .failed("The saved API key was refused. Replace it in Apps."))
 
         fail = nil
         await store.select(.thirtyDays)

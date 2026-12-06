@@ -8,6 +8,7 @@ import Darwin
 final class TerminalSession: NSObject, ObservableObject, Identifiable {
     let id = UUID()
     let harness: TerminalHarness
+    let customTitle: String?
     @Published var workingDirectory = FileManager.default.homeDirectoryForCurrentUser
     @Published private(set) var started = false
     @Published private(set) var message: String?
@@ -23,13 +24,19 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable {
     private var closing = false
     private(set) static var isTerminating = false
 
+    var displayTitle: String { customTitle ?? harness.title }
+
     /// Test isolation only; production termination is irreversible.
     static func resetTerminationForTesting() {
         precondition(active.isEmpty)
         isTerminating = false
     }
 
-    init(harness: TerminalHarness) { self.harness = harness; super.init() }
+    init(harness: TerminalHarness, customTitle: String? = nil) {
+        self.harness = harness
+        self.customTitle = customTitle
+        super.init()
+    }
 
     /// Keys are checked before any launcher or PTY is created.
     func start(executable: URL?, model: ConnectedModel?, loginPath: String? = nil,
@@ -128,7 +135,106 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable {
             Self.active[id] = self
         } catch {
             cleanup()
-            message = (error as? ConnectedAppsError)?.localizedDescription ?? "Set up this harness in Other apps before launching."
+            message = (error as? ConnectedAppsError)?.localizedDescription ?? "Set up this harness in Apps before launching."
+        }
+    }
+
+    /// Launches a local coding tool inside an embedded PTY against this Mac's
+    /// loopback API, reading the 0600 `~/.config/macprovider/local-api.key`
+    /// inside a `set +x` launcher script so no secret appears in argv.
+    func startLocal(
+        harness localHarness: LocalAPIHarness,
+        executable: URL?,
+        loginPath: String?,
+        baseURL: String,
+        model: String,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) {
+        guard !Self.isTerminating else {
+            message = "Malibu is quitting. New terminal sessions cannot start."
+            return
+        }
+        guard !started, !closing else { return }
+        guard let executable, let loginPath else {
+            message = "\(localHarness.displayName) CLI was not found. Locate its binary to launch."
+            return
+        }
+        guard localHarness != .cursor else {
+            message = "Cursor is a desktop app; copy the Base URL and local key into Cursor Settings."
+            return
+        }
+        do {
+            let keyURL = home.appendingPathComponent(".config/macprovider/local-api.key")
+            guard LocalAPIKeyReader.readLocalKey(homeDirectory: home) != nil else {
+                message = "Enable Local API first so \(localHarness.displayName) can authenticate."
+                return
+            }
+            let spec = localHarness.launchSpec(baseURL: baseURL, model: model, apiKey: "")
+            let dir = home.appendingPathComponent("Library/Application Support/Malibu/clients/local/\(UUID().uuidString)", isDirectory: true)
+            let script = dir.appendingPathComponent("Launch.command")
+            var envLines: [String] = []
+            for key in spec.env.keys.sorted() {
+                let value = spec.env[key] ?? ""
+                if value == LocalAPIHarness.keyFileSubshellPlaceholder {
+                    envLines.append("\(key)=$(/bin/cat -- \"$KEY_FILE\")")
+                } else {
+                    envLines.append("\(key)=\(ConnectedAppConfiguration.shell(value))")
+                }
+                envLines.append("export \(key)")
+            }
+            let argPart = spec.args.map(ConnectedAppConfiguration.shell).joined(separator: " ")
+            let execLine = argPart.isEmpty
+                ? "exec \(ConnectedAppConfiguration.shell(executable.path))"
+                : "exec \(ConnectedAppConfiguration.shell(executable.path)) \(argPart)"
+            let scriptText = """
+            #!/bin/sh
+            set +x
+            set -eu
+            KEY_FILE=\(ConnectedAppConfiguration.shell(keyURL.path))
+            if [ ! -f "$KEY_FILE" ] || [ -L "$KEY_FILE" ]; then exit 1; fi
+            \(envLines.joined(separator: "\n"))
+            \(execLine)
+
+            """
+            try ConnectedConfigTransaction.replace(
+                script,
+                expected: ConnectedConfigSnapshot(bytes: nil, mode: nil),
+                bytes: Data(scriptText.utf8),
+                mode: 0o700
+            )
+            cleanupDirectory = dir
+            let environment = try HarnessCatalog.launchEnvironment(loginPath: loginPath, extra: ["TERM": "xterm-256color"])
+            let view = EmbeddedProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+            view.onTermination = { [weak self] exitCode in
+                self?.processTerminated(exitCode: exitCode)
+            }
+            view.startProcess(
+                executable: "/bin/sh",
+                args: [script.path],
+                environment: environment.map { "\($0.key)=\($0.value)" },
+                currentDirectory: workingDirectory.path
+            )
+            guard view.process.running, view.process.shellPid > 1 else {
+                cleanup()
+                message = "The terminal could not start."
+                return
+            }
+            processGroup = view.process.shellPid
+            leaderIdentity = Self.identity(of: processGroup)
+            for _ in 0..<100 {
+                sessionMembers = Self.members(ofSession: processGroup)
+                if !sessionMembers.isEmpty { break }
+                usleep(1_000)
+            }
+            if sessionMembers.isEmpty, let leaderIdentity { sessionMembers[processGroup] = leaderIdentity }
+            monitorGroup()
+            terminalView = view
+            started = true
+            message = "Running against this Mac (\(model)). Customer work keeps priority."
+            Self.active[id] = self
+        } catch {
+            cleanup()
+            message = (error as? ConnectedAppsError)?.localizedDescription ?? "Could not start local session."
         }
     }
 
@@ -284,9 +390,9 @@ final class TerminalTabs: ObservableObject {
     }
 
     @discardableResult
-    func add(_ harness: TerminalHarness) -> TerminalSession? {
+    func add(_ harness: TerminalHarness, customTitle: String? = nil) -> TerminalSession? {
         guard sessions.count < Self.limit else { return nil }
-        let session = TerminalSession(harness: harness)
+        let session = TerminalSession(harness: harness, customTitle: customTitle)
         if let folder = projectFolder() { session.workingDirectory = folder }
         sessions.append(session)
         selection = session.id

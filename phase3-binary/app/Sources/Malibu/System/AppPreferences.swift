@@ -23,6 +23,10 @@ final class AppPreferences: ObservableObject {
     @Published private(set) var keepsDockIcon: Bool
     /// The ⌥Space quick-ask shortcut. Off until the user turns it on.
     @Published private(set) var quickAskEnabled: Bool
+    /// Developer mode: reveals Chat token/tok/s stats and extra telemetry.
+    @Published private(set) var developerModeEnabled: Bool
+    /// Latest release/news entry already seen by the user.
+    @Published private(set) var lastSeenNewsID: String?
     /// macOS refused the shortcut in this run; never stored.
     @Published private(set) var quickAskShortcutUnavailable = false
     @Published private(set) var persistenceFailed: Bool
@@ -48,6 +52,8 @@ final class AppPreferences: ObservableObject {
         showsMenuBarIcon = stored["showsMenuBarIcon"] as? Bool ?? true
         keepsDockIcon = stored["keepsDockIcon"] as? Bool ?? false
         quickAskEnabled = stored["quickAskEnabled"] as? Bool ?? false
+        developerModeEnabled = stored["developerModeEnabled"] as? Bool ?? false
+        lastSeenNewsID = stored["lastSeenNewsID"] as? String
         persistenceFailed = fileExists && parsedStored == nil
 
         // Malibu must remain reachable when it has no open windows.
@@ -83,6 +89,16 @@ final class AppPreferences: ObservableObject {
         persist()
     }
 
+    func setDeveloperModeEnabled(_ enabled: Bool) {
+        developerModeEnabled = enabled
+        persist()
+    }
+
+    func setLastSeenNewsID(_ id: String?) {
+        lastSeenNewsID = id
+        persist()
+    }
+
     func setQuickAskShortcutUnavailable(_ unavailable: Bool) {
         quickAskShortcutUnavailable = unavailable
     }
@@ -93,6 +109,12 @@ final class AppPreferences: ObservableObject {
         value["showsMenuBarIcon"] = showsMenuBarIcon
         value["keepsDockIcon"] = keepsDockIcon
         value["quickAskEnabled"] = quickAskEnabled
+        value["developerModeEnabled"] = developerModeEnabled
+        if let lastSeenNewsID {
+            value["lastSeenNewsID"] = lastSeenNewsID
+        } else {
+            value.removeValue(forKey: "lastSeenNewsID")
+        }
         do {
             let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
             try fileManager.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)

@@ -128,6 +128,30 @@ final class LocalImageGenerationTests: XCTestCase {
         XCTAssertEqual(idle, .idle)
     }
 
+    func testStatusIncludesModelMetadataAndStatOnlyInstallCheck() async throws {
+        let missingService = LocalImageGeneration(
+            backend: FakeImageBackend(events: ImageEvents(), failure: false, blocking: false, installed: false),
+            lifecycle: LocalCreativeLifecycle(pause: {}, drain: {}, unloadLanguage: {}, restoreLanguage: {}, resume: {}),
+            physicalBytes: 32 * 1_073_741_824,
+            availableBytes: { 32 * 1_073_741_824 }
+        )
+        let missingStatus = await missingService.status()
+        XCTAssertEqual(missingStatus["model_installed"] as? Bool, false)
+        XCTAssertEqual(missingStatus["model_name"] as? String, "stabilityai/sdxl-turbo")
+        XCTAssertEqual(missingStatus["model_size_bytes"] as? Int64, 6_941_184_574)
+
+        let installedService = LocalImageGeneration(
+            backend: FakeImageBackend(events: ImageEvents(), failure: false, blocking: false, installed: true),
+            lifecycle: LocalCreativeLifecycle(pause: {}, drain: {}, unloadLanguage: {}, restoreLanguage: {}, resume: {}),
+            physicalBytes: 32 * 1_073_741_824,
+            availableBytes: { 32 * 1_073_741_824 }
+        )
+        let installedStatus = await installedService.status()
+        XCTAssertEqual(installedStatus["model_installed"] as? Bool, true)
+        XCTAssertEqual(installedStatus["model_name"] as? String, "stabilityai/sdxl-turbo")
+        XCTAssertEqual(installedStatus["model_size_bytes"] as? Int64, 6_941_184_574)
+    }
+
     func testDrainTimeoutResumesWithoutUnloadingLanguage() async throws {
         let events = ImageEvents()
         let service = LocalImageGeneration(backend: FakeImageBackend(events: events, failure: false, blocking: false),
@@ -518,6 +542,8 @@ private struct FakeImageBackend: LocalImageBackend {
     let events: ImageEvents
     let failure: Bool
     let blocking: Bool
+    var installed: Bool = false
+    func isInstalledOnDisk() -> Bool { installed }
     func prepare(quantized: Bool, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
         await events.add("prepare"); progress(50, 100)
     }

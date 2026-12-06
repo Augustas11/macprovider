@@ -120,6 +120,33 @@ enum ProviderConfig {
         return parsePolicyBool(raw) == true
     }
 
+    /// Ensures `~/.config/macprovider/local-api.key` (0600) exists and persists
+    /// `local_api_key_path` in `config.yaml` under the config lock so local
+    /// coding agents can authenticate over loopback even in Earn mode (#2672).
+    @discardableResult
+    static func enableLocalAPIKey(paths: ProviderPaths = .current) throws -> String {
+        let keyURL = paths.configFile.deletingLastPathComponent().appendingPathComponent("local-api.key")
+        let key = try LocalAPIKeyStore.loadOrCreate(path: keyURL.path)
+        let configDir = paths.configFile.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: configDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let lockFD = try acquireConfigMutationLock(paths: paths)
+        defer { releaseConfigMutationLock(lockFD) }
+        let existing = readTrustedConfigContents(paths: paths) ?? ""
+        if parseTopLevelValue(named: "local_api_key_path", from: existing) == nil {
+            let updated = upsertingTopLevelLine(
+                named: "local_api_key_path",
+                line: "local_api_key_path: \"~/.config/macprovider/local-api.key\"",
+                into: existing
+            )
+            try atomicWrite0600(Data(updated.utf8), to: paths.configFile)
+        }
+        return key
+    }
+
     static func writeLocalOnlyConfig(
         model: String,
         port: Int = 8080,

@@ -28,11 +28,15 @@ final class AgentModelTargetTests: XCTestCase {
     }
 
     func testLocalOriginHeaderOccursExactlyOnce() throws {
-        let request = LocalChatTransport.completionRequest(at: try ChatEndpoint(port: 9042), body: Data())
+        let request = LocalChatTransport.completionRequest(at: try ChatEndpoint(port: 9042), body: Data(), localKey: nil)
         let headers = request.allHTTPHeaderFields ?? [:]
         XCTAssertEqual(headers.filter { $0.key.lowercased() == "x-macprovider-origin" }.count, 1)
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-MacProvider-Origin"), "local-app")
         XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+
+        let authed = LocalChatTransport.completionRequest(at: try ChatEndpoint(port: 9042), body: Data(), localKey: "mlbu_local_test")
+        XCTAssertEqual(authed.value(forHTTPHeaderField: "Authorization"), "Bearer mlbu_local_test")
+        XCTAssertEqual(authed.value(forHTTPHeaderField: "X-MacProvider-Origin"), "local-app")
     }
     func testPreemptionEndsAgentWithoutRetryOrToolExecution() async throws {
         let fake = AgentTestTransport(); fake.preempt = true

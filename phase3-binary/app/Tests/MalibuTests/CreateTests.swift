@@ -7,7 +7,7 @@ import XCTest
 final class CreateTests: XCTestCase {
     func testSidebarIncludesCreateInRequiredOrder() {
         XCTAssertEqual(MalibuSection.allCases.map(\.title),
-                       ["Chat", "Swarms", "Terminal", "Create", "Agents", "Tasks", "Models", "Usage", "Earn", "Settings", "Diagnostics"])
+                       ["Chat", "Apps", "Create", "Automations", "Models", "Usage", "Earn", "Settings"])
         XCTAssertEqual(MalibuNavigation(persistedValue: "create").selection, .create)
     }
 
@@ -202,12 +202,41 @@ final class CreateTests: XCTestCase {
         XCTAssertEqual(store.images.count, 1); XCTAssertNil(store.notice)
     }
 
-    private func status(phase: CreatePhase = .idle, ram: UInt64 = 32, available: Bool = true) throws -> CreateStatus {
+    func testUninstalledModelRequiresConfirmationAndNetworkTargetDisablesGenerate() async throws {
+        let home = try temporaryHome(); defer { try? FileManager.default.removeItem(at: home) }
+        let transport = FakeCreateTransport()
+        transport.image = try png()
+        transport.current = try status(modelInstalled: false)
+        let store = CreateStore(transport: transport, gallery: CreateGallery(home: home))
+        store.prompt = "A calm fjord"
+        await store.refresh(port: 8080)
+
+        XCTAssertTrue(store.needsModelDownloadConfirmation)
+        XCTAssertEqual(store.status?.modelName, CreateStatus.defaultModelName)
+        XCTAssertEqual(store.status?.modelSizeBytes, CreateStatus.defaultModelSizeBytes)
+
+        store.generate()
+        XCTAssertTrue(store.showingDownloadConfirm)
+        XCTAssertFalse(store.isRunning)
+
+        store.confirmDownloadAndGenerate()
+        XCTAssertFalse(store.showingDownloadConfirm)
+        await store.waitForGeneration()
+        XCTAssertEqual(store.images.count, 1)
+
+        store.target = .malibuNetwork
+        XCTAssertFalse(store.canGenerate)
+        store.target = .thisMac
+        XCTAssertTrue(store.canGenerate)
+    }
+
+    private func status(phase: CreatePhase = .idle, ram: UInt64 = 32, available: Bool = true, modelInstalled: Bool = true) throws -> CreateStatus {
         try CreateStatus.parse(JSONSerialization.data(withJSONObject: [
             "local_status_contract": ["capabilities": ["local_image_generation_v1"]],
             "local_image_generation": ["state": phase.rawValue, "progress": 0.5, "downloaded_bytes": 500,
                 "total_bytes": 1000, "physical_memory_bytes": ram * 1_073_741_824, "available": available,
-                "unavailable_reason": "memory_code_not_for_display"]]))
+                "unavailable_reason": "memory_code_not_for_display", "model_installed": modelInstalled,
+                "model_name": "stabilityai/sdxl-turbo", "model_size_bytes": 6_941_184_574]]))
     }
     private func temporaryHome() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

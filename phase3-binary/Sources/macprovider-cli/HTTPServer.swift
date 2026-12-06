@@ -3494,7 +3494,10 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 "state": "idle", "available": false, "progress": 0,
                 "downloaded_bytes": 0, "total_bytes": 0,
                 "physical_memory_bytes": ProcessInfo.processInfo.physicalMemory,
-                "unavailable_reason": "Image generation requires the native MLX provider runtime."
+                "unavailable_reason": "Image generation requires the native MLX provider runtime.",
+                "model_installed": false,
+                "model_name": "stabilityai/sdxl-turbo",
+                "model_size_bytes": 6_941_184_574
             ],
             "conversation_cache": conversationCacheCounters.jsonObject,
             "binary_version": CoordinatorClient.binaryVersion,

@@ -17,7 +17,7 @@ final class TerminalBackendTests: XCTestCase {
         XCTAssertTrue(catalog.isInstalled(.claudeCode))
         XCTAssertFalse(catalog.isInstalled(.codex))
         let commands = await counter.commands
-        XCTAssertEqual(commands, ["claude", "codex", "opencode", "crush", "goose"])
+        XCTAssertEqual(commands, ["claude", "codex", "opencode", "crush", "goose", "pi", "hermes"])
         XCTAssertEqual(TerminalHarness.allCases.map(\.title), ["Shell", "Claude Code", "Codex", "OpenCode", "Crush", "Goose"])
     }
 

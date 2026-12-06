@@ -33,5 +33,9 @@
 	</dict>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 Malibu AI, Inc.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Malibu uses the microphone so you can dictate a message on this Mac.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Malibu turns speech into text on this Mac.</string>
 </dict>
 </plist>

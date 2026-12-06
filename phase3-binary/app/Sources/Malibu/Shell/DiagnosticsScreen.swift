@@ -170,7 +170,7 @@ struct DiagnosticsScreen: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(MalibuSection.diagnostics.title)
+                Text(String(localized: "Diagnostics", comment: "Diagnostics header title"))
                     .font(.title2.weight(.semibold))
                 Spacer()
                 Button(DashboardCopy.exportDiagnosticsTitle) { onExportDiagnostics() }

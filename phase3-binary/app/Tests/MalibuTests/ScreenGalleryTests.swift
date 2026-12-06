@@ -53,6 +53,15 @@ final class ScreenGalleryTests: XCTestCase {
         let flow = SwarmStarterTemplate.researchDraftReview.makeDefinition(defaultAgentID: writer.id)
         try runtime.swarms.save(flow)
 
+        let configDir = URL(fileURLWithPath: actual, isDirectory: true)
+            .appendingPathComponent(".config/macprovider", isDirectory: true)
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+        let usageDBURL = configDir.appendingPathComponent("usage.sqlite")
+        if let writer = try? LocalUsageStore(path: usageDBURL.path) {
+            writer.record(model: "qwen3.6-35b-a3b", scope: .local, promptTokens: 2_400, cachedTokens: 1_900, outputTokens: 420, prefillMS: 120, decodeMS: 6_200)
+            writer.record(model: "llama-3.2-3b-instruct", scope: .local, promptTokens: 800, cachedTokens: 600, outputTokens: 150, prefillMS: 40, decodeMS: 1_100)
+        }
+
         let stores = ShellStores(
             models: models,
             chat: chatStore,
@@ -70,24 +79,39 @@ final class ScreenGalleryTests: XCTestCase {
                 window.setContentSize(NSSize(width: width, height: width == 820 ? 620 : 800))
                 for section in MalibuSection.allCases {
                     navigation.show(section)
-                    if section == .swarms { navigation.swarmID = nil }
+                    if section == .automations {
+                        navigation.automationsTab = .agents
+                        navigation.swarmID = nil
+                    }
+                    if section == .settings {
+                        navigation.settingsTab = .general
+                    }
                     if section == .chat {
-                        settle(0.4)
+                        await settle(0.4)
                         chatStore.openConversation(chat.id)
                     }
-                    try draw(window, to: output.appendingPathComponent("\(section.rawValue)-\(width)-\(scheme).png"))
+                    try await draw(window, to: output.appendingPathComponent("\(section.rawValue)-\(width)-\(scheme).png"))
                 }
+                navigation.show(.automations)
+                navigation.automationsTab = .tasks
+                try await draw(window, to: output.appendingPathComponent("automations-tasks-\(width)-\(scheme).png"))
                 navigation.showSwarm(flow.id)
-                try draw(window, to: output.appendingPathComponent("swarm-flow-\(width)-\(scheme).png"))
+                try await draw(window, to: output.appendingPathComponent("swarm-flow-\(width)-\(scheme).png"))
                 navigation.showModels(.onThisMac)
-                try draw(window, to: output.appendingPathComponent("models-onthismac-\(width)-\(scheme).png"))
+                try await draw(window, to: output.appendingPathComponent("models-onthismac-\(width)-\(scheme).png"))
+                navigation.showSettings(.toolsAndMCP)
+                try await draw(window, to: output.appendingPathComponent("settings-mcp-\(width)-\(scheme).png"))
+                navigation.showSettings(.providerAndPayout)
+                try await draw(window, to: output.appendingPathComponent("settings-payouts-\(width)-\(scheme).png"))
+                navigation.showSettings(.diagnostics)
+                try await draw(window, to: output.appendingPathComponent("settings-diagnostics-\(width)-\(scheme).png"))
             }
             let palette = CommandPalette(
                 items: CommandPalette.items(navigation: navigation, models: models.rows, canSwitchModel: true,
                                             chatModels: [], swarms: runtime.swarms.swarms, newChat: {}, chatWith: { _ in }, switchTo: { _ in })
             ) { _ in }
-            try draw(panel(palette, name), to: output.appendingPathComponent("palette-\(scheme).png"))
-            try draw(panel(MenuBarGlance(agent: agent) { _ in }, name), to: output.appendingPathComponent("glance-\(scheme).png"))
+            try await draw(panel(palette, name), to: output.appendingPathComponent("palette-\(scheme).png"))
+            try await draw(panel(MenuBarGlance(agent: agent) { _ in }, name), to: output.appendingPathComponent("glance-\(scheme).png"))
         }
     }
 
@@ -100,13 +124,16 @@ final class ScreenGalleryTests: XCTestCase {
         return window
     }
 
-    private func settle(_ seconds: TimeInterval) {
+    private func settle(_ seconds: TimeInterval) async {
         let end = Date().addingTimeInterval(seconds)
-        while Date() < end { RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05)) }
+        while Date() < end {
+            try? await Task.sleep(for: .milliseconds(50))
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
     }
 
-    private func draw(_ window: NSWindow, to file: URL) throws {
-        settle(0.7)
+    private func draw(_ window: NSWindow, to file: URL) async throws {
+        await settle(0.7)
         let image = try XCTUnwrap(DashboardWindowE2ETests.capture(window))
         try XCTUnwrap(image.representation(using: .png, properties: [:])).write(to: file)
     }

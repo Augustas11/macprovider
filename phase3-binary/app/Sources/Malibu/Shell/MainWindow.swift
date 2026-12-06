@@ -1,52 +1,43 @@
 import AppKit
 import SwiftUI
 
-/// The sidebar sections of the main window (SPEC-025-R001). The order is the
-/// order shown; `isUtility` sections sit below the divider.
+/// The sidebar sections of the main window (SPEC-025-R001, #2672). The order
+/// is the order shown; `isUtility` sections sit at the bottom of the sidebar.
 enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
     case chat
-    case swarms
-    case terminal
+    case apps
     case create
-    case agents
-    case tasks
+    case automations
     case models
     case usage
     case earn
     case settings
-    case diagnostics
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .chat: return String(localized: "Chat", comment: "Sidebar section")
-        case .terminal: return String(localized: "Terminal", comment: "Sidebar section")
+        case .apps: return String(localized: "Apps", comment: "Sidebar section")
         case .create: return "Create"
-        case .agents: return "Agents"
-        case .swarms: return "Swarms"
-        case .tasks: return "Tasks"
+        case .automations: return "Automations"
         case .models: return String(localized: "Models", comment: "Sidebar section")
         case .usage: return String(localized: "Usage", comment: "Sidebar section")
         case .earn: return String(localized: "Earn", comment: "Sidebar section")
         case .settings: return String(localized: "Settings", comment: "Sidebar section")
-        case .diagnostics: return String(localized: "Diagnostics", comment: "Sidebar section")
         }
     }
 
     var systemImage: String {
         switch self {
         case .chat: return "bubble.left.and.bubble.right"
-        case .terminal: return "terminal"
+        case .apps: return "terminal"
         case .create: return "paintbrush.pointed"
-        case .agents: return "person.crop.rectangle.stack"
-        case .swarms: return "point.3.connected.trianglepath.dotted"
-        case .tasks: return "checklist"
+        case .automations: return "point.3.connected.trianglepath.dotted"
         case .models: return "square.stack.3d.up"
         case .usage: return "chart.bar.xaxis"
         case .earn: return "dollarsign.circle"
         case .settings: return "gearshape"
-        case .diagnostics: return "stethoscope"
         }
     }
 
@@ -54,40 +45,50 @@ enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
         switch value {
         case "dashboard", "provider": return .earn
         case "discover": return .models
-        case "connectedApps": return .terminal
+        case "connectedApps", "terminal": return .apps
+        case "agents", "tasks", "swarms": return .automations
+        case "diagnostics": return .settings
         default: return Self(rawValue: value)
         }
     }
 
-    var isUtility: Bool { self == .settings || self == .diagnostics }
+    var isUtility: Bool { self == .settings }
     static var primary: [MalibuSection] { allCases.filter { !$0.isUtility } }
     static var utility: [MalibuSection] { allCases.filter(\.isUtility) }
 
-    /// Sidebar groups (SPEC-025-R001).
-    static let workspace: [MalibuSection] = [.chat, .swarms, .terminal, .create]
-    static let automation: [MalibuSection] = [.agents, .tasks]
+    /// Sidebar groups (SPEC-025-R001, #2672).
+    static let workspace: [MalibuSection] = [.chat, .apps, .create, .automations]
     static let engineAndNetwork: [MalibuSection] = [.models, .usage, .earn]
 
     var searchKeywords: [String] {
         switch self {
         case .chat: return ["conversation", "ask", "prompt", "ai"]
-        case .terminal: return ["shell", "claude", "codex", "opencode", "crush", "harness"]
+        case .apps: return ["terminal", "shell", "claude", "codex", "opencode", "cursor", "pi", "hermes", "crush", "harness", "local api", "connected apps"]
         case .create: return ["image", "sdxl", "gallery", "generate"]
-        case .agents: return ["mcp", "tools", "named agent"]
-        case .swarms: return ["panel", "team", "legion", "flow", "council", "multi-agent", "worktree"]
-        case .tasks: return ["cron", "schedule", "automation"]
+        case .automations: return ["agents", "tasks", "swarms", "mcp", "tools", "cron", "schedule", "panel", "team", "legion", "flow", "council", "worktree"]
         case .models: return ["weights", "download", "switch", "browse", "recommended"]
         case .usage: return ["stats", "serving", "quota", "tokens", "heatmap", "speed"]
         case .earn: return ["provider", "usdc", "payout", "pause", "resume", "dashboard"]
-        case .settings: return ["local api", "connected apps", "quick-connect", "wallet", "updates", "dock", "menu bar"]
-        case .diagnostics: return ["logs", "export", "reset", "repair", "health"]
+        case .settings: return ["diagnostics", "logs", "export", "reset", "repair", "wallet", "updates", "dock", "menu bar", "mcp", "developer"]
         }
     }
 }
 
-/// One navigation owner retains model-tab destinations when restoring legacy links.
+/// One navigation owner retains tab destinations when restoring legacy links.
 @MainActor
 final class MalibuNavigation: ObservableObject {
+    enum AutomationsTab: String, CaseIterable, Identifiable {
+        case agents, tasks, swarms
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .agents: return "Agents"
+            case .tasks: return "Tasks"
+            case .swarms: return "Swarms"
+            }
+        }
+    }
+
     static let lastSectionDefaultsKey = "malibu.navigation.lastSection"
 
     @Published var selection: MalibuSection? = .chat {
@@ -98,9 +99,9 @@ final class MalibuNavigation: ObservableObject {
         }
     }
     @Published var modelsTab: ModelsHubTab = .recommended
+    @Published var automationsTab: AutomationsTab = .agents
     @Published var swarmID: UUID?
-    /// The Settings group to scroll to, cleared once shown.
-    @Published var settingsGroup: SettingsGroup?
+    @Published var settingsTab: SettingsTab = .general
 
     private let persistSelection: ((MalibuSection) -> Void)?
 
@@ -116,18 +117,32 @@ final class MalibuNavigation: ObservableObject {
         selection = .models
     }
 
-    func showSettings(_ group: SettingsGroup) {
-        settingsGroup = group
+    func showSettings(_ tab: SettingsTab) {
+        settingsTab = tab
         selection = .settings
     }
 
+    func showDiagnostics() {
+        showSettings(.diagnostics)
+    }
+
+    func showAutomations(_ tab: AutomationsTab) {
+        automationsTab = tab
+        selection = .automations
+    }
+
     func showSwarm(_ id: UUID) {
+        automationsTab = .swarms
         swarmID = id
-        selection = .swarms
+        selection = .automations
     }
 
     func showPersistedValue(_ value: String) {
         if value == "discover" { modelsTab = .browse }
+        if value == "diagnostics" { settingsTab = .diagnostics }
+        if value == "agents" { automationsTab = .agents }
+        if value == "tasks" { automationsTab = .tasks }
+        if value == "swarms" { automationsTab = .swarms }
         selection = MalibuSection.migrated(value) ?? .chat
     }
 }
@@ -263,8 +278,10 @@ struct MainShellView: View {
     @ObservedObject private var usageStore: BuyerUsageStore
     @StateObject private var terminalWorkspace = TerminalWorkspace()
     @StateObject private var createStore = CreateStore()
+    @StateObject private var updatesNewsStore = UpdatesNewsStore()
     private let stores: ShellStores
     @State private var showingCommandPalette = false
+    @State private var showingUpdatesNews = false
     @State private var paletteAction: (() -> Void)?
     @State private var switchRow: MalibuModelRow?
 
@@ -341,6 +358,29 @@ struct MainShellView: View {
         .sheet(item: $switchRow) { row in
             ModelSwitchSheet(store: modelStore, row: row, isRevert: false) { switchRow = nil }
         }
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                Button {
+                    showingUpdatesNews.toggle()
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "newspaper")
+                        if updatesNewsStore.hasUnread || AgentSnapshotPresenter.updateAvailable(agent.snapshot) {
+                            Circle()
+                                .fill(MalibuBrand.coral)
+                                .frame(width: 7, height: 7)
+                                .offset(x: 3, y: -2)
+                        }
+                    }
+                }
+                .help("Updates & News")
+                .accessibilityLabel("Updates and News")
+                .accessibilityIdentifier("malibu.toolbar.updates")
+                .popover(isPresented: $showingUpdatesNews, arrowEdge: .bottom) {
+                    UpdatesNewsPopover(agent: agent, store: updatesNewsStore)
+                }
+            }
+        }
     }
 
     private var paletteItems: [CommandPalette.Item] {
@@ -390,7 +430,6 @@ struct MainShellView: View {
 
             List(selection: $navigation.selection) {
                 Section("Workspace") { rows(MalibuSection.workspace) }
-                Section("Automation") { rows(MalibuSection.automation) }
                 Section("Engine & Network") { rows(MalibuSection.engineAndNetwork) }
                 Section { rows(MalibuSection.utility) }
             }
@@ -462,6 +501,7 @@ struct MainShellView: View {
             EarnScreen(
                 agent: agent,
                 navigate: navigation.show,
+                openDiagnostics: navigation.showDiagnostics,
                 browseModels: { navigation.showModels(.browse) },
                 onThisMacModels: { navigation.showModels(.onThisMac) },
                 onExportDiagnostics: onExportDiagnostics,
@@ -469,25 +509,22 @@ struct MainShellView: View {
             )
         case .chat:
             ChatScreen(agent: agent, store: chatStore)
-        case .terminal:
-            TerminalScreen(workspace: terminalWorkspace)
+        case .apps:
+            AppsScreen(workspace: terminalWorkspace, agent: agent)
         case .create:
             CreateScreen(store: createStore)
-        case .agents:
-            AgentsScreen(store: AgentTaskRuntime.shared.agents)
-        case .swarms:
-            SwarmsScreen(store: AgentTaskRuntime.shared.swarms, runner: AgentTaskRuntime.shared.swarmRunner, agents: AgentTaskRuntime.shared.agents, selection: $navigation.swarmID)
-        case .tasks:
-            TasksScreen(store: AgentTaskRuntime.shared.tasks, scheduler: AgentTaskRuntime.shared.scheduler, agents: AgentTaskRuntime.shared.agents, swarms: AgentTaskRuntime.shared.swarms)
+        case .automations:
+            AutomationsScreen(tab: $navigation.automationsTab, swarmSelection: $navigation.swarmID)
         case .models:
             ModelsHubScreen(store: modelStore, agent: agent, selection: $navigation.modelsTab)
         case .usage:
-            UsageScreen(store: usageStore, agent: agent, models: modelStore, openTerminal: { navigation.show(.terminal) })
+            UsageScreen(store: usageStore, agent: agent, models: modelStore, openTerminal: { navigation.show(.apps) })
         case .settings:
-            SettingsScreen(agent: agent, group: $navigation.settingsGroup)
-        case .diagnostics:
-            DiagnosticsScreen(
+            SettingsScreen(
                 agent: agent,
+                chatStore: chatStore,
+                tab: $navigation.settingsTab,
+                openApps: { navigation.show(.apps) },
                 onExportDiagnostics: onExportDiagnostics,
                 onResetProvider: onResetProvider
             )

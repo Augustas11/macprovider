@@ -128,18 +128,8 @@ private struct AgentEditor: View {
     @State private var localCapability: ChatCapability?
     @State private var status: String?
     @State private var loading = false
-    @State private var serverName = ""
-    @State private var serverCommand = ""
-    @State private var serverURL = ""
-    @State private var serverArguments = ""
-    @State private var serverEnvironment = ""
-    private var canAddMCPServer: Bool {
-        guard !serverName.isEmpty, agent.servers.count < 8 else { return false }
-        let url = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let commandOK = serverCommand.hasPrefix("/") && url.isEmpty
-        let urlOK = serverCommand.isEmpty && MCPServerConfiguration.acceptedURL(url) != nil
-        return commandOK || urlOK
-    }
+    @State private var samplingExpanded = false
+    @State private var showingAddMCP = false
 
     private var stopText: Binding<String> {
         Binding(get: { agent.sampling.stop.joined(separator: ", ") },
@@ -168,7 +158,7 @@ private struct AgentEditor: View {
                             Text("Choose a model").tag("")
                             ForEach(models) { Text($0.id).tag($0.id) }
                         }
-                        Text("Network requests use the buyer key saved in Settings → Connected apps.").font(.caption)
+                        Text("Network requests use the buyer key connected in Apps.").font(.caption)
                     } else {
                         Text(localCapability?.model ?? "No eligible model loaded")
                         Text("This Mac needs guaranteed tool selection. Customer work has priority; local work is never earnings.").font(.caption)
@@ -183,13 +173,24 @@ private struct AgentEditor: View {
                             Button("Remove") { agent.workspacePath = nil; agent.workspacePaths = nil }
                         }
                     }
-                    Section("Sampling defaults") {
-                        TextField("Temperature", value: $agent.sampling.temperature, format: .number)
-                        TextField("Top P", value: $agent.sampling.topP, format: .number)
-                        Stepper("Top K: \(agent.sampling.topK)", value: $agent.sampling.topK, in: 0...100)
-                        TextField("Seed", value: $agent.sampling.seed, format: .number)
-                        TextField("Stop sequences, comma separated", text: stopText)
-                        Stepper("Output tokens: \(agent.sampling.maxTokens)", value: $agent.sampling.maxTokens, in: 1...2048)
+                    Section {
+                        DisclosureGroup("Advanced sampling", isExpanded: $samplingExpanded) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Spacer()
+                                    Button("Reset to defaults") { agent.sampling = AgentSampling() }
+                                        .font(.caption)
+                                }
+                                TextField("Temperature", value: $agent.sampling.temperature, format: .number)
+                                TextField("Top P", value: $agent.sampling.topP, format: .number)
+                                Stepper("Top K: \(agent.sampling.topK)", value: $agent.sampling.topK, in: 0...100)
+                                TextField("Seed", value: $agent.sampling.seed, format: .number)
+                                TextField("Stop sequences, comma separated", text: stopText)
+                                Stepper("Output tokens: \(agent.sampling.maxTokens)", value: $agent.sampling.maxTokens, in: 1...2048)
+                            }
+                            .padding(.top, 6)
+                        }
+                        .accessibilityIdentifier("malibu.agents.advanced-sampling")
                     }
                     Section("MCP servers") {
                         ForEach(agent.servers) { server in
@@ -202,17 +203,9 @@ private struct AgentEditor: View {
                                 Button("Remove") { agent.servers.removeAll { $0.id == server.id } }
                             }
                         }
-                        TextField("Server name", text: $serverName)
-                        TextField("Command (absolute path)", text: $serverCommand)
-                        TextField("URL", text: $serverURL)
-                        VStack(alignment: .leading) {
-                            Text("Arguments · one per line").font(.caption)
-                            TextEditor(text: $serverArguments).frame(height: 55)
-                            Text("Environment · NAME=value, one per line").font(.caption)
-                            TextEditor(text: $serverEnvironment).frame(height: 55)
-                        }
-                        Button("Add server") { addServer() }
-                            .disabled(!canAddMCPServer)
+                        Button("Add server…") { showingAddMCP = true }
+                            .disabled(agent.servers.count >= 8)
+                            .accessibilityIdentifier("malibu.agents.mcp-add")
                         Text("Each MCP tool call needs approval. Tool results cannot grant permission.").font(.caption)
                     }
                 }.formStyle(.grouped)
@@ -222,9 +215,15 @@ private struct AgentEditor: View {
                 Button("Cancel") { dismiss() }
                 Button("Save") { save(agent) }.buttonStyle(.borderedProminent).disabled(!canSave)
             }
-        }.padding(20).frame(width: 620, height: 730)
+        }.padding(20).frame(width: 620, height: 680)
         .task { await refreshModels() }
         .onChange(of: agent.target) { _, _ in Task { await refreshModels() } }
+        .sheet(isPresented: $showingAddMCP) {
+            AddMCPServerSheet(existingCount: agent.servers.count) { added in
+                agent.servers.append(contentsOf: added.prefix(max(0, 8 - agent.servers.count)))
+                status = nil
+            }
+        }
     }
 
     private func refreshModels() async {
@@ -265,30 +264,5 @@ private struct AgentEditor: View {
             agent.workspacePaths = urls.map(\.path)
         }
         status = nil
-    }
-
-    private func addServer() {
-        let url = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if serverCommand.isEmpty, MCPServerConfiguration.acceptedURL(url) != nil {
-            let server = MCPServerConfiguration(id: UUID(), name: serverName, url: url)
-            guard server.isAcceptable else { status = "Check the MCP server command or URL."; return }
-            agent.servers.append(server)
-            serverName = ""; serverCommand = ""; serverURL = ""; serverArguments = ""; serverEnvironment = ""; status = nil
-            return
-        }
-        var environment: [String: String] = [:]
-        for line in serverEnvironment.split(separator: "\n") {
-            let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard parts.count == 2, !parts[0].isEmpty else { status = "Use NAME=value for each environment variable."; return }
-            environment[String(parts[0])] = String(parts[1])
-        }
-        do { _ = try ProcessEnvironmentSanitizer.sanitized(extraEnvironment: environment) }
-        catch { status = "Check the server environment values."; return }
-        let server = MCPServerConfiguration(id: UUID(), name: serverName, command: serverCommand,
-                                            arguments: serverArguments.split(separator: "\n", omittingEmptySubsequences: false).map(String.init).filter { !$0.isEmpty },
-                                            environment: environment)
-        guard server.isAcceptable else { status = "Check the MCP server command or URL."; return }
-        agent.servers.append(server)
-        serverName = ""; serverCommand = ""; serverURL = ""; serverArguments = ""; serverEnvironment = ""; status = nil
     }
 }

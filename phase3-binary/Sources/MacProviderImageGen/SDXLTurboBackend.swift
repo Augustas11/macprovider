@@ -49,6 +49,10 @@ public actor SDXLTurboBackend {
         directory = modelDirectory.appendingPathComponent("sdxl-turbo-\(SDXLTurboManifest.revision)", isDirectory: true)
     }
 
+    nonisolated public func isInstalledOnDisk() -> Bool {
+        ImageWeightDownloader.isInstalled(in: directory)
+    }
+
     public func prepare(
         quantized: Bool,
         progress: @escaping @Sendable (ImageDownloadProgress) -> Void

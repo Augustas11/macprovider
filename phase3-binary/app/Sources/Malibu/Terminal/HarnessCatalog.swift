@@ -45,8 +45,9 @@ struct HarnessExecutable: Sendable {
 @MainActor
 final class HarnessCatalog: ObservableObject {
     @Published private(set) var executables: [TerminalHarness: HarnessExecutable] = [:]
+    @Published private(set) var commandExecutables: [String: HarnessExecutable] = [:]
     @Published private(set) var detected = false
-    private var detection: Task<[TerminalHarness: HarnessExecutable], Never>?
+    private var detection: Task<([TerminalHarness: HarnessExecutable], [String: HarnessExecutable]), Never>?
     private let resolver: @Sendable (String) async -> HarnessExecutable?
 
     init(resolver: @escaping @Sendable (String) async -> HarnessExecutable? = HarnessCatalog.resolve) {
@@ -57,6 +58,10 @@ final class HarnessCatalog: ObservableObject {
         harness == .shell || executables[harness] != nil
     }
 
+    func executable(for command: String) -> HarnessExecutable? {
+        commandExecutables[command]
+    }
+
     /// Concurrent callers share the same detection, including negative results.
     func detect() async {
         if detected { return }
@@ -64,13 +69,26 @@ final class HarnessCatalog: ObservableObject {
             let resolver = resolver
             detection = Task {
                 var result: [TerminalHarness: HarnessExecutable] = [:]
+                var byCommand: [String: HarnessExecutable] = [:]
                 for harness in TerminalHarness.allCases where harness != .shell {
-                    if let executable = await resolver(harness.command) { result[harness] = executable }
+                    if let executable = await resolver(harness.command) {
+                        result[harness] = executable
+                        byCommand[harness.command] = executable
+                    }
                 }
-                return result
+                for extra in ["pi", "hermes"] {
+                    if let executable = await resolver(extra) {
+                        byCommand[extra] = executable
+                    }
+                }
+                return (result, byCommand)
             }
         }
-        if let detection { executables = await detection.value }
+        if let detection {
+            let resolved = await detection.value
+            executables = resolved.0
+            commandExecutables = resolved.1
+        }
         detected = true
     }
 
@@ -78,8 +96,12 @@ final class HarnessCatalog: ObservableObject {
         await resolve(command, environment: ProcessInfo.processInfo.environment)
     }
 
+    static let resolvableCommands: Set<String> = Set(
+        TerminalHarness.allCases.filter { $0 != .shell }.map(\.command) + ["pi", "hermes"]
+    )
+
     nonisolated static func resolve(_ command: String, environment inherited: [String: String]) async -> HarnessExecutable? {
-        guard TerminalHarness.allCases.contains(where: { $0 != .shell && $0.command == command }) else { return nil }
+        guard resolvableCommands.contains(command) else { return nil }
         return await Task.detached(priority: .utility) {
             let pipe = Pipe()
             var outputBytes = Data()

@@ -4,6 +4,7 @@ import SwiftUI
 struct EarnScreen: View {
     @ObservedObject var agent: MalibuAgent
     let navigate: (MalibuSection) -> Void
+    var openDiagnostics: (() -> Void)? = nil
     let browseModels: () -> Void
     let onThisMacModels: () -> Void
     let onExportDiagnostics: () -> Void
@@ -17,6 +18,7 @@ struct EarnScreen: View {
         DashboardView(
             agent: agent,
             navigate: navigate,
+            openDiagnostics: openDiagnostics,
             onExportDiagnostics: onExportDiagnostics,
             onResetProvider: onResetProvider,
             browseModels: browseModels,

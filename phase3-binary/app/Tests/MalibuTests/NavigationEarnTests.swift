@@ -11,7 +11,12 @@ final class NavigationEarnTests: XCTestCase {
         for value in ["dashboard", "provider"] {
             XCTAssertEqual(MalibuNavigation(persistedValue: value).selection, .earn)
         }
-        XCTAssertEqual(MalibuNavigation(persistedValue: "connectedApps").selection, .terminal)
+        for value in ["connectedApps", "terminal"] {
+            XCTAssertEqual(MalibuNavigation(persistedValue: value).selection, .apps)
+        }
+        let diag = MalibuNavigation(persistedValue: "diagnostics")
+        XCTAssertEqual(diag.selection, .settings)
+        XCTAssertEqual(diag.settingsTab, .diagnostics)
         let discover = MalibuNavigation(persistedValue: "discover")
         XCTAssertEqual(discover.selection, .models)
         XCTAssertEqual(discover.modelsTab, .browse)
@@ -23,10 +28,16 @@ final class NavigationEarnTests: XCTestCase {
 
     func testAgentTaskSidebarOrderAndLabels() {
         XCTAssertEqual(MalibuSection.allCases.map(\.title),
-                       ["Chat", "Swarms", "Terminal", "Create", "Agents", "Tasks", "Models", "Usage", "Earn", "Settings", "Diagnostics"])
-        XCTAssertEqual(MalibuNavigation(persistedValue: "agents").selection, .agents)
-        XCTAssertEqual(MalibuNavigation(persistedValue: "swarms").selection, .swarms)
-        XCTAssertEqual(MalibuNavigation(persistedValue: "tasks").selection, .tasks)
+                       ["Chat", "Apps", "Create", "Automations", "Models", "Usage", "Earn", "Settings"])
+        let agentsNav = MalibuNavigation(persistedValue: "agents")
+        XCTAssertEqual(agentsNav.selection, .automations)
+        XCTAssertEqual(agentsNav.automationsTab, .agents)
+        let swarmsNav = MalibuNavigation(persistedValue: "swarms")
+        XCTAssertEqual(swarmsNav.selection, .automations)
+        XCTAssertEqual(swarmsNav.automationsTab, .swarms)
+        let tasksNav = MalibuNavigation(persistedValue: "tasks")
+        XCTAssertEqual(tasksNav.selection, .automations)
+        XCTAssertEqual(tasksNav.automationsTab, .tasks)
     }
 
     func testModelLinksSelectTheirExactTab() {
@@ -81,7 +92,7 @@ final class NavigationEarnTests: XCTestCase {
             // the live strip and activity panel (#2535) say "requests" outside
             // the disclosure on purpose; "Current run" is a provider-details row.
             let detailLandmarks = ["Current run", "Endpoints (this Mac only)", "/v1/chat/completions",
-                                   "/v1/responses", "Logs and events are in Diagnostics"]
+                                   "/v1/responses", "Logs and events are in Settings → Diagnostics"]
             for landmark in detailLandmarks {
                 XCTAssertFalse(normalized(diagnostic).contains(normalized(landmark)),
                                "Provider details start collapsed: \(landmark)")

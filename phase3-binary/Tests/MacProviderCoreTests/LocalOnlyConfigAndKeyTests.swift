@@ -93,4 +93,54 @@ final class LocalOnlyConfigAndKeyTests: XCTestCase {
         XCTAssertTrue(fromCLI.localOnly)
         XCTAssertEqual(fromCLI.localAPIKeyPath, "/tmp/cli-local.key")
     }
+
+    func testLocalUsageStoreReadOnlyReadsPersistedHistoryAndRefusesSymlinks() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("malibu-usage-ro-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("usage.sqlite")
+        let writer = try LocalUsageStore(path: dbURL.path)
+        writer.record(
+            model: "mlx-community/Qwen3-8B-4bit",
+            scope: .local,
+            promptTokens: 120,
+            cachedTokens: 60,
+            outputTokens: 30,
+            prefillMS: 100,
+            decodeMS: 500
+        )
+
+        let reader = try XCTUnwrap(LocalUsageStore(readOnlyPath: dbURL.path))
+        let snap = reader.snapshot(days: 7, model: nil, scope: nil)
+        XCTAssertEqual(snap.session.requests, 0, "read-only reader has no in-memory session")
+        XCTAssertEqual(snap.allTime.requests, 1)
+        XCTAssertEqual(snap.allTime.promptTokens, 120)
+        XCTAssertEqual(snap.allTime.cachedTokens, 60)
+        XCTAssertEqual(snap.allTime.outputTokens, 30)
+        XCTAssertEqual(snap.models.map(\.model), ["mlx-community/Qwen3-8B-4bit"])
+
+        // Read-only instance must ignore mutating calls.
+        reader.record(
+            model: "ignored",
+            scope: .local,
+            promptTokens: 10,
+            cachedTokens: 0,
+            outputTokens: 10,
+            prefillMS: 10,
+            decodeMS: 10
+        )
+        XCTAssertEqual(reader.snapshot(days: 7).allTime.requests, 1)
+
+        // Missing path returns nil without creating a file.
+        let missing = dir.appendingPathComponent("missing.sqlite")
+        XCTAssertNil(LocalUsageStore(readOnlyPath: missing.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missing.path))
+
+        // Symlink must be refused by O_NOFOLLOW.
+        let link = dir.appendingPathComponent("link.sqlite")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: dbURL)
+        XCTAssertNil(LocalUsageStore(readOnlyPath: link.path))
+    }
 }

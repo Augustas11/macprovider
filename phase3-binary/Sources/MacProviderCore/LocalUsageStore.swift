@@ -180,11 +180,21 @@ public final class LocalUsageStore: @unchecked Sendable {
     private let lock = NSLock()
     private var db: OpaquePointer?
     private let calendar: Calendar
+    private let isReadOnly: Bool
     private var sessionByModelScope: [String: [String: Accumulator]] = [:]
     private var lastPrunedDay: String?
 
     public static func resolvedURL(path: String? = nil) -> URL {
         let raw = (path?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? defaultPath
+        if raw == "~" {
+            return FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+        }
+        if raw.hasPrefix("~/") {
+            let relative = String(raw.dropFirst(2))
+            return FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(relative)
+                .standardizedFileURL
+        }
         let expanded = (raw as NSString).expandingTildeInPath
         return URL(fileURLWithPath: expanded).standardizedFileURL
     }
@@ -220,6 +230,7 @@ public final class LocalUsageStore: @unchecked Sendable {
 
     public init(path: String? = nil, calendar: Calendar = .current) throws {
         self.calendar = calendar
+        self.isReadOnly = false
         let url = Self.resolvedURL(path: path)
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(
@@ -265,6 +276,39 @@ public final class LocalUsageStore: @unchecked Sendable {
         pruneLocked(now: Date())
     }
 
+    /// Read-only opener for Malibu.app (#2669) when the local inference HTTP
+    /// server is not running yet. Verifies an owner-only regular file without
+    /// following symlinks and never creates, migrates, or prunes the database.
+    public init?(readOnlyPath: String? = nil, calendar: Calendar = .current) {
+        self.calendar = calendar
+        self.isReadOnly = true
+        let url = Self.resolvedURL(path: readOnlyPath)
+        let fd = url.path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        let isValidFile = Darwin.fstat(fd, &info) == 0
+            && (info.st_mode & S_IFMT) == S_IFREG
+            && info.st_uid == getuid()
+        _ = Darwin.close(fd)
+        guard isValidFile else { return nil }
+
+        var handle: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+        guard sqlite3_open_v2(url.path, &handle, flags, nil) == SQLITE_OK, let opened = handle else {
+            if let handle { sqlite3_close(handle) }
+            return nil
+        }
+        self.db = opened
+        do {
+            try exec("PRAGMA query_only=ON;")
+            try exec("PRAGMA busy_timeout=1000;")
+        } catch {
+            sqlite3_close(opened)
+            self.db = nil
+            return nil
+        }
+    }
+
     deinit {
         if let db {
             sqlite3_close(db)
@@ -281,6 +325,7 @@ public final class LocalUsageStore: @unchecked Sendable {
         decodeMS: Int?,
         at date: Date = Date()
     ) {
+        guard !isReadOnly else { return }
         let safePrompt = Int64(max(0, promptTokens))
         let safeCached = Int64(min(max(0, cachedTokens), max(0, promptTokens)))
         let safeOutput = Int64(max(0, outputTokens))
@@ -349,6 +394,7 @@ public final class LocalUsageStore: @unchecked Sendable {
     }
 
     public func clearSession() {
+        guard !isReadOnly else { return }
         lock.lock()
         sessionByModelScope.removeAll()
         lock.unlock()
@@ -565,7 +611,7 @@ public final class LocalUsageStore: @unchecked Sendable {
     }
 
     private func pruneLocked(now: Date) {
-        guard let db,
+        guard !isReadOnly, let db,
               let cutoffDate = calendar.date(byAdding: .day, value: -Self.retentionDays, to: now) else {
             return
         }

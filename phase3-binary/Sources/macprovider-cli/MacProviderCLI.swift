@@ -3205,19 +3205,17 @@ struct ServeCommand: AsyncParsableCommand {
 
         let effectiveLocalOnly = localOnly || resolved.localOnly
         let effectiveNoJoin = noJoin || effectiveLocalOnly
-        let localAPIKey: String?
         if effectiveLocalOnly {
             resolved.localOnly = true
             resolved.coordinatorURL = nil
             resolved.providerID = nil
             resolved.providerToken = nil
             resolved.enableReceipts = false
-            localAPIKey = try LocalAPIKeyStore.loadOrCreate(path: resolved.localAPIKeyPath)
-        } else if let explicitKeyPath = resolved.localAPIKeyPath {
-            localAPIKey = try LocalAPIKeyStore.loadOrCreate(path: explicitKeyPath)
-        } else {
-            localAPIKey = nil
         }
+        // Always provision the 0600 local-api.key so coding agents on this Mac
+        // can authenticate over loopback even in Earn mode (preserving
+        // SPEC-001-R011 buyer-first preemption).
+        let localAPIKey: String? = try LocalAPIKeyStore.loadOrCreate(path: resolved.localAPIKeyPath)
 
         if attachEngine {
             if resolved.privacyClassBeta {
