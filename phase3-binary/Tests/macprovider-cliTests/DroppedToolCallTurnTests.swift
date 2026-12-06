@@ -24,8 +24,8 @@ final class DroppedToolCallTurnTests: XCTestCase {
         "<|message_model|>\(name)<|content_invoke_tool_json|>{\"name\":\"\(name)\",\"args\":\(args)}<|end_message|>"
     }
 
-    private func request(model: String, grammar: ToolCallGrammar) throws -> ChatCompletionRequest {
-        let body: [String: Any] = [
+    private func request(model: String, grammar: ToolCallGrammar, responseFormat: [String: Any]? = nil) throws -> ChatCompletionRequest {
+        var body: [String: Any] = [
             "model": model,
             "messages": [["role": "user", "content": "Read /etc/hosts."]],
             "stream": true,
@@ -40,6 +40,7 @@ final class DroppedToolCallTurnTests: XCTestCase {
                 ]],
             ],
         ]
+        if let responseFormat { body["response_format"] = responseFormat }
         let request = try ChatCompletionRequest.parse(data: JSONSerialization.data(withJSONObject: body))
         request.outputState.resolve(RequestOutputTraits(toolGrammar: grammar))
         return request
@@ -149,9 +150,14 @@ final class DroppedToolCallTurnTests: XCTestCase {
     func testCallsCutAtMaxTokensKeepTheLengthReply() throws {
         let miniMax = try request(model: "mlx-community/MiniMax-M3.1-Flash-oQ3e-mtp", grammar: .minimax)
         let inkling = try request(model: "mlx-community/Inkling-2-Mini-oQ4e-mtp", grammar: .inkling2)
+        let glm = try request(model: "Jundot/GLM-5.3-Flash-oQ4e-mtp", grammar: .glm)
         let cases: [(String, ChatCompletionRequest)] = [
             ("\(Self.ns)<tool_call>\n\(Self.ns)<invoke name=\"read_file\">\(Self.ns)<path>/etc/ho", miniMax),
             (#"<|message_model|>read_file<|content_invoke_tool_json|>{"name":"read_file","args":{"path":"/etc/ho"#, inkling),
+            // ADV2-1: a GLM call cut inside its name reads as an undeclared
+            // zero-argument call; cut at max_tokens it is truncated too.
+            ("<tool_call>read_fi", glm),
+            ("<tool_call>read_file<arg_key>path</arg_key><arg_value>/etc/ho", glm),
         ]
         for (answer, request) in cases {
             let parsed = try ModelRuntime.parseGeneratedOutput(
@@ -161,6 +167,17 @@ final class DroppedToolCallTurnTests: XCTestCase {
             XCTAssertTrue(parsed.toolCalls.isEmpty, answer)
             XCTAssertEqual(parsed.content, "", answer)
         }
+    }
+
+    /// A structured response_format keeps the empty reply; its own output
+    /// check reports it, so no billed dropped-call error (R2-SEC-2).
+    func testStructuredResponseFormatKeepsTheEmptyReply() throws {
+        let request = try request(
+            model: "mlx-community/MiniMax-M3.1-Flash-oQ3e-mtp", grammar: .minimax, responseFormat: ["type": "json_object"]
+        )
+        let parsed = try parse(Self.miniMaxWrapper(Self.miniMaxInvoke("rm_rf", "path", "/")), request)
+        XCTAssertTrue(parsed.toolCalls.isEmpty)
+        XCTAssertEqual(parsed.content, "")
     }
 
     /// The caller adds the prompt counts the provider sends on the error end
@@ -184,6 +201,30 @@ final class DroppedToolCallTurnTests: XCTestCase {
             XCTAssertEqual(usage?["cached_prompt_tokens"] as? Int, 100)
             XCTAssertEqual(usage?["completion_tokens"] as? Int, 9)
             XCTAssertEqual(usage?["total_tokens"] as? Int, 129)
+        }
+        // R2-SEC-1: with the result's settlement disposition the relay signs
+        // the turn's receipt from the billed usage, over an empty output.
+        XCTAssertThrowsError(try ModelRuntime.withDroppedToolCallsPromptUsage(
+            promptTokens: 120, cachedPromptTokens: 100, completionTokens: 1, settlementDisposition: .eligibleOwner
+        ) { try parse(answer, request) }) { error in
+            guard let apiError = error as? APIError else { return XCTFail("expected APIError, got \(error)") }
+            XCTAssertEqual(apiError.billedUsage?.settlementDisposition, "eligible_owner")
+            guard let receipt = InferenceRelay.toolCallsDroppedReceiptCompletion(apiError) else {
+                return XCTFail("expected a receipt completion")
+            }
+            XCTAssertEqual(receipt.content, "")
+            XCTAssertEqual(receipt.finishReason, "")
+            XCTAssertNil(receipt.toolCalls)
+            XCTAssertEqual(receipt.promptTokens, 120)
+            XCTAssertEqual(receipt.cachedPromptTokens, 100)
+            XCTAssertEqual(receipt.generatedCompletionTokens, 9)
+            XCTAssertEqual(receipt.settlementDisposition, .eligibleOwner)
+        }
+        // Without a disposition no receipt is signed (fail-safe).
+        XCTAssertThrowsError(try ModelRuntime.withDroppedToolCallsPromptUsage(
+            promptTokens: 120, cachedPromptTokens: 100, completionTokens: 1
+        ) { try parse(answer, request) }) { error in
+            XCTAssertNil(InferenceRelay.toolCallsDroppedReceiptCompletion(error as! APIError))
         }
         // Any other error is untouched and carries no usage.
         XCTAssertThrowsError(try ModelRuntime.withDroppedToolCallsPromptUsage(

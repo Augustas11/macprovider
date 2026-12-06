@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.98 (2026-12-06, stream ceiling grants prompt prefill time)
+**Version:** 0.9.99 (2026-12-06, tool_calls_dropped is a billed, non-retryable 502)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.99 (2026-12-06, Related: #2675):** Amend the retryability classes and §13.4. `tool_calls_dropped` (SPEC-018 §3.1.1) is permanent (`retryable:false`): the model ran the turn and it is billed, and the identical request may fail the same way. Its non-streaming HTTP 502 carries `X-Should-Retry: false` on Chat Completions, Responses and Messages, and the gateway's id-less dedupe keeps it, streamed or not, as a delivered answer, so an identical id-less retry is replayed or refused as the durable duplicate, never run or billed again. §13.4's "502: retry" excludes it.
 
 **Change log v0.9.98 (2026-12-06):** Amend §17.5.1 and SPEC-006-R026. The stream ceiling now adds the prompt's prefill allowance, `ceil(estimated_prompt_tokens / first_token_prefill_tokens_per_second)` seconds, to both the max_tokens term and its `coordinator_request_seconds` floor, still capped by `stream_ceiling_max_seconds`. Before, a cold 122K-token GLM prompt with `max_tokens` 8 got the 300 s floor while its first-token phase allowed 1520 s, so the ceiling cut the stream mid-prefill with `request_timeout`. A relay-blind envelope uses its validated `input_token_upper_bound` as the prompt estimate. Structured-output streams keep the SPEC-019 300 s sub-ceiling.
 
@@ -1612,7 +1614,7 @@ The gateway MUST install panic recovery middleware that converts unexpected pani
 - Conversation-cache purge authority availability: `fleet_cache_purge_unavailable` — the coordinator could not durably read or write account-scoped purge state; a retry can succeed once storage recovers.
 - Provider response-shape glitches where a re-attempt (possibly against a different provider) may not repeat the same defect: `malformed_tool_call_final_json`, `provider_stream_downgraded`, `malformed_json_response`, `json_schema_validation_failed`.
 
-**Permanent (`false`) — retrying the identical request cannot succeed:** validation errors (e.g. `invalid_request`, `invalid_json`, `invalid_tools`), `model_not_found`, `context_exceeds_capacity`, `unsupported_content_shape`, byte/schema-cap and stream-cap violations (e.g. `byte_cap_exceeded`, `request_body_too_large`, `stream_output_exceeded`, the `json_schema_*` cap/shape codes), Tier-2/config lookup failures (e.g. `autotune_feed_not_found`), and auth/admin/oauth-signup client errors. Any code not explicitly classified — on either service — defaults to `retryable: false`.
+**Permanent (`false`) — retrying the identical request cannot succeed:** validation errors (e.g. `invalid_request`, `invalid_json`, `invalid_tools`), `model_not_found`, `context_exceeds_capacity`, `unsupported_content_shape`, byte/schema-cap and stream-cap violations (e.g. `byte_cap_exceeded`, `request_body_too_large`, `stream_output_exceeded`, the `json_schema_*` cap/shape codes), Tier-2/config lookup failures (e.g. `autotune_feed_not_found`), auth/admin/oauth-signup client errors, and `tool_calls_dropped` (v0.9.99, SPEC-018 §3.1.1: the model ran the turn and it is billed; the identical request may drop its calls the same way, so a retry re-bills without helping; its non-streaming 502 also carries `X-Should-Retry: false`). Any code not explicitly classified — on either service — defaults to `retryable: false`.
 
 **Buyer engine selection (v0.9.34).** `invalid_engine_selection` and `engine_unavailable` (§5.4.2) are permanent (`false`) on both services: the same request cannot be served by the named engine later without a different route.
 
@@ -4093,7 +4095,7 @@ Docs MUST map:
 - 403 to revoked or blocked key.
 - 404 to unknown model.
 - 429 to quota or concurrency limit.
-- 502 to upstream provider error (`upstream_provider_error`); retry.
+- 502 to upstream provider error (`upstream_provider_error`); retry, except `tool_calls_dropped` (v0.9.99): the turn was billed and is not retryable (`retryable:false`, `X-Should-Retry: false`); change the request (tools, prompt or `max_tokens`) instead.
 - 429 `no_provider_available` to all providers full (§7.8); retry after `Retry-After`.
 - 503 to no serving-capable provider/beta paused.
 - 504 to provider timeout; retry later.

@@ -79,7 +79,11 @@ type forwardState struct {
 	// capability gate.
 	nonStrictJSONSchema bool
 	toolSelection       *toolSelectionPolicy
-	hasVision           bool
+	// toolCallsDroppedAccepted: the request declared tools under auto
+	// tool_choice with no structured response_format, the only request a
+	// provider may end in tool_calls_dropped (SPEC-018 §3.1.1).
+	toolCallsDroppedAccepted bool
+	hasVision                bool
 	// poolRequiresSettlementEnforce is captured from the selected pool
 	// snapshot. It is re-checked at the dispatch boundary so a coordinator
 	// settlement-mode hot reload cannot downgrade an enforce-required pool

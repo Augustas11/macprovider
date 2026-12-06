@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/buyer"
+	"github.com/augstar/macprovider-coordinator/internal/pool"
 	providerws "github.com/augstar/macprovider-coordinator/internal/ws"
 )
 
@@ -25,9 +28,89 @@ const droppedCallsMessage = `The model's tool calls were all dropped and it wrot
 
 const droppedCallsUsage = `{"prompt_tokens":5,"cached_prompt_tokens":0,"completion_tokens":40,"total_tokens":45,"completion_tokens_details":{"reasoning_tokens":30}}`
 
-func droppedCallsEnd(requestID string) providerws.InferenceResponseEnd {
-	retry := false
-	return providerws.InferenceResponseEnd{Type: "inference_response_end", RequestID: requestID, Status: "tool_calls_dropped", Error: droppedCallsMessage, Retryable: &retry, Usage: json.RawMessage(droppedCallsUsage)}
+// droppedCallsModel has a tool grammar, so a request declaring tools routes.
+const droppedCallsModel = "qwen3-dropped-calls"
+
+// The coordinator accepts the code only for a request that declared tools,
+// with tool_choice auto and no structured response_format (R2-SEC-2).
+const droppedToolsChatBody = `{"model":"qwen3-dropped-calls","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],"temperature":0.000001,"top_p":0.5,"presence_penalty":0,"frequency_penalty":0}`
+
+func droppedToolsBody(extra string) string {
+	return strings.Replace(droppedToolsChatBody, `"model":"qwen3-dropped-calls"`, `"model":"qwen3-dropped-calls"`+extra, 1)
+}
+
+func droppedCallsUsageWith(completion int64) string {
+	return strings.Replace(droppedCallsUsage, `"completion_tokens":40,"total_tokens":45`, `"completion_tokens":`+strconv.FormatInt(completion, 10)+`,"total_tokens":`+strconv.FormatInt(5+completion, 10), 1)
+}
+
+// droppedCallsReceipt is the provider's normal_done receipt for a dropped-
+// call turn: the billed usage over the content the buyer received (SPEC-015
+// §N.5; reasoning is not content, and the error body is not output).
+type droppedCallsReceipt func(t *testing.T, h *buyerCancelHarness, meta *providerws.SettlementReceiptMetadata, terminalTS int64) string
+
+func signedDroppedCallsReceipt(completion int64) droppedCallsReceipt {
+	return func(t *testing.T, h *buyerCancelHarness, meta *providerws.SettlementReceiptMetadata, terminalTS int64) string {
+		return signedNormalDoneReceipt(t, h.key, meta, "", 5, completion, terminalTS)
+	}
+}
+
+func noDroppedCallsReceipt(*testing.T, *buyerCancelHarness, *providerws.SettlementReceiptMetadata, int64) string {
+	return ""
+}
+
+// droppedCallsHarness answers every dispatch with the given chunks, then a
+// tool_calls_dropped end frame carrying the usage and the receipt.
+func droppedCallsHarness(t *testing.T, catalogID string, chunks []string, completion int64, receipt droppedCallsReceipt, dispatches *atomic.Int32) *buyerCancelHarness {
+	t.Helper()
+	caps := []pool.ToolSelectionCapability{{ModelID: droppedCallsModel, Runtime: "mlx_cache", Modes: []string{"none", "required", "named"}, Validation: "schema-holdback-v1", SchemaProfiles: []string{"ordinary-parameters-v1"}}}
+	return newBuyerCancelHarnessForModel(t, catalogID, droppedCallsModel, caps, func(h *buyerCancelHarness, ctx context.Context, requestID string, meta *providerws.SettlementReceiptMetadata) *providerws.RelayStream {
+		dispatches.Add(1)
+		out := make(chan providerws.InferenceResponseChunk, len(chunks))
+		for _, data := range chunks {
+			out <- providerws.InferenceResponseChunk{Type: "inference_response_chunk", RequestID: requestID, Data: data}
+		}
+		close(out)
+		retry := false
+		terminalTS := time.Now().UTC().UnixMilli()
+		done := make(chan providerws.InferenceResponseEnd, 1)
+		done <- providerws.InferenceResponseEnd{
+			Type: "inference_response_end", RequestID: requestID, Status: "tool_calls_dropped", Error: droppedCallsMessage,
+			Retryable: &retry, Usage: json.RawMessage(droppedCallsUsageWith(completion)),
+			TerminalStateTSUnixMS: terminalTS, Receipt: receipt(t, h, meta, terminalTS),
+		}
+		return &providerws.RelayStream{RequestID: requestID, Chunks: out, Done: done, Errors: make(chan error, 1)}
+	})
+}
+
+// assertDroppedCallsVerified: under enforce settlement the receipt verifies,
+// so the buyer is debited and the provider paid the billed usage (R2-SEC-1).
+func assertDroppedCallsVerified(t *testing.T, h *buyerCancelHarness, wantCompletion int64) {
+	t.Helper()
+	ev := queryBuyerCancelEvidence(t, h.dbPath)
+	if ev.settlementOutcome != billing.SettlementOutcomeVerified || ev.receiptResult != billing.SettlementReceiptResultValid || !ev.closed {
+		t.Fatalf("verdict=(%s,%s,closed=%v), want verified valid closed", ev.settlementOutcome, ev.receiptResult, ev.closed)
+	}
+	if gross, provider := payableCredits(t, h.dbPath); gross <= 0 || provider <= 0 {
+		t.Fatalf("payable gross=%d provider=%d, want the buyer debited and the provider paid", gross, provider)
+	}
+	finality := buyerCancelFinality(t, h)
+	if finality.Outcome != billing.SettlementOutcomeVerified || finality.PromptTokens != 5 || finality.CompletionTokens != wantCompletion {
+		t.Fatalf("finality=%+v, want verified 5/%d for the gateway debit", finality, wantCompletion)
+	}
+}
+
+// ledgerPriced sums the ledger's buyer and provider credits.
+func ledgerPriced(t *testing.T, dbPath string) (gross, provider int64) {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+	if err := db.QueryRow(`SELECT COALESCE(SUM(gross_credits),0), COALESCE(SUM(provider_credits),0) FROM ledger_request_credits`).Scan(&gross, &provider); err != nil {
+		t.Fatalf("sum ledger: %v", err)
+	}
+	return gross, provider
 }
 
 type droppedCallsLedger struct {
@@ -64,7 +147,7 @@ func queryDroppedCallsLedger(t *testing.T, dbPath string) droppedCallsLedger {
 	return l
 }
 
-func assertDroppedCallsBilled(t *testing.T, l droppedCallsLedger, wantStatus, wantCompletion int64) {
+func assertDroppedCallsBilled(t *testing.T, l droppedCallsLedger, wantStatus, reported, wantCompletion int64) {
 	t.Helper()
 	if l.attemptCount != 1 {
 		t.Fatalf("ledger rows=%d, want 1: tool_calls_dropped is never retried", l.attemptCount)
@@ -78,8 +161,8 @@ func assertDroppedCallsBilled(t *testing.T, l droppedCallsLedger, wantStatus, wa
 	if l.terminal != billing.TerminalStateNormalDone {
 		t.Fatalf("terminal_state=%q, want normal_done", l.terminal)
 	}
-	if !l.prompt.Valid || l.prompt.Int64 != 5 || !l.completion.Valid || l.completion.Int64 != 40 {
-		t.Fatalf("ledger usage prompt=%v completion=%v, want the provider's 5/40", l.prompt, l.completion)
+	if !l.prompt.Valid || l.prompt.Int64 != 5 || !l.completion.Valid || l.completion.Int64 != reported {
+		t.Fatalf("ledger usage prompt=%v completion=%v, want the provider's 5/%d", l.prompt, l.completion, reported)
 	}
 	billed := l.completion.Int64
 	if l.estimate.Valid && l.estimate.Int64 < billed {
@@ -118,24 +201,26 @@ func assertDroppedCallsError(t *testing.T, e droppedCallsError) {
 	}
 }
 
+// ADV2-4: the provider reports a completion of 5000, far above what the
+// delivered message can justify, so the ceiling is what is billed and debited.
 func TestWSNonStreamingToolCallsDroppedIsBilledAndNamesTheCalls(t *testing.T) {
+	const reported = 5000
 	ceiling := buyer.TextCompletionCeilingForTest(droppedCallsMessage)
-	want := min(ceiling, 40)
+	if ceiling >= reported {
+		t.Fatalf("ceiling=%d, want below the reported %d so the clamp is observable", ceiling, reported)
+	}
+	want := ceiling
 	for name, negotiated := range map[string]bool{"record before write": false, "trailer finality": true} {
 		t.Run(name, func(t *testing.T) {
 			var dispatches atomic.Int32
-			h := newBuyerCancelHarness(t, "tool-calls-dropped-nonstream-catalog", func(h *buyerCancelHarness, ctx context.Context, requestID string, meta *providerws.SettlementReceiptMetadata) *providerws.RelayStream {
-				dispatches.Add(1)
-				chunks := make(chan providerws.InferenceResponseChunk)
-				close(chunks)
-				done := make(chan providerws.InferenceResponseEnd, 1)
-				done <- droppedCallsEnd(requestID)
-				return &providerws.RelayStream{RequestID: requestID, Chunks: chunks, Done: done, Errors: make(chan error, 1)}
-			})
+			h := droppedCallsHarness(t, "tool-calls-dropped-nonstream-catalog", nil, reported, signedDroppedCallsReceipt(reported), &dispatches)
 			rec := httptest.NewRecorder()
-			postNonStreaming(h.server, h.ctx, deliveredOnlyChatBody, rec, negotiated)
+			postNonStreaming(h.server, h.ctx, droppedToolsChatBody, rec, negotiated)
 			if rec.Code != http.StatusBadGateway {
 				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("X-Should-Retry"); got != "false" {
+				t.Fatalf("X-Should-Retry=%q, want false: SDKs must not resend a billed turn (N2)", got)
 			}
 			var body droppedCallsError
 			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
@@ -148,25 +233,18 @@ func TestWSNonStreamingToolCallsDroppedIsBilledAndNamesTheCalls(t *testing.T) {
 			if got := dispatches.Load(); got != 1 {
 				t.Fatalf("dispatches=%d, want 1", got)
 			}
-			assertDroppedCallsBilled(t, queryDroppedCallsLedger(t, h.dbPath), http.StatusBadGateway, want)
+			assertDroppedCallsBilled(t, queryDroppedCallsLedger(t, h.dbPath), http.StatusBadGateway, reported, want)
+			assertDroppedCallsVerified(t, h, want)
 		})
 	}
 }
 
 func TestWSStreamingToolCallsDroppedAfterReasoningIsBilledAndNamesTheCalls(t *testing.T) {
 	reasoning := strings.Repeat("Let me think about which tool to call. ", 20)
+	chunk, _ := json.Marshal(map[string]any{"id": "c", "object": "chat.completion.chunk", "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"reasoning_content": reasoning}}}})
 	var dispatches atomic.Int32
-	h := newBuyerCancelHarness(t, "tool-calls-dropped-stream-catalog", func(h *buyerCancelHarness, ctx context.Context, requestID string, meta *providerws.SettlementReceiptMetadata) *providerws.RelayStream {
-		dispatches.Add(1)
-		chunks := make(chan providerws.InferenceResponseChunk, 1)
-		chunk, _ := json.Marshal(map[string]any{"id": "c", "object": "chat.completion.chunk", "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"reasoning_content": reasoning}}}})
-		chunks <- providerws.InferenceResponseChunk{Type: "inference_response_chunk", RequestID: requestID, Data: "data: " + string(chunk) + "\n\n"}
-		close(chunks)
-		done := make(chan providerws.InferenceResponseEnd, 1)
-		done <- droppedCallsEnd(requestID)
-		return &providerws.RelayStream{RequestID: requestID, Chunks: chunks, Done: done, Errors: make(chan error, 1)}
-	})
-	rr := h.post(t, []byte(strings.Replace(deliveredOnlyChatBody, `"model":"model-a"`, `"model":"model-a","stream":true`, 1)))
+	h := droppedCallsHarness(t, "tool-calls-dropped-stream-catalog", []string{"data: " + string(chunk) + "\n\n"}, 40, signedDroppedCallsReceipt(40), &dispatches)
+	rr := h.post(t, []byte(droppedToolsBody(`,"stream":true`)))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 	}
@@ -206,20 +284,14 @@ func TestWSStreamingToolCallsDroppedAfterReasoningIsBilledAndNamesTheCalls(t *te
 	if errEvent.Usage != nil {
 		t.Fatalf("error event carries usage; SPEC-006 §17.7.1 keeps the terminal envelope standalone")
 	}
-	assertDroppedCallsBilled(t, queryDroppedCallsLedger(t, h.dbPath), http.StatusOK, 40)
+	assertDroppedCallsBilled(t, queryDroppedCallsLedger(t, h.dbPath), http.StatusOK, 40, 40)
+	assertDroppedCallsVerified(t, h, 40)
 }
 
 func TestWSStreamingToolCallsDroppedBeforeAnyOutputIsBilledNotRetried(t *testing.T) {
 	var dispatches atomic.Int32
-	h := newBuyerCancelHarness(t, "tool-calls-dropped-precommit-catalog", func(h *buyerCancelHarness, ctx context.Context, requestID string, meta *providerws.SettlementReceiptMetadata) *providerws.RelayStream {
-		dispatches.Add(1)
-		chunks := make(chan providerws.InferenceResponseChunk)
-		close(chunks)
-		done := make(chan providerws.InferenceResponseEnd, 1)
-		done <- droppedCallsEnd(requestID)
-		return &providerws.RelayStream{RequestID: requestID, Chunks: chunks, Done: done, Errors: make(chan error, 1)}
-	})
-	rr := h.post(t, []byte(strings.Replace(deliveredOnlyChatBody, `"model":"model-a"`, `"model":"model-a","stream":true`, 1)))
+	h := droppedCallsHarness(t, "tool-calls-dropped-precommit-catalog", nil, 40, signedDroppedCallsReceipt(40), &dispatches)
+	rr := h.post(t, []byte(droppedToolsBody(`,"stream":true`)))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 	}
@@ -230,7 +302,77 @@ func TestWSStreamingToolCallsDroppedBeforeAnyOutputIsBilledNotRetried(t *testing
 		t.Fatalf("body=%s, want the tool_calls_dropped error naming the calls", rr.Body.String())
 	}
 	want := min(buyer.TextCompletionCeilingForTest(droppedCallsMessage), 40)
-	assertDroppedCallsBilled(t, queryDroppedCallsLedger(t, h.dbPath), http.StatusOK, want)
+	assertDroppedCallsBilled(t, queryDroppedCallsLedger(t, h.dbPath), http.StatusOK, 40, want)
+	assertDroppedCallsVerified(t, h, want)
+}
+
+// A missing receipt, or one that does not bind what the buyer received,
+// never verifies: the attempt fails safe and the gateway debits nothing
+// final for it (R2-SEC-1).
+func TestWSToolCallsDroppedWithoutAValidReceiptFailsSafe(t *testing.T) {
+	cases := map[string]droppedCallsReceipt{
+		"missing": noDroppedCallsReceipt,
+		"wrong output": func(t *testing.T, h *buyerCancelHarness, meta *providerws.SettlementReceiptMetadata, ts int64) string {
+			return signedNormalDoneReceipt(t, h.key, meta, "not what the buyer received", 5, 40, ts)
+		},
+		"wrong usage": func(t *testing.T, h *buyerCancelHarness, meta *providerws.SettlementReceiptMetadata, ts int64) string {
+			return signedNormalDoneReceipt(t, h.key, meta, "", 5, 41, ts)
+		},
+	}
+	for name, receipt := range cases {
+		t.Run(name, func(t *testing.T) {
+			var dispatches atomic.Int32
+			h := droppedCallsHarness(t, "tool-calls-dropped-badreceipt-catalog", nil, 40, receipt, &dispatches)
+			rec := httptest.NewRecorder()
+			postNonStreaming(h.server, h.ctx, droppedToolsChatBody, rec, false)
+			if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), `"code":"tool_calls_dropped"`) {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			ev := queryBuyerCancelEvidence(t, h.dbPath)
+			if ev.settlementOutcome == billing.SettlementOutcomeVerified {
+				t.Fatalf("verdict=(%s,%s), want the attempt unverified", ev.settlementOutcome, ev.receiptResult)
+			}
+			if finality := buyerCancelFinality(t, h); finality.Outcome == billing.SettlementOutcomeVerified {
+				t.Fatalf("finality=%+v, want no verified debit", finality)
+			}
+		})
+	}
+}
+
+// R2-SEC-2: the code is billed only for a request that declared tools with
+// tool_choice auto and no structured response_format. Any other request takes
+// the existing fault path: no billed reply, no dropped-call code.
+func TestWSToolCallsDroppedOutsideAutoToolsTakesTheFaultPath(t *testing.T) {
+	cases := map[string]struct {
+		body     string
+		wantCode string
+	}{
+		"no tools":         {body: strings.Replace(deliveredOnlyChatBody, `"model-a"`, `"`+droppedCallsModel+`"`, 1), wantCode: "provider_error"},
+		"tool_choice none": {body: droppedToolsBody(`,"tool_choice":"none"`), wantCode: "tool_selection_validation_failed"},
+		"required":         {body: droppedToolsBody(`,"tool_choice":"required","max_tokens":256`), wantCode: "tool_selection_validation_failed"},
+		"json_object":      {body: droppedToolsBody(`,"response_format":{"type":"json_object"}`), wantCode: "provider_error"},
+		"json_schema":      {body: droppedToolsBody(`,"response_format":{"type":"json_schema","json_schema":{"name":"o","strict":true,"schema":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}}}`), wantCode: "provider_error"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var dispatches atomic.Int32
+			h := droppedCallsHarness(t, "tool-calls-dropped-gate-catalog", nil, 40, signedDroppedCallsReceipt(40), &dispatches)
+			rec := httptest.NewRecorder()
+			postNonStreaming(h.server, h.ctx, tc.body, rec, false)
+			if rec.Code == http.StatusOK || strings.Contains(rec.Body.String(), `"tool_calls_dropped"`) {
+				t.Fatalf("status=%d body=%s, want the fault path, never a billed dropped-call reply", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), `"code":"`+tc.wantCode+`"`) {
+				t.Fatalf("body=%s, want code %s", rec.Body.String(), tc.wantCode)
+			}
+			if rec.Header().Get("X-Should-Retry") != "" {
+				t.Fatalf("X-Should-Retry=%q on a fault reply", rec.Header().Get("X-Should-Retry"))
+			}
+			if gross, provider := ledgerPriced(t, h.dbPath); gross != 0 || provider != 0 {
+				t.Fatalf("ledger gross=%d provider=%d, want nothing billed", gross, provider)
+			}
+		})
+	}
 }
 
 // A guaranteed (required/named) selection failure keeps its zero price.

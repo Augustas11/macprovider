@@ -935,12 +935,27 @@ public struct APIError: Error, Sendable {
         public let cachedPromptTokens: Int
         public let completionTokens: Int
         public let reasoningTokens: Int
+        /// The settlement disposition (raw value) of the result that ran
+        /// the turn, and the model hash of the snapshot that served it: the
+        /// relay signs the turn's receipt from them (SPEC-022). Nil when the
+        /// runtime did not attach them; then no receipt is signed.
+        public var settlementDisposition: String?
+        public var servedModelHash: String?
 
-        public init(promptTokens: Int, cachedPromptTokens: Int, completionTokens: Int, reasoningTokens: Int) {
+        public init(
+            promptTokens: Int,
+            cachedPromptTokens: Int,
+            completionTokens: Int,
+            reasoningTokens: Int,
+            settlementDisposition: String? = nil,
+            servedModelHash: String? = nil
+        ) {
             self.promptTokens = promptTokens
             self.cachedPromptTokens = cachedPromptTokens
             self.completionTokens = completionTokens
             self.reasoningTokens = reasoningTokens
+            self.settlementDisposition = settlementDisposition
+            self.servedModelHash = servedModelHash
         }
     }
 

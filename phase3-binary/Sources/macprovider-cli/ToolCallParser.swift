@@ -341,7 +341,12 @@ enum ToolCallParser {
             } catch {
                 glmWarning("dropped malformed GLM tool call for \(modelID): \(error)", modelID: modelID)
                 let name = parsedName ?? validName(glmStrippingCallMarkup(body[..<(body.range(of: "<arg_key>")?.lowerBound ?? body.endIndex)]))
-                dropped.append((position: position, call: DroppedToolCall(name: name, reason: dropReason(error, unclosed: close == nil))))
+                // ADV2-1: a body the output cut before its close is truncated
+                // whatever its parse or the allow-list made of it: a cut name
+                // (`<tool_call>get`) reads as an undeclared zero-argument call.
+                // Byte-cap failures are caught above and keep their reason.
+                let reason: DroppedToolCall.Reason = close == nil ? .truncatedCall : dropReason(error, unclosed: false)
+                dropped.append((position: position, call: DroppedToolCall(name: name, reason: reason)))
             }
             searchFrom = close?.upperBound ?? rawOutput.endIndex
             if close == nil { break }

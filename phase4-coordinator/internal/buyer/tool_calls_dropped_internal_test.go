@@ -23,13 +23,13 @@ func TestWSBufferedToolCallsDroppedIsBilled(t *testing.T) {
 	chunks <- providerws.InferenceResponseChunk{Type: "inference_response_chunk", RequestID: "req-ws", Data: "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n"}
 	close(chunks)
 	done := make(chan providerws.InferenceResponseEnd, 1)
-	done <- providerws.InferenceResponseEnd{Type: "inference_response_end", RequestID: "req-ws", Status: toolCallsDroppedCode, Error: message, Usage: json.RawMessage(`{"prompt_tokens":5,"completion_tokens":40,"total_tokens":45}`)}
+	done <- providerws.InferenceResponseEnd{Type: "inference_response_end", RequestID: "req-ws", Status: toolCallsDroppedCode, Error: message, Usage: json.RawMessage(`{"prompt_tokens":5,"completion_tokens":40,"total_tokens":45}`), Receipt: "tuple.sig"}
 	relay := &providerws.RelayStream{RequestID: "req-ws", Chunks: chunks, Done: done, Errors: make(chan error, 1)}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	req := httptest.NewRequest("POST", "/v1/chat/completions", nil).WithContext(ctx)
 	rec := httptest.NewRecorder()
-	result, attempt := (&Server{tier2: config.Tier2Config{OutputBytesPerTokenCeiling: 16}}).forwardWSStreamingBuffered(rec, req, "req-ws", pool.Provider{ProviderID: "provider-a"}, relay, streamingModeBufferedKillSwitch, "buyer", &forwardState{}, 0)
+	result, attempt := (&Server{tier2: config.Tier2Config{OutputBytesPerTokenCeiling: 16}}).forwardWSStreamingBuffered(rec, req, "req-ws", pool.Provider{ProviderID: "provider-a"}, relay, streamingModeBufferedKillSwitch, "buyer", &forwardState{toolCallsDroppedAccepted: true}, 0)
 	if result != wsForwardComplete {
 		t.Fatalf("result=%q, want complete: a dropped-call turn is not failed over", result)
 	}
@@ -38,6 +38,10 @@ func TestWSBufferedToolCallsDroppedIsBilled(t *testing.T) {
 	}
 	if attempt.PromptTokens == nil || *attempt.PromptTokens != 5 || attempt.CompletionTokens == nil || *attempt.CompletionTokens != 40 {
 		t.Fatalf("attempt usage prompt=%v completion=%v, want 5/40", attempt.PromptTokens, attempt.CompletionTokens)
+	}
+	// R2-SEC-1: the provider's receipt goes to the verifier with the attempt.
+	if attempt.SettlementReceipt != "tuple.sig" {
+		t.Fatalf("settlement receipt=%q, want the end frame's", attempt.SettlementReceipt)
 	}
 	want := min(*reportedCompletionCeiling(req, message), 40)
 	if attempt.EstimatedCompTokens == nil || *attempt.EstimatedCompTokens != *reportedCompletionCeiling(req, message) {
@@ -78,5 +82,51 @@ func TestToolCallsDroppedBilledUsageMatchesTheLedgerClamp(t *testing.T) {
 	missing := requestLogAttempt{EstimatedCompTokens: &ten}
 	if p, _, _, c := toolCallsDroppedBilledUsage(&missing, &forwardState{estimatedTokens: 7}, 0); p != 7 || c != 10 || missing.PromptTokens == nil || *missing.PromptTokens != 7 {
 		t.Fatalf("usage=%d/%d prompt=%v, want the request estimate recorded and returned", p, c, missing.PromptTokens)
+	}
+}
+
+// R2-SEC-4: a buffered dropped-call reply the buyer did not receive is a
+// buyer_cancel over the empty prefix, as a buffered completed reply is.
+func TestWSBufferedToolCallsDroppedWriteFailureIsABuyerCancel(t *testing.T) {
+	chunks := make(chan providerws.InferenceResponseChunk)
+	close(chunks)
+	done := make(chan providerws.InferenceResponseEnd, 1)
+	done <- providerws.InferenceResponseEnd{Type: "inference_response_end", RequestID: "req-ws", Status: toolCallsDroppedCode, Error: "dropped", Usage: json.RawMessage(`{"prompt_tokens":5,"completion_tokens":40,"total_tokens":45}`), Receipt: "tuple.sig"}
+	relay := &providerws.RelayStream{RequestID: "req-ws", Chunks: chunks, Done: done, Errors: make(chan error, 1)}
+	req := httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	w := &failingWriter{ResponseRecorder: httptest.NewRecorder(), accept: 0}
+	result, attempt := (&Server{tier2: config.Tier2Config{OutputBytesPerTokenCeiling: 16}}).forwardWSStreamingBuffered(w, req, "req-ws", pool.Provider{ProviderID: "provider-a"}, relay, streamingModeBufferedKillSwitch, "buyer", &forwardState{toolCallsDroppedAccepted: true}, 0)
+	if result != wsForwardCancelled {
+		t.Fatalf("result=%q, want cancelled", result)
+	}
+	out := attempt.SettlementOutput
+	if out == nil || out.TerminalState != billing.TerminalStateBuyerCancel || out.Content != "" {
+		t.Fatalf("settlement output=%+v, want buyer_cancel over the empty prefix", out)
+	}
+	if attempt.ErrorCode == toolCallsDroppedCode || attempt.SettlementReceipt != "" || attempt.FaultFlag != billing.FaultNone {
+		t.Fatalf("attempt=%+v, want an unbilled buyer cancel with no normal_done receipt", attempt)
+	}
+}
+
+// R2-SEC-2: the code is accepted only for a declared-tools, auto, non-
+// structured request; otherwise it takes the existing fault path with no
+// usage, receipt or retry override.
+func TestToolCallsDroppedEndForRequestGate(t *testing.T) {
+	retry := false
+	end := providerws.InferenceResponseEnd{Status: toolCallsDroppedCode, Error: "dropped", Usage: json.RawMessage(`{"prompt_tokens":5}`), Receipt: "a.b", Retryable: &retry}
+	if got := toolCallsDroppedEndForRequest(end, &forwardState{toolCallsDroppedAccepted: true}); got.Status != toolCallsDroppedCode || got.Receipt != "a.b" {
+		t.Fatalf("accepted end rewritten: %+v", got)
+	}
+	got := toolCallsDroppedEndForRequest(end, &forwardState{})
+	if got.Status != "error_internal" || got.Usage != nil || got.Receipt != "" || got.Retryable != nil {
+		t.Fatalf("rejected end=%+v, want a bare error_internal", got)
+	}
+	got = toolCallsDroppedEndForRequest(end, &forwardState{toolSelection: &toolSelectionPolicy{}})
+	if got.Status != "tool_selection_validation_failed" || got.Usage != nil || got.Receipt != "" {
+		t.Fatalf("guaranteed-mode end=%+v, want tool_selection_validation_failed", got)
+	}
+	other := providerws.InferenceResponseEnd{Status: "complete", Receipt: "a.b"}
+	if got := toolCallsDroppedEndForRequest(other, &forwardState{}); got.Status != "complete" || got.Receipt != "a.b" {
+		t.Fatalf("other status rewritten: %+v", got)
 	}
 }

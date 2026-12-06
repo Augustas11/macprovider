@@ -2,10 +2,12 @@ package router
 
 import (
 	"database/sql"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
@@ -72,15 +74,17 @@ func TestToolCallsDroppedIsPassedThroughAndBilled(t *testing.T) {
 				}, WithHTTPClient(client))
 				key := createAccountAndKey(t, store, cfg, "acct_dropped_calls")
 				streamJSON := map[bool]string{false: "false", true: "true"}[stream]
-				var response *httptest.ResponseRecorder
-				switch endpoint {
-				case "chat":
-					response = postChat(t, h, key, `{"model":"m","stream":`+streamJSON+`,"max_tokens":32,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}`, nil)
-				case "responses":
-					response = postResponses(t, h, key, `{"model":"m","stream":`+streamJSON+`,"store":false,"max_output_tokens":32,"input":"hi","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`, nil)
-				case "messages":
-					response = postAnthropicMessages(t, h, key, `{"model":"m","stream":`+streamJSON+`,"max_tokens":32,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"lookup","input_schema":{"type":"object"}}]}`, nil)
+				post := func() *httptest.ResponseRecorder {
+					switch endpoint {
+					case "chat":
+						return postChat(t, h, key, `{"model":"m","stream":`+streamJSON+`,"max_tokens":32,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}`, nil)
+					case "responses":
+						return postResponses(t, h, key, `{"model":"m","stream":`+streamJSON+`,"store":false,"max_output_tokens":32,"input":"hi","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`, nil)
+					default:
+						return postAnthropicMessages(t, h, key, `{"model":"m","stream":`+streamJSON+`,"max_tokens":32,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"lookup","input_schema":{"type":"object"}}]}`, nil)
+					}
 				}
+				response := post()
 				body := response.Body.String()
 				if hits != 1 {
 					t.Fatalf("hits=%d, want 1: tool_calls_dropped is never retried", hits)
@@ -90,6 +94,18 @@ func TestToolCallsDroppedIsPassedThroughAndBilled(t *testing.T) {
 				}
 				if !stream && response.Code != http.StatusBadGateway {
 					t.Fatalf("status=%d, want 502", response.Code)
+				}
+				if !stream {
+					// N2: SDKs that honour x-should-retry do not resend a
+					// billed turn.
+					if got := response.Header().Get("X-Should-Retry"); got != "false" {
+						t.Fatalf("X-Should-Retry=%q, want false", got)
+					}
+					// AR2-3: the billed usage rides on every surface's body.
+					wantUsage := map[string]string{"chat": `"prompt_tokens":7`, "responses": `"prompt_tokens":7`, "messages": `"input_tokens":7`}[endpoint]
+					if !strings.Contains(body, `"usage"`) || !strings.Contains(body, wantUsage) {
+						t.Fatalf("body=%s, want the billed usage (%s)", body, wantUsage)
+					}
 				}
 				for _, success := range []string{"response.completed", "event: message_stop", `"finish_reason":"stop"`, `"finish_reason":"tool_calls"`} {
 					if strings.Contains(body, success) {
@@ -103,6 +119,22 @@ func TestToolCallsDroppedIsPassedThroughAndBilled(t *testing.T) {
 				events := droppedCallsUsageEvents(t, dbPath, "acct_dropped_calls")
 				if len(events) != 1 || events[0].prompt != 7 || events[0].completion != 11 || events[0].source != "provider_reported" || events[0].outcome != "tool_calls_dropped" {
 					t.Fatalf("usage events=%+v, want one provider_reported 7/11 tool_calls_dropped debit", events)
+				}
+				// N2: an identical id-less retry is the same billed turn: it is
+				// replayed (or refused as the durable duplicate), never re-run
+				// or billed again.
+				retry := post()
+				if hits != 1 {
+					t.Fatalf("hits=%d after an identical retry, want 1", hits)
+				}
+				if retry.Code >= 200 && retry.Code < 300 && !stream {
+					t.Fatalf("retry status=%d body=%s, want the billed error again or the duplicate refusal", retry.Code, retry.Body.String())
+				}
+				if events := droppedCallsUsageEvents(t, dbPath, "acct_dropped_calls"); len(events) != 1 {
+					t.Fatalf("usage events after retry=%+v, want still one debit", events)
+				}
+				if snapshot := gatewaySettlementSnapshot(t, dbPath, "acct_dropped_calls"); snapshot.settledRows != 1 || snapshot.activeRows != 0 {
+					t.Fatalf("reservations after retry=%+v, want the one settled reservation", snapshot)
 				}
 			})
 		}
@@ -126,5 +158,74 @@ func TestAnthropicStreamToolCallsDroppedEndsAtTheError(t *testing.T) {
 	}
 	if strings.Contains(body, "event: message_stop") || strings.Contains(body, "end_turn") {
 		t.Fatalf("body=%s, want no message_stop after the error", body)
+	}
+}
+
+// ADV2-4: a streamed tool_calls_dropped settles at EOF, after the
+// coordinator's finality trailers arrive, never from the usage chunk alone:
+// a verified finality holds the reservation for the reconciler with the
+// reported 7/11 tool_calls_dropped candidate; a pending one holds it too. In
+// neither case is it refunded or debited before the coordinator's verdict.
+func TestStreamingToolCallsDroppedSettlesAfterFinalityTrailers(t *testing.T) {
+	stream := "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking about tools\"}}]}\n\n" +
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":11,\"total_tokens\":18}}\n\n" +
+		"data: " + gatewayDroppedCallsError + "}\n\n" +
+		"data: [DONE]\n\n"
+	for name, tc := range map[string]struct {
+		outcome, result, closed, reason string
+		pending                         bool
+	}{
+		"verified": {outcome: "verified", result: "valid", closed: "true", reason: "receipt_verified"},
+		"pending":  {outcome: "pending", result: "missing", closed: "false", reason: "receipt_pending", pending: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			account := "acct_dropped_calls_trailer_" + name
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				h := http.Header{"Content-Type": []string{"text/event-stream; charset=utf-8"}}
+				h.Set("Trailer", strings.Join(settlementFinalityHeaderNamesForTest(), ", "))
+				var deadline []int64
+				if tc.pending {
+					deadline = append(deadline, time.Now().Add(5*time.Minute).UnixMilli())
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     h,
+					Body:       io.NopCloser(strings.NewReader(stream)),
+					Trailer:    settlementFinalityTrailerForTest("enforce", settlementPolicyVersion, tc.outcome, tc.result, tc.closed, tc.reason, deadline...),
+				}, nil
+			})}
+			h, store, dbPath, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+				cfg.Coordinator.BuyerURL = "http://coordinator.test"
+			}, WithHTTPClient(client))
+			key := createAccountAndKey(t, store, cfg, account)
+			resp := postChat(t, h, key, `{"model":"m","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}`, nil)
+			if resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), "tool_calls_dropped") {
+				t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+			}
+			snapshot := gatewaySettlementSnapshot(t, dbPath, account)
+			if snapshot.settledRows != 0 || snapshot.refundedRows != 0 || snapshot.heldRows != 1 {
+				t.Fatalf("reservations=%+v, want one hold awaiting the coordinator's verdict", snapshot)
+			}
+			if events := droppedCallsUsageEvents(t, dbPath, account); len(events) != 0 {
+				t.Fatalf("usage events=%+v, want none before the reconciler applies the finality", events)
+			}
+			if tc.pending {
+				return
+			}
+			db, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatalf("open sqlite: %v", err)
+			}
+			defer db.Close()
+			var prompt, completion int64
+			var source, outcome string
+			if err := db.QueryRow(`SELECT prompt_tokens, completion_tokens, token_source, outcome FROM settlement_fallback_candidates WHERE account_id = ?`, account).
+				Scan(&prompt, &completion, &source, &outcome); err != nil {
+				t.Fatalf("query reconcile candidate: %v", err)
+			}
+			if prompt != 7 || completion != 11 || source != "provider_reported" || outcome != "tool_calls_dropped" {
+				t.Fatalf("candidate=%d/%d %s %s, want the reported 7/11 tool_calls_dropped", prompt, completion, source, outcome)
+			}
+		})
 	}
 }

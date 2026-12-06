@@ -471,6 +471,11 @@ func (s *Server) replayIdlessDuplicate(w http.ResponseWriter, r *http.Request, s
 	}
 	header.Set("X-Request-ID", snapshot.requestID)
 	header.Set(idlessDedupeHeader, idlessDedupeHeaderValue)
+	if snapshot.status < 200 || snapshot.status >= 300 {
+		// Only a billed reply is kept with a non-2xx status
+		// (statusWriter.billedReply); a re-send gets the same answer.
+		header.Set(shouldRetryHeader, "false")
+	}
 	// Rate-limit headers are recomputed, never replayed: the buyer's quota
 	// moved on between attempt 1 and this retry.
 	usageWindow := s.now().UTC().Format("2006-01-02")

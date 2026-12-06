@@ -1804,8 +1804,11 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 					terminalStructuredErrorCode = terminalCode
 					if terminalCode == toolCallsDroppedCode {
 						// SPEC-018 §3.1.1: a billed terminal. Its usage came in
-						// the chunk before it; it is not cached as an answer.
-						poisonDedupeCapture(w)
+						// the chunk before it. It is the turn's delivered,
+						// billed answer, so the capture is kept: an identical
+						// id-less retry replays it instead of running and
+						// billing the turn again (N2). A failed write still
+						// poisons the capture (statusWriter.Write).
 						if _, err := w.Write(line); err != nil {
 							slog.Warn("streaming buyer write failed", "request_id", requestID(r), "error", err)
 							finishTerminalStructuredError()
@@ -2711,7 +2714,9 @@ func isToolCallsDroppedResponse(resp *http.Response, body []byte) bool {
 // passThroughBilledToolCallsDropped settles a non-streaming tool_calls_dropped
 // reply like a completed one, from the usage beside the error and the
 // coordinator's finality, then passes the error, which names the dropped
-// calls, through to the buyer.
+// calls, through to the buyer. The reply is billed, so it tells SDK retry
+// loops not to re-send it (X-Should-Retry: false) and is kept for the id-less
+// retry dedupe like a delivered 2xx.
 func (s *Server) passThroughBilledToolCallsDropped(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, body []byte, promptEstimate, maxUsageTokens, maxTokens int64, window string) {
 	prompt, completion, source := promptEstimate, int64(0), "gateway_estimated"
 	if usage, ok, err := usageFromJSON(body, maxUsageTokens, maxTokens); ok && err == nil {
@@ -2730,9 +2735,17 @@ func (s *Server) passThroughBilledToolCallsDropped(w http.ResponseWriter, r *htt
 	copyReceiptEligibleHeadersWithoutPoolModelDisclosure(w.Header(), resp.Header)
 	w.Header().Set("X-Request-ID", requestID(r))
 	w.Header().Set("Content-Type", contentTypeOrJSON(resp.Header))
+	w.Header().Set(shouldRetryHeader, "false")
+	if sw, ok := unwrapStatusWriter(w); ok {
+		sw.billedReply = true
+	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(body)
 }
+
+// shouldRetryHeader is the response header the OpenAI and Anthropic SDKs
+// read before their status-based retry.
+const shouldRetryHeader = "X-Should-Retry"
 
 func isNullUsageProviderError(body []byte) bool {
 	switch openAIErrorCode(body) {
@@ -4563,6 +4576,10 @@ type statusWriter struct {
 	// truncated stream would hand a retry a worse answer than a fresh
 	// dispatch, so poisoned responses are dropped, not cached.
 	poisoned bool
+	// billedReply marks a non-2xx reply that settled like a completed turn
+	// (SPEC-018 §3.1.1 tool_calls_dropped). It is a delivered, billed answer,
+	// so an identical id-less retry must replay it, never run and bill again.
+	billedReply bool
 }
 
 type transformedDedupeCapture interface {
@@ -4586,8 +4603,12 @@ func (sw *statusWriter) dedupePublishable() bool {
 }
 
 func (sw *statusWriter) dedupeDelivered2xx() bool {
-	return sw.captureArmed && !sw.poisoned &&
-		sw.statusCode >= 200 && sw.statusCode < 300
+	return sw.captureArmed && !sw.poisoned && sw.deliveredReplyStatus()
+}
+
+// deliveredReplyStatus reports a 2xx or a billed non-2xx reply (billedReply).
+func (sw *statusWriter) deliveredReplyStatus() bool {
+	return sw.statusCode >= 200 && sw.statusCode < 300 || sw.billedReply
 }
 
 // dedupeDeliveredButUncacheable reports a fully-delivered, unpoisoned 2xx
@@ -4595,8 +4616,7 @@ func (sw *statusWriter) dedupeDelivered2xx() bool {
 // billed, so its fp->request_id mapping must survive as a body-less stub
 // even though replay is unavailable (audit R2, code HIGH).
 func (sw *statusWriter) dedupeDeliveredButUncacheable() bool {
-	return sw.captureArmed && !sw.poisoned && sw.overflowed &&
-		sw.statusCode >= 200 && sw.statusCode < 300
+	return sw.captureArmed && !sw.poisoned && sw.overflowed && sw.deliveredReplyStatus()
 }
 
 func (sw *statusWriter) dedupeCapture() []byte {

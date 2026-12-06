@@ -10689,7 +10689,8 @@ maxTokens: 1,
         let parsed = try withDroppedToolCallsPromptUsage(
             promptTokens: promptTokenIDs.count,
             cachedPromptTokens: result.cachedPromptTokens,
-            completionTokens: completionTokenCount
+            completionTokens: completionTokenCount,
+            settlementDisposition: result.settlementDisposition
         ) {
             try parseGeneratedOutput(
                 filteredText: filtered.text,
@@ -12376,9 +12377,19 @@ maxTokens: boundedMaxTokens,
     ) async throws -> (CompletionResult, RuntimeSnapshot) {
         request.outputState.reasoningHistory.attach(reasoningHistory)
         let timeline = RequestTimeline.current ?? RequestTimeline()
-        let (marked, snapshot) = try await RequestTimeline.$current.withValue(timeline) {
-            try await completeWithServedSnapshotMarked(request, with: handle, shouldCancel: shouldCancel)
+        let served: (CompletionResult, RuntimeSnapshot)
+        do {
+            served = try await RequestTimeline.$current.withValue(timeline) {
+                try await completeWithServedSnapshotMarked(request, with: handle, shouldCancel: shouldCancel)
+            }
+        } catch let error as APIError where error.code == Self.toolCallsDroppedCode && error.billedUsage != nil {
+            // SPEC-022: the relay signs this turn's receipt with the model
+            // hash of the snapshot that served it, as a completed reply's.
+            var billed = error
+            billed.billedUsage?.servedModelHash = handle.snapshot.modelHash
+            throw billed
         }
+        let (marked, snapshot) = served
         // SPEC-018 §3.14: control-text marks never leave the runtime.
         var completion = marked.strippingControlTextMarks()
         completion.timeline = timeline
@@ -13060,7 +13071,8 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                         let parsed = try Self.withDroppedToolCallsPromptUsage(
                             promptTokens: promptTokenIds.count,
                             cachedPromptTokens: lease?.cachedPromptTokens ?? 0,
-                            completionTokens: result.generationTokenCount
+                            completionTokens: result.generationTokenCount,
+                            settlementDisposition: .eligibleOwner
                         ) {
                             try Self.parseGeneratedOutput(
                                 filteredText: filtered.text,
@@ -13244,7 +13256,8 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
         let parsed = try withDroppedToolCallsPromptUsage(
             promptTokens: promptTokenCount,
             cachedPromptTokens: 0,
-            completionTokens: generated.generationTokenCount
+            completionTokens: generated.generationTokenCount,
+            settlementDisposition: .eligibleOwner
         ) {
             try parseToolCallsIfRequested(
                 filtered.text,
@@ -13849,7 +13862,8 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                         let parsed = try Self.withDroppedToolCallsPromptUsage(
                             promptTokens: promptTokenIds.count,
                             cachedPromptTokens: 0,
-                            completionTokens: generated.generationTokenCount
+                            completionTokens: generated.generationTokenCount,
+                            settlementDisposition: .eligibleOwner
                         ) {
                             try Self.parseToolCallsIfRequested(
                                 final.text,
@@ -14331,7 +14345,8 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                         let parsed = try Self.withDroppedToolCallsPromptUsage(
                             promptTokens: promptTokenIds.count,
                             cachedPromptTokens: lease?.cachedPromptTokens ?? 0,
-                            completionTokens: result.generationTokenCount
+                            completionTokens: result.generationTokenCount,
+                            settlementDisposition: .eligibleOwner
                         ) {
                             try Self.parseGeneratedOutput(
                                 filteredText: final.text,
@@ -18400,11 +18415,14 @@ maxTokens: maxTokens,
     /// Runs `body`, adding the turn's prompt counts to the billed usage of
     /// its dropped-call error (SPEC-018 §3.1.1), which the provider sends
     /// on the error end frame. `completionTokens` stands in when the parse
-    /// attached no usage.
+    /// attached no usage. `settlementDisposition` is the disposition the
+    /// completed reply of the same result would carry; the relay signs the
+    /// turn's receipt only under it, as for that reply (SPEC-022).
     static func withDroppedToolCallsPromptUsage<T>(
         promptTokens: Int,
         cachedPromptTokens: Int,
         completionTokens: Int,
+        settlementDisposition: ContinuousBatchSettlementDisposition? = nil,
         _ body: () throws -> T
     ) throws -> T {
         do {
@@ -18415,7 +18433,8 @@ maxTokens: maxTokens,
                 promptTokens: promptTokens,
                 cachedPromptTokens: cachedPromptTokens,
                 completionTokens: error.billedUsage?.completionTokens ?? completionTokens,
-                reasoningTokens: error.billedUsage?.reasoningTokens ?? 0
+                reasoningTokens: error.billedUsage?.reasoningTokens ?? 0,
+                settlementDisposition: settlementDisposition?.rawValue
             )
             throw billed
         }
@@ -18602,7 +18621,10 @@ maxTokens: maxTokens,
             // whose every call was cut by `max_tokens`: that is a `length`
             // finish with empty content, which the client can act on.
             let cutAtLength = finishReason == "length"
-            guard try ToolSelectionPolicy.selection(request.promptSource.toolChoice) == .auto,
+            // A structured response_format keeps the empty reply too; its
+            // own output check reports it (SPEC-019).
+            guard case .text = request.responseFormat,
+                  try ToolSelectionPolicy.selection(request.promptSource.toolChoice) == .auto,
                   !(cutAtLength && !parsed.droppedCalls.isEmpty
                       && parsed.droppedCalls.allSatisfy({ $0.reason == .truncatedCall })) else {
                 return (prose, [])

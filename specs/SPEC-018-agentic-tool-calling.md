@@ -41,6 +41,15 @@ SPEC-018 is the **provider-side response synthesis contract** for OpenAI-wire to
   in place by the audit fix: the first text used
   `tool_selection_validation_failed` for this turn, which left delivered
   reasoning unbilled and dropped the call names after stream commitment.)
+  (Corrected in place by the second audit fix: the provider signs the
+  turn's `normal_done` receipt over the output the buyer received and the
+  coordinator verifies it, so enforced settlement pays the provider; the
+  coordinator accepts the code only from an auto-mode request with
+  declared tools and no structured `response_format`; the non-streaming
+  502 carries `X-Should-Retry: false` and the gateway's id-less dedupe
+  keeps the billed reply; a structured `response_format` keeps the empty
+  reply; a `glm` call cut inside its name at `max_tokens` is
+  `truncated_call`; the rollout order is gateway, coordinator, CLI.)
   Registers `SPEC-018-R012`.
 - **v0.3.28 (2026-12-06, Related: #2676):** §3.1 `glm` and `minimax`: a
   property whose declared types, less `null`, are exactly `string` is a
@@ -733,9 +742,12 @@ The provider then returns no content and no call. It ends the turn with:
 
 - code `tool_calls_dropped`, type `upstream_provider_error`;
 - `retryable: false`, `inference_ran: true`, `settlement_ran: true`;
-- HTTP 502 before headers;
-- after stream commitment, one SSE usage chunk (`{"choices":[],"usage":…}`),
-  then one standalone SSE error event with that envelope, then `[DONE]`.
+- non-streaming: HTTP 502 with that envelope as the body and the header
+  `X-Should-Retry: false`;
+- streaming: a committed HTTP 200 stream, also when nothing was sent
+  before the error, carrying one SSE usage chunk
+  (`{"choices":[],"usage":…}`), then one standalone SSE error event with
+  that envelope, then `[DONE]`.
 
 The stream holds call markup until its call is complete and valid, and holds
 a blank start. So a streamed turn sends no content and no call before the
@@ -749,7 +761,7 @@ reasons are:
 |---|---|
 | `undeclared_function` | the call names a function the request did not declare |
 | `invalid_arguments` | an argument fails its declared type, or the arguments are invalid (duplicate keys, depth, numeric domain) |
-| `truncated_call` | the output reached `max_tokens` inside the call |
+| `truncated_call` | the output reached `max_tokens` inside the call, whatever its parse made of it: a `glm` call cut inside its name reads as an undeclared zero-argument call and is still `truncated_call` (a byte-cap failure keeps its own reason) |
 | `malformed_call` | any other unreadable call, a call the end of the turn (an end-of-turn token or a stop string) cut before its close, and call markup outside any call |
 | `byte_cap_exceeded` | the call's arguments exceed a §10d.7 byte cap; when the cap fails the output closed, every call of the turn is listed |
 
@@ -759,6 +771,10 @@ cut inside prose does. When it also dropped a call for another reason, it
 fails as above and lists the truncated call as `truncated_call`, so the
 client can raise `max_tokens`. A call cut by the end of the turn fails the
 turn as `malformed_call`: a larger `max_tokens` would not help.
+
+A request with a structured `response_format` (`json_object` or
+`json_schema`) keeps the empty reply: its own output check (SPEC-019)
+reports it.
 
 When the reply has prose, the v0.3.13 behaviour holds. The prose is content,
 there is no call and no error, and `finish_reason` is `stop` or `length`.
@@ -779,10 +795,58 @@ settles like a completed reply, not like the §3.11 failure:
 - The coordinator sends the same bounded usage to the gateway: beside
   `error` in the non-streaming body, and in the usage chunk before the
   streamed error event. The gateway debits it with the coordinator's
-  settlement finality and passes the error through.
-- The provider signs no receipt for the turn. Under enforced settlement it
-  is pending until the receipt deadline, like any attempt without a
-  receipt.
+  settlement finality and passes the error through. A streamed turn
+  settles at the end of the coordinator's body, after its finality
+  trailers. The buyer sees the usage beside `error` on the non-streaming
+  Chat, Responses and Messages bodies (Messages in its own
+  `input_tokens` / `output_tokens` form), in the usage chunk of a Chat
+  stream and on `response.failed` of a Responses stream. A Messages
+  stream carries no billed usage: its `error` event has no usage field.
+- The provider signs the turn's v0.4 settlement receipt (SPEC-015 §N.5,
+  SPEC-022) on the error frame, built as for a `complete` frame:
+  `terminal_state` `normal_done`, the usage the frame reports, and an
+  output hash over what the buyer received of the generated output. The
+  error body is not generated output, so a non-streaming or buffered turn
+  binds empty content; a streamed turn binds the `delta.content` its
+  frames carried (reasoning is never content, and the held blank start is
+  never sent, so this is empty too). `finish_reason` is null and there are
+  no tool calls. The provider signs only for a dispatch with settlement
+  metadata, under the disposition and model hash of the result that ran
+  the turn, and, streamed, only when every frame it accepted was sent and
+  none carried a tool call (the delivered-prefix rule). Privacy-class and
+  relay-blind dispatches send no v0.4 receipt.
+- The coordinator carries the receipt on the non-streaming, incremental
+  and buffered paths and verifies it with the existing verifier: the
+  receipt usage must equal the usage the frame reported and the output
+  hash the output the coordinator recorded. The credit stays bounded by
+  the ceiling above. A missing or invalid receipt takes the existing
+  fail-safe: pending until the receipt deadline, or quarantined.
+- A buffered reply the buyer's connection did not take is a
+  `buyer_cancel` over the empty prefix, as for a buffered completed reply.
+
+**Acceptance.** The coordinator accepts the code only from a request that
+declared tools, with `tool_choice` omitted, `null` or `"auto"`, and no
+structured `response_format`. From any other request the frame is a
+provider fault on the existing paths: `tool_selection_validation_failed`
+(zero price, §3.11) when `tool_choice` is `"none"`, `"required"` or named,
+else `error_internal` (breaker fault, failover). Its usage and receipt are
+discarded.
+
+**No resend.** A client that re-sends the same request gets the same
+failure and is billed again. So the coordinator and the gateway set
+`X-Should-Retry: false` on the non-streaming 502 on every surface (the
+OpenAI and Anthropic SDKs honour it), and the gateway's id-less dedupe
+keeps the billed reply, streamed or not, as a delivered answer: an
+identical id-less retry inside the window is replayed, or answered with
+the durable `duplicate_request_id` 409 when no replay body was kept (a
+non-streaming Messages reply), and is never dispatched or billed again.
+
+**Rollout.** The gateway and then the coordinator deploy before the CLI
+release that sends the code. A coordinator without this version does not
+know the status: it treats the frame as a retryable provider failure,
+fails over and refunds, so the old empty-reply loop is replaced by a
+retried 502 until it deploys. The CLI release train records this as
+pending.
 
 The code reaches the buyer on the coordinator's `spec001EndStatus` list and
 the gateway's pass-through terminal SSE codes. It is not on the SPEC-019

@@ -1211,16 +1211,53 @@ actor InferenceRelay {
         // generation, not to a separately-sampled `currentSnapshot()`
         // which can drift across an actor interleaving / warm-swap.
         let timeline = state.timeline
-        var (completion, servedSnapshot): (CompletionResult, RuntimeSnapshot) = try await RequestTimeline.$current.withValue(timeline) {
-            if let preparedHandle {
+        let served: (CompletionResult, RuntimeSnapshot)
+        do {
+            served = try await RequestTimeline.$current.withValue(timeline) {
+                if let preparedHandle {
+                    return try await modelRuntime.completeWithServedSnapshot(
+                        request, with: preparedHandle, shouldCancel: { state.isCancelled }
+                    )
+                }
                 return try await modelRuntime.completeWithServedSnapshot(
-                    request, with: preparedHandle, shouldCancel: { state.isCancelled }
+                    request, shouldCancel: { state.isCancelled }
                 )
             }
-            return try await modelRuntime.completeWithServedSnapshot(
-                request, shouldCancel: { state.isCancelled }
-            )
+        } catch let error as APIError where error.code == ModelRuntime.toolCallsDroppedCode {
+            // SPEC-018 §3.1.1: the buyer receives the error body, not the
+            // generated output, so the receipt binds the empty output. A
+            // privacy-class or relay-blind dispatch keeps the ordinary error
+            // frame of the caller (no v0.4 receipt on those paths).
+            if privacySealer == nil, relayBlindEvidence == nil, relayBlindClaim == nil,
+               let settlementMetadata, !state.isCancelled,
+               let receiptCompletion = Self.toolCallsDroppedReceiptCompletion(error),
+               state.markTerminalSent() {
+                try await sendToolCallsDroppedEndFrame(
+                    error,
+                    receiptCompletion: receiptCompletion,
+                    requestID: requestID,
+                    request: request,
+                    chunksSent: state.chunksSent,
+                    stream: false,
+                    modelHashSource: RouterHandler.resolveModelHashSource(
+                        warmSwapEnabled: warmSwapEnabled,
+                        modelHash: error.billedUsage?.servedModelHash,
+                        settlementMetadata: settlementMetadata
+                    ),
+                    deliveredOutput: .nothing,
+                    ttftMs: timeline.receiptTTFTMilliseconds(.nonStreamed),
+                    modelRuntime: modelRuntime,
+                    receiptBuilder: receiptBuilder,
+                    receiptProviderID: receiptProviderID,
+                    settlementMetadata: settlementMetadata,
+                    tier2Session: tier2Session,
+                    sendFrame: sendFrame
+                )
+            }
+            throw error
         }
+        var completion = served.0
+        let servedSnapshot = served.1
         completion.timeline = timeline
         let modelHashSource = RouterHandler.resolveModelHashSource(
             warmSwapEnabled: warmSwapEnabled,
@@ -1402,6 +1439,82 @@ actor InferenceRelay {
         if let issued {
             ReceiptAudit.emitIssued(providerID: issued.providerID, requestID: requestID, modelID: issued.modelID, tokensOut: issued.tokensOut, ttftMs: issued.ttftMs, unixTs: issued.unixTs)
         }
+    }
+
+    /// SPEC-018 §3.1.1 (#2675): the result a dropped-call turn's receipt is
+    /// signed from. The turn bills like a completed reply, so its end frame
+    /// carries the receipt a `complete` frame would (SPEC-022): normal_done,
+    /// the billed usage the frame reports, and the output the buyer
+    /// received. Nil when the runtime attached no billed usage or no
+    /// settlement disposition; then the ordinary error frame goes out with
+    /// no receipt and the attempt settles fail-safe.
+    static func toolCallsDroppedReceiptCompletion(_ error: APIError) -> CompletionResult? {
+        guard error.code == ModelRuntime.toolCallsDroppedCode,
+              let billed = error.billedUsage,
+              let raw = billed.settlementDisposition,
+              let disposition = ContinuousBatchSettlementDisposition(rawValue: raw)
+        else { return nil }
+        return CompletionResult(
+            content: "",
+            finishReason: "",
+            promptTokens: billed.promptTokens,
+            cachedPromptTokens: billed.cachedPromptTokens,
+            completionTokens: billed.completionTokens,
+            settlementDisposition: disposition,
+            reasoningTokens: billed.reasoningTokens
+        )
+    }
+
+    /// Sends a dropped-call turn's end frame with its v0.4 settlement receipt
+    /// (SPEC-018 §3.1.1). The caller has marked the terminal sent. Only a
+    /// dispatch with settlement metadata gets here: the legacy receipt has
+    /// no delivered-output binding for an error reply.
+    private static func sendToolCallsDroppedEndFrame(
+        _ error: APIError,
+        receiptCompletion: CompletionResult,
+        requestID: String,
+        request: ChatCompletionRequest,
+        chunksSent: Int,
+        stream: Bool,
+        modelHashSource: ReceiptModelHashSource,
+        deliveredOutput: DeliveredOutput,
+        ttftMs: Int64,
+        modelRuntime: any ModelRuntimeServing,
+        receiptBuilder: ReceiptBuilder?,
+        receiptProviderID: String?,
+        settlementMetadata: SettlementReceiptMetadata,
+        tier2Session: Tier2ProviderSession?,
+        sendFrame: @escaping SendFrame
+    ) async throws {
+        let unixTsSeconds = Int64(Date().timeIntervalSince1970)
+        let terminalStateTSUnixMS = Int64(Date().timeIntervalSince1970 * 1000)
+        let receiptHeader = Self.buildReceiptHeader(
+            receiptBuilder: receiptBuilder,
+            providerID: receiptProviderID,
+            request: request,
+            completion: receiptCompletion,
+            ttftMs: ttftMs,
+            unixTsSeconds: unixTsSeconds,
+            requestID: requestID,
+            modelHashSource: modelHashSource,
+            settlementMetadata: settlementMetadata,
+            runtimeSettlementEligible: modelRuntime.isSettlementReceiptEligible,
+            settlementRuntimeSource: modelRuntime.settlementRuntimeSource,
+            relayBlindSuppressed: false,
+            terminalStateTSUnixMS: terminalStateTSUnixMS,
+            deliveredOutput: deliveredOutput
+        )
+        var endFrame = errorEndFrame(requestID: requestID, error: error, chunksSent: chunksSent)
+        endFrame["terminal_state_ts_unix_ms"] = terminalStateTSUnixMS
+        if let receiptHeader {
+            endFrame["receipt"] = receiptHeader
+        }
+        endFrame["receipt_pending_deadline_seconds"] = settlementMetadata.pendingDeadlineSeconds
+        endFrame["late_receipt_settlement"] = "not_settled"
+        let issued = receiptHeader.map { _ in
+            ReceiptIssuedAudit(providerID: receiptProviderID, modelID: request.model, tokensOut: Int64(receiptCompletion.generatedCompletionTokens), ttftMs: ttftMs, unixTs: unixTsSeconds)
+        }
+        try await sendReceiptEndFrame(endFrame, issued: issued, requestID: requestID, stream: stream, tier2Session: tier2Session, sendFrame: sendFrame)
     }
 
     /// What the buyer received of the generated output (SPEC-015 delivered-
@@ -1770,20 +1883,59 @@ actor InferenceRelay {
             // content immediately and are never batched. The batcher serializes
             // the @Sendable callback's state and its enqueue order.
             let timeline = state.timeline
-            var completion = try await RequestTimeline.$current.withValue(timeline) {
-                try await modelRuntime.stream(request, with: handle, shouldCancel: { state.isCancelled }) { chunk in
-                    if chunk.isProgress {
-                        if sendsProgress {
-                            Self.sendProgress(requestID: requestID, state: state, sendFrame: sendFrame)
+            var completion: CompletionResult
+            do {
+                completion = try await RequestTimeline.$current.withValue(timeline) {
+                    try await modelRuntime.stream(request, with: handle, shouldCancel: { state.isCancelled }) { chunk in
+                        if chunk.isProgress {
+                            if sendsProgress {
+                                Self.sendProgress(requestID: requestID, state: state, sendFrame: sendFrame)
+                            }
+                            return
                         }
-                        return
+                        if case .toolCallDelta(let toolDelta) = chunk {
+                            streamedToolArgs.note(toolDelta)
+                        }
+                        timeline.noteEmitted(chunk)
+                        batcher.accept(chunk)
                     }
-                    if case .toolCallDelta(let toolDelta) = chunk {
-                        streamedToolArgs.note(toolDelta)
-                    }
-                    timeline.noteEmitted(chunk)
-                    batcher.accept(chunk)
                 }
+            } catch let error as APIError where error.code == ModelRuntime.toolCallsDroppedCode {
+                // SPEC-018 §3.1.1: deliver the frames already accepted, then
+                // sign over exactly the content they carried (the delivered-
+                // prefix rule). A tool-call delta on the wire, a dropped
+                // frame or a failed send leaves no receipt (`.unknown` or no
+                // terminal here); the caller's ordinary error frame follows.
+                if privacySealer == nil, relayBlindEvidence == nil, relayBlindClaim == nil,
+                   let settlementMetadata, !state.isCancelled,
+                   let receiptCompletion = Self.toolCallsDroppedReceiptCompletion(error) {
+                    buffer.finish()
+                    if let chunksSent = try? await consumer.value, !state.isCancelled, state.markTerminalSent() {
+                        let delivered = batcher.deliveredContent(sent: chunksSent)
+                        try await sendToolCallsDroppedEndFrame(
+                            error,
+                            receiptCompletion: receiptCompletion,
+                            requestID: requestID,
+                            request: request,
+                            chunksSent: chunksSent,
+                            stream: true,
+                            modelHashSource: RouterHandler.resolveModelHashSource(
+                                warmSwapEnabled: warmSwapEnabled,
+                                snapshot: handle.snapshot,
+                                settlementMetadata: settlementMetadata
+                            ),
+                            deliveredOutput: delivered.map { .prefix($0) } ?? .unknown,
+                            ttftMs: timeline.receiptTTFTMilliseconds(.streamed),
+                            modelRuntime: modelRuntime,
+                            receiptBuilder: receiptBuilder,
+                            receiptProviderID: receiptProviderID,
+                            settlementMetadata: settlementMetadata,
+                            tier2Session: tier2Session,
+                            sendFrame: sendFrame
+                        )
+                    }
+                }
+                throw error
             }
             completion.timeline = timeline
 

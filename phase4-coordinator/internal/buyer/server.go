@@ -2662,6 +2662,8 @@ type chatRequest struct {
 	multiTurnToolHistory bool
 	// declaresTools records a non-empty `tools` array (SPEC-018 §3.2 gate).
 	declaresTools bool
+	// structuredOutput records a json_object or json_schema response_format.
+	structuredOutput bool
 	// nonStrictSchemaLegacyRejection is set when response_format runs in
 	// SPEC-019 §1a non-strict mode. It holds the pre-inference 400 a coordinator
 	// and provider CLI before v0.3.0 returned for the same body, which selection
@@ -4411,6 +4413,7 @@ func (s *Server) forwardWSNonStreaming(w http.ResponseWriter, r *http.Request, r
 				chunks = nil
 			}
 		case end := <-relay.Done:
+			end = toolCallsDroppedEndForRequest(end, state)
 			servedPath := s.servedPathFor(r, provider, end)
 			for chunks != nil {
 				select {
@@ -4950,6 +4953,7 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 				return result, progressAttempt("", faultFlag)
 			}
 		case end := <-relay.Done:
+			end = toolCallsDroppedEndForRequest(end, state)
 			servedPath := s.servedPathFor(r, provider, end)
 			for chunks != nil {
 				select {
@@ -5084,7 +5088,7 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 					attempt.EstimatedCompTokens = reportedCompletionCeiling(r, message)
 				}
 				prompt, billedCached, observedCached, completion := toolCallsDroppedBilledUsage(&attempt, state, billingAttemptN)
-				writeSSEToolCallsDropped(w, message, requestID, prompt, billedCached, observedCached, completion)
+				_ = writeSSEToolCallsDropped(w, message, requestID, prompt, billedCached, observedCached, completion)
 			} else if end.Status != "complete" && end.Status != "cancelled" {
 				if isSpec019ProviderDetailCode(end.Status) {
 					// SPEC-019 §8: honor the provider-supplied end.Retryable
@@ -5270,6 +5274,7 @@ func (s *Server) forwardWSStreamingBuffered(w http.ResponseWriter, r *http.Reque
 				return wsForwardComplete, requestLogAttempt{Status: http.StatusOK, EstimatedCompTokens: s.estimatedCompletionTokensFromBytes(acct.deliveredBytes())}
 			}
 		case end := <-relay.Done:
+			end = toolCallsDroppedEndForRequest(end, state)
 			servedPath := s.servedPathFor(r, provider, end)
 			// The relay can queue its end while response chunks are still buffered.
 			// Drain the already-published tail before deciding a guaranteed outcome.
@@ -5322,7 +5327,14 @@ func (s *Server) forwardWSStreamingBuffered(w http.ResponseWriter, r *http.Reque
 				attempt := undeliveredToolCallsDroppedAttempt(r, end, http.StatusOK, message, started)
 				prompt, billedCached, observedCached, completion := toolCallsDroppedBilledUsage(&attempt, state, billingAttemptN)
 				w.WriteHeader(http.StatusOK)
-				writeSSEToolCallsDropped(w, message, requestID, prompt, billedCached, observedCached, completion)
+				if !writeSSEToolCallsDropped(w, message, requestID, prompt, billedCached, observedCached, completion) {
+					// As for a buffered completed reply: the buyer did not
+					// receive the reply, so this is a buyer_cancel over the
+					// empty prefix, never the provider's normal_done.
+					cancelled := requestLogAttempt{Status: http.StatusOK, Error: "Buyer disconnected during buffered streaming", FaultFlag: billing.FaultNone, SettlementOutput: acct.output(billing.TerminalStateBuyerCancel)}
+					acct.applyUsage(s, r, state, &cancelled, acct.billableUsage())
+					return wsForwardCancelled, cancelled
+				}
 				if flusher, ok := w.(http.Flusher); ok {
 					flusher.Flush()
 				}
@@ -7237,6 +7249,11 @@ func validateChatRequestDetailed(body []byte) (chatRequest, int, string, string,
 			return req, status, code, msg, ""
 		}
 		req.nonStrictSchemaLegacyRejection = legacy
+		var rf struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(v, &rf)
+		req.structuredOutput = rf.Type == "json_object" || rf.Type == "json_schema"
 	}
 	if v, ok := raw["max_tokens"]; ok && !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
 		_ = json.Unmarshal(v, &req.maxTokens)
@@ -8667,6 +8684,10 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 		state.multiTurnToolHistory = req.multiTurnToolHistory
 		state.nonStrictJSONSchema = req.nonStrictSchemaLegacyRejection != nil
 		state.toolSelection = req.toolSelection
+		// SPEC-018 §3.1.1: only a turn that declared tools under auto
+		// tool_choice and asked for no structured output can end in
+		// tool_calls_dropped.
+		state.toolCallsDroppedAccepted = req.declaresTools && req.toolSelection == nil && !req.structuredOutput
 		state.hasVision = req.hasVision
 	}
 	trustedInternalRouting := false

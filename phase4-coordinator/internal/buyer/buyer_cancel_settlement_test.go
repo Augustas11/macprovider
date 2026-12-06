@@ -93,9 +93,16 @@ type buyerCancelHarness struct {
 
 func newBuyerCancelHarness(t *testing.T, catalogID string, relay func(h *buyerCancelHarness, ctx context.Context, requestID string, meta *providerws.SettlementReceiptMetadata) *providerws.RelayStream) *buyerCancelHarness {
 	t.Helper()
+	return newBuyerCancelHarnessForModel(t, catalogID, "model-a", nil, relay)
+}
+
+// newBuyerCancelHarnessForModel serves modelID from one native provider with
+// the given tool-selection capabilities.
+func newBuyerCancelHarnessForModel(t *testing.T, catalogID, modelID string, toolSelection []pool.ToolSelectionCapability, relay func(h *buyerCancelHarness, ctx context.Context, requestID string, meta *providerws.SettlementReceiptMetadata) *providerws.RelayStream) *buyerCancelHarness {
+	t.Helper()
 	tier2.ResetForTest()
 	t.Cleanup(tier2.ResetForTest)
-	raw, pubkey := routeSnapshotCatalogFixture(t, catalogID, time.Now().UTC().Add(time.Hour))
+	raw, pubkey := routeSnapshotCatalogFixtureForModel(t, catalogID, modelID, time.Now().UTC().Add(time.Hour))
 	if err := tier2.Configure(config.Tier2Config{
 		ObserveEnabled:      true,
 		CatalogPath:         writeRouteSnapshotCatalog(t, raw),
@@ -124,7 +131,7 @@ func newBuyerCancelHarness(t *testing.T, catalogID string, relay func(h *buyerCa
 	h.ctx, h.cancel = context.WithCancel(context.Background())
 	t.Cleanup(h.cancel)
 	registry := pool.NewRegistry(nil)
-	registerSettlementWSProvider(registry, "p1", "session-1", 20, key.Public().(ed25519.PublicKey))
+	registerSettlementWSProviderForModel(registry, "p1", "session-1", modelID, 20, key.Public().(ed25519.PublicKey), toolSelection)
 	h.server = buyer.NewServer(
 		registry,
 		zerolog.Nop(),

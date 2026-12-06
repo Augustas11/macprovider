@@ -340,6 +340,22 @@ func (a *anthropicMessagesAdapter) finish() {
 
 func (a *anthropicMessagesAdapter) writeBufferedAnthropicError(status int) {
 	typ, code, msg, retryable := anthropicErrorFromOpenAIError(a.body.Bytes())
+	if code == toolCallsDroppedCode {
+		// SPEC-018 §3.1.1: the turn is billed, so its usage stays beside
+		// the error, as on /v1/chat/completions.
+		var billed struct {
+			Usage *tokenUsage `json:"usage"`
+		}
+		if json.Unmarshal(a.body.Bytes(), &billed) == nil && billed.Usage != nil {
+			setGatewayRetryAfter(a.dst, status, code, retryable)
+			writeJSON(a.dst, status, map[string]any{
+				"type":  "error",
+				"error": map[string]any{"type": typ, "message": msg, "code": code, "retryable": retryable},
+				"usage": anthropicUsageFromChat(*billed.Usage),
+			})
+			return
+		}
+	}
 	writeAnthropicMessagesError(a.dst, status, typ, code, msg, retryable)
 }
 

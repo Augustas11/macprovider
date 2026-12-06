@@ -27,6 +27,32 @@ const toolCallsDroppedMessageMaxBytes = 4096
 
 const toolCallsDroppedFallbackMessage = "The model's tool calls were all dropped and it wrote no other content."
 
+// shouldRetryHeader is the response header the OpenAI and Anthropic SDKs
+// read before their status-based retry. A billed tool_calls_dropped reply is
+// a 502 those SDKs would otherwise re-send, billing the turn again.
+const shouldRetryHeader = "X-Should-Retry"
+
+// toolCallsDroppedEndForRequest keeps a tool_calls_dropped end only for a
+// request an honest provider can end that way (SPEC-018 §3.1.1): tools
+// declared, auto tool_choice, no structured response_format. For any other
+// request the code is a provider fault: a guaranteed selection becomes the
+// tool_selection_validation_failed an honest provider sends, anything else an
+// error_internal. Neither carries the frame's usage or receipt, so the
+// existing fault path settles it.
+func toolCallsDroppedEndForRequest(end providerws.InferenceResponseEnd, state *forwardState) providerws.InferenceResponseEnd {
+	if end.Status != toolCallsDroppedCode || (state != nil && state.toolCallsDroppedAccepted) {
+		return end
+	}
+	end.Status = "error_internal"
+	if state != nil && state.toolSelection != nil {
+		end.Status = "tool_selection_validation_failed"
+	}
+	end.Usage = nil
+	end.Receipt = ""
+	end.Retryable = nil
+	return end
+}
+
 // toolCallsDroppedMessage is the provider's message, which names the dropped
 // calls, with control characters removed and its length capped. It is passed
 // to the buyer JSON-encoded, never spliced into raw SSE.
@@ -84,7 +110,9 @@ func toolCallsDroppedBilledUsage(attempt *requestLogAttempt, state *forwardState
 // terminal whose generated text never reached the buyer (a non-streaming or
 // buffered reply). It bills the provider's usage; the completion is bounded
 // by the delivered message, which names the dropped calls, as a completed
-// reply's is bounded by its delivered text (SPEC-005 §6.8).
+// reply's is bounded by its delivered text (SPEC-005 §6.8). It carries the
+// provider's normal_done receipt over the empty delivered output, as a
+// completed reply carries its receipt (SPEC-022).
 func undeliveredToolCallsDroppedAttempt(r *http.Request, end providerws.InferenceResponseEnd, status int, message string, started time.Time) requestLogAttempt {
 	terminalTS := time.Now().UTC().UnixMilli()
 	if providerTS, ok := trustedProviderTerminalStateTSInt(end.TerminalStateTSUnixMS, started, time.Now().UTC()); ok {
@@ -105,6 +133,7 @@ func undeliveredToolCallsDroppedAttempt(r *http.Request, end providerws.Inferenc
 		EstimatedCompTokens: estimate,
 		FaultFlag:           billing.FaultNone,
 		SettlementOutput:    settlementOutputForContentAt("", nil, nil, billing.TerminalStateNormalDone, terminalTS),
+		SettlementReceipt:   normalizeReceiptHeaderValue(end.Receipt),
 	}
 }
 
@@ -134,15 +163,18 @@ func toolCallsDroppedJSONBody(message, requestID string, prompt, billedCached, o
 
 // writeSSEToolCallsDropped ends a stream with a usage chunk, then the
 // standalone terminal error (SPEC-006 §17.7.1 keeps usage out of the error
-// envelope), then [DONE].
-func writeSSEToolCallsDropped(w http.ResponseWriter, message, requestID string, prompt, billedCached, observedCached, completion int64) {
+// envelope), then [DONE]. It reports whether the buyer accepted every byte.
+func writeSSEToolCallsDropped(w http.ResponseWriter, message, requestID string, prompt, billedCached, observedCached, completion int64) bool {
 	usageChunk := chatResponseWithCompleteUsage([]byte(`{"choices":[]}`), prompt, billedCached, observedCached, completion)
 	payload, _ := json.Marshal(map[string]any{"error": toolCallsDroppedError(message, requestID)})
-	_, _ = w.Write([]byte("data: "))
-	_, _ = w.Write(usageChunk)
-	_, _ = w.Write([]byte("\n\ndata: "))
-	_, _ = w.Write(payload)
-	_, _ = w.Write([]byte("\n\ndata: [DONE]\n\n"))
+	var out []byte
+	out = append(out, "data: "...)
+	out = append(out, usageChunk...)
+	out = append(out, "\n\ndata: "...)
+	out = append(out, payload...)
+	out = append(out, "\n\ndata: [DONE]\n\n"...)
+	_, err := w.Write(out)
+	return err == nil
 }
 
 // forwardToolCallsDroppedNonStreaming answers a non-streaming
@@ -169,6 +201,8 @@ func (s *Server) forwardToolCallsDroppedNonStreaming(w http.ResponseWriter, r *h
 	w.Header().Set("X-MacProvider-Provider", provider.ProviderID)
 	w.Header().Set(engineResponseHeader, providerEngineClass(provider))
 	w.Header().Set("X-MacProvider-Route", provider.AssignedID)
+	w.Header().Set(shouldRetryHeader, "false")
+	setReceiptHeaderForProvider(w.Header(), attempt.SettlementReceipt, provider)
 	if !recordBeforeWrite {
 		declareOutcomeTrailers(w.Header())
 	}
