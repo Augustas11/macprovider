@@ -89,6 +89,9 @@ LOCAL_COMPATIBILITY_NAMES = {
     "watchdog-launch-agent.plist.template",
     "watchdog.sh",
 }
+STAGE_B_LOCAL_COMPATIBILITY_NAMES = LOCAL_COMPATIBILITY_NAMES | {
+    "engine-launch-agent.plist.template",
+}
 OPTIONAL_BUNDLE_NAMES = {"mlx-swift_Cmlx.bundle", "swift-nio_NIOPosix.bundle"}
 
 
@@ -629,14 +632,24 @@ def command_validate_provider_payload(args: argparse.Namespace) -> None:
         "macprovider-cli",
         "mlx.metallib",
     }
+    optional_files = {"malibu-engine"}
     expected_directories = {"catalog-release", "compatibility-set-local"}
     top_entries = {path.name: path for path in root.iterdir()}
-    allowed_top = required_files | expected_directories | OPTIONAL_BUNDLE_NAMES
+    allowed_top = required_files | optional_files | expected_directories | OPTIONAL_BUNDLE_NAMES
     unknown = set(top_entries) - allowed_top
     if unknown:
         fail(f"provider payload: unexpected top-level members {sorted(unknown)}")
     for name in required_files:
         read_regular(root / name, f"provider payload {name}")
+    if (root / "malibu-engine").exists():
+        read_regular(root / "malibu-engine", "provider payload malibu-engine")
+    try:
+        manifest_obj = json.loads((root / "compatibility-set.json").read_text(encoding="utf-8"))
+        include_engine = isinstance(manifest_obj, dict) and "malibu_engine" in manifest_obj.get("signed", {}).get("components", {})
+    except (OSError, ValueError):
+        include_engine = False
+    if include_engine:
+        read_regular(root / "malibu-engine", "provider payload malibu-engine")
     for name in expected_directories:
         path = root / name
         if not path.is_dir() or path.is_symlink():
@@ -653,9 +666,10 @@ def command_validate_provider_payload(args: argparse.Namespace) -> None:
     for name in CATALOG_NAMES:
         read_regular(root / "catalog-release" / name, f"provider catalog {name}")
     local_entries = {path.name for path in (root / "compatibility-set-local").iterdir()}
-    if local_entries != LOCAL_COMPATIBILITY_NAMES:
+    expected_local_names = STAGE_B_LOCAL_COMPATIBILITY_NAMES if include_engine else LOCAL_COMPATIBILITY_NAMES
+    if local_entries != expected_local_names:
         fail("provider payload: local compatibility members differ from the exact compatibility set")
-    for name in LOCAL_COMPATIBILITY_NAMES:
+    for name in expected_local_names:
         read_regular(root / "compatibility-set-local" / name, f"provider local compatibility {name}")
     for name in OPTIONAL_BUNDLE_NAMES:
         path = root / name

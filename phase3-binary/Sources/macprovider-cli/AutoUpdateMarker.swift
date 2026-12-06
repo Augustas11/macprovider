@@ -1181,6 +1181,10 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
                         .appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
                 )
             }
+            let restoredEngine = targetURL.deletingLastPathComponent().appendingPathComponent("malibu-engine")
+            if fileManager.fileExists(atPath: restoredEngine.path) {
+                _ = chmod(restoredEngine.path, 0o755)
+            }
             try restoreExternalLocalMembersIfPresent(from: releaseBackup)
             try restoreMalibuAppIfPresent(from: releaseBackup)
             fsyncDirectory(targetURL.deletingLastPathComponent())
@@ -1279,6 +1283,10 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
                 at: entry,
                 to: liveDirectory.appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
             )
+        }
+        let activatedEngine = liveDirectory.appendingPathComponent("malibu-engine")
+        if fileManager.fileExists(atPath: activatedEngine.path) {
+            _ = chmod(activatedEngine.path, 0o755)
         }
         fsyncDirectory(liveDirectory)
         try cutoverCheckpoint?(.ownedResourcesActivated)
@@ -1762,18 +1770,33 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
                 throw AutoUpdateMarkerError.trustedRootInvalid("release_catalog_incomplete")
             }
         }
-        let requiredLocalArtifacts = Set([
+        let stageALocalArtifacts = Set([
             "install.sh",
             "provider-launch-agent.plist.template",
             "updater-rollback.json",
             "watchdog-launch-agent.plist.template",
             "watchdog.sh",
         ])
+        let stageBLocalArtifacts = stageALocalArtifacts.union(["engine-launch-agent.plist.template"])
         let localEntries = try fileManager.contentsOfDirectory(
             at: localArtifacts,
             includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
         )
-        guard Set(localEntries.map(\.lastPathComponent)) == requiredLocalArtifacts else {
+        let localNames = Set(localEntries.map(\.lastPathComponent))
+        let hasEngineBinary = entries.contains(where: { $0.lastPathComponent == "malibu-engine" && isRegular($0) })
+        let manifestURL = directory.appendingPathComponent(CompatibilitySetManifest.fileName)
+        let manifestDeclaresEngine: Bool = {
+            guard let data = try? Data(contentsOf: manifestURL),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let signed = obj["signed"] as? [String: Any],
+                  let components = signed["components"] as? [String: Any]
+            else { return false }
+            return components["malibu_engine"] != nil
+        }()
+        let isStageB = localNames == stageBLocalArtifacts
+        guard (localNames == stageALocalArtifacts && !manifestDeclaresEngine)
+                || (isStageB && hasEngineBinary && manifestDeclaresEngine)
+        else {
             throw AutoUpdateMarkerError.trustedRootInvalid("release_local_artifact_members_invalid")
         }
         for entry in localEntries {
@@ -1784,7 +1807,8 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         }
         do {
             _ = try CompatibilitySetRollbackPlan.loadValidated(
-                from: localArtifacts.appendingPathComponent("updater-rollback.json")
+                from: localArtifacts.appendingPathComponent("updater-rollback.json"),
+                includeEngine: isStageB
             )
         } catch {
             throw AutoUpdateMarkerError.trustedRootInvalid("release_rollback_plan_invalid")
@@ -1805,7 +1829,8 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         if name == "engine" {
             return false
         }
-        return name == "mlx.metallib"
+        return name == "malibu-engine"
+            || name == "mlx.metallib"
             || name == "THIRD-PARTY-NOTICES.txt"
             || name == CompatibilitySetManifest.fileName
             || name == "catalog-release"

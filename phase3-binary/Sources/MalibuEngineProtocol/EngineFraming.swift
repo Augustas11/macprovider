@@ -14,6 +14,8 @@ public enum EngineFrameOpcode: UInt8, Sendable, Equatable, CaseIterable {
     case helloAck = 0x02
     case detach = 0x03
     case detachAck = 0x04
+    case helloChallenge = 0x05
+    case helloResponse = 0x06
 
     case controlRequest = 0x10
     case controlResponse = 0x11

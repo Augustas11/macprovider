@@ -73,7 +73,14 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
     @Option(help: "Log level: trace, debug, info, notice, warning, error, critical.")
     var logLevel: String?
 
+    @Flag(name: .customLong("decode-path-digest"), help: "Print the compiled decode-path digest and exit.")
+    var decodePathDigest: Bool = false
+
     mutating func run() async throws {
+        if decodePathDigest {
+            print(DecodePathIdentity.digest)
+            return
+        }
         guard (1...65535).contains(enginePort) else {
             throw ValidationError("--engine-port must be between 1 and 65535")
         }
@@ -128,19 +135,31 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
 
         let externalTenantStore = try EngineExternalTenantStore.loadIfPresent(at: externalTenantsURL)
         let localAPIKey = try LocalAPIKeyStore.loadOrCreate(path: resolved.localAPIKeyPath)
-        let servedSlots = ProviderCapacity.servedSlotCount(maxConcurrencyOverride: resolved.maxConcurrencyOverride)
-        let reservedMalibuSlots = resolved.localReservedBuyerSlots ?? LocalPriorityPolicy.defaultReservedBuyerSlots
-        let admissionArbiter = EngineAdmissionArbiter(
-            totalSlots: servedSlots,
-            reservedMalibuSlots: reservedMalibuSlots,
-            tenantStore: externalTenantStore
+        let fleetCacheAuthority = FleetConversationCacheAuthority()
+        let staticInputs = AutotuneStaticInputs()
+        if let rawLoadPath = modelLoadPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rawLoadPath.isEmpty {
+            resolved.modelArtifactPath = rawLoadPath
+        }
+        let startupPreflight = try await ServeCommand.runModelArtifactPreflightOutcome(
+            &resolved,
+            joiningCoordinator: false,
+            isolateLifecycle: false,
+            staticInputs: staticInputs
+        )
+        var targetResolver = CachedModelArtifactResolver()
+        let launchPlan = try await ServeCommand.prepareLocalMLXLaunchPlan(
+            resolved: &resolved,
+            startupPreflight: startupPreflight,
+            staticInputs: staticInputs,
+            targetResolver: &targetResolver,
+            noJoin: false
         )
 
         let effectiveCatalogAlias = catalogModelAlias ?? PoolModelServe.requestAlias(
             catalogModelID: resolved.modelCatalogModelID,
             poolModelID: resolved.poolModelID
         )
-        let effectiveModelLoadPath = modelLoadPath ?? resolved.modelArtifactPath
+        let effectiveModelLoadPath = startupPreflight.runtimeBinding?.loadPath ?? modelLoadPath ?? resolved.modelArtifactPath
         let loadPath = effectiveModelLoadPath ?? modelID
         if let family = ModelRuntime.localModelFamily(loadPath),
            let mb = ModelRuntime.applyMLXCommandBufferBudget(modelFamily: family) {
@@ -148,13 +167,47 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
         }
         ModelRuntime.logsStructuredFailurePreview = resolved.logLevel == .debug || resolved.logLevel == .trace
 
-        let continuousBatchingPolicy = await ServeCommand.loadContinuousBatchingPolicy(
-            catalogTrust: nil,
-            staticInputs: AutotuneStaticInputs()
-        )
+        let continuousBatchingPolicy = launchPlan.continuousBatchingPolicy
         let emergencyOffOverride = ProcessInfo.processInfo.environment["MACPROVIDER_CB_EMERGENCY_OFF"] == "1"
             || (resolved.continuousBatchingExplicitlyConfigured && resolved.continuousBatching == .off)
         let effectiveAcceptedTuples = resolved.continuousBatchingAcceptedTuples
+
+        let swapNativeMTPConfig = resolved
+        let swapNativeMTPCatalogTrust = startupPreflight.catalogTrust
+        let swapNativeMTPArtifactResolver = targetResolver
+        let swapNativeMTPSupportedModels = resolved.supportedModels
+        let swapAuthorities = launchPlan.targetAuthorities
+        let swapCatalogKeys = launchPlan.memberCatalogKeys
+        let swapNativeMTPAdmissionResolver: @Sendable (String) async -> NativeMTPSwapAdmission? = { target in
+            await ServeCommand.switchTargetNativeMTPAdmission(
+                modelID: target,
+                authorities: swapAuthorities,
+                catalogKeys: swapCatalogKeys,
+                config: swapNativeMTPConfig,
+                catalogTrust: swapNativeMTPCatalogTrust,
+                late: { late in
+                    await ServeCommand.lateSwitchTargetBinding(
+                        target: late,
+                        supportedModels: swapNativeMTPSupportedModels,
+                        artifactResolver: swapNativeMTPArtifactResolver
+                    )
+                },
+                resolve: { trust, key, path, sha256 in
+                    let resolution = await ServeCommand.resolveNativeMTPAdmission(
+                        config: swapNativeMTPConfig,
+                        modelKey: key,
+                        releaseID: trust.releaseID,
+                        catalogDigest: trust.digest,
+                        authorityPath: path,
+                        authoritySHA256: sha256,
+                        staticInputs: AutotuneStaticInputs(),
+                        artifactResolver: swapNativeMTPArtifactResolver
+                    )
+                    guard case .admitted(let admission) = resolution else { return nil }
+                    return admission
+                }
+            )
+        }
 
         let modelRuntime = try await ModelRuntime(
             modelID: modelID,
@@ -167,10 +220,10 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             maxContextTokensOverride: resolved.maxContextOverride,
             kvBitsOverride: resolved.kvBitsOverride,
             familyKVQuantDefault: true,
-            pagedKVConfig: resolved.pagedKV,
+            pagedKVConfig: launchPlan.startupPagedKVConfig,
             prefillStepSize: resolved.prefillStepSize,
             prefillStepSizeExplicitlyConfigured: resolved.prefillStepSizeExplicitlyConfigured,
-            maxBatch: servedSlots,
+            maxBatch: ProviderCapacity.servedSlotCount(maxConcurrencyOverride: resolved.maxConcurrencyOverride),
             continuousBatchingMode: resolved.continuousBatching,
             continuousBatchQueueLimit: resolved.continuousBatchQueueLimit,
             continuousBatchQueueWaitTimeoutMS: resolved.continuousBatchQueueWaitTimeoutMS,
@@ -184,13 +237,34 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             continuousBatchingEmergencyOffOverride: emergencyOffOverride,
             continuousBatchingModeExplicitlyConfigured: resolved.continuousBatchingExplicitlyConfigured,
             nativeMTPMode: resolved.nativeMTPMode,
+            nativeMTPAdmissionSidecarPath: startupPreflight.runtimeBinding?.nativeMTPAdmissionSidecarPath,
+            nativeMTPAdmissionArtifactRoot: startupPreflight.runtimeBinding?.nativeMTPAdmissionArtifactRoot,
+            nativeMTPResolvedArtifactAuthority: startupPreflight.runtimeBinding?.nativeMTPResolvedArtifactAuthority,
+            nativeMTPSwapAdmissionResolver: swapNativeMTPAdmissionResolver,
             warmSwapEnabled: resolved.enableWarmSwap,
             swapDrainTimeoutSeconds: resolved.swapDrainTimeoutSeconds,
             catalogModelIDAlias: effectiveCatalogAlias,
             verifiedModelArtifactSHA256: resolved.modelArtifactSHA256,
-            verifiedModelLoadSHA256: resolved.modelArtifactSHA256,
+            verifiedModelLoadSHA256: startupPreflight.runtimeBinding?.loadSHA256 ?? resolved.modelArtifactSHA256,
             verifiedModelCatalogRevision: resolved.modelCatalogRevision,
-            authorizedSwitchModelIDs: resolved.supportedModels ?? []
+            targetAuthorities: launchPlan.targetAuthorities,
+            authorizedSwitchModelIDs: launchPlan.authorizedSwitchModelIDs,
+            switchMaxContextByTarget: launchPlan.switchMaxContextByTarget,
+            switchMaxBatchByTarget: launchPlan.switchMaxBatchByTarget,
+            switchContextProvenanceModelIDs: launchPlan.switchContextProvenanceModelIDs
+        )
+
+        let cbProvisional = await ServeCommand.configureInitialCBSelfCheck(
+            resolved: &resolved,
+            modelRuntime: modelRuntime,
+            plan: launchPlan
+        )
+        let servedSlots = ProviderCapacity.servedSlotCount(maxConcurrencyOverride: resolved.maxConcurrencyOverride)
+        let reservedMalibuSlots = resolved.localReservedBuyerSlots ?? LocalPriorityPolicy.defaultReservedBuyerSlots
+        let admissionArbiter = EngineAdmissionArbiter(
+            totalSlots: servedSlots,
+            reservedMalibuSlots: reservedMalibuSlots,
+            tenantStore: externalTenantStore
         )
 
         let throughputEstimate = await modelRuntime.measureStartupThroughput(
@@ -250,6 +324,15 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             }
         }
 
+        let selfSigningMode = EnginePeerAuthenticator.currentSelfSigningMode()
+        let enginePrivacyEligible: Bool
+        if case .developerID = selfSigningMode {
+            let posture = SystemPrivacyPostureProbe().observe()
+            enginePrivacyEligible = posture.failureReasons.isEmpty && PrivacyRuntimeHardening.privacyPathBypassesDiskSinks()
+        } else {
+            enginePrivacyEligible = false
+        }
+
         let bootRuntimeSnap = await modelRuntime.currentSnapshot()
         let bridge = EngineServerBridge(
             enginePort: enginePort,
@@ -257,21 +340,63 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             providerStatus: providerStatus,
             kvDiskTier: kvDiskTier,
             admissionArbiter: admissionArbiter,
+            fleetCacheAuthority: fleetCacheAuthority,
             throughputEstimate: throughputEstimate,
             verifiedArtifactSHA256: resolved.modelArtifactSHA256,
             verifiedArtifactPath: effectiveModelLoadPath,
             bootModelID: bootRuntimeSnap.modelID,
             bootModelHash: bootRuntimeSnap.modelHash,
-            bootWeightsManifestSHA256: bootRuntimeSnap.weightsManifestSHA256
+            bootWeightsManifestSHA256: bootRuntimeSnap.weightsManifestSHA256,
+            smallMRouteLabel: launchPlan.appliedSmallMRoute.rawValue,
+            privacyEligible: enginePrivacyEligible,
+            engineTeamID: selfSigningMode.teamID
         )
 
         let ipcServer = EngineIPCServer(socketURL: socketURL, delegate: bridge)
         bridge.ipcServer = ipcServer
+        await modelRuntime.setNativeMTPParkedTupleDiscardHandler { offer in
+            await bridge.handleParkedTupleDiscarded(offer)
+        }
         await bridge.startSwapSignalForwarding()
         try ipcServer.start()
         FileHandle.standardError.write(Data(
-            "malibu-engine listening pid=\(getpid()) socket=\(socketURL.path) http=127.0.0.1:\(enginePort) model=\(modelID) slots=\(servedSlots)\n".utf8
+            "malibu-engine listening pid=\(getpid()) socket=\(socketURL.path) http=127.0.0.1:\(enginePort) model=\(modelID) slots=\(servedSlots) small_m_route=\(launchPlan.appliedSmallMRoute.rawValue) privacy_eligible=\(enginePrivacyEligible)\n".utf8
         ))
+
+        let cbSelfCheckTurn = ContinuousBatchingSelfCheckTurn()
+        let cbSelfCheckTask: Task<Void, Never>? = {
+            guard let autoPlan = launchPlan.autoServedSlots, autoPlan.selfChecked,
+                  launchPlan.appliedSmallMRoute != .serialOnly else {
+                return nil
+            }
+            let driver = ContinuousBatchingSelfCheckDriver(
+                runtime: modelRuntime,
+                providerStatus: providerStatus,
+                store: launchPlan.cbSelfCheckStore,
+                ownerPinnedSlots: autoPlan.ownerPinned,
+                provisional: cbProvisional,
+                admissionHoldDrainSeconds: resolved.drainTimeoutSeconds,
+                lifecycleLease: { nil },
+                verdictRecorder: launchPlan.smallMRouteVerdictRecorder,
+                turn: cbSelfCheckTurn,
+                published: { false },
+                memberAdmissionHold: nil,
+                log: { line in FileHandle.standardError.write(Data((line + "\n").utf8)) }
+            )
+            return Task { await driver.run() }
+        }()
+        let nativeMTPRemeasureTask: Task<Void, Never> = {
+            let driver = NativeMTPRemeasureDriver(
+                turn: cbSelfCheckTurn,
+                idle: {
+                    guard await !providerStatus.hasInferenceWork() else { return false }
+                    return await providerStatus.secondsSinceLastActivityOrPrewarm() >= 10
+                },
+                due: { now in await modelRuntime.nativeMTPRemeasureDue(now: now) },
+                remeasure: { await modelRuntime.remeasureNativeMTP() }
+            )
+            return Task { await driver.run() }
+        }()
 
         let httpServer = HTTPServer(
             config: resolved,
@@ -302,6 +427,8 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
         )
         let shutdownKVDiskTier = kvDiskTier
         defer {
+            cbSelfCheckTask?.cancel()
+            nativeMTPRemeasureTask.cancel()
             bridge.stopSwapSignalForwarding()
             ipcServer.stop()
             Task {
@@ -368,7 +495,14 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
     let providerStatus: ProviderStatus
     let kvDiskTier: KVDiskTier?
     let admissionArbiter: EngineAdmissionArbiter
+    let fleetCacheAuthority: FleetConversationCacheAuthority
     let throughputEstimate: Double
+    var engineBinaryVersion: String { CoordinatorClient.binaryVersion }
+    var engineDecodePathDigest: String? { DecodePathIdentity.digest }
+    let isEnginePrivacyEligible: Bool
+    private let smallMRouteLabel: String?
+    private let engineTeamID: String?
+    private let allowUnsignedPrivacyForTesting: Bool
     private let bootVerifiedArtifactSHA256: String?
     private let bootVerifiedArtifactPath: String?
     private let bootModelID: String?
@@ -377,6 +511,10 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
     private let artifactLock = NSLock()
     private var verifiedArtifactSHA256: String?
     private var verifiedArtifactPath: String?
+    private let snapshotSeqLock = NSLock()
+    private var nextSnapshotSeq: UInt64 = 1
+    private let diskInspectionLock = NSLock()
+    private var cachedDiskInspection: (at: Date, inspection: KVInspection?)?
     weak var ipcServer: EngineIPCServer?
     private var swapForwarderTask: Task<Void, Never>?
 
@@ -386,18 +524,24 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         providerStatus: ProviderStatus,
         kvDiskTier: KVDiskTier?,
         admissionArbiter: EngineAdmissionArbiter,
+        fleetCacheAuthority: FleetConversationCacheAuthority = FleetConversationCacheAuthority(),
         throughputEstimate: Double,
         verifiedArtifactSHA256: String? = nil,
         verifiedArtifactPath: String? = nil,
         bootModelID: String? = nil,
         bootModelHash: String? = nil,
-        bootWeightsManifestSHA256: String? = nil
+        bootWeightsManifestSHA256: String? = nil,
+        smallMRouteLabel: String? = nil,
+        privacyEligible: Bool = false,
+        engineTeamID: String? = nil,
+        allowUnsignedPrivacyForTesting: Bool = false
     ) {
         self.enginePort = enginePort
         self.modelRuntime = modelRuntime
         self.providerStatus = providerStatus
         self.kvDiskTier = kvDiskTier
         self.admissionArbiter = admissionArbiter
+        self.fleetCacheAuthority = fleetCacheAuthority
         self.throughputEstimate = throughputEstimate
         self.bootVerifiedArtifactSHA256 = verifiedArtifactSHA256
         self.bootVerifiedArtifactPath = verifiedArtifactPath
@@ -406,6 +550,60 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         self.bootWeightsManifestSHA256 = bootWeightsManifestSHA256
         self.verifiedArtifactSHA256 = verifiedArtifactSHA256
         self.verifiedArtifactPath = verifiedArtifactPath
+        self.smallMRouteLabel = smallMRouteLabel
+        self.isEnginePrivacyEligible = privacyEligible
+        self.engineTeamID = engineTeamID
+        #if DEBUG
+        self.allowUnsignedPrivacyForTesting = allowUnsignedPrivacyForTesting
+        #else
+        self.allowUnsignedPrivacyForTesting = false
+        #endif
+    }
+
+    private func allocateSnapshotSequence() -> UInt64 {
+        snapshotSeqLock.withLock {
+            let seq = nextSnapshotSeq
+            nextSnapshotSeq &+= 1
+            return seq
+        }
+    }
+
+    private func invalidateDiskInspectionCache() {
+        diskInspectionLock.withLock {
+            cachedDiskInspection = nil
+        }
+    }
+
+    private func cachedOrFreshDiskInspection() async -> KVInspection? {
+        guard let tier = kvDiskTier else { return nil }
+        let now = Date()
+        if let cached = diskInspectionLock.withLock({ cachedDiskInspection }),
+           now.timeIntervalSince(cached.at) < 5.0 {
+            return cached.inspection
+        }
+        let fresh = await tier.status()
+        diskInspectionLock.withLock {
+            cachedDiskInspection = (at: Date(), inspection: fresh)
+        }
+        return fresh
+    }
+
+    private func isControllerPrivacyEligible() -> Bool {
+        if allowUnsignedPrivacyForTesting {
+            return isEnginePrivacyEligible
+        }
+        guard isEnginePrivacyEligible,
+              ipcServer?.activeControllerPeerIdentity?.isDeveloperIDSigned == true else {
+            return false
+        }
+        return PrivacyRuntimeHardening.recheckBeforeDecrypt(probe: SystemPrivacyPostureProbe(syscalls: .live))
+    }
+
+    func handleParkedTupleDiscarded(_ offer: NativeMTPPublishedTupleOffer) async {
+        guard let ipcServer else { return }
+        let detail = try? EngineJSONCodec.encode(NativeMTPPublishedTupleOfferWire(offer))
+        let snap = await currentEngineSnapshot()
+        ipcServer.broadcastEvent(EngineEventPush(kind: "native_mtp_parked_discard", snapshot: snap, detailJSON: detail))
     }
 
     func startSwapSignalForwarding() async {
@@ -494,11 +692,12 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
     }
 
     func currentEngineSnapshot() async -> EngineRuntimeSnapshot {
+        let seq = allocateSnapshotSequence()
         let runtimeSnap = await modelRuntime.currentSnapshot()
         let isLoaded = await modelRuntime.isLoaded
         let statusSnap = await providerStatus.snapshot()
         let cacheCounters = await modelRuntime.conversationCacheCounters()
-        let diskInspection = await kvDiskTier?.status()
+        let diskInspection = await cachedOrFreshDiskInspection()
         let extInFlight = await admissionArbiter.externalRequestsInFlight
         let extSlotsOccupied = await admissionArbiter.externalSlotsOccupied
         let freeMalibuSlots = await admissionArbiter.malibuSlotsFree
@@ -515,8 +714,10 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
 
         let artifact = currentVerifiedArtifact()
         let isSwappingOrFailed = !isLoaded
+        let cbPolicy = runtimeSnap.continuousBatching?.policy
         return EngineRuntimeSnapshot(
             instanceID: instanceID,
+            snapshotSequence: seq,
             pid: Int(getpid()),
             binaryVersion: CoordinatorClient.binaryVersion,
             startedAt: startedAt,
@@ -539,14 +740,28 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
             enginePort: enginePort,
             decodePathDigest: DecodePathIdentity.digest,
             engineCDHash: EnginePeerAuthenticator.ownCDHashHex(),
+            engineTeamID: engineTeamID,
+            engineSigningIdentifier: EnginePeerSigningIdentifiers.engine,
+            privacyEligible: isEnginePrivacyEligible,
+            fleetCachePurgeReady: fleetCacheAuthority.isAvailable,
             maxContextTokens: statusSnap.capacity.maxContextTokens,
             slotsTotal: statusSnap.capacity.maxConcurrency,
             slotsFree: freeMalibuSlots,
             throughputTPSEstimate: throughputEstimate,
             continuousBatchingMode: runtimeSnap.continuousBatching?.mode.rawValue,
             continuousBatchingActive: runtimeSnap.continuousBatching?.active,
-            nativeMTPSupported: nil,
-            nativeMTPMode: nil,
+            cbPolicyLoadStatus: cbPolicy?.loadStatus,
+            cbPolicyAuthorized: cbPolicy?.authorized,
+            cbPolicyReleaseID: cbPolicy?.releaseID,
+            cbPolicyVersion: cbPolicy?.policyVersion,
+            cbPolicySHA256: cbPolicy?.policySHA256,
+            cbLocalProofResult: cbPolicy?.localProofResult,
+            cbDecisionReason: cbPolicy?.decisionReason,
+            cbPagedKVDecision: runtimeSnap.continuousBatching?.pagedKVDecision,
+            cbCacheClass: runtimeSnap.continuousBatching?.cacheClass,
+            smallMRoute: smallMRouteLabel,
+            nativeMTPSupported: runtimeSnap.nativeMTPStatus.supported,
+            nativeMTPMode: runtimeSnap.nativeMTPStatus.mode.rawValue,
             kvDiskActivated: diskInspection != nil,
             kvDiskEnabled: kvDiskTier != nil,
             kvDiskBytesUsed: diskInspection.map { Int64($0.totalBytesUsed) },
@@ -636,20 +851,63 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                       let key = obj["key"] as? String else {
                     return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "invalid_arguments", errorMessage: "key required")
                 }
+                invalidateDiskInspectionCache()
                 let purged = await modelRuntime.purgeFleetConversation(conversationKey: key)
                 let payload = try JSONSerialization.data(withJSONObject: ["purged": purged])
                 return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
 
+            case "fleet_cache_status":
+                let payload = try JSONSerialization.data(withJSONObject: ["ready": fleetCacheAuthority.isAvailable])
+                return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
+
+            case "fleet_cache_authorize":
+                guard let args = request.argumentsJSON,
+                      let obj = try? JSONSerialization.jsonObject(with: args) as? [String: Any],
+                      let key = obj["conversation_key"] as? String,
+                      let genNumber = obj["generation"] as? NSNumber else {
+                    return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "invalid_fleet_cache_grant", errorMessage: "conversation_key and generation required")
+                }
+                do {
+                    _ = try fleetCacheAuthority.authorize(conversationKey: key, generation: genNumber.uint64Value)
+                    return EngineControlResponse(requestID: request.requestID, ok: true)
+                } catch {
+                    return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "fleet_cache_grant_rejected", errorMessage: "fleet_cache grant is revoked or unavailable")
+                }
+
+            case "fleet_cache_revoke_and_purge":
+                guard let args = request.argumentsJSON,
+                      let obj = try? JSONSerialization.jsonObject(with: args) as? [String: Any],
+                      let key = obj["conversation_key"] as? String,
+                      let genNumber = obj["through_generation"] as? NSNumber else {
+                    return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "invalid_arguments", errorMessage: "conversation_key and through_generation required")
+                }
+                invalidateDiskInspectionCache()
+                let purged: Bool
+                do {
+                    purged = try await fleetCacheAuthority.revokeAndPurge(
+                        conversationKey: key,
+                        through: genNumber.uint64Value,
+                        purge: { [modelRuntime] convKey in
+                            await modelRuntime.purgeFleetConversation(conversationKey: convKey)
+                        }
+                    )
+                } catch {
+                    purged = false
+                }
+                let payload = try JSONSerialization.data(withJSONObject: ["purged": purged])
+                return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
+
             case "purge_all_hot_conversations":
+                invalidateDiskInspectionCache()
                 await modelRuntime.purgeAllHotConversations()
                 return EngineControlResponse(requestID: request.requestID, ok: true)
 
             case "kv_cache_status":
-                guard let tier = kvDiskTier else {
+                guard kvDiskTier != nil else {
                     let payload = try JSONSerialization.data(withJSONObject: ["status": "unavailable", "detail": "disk_tier_disabled"], options: [.sortedKeys])
                     return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
                 }
-                guard let inspection = await tier.status() else {
+                guard let inspection = await cachedOrFreshDiskInspection() else {
                     let payload = try JSONSerialization.data(withJSONObject: ["status": "unavailable", "detail": "inspection_failed"], options: [.sortedKeys])
                     return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
                 }
@@ -669,6 +927,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                 let obj = (request.argumentsJSON.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
                 let mode = obj["mode"] as? String ?? "key"
                 let key = obj["key"] as? String
+                invalidateDiskInspectionCache()
                 guard let tier = kvDiskTier else {
                     if mode == "all" || mode == "all_forget" {
                         await modelRuntime.purgeAllHotConversations()
@@ -704,6 +963,107 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                 ]
                 if let detail { dict["detail"] = detail }
                 let payload = try JSONSerialization.data(withJSONObject: dict)
+                return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
+
+            case "native_mtp_tuple_offer":
+                let published = modelRuntime.nativeMTPPublishedTupleOffer.current().offer
+                let payload = try published.map { try EngineJSONCodec.encode(NativeMTPPublishedTupleOfferWire($0)) }
+                return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
+
+            case "native_mtp_canary":
+                guard let args = request.argumentsJSON,
+                      let wire = try? EngineJSONCodec.decode(NativeMTPCanaryRequestWire.self, from: args) else {
+                    return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "invalid_arguments", errorMessage: "Invalid NativeMTPCanaryRequestWire payload")
+                }
+                let result = await modelRuntime.runNativeMTPCanary(wire.payloadValue)
+                let payload = try EngineJSONCodec.encode(NativeMTPCanaryResultWire(result))
+                return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
+
+            case "native_mtp_park":
+                guard let args = request.argumentsJSON,
+                      let obj = try? JSONSerialization.jsonObject(with: args) as? [String: Any],
+                      let tupleSHA = obj["admission_tuple_sha256"] as? String,
+                      let snapshotID = obj["served_snapshot_id"] as? String,
+                      let gen = (obj["target_generation"] as? NSNumber)?.uint64Value else {
+                    return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "invalid_arguments", errorMessage: "Invalid native_mtp_park arguments")
+                }
+                let parked = await modelRuntime.parkNativeMTPTupleForReoffer(
+                    admissionTupleSHA256: tupleSHA,
+                    servedSnapshotID: snapshotID,
+                    targetGeneration: gen
+                )
+                let payload = try JSONSerialization.data(withJSONObject: ["parked": parked])
+                return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
+
+            case "native_mtp_disable":
+                guard let args = request.argumentsJSON,
+                      let obj = try? JSONSerialization.jsonObject(with: args) as? [String: Any],
+                      let tupleSHA = obj["admission_tuple_sha256"] as? String,
+                      let snapshotID = obj["served_snapshot_id"] as? String,
+                      let gen = (obj["target_generation"] as? NSNumber)?.uint64Value,
+                      let reasonRaw = obj["reason"] as? String,
+                      let reason = NativeMTPStatusReason(rawValue: reasonRaw) else {
+                    return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "invalid_arguments", errorMessage: "Invalid native_mtp_disable arguments")
+                }
+                await modelRuntime.disableNativeMTPTuple(
+                    admissionTupleSHA256: tupleSHA,
+                    servedSnapshotID: snapshotID,
+                    targetGeneration: gen,
+                    reason: reason
+                )
+                return EngineControlResponse(requestID: request.requestID, ok: true)
+
+            case "native_mtp_restore":
+                guard let args = request.argumentsJSON,
+                      let wire = try? EngineJSONCodec.decode(NativeMTPPublishedTupleOfferWire.self, from: args) else {
+                    return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "invalid_arguments", errorMessage: "Invalid NativeMTPPublishedTupleOfferWire payload")
+                }
+                let outcome = await modelRuntime.restoreParkedNativeMTPTuple(wire.offerValue)
+                let label: String
+                switch outcome {
+                case .restored: label = "restored"
+                case .gone: label = "gone"
+                case .revoked: label = "revoked"
+                case .revocationUnavailable: label = "revocation_unavailable"
+                }
+                let payload = try JSONSerialization.data(withJSONObject: ["outcome": label])
+                return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
+
+            case "compute_score":
+                guard let args = request.argumentsJSON,
+                      let wire = try? EngineJSONCodec.decode(ComputeScoreRequestWire.self, from: args) else {
+                    return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "invalid_arguments", errorMessage: "Invalid ComputeScoreRequestWire payload")
+                }
+                let result = await modelRuntime.runComputeScore(wire.requestValue, now: Date())
+                let payload = try EngineJSONCodec.encode(ComputeScoreResultWire(result))
+                return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
+
+            case "relay_blind_prepare":
+                guard let args = request.argumentsJSON,
+                      let wireReq = try? JSONDecoder().decode(ChatCompletionRequestWire.self, from: args) else {
+                    return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "invalid_arguments", errorMessage: "Invalid ChatCompletionRequestWire payload")
+                }
+                if wireReq.isPrivacyClass, !isControllerPrivacyEligible() {
+                    return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "privacy_class_unavailable", errorMessage: "Engine is not privacy-class eligible")
+                }
+                var preparedChatReq = try wireReq.toRequest()
+                if wireReq.isPrivacyClass {
+                    preparedChatReq = preparedChatReq.withConversationKey(nil)
+                }
+                let prepared = try await modelRuntime.relayBlindPrepare(preparedChatReq)
+                await modelRuntime.unregisterInFlight(prepared.handle.registrationID)
+                let meta = RelayBlindPreparedMetadataWire(
+                    inputTokens: prepared.inputTokens,
+                    modelID: prepared.handle.snapshot.modelID,
+                    modelHash: prepared.handle.snapshot.modelHash,
+                    modelHashAlgorithm: prepared.handle.snapshot.modelHashAlgorithm,
+                    weightsManifestSHA256: prepared.handle.snapshot.weightsManifestSHA256,
+                    weightsManifestAlgorithm: prepared.handle.snapshot.weightsManifestAlgorithm,
+                    templateSupportsThinkingToggle: prepared.handle.snapshot.templateSupportsThinkingToggle,
+                    templateSupportsPreserveThinking: prepared.handle.snapshot.templateSupportsPreserveThinking,
+                    specDecodeGeneration: prepared.handle.snapshot.specDecodeGeneration
+                )
+                let payload = try EngineJSONCodec.encode(meta)
                 return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
 
             case "warm_set":
@@ -770,7 +1130,30 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         } catch {
             throw EngineInferError(status: 400, message: "Malformed ChatCompletionRequestWire: \(error)", type: "invalid_request_error", code: "invalid_request")
         }
-        let chatReq = try wireReq.toRequest()
+        let isPrivacyClass = request.isPrivacyClass || wireReq.isPrivacyClass
+        if isPrivacyClass && !isControllerPrivacyEligible() {
+            throw EngineInferError(status: 403, message: "Engine is not privacy-class eligible", type: "server_error", code: "privacy_class_unavailable", retryable: false, inferenceRan: false)
+        }
+        let authorizedGrant: FleetConversationCacheGrant?
+        if let wireGrant = wireReq.fleetCacheGrant {
+            guard !isPrivacyClass else {
+                throw EngineInferError(status: 400, message: "fleet_cache grant forbidden on privacy-class request", type: "invalid_request_error", code: "invalid_fleet_cache_grant", retryable: false, inferenceRan: false)
+            }
+            do {
+                authorizedGrant = try fleetCacheAuthority.authorize(
+                    conversationKey: wireGrant.conversationKey,
+                    generation: wireGrant.generation
+                )
+            } catch {
+                throw EngineInferError(status: 409, message: "Fleet cache grant rejected or revoked", type: "server_error", code: "fleet_cache_grant_rejected", retryable: false, inferenceRan: false)
+            }
+        } else {
+            authorizedGrant = nil
+        }
+        var chatReq = try wireReq.toRequest(authorizedFleetGrant: authorizedGrant)
+        if isPrivacyClass {
+            chatReq = chatReq.withConversationKey(nil)
+        }
 
         let lease: EngineAdmissionLease?
         switch request.tier {
@@ -854,6 +1237,17 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                     handle = try await modelRuntime.acquireRequestHandle(chatReq)
                 }
                 registeredHandleID = handle.registrationID
+                if let expectedModelHash = request.expectedModelHash,
+                   handle.snapshot.modelHash != expectedModelHash {
+                    throw EngineInferError(
+                        status: 409,
+                        message: "Engine model hash changed before relay-blind execution",
+                        type: "server_error",
+                        code: "relay_blind_model_hash_mismatch",
+                        retryable: true,
+                        inferenceRan: false
+                    )
+                }
                 try await modelRuntime.preflight(chatReq, with: handle)
             } catch let apiError as APIError {
                 throw EngineInferError(
@@ -966,6 +1360,9 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                 inferenceRan: apiError.inferenceRan,
                 settlementRan: apiError.settlementRan
             )
+        } catch is DrainCancelledError {
+            await cleanupResources()
+            throw EngineInferError(status: 503, message: "Engine draining", type: "server_error", code: "server_draining", retryable: true, inferenceRan: false)
         } catch is CancellationError {
             await cleanupResources()
             throw EngineInferError(status: 499, message: "Request cancelled", type: "cancelled", code: "request_cancelled", cancelled: true)

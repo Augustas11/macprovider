@@ -177,6 +177,9 @@ public final class EngineExternalTenantStore: @unchecked Sendable {
                 usageByID[spec.tenantID] = usage
                 return .rateLimitRPM
             }
+        } else if var timestamps = requestTimestampsByID[spec.tenantID] {
+            timestamps.removeAll { $0 <= cutoff }
+            requestTimestampsByID[spec.tenantID] = timestamps
         }
         if let tpmCap = current.tpmCap {
             let recentTokens = (tokenEventsByID[spec.tenantID] ?? []).filter { $0.at > cutoff }
@@ -214,17 +217,20 @@ public final class EngineExternalTenantStore: @unchecked Sendable {
         defer { lock.unlock() }
         var usage = usageByID[tenantID] ?? EngineTenantUsageSnapshot(tenantID: tenantID)
         usage.activeSlots = max(0, usage.activeSlots - 1)
+        let safePromptTokens = max(0, promptTokens)
+        let safeCompletionTokens = max(0, completionTokens)
+        let total = safePromptTokens + safeCompletionTokens
+        if total > 0 {
+            // F-9: Charge processed tokens against TPM cap on every release, including cancelled/failed streams.
+            usage.promptTokensTotal += Int64(safePromptTokens)
+            usage.completionTokensTotal += Int64(safeCompletionTokens)
+            let cutoff = now.addingTimeInterval(-60)
+            var events = (tokenEventsByID[tenantID] ?? []).filter { $0.at > cutoff }
+            events.append((at: now, tokens: total))
+            tokenEventsByID[tenantID] = events
+        }
         if completed {
             usage.requestsCompleted += 1
-            usage.promptTokensTotal += Int64(max(0, promptTokens))
-            usage.completionTokensTotal += Int64(max(0, completionTokens))
-            let total = max(0, promptTokens) + max(0, completionTokens)
-            if total > 0 {
-                let cutoff = now.addingTimeInterval(-60)
-                var events = (tokenEventsByID[tenantID] ?? []).filter { $0.at > cutoff }
-                events.append((at: now, tokens: total))
-                tokenEventsByID[tenantID] = events
-            }
         } else {
             usage.requestsFailed += 1
         }

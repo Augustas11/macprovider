@@ -30,9 +30,14 @@ private struct ActiveStreamContinuations {
     let finish: @Sendable (Result<EngineInferComplete, Error>) -> Void
 }
 
+private enum EngineHelloStepOutcome {
+    case challenge(EngineHelloChallenge)
+    case rejectedAck(EngineHelloAck)
+}
+
 /// SwiftNIO Unix-domain socket IPC client used by `macprovider-cli --attach-engine`.
-/// Verifies `malibu-engine` via `LOCAL_PEERTOKEN`, supports multiplexed concurrent
-/// inference streams, control RPCs, event push updates, and clean `detach(keepWarm: true)`.
+/// Verifies `malibu-engine` via `LOCAL_PEERTOKEN` (off-loop, fail-closed) + 2-round challenge-response,
+/// supports multiplexed concurrent inference streams, control RPCs, event push updates, and clean `detach(keepWarm: true)`.
 public final class EngineIPCClient: @unchecked Sendable {
     private let socketURL: URL
     private let nonceURL: URL
@@ -46,6 +51,7 @@ public final class EngineIPCClient: @unchecked Sendable {
     private var controllerEpoch: UInt64 = 0
     private var nextStreamID: UInt64 = 1
     private var cachedSnapshot: EngineRuntimeSnapshot?
+    private var pendingHelloChallenge: CheckedContinuation<EngineHelloStepOutcome, Error>?
     private var pendingHello: CheckedContinuation<EngineHelloAck, Error>?
     private var pendingControl: [String: CheckedContinuation<EngineControlResponse, Error>] = [:]
     private var activeStreams: [UInt64: ActiveStreamContinuations] = [:]
@@ -101,10 +107,16 @@ public final class EngineIPCClient: @unchecked Sendable {
     public func connect(forceTakeover: Bool = false) async throws -> EngineHelloAck {
         try EnginePeerAuthenticator.verifyPrivateDirectory(socketURL.deletingLastPathComponent())
 
-        let team = localTeamIDOverride ?? EnginePeerAuthenticator.ownTeamID()
-        let devNonce: String? = (team == nil)
-            ? try EnginePeerAuthenticator.readEphemeralNonce(at: nonceURL)
-            : nil
+        let selfMode = EnginePeerAuthenticator.currentSelfSigningMode(localTeamIDOverride: localTeamIDOverride)
+        let devNonce: String?
+        switch selfMode {
+        case .signedSelfVerificationFailed(let reason):
+            throw EngineIPCClientError.peerAuthFailed("self verification failed (\(reason))")
+        case .developerID:
+            devNonce = nil
+        case .unsignedDev:
+            devNonce = try EnginePeerAuthenticator.readEphemeralNonce(at: nonceURL)
+        }
 
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 2)
         let bootstrap = ClientBootstrap(group: group)
@@ -125,7 +137,8 @@ public final class EngineIPCClient: @unchecked Sendable {
             throw error
         }
 
-        // Verify engine server identity via LOCAL_PEERTOKEN.
+        // Verify engine server identity via LOCAL_PEERTOKEN off any NIO event loop with bounded timeout (F-7).
+        let serverPeer: EnginePeerIdentity
         do {
             guard let socketProvider = connectedChannel as? SocketOptionProvider else {
                 throw EnginePeerAuthError.auditTokenUnavailable
@@ -133,12 +146,16 @@ public final class EngineIPCClient: @unchecked Sendable {
             let level = NIOBSDSocket.OptionLevel(rawValue: 0)
             let name = NIOBSDSocket.Option(rawValue: 0x006)
             let token: audit_token_t = try await socketProvider.unsafeGetSocketOption(level: level, name: name).get()
-            let identity = try EnginePeerAuthenticator.verifyAuditToken(
+            serverPeer = try await EnginePeerAuthenticator.verifyAuditTokenAsync(
                 token,
                 expectedSignedIdentifier: expectedEngineIdentifier,
-                localTeamIDOverride: localTeamIDOverride
+                localTeamIDOverride: localTeamIDOverride,
+                timeoutSeconds: 10
             )
-            if !identity.isDeveloperIDSigned, devNonce == nil {
+            if selfMode.isDeveloperIDSigned, !serverPeer.isDeveloperIDSigned {
+                throw EnginePeerAuthError.codeSignatureInvalid("signed client requires Developer ID signed engine")
+            }
+            if !serverPeer.isDeveloperIDSigned, devNonce == nil {
                 throw EnginePeerAuthError.nonceMismatch
             }
         } catch {
@@ -155,23 +172,29 @@ public final class EngineIPCClient: @unchecked Sendable {
 
         let ack: EngineHelloAck
         do {
+            let cliPID = Int(getpid())
+            let clientNonceHex = EnginePeerAuthenticator.generateRandomHex(byteCount: 32)
             let hello = EngineHelloRequest(
                 cliVersion: cliVersion,
+                cliPID: cliPID,
                 authNonceHex: devNonce,
+                clientNonceHex: clientNonceHex,
                 forceTakeover: forceTakeover
             )
             let helloPayload = try EngineJSONCodec.encode(hello)
             let timeoutTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
+                self?.resumeHelloChallenge(with: .failure(EngineIPCClientError.controlTimeout))
                 self?.resumeHello(with: .failure(EngineIPCClientError.controlTimeout))
             }
             defer { timeoutTask.cancel() }
-            ack = try await withTaskCancellationHandler {
+
+            let step1: EngineHelloStepOutcome = try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
                     lock.lock()
                     let isActive = connectedChannel.isActive
                     if isActive {
-                        self.pendingHello = continuation
+                        self.pendingHelloChallenge = continuation
                     }
                     lock.unlock()
                     guard isActive else {
@@ -180,7 +203,7 @@ public final class EngineIPCClient: @unchecked Sendable {
                     }
                     let promise = connectedChannel.eventLoop.makePromise(of: Void.self)
                     promise.futureResult.whenFailure { [weak self] error in
-                        self?.resumeHello(with: .failure(error))
+                        self?.resumeHelloChallenge(with: .failure(error))
                     }
                     connectedChannel.writeAndFlush(
                         EngineWireFrame(streamID: 0, opcode: .hello, payload: helloPayload),
@@ -188,7 +211,72 @@ public final class EngineIPCClient: @unchecked Sendable {
                     )
                 }
             } onCancel: { [weak self] in
-                self?.resumeHello(with: .failure(CancellationError()))
+                self?.resumeHelloChallenge(with: .failure(CancellationError()))
+            }
+
+            switch step1 {
+            case .rejectedAck(let earlyReject):
+                ack = earlyReject
+            case .challenge(let challenge):
+                guard challenge.protocolVersion == EngineProtocolConstants.protocolVersion,
+                      challenge.enginePID == Int(serverPeer.pid),
+                      !challenge.serverChallengeHex.isEmpty else {
+                    throw EngineIPCClientError.handshakeRejected("engine_challenge_pid_or_protocol_mismatch")
+                }
+
+                let keyMaterial: Data
+                switch selfMode {
+                case .developerID(let teamID, let ownCDHash):
+                    keyMaterial = EnginePeerAuthenticator.signedHandshakeKeyMaterial(
+                        teamID: teamID,
+                        clientCDHashHex: ownCDHash,
+                        engineCDHashHex: serverPeer.cdhash,
+                        serverChallengeHex: challenge.serverChallengeHex
+                    )
+                case .unsignedDev:
+                    guard let devNonce else {
+                        throw EnginePeerAuthError.nonceMismatch
+                    }
+                    keyMaterial = Data(devNonce.utf8)
+                case .signedSelfVerificationFailed(let reason):
+                    throw EngineIPCClientError.peerAuthFailed(reason)
+                }
+                let responseMAC = EnginePeerAuthenticator.computeHandshakeMAC(
+                    keyMaterial: keyMaterial,
+                    serverChallengeHex: challenge.serverChallengeHex,
+                    clientNonceHex: clientNonceHex,
+                    cliPID: cliPID,
+                    enginePID: challenge.enginePID,
+                    protocolVersion: EngineProtocolConstants.protocolVersion
+                )
+                let responsePayload = try EngineJSONCodec.encode(
+                    EngineHelloResponse(responseMACHex: responseMAC, cliPID: cliPID)
+                )
+
+                ack = try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { continuation in
+                        lock.lock()
+                        let isActive = connectedChannel.isActive
+                        if isActive {
+                            self.pendingHello = continuation
+                        }
+                        lock.unlock()
+                        guard isActive else {
+                            continuation.resume(throwing: EngineIPCClientError.streamClosed)
+                            return
+                        }
+                        let promise = connectedChannel.eventLoop.makePromise(of: Void.self)
+                        promise.futureResult.whenFailure { [weak self] error in
+                            self?.resumeHello(with: .failure(error))
+                        }
+                        connectedChannel.writeAndFlush(
+                            EngineWireFrame(streamID: 0, opcode: .helloResponse, payload: responsePayload),
+                            promise: promise
+                        )
+                    }
+                } onCancel: { [weak self] in
+                    self?.resumeHello(with: .failure(CancellationError()))
+                }
             }
         } catch {
             await close()
@@ -235,6 +323,8 @@ public final class EngineIPCClient: @unchecked Sendable {
         let activeGroup = group
         channel = nil
         group = nil
+        let helloChallengeCont = pendingHelloChallenge
+        pendingHelloChallenge = nil
         let helloCont = pendingHello
         pendingHello = nil
         let controlConts = pendingControl
@@ -243,6 +333,7 @@ public final class EngineIPCClient: @unchecked Sendable {
         activeStreams.removeAll()
         lock.unlock()
 
+        helloChallengeCont?.resume(throwing: EngineIPCClientError.streamClosed)
         helloCont?.resume(throwing: EngineIPCClientError.streamClosed)
         for (_, cont) in controlConts {
             cont.resume(throwing: EngineIPCClientError.streamClosed)
@@ -348,6 +439,14 @@ public final class EngineIPCClient: @unchecked Sendable {
         )
     }
 
+    private func resumeHelloChallenge(with result: Result<EngineHelloStepOutcome, Error>) {
+        lock.lock()
+        let cont = pendingHelloChallenge
+        pendingHelloChallenge = nil
+        lock.unlock()
+        cont?.resume(with: result)
+    }
+
     private func resumeHello(with result: Result<EngineHelloAck, Error>) {
         lock.lock()
         let cont = pendingHello
@@ -384,6 +483,8 @@ public final class EngineIPCClient: @unchecked Sendable {
         conversationCacheOnly: Bool,
         ingestProvenance: String,
         isRelayBlind: Bool,
+        isPrivacyClass: Bool = false,
+        expectedModelHash: String? = nil,
         onAdmitted: @escaping @Sendable (EngineInferAdmitted) -> Void,
         onChunk: @escaping @Sendable (EngineInferChunk) -> Void,
         shouldCancel: @escaping @Sendable () -> Bool
@@ -409,7 +510,9 @@ public final class EngineIPCClient: @unchecked Sendable {
             conversationKey: conversationKey,
             conversationCacheOnly: conversationCacheOnly,
             ingestProvenance: ingestProvenance,
-            isRelayBlind: isRelayBlind
+            isRelayBlind: isRelayBlind,
+            isPrivacyClass: isPrivacyClass,
+            expectedModelHash: expectedModelHash
         )
         let payload = try EngineJSONCodec.encode(wireReq)
 
@@ -471,15 +574,34 @@ public final class EngineIPCClient: @unchecked Sendable {
 
     fileprivate func handleInboundFrame(_ frame: EngineWireFrame) {
         switch frame.opcode {
+        case .helloChallenge:
+            lock.lock()
+            let challengeCont = pendingHelloChallenge
+            pendingHelloChallenge = nil
+            lock.unlock()
+            do {
+                let challenge = try EngineJSONCodec.decode(EngineHelloChallenge.self, from: frame.payload)
+                challengeCont?.resume(returning: .challenge(challenge))
+            } catch {
+                challengeCont?.resume(throwing: error)
+            }
+
         case .helloAck:
             lock.lock()
+            let challengeCont = pendingHelloChallenge
+            pendingHelloChallenge = nil
             let cont = pendingHello
             pendingHello = nil
             lock.unlock()
             do {
                 let ack = try EngineJSONCodec.decode(EngineHelloAck.self, from: frame.payload)
-                cont?.resume(returning: ack)
+                if let challengeCont {
+                    challengeCont.resume(returning: .rejectedAck(ack))
+                } else {
+                    cont?.resume(returning: ack)
+                }
             } catch {
+                challengeCont?.resume(throwing: error)
                 cont?.resume(throwing: error)
             }
 
@@ -563,6 +685,8 @@ public final class EngineIPCClient: @unchecked Sendable {
         lock.lock()
         let shouldNotifyDisconnect = !intentionallyClosed
         let onDisconnect = disconnectHandler
+        let helloChallengeCont = pendingHelloChallenge
+        pendingHelloChallenge = nil
         let helloCont = pendingHello
         pendingHello = nil
         let controlConts = pendingControl
@@ -576,6 +700,7 @@ public final class EngineIPCClient: @unchecked Sendable {
         }
         lock.unlock()
 
+        helloChallengeCont?.resume(throwing: EngineIPCClientError.streamClosed)
         helloCont?.resume(throwing: EngineIPCClientError.streamClosed)
         for (_, cont) in controlConts {
             cont.resume(throwing: EngineIPCClientError.streamClosed)

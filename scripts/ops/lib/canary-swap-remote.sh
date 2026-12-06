@@ -80,6 +80,8 @@ TS="$(date -u +%Y%m%dT%H%M%SZ)"
 DOMAIN="gui/$(id -u)"
 LA_DIR="${CANARY_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
 WATCHDOG_LABEL="$LABEL-watchdog"
+ENGINE_LABEL="live.malibu.engine"
+ENGINE_NEEDS_RESTART=0
 [ -n "$SOCKET" ] || SOCKET="$(getconf DARWIN_USER_TEMP_DIR)macprovider-cli/ctl.sock"
 BACKUP="$INSTALL_DIR.pre-$VERSION-$TS"
 [ "$MODE" = swap ] || BACKUP="$CONFIG.bak-owner-pin-$TS"
@@ -87,7 +89,7 @@ FAILED_DIR="$INSTALL_DIR.failed-$VERSION-$TS"
 if [ "$MODE" = swap ] && [ "$AIR_ACTION" = restore-air ]; then FAILED_DIR="$FAILED_DIR-$$"; fi
 STAGE="$(dirname "$RESULT_FILE")/payload"
 LOCK_DIR="$HOME/.macprovider-canary-swap.lock"
-MANAGED_FILES="macprovider-cli mlx.metallib compatibility-set.json THIRD-PARTY-NOTICES.txt"
+MANAGED_FILES="macprovider-cli malibu-engine mlx.metallib compatibility-set.json THIRD-PARTY-NOTICES.txt"
 MANAGED_DIRS="catalog-release compatibility-set-local mlx-swift_Cmlx.bundle swift-nio_NIOPosix.bundle"
 
 say() { printf 'canary-window[%s][%s]: %s\n' "$(date -u +%H:%M:%SZ)" "$MODE" "$*" >&2; }
@@ -266,14 +268,18 @@ PY
 stop_jobs() {
   launchctl bootout "$DOMAIN/$WATCHDOG_LABEL" 2>/dev/null || true
   launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  if [ "$ENGINE_NEEDS_RESTART" = 1 ]; then
+    launchctl bootout "$DOMAIN/$ENGINE_LABEL" 2>/dev/null || true
+  fi
   for _ in $(seq 1 60); do
     if ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 &&
-       ! launchctl print "$DOMAIN/$WATCHDOG_LABEL" >/dev/null 2>&1; then
+       ! launchctl print "$DOMAIN/$WATCHDOG_LABEL" >/dev/null 2>&1 &&
+       { [ "$ENGINE_NEEDS_RESTART" != 1 ] || ! launchctl print "$DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1; }; then
       return 0
     fi
     sleep 1
   done
-  say "provider or watchdog job still loaded after 60s bootout"
+  say "provider, engine, or watchdog job still loaded after 60s bootout"
   return 1
 }
 
@@ -286,6 +292,9 @@ stop_jobs() {
 start_jobs() {
   local job ok jobs="$LABEL $WATCHDOG_LABEL"
   [ "${1:-}" = provider ] && jobs="$LABEL"
+  if [ "$ENGINE_NEEDS_RESTART" = 1 ] && [ -f "$LA_DIR/$ENGINE_LABEL.plist" ]; then
+    jobs="$ENGINE_LABEL $jobs"
+  fi
   for job in $jobs; do
     [ -f "$LA_DIR/$job.plist" ] || continue
     ok=0
@@ -808,6 +817,18 @@ else
   serving "$body" "$OLD_VERSION" || refuse "the canary is not buyer_serving on $OLD_VERSION; not swapping"
 fi
 say "preflight ok: live $OLD_VERSION -> candidate $VERSION"
+if launchctl print "$DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1 && [ -f "$STAGE/malibu-engine" ]; then
+  chmod 755 "$STAGE/malibu-engine"
+  live_engine_digest="$(status_field "$body" engine_runtime.decode_path_digest)"
+  staged_engine_digest="$("$STAGE/malibu-engine" --decode-path-digest 2>/dev/null | tr -d '\r\n' || true)"
+  if [ -n "$live_engine_digest" ] && [ "$live_engine_digest" = "$staged_engine_digest" ]; then
+    say "warm $ENGINE_LABEL decode_path_digest matches ($staged_engine_digest); preserving warm engine"
+    ENGINE_NEEDS_RESTART=0
+  else
+    say "$ENGINE_LABEL decode_path_digest changed (${live_engine_digest:-none} -> ${staged_engine_digest:-unknown}); restarting engine during swap"
+    ENGINE_NEEDS_RESTART=1
+  fi
+fi
 
 # --- pause and drain -------------------------------------------------------
 # Marked before sending: an accepted pause whose ack is lost still gets resumed.
@@ -861,6 +882,10 @@ for d in $MANAGED_DIRS; do
 done
 chmod 755 "$INSTALL_DIR/macprovider-cli"
 cmp "$STAGE/macprovider-cli" "$INSTALL_DIR/macprovider-cli" || restore_backup "installed binary differs from the staged candidate"
+if [ -f "$STAGE/malibu-engine" ]; then
+  chmod 755 "$INSTALL_DIR/malibu-engine"
+  cmp "$STAGE/malibu-engine" "$INSTALL_DIR/malibu-engine" || restore_backup "installed malibu-engine differs from the staged candidate"
+fi
 start_jobs provider || restore_backup "provider job did not start"
 say "restarted on $VERSION"
 

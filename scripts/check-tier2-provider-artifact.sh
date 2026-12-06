@@ -127,6 +127,8 @@ validate_artifact_entries() {
       macprovider-cli)
         has_binary=1
         ;;
+      malibu-engine)
+        ;;
       mlx.metallib|mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib)
         has_metal=1
         ;;
@@ -136,6 +138,8 @@ validate_artifact_entries() {
         has_compatibility_set=$((has_compatibility_set + 1))
         ;;
       compatibility-set-local|compatibility-set-local/)
+        ;;
+      compatibility-set-local/engine-launch-agent.plist.template)
         ;;
       compatibility-set-local/install.sh)
         has_local_install_contract=$((has_local_install_contract + 1))

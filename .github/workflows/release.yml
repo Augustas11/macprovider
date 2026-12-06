@@ -905,16 +905,50 @@ jobs:
             echo "::error::signed provider binary is not exact arm64" >&2
             exit 1
           }
+          if [ -f "$WORK/malibu-engine" ]; then
+            codesign --force \
+              --options runtime \
+              --timestamp \
+              --identifier live.malibu.provider.engine \
+              --sign "$SIGNING_ID" \
+              "$WORK/malibu-engine"
+            codesign --verify --strict --verbose=2 "$WORK/malibu-engine"
+            ENGINE_REQUIREMENT=$(codesign -d -r- "$WORK/malibu-engine" 2>&1)
+            printf '%s\n' "$ENGINE_REQUIREMENT" | grep -F 'identifier "live.malibu.provider.engine"' >/dev/null || {
+              echo "::error::Engine designated requirement lacks the stable release identifier" >&2
+              exit 1
+            }
+            codesign --verify --strict --verbose=2 \
+              -R="identifier \"live.malibu.provider.engine\" and anchor apple generic and certificate leaf[subject.OU] = \"$APPLE_NOTARY_TEAM_ID\"" \
+              "$WORK/malibu-engine" || {
+              echo "::error::Engine designated requirement is not pinned to the release Team ID" >&2
+              exit 1
+            }
+            signed_engine_arches=$(/usr/bin/lipo -archs "$WORK/malibu-engine")
+            [ "$signed_engine_arches" = arm64 ] || {
+              echo "::error::signed engine binary is not exact arm64" >&2
+              exit 1
+            }
+          fi
 
           # Step 3: notarize. notarytool needs a zip or dmg, not a raw
-          # binary, so wrap the binary in a transient zip for submission
+          # binary, so wrap the signed binaries in a transient zip for submission
           # only. The tarball is what we ship. Apple's stapler cannot
           # attach a ticket to a standalone executable, so Accepted
           # notarization is the release gate for this artifact format
           # (--wait blocks until notarization completes, typically 1-15
           # minutes).
           NOTARIZE_ZIP="$SIGNING_TMP/notary.zip"
-          (cd "$WORK" && /usr/bin/ditto -c -k --keepParent macprovider-cli "$NOTARIZE_ZIP")
+          if [ -f "$WORK/malibu-engine" ]; then
+            NOTARY_STAGE="$SIGNING_TMP/notary-stage"
+            mkdir -p "$NOTARY_STAGE"
+            cp -p "$WORK/macprovider-cli" "$NOTARY_STAGE/macprovider-cli"
+            cp -p "$WORK/malibu-engine" "$NOTARY_STAGE/malibu-engine"
+            /usr/bin/ditto -c -k "$NOTARY_STAGE" "$NOTARIZE_ZIP"
+            rm -rf "$NOTARY_STAGE"
+          else
+            (cd "$WORK" && /usr/bin/ditto -c -k --keepParent macprovider-cli "$NOTARIZE_ZIP")
+          fi
 
           scripts/notarytool-submit-with-retry.sh "$NOTARIZE_ZIP" \
             --apple-id "$APPLE_NOTARY_APPLE_ID" \
@@ -949,7 +983,16 @@ jobs:
             echo "::error::Signed release payload lacks a SwiftPM resource bundle" >&2
             exit 1
           }
+          if [ -f "$WORK/malibu-engine" ]; then
+            release_archive_members+=(malibu-engine)
+          fi
           tar czf "$src" -C "$WORK" "${release_archive_members[@]}"
+          RELEASE_ASSET_MAX_BYTES=$(sed -n 's/^RELEASE_ASSET_MAX_BYTES=\([0-9][0-9]*\)$/\1/p' phase3-binary/dist/install.sh)
+          TARBALL_BYTES=$(wc -c <"$src" | tr -d ' ')
+          [ -n "$RELEASE_ASSET_MAX_BYTES" ] && [ "$TARBALL_BYTES" -lt "$RELEASE_ASSET_MAX_BYTES" ] || {
+            echo "::error::Signed tarball $src is $TARBALL_BYTES bytes; install.sh allows at most ${RELEASE_ASSET_MAX_BYTES:-unknown}" >&2
+            exit 1
+          }
 
           pkg_src="phase3-binary/dist/phase3-binary-m4-${tag}.pkg"
           if [ -n "$INSTALLER_ID" ]; then
@@ -964,6 +1007,9 @@ jobs:
             mkdir -p "$PKG_ROOT"
             mkdir -p "$PKG_SCRIPTS"
             cp "$WORK/macprovider-cli" "$PKG_ROOT/macprovider-cli"
+            if [ -f "$WORK/malibu-engine" ]; then
+              cp "$WORK/malibu-engine" "$PKG_ROOT/malibu-engine"
+            fi
             if [ -f "$WORK/mlx.metallib" ]; then
               cp "$WORK/mlx.metallib" "$PKG_ROOT/mlx.metallib"
             fi
@@ -1076,6 +1122,10 @@ jobs:
           cmp "$WORK/THIRD-PARTY-NOTICES.txt" "$APP/Contents/Resources/THIRD-PARTY-NOTICES.txt"
           cp "$WORK/macprovider-cli" "$APP/Contents/MacOS/macprovider-cli"
           chmod 755 "$APP/Contents/MacOS/macprovider-cli"
+          if [ -f "$WORK/malibu-engine" ]; then
+            cp "$WORK/malibu-engine" "$APP/Contents/MacOS/malibu-engine"
+            chmod 755 "$APP/Contents/MacOS/malibu-engine"
+          fi
           [ -f "$WORK/mlx.metallib" ] || {
             echo "::error::signed CLI payload lacks mlx.metallib for Malibu.app bundling" >&2
             exit 1
@@ -1184,6 +1234,20 @@ jobs:
             echo "::error::Bundled CLI designated requirement is not pinned to the release Team ID" >&2
             exit 1
           }
+          if [ -f "$WORK/malibu-engine" ]; then
+            source_engine_sha256="$(shasum -a 256 "$WORK/malibu-engine" | awk '{print $1}')"
+            bundled_engine_sha256="$(shasum -a 256 "$APP/Contents/MacOS/malibu-engine" | awk '{print $1}')"
+            if [ "$bundled_engine_sha256" != "$source_engine_sha256" ]; then
+              echo "::error::Malibu embedded engine sha256 differs from standalone engine" >&2
+              exit 1
+            fi
+            codesign --verify --strict --verbose=2 \
+              -R="identifier \"live.malibu.provider.engine\" and anchor apple generic and certificate leaf[subject.OU] = \"$APPLE_NOTARY_TEAM_ID\"" \
+              "$APP/Contents/MacOS/malibu-engine" || {
+              echo "::error::Bundled engine designated requirement is not pinned to the release Team ID" >&2
+              exit 1
+            }
+          fi
           test "$SOURCE_CLI_REQUIREMENT" = "$BUNDLED_CLI_REQUIREMENT" || {
             echo "::error::Bundling changed the CLI designated requirement" >&2
             exit 1
@@ -1394,6 +1458,8 @@ jobs:
                 macprovider-cli)
                   has_binary=1
                   ;;
+                malibu-engine)
+                  ;;
                 mlx.metallib)
                   ;;
                 THIRD-PARTY-NOTICES.txt)
@@ -1402,6 +1468,8 @@ jobs:
                   has_compatibility_set=$((has_compatibility_set + 1))
                   ;;
                 compatibility-set-local)
+                  ;;
+                compatibility-set-local/engine-launch-agent.plist.template)
                   ;;
                 compatibility-set-local/install.sh)
                   has_local_install_contract=$((has_local_install_contract + 1))

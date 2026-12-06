@@ -13,6 +13,7 @@ public struct EnginePeerIdentity: Sendable, Equatable {
     public let cdhash: String?
     public let csFlags: UInt32
     public let isDeveloperIDSigned: Bool
+    public let auditTokenBytes: Data
 
     public init(
         uid: uid_t,
@@ -21,7 +22,8 @@ public struct EnginePeerIdentity: Sendable, Equatable {
         signingIdentifier: String?,
         cdhash: String?,
         csFlags: UInt32,
-        isDeveloperIDSigned: Bool
+        isDeveloperIDSigned: Bool,
+        auditTokenBytes: Data = Data()
     ) {
         self.uid = uid
         self.pid = pid
@@ -30,6 +32,23 @@ public struct EnginePeerIdentity: Sendable, Equatable {
         self.cdhash = cdhash
         self.csFlags = csFlags
         self.isDeveloperIDSigned = isDeveloperIDSigned
+        self.auditTokenBytes = auditTokenBytes
+    }
+}
+
+public enum EnginePeerSelfSigningMode: Sendable, Equatable {
+    case developerID(teamID: String, cdhash: String?)
+    case unsignedDev
+    case signedSelfVerificationFailed(String)
+
+    public var isDeveloperIDSigned: Bool {
+        if case .developerID = self { return true }
+        return false
+    }
+
+    public var teamID: String? {
+        if case .developerID(let teamID, _) = self { return teamID }
+        return nil
     }
 }
 
@@ -81,26 +100,156 @@ public enum EnginePeerAuthenticator {
 
     private static let requiredSignedFlags: UInt32 = csValid | csHard | csKill | csRuntime
     private static let forbiddenSignedFlags: UInt32 = csAdhoc | csGetTaskAllow | csInvalidAllowed | csDebugged
+    private static let peerAuthQueue = DispatchQueue(
+        label: "live.malibu.engine.peer-auth",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
-    /// Own Team ID from validated self signature; `nil` for unsigned or ad-hoc dev builds.
-    public static func ownTeamID() -> String? {
+    private final class SelfSigningModeCache: @unchecked Sendable {
+        static let shared = SelfSigningModeCache()
+        private let lock = NSLock()
+        private var cached: EnginePeerSelfSigningMode?
+        private var inFlight: DispatchGroup?
+
+        func mode(timeoutSeconds: TimeInterval = 15) -> EnginePeerSelfSigningMode {
+            lock.lock()
+            if let cached {
+                lock.unlock()
+                return cached
+            }
+            let group: DispatchGroup
+            if let inFlight {
+                group = inFlight
+            } else {
+                group = DispatchGroup()
+                group.enter()
+                inFlight = group
+                EnginePeerAuthenticator.peerAuthQueue.async { [self] in
+                    let computed = EnginePeerAuthenticator.evaluateSelfSigningModeSync()
+                    lock.lock()
+                    cached = computed
+                    inFlight = nil
+                    lock.unlock()
+                    group.leave()
+                }
+            }
+            lock.unlock()
+            guard group.wait(timeout: .now() + max(0.2, timeoutSeconds)) == .success else {
+                // F-6: If kernel flags say signed hardened runtime and securityd stalled, fail closed.
+                if EnginePeerAuthenticator.kernelIndicatesDeveloperIDSignedSelf() {
+                    return .signedSelfVerificationFailed("self_signature_check_timed_out")
+                }
+                return .signedSelfVerificationFailed("self_signing_mode_timeout")
+            }
+            lock.lock()
+            defer { lock.unlock() }
+            return cached ?? .signedSelfVerificationFailed("self_signing_mode_unavailable")
+        }
+    }
+
+    /// Reads the current process's kernel CS flags via `csops(getpid(), CS_OPS_STATUS, ...)`.
+    public static func selfCSFlags() -> UInt32? {
+        typealias CSOpsSelf = @convention(c) (pid_t, UInt32, UnsafeMutableRawPointer?, Int) -> Int32
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "csops") else {
+            return nil
+        }
+        let function = unsafeBitCast(symbol, to: CSOpsSelf.self)
+        var flags: UInt32 = 0
+        let rc = withUnsafeMutablePointer(to: &flags) { flagsPtr in
+            function(getpid(), csOpsStatus, UnsafeMutableRawPointer(flagsPtr), MemoryLayout<UInt32>.size)
+        }
+        return rc == 0 ? flags : nil
+    }
+
+    private static func kernelIndicatesDeveloperIDSignedSelf() -> Bool {
+        guard let flags = selfCSFlags() else { return false }
+        return (flags & csAdhoc) == 0 && (flags & csHard) != 0 && (flags & csRuntime) != 0
+    }
+
+    private static func evaluateSelfSigningModeSync() -> EnginePeerSelfSigningMode {
+        let kernelSigned = kernelIndicatesDeveloperIDSignedSelf()
+        let flags = selfCSFlags()
+        if kernelSigned {
+            guard let f = flags, (f & csValid) != 0, (f & csInvalidAllowed) == 0 else {
+                return .signedSelfVerificationFailed("kernel_cs_flags_invalid")
+            }
+            var selfCode: SecCode?
+            guard SecCodeCopySelf(SecCSFlags(), &selfCode) == errSecSuccess, let selfCode else {
+                return .signedSelfVerificationFailed("seccode_copy_self_failed")
+            }
+            guard SecCodeCheckValidity(selfCode, SecCSFlags(), nil) == errSecSuccess else {
+                return .signedSelfVerificationFailed("seccode_check_validity_failed")
+            }
+            var staticCode: SecStaticCode?
+            guard SecCodeCopyStaticCode(selfCode, SecCSFlags(), &staticCode) == errSecSuccess,
+                  let staticCode else {
+                return .signedSelfVerificationFailed("seccode_copy_static_failed")
+            }
+            var information: CFDictionary?
+            guard SecCodeCopySigningInformation(
+                staticCode,
+                SecCSFlags(rawValue: signingInformation | dynamicInformation),
+                &information
+            ) == errSecSuccess,
+                  let info = information as NSDictionary?,
+                  let team = info[kSecCodeInfoTeamIdentifier as String] as? String,
+                  isValidTeamID(team) else {
+                return .signedSelfVerificationFailed("seccode_team_identifier_missing_or_invalid")
+            }
+            let unique = (info[kSecCodeInfoUnique as String] as? Data)
+                .map { $0.map { String(format: "%02x", $0) }.joined() }
+            return .developerID(teamID: team, cdhash: unique)
+        }
+
+        // Non-hardened / unsigned / ad-hoc local dev build. Check if it actually carries a Developer ID team ID
+        // (e.g. partial flags in a test environment) without blocking if securityd is quiet.
         var selfCode: SecCode?
-        guard SecCodeCopySelf(SecCSFlags(), &selfCode) == errSecSuccess, let selfCode,
-              SecCodeCheckValidity(selfCode, SecCSFlags(), nil) == errSecSuccess else {
-            return nil
+        if SecCodeCopySelf(SecCSFlags(), &selfCode) == errSecSuccess, let selfCode,
+           SecCodeCheckValidity(selfCode, SecCSFlags(), nil) == errSecSuccess {
+            var staticCode: SecStaticCode?
+            if SecCodeCopyStaticCode(selfCode, SecCSFlags(), &staticCode) == errSecSuccess,
+               let staticCode {
+                var information: CFDictionary?
+                if SecCodeCopySigningInformation(
+                    staticCode,
+                    SecCSFlags(rawValue: signingInformation | dynamicInformation),
+                    &information
+                ) == errSecSuccess,
+                   let info = information as NSDictionary?,
+                   let team = info[kSecCodeInfoTeamIdentifier as String] as? String,
+                   isValidTeamID(team),
+                   let f = flags, (f & csAdhoc) == 0 {
+                    let unique = (info[kSecCodeInfoUnique as String] as? Data)
+                        .map { $0.map { String(format: "%02x", $0) }.joined() }
+                    return .developerID(teamID: team, cdhash: unique)
+                }
+            }
         }
-        var information: CFDictionary?
-        guard SecCodeCopySigningInformation(
-            unsafeBitCast(selfCode, to: SecStaticCode.self),
-            SecCSFlags(rawValue: signingInformation),
-            &information
-        ) == errSecSuccess,
-              let info = information as NSDictionary?,
-              let team = info[kSecCodeInfoTeamIdentifier as String] as? String,
-              isValidTeamID(team) else {
-            return nil
+        return .unsignedDev
+    }
+
+    /// Evaluates self signing mode once with a bounded timeout, failing closed if kernel flags indicate
+    /// a hardened Developer ID binary whose `SecCodeCheckValidity` verification fails (F-6).
+    public static func currentSelfSigningMode(
+        localTeamIDOverride: String?? = nil,
+        timeoutSeconds: TimeInterval = 15
+    ) -> EnginePeerSelfSigningMode {
+        if let override = localTeamIDOverride {
+            if let team = override {
+                guard isValidTeamID(team) else {
+                    return .signedSelfVerificationFailed("invalid_local_team_id_override")
+                }
+                return .developerID(teamID: team, cdhash: ownCDHashHex())
+            }
+            return .unsignedDev
         }
-        return team
+        return SelfSigningModeCache.shared.mode(timeoutSeconds: timeoutSeconds)
+    }
+
+    /// Own Team ID from validated self signature; `nil` for unsigned or ad-hoc dev builds (and `nil` if failed).
+    public static func ownTeamID() -> String? {
+        currentSelfSigningMode().teamID
     }
 
     public static func ownCDHashHex() -> String? {
@@ -144,11 +293,11 @@ public enum EnginePeerAuthenticator {
         return token
     }
 
+    public static func auditTokenData(_ token: audit_token_t) -> Data {
+        withUnsafeBytes(of: token) { Data($0) }
+    }
+
     /// Inspects and authenticates the peer on a connected AF_UNIX descriptor.
-    /// - Parameters:
-    ///   - socketFD: Connected socket descriptor.
-    ///   - expectedSignedIdentifier: Designated signing identifier required when `ownTeamID() != nil`.
-    ///   - expectedEUID: Required effective UID (defaults to `geteuid()`).
     public static func verifyConnectedPeer(
         socketFD: Int32,
         expectedSignedIdentifier: String,
@@ -166,6 +315,63 @@ public enum EnginePeerAuthenticator {
         )
     }
 
+    /// Verifies `audit_token_t` off any caller event loop with a bounded timeout (F-7).
+    public static func verifyAuditTokenOffLoop(
+        _ token: audit_token_t,
+        expectedSignedIdentifier: String,
+        expectedEUID: uid_t = geteuid(),
+        localTeamIDOverride: String?? = nil,
+        timeoutSeconds: TimeInterval = 10,
+        completion: @escaping @Sendable (Result<EnginePeerIdentity, Error>) -> Void
+    ) {
+        let latch = AuthCompletionLatch()
+        let timeoutWork = DispatchWorkItem {
+            if latch.claim() {
+                completion(.failure(EnginePeerAuthError.codeSignatureInvalid("peer verification timed out")))
+            }
+        }
+        peerAuthQueue.asyncAfter(deadline: .now() + max(0.1, timeoutSeconds), execute: timeoutWork)
+        peerAuthQueue.async {
+            let result: Result<EnginePeerIdentity, Error>
+            do {
+                let identity = try verifyAuditToken(
+                    token,
+                    expectedSignedIdentifier: expectedSignedIdentifier,
+                    expectedEUID: expectedEUID,
+                    localTeamIDOverride: localTeamIDOverride
+                )
+                result = .success(identity)
+            } catch {
+                result = .failure(error)
+            }
+            timeoutWork.cancel()
+            if latch.claim() {
+                completion(result)
+            }
+        }
+    }
+
+    /// Async wrapper running `SecCodeCheckValidity` off-loop with a bounded timeout (F-7).
+    public static func verifyAuditTokenAsync(
+        _ token: audit_token_t,
+        expectedSignedIdentifier: String,
+        expectedEUID: uid_t = geteuid(),
+        localTeamIDOverride: String?? = nil,
+        timeoutSeconds: TimeInterval = 10
+    ) async throws -> EnginePeerIdentity {
+        try await withCheckedThrowingContinuation { continuation in
+            verifyAuditTokenOffLoop(
+                token,
+                expectedSignedIdentifier: expectedSignedIdentifier,
+                expectedEUID: expectedEUID,
+                localTeamIDOverride: localTeamIDOverride,
+                timeoutSeconds: timeoutSeconds
+            ) { result in
+                continuation.resume(with: result)
+            }
+        }
+    }
+
     public static func verifyAuditToken(
         _ token: audit_token_t,
         expectedSignedIdentifier: String,
@@ -177,9 +383,13 @@ public enum EnginePeerAuthenticator {
             throw EnginePeerAuthError.uidMismatch(expected: expectedEUID, actual: peerEUID)
         }
         let pid = pid_t(bitPattern: token.val.5)
+        let rawTokenBytes = auditTokenData(token)
 
-        let teamID = localTeamIDOverride ?? ownTeamID()
-        if let teamID {
+        let mode = currentSelfSigningMode(localTeamIDOverride: localTeamIDOverride)
+        switch mode {
+        case .signedSelfVerificationFailed(let reason):
+            throw EnginePeerAuthError.codeSignatureInvalid("self verification failed (\(reason))")
+        case .developerID(let teamID, _):
             guard isValidTeamID(teamID) else {
                 throw EnginePeerAuthError.codeSignatureInvalid("invalid local team ID")
             }
@@ -204,28 +414,72 @@ public enum EnginePeerAuthenticator {
                 signingIdentifier: identity.identifier,
                 cdhash: identity.cdhash,
                 csFlags: flags,
-                isDeveloperIDSigned: true
+                isDeveloperIDSigned: true,
+                auditTokenBytes: rawTokenBytes
+            )
+        case .unsignedDev:
+            // Unsigned / ad-hoc local dev build fallback: EUID verified via LOCAL_PEERTOKEN.
+            // Caller MUST also enforce the 0600 file ephemeral nonce + challenge-response exchange.
+            let flags = codeSigningFlags(token) ?? 0
+            return EnginePeerIdentity(
+                uid: peerEUID,
+                pid: pid,
+                teamID: nil,
+                signingIdentifier: nil,
+                cdhash: nil,
+                csFlags: flags,
+                isDeveloperIDSigned: false,
+                auditTokenBytes: rawTokenBytes
             )
         }
+    }
 
-        // Unsigned / ad-hoc local dev build fallback: EUID verified via LOCAL_PEERTOKEN.
-        // Caller MUST also enforce the 0600 file ephemeral nonce exchange.
-        let flags = codeSigningFlags(token) ?? 0
-        return EnginePeerIdentity(
-            uid: peerEUID,
-            pid: pid,
-            teamID: nil,
-            signingIdentifier: nil,
-            cdhash: nil,
-            csFlags: flags,
-            isDeveloperIDSigned: false
-        )
+    /// Generates cryptographically random lowercase hex bytes.
+    public static func generateRandomHex(byteCount: Int = 32) -> String {
+        var bytes = [UInt8](repeating: 0, count: max(1, byteCount))
+        let rc = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if rc == errSecSuccess {
+            return bytes.map { String(format: "%02x", $0) }.joined()
+        }
+        let key = SymmetricKey(size: .bits256)
+        return key.withUnsafeBytes { raw in
+            raw.map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    /// Computes domain-separated HMAC-SHA256 binding both PIDs, protocol version, and both nonces.
+    public static func computeHandshakeMAC(
+        keyMaterial: Data,
+        serverChallengeHex: String,
+        clientNonceHex: String,
+        cliPID: Int,
+        enginePID: Int,
+        protocolVersion: Int
+    ) -> String {
+        let key = SymmetricKey(data: keyMaterial)
+        let message = Data("malibu.engine.ipc.auth.v2\n\(protocolVersion)\n\(cliPID)\n\(enginePID)\n\(clientNonceHex)\n\(serverChallengeHex)".utf8)
+        let mac = HMAC<SHA256>.authenticationCode(for: message, using: key)
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Key material for signed Developer ID IPC challenge-response, binding client & server CDHashes + Team ID + challenge.
+    public static func signedHandshakeKeyMaterial(
+        teamID: String,
+        clientCDHashHex: String?,
+        engineCDHashHex: String?,
+        serverChallengeHex: String
+    ) -> Data {
+        let joined = "\(teamID)|\(clientCDHashHex ?? "")|\(engineCDHashHex ?? "")|\(serverChallengeHex)"
+        return Data(SHA256.hash(data: Data(joined.utf8)))
     }
 
     /// Ensures the socket parent directory exists with strict 0700 ownership and no symlinks.
+    /// F-10: Never chmods a pre-existing directory; refuses pre-existing non-0700 directories cleanly.
     public static func preparePrivateSocketDirectory(_ directory: URL) throws {
         let fm = FileManager.default
-        if !fm.fileExists(atPath: directory.path) {
+        var existingStat = stat()
+        let existed = directory.path.withCString { lstat($0, &existingStat) == 0 }
+        if !existed {
             try fm.createDirectory(
                 at: directory,
                 withIntermediateDirectories: true,
@@ -250,8 +504,12 @@ public enum EnginePeerAuthenticator {
             throw EnginePeerAuthError.unsafeDirectory("\(directory.path) owner mismatch")
         }
         if (st.st_mode & 0o777) != 0o700 {
-            guard Darwin.fchmod(fd, 0o700) == 0 else {
-                throw EnginePeerAuthError.unsafeDirectory("fchmod failed for \(directory.path) (errno \(errno))")
+            if !existed {
+                guard Darwin.fchmod(fd, 0o700) == 0 else {
+                    throw EnginePeerAuthError.unsafeDirectory("fchmod failed for \(directory.path) (errno \(errno))")
+                }
+            } else {
+                throw EnginePeerAuthError.unsafeDirectory("\(directory.path) pre-existed with non-0700 permissions")
             }
         }
         try verifyPrivateDirectory(directory)
@@ -469,5 +727,17 @@ public enum EnginePeerAuthenticator {
             }
         }
         return rc == 0 ? flags : nil
+    }
+}
+
+private final class AuthCompletionLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+    func claim() -> Bool {
+        lock.withLock {
+            if claimed { return false }
+            claimed = true
+            return true
+        }
     }
 }

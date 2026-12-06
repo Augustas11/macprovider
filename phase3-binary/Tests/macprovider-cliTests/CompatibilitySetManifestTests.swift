@@ -54,6 +54,42 @@ final class CompatibilitySetManifestTests: XCTestCase {
         )
         XCTAssertTrue(CompatibilitySetManifest.localActivationMembers.contains("malibu_app"))
         XCTAssertFalse(CompatibilitySetManifest.localActivationMembers.contains("coordinator_admission"))
+        XCTAssertFalse(manifest.includesMalibuEngine)
+        XCTAssertNil(manifest.malibuEngineVersion)
+    }
+
+    func testValidSignedStageBManifestRequiresEngineBinaryAndRollbackPlan() throws {
+        let fixture = try CompatibilityManifestFixture(includeEngine: true)
+
+        let manifest = try CompatibilitySetManifest.loadValidated(
+            from: fixture.root,
+            expectedProviderVersion: fixture.providerCLIVersion,
+            publicKeyPEM: fixture.privateKey.publicKey.pemRepresentation
+        )
+        XCTAssertTrue(manifest.includesMalibuEngine)
+        XCTAssertEqual(manifest.malibuEngineVersion, fixture.providerCLIVersion)
+
+        // Removing malibu-engine binary from a Stage B payload must fail closed.
+        try FileManager.default.removeItem(at: fixture.root.appendingPathComponent("malibu-engine"))
+        XCTAssertThrowsError(try CompatibilitySetManifest.loadValidated(
+            from: fixture.root,
+            expectedProviderVersion: fixture.providerCLIVersion,
+            publicKeyPEM: fixture.privateKey.publicKey.pemRepresentation
+        ))
+    }
+
+    func testMixedStageARollbackPlanWithStageBManifestRejected() throws {
+        let fixture = try CompatibilityManifestFixture(includeEngine: true)
+        try CompatibilitySetRollbackPlan.canonicalSupportedData(includeEngine: false).write(
+            to: fixture.root.appendingPathComponent("compatibility-set-local/updater-rollback.json")
+        )
+        try fixture.writeManifest()
+
+        XCTAssertThrowsError(try CompatibilitySetManifest.loadValidated(
+            from: fixture.root,
+            expectedProviderVersion: fixture.providerCLIVersion,
+            publicKeyPEM: fixture.privateKey.publicKey.pemRepresentation
+        ))
     }
 
     func testLegacyStreamVCServiceIdentifiersRemainReadableForRollbackMigration() throws {
@@ -286,6 +322,7 @@ final class CompatibilityManifestFixture {
     let providerCLIVersion: String
     let malibuAppVersion: String
     let commit: String
+    let includeEngine: Bool
     private let ownsRoot: Bool
     var compatibilitySetID: String {
         "Augustas11/macprovider:v\(version)@\(commit)"
@@ -298,7 +335,8 @@ final class CompatibilityManifestFixture {
         providerCLIVersion: String = "1.8.40",
         malibuAppVersion: String = "1.8.41",
         commit: String = "0123456789abcdef0123456789abcdef01234567",
-        populateResources: Bool = true
+        populateResources: Bool = true,
+        includeEngine: Bool = false
     ) throws {
         self.root = root ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("compatibility-manifest-tests-\(UUID().uuidString)", isDirectory: true)
@@ -307,6 +345,7 @@ final class CompatibilityManifestFixture {
         self.providerCLIVersion = providerCLIVersion
         self.malibuAppVersion = malibuAppVersion
         self.commit = commit
+        self.includeEngine = includeEngine
         ownsRoot = root == nil
         if ownsRoot {
             try FileManager.default.createDirectory(
@@ -337,15 +376,22 @@ final class CompatibilityManifestFixture {
             withIntermediateDirectories: false,
             attributes: [.posixPermissions: 0o700]
         )
-        for name in [
+        var templateNames = [
             "install.sh",
             "provider-launch-agent.plist.template",
             "watchdog-launch-agent.plist.template",
             "watchdog.sh",
-        ] {
+        ]
+        if includeEngine {
+            templateNames.append("engine-launch-agent.plist.template")
+            try Data("#!/bin/sh\necho \(providerCLIVersion)\n".utf8).write(
+                to: root.appendingPathComponent("malibu-engine")
+            )
+        }
+        for name in templateNames {
             try Data("fixture-\(name)".utf8).write(to: local.appendingPathComponent(name))
         }
-        try CompatibilitySetRollbackPlan.canonicalSupportedData().write(
+        try CompatibilitySetRollbackPlan.canonicalSupportedData(includeEngine: includeEngine).write(
             to: local.appendingPathComponent("updater-rollback.json")
         )
     }
@@ -372,6 +418,82 @@ final class CompatibilityManifestFixture {
                 "sha256": SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
             ]
         }
+        var componentsMap: [String: Any] = [
+            "catalog": [
+                "activation": "local",
+                "schema_version": "macprovider.autotune-release.v1",
+                "release_id": "published-test-release",
+                "policy_version": "catalog-policy-v1",
+                "files": catalogDigests,
+            ],
+            "malibu_app": [
+                "activation": "cli_owned_if_installed",
+                "bundle_id": "tech.malibu.app",
+                "compatibility_handoff": [
+                    "delivery": "signed_dmg_transaction_member",
+                    "embedded_manifest_path": "Contents/Resources/compatibility-set.json",
+                    "provider_mutation": "forbidden",
+                    "reader_compatibility": "backward_compatible",
+                ],
+                "minimum_status_reader": 1,
+                "version": malibuAppVersion,
+            ],
+            "provider_cli": [
+                "activation": "local",
+                "designated_identifier": "live.malibu.provider.cli",
+                "platform": "darwin-arm64",
+                "status_contract": "macprovider.local-status.v1",
+                "version": providerCLIVersion,
+            ],
+            "launchd": [
+                "activation": "local",
+                "contract": "macprovider.launch-agent.v1",
+                "install_contract": try artifact("install.sh"),
+                "label": "live.malibu.provider",
+                "plist_template": try artifact("provider-launch-agent.plist.template"),
+            ],
+            "watchdog": [
+                "activation": "local",
+                "contract": "macprovider.exact-service-pid-watchdog.v1",
+                "monitored_label": "live.malibu.provider",
+                "plist_template": try artifact("watchdog-launch-agent.plist.template"),
+                "script": try artifact("watchdog.sh"),
+                "service_label": "live.malibu.provider-watchdog",
+            ],
+            "coordinator_admission": [
+                "activation": "required_remote_gate",
+                "handshake": "accepted_set_echo_v1",
+                "policy_version": "provider-admission.v1",
+                "scope": "remote_coordinator_policy",
+                "version": version,
+                "rollout": [
+                    "bridge_duration_seconds": 86_400,
+                    "enforce_provider_admission": false,
+                    "mode": "bridge_required",
+                ],
+            ],
+            "updater_rollback": [
+                "activation": "local",
+                "metadata": try artifact("updater-rollback.json"),
+                "metadata_version": 1,
+                "protocol": "macprovider.compatibility-set-transaction.v1",
+            ],
+        ]
+        if includeEngine {
+            componentsMap["malibu_engine"] = [
+                "activation": "local",
+                "contract": "macprovider.engine-launch-agent.v1",
+                "designated_identifier": "live.malibu.provider.engine",
+                "label": "live.malibu.engine",
+                "platform": "darwin-arm64",
+                "plist_template": try artifact("engine-launch-agent.plist.template"),
+                "protocol_version": 2,
+                "version": providerCLIVersion,
+            ]
+        }
+        let expectedMembers = includeEngine
+            ? CompatibilitySetManifest.stageBLocalActivationMembers
+            : CompatibilitySetManifest.localActivationMembers
         let signed: [String: Any] = [
             "schema_version": "macprovider.compatibility-set.v1",
             "compatibility_set_id": compatibilitySetID,
@@ -385,67 +507,7 @@ final class CompatibilityManifestFixture {
                 "mode": "signed_release_checksums",
                 "embedded_container_hashes": "excluded_to_avoid_self_reference",
             ],
-            "components": [
-                "catalog": [
-                    "activation": "local",
-                    "schema_version": "macprovider.autotune-release.v1",
-                    "release_id": "published-test-release",
-                    "policy_version": "catalog-policy-v1",
-                    "files": catalogDigests,
-                ],
-                "malibu_app": [
-                    "activation": "cli_owned_if_installed",
-                    "bundle_id": "tech.malibu.app",
-                    "compatibility_handoff": [
-                        "delivery": "signed_dmg_transaction_member",
-                        "embedded_manifest_path": "Contents/Resources/compatibility-set.json",
-                        "provider_mutation": "forbidden",
-                        "reader_compatibility": "backward_compatible",
-                    ],
-                    "minimum_status_reader": 1,
-                    "version": malibuAppVersion,
-                ],
-                "provider_cli": [
-                    "activation": "local",
-                    "designated_identifier": "live.malibu.provider.cli",
-                    "platform": "darwin-arm64",
-                    "status_contract": "macprovider.local-status.v1",
-                    "version": providerCLIVersion,
-                ],
-                "launchd": [
-                    "activation": "local",
-                    "contract": "macprovider.launch-agent.v1",
-                    "install_contract": try artifact("install.sh"),
-                    "label": "live.malibu.provider",
-                    "plist_template": try artifact("provider-launch-agent.plist.template"),
-                ],
-                "watchdog": [
-                    "activation": "local",
-                    "contract": "macprovider.exact-service-pid-watchdog.v1",
-                    "monitored_label": "live.malibu.provider",
-                    "plist_template": try artifact("watchdog-launch-agent.plist.template"),
-                    "script": try artifact("watchdog.sh"),
-                    "service_label": "live.malibu.provider-watchdog",
-                ],
-                "coordinator_admission": [
-                    "activation": "required_remote_gate",
-                    "handshake": "accepted_set_echo_v1",
-                    "policy_version": "provider-admission.v1",
-                    "scope": "remote_coordinator_policy",
-                    "version": version,
-                    "rollout": [
-                        "bridge_duration_seconds": 86_400,
-                        "enforce_provider_admission": false,
-                        "mode": "bridge_required",
-                    ],
-                ],
-                "updater_rollback": [
-                    "activation": "local",
-                    "metadata": try artifact("updater-rollback.json"),
-                    "metadata_version": 1,
-                    "protocol": "macprovider.compatibility-set-transaction.v1",
-                ],
-            ],
+            "components": componentsMap,
             "transaction": [
                 "activation": "crash_recoverable_local_activation_group",
                 "autoupdate_scope": "compatibility_cohort",
@@ -454,7 +516,7 @@ final class CompatibilityManifestFixture {
                     "protocol": "macprovider.maintenance-lease.v1",
                 ],
                 "membership": [
-                    "local_activation_group": CompatibilitySetManifest.localActivationMembers,
+                    "local_activation_group": expectedMembers,
                     "required_external_gates": CompatibilitySetManifest.requiredExternalGates,
                     "preserved_state_invariants": CompatibilitySetManifest.preservedStateInvariants,
                 ],
@@ -469,7 +531,7 @@ final class CompatibilityManifestFixture {
                     "timeout_seconds": 1_200,
                 ],
                 "rollback": [
-                    "members": CompatibilitySetManifest.localActivationMembers,
+                    "members": expectedMembers,
                     "mode": "local_activation_group",
                 ],
             ],

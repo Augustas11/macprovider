@@ -113,6 +113,21 @@ public struct ChatCompletionRequestWire: Codable, Sendable {
         public let schema: JSONValue?
     }
 
+    public struct FleetCacheGrantWire: Codable, Sendable, Equatable {
+        public let conversationKey: String
+        public let generation: UInt64
+
+        enum CodingKeys: String, CodingKey {
+            case conversationKey = "conversation_key"
+            case generation
+        }
+
+        public init(conversationKey: String, generation: UInt64) {
+            self.conversationKey = conversationKey
+            self.generation = generation
+        }
+    }
+
     public let model: String
     public let messages: [MessageWire]
     public let maxTokens: Int?
@@ -131,14 +146,49 @@ public struct ChatCompletionRequestWire: Codable, Sendable {
     public let promptSource: ChatCompletionPromptSource
     public let conversationKey: String?
     public let conversationCacheOnly: Bool
+    public let fleetCacheGrant: FleetCacheGrantWire?
     public let requestID: String?
     public let topLevelKeys: [String]
     public let streamOptionKeys: [String]
     public let containsNonTextMessageContentPart: Bool
     public let ingestProvenance: String
     public let isRelayBlind: Bool
+    public let isPrivacyClass: Bool
 
-    public init(_ request: ChatCompletionRequest) {
+    enum CodingKeys: String, CodingKey {
+        case model
+        case messages
+        case maxTokens
+        case temperature
+        case topP
+        case topK
+        case repetitionPenalty
+        case stream
+        case parallelToolCalls
+        case reasoningEffort
+        case stop
+        case presencePenalty
+        case frequencyPenalty
+        case seed
+        case responseFormat
+        case promptSource
+        case conversationKey
+        case conversationCacheOnly
+        case fleetCacheGrant
+        case requestID
+        case topLevelKeys
+        case streamOptionKeys
+        case containsNonTextMessageContentPart
+        case ingestProvenance
+        case isRelayBlind
+        case isPrivacyClass
+    }
+
+    public init(
+        _ request: ChatCompletionRequest,
+        isPrivacyClass: Bool = false,
+        remoteFleetCacheGrant: FleetCacheGrantWire? = nil
+    ) {
         self.model = request.model
         self.messages = request.messages.map { msg in
             MessageWire(
@@ -178,17 +228,53 @@ public struct ChatCompletionRequestWire: Codable, Sendable {
             )
         }
         self.promptSource = request.promptSource
-        self.conversationKey = request.conversationKey
-        self.conversationCacheOnly = request.conversationCacheOnly
+        self.conversationKey = isPrivacyClass ? nil : (remoteFleetCacheGrant?.conversationKey ?? request.conversationKey)
+        self.conversationCacheOnly = isPrivacyClass ? false : request.conversationCacheOnly
+        self.fleetCacheGrant = isPrivacyClass ? nil : (
+            remoteFleetCacheGrant ?? request.fleetCacheGrant.map {
+                FleetCacheGrantWire(conversationKey: $0.conversationKey, generation: $0.generation)
+            }
+        )
         self.requestID = request.requestID
         self.topLevelKeys = Array(request.topLevelKeys).sorted()
         self.streamOptionKeys = Array(request.streamOptionKeys).sorted()
         self.containsNonTextMessageContentPart = request.containsNonTextMessageContentPart
         self.ingestProvenance = request.ingestProvenance.rawValue
         self.isRelayBlind = request.isRelayBlind
+        self.isPrivacyClass = isPrivacyClass
     }
 
-    public func toRequest() throws -> ChatCompletionRequest {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.model = try c.decode(String.self, forKey: .model)
+        self.messages = try c.decode([MessageWire].self, forKey: .messages)
+        self.maxTokens = try c.decodeIfPresent(Int.self, forKey: .maxTokens)
+        self.temperature = try c.decode(Double.self, forKey: .temperature)
+        self.topP = try c.decode(Double.self, forKey: .topP)
+        self.topK = try c.decode(Int.self, forKey: .topK)
+        self.repetitionPenalty = try c.decode(Double.self, forKey: .repetitionPenalty)
+        self.stream = try c.decode(Bool.self, forKey: .stream)
+        self.parallelToolCalls = try c.decodeIfPresent(Bool.self, forKey: .parallelToolCalls)
+        self.reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort)
+        self.stop = try c.decode([String].self, forKey: .stop)
+        self.presencePenalty = try c.decode(Double.self, forKey: .presencePenalty)
+        self.frequencyPenalty = try c.decode(Double.self, forKey: .frequencyPenalty)
+        self.seed = try c.decodeIfPresent(Int.self, forKey: .seed)
+        self.responseFormat = try c.decode(ResponseFormatWire.self, forKey: .responseFormat)
+        self.promptSource = try c.decode(ChatCompletionPromptSource.self, forKey: .promptSource)
+        self.conversationKey = try c.decodeIfPresent(String.self, forKey: .conversationKey)
+        self.conversationCacheOnly = try c.decode(Bool.self, forKey: .conversationCacheOnly)
+        self.fleetCacheGrant = try c.decodeIfPresent(FleetCacheGrantWire.self, forKey: .fleetCacheGrant)
+        self.requestID = try c.decodeIfPresent(String.self, forKey: .requestID)
+        self.topLevelKeys = try c.decode([String].self, forKey: .topLevelKeys)
+        self.streamOptionKeys = try c.decode([String].self, forKey: .streamOptionKeys)
+        self.containsNonTextMessageContentPart = try c.decode(Bool.self, forKey: .containsNonTextMessageContentPart)
+        self.ingestProvenance = try c.decode(String.self, forKey: .ingestProvenance)
+        self.isRelayBlind = try c.decode(Bool.self, forKey: .isRelayBlind)
+        self.isPrivacyClass = try c.decodeIfPresent(Bool.self, forKey: .isPrivacyClass) ?? false
+    }
+
+    public func toRequest(authorizedFleetGrant: FleetConversationCacheGrant? = nil) throws -> ChatCompletionRequest {
         let decodedMessages: [ChatMessage] = try messages.map { msg in
             guard let role = ChatRole(rawValue: msg.role) else {
                 throw APIError(status: 400, message: "Invalid role in IPC wire request", code: "invalid_request")
@@ -234,12 +320,9 @@ public struct ChatCompletionRequestWire: Codable, Sendable {
             seed: seed,
             responseFormat: decodedFormat,
             promptSource: promptSource,
-            conversationKey: conversationKey,
-            conversationCacheOnly: conversationCacheOnly,
-            // Phase 1 invariant (SPEC-037-R014): `macprovider-cli --attach-engine` returns
-            // `isFleetCachePurgeReady() == false` so fleet-cache grants stay off in Phase 1;
-            // `malibu-engine` keeps `fleetCacheGrant: nil` and fails closed on `.relay`/`.tier2` disk cache writes.
-            fleetCacheGrant: nil,
+            conversationKey: isPrivacyClass ? nil : conversationKey,
+            conversationCacheOnly: isPrivacyClass ? false : conversationCacheOnly,
+            fleetCacheGrant: isPrivacyClass ? nil : authorizedFleetGrant,
             requestID: requestID,
             topLevelKeys: Set(topLevelKeys),
             streamOptionKeys: Set(streamOptionKeys),

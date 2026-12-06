@@ -573,6 +573,9 @@ struct ServeCommand: AsyncParsableCommand {
     @Option(name: .customLong("engine-port"), help: "Loopback HTTP port advertised by the attached malibu-engine.")
     var enginePort: Int?
 
+    @Option(name: .customLong("engine-attach-timeout"), help: "Seconds to wait for malibu-engine socket availability on attach. Default 10; range 0...120.")
+    var engineAttachTimeout: Double = 10
+
     @Option(name: .customLong("shard-group"), help: ArgumentHelp("Serve as the head (stage 0) of a SPEC-051 shard group described by this macprovider.shard-group-config.v1 file. Start the members first.", visibility: .hidden))
     var shardGroup: String?
 
@@ -598,12 +601,18 @@ struct ServeCommand: AsyncParsableCommand {
         }
         #endif
         if shardGroup != nil || shardMember != nil {
+            guard !attachEngine else {
+                throw ValidationError("--attach-engine cannot be combined with --shard-group or --shard-member")
+            }
             guard shardGroup == nil || shardMember == nil else {
                 throw ValidationError("--shard-group and --shard-member are exclusive")
             }
             guard draftModel == nil, !autotuneCandidate else {
                 throw ValidationError("--shard-group and --shard-member serve without a draft model and outside autotune")
             }
+        }
+        guard (0...120).contains(engineAttachTimeout) else {
+            throw ValidationError("--engine-attach-timeout must be between 0 and 120 seconds")
         }
         guard !autotuneCandidate || noJoin else {
             throw ValidationError("--autotune-candidate requires --no-join")
@@ -3137,9 +3146,6 @@ struct ServeCommand: AsyncParsableCommand {
                 )
             },
             canonicalReexec: { loaded in
-                if attachEngineForValidation && loaded.privacyClassBeta {
-                    throw ValidationError("privacy_class is not supported with --attach-engine in Phase 1")
-                }
                 // #616/#610: repair a stale PATH regular-file entrypoint to install
                 // authority, then re-exec into that canonical binary when this process
                 // was launched from a non-canonical path. PATH repair alone does not
@@ -3173,9 +3179,8 @@ struct ServeCommand: AsyncParsableCommand {
                 }
             },
             // SPEC-049-R024: automatic mode only for a serving provider that
-            // joins the coordinator; autotune candidates, --no-join, --local-only,
-            // and --attach-engine (Phase 1 unsupported for privacy_class) stay off.
-            automatic: autotuneCandidate || noJoin || localOnly || attachEngineForValidation ? nil : PrivacyAutoEnrollment.liveHooks(
+            // joins the coordinator; autotune candidates, --no-join, and --local-only stay off.
+            automatic: autotuneCandidate || noJoin || localOnly ? nil : PrivacyAutoEnrollment.liveHooks(
                 labIdentityScope: { config in
                     try PrivacyLabIdentityScope.validatedIfRequested(
                         config: config,
@@ -3270,13 +3275,6 @@ struct ServeCommand: AsyncParsableCommand {
                     localAPIKey = nil
                 }
             }
-        }
-
-        if attachEngine {
-            if resolved.privacyClassBeta {
-                throw ValidationError("privacy_class is not supported with --attach-engine in Phase 1")
-            }
-            resolved.relayBlindEnabled = false
         }
 
         let privacyLabIdentityScope = try Self.validatePrivacyLabIdentityScopeIfRequested(
@@ -3593,12 +3591,14 @@ struct ServeCommand: AsyncParsableCommand {
                 },
                 resolveEngineVerifiedArtifact: attachEngine ? { [
                     engineSocket,
+                    attachTimeout = engineAttachTimeout,
                     configuredModel = resolved.model,
                     catalogModelID = resolved.modelCatalogModelID,
                     poolModelID = resolved.poolModelID,
                     configuredArtifactPath = resolved.modelArtifactPath,
                     configuredArtifactSHA256 = resolved.modelArtifactSHA256,
-                    joiningCoordinator = !effectiveNoJoin
+                    joiningCoordinator = !effectiveNoJoin,
+                    privacyRequired = resolved.privacyClassBeta || resolved.relayBlindEnabled
                 ] in
                     let socketURL: URL
                     if let rawSocket = engineSocket?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSocket.isEmpty {
@@ -3614,7 +3614,11 @@ struct ServeCommand: AsyncParsableCommand {
                     FileHandle.standardError.write(Data(
                         "event=attach_engine stage=connecting socket=\(socketURL.path)\n".utf8
                     ))
-                    let ack = try await client.connect()
+                    let ack = try await Self.connectAttachedEngineWithRetry(
+                        client: client,
+                        socketURL: socketURL,
+                        timeoutSeconds: attachTimeout
+                    )
                     do {
                         try Self.validateAttachedEngineModel(
                             configuredModel: configuredModel,
@@ -3625,6 +3629,9 @@ struct ServeCommand: AsyncParsableCommand {
                             joiningCoordinator: joiningCoordinator,
                             engineSnapshot: ack.snapshot
                         )
+                        if privacyRequired && ack.snapshot?.privacyEligible != true {
+                            throw ValidationError("attached malibu-engine is not privacy_class eligible")
+                        }
                     } catch {
                         await client.detach(keepWarm: true)
                         throw error
@@ -4254,7 +4261,11 @@ struct ServeCommand: AsyncParsableCommand {
                     FileHandle.standardError.write(Data(
                         "event=attach_engine stage=connecting socket=\(socketURL.path)\n".utf8
                     ))
-                    ack = try await client.connect()
+                    ack = try await Self.connectAttachedEngineWithRetry(
+                        client: client,
+                        socketURL: socketURL,
+                        timeoutSeconds: engineAttachTimeout
+                    )
                     FileHandle.standardError.write(Data(
                         "event=attach_engine stage=connected epoch=\(ack.controllerEpoch) model=\(ack.snapshot?.modelID ?? "unknown")\n".utf8
                     ))
@@ -4275,6 +4286,10 @@ struct ServeCommand: AsyncParsableCommand {
                         joiningCoordinator: attachJoiningCoordinator,
                         engineSnapshot: ack.snapshot
                     )
+                    if (resolved.privacyClassBeta || resolved.relayBlindEnabled)
+                        && ack.snapshot?.privacyEligible != true {
+                        throw ValidationError("attached malibu-engine is not privacy_class eligible")
+                    }
                 } catch {
                     await client.detach(keepWarm: true)
                     throw error
@@ -5446,6 +5461,47 @@ struct ServeCommand: AsyncParsableCommand {
 	        let providerWalletStatusClient = try? ProviderWalletStatusClient(coordinatorURL: resolved.coordinatorURL)
 	        let providerRewardAuditClient = try? ProviderRewardAuditClient(coordinatorURL: resolved.coordinatorURL)
 	        if let controlRuntime = modelRuntime as? any EngineControlProviding {
+	        let legacyProviderKVPurge: (@Sendable (_ mode: String, _ key: String?) async -> (entriesRemoved: Int, bytesFreed: Int, failed: Bool)?)?
+	        if attachEngine,
+	           let kvProviderID = resolved.providerID?.trimmingCharacters(in: .whitespacesAndNewlines),
+	           !kvProviderID.isEmpty,
+	           kvProviderID != "malibu-engine" {
+	            let legacyConfig = resolved.kvDiskCache
+	            let legacyTTL = Int(ConversationCache.Config.fromEnvironment().ttlSeconds)
+	            let legacyDigest = SHA256.hash(data: Data(kvProviderID.utf8)).prefix(16).map {
+	                String(format: "%02x", $0)
+	            }.joined()
+	            let legacyNamespaceDir = URL(fileURLWithPath: legacyConfig.directory, isDirectory: true)
+	                .appendingPathComponent(legacyDigest, isDirectory: true)
+	            legacyProviderKVPurge = { mode, key in
+	                guard FileManager.default.fileExists(atPath: legacyNamespaceDir.path) else {
+	                    return nil
+	                }
+	                let legacyTier = KVDiskTier(
+	                    config: legacyConfig,
+	                    namespaceID: kvProviderID,
+	                    eligibilityTTLSeconds: legacyTTL
+	                )
+	                guard await legacyTier.activateForControlPlane() else {
+	                    return (entriesRemoved: 0, bytesFreed: 0, failed: true)
+	                }
+	                let result: KVPurgeResult
+	                switch mode {
+	                case "all": result = await legacyTier.purgeAll()
+	                case "all_forget": result = await legacyTier.purgeAllAndForget()
+	                default: result = await legacyTier.purge(rawKey: key ?? "")
+	                }
+	                await legacyTier.shutdown()
+	                switch result {
+	                case let .ok(entriesRemoved, bytesFreed):
+	                    return (entriesRemoved: entriesRemoved, bytesFreed: bytesFreed, failed: false)
+	                case .failed:
+	                    return (entriesRemoved: 0, bytesFreed: 0, failed: true)
+	                }
+	            }
+	        } else {
+	            legacyProviderKVPurge = nil
+	        }
 	        controlSocket = ControlSocketServer(
             socketPath: socketURL,
             modelRuntime: controlRuntime,
@@ -5463,6 +5519,7 @@ struct ServeCommand: AsyncParsableCommand {
             resumeProvider: resumeProvider,
             watchdogCleanup: coordinatorClient == nil ? nil : watchdogCleanup,
             kvDiskTier: kvDiskTier,
+            legacyProviderKVPurge: legacyProviderKVPurge,
             warmSet: warmSet,
             primaryRuntime: warmSet.map { warmSet in { warmSet.table.primaryRuntime() } }
         )
@@ -6081,6 +6138,30 @@ struct ServeCommand: AsyncParsableCommand {
         let runtimeBinding: VerifiedModelRuntimeBinding?
     }
 
+    static func connectAttachedEngineWithRetry(
+        client: EngineIPCClient,
+        socketURL: URL,
+        timeoutSeconds: TimeInterval
+    ) async throws -> EngineHelloAck {
+        let deadline = Date().addingTimeInterval(max(0, timeoutSeconds))
+        var lastError: Error?
+        while true {
+            do {
+                return try await client.connect()
+            } catch {
+                lastError = error
+                // Only wait/retry while socket does not yet exist or engine is still starting up.
+                let sockMissingOrConnecting = !FileManager.default.fileExists(atPath: socketURL.path)
+                    || String(describing: error).localizedCaseInsensitiveContains("connection refused")
+                    || String(describing: error).localizedCaseInsensitiveContains("nonce")
+                guard sockMissingOrConnecting, Date() < deadline else {
+                    throw lastError ?? error
+                }
+                try await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+    }
+
     static func validateAttachedEngineModel(
         configuredModel: String?,
         catalogModelID: String?,
@@ -6088,6 +6169,7 @@ struct ServeCommand: AsyncParsableCommand {
         configuredArtifactPath: String? = nil,
         configuredArtifactSHA256: String?,
         joiningCoordinator: Bool,
+        expectedDecodePathDigest: String? = DecodePathIdentity.digest,
         engineSnapshot: EngineRuntimeSnapshot?
     ) throws {
         guard let snap = engineSnapshot,
@@ -6095,6 +6177,22 @@ struct ServeCommand: AsyncParsableCommand {
               let rawEngineModel = snap.modelID?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawEngineModel.isEmpty else {
             throw ValidationError("Attached malibu-engine has no loaded model.")
+        }
+
+        // F-8: Pin attached engine decode-path digest when joining the coordinator so old engine code
+        // cannot serve behind a newer CLI minimum-version gate.
+        if joiningCoordinator,
+           let expectedDigest = expectedDecodePathDigest?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !expectedDigest.isEmpty {
+            guard let actualDigest = snap.decodePathDigest?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !actualDigest.isEmpty else {
+                throw ValidationError("Attached malibu-engine did not report decode_path_digest required for coordinator join.")
+            }
+            guard actualDigest == expectedDigest else {
+                throw ValidationError(
+                    "Attached malibu-engine decode_path_digest '\(actualDigest)' does not match CLI '\(expectedDigest)'. Restart malibu-engine to update its decode runtime."
+                )
+            }
         }
 
         let trimmedConfigured = configuredModel?.trimmingCharacters(in: .whitespacesAndNewlines)

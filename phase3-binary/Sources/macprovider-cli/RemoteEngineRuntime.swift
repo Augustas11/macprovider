@@ -2,6 +2,10 @@ import Foundation
 import MacProviderCore
 import MalibuEngineProtocol
 
+enum RemoteFleetCacheScope {
+    @TaskLocal static var currentGrant: ChatCompletionRequestWire.FleetCacheGrantWire?
+}
+
 /// Control-plane proxy implementing `ModelRuntimeServing` & `EngineControlProviding`
 /// over the authenticated `engine.sock` IPC channel to a long-lived `malibu-engine`.
 /// Allocates zero MLX weights or Metal memory inside `macprovider-cli`.
@@ -10,10 +14,17 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     private let socketURL: URL
     private let cliVersion: String
     private var latestEngineSnapshot: EngineRuntimeSnapshot?
+    private var lastAppliedInstanceID: String?
+    private var lastAppliedSnapshotSequence: UInt64 = 0
     private var providerStatus: ProviderStatus?
     private var nextHandleID: Int = 1
     private var signalContinuations: [UUID: AsyncStream<SwapSignal>.Continuation] = [:]
     private var activeSwapTargetID: String?
+    private var parkedTupleDiscardHandler: (@Sendable (NativeMTPPublishedTupleOffer) async -> Void)?
+    private var cachedTupleOffer: NativeMTPPublishedTupleOffer?
+    private var relayBlindContextByRegistrationID: [Int: (modelHash: String?, isPrivacyClass: Bool)] = [:]
+    private var eventStreamContinuation: AsyncStream<EngineEventPush>.Continuation?
+    private var eventConsumerTask: Task<Void, Never>?
     private var connectionLostHandler: (@Sendable () -> Void)?
     private var expectedModelValidator: (@Sendable (EngineRuntimeSnapshot?) throws -> Void)?
     private var isHandlingDisconnect = false
@@ -27,6 +38,8 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         self.socketURL = socketURL
         self.cliVersion = cliVersion
         self.latestEngineSnapshot = initialSnapshot
+        self.lastAppliedInstanceID = initialSnapshot?.instanceID
+        self.lastAppliedSnapshotSequence = initialSnapshot?.snapshotSequence ?? 0
         self.client = client
     }
 
@@ -34,15 +47,28 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         connectionLostHandler = handler
     }
 
+    var latestSnapshotForTest: EngineRuntimeSnapshot? {
+        latestEngineSnapshot
+    }
+
     func setExpectedModelValidator(_ validator: (@Sendable (EngineRuntimeSnapshot?) throws -> Void)?) {
         expectedModelValidator = validator
     }
 
+    /// F-5: Consume all incoming engine event pushes strictly in order via one serial AsyncStream consumer.
     func attachEventObserver() {
-        client.setEventHandler { [weak self] event in
-            Task { [weak self] in
-                await self?.handleEventPush(event)
+        eventConsumerTask?.cancel()
+        eventStreamContinuation?.finish()
+        let (stream, continuation) = AsyncStream<EngineEventPush>.makeStream()
+        eventStreamContinuation = continuation
+        eventConsumerTask = Task { [weak self] in
+            for await event in stream {
+                guard !Task.isCancelled, let self else { break }
+                await self.handleEventPush(event)
             }
+        }
+        client.setEventHandler { event in
+            continuation.yield(event)
         }
         client.setDisconnectHandler { [weak self] in
             Task { [weak self] in
@@ -54,6 +80,23 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 await self?.handleChannelDisconnected()
             }
         }
+    }
+
+    @discardableResult
+    private func applySnapshotIfNewer(_ snap: EngineRuntimeSnapshot) async -> Bool {
+        if let prevInstance = lastAppliedInstanceID,
+           prevInstance == snap.instanceID,
+           snap.snapshotSequence > 0,
+           snap.snapshotSequence < lastAppliedSnapshotSequence {
+            return false
+        }
+        lastAppliedInstanceID = snap.instanceID
+        if snap.snapshotSequence > 0 {
+            lastAppliedSnapshotSequence = snap.snapshotSequence
+        }
+        latestEngineSnapshot = snap
+        await providerStatus?.setExternalSlotsOccupied(snap.externalSlotsOccupied)
+        return true
     }
 
     private func handleChannelDisconnected() async {
@@ -82,9 +125,11 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 guard client.isConnected else {
                     continue
                 }
-                latestEngineSnapshot = ack.snapshot
-                if let occupied = ack.snapshot?.externalSlotsOccupied {
-                    await providerStatus?.setExternalSlotsOccupied(occupied)
+                if let snap = ack.snapshot {
+                    if snap.instanceID != lastAppliedInstanceID {
+                        lastAppliedSnapshotSequence = 0
+                    }
+                    _ = await applySnapshotIfNewer(snap)
                 }
                 return
             } catch {
@@ -103,8 +148,15 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
 
     private func handleEventPush(_ event: EngineEventPush) async {
         if let snap = event.snapshot {
-            latestEngineSnapshot = snap
-            await providerStatus?.setExternalSlotsOccupied(snap.externalSlotsOccupied)
+            _ = await applySnapshotIfNewer(snap)
+        }
+        if event.kind == "native_mtp_parked_discard", let data = event.detailJSON,
+           let wire = try? EngineJSONCodec.decode(NativeMTPPublishedTupleOfferWire.self, from: data) {
+            cachedTupleOffer = nil
+            let offer = wire.offerValue
+            if let handler = parkedTupleDiscardHandler {
+                await handler(offer)
+            }
         }
         if event.kind == "swap_signal", let data = event.detailJSON,
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -133,6 +185,10 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     }
 
     func detach(keepWarm: Bool = true) async {
+        eventConsumerTask?.cancel()
+        eventConsumerTask = nil
+        eventStreamContinuation?.finish()
+        eventStreamContinuation = nil
         await client.detach(keepWarm: keepWarm)
     }
 
@@ -235,7 +291,16 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         onChunk: @escaping @Sendable (StreamChunk) -> Void
     ) async throws -> CompletionResult {
         try handle.drainCancelled.check()
-        let wireData = try JSONEncoder().encode(ChatCompletionRequestWire(request))
+        let relayContext = relayBlindContextByRegistrationID.removeValue(forKey: handle.registrationID)
+        let effectivePrivacyClass = relayContext?.isPrivacyClass ?? false
+        let expectedModelHash = relayContext?.modelHash
+        let wireData = try JSONEncoder().encode(
+            ChatCompletionRequestWire(
+                request,
+                isPrivacyClass: effectivePrivacyClass,
+                remoteFleetCacheGrant: effectivePrivacyClass ? nil : RemoteFleetCacheScope.currentGrant
+            )
+        )
         let isLocal = LocalPreemptionLease.current != nil
         let tier: EngineAdmissionTier = isLocal ? .localInteractive : .paidMalibu
 
@@ -249,10 +314,12 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 requestID: request.requestID,
                 model: request.model,
                 rawRequestJSON: wireData,
-                conversationKey: request.conversationKey,
-                conversationCacheOnly: request.conversationCacheOnly,
+                conversationKey: effectivePrivacyClass ? nil : request.conversationKey,
+                conversationCacheOnly: effectivePrivacyClass ? false : request.conversationCacheOnly,
                 ingestProvenance: request.ingestProvenance.rawValue,
                 isRelayBlind: request.isRelayBlind,
+                isPrivacyClass: effectivePrivacyClass,
+                expectedModelHash: expectedModelHash,
                 onAdmitted: onAdmitted,
                 onChunk: { chunk in
                     switch chunk.kind {
@@ -287,8 +354,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         }
 
         if let updated = complete.snapshot {
-            latestEngineSnapshot = updated
-            await providerStatus?.setExternalSlotsOccupied(updated.externalSlotsOccupied)
+            _ = await applySnapshotIfNewer(updated)
         }
 
         let toolCalls = complete.toolCalls?.map {
@@ -331,17 +397,47 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     }
 
     func relayBlindPrepare(_ request: ChatCompletionRequest) async throws -> RelayBlindPreparedRequest {
-        // Phase 1 hard-refuses privacy_class when attached to remote engine (Phase 2 moves RelayBlindProvider to engine).
-        throw APIError(
-            status: 503,
-            message: "Relay-blind / privacy-class serving is disabled in Phase 1 --attach-engine mode.",
-            code: "privacy_class_unavailable_in_split_phase1"
+        try await relayBlindPrepare(request, privacyClass: false)
+    }
+
+    func relayBlindPrepare(_ request: ChatCompletionRequest, privacyClass: Bool) async throws -> RelayBlindPreparedRequest {
+        let wireData = try JSONEncoder().encode(ChatCompletionRequestWire(request, isPrivacyClass: privacyClass))
+        let resp: EngineControlResponse
+        do {
+            resp = try await client.control(action: "relay_blind_prepare", argumentsData: wireData)
+        } catch let EngineIPCClientError.controlFailed(code, message) {
+            throw APIError(status: 503, message: message ?? "Relay-blind prepare failed", code: code ?? "relay_blind_provider_unsupported")
+        }
+        guard let payload = resp.payloadJSON,
+              let meta = try? EngineJSONCodec.decode(RelayBlindPreparedMetadataWire.self, from: payload) else {
+            throw APIError(status: 502, message: "Invalid relay_blind_prepare reply from engine", code: "engine_ipc_error")
+        }
+        let baseSnap = Self.toRuntimeSnapshot(currentEngineSnapshotSync(), tupleOffer: cachedTupleOffer)
+        let pinnedSnapshot = RuntimeSnapshot(
+            state: .ready,
+            container: nil,
+            modelID: meta.modelID ?? baseSnap.modelID,
+            modelHash: meta.modelHash ?? baseSnap.modelHash,
+            modelHashAlgorithm: meta.modelHashAlgorithm ?? baseSnap.modelHashAlgorithm,
+            weightsManifestSHA256: meta.weightsManifestSHA256 ?? baseSnap.weightsManifestSHA256,
+            weightsManifestAlgorithm: meta.weightsManifestAlgorithm ?? baseSnap.weightsManifestAlgorithm,
+            templateSupportsThinkingToggle: meta.templateSupportsThinkingToggle,
+            templateSupportsPreserveThinking: meta.templateSupportsPreserveThinking,
+            specDecodeGeneration: meta.specDecodeGeneration,
+            continuousBatching: baseSnap.continuousBatching,
+            nativeMTPStatus: baseSnap.nativeMTPStatus,
+            nativeMTPTupleOffer: baseSnap.nativeMTPTupleOffer
         )
+        let regID = nextHandleID
+        nextHandleID &+= 1
+        relayBlindContextByRegistrationID[regID] = (modelHash: meta.modelHash, isPrivacyClass: privacyClass)
+        let handle = RequestHandle(snapshot: pinnedSnapshot, registrationID: regID, drainCancelled: DrainCancelToken())
+        return RelayBlindPreparedRequest(handle: handle, inputTokens: meta.inputTokens)
     }
 
     nonisolated func acquireRequestHandle(_ request: ChatCompletionRequest) throws -> RequestHandle {
         let snap = client.latestSnapshot()
-        let runtimeSnap = Self.toRuntimeSnapshot(snap)
+        let runtimeSnap = Self.toRuntimeSnapshot(snap, tupleOffer: nil)
         let id = Int.random(in: 1...Int.max)
         return RequestHandle(snapshot: runtimeSnap, registrationID: id, drainCancelled: DrainCancelToken())
     }
@@ -351,7 +447,19 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     }
 
     func unregisterInFlight(_ id: Int) {
-        _ = id
+        relayBlindContextByRegistrationID.removeValue(forKey: id)
+    }
+
+    private static func isIPCDisconnectError(_ error: Error) -> Bool {
+        if let clientErr = error as? EngineIPCClientError {
+            switch clientErr {
+            case .notConnected, .streamClosed:
+                return true
+            default:
+                return false
+            }
+        }
+        return false
     }
 
     func currentSnapshot() async -> RuntimeSnapshot {
@@ -359,13 +467,14 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             let res = try await client.control(action: "snapshot")
             if let data = res.payloadJSON,
                let snap = try? EngineJSONCodec.decode(EngineRuntimeSnapshot.self, from: data) {
-                latestEngineSnapshot = snap
-                await providerStatus?.setExternalSlotsOccupied(snap.externalSlotsOccupied)
+                _ = await applySnapshotIfNewer(snap)
             }
         } catch {
-            markLatestSnapshotDisconnected()
+            if Self.isIPCDisconnectError(error) {
+                markLatestSnapshotDisconnected()
+            }
         }
-        return Self.toRuntimeSnapshot(currentEngineSnapshotSync())
+        return Self.toRuntimeSnapshot(currentEngineSnapshotSync(), tupleOffer: cachedTupleOffer)
     }
 
     func kvDiskTierSnapshot() async -> RuntimeKVDiskTierSnapshot? {
@@ -448,27 +557,77 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
 
     func runComputeScore(_ request: ComputeScoreProtocol.Request, now: Date) async -> ComputeScoreProtocol.Result {
         _ = now
-        return ComputeScoreProtocol.Result(
-            request: request,
-            status: .unavailable
-        )
+        guard let args = try? EngineJSONCodec.encode(ComputeScoreRequestWire(request)),
+              let resp = try? await client.control(action: "compute_score", argumentsData: args, timeoutSeconds: 30),
+              let payload = resp.payloadJSON,
+              let wire = try? EngineJSONCodec.decode(ComputeScoreResultWire.self, from: payload) else {
+            return ComputeScoreProtocol.Result(request: request, status: .unavailable)
+        }
+        return wire.resultValue(for: request)
     }
 
     func runNativeMTPCanary(_ request: CoordinatorClient.NativeMTPCanaryRequestPayload) async -> CoordinatorClient.NativeMTPCanaryResultPayload {
-        CoordinatorClient.inconclusiveNativeMTPCanaryResult(
-            request: request,
-            diagnostic: "native MTP canary remote execution deferred to Phase 2"
-        )
+        guard let args = try? EngineJSONCodec.encode(NativeMTPCanaryRequestWire(request)),
+              let resp = try? await client.control(action: "native_mtp_canary", argumentsData: args, timeoutSeconds: 30),
+              let payload = resp.payloadJSON,
+              let wire = try? EngineJSONCodec.decode(NativeMTPCanaryResultWire.self, from: payload) else {
+            return CoordinatorClient.inconclusiveNativeMTPCanaryResult(
+                request: request,
+                diagnostic: "remote_native_mtp_canary_ipc_failed"
+            )
+        }
+        return wire.payloadValue
     }
 
     func parkNativeMTPTupleForReoffer(admissionTupleSHA256: String, servedSnapshotID: String, targetGeneration: UInt64) async -> Bool {
-        false
+        let obj: [String: Any] = [
+            "admission_tuple_sha256": admissionTupleSHA256,
+            "served_snapshot_id": servedSnapshotID,
+            "target_generation": NSNumber(value: targetGeneration),
+        ]
+        guard let args = try? JSONSerialization.data(withJSONObject: obj),
+              let resp = try? await client.control(action: "native_mtp_park", argumentsData: args),
+              let payload = resp.payloadJSON,
+              let dict = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+              let parked = dict["parked"] as? Bool else {
+            return false
+        }
+        return parked
     }
 
-    func disableNativeMTPTuple(admissionTupleSHA256: String, servedSnapshotID: String, targetGeneration: UInt64, reason: NativeMTPStatusReason) async {}
+    func disableNativeMTPTuple(admissionTupleSHA256: String, servedSnapshotID: String, targetGeneration: UInt64, reason: NativeMTPStatusReason) async {
+        let obj: [String: Any] = [
+            "admission_tuple_sha256": admissionTupleSHA256,
+            "served_snapshot_id": servedSnapshotID,
+            "target_generation": NSNumber(value: targetGeneration),
+            "reason": reason.rawValue,
+        ]
+        guard let args = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        _ = try? await client.control(action: "native_mtp_disable", argumentsData: args)
+        cachedTupleOffer = nil
+    }
 
     func restoreParkedNativeMTPTuple(_ offer: NativeMTPPublishedTupleOffer) async -> NativeMTPTupleRestoreOutcome {
-        .gone
+        guard let args = try? EngineJSONCodec.encode(NativeMTPPublishedTupleOfferWire(offer)),
+              let resp = try? await client.control(action: "native_mtp_restore", argumentsData: args),
+              let payload = resp.payloadJSON,
+              let dict = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+              let outcome = dict["outcome"] as? String else {
+            return .revocationUnavailable
+        }
+        switch outcome {
+        case "restored":
+            cachedTupleOffer = offer
+            return .restored
+        case "revoked":
+            cachedTupleOffer = nil
+            return .revoked
+        case "revocation_unavailable":
+            return .revocationUnavailable
+        default:
+            cachedTupleOffer = nil
+            return .gone
+        }
     }
 
     func swapSignals() async -> AsyncStream<SwapSignal> {
@@ -496,16 +655,58 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         return ok
     }
 
+    func authorizeFleetCacheGrant(conversationKey: String, generation: UInt64) async throws -> ChatCompletionRequestWire.FleetCacheGrantWire {
+        let obj: [String: Any] = [
+            "conversation_key": conversationKey,
+            "generation": NSNumber(value: generation),
+        ]
+        let args = try JSONSerialization.data(withJSONObject: obj)
+        _ = try await client.control(action: "fleet_cache_authorize", argumentsData: args)
+        return ChatCompletionRequestWire.FleetCacheGrantWire(conversationKey: conversationKey, generation: generation)
+    }
+
+    func revokeAndPurgeFleetConversation(conversationKey: String, through generation: UInt64) async -> Bool {
+        let obj: [String: Any] = [
+            "conversation_key": conversationKey,
+            "through_generation": NSNumber(value: generation),
+        ]
+        guard let args = try? JSONSerialization.data(withJSONObject: obj),
+              let resp = try? await client.control(action: "fleet_cache_revoke_and_purge", argumentsData: args),
+              let payload = resp.payloadJSON,
+              let dict = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+              let purged = dict["purged"] as? Bool else {
+            return false
+        }
+        return purged
+    }
+
     func currentNativeMTPPublishedTupleOffer() async -> NativeMTPPublishedTupleOffer? {
-        nil
+        guard let resp = try? await client.control(action: "native_mtp_tuple_offer"),
+              let payload = resp.payloadJSON,
+              !payload.isEmpty,
+              let wire = try? EngineJSONCodec.decode(NativeMTPPublishedTupleOfferWire.self, from: payload) else {
+            return nil
+        }
+        let offer = wire.offerValue
+        cachedTupleOffer = offer
+        return offer
     }
 
     func setNativeMTPParkedTupleDiscardHandler(_ handler: (@Sendable (NativeMTPPublishedTupleOffer) async -> Void)?) async {
-        _ = handler
+        parkedTupleDiscardHandler = handler
     }
 
     func isFleetCachePurgeReady() async -> Bool {
-        false
+        if let cached = latestEngineSnapshot?.fleetCachePurgeReady {
+            return cached
+        }
+        guard let resp = try? await client.control(action: "fleet_cache_status"),
+              let payload = resp.payloadJSON,
+              let dict = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+              let ready = dict["ready"] as? Bool else {
+            return false
+        }
+        return ready
     }
 
     func runInternalWarmup(
@@ -658,11 +859,12 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             let res = try await client.control(action: "snapshot")
             if let data = res.payloadJSON,
                let snap = try? EngineJSONCodec.decode(EngineRuntimeSnapshot.self, from: data) {
-                latestEngineSnapshot = snap
-                await providerStatus?.setExternalSlotsOccupied(snap.externalSlotsOccupied)
+                _ = await applySnapshotIfNewer(snap)
             }
         } catch {
-            markLatestSnapshotDisconnected()
+            if Self.isIPCDisconnectError(error) {
+                markLatestSnapshotDisconnected()
+            }
         }
         return currentEngineSnapshotSync()
     }
@@ -681,7 +883,10 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         latestEngineSnapshot ?? client.latestSnapshot()
     }
 
-    private static func toRuntimeSnapshot(_ snap: EngineRuntimeSnapshot?) -> RuntimeSnapshot {
+    private static func toRuntimeSnapshot(
+        _ snap: EngineRuntimeSnapshot?,
+        tupleOffer: NativeMTPPublishedTupleOffer?
+    ) -> RuntimeSnapshot {
         let swapState: SwapState
         switch snap?.state {
         case "loading": swapState = .loading
@@ -696,23 +901,23 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             mode: cbMode,
             active: snap?.continuousBatchingActive ?? false,
             unsupportedReason: nil,
-            pagedKVDecision: "remote",
-            cacheClass: "remote",
+            pagedKVDecision: snap?.cbPagedKVDecision ?? "remote",
+            cacheClass: snap?.cbCacheClass ?? "remote",
             policy: RuntimeContinuousBatchingPolicySnapshot(
                 authorizationSource: "malibu_engine",
-                loadStatus: "remote",
-                releaseID: nil,
-                policyVersion: nil,
+                loadStatus: snap?.cbPolicyLoadStatus ?? "remote",
+                releaseID: snap?.cbPolicyReleaseID,
+                policyVersion: snap?.cbPolicyVersion,
                 signerKeyID: nil,
-                policySHA256: nil,
+                policySHA256: snap?.cbPolicySHA256,
                 expiresAt: nil,
                 rolloutMode: cbMode.rawValue,
                 tupleSHA256: nil,
-                authorized: snap?.continuousBatchingActive ?? false,
+                authorized: snap?.cbPolicyAuthorized ?? (snap?.continuousBatchingActive ?? false),
                 cachedTurnsAuthorized: true,
                 emergencyOffOverride: false,
-                localProofResult: "remote",
-                decisionReason: "remote_engine"
+                localProofResult: snap?.cbLocalProofResult ?? "remote",
+                decisionReason: snap?.cbDecisionReason ?? "remote_engine"
             ),
             scheduler: RuntimeContinuousBatchingSchedulerSnapshot(
                 activeDecodeRows: max(0, totalSlots - freeSlots),
@@ -722,6 +927,31 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 slotsFree: freeSlots,
                 sharedForwardCalls: 0
             )
+        )
+        let nativeSupported = snap?.nativeMTPSupported ?? false
+        let nativeMode = snap?.nativeMTPMode.flatMap(NativeMTPStatusMode.init(rawValue:)) ?? .off
+        let nativeStatus = NativeMTPStatusSnapshot(
+            supported: nativeSupported,
+            enabled: nativeSupported && nativeMode != .off,
+            mode: nativeMode,
+            family: "",
+            proposalDepth: 0,
+            requestsSinceReset: 0,
+            proposedTokens: 0,
+            acceptedTokens: 0,
+            rejectedTokens: 0,
+            bonusTokens: 0,
+            committedTokens: 0,
+            targetForwards: 0,
+            mtpForwards: 0,
+            preoutputFallbacks: 0,
+            postoutputFailures: 0,
+            capacityRejections: 0,
+            acceptedByPosition: [],
+            verificationOverheadMS: 0,
+            throughputDeltaPPM: 0,
+            resetGeneration: UInt64(max(0, snap?.specDecodeGeneration ?? 0)),
+            lastReason: nativeMode == .active ? .active : (nativeSupported ? .tupleNotAdmitted : .disabledByDefault)
         )
         return RuntimeSnapshot(
             state: swapState,
@@ -734,7 +964,9 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             templateSupportsThinkingToggle: snap?.templateSupportsThinkingToggle ?? false,
             templateSupportsPreserveThinking: snap?.templateSupportsPreserveThinking ?? false,
             specDecodeGeneration: snap?.specDecodeGeneration ?? 0,
-            continuousBatching: cbSnapshot
+            continuousBatching: cbSnapshot,
+            nativeMTPStatus: nativeStatus,
+            nativeMTPTupleOffer: tupleOffer
         )
     }
 }

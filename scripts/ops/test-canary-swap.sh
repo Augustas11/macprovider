@@ -542,4 +542,76 @@ grep -q "switch-model zai-org/glm-5.3-flash (config backup " "$T/err" || die "ti
 run_rc 2 "switch-model needs a key" "$SWAP" switch-model
 rm -f "$T/state/mode"
 
+# 10. Split-engine payload member (`malibu-engine`) & warm engine preservation when
+#     live `live.malibu.engine` runs and decode_path_digest matches vs restarts when it differs.
+ENGINE_DIGEST="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+make_split_payload() { # DIR VERSION DIGEST
+  make_payload "$1" "$2" none
+  cat >"$1/malibu-engine" <<SH
+#!/bin/bash
+if [ "\${1:-}" = "--decode-path-digest" ]; then echo "$3"; exit 0; fi
+echo "$2"
+SH
+  chmod 755 "$1/malibu-engine"
+  tar -czf "$1.tar.gz" -C "$1" $PAYLOAD_MEMBERS malibu-engine
+}
+make_split_payload "$T/split-old" "$OLD" "$ENGINE_DIGEST"
+make_split_payload "$T/split-same" "$CAND" "$ENGINE_DIGEST"
+make_split_payload "$T/split-diff" "$CAND" "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+touch "$HOME/Library/LaunchAgents/live.malibu.engine.plist"
+
+# Wrap fake launchctl & curl to track live.malibu.engine separately when ENGINE_ACTIVE=1.
+cp "$T/bin/launchctl" "$T/bin/launchctl.orig"
+cp "$T/bin/curl" "$T/bin/curl.orig"
+cat >"$T/bin/launchctl" <<'SH'
+#!/bin/bash
+if [ "${2:-}" = "gui/$(id -u)/live.malibu.engine" ] || [ "${3:-}" = "$HOME/Library/LaunchAgents/live.malibu.engine.plist" ]; then
+  echo "$1 $*" >>"$FAKE_STATE/engine_ops"
+  case "$1" in
+    bootout) rm -f "$FAKE_STATE/engine_loaded"; exit 0 ;;
+    bootstrap) touch "$FAKE_STATE/engine_loaded"; exit 0 ;;
+    print) [ -f "$FAKE_STATE/engine_loaded" ] && exit 0 || exit 113 ;;
+  esac
+  exit 0
+fi
+exec "$(dirname "$0")/launchctl.orig" "$@"
+SH
+cat >"$T/bin/curl" <<'SH'
+#!/bin/bash
+out="$("$(dirname "$0")/curl.orig" "$@")" || exit $?
+if [ -n "${CANARY_TEST_ENGINE_DIGEST:-}" ]; then
+  out="${out%\}}"
+  out="$out,\"engine_runtime\":{\"decode_path_digest\":\"$CANARY_TEST_ENGINE_DIGEST\"}}"
+fi
+printf '%s\n' "$out"
+SH
+chmod +x "$T/bin/launchctl" "$T/bin/curl"
+
+# Case A: live.malibu.engine loaded & decode_path_digest matches -> preserves warm engine, updates malibu-engine binary.
+reset_install
+touch "$FAKE_STATE/engine_loaded"
+cp "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine"
+: >"$T/state/engine_ops"
+verify_bytes "$T/split-same.tar.gz"
+env CANARY_TEST_ENGINE_DIGEST="$ENGINE_DIGEST" \
+  "$SWAP" swap --version "$CAND" >/dev/null 2>"$T/split-same.err" || die "split-engine warm swap failed"
+cmp -s "$T/split-same/malibu-engine" "$FAKE_INSTALL/malibu-engine" || die "malibu-engine binary was not updated"
+! grep -q "bootout" "$T/state/engine_ops" || die "warm live.malibu.engine was restarted despite matching decode_path_digest"
+
+# Case B: live.malibu.engine loaded & decode_path_digest changed -> restarts engine cleanly during swap.
+reset_install
+touch "$FAKE_STATE/engine_loaded"
+cp "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine"
+: >"$T/state/engine_ops"
+verify_bytes "$T/split-diff.tar.gz"
+env CANARY_TEST_ENGINE_DIGEST="$ENGINE_DIGEST" \
+  "$SWAP" swap --version "$CAND" >/dev/null 2>"$T/split-diff.err" || die "split-engine restart swap failed"
+cmp -s "$T/split-diff/malibu-engine" "$FAKE_INSTALL/malibu-engine" || die "malibu-engine binary was not updated on digest change"
+grep -q "bootout" "$T/state/engine_ops" || die "live.malibu.engine was not booted out on decode_path_digest change"
+grep -q "bootstrap" "$T/state/engine_ops" || die "live.malibu.engine was not bootstrapped after decode_path_digest change"
+
+mv "$T/bin/launchctl.orig" "$T/bin/launchctl"
+mv "$T/bin/curl.orig" "$T/bin/curl"
+rm -f "$HOME/Library/LaunchAgents/live.malibu.engine.plist"
+
 log PASS

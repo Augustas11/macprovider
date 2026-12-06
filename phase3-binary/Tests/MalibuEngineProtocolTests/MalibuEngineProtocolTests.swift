@@ -457,6 +457,7 @@ final class MalibuEngineProtocolTests: XCTestCase {
         let sha = String(repeating: "a", count: 64)
         let snapshot = EngineRuntimeSnapshot(
             instanceID: "engine-sha-test",
+            snapshotSequence: 7,
             pid: 4242,
             binaryVersion: "1.8.320",
             startedAt: Date(timeIntervalSince1970: 1_700_000_000),
@@ -464,12 +465,133 @@ final class MalibuEngineProtocolTests: XCTestCase {
             state: "warm",
             modelID: "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored",
             modelLoaded: true,
+            engineTeamID: "YF7XNRJUG4",
+            engineSigningIdentifier: EnginePeerSigningIdentifiers.engine,
+            privacyEligible: true,
+            fleetCachePurgeReady: true,
             verifiedArtifactSHA256: sha
         )
         let encoded = try EngineJSONCodec.encode(snapshot)
         let decoded = try EngineJSONCodec.decode(EngineRuntimeSnapshot.self, from: encoded)
         XCTAssertEqual(decoded.verifiedArtifactSHA256, sha)
+        XCTAssertEqual(decoded.snapshotSequence, 7)
+        XCTAssertEqual(decoded.engineTeamID, "YF7XNRJUG4")
+        XCTAssertEqual(decoded.engineSigningIdentifier, EnginePeerSigningIdentifiers.engine)
+        XCTAssertEqual(decoded.privacyEligible, true)
+        XCTAssertEqual(decoded.fleetCachePurgeReady, true)
         XCTAssertEqual(decoded.statusJSONObject()["verified_artifact_sha256"] as? String, sha)
+        XCTAssertEqual(decoded.statusJSONObject()["snapshot_seq"] as? UInt64, 7)
+        XCTAssertEqual(decoded.statusJSONObject()["privacy_eligible"] as? Bool, true)
+    }
+
+    func testF10PreparePrivateSocketDirectoryRejectsNon0700() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sub = dir.appendingPathComponent("loose-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        _ = chmod(sub.path, 0o755)
+        XCTAssertThrowsError(try EnginePeerAuthenticator.preparePrivateSocketDirectory(sub))
+
+        _ = chmod(sub.path, 0o700)
+        XCTAssertNoThrow(try EnginePeerAuthenticator.preparePrivateSocketDirectory(sub))
+    }
+
+    func testF6SelfSigningModeFailsClosedOnInvalidOverride() {
+        let mode = EnginePeerAuthenticator.currentSelfSigningMode(localTeamIDOverride: .some("BAD"))
+        guard case .signedSelfVerificationFailed = mode else {
+            return XCTFail("Expected signedSelfVerificationFailed for invalid team override, got \(mode)")
+        }
+        let devMode = EnginePeerAuthenticator.currentSelfSigningMode(localTeamIDOverride: .some(nil))
+        XCTAssertEqual(devMode, .unsignedDev)
+    }
+
+    func testF9ExternalTenantStoreCountsFailedTokensAndPrunesRPMTimestampsWhenNilCap() throws {
+        let token = "tok_f9"
+        let spec = EngineTenantSpec(
+            tenantID: "tenant-f9",
+            tokenSHA256: EngineExternalTenantStore.sha256Hex(token: token),
+            maxSlots: 2,
+            rpmCap: nil,
+            tpmCap: 100,
+            enabled: true
+        )
+        let store = EngineExternalTenantStore(specs: [spec])
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertNil(store.tryReserveSlot(for: spec, now: now))
+        // Failed request still consumes tokens against tpm_cap (F-9).
+        store.releaseSlot(
+            tenantID: spec.tenantID,
+            completed: false,
+            promptTokens: 50,
+            completionTokens: 55,
+            now: now.addingTimeInterval(1)
+        )
+        XCTAssertEqual(store.tryReserveSlot(for: spec, now: now.addingTimeInterval(2)), .rateLimitTPM)
+    }
+
+    func testPreAuthPayloadLimitRejectsOversizedHelloFrame() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let delegate = MockEngineIPCDelegate()
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { if fd >= 0 { Darwin.close(fd) } }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        _ = sockURL.path.withCString { cstr in
+            withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+                strncpy(buf.baseAddress!.assumingMemoryBound(to: CChar.self), cstr, buf.count - 1)
+            }
+        }
+        let connectRC = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(connectRC, 0)
+
+        var timeout = timeval(tv_sec: 2, tv_usec: 0)
+        _ = withUnsafePointer(to: &timeout) {
+            Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
+        }
+
+        // Frame header claiming 70_000 bytes > maxPreAuthPayloadBytes (65_536) before authentication.
+        var header = Data(count: 14)
+        var lenBE = UInt32(70_000).bigEndian
+        memcpy(&header[0], &lenBE, 4)
+        header[12] = EngineFrameOpcode.hello.rawValue
+        _ = header.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, header.count, 0) }
+        let junk = Data(repeating: 0x41, count: 1024)
+        _ = junk.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, junk.count, 0) }
+
+        var readBuf = [UInt8](repeating: 0, count: 256)
+        var totalBytes = 0
+        var sawClose = false
+        for _ in 0..<8 {
+            let n = Darwin.recv(fd, &readBuf, readBuf.count, 0)
+            if n <= 0 {
+                sawClose = (n == 0)
+                break
+            }
+            totalBytes += n
+            if totalBytes > 512 {
+                break
+            }
+        }
+        XCTAssertTrue(sawClose, "Server must close connection on oversized pre-auth frame (drained \(totalBytes) bytes)")
     }
 }
 

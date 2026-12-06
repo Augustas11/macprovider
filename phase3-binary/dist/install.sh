@@ -132,9 +132,13 @@ LIFECYCLE_STATE_LOCK_PATH="$MANIFEST_DIR/lifecycle/.state-v1.json.lock"
 LIFECYCLE_LEASE_LOCK_PATH="$MANIFEST_DIR/lifecycle/.lease.json.lock"
 EXISTING_INSTALL_WAS_PRESENT=0
 PROVIDER_LABEL="live.malibu.provider"
+ENGINE_LABEL="live.malibu.engine"
 LEGACY_PROVIDER_LABEL="live.streamvc.macprovider"
 PLIST_PATH="$LAUNCHD_MANAGED_DIR/live.malibu.provider.plist"
 PLIST_BOOTSTRAP_PATH="$LAUNCHD_BOOTSTRAP_DIR/live.malibu.provider.plist"
+ENGINE_PLIST_PATH="$LAUNCHD_MANAGED_DIR/live.malibu.engine.plist"
+ENGINE_PLIST_BOOTSTRAP_PATH="$LAUNCHD_BOOTSTRAP_DIR/live.malibu.engine.plist"
+SPLIT_ENGINE="${MACPROVIDER_SPLIT_ENGINE:-0}"
 LEGACY_PLIST_PATH="$LAUNCHD_MANAGED_DIR/live.streamvc.macprovider.plist"
 LEGACY_PLIST_BOOTSTRAP_PATH="$LAUNCHD_BOOTSTRAP_DIR/live.streamvc.macprovider.plist"
 LOG_DIR="$HOME/Library/Logs/macprovider"
@@ -4351,6 +4355,7 @@ managed_bundle = re.compile(r".*\.bundle$")
 def installer_owned(name):
     return name in {
         "macprovider-cli",
+        "malibu-engine",
         "mlx.metallib",
         "THIRD-PARTY-NOTICES.txt",
         "compatibility-set.json",
@@ -10439,6 +10444,12 @@ stage_bundled_repair_payload() {
     || die 5 "staged bundled macprovider-cli is not executable"
   macos_dir="$bundled_app/Contents/MacOS"
   resources_dir="$bundled_app/Contents/Resources"
+  if [ -f "$macos_dir/malibu-engine" ]; then
+    cp -p "$macos_dir/malibu-engine" "$staging_dir/malibu-engine" \
+      || die 5 "failed to stage the Malibu.app bundled malibu-engine"
+    chmod 0755 "$staging_dir/malibu-engine" \
+      || die 5 "failed to mark the staged bundled malibu-engine executable"
+  fi
   [ -f "$macos_dir/mlx.metallib" ] \
     || die 5 "Malibu.app is missing mlx.metallib next to the bundled provider CLI"
   cp -p "$macos_dir/mlx.metallib" "$staging_dir/mlx.metallib" \
@@ -10771,6 +10782,8 @@ validate_staged_entries() {
       macprovider-cli)
         has_binary=1
         ;;
+      malibu-engine)
+        ;;
       mlx.metallib)
         has_metallib=1
         ;;
@@ -10784,6 +10797,8 @@ validate_staged_entries() {
         has_compatibility_set=1
         ;;
       compatibility-set-local|compatibility-set-local/)
+        ;;
+      compatibility-set-local/engine-launch-agent.plist.template)
         ;;
       compatibility-set-local/install.sh)
         has_local_install_contract=1
@@ -11784,6 +11799,13 @@ install_binary() {
   real_binary="$INSTALL_DIR/macprovider-cli"
   atomic_replace_provider_binary "$staging_dir/macprovider-cli" "$real_binary" \
     || die 5 "could not atomically activate the verified provider binary"
+  real_engine_binary="$INSTALL_DIR/malibu-engine"
+  if [ -f "$staging_dir/malibu-engine" ]; then
+    atomic_replace_provider_binary "$staging_dir/malibu-engine" "$real_engine_binary" \
+      || die 5 "could not atomically activate the verified engine binary"
+  else
+    rm -f "$real_engine_binary"
+  fi
 
   # Metal resources live alongside the real binary (where mlx-swift looks).
   rm -f "$INSTALL_DIR/mlx.metallib"
@@ -11849,7 +11871,7 @@ check_install_dir_clean() {
   local entries
   # F-603-V7-7: warn on mixed-state directories such as leftover Python
   # virtualenvs, but do not block an otherwise valid partner upgrade.
-  entries=$(ls -A "$INSTALL_DIR" 2>/dev/null | grep -vE '^(macprovider-cli(\.v[0-9.]+\.bak)?|mlx\.metallib|THIRD-PARTY-NOTICES\.txt|compatibility-set\.json|compatibility-set-local|catalog-release|.*\.bundle)$' | head -20 || true)
+  entries=$(ls -A "$INSTALL_DIR" 2>/dev/null | grep -vE '^(macprovider-cli(\.v[0-9.]+\.bak)?|malibu-engine|mlx\.metallib|THIRD-PARTY-NOTICES\.txt|compatibility-set\.json|compatibility-set-local|catalog-release|.*\.bundle)$' | head -20 || true)
   if [ -n "$entries" ]; then
     log "WARNING: $INSTALL_DIR contains non-macprovider entries:"
     while IFS= read -r entry; do
@@ -12039,6 +12061,21 @@ install_plist() {
     || die 5 "could not reclaim existing provider launchd service"
   reclaim_legacy_launchd_service "$LEGACY_PROVIDER_LABEL" "$LEGACY_PLIST_BOOTSTRAP_PATH" "$INSTALL_DIR/macprovider-cli" "$BINARY_PATH" \
     || die 5 "could not reclaim legacy provider launchd service"
+  if [ "$SPLIT_ENGINE" = "1" ]; then
+    [ "$HEADLESS" != "1" ] || die 7 "MACPROVIDER_SPLIT_ENGINE=1 is not supported with MACPROVIDER_HEADLESS=1"
+    [ -x "$INSTALL_DIR/malibu-engine" ] || die 5 "MACPROVIDER_SPLIT_ENGINE=1 requires $INSTALL_DIR/malibu-engine"
+    reclaim_launchd_service "$ENGINE_LABEL" \
+      || die 5 "could not reclaim existing engine launchd service"
+    render_engine_plist \
+      | write_atomic_install_file "$ENGINE_PLIST_PATH" \
+      || die 5 "could not publish rendered engine launchd plist safely"
+    plutil -lint "$ENGINE_PLIST_PATH" >/dev/null || die 5 "rendered engine launchd plist is invalid"
+    publish_launchd_plist "$ENGINE_PLIST_PATH" "$ENGINE_PLIST_BOOTSTRAP_PATH" \
+      "$ENGINE_LABEL" "$INSTALL_DIR/malibu-engine" \
+      || die 5 "failed to publish engine launchd service plist"
+    launchctl_service enable "$LAUNCHD_DOMAIN/$ENGINE_LABEL" || die 5 "failed to enable engine launchd service"
+    launchctl_service bootstrap "$LAUNCHD_DOMAIN" "$ENGINE_PLIST_BOOTSTRAP_PATH" || die 5 "failed to load engine launchd service"
+  fi
   render_plist "$model" "$provider_id" "$coordinator_url" \
     | write_atomic_install_file "$PLIST_PATH" \
     || die 5 "could not publish rendered launchd plist safely"
@@ -12054,6 +12091,75 @@ install_plist() {
   launchctl_service enable "$LAUNCHD_DOMAIN/$PROVIDER_LABEL" || die 5 "failed to enable launchd service"
   launchctl_service bootstrap "$LAUNCHD_DOMAIN" "$PLIST_BOOTSTRAP_PATH" || die 5 "failed to load launchd service"
   LAUNCHD_INSTALLED=1
+}
+
+render_engine_plist() {
+  user_home="$(xml_escape "$HOME")"
+  config_path="$(xml_escape "$CONFIG_PATH")"
+  engine_binary_path="$(xml_escape "$INSTALL_DIR/malibu-engine")"
+  log_dir="$(xml_escape "$LOG_DIR")"
+  template_path="$INSTALL_DIR/compatibility-set-local/engine-launch-agent.plist.template"
+  if [ -f "$template_path" ]; then
+    python3 - "$template_path" "$engine_binary_path" "$config_path" "$log_dir" "$user_home" <<'PY'
+import pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+for token, value in (
+    ("__ENGINE_BINARY_PATH__", sys.argv[2]),
+    ("__CONFIG_PATH__", sys.argv[3]),
+    ("__LOG_DIR__", sys.argv[4]),
+    ("__USER_HOME__", sys.argv[5]),
+):
+    raw = raw.replace(token, value)
+sys.stdout.write(raw)
+PY
+    return 0
+  fi
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>live.malibu.engine</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$engine_binary_path</string>
+    <string>serve</string>
+    <string>--config</string>
+    <string>$config_path</string>
+    <string>--engine-port</string>
+    <string>18080</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>$log_dir/malibu-engine.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>$log_dir/malibu-engine.err.log</string>
+  <key>WorkingDirectory</key>
+  <string>$user_home/macprovider</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>$user_home</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$user_home/.local/bin</string>
+    <key>MACPROVIDER_CONFIG</key>
+    <string>$config_path</string>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ProcessType</key>
+  <string>Standard</string>
+</dict>
+</plist>
+EOF
 }
 
 render_plist() {
@@ -12088,6 +12194,10 @@ render_plist() {
     provider_watchdog_state_entry="    <key>MACPROVIDER_WATCHDOG_STATE_DIR</key>
     <string>$(xml_escape "${HEADLESS_WATCHDOG_STATE_DIR:-/Library/Application Support/macprovider/watchdog-state}")</string>"
   fi
+  provider_attach_arg=""
+  if [ "${SPLIT_ENGINE:-0}" = "1" ]; then
+    provider_attach_arg="    <string>--attach-engine</string>"
+  fi
   cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
@@ -12103,6 +12213,7 @@ $launchd_user_entry
     <string>serve</string>
     <string>--config</string>
     <string>$config_path</string>
+$provider_attach_arg
   </array>
   <key>RunAtLoad</key>
   <true/>

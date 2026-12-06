@@ -1396,29 +1396,41 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         let externalTenant = hasValidLocalKey
             ? nil
             : authenticatedExternalTenant(headers: headers, peerIsLoopback: peerIsLoopback)
-        if let _ = externalTenant {
-            let markers = headers[Self.requestOriginHeaderName].map {
-                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            }
-            if !headers[Self.settlementMetadataHeaderName].isEmpty || markers.contains(Self.coordinatorOriginValue) {
-                writeAPIError(
-                    context: context,
-                    APIError(
-                        status: 403,
-                        message: "External tenant requests must not supply internal settlement or coordinator origin headers.",
-                        code: "external_tenant_header_forbidden"
-                    )
+        let hasBuyerOrCoordinatorMarkers = !headers[Self.settlementMetadataHeaderName].isEmpty
+            || headers[Self.requestOriginHeaderName].contains(where: {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == Self.coordinatorOriginValue
+            })
+        if externalTenant != nil && hasBuyerOrCoordinatorMarkers {
+            writeAPIError(
+                context: context,
+                APIError(
+                    status: 403,
+                    message: "External tenant requests must not supply internal settlement or coordinator origin headers.",
+                    code: "external_tenant_header_forbidden"
                 )
-                return
-            }
+            )
+            return
         }
-        let settlementMetadata = externalTenant == nil
+        // L8: Inside malibu-engine (admissionArbiter != nil), loopback HTTP is strictly Tier 1 (external)
+        // or Tier 2 (local). Tier 0 paid Malibu traffic arrives exclusively over authenticated engine.sock IPC.
+        if admissionArbiter != nil && hasBuyerOrCoordinatorMarkers {
+            writeAPIError(
+                context: context,
+                APIError(
+                    status: 403,
+                    message: "Direct engine HTTP does not accept buyer settlement or coordinator origin headers.",
+                    code: "engine_http_buyer_headers_forbidden"
+                )
+            )
+            return
+        }
+        let settlementMetadata = (externalTenant == nil && admissionArbiter == nil)
             ? Self.settlementMetadata(from: headers.first(name: Self.settlementMetadataHeaderName))
             : nil
         // SPEC-001-R011: local is classified positively (see `requestOrigin`).
         // Anything else, including coordinator probes that carry no
         // settlement metadata, is network work with buyer priority.
-        let origin: RequestOrigin = externalTenant != nil
+        let origin: RequestOrigin = (externalTenant != nil || admissionArbiter != nil)
             ? .local
             : Self.requestOrigin(
                 headers: headers,

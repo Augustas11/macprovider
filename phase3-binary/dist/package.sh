@@ -43,6 +43,7 @@ PACKAGE_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/macprovider-package.XXXXXX")"
 COMPATIBILITY_SET_MANIFEST="$PACKAGE_WORK_DIR/compatibility-set.json"
 LOCAL_COMPATIBILITY_SET_DIR="$PACKAGE_WORK_DIR/compatibility-set-local"
 PROVIDER_ADMISSION_POLICY="${MACPROVIDER_PROVIDER_ADMISSION_POLICY:-bridge_required}"
+COMPATIBILITY_SET_INCLUDE_ENGINE="${COMPATIBILITY_SET_INCLUDE_ENGINE:-0}"
 
 cleanup() {
   if [ -n "${PRODUCT_REPLACEMENT:-}" ]; then
@@ -62,8 +63,45 @@ cp "$PHASE3_DIR/dist/compatibility-set-assets/provider-launch-agent.plist.templa
   "$LOCAL_COMPATIBILITY_SET_DIR/provider-launch-agent.plist.template"
 cp "$PHASE3_DIR/dist/compatibility-set-assets/watchdog-launch-agent.plist.template" \
   "$LOCAL_COMPATIBILITY_SET_DIR/watchdog-launch-agent.plist.template"
-cp "$PHASE3_DIR/dist/compatibility-set-assets/updater-rollback.json" \
-  "$LOCAL_COMPATIBILITY_SET_DIR/updater-rollback.json"
+if [ "$COMPATIBILITY_SET_INCLUDE_ENGINE" = "1" ]; then
+  cp "$PHASE3_DIR/dist/compatibility-set-assets/engine-launch-agent.plist.template" \
+    "$LOCAL_COMPATIBILITY_SET_DIR/engine-launch-agent.plist.template"
+  python3 - "$LOCAL_COMPATIBILITY_SET_DIR/updater-rollback.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+plan = {
+    "activation_checkpoints": [
+        "owned_resources_removed",
+        "owned_resources_activated",
+        "watchdog_script_activated",
+        "provider_plist_activated",
+        "engine_plist_activated",
+        "watchdog_plist_activated",
+        "engine_binary_activated",
+        "binary_activated",
+        "malibu_app_activated",
+    ],
+    "metadata_version": 1,
+    "protocol": "macprovider.compatibility-set-transaction.v1",
+    "rollback_order": [
+        "release_resources",
+        "catalog",
+        "updater_rollback",
+        "watchdog",
+        "launchd",
+        "malibu_app",
+        "malibu_engine",
+        "provider_cli",
+    ],
+    "rollback_scope": "all_activated_local_members",
+    "schema_version": "macprovider.compatibility-set-rollback-plan.v1",
+}
+path.write_text(json.dumps(plan, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+PY
+else
+  cp "$PHASE3_DIR/dist/compatibility-set-assets/updater-rollback.json" \
+    "$LOCAL_COMPATIBILITY_SET_DIR/updater-rollback.json"
+fi
 chmod 0755 "$LOCAL_COMPATIBILITY_SET_DIR/install.sh" "$LOCAL_COMPATIBILITY_SET_DIR/watchdog.sh"
 chmod 0644 "$LOCAL_COMPATIBILITY_SET_DIR"/*.template "$LOCAL_COMPATIBILITY_SET_DIR/updater-rollback.json"
 
@@ -71,6 +109,10 @@ echo "==> Verifying immutable signed catalog release..."
 python3 "$REPO_ROOT/scripts/catalog-release.py" verify
 
 echo "==> Generating deterministic compatibility-set manifest..."
+MANIFEST_EXTRA_ARGS=()
+if [ "$COMPATIBILITY_SET_INCLUDE_ENGINE" = "1" ]; then
+  MANIFEST_EXTRA_ARGS+=(--include-engine-component --malibu-engine-version "$PROVIDER_CLI_VERSION")
+fi
 python3 "$REPO_ROOT/scripts/compatibility-set-manifest.py" generate \
   --tag "$MANIFEST_TAG" \
   --commit "$(git rev-parse HEAD)" \
@@ -81,6 +123,7 @@ python3 "$REPO_ROOT/scripts/compatibility-set-manifest.py" generate \
   --catalog-directory "$PHASE3_DIR/catalog/autotune" \
   --catalog-feed-directory "$PHASE3_DIR/dist/static" \
   --local-artifacts-directory "$LOCAL_COMPATIBILITY_SET_DIR" \
+  ${MANIFEST_EXTRA_ARGS[@]+"${MANIFEST_EXTRA_ARGS[@]}"} \
   --output "$COMPATIBILITY_SET_MANIFEST"
 python3 "$REPO_ROOT/scripts/compatibility-set-manifest.py" validate \
   --input "$COMPATIBILITY_SET_MANIFEST" \
@@ -125,22 +168,29 @@ if [ "${MACPROVIDER_PACKAGE_INCREMENTAL_BUILD:-0}" = "1" ] &&
   echo "==> Reusing cached Release build intermediates (exact dependency/toolchain hit)..."
   XCODEBUILD_ACTIONS=(build)
 fi
-if ! xcodebuild -scheme macprovider-cli \
-                -configuration Release \
-                -destination 'generic/platform=macOS' \
-                -derivedDataPath "$RELEASE_DIR" \
-                -onlyUsePackageVersionsFromResolvedFile \
-                -skipPackagePluginValidation \
-                -skipMacroValidation \
-                CLANG_COVERAGE_MAPPING=NO \
-                ${XCODEBUILD_ARCH_SETTINGS[@]+"${XCODEBUILD_ARCH_SETTINGS[@]}"} \
-                "${XCODEBUILD_ACTIONS[@]}" >"$BUILD_LOG" 2>&1; then
-  tail -200 "$BUILD_LOG" >&2
+for TARGET_SCHEME in macprovider-cli malibu-engine; do
+  TARGET_ACTIONS=("${XCODEBUILD_ACTIONS[@]}")
+  if [ "$TARGET_SCHEME" != "macprovider-cli" ]; then
+    TARGET_ACTIONS=(build)
+  fi
+  echo "==> Building Release $TARGET_SCHEME..."
+  if ! xcodebuild -scheme "$TARGET_SCHEME" \
+                  -configuration Release \
+                  -destination 'generic/platform=macOS' \
+                  -derivedDataPath "$RELEASE_DIR" \
+                  -onlyUsePackageVersionsFromResolvedFile \
+                  -skipPackagePluginValidation \
+                  -skipMacroValidation \
+                  CLANG_COVERAGE_MAPPING=NO \
+                  ${XCODEBUILD_ARCH_SETTINGS[@]+"${XCODEBUILD_ARCH_SETTINGS[@]}"} \
+                  "${TARGET_ACTIONS[@]}" >"$BUILD_LOG" 2>&1; then
+    tail -200 "$BUILD_LOG" >&2
+    rm -f "$BUILD_LOG"
+    exit 1
+  fi
+  tail -20 "$BUILD_LOG"
   rm -f "$BUILD_LOG"
-  exit 1
-fi
-tail -20 "$BUILD_LOG"
-rm -f "$BUILD_LOG"
+done
 
 PRODUCTS="$RELEASE_DIR/Build/Products/Release"
 
@@ -178,6 +228,42 @@ ACTUAL_PROVIDER_CLI_ARCHES=$(/usr/bin/lipo -archs "$PRODUCTS/macprovider-cli")
   echo "FATAL: packaged provider CLI architecture $ACTUAL_PROVIDER_CLI_ARCHES is not exact arm64" >&2
   exit 1
 }
+
+if [ ! -f "$PRODUCTS/malibu-engine" ] ||
+   [ -L "$PRODUCTS/malibu-engine" ] ||
+   [ ! -x "$PRODUCTS/malibu-engine" ]; then
+  echo "FATAL: malibu-engine not found at $PRODUCTS" >&2
+  exit 1
+fi
+BUILT_ENGINE_ARCHES=$(/usr/bin/lipo -archs "$PRODUCTS/malibu-engine")
+printf ' %s ' "$BUILT_ENGINE_ARCHES" | /usr/bin/grep -Fq ' arm64 ' || {
+  echo "FATAL: built malibu-engine has no arm64 slice: $BUILT_ENGINE_ARCHES" >&2
+  exit 1
+}
+if [ "$BUILT_ENGINE_ARCHES" != arm64 ]; then
+  THIN_ENGINE="$PACKAGE_WORK_DIR/malibu-engine.arm64"
+  PRODUCT_REPLACEMENT="$PRODUCTS/.malibu-engine.arm64.$$"
+  /usr/bin/lipo "$PRODUCTS/malibu-engine" -thin arm64 -output "$THIN_ENGINE"
+  [ "$(/usr/bin/lipo -archs "$THIN_ENGINE")" = arm64 ] || {
+    echo "FATAL: thinned malibu-engine architecture is not exact arm64" >&2
+    exit 1
+  }
+  cp "$THIN_ENGINE" "$PRODUCT_REPLACEMENT"
+  chmod 0755 "$PRODUCT_REPLACEMENT"
+  mv -f "$PRODUCT_REPLACEMENT" "$PRODUCTS/malibu-engine"
+  PRODUCT_REPLACEMENT=
+fi
+[ "$(/usr/bin/lipo -archs "$PRODUCTS/malibu-engine")" = arm64 ] || {
+  echo "FATAL: packaged malibu-engine architecture is not exact arm64" >&2
+  exit 1
+}
+ENGINE_LOAD_COMMANDS=$(/usr/bin/otool -l "$PRODUCTS/malibu-engine")
+case "$ENGINE_LOAD_COMMANDS" in
+  *__llvm_prf_cnts*|*__LLVM_COV*)
+    echo "FATAL: malibu-engine is instrumented for test coverage" >&2
+    exit 1
+    ;;
+esac
 PROVIDER_CLI_LOAD_COMMANDS=$(/usr/bin/otool -l "$PRODUCTS/macprovider-cli")
 case "$PROVIDER_CLI_LOAD_COMMANDS" in
   *__llvm_prf_cnts*|*__LLVM_COV*)
@@ -191,6 +277,11 @@ case "$PACKAGE_HOST_ARCH" in
     ACTUAL_PROVIDER_CLI_VERSION=$("$PRODUCTS/macprovider-cli" --version | tr -d '\r\n')
     [ "$ACTUAL_PROVIDER_CLI_VERSION" = "$PROVIDER_CLI_VERSION" ] || {
       echo "FATAL: built provider CLI version $ACTUAL_PROVIDER_CLI_VERSION does not match declared component $PROVIDER_CLI_VERSION" >&2
+      exit 1
+    }
+    ACTUAL_ENGINE_VERSION=$("$PRODUCTS/malibu-engine" --version | tr -d '\r\n')
+    [ "$ACTUAL_ENGINE_VERSION" = "$PROVIDER_CLI_VERSION" ] || {
+      echo "FATAL: built malibu-engine version $ACTUAL_ENGINE_VERSION does not match declared component $PROVIDER_CLI_VERSION" >&2
       exit 1
     }
     ;;
@@ -243,7 +334,7 @@ python3 "$REPO_ROOT/scripts/mlx-metallib-kernels.py" check \
   --manifest "$MLX_REQUIRED_KERNELS" "${mlx_shipped_metallibs[@]}"
 
 echo "==> Build products:"
-ls -la "$PRODUCTS/macprovider-cli"
+ls -la "$PRODUCTS/macprovider-cli" "$PRODUCTS/malibu-engine"
 ls -la "$PRODUCTS/mlx.metallib"
 
 echo "==> Gathering third-party license notices..."
@@ -254,6 +345,7 @@ echo "==> Staging tarball contents..."
 STAGE_DIR="$PACKAGE_WORK_DIR/stage"
 mkdir -p "$STAGE_DIR"
 cp "$PRODUCTS/macprovider-cli" "$STAGE_DIR/"
+cp "$PRODUCTS/malibu-engine" "$STAGE_DIR/"
 cp "$PRODUCTS/mlx.metallib" "$STAGE_DIR/"
 if [ -d "$PRODUCTS/mlx-swift_Cmlx.bundle" ]; then
     cp -r "$PRODUCTS/mlx-swift_Cmlx.bundle" "$STAGE_DIR/"
@@ -309,6 +401,9 @@ done
   echo "FATAL: no SwiftPM resource bundle found in $PRODUCTS" >&2
   exit 1
 }
+if [ -f "$STAGE_DIR/malibu-engine" ]; then
+  archive_members+=(malibu-engine)
+fi
 tar czf "$TARBALL" -C "$STAGE_DIR" "${archive_members[@]}"
 # install.sh refuses a release asset above RELEASE_ASSET_MAX_BYTES while it
 # streams; never build one it would refuse.

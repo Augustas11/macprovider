@@ -808,6 +808,23 @@ struct SelfUpdate {
             stagedVersionOutput,
             targetVersion: compatibilityManifest.providerCLIVersion
         )
+        let stagedEngineBinary = newBinary.deletingLastPathComponent().appendingPathComponent("malibu-engine")
+        let hasStagedEngineBinary = FileManager.default.fileExists(atPath: stagedEngineBinary.path)
+        if compatibilityManifest.includesMalibuEngine {
+            guard hasStagedEngineBinary else {
+                throw UpdateError.missingReleaseResource("malibu-engine")
+            }
+        }
+        if hasStagedEngineBinary {
+            if stagedCLIValidator == nil {
+                try validateStagedBinaryIdentity(stagedEngineBinary, identifier: "live.malibu.provider.engine")
+            }
+            if compatibilityManifest.includesMalibuEngine || stagedCLIValidator == nil {
+                let engineVersionOutput = try processOutput(stagedEngineBinary.path, arguments: ["--version"])
+                let expectedEngineVersion = compatibilityManifest.malibuEngineVersion ?? compatibilityManifest.providerCLIVersion
+                try Self.requireStagedBinaryVersion(engineVersionOutput, targetVersion: expectedEngineVersion)
+            }
+        }
         let stagedMalibuApp = if let malibuBundleStager {
             try malibuBundleStager(malibuDMGURL, tempDir, compatibilityManifest, newBinary)
         } else {
@@ -2696,6 +2713,10 @@ struct SelfUpdate {
     }
 
     private func validateStagedCLIIdentity(_ binary: URL) throws {
+        try validateStagedBinaryIdentity(binary, identifier: "live.malibu.provider.cli")
+    }
+
+    private func validateStagedBinaryIdentity(_ binary: URL, identifier: String) throws {
         let teamID: String
         do {
             teamID = try currentSigningTeamID()
@@ -2708,7 +2729,7 @@ struct SelfUpdate {
         else {
             throw UpdateError.stagedCLIIdentityInvalid("code_object_unavailable")
         }
-        let requirementText = "identifier \"live.malibu.provider.cli\" and anchor apple generic and certificate leaf[subject.OU] = \"\(teamID)\""
+        let requirementText = "identifier \"\(identifier)\" and anchor apple generic and certificate leaf[subject.OU] = \"\(teamID)\""
         var requirement: SecRequirement?
         guard SecRequirementCreateWithString(requirementText as CFString, [], &requirement) == errSecSuccess,
               let requirement,
@@ -3236,10 +3257,14 @@ struct ProviderReleasePayloadTransaction {
         for entry in try Self.ownedEntries(in: stagingDirectory, fileManager: fileManager)
             where entry.lastPathComponent != "macprovider-cli"
         {
+            let destination = installDirectory.appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
             try fileManager.moveItem(
                 at: entry,
-                to: installDirectory.appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
+                to: destination
             )
+            if entry.lastPathComponent == "malibu-engine" {
+                _ = chmod(destination.path, 0o755)
+            }
         }
         try markerStore.atomicCopyNoFollow(
             from: stagingDirectory.appendingPathComponent("macprovider-cli"),
@@ -3252,10 +3277,14 @@ struct ProviderReleasePayloadTransaction {
         try removeCurrentResources()
         let backupEntries = try Self.ownedEntries(in: backupDirectory, fileManager: fileManager)
         for entry in backupEntries where entry.lastPathComponent != "macprovider-cli" {
+            let destination = installDirectory.appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
             try fileManager.copyItem(
                 at: entry,
-                to: installDirectory.appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
+                to: destination
             )
+            if entry.lastPathComponent == "malibu-engine" {
+                _ = chmod(destination.path, 0o755)
+            }
         }
         let backupBinary = backupDirectory.appendingPathComponent("macprovider-cli")
         guard fileManager.fileExists(atPath: backupBinary.path) else {
@@ -3321,15 +3350,29 @@ struct ProviderReleasePayloadTransaction {
                 throw UpdateError.missingReleaseResource("catalog-release/\(requiredName)")
             }
         }
-        let requiredLocalArtifacts = Set([
+        let stageALocalArtifacts = Set([
             "install.sh",
             "provider-launch-agent.plist.template",
             "updater-rollback.json",
             "watchdog-launch-agent.plist.template",
             "watchdog.sh",
         ])
+        let stageBLocalArtifacts = stageALocalArtifacts.union(["engine-launch-agent.plist.template"])
         let actualLocalArtifacts = try Set(fileManager.contentsOfDirectory(atPath: localArtifacts.path))
-        guard actualLocalArtifacts == requiredLocalArtifacts else {
+        let hasEngineBinary = entries.contains(where: { $0.lastPathComponent == "malibu-engine" })
+        let manifestURL = directory.appendingPathComponent(CompatibilitySetManifest.fileName)
+        let manifestDeclaresEngine: Bool = {
+            guard let data = try? Data(contentsOf: manifestURL),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let signed = obj["signed"] as? [String: Any],
+                  let components = signed["components"] as? [String: Any]
+            else { return false }
+            return components["malibu_engine"] != nil
+        }()
+        let isStageB = actualLocalArtifacts == stageBLocalArtifacts
+        guard (actualLocalArtifacts == stageALocalArtifacts && !manifestDeclaresEngine)
+                || (isStageB && hasEngineBinary && manifestDeclaresEngine)
+        else {
             throw UpdateError.missingReleaseResource("compatibility-set-local members")
         }
         return entries
@@ -3343,6 +3386,7 @@ struct ProviderReleasePayloadTransaction {
         ).filter { entry in
             let name = entry.lastPathComponent
             guard name == "macprovider-cli"
+                    || name == "malibu-engine"
                     || name == "mlx.metallib"
                     || name == "THIRD-PARTY-NOTICES.txt"
                     || name == CompatibilitySetManifest.fileName

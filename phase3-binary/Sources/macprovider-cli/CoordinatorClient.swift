@@ -2678,6 +2678,7 @@ actor CoordinatorClient {
             privacyClassBeta: appConfig.privacyClassBeta,
             postureProbe: privacyPostureProbe,
             fleetCacheAuthority: (modelRuntime is RemoteEngineRuntime) ? nil : Self.fleetConversationCacheAuthority,
+            fleetCacheCoordinator: (modelRuntime as? RemoteEngineRuntime).map { RemoteFleetCacheCoordinator(runtime: $0) },
             purgeFleetConversation: { [modelRuntime] conversationKey in
                 guard let runtime = modelRuntime as? any EngineControlProviding else { return false }
                 return await runtime.purgeFleetConversation(conversationKey: conversationKey)
@@ -9018,9 +9019,16 @@ actor CoordinatorClient {
         guard connectionEpoch == epoch, coordinatorSessionAccepted else { return }
         let publishedBox = (modelRuntime as? ModelRuntime)?.nativeMTPPublishedTupleOffer
         let publishedTuple = publishedBox?.current()
-        let publishedOffer = await (modelRuntime as? any EngineControlProviding)?.currentNativeMTPPublishedTupleOffer()
+        let publishedOffer: NativeMTPPublishedTupleOffer?
+        if publishedTuple == nil,
+           let controlProvider = modelRuntime as? any EngineControlProviding {
+            publishedOffer = await controlProvider.currentNativeMTPPublishedTupleOffer()
+            guard connectionEpoch == epoch, coordinatorSessionAccepted else { return }
+        } else {
+            publishedOffer = nil
+        }
         var publishedGeneration: Int? = publishedTuple?.generation ?? publishedOffer.map { Int($0.targetGeneration) }
-        var published = snapshot.nativeMTPTupleOffer ?? publishedTuple?.offer
+        var published = snapshot.nativeMTPTupleOffer ?? publishedTuple?.offer ?? publishedOffer
         if let published, let parked = nativeMTPTupleReofferGate.parked?.offer, parked != published {
             // A new load published its own tuple: the parked one is gone.
             nativeMTPTupleReofferGate.clear()
