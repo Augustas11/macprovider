@@ -55,7 +55,26 @@ enum KVCacheCommandSupport {
         return KVDiskTier(config: resolved.kvDiskCache, namespaceID: providerID, eligibilityTTLSeconds: ttl)
     }
 
-    /// Resolve the control-socket path from config (nil when unresolvable).
+    static func makeEngineTier(configPath: String?, providerIDOverride: String?) -> KVDiskTier? {
+        guard let resolved = try? ConfigLoader.load(
+            cli: CLIOverrides(providerID: providerIDOverride, configPath: configPath)) else {
+            return nil
+        }
+        let ttl = Int(ConversationCache.Config.fromEnvironment().ttlSeconds)
+        return KVDiskTier(
+            config: resolved.kvDiskCache,
+            namespaceID: "malibu-engine",
+            eligibilityTTLSeconds: ttl,
+            keychain: KVSecItemKeychain(itemLabel: KVSecItemKeychain.engineItemLabel),
+            keychainServiceRoot: KVKeychainNaming.engineRoot
+        )
+    }
+
+    static func hasEngineNamespaceFootprint(config: KVDiskCacheConfig) -> Bool {
+        let base = URL(fileURLWithPath: (config.directory as NSString).expandingTildeInPath, isDirectory: true)
+        let dir = base.appendingPathComponent("malibu-engine", isDirectory: true)
+        return FileManager.default.fileExists(atPath: dir.path)
+    }
     static func socketPath(configPath: String?, providerIDOverride: String?) -> URL? {
         guard let resolved = try? ConfigLoader.load(
             cli: CLIOverrides(providerID: providerIDOverride, configPath: configPath)) else { return nil }
@@ -180,13 +199,43 @@ struct KVCachePurgeCommand: AsyncParsableCommand {
         }
         await tier.shutdown()
 
+        var extraEntriesRemoved = 0
+        var extraBytesFreed = 0
+        var extraFailure: KVReasonDetail?
+        if let engineTier = KVCacheCommandSupport.makeEngineTier(configPath: config, providerIDOverride: providerID),
+           mode == "all" || mode == "all_forget" || KVCacheCommandSupport.hasEngineNamespaceFootprint(config: engineTier.config) {
+            let engineResult: KVPurgeResult
+            switch mode {
+            case "all_forget": engineResult = await engineTier.purgeAllAndForget()
+            case "all": engineResult = await engineTier.purgeAll()
+            default: engineResult = await engineTier.purge(rawKey: rawKey)
+            }
+            await engineTier.shutdown()
+            switch engineResult {
+            case let .ok(entriesRemoved, bytesFreed):
+                extraEntriesRemoved = entriesRemoved
+                extraBytesFreed = bytesFreed
+            case let .failed(detail):
+                extraFailure = detail
+            }
+        }
+
+        if let extraFailure {
+            KVCacheCommandSupport.emit([
+                "status": "purge_failed",
+                "mode": mode,
+                "detail": "engine_\(extraFailure.rawValue)",
+            ])
+            throw ExitCode(1)
+        }
+
         switch result {
         case let .ok(entriesRemoved, bytesFreed):
             KVCacheCommandSupport.emit([
                 "status": "purge_ok",
                 "mode": mode,
-                "entries_removed": entriesRemoved,
-                "bytes_freed": bytesFreed,
+                "entries_removed": entriesRemoved + extraEntriesRemoved,
+                "bytes_freed": bytesFreed + extraBytesFreed,
             ])
         case let .failed(detail):
             KVCacheCommandSupport.emit([
@@ -227,7 +276,7 @@ struct KVCacheStatusCommand: AsyncParsableCommand {
             KVCacheCommandSupport.emit(["status": "unavailable", "detail": "namespace lock unavailable or quarantined"])
             throw ExitCode(1)
         }
-        KVCacheCommandSupport.emit([
+        var output: [String: Any] = [
             "status": "ok",
             "enabled": tier.config.effectiveEnabled,
             "retention_minutes": tier.config.retentionMinutes,
@@ -246,6 +295,23 @@ struct KVCacheStatusCommand: AsyncParsableCommand {
             "reuse_eligibility_ttl_seconds": inspection.eligibilityTTLSeconds,
             "purge_high_watermark_entries": inspection.purgeHighWatermarkEntries,
             "counters": inspection.counters,
-        ])
+        ]
+        if let engineTier = KVCacheCommandSupport.makeEngineTier(configPath: config, providerIDOverride: providerID),
+           KVCacheCommandSupport.hasEngineNamespaceFootprint(config: engineTier.config) {
+            let engineInspection = await engineTier.status()
+            await engineTier.shutdown()
+            if let engineInspection {
+                output["engine_namespace"] = [
+                    "status": "ok",
+                    "namespace_id": engineInspection.namespaceID,
+                    "bytes_used": engineInspection.bytesUsed,
+                    "total_bytes_used": engineInspection.totalBytesUsed,
+                    "entry_count": engineInspection.entryCount,
+                ]
+            } else {
+                output["engine_namespace"] = ["status": "unavailable"]
+            }
+        }
+        KVCacheCommandSupport.emit(output)
     }
 }

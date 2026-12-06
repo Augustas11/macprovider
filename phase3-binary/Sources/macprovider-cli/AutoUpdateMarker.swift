@@ -368,7 +368,9 @@ enum CompatibilitySetCutoverPhase: String, CaseIterable, Sendable {
     case ownedResourcesActivated = "owned_resources_activated"
     case watchdogScriptActivated = "watchdog_script_activated"
     case providerPlistActivated = "provider_plist_activated"
+    case enginePlistActivated = "engine_plist_activated"
     case watchdogPlistActivated = "watchdog_plist_activated"
+    case engineBinaryActivated = "engine_binary_activated"
     case binaryActivated = "binary_activated"
     case malibuAppActivated = "malibu_app_activated"
 }
@@ -523,8 +525,13 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         root.appendingPathComponent("release-discovery-state.json")
     }
 
+    private static let enginePlistName = "engine.plist"
     private var providerPlistURL: URL {
         homeDirectory.appendingPathComponent("Library/LaunchAgents/live.malibu.provider.plist")
+    }
+
+    private var enginePlistURL: URL {
+        homeDirectory.appendingPathComponent("Library/LaunchAgents/live.malibu.engine.plist")
     }
 
     private var legacyProviderPlistURL: URL {
@@ -1174,20 +1181,19 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
             }
             try fsyncTree(staging)
             try removeOwnedReleaseResources(in: targetURL.deletingLastPathComponent())
+            let liveDirectory = targetURL.deletingLastPathComponent()
             for entry in try ownedReleaseResourceEntries(in: staging) {
-                try fileManager.moveItem(
-                    at: entry,
-                    to: targetURL.deletingLastPathComponent()
-                        .appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
-                )
-            }
-            let restoredEngine = targetURL.deletingLastPathComponent().appendingPathComponent("malibu-engine")
-            if fileManager.fileExists(atPath: restoredEngine.path) {
-                _ = chmod(restoredEngine.path, 0o755)
+                let destination = liveDirectory
+                    .appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
+                if entry.lastPathComponent == "malibu-engine" {
+                    try atomicCopyNoFollow(from: entry, to: destination, mode: 0o755)
+                } else {
+                    try fileManager.moveItem(at: entry, to: destination)
+                }
             }
             try restoreExternalLocalMembersIfPresent(from: releaseBackup)
             try restoreMalibuAppIfPresent(from: releaseBackup)
-            fsyncDirectory(targetURL.deletingLastPathComponent())
+            fsyncDirectory(liveDirectory)
         }
         try atomicCopyNoFollow(from: backupURL, to: targetURL, mode: marker.mode)
         // PATH must re-converge to the restored canonical binary. Leaving a
@@ -1278,15 +1284,16 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         try removeOwnedReleaseResources(in: liveDirectory)
         fsyncDirectory(liveDirectory)
         try cutoverCheckpoint?(.ownedResourcesRemoved)
+        var stagedEngineBinary: URL?
         for entry in try ownedReleaseResourceEntries(in: staging) {
+            if entry.lastPathComponent == "malibu-engine" {
+                stagedEngineBinary = entry
+                continue
+            }
             try fileManager.moveItem(
                 at: entry,
                 to: liveDirectory.appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
             )
-        }
-        let activatedEngine = liveDirectory.appendingPathComponent("malibu-engine")
-        if fileManager.fileExists(atPath: activatedEngine.path) {
-            _ = chmod(activatedEngine.path, 0o755)
         }
         fsyncDirectory(liveDirectory)
         try cutoverCheckpoint?(.ownedResourcesActivated)
@@ -1295,6 +1302,14 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
             installDirectory: liveDirectory,
             cutoverCheckpoint: cutoverCheckpoint
         )
+        if let stagedEngineBinary {
+            try atomicCopyNoFollow(
+                from: stagedEngineBinary,
+                to: liveDirectory.appendingPathComponent("malibu-engine"),
+                mode: 0o755
+            )
+            try cutoverCheckpoint?(.engineBinaryActivated)
+        }
         try atomicCopyNoFollow(from: newBinary, to: currentBinary, mode: 0o755)
         try cutoverCheckpoint?(.binaryActivated)
         try convergePathEntrypoint(to: currentBinary)
@@ -1794,7 +1809,7 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
             return components["malibu_engine"] != nil
         }()
         let isStageB = localNames == stageBLocalArtifacts
-        guard (localNames == stageALocalArtifacts && !manifestDeclaresEngine)
+        guard (localNames == stageALocalArtifacts && !hasEngineBinary && !manifestDeclaresEngine)
                 || (isStageB && hasEngineBinary && manifestDeclaresEngine)
         else {
             throw AutoUpdateMarkerError.trustedRootInvalid("release_local_artifact_members_invalid")
@@ -2267,10 +2282,16 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
             }
         }
         let state = try JSONDecoder().decode(CompatibilityExternalMemberBackup.self, from: data)
-        let members = externalLocalMembers()
-        guard state.schemaVersion == 1,
-              state.members.map(\.member) == members.map(\.identifier)
-        else { throw AutoUpdateMarkerError.backupCorrupt }
+        let currentMembers = externalLocalMembers()
+        let stageAMembers = stageAExternalLocalMembers()
+        let members: [(identifier: String, target: URL, backupName: String)]
+        if state.schemaVersion == 1, state.members.map(\.member) == currentMembers.map(\.identifier) {
+            members = currentMembers
+        } else if state.schemaVersion == 1, state.members.map(\.member) == stageAMembers.map(\.identifier) {
+            members = stageAMembers
+        } else {
+            throw AutoUpdateMarkerError.backupCorrupt
+        }
 
         var expectedNames: Set<String> = [Self.externalBackupStateName]
         for (record, member) in zip(state.members, members) {
@@ -2303,7 +2324,13 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         )
         guard fileManager.fileExists(atPath: backupDirectory.path) else { return }
         let state = try validatedExternalLocalMemberBackup(in: backupDirectory)
-        for (record, member) in zip(state.members, externalLocalMembers()) {
+        let allMembers = Dictionary(
+            uniqueKeysWithValues: externalLocalMembers().map { ($0.identifier, $0) }
+        )
+        for record in state.members {
+            guard let member = allMembers[record.member] else {
+                throw AutoUpdateMarkerError.backupCorrupt
+            }
             try ensureExternalMemberParent(member.target.deletingLastPathComponent())
             if record.wasPresent {
                 guard let mode = record.mode else { throw AutoUpdateMarkerError.backupCorrupt }
@@ -2327,6 +2354,14 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
     ) throws {
         let coordinatorHost = try installedWatchdogCoordinatorHost()
         let python3 = try installedWatchdogPython3()
+        let preservedSplitEngineArgs = try installedProviderSplitEngineArgs(installDirectory: installDirectory)
+        let splitEngineActive = preservedSplitEngineArgs != nil || fileManager.fileExists(atPath: enginePlistURL.path)
+        let engineTemplateURL = artifactDirectory.appendingPathComponent("engine-launch-agent.plist.template")
+        let hasEngineTemplate = fileManager.fileExists(atPath: engineTemplateURL.path)
+        if splitEngineActive && !hasEngineTemplate {
+            throw AutoUpdateMarkerError.trustedRootInvalid("split_engine_stage_a_downgrade_disallowed")
+        }
+
         let staging = installDirectory.appendingPathComponent(
             ".macprovider-cli.external-activation-\(UUID().uuidString.lowercased())",
             isDirectory: true
@@ -2343,11 +2378,15 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
             "__INSTALL_DIR__": xmlEscape(installDirectory.path),
             "__COORDINATOR_HOST__": xmlEscape(coordinatorHost),
         ]
-        let providerPlist = try renderPlistTemplate(
+        var providerPlist = try renderPlistTemplate(
             artifactDirectory.appendingPathComponent("provider-launch-agent.plist.template"),
             replacements: replacements
         )
-        try validateProviderPlist(providerPlist, installDirectory: installDirectory)
+        let splitArgs = preservedSplitEngineArgs ?? []
+        if !splitArgs.isEmpty {
+            providerPlist = try applyPreservedProviderSplitEngineArgs(providerPlist, extraArgs: splitArgs)
+        }
+        try validateProviderPlist(providerPlist, installDirectory: installDirectory, expectedExtraArgs: splitArgs)
         let watchdogPlist = try applyPreservedWatchdogPython3(
             try renderPlistTemplate(
                 artifactDirectory.appendingPathComponent("watchdog-launch-agent.plist.template"),
@@ -2357,19 +2396,42 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         )
         try validateWatchdogPlist(watchdogPlist, installDirectory: installDirectory, coordinatorHost: coordinatorHost)
 
+        var enginePlistData: Data?
+        if splitEngineActive {
+            let engineReplacements = [
+                "__ENGINE_BINARY_PATH__": xmlEscape(installDirectory.appendingPathComponent("malibu-engine").path),
+                "__CONFIG_PATH__": xmlEscape(homeDirectory.appendingPathComponent(".config/macprovider/config.yaml").path),
+                "__LOG_DIR__": xmlEscape(homeDirectory.appendingPathComponent("Library/Logs/macprovider").path),
+                "__USER_HOME__": xmlEscape(homeDirectory.path),
+            ]
+            let renderedEngine = try renderPlistTemplate(engineTemplateURL, replacements: engineReplacements)
+            try validateEnginePlist(renderedEngine, installDirectory: installDirectory)
+            enginePlistData = renderedEngine
+        }
+
         let stagedProviderPlist = staging.appendingPathComponent(Self.providerPlistName)
         let stagedWatchdogPlist = staging.appendingPathComponent(Self.watchdogPlistName)
         try providerPlist.write(to: stagedProviderPlist)
         try watchdogPlist.write(to: stagedWatchdogPlist)
         let stagedWatchdog = artifactDirectory.appendingPathComponent("watchdog.sh")
 
-        for target in [providerPlistURL, watchdogScriptURL, watchdogPlistURL] {
+        var activationTargets = [providerPlistURL, watchdogScriptURL, watchdogPlistURL]
+        if enginePlistData != nil {
+            activationTargets.append(enginePlistURL)
+        }
+        for target in activationTargets {
             try ensureExternalMemberParent(target.deletingLastPathComponent())
         }
         try atomicCopyNoFollow(from: stagedWatchdog, to: watchdogScriptURL, mode: 0o755)
         try cutoverCheckpoint?(.watchdogScriptActivated)
         try atomicCopyNoFollow(from: stagedProviderPlist, to: providerPlistURL, mode: 0o644)
         try cutoverCheckpoint?(.providerPlistActivated)
+        if let enginePlistData {
+            let stagedEnginePlist = staging.appendingPathComponent(Self.enginePlistName)
+            try enginePlistData.write(to: stagedEnginePlist)
+            try atomicCopyNoFollow(from: stagedEnginePlist, to: enginePlistURL, mode: 0o644)
+            try cutoverCheckpoint?(.enginePlistActivated)
+        }
         try atomicCopyNoFollow(from: stagedWatchdogPlist, to: watchdogPlistURL, mode: 0o644)
         try cutoverCheckpoint?(.watchdogPlistActivated)
     }
@@ -2470,15 +2532,93 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         return true
     }
 
-    private func validateProviderPlist(_ data: Data, installDirectory: URL) throws {
+    private func installedProviderSplitEngineArgs(installDirectory: URL) throws -> [String]? {
+        guard fileManager.fileExists(atPath: providerPlistURL.path) else {
+            return nil
+        }
+        let data = try readRegularFileNoFollow(providerPlistURL)
+        guard let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let args = plist["ProgramArguments"] as? [String],
+              args.count > 4
+        else { return nil }
+        let expectedBase = [
+            installDirectory.appendingPathComponent("macprovider-cli").path,
+            "serve", "--config", homeDirectory.appendingPathComponent(".config/macprovider/config.yaml").path,
+        ]
+        guard Array(args.prefix(4)) == expectedBase else {
+            return nil
+        }
+        let extra = Array(args.dropFirst(4))
+        guard Self.isValidSplitEngineArgs(extra) else {
+            throw AutoUpdateMarkerError.trustedRootInvalid("installed_provider_plist_split_args_invalid")
+        }
+        return extra
+    }
+
+    private func applyPreservedProviderSplitEngineArgs(_ data: Data, extraArgs: [String]) throws -> Data {
+        guard var plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              var args = plist["ProgramArguments"] as? [String]
+        else { throw AutoUpdateMarkerError.trustedRootInvalid("rendered_provider_plist_invalid") }
+        args.append(contentsOf: extraArgs)
+        plist["ProgramArguments"] = args
+        return try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+    }
+
+    static func isValidSplitEngineArgs(_ extraArgs: [String]) -> Bool {
+        guard !extraArgs.isEmpty, extraArgs.contains("--attach-engine") else {
+            return false
+        }
+        var idx = 0
+        while idx < extraArgs.count {
+            switch extraArgs[idx] {
+            case "--attach-engine":
+                idx += 1
+            case "--engine-socket":
+                guard idx + 1 < extraArgs.count else { return false }
+                let socketPath = extraArgs[idx + 1]
+                guard socketPath.hasPrefix("/"),
+                      !socketPath.contains(".."),
+                      !socketPath.contains("\0")
+                else { return false }
+                idx += 2
+            case "--engine-attach-timeout":
+                guard idx + 1 < extraArgs.count,
+                      let seconds = Int(extraArgs[idx + 1]),
+                      (1...3600).contains(seconds)
+                else { return false }
+                idx += 2
+            default:
+                return false
+            }
+        }
+        return true
+    }
+
+    private func validateProviderPlist(
+        _ data: Data,
+        installDirectory: URL,
+        expectedExtraArgs: [String] = []
+    ) throws {
         guard let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               plist["Label"] as? String == "live.malibu.provider",
               plist["ProgramArguments"] as? [String] == [
                   installDirectory.appendingPathComponent("macprovider-cli").path,
                   "serve", "--config", homeDirectory.appendingPathComponent(".config/macprovider/config.yaml").path,
-              ],
+              ] + expectedExtraArgs,
               plist["WorkingDirectory"] as? String == installDirectory.path
         else { throw AutoUpdateMarkerError.trustedRootInvalid("rendered_provider_plist_invalid") }
+    }
+
+    private func validateEnginePlist(_ data: Data, installDirectory: URL) throws {
+        guard let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              plist["Label"] as? String == "live.malibu.engine",
+              let args = plist["ProgramArguments"] as? [String],
+              args.count >= 4,
+              args[0] == installDirectory.appendingPathComponent("malibu-engine").path,
+              args[1] == "serve",
+              args[2] == "--config",
+              args[3] == homeDirectory.appendingPathComponent(".config/macprovider/config.yaml").path
+        else { throw AutoUpdateMarkerError.trustedRootInvalid("rendered_engine_plist_invalid") }
     }
 
     private func validateWatchdogPlist(_ data: Data, installDirectory: URL, coordinatorHost: String) throws {
@@ -2491,11 +2631,17 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         else { throw AutoUpdateMarkerError.trustedRootInvalid("rendered_watchdog_plist_invalid") }
     }
 
-    private func externalLocalMembers() -> [(identifier: String, target: URL, backupName: String)] {
+    private func stageAExternalLocalMembers() -> [(identifier: String, target: URL, backupName: String)] {
         [
             ("launchd", providerPlistURL, Self.providerPlistName),
             ("watchdog_script", watchdogScriptURL, Self.watchdogScriptName),
             ("watchdog_plist", watchdogPlistURL, Self.watchdogPlistName),
+        ]
+    }
+
+    private func externalLocalMembers() -> [(identifier: String, target: URL, backupName: String)] {
+        stageAExternalLocalMembers() + [
+            ("engine_plist", enginePlistURL, Self.enginePlistName),
         ]
     }
 

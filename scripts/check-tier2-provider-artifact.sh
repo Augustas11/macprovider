@@ -285,8 +285,31 @@ else
   log "provider runtime execution deferred to an architecture-compatible verifier"
 fi
 
+if [ -f "$tmpdir/malibu-engine" ]; then
+  engine_binary="$tmpdir/malibu-engine"
+  [ -x "$engine_binary" ] || die "extracted engine binary is not executable: $engine_binary"
+  if [ -n "$PROVIDER_EXPECTED_ARCHES" ]; then
+    engine_arches="$("$PROVIDER_LIPO_BIN" -archs "$engine_binary")"
+    [ "$engine_arches" = "$PROVIDER_EXPECTED_ARCHES" ] || {
+      die "engine architecture mismatch: got $engine_arches want $PROVIDER_EXPECTED_ARCHES"
+    }
+  fi
+  if [ "$PROVIDER_RUNTIME_MODE" = execute ]; then
+    engine_version="$("$engine_binary" --version)"
+    if [ "$engine_version" != "$PROVIDER_VERSION" ]; then
+      die "engine version mismatch: got $engine_version want $PROVIDER_VERSION"
+    fi
+  fi
+fi
+
 if [ -f "$tmpdir/compatibility-set.json" ]; then
   require_file "$REPO_ROOT/ops/pearl-updater/release-signing-public.pem"
+  has_manifest_engine="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("1" if "malibu_engine" in d.get("signed",{}).get("components",{}) else "0")' "$tmpdir/compatibility-set.json")"
+  if [ "$has_manifest_engine" = "1" ]; then
+    [ -x "$tmpdir/malibu-engine" ] || die "Stage B compatibility-set requires executable malibu-engine in payload"
+  else
+    [ ! -e "$tmpdir/malibu-engine" ] || die "Stage A compatibility-set must not carry unmanifested malibu-engine"
+  fi
   python3 "$REPO_ROOT/scripts/compatibility-set-manifest.py" validate \
     --input "$tmpdir/compatibility-set.json" \
     --payload-directory "$tmpdir" \

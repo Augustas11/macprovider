@@ -13,6 +13,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     private let client: EngineIPCClient
     private let socketURL: URL
     private let cliVersion: String
+    private let attachTimeoutSeconds: Double
     private var latestEngineSnapshot: EngineRuntimeSnapshot?
     private var lastAppliedInstanceID: String?
     private var lastAppliedSnapshotSequence: UInt64 = 0
@@ -28,15 +29,18 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     private var connectionLostHandler: (@Sendable () -> Void)?
     private var expectedModelValidator: (@Sendable (EngineRuntimeSnapshot?) throws -> Void)?
     private var isHandlingDisconnect = false
+    private var isDetached = false
 
     init(
         socketURL: URL,
         cliVersion: String,
         initialSnapshot: EngineRuntimeSnapshot?,
-        client: EngineIPCClient
+        client: EngineIPCClient,
+        attachTimeoutSeconds: Double = 120
     ) {
         self.socketURL = socketURL
         self.cliVersion = cliVersion
+        self.attachTimeoutSeconds = max(1, attachTimeoutSeconds)
         self.latestEngineSnapshot = initialSnapshot
         self.lastAppliedInstanceID = initialSnapshot?.instanceID
         self.lastAppliedSnapshotSequence = initialSnapshot?.snapshotSequence ?? 0
@@ -100,7 +104,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     }
 
     private func handleChannelDisconnected() async {
-        guard !isHandlingDisconnect else { return }
+        guard !isHandlingDisconnect, !isDetached else { return }
         isHandlingDisconnect = true
         defer { isHandlingDisconnect = false }
 
@@ -117,10 +121,25 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             }
         }
 
-        for attempt in 1...2 {
-            try? await Task.sleep(nanoseconds: attempt == 1 ? 250_000_000 : 500_000_000)
+        let reconnectDeadline = Date().addingTimeInterval(min(attachTimeoutSeconds, 60))
+        var attempt = 0
+        while Date() < reconnectDeadline {
+            if isDetached { return }
+            attempt += 1
+            let sleepSeconds: Double = switch attempt {
+            case 1: 0.25
+            case 2: 0.5
+            case 3: 1.0
+            default: 2.0
+            }
+            try? await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000))
+            if isDetached { return }
             do {
                 let ack = try await client.reconnect(forceTakeover: false)
+                if isDetached {
+                    await client.detach(keepWarm: true)
+                    return
+                }
                 try expectedModelValidator?(ack.snapshot)
                 guard client.isConnected else {
                     continue
@@ -142,6 +161,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             }
         }
 
+        if isDetached { return }
         await providerStatus?.setState(.unavailable, reason: "engine_ipc_disconnected")
         connectionLostHandler?()
     }
@@ -185,6 +205,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     }
 
     func detach(keepWarm: Bool = true) async {
+        isDetached = true
         eventConsumerTask?.cancel()
         eventConsumerTask = nil
         eventStreamContinuation?.finish()
@@ -748,11 +769,14 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         creativeRestore: Bool
     ) async throws -> Task<Void, Error> {
         let args = try JSONSerialization.data(withJSONObject: ["target_model_id": targetModelID])
+        let signals = await swapSignals()
+        activeSwapTargetID = targetModelID
         do {
             _ = try await client.control(action: "switch_model", argumentsData: args, timeoutSeconds: 15)
-            activeSwapTargetID = targetModelID
-            return Task {}
         } catch let EngineIPCClientError.controlFailed(code, message) {
+            if activeSwapTargetID == targetModelID {
+                activeSwapTargetID = nil
+            }
             switch code {
             case "runtime_not_ready":
                 let currentState = SwapState(rawValue: currentEngineSnapshotSync()?.state ?? "loading") ?? .loading
@@ -761,6 +785,23 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 throw WarmSwapDisabledError()
             default:
                 throw EngineIPCClientError.controlFailed(code: code, message: message)
+            }
+        } catch {
+            if activeSwapTargetID == targetModelID {
+                activeSwapTargetID = nil
+            }
+            throw error
+        }
+        return Task {
+            for await signal in signals where signal.targetModelID == targetModelID {
+                switch signal.outcome {
+                case .loadFinished:
+                    continue
+                case .completed:
+                    return
+                case .failed(let reason):
+                    throw EngineIPCClientError.controlFailed(code: "swap_failed", message: reason)
+                }
             }
         }
     }
@@ -908,51 +949,80 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 loadStatus: snap?.cbPolicyLoadStatus ?? "remote",
                 releaseID: snap?.cbPolicyReleaseID,
                 policyVersion: snap?.cbPolicyVersion,
-                signerKeyID: nil,
+                signerKeyID: snap?.cbPolicySignerKeyID,
                 policySHA256: snap?.cbPolicySHA256,
-                expiresAt: nil,
+                expiresAt: snap?.cbPolicyExpiresAt,
                 rolloutMode: cbMode.rawValue,
-                tupleSHA256: nil,
+                tupleSHA256: snap?.cbPolicyTupleSHA256,
                 authorized: snap?.cbPolicyAuthorized ?? (snap?.continuousBatchingActive ?? false),
-                cachedTurnsAuthorized: true,
-                emergencyOffOverride: false,
+                cachedTurnsAuthorized: snap?.cbPolicyCachedTurnsAuthorized ?? false,
+                emergencyOffOverride: snap?.cbPolicyEmergencyOffOverride ?? false,
                 localProofResult: snap?.cbLocalProofResult ?? "remote",
                 decisionReason: snap?.cbDecisionReason ?? "remote_engine"
             ),
             scheduler: RuntimeContinuousBatchingSchedulerSnapshot(
                 activeDecodeRows: max(0, totalSlots - freeSlots),
-                waitingCount: 0,
-                maxObservedBatchDepth: totalSlots,
+                waitingCount: snap?.cbSchedulerWaitingCount ?? 0,
+                maxObservedBatchDepth: snap?.cbSchedulerMaxObservedBatchDepth ?? totalSlots,
                 slotsTotal: totalSlots,
                 slotsFree: freeSlots,
-                sharedForwardCalls: 0
+                sharedForwardCalls: snap?.cbSchedulerSharedForwardCalls ?? 0
             )
         )
         let nativeSupported = snap?.nativeMTPSupported ?? false
         let nativeMode = snap?.nativeMTPMode.flatMap(NativeMTPStatusMode.init(rawValue:)) ?? .off
-        let nativeStatus = NativeMTPStatusSnapshot(
-            supported: nativeSupported,
-            enabled: nativeSupported && nativeMode != .off,
-            mode: nativeMode,
-            family: "",
-            proposalDepth: 0,
-            requestsSinceReset: 0,
-            proposedTokens: 0,
-            acceptedTokens: 0,
-            rejectedTokens: 0,
-            bonusTokens: 0,
-            committedTokens: 0,
-            targetForwards: 0,
-            mtpForwards: 0,
-            preoutputFallbacks: 0,
-            postoutputFailures: 0,
-            capacityRejections: 0,
-            acceptedByPosition: [],
-            verificationOverheadMS: 0,
-            throughputDeltaPPM: 0,
-            resetGeneration: UInt64(max(0, snap?.specDecodeGeneration ?? 0)),
-            lastReason: nativeMode == .active ? .active : (nativeSupported ? .tupleNotAdmitted : .disabledByDefault)
-        )
+        let nativeStatus: NativeMTPStatusSnapshot
+        if let wireStatus = snap?.nativeMTPStatus {
+            nativeStatus = NativeMTPStatusSnapshot(
+                supported: wireStatus.supported,
+                enabled: wireStatus.enabled,
+                mode: NativeMTPStatusMode(rawValue: wireStatus.mode) ?? nativeMode,
+                family: wireStatus.family,
+                proposalDepth: wireStatus.proposalDepth,
+                requestsSinceReset: wireStatus.requestsSinceReset,
+                proposedTokens: wireStatus.proposedTokens,
+                acceptedTokens: wireStatus.acceptedTokens,
+                rejectedTokens: wireStatus.rejectedTokens,
+                bonusTokens: wireStatus.bonusTokens,
+                committedTokens: wireStatus.committedTokens,
+                targetForwards: wireStatus.targetForwards,
+                mtpForwards: wireStatus.mtpForwards,
+                preoutputFallbacks: wireStatus.preoutputFallbacks,
+                postoutputFailures: wireStatus.postoutputFailures,
+                capacityRejections: wireStatus.capacityRejections,
+                acceptedByPosition: wireStatus.acceptedByPosition,
+                verificationOverheadMS: wireStatus.verificationOverheadMS,
+                throughputDeltaPPM: wireStatus.throughputDeltaPPM,
+                resetGeneration: wireStatus.resetGeneration,
+                lastReason: NativeMTPStatusReason(rawValue: wireStatus.lastReason)
+                    ?? (nativeMode == .active ? .active : (nativeSupported ? .tupleNotAdmitted : .disabledByDefault))
+            )
+        } else {
+            nativeStatus = NativeMTPStatusSnapshot(
+                supported: nativeSupported,
+                enabled: nativeSupported && nativeMode != .off,
+                mode: nativeMode,
+                family: "",
+                proposalDepth: 0,
+                requestsSinceReset: 0,
+                proposedTokens: 0,
+                acceptedTokens: 0,
+                rejectedTokens: 0,
+                bonusTokens: 0,
+                committedTokens: 0,
+                targetForwards: 0,
+                mtpForwards: 0,
+                preoutputFallbacks: 0,
+                postoutputFailures: 0,
+                capacityRejections: 0,
+                acceptedByPosition: [],
+                verificationOverheadMS: 0,
+                throughputDeltaPPM: 0,
+                resetGeneration: UInt64(max(0, snap?.specDecodeGeneration ?? 0)),
+                lastReason: nativeMode == .active ? .active : (nativeSupported ? .tupleNotAdmitted : .disabledByDefault)
+            )
+        }
+        let compatDraft = snap?.hasTargetCompatibleDraft ?? false
         return RuntimeSnapshot(
             state: swapState,
             container: nil,
@@ -961,6 +1031,9 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             modelHashAlgorithm: snap?.modelHashAlgorithm,
             weightsManifestSHA256: snap?.weightsManifestSHA256,
             weightsManifestAlgorithm: snap?.weightsManifestAlgorithm,
+            draftModelID: snap?.specDecodeDraftModelID,
+            draftTargetModelID: compatDraft ? snap?.modelID : nil,
+            numDraftTokens: snap?.specDecodeNumDraftTokens,
             templateSupportsThinkingToggle: snap?.templateSupportsThinkingToggle ?? false,
             templateSupportsPreserveThinking: snap?.templateSupportsPreserveThinking ?? false,
             specDecodeGeneration: snap?.specDecodeGeneration ?? 0,

@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MacProviderCore
+import MalibuEngineProtocol
 
 public enum SwitchAckReason: String, Sendable, Equatable {
     case loadingInProgress = "loading_in_progress"
@@ -1373,10 +1374,29 @@ actor ControlSocketServer {
         self.warmSet = warmSet
     }
 
+    private static func prepareControlSocketDirectory(_ directory: URL) throws {
+        var st = stat()
+        if lstat(directory.path, &st) != 0 {
+            if errno == ENOENT {
+                try EnginePeerAuthenticator.preparePrivateSocketDirectory(directory)
+                return
+            }
+            throw EnginePeerAuthError.unsafeDirectory("lstat failed for \(directory.path): errno=\(errno)")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw EnginePeerAuthError.unsafeDirectory("\(directory.path) is not a real directory")
+        }
+        guard st.st_uid == getuid() else {
+            throw EnginePeerAuthError.unsafeDirectory("\(directory.path) uid \(st.st_uid) != \(getuid())")
+        }
+        guard (st.st_mode & 0o022) == 0 else {
+            throw EnginePeerAuthError.unsafeDirectory("\(directory.path) is group/world writable")
+        }
+    }
+
     func start() async throws {
         let parent = socketPath.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        chmod(parent.path, S_IRWXU)
+        try Self.prepareControlSocketDirectory(parent)
 
         if FileManager.default.fileExists(atPath: socketPath.path) {
             // launchd KeepAlive restarts a serve process whose predecessor
@@ -1893,9 +1913,6 @@ actor ControlSocketServer {
                 if legacy.failed {
                     status = "purge_failed"
                     detail = remote.detail ?? "legacy_provider_kv_purge_failed"
-                } else if remote.status == "unavailable" {
-                    status = "purge_ok"
-                    detail = nil
                 } else {
                     status = remote.status
                     detail = remote.detail

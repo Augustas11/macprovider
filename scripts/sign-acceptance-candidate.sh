@@ -324,6 +324,17 @@ if [[ -f "$cli_work/malibu-engine" && ! -L "$cli_work/malibu-engine" ]]; then
     --sign "$signing_identity" \
     "$cli_work/malibu-engine"
   codesign --verify --strict --verbose=2 "$cli_work/malibu-engine"
+  "$root/scripts/check-hardened-runtime.sh" "$cli_work/malibu-engine"
+  engine_requirement="$(codesign -d -r- "$cli_work/malibu-engine" 2>&1)"
+  grep -F 'identifier "live.malibu.provider.engine"' <<<"$engine_requirement" >/dev/null ||
+    die "signed engine lacks the stable designated requirement"
+  codesign --verify --strict --verbose=2 \
+    -R="identifier \"live.malibu.provider.engine\" and anchor apple generic and certificate leaf[subject.OU] = \"$APPLE_NOTARY_TEAM_ID\"" \
+    "$cli_work/malibu-engine" ||
+    die "signed engine designated requirement is not pinned to the release Team ID"
+  signed_engine_arches="$(/usr/bin/lipo -archs "$cli_work/malibu-engine")"
+  [[ "$signed_engine_arches" == "arm64" ]] ||
+    die "signed engine binary is not exact arm64"
 fi
 
 cli_notary="$signing_tmp/macprovider-cli-notary.zip"
@@ -395,6 +406,10 @@ while IFS= read -r -d '' nested_bundle; do
     "$nested_bundle"
 done < <(find "$app/Contents/MacOS" -mindepth 1 -maxdepth 1 -type d -name '*.bundle' -print0)
 embedded_cli_sha256="$(shasum -a 256 "$app/Contents/MacOS/macprovider-cli" | awk '{print $1}')"
+embedded_engine_sha256=""
+if [[ -f "$app/Contents/MacOS/malibu-engine" ]]; then
+  embedded_engine_sha256="$(shasum -a 256 "$app/Contents/MacOS/malibu-engine" | awk '{print $1}')"
+fi
 # Embed the App Attest profile and sign Malibu.app with the entitlements
 # derived from it. The embedded CLI keeps no entitlements.
 app_attest_profile="$signing_tmp/malibu-app-attest.provisionprofile"
@@ -420,6 +435,14 @@ python3 "$root/scripts/prepare-malibu-app-attest-signing.py" verify \
   --profile "$app_attest_profile"
 [[ "$(shasum -a 256 "$app/Contents/MacOS/macprovider-cli" | awk '{print $1}')" == "$embedded_cli_sha256" ]] ||
   die "outer Malibu signing changed the already-signed embedded CLI"
+if [[ -n "$embedded_engine_sha256" ]]; then
+  [[ "$(shasum -a 256 "$app/Contents/MacOS/malibu-engine" | awk '{print $1}')" == "$embedded_engine_sha256" ]] ||
+    die "outer Malibu signing changed the already-signed embedded engine"
+  codesign --verify --strict --verbose=2 \
+    -R="identifier \"live.malibu.provider.engine\" and anchor apple generic and certificate leaf[subject.OU] = \"$APPLE_NOTARY_TEAM_ID\"" \
+    "$app/Contents/MacOS/malibu-engine" ||
+    die "bundled engine designated requirement is not pinned to the release Team ID"
+fi
 "$root/scripts/require-cli-se-entitlements.sh" "$app/Contents/MacOS/macprovider-cli"
 "$root/scripts/check-hardened-runtime.sh" "$app"
 codesign --verify --strict --verbose=2 --deep "$app"

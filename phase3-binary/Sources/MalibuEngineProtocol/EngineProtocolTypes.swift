@@ -134,6 +134,100 @@ public struct EngineTenantUsageSnapshot: Codable, Sendable, Equatable {
     }
 }
 
+public struct EngineNativeMTPStatusSnapshot: Codable, Sendable, Equatable {
+    public var supported: Bool
+    public var enabled: Bool
+    public var mode: String
+    public var family: String
+    public var proposalDepth: Int
+    public var requestsSinceReset: UInt64
+    public var proposedTokens: UInt64
+    public var acceptedTokens: UInt64
+    public var rejectedTokens: UInt64
+    public var bonusTokens: UInt64
+    public var committedTokens: UInt64
+    public var targetForwards: UInt64
+    public var mtpForwards: UInt64
+    public var preoutputFallbacks: UInt64
+    public var postoutputFailures: UInt64
+    public var capacityRejections: UInt64
+    public var acceptedByPosition: [UInt64]
+    public var verificationOverheadMS: UInt64
+    public var throughputDeltaPPM: Int
+    public var resetGeneration: UInt64
+    public var lastReason: String
+
+    enum CodingKeys: String, CodingKey {
+        case supported
+        case enabled
+        case mode
+        case family
+        case proposalDepth = "proposal_depth"
+        case requestsSinceReset = "requests_since_reset"
+        case proposedTokens = "proposed_tokens"
+        case acceptedTokens = "accepted_tokens"
+        case rejectedTokens = "rejected_tokens"
+        case bonusTokens = "bonus_tokens"
+        case committedTokens = "committed_tokens"
+        case targetForwards = "target_forwards"
+        case mtpForwards = "mtp_forwards"
+        case preoutputFallbacks = "preoutput_fallbacks"
+        case postoutputFailures = "postoutput_failures"
+        case capacityRejections = "capacity_rejections"
+        case acceptedByPosition = "accepted_by_position"
+        case verificationOverheadMS = "verification_overhead_ms"
+        case throughputDeltaPPM = "throughput_delta_ppm"
+        case resetGeneration = "reset_generation"
+        case lastReason = "last_reason"
+    }
+
+    public init(
+        supported: Bool,
+        enabled: Bool,
+        mode: String,
+        family: String,
+        proposalDepth: Int,
+        requestsSinceReset: UInt64,
+        proposedTokens: UInt64,
+        acceptedTokens: UInt64,
+        rejectedTokens: UInt64,
+        bonusTokens: UInt64,
+        committedTokens: UInt64,
+        targetForwards: UInt64,
+        mtpForwards: UInt64,
+        preoutputFallbacks: UInt64,
+        postoutputFailures: UInt64,
+        capacityRejections: UInt64,
+        acceptedByPosition: [UInt64],
+        verificationOverheadMS: UInt64,
+        throughputDeltaPPM: Int,
+        resetGeneration: UInt64,
+        lastReason: String
+    ) {
+        self.supported = supported
+        self.enabled = enabled
+        self.mode = mode
+        self.family = family
+        self.proposalDepth = proposalDepth
+        self.requestsSinceReset = requestsSinceReset
+        self.proposedTokens = proposedTokens
+        self.acceptedTokens = acceptedTokens
+        self.rejectedTokens = rejectedTokens
+        self.bonusTokens = bonusTokens
+        self.committedTokens = committedTokens
+        self.targetForwards = targetForwards
+        self.mtpForwards = mtpForwards
+        self.preoutputFallbacks = preoutputFallbacks
+        self.postoutputFailures = postoutputFailures
+        self.capacityRejections = capacityRejections
+        self.acceptedByPosition = acceptedByPosition
+        self.verificationOverheadMS = verificationOverheadMS
+        self.throughputDeltaPPM = throughputDeltaPPM
+        self.resetGeneration = resetGeneration
+        self.lastReason = lastReason
+    }
+}
+
 public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
     public var instanceID: String
     public var snapshotSequence: UInt64
@@ -175,13 +269,29 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
     public var cbPolicyReleaseID: String?
     public var cbPolicyVersion: String?
     public var cbPolicySHA256: String?
+    public var cbPolicySignerKeyID: String?
+    public var cbPolicyExpiresAt: String?
+    public var cbPolicyTupleSHA256: String?
+    public var cbPolicyCachedTurnsAuthorized: Bool?
+    public var cbPolicyEmergencyOffOverride: Bool?
     public var cbLocalProofResult: String?
     public var cbDecisionReason: String?
     public var cbPagedKVDecision: String?
     public var cbCacheClass: String?
+    public var cbSchedulerWaitingCount: Int?
+    public var cbSchedulerSharedForwardCalls: Int?
+    public var cbSchedulerMaxObservedBatchDepth: Int?
     public var smallMRoute: String?
+    public var smallMRouteReason: String?
+    public var smallMRouteMixed: Bool?
+    public var smallMRouteRequests: [String: Int]?
+    public var smallMRouteAdmissions: [String: Int]?
+    public var specDecodeDraftModelID: String?
+    public var specDecodeNumDraftTokens: Int?
+    public var hasTargetCompatibleDraft: Bool?
     public var nativeMTPSupported: Bool?
     public var nativeMTPMode: String?
+    public var nativeMTPStatus: EngineNativeMTPStatusSnapshot?
     public var kvDiskActivated: Bool?
     public var kvDiskEnabled: Bool?
     public var kvDiskBytesUsed: Int64?
@@ -232,13 +342,29 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         case cbPolicyReleaseID = "cb_policy_release_id"
         case cbPolicyVersion = "cb_policy_version"
         case cbPolicySHA256 = "cb_policy_sha256"
+        case cbPolicySignerKeyID = "cb_policy_signer_key_id"
+        case cbPolicyExpiresAt = "cb_policy_expires_at"
+        case cbPolicyTupleSHA256 = "cb_policy_tuple_sha256"
+        case cbPolicyCachedTurnsAuthorized = "cb_policy_cached_turns_authorized"
+        case cbPolicyEmergencyOffOverride = "cb_policy_emergency_off_override"
         case cbLocalProofResult = "cb_local_proof_result"
         case cbDecisionReason = "cb_decision_reason"
         case cbPagedKVDecision = "cb_paged_kv_decision"
         case cbCacheClass = "cb_cache_class"
+        case cbSchedulerWaitingCount = "cb_scheduler_waiting_count"
+        case cbSchedulerSharedForwardCalls = "cb_scheduler_shared_forward_calls"
+        case cbSchedulerMaxObservedBatchDepth = "cb_scheduler_max_observed_batch_depth"
         case smallMRoute = "small_m_route"
+        case smallMRouteReason = "small_m_route_reason"
+        case smallMRouteMixed = "small_m_route_mixed"
+        case smallMRouteRequests = "small_m_route_requests"
+        case smallMRouteAdmissions = "small_m_route_admissions"
+        case specDecodeDraftModelID = "spec_decode_draft_model_id"
+        case specDecodeNumDraftTokens = "spec_decode_num_draft_tokens"
+        case hasTargetCompatibleDraft = "has_target_compatible_draft"
         case nativeMTPSupported = "native_mtp_supported"
         case nativeMTPMode = "native_mtp_mode"
+        case nativeMTPStatus = "native_mtp_status"
         case kvDiskActivated = "kv_disk_activated"
         case kvDiskEnabled = "kv_disk_enabled"
         case kvDiskBytesUsed = "kv_disk_bytes_used"
@@ -290,13 +416,29 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         cbPolicyReleaseID: String? = nil,
         cbPolicyVersion: String? = nil,
         cbPolicySHA256: String? = nil,
+        cbPolicySignerKeyID: String? = nil,
+        cbPolicyExpiresAt: String? = nil,
+        cbPolicyTupleSHA256: String? = nil,
+        cbPolicyCachedTurnsAuthorized: Bool? = nil,
+        cbPolicyEmergencyOffOverride: Bool? = nil,
         cbLocalProofResult: String? = nil,
         cbDecisionReason: String? = nil,
         cbPagedKVDecision: String? = nil,
         cbCacheClass: String? = nil,
+        cbSchedulerWaitingCount: Int? = nil,
+        cbSchedulerSharedForwardCalls: Int? = nil,
+        cbSchedulerMaxObservedBatchDepth: Int? = nil,
         smallMRoute: String? = nil,
+        smallMRouteReason: String? = nil,
+        smallMRouteMixed: Bool? = nil,
+        smallMRouteRequests: [String: Int]? = nil,
+        smallMRouteAdmissions: [String: Int]? = nil,
+        specDecodeDraftModelID: String? = nil,
+        specDecodeNumDraftTokens: Int? = nil,
+        hasTargetCompatibleDraft: Bool? = nil,
         nativeMTPSupported: Bool? = nil,
         nativeMTPMode: String? = nil,
+        nativeMTPStatus: EngineNativeMTPStatusSnapshot? = nil,
         kvDiskActivated: Bool? = nil,
         kvDiskEnabled: Bool? = nil,
         kvDiskBytesUsed: Int64? = nil,
@@ -346,13 +488,29 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         self.cbPolicyReleaseID = cbPolicyReleaseID
         self.cbPolicyVersion = cbPolicyVersion
         self.cbPolicySHA256 = cbPolicySHA256
+        self.cbPolicySignerKeyID = cbPolicySignerKeyID
+        self.cbPolicyExpiresAt = cbPolicyExpiresAt
+        self.cbPolicyTupleSHA256 = cbPolicyTupleSHA256
+        self.cbPolicyCachedTurnsAuthorized = cbPolicyCachedTurnsAuthorized
+        self.cbPolicyEmergencyOffOverride = cbPolicyEmergencyOffOverride
         self.cbLocalProofResult = cbLocalProofResult
         self.cbDecisionReason = cbDecisionReason
         self.cbPagedKVDecision = cbPagedKVDecision
         self.cbCacheClass = cbCacheClass
+        self.cbSchedulerWaitingCount = cbSchedulerWaitingCount
+        self.cbSchedulerSharedForwardCalls = cbSchedulerSharedForwardCalls
+        self.cbSchedulerMaxObservedBatchDepth = cbSchedulerMaxObservedBatchDepth
         self.smallMRoute = smallMRoute
+        self.smallMRouteReason = smallMRouteReason
+        self.smallMRouteMixed = smallMRouteMixed
+        self.smallMRouteRequests = smallMRouteRequests
+        self.smallMRouteAdmissions = smallMRouteAdmissions
+        self.specDecodeDraftModelID = specDecodeDraftModelID
+        self.specDecodeNumDraftTokens = specDecodeNumDraftTokens
+        self.hasTargetCompatibleDraft = hasTargetCompatibleDraft
         self.nativeMTPSupported = nativeMTPSupported
         self.nativeMTPMode = nativeMTPMode
+        self.nativeMTPStatus = nativeMTPStatus
         self.kvDiskActivated = kvDiskActivated
         self.kvDiskEnabled = kvDiskEnabled
         self.kvDiskBytesUsed = kvDiskBytesUsed

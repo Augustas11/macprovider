@@ -345,7 +345,9 @@ echo "==> Staging tarball contents..."
 STAGE_DIR="$PACKAGE_WORK_DIR/stage"
 mkdir -p "$STAGE_DIR"
 cp "$PRODUCTS/macprovider-cli" "$STAGE_DIR/"
-cp "$PRODUCTS/malibu-engine" "$STAGE_DIR/"
+if [ "$COMPATIBILITY_SET_INCLUDE_ENGINE" = "1" ]; then
+  cp "$PRODUCTS/malibu-engine" "$STAGE_DIR/"
+fi
 cp "$PRODUCTS/mlx.metallib" "$STAGE_DIR/"
 if [ -d "$PRODUCTS/mlx-swift_Cmlx.bundle" ]; then
     cp -r "$PRODUCTS/mlx-swift_Cmlx.bundle" "$STAGE_DIR/"
@@ -401,7 +403,7 @@ done
   echo "FATAL: no SwiftPM resource bundle found in $PRODUCTS" >&2
   exit 1
 }
-if [ -f "$STAGE_DIR/malibu-engine" ]; then
+if [ "$COMPATIBILITY_SET_INCLUDE_ENGINE" = "1" ] && [ -f "$STAGE_DIR/malibu-engine" ]; then
   archive_members+=(malibu-engine)
 fi
 tar czf "$TARBALL" -C "$STAGE_DIR" "${archive_members[@]}"

@@ -75,19 +75,48 @@ private final class EngineControlEntry: @unchecked Sendable {
     }
 }
 
+private final class EngineStreamEntry: @unchecked Sendable {
+    private let lock = NSLock()
+    private let cancelFlag = EngineCancelFlag()
+    private var task: Task<Void, Never>?
+
+    var isCancelled: Bool {
+        cancelFlag.isCancelled
+    }
+
+    func attach(task: Task<Void, Never>) {
+        let cancelled = lock.withLock { () -> Bool in
+            self.task = task
+            return cancelFlag.isCancelled
+        }
+        if cancelled {
+            task.cancel()
+        }
+    }
+
+    func cancel() {
+        cancelFlag.cancel()
+        let attachedTask = lock.withLock { task }
+        attachedTask?.cancel()
+    }
+}
+
 private final class EngineServerConnectionState: @unchecked Sendable {
     let id = UUID()
     let channel: Channel
     var peerIdentity: EnginePeerIdentity?
     var controllerEpoch: UInt64?
     var helloStarted = false
-    var helloCompleted = false
+    private var helloCompleted = false
     var pendingHelloRequest: EngineHelloRequest?
     var pendingServerChallengeHex: String?
     var pendingEnginePID: Int = 0
     var pendingExpectedNonceHex: String?
     var pendingPrivacyEligible = false
-    var streamCancellations: [UInt64: @Sendable () -> Void] = [:]
+    weak var frameDecoder: EngineFrameDecoder?
+    private var streamEntries: [UInt64: EngineStreamEntry] = [:]
+    private var earlyCancelledStreams: [UInt64] = []
+    private static let maxEarlyCancelledStreams = 64
     var controlEntries: [String: EngineControlEntry] = [:]
     let lock = NSLock()
 
@@ -95,31 +124,56 @@ private final class EngineServerConnectionState: @unchecked Sendable {
         self.channel = channel
     }
 
-    func registerCancel(streamID: UInt64, cancel: @escaping @Sendable () -> Void) {
-        lock.lock()
-        streamCancellations[streamID] = cancel
-        lock.unlock()
+    var isHelloCompleted: Bool {
+        lock.withLock { helloCompleted }
+    }
+
+    func setHelloCompleted(_ value: Bool) {
+        lock.withLock { helloCompleted = value }
+    }
+
+    func registerStream(_ streamID: UInt64, entry: EngineStreamEntry) -> Bool {
+        lock.withLock {
+            if let idx = earlyCancelledStreams.firstIndex(of: streamID) {
+                earlyCancelledStreams.remove(at: idx)
+                entry.cancel()
+                return false
+            }
+            streamEntries[streamID] = entry
+            return true
+        }
     }
 
     func removeStream(_ streamID: UInt64) {
-        lock.lock()
-        streamCancellations.removeValue(forKey: streamID)
-        lock.unlock()
+        lock.withLock {
+            _ = streamEntries.removeValue(forKey: streamID)
+        }
     }
 
     func cancelStream(_ streamID: UInt64) {
-        lock.lock()
-        let fn = streamCancellations.removeValue(forKey: streamID)
-        lock.unlock()
-        fn?()
+        let entry: EngineStreamEntry? = lock.withLock {
+            if let existing = streamEntries.removeValue(forKey: streamID) {
+                return existing
+            }
+            if !earlyCancelledStreams.contains(streamID) {
+                if earlyCancelledStreams.count >= Self.maxEarlyCancelledStreams {
+                    earlyCancelledStreams.removeFirst()
+                }
+                earlyCancelledStreams.append(streamID)
+            }
+            return nil
+        }
+        entry?.cancel()
     }
 
     func cancelAllStreams() {
-        lock.lock()
-        let pending = Array(streamCancellations.values)
-        streamCancellations.removeAll()
-        lock.unlock()
-        pending.forEach { $0() }
+        let pending: [EngineStreamEntry] = lock.withLock {
+            let values = Array(streamEntries.values)
+            streamEntries.removeAll()
+            earlyCancelledStreams.removeAll()
+            return values
+        }
+        pending.forEach { $0.cancel() }
     }
 
     func registerControl(requestID: String, entry: EngineControlEntry) {
@@ -167,8 +221,11 @@ public final class EngineIPCServer: @unchecked Sendable {
     private var nextEpoch: UInt64 = 1
     private var activeController: EngineServerConnectionState?
     private var unauthenticatedConnections: Set<UUID> = []
+    private var boundSocketIdentity: (dev: dev_t, ino: ino_t)?
+    private var boundNonceIdentity: (dev: dev_t, ino: ino_t)?
     private static let maxUnauthenticatedConnections = 16
     fileprivate static let maxPreAuthPayloadBytes = 64 * 1024
+    private static let preAuthHandshakeTimeoutSeconds: Int64 = 10
 
     public var activeControllerPeerIdentity: EnginePeerIdentity? {
         lock.withLock { activeController?.peerIdentity }
@@ -188,50 +245,94 @@ public final class EngineIPCServer: @unchecked Sendable {
         self.delegate = delegate
     }
 
+    private func withSocketBindLock<T>(_ body: () throws -> T) throws -> T {
+        let lockPath = socketURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(socketURL.lastPathComponent).lock").path
+        let fd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            throw EnginePeerAuthError.unsafeDirectory("bind_lock_open_failed:\(errno)")
+        }
+        defer {
+            _ = flock(fd, LOCK_UN)
+            close(fd)
+        }
+        guard flock(fd, LOCK_EX) == 0 else {
+            throw EnginePeerAuthError.unsafeDirectory("bind_lock_flock_failed:\(errno)")
+        }
+        return try body()
+    }
+
+    private static func fileIdentity(at url: URL) -> (dev: dev_t, ino: ino_t)? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return nil }
+        return (st.st_dev, st.st_ino)
+    }
+
+    private static func unlinkIfIdentityMatches(url: URL, expected: (dev: dev_t, ino: ino_t)?) {
+        guard let expected, let actual = fileIdentity(at: url),
+              actual.dev == expected.dev, actual.ino == expected.ino else {
+            return
+        }
+        _ = unlink(url.path)
+    }
+
     public func start() throws {
         try EnginePeerAuthenticator.preparePrivateSocketDirectory(socketURL.deletingLastPathComponent())
-        try EnginePeerAuthenticator.reclaimStaleSocketIfSafe(at: socketURL)
 
         let mode = EnginePeerAuthenticator.currentSelfSigningMode(localTeamIDOverride: localTeamIDOverride)
-        let devNonce: String?
-        switch mode {
-        case .signedSelfVerificationFailed(let reason):
+        if case .signedSelfVerificationFailed(let reason) = mode {
             throw EnginePeerAuthError.codeSignatureInvalid(reason)
-        case .developerID:
-            try? FileManager.default.removeItem(at: nonceURL)
-            devNonce = nil
-        case .unsignedDev:
-            devNonce = try EnginePeerAuthenticator.generateAndWriteEphemeralNonce(to: nonceURL)
         }
 
         let group = MultiThreadedEventLoopGroup(numberOfThreads: max(2, min(4, System.coreCount)))
-        let bootstrap = ServerBootstrap(group: group)
-            .serverChannelOption(ChannelOptions.backlog, value: 64)
-            .childChannelInitializer { [weak self] channel in
-                guard let self else {
-                    return channel.close()
-                }
-                return channel.pipeline.addHandlers([
-                    ByteToMessageHandler(EngineFrameDecoder()),
-                    MessageToByteHandler(EngineFrameEncoder()),
-                    EngineIPCServerChannelHandler(server: self)
-                ])
-            }
-
+        var devNonce: String?
+        var sockID: (dev: dev_t, ino: ino_t)?
+        var nonceID: (dev: dev_t, ino: ino_t)?
         let boundChannel: Channel
         do {
-            boundChannel = try bootstrap.bind(unixDomainSocketPath: socketURL.path).wait()
+            boundChannel = try withSocketBindLock {
+                try EnginePeerAuthenticator.reclaimStaleSocketIfSafe(at: socketURL)
+                switch mode {
+                case .signedSelfVerificationFailed(let reason):
+                    throw EnginePeerAuthError.codeSignatureInvalid(reason)
+                case .developerID:
+                    _ = unlink(nonceURL.path)
+                    devNonce = nil
+                case .unsignedDev:
+                    devNonce = try EnginePeerAuthenticator.generateAndWriteEphemeralNonce(to: nonceURL)
+                    nonceID = Self.fileIdentity(at: nonceURL)
+                }
+
+                let bootstrap = ServerBootstrap(group: group)
+                    .serverChannelOption(ChannelOptions.backlog, value: 64)
+                    .childChannelInitializer { [weak self] channel in
+                        guard let self else {
+                            return channel.close()
+                        }
+                        let decoder = EngineFrameDecoder(initialMaxPayloadBytes: Self.maxPreAuthPayloadBytes)
+                        return channel.pipeline.addHandlers([
+                            ByteToMessageHandler(decoder),
+                            MessageToByteHandler(EngineFrameEncoder()),
+                            EngineIPCServerChannelHandler(server: self, decoder: decoder)
+                        ])
+                    }
+
+                let ch = try bootstrap.bind(unixDomainSocketPath: socketURL.path).wait()
+                try EnginePeerAuthenticator.tightenSocketPermissions(at: socketURL)
+                sockID = Self.fileIdentity(at: socketURL)
+                return ch
+            }
         } catch {
             try? group.syncShutdownGracefully()
             throw error
         }
 
-        try EnginePeerAuthenticator.tightenSocketPermissions(at: socketURL)
-
         lock.lock()
         self.group = group
         self.serverChannel = boundChannel
         self.activeNonceHex = devNonce
+        self.boundSocketIdentity = sockID
+        self.boundNonceIdentity = nonceID
         lock.unlock()
     }
 
@@ -240,24 +341,30 @@ public final class EngineIPCServer: @unchecked Sendable {
         let channel = serverChannel
         let group = group
         let controller = activeController
+        let sockID = boundSocketIdentity
+        let nonceID = boundNonceIdentity
         serverChannel = nil
         self.group = nil
         activeController = nil
+        boundSocketIdentity = nil
+        boundNonceIdentity = nil
         lock.unlock()
 
         controller?.cancelAllStreams()
         controller?.cancelAllControls()
         try? channel?.close().wait()
         try? group?.syncShutdownGracefully()
-        try? FileManager.default.removeItem(at: socketURL)
-        try? FileManager.default.removeItem(at: nonceURL)
+        try? withSocketBindLock {
+            Self.unlinkIfIdentityMatches(url: socketURL, expected: sockID)
+            Self.unlinkIfIdentityMatches(url: nonceURL, expected: nonceID)
+        }
     }
 
     public func broadcastEvent(_ event: EngineEventPush) {
         lock.lock()
         let controller = activeController
         lock.unlock()
-        guard let controller, controller.helloCompleted,
+        guard let controller, controller.isHelloCompleted,
               let payload = try? EngineJSONCodec.encode(event) else {
             return
         }
@@ -319,7 +426,7 @@ public final class EngineIPCServer: @unchecked Sendable {
             return
         }
 
-        guard state.helloCompleted else {
+        guard state.isHelloCompleted else {
             state.channel.close(promise: nil)
             return
         }
@@ -412,13 +519,20 @@ public final class EngineIPCServer: @unchecked Sendable {
                 return
             }
             let streamID = frame.streamID
-            let cancelFlag = EngineCancelFlag()
-            state.registerCancel(streamID: streamID) {
-                cancelFlag.cancel()
+            let entry = EngineStreamEntry()
+            guard state.registerStream(streamID, entry: entry) else {
+                let err = EngineInferError(status: 499, message: "Request cancelled", code: "request_cancelled", cancelled: true)
+                if let data = try? EngineJSONCodec.encode(err) {
+                    state.channel.writeAndFlush(
+                        EngineWireFrame(streamID: streamID, opcode: .inferError, flags: [.endOfStream], payload: data),
+                        promise: nil
+                    )
+                }
+                return
             }
-            let shouldCancel: @Sendable () -> Bool = { cancelFlag.isCancelled }
+            let shouldCancel: @Sendable () -> Bool = { entry.isCancelled || Task.isCancelled }
 
-            Task {
+            let task = Task {
                 defer { state.removeStream(streamID) }
                 do {
                     let complete = try await delegate.runInferenceStream(
@@ -470,6 +584,7 @@ public final class EngineIPCServer: @unchecked Sendable {
                     }
                 }
             }
+            entry.attach(task: task)
 
         case .inferCancel:
             state.cancelStream(frame.streamID)
@@ -494,7 +609,7 @@ public final class EngineIPCServer: @unchecked Sendable {
     }
 
     private func handleHello(_ frame: EngineWireFrame, state: EngineServerConnectionState) {
-        if state.helloCompleted || state.helloStarted || state.pendingHelloRequest != nil {
+        if state.isHelloCompleted || state.helloStarted || state.pendingHelloRequest != nil {
             sendHelloRejection("duplicate_hello", on: state)
             return
         }
@@ -572,7 +687,7 @@ public final class EngineIPCServer: @unchecked Sendable {
     }
 
     private func handleHelloResponse(_ frame: EngineWireFrame, state: EngineServerConnectionState) {
-        guard !state.helloCompleted,
+        guard !state.isHelloCompleted,
               frame.payload.count <= Self.maxPreAuthPayloadBytes,
               let req = state.pendingHelloRequest,
               let serverChallengeHex = state.pendingServerChallengeHex,
@@ -652,38 +767,56 @@ public final class EngineIPCServer: @unchecked Sendable {
                     self.sendHelloRejection("controller_already_attached", on: state)
                     return
                 }
-                let previousController = self.activeController
-                let epoch = self.nextEpoch
-                self.nextEpoch += 1
-                state.controllerEpoch = epoch
-                state.helloCompleted = true
-                self.unauthenticatedConnections.remove(state.id)
-                self.activeController = state
                 self.lock.unlock()
 
-                if let previousController, previousController.id != state.id {
-                    previousController.cancelAllStreams()
-                    previousController.cancelAllControls()
-                    previousController.channel.close(promise: nil)
-                }
-
-                Task {
+                Task { [weak self] in
+                    guard let self else { return }
                     let snapshot = await self.delegate?.currentEngineSnapshot()
-                    let ack = EngineHelloAck(
-                        accepted: true,
-                        controllerEpoch: epoch,
-                        privacyEligible: privacyEligible,
-                        snapshot: snapshot,
-                        serverNonceHex: expectedNonce
-                    )
-                    guard let data = try? EngineJSONCodec.encode(ack) else {
-                        state.channel.close(promise: nil)
-                        return
+                    loop.execute { [weak self] in
+                        guard let self, state.channel.isActive, !state.isHelloCompleted else {
+                            return
+                        }
+                        self.lock.lock()
+                        if let existing = self.activeController,
+                           existing.id != state.id,
+                           existing.channel.isActive,
+                           !req.forceTakeover {
+                            self.lock.unlock()
+                            self.sendHelloRejection("controller_already_attached", on: state)
+                            return
+                        }
+                        let previousController = self.activeController
+                        let epoch = self.nextEpoch
+                        self.nextEpoch += 1
+                        state.controllerEpoch = epoch
+                        let ack = EngineHelloAck(
+                            accepted: true,
+                            controllerEpoch: epoch,
+                            privacyEligible: privacyEligible,
+                            snapshot: snapshot,
+                            serverNonceHex: expectedNonce
+                        )
+                        guard let data = try? EngineJSONCodec.encode(ack) else {
+                            self.lock.unlock()
+                            state.channel.close(promise: nil)
+                            return
+                        }
+                        state.setHelloCompleted(true)
+                        self.unauthenticatedConnections.remove(state.id)
+                        self.activeController = state
+                        self.lock.unlock()
+
+                        state.frameDecoder?.raiseMaxPayloadBytes(EngineWireFrame.maxPayloadBytes)
+                        if let previousController, previousController.id != state.id {
+                            previousController.cancelAllStreams()
+                            previousController.cancelAllControls()
+                            previousController.channel.close(promise: nil)
+                        }
+                        state.channel.writeAndFlush(
+                            EngineWireFrame(streamID: 0, opcode: .helloAck, payload: data),
+                            promise: nil
+                        )
                     }
-                    state.channel.writeAndFlush(
-                        EngineWireFrame(streamID: 0, opcode: .helloAck, payload: data),
-                        promise: nil
-                    )
                 }
             }
         }
@@ -705,16 +838,20 @@ private final class EngineIPCServerChannelHandler: ChannelInboundHandler, @unche
     typealias InboundIn = EngineWireFrame
 
     private weak var server: EngineIPCServer?
+    private weak var decoder: EngineFrameDecoder?
     private var state: EngineServerConnectionState?
     private var pendingFrames: [EngineWireFrame] = []
+    private var preAuthTimeoutTask: Scheduled<Void>?
     private static let maxPendingFramesBeforeAuth = 4
 
-    init(server: EngineIPCServer) {
+    init(server: EngineIPCServer, decoder: EngineFrameDecoder) {
         self.server = server
+        self.decoder = decoder
     }
 
     func channelActive(context: ChannelHandlerContext) {
         let connState = EngineServerConnectionState(channel: context.channel)
+        connState.frameDecoder = decoder
         self.state = connState
         guard let server else {
             context.close(promise: nil)
@@ -726,6 +863,11 @@ private final class EngineIPCServerChannelHandler: ChannelInboundHandler, @unche
         }
         let loop = context.eventLoop
         let channel = context.channel
+        preAuthTimeoutTask = loop.scheduleTask(in: .seconds(10)) { [weak server] in
+            guard !connState.isHelloCompleted else { return }
+            server?.handleDisconnect(state: connState)
+            channel.close(promise: nil)
+        }
         server.verifyPeer(on: channel).whenComplete { [weak self] result in
             loop.execute {
                 switch result {
@@ -739,6 +881,8 @@ private final class EngineIPCServerChannelHandler: ChannelInboundHandler, @unche
                     }
                 case .failure:
                     self?.pendingFrames.removeAll()
+                    self?.preAuthTimeoutTask?.cancel()
+                    self?.preAuthTimeoutTask = nil
                     server.handleDisconnect(state: connState)
                     channel.close(promise: nil)
                 }
@@ -749,8 +893,13 @@ private final class EngineIPCServerChannelHandler: ChannelInboundHandler, @unche
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let frame = unwrapInboundIn(data)
         guard let state else { return }
-        if !state.helloCompleted && frame.payload.count > EngineIPCServer.maxPreAuthPayloadBytes {
+        if state.isHelloCompleted {
+            preAuthTimeoutTask?.cancel()
+            preAuthTimeoutTask = nil
+        } else if frame.payload.count > EngineIPCServer.maxPreAuthPayloadBytes {
             pendingFrames.removeAll()
+            preAuthTimeoutTask?.cancel()
+            preAuthTimeoutTask = nil
             context.close(promise: nil)
             return
         }
@@ -768,6 +917,8 @@ private final class EngineIPCServerChannelHandler: ChannelInboundHandler, @unche
     }
 
     func channelInactive(context: ChannelHandlerContext) {
+        preAuthTimeoutTask?.cancel()
+        preAuthTimeoutTask = nil
         if let state {
             server?.handleDisconnect(state: state)
         }

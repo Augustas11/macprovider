@@ -5,7 +5,15 @@ import Foundation
 struct CompatibilitySetRollbackPlan: Equatable, Sendable {
     static let schemaVersion = "macprovider.compatibility-set-rollback-plan.v1"
     static let protocolVersion = "macprovider.compatibility-set-transaction.v1"
-    static let supportedActivationCheckpoints = CompatibilitySetCutoverPhase.allCases.map(\.rawValue)
+    static let supportedActivationCheckpoints = [
+        "owned_resources_removed",
+        "owned_resources_activated",
+        "watchdog_script_activated",
+        "provider_plist_activated",
+        "watchdog_plist_activated",
+        "binary_activated",
+        "malibu_app_activated",
+    ]
     static let supportedRollbackOrder = [
         "release_resources", "catalog", "updater_rollback", "watchdog", "launchd",
         "malibu_app", "provider_cli",

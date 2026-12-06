@@ -877,6 +877,13 @@ jobs:
           cp "$WORK/compatibility-set.json" phase3-binary/dist/compatibility-set.json
           rm -f "$COMPATIBILITY_SIGNING_KEY"
 
+          has_manifest_engine="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("1" if "malibu_engine" in d.get("signed",{}).get("components",{}) else "0")' "$WORK/compatibility-set.json")"
+          if [ "$has_manifest_engine" = "1" ]; then
+            [ -f "$WORK/malibu-engine" ] || { echo "::error::Stage B manifest requires malibu-engine in payload" >&2; exit 1; }
+          else
+            [ ! -e "$WORK/malibu-engine" ] || { echo "::error::Stage A manifest must not carry unmanifested malibu-engine" >&2; exit 1; }
+          fi
+
           codesign --force \
             --options runtime \
             --timestamp \

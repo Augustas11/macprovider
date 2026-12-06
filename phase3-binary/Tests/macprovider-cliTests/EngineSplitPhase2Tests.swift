@@ -340,6 +340,350 @@ final class EngineSplitPhase2Tests: XCTestCase {
         try tx.restore()
         XCTAssertFalse(FileManager.default.fileExists(atPath: installedEngine.path))
     }
+
+    func testExternalTenantMidStreamDisconnectChargesTokensAgainstTPMCap() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let delegate = SplitPhase2StreamingDelegate()
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack = try await client.connect()
+        let remote = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack.snapshot,
+            client: client
+        )
+        let spec = EngineTenantSpec(
+            tenantID: "tenant-disc",
+            tokenSHA256: EngineExternalTenantStore.sha256Hex(token: "tok-disc"),
+            maxSlots: 1,
+            rpmCap: 20,
+            tpmCap: 1,
+            enabled: true
+        )
+        let store = EngineExternalTenantStore(specs: [spec])
+        let arbiter = EngineAdmissionArbiter(totalSlots: 1, reservedMalibuSlots: 0, tenantStore: store)
+        let status = ProviderStatus(
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: 1)
+        )
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        let channel = try await ServerBootstrap(group: group)
+            .childChannelInitializer { ch in
+                ch.pipeline.configureHTTPServerPipeline().flatMap {
+                    ch.pipeline.addHandler(RouterHandler(
+                        modelID: "mlx-community/Test-Model",
+                        providerID: "fixture-provider",
+                        coordinatorURL: nil,
+                        modelRuntime: remote,
+                        providerStatus: status,
+                        warmSwapEnabled: false,
+                        maxBodyBytes: 1_000_000,
+                        receiptBuilder: nil,
+                        externalTenantStore: store,
+                        admissionArbiter: arbiter
+                    ))
+                }
+            }
+            .bind(host: "127.0.0.1", port: 0).get()
+        let port = try XCTUnwrap(channel.localAddress?.port)
+
+        do {
+            // Connect with raw TCP socket so we can drop mid-stream after first SSE chunk.
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            var sa = sockaddr_in()
+            sa.sin_family = sa_family_t(AF_INET)
+            sa.sin_port = in_port_t(port).bigEndian
+            sa.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let connRC = withUnsafePointer(to: &sa) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            XCTAssertEqual(connRC, 0)
+            let body = #"{"model":"mlx-community/Test-Model","stream":true,"messages":[{"role":"user","content":"please stream partial response tokens before disconnect"}]}"#
+            let rawReq = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer tok-disc\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+            let reqData = Data(rawReq.utf8)
+            _ = reqData.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, reqData.count, 0) }
+            var timeout = timeval(tv_sec: 3, tv_usec: 0)
+            _ = withUnsafePointer(to: &timeout) {
+                Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
+            }
+            var received = Data()
+            var buf = [UInt8](repeating: 0, count: 1024)
+            while true {
+                let n = Darwin.recv(fd, &buf, buf.count, 0)
+                if n <= 0 { break }
+                received.append(contentsOf: buf.prefix(n))
+                if String(data: received, encoding: .utf8)?.contains("partial token chunk") == true {
+                    break
+                }
+            }
+            XCTAssertTrue(String(data: received, encoding: .utf8)?.contains("partial token chunk") == true)
+            Darwin.close(fd)
+
+            // Wait for channelInactive cancellation & slot release to charge tokens against tpmCap=1.
+            var hitTPMLimit = false
+            for _ in 0..<80 {
+                switch store.tryReserveSlot(for: spec) {
+                case .rateLimitTPM:
+                    hitTPMLimit = true
+                case nil:
+                    store.releaseSlot(tenantID: spec.tenantID, completed: true, promptTokens: 0, completionTokens: 0)
+                default:
+                    break
+                }
+                if hitTPMLimit { break }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            XCTAssertTrue(hitTPMLimit, "Mid-stream external tenant disconnect must still charge tokens against tpmCap")
+        } catch {
+            try? await channel.close().get()
+            try? await group.shutdownGracefully()
+            await remote.detach(keepWarm: true)
+            throw error
+        }
+        try? await channel.close().get()
+        try? await group.shutdownGracefully()
+        await remote.detach(keepWarm: true)
+    }
+
+    func testControlSocketKVPurgePreservesUnavailableWhenEngineUnavailableAndLegacyRuns() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let delegate = MockSplitPhase2IPCDelegate(kvPurgeUnavailable: true)
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack = try await client.connect()
+        let remote = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack.snapshot,
+            client: client
+        )
+
+        let ctlSocket = dir.appendingPathComponent("control.sock")
+        let ctlServer = ControlSocketServer(
+            socketPath: ctlSocket,
+            modelRuntime: remote,
+            idleTimeoutSeconds: 0.2,
+            legacyProviderKVPurge: { _, _ in (entriesRemoved: 3, bytesFreed: 128, failed: false) }
+        )
+        try await ctlServer.start()
+        let conn = try await ControlSocketClient.connect(socketPath: ctlSocket)
+        try await conn.send(.kvCachePurgeRequest(mode: "all", key: nil))
+        let response = try await conn.receive(timeout: 2)
+        await conn.close()
+        await ctlServer.stop()
+        await remote.detach(keepWarm: true)
+
+        guard case let .kvCachePurgeResponse(status, entriesRemoved, bytesFreed, detail) = response else {
+            return XCTFail("Expected kvCachePurgeResponse, got \(response)")
+        }
+        XCTAssertEqual(status, "unavailable")
+        XCTAssertEqual(entriesRemoved, 3)
+        XCTAssertEqual(bytesFreed, 128)
+        XCTAssertEqual(detail, "disk_tier_disabled")
+    }
+
+    func testEngineRuntimeSnapshotToRemoteRuntimeSnapshotPreservesCBAndMTPTelemetry() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let mtpStatus = EngineNativeMTPStatusSnapshot(
+            supported: true,
+            enabled: true,
+            mode: "active",
+            family: "glm5",
+            proposalDepth: 3,
+            requestsSinceReset: 4,
+            proposedTokens: 12,
+            acceptedTokens: 9,
+            rejectedTokens: 3,
+            bonusTokens: 2,
+            committedTokens: 11,
+            targetForwards: 5,
+            mtpForwards: 4,
+            preoutputFallbacks: 0,
+            postoutputFailures: 0,
+            capacityRejections: 0,
+            acceptedByPosition: [4, 3, 2],
+            verificationOverheadMS: 7,
+            throughputDeltaPPM: 125_000,
+            resetGeneration: 2,
+            lastReason: "active"
+        )
+        let richSnap = EngineRuntimeSnapshot(
+            instanceID: "eng-rich",
+            snapshotSequence: 9,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 12,
+            state: "ready",
+            modelID: "mlx-community/GLM-Test",
+            modelLoaded: true,
+            modelHash: "hash-rich",
+            modelHashAlgorithm: "sha256",
+            weightsManifestSHA256: "wm-rich",
+            weightsManifestAlgorithm: "manifest-v1",
+            decodePathDigest: DecodePathIdentity.digest,
+            privacyEligible: true,
+            slotsTotal: 4,
+            slotsFree: 2,
+            continuousBatchingMode: "on",
+            continuousBatchingActive: true,
+            cbPolicyLoadStatus: "verified",
+            cbPolicyAuthorized: true,
+            cbPolicyReleaseID: "cb-rel-42",
+            cbPolicyVersion: "3",
+            cbPolicySHA256: "cb-sha",
+            cbPolicySignerKeyID: "signer-1",
+            cbPolicyExpiresAt: nil,
+            cbPolicyTupleSHA256: "cb-tuple-sha",
+            cbPolicyCachedTurnsAuthorized: true,
+            cbPolicyEmergencyOffOverride: false,
+            cbLocalProofResult: "passed",
+            cbDecisionReason: "policy_admitted",
+            cbPagedKVDecision: "paged_kv_enabled",
+            cbCacheClass: "kv_cache_quantized",
+            cbSchedulerWaitingCount: 2,
+            cbSchedulerSharedForwardCalls: 18,
+            cbSchedulerMaxObservedBatchDepth: 4,
+            smallMRoute: "split_small_m",
+            smallMRouteReason: "allow_small_m",
+            smallMRouteMixed: true,
+            smallMRouteRequests: ["split": 5],
+            smallMRouteAdmissions: ["split": 4],
+            specDecodeDraftModelID: "mlx-community/GLM-Draft",
+            specDecodeNumDraftTokens: 4,
+            hasTargetCompatibleDraft: true,
+            nativeMTPSupported: true,
+            nativeMTPMode: "active",
+            nativeMTPStatus: mtpStatus
+        )
+        let delegate = MockSplitPhase2IPCDelegate(customSnapshot: richSnap)
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack = try await client.connect()
+        let remote = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack.snapshot,
+            client: client
+        )
+        defer { Task { await remote.detach(keepWarm: true) } }
+
+        let runtimeSnap = await remote.currentSnapshot()
+        XCTAssertEqual(runtimeSnap.draftModelID, "mlx-community/GLM-Draft")
+        XCTAssertEqual(runtimeSnap.draftTargetModelID, "mlx-community/GLM-Test")
+        XCTAssertEqual(runtimeSnap.numDraftTokens, 4)
+        let cb = try XCTUnwrap(runtimeSnap.continuousBatching)
+        XCTAssertTrue(cb.active)
+        XCTAssertEqual(cb.pagedKVDecision, "paged_kv_enabled")
+        XCTAssertEqual(cb.policy.releaseID, "cb-rel-42")
+        let scheduler = try XCTUnwrap(cb.scheduler)
+        XCTAssertEqual(scheduler.activeDecodeRows, 2)
+        XCTAssertEqual(scheduler.waitingCount, 2)
+        XCTAssertEqual(scheduler.maxObservedBatchDepth, 4)
+        XCTAssertEqual(scheduler.sharedForwardCalls, 18)
+        XCTAssertEqual(runtimeSnap.nativeMTPStatus.family, "glm5")
+        XCTAssertEqual(runtimeSnap.nativeMTPStatus.committedTokens, 11)
+        XCTAssertEqual(runtimeSnap.nativeMTPStatus.acceptedByPosition, [4, 3, 2])
+        let wireSnap = await remote.cachedEngineSnapshot()
+        XCTAssertEqual(wireSnap?.smallMRoute, "split_small_m")
+        XCTAssertEqual(wireSnap?.smallMRouteReason, "allow_small_m")
+        XCTAssertEqual(wireSnap?.smallMRouteMixed, true)
+        XCTAssertEqual(wireSnap?.smallMRouteRequests, ["split": 5])
+        XCTAssertEqual(wireSnap?.smallMRouteAdmissions, ["split": 4])
+    }
+
+    func testSelfUpdateReloadCompatibilityLaunchdJobsHandlesStageBEnginePlist() throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("stageb-reload-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let launchAgents = home.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        try FileManager.default.createDirectory(at: launchAgents, withIntermediateDirectories: true)
+        for label in [SelfUpdate.watchdogLaunchdLabel, SelfUpdate.launchdLabel, SelfUpdate.engineLaunchdLabel] {
+            try Data("plist".utf8).write(to: launchAgents.appendingPathComponent("\(label).plist"))
+        }
+        var commands: [([String], Bool)] = []
+        try SelfUpdate.reloadCompatibilityLaunchdJobs(
+            homeDirectory: home,
+            uid: 501,
+            serviceLoaded: { label in
+                label == SelfUpdate.watchdogLaunchdLabel || label == SelfUpdate.engineLaunchdLabel
+            },
+            servicePresent: { _ in false },
+            loadedServiceLabels: { [SelfUpdate.engineLaunchdLabel] },
+            runLaunchctl: { commands.append(($0, $1)) }
+        )
+
+        let rendered = commands.map { $0.0.joined(separator: " ") }
+        XCTAssertTrue(rendered.contains { $0.contains("bootout gui/501/\(SelfUpdate.engineLaunchdLabel)") })
+        XCTAssertTrue(rendered.contains {
+            $0.contains("bootstrap gui/501 \(launchAgents.appendingPathComponent("\(SelfUpdate.engineLaunchdLabel).plist").path)")
+        })
+        XCTAssertTrue(rendered.contains {
+            $0.contains("bootstrap gui/501 \(launchAgents.appendingPathComponent("\(SelfUpdate.watchdogLaunchdLabel).plist").path)")
+        })
+        XCTAssertTrue(rendered.contains {
+            $0.contains("bootstrap gui/501 \(launchAgents.appendingPathComponent("\(SelfUpdate.providerReloadLaunchdLabel).plist").path)")
+        })
+    }
 }
 
 private final class Phase2LockedBool: @unchecked Sendable {
@@ -350,8 +694,16 @@ private final class Phase2LockedBool: @unchecked Sendable {
 }
 
 private final class MockSplitPhase2IPCDelegate: EngineIPCServerDelegate, @unchecked Sendable {
+    private let kvPurgeUnavailable: Bool
+    private let customSnapshot: EngineRuntimeSnapshot?
+
+    init(kvPurgeUnavailable: Bool = false, customSnapshot: EngineRuntimeSnapshot? = nil) {
+        self.kvPurgeUnavailable = kvPurgeUnavailable
+        self.customSnapshot = customSnapshot
+    }
+
     func currentEngineSnapshot() async -> EngineRuntimeSnapshot {
-        EngineRuntimeSnapshot(
+        customSnapshot ?? EngineRuntimeSnapshot(
             instanceID: "eng-p2",
             snapshotSequence: 1,
             pid: Int(getpid()),
@@ -366,7 +718,11 @@ private final class MockSplitPhase2IPCDelegate: EngineIPCServerDelegate, @unchec
     }
 
     func handleControlRequest(_ request: EngineControlRequest) async -> EngineControlResponse {
-        EngineControlResponse(
+        if kvPurgeUnavailable && request.action == "kv_cache_purge" {
+            let payload = Data(#"{"status":"unavailable","entries_removed":0,"bytes_freed":0,"detail":"disk_tier_disabled"}"#.utf8)
+            return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
+        }
+        return EngineControlResponse(
             requestID: request.requestID,
             ok: false,
             errorCode: "simulated_control_error",
@@ -393,6 +749,61 @@ private final class MockSplitPhase2IPCDelegate: EngineIPCServerDelegate, @unchec
             finishReason: "stop",
             promptTokens: 1,
             completionTokens: 1,
+            modelHashObserved: nil,
+            settlementDisposition: "eligible_owner"
+        )
+    }
+
+    func handleControllerDetach(controllerEpoch: UInt64, keepWarm: Bool) async {}
+}
+
+private final class SplitPhase2StreamingDelegate: EngineIPCServerDelegate, @unchecked Sendable {
+    func currentEngineSnapshot() async -> EngineRuntimeSnapshot {
+        EngineRuntimeSnapshot(
+            instanceID: "eng-stream",
+            snapshotSequence: 1,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 1,
+            state: "ready",
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            slotsTotal: 1,
+            slotsFree: 1
+        )
+    }
+
+    func handleControlRequest(_ request: EngineControlRequest) async -> EngineControlResponse {
+        EngineControlResponse(requestID: request.requestID, ok: true)
+    }
+
+    func runInferenceStream(
+        _ request: EngineInferRequest,
+        streamID: UInt64,
+        onAdmitted: @escaping @Sendable (EngineInferAdmitted) async -> Void,
+        onChunk: @escaping @Sendable (EngineInferChunk) async -> Void,
+        shouldCancel: @escaping @Sendable () -> Bool
+    ) async throws -> EngineInferComplete {
+        await onAdmitted(EngineInferAdmitted(
+            modelID: request.model,
+            modelHash: nil,
+            modelHashAlgorithm: nil,
+            weightsManifestSHA256: nil,
+            weightsManifestAlgorithm: nil
+        ))
+        await onChunk(EngineInferChunk(seq: 0, kind: .content, text: "partial token chunk "))
+        for _ in 0..<80 {
+            if shouldCancel() {
+                throw CancellationError()
+            }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        return EngineInferComplete(
+            content: "partial token chunk done",
+            finishReason: "stop",
+            promptTokens: 8,
+            completionTokens: 4,
             modelHashObserved: nil,
             settlementDisposition: "eligible_owner"
         )

@@ -573,8 +573,8 @@ struct ServeCommand: AsyncParsableCommand {
     @Option(name: .customLong("engine-port"), help: "Loopback HTTP port advertised by the attached malibu-engine.")
     var enginePort: Int?
 
-    @Option(name: .customLong("engine-attach-timeout"), help: "Seconds to wait for malibu-engine socket availability on attach. Default 10; range 0...120.")
-    var engineAttachTimeout: Double = 10
+    @Option(name: .customLong("engine-attach-timeout"), help: "Seconds to wait for malibu-engine socket availability on attach. Default 120; range 0...120.")
+    var engineAttachTimeout: Double = 120
 
     @Option(name: .customLong("shard-group"), help: ArgumentHelp("Serve as the head (stage 0) of a SPEC-051 shard group described by this macprovider.shard-group-config.v1 file. Start the members first.", visibility: .hidden))
     var shardGroup: String?
@@ -3160,6 +3160,11 @@ struct ServeCommand: AsyncParsableCommand {
                 }
             },
             harden: { loaded in
+                if attachEngine && (loaded.privacyClassBeta || loaded.relayBlindEnabled) {
+                    throw ValidationError(
+                        "split-engine (--attach-engine) is not supported with privacy_class_beta or relay_blind_enabled until SPEC-049 defines dual-binary attestation"
+                    )
+                }
                 _ = try Self.validatePrivacyLabIdentityScopeIfRequested(
                     config: loaded,
                     isolateLifecycle: isolateLifecycleForPrivacy,
@@ -3179,8 +3184,9 @@ struct ServeCommand: AsyncParsableCommand {
                 }
             },
             // SPEC-049-R024: automatic mode only for a serving provider that
-            // joins the coordinator; autotune candidates, --no-join, and --local-only stay off.
-            automatic: autotuneCandidate || noJoin || localOnly ? nil : PrivacyAutoEnrollment.liveHooks(
+            // joins the coordinator; autotune candidates, --no-join, --local-only,
+            // and split-engine --attach-engine stay off.
+            automatic: autotuneCandidate || noJoin || localOnly || attachEngine ? nil : PrivacyAutoEnrollment.liveHooks(
                 labIdentityScope: { config in
                     try PrivacyLabIdentityScope.validatedIfRequested(
                         config: config,
@@ -4298,18 +4304,26 @@ struct ServeCommand: AsyncParsableCommand {
                     socketURL: socketURL,
                     cliVersion: CoordinatorClient.binaryVersion,
                     initialSnapshot: ack.snapshot,
-                    client: client
+                    client: client,
+                    attachTimeoutSeconds: engineAttachTimeout
                 )
+                let allowedReconnectTargets = Set((resolved.supportedModels ?? []).map { $0.lowercased() })
                 await remote.setExpectedModelValidator { snap in
+                    let reconnectedID = snap?.modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isSupportedTarget = reconnectedID.map { allowedReconnectTargets.contains($0.lowercased()) } ?? false
                     try Self.validateAttachedEngineModel(
-                        configuredModel: attachExpectedModel,
+                        configuredModel: isSupportedTarget ? reconnectedID : attachExpectedModel,
                         catalogModelID: attachCatalogModelID,
                         poolModelID: attachPoolModelID,
-                        configuredArtifactPath: attachExpectedArtifactPath,
-                        configuredArtifactSHA256: attachExpectedSHA256,
+                        configuredArtifactPath: isSupportedTarget ? nil : attachExpectedArtifactPath,
+                        configuredArtifactSHA256: isSupportedTarget ? nil : attachExpectedSHA256,
                         joiningCoordinator: attachJoiningCoordinator,
                         engineSnapshot: snap
                     )
+                    if (resolved.privacyClassBeta || resolved.relayBlindEnabled)
+                        && snap?.privacyEligible != true {
+                        throw ValidationError("attached malibu-engine is not privacy_class eligible")
+                    }
                 }
                 await remote.setConnectionLostHandler {
                     FileHandle.standardError.write(Data(
@@ -4749,6 +4763,7 @@ struct ServeCommand: AsyncParsableCommand {
             print("event=thermal_state_changed from=\(old.label) to=\(new.label) throttled=\(throttled) slots_free=\(slots)")
         }
         await thermalGate.startObserving()
+        let attachedEngineSnap = await remoteEngineRuntime?.cachedEngineSnapshot()
         let providerStatus = ProviderStatus(
             modelID: resolved.model,
             modelLoaded: await modelRuntime.isLoaded,
@@ -4757,8 +4772,10 @@ struct ServeCommand: AsyncParsableCommand {
             modelHashAlgorithm: await modelRuntime.loadedModelHashAlgorithm,
             weightsManifestSHA256: await modelRuntime.loadedWeightsManifestSHA256,
             thermalGate: thermalGate,
-            specDecodeDraftModelID: speculativeCacheWrapValidated ? resolved.draftModel : nil,
-            specDecodeNumDraftTokens: speculativeCacheWrapValidated ? resolved.numDraftTokens : nil,
+            specDecodeDraftModelID: attachedEngineSnap?.specDecodeDraftModelID
+                ?? (speculativeCacheWrapValidated ? resolved.draftModel : nil),
+            specDecodeNumDraftTokens: attachedEngineSnap?.specDecodeNumDraftTokens
+                ?? (speculativeCacheWrapValidated ? resolved.numDraftTokens : nil),
             providerID: resolved.providerID
         )
         await providerStatus.setLocalPriorityPolicy(LocalPriorityPolicy(
@@ -5314,7 +5331,7 @@ struct ServeCommand: AsyncParsableCommand {
                     binding: startupPreflight.runtimeBinding,
                     hasCatalogTrust: startupPreflight.catalogTrust != nil,
                     slotCount: nativeMTPLoaderSlotCount,
-                    excluded: autotuneCandidate || smallMRouteInputs.shardGroupRole
+                    excluded: autotuneCandidate || smallMRouteInputs.shardGroupRole || attachEngine
                 ),
                 receiptIdentitySigningKeyCandidates: admissionIdentitySigningKeyCandidates,
                 persistReceiptIdentitySigningKey: persistAdmissionIdentitySigningKey,

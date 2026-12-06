@@ -111,6 +111,7 @@ struct SelfUpdate {
     /// (#2036). The largest asset is under 50 MB today.
     static let maxReleaseAssetBytes: Int64 = 256 * 1_024 * 1_024
     static let launchdLabel = "live.malibu.provider"
+    static let engineLaunchdLabel = "live.malibu.engine"
     static let watchdogLaunchdLabel = "live.malibu.provider-watchdog"
     static let providerReloadLaunchdLabel = "\(launchdLabel)-compatibility-reload"
     static let legacyProviderReloadLaunchdLabelPrefix = "\(providerReloadLaunchdLabel)."
@@ -814,6 +815,15 @@ struct SelfUpdate {
             guard hasStagedEngineBinary else {
                 throw UpdateError.missingReleaseResource("malibu-engine")
             }
+        } else if hasStagedEngineBinary {
+            throw UpdateError.compatibilityManifestInvalid("stage_a_unexpected_malibu_engine")
+        }
+        let splitEnginePlist = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(Self.engineLaunchdLabel).plist")
+        if FileManager.default.fileExists(atPath: splitEnginePlist.path),
+           !compatibilityManifest.includesMalibuEngine
+        {
+            throw UpdateError.compatibilityManifestInvalid("split_engine_stage_a_downgrade_disallowed")
         }
         if hasStagedEngineBinary {
             if stagedCLIValidator == nil {
@@ -2171,6 +2181,7 @@ struct SelfUpdate {
         let launchAgents = homeDirectory.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
         let watchdogPlist = launchAgents.appendingPathComponent("\(watchdogLaunchdLabel).plist")
         let providerPlist = launchAgents.appendingPathComponent("\(launchdLabel).plist")
+        let enginePlist = launchAgents.appendingPathComponent("\(engineLaunchdLabel).plist")
         let providerReloadPlist = launchAgents.appendingPathComponent(
             "\(providerReloadLaunchdLabel).plist"
         )
@@ -2210,6 +2221,36 @@ struct SelfUpdate {
         ) {
             do {
                 try runLaunchctl(arguments, false)
+            } catch {
+                try? removeLaunchdHelperIfPresent(providerReloadPlist)
+                throw error
+            }
+        }
+        if FileManager.default.fileExists(atPath: enginePlist.path) {
+            do {
+                if try servicePresent(engineLaunchdLabel) {
+                    try fenceLaunchdServiceIfPresent(
+                        label: engineLaunchdLabel,
+                        uid: uid,
+                        servicePresent: servicePresent,
+                        runLaunchctl: runLaunchctl
+                    )
+                } else if try serviceLoaded(engineLaunchdLabel) {
+                    try runLaunchctl(["bootout", "\(domain)/\(engineLaunchdLabel)"], false)
+                }
+                try runLaunchctl(["bootstrap", domain, enginePlist.path], false)
+            } catch {
+                try? removeLaunchdHelperIfPresent(providerReloadPlist)
+                throw error
+            }
+        } else if try servicePresent(engineLaunchdLabel) {
+            do {
+                try fenceLaunchdServiceIfPresent(
+                    label: engineLaunchdLabel,
+                    uid: uid,
+                    servicePresent: servicePresent,
+                    runLaunchctl: runLaunchctl
+                )
             } catch {
                 try? removeLaunchdHelperIfPresent(providerReloadPlist)
                 throw error
@@ -3258,12 +3299,13 @@ struct ProviderReleasePayloadTransaction {
             where entry.lastPathComponent != "macprovider-cli"
         {
             let destination = installDirectory.appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
-            try fileManager.moveItem(
-                at: entry,
-                to: destination
-            )
             if entry.lastPathComponent == "malibu-engine" {
-                _ = chmod(destination.path, 0o755)
+                try markerStore.atomicCopyNoFollow(from: entry, to: destination, mode: 0o755)
+            } else {
+                try fileManager.moveItem(
+                    at: entry,
+                    to: destination
+                )
             }
         }
         try markerStore.atomicCopyNoFollow(
@@ -3278,12 +3320,13 @@ struct ProviderReleasePayloadTransaction {
         let backupEntries = try Self.ownedEntries(in: backupDirectory, fileManager: fileManager)
         for entry in backupEntries where entry.lastPathComponent != "macprovider-cli" {
             let destination = installDirectory.appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
-            try fileManager.copyItem(
-                at: entry,
-                to: destination
-            )
             if entry.lastPathComponent == "malibu-engine" {
-                _ = chmod(destination.path, 0o755)
+                try markerStore.atomicCopyNoFollow(from: entry, to: destination, mode: 0o755)
+            } else {
+                try fileManager.copyItem(
+                    at: entry,
+                    to: destination
+                )
             }
         }
         let backupBinary = backupDirectory.appendingPathComponent("macprovider-cli")
@@ -3370,7 +3413,7 @@ struct ProviderReleasePayloadTransaction {
             return components["malibu_engine"] != nil
         }()
         let isStageB = actualLocalArtifacts == stageBLocalArtifacts
-        guard (actualLocalArtifacts == stageALocalArtifacts && !manifestDeclaresEngine)
+        guard (actualLocalArtifacts == stageALocalArtifacts && !hasEngineBinary && !manifestDeclaresEngine)
                 || (isStageB && hasEngineBinary && manifestDeclaresEngine)
         else {
             throw UpdateError.missingReleaseResource("compatibility-set-local members")

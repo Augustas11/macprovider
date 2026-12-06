@@ -1389,7 +1389,8 @@ final class AutoUpdateTests: XCTestCase {
     }
 
     func testInterruptedCompatibilitySetCutoverRecoversAtEveryDestructivePhase() throws {
-        for phase in CompatibilitySetCutoverPhase.allCases {
+        for phase in CompatibilitySetCutoverPhase.allCases
+        where phase != .enginePlistActivated && phase != .engineBinaryActivated {
             let fixture = try TempHome()
             let manifestSigningKey = P256.Signing.PrivateKey()
             let manifestPublicKey = manifestSigningKey.publicKey.pemRepresentation
@@ -1585,6 +1586,257 @@ final class AutoUpdateTests: XCTestCase {
                 FileManager.default.fileExists(atPath: restartedStore.pendingURL.path),
                 "phase \(phase.rawValue)"
             )
+        }
+    }
+
+    func testStageBSplitEngineCutoverPreservationAndDowngradeGuards() throws {
+        let engineTemplate = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict>
+        <key>Label</key><string>live.malibu.engine</string>
+        <key>ProgramArguments</key><array><string>__ENGINE_BINARY_PATH__</string><string>serve</string><string>--config</string><string>__CONFIG_PATH__</string></array>
+        <key>StandardOutPath</key><string>__LOG_DIR__/malibu-engine.out.log</string>
+        <key>WorkingDirectory</key><string>__USER_HOME__/macprovider</string>
+        </dict></plist>
+        """
+
+        @discardableResult
+        func populateStageResources(in dir: URL, prefix: String, includeEngine: Bool, includeEngineTemplate: Bool) throws -> Data {
+            try writeOwnedReleaseResources(in: dir, prefix: prefix)
+            let localArtifacts = dir.appendingPathComponent(
+                CompatibilitySetManifest.localArtifactDirectoryName,
+                isDirectory: true
+            )
+            if includeEngineTemplate {
+                try Data(engineTemplate.utf8).write(
+                    to: localArtifacts.appendingPathComponent("engine-launch-agent.plist.template")
+                )
+            }
+            if includeEngine {
+                let eng = dir.appendingPathComponent("malibu-engine")
+                try Data("\(prefix)-engine".utf8).write(to: eng)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: eng.path)
+            }
+            try CompatibilitySetRollbackPlan.canonicalSupportedData(includeEngine: includeEngine).write(
+                to: localArtifacts.appendingPathComponent("updater-rollback.json")
+            )
+            return try Data(contentsOf: dir.appendingPathComponent(CompatibilitySetManifest.fileName))
+        }
+
+        // 1. Interrupted cutover recovery at Stage B engine phases restores malibu-engine and engine.plist.
+        for phase in [CompatibilitySetCutoverPhase.enginePlistActivated, .engineBinaryActivated] {
+            let fixture = try TempHome()
+            let key = P256.Signing.PrivateKey()
+            let pubPEM = key.publicKey.pemRepresentation
+            let store = AutoUpdateMarkerStore(homeDirectory: fixture.url, compatibilityManifestPublicKeyPEM: pubPEM)
+            try store.ensureTrustedRoot()
+            let live = fixture.url.appendingPathComponent("bin", isDirectory: true)
+            let payload = fixture.url.appendingPathComponent("payload", isDirectory: true)
+            try FileManager.default.createDirectory(at: live, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            try FileManager.default.createDirectory(at: payload, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let liveBinary = live.appendingPathComponent("macprovider-cli")
+            let newBinary = payload.appendingPathComponent("macprovider-cli")
+            try Data("old-binary".utf8).write(to: liveBinary)
+            try Data("new-binary".utf8).write(to: newBinary)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: liveBinary.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: newBinary.path)
+            try populateStageResources(in: live, prefix: "old", includeEngine: true, includeEngineTemplate: true)
+            try populateStageResources(in: payload, prefix: "new", includeEngine: true, includeEngineTemplate: true)
+            _ = try CompatibilityManifestFixture(
+                root: live, privateKey: key, version: "1.8.40", providerCLIVersion: "1.8.40", malibuAppVersion: "1.8.40",
+                commit: "1111111111111111111111111111111111111111", populateResources: false, includeEngine: true
+            )
+            let targetManifestFixture = try CompatibilityManifestFixture(
+                root: payload, privateKey: key, version: "1.8.42", providerCLIVersion: "1.8.40", malibuAppVersion: "1.8.41",
+                commit: "2222222222222222222222222222222222222222", populateResources: false, includeEngine: true
+            )
+            let priorManifestData = try Data(contentsOf: live.appendingPathComponent(CompatibilitySetManifest.fileName))
+            let targetManifestData = try Data(contentsOf: payload.appendingPathComponent(CompatibilitySetManifest.fileName))
+            let targetManifest = try CompatibilitySetManifest.loadValidated(from: payload, expectedProviderVersion: "1.8.40", publicKeyPEM: pubPEM)
+
+            let apps = fixture.url.appendingPathComponent("Applications", isDirectory: true)
+            try FileManager.default.createDirectory(at: apps, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let installedMalibu = apps.appendingPathComponent("Malibu.app", isDirectory: true)
+            try writeMalibuAppFixture(at: installedMalibu, version: "1.8.40", compatibilityManifest: priorManifestData, marker: "old-app")
+            let stagedMalibu = fixture.url.appendingPathComponent("staged/Malibu.app", isDirectory: true)
+            try writeMalibuAppFixture(at: stagedMalibu, version: "1.8.41", compatibilityManifest: targetManifestData, marker: "new-app")
+
+            let launchAgents = fixture.url.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+            let watchdogDir = fixture.url.appendingPathComponent(".local/share/macprovider-watchdog", isDirectory: true)
+            try FileManager.default.createDirectory(at: launchAgents, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: watchdogDir, withIntermediateDirectories: true)
+            let providerPlist = launchAgents.appendingPathComponent("live.malibu.provider.plist")
+            let enginePlist = launchAgents.appendingPathComponent("live.malibu.engine.plist")
+            let watchdogScript = watchdogDir.appendingPathComponent("macprovider-health-monitor")
+            let watchdogPlist = launchAgents.appendingPathComponent("live.malibu.provider-watchdog.plist")
+            let splitProviderPlist = try PropertyListSerialization.data(
+                fromPropertyList: [
+                    "Label": "live.malibu.provider",
+                    "ProgramArguments": [
+                        liveBinary.path, "serve", "--config",
+                        fixture.url.appendingPathComponent(".config/macprovider/config.yaml").path,
+                        "--attach-engine", "--engine-socket", "/tmp/eng.sock", "--engine-attach-timeout", "45"
+                    ],
+                ],
+                format: .xml,
+                options: 0
+            )
+            try splitProviderPlist.write(to: providerPlist)
+            try Data("old-engine-plist".utf8).write(to: enginePlist)
+            try Data("old-watchdog".utf8).write(to: watchdogScript)
+            try installedWatchdogPlist(home: fixture.url, installDirectory: live).write(to: watchdogPlist)
+
+            let marker = try store.preserveReleaseRollbackBackup(
+                binaryURL: liveBinary,
+                updateID: UUID().uuidString.lowercased(),
+                targetVersion: "1.8.40",
+                previousVersion: "1.8.40",
+                targetCompatibilitySetID: targetManifest.compatibilitySetID,
+                targetCompatibilitySetSHA256: targetManifest.envelopeSHA256
+            )
+            try store.writePending(marker)
+            XCTAssertThrowsError(
+                try store.activateReleasePayload(
+                    from: payload,
+                    newBinary: newBinary,
+                    to: liveBinary,
+                    stagedMalibuApp: stagedMalibu,
+                    rollbackMarker: marker,
+                    cutoverCheckpoint: { checkpoint in
+                        if checkpoint == phase {
+                            throw SimulatedCutoverInterruption.stop
+                        }
+                    }
+                )
+            )
+            let restartedStore = AutoUpdateMarkerStore(homeDirectory: fixture.url, compatibilityManifestPublicKeyPEM: pubPEM)
+            let persistedMarker = try XCTUnwrap(restartedStore.readPending())
+            guard case .restoredAwaitingReadiness(let awaitingPrevious) = restartedStore.recoverOrphanedMarker(persistedMarker) else {
+                XCTFail("expected Stage B rollback recovery for phase \(phase.rawValue)")
+                continue
+            }
+            XCTAssertEqual(try String(contentsOf: live.appendingPathComponent("malibu-engine")), "old-engine")
+            XCTAssertEqual(try String(contentsOf: enginePlist), "old-engine-plist")
+            XCTAssertEqual(try Data(contentsOf: providerPlist), splitProviderPlist)
+            try restartedStore.completeRestoredPreviousSet(awaitingPrevious)
+        }
+
+        // 2. Full Stage B activation preserves --attach-engine flags & rejects Stage B -> Stage A downgrade.
+        let fixture = try TempHome()
+        let key = P256.Signing.PrivateKey()
+        let pubPEM = key.publicKey.pemRepresentation
+        let store = AutoUpdateMarkerStore(homeDirectory: fixture.url, compatibilityManifestPublicKeyPEM: pubPEM)
+        try store.ensureTrustedRoot()
+        let live = fixture.url.appendingPathComponent("bin", isDirectory: true)
+        let payload = fixture.url.appendingPathComponent("payload", isDirectory: true)
+        try FileManager.default.createDirectory(at: live, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: payload, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let liveBinary = live.appendingPathComponent("macprovider-cli")
+        let newBinary = payload.appendingPathComponent("macprovider-cli")
+        try Data("old-binary".utf8).write(to: liveBinary)
+        try Data("new-binary".utf8).write(to: newBinary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: liveBinary.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: newBinary.path)
+        try populateStageResources(in: live, prefix: "old", includeEngine: true, includeEngineTemplate: true)
+        try populateStageResources(in: payload, prefix: "new", includeEngine: true, includeEngineTemplate: true)
+        _ = try CompatibilityManifestFixture(
+            root: live, privateKey: key, version: "1.8.40", providerCLIVersion: "1.8.40", malibuAppVersion: "1.8.40",
+            commit: "1111111111111111111111111111111111111111", populateResources: false, includeEngine: true
+        )
+        let targetManifestFixture = try CompatibilityManifestFixture(
+            root: payload, privateKey: key, version: "1.8.42", providerCLIVersion: "1.8.40", malibuAppVersion: "1.8.41",
+            commit: "2222222222222222222222222222222222222222", populateResources: false, includeEngine: true
+        )
+        let priorManifestData = try Data(contentsOf: live.appendingPathComponent(CompatibilitySetManifest.fileName))
+        let targetManifestData = try Data(contentsOf: payload.appendingPathComponent(CompatibilitySetManifest.fileName))
+        let targetManifest = try CompatibilitySetManifest.loadValidated(from: payload, expectedProviderVersion: "1.8.40", publicKeyPEM: pubPEM)
+
+        let apps = fixture.url.appendingPathComponent("Applications", isDirectory: true)
+        try FileManager.default.createDirectory(at: apps, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let installedMalibu = apps.appendingPathComponent("Malibu.app", isDirectory: true)
+        try writeMalibuAppFixture(at: installedMalibu, version: "1.8.40", compatibilityManifest: priorManifestData, marker: "old-app")
+        let stagedMalibu = fixture.url.appendingPathComponent("staged/Malibu.app", isDirectory: true)
+        try writeMalibuAppFixture(at: stagedMalibu, version: "1.8.41", compatibilityManifest: targetManifestData, marker: "new-app")
+
+        let launchAgents = fixture.url.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        let watchdogDir = fixture.url.appendingPathComponent(".local/share/macprovider-watchdog", isDirectory: true)
+        try FileManager.default.createDirectory(at: launchAgents, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: watchdogDir, withIntermediateDirectories: true)
+        let providerPlist = launchAgents.appendingPathComponent("live.malibu.provider.plist")
+        let enginePlist = launchAgents.appendingPathComponent("live.malibu.engine.plist")
+        let watchdogScript = watchdogDir.appendingPathComponent("macprovider-health-monitor")
+        let watchdogPlist = launchAgents.appendingPathComponent("live.malibu.provider-watchdog.plist")
+        let splitProviderPlist = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "Label": "live.malibu.provider",
+                "ProgramArguments": [
+                    liveBinary.path, "serve", "--config",
+                    fixture.url.appendingPathComponent(".config/macprovider/config.yaml").path,
+                    "--attach-engine", "--engine-socket", "/tmp/eng.sock", "--engine-attach-timeout", "45"
+                ],
+            ],
+            format: .xml,
+            options: 0
+        )
+        try splitProviderPlist.write(to: providerPlist)
+        try Data("old-engine-plist".utf8).write(to: enginePlist)
+        try Data("old-watchdog".utf8).write(to: watchdogScript)
+        try installedWatchdogPlist(home: fixture.url, installDirectory: live).write(to: watchdogPlist)
+
+        let marker = try store.preserveReleaseRollbackBackup(
+            binaryURL: liveBinary,
+            updateID: UUID().uuidString.lowercased(),
+            targetVersion: "1.8.40",
+            previousVersion: "1.8.40",
+            targetCompatibilitySetID: targetManifest.compatibilitySetID,
+            targetCompatibilitySetSHA256: targetManifest.envelopeSHA256
+        )
+        try store.activateReleasePayload(
+            from: payload,
+            newBinary: newBinary,
+            to: liveBinary,
+            stagedMalibuApp: stagedMalibu,
+            rollbackMarker: marker
+        )
+        XCTAssertEqual(try String(contentsOf: live.appendingPathComponent("malibu-engine")), "new-engine")
+        let renderedProviderPlist = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: Data(contentsOf: providerPlist), format: nil) as? [String: Any]
+        )
+        let renderedArgs = try XCTUnwrap(renderedProviderPlist["ProgramArguments"] as? [String])
+        XCTAssertTrue(renderedArgs.contains("--attach-engine"))
+        XCTAssertTrue(renderedArgs.contains("--engine-socket"))
+        XCTAssertTrue(renderedArgs.contains("/tmp/eng.sock"))
+        XCTAssertTrue(renderedArgs.contains("--engine-attach-timeout"))
+        XCTAssertTrue(renderedArgs.contains("45"))
+        let renderedEnginePlist = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: Data(contentsOf: enginePlist), format: nil) as? [String: Any]
+        )
+        let renderedEngineArgs = try XCTUnwrap(renderedEnginePlist["ProgramArguments"] as? [String])
+        XCTAssertEqual(renderedEngineArgs.first, live.appendingPathComponent("malibu-engine").path)
+
+        // Downgrading an active split-engine node to a Stage A payload must fail closed.
+        let stageAPayload = fixture.url.appendingPathComponent("stage-a-payload", isDirectory: true)
+        try FileManager.default.createDirectory(at: stageAPayload, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let stageABin = stageAPayload.appendingPathComponent("macprovider-cli")
+        try Data("stage-a-bin".utf8).write(to: stageABin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stageABin.path)
+        try populateStageResources(in: stageAPayload, prefix: "stagea", includeEngine: false, includeEngineTemplate: false)
+        _ = try CompatibilityManifestFixture(
+            root: stageAPayload, privateKey: key, version: "1.8.43", providerCLIVersion: "1.8.40", malibuAppVersion: "1.8.41",
+            commit: "3333333333333333333333333333333333333333", populateResources: false, includeEngine: false
+        )
+        XCTAssertThrowsError(
+            try store.activateReleasePayload(from: stageAPayload, newBinary: stageABin, to: liveBinary)
+        ) { error in
+            XCTAssertEqual(error as? AutoUpdateMarkerError, .trustedRootInvalid("split_engine_stage_a_downgrade_disallowed"))
+        }
+
+        // Stage A payload carrying an unmanifested malibu-engine binary must be rejected.
+        try Data("smuggled-engine".utf8).write(to: stageAPayload.appendingPathComponent("malibu-engine"))
+        XCTAssertThrowsError(
+            try store.activateReleasePayload(from: stageAPayload, newBinary: stageABin, to: liveBinary)
+        ) { error in
+            XCTAssertEqual(error as? AutoUpdateMarkerError, .trustedRootInvalid("release_local_artifact_members_invalid"))
         }
     }
 

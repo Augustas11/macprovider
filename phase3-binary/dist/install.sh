@@ -203,6 +203,7 @@ INSTALL_TX_HAD_CONFIG=0
 INSTALL_TX_HAD_PROVIDER_ID=0
 INSTALL_TX_HAD_RECOMMENDATION=0
 INSTALL_TX_HAD_PLIST=0
+INSTALL_TX_HAD_ENGINE_PLIST=0
 INSTALL_TX_HAD_LEGACY_PLIST=0
 INSTALL_TX_HAD_WATCHDOG_DIR=0
 INSTALL_TX_HAD_WATCHDOG_PLIST=0
@@ -210,6 +211,8 @@ INSTALL_TX_HAD_LEGACY_WATCHDOG_PLIST=0
 INSTALL_TX_HAD_MANIFEST=0
 INSTALL_TX_HAD_LIFECYCLE_STATE=0
 INSTALL_TX_SERVICE_WAS_DISABLED=0
+INSTALL_TX_ENGINE_WAS_ACTIVE=0
+INSTALL_TX_ENGINE_WAS_DISABLED=0
 INSTALL_TX_WATCHDOG_WAS_ACTIVE=0
 INSTALL_TX_LEGACY_WATCHDOG_WAS_ACTIVE=0
 INSTALL_TX_WATCHDOG_WAS_DISABLED=0
@@ -1948,6 +1951,8 @@ validate_transaction_path_kinds() {
     || die 70 "the previous recommendation is not a regular file"
   transaction_file_or_absent "$PLIST_PATH" \
     || die 70 "the previous launchd plist is not a regular file"
+  transaction_file_or_absent "$ENGINE_PLIST_PATH" \
+    || die 70 "the previous engine launchd plist is not a regular file"
   transaction_directory_or_absent "$WATCHDOG_DIR" \
     || die 70 "the previous watchdog directory is not a directory"
   transaction_file_or_absent "$WATCHDOG_PLIST_PATH" \
@@ -1965,6 +1970,7 @@ validate_transaction_filesystems() {
     "$PROVIDER_ID_PATH" \
     "$RECOMMENDATION_PATH" \
     "$PLIST_PATH" \
+    "$ENGINE_PLIST_PATH" \
     "$WATCHDOG_DIR" \
     "$WATCHDOG_PLIST_PATH" \
     "$MANIFEST_PATH" <<'PY'
@@ -3073,6 +3079,9 @@ write_install_recovery_artifacts() {
     printf 'REC_PROVIDER_LABEL=%q\n' "$PROVIDER_LABEL"
     printf 'REC_PLIST_PATH=%q\n' "$PLIST_PATH"
     printf 'REC_PLIST_BOOTSTRAP_PATH=%q\n' "$PLIST_BOOTSTRAP_PATH"
+    printf 'REC_ENGINE_LABEL=%q\n' "$ENGINE_LABEL"
+    printf 'REC_ENGINE_PLIST_PATH=%q\n' "$ENGINE_PLIST_PATH"
+    printf 'REC_ENGINE_PLIST_BOOTSTRAP_PATH=%q\n' "$ENGINE_PLIST_BOOTSTRAP_PATH"
     printf 'REC_WATCHDOG_DIR=%q\n' "$WATCHDOG_DIR"
     printf 'REC_WATCHDOG_PLIST_PATH=%q\n' "$WATCHDOG_PLIST_PATH"
     printf 'REC_WATCHDOG_PLIST_BOOTSTRAP_PATH=%q\n' "$WATCHDOG_PLIST_BOOTSTRAP_PATH"
@@ -3111,6 +3120,7 @@ write_install_recovery_artifacts() {
     printf 'REC_HAD_PROVIDER_ID=%q\n' "$INSTALL_TX_HAD_PROVIDER_ID"
     printf 'REC_HAD_RECOMMENDATION=%q\n' "$INSTALL_TX_HAD_RECOMMENDATION"
     printf 'REC_HAD_PLIST=%q\n' "$INSTALL_TX_HAD_PLIST"
+    printf 'REC_HAD_ENGINE_PLIST=%q\n' "$INSTALL_TX_HAD_ENGINE_PLIST"
     printf 'REC_HAD_LEGACY_PLIST=%q\n' "$INSTALL_TX_HAD_LEGACY_PLIST"
     printf 'REC_HAD_WATCHDOG_DIR=%q\n' "$INSTALL_TX_HAD_WATCHDOG_DIR"
     printf 'REC_HAD_WATCHDOG_PLIST=%q\n' "$INSTALL_TX_HAD_WATCHDOG_PLIST"
@@ -3118,6 +3128,8 @@ write_install_recovery_artifacts() {
     printf 'REC_HAD_MANIFEST=%q\n' "$INSTALL_TX_HAD_MANIFEST"
     printf 'REC_HAD_LIFECYCLE_STATE=%q\n' "$INSTALL_TX_HAD_LIFECYCLE_STATE"
     printf 'REC_SERVICE_WAS_ACTIVE=%q\n' "$INSTALL_TX_SERVICE_WAS_ACTIVE"
+    printf 'REC_ENGINE_WAS_ACTIVE=%q\n' "$INSTALL_TX_ENGINE_WAS_ACTIVE"
+    printf 'REC_ENGINE_WAS_DISABLED=%q\n' "$INSTALL_TX_ENGINE_WAS_DISABLED"
     printf 'REC_LEGACY_SERVICE_WAS_ACTIVE=%q\n' "$INSTALL_TX_LEGACY_SERVICE_WAS_ACTIVE"
     printf 'REC_LEGACY_PROVIDER_LABEL=%q\n' "$LEGACY_PROVIDER_LABEL"
     printf 'REC_LEGACY_PLIST_PATH=%q\n' "$LEGACY_PLIST_PATH"
@@ -3207,11 +3219,11 @@ PY
 }
 verify_recovery_artifact "$RECOVERY_DIR/state.sh" || exit 70
 verify_recovery_artifact "$RECOVERY_DIR/recover.sh" || exit 70
-for recovery_marker in cutover-started provider-service-created watchdog-service-created new-manual.pid; do
+for recovery_marker in cutover-started provider-service-created engine-service-created watchdog-service-created new-manual.pid; do
   if [ -e "$RECOVERY_DIR/$recovery_marker" ] || [ -L "$RECOVERY_DIR/$recovery_marker" ]; then
     case "$recovery_marker" in
       cutover-started) recovery_marker_payload="cutover-started" ;;
-      provider-service-created|watchdog-service-created) recovery_marker_payload="transaction-created" ;;
+      provider-service-created|engine-service-created|watchdog-service-created) recovery_marker_payload="transaction-created" ;;
       new-manual.pid) recovery_marker_payload="" ;;
     esac
     verify_recovery_artifact "$RECOVERY_DIR/$recovery_marker" "$recovery_marker_payload" || exit 70
@@ -3230,6 +3242,12 @@ case "${REC_ROOT_PYTHON3_BIN:-/usr/bin/python3}" in
     ;;
 esac
 REC_PROVIDER_LABEL="${REC_PROVIDER_LABEL:-live.malibu.provider}"
+REC_ENGINE_LABEL="${REC_ENGINE_LABEL:-live.malibu.engine}"
+REC_ENGINE_PLIST_PATH="${REC_ENGINE_PLIST_PATH:-$HOME/Library/LaunchAgents/live.malibu.engine.plist}"
+REC_ENGINE_PLIST_BOOTSTRAP_PATH="${REC_ENGINE_PLIST_BOOTSTRAP_PATH:-$REC_ENGINE_PLIST_PATH}"
+REC_HAD_ENGINE_PLIST="${REC_HAD_ENGINE_PLIST:-0}"
+REC_ENGINE_WAS_ACTIVE="${REC_ENGINE_WAS_ACTIVE:-0}"
+REC_ENGINE_WAS_DISABLED="${REC_ENGINE_WAS_DISABLED:-0}"
 REC_LEGACY_PROVIDER_LABEL="${REC_LEGACY_PROVIDER_LABEL:-live.streamvc.macprovider}"
 REC_LEGACY_PLIST_PATH="${REC_LEGACY_PLIST_PATH:-$HOME/Library/LaunchAgents/live.streamvc.macprovider.plist}"
 REC_LEGACY_SERVICE_WAS_ACTIVE="${REC_LEGACY_SERVICE_WAS_ACTIVE:-0}"
@@ -6249,6 +6267,21 @@ if [ ! -e "$RECOVERY_DIR/cutover-started" ] && [ ! -L "$RECOVERY_DIR/cutover-sta
       "$REC_INSTALL_DIR/macprovider-cli" "$REC_BINARY_PATH" "$REC_HEADLESS_REPAIR_INCUMBENT_BINARY" \
       || recovery_failed "pre-cutover provider service has an unexpected identity"
   fi
+  if [ "$REC_ENGINE_WAS_ACTIVE" -eq 1 ]; then
+    if ! recovery_launchctl print "$REC_LAUNCHD_DOMAIN/$REC_ENGINE_LABEL" >/dev/null 2>&1; then
+      [ "$REC_HAD_ENGINE_PLIST" -eq 1 ] \
+        || recovery_failed "the prior engine service disappeared before cutover and no launchd plist was preserved"
+      paths_match "$RECOVERY_DIR/engine.plist" "$REC_ENGINE_PLIST_PATH" file \
+        || recovery_failed "the pre-cutover engine plist changed after the recovery snapshot"
+      recovery_bootstrap_service "$REC_LAUNCHD_DOMAIN" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" "$REC_ENGINE_LABEL" \
+        || recovery_bootstrap_failed "could not restore the unexpectedly inactive pre-cutover engine service"
+      recovery_launchctl kickstart -k "$REC_LAUNCHD_DOMAIN/$REC_ENGINE_LABEL" >/dev/null 2>&1 \
+        || recovery_failed "could not start the unexpectedly inactive pre-cutover engine service"
+    fi
+    service_identity_matches "$REC_ENGINE_LABEL" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" \
+      "$REC_INSTALL_DIR/malibu-engine" "$REC_INSTALL_DIR/malibu-engine" \
+      || recovery_failed "pre-cutover engine service has an unexpected identity"
+  fi
   if [ "$REC_LEGACY_SERVICE_WAS_ACTIVE" -eq 1 ]; then
     if ! recovery_launchctl print "$REC_LAUNCHD_DOMAIN/$REC_LEGACY_PROVIDER_LABEL" >/dev/null 2>&1; then
       [ "$REC_HAD_LEGACY_PLIST" -eq 1 ] \
@@ -6473,6 +6506,7 @@ CONFIG_CANDIDATE="$RESTORE_STAGING_DIR/config.yaml"
 PROVIDER_ID_CANDIDATE="$RESTORE_STAGING_DIR/provider_id"
 RECOMMENDATION_CANDIDATE="$RESTORE_STAGING_DIR/last-recommendation.json"
 PLIST_CANDIDATE="$RESTORE_STAGING_DIR/provider.plist"
+ENGINE_PLIST_CANDIDATE="$RESTORE_STAGING_DIR/engine.plist"
 LEGACY_PLIST_CANDIDATE="$RESTORE_STAGING_DIR/legacy-provider.plist"
 WATCHDOG_DIR_CANDIDATE="$RESTORE_STAGING_DIR/watchdog-dir"
 WATCHDOG_PLIST_CANDIDATE="$RESTORE_STAGING_DIR/watchdog.plist"
@@ -6499,6 +6533,9 @@ if [ "$REC_HAD_RECOMMENDATION" -eq 1 ]; then
 fi
 if [ "$REC_HAD_PLIST" -eq 1 ]; then
   stage_restore "$RECOVERY_DIR/provider.plist" "$PLIST_CANDIDATE" file || recovery_failed "could not stage and verify the previous launchd plist"
+fi
+if [ "$REC_HAD_ENGINE_PLIST" -eq 1 ]; then
+  stage_restore "$RECOVERY_DIR/engine.plist" "$ENGINE_PLIST_CANDIDATE" file || recovery_failed "could not stage and verify the previous engine launchd plist"
 fi
 if [ "$REC_HAD_LEGACY_PLIST" -eq 1 ]; then
   stage_restore "$RECOVERY_DIR/legacy-provider.plist" "$LEGACY_PLIST_CANDIDATE" file || recovery_failed "could not stage and verify the previous legacy launchd plist"
@@ -6559,6 +6596,29 @@ else
       "the transaction provider service"
   fi
   service_loaded "$REC_PROVIDER_LABEL" && recovery_failed "provider service is active even though it was inactive before the failed install"
+fi
+if [ "$REC_ENGINE_WAS_ACTIVE" -eq 1 ]; then
+  [ "$REC_HAD_ENGINE_PLIST" -eq 1 ] || recovery_failed "the prior engine service was active but no recoverable plist was preserved"
+  if [ -f "$RECOVERY_DIR/engine-service-created" ] && [ ! -L "$RECOVERY_DIR/engine-service-created" ]; then
+    stop_loaded_service "$REC_ENGINE_LABEL" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" \
+      "$REC_INSTALL_DIR/malibu-engine" "$REC_INSTALL_DIR/malibu-engine" \
+      "the transaction engine service"
+  else
+    stop_loaded_service "$REC_ENGINE_LABEL" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" \
+      "$REC_INSTALL_DIR/malibu-engine" "$REC_INSTALL_DIR/malibu-engine" \
+      "the incumbent engine service"
+  fi
+else
+  if [ -f "$RECOVERY_DIR/engine-service-created" ] && [ ! -L "$RECOVERY_DIR/engine-service-created" ]; then
+    stop_loaded_service "$REC_ENGINE_LABEL" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" \
+      "$REC_INSTALL_DIR/malibu-engine" "$REC_INSTALL_DIR/malibu-engine" \
+      "the transaction engine service"
+  elif service_loaded "$REC_ENGINE_LABEL"; then
+    stop_loaded_service "$REC_ENGINE_LABEL" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" \
+      "$REC_INSTALL_DIR/malibu-engine" "$REC_INSTALL_DIR/malibu-engine" \
+      "the engine service"
+  fi
+  service_loaded "$REC_ENGINE_LABEL" && recovery_failed "engine service is active even though it was inactive before the failed install"
 fi
 if [ "$REC_LEGACY_SERVICE_WAS_ACTIVE" -eq 1 ]; then
   [ "$REC_HAD_LEGACY_PLIST" -eq 1 ] || recovery_failed "the prior legacy provider service was active but no recoverable plist was preserved"
@@ -6629,11 +6689,13 @@ else
     || recovery_failed "could not preserve the installer bootstrap identity through rollback"
 fi
 swap_restore provider.plist "$REC_PLIST_PATH" "$PLIST_CANDIDATE" "$REC_HAD_PLIST" || recovery_failed "could not restore the previous launchd plist"
+swap_restore engine.plist "$REC_ENGINE_PLIST_PATH" "$ENGINE_PLIST_CANDIDATE" "$REC_HAD_ENGINE_PLIST" || recovery_failed "could not restore the previous engine launchd plist"
 swap_restore legacy-provider.plist "$REC_LEGACY_PLIST_PATH" "$LEGACY_PLIST_CANDIDATE" "$REC_HAD_LEGACY_PLIST" || recovery_failed "could not restore the previous legacy launchd plist"
 swap_restore watchdog-dir "$REC_WATCHDOG_DIR" "$WATCHDOG_DIR_CANDIDATE" "$REC_HAD_WATCHDOG_DIR" || recovery_failed "could not restore the previous watchdog directory"
 swap_restore watchdog.plist "$REC_WATCHDOG_PLIST_PATH" "$WATCHDOG_PLIST_CANDIDATE" "$REC_HAD_WATCHDOG_PLIST" || recovery_failed "could not restore the previous watchdog plist"
 swap_restore legacy-watchdog.plist "$REC_LEGACY_WATCHDOG_PLIST_PATH" "$LEGACY_WATCHDOG_PLIST_CANDIDATE" "$REC_HAD_LEGACY_WATCHDOG_PLIST" || recovery_failed "could not restore the previous legacy watchdog plist"
 sync_recovery_launchd_plist "$REC_PLIST_PATH" "$REC_PLIST_BOOTSTRAP_PATH" "$REC_HAD_PLIST" || recovery_failed "could not republish the previous provider LaunchDaemon plist"
+sync_recovery_launchd_plist "$REC_ENGINE_PLIST_PATH" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" "$REC_HAD_ENGINE_PLIST" || recovery_failed "could not republish the previous engine LaunchDaemon plist"
 sync_recovery_launchd_plist "$REC_LEGACY_PLIST_PATH" "$REC_LEGACY_PLIST_BOOTSTRAP_PATH" "$REC_HAD_LEGACY_PLIST" || recovery_failed "could not republish the previous legacy provider LaunchDaemon plist"
 sync_recovery_launchd_plist "$REC_WATCHDOG_PLIST_PATH" "$REC_WATCHDOG_PLIST_BOOTSTRAP_PATH" "$REC_HAD_WATCHDOG_PLIST" || recovery_failed "could not republish the previous watchdog LaunchDaemon plist"
 sync_recovery_launchd_plist "$REC_LEGACY_WATCHDOG_PLIST_PATH" "$REC_LEGACY_WATCHDOG_PLIST_BOOTSTRAP_PATH" "$REC_HAD_LEGACY_WATCHDOG_PLIST" || recovery_failed "could not republish the previous legacy watchdog LaunchDaemon plist"
@@ -6652,6 +6714,24 @@ restore_lifecycle_state || recovery_failed "could not restore the previous lifec
 # failed transaction cannot survive rollback while a live foreign owner is
 # preserved. The lock files themselves are never touched.
 reconcile_lifecycle_lease || recovery_failed "could not reconcile the lifecycle lease after rollback"
+
+if [ "$REC_ENGINE_WAS_DISABLED" -eq 1 ]; then
+  recovery_launchctl disable "$REC_LAUNCHD_DOMAIN/$REC_ENGINE_LABEL" >/dev/null 2>&1 || recovery_failed "could not restore the disabled engine service state"
+elif [ "$REC_HAD_ENGINE_PLIST" -eq 1 ] || [ "$REC_ENGINE_WAS_ACTIVE" -eq 1 ]; then
+  recovery_launchctl enable "$REC_LAUNCHD_DOMAIN/$REC_ENGINE_LABEL" >/dev/null 2>&1 || recovery_failed "could not restore the enabled engine service state"
+fi
+if [ "$REC_ENGINE_WAS_ACTIVE" -eq 1 ]; then
+  [ "$REC_HAD_ENGINE_PLIST" -eq 1 ] || recovery_failed "previous engine service was active but no previous plist was preserved"
+  recovery_bootstrap_service "$REC_LAUNCHD_DOMAIN" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" "$REC_ENGINE_LABEL" || recovery_bootstrap_failed "could not bootstrap the previous engine service"
+  recovery_launchctl kickstart -k "$REC_LAUNCHD_DOMAIN/$REC_ENGINE_LABEL" >/dev/null 2>&1 || recovery_failed "could not kickstart the previous engine service"
+  service_identity_matches "$REC_ENGINE_LABEL" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" \
+    "$REC_INSTALL_DIR/malibu-engine" "$REC_INSTALL_DIR/malibu-engine" \
+    || recovery_failed "previous engine service has an unexpected identity"
+else
+  if recovery_launchctl print "$REC_LAUNCHD_DOMAIN/$REC_ENGINE_LABEL" >/dev/null 2>&1; then
+    recovery_failed "engine service is active even though it was inactive before the failed install"
+  fi
+fi
 
 if [ "$REC_SERVICE_WAS_DISABLED" -eq 1 ]; then
   recovery_launchctl disable "$REC_LAUNCHD_DOMAIN/$REC_PROVIDER_LABEL" >/dev/null 2>&1 || recovery_failed "could not restore the disabled provider service state"
@@ -7336,6 +7416,14 @@ begin_install_transaction() {
       || die 70 "could not stage and verify the previous launchd plist; current install was not changed (partial recovery data: $recovery_staging)"
     INSTALL_TX_HAD_PLIST=1
   fi
+  if [ -f "$ENGINE_PLIST_PATH" ]; then
+    verify_published_launchd_plist "$ENGINE_PLIST_PATH" "$ENGINE_PLIST_BOOTSTRAP_PATH" \
+      || die 70 "managed engine plist does not match the published LaunchDaemon plist; current install was not changed"
+    stage_install_tx_plist "$ENGINE_PLIST_PATH" "$recovery_staging/engine.plist" \
+      "$ENGINE_LABEL" "$INSTALL_DIR/malibu-engine" "$INSTALL_DIR/malibu-engine" "" "${HEADLESS_USER:-}" \
+      || die 70 "could not stage and verify the previous engine launchd plist; current install was not changed (partial recovery data: $recovery_staging)"
+    INSTALL_TX_HAD_ENGINE_PLIST=1
+  fi
   if [ -d "$WATCHDOG_DIR" ]; then
     stage_install_tx_path "$WATCHDOG_DIR" "$recovery_staging/watchdog-dir" directory \
       || die 70 "could not stage and verify the previous watchdog directory; current install was not changed (partial recovery data: $recovery_staging)"
@@ -7383,6 +7471,9 @@ begin_install_transaction() {
     "$PROVIDER_LABEL" "$PLIST_PATH" "$PLIST_BOOTSTRAP_PATH" \
     "$INSTALL_DIR/macprovider-cli" "$BINARY_PATH" "$dangling_repair_incumbent"
   release_dangling_launchd_registration \
+    "$ENGINE_LABEL" "$ENGINE_PLIST_PATH" "$ENGINE_PLIST_BOOTSTRAP_PATH" \
+    "$INSTALL_DIR/malibu-engine" "$INSTALL_DIR/malibu-engine"
+  release_dangling_launchd_registration \
     "$LEGACY_PROVIDER_LABEL" "$LEGACY_PLIST_PATH" "$LEGACY_PLIST_BOOTSTRAP_PATH" \
     "$INSTALL_DIR/macprovider-cli" "$BINARY_PATH"
   # The watchdog tuples must accept all three programs the snapshot/reclaim
@@ -7397,6 +7488,12 @@ begin_install_transaction() {
     "${WATCHDOG_BOOTSTRAP_PATH:-$WATCHDOG_PATH}" "$WATCHDOG_DIR/watchdog.sh" "$WATCHDOG_PATH"
   if launchctl_service print "$LAUNCHD_DOMAIN/$PROVIDER_LABEL" >/dev/null 2>&1; then
     INSTALL_TX_SERVICE_WAS_ACTIVE=1
+  fi
+  if launchctl_service print "$LAUNCHD_DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1; then
+    INSTALL_TX_ENGINE_WAS_ACTIVE=1
+  fi
+  if launchd_label_is_disabled "$ENGINE_LABEL"; then
+    INSTALL_TX_ENGINE_WAS_DISABLED=1
   fi
   if launchctl_service print "$LAUNCHD_DOMAIN/$LEGACY_PROVIDER_LABEL" >/dev/null 2>&1; then
     INSTALL_TX_LEGACY_SERVICE_WAS_ACTIVE=1
@@ -7448,6 +7545,11 @@ begin_install_transaction() {
     rm -rf -- "$recovery_staging" \
       || die 70 "loaded provider has no recoverable launchd plist and partial recovery data could not be removed"
     die 70 "loaded provider has no recoverable launchd plist; current install was not changed"
+  fi
+  if [ "$INSTALL_TX_ENGINE_WAS_ACTIVE" -eq 1 ] && [ "$INSTALL_TX_HAD_ENGINE_PLIST" -ne 1 ]; then
+    rm -rf -- "$recovery_staging" \
+      || die 70 "loaded engine has no recoverable launchd plist and partial recovery data could not be removed"
+    die 70 "loaded engine has no recoverable launchd plist; current install was not changed"
   fi
   if [ "$INSTALL_TX_LEGACY_SERVICE_WAS_ACTIVE" -eq 1 ] && [ "$INSTALL_TX_HAD_LEGACY_PLIST" -ne 1 ]; then
     rm -rf -- "$recovery_staging" \
@@ -8991,6 +9093,12 @@ reclaim_launchd_service() {
       fi
       expected_plist="$PLIST_BOOTSTRAP_PATH"
       had_plist="${INSTALL_TX_HAD_PLIST:-0}"
+      ;;
+    "$ENGINE_LABEL")
+      expected_program="$INSTALL_DIR/malibu-engine"
+      legacy_program=""
+      expected_plist="$ENGINE_PLIST_BOOTSTRAP_PATH"
+      had_plist="${INSTALL_TX_HAD_ENGINE_PLIST:-0}"
       ;;
     "$WATCHDOG_LABEL")
       expected_program="${WATCHDOG_BOOTSTRAP_PATH:-$WATCHDOG_PATH}"
@@ -12070,11 +12178,19 @@ install_plist() {
       | write_atomic_install_file "$ENGINE_PLIST_PATH" \
       || die 5 "could not publish rendered engine launchd plist safely"
     plutil -lint "$ENGINE_PLIST_PATH" >/dev/null || die 5 "rendered engine launchd plist is invalid"
+    if [ "${INSTALL_TX_ACTIVE:-0}" -eq 1 ] && [ -n "${INSTALL_TX_BACKUP:-}" ]; then
+      write_install_tx_marker "$INSTALL_TX_BACKUP/engine-service-created" \
+        || die 70 "could not durably record the engine launchd mutation"
+    fi
     publish_launchd_plist "$ENGINE_PLIST_PATH" "$ENGINE_PLIST_BOOTSTRAP_PATH" \
       "$ENGINE_LABEL" "$INSTALL_DIR/malibu-engine" \
       || die 5 "failed to publish engine launchd service plist"
     launchctl_service enable "$LAUNCHD_DOMAIN/$ENGINE_LABEL" || die 5 "failed to enable engine launchd service"
     launchctl_service bootstrap "$LAUNCHD_DOMAIN" "$ENGINE_PLIST_BOOTSTRAP_PATH" || die 5 "failed to load engine launchd service"
+  else
+    reclaim_launchd_service "$ENGINE_LABEL" \
+      || die 5 "could not reclaim existing engine launchd service"
+    rm -f "$ENGINE_PLIST_PATH"
   fi
   render_plist "$model" "$provider_id" "$coordinator_url" \
     | write_atomic_install_file "$PLIST_PATH" \

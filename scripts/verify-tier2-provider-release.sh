@@ -540,11 +540,23 @@ if [ -n "$pkg_expected_sha" ]; then
     pkg_version="$("$pkg_expand_dir/Payload/macprovider-cli" --version)"
     [ "$pkg_version" = "$PROVIDER_VERSION" ] || die "provider package version mismatch: got $pkg_version want $PROVIDER_VERSION"
     log "provider package version ok: $pkg_version"
+    if [ -f "$pkg_expand_dir/Payload/malibu-engine" ]; then
+      [ -x "$pkg_expand_dir/Payload/malibu-engine" ] || die "provider package payload lacks executable malibu-engine"
+      pkg_engine_version="$("$pkg_expand_dir/Payload/malibu-engine" --version)"
+      [ "$pkg_engine_version" = "$PROVIDER_VERSION" ] || die "provider package engine version mismatch: got $pkg_engine_version want $PROVIDER_VERSION"
+    fi
   else
     pkg_arches="$("$PROVIDER_LIPO_BIN" -archs "$pkg_expand_dir/Payload/macprovider-cli")"
     [ "$pkg_arches" = "$PROVIDER_EXPECTED_ARCHES" ] || {
       die "provider package architecture mismatch: got $pkg_arches want $PROVIDER_EXPECTED_ARCHES"
     }
+    if [ -f "$pkg_expand_dir/Payload/malibu-engine" ]; then
+      [ -x "$pkg_expand_dir/Payload/malibu-engine" ] || die "provider package payload lacks executable malibu-engine"
+      pkg_engine_arches="$("$PROVIDER_LIPO_BIN" -archs "$pkg_expand_dir/Payload/malibu-engine")"
+      [ "$pkg_engine_arches" = "$PROVIDER_EXPECTED_ARCHES" ] || {
+        die "provider package engine architecture mismatch: got $pkg_engine_arches want $PROVIDER_EXPECTED_ARCHES"
+      }
+    fi
     log "provider package architecture ok: $pkg_arches"
     log "provider package runtime execution deferred to an architecture-compatible verifier"
   fi

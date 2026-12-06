@@ -9,6 +9,7 @@ enum ProviderConflict: Equatable {
 
 struct ProviderConflictDetector {
     static let launchdLabel = "live.malibu.provider"
+    static let engineLaunchdLabel = "live.malibu.engine"
 
     private let launchctlList: () throws -> String
     private let processList: () throws -> [(pid: Int32, argv: [String])]
@@ -39,7 +40,7 @@ struct ProviderConflictDetector {
     static func parseLaunchdManagedPID(from output: String) -> (found: Bool, pid: Int32?) {
         for rawLine in output.split(separator: "\n", omittingEmptySubsequences: false) {
             let fields = rawLine.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            guard fields.contains(Substring(launchdLabel)) else {
+            guard fields.contains(Substring(launchdLabel)) || fields.contains(Substring(engineLaunchdLabel)) else {
                 continue
             }
             guard let first = fields.first else {
@@ -59,13 +60,9 @@ struct ProviderConflictDetector {
         }
 
         for index in argv.indices {
-            // Match only the canonical binary name. The foreground provider is
-            // always launched as `macprovider-cli serve` (launchd uses the real
-            // binary path; every serve suggestion names macprovider-cli); the
-            // Malibu-branded `malibu-cli` alias (#1261) is for interactive
-            // commands, not serve. Matching `malibu-cli` by basename here would
-            // risk SIGTERM-ing an unrelated user process named `malibu-cli`.
-            guard URL(fileURLWithPath: argv[index]).lastPathComponent == "macprovider-cli" else {
+            // Match only the canonical binary names (`macprovider-cli serve` or `malibu-engine serve`).
+            let base = URL(fileURLWithPath: argv[index]).lastPathComponent
+            guard base == "macprovider-cli" || base == "malibu-engine" else {
                 continue
             }
             let serveIndex = argv.index(after: index)

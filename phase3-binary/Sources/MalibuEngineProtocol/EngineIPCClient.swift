@@ -192,6 +192,11 @@ public final class EngineIPCClient: @unchecked Sendable {
             let step1: EngineHelloStepOutcome = try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
                     lock.lock()
+                    if Task.isCancelled {
+                        lock.unlock()
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
                     let isActive = connectedChannel.isActive
                     if isActive {
                         self.pendingHelloChallenge = continuation
@@ -256,6 +261,11 @@ public final class EngineIPCClient: @unchecked Sendable {
                 ack = try await withTaskCancellationHandler {
                     try await withCheckedThrowingContinuation { continuation in
                         lock.lock()
+                        if Task.isCancelled {
+                            lock.unlock()
+                            continuation.resume(throwing: CancellationError())
+                            return
+                        }
                         let isActive = connectedChannel.isActive
                         if isActive {
                             self.pendingHello = continuation
@@ -288,9 +298,19 @@ public final class EngineIPCClient: @unchecked Sendable {
             throw EngineIPCClientError.handshakeRejected(ack.rejectionReason ?? "rejected")
         }
 
+        if case .unsignedDev = selfMode, let devNonce {
+            guard let serverNonce = ack.serverNonceHex,
+                  EnginePeerAuthenticator.constantTimeEqual(devNonce, serverNonce) else {
+                await close()
+                throw EnginePeerAuthError.nonceMismatch
+            }
+        }
+
         lock.lock()
         self.controllerEpoch = ack.controllerEpoch
-        self.cachedSnapshot = ack.snapshot
+        if let snap = ack.snapshot {
+            updateCachedSnapshotIfNewer(snap)
+        }
         lock.unlock()
         return ack
     }
@@ -516,11 +536,12 @@ public final class EngineIPCClient: @unchecked Sendable {
         )
         let payload = try EngineJSONCodec.encode(wireReq)
 
+        let cancelGate = StreamCancelOrderGate()
         let cancelTask = Task { [weak self] in
             while !Task.isCancelled {
                 if shouldCancel() {
-                    let active: Channel? = self?.lock.withLock { self?.channel }
-                    if let active, active.isActive,
+                    if let active = cancelGate.channelIfStartQueued(clientLock: self?.lock, clientChannel: { self?.channel }),
+                       active.isActive,
                        let data = try? EngineJSONCodec.encode(EngineInferCancel(reason: "caller_cancelled")) {
                         active.writeAndFlush(
                             EngineWireFrame(streamID: streamID, opcode: .inferCancel, payload: data),
@@ -544,6 +565,11 @@ public final class EngineIPCClient: @unchecked Sendable {
                     }
                 )
                 lock.lock()
+                if Task.isCancelled || shouldCancel() {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 guard let activeChannel = channel, activeChannel.isActive else {
                     lock.unlock()
                     continuation.resume(throwing: EngineIPCClientError.notConnected)
@@ -555,19 +581,32 @@ public final class EngineIPCClient: @unchecked Sendable {
                 promise.futureResult.whenFailure { [weak self] error in
                     self?.finishStream(streamID, with: .failure(error))
                 }
-                activeChannel.writeAndFlush(
-                    EngineWireFrame(streamID: streamID, opcode: .inferStart, payload: payload),
-                    promise: promise
-                )
+                activeChannel.eventLoop.execute {
+                    activeChannel.writeAndFlush(
+                        EngineWireFrame(streamID: streamID, opcode: .inferStart, payload: payload),
+                        promise: promise
+                    )
+                    let sendDeferredCancel = cancelGate.markStartQueued()
+                    if sendDeferredCancel, activeChannel.isActive,
+                       let data = try? EngineJSONCodec.encode(EngineInferCancel(reason: "caller_cancelled")) {
+                        activeChannel.writeAndFlush(
+                            EngineWireFrame(streamID: streamID, opcode: .inferCancel, payload: data),
+                            promise: nil
+                        )
+                    }
+                }
             }
         } onCancel: { [weak self] in
-            let active: Channel? = self?.lock.withLock { self?.channel }
-            if let active, active.isActive,
+            if cancelGate.requestCancel(),
+               let active = self?.lock.withLock({ self?.channel }),
+               active.isActive,
                let data = try? EngineJSONCodec.encode(EngineInferCancel(reason: "caller_cancelled")) {
-                active.writeAndFlush(
-                    EngineWireFrame(streamID: streamID, opcode: .inferCancel, payload: data),
-                    promise: nil
-                )
+                active.eventLoop.execute {
+                    active.writeAndFlush(
+                        EngineWireFrame(streamID: streamID, opcode: .inferCancel, payload: data),
+                        promise: nil
+                    )
+                }
             }
         }
     }
@@ -620,7 +659,7 @@ public final class EngineIPCClient: @unchecked Sendable {
             }
             lock.lock()
             if let snap = event.snapshot {
-                cachedSnapshot = snap
+                updateCachedSnapshotIfNewer(snap)
             }
             let handler = eventHandler
             lock.unlock()
@@ -653,7 +692,7 @@ public final class EngineIPCClient: @unchecked Sendable {
                 let complete = try EngineJSONCodec.decode(EngineInferComplete.self, from: frame.payload)
                 if let snap = complete.snapshot {
                     lock.lock()
-                    cachedSnapshot = snap
+                    updateCachedSnapshotIfNewer(snap)
                     lock.unlock()
                 }
                 callbacks.finish(.success(complete))
@@ -679,6 +718,14 @@ public final class EngineIPCClient: @unchecked Sendable {
         default:
             break
         }
+    }
+
+    /// Caller must hold `lock`.
+    private func updateCachedSnapshotIfNewer(_ snapshot: EngineRuntimeSnapshot) {
+        if let existing = cachedSnapshot, snapshot.snapshotSequence < existing.snapshotSequence {
+            return
+        }
+        cachedSnapshot = snapshot
     }
 
     fileprivate func handleChannelInactive() {
@@ -734,5 +781,38 @@ private final class EngineIPCClientChannelHandler: ChannelInboundHandler, @unche
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
         context.close(promise: nil)
+    }
+}
+
+private final class StreamCancelOrderGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var startQueued = false
+    private var cancelPending = false
+    private var cancelSent = false
+
+    func markStartQueued() -> Bool {
+        lock.withLock {
+            startQueued = true
+            guard cancelPending, !cancelSent else { return false }
+            cancelSent = true
+            return true
+        }
+    }
+
+    func requestCancel() -> Bool {
+        lock.withLock {
+            cancelPending = true
+            guard startQueued, !cancelSent else { return false }
+            cancelSent = true
+            return true
+        }
+    }
+
+    func channelIfStartQueued(
+        clientLock: NSLock?,
+        clientChannel: () -> Channel?
+    ) -> Channel? {
+        guard requestCancel() else { return nil }
+        return clientLock?.withLock { clientChannel() }
     }
 }

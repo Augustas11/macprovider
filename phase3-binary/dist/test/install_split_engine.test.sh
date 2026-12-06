@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+INSTALL_SH="$REPO_ROOT/phase3-binary/dist/install.sh"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+extract_function() {
+  local name="$1"
+  awk -v start="${name}() {" '
+    $0 == start { inside=1 }
+    inside { print }
+    inside && /^}$/ { exit }
+  ' "$INSTALL_SH"
+}
+
+# 1. Verify structural / transaction / recovery contracts in install.sh for split-engine.
+python3 - "$INSTALL_SH" <<'PY'
+import pathlib, sys
+
+source = pathlib.Path(sys.argv[1]).read_text()
+
+for needle in [
+    'ENGINE_LABEL="live.malibu.engine"',
+    'SPLIT_ENGINE="${MACPROVIDER_SPLIT_ENGINE:-0}"',
+    'INSTALL_TX_HAD_ENGINE_PLIST',
+    'INSTALL_TX_ENGINE_WAS_ACTIVE',
+    'INSTALL_TX_ENGINE_WAS_DISABLED',
+    'REC_ENGINE_LABEL',
+    'REC_ENGINE_PLIST_PATH',
+    'REC_HAD_ENGINE_PLIST',
+    'REC_ENGINE_WAS_ACTIVE',
+    'REC_ENGINE_WAS_DISABLED',
+    'MACPROVIDER_SPLIT_ENGINE=1 is not supported with MACPROVIDER_HEADLESS=1',
+    'write_install_tx_marker "$INSTALL_TX_BACKUP/engine-service-created"',
+]:
+    if needle not in source:
+        raise SystemExit(f"missing required split-engine contract needle in install.sh: {needle}")
+
+tx = source[source.index("begin_install_transaction() {"):source.index("mark_install_cutover_started() {")]
+if 'release_dangling_launchd_registration' not in tx or '"$ENGINE_LABEL" "$ENGINE_PLIST_PATH"' not in tx:
+    raise SystemExit("begin_install_transaction must release dangling engine launchd registrations")
+if 'INSTALL_TX_HAD_ENGINE_PLIST=1' not in tx or 'stage_install_tx_plist' not in tx:
+    raise SystemExit("begin_install_transaction must stage and validate engine launchd plist before reclaim")
+
+reclaim = source[source.index("reclaim_launchd_service() {"):source.index("reclaim_legacy_launchd_service() {")]
+if '"$ENGINE_LABEL")' not in reclaim or 'expected_program="$INSTALL_DIR/malibu-engine"' not in reclaim:
+    raise SystemExit("reclaim_launchd_service missing expected_program validation for ENGINE_LABEL")
+
+launchd_install = source[source.index("install_plist() {"):source.index("render_engine_plist() {")]
+idx_marker = launchd_install.index('engine-service-created')
+idx_bootstrap_engine = launchd_install.index('launchctl_service bootstrap "$LAUNCHD_DOMAIN" "$ENGINE_PLIST_BOOTSTRAP_PATH"')
+idx_bootstrap_provider = launchd_install.index('launchctl_service bootstrap "$LAUNCHD_DOMAIN" "$PLIST_BOOTSTRAP_PATH"')
+if not (idx_marker < idx_bootstrap_engine < idx_bootstrap_provider):
+    raise SystemExit("install_plist must record engine-service-created and bootstrap engine before provider")
+if 'rm -f "$ENGINE_PLIST_PATH"' not in launchd_install:
+    raise SystemExit("install_plist must clean up ENGINE_PLIST_PATH when SPLIT_ENGINE=0")
+PY
+
+# 2. Extract and run real installer functions for SPLIT_ENGINE=1 install and SPLIT_ENGINE=0 repair cleanup.
+for fn in \
+  xml_escape \
+  render_plist \
+  render_engine_plist \
+  reclaim_launchd_service \
+  install_plist; do
+  extract_function "$fn" >> "$TMP/helpers.sh"
+done
+
+export HOME="$TMP/home"
+export LOG_DIR="$HOME/Library/Logs/macprovider"
+export INSTALL_DIR="$TMP/install"
+export CONFIG_DIR="$HOME/.config/macprovider"
+export CONFIG_PATH="$CONFIG_DIR/config.yaml"
+export BINARY_PATH="$TMP/legacy/macprovider-cli"
+export PLIST_PATH="$HOME/Library/LaunchAgents/live.malibu.provider.plist"
+export PLIST_BOOTSTRAP_PATH="$PLIST_PATH"
+export ENGINE_PLIST_PATH="$HOME/Library/LaunchAgents/live.malibu.engine.plist"
+export ENGINE_PLIST_BOOTSTRAP_PATH="$ENGINE_PLIST_PATH"
+export LEGACY_PROVIDER_LABEL="com.macprovider.provider"
+export LEGACY_PLIST_BOOTSTRAP_PATH="$HOME/Library/LaunchAgents/$LEGACY_PROVIDER_LABEL.plist"
+export WATCHDOG_LABEL="live.malibu.provider-watchdog"
+export WATCHDOG_DIR="$HOME/.local/share/macprovider-watchdog"
+export WATCHDOG_PATH="$WATCHDOG_DIR/macprovider-health-monitor"
+export WATCHDOG_BOOTSTRAP_PATH="$WATCHDOG_PATH"
+export WATCHDOG_PLIST_BOOTSTRAP_PATH="$HOME/Library/LaunchAgents/$WATCHDOG_LABEL.plist"
+export PROVIDER_LABEL="live.malibu.provider"
+export ENGINE_LABEL="live.malibu.engine"
+export PORT=18080
+export HEADLESS=0
+export HEADLESS_USER=""
+export DRY_RUN=0
+export NO_LAUNCHD=0
+export LAUNCHD_DOMAIN="gui/$UID"
+export INSTALL_TX_ACTIVE=1
+export INSTALL_TX_BACKUP="$TMP/backup"
+export INSTALL_TX_HAD_PLIST=0
+export INSTALL_TX_HAD_ENGINE_PLIST=0
+export INSTALL_TX_HAD_WATCHDOG_PLIST=0
+export SPLIT_ENGINE=1
+
+mkdir -p "$HOME/Library/LaunchAgents" "$CONFIG_DIR" "$INSTALL_DIR" "$INSTALL_TX_BACKUP" "$TMP/state"
+printf '#!/bin/sh\nexit 0\n' > "$INSTALL_DIR/macprovider-cli"
+printf '#!/bin/sh\nexit 0\n' > "$INSTALL_DIR/malibu-engine"
+chmod 755 "$INSTALL_DIR/macprovider-cli" "$INSTALL_DIR/malibu-engine"
+touch "$CONFIG_PATH"
+
+OPS_LOG="$TMP/state/ops.log"
+: > "$OPS_LOG"
+
+cat > "$TMP/harness.sh" <<'SH'
+log() { printf '%s\n' "$*"; }
+die() { local rc="$1"; shift; printf 'DIE(%s): %s\n' "$rc" "$*" >&2; exit "$rc"; }
+run() { "$@"; }
+assert_install_lock_ownership() { return 0; }
+headless_acceptance_repair_mode() { return 1; }
+write_atomic_install_file() { cat > "$1"; }
+write_install_tx_marker() { : > "$1"; }
+reclaim_legacy_launchd_service() { return 0; }
+publish_launchd_plist() {
+  printf 'publish %s %s %s %s\n' "$1" "$2" "$3" "$4" >> "$OPS_LOG"
+  return 0
+}
+launchctl_service() {
+  local sub="$1"
+  shift
+  printf 'launchctl %s %s\n' "$sub" "$*" >> "$OPS_LOG"
+  case "$sub" in
+    print)
+      local target="$1"
+      if [ "$target" = "$LAUNCHD_DOMAIN/$ENGINE_LABEL" ] && [ -f "$TMP/state/engine_loaded" ]; then
+        printf '\tprogram = %s/malibu-engine\n\tpath = %s\n' "$INSTALL_DIR" "$ENGINE_PLIST_PATH"
+        return 0
+      fi
+      return 113
+      ;;
+    bootstrap)
+      if [ "$2" = "$ENGINE_PLIST_BOOTSTRAP_PATH" ]; then
+        [ -f "$INSTALL_TX_BACKUP/engine-service-created" ] || return 99
+        touch "$TMP/state/engine_loaded"
+      fi
+      return 0
+      ;;
+    bootout)
+      if [ "$1" = "$LAUNCHD_DOMAIN/$ENGINE_LABEL" ]; then
+        rm -f "$TMP/state/engine_loaded"
+      fi
+      return 0
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
+SH
+
+# shellcheck source=/dev/null
+source "$TMP/harness.sh"
+# shellcheck source=/dev/null
+source "$TMP/helpers.sh"
+
+# Case A: SPLIT_ENGINE=1 writes engine-service-created before bootstrapping engine, then provider.
+install_plist "mlx-community/Test" "prov-1" "https://coordinator.test"
+[ -f "$INSTALL_TX_BACKUP/engine-service-created" ] || { echo "missing engine-service-created marker" >&2; exit 1; }
+[ -f "$ENGINE_PLIST_PATH" ] || { echo "missing rendered engine plist" >&2; exit 1; }
+[ -f "$PLIST_PATH" ] || { echo "missing rendered provider plist" >&2; exit 1; }
+grep -F '<string>--attach-engine</string>' "$PLIST_PATH" >/dev/null || { echo "provider plist missing --attach-engine" >&2; exit 1; }
+grep -F "$INSTALL_DIR/malibu-engine" "$ENGINE_PLIST_PATH" >/dev/null || { echo "engine plist missing malibu-engine path" >&2; exit 1; }
+[ -f "$TMP/state/engine_loaded" ] || { echo "engine service was not bootstrapped" >&2; exit 1; }
+
+# Verify HEADLESS=1 + SPLIT_ENGINE=1 fails closed.
+set +e
+(
+  SPLIT_ENGINE=1
+  HEADLESS=1
+  install_plist "mlx-community/Test" "prov-1" "https://coordinator.test"
+) >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 7 ] || { echo "expected exit code 7 for HEADLESS=1 + SPLIT_ENGINE=1, got $rc" >&2; exit 1; }
+
+# Case B: SPLIT_ENGINE=0 repair with loaded incumbent engine boots out live.malibu.engine and removes engine plist.
+SPLIT_ENGINE=0
+INSTALL_TX_HAD_ENGINE_PLIST=1
+: > "$OPS_LOG"
+install_plist "mlx-community/Test" "prov-1" "https://coordinator.test"
+[ ! -f "$TMP/state/engine_loaded" ] || { echo "SPLIT_ENGINE=0 repair left live.malibu.engine loaded" >&2; exit 1; }
+[ ! -e "$ENGINE_PLIST_PATH" ] || { echo "SPLIT_ENGINE=0 repair left engine.plist behind" >&2; exit 1; }
+grep -F "launchctl bootout $LAUNCHD_DOMAIN/$ENGINE_LABEL" "$OPS_LOG" >/dev/null || {
+  echo "SPLIT_ENGINE=0 repair did not boot out live.malibu.engine" >&2
+  exit 1
+}
+
+echo "install_split_engine.test.sh PASS"
