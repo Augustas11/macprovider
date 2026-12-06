@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-018 §3.1: Qwen and GLM call syntax that the model repeats inside
 /// Markdown code, a blockquote or a quotation (for example from a prompt,

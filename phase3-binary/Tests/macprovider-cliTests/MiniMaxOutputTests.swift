@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #2189: MiniMax M3.1-Flash output. The outputs follow the served
 /// `chat_template.jinja` (byte-identical to `MiniMaxAI/MiniMax-M3.1-Flash`):

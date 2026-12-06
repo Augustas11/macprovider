@@ -3,7 +3,7 @@ import NIOCore
 import NIOPosix
 import NIOHTTP1
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-001-R011: local (loopback, non-network) requests are counted apart
 /// from buyer stats and always yield to paying network buyers.

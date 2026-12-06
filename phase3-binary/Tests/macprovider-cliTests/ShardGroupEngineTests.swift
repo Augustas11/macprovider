@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Issue #2084: the head-side session engine over in-process links, with the

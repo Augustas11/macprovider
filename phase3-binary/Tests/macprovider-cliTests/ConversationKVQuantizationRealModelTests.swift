@@ -14,7 +14,7 @@ import Tokenizers
 import XCTest
 
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ConversationKVQuantizationRealModelTests: XCTestCase {
     private static let modelID = "kv-quant-conversation-model"

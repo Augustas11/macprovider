@@ -2,7 +2,7 @@
 import Foundation
 import CryptoKit
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class NativeMTPRequestShapeReplayCommandTests: XCTestCase {
     func testCaptureRejectsRawPromptAndRecoverableCacheKeys() throws {

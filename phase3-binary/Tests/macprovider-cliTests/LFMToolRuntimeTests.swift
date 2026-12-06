@@ -3,7 +3,7 @@ import Jinja
 import MacProviderCore
 import MLXLMCommon
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class LFMToolRuntimeTests: XCTestCase {
     private let model = "LiquidAI/LFM2.5-24B-A2B-MLX-4bit"

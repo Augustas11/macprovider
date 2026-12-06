@@ -2,7 +2,7 @@ import ArgumentParser
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ClaimCommandTests: XCTestCase {
     func testClaim_WithFreshLocalClaimURL_MakesZeroNetworkCalls() async throws {

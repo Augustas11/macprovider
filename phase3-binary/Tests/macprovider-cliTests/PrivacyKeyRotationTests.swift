@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-049 §4.12 / SPEC-049-R031 provider side: the staged identity key, the
 /// signed rotation, and promotion only on an accepted result.

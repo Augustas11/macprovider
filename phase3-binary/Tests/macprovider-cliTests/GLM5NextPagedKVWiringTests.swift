@@ -1,7 +1,7 @@
 import Foundation
 import MLXLMCommon
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-039 v0.1.17/v0.1.18 `glm5_next` provider wiring that needs no Metal:

@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-038 FR-CB10 item 3 (v0.3.22): a due self-check that finds no idle
 /// window under steady traffic runs under a bounded admission hold.

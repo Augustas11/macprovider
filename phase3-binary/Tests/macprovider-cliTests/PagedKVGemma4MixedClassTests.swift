@@ -3,7 +3,7 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-039 v0.1.35 `gemma4` mixed cache class: the exact

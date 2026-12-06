@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #1737: a host that cannot reach GitHub resolves a release tag from the
 /// download.malibu.tech mirror; the signed release checks stay the authority.

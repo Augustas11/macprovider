@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// F3 (#1363): a failed self-update can wedge the provider — `pending.json` in
 /// `restoring_previous` plus an updater-owned `rollback_in_progress` lifecycle

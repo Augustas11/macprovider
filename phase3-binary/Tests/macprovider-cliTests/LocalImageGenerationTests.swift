@@ -3,7 +3,7 @@ import MacProviderCore
 import NIO
 import NIOHTTP1
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class LocalImageGenerationTests: XCTestCase {
     private func request(_ values: [String: Any] = [:]) throws -> LocalImageRequest {

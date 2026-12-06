@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-038 v0.3.15 on-device continuous-batching self-check.
 final class ContinuousBatchingSelfCheckTests: XCTestCase {

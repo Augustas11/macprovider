@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Fake slow sources for the catalog-economics projection bound (SPEC-044-R002).
 private actor LoadLog {

@@ -1,7 +1,7 @@
 #if DEBUG || MACPROVIDER_LAB_HARNESS
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class NativeMTPAcceptancePolicyTests: XCTestCase {
     private let model = "zai-org/glm-5.3-flash"

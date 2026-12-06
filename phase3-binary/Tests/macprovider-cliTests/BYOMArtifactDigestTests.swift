@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-010 v1.7 R007(a) on the CLI: the GGUF digest is computed over the
 /// complete bytes of the blob the local Ollama store serves, bound to that

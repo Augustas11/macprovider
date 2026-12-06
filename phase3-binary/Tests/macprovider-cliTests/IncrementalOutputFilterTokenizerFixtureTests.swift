@@ -1,7 +1,7 @@
 import Foundation
 import MLXLMCommon
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// #2317: the windowed decode against the whole-list decode of real

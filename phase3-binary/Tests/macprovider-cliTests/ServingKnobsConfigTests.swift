@@ -2,7 +2,7 @@ import ArgumentParser
 import Foundation
 @testable import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 // SPEC-013 autoresearch serving knobs: covers --kv-bits / --max-context
 // / --max-batch end-to-end — config resolution (CLI > env > YAML),

@@ -1,6 +1,6 @@
 import CryptoKit
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 // MARK: - Mock signer (P256 software key, no SE required)
 

@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-001-R017 arithmetic for a second model beside the primary: no model
 /// is loaded. The plan is an estimate from files; a running provider's own

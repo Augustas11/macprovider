@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class SPEC015V04SettlementFixtureTests: XCTestCase {
     private static let routeSnapshotKeys: Set<String> = [

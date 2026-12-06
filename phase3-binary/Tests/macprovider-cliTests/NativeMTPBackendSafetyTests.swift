@@ -1,6 +1,6 @@
 import XCTest
 
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class NativeMTPBackendSafetyTests: XCTestCase {
     func testSignedProposalDepthMustFitDrafterTotalBlockSize() {

@@ -2,7 +2,7 @@ import Foundation
 import Jinja
 import MLXLMCommon
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-018 v0.3.16 (SPEC-018-R010, #2269): an explicit `reasoning_effort`

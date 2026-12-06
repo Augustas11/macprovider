@@ -1,6 +1,6 @@
 import CryptoKit
 import Foundation
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-037 HIGH-8: the KV envelope's tokenizer/template hashes are the REAL live

@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class InferenceRelayTests: XCTestCase {
     func testConversationCachePurgeAcknowledgesOnlyCompletedTeardown() async throws {
@@ -2083,7 +2083,7 @@ private actor FakeReceiptCompletionRuntime: ModelRuntimeServing {
 
 private actor FakePoolAuthorizedLoopbackToolChatterRuntime: ModelRuntimeServing {
     static let runtimeSource = OllamaLoopbackServeModel.runtimeSource
-    static let toolCall = macprovider_cli.ToolCall(
+    static let toolCall = MacProviderCLILib.ToolCall(
         id: "call_0123456789abcdef0123456789abcdef",
         functionName: "lookup",
         arguments: #"{"query":"weather"}"#
@@ -2178,7 +2178,7 @@ private func buyerCancelOutputHash(content: String, start: Int) throws -> String
 
 private func settlementOutputHash(
     content: String,
-    toolCalls: [macprovider_cli.ToolCall]?,
+    toolCalls: [MacProviderCLILib.ToolCall]?,
     finishReason: String,
     terminalState: String,
     start: Int
@@ -2195,7 +2195,7 @@ private func settlementOutputHash(
     return SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
 }
 
-private func settlementToolCallsValue(_ toolCalls: [macprovider_cli.ToolCall]?) -> RFC8785JCS.Value {
+private func settlementToolCallsValue(_ toolCalls: [MacProviderCLILib.ToolCall]?) -> RFC8785JCS.Value {
     guard let toolCalls, !toolCalls.isEmpty else {
         return .null
     }

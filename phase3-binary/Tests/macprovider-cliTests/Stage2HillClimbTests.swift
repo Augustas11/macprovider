@@ -1,7 +1,7 @@
 import Foundation
 import SQLite3
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class Stage2HillClimbTests: XCTestCase {
     func testStage2UsesTheContextBoundedHarmonyProbeBudget() {

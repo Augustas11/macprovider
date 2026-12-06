@@ -1,7 +1,7 @@
 import CryptoKit
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-038 FR-CB9 (#2335): the small-row route decision, the batching
 /// refusal on a serial-only process and the disk-cache identity split.

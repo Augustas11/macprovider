@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-048-R013 admission pickup: the delay bound, the once-per-release
 /// record, the wait for requests in flight, and the guards of the check.

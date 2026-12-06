@@ -1,6 +1,6 @@
 import Foundation
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-037 FR-KVP11 synthetic-key gate + FR-KVP8/KVP12 coordinator control

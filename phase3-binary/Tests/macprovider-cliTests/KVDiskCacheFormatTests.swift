@@ -1,6 +1,6 @@
 import CryptoKit
 import Foundation
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-037 §5a format-level conformance: JCS/AAD golden fixtures, decoded_length

@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class NativeMTPAdmissionSidecarTests: XCTestCase {
     func testDeepseekDSparkFamilyUsesEmbeddedGreedyBlockDrafter() {

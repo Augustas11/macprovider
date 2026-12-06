@@ -9,7 +9,7 @@ import NIOEmbedded
 import NIOHTTP1
 import XCTest
 import zlib
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 private final class ConsumeStubUpstreamClient: ConsumeUpstreamClient, @unchecked Sendable {
     private let resolver: @Sendable (String, EventLoop) -> EventLoopFuture<String>

@@ -2,7 +2,7 @@ import Foundation
 import Jinja
 import MLXLMCommon
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// #2107: every catalog tool grammar parses the calls its own chat template
@@ -367,7 +367,7 @@ final class CatalogToolGrammarTests: XCTestCase {
                 "properties": ["paths": ["type": "array"], "opts": ["type": "object"], "n": ["type": "integer"]],
             ]),
         ]
-        func parse(_ body: String) -> [macprovider_cli.ToolCall] {
+        func parse(_ body: String) -> [MacProviderCLILib.ToolCall] {
             ToolCallParser.parseToolCalls(
                 rawOutput: "<|tool_call>" + body + "<tool_call|>", grammar: .gemma4, modelID: "gemma",
                 allowedFunctionNames: ["edit"], schemas: schemas

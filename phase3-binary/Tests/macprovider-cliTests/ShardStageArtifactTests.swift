@@ -2,7 +2,7 @@ import ArgumentParser
 import CryptoKit
 import Foundation
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Issue #2084 SPEC-051-R006/R008: a member holding only its stage's files proves them

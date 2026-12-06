@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ServingMemoryTierTests: XCTestCase {
     private let eightGiB: UInt64 = 8 * 1_073_741_824

@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 final class InferenceRelayQueuePressureTests: XCTestCase {

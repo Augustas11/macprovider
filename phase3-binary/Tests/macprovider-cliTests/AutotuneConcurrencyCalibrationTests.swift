@@ -1,5 +1,5 @@
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class AutotuneConcurrencyCalibrationTests: XCTestCase {
     func testSelectsDepthWithHighestAggregateThroughput() async throws {

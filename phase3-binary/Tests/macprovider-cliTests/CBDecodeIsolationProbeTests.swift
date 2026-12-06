@@ -26,7 +26,7 @@ import Tokenizers
 import XCTest
 
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class CBDecodeIsolationProbeTests: XCTestCase {
     func testServedModelDecodeRowsMatchTheirLoneLogitsBitwise() async throws {

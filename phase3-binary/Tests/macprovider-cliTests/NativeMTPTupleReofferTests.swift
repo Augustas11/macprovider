@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-048-R016 (v0.1.48) re-offer policy after a coordinator
 /// `bank_mismatch`. CPU-only: no model, no Metal.

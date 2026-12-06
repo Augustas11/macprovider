@@ -1,5 +1,5 @@
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 @testable import MacProviderCore
 
 /// SPEC-038 FR-CB2 (v0.3.36): commands that load a model outside `serve`

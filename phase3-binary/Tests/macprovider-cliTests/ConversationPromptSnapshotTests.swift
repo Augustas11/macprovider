@@ -5,7 +5,7 @@ import MLXLMCommon
 import MLXNN
 import MLXVLM
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-024 FR-CI2a: extend-only prompt snapshots for families whose caches

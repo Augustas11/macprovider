@@ -1,6 +1,6 @@
 import Foundation
 import MLXLMCommon
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-001 FR-26 / SPEC-001-R013: a buyer cancel stops a serial request

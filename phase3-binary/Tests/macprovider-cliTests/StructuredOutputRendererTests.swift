@@ -1,6 +1,6 @@
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class StructuredOutputRendererTests: XCTestCase {
     func testQwenAndLlamaSchemaInstructionFixtures() throws {

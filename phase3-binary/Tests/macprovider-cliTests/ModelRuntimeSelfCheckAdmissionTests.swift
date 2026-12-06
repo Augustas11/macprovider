@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Exercises the production self-check wrapper with the runtime's actual serial
 /// gate and scheduler. The injected backend uses no model or GPU resources.

@@ -1,7 +1,7 @@
 #if DEBUG || MACPROVIDER_LAB_HARNESS
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-048-R015 / R007: an admission policy must name exactly the mandatory
 /// matrix before any measurement, so a reduced or substituted matrix can never

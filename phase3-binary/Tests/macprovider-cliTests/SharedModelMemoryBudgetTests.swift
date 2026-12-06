@@ -2,7 +2,7 @@ import Foundation
 import MLX
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-001-R017: the shared memory budget's decisions.
 final class SharedModelMemoryBudgetTests: XCTestCase {

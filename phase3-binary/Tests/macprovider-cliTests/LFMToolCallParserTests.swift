@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class LFMToolCallParserTests: XCTestCase {
     private func frame(_ body: String) -> String {

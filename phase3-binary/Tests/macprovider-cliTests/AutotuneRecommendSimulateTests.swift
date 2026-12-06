@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class AutotuneRecommendSimulateTests: XCTestCase {
     func testEnvelopeDecodeRoundTripBuildsEngineRequest() async throws {

@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 import Jinja
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ToolCallParserTests: XCTestCase {
     func testAC46_KnownButMalformedHashReturnsNilAndLogs() {

@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class LocalResponsesCapabilitiesTests: XCTestCase {
     func testNativeCapabilitiesMatchToolAdmissionPolicy() {

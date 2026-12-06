@@ -1,4 +1,4 @@
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import MacProviderCore
 import MLX
 import MLXLMCommon

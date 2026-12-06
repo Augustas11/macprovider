@@ -17,7 +17,7 @@ let package = Package(
         ),
         .executable(
             name: "macprovider-cli",
-            targets: ["MacProviderCLIMain"]
+            targets: ["macprovider-cli"]
         ),
         .executable(
             name: "malibu-engine",
@@ -383,7 +383,7 @@ let package = Package(
             ]
         ),
         .target(
-            name: "macprovider-cli",
+            name: "MacProviderCLILib",
             dependencies: [
                 "MacProviderCore",
                 "MalibuEngineProtocol",
@@ -410,9 +410,9 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "MacProviderCLIMain",
+            name: "macprovider-cli",
             dependencies: [
-                "macprovider-cli",
+                "MacProviderCLILib",
             ],
             path: "Sources/macprovider-cli-main",
             swiftSettings: [
@@ -422,7 +422,7 @@ let package = Package(
         .executableTarget(
             name: "malibu-engine",
             dependencies: [
-                "macprovider-cli",
+                "MacProviderCLILib",
                 "MacProviderCore",
                 "MalibuEngineProtocol",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
@@ -436,7 +436,7 @@ let package = Package(
             name: "macprovider-cliTests",
             dependencies: [
                 "MacProviderCore",
-                "macprovider-cli",
+                "MacProviderCLILib",
                 // Real-model paged-KV parity fixtures (PagedKVParityTests) load MLX models
                 // from the local HF cache and drive the paged gather. Test-target only —
                 // the shipped product dependency set / pins are unchanged.

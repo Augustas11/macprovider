@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class CoordinatorClientTests: XCTestCase {
     func testCanaryHeartbeatOverrideRewritesOnlyAdmissionMetadata() async throws {

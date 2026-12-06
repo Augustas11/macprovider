@@ -1,5 +1,5 @@
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Unit tests for `CompiledDecode` env-flag parsing.
 /// Ported from `perf/mlx-compile-bf16` as part of T2-01 (T2-01-compiled-decode-wire-in).

@@ -4,7 +4,7 @@ import MLXLLM
 import MLXLMCommon
 import MLXNN
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-038 FR-CB2: a hybrid (gated-delta recurrent + attention) model decodes

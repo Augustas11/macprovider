@@ -1,5 +1,5 @@
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Declared DSML types govern both the final parser and the streaming serial-stop observer.

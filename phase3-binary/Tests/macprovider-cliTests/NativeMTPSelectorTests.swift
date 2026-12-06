@@ -1,6 +1,6 @@
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class NativeMTPSelectorTests: XCTestCase {
     func testDecodePathEnumIsClosedAndDistinctFromClassicSpeculation() {

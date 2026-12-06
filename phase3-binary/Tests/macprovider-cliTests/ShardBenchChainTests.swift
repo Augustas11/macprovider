@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Deterministic stand-in for a pipeline stage. Every output depends on the stage's

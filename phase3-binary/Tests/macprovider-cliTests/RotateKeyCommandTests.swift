@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class RotateKeyCommandTests: XCTestCase {
     func testRotateKeyCommitsCandidateAfterReconnectAcceptance() async throws {

@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #2016: a catalog-bound provider serves Qwen2-VL under the normalized rate-card
 /// key; the verified catalog model id selects the vision profile, the per-file

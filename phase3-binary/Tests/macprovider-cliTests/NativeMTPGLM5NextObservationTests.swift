@@ -4,7 +4,7 @@ import MLXLLM
 import MLXLMCommon
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-048-R002 (0.1.35/0.1.36/0.1.82) `glm5_next_mtp_v1` embedded checkpoint
 /// in the post-sanitize and the Hugging Face pre-sanitize layouts, and

@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #1689 part 3: context provenance, operator context commands, and the
 /// guarded restart/verify/rollback path.

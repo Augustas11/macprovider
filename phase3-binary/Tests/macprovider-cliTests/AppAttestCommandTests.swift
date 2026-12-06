@@ -1,7 +1,7 @@
 import ArgumentParser
 import Foundation
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 final class AppAttestCommandTests: XCTestCase {

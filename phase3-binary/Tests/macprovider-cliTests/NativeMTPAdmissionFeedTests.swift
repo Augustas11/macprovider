@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-023 §12.5 Stage A delivery (G3): fetch, pre-check, and private
 /// materialization of the native-MTP admission set.

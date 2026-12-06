@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-048-R016 (0.1.125, Related: #2481): the on-device native-MTP
 /// self-check admits native MTP only when it beats ordinary decode by the

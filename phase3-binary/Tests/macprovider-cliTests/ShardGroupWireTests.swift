@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Issue #2084: the provider half of the SPEC-051-R029 group messages and the

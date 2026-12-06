@@ -2,7 +2,7 @@ import Foundation
 import Jinja
 import XCTest
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-018 §3.14: message content never selects a reasoning mode through the
 /// Solstice-AI uncensored GLM-5.3-Flash chat template.

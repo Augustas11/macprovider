@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #1478: `lmstudio_loopback` and `llamacpp_loopback` are thin copies of the
 /// Ollama adapter over the #1246 harness, with a CLI-side GGUF artifact leg.

@@ -4,7 +4,7 @@ import Darwin
 import ArgumentParser
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Issue #767 item 3 — `malibu-cli doctor`. Offline-first: everything but
 /// the floor comparison is answerable with no network at all.

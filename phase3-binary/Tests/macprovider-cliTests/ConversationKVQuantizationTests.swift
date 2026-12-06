@@ -3,7 +3,7 @@ import MLX
 import MLXLMCommon
 import MLXNN
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// #965: a reusable conversation cache honours the configured `kvBits` on the

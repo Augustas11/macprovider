@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class AutotuneACOutputTests: XCTestCase {
     /// AC-9: --apply is atomic, backs up, preserves non-owned config, and is idempotent; SPEC-013 lines 1463-1483.

@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-048-R002 (0.1.111) `gemma4_mtp_v1` embedded checkpoint: an MLX affine
 /// 8-bit target with bfloat16 scales in the target shards, and the

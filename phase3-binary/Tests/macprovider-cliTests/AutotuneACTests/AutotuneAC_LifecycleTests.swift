@@ -2,7 +2,7 @@ import Darwin
 import ArgumentParser
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class AutotuneACLifecycleTests: XCTestCase {
     /// AC-10: Interrupt cleanup leaves the port free and future runs can open the DB; SPEC-013 lines 1485-1492.

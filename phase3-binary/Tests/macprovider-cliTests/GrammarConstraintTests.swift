@@ -4,7 +4,7 @@ import MLX
 import MLXLMCommon
 import Tokenizers
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class GrammarConstraintTests: XCTestCase {
     override func invokeTest() {

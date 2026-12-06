@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-038 FR-CB14 v0.3.37: MSB-03's aggregate gate is decoded tokens over
 /// the makespan, against the same requests served back to back.

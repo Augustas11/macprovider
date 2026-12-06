@@ -3,7 +3,7 @@ import MLX
 import MLXLMCommon
 import MLXNN
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Inkling 2 continuous batching (#2505): the flat visit layout, the

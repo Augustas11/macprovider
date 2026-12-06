@@ -1,6 +1,6 @@
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class GrammarTemplatesParserTests: XCTestCase {
     func testEveryFamilySynthesizesUndeclaredRequiredProperties() throws {
@@ -90,7 +90,7 @@ final class GrammarTemplatesParserTests: XCTestCase {
                 } else {
                     XCTAssertTrue(dfa.accepting(state: try XCTUnwrap(dfa.transition(state: 0, bytes: Array(other.utf8)))), family.rawValue)
                 }
-                let parsedCalls: [macprovider_cli.ToolCall]
+                let parsedCalls: [MacProviderCLILib.ToolCall]
                 if family == .harmony {
                     let textByID: [Int: String] = [
                         HarmonyResponseParser.startTokenID: "<|start|>", 1: "assistant to=functions.f",

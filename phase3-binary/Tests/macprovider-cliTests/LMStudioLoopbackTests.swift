@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import MacProviderCore
 
 /// #1690 M9: `lmstudio_loopback` serving (SPEC-046-R009, SPEC-010-R007(i)).

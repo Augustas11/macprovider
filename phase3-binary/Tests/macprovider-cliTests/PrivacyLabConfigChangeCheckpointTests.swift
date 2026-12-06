@@ -3,7 +3,7 @@ import Dispatch
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class PrivacyLabConfigChangeCheckpointTests: XCTestCase {
     func testSocketpairReadyAckRoundTrip() throws {

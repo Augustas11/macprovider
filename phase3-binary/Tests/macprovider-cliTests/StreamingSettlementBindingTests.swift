@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class StreamingSettlementBindingTests: XCTestCase {
     func testCleanupRewriteSerialAndContinuousBatchBindDeliveredGoldenBytes() throws {
@@ -56,7 +56,7 @@ final class StreamingSettlementBindingTests: XCTestCase {
 
     func testToolCallRowSuppressesContentAndBindsToolCall() throws {
         let request = try makeRequest(withTools: true)
-        let call = macprovider_cli.ToolCall(
+        let call = MacProviderCLILib.ToolCall(
             id: "call_0123456789abcdef0123456789abcdef",
             functionName: "lookup",
             arguments: #"{"query":"weather"}"#
@@ -117,7 +117,7 @@ final class StreamingSettlementBindingTests: XCTestCase {
         let request = try makeRequest(withTools: true)
         let finalArguments = #"{"query":"It's fine"}"#
         let finalText = #"<tool_call>{"name":"lookup","arguments":{"query":"It's fine"}}</tool_call>"#
-        let call = macprovider_cli.ToolCall(
+        let call = MacProviderCLILib.ToolCall(
             id: "call_0123456789abcdef0123456789abcdef",
             functionName: "lookup",
             arguments: finalArguments
@@ -177,7 +177,7 @@ final class StreamingSettlementBindingTests: XCTestCase {
             idleState: idle,
             onChunk: { _ in }
         )
-        let call = macprovider_cli.ToolCall(
+        let call = MacProviderCLILib.ToolCall(
             id: "call_0123456789abcdef0123456789abcdef",
             functionName: "lookup",
             arguments: #"{"query":"It's fine"}"#
@@ -210,7 +210,7 @@ final class StreamingSettlementBindingTests: XCTestCase {
             functionName: "lookup",
             arguments: #"{"query":"It 's"#
         ))
-        let call = macprovider_cli.ToolCall(
+        let call = MacProviderCLILib.ToolCall(
             id: "call_0123456789abcdef0123456789abcdef",
             functionName: "lookup",
             arguments: #"{"query":"It's fine"}"#
@@ -230,7 +230,7 @@ final class StreamingSettlementBindingTests: XCTestCase {
             functionName: "lookup",
             arguments: #"{"query":"It's fine"}"#
         ))
-        let finalized = macprovider_cli.ToolCall(
+        let finalized = MacProviderCLILib.ToolCall(
             id: "call_finalized",
             functionName: "lookup",
             arguments: #"{"query":"It's fine"}"#
@@ -394,8 +394,8 @@ final class StreamingSettlementBindingTests: XCTestCase {
         request: ChatCompletionRequest,
         snapshots: [String],
         finalText: String,
-        call: macprovider_cli.ToolCall
-    ) throws -> (arguments: String, deliveredID: String?, deliveredName: String?, finalCall: macprovider_cli.ToolCall) {
+        call: MacProviderCLILib.ToolCall
+    ) throws -> (arguments: String, deliveredID: String?, deliveredName: String?, finalCall: MacProviderCLILib.ToolCall) {
         let accumulator = StructuredStreamingContentAccumulator(enabled: false)
         let idle = StructuredStreamingIdleState(enabled: false)
         var emitter = SerialStreamingTextEmitter(request: request)
@@ -448,7 +448,7 @@ final class StreamingSettlementBindingTests: XCTestCase {
         request: ChatCompletionRequest,
         pieces: [String],
         finalText: String,
-        call: macprovider_cli.ToolCall
+        call: MacProviderCLILib.ToolCall
     ) throws -> (arguments: String, deliveredID: String?, deliveredName: String?, completion: CompletionResult) {
         let accumulator = StructuredStreamingContentAccumulator(enabled: false)
         let idle = StructuredStreamingIdleState(enabled: false)
@@ -574,7 +574,7 @@ final class StreamingSettlementBindingTests: XCTestCase {
         }
     }
 
-    private static func toolCallsValue(_ calls: [macprovider_cli.ToolCall]?) throws -> RFC8785JCS.Value {
+    private static func toolCallsValue(_ calls: [MacProviderCLILib.ToolCall]?) throws -> RFC8785JCS.Value {
         guard let calls, !calls.isEmpty else { return .null }
         return .array(calls.map { call in
             RFC8785JCS.Value.object([

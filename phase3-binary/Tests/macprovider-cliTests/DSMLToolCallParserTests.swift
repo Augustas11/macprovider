@@ -1,6 +1,6 @@
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class DSMLToolCallParserTests: XCTestCase {
     func testTypedParametersAndMultipleCalls() throws {

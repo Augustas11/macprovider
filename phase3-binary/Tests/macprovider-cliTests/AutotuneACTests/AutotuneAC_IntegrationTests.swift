@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Round-1 audit A.1 + E.1 closure (Step 11 R1): the AC-6 tests below inject
 /// `detectConflict` as a proxy mapping check (conflict enum → exit_reason).

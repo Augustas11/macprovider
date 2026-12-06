@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import MLXLMCommon
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-018-R011 (#2467): Inkling 2's template replays every earlier
@@ -34,7 +34,7 @@ final class InklingReasoningRestoreTests: XCTestCase {
         firstTurn + [["role": "assistant", "content": answer], ["role": "user", "content": "And 17*24?"]]
     }
 
-    private func completion(content: String? = nil, reasoning: String? = nil, toolCalls: [macprovider_cli.ToolCall]? = nil) -> CompletionResult {
+    private func completion(content: String? = nil, reasoning: String? = nil, toolCalls: [MacProviderCLILib.ToolCall]? = nil) -> CompletionResult {
         CompletionResult(
             content: content ?? answer, finishReason: "stop", promptTokens: 1, completionTokens: 9,
             toolCalls: toolCalls, settlementDisposition: .eligibleOwner,

@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #1816: pool-scoped status readback (SPEC-047-R011) and the live signed
 /// artifact feed behind the BYOM catalog matcher.

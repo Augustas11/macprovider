@@ -2,7 +2,7 @@ import Foundation
 import MLX
 import MLXLMCommon
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 final class ContinuousBatchSchedulerTests: XCTestCase {
@@ -11984,7 +11984,7 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
         adaptationConfig: NativeMTPAdaptationConfig? = nil,
         integrityProbe: Bool = false,
         familyAdapter: String? = nil,
-        smallMRoute: macprovider_cli.SmallMRoute? = nil,
+        smallMRoute: MacProviderCLILib.SmallMRoute? = nil,
         reasoningLoopGuard: ReasoningLoopGuard? = nil
     ) -> ContinuousBatchSchedulerRequest {
         let bytesByDepth = completeWindowBytesByDepth
@@ -12937,7 +12937,7 @@ private actor PrefillPauseBackend: ContinuousBatchSchedulerBackend {
     private var armedIDs: [[String]] = []
     private var armedTiles: [PrefillPauseTile] = []
     private var prefillLog: [(id: String, tokens: Int)] = []
-    private var prefillRouteLog: [String: macprovider_cli.SmallMRoute?] = [:]
+    private var prefillRouteLog: [String: MacProviderCLILib.SmallMRoute?] = [:]
 
     init(
         scripts: [String: [Int]],
@@ -13020,7 +13020,7 @@ private actor PrefillPauseBackend: ContinuousBatchSchedulerBackend {
     func pauseCallCount() -> Int { pauseCalls }
     func armedRequestIDs() -> [[String]] { armedIDs }
     func armedPauseTiles() -> [PrefillPauseTile] { armedTiles }
-    func prefillRoute(id: String) -> macprovider_cli.SmallMRoute?? { prefillRouteLog[id] }
+    func prefillRoute(id: String) -> MacProviderCLILib.SmallMRoute?? { prefillRouteLog[id] }
     func prefillChunks(id: String) -> [Int] { prefillLog.filter { $0.id == id }.map(\.tokens) }
 }
 
@@ -13487,7 +13487,7 @@ private actor ScriptedBackend: ContinuousBatchSchedulerBackend {
     private var retainedCheckpointInstallLog: [String: Int] = [:]
     private var terminalCommitLog: [String: Int] = [:]
     /// SPEC-038 FR-CB9: (call, request, task request route) per single-row call.
-    private var routeLog: [(call: String, requestID: String, route: macprovider_cli.SmallMRoute?)] = []
+    private var routeLog: [(call: String, requestID: String, route: MacProviderCLILib.SmallMRoute?)] = []
     private var promptChunks: [[Int]] = []
     private var promptChunksByCall: [[[Int]]] = []
     private var eventLog: [String] = []
@@ -14292,9 +14292,9 @@ extension ContinuousBatchSchedulerTests {
         let ordinary = ContinuousBatchSchedulerRequest(
             id: "o", conversationKey: "", promptTokens: [1], maxOutputTokens: 1
         )
-        XCTAssertEqual(ordinary.smallMRoute, macprovider_cli.SmallMRoute.requestRoute(nativeAdmitted: false))
+        XCTAssertEqual(ordinary.smallMRoute, MacProviderCLILib.SmallMRoute.requestRoute(nativeAdmitted: false))
         let native = Self.nativeRequest(id: "n", promptTokens: [1], maxOutputTokens: 1, proposals: [], maximumDepth: 1)
-        XCTAssertEqual(native.smallMRoute, macprovider_cli.SmallMRoute.requestRoute(nativeAdmitted: true))
+        XCTAssertEqual(native.smallMRoute, MacProviderCLILib.SmallMRoute.requestRoute(nativeAdmitted: true))
         // An admitted-native request that runs ordinary keeps its route.
         let downgraded = ContinuousBatchSchedulerRequest(
             id: "d", conversationKey: "", promptTokens: [1], maxOutputTokens: 1,
@@ -14306,7 +14306,7 @@ extension ContinuousBatchSchedulerTests {
 
     func testOrdinaryForwardsSplitBySmallMRoute() async throws {
         let ids = ["ri-a", "so-a", "ri-b", "so-b"]
-        let routes: [String: macprovider_cli.SmallMRoute] = [
+        let routes: [String: MacProviderCLILib.SmallMRoute] = [
             "ri-a": .rowInvariant, "ri-b": .rowInvariant, "so-a": .stockOrder, "so-b": .stockOrder,
         ]
         let backend = SmallMRouteRecordingBackend()
@@ -14333,7 +14333,7 @@ extension ContinuousBatchSchedulerTests {
 
     func testNativeMTPRoundsSplitBySmallMRoute() async throws {
         let ids = ["ri-a", "so-a", "ri-b", "so-b"]
-        let routes: [String: macprovider_cli.SmallMRoute] = [
+        let routes: [String: MacProviderCLILib.SmallMRoute] = [
             "ri-a": .rowInvariant, "ri-b": .rowInvariant, "so-a": .stockOrder, "so-b": .stockOrder,
         ]
         let backend = SmallMRouteRecordingBackend()
@@ -14413,7 +14413,7 @@ extension ContinuousBatchSchedulerTests {
         )
         let installed = await scheduler.installLabBatchComposition(["ri-run", "so-run", "long"])
         XCTAssertTrue(installed)
-        let rows: [(String, [Int], Int, macprovider_cli.SmallMRoute)] = [
+        let rows: [(String, [Int], Int, MacProviderCLILib.SmallMRoute)] = [
             ("ri-run", [1], script.count, .rowInvariant),
             ("so-run", [1], script.count, .stockOrder),
             ("long", Array(repeating: 3, count: 256), 1, .stockOrder),
@@ -14444,7 +14444,7 @@ extension ContinuousBatchSchedulerTests {
     /// order rows finish every forward is row-invariant. No forward ever
     /// holds rows of two routes.
     func testSmallMRouteTransientSplitDrainsToOneRouteOnceStockRowsFinish() async throws {
-        let routes: [String: macprovider_cli.SmallMRoute] = [
+        let routes: [String: MacProviderCLILib.SmallMRoute] = [
             "so-a": .stockOrder, "so-b": .stockOrder, "ri-n": .rowInvariant, "ri-o": .rowInvariant,
         ]
         let gate = AsyncGate()
@@ -14503,7 +14503,7 @@ extension ContinuousBatchSchedulerTests {
 
     private static func assertOneRoutePerForward(
         _ calls: [SmallMRouteRecordingBackend.Call],
-        routes: [String: macprovider_cli.SmallMRoute],
+        routes: [String: MacProviderCLILib.SmallMRoute],
         file: StaticString = #filePath,
         line: UInt = #line
     ) throws {
@@ -14522,7 +14522,7 @@ extension ContinuousBatchSchedulerTests {
 private actor SmallMRouteRecordingBackend: ContinuousBatchSchedulerBackend {
     struct Call: Sendable {
         let kind: String
-        let scope: macprovider_cli.SmallMRoute?
+        let scope: MacProviderCLILib.SmallMRoute?
         let requestIDs: [String]
     }
 

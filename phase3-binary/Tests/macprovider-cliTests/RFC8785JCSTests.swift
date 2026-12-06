@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class RFC8785JCSTests: XCTestCase {
     func testStringValuesAreNormalizedToNFCBeforeEscaping() throws {

@@ -1,6 +1,6 @@
 import CryptoKit
 import Foundation
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-048-R013 (0.1.51): the decode-path digest compiled into the CLI is

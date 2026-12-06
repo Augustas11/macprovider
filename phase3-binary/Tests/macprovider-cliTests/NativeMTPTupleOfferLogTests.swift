@@ -1,5 +1,5 @@
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class NativeMTPTupleOfferLogTests: XCTestCase {
     // The offer outcome is one grep-able stderr line, so a provider that never

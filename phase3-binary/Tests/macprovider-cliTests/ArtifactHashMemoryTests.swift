@@ -1,6 +1,6 @@
 import Darwin
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Hashing a weight shard must not keep its bytes resident. `FileHandle`
 /// returns autoreleased buffers; a chunk loop without its own pool holds the

@@ -1,6 +1,6 @@
 import Foundation
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Issue #2084 slice 3: `shard-bench --plan` reads planner inputs from a model

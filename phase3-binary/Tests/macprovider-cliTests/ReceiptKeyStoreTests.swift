@@ -4,7 +4,7 @@ import Foundation
 import LocalAuthentication
 import Security
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ReceiptKeyStoreTests: XCTestCase {
     func testProtectedFileReceiptAndAdmissionKeysSurviveFreshStore() throws {

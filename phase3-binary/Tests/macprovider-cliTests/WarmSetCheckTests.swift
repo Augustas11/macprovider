@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// A running warm set for `warm_set check`: a real loader and shared memory
 /// budget, the main model `model-a` recorded with `primaryActiveBytes` of

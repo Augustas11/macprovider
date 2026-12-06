@@ -1,6 +1,6 @@
 import Darwin
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// The provider must stay reachable while connected, but on a laptop the
 /// keep-awake assertion must not hold the display on or claim user activity:

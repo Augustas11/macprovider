@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-048-R002 (0.1.130) `inkling2_dspark_v1` embedded checkpoint: the oMLX
 /// oQ4e mixed target (global affine 4-bit group 64, affine 8-bit and NVFP4

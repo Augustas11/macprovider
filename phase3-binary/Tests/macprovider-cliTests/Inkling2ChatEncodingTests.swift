@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #2467: Inkling 2 prompts render natively (`Inkling2Encoding`) to the bytes
 /// the publisher's `chat_template.jinja` renders. Expected prompts come from

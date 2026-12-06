@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #2317: `SerialStreamingTextEmitter` on its incremental text steps (the
 /// reasoning split, stray-tag removal and tool-streamer input reduction)

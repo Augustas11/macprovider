@@ -1,7 +1,7 @@
 import ArgumentParser
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class RestartCommandTests: XCTestCase {
     func testRestartKickstartsTheProviderAndWaitsForANewPID() async throws {

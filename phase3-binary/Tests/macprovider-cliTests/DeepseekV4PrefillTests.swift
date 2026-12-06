@@ -1,5 +1,5 @@
 import MLXLLM
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 final class DeepseekV4PrefillTests: XCTestCase {

@@ -1,7 +1,7 @@
 #if DEBUG || MACPROVIDER_LAB_HARNESS
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// `native-mtp-bench` on a GLM-5.3-Flash fixture: the MTP layer is embedded
 /// in the target (`checkpoint_mtp`), so the fixture has no `mtp/` directory,

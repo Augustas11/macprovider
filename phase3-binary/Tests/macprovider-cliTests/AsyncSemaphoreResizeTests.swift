@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-038-R011: the served-slot gates resize in place, keeping holders'
 /// permits, so a live change never admits above the new limit.

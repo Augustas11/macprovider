@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Issue #1695 shared fixtures: runtimes that must never sign a SPEC-015
 /// receipt, driven through the real relay and HTTP receipt paths.

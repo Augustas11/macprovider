@@ -1,6 +1,6 @@
 #if DEBUG || MACPROVIDER_LAB_HARNESS
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class LabFirstTokenStallTests: XCTestCase {
     private let key = "MACPROVIDER_LAB_FIRST_TOKEN_STALL_ARM"

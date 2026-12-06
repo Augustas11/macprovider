@@ -2,7 +2,7 @@ import Foundation
 import MLXLMCommon
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class MultiTurnTests: XCTestCase {
     func testToolMessageAcceptsAndRendersQwenHistory() throws {

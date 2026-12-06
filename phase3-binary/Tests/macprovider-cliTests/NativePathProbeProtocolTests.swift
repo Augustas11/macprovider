@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class NativePathProbeProtocolTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_700_000_000)

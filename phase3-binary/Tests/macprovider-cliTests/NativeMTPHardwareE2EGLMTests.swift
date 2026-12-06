@@ -1,6 +1,6 @@
 #if DEBUG || MACPROVIDER_LAB_HARNESS
 import Foundation
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// The lab `native-mtp-hardware-e2e` harness on a GLM-5.3-Flash fixture: the

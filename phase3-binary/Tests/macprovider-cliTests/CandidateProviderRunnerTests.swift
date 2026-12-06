@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class CandidateProviderRunnerTests: XCTestCase {
     /// SPEC-048: autotune measurements force ordinary decode even though the

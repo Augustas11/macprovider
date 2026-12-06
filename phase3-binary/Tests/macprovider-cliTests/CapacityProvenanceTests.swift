@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #1689 slice 1a: operator-facing provenance for the advertised context cap
 /// and the startup throughput probe. Additive and capability-gated; the

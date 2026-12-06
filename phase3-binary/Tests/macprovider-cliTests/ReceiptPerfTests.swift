@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ReceiptPerfTests: XCTestCase {
     func testReceiptConstructionP95IsUnderFiveMillisecondsFor1024TokenPayload() throws {

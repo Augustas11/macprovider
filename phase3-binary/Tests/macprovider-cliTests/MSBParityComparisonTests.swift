@@ -1,7 +1,7 @@
 import XCTest
 import ArgumentParser
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class MSBParityComparisonTests: XCTestCase {
     func testSchedulerThroughputIncludesStaggeredRowsAndCompletionWork() throws {

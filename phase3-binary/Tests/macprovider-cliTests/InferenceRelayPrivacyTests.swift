@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class InferenceRelayPrivacyTests: XCTestCase {
     private let model = "mlx-community/relay-blind-test"
@@ -179,7 +179,7 @@ final class InferenceRelayPrivacyTests: XCTestCase {
 
     func testPrivateAgentToolUseAndToolResultRoundTrip() async throws {
         let callID = "call_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        let tool = macprovider_cli.ToolCall(id: callID, functionName: "read_file", arguments: "{\"path\":\"\(promptCanary)\"}")
+        let tool = MacProviderCLILib.ToolCall(id: callID, functionName: "read_file", arguments: "{\"path\":\"\(promptCanary)\"}")
         for family in ["responses", "messages"] {
             for stream in [false, true] {
                 let harness = try await Harness(model: model, session: session, content: completionCanary,
@@ -368,7 +368,7 @@ final class InferenceRelayPrivacyTests: XCTestCase {
 
     func testPrivateCodexCustomToolAndReasoningHistoryRoundTrip() async throws {
         let callID = "call_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        let tool = macprovider_cli.ToolCall(id: callID, functionName: "apply_patch", arguments: "{\"input\":\"\(promptCanary)\"}")
+        let tool = MacProviderCLILib.ToolCall(id: callID, functionName: "apply_patch", arguments: "{\"input\":\"\(promptCanary)\"}")
         for family in ["responses"] {
             for stream in [false, true] {
                 let harness = try await Harness(model: model, session: session, content: completionCanary,
@@ -1549,12 +1549,12 @@ private actor PrivacyTestRuntime: ModelRuntimeServing {
     private let content: String
     private let cancelAfterChunk: Bool
     private let modelHash: String?
-    private let toolCalls: [macprovider_cli.ToolCall]?
+    private let toolCalls: [MacProviderCLILib.ToolCall]?
     private var completions = 0
     private var prepared: ChatCompletionRequest?
     private var perfTraceInstalled = false
 
-    init(inputTokens: Int, model: String, content: String, cancelAfterChunk: Bool, modelHash: String? = nil, toolCalls: [macprovider_cli.ToolCall]? = nil) {
+    init(inputTokens: Int, model: String, content: String, cancelAfterChunk: Bool, modelHash: String? = nil, toolCalls: [MacProviderCLILib.ToolCall]? = nil) {
         self.inputTokens = inputTokens
         self.model = model
         self.content = content
@@ -1652,7 +1652,7 @@ private struct Harness {
         inputTokens: Int,
         cancelAfterChunk: Bool = false,
         modelHash: String? = nil,
-        toolCalls: [macprovider_cli.ToolCall]? = nil
+        toolCalls: [MacProviderCLILib.ToolCall]? = nil
     ) async throws {
         let root = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("macprovider-privacy-relay-\(UUID().uuidString)", isDirectory: true)

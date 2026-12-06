@@ -1,5 +1,5 @@
 import Foundation
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Inkling 2 sizes its own per-visit caches (`CacheList` of a sliding window or

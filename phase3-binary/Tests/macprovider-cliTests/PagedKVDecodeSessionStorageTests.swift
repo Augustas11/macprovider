@@ -4,7 +4,7 @@ import MLXLLM
 import MLXLMCommon
 import MLXNN
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// A decode session's batch buffers are the only K/V of the rows riding it:
@@ -965,7 +965,7 @@ final class PagedKVPerRouteDecodeSessionTests: XCTestCase {
             backend.rebuildObserverForTest = nil
         }
 
-        func on(_ route: macprovider_cli.SmallMRoute, _ id: String, _ body: () async throws -> Void) async throws {
+        func on(_ route: MacProviderCLILib.SmallMRoute, _ id: String, _ body: () async throws -> Void) async throws {
             builds.reset()
             try await SmallMRouteScope.run(route) { try await body() }
             let seen = builds.all
@@ -1040,7 +1040,7 @@ extension PagedKVPerRouteDecodeSessionTests {
         SmallMRouteScope.buildObserverForTest = { builds.append($0) }
         defer { SmallMRouteScope.buildObserverForTest = nil }
 
-        func on(_ route: macprovider_cli.SmallMRoute, _ id: String, _ body: () async throws -> Void) async throws {
+        func on(_ route: MacProviderCLILib.SmallMRoute, _ id: String, _ body: () async throws -> Void) async throws {
             builds.reset()
             try await SmallMRouteScope.run(route) { try await body() }
             let seen = builds.all

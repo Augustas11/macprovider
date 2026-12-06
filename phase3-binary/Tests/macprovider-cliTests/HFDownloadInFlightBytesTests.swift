@@ -1,5 +1,5 @@
 import Foundation
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Malibu's prepare-catalog progress counts a file while it downloads, not

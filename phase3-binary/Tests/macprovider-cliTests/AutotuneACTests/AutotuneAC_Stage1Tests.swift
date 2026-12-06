@@ -2,7 +2,7 @@ import ArgumentParser
 import Foundation
 import SQLite3
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class AutotuneACStage1Tests: XCTestCase {
     /// AC-1: Largest-first iteration stops on first feasible; SPEC-013 lines 1366-1372.

@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-025 §5.2 (capability `model_liveness_token_v1`).
 final class ModelLivenessTrackerTests: XCTestCase {

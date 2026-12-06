@@ -2,7 +2,7 @@ import Foundation
 import MLX
 import MLXLMCommon
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 private enum PagedKVGptOssMixedClassTestError: Error {

@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import MLXLMCommon
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-049-R010 and R007 item 8 (v0.6.0), SPEC-037 v0.2.2: the KV disk tier

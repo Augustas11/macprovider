@@ -1,7 +1,7 @@
 #if DEBUG || MACPROVIDER_LAB_HARNESS
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class NativeMTPAcceptanceCorpusTests: XCTestCase {
     func testLoadsEveryRequestAndBindsOriginalBytes() throws {

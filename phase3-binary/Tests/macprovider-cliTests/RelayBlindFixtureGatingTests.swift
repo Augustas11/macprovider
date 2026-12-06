@@ -1,5 +1,5 @@
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// The relay-blind fixture is compiled and registered only under
 /// MACPROVIDER_TEST_FIXTURES (debug/test builds). A release CLI carries

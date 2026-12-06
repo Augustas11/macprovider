@@ -3,7 +3,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class BYOMDiscoveryTests: XCTestCase {
     // #1381 F8 cause 2: the hermetic BYOM E2E harness supplies a RAM value so

@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ProviderLifecycleStateTests: XCTestCase {
     func testPersistsMonotonicRestartSafeTransitionChain() throws {

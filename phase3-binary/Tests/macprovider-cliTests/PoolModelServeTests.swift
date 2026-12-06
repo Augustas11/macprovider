@@ -1,6 +1,6 @@
 import XCTest
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #1816: the configured `pool_model_id` a provider serves a signed pool
 /// entry under.

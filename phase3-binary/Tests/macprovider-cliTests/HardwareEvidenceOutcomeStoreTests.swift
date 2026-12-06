@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Issue #1616 — the reason onboarding failed must survive the process that
 /// printed it, and must be safe to render in an operator's terminal.

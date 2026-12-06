@@ -1,6 +1,6 @@
 #if DEBUG || MACPROVIDER_LAB_HARNESS
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class NativeMTPLabNumericalOracleTests: XCTestCase {
     private let id = "numerical-pair"

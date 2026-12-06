@@ -1,5 +1,5 @@
 import Foundation
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Issue #2341: the `served_path` member of the relay `complete` end frame.

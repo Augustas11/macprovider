@@ -1,5 +1,5 @@
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-018 §3.5 streaming safety: the incremental tool-call emitter must never surface a
 /// `tool_calls` delta for a function name the request did not declare — otherwise the widened

@@ -12,7 +12,7 @@ enum GemmaToolCallBridge {
 
     static let quote = "<|\"|>"
 
-    static func call(_ body: String, schemas: [String: MacProviderCore.JSONValue]?) throws -> macprovider_cli.ToolCall {
+    static func call(_ body: String, schemas: [String: MacProviderCore.JSONValue]?) throws -> MacProviderCLILib.ToolCall {
         guard body.utf8.count <= ToolCallParser.SPEC018_ARGUMENTS_PER_CALL_BYTE_CAP else { throw Failure.malformed }
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("call:"), let brace = trimmed.firstIndex(of: "{") else { throw Failure.malformed }
@@ -29,7 +29,7 @@ enum GemmaToolCallBridge {
             }
         }
         guard ToolSelectionPolicy.supportsNumericDomain(value) else { throw Failure.malformed }
-        return macprovider_cli.ToolCall(
+        return MacProviderCLILib.ToolCall(
             id: "call_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
             functionName: name,
             arguments: try value.deterministicJSONString()

@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class GPUTurnPolicyTimeSliceTests: XCTestCase {
     private let ms: UInt64 = 1_000_000

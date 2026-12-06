@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 import CryptoKit
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ModelCatalogEconomicsTests: XCTestCase {
     func testLocalOnlyCandidateEncodesExplicitNullMoneyFields() throws {

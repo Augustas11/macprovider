@@ -4,7 +4,7 @@ import MLXLLM
 import MLXLMCommon
 import MLXNN
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Optional dependency fixture, always CPU. No model download or real weights.

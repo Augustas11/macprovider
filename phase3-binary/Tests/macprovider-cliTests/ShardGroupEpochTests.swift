@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Issue #2084 SPEC-051-R023: the head never builds a chain at an epoch the

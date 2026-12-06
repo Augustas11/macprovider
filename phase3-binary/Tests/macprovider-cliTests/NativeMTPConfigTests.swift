@@ -1,7 +1,7 @@
 import ArgumentParser
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class NativeMTPConfigTests: XCTestCase {
     func testNativeMTPDefaultsAuto() throws {

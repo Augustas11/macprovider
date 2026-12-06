@@ -2,7 +2,7 @@ import Foundation
 import MacProviderCore
 import NIOHTTP1
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class FeatureHashEmbedderTests: XCTestCase {
     func testHashIsDeterministicUnitAndSeparatesTopics() {

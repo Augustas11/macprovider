@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #2319: the heartbeat decode rate and native-MTP acceptance are aggregated
 /// from each request's timeline and counters once, at request completion.

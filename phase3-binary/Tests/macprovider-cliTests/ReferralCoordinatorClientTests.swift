@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ReferralCoordinatorClientTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)

@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ModelRuntimeToolSelectionTests: XCTestCase {
     private func request(choice: Any = "required", stream: Bool = false, model: String = ToolSelectionPolicy.supportedNativeModel) throws -> ChatCompletionRequest {

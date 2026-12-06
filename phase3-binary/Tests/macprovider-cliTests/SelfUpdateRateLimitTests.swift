@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #2036: the anonymous api.github.com budget (60 requests per hour per IP,
 /// shared by every Mac behind one NAT) must never block an update check. A

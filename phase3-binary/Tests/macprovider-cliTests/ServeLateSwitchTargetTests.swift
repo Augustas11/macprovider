@@ -1,5 +1,5 @@
 import Foundation
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// #2530: a switch or adoption target verified after startup resolves under

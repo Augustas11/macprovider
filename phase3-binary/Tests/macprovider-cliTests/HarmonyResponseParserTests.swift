@@ -1,7 +1,7 @@
 import XCTest
 import MLXLMCommon
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class HarmonyResponseParserTests: XCTestCase {
     private var decodedTextByID: [Int: String] = [:]

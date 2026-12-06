@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Autotune downloads every eligible catalog model. Without a free-space
 /// check a sweep could fill the provider Mac's disk (observed: 1.2 GB left

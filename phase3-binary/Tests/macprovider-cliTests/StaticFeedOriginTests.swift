@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Lab-only static-feed redirect (#1770 rehearsal): loopback only, all three
 /// variables or none, never active unless set, and https-only otherwise.

@@ -1,7 +1,7 @@
 import MacProviderCore
 import NIOHTTP1
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class HTTPServerStructuredOutputTests: XCTestCase {
     func testStreamingStructuredOutputAcceptedByRequestParser() throws {
