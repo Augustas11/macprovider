@@ -101,9 +101,20 @@ public enum GrammarTemplates {
                 for key in properties.keys.sorted() {
                     let property = properties[key]!
                     let rawString: Bool
-                    if case .object(let details) = property { rawString = details["type"] == .string("string") } else { rawString = false }
+                    var rawNull = false
+                    if dsml {
+                        if case .object(let details) = property { rawString = details["type"] == .string("string") } else { rawString = false }
+                    } else if let acceptsNull = declaredStringAcceptsNull(property) {
+                        // As `ToolCallParser.glmCall` reads it: a declared string,
+                        // nullable or not, is raw text, and raw `null` is JSON null
+                        // only for a nullable one (#2676).
+                        rawString = true
+                        rawNull = acceptsNull
+                    } else {
+                        rawString = false
+                    }
                     parts += [.literal(dsml ? "<｜DSML｜parameter name=\"" + key + "\" string=\"" + (rawString ? "true" : "false") + "\">" : "<arg_key>" + key + "</arg_key><arg_value>"),
-                              rawString ? rawStringGrammar(property) : schema(property), .literal(dsml ? "</｜DSML｜parameter>" : "</arg_value>")]
+                              rawString ? rawStringGrammar(property, rawNull: rawNull) : schema(property), .literal(dsml ? "</｜DSML｜parameter>" : "</arg_value>")]
                 }
             }
             parts.append(.literal(dsml ? "</｜DSML｜invoke></｜DSML｜tool_calls>" : "</tool_call>"))
@@ -116,8 +127,10 @@ public enum GrammarTemplates {
             if case .object(let object) = parameters, case .object(let properties)? = object["properties"] {
                 for key in properties.keys.sorted() {
                     let property = properties[key]!
-                    var rawString = false
-                    if case .object(let details) = property { rawString = details["type"] == .string("string") }
+                    // A declared string, nullable or not, is raw text, as
+                    // `ToolCallParser.miniMaxValue` reads it. The template omits a
+                    // None argument, so a raw `null` is the text "null".
+                    let rawString = declaredStringAcceptsNull(property) != nil
                     parts += [.literal(ns + "<" + key + ">"), rawString ? rawStringGrammar(property) : schema(property),
                               .literal(ns + "</" + key + ">")]
                 }
@@ -280,11 +293,65 @@ public enum GrammarTemplates {
         }
     }
 
-    private static func rawStringGrammar(_ property: JSONValue, multiline: Bool = false) -> ByteGrammar {
+    /// `rawNull`: the parser reads a raw `null` as JSON null (a nullable
+    /// GLM string), so an enum that lists null admits it as `null`.
+    private static func rawStringGrammar(_ property: JSONValue, multiline: Bool = false, rawNull: Bool = false) -> ByteGrammar {
         if case .object(let details) = property, details["enum"] != nil {
-            return .choice(enumCandidates(details).compactMap { if case .string(let text) = $0 { return .literal(text) }; return nil })
+            return .choice(enumCandidates(details).compactMap { (value: JSONValue) -> ByteGrammar? in
+                if case .string(let text) = value { return .literal(text) }
+                if rawNull, case .null = value { return .literal("null") }
+                return nil
+            })
         }
         return multiline ? rawMultilineText : rawText
+    }
+
+    /// SPEC-018 v0.3.28 (#2676): a property is a declared string when its
+    /// declared types, less `null`, are exactly `string`. The types come from
+    /// `type` (a name or a list of names, with OpenAPI `nullable: true` adding
+    /// `null`), else from the `type` of each `anyOf` / `oneOf` branch
+    /// (Pydantic `Optional[str]`). Returns whether the string also accepts
+    /// null, or nil when the property is not a declared string: no schema, a
+    /// branch without a `type` (`$ref`, `{}`), or a mixed union such as
+    /// `["string", "integer"]`. The guaranteed-mode grammar and the parser
+    /// both use this rule, so a value the grammar writes raw is read raw.
+    public static func declaredStringAcceptsNull(_ property: JSONValue?) -> Bool? {
+        guard case .object(let object)? = property else { return nil }
+        var names: Set<String> = []
+        if let type = object["type"] {
+            guard let typeNames = schemaTypeNames(type) else { return nil }
+            names = typeNames
+            if object["nullable"] == .bool(true) { names.insert("null") }
+        } else {
+            for key in ["anyOf", "oneOf"] {
+                guard case .array(let branches)? = object[key] else { continue }
+                for branch in branches {
+                    guard case .object(let branchObject) = branch, let type = branchObject["type"],
+                          let typeNames = schemaTypeNames(type) else { return nil }
+                    names.formUnion(typeNames)
+                }
+            }
+        }
+        let acceptsNull = names.remove("null") != nil
+        guard names == Set(["string"]) else { return nil }
+        return acceptsNull
+    }
+
+    /// The type names of a schema `type` value: one name or a list of names.
+    private static func schemaTypeNames(_ type: JSONValue) -> Set<String>? {
+        switch type {
+        case .string(let name):
+            return [name]
+        case .array(let values):
+            var names: Set<String> = []
+            for value in values {
+                guard case .string(let name) = value else { return nil }
+                names.insert(name)
+            }
+            return names
+        default:
+            return nil
+        }
     }
 
     /// Whether every argument of a canonical tool object can be written as a

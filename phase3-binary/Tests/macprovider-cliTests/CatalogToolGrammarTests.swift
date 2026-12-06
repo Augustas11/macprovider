@@ -245,6 +245,111 @@ final class CatalogToolGrammarTests: XCTestCase {
         XCTAssertTrue(undeclared.toolCalls.isEmpty)
     }
 
+    /// #2676: a nullable string (`["string","null"]`, Pydantic's `anyOf`, or
+    /// `oneOf`) is a declared string. The GLM template writes strings raw and
+    /// None as `null`, so only a nullable string reads `null` as JSON null.
+    func testGLMNullableStringArgumentsStayStrings() throws {
+        let schemas: [String: MacProviderCore.JSONValue] = ["f": .object(["type": .string("object"), "properties": .object([
+            "a_any": .object(["anyOf": .array([.object(["type": .string("string")]), .object(["type": .string("null")])])]),
+            "b_list": .object(["type": .array([.string("string"), .string("null")])]),
+            "c_one": .object(["oneOf": .array([.object(["type": .string("string")]), .object(["type": .string("null")])])]),
+            "d_plain": .object(["type": .string("string")]),
+            "e_mixed": .object(["type": .array([.string("string"), .string("integer")])]),
+        ])])]
+        func arguments(_ values: [(String, String)]) -> [String] {
+            let raw = "<tool_call>f" + values.map { "<arg_key>\($0.0)</arg_key><arg_value>\($0.1)</arg_value>" }.joined() + "</tool_call>"
+            return ToolCallParser.parseToolCalls(
+                rawOutput: raw, grammar: .glm, modelID: "glm", allowedFunctionNames: ["f"], schemas: schemas
+            ).toolCalls.map(\.arguments)
+        }
+        let keys = ["a_any", "b_list", "c_one", "d_plain"]
+        XCTAssertEqual(arguments(keys.map { ($0, "12345") } + [("e_mixed", "12345")]),
+                       [#"{"a_any":"12345","b_list":"12345","c_one":"12345","d_plain":"12345","e_mixed":12345}"#])
+        XCTAssertEqual(arguments(keys.map { ($0, "1.10") }),
+                       [#"{"a_any":"1.10","b_list":"1.10","c_one":"1.10","d_plain":"1.10"}"#])
+        XCTAssertEqual(arguments(keys.map { ($0, "true") } + [("e_mixed", "true")]),
+                       [#"{"a_any":"true","b_list":"true","c_one":"true","d_plain":"true","e_mixed":true}"#])
+        // `null` is JSON null only for a nullable string; a plain string keeps the text.
+        XCTAssertEqual(arguments(keys.map { ($0, "null") } + [("e_mixed", "null")]),
+                       [#"{"a_any":null,"b_list":null,"c_one":null,"d_plain":"null","e_mixed":null}"#])
+        // A mixed union keeps today's undeclared typing: text that is not JSON stays text.
+        XCTAssertEqual(arguments([("e_mixed", "Paris")]), [#"{"e_mixed":"Paris"}"#])
+    }
+
+    func testDeclaredStringAcceptsNullResolvesTypeArraysAndUnions() {
+        typealias V = MacProviderCore.JSONValue
+        let string = V.object(["type": .string("string")]), null = V.object(["type": .string("null")])
+        XCTAssertEqual(ToolCallParser.declaredStringAcceptsNull(string), false)
+        XCTAssertEqual(ToolCallParser.declaredStringAcceptsNull(.object(["type": .array([.string("null"), .string("string")])])), true)
+        XCTAssertEqual(ToolCallParser.declaredStringAcceptsNull(.object(["anyOf": .array([string, null])])), true)
+        XCTAssertEqual(ToolCallParser.declaredStringAcceptsNull(.object(["oneOf": .array([null, string])])), true)
+        XCTAssertEqual(ToolCallParser.declaredStringAcceptsNull(.object(["anyOf": .array([string])])), false)
+        // Not a declared string: a mixed union, null alone, a branch without a type, no schema.
+        XCTAssertNil(ToolCallParser.declaredStringAcceptsNull(.object(["type": .array([.string("string"), .string("integer")])])))
+        XCTAssertNil(ToolCallParser.declaredStringAcceptsNull(.object(["anyOf": .array([string, .object(["type": .string("integer")])])])))
+        XCTAssertNil(ToolCallParser.declaredStringAcceptsNull(null))
+        XCTAssertNil(ToolCallParser.declaredStringAcceptsNull(.object(["anyOf": .array([.object(["$ref": .string("#/defs/S")]), null])])))
+        XCTAssertNil(ToolCallParser.declaredStringAcceptsNull(.object([:])))
+        XCTAssertNil(ToolCallParser.declaredStringAcceptsNull(nil))
+        // OpenAPI 3.0 `nullable: true` beside `type` (ADV-8).
+        XCTAssertEqual(ToolCallParser.declaredStringAcceptsNull(.object(["type": .string("string"), "nullable": .bool(true)])), true)
+        XCTAssertNil(ToolCallParser.declaredStringAcceptsNull(.object(["type": .string("integer"), "nullable": .bool(true)])))
+    }
+
+    /// ADV-1 (#2676): with tool_choice required or named, the guaranteed-mode
+    /// grammar writes a nullable string raw, as the parser reads it, so the
+    /// grammar's output round-trips to the same values as auto mode. GLM reads
+    /// a raw `null` as JSON null for a nullable string; MiniMax's template
+    /// omits None, so there `null` stays text.
+    func testGuaranteedGrammarWritesNullableStringsRaw() throws {
+        let properties: [String: Any] = [
+            "a_any": ["anyOf": [["type": "string"], ["type": "null"]]],
+            "b_list": ["type": ["string", "null"]],
+            "c_openapi": ["type": "string", "nullable": true],
+            "d_plain": ["type": "string"],
+        ]
+        let keys = properties.keys.sorted()
+        let ns = "]<]minimax[>["
+        func output(_ family: ToolCallGrammar, _ value: String) -> String {
+            switch family {
+            case .minimax:
+                return ns + "<tool_call>\n" + ns + "<invoke name=\"f\">"
+                    + keys.map { ns + "<\($0)>" + value + ns + "</\($0)>" }.joined() + ns + "</invoke>\n" + ns + "</tool_call>"
+            default:
+                return "<tool_call>f" + keys.map { "<arg_key>\($0)</arg_key><arg_value>\(value)</arg_value>" }.joined() + "</tool_call>"
+            }
+        }
+        let expected: [(ToolCallGrammar, String, String)] = [
+            (.glm, "Paris", #"{"a_any":"Paris","b_list":"Paris","c_openapi":"Paris","d_plain":"Paris"}"#),
+            (.glm, "12345", #"{"a_any":"12345","b_list":"12345","c_openapi":"12345","d_plain":"12345"}"#),
+            (.glm, "null", #"{"a_any":null,"b_list":null,"c_openapi":null,"d_plain":"null"}"#),
+            (.minimax, "Paris", #"{"a_any":"Paris","b_list":"Paris","c_openapi":"Paris","d_plain":"Paris"}"#),
+            (.minimax, "12345", #"{"a_any":"12345","b_list":"12345","c_openapi":"12345","d_plain":"12345"}"#),
+            (.minimax, "null", #"{"a_any":"null","b_list":"null","c_openapi":"null","d_plain":"null"}"#),
+        ]
+        for choice: Any in ["required", ["type": "function", "function": ["name": "f"]]] {
+            let request = try ChatCompletionRequest.parse(data: JSONSerialization.data(withJSONObject: [
+                "model": "test-model", "messages": [["role": "user", "content": "Go"]], "tool_choice": choice,
+                "tools": [["type": "function", "function": ["name": "f", "parameters": [
+                    "type": "object", "properties": properties, "required": keys,
+                ]]]],
+            ]))
+            let schemas = try ToolSelectionPolicy.schemas(request)
+            for (family, value, arguments) in expected {
+                let label = "\(family.rawValue) \(choice) \(value)"
+                let dfa = try XCTUnwrap(GrammarTemplates.grammar(for: request, traits: .init(toolGrammar: family)), label).compile()
+                let text = output(family, value)
+                let state = try XCTUnwrap(dfa.transition(state: dfa.initialState, bytes: Array(text.utf8)), label)
+                XCTAssertTrue(dfa.accepting(state: state), label)
+                let calls = try ToolCallParser.parseGuaranteedToolCalls(text, grammar: family, modelID: "test-model", schemas: schemas)
+                XCTAssertEqual(calls.map(\.arguments), [arguments], label)
+                try ToolSelectionPolicy.validateOutput(
+                    calls: calls.map { MacProviderCore.ToolCall(id: $0.id, functionName: $0.functionName, arguments: $0.arguments) },
+                    finishReason: "tool_calls", generatedTokens: 1, request: request)
+            }
+        }
+    }
+
     func testGemmaCallsParse() throws {
         let raw = #"<|tool_call>call:lookup{city:<|"|>Paris, France<|"|>,count:2,enabled:true}<tool_call|>"#
         let parsed = ToolCallParser.parseToolCalls(

@@ -381,14 +381,17 @@ enum ToolCallParser {
 
     /// GLM `NAME<arg_key>K</arg_key><arg_value>V</arg_value>…`. The template
     /// writes string values raw and every other value as JSON, so a value is
-    /// typed by its declared schema: `string` stays literal text, a declared
-    /// non-string must be strict JSON of that type, and an undeclared one is
-    /// JSON when it parses, else text.
+    /// typed by its declared schema: a declared string (`string`, or a
+    /// nullable string, `declaredStringAcceptsNull`) stays literal text, a
+    /// declared non-string must be strict JSON of that type, and an undeclared
+    /// one is JSON when it parses, else text.
     static func glmCall(_ body: String, schemas: [String: JSONValue]?) throws -> ToolCall {
         let nameEnd = body.range(of: "<arg_key>")?.lowerBound ?? body.endIndex
         let name = body[..<nameEnd].trimmingCharacters(in: .whitespacesAndNewlines)
         guard isValidToolFunctionName(name) else { throw ParseError.invalidShape }
         let schema = schemas?[name]
+        var properties: [String: JSONValue] = [:]
+        if case .object(let object)? = schema, case .object(let declared)? = object["properties"] { properties = declared }
         var arguments: [String: JSONValue] = [:]
         var cursor = nameEnd
         while cursor < body.endIndex {
@@ -408,7 +411,11 @@ enum ToolCallParser {
             for marker in ["<arg_key>", "<arg_value>", "<tool_call>", "</tool_call>"] where raw.contains(marker) {
                 throw ParseError.invalidArguments
             }
-            arguments[key] = try glmValue(raw, type: explicitParameterType(key, schema: schema))
+            if let acceptsNull = declaredStringAcceptsNull(properties[key]) {
+                arguments[key] = declaredStringValue(raw, acceptsNull: acceptsNull)
+            } else {
+                arguments[key] = try glmValue(raw, type: explicitParameterType(key, schema: schema))
+            }
             cursor = valueClose.upperBound
         }
         let value = JSONValue.object(arguments)
@@ -881,11 +888,17 @@ enum ToolCallParser {
         default:
             break
         }
+        // A declared string, nullable or not (`anyOf` included), as for `glm`.
+        let declaredString = declaredStringAcceptsNull(schema) != nil
+        if declaredString { type = "string" }
         switch node {
         case .text(let raw):
-            // The template omits a None value and writes strings raw, so
-            // `null` for a type that admits text is the literal text; for a
-            // nullable non-string type it is JSON null.
+            // The template omits a None argument and writes strings raw
+            // (MiniMax-M3.1 chat_template `to_xml` and the `_args` loop skip
+            // `v is none`), so `null` for a type that admits text is the
+            // literal text, unlike `glm`; for a nullable non-string type it is
+            // JSON null.
+            if declaredString { return .string(raw) }
             if nullable, type != "string", raw.trimmingCharacters(in: .whitespacesAndNewlines) == "null" { return .null }
             guard raw.isEmpty else { return try glmValue(raw, type: type) }
             switch type {
@@ -1708,6 +1721,21 @@ enum ToolCallParser {
             return nil
         }
         return type
+    }
+
+    /// SPEC-018 v0.3.28 (#2676): whether a property is a declared string and
+    /// whether it accepts null (`GrammarTemplates.declaredStringAcceptsNull`,
+    /// the rule the guaranteed-mode grammar also uses).
+    static func declaredStringAcceptsNull(_ property: JSONValue?) -> Bool? {
+        GrammarTemplates.declaredStringAcceptsNull(property)
+    }
+
+    /// A declared-string value (`declaredStringAcceptsNull`): the literal
+    /// text, except that `null` is JSON null when the string accepts null.
+    /// The GLM template writes a None argument as `null` and a string raw.
+    private static func declaredStringValue(_ raw: String, acceptsNull: Bool) -> JSONValue {
+        if acceptsNull, raw.trimmingCharacters(in: .whitespacesAndNewlines) == "null" { return .null }
+        return .string(raw)
     }
 
     /// Jinja writes a boolean or null argument as Python does (`True`, `None`),
