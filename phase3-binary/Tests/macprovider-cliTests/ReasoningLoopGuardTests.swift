@@ -199,7 +199,8 @@ final class ReasoningLoopGuardTests: XCTestCase {
     /// The serial `TokenIterator` processor, driven the way the iterator
     /// drives it (process, sample, didSample, with the host reading each
     /// token one step late), yields the per-token result.
-    func testSerialProcessorMatchesPerTokenCommit() {
+    func testSerialProcessorMatchesPerTokenCommit() throws {
+        try requireMetal()
         let vocabulary = 3100
         func oneHot(_ token: Int) -> MLXArray {
             var values = [Float](repeating: 0, count: vocabulary)
@@ -259,6 +260,7 @@ final class ReasoningLoopGuardTests: XCTestCase {
     /// one-step-late host reads included) yields the per-token result, and
     /// the serial report names the cut only when the guard changed a token.
     func testGuardInsideATokenIteratorMatchesPerTokenCommit() throws {
+        try requireMetal()
         var naturalClose = Self.loopingStream(cycle: [7], length: 320)
         naturalClose[Self.onset + 257] = Self.close
         var freeClose = Self.loopingStream(cycle: [7], length: 320)
@@ -288,6 +290,12 @@ final class ReasoningLoopGuardTests: XCTestCase {
     }
 
     // MARK: - Request wiring (audit ADV-10)
+
+    private func requireMetal() throws {
+        guard MLXTestDevice.metallibAvailable else {
+            throw XCTSkip("MLX default metallib is unavailable in this test host")
+        }
+    }
 
     func testKillSwitchIsExactlyOne() {
         XCTAssertTrue(ReasoningLoopGuard.isDisabled(environment: ["MACPROVIDER_REASONING_LOOP_GUARD_OFF": "1"]))
