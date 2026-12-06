@@ -94,6 +94,9 @@ case "${1:-}" in
         printf 'gui/%s/live.malibu.provider-watchdog = {\n  program = %s\n  path = %s\n}\n' \
           "$(id -u)" "$WATCHDOG_PROGRAM" "${PRINTED_PLIST_PATH:-$WATCHDOG_PLIST_PATH}"
         ;;
+      *live.malibu.engine*)
+        exit 1
+        ;;
       *)
         printf 'gui/%s/live.malibu.provider = {\n  program = %s\n  path = %s\n}\n' \
           "$(id -u)" "$PROVIDER_PROGRAM" "${PRINTED_PLIST_PATH:-$PLIST_PATH}"

@@ -316,6 +316,7 @@ test-dist-deploy:
 	bash phase3-binary/dist/test/provider_upgrade_transaction.test.sh
 	bash phase3-binary/dist/test/install_bundled_repair.test.sh
 	bash phase3-binary/dist/test/install_headless_fleet.test.sh
+	bash phase3-binary/dist/test/install_split_engine.test.sh
 	bash phase3-binary/dist/test/install_port_validation.test.sh
 	bash phase3-binary/dist/test/install_coordinator_url.test.sh
 	bash phase3-binary/dist/test/install_prefix.test.sh

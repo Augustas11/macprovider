@@ -1943,6 +1943,7 @@ transaction_binary_or_absent() {
 }
 
 validate_transaction_path_kinds() {
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
   transaction_binary_or_absent "$BINARY_PATH" \
     || die 70 "the previous CLI path is not a regular file or symlink"
   transaction_file_or_absent "$CONFIG_PATH" \
@@ -1964,6 +1965,7 @@ validate_transaction_path_kinds() {
 }
 
 validate_transaction_filesystems() {
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
   python3 - \
     "$CONFIG_DIR" \
     "$INSTALL_DIR" \
@@ -3063,6 +3065,12 @@ write_install_recovery_artifacts() {
   : "${LEGACY_PLIST_BOOTSTRAP_PATH:=$LEGACY_PLIST_PATH}"
   : "${WATCHDOG_PLIST_BOOTSTRAP_PATH:=$WATCHDOG_PLIST_PATH}"
   : "${LEGACY_WATCHDOG_PLIST_BOOTSTRAP_PATH:=$LEGACY_WATCHDOG_PLIST_PATH}"
+  : "${ENGINE_LABEL:=live.malibu.engine}"
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
+  : "${ENGINE_PLIST_BOOTSTRAP_PATH:=$ENGINE_PLIST_PATH}"
+  : "${INSTALL_TX_HAD_ENGINE_PLIST:=0}"
+  : "${INSTALL_TX_ENGINE_WAS_ACTIVE:=0}"
+  : "${INSTALL_TX_ENGINE_WAS_DISABLED:=0}"
   if headless_acceptance_repair_mode; then
     [ -n "${HEADLESS_REPAIR_INCUMBENT_BINARY:-}" ] || return 1
     recovery_headless_incumbent_sha256="${HEADLESS_REPAIR_INCUMBENT_SHA256:-}"
@@ -7359,6 +7367,12 @@ stop_owned_manual_provider() {
 
 begin_install_transaction() {
   [ "$DRY_RUN" -eq 0 ] || return 0
+  : "${ENGINE_LABEL:=live.malibu.engine}"
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
+  : "${ENGINE_PLIST_BOOTSTRAP_PATH:=$ENGINE_PLIST_PATH}"
+  : "${INSTALL_TX_HAD_ENGINE_PLIST:=0}"
+  : "${INSTALL_TX_ENGINE_WAS_ACTIVE:=0}"
+  : "${INSTALL_TX_ENGINE_WAS_DISABLED:=0}"
   assert_install_lock_ownership
   validate_transaction_path_kinds
   if [ "${REPAIR_EXISTING_INSTALL:-0}" -eq 1 ]; then
@@ -9078,6 +9092,9 @@ release_dangling_launchd_registration() {
 # and its executable must be one of the provider/watchdog paths emitted by
 # this installer; otherwise an unrelated job cannot be stopped accidentally.
 reclaim_launchd_service() {
+  : "${ENGINE_LABEL:=live.malibu.engine}"
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
+  : "${ENGINE_PLIST_BOOTSTRAP_PATH:=$ENGINE_PLIST_PATH}"
   local label="$1"
   local service_target="$LAUNCHD_DOMAIN/$label"
   local expected_program
@@ -11913,6 +11930,10 @@ use_fresh_recommendation_if_available() {
 }
 
 install_binary() {
+  : "${SPLIT_ENGINE:=0}"
+  : "${SPLIT_ENGINE_EXPLICIT:=0}"
+  : "${ENGINE_LABEL:=live.malibu.engine}"
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
   if [ "${INSTALL_TX_ACTIVE:-0}" -eq 1 ] && [ -n "${INSTALL_TX_BACKUP:-}" ]; then
     assert_install_lock_ownership
   fi
@@ -12189,6 +12210,10 @@ PY
 }
 
 install_plist() {
+  : "${SPLIT_ENGINE:=0}"
+  : "${ENGINE_LABEL:=live.malibu.engine}"
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
+  : "${ENGINE_PLIST_BOOTSTRAP_PATH:=$ENGINE_PLIST_PATH}"
   if [ "${INSTALL_TX_ACTIVE:-0}" -eq 1 ]; then
     assert_install_lock_ownership
   fi
@@ -14006,6 +14031,9 @@ PY
 }
 
 write_install_manifest() {
+  : "${SPLIT_ENGINE:=0}"
+  : "${ENGINE_LABEL:=live.malibu.engine}"
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
   if [ "${INSTALL_TX_ACTIVE:-0}" -eq 1 ]; then
     assert_install_lock_ownership
   fi

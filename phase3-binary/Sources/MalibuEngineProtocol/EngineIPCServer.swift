@@ -439,15 +439,23 @@ public final class EngineIPCServer: @unchecked Sendable {
         case .detach:
             let req = try? EngineJSONCodec.decode(EngineDetachRequest.self, from: frame.payload)
             let ack = EngineWireFrame(streamID: 0, opcode: .detachAck)
-            state.channel.writeAndFlush(ack).whenComplete { _ in
-                state.channel.close(promise: nil)
-            }
             if let delegate,
                isCurrentActiveController,
                let epoch = state.controllerEpoch,
                req == nil || req?.controllerEpoch == epoch {
+                let channel = state.channel
+                let keepWarm = req?.keepWarm ?? true
                 Task {
-                    await delegate.handleControllerDetach(controllerEpoch: epoch, keepWarm: req?.keepWarm ?? true)
+                    await delegate.handleControllerDetach(controllerEpoch: epoch, keepWarm: keepWarm)
+                    channel.eventLoop.execute {
+                        channel.writeAndFlush(ack).whenComplete { _ in
+                            channel.close(promise: nil)
+                        }
+                    }
+                }
+            } else {
+                state.channel.writeAndFlush(ack).whenComplete { _ in
+                    state.channel.close(promise: nil)
                 }
             }
 

@@ -2497,7 +2497,12 @@ final class ServeCommandTests: XCTestCase {
     func testValidateAttachedEngineModelRejectsMismatchAndAcceptsAliasOrMatch() throws {
         let shaA = String(repeating: "a", count: 64)
         let shaB = String(repeating: "b", count: 64)
-        func snapshot(modelID: String?, modelLoaded: Bool = true, sha: String? = shaA) -> EngineRuntimeSnapshot {
+        func snapshot(
+            modelID: String?,
+            modelLoaded: Bool = true,
+            sha: String? = shaA,
+            decodePathDigest: String? = DecodePathIdentity.digest
+        ) -> EngineRuntimeSnapshot {
             EngineRuntimeSnapshot(
                 instanceID: "engine-1",
                 pid: 123,
@@ -2507,6 +2512,7 @@ final class ServeCommandTests: XCTestCase {
                 state: "warm",
                 modelID: modelID,
                 modelLoaded: modelLoaded,
+                decodePathDigest: decodePathDigest,
                 verifiedArtifactSHA256: sha
             )
         }
@@ -2579,6 +2585,24 @@ final class ServeCommandTests: XCTestCase {
             configuredArtifactSHA256: shaA,
             joiningCoordinator: true,
             engineSnapshot: snapshot(modelID: "org/model-a", sha: nil)
+        ))
+
+        // Joining coordinator requires decode_path_digest matching the CLI binary.
+        XCTAssertThrowsError(try ServeCommand.validateAttachedEngineModel(
+            configuredModel: "org/model-a",
+            catalogModelID: nil,
+            poolModelID: nil,
+            configuredArtifactSHA256: shaA,
+            joiningCoordinator: true,
+            engineSnapshot: snapshot(modelID: "org/model-a", decodePathDigest: nil)
+        ))
+        XCTAssertThrowsError(try ServeCommand.validateAttachedEngineModel(
+            configuredModel: "org/model-a",
+            catalogModelID: nil,
+            poolModelID: nil,
+            configuredArtifactSHA256: shaA,
+            joiningCoordinator: true,
+            engineSnapshot: snapshot(modelID: "org/model-a", decodePathDigest: String(repeating: "0", count: 64))
         ))
     }
 

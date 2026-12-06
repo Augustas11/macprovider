@@ -54,6 +54,7 @@ public final class EngineIPCClient: @unchecked Sendable {
     private var pendingHelloChallenge: CheckedContinuation<EngineHelloStepOutcome, Error>?
     private var pendingHello: CheckedContinuation<EngineHelloAck, Error>?
     private var pendingControl: [String: CheckedContinuation<EngineControlResponse, Error>] = [:]
+    private var pendingDetach: CheckedContinuation<Void, Never>?
     private var activeStreams: [UInt64: ActiveStreamContinuations] = [:]
     private var eventHandler: (@Sendable (EngineEventPush) -> Void)?
     private var disconnectHandler: (@Sendable () -> Void)?
@@ -329,9 +330,29 @@ public final class EngineIPCClient: @unchecked Sendable {
         lock.unlock()
         if let activeChannel, activeChannel.isActive,
            let data = try? EngineJSONCodec.encode(EngineDetachRequest(controllerEpoch: epoch, keepWarm: keepWarm)) {
-            _ = try? await activeChannel.writeAndFlush(
-                EngineWireFrame(streamID: 0, opcode: .detach, payload: data)
-            ).get()
+            let timeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                self?.resumePendingDetach()
+            }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if activeChannel.isActive, pendingDetach == nil {
+                    pendingDetach = continuation
+                    lock.unlock()
+                    let promise = activeChannel.eventLoop.makePromise(of: Void.self)
+                    promise.futureResult.whenFailure { [weak self] _ in
+                        self?.resumePendingDetach()
+                    }
+                    activeChannel.writeAndFlush(
+                        EngineWireFrame(streamID: 0, opcode: .detach, payload: data),
+                        promise: promise
+                    )
+                } else {
+                    lock.unlock()
+                    continuation.resume()
+                }
+            }
+            timeoutTask.cancel()
         }
         await close()
     }
@@ -347,12 +368,15 @@ public final class EngineIPCClient: @unchecked Sendable {
         pendingHelloChallenge = nil
         let helloCont = pendingHello
         pendingHello = nil
+        let detachCont = pendingDetach
+        pendingDetach = nil
         let controlConts = pendingControl
         pendingControl.removeAll()
         let streamConts = activeStreams
         activeStreams.removeAll()
         lock.unlock()
 
+        detachCont?.resume()
         helloChallengeCont?.resume(throwing: EngineIPCClientError.streamClosed)
         helloCont?.resume(throwing: EngineIPCClientError.streamClosed)
         for (_, cont) in controlConts {
@@ -367,6 +391,14 @@ public final class EngineIPCClient: @unchecked Sendable {
         if let activeGroup {
             try? await activeGroup.shutdownGracefully()
         }
+    }
+
+    private func resumePendingDetach() {
+        lock.lock()
+        let detachCont = pendingDetach
+        pendingDetach = nil
+        lock.unlock()
+        detachCont?.resume()
     }
 
     public func control(
@@ -644,6 +676,9 @@ public final class EngineIPCClient: @unchecked Sendable {
                 cont?.resume(throwing: error)
             }
 
+        case .detachAck:
+            resumePendingDetach()
+
         case .controlResponse:
             guard let resp = try? EngineJSONCodec.decode(EngineControlResponse.self, from: frame.payload) else {
                 return
@@ -738,6 +773,8 @@ public final class EngineIPCClient: @unchecked Sendable {
         pendingHelloChallenge = nil
         let helloCont = pendingHello
         pendingHello = nil
+        let detachCont = pendingDetach
+        pendingDetach = nil
         let controlConts = pendingControl
         pendingControl.removeAll()
         let streamConts = activeStreams
@@ -749,6 +786,7 @@ public final class EngineIPCClient: @unchecked Sendable {
         }
         lock.unlock()
 
+        detachCont?.resume()
         helloChallengeCont?.resume(throwing: EngineIPCClientError.streamClosed)
         helloCont?.resume(throwing: EngineIPCClientError.streamClosed)
         for (_, cont) in controlConts {

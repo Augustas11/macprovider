@@ -1031,7 +1031,8 @@ private final class LockedStrings: @unchecked Sendable {
 }
 
 private final class MockEngineIPCDelegate: EngineIPCServerDelegate, @unchecked Sendable {
-    var keptWarmOnDetach = false
+    private let keptWarmFlag = LockedFlag()
+    var keptWarmOnDetach: Bool { keptWarmFlag.value }
     let controlObservedCancel = LockedFlag()
     private let initialSnapshotSequence: UInt64
 
@@ -1101,6 +1102,8 @@ private final class MockEngineIPCDelegate: EngineIPCServerDelegate, @unchecked S
     }
 
     func handleControllerDetach(controllerEpoch: UInt64, keepWarm: Bool) async {
-        keptWarmOnDetach = keepWarm
+        if keepWarm {
+            keptWarmFlag.set()
+        }
     }
 }
