@@ -170,6 +170,8 @@ Published on 2026-12-06 (12:03:18Z) from `b4383b529` (`Augustas11/macprovider:v1
 
 The canary (`qwen3-8b`) swapped onto `v1.8.323`, loaded in `60s`, passed the `120s` stability hold, and recorded a structured `canary_smoke` gateway proof (`scripts/ops/cli-release.sh` train complete).
 
+**Studio: on 1.8.323 since 2026-12-06 20:30 (+08).** Swapped manually from 1.8.320 under `MACPROVIDER_OPS_ENV=~/.config/macprovider/ops-studio.env scripts/ops/canary-swap.sh swap --version 1.8.323` (auto-update stays disabled in config). Drain completed cleanly (`in_flight=0`), GLM-5.3-Flash Uncensored was down from `12:25:25Z` to `12:30:59Z` (model load `324s`), the `120s` crash watch passed (`buyer_serving`, watchdog restarted), and post-swap status shows `1.8.323` (`Augustas11/macprovider:v1.8.323@b4383b529d5e475dac28ef41d8e575a357e56aa2`) `serving_buyers`, CB `granted` at `8` slots (`paged_kv_decision: attached`), and native MTP `active` (previous payload kept for manual rollback).
+
 Shipped in `v1.8.323`:
 
 - [PR 2686](https://github.com/Augustas11/macprovider/pull/2686) (`2d673e9f1`, Related: #2675): Auto-mode GLM, MiniMax M3 and Inkling 2 turns whose every tool call was dropped end in billed, non-retryable `tool_calls_dropped` (SPEC-018 v0.3.29 §3.1.1), paired with the coordinator/gateway support live in Pearl runtime `v1.8.322` (alongside stream ceiling fix [PR 2674](https://github.com/Augustas11/macprovider/pull/2674)).
