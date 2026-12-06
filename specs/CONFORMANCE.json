@@ -2618,6 +2618,56 @@
       }
     },
     {
+      "requirement_id": "SPEC-018-R012",
+      "spec_id": "SPEC-018",
+      "state": "pending",
+      "implementation": [
+        "phase3-binary/Sources/macprovider-cli/ModelRuntime.swift:static func droppedToolCallsError",
+        "phase3-binary/Sources/macprovider-cli/ModelRuntime.swift:private static func parseToolCallsIfRequested",
+        "phase3-binary/Sources/macprovider-cli/ToolCallParser.swift:struct DroppedToolCall",
+        "phase3-binary/Sources/macprovider-cli/InferenceRelay.swift:static func errorEndFrame",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped.go:func (s *Server) forwardToolCallsDroppedNonStreaming",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped.go:func writeSSEToolCallsDropped",
+        "phase5-gateway/internal/router/chat_proxy.go:func (s *Server) passThroughBilledToolCallsDropped"
+      ],
+      "tests": [
+        "phase3-binary/Tests/macprovider-cliTests/DroppedToolCallTurnTests.swift:final class DroppedToolCallTurnTests",
+        "phase3-binary/Tests/macprovider-cliTests/GLMPartialToolCallTests.swift:final class GLMPartialToolCallTests",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped_test.go:func TestWSNonStreamingToolCallsDroppedIsBilledAndNamesTheCalls",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped_test.go:func TestWSStreamingToolCallsDroppedAfterReasoningIsBilledAndNamesTheCalls",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped_internal_test.go:func TestWSBufferedToolCallsDroppedIsBilled",
+        "phase5-gateway/internal/router/tool_calls_dropped_test.go:func TestToolCallsDroppedIsPassedThroughAndBilled"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "UNKNOWN",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2675",
+        "rationale": "SPEC-018 v0.3.29 §3.1.1: an auto-mode GLM, MiniMax M3 or Inkling 2 turn with no prose whose every tool call was dropped ends in the billed tool_calls_dropped error naming the calls. Provider, coordinator and gateway unit coverage lands here; production remains pending the next signed CLI release and the coordinator and gateway rollouts."
+      }
+    },
+    {
+      "requirement_id": "SPEC-018-R013",
+      "spec_id": "SPEC-018",
+      "state": "pending",
+      "implementation": [
+        "phase3-binary/Sources/macprovider-cli/ReasoningLoopGuard.swift:static func forRequest",
+        "phase3-binary/Sources/macprovider-cli/ReasoningLoopGuard.swift:struct ReasoningLoopGuardLogitProcessor"
+      ],
+      "tests": [
+        "phase3-binary/Tests/macprovider-cliTests/ReasoningLoopGuardTests.swift:final class ReasoningLoopGuardTests"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "UNKNOWN",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2677",
+        "rationale": "SPEC-018 v0.3.30 §3.12: GLM reasoning that collapses into a short repeated cycle is closed with </think> by the reasoning loop guard on serial, continuous-batching and native-MTP decoding. Unit coverage lands here; production remains pending the next signed CLI release."
+      }
+    },
+    {
       "requirement_id": "SPEC-020-R001",
       "spec_id": "SPEC-020",
       "state": "pending",

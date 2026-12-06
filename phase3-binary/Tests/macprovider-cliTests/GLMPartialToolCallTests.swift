@@ -189,9 +189,10 @@ final class GLMPartialToolCallTests: XCTestCase {
 
     /// A stray close after the name with no argument pair is not repaired:
     /// a bare name must not become a zero-argument call. The turn has no
-    /// prose, so it fails (#2675); the first envelope never closed.
+    /// prose, so it fails (#2675). The first envelope never closed, but the
+    /// turn did not end at `max_tokens`, so it is not a truncated call.
     func testStrayCloseWithoutPairsIsNotRepairedIntoAnEmptyCall() throws {
-        try assertDroppedTurnFails("<tool_call>ls</arg_value>", dropped: ["ls (truncated_call)"])
+        try assertDroppedTurnFails("<tool_call>ls</arg_value>", dropped: ["ls (malformed_call)"])
         try assertDroppedTurnFails(
             "<tool_call>write<arg_key>path</arg_key><arg_value>Call via <tool_call>write</arg_value></tool_call>",
             dropped: ["write (malformed_call)"]
@@ -200,9 +201,10 @@ final class GLMPartialToolCallTests: XCTestCase {
 
     // MARK: - Every call dropped, no prose (#2675)
 
-    /// SPEC-018 v0.3.29: a turn whose every call was dropped and that wrote
-    /// no prose fails with `tool_selection_validation_failed` (HTTP 502)
-    /// naming each dropped call and why. Non-streamed, the final parse
+    /// SPEC-018 v0.3.29: an auto-mode turn whose every call was dropped and
+    /// that wrote no prose fails with `tool_calls_dropped` (HTTP 502), naming
+    /// each dropped call and why, and carries the turn's usage so it bills
+    /// like a completed reply. Non-streamed, the final parse
     /// throws it. Streamed, no content and no call reached the buyer before
     /// the same final parse throws, so the stream ends with it as its SSE
     /// error event. Reasoning is not prose: every case here reasons first.
@@ -245,8 +247,10 @@ final class GLMPartialToolCallTests: XCTestCase {
             return XCTFail("expected APIError, got \(error)", file: file, line: line)
         }
         XCTAssertEqual(apiError.status, 502, file: file, line: line)
-        XCTAssertEqual(apiError.code, "tool_selection_validation_failed", file: file, line: line)
+        XCTAssertEqual(apiError.code, "tool_calls_dropped", file: file, line: line)
         XCTAssertEqual(apiError.type, "upstream_provider_error", file: file, line: line)
+        XCTAssertEqual((apiError.envelope["error"] as? [String: Any])?["retryable"] as? Bool, false, file: file, line: line)
+        XCTAssertEqual(apiError.billedUsage?.completionTokens, 64, file: file, line: line)
         for item in dropped {
             XCTAssertTrue(apiError.message.contains(item), "\(item) missing from \(apiError.message)", file: file, line: line)
         }
@@ -268,14 +272,48 @@ final class GLMPartialToolCallTests: XCTestCase {
         )
     }
 
-    /// An envelope cut inside a value (at max_tokens, a stop string or the
-    /// end-of-turn token) fails the turn too: no `length` reply with empty
-    /// content.
-    func testTruncatedEnvelopeAloneFails() throws {
+    /// An envelope left unclosed when the turn ended on a stop string or the
+    /// end-of-turn token fails the turn: the model ended it, not the budget.
+    func testUnclosedEnvelopeAtEndOfTurnFails() throws {
         try assertDroppedTurnFails(
             "<tool_call>read<arg_key>path</arg_key><arg_value>a.tx",
-            dropped: ["read (truncated_call)"]
+            dropped: ["read (malformed_call)"]
         )
+    }
+
+    /// An envelope cut at `max_tokens` keeps the `length` reply with empty
+    /// content (#2675 A-2): the client raises the budget. A cut call after a
+    /// call dropped for another reason still fails, naming it truncated.
+    func testEnvelopeCutAtMaxTokensKeepsTheLengthReply() throws {
+        let cut = "<tool_call>read<arg_key>path</arg_key><arg_value>a.tx"
+        let parsed = try ModelRuntime.parseGeneratedOutput(
+            filteredText: "Plan.</think>" + cut, generatedTokenIDs: [], decode: { _ in "" }, request: try request(),
+            mode: .complete(finishReason: "length"), defaultCompletionTokens: 64, toolCallPrefill: nil
+        )
+        XCTAssertTrue(parsed.toolCalls.isEmpty)
+        XCTAssertEqual(parsed.content, "")
+        let undeclared = "<tool_call>rm<arg_key>path</arg_key><arg_value>a</arg_value></tool_call>"
+        XCTAssertThrowsError(try ModelRuntime.parseGeneratedOutput(
+            filteredText: "Plan.</think>" + undeclared + cut, generatedTokenIDs: [], decode: { _ in "" }, request: try request(),
+            mode: .complete(finishReason: "length"), defaultCompletionTokens: 64, toolCallPrefill: nil
+        )) { error in
+            self.assertDroppedCallsError(error, dropped: ["rm (undeclared_function), read (truncated_call)"])
+        }
+    }
+
+    /// `tool_choice: "none"` keeps the empty reply (#2675 A-6).
+    func testToolChoiceNoneKeepsTheEmptyReply() throws {
+        let body: [String: Any] = [
+            "model": Self.model,
+            "messages": [["role": "user", "content": "look around"]],
+            "tool_choice": "none",
+            "tools": [["type": "function", "function": ["name": "ls", "parameters": ["type": "object", "properties": ["path": Self.property("string")]]]]],
+        ]
+        let none = try ChatCompletionRequest.parse(data: JSONSerialization.data(withJSONObject: body))
+        none.outputState.resolve(RequestOutputTraits(toolGrammar: .glm, reasoningOpen: true))
+        let parsed = try parse("Plan.</think><tool_call>rm<arg_key>path</arg_key><arg_value>a</arg_value></tool_call>", none)
+        XCTAssertTrue(parsed.toolCalls.isEmpty)
+        XCTAssertEqual(parsed.content, "")
     }
 
     func testSeveralDroppedCallsAreAllNamed() throws {
@@ -366,9 +404,11 @@ final class GLMPartialToolCallTests: XCTestCase {
     func testPerCallByteCapFailsClosed() throws {
         let small = "<tool_call>ls<arg_key>path</arg_key><arg_value>a</arg_value></tool_call>"
         XCTAssertEqual(try parse("Plan.</think>" + small + call(bytes: 1_048_576, fill: "a"), try request()).toolCalls.count, 2)
-        // With no prose the turn fails (#2675), naming both discarded calls.
-        XCTAssertThrowsError(try parse("Plan.</think>" + small + call(bytes: 1_048_577, fill: "a"), try request())) { error in
-            self.assertDroppedCallsError(error, dropped: ["ls (byte_cap_exceeded), ls (byte_cap_exceeded)"])
+        // With no prose the turn fails (#2675), naming both discarded calls
+        // in the order the output held them (L3).
+        let first = "<tool_call>find<arg_key>pattern</arg_key><arg_value>a</arg_value></tool_call>"
+        XCTAssertThrowsError(try parse("Plan.</think>" + first + call(bytes: 1_048_577, fill: "a"), try request())) { error in
+            self.assertDroppedCallsError(error, dropped: ["find (byte_cap_exceeded), ls (byte_cap_exceeded)"])
         }
     }
 

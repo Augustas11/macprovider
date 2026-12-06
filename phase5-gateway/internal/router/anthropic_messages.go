@@ -1220,7 +1220,10 @@ func (a *anthropicMessagesAdapter) handleChatStreamLine(line string) {
 		return
 	}
 	if typ, code, msg, retryable, ok := anthropicStandaloneStreamErrorFromOpenAIData(data); ok {
-		if a.guaranteedToolSelection {
+		// A failed guaranteed selection and a turn whose tool calls were all
+		// dropped are not answers: the error ends the stream, with no
+		// end_turn message_stop after it.
+		if a.guaranteedToolSelection || code == toolCallsDroppedCode {
 			a.emitSSE("error", map[string]any{"type": "error", "error": map[string]any{"type": typ, "message": msg, "code": code, "retryable": retryable}})
 			a.streamOutcome = "invalid_provider_response"
 			a.streamDone = true

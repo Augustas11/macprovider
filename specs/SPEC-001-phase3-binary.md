@@ -1,6 +1,13 @@
 # SPEC-001 — Phase 3 Binary: Mac Provider Inference CLI
 
-**Version:** 1.9.67 (2026-12-05, provider message limits count the whole message)
+**Version:** 1.9.68 (2026-12-06, a turn whose tool calls were all dropped ends in tool_calls_dropped)
+
+**Change log v1.9.68 (2026-12-06, Related: #2675):** FR-27 and §6.5: a new
+`inference_response_end` status, `tool_calls_dropped` (`retryable:false`),
+for an auto tool_choice turn with no prose whose every tool call was dropped
+(SPEC-018 §3.1.1). Unlike the other error statuses its frame carries the
+turn's `usage`, because the turn is billed like a completed reply. No trust
+tier or attestation label changes.
 
 **Change log v1.9.67 (2026-12-05):** §SPEC-001-R012: the provider-to-coordinator
 limit counts a whole message, however it is fragmented, and a `hello` or
@@ -1762,6 +1769,7 @@ Inference errors map to `status` values in `inference_response_end`:
 | WS capacity overflow (active requests already equal advertised relay capacity; no queue exists — FR-25) | `"error_queue_full"` |
 | Continuous-batching scheduler queue pressure before admission: `continuous_batching_stream_backpressure` or `continuous_batching_queue_wait_timeout` (SPEC-038 API-visible lifecycle overlay; no inference ran, nothing reached the buyer) | `"error_queue_full"` |
 | Tool-selection output validation failure (SPEC-018-R006) | `"tool_selection_validation_failed"` (`retryable:false`) |
+| Auto tool_choice turn with no prose whose every tool call was dropped (SPEC-018 §3.1.1, v1.9.68) | `"tool_calls_dropped"` (`retryable:false`; carries `usage`) |
 | Internal inference error | `"error_internal"` |
 
 Post-token continuous-batching delivery backpressure
@@ -3358,6 +3366,15 @@ NOT be represented as `complete`, ordinary assistant prose, a successful
 full holdback requirement; SPEC-006-R021 defines the corresponding buyer
 failure. Request validation remains a pre-inference rejection and MUST NOT
 be reclassified as this generated-output failure.
+
+(v1.9.68) An auto tool_choice turn with no prose whose every tool call was
+dropped (SPEC-018 §3.1.1) ends with `status:"tool_calls_dropped"`,
+`retryable:false`, and `error` naming the dropped calls. The model ran the
+turn, so the frame MUST carry the turn's `usage` (`prompt_tokens`,
+`cached_prompt_tokens`, `completion_tokens`, `total_tokens`, and
+`completion_tokens_details.reasoning_tokens` when reasoning was generated);
+the coordinator bills it like a completed reply. Required and named
+selection keep `tool_selection_validation_failed`.
 
 #### Handshake (P->C) — sent on WebSocket open
 ```json

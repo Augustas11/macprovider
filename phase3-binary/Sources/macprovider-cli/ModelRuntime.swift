@@ -10686,18 +10686,24 @@ maxTokens: 1,
         let parserFinishReason = lengthTerminal && !requestStopTerminal
             ? "length"
             : (requestStopTerminal ? "request_stop" : "stop")
-        let parsed = try parseGeneratedOutput(
-            filteredText: filtered.text,
-            generatedTokenIDs: generatedTokens,
-            decode: decode,
-            request: request,
-            mode: .complete(finishReason: parserFinishReason),
-            defaultCompletionTokens: completionTokenCount,
-            stopTokenFilter: stopTokenFilter,
-            requestStops: request.stop,
-            globalHitStop: requestStopTerminal,
-            toolCallPrefill: toolCallPrefill
-        )
+        let parsed = try withDroppedToolCallsPromptUsage(
+            promptTokens: promptTokenIDs.count,
+            cachedPromptTokens: result.cachedPromptTokens,
+            completionTokens: completionTokenCount
+        ) {
+            try parseGeneratedOutput(
+                filteredText: filtered.text,
+                generatedTokenIDs: generatedTokens,
+                decode: decode,
+                request: request,
+                mode: .complete(finishReason: parserFinishReason),
+                defaultCompletionTokens: completionTokenCount,
+                stopTokenFilter: stopTokenFilter,
+                requestStops: request.stop,
+                globalHitStop: requestStopTerminal,
+                toolCallPrefill: toolCallPrefill
+            )
+        }
         let finishReason: String
         if !parsed.toolCalls.isEmpty {
             finishReason = "tool_calls"
@@ -13051,18 +13057,24 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                         let parserFinishReason = HarmonyResponseParser.isHarmonyModelID(request.model)
                             ? (rawLengthFinish && !filtered.hitStop && !stoppedByRequestStop && !harmonyTerminalFinish ? "length" : ((filtered.hitStop || stoppedByRequestStop) ? "request_stop" : "stop"))
                             : (rawLengthFinish && !filtered.hitStop && !stoppedByRequestStop ? "length" : ((filtered.hitStop || stoppedByRequestStop) ? "request_stop" : "stop"))
-                        let parsed = try Self.parseGeneratedOutput(
-                            filteredText: filtered.text,
-                            generatedTokenIDs: resultTokenIDs,
-                            decode: { context.tokenizer.decode(tokenIds: $0) },
-                            request: request,
-                            mode: .complete(finishReason: parserFinishReason),
-                            defaultCompletionTokens: result.generationTokenCount,
-                            stopTokenFilter: stopTokenFilter,
-                            requestStops: request.stop,
-                            globalHitStop: filtered.hitStop || stoppedByRequestStop,
-                            toolCallPrefill: toolCallPrefill
-                        )
+                        let parsed = try Self.withDroppedToolCallsPromptUsage(
+                            promptTokens: promptTokenIds.count,
+                            cachedPromptTokens: lease?.cachedPromptTokens ?? 0,
+                            completionTokens: result.generationTokenCount
+                        ) {
+                            try Self.parseGeneratedOutput(
+                                filteredText: filtered.text,
+                                generatedTokenIDs: resultTokenIDs,
+                                decode: { context.tokenizer.decode(tokenIds: $0) },
+                                request: request,
+                                mode: .complete(finishReason: parserFinishReason),
+                                defaultCompletionTokens: result.generationTokenCount,
+                                stopTokenFilter: stopTokenFilter,
+                                requestStops: request.stop,
+                                globalHitStop: filtered.hitStop || stoppedByRequestStop,
+                                toolCallPrefill: toolCallPrefill
+                            )
+                        }
                         let finishReason: String
                         if !parsed.toolCalls.isEmpty {
                             finishReason = "tool_calls"
@@ -13229,7 +13241,19 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
             reasoningOpen: Self.reasoningStopScope(request)
         )
         // Speculative decoding requires tool_choice absent: no call prefill.
-        let parsed = try parseToolCallsIfRequested(filtered.text, request: request, toolCallPrefill: nil)
+        let parsed = try withDroppedToolCallsPromptUsage(
+            promptTokens: promptTokenCount,
+            cachedPromptTokens: 0,
+            completionTokens: generated.generationTokenCount
+        ) {
+            try parseToolCallsIfRequested(
+                filtered.text,
+                request: request,
+                toolCallPrefill: nil,
+                finishReason: request.maxTokens.map { generated.generationTokenCount >= $0 } == true && !filtered.hitStop
+                    ? "length" : "stop"
+            )
+        }
         let finishReason: String
         if !parsed.toolCalls.isEmpty {
             finishReason = "tool_calls"
@@ -13822,7 +13846,19 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                             reasoningOpen: Self.reasoningStopScope(request)
                         )
                         let finalDelta = Self.delta(from: emittedText, to: final.text)
-                        let parsed = try Self.parseToolCallsIfRequested(final.text, request: request, toolCallPrefill: nil)
+                        let parsed = try Self.withDroppedToolCallsPromptUsage(
+                            promptTokens: promptTokenIds.count,
+                            cachedPromptTokens: 0,
+                            completionTokens: generated.generationTokenCount
+                        ) {
+                            try Self.parseToolCallsIfRequested(
+                                final.text,
+                                request: request,
+                                toolCallPrefill: nil,
+                                finishReason: request.maxTokens.map { generated.generationTokenCount >= $0 } == true && !final.hitStop
+                                    ? "length" : "stop"
+                            )
+                        }
                         if !finalDelta.isEmpty {
                             if let error = structuredAccumulator.append(finalDelta) {
                                 throw error
@@ -14292,18 +14328,24 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                         let parserFinishReason = isHarmonyResponse
                             ? (rawLengthFinish && !stoppedByRequestStop && !harmonyTerminalFinish ? "length" : (stoppedByRequestStop ? "request_stop" : "stop"))
                             : (rawLengthFinish && !final.hitStop && !stoppedByRequestStop ? "length" : ((final.hitStop || stoppedByRequestStop) ? "request_stop" : "stop"))
-                        let parsed = try Self.parseGeneratedOutput(
-                            filteredText: final.text,
-                            generatedTokenIDs: resultTokenIDs,
-                            decode: { context.tokenizer.decode(tokenIds: $0) },
-                            request: request,
-                            mode: .complete(finishReason: parserFinishReason),
-                            defaultCompletionTokens: result.generationTokenCount,
-                            stopTokenFilter: stopTokenFilter,
-                            requestStops: request.stop,
-                            globalHitStop: final.hitStop || stoppedByRequestStop,
-                            toolCallPrefill: toolCallPrefill
-                        )
+                        let parsed = try Self.withDroppedToolCallsPromptUsage(
+                            promptTokens: promptTokenIds.count,
+                            cachedPromptTokens: lease?.cachedPromptTokens ?? 0,
+                            completionTokens: result.generationTokenCount
+                        ) {
+                            try Self.parseGeneratedOutput(
+                                filteredText: final.text,
+                                generatedTokenIDs: resultTokenIDs,
+                                decode: { context.tokenizer.decode(tokenIds: $0) },
+                                request: request,
+                                mode: .complete(finishReason: parserFinishReason),
+                                defaultCompletionTokens: result.generationTokenCount,
+                                stopTokenFilter: stopTokenFilter,
+                                requestStops: request.stop,
+                                globalHitStop: final.hitStop || stoppedByRequestStop,
+                                toolCallPrefill: toolCallPrefill
+                            )
+                        }
                         try textEmitter.finish(
                             finalText: final.text,
                             parsed: parsed,
@@ -18141,7 +18183,32 @@ maxTokens: maxTokens,
             if try stripsStrayThinkTags(request) {
                 answer = ReasoningOutput.removingStrayTags(answer, streaming: false)
             }
-            let parsed = try parseToolCallsIfRequested(answer, request: request, toolCallPrefill: toolCallPrefill)
+            var finishReason: String?
+            if case .complete(let reason) = mode { finishReason = reason }
+            let parsed: (content: String, toolCalls: [ToolCall])
+            do {
+                parsed = try parseToolCallsIfRequested(
+                    answer, request: request, toolCallPrefill: toolCallPrefill, finishReason: finishReason
+                )
+            } catch let error as APIError where error.code == toolCallsDroppedCode {
+                // SPEC-018 §3.1.1: billed like a completed reply. The caller
+                // adds the prompt counts (`withDroppedToolCallsPromptUsage`).
+                var billed = error
+                billed.billedUsage = APIError.BilledUsage(
+                    promptTokens: 0,
+                    cachedPromptTokens: 0,
+                    completionTokens: defaultCompletionTokens,
+                    reasoningTokens: reasoning == nil ? 0 : min(
+                        defaultCompletionTokens,
+                        miniMax
+                            ? ReasoningOutput.MiniMax.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
+                            : inkling
+                            ? ReasoningOutput.Inkling.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
+                            : ReasoningOutput.reasoningTokenCount(tokenIDs: generatedTokenIDs, decode: decode)
+                    )
+                )
+                throw billed
+            }
             var output = ParsedGeneratedOutput(
                 content: parsed.content,
                 toolCalls: parsed.toolCalls,
@@ -18294,17 +18361,64 @@ maxTokens: maxTokens,
         )
     }
 
-    /// SPEC-018 §3.1 (#2675): an auto-mode turn whose every call was dropped
-    /// and that has no prose. The guaranteed-selection output error (§3.11):
-    /// its code is the one the coordinator and gateway pass to the buyer with
-    /// the message, which names each dropped call and why.
-    static func droppedToolCallsError(_ dropped: [ToolCallParser.DroppedToolCall]) -> APIError {
-        let calls = dropped.isEmpty
+    /// SPEC-018 §3.1.1 (#2675): the error code of an auto-mode turn whose
+    /// every call was dropped and that has no prose.
+    static let toolCallsDroppedCode = "tool_calls_dropped"
+    /// The most dropped calls the message names; the rest are counted.
+    static let droppedToolCallsListedMax = 16
+
+    /// SPEC-018 §3.1.1 (#2675): an auto-mode turn whose every call was
+    /// dropped and that has no prose. Its own code, billed like a completed
+    /// reply from the usage the caller attaches (`APIError.billedUsage`).
+    /// The message names the dropped calls in the order found, at most
+    /// `droppedToolCallsListedMax` of them; names are valid function names
+    /// and reasons a closed set, so it carries no markup. A call left
+    /// unclosed when the turn did not end at `max_tokens` was not cut by
+    /// the token budget, so it is named `malformed_call`.
+    static func droppedToolCallsError(_ dropped: [ToolCallParser.DroppedToolCall], cutAtLength: Bool) -> APIError {
+        let described = dropped.prefix(droppedToolCallsListedMax).map { call -> String in
+            let reason: ToolCallParser.DroppedToolCall.Reason = call.reason == .truncatedCall && !cutAtLength ? .malformedCall : call.reason
+            return "\(call.name ?? "unnamed call") (\(reason.rawValue))"
+        }
+        var calls = described.isEmpty
             ? "call markup without a complete call (malformed_call)"
-            : dropped.map { "\($0.name ?? "unnamed call") (\($0.reason.rawValue))" }.joined(separator: ", ")
-        return ToolSelectionPolicy.outputError(
-            "The model's tool calls were all dropped and it wrote no other content: \(calls). No tool call was returned; the same request may fail the same way."
+            : described.joined(separator: ", ")
+        if dropped.count > droppedToolCallsListedMax {
+            calls += ", and \(dropped.count - droppedToolCallsListedMax) more"
+        }
+        return APIError(
+            status: 502,
+            message: "The model's tool calls were all dropped and it wrote no other content: \(calls). No tool call was returned; the same request may fail the same way.",
+            type: "upstream_provider_error",
+            code: toolCallsDroppedCode,
+            retryable: false,
+            inferenceRan: true,
+            settlementRan: true
         )
+    }
+
+    /// Runs `body`, adding the turn's prompt counts to the billed usage of
+    /// its dropped-call error (SPEC-018 §3.1.1), which the provider sends
+    /// on the error end frame. `completionTokens` stands in when the parse
+    /// attached no usage.
+    static func withDroppedToolCallsPromptUsage<T>(
+        promptTokens: Int,
+        cachedPromptTokens: Int,
+        completionTokens: Int,
+        _ body: () throws -> T
+    ) throws -> T {
+        do {
+            return try body()
+        } catch let error as APIError where error.code == toolCallsDroppedCode {
+            var billed = error
+            billed.billedUsage = APIError.BilledUsage(
+                promptTokens: promptTokens,
+                cachedPromptTokens: cachedPromptTokens,
+                completionTokens: error.billedUsage?.completionTokens ?? completionTokens,
+                reasoningTokens: error.billedUsage?.reasoningTokens ?? 0
+            )
+            throw billed
+        }
     }
 
     static func harmonyResponseError(for failure: HarmonyResponseParser.Failure?) -> APIError {
@@ -18418,10 +18532,13 @@ maxTokens: maxTokens,
         return observer.hasCompletedValidToolCall
     }
 
+    /// `finishReason`: how generation ended (`length` when the token budget
+    /// cut it), for the dropped-call rule (SPEC-018 §3.1.1).
     private static func parseToolCallsIfRequested(
         _ text: String,
         request: ChatCompletionRequest,
-        toolCallPrefill: String?
+        toolCallPrefill: String?,
+        finishReason: String? = nil
     ) throws -> (content: String, toolCalls: [ToolCall]) {
         if try ToolSelectionPolicy.selection(request.promptSource.toolChoice).requiresCall {
             let grammar = toolGrammar(for: request)
@@ -18469,19 +18586,28 @@ maxTokens: maxTokens,
         )
         guard !parsed.toolCalls.isEmpty else {
             // GLM (#2259): calls that were all dropped leave only the prose
-            // outside them, never their markup. With no prose the turn fails
-            // with an error naming the dropped calls (#2675), never an empty
-            // reply. Otherwise the text, with quoted call syntax marked as
-            // the stream marked it (`QuotedCallMarkup`; the marks are
-            // stripped at the boundary).
+            // outside them, never their markup. Otherwise the text, with
+            // quoted call syntax marked as the stream marked it
+            // (`QuotedCallMarkup`; the marks are stripped at the boundary).
             guard parsed.droppedMalformedCalls else {
                 return (QuotedCallMarkup.marking(text, grammar: toolGrammar(for: request)), [])
             }
             let prose = parsed.cleanedContent ?? ""
-            guard !prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw droppedToolCallsError(parsed.droppedCalls)
+            guard prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return (prose, [])
             }
-            return (prose, [])
+            // SPEC-018 §3.1.1 (#2675): with no prose an auto-mode turn fails
+            // with an error naming the dropped calls, never an empty reply.
+            // `tool_choice: "none"` keeps the empty reply, and so does a turn
+            // whose every call was cut by `max_tokens`: that is a `length`
+            // finish with empty content, which the client can act on.
+            let cutAtLength = finishReason == "length"
+            guard try ToolSelectionPolicy.selection(request.promptSource.toolChoice) == .auto,
+                  !(cutAtLength && !parsed.droppedCalls.isEmpty
+                      && parsed.droppedCalls.allSatisfy({ $0.reason == .truncatedCall })) else {
+                return (prose, [])
+            }
+            throw droppedToolCallsError(parsed.droppedCalls, cutAtLength: cutAtLength)
         }
         // Prose the model wrote before its first call is kept as content.
         let prose = parsed.leadingContent ?? ""

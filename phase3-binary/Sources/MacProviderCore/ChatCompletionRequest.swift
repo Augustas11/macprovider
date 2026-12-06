@@ -898,6 +898,9 @@ public struct APIError: Error, Sendable {
         "tool_call_arguments_aggregate_too_large": false,
         "messages_too_long": false,
         "too_many_tool_calls": false,
+        // SPEC-018 §3.1.1: an auto-mode turn whose every call was dropped.
+        // The same request is likely to fail the same way.
+        "tool_calls_dropped": false,
         "invalid_tool_call_id": false,
         "tool_call_id_not_found": false,
         "duplicate_tool_call_id": false,
@@ -922,6 +925,24 @@ public struct APIError: Error, Sendable {
     public let retryableOverride: Bool?
     public let inferenceRan: Bool
     public let settlementRan: Bool
+    /// SPEC-018 §3.1.1: the token usage of a turn that ran to its end and
+    /// bills as a completed reply although it ends in this error
+    /// (`tool_calls_dropped`). Nil for every other error.
+    public var billedUsage: BilledUsage? = nil
+
+    public struct BilledUsage: Equatable, Sendable {
+        public let promptTokens: Int
+        public let cachedPromptTokens: Int
+        public let completionTokens: Int
+        public let reasoningTokens: Int
+
+        public init(promptTokens: Int, cachedPromptTokens: Int, completionTokens: Int, reasoningTokens: Int) {
+            self.promptTokens = promptTokens
+            self.cachedPromptTokens = cachedPromptTokens
+            self.completionTokens = completionTokens
+            self.reasoningTokens = reasoningTokens
+        }
+    }
 
     public init(
         status: Int,

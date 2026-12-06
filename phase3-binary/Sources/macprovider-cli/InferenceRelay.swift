@@ -2040,6 +2040,11 @@ actor InferenceRelay {
         // allow-lists is a money-path violation.
         case "malformed_json_response", "json_schema_validation_failed", "tool_selection_validation_failed", "response_byte_cap_exceeded", "provider_timeout":
             status = error.code
+        // SPEC-018 §3.1.1 (#2675): an auto-mode turn whose every tool call
+        // was dropped. Inference ran to its end, so it bills like a completed
+        // reply from the usage below; same allow-list rule as above.
+        case "tool_calls_dropped":
+            status = error.code
         // SPEC-051-R021, R022: a shard group head's chain failure. Before the
         // first chunk it is retryable elsewhere; after it the stream ends here.
         case "shard_group_failed", "shard_group_unavailable":
@@ -2064,7 +2069,29 @@ actor InferenceRelay {
         if status == ShardGroupWire.failureStatus {
             frame["retryable"] = chunksSent == 0
         }
+        if error.code == "tool_calls_dropped" {
+            frame["retryable"] = false
+            if let billed = error.billedUsage {
+                frame["usage"] = billedUsage(billed)
+            }
+        }
         return frame
+    }
+
+    /// The wire usage of an error that bills like a completed reply
+    /// (SPEC-018 §3.1.1): the token fields `usage(_:)` sends for a
+    /// completion.
+    static func billedUsage(_ billed: APIError.BilledUsage) -> [String: Any] {
+        var usage: [String: Any] = [
+            "prompt_tokens": billed.promptTokens,
+            "cached_prompt_tokens": billed.cachedPromptTokens,
+            "completion_tokens": billed.completionTokens,
+            "total_tokens": billed.promptTokens + billed.completionTokens,
+        ]
+        if billed.reasoningTokens > 0 {
+            usage["completion_tokens_details"] = ["reasoning_tokens": billed.reasoningTokens]
+        }
+        return usage
     }
 
     /// SPEC-051-R019: a shard group head's end frame carries the group attestation

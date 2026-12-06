@@ -23,15 +23,25 @@ SPEC-018 is the **provider-side response synthesis contract** for OpenAI-wire to
   v0.3.20): an auto-mode turn whose every call was dropped and whose content
   would be empty or whitespace (reasoning does not count) no longer returns
   HTTP 200 with empty content and no call, which agent clients re-sent in a
-  loop (vllm-project/vllm#67684). The turn fails with the §3.11 output error,
-  `tool_selection_validation_failed` (HTTP 502, `upstream_provider_error`,
-  not retryable; an SSE error event and `[DONE]` when streaming). Its
-  message names each dropped call and why. A turn cut inside a call at
-  `max_tokens` fails the same way instead of finishing `length` with empty
-  content. Markup never reaches content or the error. A turn with prose plus
-  dropped calls keeps the v0.3.13 reply: the prose, no call, no error.
-  MiniMax M3 and Inkling 2 drop calls under the same rule, so they take the
-  same amendment.
+  loop (vllm-project/vllm#67684). The turn ends with the new code
+  `tool_calls_dropped` (HTTP 502, `upstream_provider_error`, not retryable;
+  an SSE usage chunk, the error event and `[DONE]` when streaming). Its
+  message names up to 16 dropped calls in the order found, and why, then
+  counts the rest. The model ran the turn, so it is billed like a completed
+  reply from the provider's usage: no breaker fault, no retry, no failover.
+  A turn whose every dropped call was cut at `max_tokens` keeps HTTP 200,
+  `finish_reason` `length` and empty content; a call cut by the end of the
+  turn is `malformed_call`. `tool_choice: "none"` never raises the error.
+  Markup never reaches content or the error. A turn with prose plus dropped
+  calls keeps the v0.3.13 reply: the prose, no call, no error; for
+  `inkling2` a text frame after a dropped call frame is prose too. MiniMax
+  M3 and Inkling 2 drop calls under the same rule, so they take the same
+  amendment. Required and named selection keep
+  `tool_selection_validation_failed` and its zero price (§3.11). (Corrected
+  in place by the audit fix: the first text used
+  `tool_selection_validation_failed` for this turn, which left delivered
+  reasoning unbilled and dropped the call names after stream commitment.)
+  Registers `SPEC-018-R012`.
 - **v0.3.28 (2026-12-06, Related: #2676):** §3.1 `glm` and `minimax`: a
   property whose declared types, less `null`, are exactly `string` is a
   declared string. The types come from `type` (a name or a list), else
@@ -699,7 +709,7 @@ The provider does not receive structured tool calls from the underlying MLX mode
 | `dsml` | family fallback `deepseek-v4` (the family has no Jinja template; §3.12) | `<｜DSML｜tool_calls>` holding one or more `<｜DSML｜invoke name="NAME">…</｜DSML｜invoke>`, each a list of `<｜DSML｜parameter name="KEY" string="true\|false">VALUE</｜DSML｜parameter>`; several blocks may follow each other; the last block may end at the end of output without its close when its invokes are complete; whitespace between markup is free. | `<｜DSML｜parameter>` names. A declared non-string type must parse strictly as that type under either string flag. Otherwise, `string="true"` values are literal text; `string="false"` values are typed as GLM values. Duplicate names, a flag other than `true`/`false`, an unclosed parameter or invoke, or a declared-type mismatch fail closed. | `ToolCallParser.parseDSMLCalls` |
 | `lfm2` | template format `lfm2`; family fallback `lfm2.5-24b-a2b` | `<|tool_call_start|>[NAME(key=value, ...), ...]<|tool_call_end|>`; complete nonempty list, ASCII Python identifiers for function names and keyword names; quoted strings and bounded JSON values, plus Python `True`, `False`, `None`; no expressions, positional arguments, duplicate keys, incomplete delimiters or trailing non-whitespace after the envelope. Preserve leading prose. | keyword arguments converted to a strict JSON object without rounding numeric literals; depth32 and existing per-call/per-response byte limits apply. | `LFMToolCallParser` |
 | `minimax` | family `minimax-m3` / `minimax_m3` (v0.3.18), which wins over the template format the runtime infers (`json`); no template format maps to it | `]<]minimax[>[<tool_call>` holding one or more `]<]minimax[>[<invoke name="NAME">…]<]minimax[>[</invoke>`, each a list of `]<]minimax[>[<KEY>VALUE]<]minimax[>[</KEY>`; a mapping value is nested elements and a list value is `]<]minimax[>[<item>` elements; then `]<]minimax[>[</tool_call>`. Whitespace between elements is free. As for `glm` (v0.3.12, v0.3.13, without the repairs): invokes parse one at a time and a failing, undeclared or schema-failing one is dropped while the rest stand; a byte-cap overflow fails the whole output closed; a wrapper whose opener repeats before its close starts at the last opener; a final wrapper without its close keeps only complete invokes and fails closed when it holds a second opener; text outside wrappers is prose; namespaced markup never reaches `content`, streamed or not; v0.3.29: a turn with no prose whose every invoke was dropped fails (§3.1.1). Calls inside a §3.12 reasoning block are not calls. | element keys (top level: the `<parameter=…>` charset). Scalars are typed as `glm` values. A declared string (the `glm` rule, v0.3.28) is literal text, `null` included even when nullable, unlike `glm`: the template skips a None argument and never writes `null` for it. The forced-choice grammar writes every declared string raw. A mixed type list holding `string` keeps text, `null` included, and a nullable non-string type reads `null` as JSON null; nested elements become an array when declared `array` (or, undeclared, when every child is `item`), else an object; an empty value is `""`, `[]` or `{}` by declared type. Depth over 32 and duplicate keys fail the call. | `ToolCallParser.parseMiniMaxCalls` |
-| `inkling2` | family `inkling-2` / `inkling2` (v0.3.20), which wins over the template format the runtime infers; no template format maps to it | One or more call frames `<|message_model|>NAME<|content_invoke_tool_json|>` + a JSON object `{"name":NAME,"args":{…}}` + `<|end_message|>`, as the template writes a history call; an empty header takes the JSON name. Frames parse one at a time: a frame whose JSON fails, whose name differs from a nonempty header, whose `args` is not an object, or whose name is undeclared is dropped while the rest stand; a frame cut before its JSON closes is dropped, and its JSON is read only up to the next `<|end_message|><|message_model|>` (v0.3.24); a complete object that only omits the `,"` before `args` (`{"name":NAME"args":{…}}`, NAME equal to the nonempty header) is read as if it were there (v0.3.24); a byte-cap overflow fails the whole output closed. Text frames before the first call are prose; frame markers never reach `content`, streamed or not; v0.3.29: a turn with declared tools, no prose and every call frame dropped fails (§3.1.1). Calls inside a §3.12 thinking frame are not calls. | `args` (JSON object; the template sorts top-level keys in history, and the provider renders nested values semantically equal to those sent: nested object keys come out sorted) | `ToolCallParser.parseInklingCalls` |
+| `inkling2` | family `inkling-2` / `inkling2` (v0.3.20), which wins over the template format the runtime infers; no template format maps to it | One or more call frames `<|message_model|>NAME<|content_invoke_tool_json|>` + a JSON object `{"name":NAME,"args":{…}}` + `<|end_message|>`, as the template writes a history call; an empty header takes the JSON name. Frames parse one at a time: a frame whose JSON fails, whose name differs from a nonempty header, whose `args` is not an object, or whose name is undeclared is dropped while the rest stand; a frame cut before its JSON closes is dropped, and its JSON is read only up to the next `<|end_message|><|message_model|>` (v0.3.24); a complete object that only omits the `,"` before `args` (`{"name":NAME"args":{…}}`, NAME equal to the nonempty header) is read as if it were there (v0.3.24); a byte-cap overflow fails the whole output closed. Text frames before the first call are prose; frame markers never reach `content`, streamed or not; v0.3.29: a turn with declared tools, no prose and every call frame dropped fails (§3.1.1); when every call frame is dropped, a text frame after them is prose too. Calls inside a §3.12 thinking frame are not calls. | `args` (JSON object; the template sorts top-level keys in history, and the provider renders nested values semantically equal to those sent: nested object keys come out sorted) | `ToolCallParser.parseInklingCalls` |
 | `harmony` | template format `gpt_oss`; family fallback `gpt-oss` | OpenAI Harmony response frames parsed from generated token IDs (§3.10). | JSON object body of a declared `commentary to=functions.<name>` call. | `HarmonyResponseParser.swift` |
 
 Note: production Qwen-coding SKUs (e.g. `mlx-community/Qwen2.5-Coder-32B-Instruct-4bit`, `mlx-community/Qwen3-32B-4bit`) match the Qwen family row via `qwen2.5` or `qwen3` substring. There is no separate "coding-tuned" row in §3.1 — coding-tuned variants advertise as Qwen2.5/Qwen3 derivatives and select the same family; body-grammar disambiguation is performed by the parser per the OR rule above.
@@ -710,56 +720,77 @@ LFM2 is additive and does not grant catalog admission or paid eligibility. Its o
 
 This applies to the `glm`, `minimax` and `inkling2` grammars under auto
 selection (`tool_choice` omitted, `null` or `"auto"`) with declared tools.
-Their parsers drop a failing call and keep the rest. The turn fails when
-both hold:
+`tool_choice: "none"` never raises it, and required and named selection
+keep §3.11. Their parsers drop a failing call and keep the rest. The turn
+fails when both hold:
 
 - the answer held call markup and no call survived; and
 - the content the reply would carry is empty or whitespace. Reasoning
-  (§3.12) is not content.
+  (§3.12) is not content. For `inkling2`, text frames before the first call
+  frame and after the call frames are content.
 
-The provider then returns no content and no call. It returns the §3.11
-generated-output error instead:
+The provider then returns no content and no call. It ends the turn with:
 
-- code `tool_selection_validation_failed`, type `upstream_provider_error`;
+- code `tool_calls_dropped`, type `upstream_provider_error`;
 - `retryable: false`, `inference_ran: true`, `settlement_ran: true`;
 - HTTP 502 before headers;
-- after stream commitment, one SSE error event with that envelope, then
-  `[DONE]`.
+- after stream commitment, one SSE usage chunk (`{"choices":[],"usage":…}`),
+  then one standalone SSE error event with that envelope, then `[DONE]`.
 
 The stream holds call markup until its call is complete and valid, and holds
 a blank start. So a streamed turn sends no content and no call before the
-error. The message lists each dropped call as `NAME (reason)`. `NAME`
-appears only when it is a valid function name (§3.3), else `unnamed call`,
-so no markup reaches the message. The reasons are:
+error; it may have sent reasoning. The message lists the dropped calls in
+the order they appear in the output, as `NAME (reason)`. It lists the first
+16 and then `and N more`. `NAME` appears only when it is a valid function
+name (§3.3), else `unnamed call`, so no markup reaches the message. The
+reasons are:
 
 | Reason | Cause |
 |---|---|
 | `undeclared_function` | the call names a function the request did not declare |
 | `invalid_arguments` | an argument fails its declared type, or the arguments are invalid (duplicate keys, depth, numeric domain) |
-| `truncated_call` | the output ended inside the call. This covers `max_tokens`, a stop string and an end-of-turn token in place of the close |
-| `malformed_call` | any other unreadable call, and call markup outside any call |
+| `truncated_call` | the output reached `max_tokens` inside the call |
+| `malformed_call` | any other unreadable call, a call the end of the turn (an end-of-turn token or a stop string) cut before its close, and call markup outside any call |
 | `byte_cap_exceeded` | the call's arguments exceed a §10d.7 byte cap; when the cap fails the output closed, every call of the turn is listed |
 
-A turn cut inside a call at `max_tokens` follows this rule. It does not
-finish `length` with empty content: such a reply looks like success, and
-the client re-sends it. The message names the truncated call, so the
-client can raise `max_tokens`. A turn cut inside prose, with no call
-markup, still finishes `length`.
+A turn whose every dropped call was cut at `max_tokens` is not this error:
+it keeps HTTP 200, `finish_reason` `length` and empty content, as a turn
+cut inside prose does. When it also dropped a call for another reason, it
+fails as above and lists the truncated call as `truncated_call`, so the
+client can raise `max_tokens`. A call cut by the end of the turn fails the
+turn as `malformed_call`: a larger `max_tokens` would not help.
 
 When the reply has prose, the v0.3.13 behaviour holds. The prose is content,
 there is no call and no error, and `finish_reason` is `stop` or `length`.
 `inkling2` without declared tools is not covered: its call frames cut the
 content as before.
 
-The code is the existing §3.11 one because it reaches the buyer through
-the coordinator and gateway with its message. Both pass it through on
-their allowed lists: the coordinator's `spec001EndStatus` and
-`isSpec019TerminalSSEErrorCode`, the gateway's pass-through terminal SSE
-codes. Codes off those lists collapse to a generic provider failure. A
-streamed failure that reaches the coordinator before it commits the stream
-gets the coordinator's fixed §3.11 message; the code is the same. The
-error settles like the §3.11 failure: `FaultBreakerQualifying` and zero
-provider-positive credits.
+**Billing.** The model ran the turn to its end, so `tool_calls_dropped`
+settles like a completed reply, not like the §3.11 failure:
+
+- The provider sends its usage (prompt, cached prompt, completion and
+  reasoning tokens) on the error `inference_response_end` frame (SPEC-001).
+- The coordinator adopts that usage on every path. The attempt has no
+  breaker fault, the settlement output is `normal_done` (SPEC-015 §N.7), and
+  the attempt is not retried or failed over. The completion is bounded
+  (SPEC-005 §6.8) by the delivered text: the streamed reasoning, or, when
+  nothing generated was delivered (a non-streaming or buffered reply), the
+  error message.
+- The coordinator sends the same bounded usage to the gateway: beside
+  `error` in the non-streaming body, and in the usage chunk before the
+  streamed error event. The gateway debits it with the coordinator's
+  settlement finality and passes the error through.
+- The provider signs no receipt for the turn. Under enforced settlement it
+  is pending until the receipt deadline, like any attempt without a
+  receipt.
+
+The code reaches the buyer on the coordinator's `spec001EndStatus` list and
+the gateway's pass-through terminal SSE codes. It is not on the SPEC-019
+structured-output lists (`isSpec019ProviderDetailCode`,
+`isSpec019TerminalSSEErrorCode`), whose codes are zero-priced provider
+faults. On the Anthropic Messages surface the error event ends the stream
+with no `message_stop`, as a failed guaranteed selection does. Registers
+`SPEC-018-R012`.
 
 ### 3.2 Grammar selection (Security C-1 (a), amended v0.3.0)
 
