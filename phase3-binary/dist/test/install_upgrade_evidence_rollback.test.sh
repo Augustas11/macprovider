@@ -587,6 +587,10 @@ case "$*" in
     service_file="$CASE_ROOT/recovery-service-active"
     disabled_file="$CASE_ROOT/recovery-service-disabled"
     ;;
+  *malibu.engine*)
+    service_file="$CASE_ROOT/engine-service-active"
+    disabled_file="$CASE_ROOT/engine-service-disabled"
+    ;;
   *streamvc.macprovider-watchdog*)
     service_file="$CASE_ROOT/legacy-watchdog-service-active"
     disabled_file="$CASE_ROOT/legacy-watchdog-service-disabled"
@@ -625,6 +629,11 @@ case "$1" in
           "$CASE_ROOT/home/macprovider/macprovider-cli" \
           "$CASE_ROOT/home/Library/LaunchAgents/live.streamvc.macprovider.plist"
         ;;
+      *malibu.engine*)
+        printf 'program = %s\npath = %s\n' \
+          "$CASE_ROOT/home/macprovider/malibu-engine" \
+          "$CASE_ROOT/home/Library/LaunchAgents/live.malibu.engine.plist"
+        ;;
       *)
         if [ -f "$CASE_ROOT/foreign-provider-program" ]; then
           printf 'program = %s\npath = %s\n' \
@@ -641,6 +650,7 @@ case "$1" in
   print-disabled)
     printf 'disabled services = {\n'
     [ ! -f "$CASE_ROOT/service-disabled" ] || printf '  "live.malibu.provider" => true\n'
+    [ ! -f "$CASE_ROOT/engine-service-disabled" ] || printf '  "live.malibu.engine" => true\n'
     [ ! -f "$CASE_ROOT/watchdog-service-disabled" ] || printf '  "live.malibu.provider-watchdog" => true\n'
     printf '}\n'
     ;;

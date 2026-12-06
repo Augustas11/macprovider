@@ -186,11 +186,29 @@ final class NavigationEarnTests: XCTestCase {
         attachment.name = "Earn rendered controls"
         attachment.lifetime = .keepAlways
         add(attachment)
+        let ocrImage: CGImage
+        if image.width <= Int(window.frame.width),
+           let ctx = CGContext(
+               data: nil,
+               width: image.width * 2,
+               height: image.height * 2,
+               bitsPerComponent: 8,
+               bytesPerRow: 0,
+               space: CGColorSpaceCreateDeviceRGB(),
+               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+           ) {
+            ctx.interpolationQuality = .high
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width * 2, height: image.height * 2))
+            ocrImage = ctx.makeImage() ?? image
+        } else {
+            ocrImage = image
+        }
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["en-US"]
         request.usesLanguageCorrection = false
-        try VNImageRequestHandler(cgImage: image).perform([request])
+        request.minimumTextHeight = 0.005
+        try VNImageRequestHandler(cgImage: ocrImage).perform([request])
         return (request.results ?? []).compactMap { observation in
             observation.topCandidates(1).first.map { RenderedText(text: $0.string, bounds: observation.boundingBox) }
         }

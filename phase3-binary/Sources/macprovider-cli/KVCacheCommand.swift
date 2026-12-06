@@ -1,4 +1,5 @@
 import ArgumentParser
+import CryptoKit
 import Foundation
 import MacProviderCore
 
@@ -55,7 +56,31 @@ enum KVCacheCommandSupport {
         return KVDiskTier(config: resolved.kvDiskCache, namespaceID: providerID, eligibilityTTLSeconds: ttl)
     }
 
-    /// Resolve the control-socket path from config (nil when unresolvable).
+    static func makeEngineTier(configPath: String?, providerIDOverride: String?) -> KVDiskTier? {
+        guard let resolved = try? ConfigLoader.load(
+            cli: CLIOverrides(providerID: providerIDOverride, configPath: configPath)) else {
+            return nil
+        }
+        let ttl = Int(ConversationCache.Config.fromEnvironment().ttlSeconds)
+        return KVDiskTier(
+            config: resolved.kvDiskCache,
+            namespaceID: "malibu-engine",
+            eligibilityTTLSeconds: ttl,
+            keychain: KVSecItemKeychain(itemLabel: KVSecItemKeychain.engineItemLabel),
+            keychainServiceRoot: KVKeychainNaming.engineRoot
+        )
+    }
+
+    static func engineNamespaceDigest() -> String {
+        let hash = SHA256.hash(data: Data("malibu-engine".utf8))
+        return hash.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func hasEngineNamespaceFootprint(config: KVDiskCacheConfig) -> Bool {
+        let base = URL(fileURLWithPath: (config.directory as NSString).expandingTildeInPath, isDirectory: true)
+        let dir = base.appendingPathComponent(engineNamespaceDigest(), isDirectory: true)
+        return FileManager.default.fileExists(atPath: dir.path)
+    }
     static func socketPath(configPath: String?, providerIDOverride: String?) -> URL? {
         guard let resolved = try? ConfigLoader.load(
             cli: CLIOverrides(providerID: providerIDOverride, configPath: configPath)) else { return nil }
@@ -171,30 +196,86 @@ struct KVCachePurgeCommand: AsyncParsableCommand {
             return
         }
 
-        let tier = try KVCacheCommandSupport.makeTier(configPath: config, providerIDOverride: providerID)
-        let result: KVPurgeResult
-        switch mode {
-        case "all_forget": result = await tier.purgeAllAndForget()
-        case "all": result = await tier.purgeAll()
-        default: result = await tier.purge(rawKey: rawKey)
+        var providerEntriesRemoved = 0
+        var providerBytesFreed = 0
+        var providerResult: KVPurgeResult?
+        var missingProviderIDError: Error?
+        do {
+            let tier = try KVCacheCommandSupport.makeTier(configPath: config, providerIDOverride: providerID)
+            let res: KVPurgeResult
+            switch mode {
+            case "all_forget": res = await tier.purgeAllAndForget()
+            case "all": res = await tier.purgeAll()
+            default: res = await tier.purge(rawKey: rawKey)
+            }
+            await tier.shutdown()
+            providerResult = res
+            if case let .ok(entriesRemoved, bytesFreed) = res {
+                providerEntriesRemoved = entriesRemoved
+                providerBytesFreed = bytesFreed
+            }
+        } catch KVCacheCommandError.missingProviderID {
+            missingProviderIDError = KVCacheCommandError.missingProviderID
         }
-        await tier.shutdown()
 
-        switch result {
-        case let .ok(entriesRemoved, bytesFreed):
-            KVCacheCommandSupport.emit([
-                "status": "purge_ok",
-                "mode": mode,
-                "entries_removed": entriesRemoved,
-                "bytes_freed": bytesFreed,
-            ])
-        case let .failed(detail):
+        var extraEntriesRemoved = 0
+        var extraBytesFreed = 0
+        var extraFailure: KVReasonDetail?
+        var ranEnginePurge = false
+        if let engineTier = KVCacheCommandSupport.makeEngineTier(configPath: config, providerIDOverride: providerID),
+           mode == "all" || mode == "all_forget" || KVCacheCommandSupport.hasEngineNamespaceFootprint(config: engineTier.config) {
+            ranEnginePurge = true
+            let engineResult: KVPurgeResult
+            switch mode {
+            case "all_forget": engineResult = await engineTier.purgeAllAndForget()
+            case "all": engineResult = await engineTier.purgeAll()
+            default: engineResult = await engineTier.purge(rawKey: rawKey)
+            }
+            await engineTier.shutdown()
+            switch engineResult {
+            case let .ok(entriesRemoved, bytesFreed):
+                extraEntriesRemoved = entriesRemoved
+                extraBytesFreed = bytesFreed
+            case let .failed(detail):
+                extraFailure = detail
+            }
+        }
+
+        if let extraFailure {
             KVCacheCommandSupport.emit([
                 "status": "purge_failed",
                 "mode": mode,
-                "detail": detail.rawValue,
+                "detail": "engine_\(extraFailure.rawValue)",
             ])
             throw ExitCode(1)
+        }
+
+        if let providerResult {
+            switch providerResult {
+            case .ok:
+                KVCacheCommandSupport.emit([
+                    "status": "purge_ok",
+                    "mode": mode,
+                    "entries_removed": providerEntriesRemoved + extraEntriesRemoved,
+                    "bytes_freed": providerBytesFreed + extraBytesFreed,
+                ])
+            case let .failed(detail):
+                KVCacheCommandSupport.emit([
+                    "status": "purge_failed",
+                    "mode": mode,
+                    "detail": detail.rawValue,
+                ])
+                throw ExitCode(1)
+            }
+        } else if ranEnginePurge {
+            KVCacheCommandSupport.emit([
+                "status": "purge_ok",
+                "mode": mode,
+                "entries_removed": extraEntriesRemoved,
+                "bytes_freed": extraBytesFreed,
+            ])
+        } else if let missingProviderIDError {
+            throw missingProviderIDError
         }
     }
 }
@@ -227,7 +308,7 @@ struct KVCacheStatusCommand: AsyncParsableCommand {
             KVCacheCommandSupport.emit(["status": "unavailable", "detail": "namespace lock unavailable or quarantined"])
             throw ExitCode(1)
         }
-        KVCacheCommandSupport.emit([
+        var output: [String: Any] = [
             "status": "ok",
             "enabled": tier.config.effectiveEnabled,
             "retention_minutes": tier.config.retentionMinutes,
@@ -246,6 +327,23 @@ struct KVCacheStatusCommand: AsyncParsableCommand {
             "reuse_eligibility_ttl_seconds": inspection.eligibilityTTLSeconds,
             "purge_high_watermark_entries": inspection.purgeHighWatermarkEntries,
             "counters": inspection.counters,
-        ])
+        ]
+        if let engineTier = KVCacheCommandSupport.makeEngineTier(configPath: config, providerIDOverride: providerID),
+           KVCacheCommandSupport.hasEngineNamespaceFootprint(config: engineTier.config) {
+            let engineInspection = await engineTier.status()
+            await engineTier.shutdown()
+            if let engineInspection {
+                output["engine_namespace"] = [
+                    "status": "ok",
+                    "namespace_id": engineInspection.namespaceID,
+                    "bytes_used": engineInspection.bytesUsed,
+                    "total_bytes_used": engineInspection.totalBytesUsed,
+                    "entry_count": engineInspection.entryCount,
+                ]
+            } else {
+                output["engine_namespace"] = ["status": "unavailable"]
+            }
+        }
+        KVCacheCommandSupport.emit(output)
     }
 }

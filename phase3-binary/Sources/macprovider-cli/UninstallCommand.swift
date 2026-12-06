@@ -53,12 +53,22 @@ struct UninstallCommand: AsyncParsableCommand {
         // opens no fail-open window. Best-effort: if the PID is unresolvable or
         // the write fails the serve simply exits nonzero, and `bootout` removes
         // the job either way (no relaunch).
+        let detector = ProviderConflictDetector()
+        let launchdListOutput = try? detector.detectLaunchdOutput()
         let providerStopPID: Int32?
-        if case .launchdManaged(let pid?) = ((try? ProviderConflictDetector().detect()) ?? .none) {
+        if let launchdListOutput,
+           case (true, let pid?) = ProviderConflictDetector.parseLaunchdManagedPID(from: launchdListOutput) {
             providerStopPID = pid
         } else {
             providerStopPID = nil
             warnings.append("could not resolve running provider PID; stop-intent marker not recorded (serve will exit nonzero, launchd job still booted out)")
+        }
+        let engineStopPID: Int32?
+        if let launchdListOutput,
+           case (true, let pid?) = ProviderConflictDetector.parseEngineLaunchdPID(from: launchdListOutput) {
+            engineStopPID = pid
+        } else {
+            engineStopPID = nil
         }
         let sudoCommandRun: ([String]) throws -> Int32 = { command in
             try runProcess("/usr/bin/sudo", arguments: ["-n"] + command)
@@ -66,15 +76,33 @@ struct UninstallCommand: AsyncParsableCommand {
         let launchdRun: ([String]) throws -> Int32 = systemDomain
             ? sudoCommandRun
             : { arguments in try runProcess("/bin/launchctl", arguments: arguments) }
+        let enginePlistURL = home.appendingPathComponent("Library/LaunchAgents/live.malibu.engine.plist")
+        let enginePresentInLaunchd = engineStopPID != nil
+            || (launchdListOutput.map { ProviderConflictDetector.parseEngineLaunchdPID(from: $0).found } ?? false)
+        var stopLabels = manifest.launchdLabels
+        if !systemDomain,
+           (FileManager.default.fileExists(atPath: enginePlistURL.path) || enginePresentInLaunchd || stopLabels.contains("live.malibu.engine")),
+           !stopLabels.contains("live.malibu.engine") {
+            stopLabels.append("live.malibu.engine")
+        }
         try Self.stopUninstallServices(
-            labels: manifest.launchdLabels,
+            labels: stopLabels,
             uid: getuid(),
             systemDomain: systemDomain,
             run: launchdRun,
             beforeBootout: { label in
-                guard label == ProviderConflictDetector.launchdLabel, let pid = providerStopPID else { return }
+                let targetPID: Int32?
+                switch label {
+                case ProviderConflictDetector.launchdLabel:
+                    targetPID = providerStopPID
+                case ProviderConflictDetector.engineLaunchdLabel:
+                    targetPID = engineStopPID
+                default:
+                    targetPID = nil
+                }
+                guard let pid = targetPID else { return }
                 if !StopIntentMarker.record(targetPID: pid, reason: "uninstall", home: home) {
-                    warnings.append("failed to record stop-intent marker for provider uninstall (serve may exit nonzero)")
+                    warnings.append("failed to record stop-intent marker for \(label) uninstall (service may exit nonzero)")
                 }
             }
         )
@@ -115,6 +143,9 @@ struct UninstallCommand: AsyncParsableCommand {
         for plist in manifest.launchdPlists {
             removeIfPresent(URL(fileURLWithPath: plist), allowed: allowed.plists, label: "plist", warnings: &warnings)
         }
+        if !systemDomain {
+            removeIfPresent(enginePlistURL, allowed: allowed.plists, label: "engine plist", warnings: &warnings)
+        }
         if let symlinkPath = manifest.symlinkPath {
             removeIfPresent(URL(fileURLWithPath: symlinkPath), allowed: allowed.symlinks, label: "binary symlink", warnings: &warnings)
         } else {
@@ -131,6 +162,11 @@ struct UninstallCommand: AsyncParsableCommand {
         }
         if let binaryPath = manifest.binaryPath {
             removeIfPresent(URL(fileURLWithPath: binaryPath), allowed: allowed.binaries, label: "binary", warnings: &warnings)
+            let engineBin = URL(fileURLWithPath: binaryPath).deletingLastPathComponent().appendingPathComponent("malibu-engine")
+            removeIfPresent(engineBin, allowed: allowed.binaries, label: "engine binary", warnings: &warnings)
+        } else {
+            let engineBin = paths.supportDirectory.appendingPathComponent("malibu-engine")
+            removeIfPresent(engineBin, allowed: allowed.binaries, label: "engine binary", warnings: &warnings)
         }
         for dataDir in manifest.dataDirs {
             removeIfPresent(URL(fileURLWithPath: dataDir), allowed: allowed.dataDirs, label: "data directory", warnings: &warnings)
@@ -175,15 +211,36 @@ struct UninstallCommand: AsyncParsableCommand {
     /// DEKs from a prior enabled run may remain. Never throws — uninstall must not
     /// hard-fail on a KV-cleanup hiccup (it is reversible and preserves identity).
     static func purgeKVDiskCacheBestEffort(warnings: inout [String]) async {
-        guard let tier = makeKVDiskTierForUninstall() else {
+        let tierResolved: Bool
+        if let tier = makeKVDiskTierForUninstall() {
+            tierResolved = true
+            await purgeKVDiskCache(tier, warnings: &warnings)
+        } else {
+            tierResolved = false
             warnings.append(
                 "kv-cache cleanup skipped: could not resolve config/provider_id; encrypted KV "
                 + "survival data and Keychain DEKs may remain under the configured cache directory "
                 + "— run `malibu-cli kv-cache purge --all --forget` after restoring config, or "
                 + "remove the cache dir manually.")
-            return
         }
-        await purgeKVDiskCache(tier, warnings: &warnings)
+        if let engineTier = makeEngineKVDiskTierForUninstall() {
+            await purgeKVDiskCache(engineTier, warnings: &warnings)
+        } else if tierResolved {
+            warnings.append("kv-cache engine cleanup skipped: could not reload config for malibu-engine namespace")
+        }
+    }
+
+    /// Build the KV disk tier for `malibu-engine` ("malibu-engine" namespace + `KVKeychainNaming.engineRoot`).
+    static func makeEngineKVDiskTierForUninstall() -> KVDiskTier? {
+        guard let resolved = try? ConfigLoader.load(cli: CLIOverrides()) else { return nil }
+        let ttl = Int(ConversationCache.Config.fromEnvironment().ttlSeconds)
+        return KVDiskTier(
+            config: resolved.kvDiskCache,
+            namespaceID: "malibu-engine",
+            eligibilityTTLSeconds: ttl,
+            keychain: KVSecItemKeychain(itemLabel: KVSecItemKeychain.engineItemLabel),
+            keychainServiceRoot: KVKeychainNaming.engineRoot
+        )
     }
 
     /// Build the KV disk tier for the installed namespace (provider ID) from config,
@@ -289,6 +346,10 @@ struct UninstallCommand: AsyncParsableCommand {
         "live.streamvc.macprovider",
     ]
 
+    static let managedOptionalLaunchdLabels = [
+        "live.malibu.engine",
+    ]
+
     static let managedLaunchdStopOrder = managedMalibuLaunchdStopOrder + managedLegacyLaunchdStopOrder
 
     // `bootout` is asynchronous: it can return while the job is still in its
@@ -307,12 +368,16 @@ struct UninstallCommand: AsyncParsableCommand {
         beforeBootout: (String) -> Void = { _ in },
         sleep: (useconds_t) -> Void = { _ = usleep($0) }
     ) throws {
-        let managedLabels = Set(managedLaunchdStopOrder)
+        let managedLabels = Set(managedLaunchdStopOrder).union(managedOptionalLaunchdLabels)
         for label in Set(labels) where !managedLabels.contains(label) {
             throw UninstallError.unexpectedServiceLabel(label)
         }
+        var activeStopOrder = managedLaunchdStopOrder
+        for opt in managedOptionalLaunchdLabels where labels.contains(opt) {
+            activeStopOrder.append(opt)
+        }
 
-        for label in managedLaunchdStopOrder {
+        for label in activeStopOrder {
             let target = "gui/\(uid)/\(label)"
             // Hook fires immediately before this label's bootout. The stop order
             // stops restart-capable watchdog jobs first, so by the time the
@@ -330,7 +395,7 @@ struct UninstallCommand: AsyncParsableCommand {
 
         // Recheck the complete managed set only after every restart-capable job
         // has stopped. This closes the provider-first/watchdog-restart race.
-        for label in managedLaunchdStopOrder {
+        for label in activeStopOrder {
             try verifyServiceAbsent(label: label, uid: uid, run: run, sleep: sleep)
         }
     }
@@ -752,6 +817,7 @@ struct UninstallCommand: AsyncParsableCommand {
                 paths.plist.path,
                 paths.watchdogPlist.path,
                 home.appendingPathComponent("Library/LaunchAgents/live.malibu.provider.plist").path,
+                home.appendingPathComponent("Library/LaunchAgents/live.malibu.engine.plist").path,
                 home.appendingPathComponent("Library/LaunchAgents/live.malibu.provider-watchdog.plist").path,
                 home.appendingPathComponent("Library/LaunchAgents/live.streamvc.macprovider.plist").path,
                 home.appendingPathComponent("Library/LaunchAgents/live.streamvc.macprovider-watchdog.plist").path,
@@ -762,6 +828,7 @@ struct UninstallCommand: AsyncParsableCommand {
             ],
             binaries: [
                 installPrefix.appendingPathComponent("macprovider-cli").path,
+                installPrefix.appendingPathComponent("malibu-engine").path,
             ],
             dataDirs: [
                 installPrefix.path,

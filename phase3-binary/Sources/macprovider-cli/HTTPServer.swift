@@ -1396,29 +1396,41 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         let externalTenant = hasValidLocalKey
             ? nil
             : authenticatedExternalTenant(headers: headers, peerIsLoopback: peerIsLoopback)
-        if let _ = externalTenant {
-            let markers = headers[Self.requestOriginHeaderName].map {
-                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            }
-            if !headers[Self.settlementMetadataHeaderName].isEmpty || markers.contains(Self.coordinatorOriginValue) {
-                writeAPIError(
-                    context: context,
-                    APIError(
-                        status: 403,
-                        message: "External tenant requests must not supply internal settlement or coordinator origin headers.",
-                        code: "external_tenant_header_forbidden"
-                    )
+        let hasBuyerOrCoordinatorMarkers = !headers[Self.settlementMetadataHeaderName].isEmpty
+            || headers[Self.requestOriginHeaderName].contains(where: {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == Self.coordinatorOriginValue
+            })
+        if externalTenant != nil && hasBuyerOrCoordinatorMarkers {
+            writeAPIError(
+                context: context,
+                APIError(
+                    status: 403,
+                    message: "External tenant requests must not supply internal settlement or coordinator origin headers.",
+                    code: "external_tenant_header_forbidden"
                 )
-                return
-            }
+            )
+            return
         }
-        let settlementMetadata = externalTenant == nil
+        // L8: Inside malibu-engine (admissionArbiter != nil), loopback HTTP is strictly Tier 1 (external)
+        // or Tier 2 (local). Tier 0 paid Malibu traffic arrives exclusively over authenticated engine.sock IPC.
+        if admissionArbiter != nil && hasBuyerOrCoordinatorMarkers {
+            writeAPIError(
+                context: context,
+                APIError(
+                    status: 403,
+                    message: "Direct engine HTTP does not accept buyer settlement or coordinator origin headers.",
+                    code: "engine_http_buyer_headers_forbidden"
+                )
+            )
+            return
+        }
+        let settlementMetadata = (externalTenant == nil && admissionArbiter == nil)
             ? Self.settlementMetadata(from: headers.first(name: Self.settlementMetadataHeaderName))
             : nil
         // SPEC-001-R011: local is classified positively (see `requestOrigin`).
         // Anything else, including coordinator probes that carry no
         // settlement metadata, is network work with buyer priority.
-        let origin: RequestOrigin = externalTenant != nil
+        let origin: RequestOrigin = (externalTenant != nil || admissionArbiter != nil)
             ? .local
             : Self.requestOrigin(
                 headers: headers,
@@ -1546,16 +1558,16 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 var externalProviderRequestStarted = false
                 var arbiterLease: EngineAdmissionLease?
                 var externalCompleted = false
-                var externalPromptTokens = 0
-                var externalCompletionTokens = 0
+                let externalTokenTracker = ExternalTokenChargeTracker()
                 func releaseArbiterIfNeeded() async {
                     if let lease = arbiterLease, let arbiter = admissionArbiter {
                         arbiterLease = nil
+                        let usage = externalTokenTracker.snapshot()
                         await arbiter.release(
                             lease,
                             completed: externalCompleted,
-                            promptTokens: externalPromptTokens,
-                            completionTokens: externalCompletionTokens
+                            promptTokens: usage.promptTokens,
+                            completionTokens: usage.completionTokens
                         )
                         let extState = await arbiter.externalSlotsState
                         await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
@@ -1572,11 +1584,10 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     let extStartedToFinish = externalProviderRequestStarted
                     if leaseToRelease != nil || extStartedToFinish {
                         let done = externalCompleted
-                        let pTok = externalPromptTokens
-                        let cTok = externalCompletionTokens
+                        let usage = externalTokenTracker.snapshot()
                         Task {
                             if let leaseToRelease, let arbiterToRelease {
-                                await arbiterToRelease.release(leaseToRelease, completed: done, promptTokens: pTok, completionTokens: cTok)
+                                await arbiterToRelease.release(leaseToRelease, completed: done, promptTokens: usage.promptTokens, completionTokens: usage.completionTokens)
                                 let extState = await arbiterToRelease.externalSlotsState
                                 await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
                                 await onExternalSlotsChanged?(extState.occupied)
@@ -1691,6 +1702,9 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     CBTrace.log(auditRequestID, "http_provider_admitted")
                     await idlePrewarmer?.cancelInflightPrewarm()
                     CBTrace.log(auditRequestID, "http_runtime_call")
+                    if externalTenant != nil {
+                        externalTokenTracker.recordPromptFloor(Self.conservativeExternalPromptTokenFloor(request))
+                    }
                     let requestTimeline = timeline
                     var (completion, servedSnapshot) = try await RequestTimeline.$current.withValue(requestTimeline) {
                         try await LocalPreemptionLease.$current.withValue(localLease) {
@@ -1700,6 +1714,10 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     CBTrace.log(auditRequestID, "http_runtime_returned")
                     requestTimeline.noteResponseComplete(completion)
                     completion.timeline = requestTimeline
+                    externalTokenTracker.recordExact(
+                        promptTokens: completion.promptTokens,
+                        completionTokens: completion.completionTokens
+                    )
                     guard !disconnect.isDisconnected else {
                         // The buyer left while generation ran: a buyer
                         // disconnect, not a completion. No usage, receipt,
@@ -1715,8 +1733,6 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         return
                     }
                     externalCompleted = true
-                    externalPromptTokens = completion.promptTokens
-                    externalCompletionTokens = completion.completionTokens
                     let modelHashSource = Self.resolveModelHashSource(
                         warmSwapEnabled: warmSwapEnabled,
                         snapshot: servedSnapshot,
@@ -1772,6 +1788,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         settlementDisposition: completion.settlementDisposition,
                         terminalStateTSUnixMS: terminalStateTSUnixMS
                     )
+                    await releaseArbiterIfNeeded()
                     switch receipt {
                     case .issued(let header):
                         let tokensOut = Int64(completion.generatedCompletionTokens)
@@ -1791,6 +1808,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
 	                    if providerRequestStarted {
 	                        await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: false, localLease: localLease, warmMember: warmMember)
 	                    }
+	                    await releaseArbiterIfNeeded()
 	                    if disconnect.isDisconnected {
 	                        writer.close()
 	                    } else {
@@ -1812,6 +1830,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
 	                        await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: false, localLease: localLease, warmMember: warmMember)
 	                    }
 	                    ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: .preTokenCancel)
+	                    await releaseArbiterIfNeeded()
 	                    if disconnect.isDisconnected {
 	                        // Nothing is written to the closed socket.
 	                        writer.close()
@@ -1824,6 +1843,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
 	                        await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: true, localLease: localLease, warmMember: warmMember)
 	                    }
 	                    ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: .modelSwapViolation)
+	                    await releaseArbiterIfNeeded()
 	                    writer.writeJSON(status: .serviceUnavailable, body: Self.swapDrainTimeoutEnvelope())
 	                } catch let apiErr as APIError {
 	                    CBTrace.log(auditRequestID, "http_catch_api_error")
@@ -1840,6 +1860,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                             modelHashSource: fallbackHashSource,
                             runtimeSettlementEligible: modelRuntime.isSettlementReceiptEligible
                         )
+                        await releaseArbiterIfNeeded()
                         switch receipt {
                         case .issued(let header, let ttftMs, let unixTs):
                             writer.writeAPIError(apiErr, extraHeaders: [(Self.receiptHeaderName, header)]) { delivered in
@@ -1857,6 +1878,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         }
                     } catch {
                         ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: .constructionFailed)
+                        await releaseArbiterIfNeeded()
                         writer.writeAPIError(apiErr)
                     }
 	                } catch {
@@ -1880,6 +1902,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                             modelHashSource: fallbackHashSource,
                             runtimeSettlementEligible: modelRuntime.isSettlementReceiptEligible
                         )
+                        await releaseArbiterIfNeeded()
                         switch receipt {
                         case .issued(let header, let ttftMs, let unixTs):
                             writer.writeAPIError(apiError, extraHeaders: [(Self.receiptHeaderName, header)]) { delivered in
@@ -1897,6 +1920,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         }
                     } catch {
                         ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: .constructionFailed)
+                        await releaseArbiterIfNeeded()
                         writer.writeAPIError(apiError)
                     }
                 }
@@ -2093,16 +2117,16 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             var sseStarted = false
             var arbiterLease: EngineAdmissionLease?
             var externalCompleted = false
-            var externalPromptTokens = 0
-            var externalCompletionTokens = 0
+            let externalTokenTracker = ExternalTokenChargeTracker()
             func releaseArbiterIfNeeded() async {
                 if let lease = arbiterLease, let arbiter = admissionArbiter {
                     arbiterLease = nil
+                    let usage = externalTokenTracker.snapshot()
                     await arbiter.release(
                         lease,
                         completed: externalCompleted,
-                        promptTokens: externalPromptTokens,
-                        completionTokens: externalCompletionTokens
+                        promptTokens: usage.promptTokens,
+                        completionTokens: usage.completionTokens
                     )
                     let extState = await arbiter.externalSlotsState
                     await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
@@ -2119,11 +2143,10 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 let extStartedToFinish = externalProviderRequestStarted
                 if leaseToRelease != nil || extStartedToFinish {
                     let done = externalCompleted
-                    let pTok = externalPromptTokens
-                    let cTok = externalCompletionTokens
+                    let usage = externalTokenTracker.snapshot()
                     Task {
                         if let leaseToRelease, let arbiterToRelease {
-                            await arbiterToRelease.release(leaseToRelease, completed: done, promptTokens: pTok, completionTokens: cTok)
+                            await arbiterToRelease.release(leaseToRelease, completed: done, promptTokens: usage.promptTokens, completionTokens: usage.completionTokens)
                             let extState = await arbiterToRelease.externalSlotsState
                             await providerStatus.setExternalSlotsOccupied(extState.occupied, generation: extState.generation)
                             await onExternalSlotsChanged?(extState.occupied)
@@ -2227,6 +2250,9 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     Task { await modelRuntime.unregisterInFlight(handle.registrationID) }
                 }
                 await idlePrewarmer?.cancelInflightPrewarm()
+                if externalTenant != nil {
+                    externalTokenTracker.recordPromptFloor(Self.conservativeExternalPromptTokenFloor(request))
+                }
                 try await modelRuntime.preflight(request, with: handle)
 
                 writer.startSSE(extraHeaders: Self.streamingTrailerHeadHeaders(settlementMetadata: settlementMetadata) + [
@@ -2280,6 +2306,9 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         emittedBuyerToken.set()
                         switch chunk {
                         case .content(let text):
+                            if externalTenant != nil {
+                                externalTokenTracker.noteStreamedCharacters(text.count)
+                            }
                             writer.writeSSEJSON(
                                 Self.chatCompletionChunk(
                                     id: id,
@@ -2290,6 +2319,9 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                                 )
                             )
                         case .reasoning(let text):
+                            if externalTenant != nil {
+                                externalTokenTracker.noteStreamedCharacters(text.count)
+                            }
                             writer.writeSSEJSON(
                                 Self.chatCompletionChunk(
                                     id: id,
@@ -2300,6 +2332,11 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                                 )
                             )
                         case .toolCallDelta(let toolDelta):
+                            if externalTenant != nil {
+                                externalTokenTracker.noteStreamedCharacters(
+                                    (toolDelta.functionName?.count ?? 0) + (toolDelta.arguments?.count ?? 0)
+                                )
+                            }
                             if toolCallOpenEmitted.setIfUnset() {
                                 let unixMs = Int64(Date().timeIntervalSince1970 * 1000)
                                 writer.writeRawSSE(": macprovider_tool_call_open unix_ms=\(unixMs)\n\n")
@@ -2323,8 +2360,10 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 }
                 completion.timeline = requestTimeline
                 externalCompleted = true
-                externalPromptTokens = completion.promptTokens
-                externalCompletionTokens = completion.completionTokens
+                externalTokenTracker.recordExact(
+                    promptTokens: completion.promptTokens,
+                    completionTokens: completion.completionTokens
+                )
                 if providerRequestStarted {
                     await providerStatus.finishRequest(startedAt: startedAt, completion: completion, failed: false, localLease: localLease, warmMember: warmMember)
                 }
@@ -2339,6 +2378,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     if settlementMetadata != nil {
                         ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: .writeFailed)
                     }
+                    await releaseArbiterIfNeeded()
                     writer.close()
                     return
                 }
@@ -2414,6 +2454,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         settlementDisposition: completion.settlementDisposition,
                         terminalStateTSUnixMS: terminalStateTSUnixMS
                     )
+                    await releaseArbiterIfNeeded()
                     switch receipt {
                     case .issued(let header):
                         trailers = Self.receiptExtraHeaders(header: header, settlementMetadata: settlementMetadata, terminalStateTSUnixMS: terminalStateTSUnixMS)
@@ -2432,6 +2473,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: reason)
                     }
                 }
+                await releaseArbiterIfNeeded()
                 writer.writeSSEDone(trailers: trailers, completion: receiptDelivery)
             } catch where localLease?.isPreempted == true {
                 // SPEC-001-R011: a network buyer needed the slot.
@@ -2439,6 +2481,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: false, localLease: localLease, warmMember: warmMember)
                 }
                 let preempted = APIError.localPreempted(running: providerRequestStarted)
+                await releaseArbiterIfNeeded()
                 if disconnect.isDisconnected {
                     writer.close()
                 } else if sseStarted {
@@ -2451,6 +2494,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 if providerRequestStarted {
                     await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: true, localLease: localLease, warmMember: warmMember)
                 }
+                await releaseArbiterIfNeeded()
                 if sseStarted {
                     // SPEC-038 `:614` "or equivalent": the SSE head is long
                     // committed when the scheduler rejects, so the bound
@@ -2477,6 +2521,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 if providerRequestStarted {
                     await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: false, localLease: localLease, warmMember: warmMember)
                 }
+                await releaseArbiterIfNeeded()
                 if disconnect.isDisconnected {
                     // Nothing can reach a closed connection. A receipt that
                     // was due is recorded as undeliverable.
@@ -2505,6 +2550,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 if providerRequestStarted {
                     await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: true, localLease: localLease, warmMember: warmMember)
                 }
+                await releaseArbiterIfNeeded()
                 if sseStarted {
                     writer.writeSSEJSON(Self.swapDrainTimeoutEnvelope())
                     writer.writeSSEDone()
@@ -2520,6 +2566,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     error: error,
                     sseStarted: sseStarted
                 )
+                await releaseArbiterIfNeeded()
                 if sseStarted {
                     writer.writeSSEJSON(apiError.envelope)
                     writer.writeSSEDone()
@@ -2868,12 +2915,39 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
     }
 
     private func authenticatedExternalTenant(headers: HTTPHeaders, peerIsLoopback: Bool) -> EngineTenantSpec? {
-        guard peerIsLoopback,
-              let externalTenantStore,
-              let token = Self.extractBearerOrAPIKey(headers: headers) else {
+        guard peerIsLoopback, let externalTenantStore else {
             return nil
         }
-        return externalTenantStore.authenticate(bearerToken: token)
+        var candidates: [String] = []
+        for rawAuth in headers["Authorization"] {
+            let trimmed = rawAuth.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count > 7, trimmed.prefix(7).lowercased() == "bearer " {
+                let token = String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !token.isEmpty {
+                    candidates.append(token)
+                }
+            }
+        }
+        for rawKey in headers["x-api-key"] {
+            let token = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !token.isEmpty {
+                candidates.append(token)
+            }
+        }
+        for candidate in candidates {
+            if let tenant = externalTenantStore.authenticate(bearerToken: candidate) {
+                return tenant
+            }
+        }
+        return nil
+    }
+
+    private static func conservativeExternalPromptTokenFloor(_ request: ChatCompletionRequest) -> Int {
+        var chars = 0
+        for message in request.messages {
+            chars += message.role.rawValue.count + (message.content?.count ?? 0)
+        }
+        return max(1, (chars + 3) / 4)
     }
 
     private static func externalRejectAPIError(_ reason: EngineExternalRejectReason) -> APIError {
@@ -3622,7 +3696,13 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 "throughput_probe_model": jsonNullable(snapshot.capacity.throughputProbe?.modelID),
             ],
             "continuous_batching": continuousBatchingStatusFields(
-                runtimeSnapshot?.continuousBatching, admissionHold: snapshot.cbSelfCheckAdmissionHold
+                runtimeSnapshot?.continuousBatching,
+                admissionHold: snapshot.cbSelfCheckAdmissionHold,
+                smallMRoute: engineRuntimeSnapshot?.smallMRoute.flatMap(SmallMRoute.init(rawValue:)) ?? SmallMRoute.processRoute,
+                smallMRouteReason: engineRuntimeSnapshot?.smallMRouteReason ?? SmallMRoute.processReason,
+                smallMRouteMixed: engineRuntimeSnapshot?.smallMRouteMixed ?? SmallMRoute.processMixed,
+                smallMRouteRequests: engineRuntimeSnapshot?.smallMRouteRequests ?? SmallMRouteRequestCounter.shared.snapshot(),
+                smallMRouteAdmissions: engineRuntimeSnapshot?.smallMRouteAdmissions ?? SmallMRouteRequestCounter.shared.admissionSnapshot()
             ),
             "native_mtp": (runtimeSnapshot?.nativeMTPStatus ?? NativeMTPStatusSink.disabled().snapshot()).statusObject(),
             // SPEC-048-R013: an admission waiting for this process to restart.
@@ -4485,4 +4565,40 @@ struct WarmRoutingRefusal: Error {
 
 enum ReceiptEmissionError: Error, Equatable {
     case headerTooLarge(byteCount: Int)
+}
+
+private final class ExternalTokenChargeTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var promptTokens: Int = 0
+    private var completionTokens: Int = 0
+    private var exactRecorded = false
+
+    func recordPromptFloor(_ count: Int) {
+        lock.withLock {
+            if !exactRecorded {
+                promptTokens = max(promptTokens, max(0, count))
+            }
+        }
+    }
+
+    func noteStreamedCharacters(_ charCount: Int) {
+        let delta = max(1, (max(0, charCount) + 3) / 4)
+        lock.withLock {
+            if !exactRecorded {
+                completionTokens += delta
+            }
+        }
+    }
+
+    func recordExact(promptTokens: Int, completionTokens: Int) {
+        lock.withLock {
+            exactRecorded = true
+            self.promptTokens = max(0, promptTokens)
+            self.completionTokens = max(0, completionTokens)
+        }
+    }
+
+    func snapshot() -> (promptTokens: Int, completionTokens: Int) {
+        lock.withLock { (promptTokens, completionTokens) }
+    }
 }

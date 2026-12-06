@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MacProviderCore
+import MalibuEngineProtocol
 
 public enum SwitchAckReason: String, Sendable, Equatable {
     case loadingInProgress = "loading_in_progress"
@@ -1315,6 +1316,7 @@ actor ControlSocketServer {
     /// re-acquisition); nil ⇒ the tier is disabled and the standalone CLI path
     /// acquires the free lock instead.
     private let kvDiskTier: KVDiskTier?
+    private let legacyProviderKVPurge: (@Sendable (_ mode: String, _ key: String?) async -> (entriesRemoved: Int, bytesFreed: Int, failed: Bool)?)?
     /// The serve process's warm set; nil when `--model` is served by an
     /// external runtime, and `warm_set` requests then reply `unavailable`.
     private let warmSet: (any WarmSetControl)?
@@ -1346,6 +1348,7 @@ actor ControlSocketServer {
         resumeProvider: (@Sendable () async -> ProviderControlCommandResult)? = nil,
         watchdogCleanup: ControlSocketWatchdogCleanup? = nil,
         kvDiskTier: KVDiskTier? = nil,
+        legacyProviderKVPurge: (@Sendable (_ mode: String, _ key: String?) async -> (entriesRemoved: Int, bytesFreed: Int, failed: Bool)?)? = nil,
         warmSet: (any WarmSetControl)? = nil,
         primaryRuntime: (@Sendable () -> (any EngineControlProviding)?)? = nil
     ) {
@@ -1367,13 +1370,33 @@ actor ControlSocketServer {
         self.resumeProvider = resumeProvider
         self.watchdogCleanup = watchdogCleanup
         self.kvDiskTier = kvDiskTier
+        self.legacyProviderKVPurge = legacyProviderKVPurge
         self.warmSet = warmSet
+    }
+
+    private static func prepareControlSocketDirectory(_ directory: URL) throws {
+        var st = stat()
+        if lstat(directory.path, &st) != 0 {
+            if errno == ENOENT {
+                try EnginePeerAuthenticator.preparePrivateSocketDirectory(directory)
+                return
+            }
+            throw EnginePeerAuthError.unsafeDirectory("lstat failed for \(directory.path): errno=\(errno)")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw EnginePeerAuthError.unsafeDirectory("\(directory.path) is not a real directory")
+        }
+        guard st.st_uid == getuid() else {
+            throw EnginePeerAuthError.unsafeDirectory("\(directory.path) uid \(st.st_uid) != \(getuid())")
+        }
+        guard (st.st_mode & 0o022) == 0 else {
+            throw EnginePeerAuthError.unsafeDirectory("\(directory.path) is group/world writable")
+        }
     }
 
     func start() async throws {
         let parent = socketPath.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-        chmod(parent.path, S_IRWXU)
+        try Self.prepareControlSocketDirectory(parent)
 
         if FileManager.default.fileExists(atPath: socketPath.path) {
             // launchd KeepAlive restarts a serve process whose predecessor
@@ -1454,6 +1477,7 @@ actor ControlSocketServer {
                 pauseProvider: pauseProvider,
                 resumeProvider: resumeProvider,
                 kvDiskTier: self.kvDiskTier,
+                legacyProviderKVPurge: self.legacyProviderKVPurge,
                 warmSet: self.warmSet,
                 primaryRuntime: self.primaryRuntime,
                 server: self
@@ -1525,6 +1549,7 @@ actor ControlSocketServer {
         pauseProvider: (@Sendable () async -> ProviderControlCommandResult)?,
         resumeProvider: (@Sendable () async -> ProviderControlCommandResult)?,
         kvDiskTier: KVDiskTier?,
+        legacyProviderKVPurge: (@Sendable (_ mode: String, _ key: String?) async -> (entriesRemoved: Int, bytesFreed: Int, failed: Bool)?)?,
         warmSet: (any WarmSetControl)?,
         primaryRuntime: (@Sendable () -> (any EngineControlProviding)?)?,
         server: ControlSocketServer
@@ -1566,6 +1591,7 @@ actor ControlSocketServer {
                     pauseProvider: pauseProvider,
                     resumeProvider: resumeProvider,
                     kvDiskTier: kvDiskTier,
+                    legacyProviderKVPurge: legacyProviderKVPurge,
                     warmSet: warmSet,
                     primaryRuntime: primaryRuntime
                 )
@@ -1593,6 +1619,7 @@ actor ControlSocketServer {
         pauseProvider: (@Sendable () async -> ProviderControlCommandResult)? = nil,
         resumeProvider: (@Sendable () async -> ProviderControlCommandResult)? = nil,
         kvDiskTier: KVDiskTier? = nil,
+        legacyProviderKVPurge: (@Sendable (_ mode: String, _ key: String?) async -> (entriesRemoved: Int, bytesFreed: Int, failed: Bool)?)? = nil,
         warmSet: (any WarmSetControl)? = nil,
         primaryRuntime: (@Sendable () -> (any EngineControlProviding)?)? = nil
     ) async {
@@ -1764,7 +1791,14 @@ actor ControlSocketServer {
                         .referralChallengeCancelAck(status: try await service.cancel())
                     }
                 case let .kvCachePurgeRequest(mode, key):
-                    await handleKVCachePurge(mode: mode, key: key, tier: kvDiskTier, modelRuntime: bootRuntime, connection: connection)
+                    await handleKVCachePurge(
+                        mode: mode,
+                        key: key,
+                        tier: kvDiskTier,
+                        legacyProviderKVPurge: legacyProviderKVPurge,
+                        modelRuntime: bootRuntime,
+                        connection: connection
+                    )
                     await connection.close()
                     return
                 case .kvCacheStatusRequest:
@@ -1865,9 +1899,32 @@ actor ControlSocketServer {
     /// return early and skip the only code that deletes on-disk ciphertext + DEKs left
     /// behind by a prior enabled run.
     private nonisolated static func handleKVCachePurge(
-        mode: String, key: String?, tier: KVDiskTier?, modelRuntime: any EngineControlProviding, connection: ControlSocketConnection
+        mode: String,
+        key: String?,
+        tier: KVDiskTier?,
+        legacyProviderKVPurge: (@Sendable (_ mode: String, _ key: String?) async -> (entriesRemoved: Int, bytesFreed: Int, failed: Bool)?)? = nil,
+        modelRuntime: any EngineControlProviding,
+        connection: ControlSocketConnection
     ) async {
         if let remote = await modelRuntime.remoteKVDiskPurge(mode: mode, key: key) {
+            if remote.status != "unavailable", let legacy = await legacyProviderKVPurge?(mode, key) {
+                let status: String
+                let detail: String?
+                if legacy.failed {
+                    status = "purge_failed"
+                    detail = remote.detail ?? "legacy_provider_kv_purge_failed"
+                } else {
+                    status = remote.status
+                    detail = remote.detail
+                }
+                try? await connection.send(.kvCachePurgeResponse(
+                    status: status,
+                    entriesRemoved: remote.entriesRemoved + legacy.entriesRemoved,
+                    bytesFreed: remote.bytesFreed + legacy.bytesFreed,
+                    detail: detail
+                ))
+                return
+            }
             try? await connection.send(.kvCachePurgeResponse(
                 status: remote.status, entriesRemoved: remote.entriesRemoved, bytesFreed: remote.bytesFreed, detail: remote.detail))
             return

@@ -14,6 +14,8 @@ public enum EngineFrameOpcode: UInt8, Sendable, Equatable, CaseIterable {
     case helloAck = 0x02
     case detach = 0x03
     case detachAck = 0x04
+    case helloChallenge = 0x05
+    case helloResponse = 0x06
 
     case controlRequest = 0x10
     case controlResponse = 0x11
@@ -74,7 +76,19 @@ public struct EngineWireFrame: Sendable, Equatable {
 public final class EngineFrameDecoder: ByteToMessageDecoder, @unchecked Sendable {
     public typealias InboundOut = EngineWireFrame
 
-    public init() {}
+    // Mutated strictly on the channel's EventLoop.
+    private var maxPayloadLimit: UInt32
+
+    public init(initialMaxPayloadBytes: Int = EngineWireFrame.maxPayloadBytes) {
+        self.maxPayloadLimit = UInt32(max(1024, min(initialMaxPayloadBytes, EngineWireFrame.maxPayloadBytes)))
+    }
+
+    public func raiseMaxPayloadBytes(_ limit: Int) {
+        let clamped = UInt32(max(1024, min(limit, EngineWireFrame.maxPayloadBytes)))
+        if clamped > maxPayloadLimit {
+            maxPayloadLimit = clamped
+        }
+    }
 
     public func decode(context: ChannelHandlerContext, buffer: inout ByteBuffer) throws -> DecodingState {
         guard buffer.readableBytes >= EngineWireFrame.headerBytes else {
@@ -87,7 +101,7 @@ public final class EngineFrameDecoder: ByteToMessageDecoder, @unchecked Sendable
               let rawFlags = buffer.getInteger(at: readerIndex + 13, as: UInt8.self) else {
             return .needMoreData
         }
-        guard payloadLength <= UInt32(EngineWireFrame.maxPayloadBytes) else {
+        guard payloadLength <= maxPayloadLimit else {
             throw EngineFramingError.payloadTooLarge(payloadLength)
         }
         guard let opcode = EngineFrameOpcode(rawValue: rawOpcode) else {

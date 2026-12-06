@@ -5,16 +5,42 @@ import Foundation
 struct CompatibilitySetRollbackPlan: Equatable, Sendable {
     static let schemaVersion = "macprovider.compatibility-set-rollback-plan.v1"
     static let protocolVersion = "macprovider.compatibility-set-transaction.v1"
-    static let supportedActivationCheckpoints = CompatibilitySetCutoverPhase.allCases.map(\.rawValue)
+    static let supportedActivationCheckpoints = [
+        "owned_resources_removed",
+        "owned_resources_activated",
+        "watchdog_script_activated",
+        "provider_plist_activated",
+        "watchdog_plist_activated",
+        "binary_activated",
+        "malibu_app_activated",
+    ]
     static let supportedRollbackOrder = [
         "release_resources", "catalog", "updater_rollback", "watchdog", "launchd",
         "malibu_app", "provider_cli",
+    ]
+    static let stageBActivationCheckpoints = [
+        "owned_resources_removed",
+        "owned_resources_activated",
+        "watchdog_script_activated",
+        "provider_plist_activated",
+        "engine_plist_activated",
+        "watchdog_plist_activated",
+        "engine_binary_activated",
+        "binary_activated",
+        "malibu_app_activated",
+    ]
+    static let stageBRollbackOrder = [
+        "release_resources", "catalog", "updater_rollback", "watchdog", "launchd",
+        "malibu_app", "malibu_engine", "provider_cli",
     ]
 
     let activationCheckpoints: [String]
     let rollbackOrder: [String]
 
-    static func loadValidated(from url: URL) throws -> CompatibilitySetRollbackPlan {
+    static func loadValidated(
+        from url: URL,
+        includeEngine: Bool = false
+    ) throws -> CompatibilitySetRollbackPlan {
         let data = try CompatibilitySetManifest.readTrustedRegularFile(url)
         do {
             try AutotuneStrictJSON.rejectDuplicateKeys(data)
@@ -35,7 +61,7 @@ struct CompatibilitySetRollbackPlan: Equatable, Sendable {
         else {
             throw UpdateError.compatibilityManifestInvalid("updater_rollback_plan_fields")
         }
-        guard data == (try canonicalSupportedData()) else {
+        guard data == (try canonicalSupportedData(includeEngine: includeEngine)) else {
             throw UpdateError.compatibilityManifestInvalid("updater_rollback_plan_noncanonical_or_unsupported")
         }
         return CompatibilitySetRollbackPlan(
@@ -44,12 +70,14 @@ struct CompatibilitySetRollbackPlan: Equatable, Sendable {
         )
     }
 
-    static func canonicalSupportedData() throws -> Data {
+    static func canonicalSupportedData(includeEngine: Bool = false) throws -> Data {
+        let checkpoints = includeEngine ? stageBActivationCheckpoints : supportedActivationCheckpoints
+        let rollbackOrder = includeEngine ? stageBRollbackOrder : supportedRollbackOrder
         var data = try JSONSerialization.data(withJSONObject: [
-            "activation_checkpoints": supportedActivationCheckpoints,
+            "activation_checkpoints": checkpoints,
             "metadata_version": 1,
             "protocol": protocolVersion,
-            "rollback_order": supportedRollbackOrder,
+            "rollback_order": rollbackOrder,
             "rollback_scope": "all_activated_local_members",
             "schema_version": schemaVersion,
         ], options: [.sortedKeys, .withoutEscapingSlashes])
@@ -226,6 +254,10 @@ struct CompatibilitySetManifest: Equatable, Sendable {
         "catalog", "launchd", "malibu_app", "provider_cli", "release_resources",
         "updater_rollback", "watchdog",
     ]
+    static let stageBLocalActivationMembers = [
+        "catalog", "launchd", "malibu_app", "malibu_engine", "provider_cli",
+        "release_resources", "updater_rollback", "watchdog",
+    ]
     static let requiredExternalGates = ["coordinator_admission"]
     static let preservedStateInvariants = ["credentials", "identity", "operator_config"]
 
@@ -234,6 +266,8 @@ struct CompatibilitySetManifest: Equatable, Sendable {
     let version: String
     let malibuAppVersion: String
     let providerCLIVersion: String
+    let includesMalibuEngine: Bool
+    let malibuEngineVersion: String?
     let catalogReleaseID: String
     let catalogPolicyVersion: String
     let maintenanceLeaseSeconds: Int
@@ -248,13 +282,17 @@ struct CompatibilitySetManifest: Equatable, Sendable {
         maintenanceLeaseSeconds: Int,
         readinessTimeoutSeconds: Int,
         malibuAppVersion: String? = nil,
-        providerCLIVersion: String? = nil
+        providerCLIVersion: String? = nil,
+        includesMalibuEngine: Bool = false,
+        malibuEngineVersion: String? = nil
     ) {
         self.compatibilitySetID = compatibilitySetID
         self.envelopeSHA256 = envelopeSHA256
         self.version = version
         self.malibuAppVersion = malibuAppVersion ?? version
         self.providerCLIVersion = providerCLIVersion ?? version
+        self.includesMalibuEngine = includesMalibuEngine
+        self.malibuEngineVersion = includesMalibuEngine ? (malibuEngineVersion ?? providerCLIVersion ?? version) : nil
         self.catalogReleaseID = catalogReleaseID
         self.catalogPolicyVersion = catalogPolicyVersion
         self.maintenanceLeaseSeconds = maintenanceLeaseSeconds
@@ -384,11 +422,15 @@ struct CompatibilitySetManifest: Equatable, Sendable {
         guard let components = signed["components"] as? [String: Any] else {
             throw UpdateError.compatibilityManifestInvalid("components")
         }
-        try requireExactKeys(
-            components,
-            ["catalog", "coordinator_admission", "launchd", "malibu_app", "provider_cli", "updater_rollback", "watchdog"],
-            "components"
-        )
+        let includeEngine = components["malibu_engine"] != nil
+        var expectedComponentKeys: Set<String> = [
+            "catalog", "coordinator_admission", "launchd", "malibu_app", "provider_cli",
+            "updater_rollback", "watchdog",
+        ]
+        if includeEngine {
+            expectedComponentKeys.insert("malibu_engine")
+        }
+        try requireExactKeys(components, expectedComponentKeys, "components")
         let catalog = try validateCatalog(components["catalog"], payloadDirectory: payloadDirectory)
         let malibuAppVersion = try validateMalibu(components["malibu_app"])
         let providerCLIVersion = try validateCLI(components["provider_cli"])
@@ -398,13 +440,20 @@ struct CompatibilitySetManifest: Equatable, Sendable {
                 actual: providerCLIVersion
             )
         }
+        let malibuEngineVersion: String?
+        if includeEngine {
+            malibuEngineVersion = try validateEngine(components["malibu_engine"], payloadDirectory: payloadDirectory)
+            _ = try readTrustedRegularFile(payloadDirectory.appendingPathComponent("malibu-engine"))
+        } else {
+            malibuEngineVersion = nil
+        }
         try validateLaunchd(components["launchd"], payloadDirectory: payloadDirectory)
         try validateWatchdog(components["watchdog"], payloadDirectory: payloadDirectory)
         try validateAdmission(components["coordinator_admission"], version: version)
-        try validateUpdater(components["updater_rollback"], payloadDirectory: payloadDirectory)
-        try validateLocalArtifactDirectory(payloadDirectory)
+        try validateUpdater(components["updater_rollback"], payloadDirectory: payloadDirectory, includeEngine: includeEngine)
+        try validateLocalArtifactDirectory(payloadDirectory, includeEngine: includeEngine)
 
-        let transaction = try validateTransaction(signed["transaction"])
+        let transaction = try validateTransaction(signed["transaction"], includeEngine: includeEngine)
         return CompatibilitySetManifest(
             compatibilitySetID: compatibilitySetID,
             envelopeSHA256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
@@ -414,7 +463,9 @@ struct CompatibilitySetManifest: Equatable, Sendable {
             maintenanceLeaseSeconds: transaction.leaseSeconds,
             readinessTimeoutSeconds: transaction.readinessSeconds,
             malibuAppVersion: malibuAppVersion,
-            providerCLIVersion: providerCLIVersion
+            providerCLIVersion: providerCLIVersion,
+            includesMalibuEngine: includeEngine,
+            malibuEngineVersion: malibuEngineVersion
         )
     }
 
@@ -557,6 +608,28 @@ struct CompatibilitySetManifest: Equatable, Sendable {
         return try requirePattern(value["version"], #"^[0-9]+\.[0-9]+\.[0-9]+$"#, "cli_version")
     }
 
+    private static func validateEngine(_ raw: Any?, payloadDirectory: URL) throws -> String {
+        guard let value = raw as? [String: Any] else { throw UpdateError.compatibilityManifestInvalid("malibu_engine") }
+        try requireExactKeys(
+            value,
+            ["activation", "contract", "designated_identifier", "label", "platform", "plist_template", "protocol_version", "version"],
+            "malibu_engine"
+        )
+        try requireString(value["activation"], equals: "local", "engine_activation")
+        try requireString(value["contract"], equals: "macprovider.engine-launch-agent.v1", "engine_contract")
+        try requireString(value["designated_identifier"], equals: "live.malibu.provider.engine", "engine_identifier")
+        try requireString(value["label"], equals: "live.malibu.engine", "engine_label")
+        try requireString(value["platform"], equals: "darwin-arm64", "engine_platform")
+        try requireInteger(value["protocol_version"], in: 2...2, "engine_protocol_version")
+        try validateArtifact(
+            value["plist_template"],
+            expectedPath: "compatibility-set-local/engine-launch-agent.plist.template",
+            payloadDirectory: payloadDirectory,
+            label: "engine_plist_template"
+        )
+        return try requirePattern(value["version"], #"^[0-9]+\.[0-9]+\.[0-9]+$"#, "engine_version")
+    }
+
     private static func validateLaunchd(_ raw: Any?, payloadDirectory: URL) throws {
         guard let value = raw as? [String: Any] else { throw UpdateError.compatibilityManifestInvalid("launchd") }
         try requireExactKeys(value, ["activation", "contract", "install_contract", "label", "plist_template"], "launchd")
@@ -616,7 +689,7 @@ struct CompatibilitySetManifest: Equatable, Sendable {
         else { throw UpdateError.compatibilityManifestInvalid("admission_rollout") }
     }
 
-    private static func validateUpdater(_ raw: Any?, payloadDirectory: URL) throws {
+    private static func validateUpdater(_ raw: Any?, payloadDirectory: URL, includeEngine: Bool = false) throws {
         guard let value = raw as? [String: Any] else { throw UpdateError.compatibilityManifestInvalid("updater") }
         try requireExactKeys(value, ["activation", "metadata", "metadata_version", "protocol"], "updater")
         try requireString(value["activation"], equals: "local", "updater_activation")
@@ -631,11 +704,13 @@ struct CompatibilitySetManifest: Equatable, Sendable {
         _ = try CompatibilitySetRollbackPlan.loadValidated(
             from: payloadDirectory.appendingPathComponent(
                 "compatibility-set-local/updater-rollback.json"
-            )
+            ),
+            includeEngine: includeEngine
         )
     }
 
-    private static func validateTransaction(_ raw: Any?) throws -> (leaseSeconds: Int, readinessSeconds: Int) {
+    private static func validateTransaction(_ raw: Any?, includeEngine: Bool = false) throws -> (leaseSeconds: Int, readinessSeconds: Int) {
+        let expectedMembers = includeEngine ? stageBLocalActivationMembers : localActivationMembers
         guard let value = raw as? [String: Any] else { throw UpdateError.compatibilityManifestInvalid("transaction") }
         try requireExactKeys(value, ["activation", "autoupdate_scope", "maintenance_lease", "membership", "preflight", "readiness_proof", "rollback"], "transaction")
         try requireString(value["activation"], equals: "crash_recoverable_local_activation_group", "activation")
@@ -644,7 +719,7 @@ struct CompatibilitySetManifest: Equatable, Sendable {
             throw UpdateError.compatibilityManifestInvalid("membership")
         }
         try requireExactKeys(membership, ["local_activation_group", "preserved_state_invariants", "required_external_gates"], "membership")
-        guard membership["local_activation_group"] as? [String] == localActivationMembers,
+        guard membership["local_activation_group"] as? [String] == expectedMembers,
               membership["required_external_gates"] as? [String] == requiredExternalGates,
               membership["preserved_state_invariants"] as? [String] == preservedStateInvariants
         else { throw UpdateError.compatibilityManifestInvalid("membership_classification") }
@@ -665,7 +740,7 @@ struct CompatibilitySetManifest: Equatable, Sendable {
         guard let rollback = value["rollback"] as? [String: Any] else { throw UpdateError.compatibilityManifestInvalid("rollback") }
         try requireExactKeys(rollback, ["members", "mode"], "rollback")
         try requireString(rollback["mode"], equals: "local_activation_group", "rollback_mode")
-        guard rollback["members"] as? [String] == localActivationMembers else {
+        guard rollback["members"] as? [String] == expectedMembers else {
             throw UpdateError.compatibilityManifestInvalid("rollback_members")
         }
         return (leaseSeconds, readinessSeconds)
@@ -690,14 +765,17 @@ struct CompatibilitySetManifest: Equatable, Sendable {
         }
     }
 
-    private static func validateLocalArtifactDirectory(_ payloadDirectory: URL) throws {
-        let expected = Set([
+    private static func validateLocalArtifactDirectory(_ payloadDirectory: URL, includeEngine: Bool = false) throws {
+        var expected = Set([
             "install.sh",
             "provider-launch-agent.plist.template",
             "updater-rollback.json",
             "watchdog-launch-agent.plist.template",
             "watchdog.sh",
         ])
+        if includeEngine {
+            expected.insert("engine-launch-agent.plist.template")
+        }
         let directory = payloadDirectory.appendingPathComponent(localArtifactDirectoryName, isDirectory: true)
         let entries: [URL]
         do {

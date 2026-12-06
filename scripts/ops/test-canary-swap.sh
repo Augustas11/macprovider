@@ -142,6 +142,7 @@ PY
     [ "$(running)" != "$FAKE_CAND" ] || date +%s >"$s/swapped" ;;
   print)
     if [[ "$2" == *-watchdog ]]; then [ -f "$s/wd" ] || exit 113; printf '\tstate = running\n'; exit 0; fi
+    if [[ "$2" == *.engine ]]; then exit 113; fi
     [ "$(cat "$s/job")" = loaded ] || exit 113
     mode="$(cat "$s/mode" 2>/dev/null || true)"
     # wdkick: an armed watchdog kickstarts the candidate while it is loaded.
@@ -541,5 +542,196 @@ grep -q "switch-model zai-org/glm-5.3-flash (config backup " "$T/err" || die "ti
 [ ! -f "$MACPROVIDER_LIVE_LOCK" ] || die "timed-out switch-model kept the live-ops lock"
 run_rc 2 "switch-model needs a key" "$SWAP" switch-model
 rm -f "$T/state/mode"
+
+# 10. Split-engine payload member (`malibu-engine`) & warm engine preservation when
+#     SHA-256 matches (or CANARY_PRESERVE_WARM_ENGINE_ON_MATCHING_DIGEST=1 overrides) vs
+#     clean restart with engine.sock wait when binary changes; plus split plist validation &
+#     Stage A refusal while live.malibu.engine is loaded.
+ENGINE_DIGEST="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+make_split_payload() { # DIR VERSION DIGEST [EXTRA]
+  make_payload "$1" "$2" none
+  cat >"$1/malibu-engine" <<SH
+#!/bin/bash
+if [ "\${1:-}" = "--decode-path-digest" ]; then echo "$3"; exit 0; fi
+# ${4:-default}
+echo "1.0.0"
+SH
+  chmod 755 "$1/malibu-engine"
+  tar -czf "$1.tar.gz" -C "$1" $PAYLOAD_MEMBERS malibu-engine
+}
+make_split_payload "$T/split-old" "$OLD" "$ENGINE_DIGEST" same-bytes
+make_split_payload "$T/split-same-sha" "$CAND" "$ENGINE_DIGEST" same-bytes
+make_split_payload "$T/split-same-digest" "$CAND" "$ENGINE_DIGEST" different-bytes
+make_split_payload "$T/split-diff" "$CAND" "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210" changed
+touch "$HOME/Library/LaunchAgents/live.malibu.engine.plist"
+
+# Wrap fake launchctl & curl to track live.malibu.engine and open a Unix socket on bootstrap.
+cp "$T/bin/launchctl" "$T/bin/launchctl.orig"
+cp "$T/bin/curl" "$T/bin/curl.orig"
+ENGINE_SOCK="$T/engine.sock"
+cat >"$T/bin/launchctl" <<'SH'
+#!/bin/bash
+if [ "${2:-}" = "gui/$(id -u)/live.malibu.engine" ] || [ "${3:-}" = "$HOME/Library/LaunchAgents/live.malibu.engine.plist" ]; then
+  echo "$1 $*" >>"$FAKE_STATE/engine_ops"
+  case "$1" in
+    bootout)
+      rm -f "$FAKE_STATE/engine_loaded" "${CANARY_ENGINE_SOCKET:-}"
+      if [ -f "$FAKE_STATE/sock.pid" ]; then
+        kill "$(cat "$FAKE_STATE/sock.pid")" 2>/dev/null || true
+        rm -f "$FAKE_STATE/sock.pid"
+      fi
+      exit 0 ;;
+    bootstrap)
+      touch "$FAKE_STATE/engine_loaded"
+      if [ -n "${CANARY_ENGINE_SOCKET:-}" ]; then
+        python3 -c '
+import os, socket, sys, time
+p = sys.argv[1]
+try: os.unlink(p)
+except FileNotFoundError: pass
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p)
+s.listen(4)
+end = time.time() + 10
+s.settimeout(0.5)
+while time.time() < end:
+  try:
+    c, _ = s.accept()
+    c.close()
+  except socket.timeout:
+    pass
+' "$CANARY_ENGINE_SOCKET" >/dev/null 2>&1 &
+        echo "$!" >"$FAKE_STATE/sock.pid"
+      fi
+      exit 0 ;;
+    print) [ -f "$FAKE_STATE/engine_loaded" ] && { printf '\tstate = running\n\tpid = 4242\n'; exit 0; } || exit 113 ;;
+  esac
+  exit 0
+fi
+exec "$(dirname "$0")/launchctl.orig" "$@"
+SH
+cat >"$T/bin/curl" <<'SH'
+#!/bin/bash
+out="$("$(dirname "$0")/curl.orig" "$@")" || exit $?
+if [ -n "${CANARY_TEST_ENGINE_DIGEST:-}" ]; then
+  out="${out%\}}"
+  out="$out,\"engine_runtime\":{\"decode_path_digest\":\"$CANARY_TEST_ENGINE_DIGEST\"}}"
+fi
+printf '%s\n' "$out"
+SH
+chmod +x "$T/bin/launchctl" "$T/bin/curl"
+
+# Case A1: identical malibu-engine SHA-256 preserves warm live.malibu.engine without bootout.
+reset_install
+touch "$FAKE_STATE/engine_loaded"
+cp "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine"
+: >"$T/state/engine_ops"
+verify_bytes "$T/split-same-sha.tar.gz"
+env CANARY_TEST_ENGINE_DIGEST="$ENGINE_DIGEST" \
+  "$SWAP" swap --version "$CAND" >/dev/null 2>"$T/split-same-sha.err" || die "split-engine identical-SHA warm swap failed"
+cmp -s "$T/split-same-sha/malibu-engine" "$FAKE_INSTALL/malibu-engine" || die "malibu-engine binary mismatch on identical SHA"
+! grep -q "bootout" "$T/state/engine_ops" || die "warm live.malibu.engine was restarted despite identical SHA-256"
+
+# Case A2: different SHA-256 with identical decode_path_digest restarts by default, and
+# preserves warm engine without overwriting binary ONLY when CANARY_PRESERVE_WARM_ENGINE_ON_MATCHING_DIGEST=1.
+reset_install
+touch "$FAKE_STATE/engine_loaded"
+cp "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine"
+: >"$T/state/engine_ops"
+verify_bytes "$T/split-same-digest.tar.gz"
+env CANARY_TEST_ENGINE_DIGEST="$ENGINE_DIGEST" CANARY_PRESERVE_WARM_ENGINE_ON_MATCHING_DIGEST=1 \
+  "$SWAP" swap --version "$CAND" >/dev/null 2>"$T/split-preserve.err" || die "split-engine digest-preserve swap failed"
+cmp -s "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine" || die "digest-preserve overwrote running malibu-engine binary"
+! grep -q "bootout" "$T/state/engine_ops" || die "digest-preserve restarted warm live.malibu.engine"
+
+# Case A3: default swap with different binary SHA-256 restarts engine, waits on engine.sock, and updates binary.
+reset_install
+touch "$FAKE_STATE/engine_loaded"
+cp "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine"
+: >"$T/state/engine_ops"
+verify_bytes "$T/split-same-digest.tar.gz"
+env CANARY_TEST_ENGINE_DIGEST="$ENGINE_DIGEST" CANARY_ENGINE_SOCKET="$ENGINE_SOCK" CANARY_ENGINE_READY_TIMEOUT_S=5 \
+  "$SWAP" swap --version "$CAND" >/dev/null 2>"$T/split-restart-same-digest.err" || die "split-engine default restart swap failed"
+cmp -s "$T/split-same-digest/malibu-engine" "$FAKE_INSTALL/malibu-engine" || die "malibu-engine binary was not updated on default restart"
+grep -q "bootout" "$T/state/engine_ops" || die "live.malibu.engine was not booted out on SHA-256 change"
+grep -q "bootstrap" "$T/state/engine_ops" || die "live.malibu.engine was not bootstrapped after SHA-256 change"
+[ -S "$ENGINE_SOCK" ] || die "canary swap did not wait for listening engine.sock"
+
+# Case B: changed decode_path_digest restarts cleanly and waits on engine.sock.
+reset_install
+touch "$FAKE_STATE/engine_loaded"
+cp "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine"
+: >"$T/state/engine_ops"
+verify_bytes "$T/split-diff.tar.gz"
+env CANARY_TEST_ENGINE_DIGEST="$ENGINE_DIGEST" CANARY_ENGINE_SOCKET="$ENGINE_SOCK" CANARY_ENGINE_READY_TIMEOUT_S=5 \
+  "$SWAP" swap --version "$CAND" >/dev/null 2>"$T/split-diff.err" || die "split-engine restart swap failed"
+cmp -s "$T/split-diff/malibu-engine" "$FAKE_INSTALL/malibu-engine" || die "malibu-engine binary was not updated on digest change"
+grep -q "bootout" "$T/state/engine_ops" || die "live.malibu.engine was not booted out on decode_path_digest change"
+grep -q "bootstrap" "$T/state/engine_ops" || die "live.malibu.engine was not bootstrapped after decode_path_digest change"
+
+# Case C: verify_launch_plist accepts split-engine --attach-engine flags.
+cat >"$HOME/Library/LaunchAgents/live.malibu.provider.plist" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>live.malibu.provider</string>
+  <key>ProgramArguments</key><array>
+    <string>$FAKE_INSTALL/macprovider-cli</string>
+    <string>serve</string>
+    <string>--config</string>
+    <string>$HOME/.config/macprovider/config.yaml</string>
+    <string>--attach-engine</string>
+  </array>
+</dict></plist>
+PL
+reset_install
+touch "$FAKE_STATE/engine_loaded"
+cp "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine"
+verify_bytes "$T/split-same-sha.tar.gz"
+env CANARY_TEST_ENGINE_DIGEST="$ENGINE_DIGEST" \
+  "$SWAP" swap --version "$CAND" >/dev/null 2>"$T/split-plist.err" || die "verify_launch_plist rejected valid --attach-engine plist"
+
+# Case D: Stage A payload (without malibu-engine) is refused while live.malibu.engine is loaded OR its plist is present.
+reset_install
+touch "$FAKE_STATE/engine_loaded"
+cp "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine"
+verify_bytes "$T/good.tar.gz"
+run_rc 4 "Stage A payload refused while live.malibu.engine is loaded" "$SWAP" swap --version "$CAND"
+
+# Unloaded engine with live.malibu.engine.plist present also refuses Stage A downgrade.
+reset_install
+rm -f "$FAKE_STATE/engine_loaded"
+cp "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine"
+verify_bytes "$T/good.tar.gz"
+run_rc 4 "Stage A payload refused while live.malibu.engine.plist exists" "$SWAP" swap --version "$CAND"
+
+# Case E: unloaded engine with live.malibu.engine.plist and matching binary SHA still bootstraps engine.
+reset_install
+rm -f "$FAKE_STATE/engine_loaded"
+cp "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine"
+: >"$T/state/engine_ops"
+verify_bytes "$T/split-same-sha.tar.gz"
+env CANARY_TEST_ENGINE_DIGEST="$ENGINE_DIGEST" CANARY_ENGINE_SOCKET="$ENGINE_SOCK" CANARY_ENGINE_READY_TIMEOUT_S=5 \
+  "$SWAP" swap --version "$CAND" >/dev/null 2>"$T/split-unloaded-bootstrap.err" || die "unloaded engine identical-SHA swap failed"
+grep -q "bootstrap" "$T/state/engine_ops" || die "unloaded live.malibu.engine.plist was not bootstrapped when SHA matched"
+[ -S "$ENGINE_SOCK" ] || die "unloaded engine swap did not wait for engine.sock"
+
+# Stage A manifest carrying an unmanifested malibu-engine binary is refused.
+make_payload "$T/smuggled-stage-a" "$CAND" none
+printf '{"signed":{"components":{"provider_cli":{"version":"%s"}}}}\n' "$CAND" >"$T/smuggled-stage-a/compatibility-set.json"
+cp "$T/split-old/malibu-engine" "$T/smuggled-stage-a/malibu-engine"
+tar -czf "$T/smuggled-stage-a.tar.gz" -C "$T/smuggled-stage-a" $PAYLOAD_MEMBERS malibu-engine
+reset_install
+rm -f "$FAKE_STATE/engine_loaded" "$HOME/Library/LaunchAgents/live.malibu.engine.plist"
+verify_bytes "$T/smuggled-stage-a.tar.gz"
+run_rc 4 "Stage A payload smuggling unmanifested malibu-engine refused" "$SWAP" swap --version "$CAND"
+
+if [ -f "$FAKE_STATE/sock.pid" ]; then
+  kill "$(cat "$FAKE_STATE/sock.pid")" 2>/dev/null || true
+  rm -f "$FAKE_STATE/sock.pid"
+fi
+rm -f "$ENGINE_SOCK"
+mv "$T/bin/launchctl.orig" "$T/bin/launchctl"
+mv "$T/bin/curl.orig" "$T/bin/curl"
+rm -f "$HOME/Library/LaunchAgents/live.malibu.engine.plist"
 
 log PASS

@@ -992,7 +992,9 @@ final class MalibuAgent: ObservableObject {
             let engineGone = effectiveEnginePID == nil
             let controlPlaneHardFail = pidGone || identityMismatch
             hardFailClosed = controlPlaneHardFail
-            let preserveWarmEngine = !engineGone && !identityMismatch
+            let preserveWarmEngine = !engineGone
+                && !identityMismatch
+                && (snapshot.engineRuntime == nil || effectiveEnginePID == snapshot.engineRuntime?.pid)
             snapshot.invalidateLocalStatusObservation(
                 clearBuyerServingHold: controlPlaneHardFail,
                 preserveWarmEngine: preserveWarmEngine

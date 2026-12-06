@@ -46,6 +46,30 @@ public enum ComputeScoreProtocol {
         public let issuedAt: Date
         public let expiresAt: Date
 
+        public init(
+            scoreID: String,
+            providerID: String,
+            assignedID: String,
+            modelID: String,
+            weightsManifestSHA256: String,
+            body: String,
+            outputText: String,
+            reasoningText: String,
+            issuedAt: Date,
+            expiresAt: Date
+        ) {
+            self.scoreID = scoreID
+            self.providerID = providerID
+            self.assignedID = assignedID
+            self.modelID = modelID
+            self.weightsManifestSHA256 = weightsManifestSHA256
+            self.body = body
+            self.outputText = outputText
+            self.reasoningText = reasoningText
+            self.issuedAt = issuedAt
+            self.expiresAt = expiresAt
+        }
+
         /// The scored continuation. Reasoning is wrapped in the think delimiters
         /// the chat templates of reasoning models emit (SPEC-036 FR-21).
         public var scoredText: String {

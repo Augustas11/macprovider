@@ -457,6 +457,7 @@ final class MalibuEngineProtocolTests: XCTestCase {
         let sha = String(repeating: "a", count: 64)
         let snapshot = EngineRuntimeSnapshot(
             instanceID: "engine-sha-test",
+            snapshotSequence: 7,
             pid: 4242,
             binaryVersion: "1.8.320",
             startedAt: Date(timeIntervalSince1970: 1_700_000_000),
@@ -464,13 +465,555 @@ final class MalibuEngineProtocolTests: XCTestCase {
             state: "warm",
             modelID: "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored",
             modelLoaded: true,
+            engineTeamID: "YF7XNRJUG4",
+            engineSigningIdentifier: EnginePeerSigningIdentifiers.engine,
+            privacyEligible: true,
+            fleetCachePurgeReady: true,
             verifiedArtifactSHA256: sha
         )
         let encoded = try EngineJSONCodec.encode(snapshot)
         let decoded = try EngineJSONCodec.decode(EngineRuntimeSnapshot.self, from: encoded)
         XCTAssertEqual(decoded.verifiedArtifactSHA256, sha)
+        XCTAssertEqual(decoded.snapshotSequence, 7)
+        XCTAssertEqual(decoded.engineTeamID, "YF7XNRJUG4")
+        XCTAssertEqual(decoded.engineSigningIdentifier, EnginePeerSigningIdentifiers.engine)
+        XCTAssertEqual(decoded.privacyEligible, true)
+        XCTAssertEqual(decoded.fleetCachePurgeReady, true)
         XCTAssertEqual(decoded.statusJSONObject()["verified_artifact_sha256"] as? String, sha)
+        XCTAssertEqual(decoded.statusJSONObject()["snapshot_seq"] as? UInt64, 7)
+        XCTAssertEqual(decoded.statusJSONObject()["privacy_eligible"] as? Bool, true)
     }
+
+    func testF10PreparePrivateSocketDirectoryRejectsNon0700() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sub = dir.appendingPathComponent("loose-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        _ = chmod(sub.path, 0o755)
+        XCTAssertThrowsError(try EnginePeerAuthenticator.preparePrivateSocketDirectory(sub))
+
+        _ = chmod(sub.path, 0o700)
+        XCTAssertNoThrow(try EnginePeerAuthenticator.preparePrivateSocketDirectory(sub))
+    }
+
+    func testF6SelfSigningModeFailsClosedOnInvalidOverride() {
+        let mode = EnginePeerAuthenticator.currentSelfSigningMode(localTeamIDOverride: .some("BAD"))
+        guard case .signedSelfVerificationFailed = mode else {
+            return XCTFail("Expected signedSelfVerificationFailed for invalid team override, got \(mode)")
+        }
+        let devMode = EnginePeerAuthenticator.currentSelfSigningMode(localTeamIDOverride: .some(nil))
+        XCTAssertEqual(devMode, .unsignedDev)
+    }
+
+    func testF9ExternalTenantStoreCountsFailedTokensAndPrunesRPMTimestampsWhenNilCap() throws {
+        let token = "tok_f9"
+        let spec = EngineTenantSpec(
+            tenantID: "tenant-f9",
+            tokenSHA256: EngineExternalTenantStore.sha256Hex(token: token),
+            maxSlots: 2,
+            rpmCap: nil,
+            tpmCap: 100,
+            enabled: true
+        )
+        let store = EngineExternalTenantStore(specs: [spec])
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertNil(store.tryReserveSlot(for: spec, now: now))
+        // Failed request still consumes tokens against tpm_cap (F-9).
+        store.releaseSlot(
+            tenantID: spec.tenantID,
+            completed: false,
+            promptTokens: 50,
+            completionTokens: 55,
+            now: now.addingTimeInterval(1)
+        )
+        XCTAssertEqual(store.tryReserveSlot(for: spec, now: now.addingTimeInterval(2)), .rateLimitTPM)
+    }
+
+    func testPreAuthPayloadLimitRejectsOversizedHelloFrame() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let delegate = MockEngineIPCDelegate()
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { if fd >= 0 { Darwin.close(fd) } }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        _ = sockURL.path.withCString { cstr in
+            withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+                strncpy(buf.baseAddress!.assumingMemoryBound(to: CChar.self), cstr, buf.count - 1)
+            }
+        }
+        let connectRC = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(connectRC, 0)
+
+        var timeout = timeval(tv_sec: 2, tv_usec: 0)
+        _ = withUnsafePointer(to: &timeout) {
+            Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
+        }
+
+        // Frame header claiming 70_000 bytes > maxPreAuthPayloadBytes (65_536) before authentication.
+        var header = Data(count: 14)
+        var lenBE = UInt32(70_000).bigEndian
+        memcpy(&header[0], &lenBE, 4)
+        header[12] = EngineFrameOpcode.hello.rawValue
+        _ = header.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, header.count, 0) }
+        let junk = Data(repeating: 0x41, count: 1024)
+        _ = junk.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, junk.count, 0) }
+
+        var readBuf = [UInt8](repeating: 0, count: 256)
+        var totalBytes = 0
+        var sawClose = false
+        for _ in 0..<8 {
+            let n = Darwin.recv(fd, &readBuf, readBuf.count, 0)
+            if n <= 0 {
+                sawClose = (n == 0)
+                break
+            }
+            totalBytes += n
+            if totalBytes > 512 {
+                break
+            }
+        }
+        XCTAssertTrue(sawClose, "Server must close connection on oversized pre-auth frame (drained \(totalBytes) bytes)")
+    }
+
+    private func encodeWireFrame(_ frame: EngineWireFrame) -> Data {
+        var data = Data()
+        var len = UInt32(frame.payload.count).bigEndian
+        var sid = frame.streamID.bigEndian
+        data.append(Data(bytes: &len, count: 4))
+        data.append(Data(bytes: &sid, count: 8))
+        data.append(frame.opcode.rawValue)
+        data.append(frame.flags.rawValue)
+        data.append(frame.payload)
+        return data
+    }
+
+    private func readNextWireFrame(fd: Int32) throws -> EngineWireFrame {
+        func readExact(_ count: Int) throws -> Data {
+            var out = Data()
+            out.reserveCapacity(count)
+            var buf = [UInt8](repeating: 0, count: count)
+            while out.count < count {
+                let remaining = count - out.count
+                let n = Darwin.recv(fd, &buf, remaining, 0)
+                if n <= 0 {
+                    throw EngineIPCClientError.streamClosed
+                }
+                out.append(contentsOf: buf.prefix(n))
+            }
+            return out
+        }
+        let header = try readExact(14)
+        let length = header.withUnsafeBytes { ptr in
+            UInt32(bigEndian: ptr.loadUnaligned(fromByteOffset: 0, as: UInt32.self))
+        }
+        let streamID = header.withUnsafeBytes { ptr in
+            UInt64(bigEndian: ptr.loadUnaligned(fromByteOffset: 4, as: UInt64.self))
+        }
+        guard let opcode = EngineFrameOpcode(rawValue: header[12]) else {
+            throw EngineFramingError.unknownOpcode(header[12])
+        }
+        let flags = EngineFrameFlags(rawValue: header[13])
+        let payload = length > 0 ? try readExact(Int(length)) : Data()
+        return EngineWireFrame(streamID: streamID, opcode: opcode, flags: flags, payload: payload)
+    }
+
+    private func connectRawUnixSocket(to sockURL: URL) throws -> Int32 {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        _ = sockURL.path.withCString { cstr in
+            withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+                strncpy(buf.baseAddress!.assumingMemoryBound(to: CChar.self), cstr, buf.count - 1)
+            }
+        }
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard rc == 0 else {
+            Darwin.close(fd)
+            throw EngineIPCClientError.streamClosed
+        }
+        var timeout = timeval(tv_sec: 3, tv_usec: 0)
+        _ = withUnsafePointer(to: &timeout) {
+            Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
+        }
+        return fd
+    }
+
+    func testEarlyInferCancelBeforeInferStartCancelsStreamImmediately() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let delegate = EarlyCancelDelegate()
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let nonce = try String(contentsOf: nonceURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let fd = try connectRawUnixSocket(to: sockURL)
+        defer { Darwin.close(fd) }
+
+        let clientNonce = EnginePeerAuthenticator.generateRandomHex(byteCount: 32)
+        let helloReq = EngineHelloRequest(
+            cliVersion: "1.8.320",
+            cliPID: Int(getpid()),
+            authNonceHex: nonce,
+            clientNonceHex: clientNonce
+        )
+        let helloData = encodeWireFrame(EngineWireFrame(streamID: 0, opcode: .hello, payload: try EngineJSONCodec.encode(helloReq)))
+        _ = helloData.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, helloData.count, 0) }
+
+        let challengeFrame = try readNextWireFrame(fd: fd)
+        XCTAssertEqual(challengeFrame.opcode, .helloChallenge)
+        let challenge = try EngineJSONCodec.decode(EngineHelloChallenge.self, from: challengeFrame.payload)
+        let keyMaterial = Data(nonce.utf8)
+        let mac = EnginePeerAuthenticator.computeHandshakeMAC(
+            keyMaterial: keyMaterial,
+            serverChallengeHex: challenge.serverChallengeHex,
+            clientNonceHex: clientNonce,
+            cliPID: Int(getpid()),
+            enginePID: challenge.enginePID,
+            protocolVersion: EngineProtocolConstants.protocolVersion
+        )
+        let respData = encodeWireFrame(EngineWireFrame(
+            streamID: 0,
+            opcode: .helloResponse,
+            payload: try EngineJSONCodec.encode(EngineHelloResponse(responseMACHex: mac, cliPID: Int(getpid())))
+        ))
+        _ = respData.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, respData.count, 0) }
+        let ackFrame = try readNextWireFrame(fd: fd)
+        XCTAssertEqual(ackFrame.opcode, .helloAck)
+        let ack = try EngineJSONCodec.decode(EngineHelloAck.self, from: ackFrame.payload)
+        XCTAssertTrue(ack.accepted)
+
+        // Send inferCancel BEFORE inferStart for stream 77.
+        let cancelFrame = encodeWireFrame(EngineWireFrame(streamID: 77, opcode: .inferCancel, flags: [.endOfStream], payload: Data()))
+        _ = cancelFrame.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, cancelFrame.count, 0) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let inferReq = EngineInferRequest(
+            controllerEpoch: ack.controllerEpoch,
+            tier: .paidMalibu,
+            isLocal: false,
+            stream: true,
+            requestID: "early-cancel-req",
+            model: "mlx-community/Test-Model",
+            rawRequestJSON: Data("{}".utf8)
+        )
+        let startFrame = encodeWireFrame(EngineWireFrame(streamID: 77, opcode: .inferStart, payload: try EngineJSONCodec.encode(inferReq)))
+        _ = startFrame.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, startFrame.count, 0) }
+
+        var inferErr: EngineInferError?
+        for _ in 0..<6 {
+            let f = try readNextWireFrame(fd: fd)
+            if f.opcode == .inferError {
+                inferErr = try EngineJSONCodec.decode(EngineInferError.self, from: f.payload)
+                break
+            }
+        }
+        XCTAssertEqual(inferErr?.code, "request_cancelled")
+        XCTAssertEqual(inferErr?.cancelled, true)
+        XCTAssertFalse(delegate.didInvokeInference.value, "Early-cancelled stream must short-circuit before invoking runInferenceStream")
+    }
+
+    func testPreAuth64KiBDecoderCapRejectsBefore32MiBBufferingAndRaisesPostAuth() throws {
+        let decoder = EngineFrameDecoder(initialMaxPayloadBytes: 65_536)
+        let channel = EmbeddedChannel()
+        defer { _ = try? channel.finish() }
+        try channel.pipeline.addHandler(ByteToMessageHandler(decoder)).wait()
+
+        // 65_537 bytes exceeds default pre-auth 64 KiB cap immediately on header inspection.
+        var headerBuf = channel.allocator.buffer(capacity: 14)
+        headerBuf.writeInteger(UInt32(65_537))
+        headerBuf.writeInteger(UInt64(0))
+        headerBuf.writeInteger(EngineFrameOpcode.hello.rawValue)
+        headerBuf.writeInteger(UInt8(0))
+        XCTAssertThrowsError(try channel.writeInbound(headerBuf)) { error in
+            XCTAssertEqual(error as? EngineFramingError, .payloadTooLarge(65_537))
+        }
+
+        // Fresh decoder raised post-auth accepts 70_000-byte payload.
+        let postAuthDecoder = EngineFrameDecoder(initialMaxPayloadBytes: 65_536)
+        let postChannel = EmbeddedChannel()
+        defer { _ = try? postChannel.finish() }
+        try postChannel.pipeline.addHandler(ByteToMessageHandler(postAuthDecoder)).wait()
+        postAuthDecoder.raiseMaxPayloadBytes(EngineWireFrame.maxPayloadBytes)
+        let bigPayload = Data(repeating: 0x42, count: 70_000)
+        var okBuf = postChannel.allocator.buffer(capacity: 14 + bigPayload.count)
+        okBuf.writeInteger(UInt32(bigPayload.count))
+        okBuf.writeInteger(UInt64(1))
+        okBuf.writeInteger(EngineFrameOpcode.inferStart.rawValue)
+        okBuf.writeInteger(UInt8(0))
+        okBuf.writeBytes(bigPayload)
+        XCTAssertNoThrow(try postChannel.writeInbound(okBuf))
+        let decoded = try XCTUnwrap(try postChannel.readInbound(as: EngineWireFrame.self))
+        XCTAssertEqual(decoded.payload.count, 70_000)
+    }
+
+    func testUnsignedDevClientRejectsServerNonceMismatchInHelloAck() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let expectedNonce = String(repeating: "a", count: 64)
+        let wrongNonce = String(repeating: "b", count: 64)
+        try expectedNonce.write(to: nonceURL, atomically: true, encoding: .utf8)
+        _ = chmod(nonceURL.path, 0o600)
+
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listenFD, 0)
+        defer { Darwin.close(listenFD) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        _ = sockURL.path.withCString { cstr in
+            withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+                strncpy(buf.baseAddress!.assumingMemoryBound(to: CChar.self), cstr, buf.count - 1)
+            }
+        }
+        let bindRC = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bindRC, 0)
+        XCTAssertEqual(Darwin.listen(listenFD, 2), 0)
+
+        let encodeFrame = self.encodeWireFrame
+        let readFrame = self.readNextWireFrame
+        let serverDone = expectation(description: "mock server handled handshake")
+        DispatchQueue.global().async {
+            defer { serverDone.fulfill() }
+            let connFD = Darwin.accept(listenFD, nil, nil)
+            guard connFD >= 0 else { return }
+            defer { Darwin.close(connFD) }
+            guard (try? readFrame(connFD)) != nil else { return }
+            let challenge = EngineHelloChallenge(
+                serverChallengeHex: EnginePeerAuthenticator.generateRandomHex(byteCount: 32),
+                enginePID: Int(getpid()),
+                engineBinaryVersion: "1.8.320"
+            )
+            if let data = try? EngineJSONCodec.encode(challenge) {
+                let frame = encodeFrame(EngineWireFrame(streamID: 0, opcode: .helloChallenge, payload: data))
+                _ = frame.withUnsafeBytes { Darwin.send(connFD, $0.baseAddress, frame.count, 0) }
+            }
+            guard (try? readFrame(connFD)) != nil else { return }
+            let badAck = EngineHelloAck(
+                accepted: true,
+                controllerEpoch: 1,
+                privacyEligible: false,
+                snapshot: nil,
+                serverNonceHex: wrongNonce
+            )
+            if let data = try? EngineJSONCodec.encode(badAck) {
+                let frame = encodeFrame(EngineWireFrame(streamID: 0, opcode: .helloAck, payload: data))
+                _ = frame.withUnsafeBytes { Darwin.send(connFD, $0.baseAddress, frame.count, 0) }
+            }
+        }
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        do {
+            _ = try await client.connect()
+            XCTFail("Expected EnginePeerAuthError.nonceMismatch")
+        } catch let error as EnginePeerAuthError {
+            XCTAssertEqual(error, .nonceMismatch)
+        }
+        await fulfillment(of: [serverDone], timeout: 3.0)
+    }
+
+    func testClientMonotonicSnapshotSequenceIgnoresStaleSnapshots() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let delegate = MockEngineIPCDelegate(initialSnapshotSequence: 10)
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack = try await client.connect()
+        XCTAssertEqual(ack.snapshot?.snapshotSequence, 10)
+
+        let stale = EngineRuntimeSnapshot(
+            instanceID: "engine-test-1",
+            snapshotSequence: 7,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 1,
+            state: "stale",
+            modelID: "mlx-community/Qwen3-8B-4bit",
+            modelLoaded: true
+        )
+        server.broadcastEvent(EngineEventPush(kind: "snapshot", snapshot: stale))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(client.latestSnapshot()?.snapshotSequence, 10)
+        XCTAssertEqual(client.latestSnapshot()?.state, "warm")
+
+        let newer = EngineRuntimeSnapshot(
+            instanceID: "engine-test-1",
+            snapshotSequence: 12,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 8,
+            state: "ready_12",
+            modelID: "mlx-community/Qwen3-8B-4bit",
+            modelLoaded: true
+        )
+        server.broadcastEvent(EngineEventPush(kind: "snapshot", snapshot: newer))
+        for _ in 0..<30 {
+            if client.latestSnapshot()?.snapshotSequence == 12 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(client.latestSnapshot()?.snapshotSequence, 12)
+        XCTAssertEqual(client.latestSnapshot()?.state, "ready_12")
+        await client.close()
+    }
+
+    func testClientAcceptsLowerSnapshotSequenceAcrossEngineInstanceRestart() async throws {
+        let dir = URL(fileURLWithPath: "/tmp/mep-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let delegate = MockEngineIPCDelegate(initialSnapshotSequence: 50)
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        _ = try await client.connect()
+        XCTAssertEqual(client.latestSnapshot()?.snapshotSequence, 50)
+        XCTAssertEqual(client.latestSnapshot()?.instanceID, "engine-test-1")
+
+        let restartedSnap = EngineRuntimeSnapshot(
+            instanceID: "engine-test-2",
+            snapshotSequence: 1,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 1,
+            state: "warm",
+            modelID: "mlx-community/Qwen3-8B-4bit",
+            modelLoaded: true
+        )
+        server.broadcastEvent(EngineEventPush(kind: "snapshot", snapshot: restartedSnap))
+        for _ in 0..<100 {
+            if client.latestSnapshot()?.instanceID == "engine-test-2" { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(client.latestSnapshot()?.instanceID, "engine-test-2")
+        XCTAssertEqual(client.latestSnapshot()?.snapshotSequence, 1)
+        await client.close()
+    }
+}
+
+private final class EarlyCancelDelegate: EngineIPCServerDelegate, @unchecked Sendable {
+    let didInvokeInference = LockedFlag()
+
+    func currentEngineSnapshot() async -> EngineRuntimeSnapshot {
+        EngineRuntimeSnapshot(
+            instanceID: "early-cancel-test",
+            snapshotSequence: 1,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 1,
+            state: "warm",
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true
+        )
+    }
+
+    func handleControlRequest(_ request: EngineControlRequest) async -> EngineControlResponse {
+        EngineControlResponse(requestID: request.requestID, ok: true)
+    }
+
+    func runInferenceStream(
+        _ request: EngineInferRequest,
+        streamID: UInt64,
+        onAdmitted: @escaping @Sendable (EngineInferAdmitted) async -> Void,
+        onChunk: @escaping @Sendable (EngineInferChunk) async -> Void,
+        shouldCancel: @escaping @Sendable () -> Bool
+    ) async throws -> EngineInferComplete {
+        didInvokeInference.set()
+        if shouldCancel() {
+            throw CancellationError()
+        }
+        return EngineInferComplete(
+            content: "unexpected",
+            finishReason: "stop",
+            promptTokens: 1,
+            completionTokens: 1,
+            modelHashObserved: nil,
+            settlementDisposition: "eligible_owner"
+        )
+    }
+
+    func handleControllerDetach(controllerEpoch: UInt64, keepWarm: Bool) async {}
 }
 
 private final class LockedFlag: @unchecked Sendable {
@@ -488,12 +1031,19 @@ private final class LockedStrings: @unchecked Sendable {
 }
 
 private final class MockEngineIPCDelegate: EngineIPCServerDelegate, @unchecked Sendable {
-    var keptWarmOnDetach = false
+    private let keptWarmFlag = LockedFlag()
+    var keptWarmOnDetach: Bool { keptWarmFlag.value }
     let controlObservedCancel = LockedFlag()
+    private let initialSnapshotSequence: UInt64
+
+    init(initialSnapshotSequence: UInt64 = 1) {
+        self.initialSnapshotSequence = initialSnapshotSequence
+    }
 
     func currentEngineSnapshot() async -> EngineRuntimeSnapshot {
         EngineRuntimeSnapshot(
             instanceID: "engine-test-1",
+            snapshotSequence: initialSnapshotSequence,
             pid: Int(getpid()),
             binaryVersion: "1.8.320",
             startedAt: Date(),
@@ -552,6 +1102,8 @@ private final class MockEngineIPCDelegate: EngineIPCServerDelegate, @unchecked S
     }
 
     func handleControllerDetach(controllerEpoch: UInt64, keepWarm: Bool) async {
-        keptWarmOnDetach = keepWarm
+        if keepWarm {
+            keptWarmFlag.set()
+        }
     }
 }

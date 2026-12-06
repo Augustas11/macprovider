@@ -364,6 +364,42 @@ final class ExpiredPreparedHandoffRecoveryTests: XCTestCase {
         XCTAssertEqual(fixture.leaseStore.inspect(), .valid(replacement))
     }
 
+    func testRecoverPreparedHandoffRetryAfterEngineReloadFailureDoesNotWedgeForFiveMinutes() throws {
+        let fixture = try Fixture(restored: false, legacy: false)
+        var shouldFailEngineReload = true
+        let recovery = WedgedUpdateRecovery(
+            markerStore: fixture.markerStore,
+            lifecycleStore: fixture.lifecycleStore,
+            leaseStore: fixture.leaseStore,
+            fenceReloadJobs: { fixture.fenceCount += 1 },
+            expectedProviderID: "provider-test",
+            reloadRestoredEngine: { _ in
+                if shouldFailEngineReload {
+                    throw NSError(domain: "ExpiredPreparedHandoffRecoveryTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "simulated_engine_reload_failure"])
+                }
+            }
+        )
+
+        guard case .recoveryRefused = recovery.recover(requirePreparedHandoff: true) else {
+            return XCTFail("expected recoveryRefused on engine reload failure")
+        }
+        // Prepared handoff lease, updater lifecycle fence, and expired deadline stay intact for immediate retry.
+        XCTAssertNotEqual(fixture.leaseStore.inspect(), .missing)
+        let pendingAfterFailure = try XCTUnwrap(try fixture.markerStore.readPending())
+        XCTAssertEqual(pendingAfterFailure.transactionState, .restoringPrevious)
+        XCTAssertEqual(pendingAfterFailure.markerDeadline, fixture.marker.markerDeadline)
+        XCTAssertEqual(try fixture.lifecycleStore.current()?.writer, .updater)
+
+        // Immediate retry once engine reload succeeds completes without 5-minute wedge.
+        shouldFailEngineReload = false
+        guard case .recovered(.restoredAwaitingReadiness(let awaiting), true) = recovery.recover(requirePreparedHandoff: true) else {
+            return XCTFail("expected immediate retry to recover prepared handoff")
+        }
+        XCTAssertEqual(awaiting.transactionState, .awaitingPreviousReadiness)
+        XCTAssertEqual(fixture.leaseStore.inspect(), .missing)
+        XCTAssertEqual(try fixture.lifecycleStore.current()?.writer, .installer)
+    }
+
     private final class Fixture {
         static let targetSet = "Augustas11/macprovider:v1.8.119@" + String(repeating: "a", count: 40)
         let home: URL

@@ -33,7 +33,7 @@ extract_function() {
   ' "$INSTALL_SH"
 }
 
-for function_name in validated_bundled_cli validated_bundled_app stage_bundled_repair_payload; do
+for function_name in validate_staged_engine_manifest_parity validated_bundled_cli validated_bundled_app stage_bundled_repair_payload; do
   extract_function "$function_name" >> "$TMP/helpers.sh"
 done
 

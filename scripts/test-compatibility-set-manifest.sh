@@ -26,7 +26,8 @@ payload="$work/payload"
 mkdir -p "$local_artifacts" "$payload/catalog-release"
 cp "$root/phase3-binary/dist/install.sh" "$local_artifacts/install.sh"
 cp "$root/ops/macprovider-watchdog/watchdog.sh" "$local_artifacts/watchdog.sh"
-cp "$root/phase3-binary/dist/compatibility-set-assets/"*.template "$local_artifacts/"
+cp "$root/phase3-binary/dist/compatibility-set-assets/provider-launch-agent.plist.template" "$local_artifacts/"
+cp "$root/phase3-binary/dist/compatibility-set-assets/watchdog-launch-agent.plist.template" "$local_artifacts/"
 cp "$root/phase3-binary/dist/compatibility-set-assets/updater-rollback.json" "$local_artifacts/"
 cp -R "$local_artifacts" "$payload/compatibility-set-local"
 cp "$catalog/release.json" "$catalog/trusted-keys.json" "$catalog/tier2-catalog.json" "$payload/catalog-release/"
@@ -422,5 +423,94 @@ python3 "$tool" validate \
 if cmp -s "$second" "$work/strict.json"; then
   fail "catalog or admission-policy change did not alter the manifest"
 fi
+
+# Stage B manifest generation + strict payload validation + mixed-state rejection.
+stage_b_local="$work/local-artifacts-stage-b"
+stage_b_payload="$work/payload-stage-b"
+cp -R "$local_artifacts" "$stage_b_local"
+cp "$root/phase3-binary/dist/compatibility-set-assets/engine-launch-agent.plist.template" "$stage_b_local/"
+python3 - "$stage_b_local/updater-rollback.json" <<'PY'
+import json, pathlib, sys
+plan = {
+    "activation_checkpoints": [
+        "owned_resources_removed",
+        "owned_resources_activated",
+        "watchdog_script_activated",
+        "provider_plist_activated",
+        "engine_plist_activated",
+        "watchdog_plist_activated",
+        "engine_binary_activated",
+        "binary_activated",
+        "malibu_app_activated",
+    ],
+    "metadata_version": 1,
+    "protocol": "macprovider.compatibility-set-transaction.v1",
+    "rollback_order": [
+        "release_resources",
+        "catalog",
+        "updater_rollback",
+        "watchdog",
+        "launchd",
+        "malibu_app",
+        "malibu_engine",
+        "provider_cli",
+    ],
+    "rollback_scope": "all_activated_local_members",
+    "schema_version": "macprovider.compatibility-set-rollback-plan.v1",
+}
+pathlib.Path(sys.argv[1]).write_text(json.dumps(plan, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+PY
+mkdir -p "$stage_b_payload"
+cp -R "$payload/catalog-release" "$stage_b_payload/catalog-release"
+cp -R "$stage_b_local" "$stage_b_payload/compatibility-set-local"
+printf '#!/bin/sh\n' > "$stage_b_payload/malibu-engine"
+python3 "$tool" generate \
+  --tag "$tag" \
+  --commit "$commit" \
+  --provider-cli-version "$provider_cli_version" \
+  --malibu-app-version "$malibu_app_version" \
+  --include-engine-component \
+  --malibu-engine-version "$provider_cli_version" \
+  --provider-admission-policy bridge_required \
+  --catalog-directory "$catalog" \
+  --catalog-feed-directory "$catalog_feeds" \
+  --local-artifacts-directory "$stage_b_local" \
+  --output "$stage_b_payload/compatibility-set.json"
+python3 "$tool" validate --input "$stage_b_payload/compatibility-set.json" --payload-directory "$stage_b_payload"
+# Stage B without malibu-engine binary must fail loudly.
+rm "$stage_b_payload/malibu-engine"
+if python3 "$tool" validate --input "$stage_b_payload/compatibility-set.json" --payload-directory "$stage_b_payload" >/dev/null 2>&1; then
+  fail "Stage B validation accepted payload missing malibu-engine"
+fi
+# Stage B manifest with Stage A local artifacts must fail loudly.
+if python3 "$tool" generate \
+  --tag "$tag" \
+  --commit "$commit" \
+  --include-engine-component \
+  --provider-admission-policy bridge_required \
+  --catalog-directory "$catalog" \
+  --catalog-feed-directory "$catalog_feeds" \
+  --local-artifacts-directory "$local_artifacts" \
+  --output "$work/mixed-stage-b.json" >/dev/null 2>&1; then
+  fail "Stage B manifest generator accepted Stage A local artifacts"
+fi
+
+# Stage A payload carrying an unmanifested malibu-engine binary must fail both manifest and candidate validation.
+stage_a_smuggled="$work/payload-stage-a-smuggled"
+cp -R "$payload" "$stage_a_smuggled"
+printf 'notices\n' > "$stage_a_smuggled/THIRD-PARTY-NOTICES.txt"
+printf '#!/bin/sh\n' > "$stage_a_smuggled/macprovider-cli"
+printf 'metallib\n' > "$stage_a_smuggled/mlx.metallib"
+printf '#!/bin/sh\n' > "$stage_a_smuggled/malibu-engine"
+if python3 "$tool" validate --input "$stage_a_smuggled/compatibility-set.json" --payload-directory "$stage_a_smuggled" >/dev/null 2>&1; then
+  fail "Stage A validation accepted payload containing unmanifested malibu-engine"
+fi
+candidate_err="$work/smuggled-candidate.err"
+if python3 "$root/scripts/acceptance-candidate-metadata.py" \
+  validate-provider-payload \
+  --directory "$stage_a_smuggled" >"$work/smuggled-candidate.out" 2>"$candidate_err"; then
+  fail "acceptance-candidate-metadata accepted Stage A payload containing unmanifested malibu-engine"
+fi
+grep -F "malibu-engine" "$candidate_err" >/dev/null || fail "unexpected candidate rejection reason: $(cat "$candidate_err")"
 
 printf 'test-compatibility-set-manifest: ok\n'

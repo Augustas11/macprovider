@@ -80,6 +80,11 @@ TS="$(date -u +%Y%m%dT%H%M%SZ)"
 DOMAIN="gui/$(id -u)"
 LA_DIR="${CANARY_LAUNCH_AGENTS_DIR:-$HOME/Library/LaunchAgents}"
 WATCHDOG_LABEL="$LABEL-watchdog"
+ENGINE_LABEL="live.malibu.engine"
+ENGINE_NEEDS_RESTART=0
+if [ "$MODE" != swap ] && { launchctl print "$DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1 || [ -f "$LA_DIR/$ENGINE_LABEL.plist" ]; }; then
+  ENGINE_NEEDS_RESTART=1
+fi
 [ -n "$SOCKET" ] || SOCKET="$(getconf DARWIN_USER_TEMP_DIR)macprovider-cli/ctl.sock"
 BACKUP="$INSTALL_DIR.pre-$VERSION-$TS"
 [ "$MODE" = swap ] || BACKUP="$CONFIG.bak-owner-pin-$TS"
@@ -87,7 +92,7 @@ FAILED_DIR="$INSTALL_DIR.failed-$VERSION-$TS"
 if [ "$MODE" = swap ] && [ "$AIR_ACTION" = restore-air ]; then FAILED_DIR="$FAILED_DIR-$$"; fi
 STAGE="$(dirname "$RESULT_FILE")/payload"
 LOCK_DIR="$HOME/.macprovider-canary-swap.lock"
-MANAGED_FILES="macprovider-cli mlx.metallib compatibility-set.json THIRD-PARTY-NOTICES.txt"
+MANAGED_FILES="macprovider-cli malibu-engine mlx.metallib compatibility-set.json THIRD-PARTY-NOTICES.txt"
 MANAGED_DIRS="catalog-release compatibility-set-local mlx-swift_Cmlx.bundle swift-nio_NIOPosix.bundle"
 
 say() { printf 'canary-window[%s][%s]: %s\n' "$(date -u +%H:%M:%SZ)" "$MODE" "$*" >&2; }
@@ -186,7 +191,7 @@ PY
 
 verify_launch_plist() {
   python3 - "$LA_DIR/$LABEL.plist" "$INSTALL_DIR/macprovider-cli" "$CONFIG" "$LABEL" <<'PY'
-import os, plistlib, stat, sys
+import math, os, plistlib, stat, sys
 path, binary, config, label = sys.argv[1:]
 try:
     before = os.lstat(path)
@@ -206,18 +211,47 @@ except Exception:
 args, program = value.get("ProgramArguments"), value.get("Program")
 expected = os.path.realpath(binary)
 config_flags = [i for i, item in enumerate(args or []) if item == "--config"]
+extra_args = args[4:] if isinstance(args, list) and len(args) > 4 else []
+def valid_split_extra(extra):
+    if not extra or "--attach-engine" not in extra:
+        return False
+    idx = 0
+    while idx < len(extra):
+        tok = extra[idx]
+        if tok == "--attach-engine":
+            idx += 1
+        elif tok == "--engine-socket":
+            if idx + 1 >= len(extra):
+                return False
+            sock = extra[idx + 1]
+            if not sock.startswith("/") or ".." in sock or "\x00" in sock:
+                return False
+            idx += 2
+        elif tok == "--engine-attach-timeout":
+            if idx + 1 >= len(extra):
+                return False
+            try:
+                secs = float(extra[idx + 1])
+            except ValueError:
+                return False
+            if not math.isfinite(secs) or secs < 0 or secs > 120:
+                return False
+            idx += 2
+        else:
+            return False
+    return True
 if (
     value.get("Label") != label
     or not isinstance(args, list)
-    or len(args) != 4
     or not all(isinstance(item, str) for item in args)
+    or (len(args) != 4 and not valid_split_extra(extra_args))
     or os.path.realpath(args[0]) != expected
     or (program is not None and (not isinstance(program, str) or os.path.realpath(program) != expected))
     or args[1] != "serve"
     or len(config_flags) != 1
-    or config_flags[0] + 1 >= len(args)
-    or not os.path.isabs(args[config_flags[0] + 1])
-    or os.path.realpath(args[config_flags[0] + 1]) != os.path.realpath(config)
+    or config_flags[0] != 2
+    or not os.path.isabs(args[3])
+    or os.path.realpath(args[3]) != os.path.realpath(config)
 ):
     sys.exit(1)
 PY
@@ -266,14 +300,18 @@ PY
 stop_jobs() {
   launchctl bootout "$DOMAIN/$WATCHDOG_LABEL" 2>/dev/null || true
   launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  if [ "$ENGINE_NEEDS_RESTART" = 1 ]; then
+    launchctl bootout "$DOMAIN/$ENGINE_LABEL" 2>/dev/null || true
+  fi
   for _ in $(seq 1 60); do
     if ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 &&
-       ! launchctl print "$DOMAIN/$WATCHDOG_LABEL" >/dev/null 2>&1; then
+       ! launchctl print "$DOMAIN/$WATCHDOG_LABEL" >/dev/null 2>&1 &&
+       { [ "$ENGINE_NEEDS_RESTART" != 1 ] || ! launchctl print "$DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1; }; then
       return 0
     fi
     sleep 1
   done
-  say "provider or watchdog job still loaded after 60s bootout"
+  say "provider, engine, or watchdog job still loaded after 60s bootout"
   return 1
 }
 
@@ -283,9 +321,85 @@ stop_jobs() {
 # watchdog armed for this boot would treat the new process's model-load
 # window as a failed /v1/health and kickstart it, which reads as a crash loop.
 # The watchdog comes back only once the provider is buyer_serving.
+resolve_engine_socket_path() {
+  if [ -n "${CANARY_ENGINE_SOCKET:-}" ]; then
+    printf '%s\n' "$CANARY_ENGINE_SOCKET"
+    return 0
+  fi
+  local sock=""
+  if [ -f "$LA_DIR/$LABEL.plist" ]; then
+    sock="$(python3 - "$LA_DIR/$LABEL.plist" <<'PY' 2>/dev/null || true
+import plistlib, sys
+p = plistlib.loads(open(sys.argv[1], "rb").read())
+args = p.get("ProgramArguments") or []
+for i, a in enumerate(args):
+    if a == "--engine-socket" and i + 1 < len(args):
+        print(args[i + 1])
+        break
+PY
+)"
+  fi
+  [ -n "$sock" ] || sock="$HOME/Library/Application Support/macprovider/engine/engine.sock"
+  printf '%s\n' "$sock"
+}
+
+wait_for_engine_socket() {
+  [ "${CANARY_SKIP_ENGINE_SOCKET_WAIT:-0}" = 1 ] && return 0
+  local sock timeout_s deadline engine_info engine_pid empty_pid_polls=0
+  sock="$(resolve_engine_socket_path)"
+  timeout_s="${CANARY_ENGINE_READY_TIMEOUT_S:-${CANARY_READY_TIMEOUT:-900}}"
+  deadline=$(( $(now) + timeout_s ))
+  while :; do
+    if [ -S "$sock" ] && python3 - "$sock" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(1.0)
+try:
+    s.connect(sys.argv[1])
+finally:
+    s.close()
+PY
+    then
+      return 0
+    fi
+    if ! engine_info="$(launchctl print "$DOMAIN/$ENGINE_LABEL" 2>/dev/null)"; then
+      say "$ENGINE_LABEL exited before opening $sock"
+      return 1
+    fi
+    engine_pid="$(printf '%s\n' "$engine_info" | sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\).*/\1/p' | head -1 || true)"
+    if [ -n "$engine_pid" ]; then
+      empty_pid_polls=0
+    else
+      empty_pid_polls=$(( empty_pid_polls + 1 ))
+      if [ "$empty_pid_polls" -ge 5 ]; then
+        say "$ENGINE_LABEL has no PID while waiting for $sock"
+        return 1
+      fi
+    fi
+    [ "$(now)" -lt "$deadline" ] || {
+      say "$ENGINE_LABEL did not open $sock within ${timeout_s}s"
+      return 1
+    }
+    sleep 1
+  done
+}
+
 start_jobs() {
   local job ok jobs="$LABEL $WATCHDOG_LABEL"
   [ "${1:-}" = provider ] && jobs="$LABEL"
+  if [ "$ENGINE_NEEDS_RESTART" = 1 ] && [ -f "$LA_DIR/$ENGINE_LABEL.plist" ]; then
+    ok=0
+    for _ in 1 2 3 4 5; do
+      if launchctl bootstrap "$DOMAIN" "$LA_DIR/$ENGINE_LABEL.plist" 2>/dev/null ||
+         launchctl print "$DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1; then
+        ok=1
+        break
+      fi
+      sleep 2
+    done
+    [ "$ok" = 1 ] || { say "launchctl bootstrap of $ENGINE_LABEL failed"; return 1; }
+    wait_for_engine_socket || return 1
+  fi
   for job in $jobs; do
     [ -f "$LA_DIR/$job.plist" ] || continue
     ok=0
@@ -808,6 +922,44 @@ else
   serving "$body" "$OLD_VERSION" || refuse "the canary is not buyer_serving on $OLD_VERSION; not swapping"
 fi
 say "preflight ok: live $OLD_VERSION -> candidate $VERSION"
+if [ -f "$STAGE/compatibility-set.json" ]; then
+  python3 - "$STAGE/compatibility-set.json" "$STAGE/malibu-engine" "$STAGE/compatibility-set-local/engine-launch-agent.plist.template" <<'PY' || refuse "candidate payload has Stage A/B mismatch between compatibility-set.json and split-engine artifacts"
+import json, os, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+signed = doc.get("signed")
+if isinstance(signed, dict) and isinstance(signed.get("components"), dict):
+    declared = "malibu_engine" in signed["components"]
+    present_bin = os.path.exists(sys.argv[2])
+    present_tpl = os.path.exists(sys.argv[3])
+    if declared != present_bin or declared != present_tpl:
+        sys.exit(1)
+PY
+fi
+engine_loaded=0
+if launchctl print "$DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1; then
+  engine_loaded=1
+fi
+if [ "$engine_loaded" -eq 1 ] || [ -f "$LA_DIR/$ENGINE_LABEL.plist" ]; then
+  [ -f "$STAGE/malibu-engine" ] || refuse "cannot swap a Stage A payload lacking malibu-engine while $ENGINE_LABEL is loaded"
+  chmod 755 "$STAGE/malibu-engine"
+  live_engine_sha="$(shasum -a 256 "$INSTALL_DIR/malibu-engine" 2>/dev/null | awk '{print $1}')"
+  staged_engine_sha="$(shasum -a 256 "$STAGE/malibu-engine" | awk '{print $1}')"
+  live_engine_digest="$(status_field "$body" engine_runtime.decode_path_digest)"
+  staged_engine_digest="$("$STAGE/malibu-engine" --decode-path-digest 2>/dev/null | tr -d '\r\n' || true)"
+  if [ "$engine_loaded" -eq 0 ]; then
+    say "$ENGINE_LABEL plist exists but job is not loaded; bootstrapping engine during swap"
+    ENGINE_NEEDS_RESTART=1
+  elif [ -n "$live_engine_sha" ] && [ "$live_engine_sha" = "$staged_engine_sha" ]; then
+    say "warm $ENGINE_LABEL binary sha256 matches ($staged_engine_sha); preserving warm engine"
+    ENGINE_NEEDS_RESTART=0
+  elif [ "${CANARY_PRESERVE_WARM_ENGINE_ON_MATCHING_DIGEST:-0}" = 1 ] && [ -n "$live_engine_digest" ] && [ "$live_engine_digest" = "$staged_engine_digest" ]; then
+    say "warm $ENGINE_LABEL decode_path_digest matches ($staged_engine_digest); preserving warm engine and binary per override"
+    ENGINE_NEEDS_RESTART=0
+  else
+    say "$ENGINE_LABEL binary/digest changed; restarting engine during swap"
+    ENGINE_NEEDS_RESTART=1
+  fi
+fi
 
 # --- pause and drain -------------------------------------------------------
 # Marked before sending: an accepted pause whose ack is lost still gets resumed.
@@ -852,6 +1004,9 @@ fi
 SWAPPED=1
 stop_jobs || restore_backup "provider job did not stop"
 for f in $MANAGED_FILES; do
+  if [ "$f" = malibu-engine ] && [ "$ENGINE_NEEDS_RESTART" = 0 ] && launchctl print "$DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1; then
+    continue
+  fi
   rm -f "$INSTALL_DIR/$f"
   [ ! -f "$STAGE/$f" ] || cp "$STAGE/$f" "$INSTALL_DIR/$f"
 done
@@ -861,6 +1016,10 @@ for d in $MANAGED_DIRS; do
 done
 chmod 755 "$INSTALL_DIR/macprovider-cli"
 cmp "$STAGE/macprovider-cli" "$INSTALL_DIR/macprovider-cli" || restore_backup "installed binary differs from the staged candidate"
+if [ -f "$STAGE/malibu-engine" ] && { [ "$ENGINE_NEEDS_RESTART" = 1 ] || ! launchctl print "$DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1; }; then
+  chmod 755 "$INSTALL_DIR/malibu-engine"
+  cmp "$STAGE/malibu-engine" "$INSTALL_DIR/malibu-engine" || restore_backup "installed malibu-engine differs from the staged candidate"
+fi
 start_jobs provider || restore_backup "provider job did not start"
 say "restarted on $VERSION"
 

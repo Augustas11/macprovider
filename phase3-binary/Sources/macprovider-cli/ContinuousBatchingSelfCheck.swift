@@ -239,6 +239,32 @@ public struct ContinuousBatchingSelfCheckReport: Sendable, Equatable {
         self.decodeWindow = key?.decodeWindow
     }
 
+    init(
+        decision: String,
+        servedSlots: Int,
+        verifiedSlots: Int,
+        deferrals: Int = 0,
+        modelSHA256: String?,
+        metallibSHA256: String?,
+        kernelIdentifier: String?,
+        hardwareClass: String?,
+        osBuild: String?,
+        runtimeBuild: String?,
+        decodeWindow: Int?
+    ) {
+        self.decision = decision
+        self.servedSlots = servedSlots
+        self.verifiedSlots = verifiedSlots
+        self.deferrals = deferrals
+        self.modelSHA256 = modelSHA256
+        self.metallibSHA256 = metallibSHA256
+        self.kernelIdentifier = kernelIdentifier
+        self.hardwareClass = hardwareClass
+        self.osBuild = osBuild
+        self.runtimeBuild = runtimeBuild
+        self.decodeWindow = decodeWindow
+    }
+
     var jsonObject: [String: Any] {
         func nullable(_ value: String?) -> Any { value.map { $0 as Any } ?? NSNull() }
         return [

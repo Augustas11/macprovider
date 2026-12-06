@@ -215,4 +215,66 @@ final class WedgedUpdateRecoveryTests: XCTestCase {
         XCTAssertEqual(after.sequence, before.sequence)
         XCTAssertEqual(after.writer, .installer)
     }
+
+    func testRefusesRecoveryWhenRestoredEngineReloadFails() throws {
+        let root = try TempRoot()
+        let lifecycleStore = ProviderLifecycleStateStore(url: root.lifecycleRecordURL)
+        try writeUpdaterRollbackLifecycle(lifecycleStore)
+
+        let store = AutoUpdateMarkerStore(homeDirectory: root.home)
+        try store.ensureTrustedRoot()
+        FileManager.default.createFile(atPath: store.lockURL.path, contents: Data(), attributes: [.posixPermissions: 0o600])
+        let binaryDir = root.home.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binaryDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let binary = binaryDir.appendingPathComponent("macprovider-cli")
+        let backup = binaryDir.appendingPathComponent(".macprovider-cli.rollback-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+        try Data("new".utf8).write(to: binary)
+        try Data("old".utf8).write(to: backup)
+        let marker = AutoUpdatePendingMarker(
+            updateID: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            targetVersion: "1.8.119",
+            targetPath: binary.path,
+            backupPath: backup.path,
+            size: 3,
+            mode: 0o755,
+            sha256: AutoUpdateEvent.sha256Hex("old"),
+            markerDeadline: isoDeadline(Date().addingTimeInterval(-3_600))
+        )
+        try store.writePending(marker)
+
+        var shouldFailEngineReload = true
+        let recovery = WedgedUpdateRecovery(
+            markerStore: store,
+            lifecycleStore: lifecycleStore,
+            fenceReloadJobs: {},
+            reloadRestoredEngine: { _ in
+                if shouldFailEngineReload {
+                    throw NSError(domain: "WedgedUpdateRecoveryTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "simulated_engine_reload_failure"])
+                }
+            }
+        )
+        guard case .recoveryRefused(let reason) = recovery.recover() else {
+            return XCTFail("expected recoveryRefused when restored engine launchd reload fails")
+        }
+        XCTAssertTrue(reason.contains("restored engine launchd reload failed"), reason)
+
+        // Pending marker, backup, and updater-owned rollback fence stay intact so the next retry still reloads the engine.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.pendingURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backup.path))
+        let current = try XCTUnwrap(try lifecycleStore.current())
+        XCTAssertEqual(current.writer, .updater)
+        XCTAssertEqual(current.state, .rollbackInProgress)
+
+        // Second attempt while reload still fails must also refuse rather than unfencing serve.
+        guard case .recoveryRefused = recovery.recover() else {
+            return XCTFail("expected second attempt to keep refusing while engine reload fails")
+        }
+
+        // Third attempt once engine reload succeeds completes recovery and clears pending state.
+        shouldFailEngineReload = false
+        XCTAssertEqual(recovery.recover(), .recovered(markerOutcome: .restored(marker), lifecycleUnfenced: true))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.pendingURL.path))
+        let unfenced = try XCTUnwrap(try lifecycleStore.current())
+        XCTAssertEqual(unfenced.writer, .installer)
+    }
 }

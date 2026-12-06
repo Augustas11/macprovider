@@ -132,9 +132,15 @@ LIFECYCLE_STATE_LOCK_PATH="$MANIFEST_DIR/lifecycle/.state-v1.json.lock"
 LIFECYCLE_LEASE_LOCK_PATH="$MANIFEST_DIR/lifecycle/.lease.json.lock"
 EXISTING_INSTALL_WAS_PRESENT=0
 PROVIDER_LABEL="live.malibu.provider"
+ENGINE_LABEL="live.malibu.engine"
 LEGACY_PROVIDER_LABEL="live.streamvc.macprovider"
 PLIST_PATH="$LAUNCHD_MANAGED_DIR/live.malibu.provider.plist"
 PLIST_BOOTSTRAP_PATH="$LAUNCHD_BOOTSTRAP_DIR/live.malibu.provider.plist"
+ENGINE_PLIST_PATH="$LAUNCHD_MANAGED_DIR/live.malibu.engine.plist"
+ENGINE_PLIST_BOOTSTRAP_PATH="$LAUNCHD_BOOTSTRAP_DIR/live.malibu.engine.plist"
+SPLIT_ENGINE="${MACPROVIDER_SPLIT_ENGINE:-0}"
+SPLIT_ENGINE_EXPLICIT=0
+[ -n "${MACPROVIDER_SPLIT_ENGINE:-}" ] && SPLIT_ENGINE_EXPLICIT=1
 LEGACY_PLIST_PATH="$LAUNCHD_MANAGED_DIR/live.streamvc.macprovider.plist"
 LEGACY_PLIST_BOOTSTRAP_PATH="$LAUNCHD_BOOTSTRAP_DIR/live.streamvc.macprovider.plist"
 LOG_DIR="$HOME/Library/Logs/macprovider"
@@ -199,6 +205,7 @@ INSTALL_TX_HAD_CONFIG=0
 INSTALL_TX_HAD_PROVIDER_ID=0
 INSTALL_TX_HAD_RECOMMENDATION=0
 INSTALL_TX_HAD_PLIST=0
+INSTALL_TX_HAD_ENGINE_PLIST=0
 INSTALL_TX_HAD_LEGACY_PLIST=0
 INSTALL_TX_HAD_WATCHDOG_DIR=0
 INSTALL_TX_HAD_WATCHDOG_PLIST=0
@@ -206,6 +213,8 @@ INSTALL_TX_HAD_LEGACY_WATCHDOG_PLIST=0
 INSTALL_TX_HAD_MANIFEST=0
 INSTALL_TX_HAD_LIFECYCLE_STATE=0
 INSTALL_TX_SERVICE_WAS_DISABLED=0
+INSTALL_TX_ENGINE_WAS_ACTIVE=0
+INSTALL_TX_ENGINE_WAS_DISABLED=0
 INSTALL_TX_WATCHDOG_WAS_ACTIVE=0
 INSTALL_TX_LEGACY_WATCHDOG_WAS_ACTIVE=0
 INSTALL_TX_WATCHDOG_WAS_DISABLED=0
@@ -1934,6 +1943,7 @@ transaction_binary_or_absent() {
 }
 
 validate_transaction_path_kinds() {
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
   transaction_binary_or_absent "$BINARY_PATH" \
     || die 70 "the previous CLI path is not a regular file or symlink"
   transaction_file_or_absent "$CONFIG_PATH" \
@@ -1944,6 +1954,8 @@ validate_transaction_path_kinds() {
     || die 70 "the previous recommendation is not a regular file"
   transaction_file_or_absent "$PLIST_PATH" \
     || die 70 "the previous launchd plist is not a regular file"
+  transaction_file_or_absent "$ENGINE_PLIST_PATH" \
+    || die 70 "the previous engine launchd plist is not a regular file"
   transaction_directory_or_absent "$WATCHDOG_DIR" \
     || die 70 "the previous watchdog directory is not a directory"
   transaction_file_or_absent "$WATCHDOG_PLIST_PATH" \
@@ -1953,6 +1965,7 @@ validate_transaction_path_kinds() {
 }
 
 validate_transaction_filesystems() {
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
   python3 - \
     "$CONFIG_DIR" \
     "$INSTALL_DIR" \
@@ -1961,6 +1974,7 @@ validate_transaction_filesystems() {
     "$PROVIDER_ID_PATH" \
     "$RECOMMENDATION_PATH" \
     "$PLIST_PATH" \
+    "$ENGINE_PLIST_PATH" \
     "$WATCHDOG_DIR" \
     "$WATCHDOG_PLIST_PATH" \
     "$MANIFEST_PATH" <<'PY'
@@ -3051,6 +3065,12 @@ write_install_recovery_artifacts() {
   : "${LEGACY_PLIST_BOOTSTRAP_PATH:=$LEGACY_PLIST_PATH}"
   : "${WATCHDOG_PLIST_BOOTSTRAP_PATH:=$WATCHDOG_PLIST_PATH}"
   : "${LEGACY_WATCHDOG_PLIST_BOOTSTRAP_PATH:=$LEGACY_WATCHDOG_PLIST_PATH}"
+  : "${ENGINE_LABEL:=live.malibu.engine}"
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
+  : "${ENGINE_PLIST_BOOTSTRAP_PATH:=$ENGINE_PLIST_PATH}"
+  : "${INSTALL_TX_HAD_ENGINE_PLIST:=0}"
+  : "${INSTALL_TX_ENGINE_WAS_ACTIVE:=0}"
+  : "${INSTALL_TX_ENGINE_WAS_DISABLED:=0}"
   if headless_acceptance_repair_mode; then
     [ -n "${HEADLESS_REPAIR_INCUMBENT_BINARY:-}" ] || return 1
     recovery_headless_incumbent_sha256="${HEADLESS_REPAIR_INCUMBENT_SHA256:-}"
@@ -3069,6 +3089,9 @@ write_install_recovery_artifacts() {
     printf 'REC_PROVIDER_LABEL=%q\n' "$PROVIDER_LABEL"
     printf 'REC_PLIST_PATH=%q\n' "$PLIST_PATH"
     printf 'REC_PLIST_BOOTSTRAP_PATH=%q\n' "$PLIST_BOOTSTRAP_PATH"
+    printf 'REC_ENGINE_LABEL=%q\n' "$ENGINE_LABEL"
+    printf 'REC_ENGINE_PLIST_PATH=%q\n' "$ENGINE_PLIST_PATH"
+    printf 'REC_ENGINE_PLIST_BOOTSTRAP_PATH=%q\n' "$ENGINE_PLIST_BOOTSTRAP_PATH"
     printf 'REC_WATCHDOG_DIR=%q\n' "$WATCHDOG_DIR"
     printf 'REC_WATCHDOG_PLIST_PATH=%q\n' "$WATCHDOG_PLIST_PATH"
     printf 'REC_WATCHDOG_PLIST_BOOTSTRAP_PATH=%q\n' "$WATCHDOG_PLIST_BOOTSTRAP_PATH"
@@ -3107,6 +3130,7 @@ write_install_recovery_artifacts() {
     printf 'REC_HAD_PROVIDER_ID=%q\n' "$INSTALL_TX_HAD_PROVIDER_ID"
     printf 'REC_HAD_RECOMMENDATION=%q\n' "$INSTALL_TX_HAD_RECOMMENDATION"
     printf 'REC_HAD_PLIST=%q\n' "$INSTALL_TX_HAD_PLIST"
+    printf 'REC_HAD_ENGINE_PLIST=%q\n' "$INSTALL_TX_HAD_ENGINE_PLIST"
     printf 'REC_HAD_LEGACY_PLIST=%q\n' "$INSTALL_TX_HAD_LEGACY_PLIST"
     printf 'REC_HAD_WATCHDOG_DIR=%q\n' "$INSTALL_TX_HAD_WATCHDOG_DIR"
     printf 'REC_HAD_WATCHDOG_PLIST=%q\n' "$INSTALL_TX_HAD_WATCHDOG_PLIST"
@@ -3114,6 +3138,8 @@ write_install_recovery_artifacts() {
     printf 'REC_HAD_MANIFEST=%q\n' "$INSTALL_TX_HAD_MANIFEST"
     printf 'REC_HAD_LIFECYCLE_STATE=%q\n' "$INSTALL_TX_HAD_LIFECYCLE_STATE"
     printf 'REC_SERVICE_WAS_ACTIVE=%q\n' "$INSTALL_TX_SERVICE_WAS_ACTIVE"
+    printf 'REC_ENGINE_WAS_ACTIVE=%q\n' "$INSTALL_TX_ENGINE_WAS_ACTIVE"
+    printf 'REC_ENGINE_WAS_DISABLED=%q\n' "$INSTALL_TX_ENGINE_WAS_DISABLED"
     printf 'REC_LEGACY_SERVICE_WAS_ACTIVE=%q\n' "$INSTALL_TX_LEGACY_SERVICE_WAS_ACTIVE"
     printf 'REC_LEGACY_PROVIDER_LABEL=%q\n' "$LEGACY_PROVIDER_LABEL"
     printf 'REC_LEGACY_PLIST_PATH=%q\n' "$LEGACY_PLIST_PATH"
@@ -3203,11 +3229,11 @@ PY
 }
 verify_recovery_artifact "$RECOVERY_DIR/state.sh" || exit 70
 verify_recovery_artifact "$RECOVERY_DIR/recover.sh" || exit 70
-for recovery_marker in cutover-started provider-service-created watchdog-service-created new-manual.pid; do
+for recovery_marker in cutover-started provider-service-created engine-service-created watchdog-service-created new-manual.pid; do
   if [ -e "$RECOVERY_DIR/$recovery_marker" ] || [ -L "$RECOVERY_DIR/$recovery_marker" ]; then
     case "$recovery_marker" in
       cutover-started) recovery_marker_payload="cutover-started" ;;
-      provider-service-created|watchdog-service-created) recovery_marker_payload="transaction-created" ;;
+      provider-service-created|engine-service-created|watchdog-service-created) recovery_marker_payload="transaction-created" ;;
       new-manual.pid) recovery_marker_payload="" ;;
     esac
     verify_recovery_artifact "$RECOVERY_DIR/$recovery_marker" "$recovery_marker_payload" || exit 70
@@ -3226,6 +3252,12 @@ case "${REC_ROOT_PYTHON3_BIN:-/usr/bin/python3}" in
     ;;
 esac
 REC_PROVIDER_LABEL="${REC_PROVIDER_LABEL:-live.malibu.provider}"
+REC_ENGINE_LABEL="${REC_ENGINE_LABEL:-live.malibu.engine}"
+REC_ENGINE_PLIST_PATH="${REC_ENGINE_PLIST_PATH:-$HOME/Library/LaunchAgents/live.malibu.engine.plist}"
+REC_ENGINE_PLIST_BOOTSTRAP_PATH="${REC_ENGINE_PLIST_BOOTSTRAP_PATH:-$REC_ENGINE_PLIST_PATH}"
+REC_HAD_ENGINE_PLIST="${REC_HAD_ENGINE_PLIST:-0}"
+REC_ENGINE_WAS_ACTIVE="${REC_ENGINE_WAS_ACTIVE:-0}"
+REC_ENGINE_WAS_DISABLED="${REC_ENGINE_WAS_DISABLED:-0}"
 REC_LEGACY_PROVIDER_LABEL="${REC_LEGACY_PROVIDER_LABEL:-live.streamvc.macprovider}"
 REC_LEGACY_PLIST_PATH="${REC_LEGACY_PLIST_PATH:-$HOME/Library/LaunchAgents/live.streamvc.macprovider.plist}"
 REC_LEGACY_SERVICE_WAS_ACTIVE="${REC_LEGACY_SERVICE_WAS_ACTIVE:-0}"
@@ -4351,6 +4383,7 @@ managed_bundle = re.compile(r".*\.bundle$")
 def installer_owned(name):
     return name in {
         "macprovider-cli",
+        "malibu-engine",
         "mlx.metallib",
         "THIRD-PARTY-NOTICES.txt",
         "compatibility-set.json",
@@ -6244,6 +6277,21 @@ if [ ! -e "$RECOVERY_DIR/cutover-started" ] && [ ! -L "$RECOVERY_DIR/cutover-sta
       "$REC_INSTALL_DIR/macprovider-cli" "$REC_BINARY_PATH" "$REC_HEADLESS_REPAIR_INCUMBENT_BINARY" \
       || recovery_failed "pre-cutover provider service has an unexpected identity"
   fi
+  if [ "$REC_ENGINE_WAS_ACTIVE" -eq 1 ]; then
+    if ! recovery_launchctl print "$REC_LAUNCHD_DOMAIN/$REC_ENGINE_LABEL" >/dev/null 2>&1; then
+      [ "$REC_HAD_ENGINE_PLIST" -eq 1 ] \
+        || recovery_failed "the prior engine service disappeared before cutover and no launchd plist was preserved"
+      paths_match "$RECOVERY_DIR/engine.plist" "$REC_ENGINE_PLIST_PATH" file \
+        || recovery_failed "the pre-cutover engine plist changed after the recovery snapshot"
+      recovery_bootstrap_service "$REC_LAUNCHD_DOMAIN" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" "$REC_ENGINE_LABEL" \
+        || recovery_bootstrap_failed "could not restore the unexpectedly inactive pre-cutover engine service"
+      recovery_launchctl kickstart -k "$REC_LAUNCHD_DOMAIN/$REC_ENGINE_LABEL" >/dev/null 2>&1 \
+        || recovery_failed "could not start the unexpectedly inactive pre-cutover engine service"
+    fi
+    service_identity_matches "$REC_ENGINE_LABEL" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" \
+      "$REC_INSTALL_DIR/malibu-engine" "$REC_INSTALL_DIR/malibu-engine" \
+      || recovery_failed "pre-cutover engine service has an unexpected identity"
+  fi
   if [ "$REC_LEGACY_SERVICE_WAS_ACTIVE" -eq 1 ]; then
     if ! recovery_launchctl print "$REC_LAUNCHD_DOMAIN/$REC_LEGACY_PROVIDER_LABEL" >/dev/null 2>&1; then
       [ "$REC_HAD_LEGACY_PLIST" -eq 1 ] \
@@ -6468,6 +6516,7 @@ CONFIG_CANDIDATE="$RESTORE_STAGING_DIR/config.yaml"
 PROVIDER_ID_CANDIDATE="$RESTORE_STAGING_DIR/provider_id"
 RECOMMENDATION_CANDIDATE="$RESTORE_STAGING_DIR/last-recommendation.json"
 PLIST_CANDIDATE="$RESTORE_STAGING_DIR/provider.plist"
+ENGINE_PLIST_CANDIDATE="$RESTORE_STAGING_DIR/engine.plist"
 LEGACY_PLIST_CANDIDATE="$RESTORE_STAGING_DIR/legacy-provider.plist"
 WATCHDOG_DIR_CANDIDATE="$RESTORE_STAGING_DIR/watchdog-dir"
 WATCHDOG_PLIST_CANDIDATE="$RESTORE_STAGING_DIR/watchdog.plist"
@@ -6494,6 +6543,9 @@ if [ "$REC_HAD_RECOMMENDATION" -eq 1 ]; then
 fi
 if [ "$REC_HAD_PLIST" -eq 1 ]; then
   stage_restore "$RECOVERY_DIR/provider.plist" "$PLIST_CANDIDATE" file || recovery_failed "could not stage and verify the previous launchd plist"
+fi
+if [ "$REC_HAD_ENGINE_PLIST" -eq 1 ]; then
+  stage_restore "$RECOVERY_DIR/engine.plist" "$ENGINE_PLIST_CANDIDATE" file || recovery_failed "could not stage and verify the previous engine launchd plist"
 fi
 if [ "$REC_HAD_LEGACY_PLIST" -eq 1 ]; then
   stage_restore "$RECOVERY_DIR/legacy-provider.plist" "$LEGACY_PLIST_CANDIDATE" file || recovery_failed "could not stage and verify the previous legacy launchd plist"
@@ -6554,6 +6606,29 @@ else
       "the transaction provider service"
   fi
   service_loaded "$REC_PROVIDER_LABEL" && recovery_failed "provider service is active even though it was inactive before the failed install"
+fi
+if [ "$REC_ENGINE_WAS_ACTIVE" -eq 1 ]; then
+  [ "$REC_HAD_ENGINE_PLIST" -eq 1 ] || recovery_failed "the prior engine service was active but no recoverable plist was preserved"
+  if [ -f "$RECOVERY_DIR/engine-service-created" ] && [ ! -L "$RECOVERY_DIR/engine-service-created" ]; then
+    stop_loaded_service "$REC_ENGINE_LABEL" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" \
+      "$REC_INSTALL_DIR/malibu-engine" "$REC_INSTALL_DIR/malibu-engine" \
+      "the transaction engine service"
+  else
+    stop_loaded_service "$REC_ENGINE_LABEL" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" \
+      "$REC_INSTALL_DIR/malibu-engine" "$REC_INSTALL_DIR/malibu-engine" \
+      "the incumbent engine service"
+  fi
+else
+  if [ -f "$RECOVERY_DIR/engine-service-created" ] && [ ! -L "$RECOVERY_DIR/engine-service-created" ]; then
+    stop_loaded_service "$REC_ENGINE_LABEL" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" \
+      "$REC_INSTALL_DIR/malibu-engine" "$REC_INSTALL_DIR/malibu-engine" \
+      "the transaction engine service"
+  elif service_loaded "$REC_ENGINE_LABEL"; then
+    stop_loaded_service "$REC_ENGINE_LABEL" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" \
+      "$REC_INSTALL_DIR/malibu-engine" "$REC_INSTALL_DIR/malibu-engine" \
+      "the engine service"
+  fi
+  service_loaded "$REC_ENGINE_LABEL" && recovery_failed "engine service is active even though it was inactive before the failed install"
 fi
 if [ "$REC_LEGACY_SERVICE_WAS_ACTIVE" -eq 1 ]; then
   [ "$REC_HAD_LEGACY_PLIST" -eq 1 ] || recovery_failed "the prior legacy provider service was active but no recoverable plist was preserved"
@@ -6624,11 +6699,13 @@ else
     || recovery_failed "could not preserve the installer bootstrap identity through rollback"
 fi
 swap_restore provider.plist "$REC_PLIST_PATH" "$PLIST_CANDIDATE" "$REC_HAD_PLIST" || recovery_failed "could not restore the previous launchd plist"
+swap_restore engine.plist "$REC_ENGINE_PLIST_PATH" "$ENGINE_PLIST_CANDIDATE" "$REC_HAD_ENGINE_PLIST" || recovery_failed "could not restore the previous engine launchd plist"
 swap_restore legacy-provider.plist "$REC_LEGACY_PLIST_PATH" "$LEGACY_PLIST_CANDIDATE" "$REC_HAD_LEGACY_PLIST" || recovery_failed "could not restore the previous legacy launchd plist"
 swap_restore watchdog-dir "$REC_WATCHDOG_DIR" "$WATCHDOG_DIR_CANDIDATE" "$REC_HAD_WATCHDOG_DIR" || recovery_failed "could not restore the previous watchdog directory"
 swap_restore watchdog.plist "$REC_WATCHDOG_PLIST_PATH" "$WATCHDOG_PLIST_CANDIDATE" "$REC_HAD_WATCHDOG_PLIST" || recovery_failed "could not restore the previous watchdog plist"
 swap_restore legacy-watchdog.plist "$REC_LEGACY_WATCHDOG_PLIST_PATH" "$LEGACY_WATCHDOG_PLIST_CANDIDATE" "$REC_HAD_LEGACY_WATCHDOG_PLIST" || recovery_failed "could not restore the previous legacy watchdog plist"
 sync_recovery_launchd_plist "$REC_PLIST_PATH" "$REC_PLIST_BOOTSTRAP_PATH" "$REC_HAD_PLIST" || recovery_failed "could not republish the previous provider LaunchDaemon plist"
+sync_recovery_launchd_plist "$REC_ENGINE_PLIST_PATH" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" "$REC_HAD_ENGINE_PLIST" || recovery_failed "could not republish the previous engine LaunchDaemon plist"
 sync_recovery_launchd_plist "$REC_LEGACY_PLIST_PATH" "$REC_LEGACY_PLIST_BOOTSTRAP_PATH" "$REC_HAD_LEGACY_PLIST" || recovery_failed "could not republish the previous legacy provider LaunchDaemon plist"
 sync_recovery_launchd_plist "$REC_WATCHDOG_PLIST_PATH" "$REC_WATCHDOG_PLIST_BOOTSTRAP_PATH" "$REC_HAD_WATCHDOG_PLIST" || recovery_failed "could not republish the previous watchdog LaunchDaemon plist"
 sync_recovery_launchd_plist "$REC_LEGACY_WATCHDOG_PLIST_PATH" "$REC_LEGACY_WATCHDOG_PLIST_BOOTSTRAP_PATH" "$REC_HAD_LEGACY_WATCHDOG_PLIST" || recovery_failed "could not republish the previous legacy watchdog LaunchDaemon plist"
@@ -6647,6 +6724,24 @@ restore_lifecycle_state || recovery_failed "could not restore the previous lifec
 # failed transaction cannot survive rollback while a live foreign owner is
 # preserved. The lock files themselves are never touched.
 reconcile_lifecycle_lease || recovery_failed "could not reconcile the lifecycle lease after rollback"
+
+if [ "$REC_ENGINE_WAS_DISABLED" -eq 1 ]; then
+  recovery_launchctl disable "$REC_LAUNCHD_DOMAIN/$REC_ENGINE_LABEL" >/dev/null 2>&1 || recovery_failed "could not restore the disabled engine service state"
+elif [ "$REC_HAD_ENGINE_PLIST" -eq 1 ] || [ "$REC_ENGINE_WAS_ACTIVE" -eq 1 ]; then
+  recovery_launchctl enable "$REC_LAUNCHD_DOMAIN/$REC_ENGINE_LABEL" >/dev/null 2>&1 || recovery_failed "could not restore the enabled engine service state"
+fi
+if [ "$REC_ENGINE_WAS_ACTIVE" -eq 1 ]; then
+  [ "$REC_HAD_ENGINE_PLIST" -eq 1 ] || recovery_failed "previous engine service was active but no previous plist was preserved"
+  recovery_bootstrap_service "$REC_LAUNCHD_DOMAIN" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" "$REC_ENGINE_LABEL" || recovery_bootstrap_failed "could not bootstrap the previous engine service"
+  recovery_launchctl kickstart -k "$REC_LAUNCHD_DOMAIN/$REC_ENGINE_LABEL" >/dev/null 2>&1 || recovery_failed "could not kickstart the previous engine service"
+  service_identity_matches "$REC_ENGINE_LABEL" "$REC_ENGINE_PLIST_BOOTSTRAP_PATH" \
+    "$REC_INSTALL_DIR/malibu-engine" "$REC_INSTALL_DIR/malibu-engine" \
+    || recovery_failed "previous engine service has an unexpected identity"
+else
+  if recovery_launchctl print "$REC_LAUNCHD_DOMAIN/$REC_ENGINE_LABEL" >/dev/null 2>&1; then
+    recovery_failed "engine service is active even though it was inactive before the failed install"
+  fi
+fi
 
 if [ "$REC_SERVICE_WAS_DISABLED" -eq 1 ]; then
   recovery_launchctl disable "$REC_LAUNCHD_DOMAIN/$REC_PROVIDER_LABEL" >/dev/null 2>&1 || recovery_failed "could not restore the disabled provider service state"
@@ -7272,6 +7367,12 @@ stop_owned_manual_provider() {
 
 begin_install_transaction() {
   [ "$DRY_RUN" -eq 0 ] || return 0
+  : "${ENGINE_LABEL:=live.malibu.engine}"
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
+  : "${ENGINE_PLIST_BOOTSTRAP_PATH:=$ENGINE_PLIST_PATH}"
+  : "${INSTALL_TX_HAD_ENGINE_PLIST:=0}"
+  : "${INSTALL_TX_ENGINE_WAS_ACTIVE:=0}"
+  : "${INSTALL_TX_ENGINE_WAS_DISABLED:=0}"
   assert_install_lock_ownership
   validate_transaction_path_kinds
   if [ "${REPAIR_EXISTING_INSTALL:-0}" -eq 1 ]; then
@@ -7331,6 +7432,14 @@ begin_install_transaction() {
       || die 70 "could not stage and verify the previous launchd plist; current install was not changed (partial recovery data: $recovery_staging)"
     INSTALL_TX_HAD_PLIST=1
   fi
+  if [ -f "$ENGINE_PLIST_PATH" ]; then
+    verify_published_launchd_plist "$ENGINE_PLIST_PATH" "$ENGINE_PLIST_BOOTSTRAP_PATH" \
+      || die 70 "managed engine plist does not match the published LaunchDaemon plist; current install was not changed"
+    stage_install_tx_plist "$ENGINE_PLIST_PATH" "$recovery_staging/engine.plist" \
+      "$ENGINE_LABEL" "$INSTALL_DIR/malibu-engine" "$INSTALL_DIR/malibu-engine" "" "${HEADLESS_USER:-}" \
+      || die 70 "could not stage and verify the previous engine launchd plist; current install was not changed (partial recovery data: $recovery_staging)"
+    INSTALL_TX_HAD_ENGINE_PLIST=1
+  fi
   if [ -d "$WATCHDOG_DIR" ]; then
     stage_install_tx_path "$WATCHDOG_DIR" "$recovery_staging/watchdog-dir" directory \
       || die 70 "could not stage and verify the previous watchdog directory; current install was not changed (partial recovery data: $recovery_staging)"
@@ -7378,6 +7487,9 @@ begin_install_transaction() {
     "$PROVIDER_LABEL" "$PLIST_PATH" "$PLIST_BOOTSTRAP_PATH" \
     "$INSTALL_DIR/macprovider-cli" "$BINARY_PATH" "$dangling_repair_incumbent"
   release_dangling_launchd_registration \
+    "$ENGINE_LABEL" "$ENGINE_PLIST_PATH" "$ENGINE_PLIST_BOOTSTRAP_PATH" \
+    "$INSTALL_DIR/malibu-engine" "$INSTALL_DIR/malibu-engine"
+  release_dangling_launchd_registration \
     "$LEGACY_PROVIDER_LABEL" "$LEGACY_PLIST_PATH" "$LEGACY_PLIST_BOOTSTRAP_PATH" \
     "$INSTALL_DIR/macprovider-cli" "$BINARY_PATH"
   # The watchdog tuples must accept all three programs the snapshot/reclaim
@@ -7392,6 +7504,12 @@ begin_install_transaction() {
     "${WATCHDOG_BOOTSTRAP_PATH:-$WATCHDOG_PATH}" "$WATCHDOG_DIR/watchdog.sh" "$WATCHDOG_PATH"
   if launchctl_service print "$LAUNCHD_DOMAIN/$PROVIDER_LABEL" >/dev/null 2>&1; then
     INSTALL_TX_SERVICE_WAS_ACTIVE=1
+  fi
+  if launchctl_service print "$LAUNCHD_DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1; then
+    INSTALL_TX_ENGINE_WAS_ACTIVE=1
+  fi
+  if launchd_label_is_disabled "$ENGINE_LABEL"; then
+    INSTALL_TX_ENGINE_WAS_DISABLED=1
   fi
   if launchctl_service print "$LAUNCHD_DOMAIN/$LEGACY_PROVIDER_LABEL" >/dev/null 2>&1; then
     INSTALL_TX_LEGACY_SERVICE_WAS_ACTIVE=1
@@ -7443,6 +7561,11 @@ begin_install_transaction() {
     rm -rf -- "$recovery_staging" \
       || die 70 "loaded provider has no recoverable launchd plist and partial recovery data could not be removed"
     die 70 "loaded provider has no recoverable launchd plist; current install was not changed"
+  fi
+  if [ "$INSTALL_TX_ENGINE_WAS_ACTIVE" -eq 1 ] && [ "$INSTALL_TX_HAD_ENGINE_PLIST" -ne 1 ]; then
+    rm -rf -- "$recovery_staging" \
+      || die 70 "loaded engine has no recoverable launchd plist and partial recovery data could not be removed"
+    die 70 "loaded engine has no recoverable launchd plist; current install was not changed"
   fi
   if [ "$INSTALL_TX_LEGACY_SERVICE_WAS_ACTIVE" -eq 1 ] && [ "$INSTALL_TX_HAD_LEGACY_PLIST" -ne 1 ]; then
     rm -rf -- "$recovery_staging" \
@@ -8969,6 +9092,9 @@ release_dangling_launchd_registration() {
 # and its executable must be one of the provider/watchdog paths emitted by
 # this installer; otherwise an unrelated job cannot be stopped accidentally.
 reclaim_launchd_service() {
+  : "${ENGINE_LABEL:=live.malibu.engine}"
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
+  : "${ENGINE_PLIST_BOOTSTRAP_PATH:=$ENGINE_PLIST_PATH}"
   local label="$1"
   local service_target="$LAUNCHD_DOMAIN/$label"
   local expected_program
@@ -8986,6 +9112,12 @@ reclaim_launchd_service() {
       fi
       expected_plist="$PLIST_BOOTSTRAP_PATH"
       had_plist="${INSTALL_TX_HAD_PLIST:-0}"
+      ;;
+    "$ENGINE_LABEL")
+      expected_program="$INSTALL_DIR/malibu-engine"
+      legacy_program=""
+      expected_plist="$ENGINE_PLIST_BOOTSTRAP_PATH"
+      had_plist="${INSTALL_TX_HAD_ENGINE_PLIST:-0}"
       ;;
     "$WATCHDOG_LABEL")
       expected_program="${WATCHDOG_BOOTSTRAP_PATH:-$WATCHDOG_PATH}"
@@ -10439,6 +10571,12 @@ stage_bundled_repair_payload() {
     || die 5 "staged bundled macprovider-cli is not executable"
   macos_dir="$bundled_app/Contents/MacOS"
   resources_dir="$bundled_app/Contents/Resources"
+  if [ -f "$macos_dir/malibu-engine" ]; then
+    cp -p "$macos_dir/malibu-engine" "$staging_dir/malibu-engine" \
+      || die 5 "failed to stage the Malibu.app bundled malibu-engine"
+    chmod 0755 "$staging_dir/malibu-engine" \
+      || die 5 "failed to mark the staged bundled malibu-engine executable"
+  fi
   [ -f "$macos_dir/mlx.metallib" ] \
     || die 5 "Malibu.app is missing mlx.metallib next to the bundled provider CLI"
   cp -p "$macos_dir/mlx.metallib" "$staging_dir/mlx.metallib" \
@@ -10454,6 +10592,7 @@ stage_bundled_repair_payload() {
     cp -p "$resources_dir/THIRD-PARTY-NOTICES.txt" "$staging_dir/THIRD-PARTY-NOTICES.txt" \
       || die 5 "failed to stage THIRD-PARTY-NOTICES.txt from Malibu.app"
   fi
+  validate_staged_engine_manifest_parity "$staging_dir"
   staged_version="$("$staging_dir/macprovider-cli" --version 2>/dev/null | tr -d '\r\n')" \
     || die 5 "bundled provider CLI did not report a version"
   case "$staged_version" in
@@ -10735,6 +10874,7 @@ validate_staged_entries() {
   entries="$1"
   label="$2"
   has_binary=0
+  has_engine_binary=0
   has_metallib=0
   has_bundle=0
   has_bundled_metallib=0
@@ -10748,6 +10888,7 @@ validate_staged_entries() {
   has_catalog_rate_card=0
   has_catalog_rate_card_signature=0
   has_compatibility_set=0
+  has_local_engine_plist=0
   has_local_install_contract=0
   has_local_provider_plist=0
   has_local_updater_metadata=0
@@ -10771,6 +10912,9 @@ validate_staged_entries() {
       macprovider-cli)
         has_binary=1
         ;;
+      malibu-engine)
+        has_engine_binary=1
+        ;;
       mlx.metallib)
         has_metallib=1
         ;;
@@ -10784,6 +10928,9 @@ validate_staged_entries() {
         has_compatibility_set=1
         ;;
       compatibility-set-local|compatibility-set-local/)
+        ;;
+      compatibility-set-local/engine-launch-agent.plist.template)
+        has_local_engine_plist=1
         ;;
       compatibility-set-local/install.sh)
         has_local_install_contract=1
@@ -10882,7 +11029,28 @@ EOF
       [ "$has_local_watchdog_plist" -eq 1 ] || die 5 "$label does not contain the watchdog launchd template"
       [ "$has_local_watchdog_script" -eq 1 ] || die 5 "$label does not contain the watchdog script"
     fi
+    [ "$has_engine_binary" -eq "$has_local_engine_plist" ] || die 5 "$label has mismatched malibu-engine binary and engine launchd template"
   fi
+}
+
+validate_staged_engine_manifest_parity() {
+  local root_dir="$1"
+  [ -f "$root_dir/compatibility-set.json" ] || return 0
+  python3 - "$root_dir/compatibility-set.json" "$root_dir/malibu-engine" "$root_dir/compatibility-set-local/engine-launch-agent.plist.template" "${EMERGENCY_ROLLBACK:-0}" <<'PY' || die 5 "staged compatibility-set.json conflicts with split-engine artifacts"
+import json, os, sys
+emergency = sys.argv[4] == "1"
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+if not isinstance(doc, dict):
+    sys.exit(0 if emergency else 1)
+signed = doc.get("signed")
+if not isinstance(signed, dict) or not isinstance(signed.get("components"), dict):
+    sys.exit(0 if emergency else 1)
+declared = "malibu_engine" in signed["components"]
+has_bin = os.path.exists(sys.argv[2])
+has_tpl = os.path.exists(sys.argv[3])
+if declared != has_bin or declared != has_tpl:
+    sys.exit(1)
+PY
 }
 
 # Gatekeeper (`spctl -a -t install`) is the notarization/tamper gate and works
@@ -10966,6 +11134,7 @@ stage_release_payload() {
   esac
   chmod +x "$staging_dir/macprovider-cli" 2>/dev/null || true
   [ -x "$staging_dir/macprovider-cli" ] || die 5 "staged macprovider-cli is not executable"
+  validate_staged_engine_manifest_parity "$staging_dir"
   MACPROVIDER_CLI_EXECUTABLE="$staging_dir/macprovider-cli"
 }
 
@@ -11761,6 +11930,10 @@ use_fresh_recommendation_if_available() {
 }
 
 install_binary() {
+  : "${SPLIT_ENGINE:=0}"
+  : "${SPLIT_ENGINE_EXPLICIT:=0}"
+  : "${ENGINE_LABEL:=live.malibu.engine}"
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
   if [ "${INSTALL_TX_ACTIVE:-0}" -eq 1 ] && [ -n "${INSTALL_TX_BACKUP:-}" ]; then
     assert_install_lock_ownership
   fi
@@ -11773,6 +11946,25 @@ install_binary() {
   if [ -z "$staging_dir" ] || [ ! -x "$staging_dir/macprovider-cli" ]; then
     stage_release_payload
   fi
+  validate_staged_engine_manifest_parity "$staging_dir"
+
+  local incumbent_split_installed=0
+  if [ -f "$ENGINE_PLIST_PATH" ] || grep -qF -- "--attach-engine" "$PLIST_PATH" 2>/dev/null; then
+    incumbent_split_installed=1
+  elif [ "${NO_LAUNCHD:-0}" != "1" ] && launchctl_service print "$LAUNCHD_DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1; then
+    incumbent_split_installed=1
+  fi
+
+  if [ "${SPLIT_ENGINE_EXPLICIT:-0}" -eq 0 ] && [ "$SPLIT_ENGINE" = "0" ] && [ "$incumbent_split_installed" -eq 1 ]; then
+    if [ -f "$staging_dir/malibu-engine" ]; then
+      SPLIT_ENGINE=1
+    elif [ "${EMERGENCY_ROLLBACK:-0}" != "1" ]; then
+      die 5 "refusing unplanned Stage B -> Stage A downgrade without malibu-engine while split-engine install is present (set MACPROVIDER_SPLIT_ENGINE=0 to opt out)"
+    fi
+  fi
+  if [ "$SPLIT_ENGINE" = "1" ] && [ ! -f "$staging_dir/malibu-engine" ]; then
+    die 5 "MACPROVIDER_SPLIT_ENGINE=1 requires malibu-engine in release payload"
+  fi
 
   # CRITICAL: mlx-swift loads Metal kernels from mlx.metallib and/or
   # .bundle directories adjacent to the binary. We install the REAL binary
@@ -11784,6 +11976,13 @@ install_binary() {
   real_binary="$INSTALL_DIR/macprovider-cli"
   atomic_replace_provider_binary "$staging_dir/macprovider-cli" "$real_binary" \
     || die 5 "could not atomically activate the verified provider binary"
+  real_engine_binary="$INSTALL_DIR/malibu-engine"
+  if [ -f "$staging_dir/malibu-engine" ]; then
+    atomic_replace_provider_binary "$staging_dir/malibu-engine" "$real_engine_binary" \
+      || die 5 "could not atomically activate the verified engine binary"
+  elif [ "${NO_LAUNCHD:-0}" != "1" ]; then
+    rm -f "$real_engine_binary"
+  fi
 
   # Metal resources live alongside the real binary (where mlx-swift looks).
   rm -f "$INSTALL_DIR/mlx.metallib"
@@ -11849,7 +12048,7 @@ check_install_dir_clean() {
   local entries
   # F-603-V7-7: warn on mixed-state directories such as leftover Python
   # virtualenvs, but do not block an otherwise valid partner upgrade.
-  entries=$(ls -A "$INSTALL_DIR" 2>/dev/null | grep -vE '^(macprovider-cli(\.v[0-9.]+\.bak)?|mlx\.metallib|THIRD-PARTY-NOTICES\.txt|compatibility-set\.json|compatibility-set-local|catalog-release|.*\.bundle)$' | head -20 || true)
+  entries=$(ls -A "$INSTALL_DIR" 2>/dev/null | grep -vE '^(macprovider-cli(\.v[0-9.]+\.bak)?|malibu-engine|mlx\.metallib|THIRD-PARTY-NOTICES\.txt|compatibility-set\.json|compatibility-set-local|catalog-release|.*\.bundle)$' | head -20 || true)
   if [ -n "$entries" ]; then
     log "WARNING: $INSTALL_DIR contains non-macprovider entries:"
     while IFS= read -r entry; do
@@ -12011,6 +12210,10 @@ PY
 }
 
 install_plist() {
+  : "${SPLIT_ENGINE:=0}"
+  : "${ENGINE_LABEL:=live.malibu.engine}"
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
+  : "${ENGINE_PLIST_BOOTSTRAP_PATH:=$ENGINE_PLIST_PATH}"
   if [ "${INSTALL_TX_ACTIVE:-0}" -eq 1 ]; then
     assert_install_lock_ownership
   fi
@@ -12020,6 +12223,9 @@ install_plist() {
   if [ "$NO_LAUNCHD" = "1" ]; then
     log "Skipping launchd service install (MACPROVIDER_NO_LAUNCHD=1 expert/debug override)."
     return
+  fi
+  if [ "$SPLIT_ENGINE" = "1" ] && [ "$HEADLESS" = "1" ]; then
+    die 7 "MACPROVIDER_SPLIT_ENGINE=1 is not supported with MACPROVIDER_HEADLESS=1"
   fi
   if [ "$HEADLESS" = "1" ]; then
     log "Installing as a headless LaunchDaemon for fleet user $HEADLESS_USER."
@@ -12039,6 +12245,55 @@ install_plist() {
     || die 5 "could not reclaim existing provider launchd service"
   reclaim_legacy_launchd_service "$LEGACY_PROVIDER_LABEL" "$LEGACY_PLIST_BOOTSTRAP_PATH" "$INSTALL_DIR/macprovider-cli" "$BINARY_PATH" \
     || die 5 "could not reclaim legacy provider launchd service"
+  if [ "$SPLIT_ENGINE" = "1" ]; then
+    [ "$HEADLESS" != "1" ] || die 7 "MACPROVIDER_SPLIT_ENGINE=1 is not supported with MACPROVIDER_HEADLESS=1"
+    [ -x "$INSTALL_DIR/malibu-engine" ] || die 5 "MACPROVIDER_SPLIT_ENGINE=1 requires $INSTALL_DIR/malibu-engine"
+    reclaim_launchd_service "$ENGINE_LABEL" \
+      || die 5 "could not reclaim existing engine launchd service"
+    render_engine_plist \
+      | write_atomic_install_file "$ENGINE_PLIST_PATH" \
+      || die 5 "could not publish rendered engine launchd plist safely"
+    plutil -lint "$ENGINE_PLIST_PATH" >/dev/null || die 5 "rendered engine launchd plist is invalid"
+    if [ "${INSTALL_TX_ACTIVE:-0}" -eq 1 ] && [ -n "${INSTALL_TX_BACKUP:-}" ]; then
+      write_install_tx_marker "$INSTALL_TX_BACKUP/engine-service-created" \
+        || die 70 "could not durably record the engine launchd mutation"
+    fi
+    publish_launchd_plist "$ENGINE_PLIST_PATH" "$ENGINE_PLIST_BOOTSTRAP_PATH" \
+      "$ENGINE_LABEL" "$INSTALL_DIR/malibu-engine" \
+      || die 5 "failed to publish engine launchd service plist"
+    launchctl_service enable "$LAUNCHD_DOMAIN/$ENGINE_LABEL" || die 5 "failed to enable engine launchd service"
+    launchctl_service bootstrap "$LAUNCHD_DOMAIN" "$ENGINE_PLIST_BOOTSTRAP_PATH" || die 5 "failed to load engine launchd service"
+    if [ "${MACPROVIDER_SKIP_ENGINE_SOCKET_WAIT:-0}" != "1" ]; then
+      local eng_sock="${MACPROVIDER_ENGINE_SOCKET:-$HOME/Library/Application Support/macprovider/engine/engine.sock}"
+      local eng_ready_timeout_s="${MACPROVIDER_ENGINE_READY_TIMEOUT_S:-900}"
+      local eng_deadline=$(( $(date +%s) + eng_ready_timeout_s ))
+      local eng_sock_ready=0
+      while [ "$(date +%s)" -lt "$eng_deadline" ]; do
+        if python3 - "$eng_sock" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(1.0)
+try:
+    s.connect(sys.argv[1])
+finally:
+    s.close()
+PY
+        then
+          eng_sock_ready=1
+          break
+        fi
+        if ! launchctl_service print "$LAUNCHD_DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1; then
+          die 5 "$ENGINE_LABEL exited before opening $eng_sock"
+        fi
+        sleep 1
+      done
+      [ "$eng_sock_ready" -eq 1 ] || die 5 "$ENGINE_LABEL did not open $eng_sock within ${eng_ready_timeout_s}s"
+    fi
+  else
+    reclaim_launchd_service "$ENGINE_LABEL" \
+      || die 5 "could not reclaim existing engine launchd service"
+    rm -f "$ENGINE_PLIST_PATH"
+  fi
   render_plist "$model" "$provider_id" "$coordinator_url" \
     | write_atomic_install_file "$PLIST_PATH" \
     || die 5 "could not publish rendered launchd plist safely"
@@ -12054,6 +12309,77 @@ install_plist() {
   launchctl_service enable "$LAUNCHD_DOMAIN/$PROVIDER_LABEL" || die 5 "failed to enable launchd service"
   launchctl_service bootstrap "$LAUNCHD_DOMAIN" "$PLIST_BOOTSTRAP_PATH" || die 5 "failed to load launchd service"
   LAUNCHD_INSTALLED=1
+}
+
+render_engine_plist() {
+  user_home="$(xml_escape "$HOME")"
+  install_dir="$(xml_escape "$INSTALL_DIR")"
+  config_path="$(xml_escape "$CONFIG_PATH")"
+  engine_binary_path="$(xml_escape "$INSTALL_DIR/malibu-engine")"
+  log_dir="$(xml_escape "$LOG_DIR")"
+  template_path="$INSTALL_DIR/compatibility-set-local/engine-launch-agent.plist.template"
+  if [ -f "$template_path" ]; then
+    python3 - "$template_path" "$engine_binary_path" "$config_path" "$log_dir" "$user_home" "$install_dir" <<'PY'
+import pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+for token, value in (
+    ("__ENGINE_BINARY_PATH__", sys.argv[2]),
+    ("__CONFIG_PATH__", sys.argv[3]),
+    ("__LOG_DIR__", sys.argv[4]),
+    ("__USER_HOME__", sys.argv[5]),
+    ("__INSTALL_DIR__", sys.argv[6]),
+):
+    raw = raw.replace(token, value)
+sys.stdout.write(raw)
+PY
+    return 0
+  fi
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>live.malibu.engine</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$engine_binary_path</string>
+    <string>serve</string>
+    <string>--config</string>
+    <string>$config_path</string>
+    <string>--engine-port</string>
+    <string>18080</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>$log_dir/malibu-engine.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>$log_dir/malibu-engine.err.log</string>
+  <key>WorkingDirectory</key>
+  <string>$install_dir</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>$user_home</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$user_home/.local/bin</string>
+    <key>MACPROVIDER_CONFIG</key>
+    <string>$config_path</string>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ProcessType</key>
+  <string>Standard</string>
+</dict>
+</plist>
+EOF
 }
 
 render_plist() {
@@ -12088,6 +12414,10 @@ render_plist() {
     provider_watchdog_state_entry="    <key>MACPROVIDER_WATCHDOG_STATE_DIR</key>
     <string>$(xml_escape "${HEADLESS_WATCHDOG_STATE_DIR:-/Library/Application Support/macprovider/watchdog-state}")</string>"
   fi
+  provider_attach_arg=""
+  if [ "${SPLIT_ENGINE:-0}" = "1" ]; then
+    provider_attach_arg="    <string>--attach-engine</string>"
+  fi
   cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
@@ -12103,6 +12433,7 @@ $launchd_user_entry
     <string>serve</string>
     <string>--config</string>
     <string>$config_path</string>
+$provider_attach_arg
   </array>
   <key>RunAtLoad</key>
   <true/>
@@ -13700,6 +14031,9 @@ PY
 }
 
 write_install_manifest() {
+  : "${SPLIT_ENGINE:=0}"
+  : "${ENGINE_LABEL:=live.malibu.engine}"
+  : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
   if [ "${INSTALL_TX_ACTIVE:-0}" -eq 1 ]; then
     assert_install_lock_ownership
   fi
@@ -13710,12 +14044,21 @@ write_install_manifest() {
   fi
   mkdir -p "$MANIFEST_DIR"
   labels_json="[]"
-  if [ "$LAUNCHD_INSTALLED" -eq 1 ] && [ "$WATCHDOG_INSTALLED" -eq 1 ]; then
+  if [ "$LAUNCHD_INSTALLED" -eq 1 ] && [ "$SPLIT_ENGINE" = "1" ] && [ "$WATCHDOG_INSTALLED" -eq 1 ]; then
+    labels_json='["live.malibu.provider","live.malibu.engine","live.malibu.provider-watchdog"]'
+  elif [ "$LAUNCHD_INSTALLED" -eq 1 ] && [ "$SPLIT_ENGINE" = "1" ]; then
+    labels_json='["live.malibu.provider","live.malibu.engine"]'
+  elif [ "$LAUNCHD_INSTALLED" -eq 1 ] && [ "$WATCHDOG_INSTALLED" -eq 1 ]; then
     labels_json='["live.malibu.provider","live.malibu.provider-watchdog"]'
   elif [ "$LAUNCHD_INSTALLED" -eq 1 ]; then
     labels_json='["live.malibu.provider"]'
   elif [ "$WATCHDOG_INSTALLED" -eq 1 ]; then
     labels_json='["live.malibu.provider-watchdog"]'
+  fi
+  if [ "$SPLIT_ENGINE" = "1" ]; then
+    plists_json="$(printf '[\n    %s,\n    %s,\n    %s\n  ]' "$(json_escape "$PLIST_PATH")" "$(json_escape "$ENGINE_PLIST_PATH")" "$(json_escape "$WATCHDOG_PLIST_PATH")")"
+  else
+    plists_json="$(printf '[\n    %s,\n    %s\n  ]' "$(json_escape "$PLIST_PATH")" "$(json_escape "$WATCHDOG_PLIST_PATH")")"
   fi
   write_atomic_install_file "$MANIFEST_PATH" 0600 <<EOF
 {
@@ -13728,10 +14071,7 @@ write_install_manifest() {
   "binary_path": $(json_escape "$INSTALL_DIR/macprovider-cli"),
   "symlink_path": $(json_escape "$BINARY_PATH"),
   "launchd_labels": $labels_json,
-  "launchd_plists": [
-    $(json_escape "$PLIST_PATH"),
-    $(json_escape "$WATCHDOG_PLIST_PATH")
-  ],
+  "launchd_plists": $plists_json,
   "data_dirs": [
     $(json_escape "$INSTALL_DIR"),
     $(json_escape "$LOG_DIR"),
@@ -14372,6 +14712,7 @@ PY
   provider_component_version="$(tr -d '\r\n' < "$provider_component_version_file")"
   validate_staged_acceptance_provider_component "$provider_component_version"
   validate_acceptance_provider_component_target "$provider_component_version"
+  validate_staged_engine_manifest_parity "$staging_dir"
   log "Acceptance compatibility-set signature and exact candidate identity verified."
 }
 
@@ -14884,6 +15225,7 @@ def release_tree_sha256(root_path):
 def validate_release_backup(root_path, expected_sha256):
     reject_owned_path(root_path)
     allowed = lambda name: name in {
+        "malibu-engine",
         "mlx.metallib",
         "THIRD-PARTY-NOTICES.txt",
         "compatibility-set.json",

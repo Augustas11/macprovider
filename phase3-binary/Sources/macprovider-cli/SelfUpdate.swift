@@ -111,6 +111,7 @@ struct SelfUpdate {
     /// (#2036). The largest asset is under 50 MB today.
     static let maxReleaseAssetBytes: Int64 = 256 * 1_024 * 1_024
     static let launchdLabel = "live.malibu.provider"
+    static let engineLaunchdLabel = "live.malibu.engine"
     static let watchdogLaunchdLabel = "live.malibu.provider-watchdog"
     static let providerReloadLaunchdLabel = "\(launchdLabel)-compatibility-reload"
     static let legacyProviderReloadLaunchdLabelPrefix = "\(providerReloadLaunchdLabel)."
@@ -808,6 +809,30 @@ struct SelfUpdate {
             stagedVersionOutput,
             targetVersion: compatibilityManifest.providerCLIVersion
         )
+        let stagedEngineBinary = newBinary.deletingLastPathComponent().appendingPathComponent("malibu-engine")
+        let hasStagedEngineBinary = FileManager.default.fileExists(atPath: stagedEngineBinary.path)
+        if compatibilityManifest.includesMalibuEngine {
+            guard hasStagedEngineBinary else {
+                throw UpdateError.missingReleaseResource("malibu-engine")
+            }
+        } else if hasStagedEngineBinary {
+            throw UpdateError.compatibilityManifestInvalid("stage_a_unexpected_malibu_engine")
+        }
+        if markerStore.hasActiveSplitEngineInstallation(),
+           !compatibilityManifest.includesMalibuEngine
+        {
+            throw UpdateError.compatibilityManifestInvalid("split_engine_stage_a_downgrade_disallowed")
+        }
+        if hasStagedEngineBinary {
+            if stagedCLIValidator == nil {
+                try validateStagedBinaryIdentity(stagedEngineBinary, identifier: "live.malibu.provider.engine")
+            }
+            if compatibilityManifest.includesMalibuEngine || stagedCLIValidator == nil {
+                let engineVersionOutput = try processOutput(stagedEngineBinary.path, arguments: ["--version"])
+                let expectedEngineVersion = compatibilityManifest.malibuEngineVersion ?? compatibilityManifest.providerCLIVersion
+                try Self.requireStagedBinaryVersion(engineVersionOutput, targetVersion: expectedEngineVersion)
+            }
+        }
         let stagedMalibuApp = if let malibuBundleStager {
             try malibuBundleStager(malibuDMGURL, tempDir, compatibilityManifest, newBinary)
         } else {
@@ -1518,25 +1543,89 @@ struct SelfUpdate {
             }
             throw error
         }
-        if let lease = maintenanceLease, let current {
+        var preparedHandoffInputs: (providerID: String, targetSHA256: String)?
+        if maintenanceLease != nil, let current {
             do {
                 guard let providerID = providerID?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !providerID.isEmpty else {
                     throw ProviderLifecycleLeaseError.invalidHandoffField("provider_id")
                 }
+                preparedHandoffInputs = (
+                    providerID: providerID,
+                    targetSHA256: try AutoUpdateMarkerStore.sha256(file: current)
+                )
+            } catch {
+                try restoreAppliedUpdate(pendingMarker)
+                throw error
+            }
+        }
+        let preReloadedEngineForRestart = restartLaunchd == nil
+            && replaceBinary == nil
+            && Self.hasInstalledProviderLaunchdPlist()
+        if preReloadedEngineForRestart {
+            let leaseDuration = TimeInterval(max(60, compatibilityManifest?.maintenanceLeaseSeconds ?? 10 * 60))
+            let lease = maintenanceLease
+            let renewalTask: Task<Void, Never>? = lease.map { activeLease in
+                let store = lifecycleLeaseStore
+                return Task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 30_000_000_000)
+                        if Task.isCancelled { break }
+                        _ = try? store.renew(leaseID: activeLease.leaseID, duration: leaseDuration)
+                    }
+                }
+            }
+            let homeDir = markerStore.homeDirectory
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try Self.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: homeDir)
+                }.value
+                renewalTask?.cancel()
+                if let lease {
+                    _ = try? lifecycleLeaseStore.renew(leaseID: lease.leaseID, duration: leaseDuration)
+                }
+            } catch let restartError {
+                renewalTask?.cancel()
+                do {
+                    _ = try lifecycleStateStore.transition(
+                        to: .rollbackInProgress,
+                        reasonCode: "updated_service_restart_failed",
+                        writer: .updater,
+                        compatibilitySetID: compatibilityManifest?.compatibilitySetID,
+                        operationID: lifecycleOperationID
+                    )
+                    try restoreAppliedUpdate(pendingMarker, reloadLaunchdJobs: rollbackReplacement == nil)
+                    if let maintenanceLease {
+                        _ = try? lifecycleLeaseStore.clear(ifLeaseID: maintenanceLease.leaseID)
+                    }
+                    startupHandoffPrepared = false
+                } catch let rollbackError {
+                    throw UpdateError.restartFailedRollbackFailed(
+                        restart: String(describing: restartError),
+                        rollback: String(describing: rollbackError)
+                    )
+                }
+                throw UpdateError.restartFailedRollbackRestored(
+                    restart: String(describing: restartError),
+                    recoveryCommand: restartRecoveryCommand()
+                )
+            }
+        }
+        if let lease = maintenanceLease, let current, let preparedHandoffInputs {
+            do {
                 _ = try lifecycleLeaseStore.prepareStartupHandoff(
                     maintenanceLeaseID: lease.leaseID,
                     operationID: lifecycleOperationID,
-                    providerID: providerID,
+                    providerID: preparedHandoffInputs.providerID,
                     serviceIdentity: Self.launchdLabel,
                     targetExecutablePath: current.path,
-                    targetExecutableSHA256: try AutoUpdateMarkerStore.sha256(file: current),
+                    targetExecutableSHA256: preparedHandoffInputs.targetSHA256,
                     handoffDuration: 60,
                     startupLeaseDuration: TimeInterval(compatibilityManifest?.readinessTimeoutSeconds ?? 300)
                 )
                 startupHandoffPrepared = true
             } catch {
-                try restoreAppliedUpdate(pendingMarker)
+                try restoreAppliedUpdate(pendingMarker, reloadLaunchdJobs: preReloadedEngineForRestart)
                 throw error
             }
         }
@@ -1550,7 +1639,7 @@ struct SelfUpdate {
             if let restartLaunchd {
                 try restartLaunchd()
             } else {
-                try restartLaunchdIfInstalled()
+                try restartLaunchdIfInstalled(reloadEngine: !preReloadedEngineForRestart)
             }
         } catch let restartError {
             do {
@@ -1650,12 +1739,21 @@ struct SelfUpdate {
         guard let pendingMarker else {
             throw UpdateError.rollbackUnavailable
         }
-        let restored = try markerStore.restoreBackupAwaitingPreviousReadiness(pendingMarker)
+        let home = markerStore.homeDirectory
+        let shouldReloadEngineBeforeDeadlineBump = reloadLaunchdJobs && restartLaunchd == nil
+        let restored = try markerStore.restoreBackupAwaitingPreviousReadiness(
+            pendingMarker,
+            beforeMarkAwaitingReadiness: {
+                if shouldReloadEngineBeforeDeadlineBump {
+                    try Self.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
+                }
+            }
+        )
         if reloadLaunchdJobs {
             if let restartLaunchd {
                 try restartLaunchd()
             } else {
-                try restartLaunchdIfInstalled()
+                try restartLaunchdIfInstalled(reloadEngine: false)
             }
         }
         if restored.transactionState == nil {
@@ -2046,10 +2144,11 @@ struct SelfUpdate {
         return false
     }
 
-    private func restartLaunchdIfInstalled() throws {
-        let homeDirectory = FileManager.default.homeDirectoryForCurrentUser
+    static func hasInstalledProviderLaunchdPlist(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
         let launchAgents = homeDirectory.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
-        let hasProviderPlist = [
+        return [
             Self.launchdLabel,
             Self.legacyLaunchdLabel,
         ].contains { label in
@@ -2057,7 +2156,11 @@ struct SelfUpdate {
                 atPath: launchAgents.appendingPathComponent("\(label).plist").path
             )
         }
-        guard hasProviderPlist else {
+    }
+
+    private func restartLaunchdIfInstalled(reloadEngine: Bool = true) throws {
+        let homeDirectory = FileManager.default.homeDirectoryForCurrentUser
+        guard Self.hasInstalledProviderLaunchdPlist(homeDirectory: homeDirectory) else {
             return
         }
         do {
@@ -2071,7 +2174,8 @@ struct SelfUpdate {
                         arguments: arguments,
                         allowFailure: allowFailure
                     )
-                }
+                },
+                reloadEngine: reloadEngine
             )
         } catch {
             throw LaunchdRestartFailure(
@@ -2143,17 +2247,157 @@ struct SelfUpdate {
         return [["bootstrap", domain, plistPath]]
     }
 
+    static func defaultWaitForEngineSocket(
+        homeDirectory: URL,
+        uid: uid_t = getuid(),
+        timeoutSeconds: TimeInterval = 900,
+        serviceLoaded: (String) throws -> Bool = { try SelfUpdate.launchctlServiceLoadedOrThrow(label: $0) }
+    ) throws {
+        let launchAgents = homeDirectory.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        let providerPlist = launchAgents.appendingPathComponent("\(launchdLabel).plist")
+        var socketURL = homeDirectory.appendingPathComponent("Library/Application Support/macprovider/engine/engine.sock")
+        if let data = try? Data(contentsOf: providerPlist),
+           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let args = plist["ProgramArguments"] as? [String],
+           let idx = args.firstIndex(of: "--engine-socket"),
+           idx + 1 < args.count {
+            let raw = (args[idx + 1] as NSString).expandingTildeInPath
+            if !raw.isEmpty {
+                socketURL = URL(fileURLWithPath: raw)
+            }
+        }
+        let deadline = Date().addingTimeInterval(max(0.05, timeoutSeconds))
+        while Date() < deadline {
+            if canConnectUnixSocket(path: socketURL.path) {
+                return
+            }
+            if (try? serviceLoaded(engineLaunchdLabel)) != true {
+                throw UpdateError.processFailed("wait_for_engine_socket \(socketURL.path) (service_not_loaded)", 1)
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        if canConnectUnixSocket(path: socketURL.path) {
+            return
+        }
+        throw UpdateError.processFailed("wait_for_engine_socket \(socketURL.path) (timeout)", 1)
+    }
+
+    private static func canConnectUnixSocket(path: String) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK else {
+            return false
+        }
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        guard path.utf8.count < MemoryLayout.size(ofValue: addr.sun_path) else { return false }
+        _ = path.withCString { cstr in
+            withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+                strncpy(buf.baseAddress!.assumingMemoryBound(to: CChar.self), cstr, buf.count - 1)
+            }
+        }
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        return rc == 0
+    }
+
+    static func bootstrapEngineLaunchdIfNeeded(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        uid: uid_t = getuid(),
+        serviceLoaded: (String) throws -> Bool = { try SelfUpdate.launchctlServiceLoadedOrThrow(label: $0) },
+        servicePresent: (String) throws -> Bool = SelfUpdate.launchctlServicePresent,
+        runLaunchctl: ([String], Bool) throws -> Void = { arguments, allowFailure in
+            _ = try SelfUpdate.runLaunchctlCommand(arguments: arguments, allowFailure: allowFailure)
+        }
+    ) throws -> Bool {
+        let enginePlist = homeDirectory
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+            .appendingPathComponent("\(engineLaunchdLabel).plist")
+        let domain = "gui/\(uid)"
+        if FileManager.default.fileExists(atPath: enginePlist.path) {
+            if try servicePresent(engineLaunchdLabel) {
+                try fenceLaunchdServiceIfPresent(
+                    label: engineLaunchdLabel,
+                    uid: uid,
+                    servicePresent: servicePresent,
+                    runLaunchctl: runLaunchctl
+                )
+            } else if (try? serviceLoaded(engineLaunchdLabel)) == true {
+                try runLaunchctl(["bootout", "\(domain)/\(engineLaunchdLabel)"], true)
+            }
+            try runLaunchctl(["bootstrap", domain, enginePlist.path], false)
+            return true
+        } else if (try? servicePresent(engineLaunchdLabel)) == true {
+            try fenceLaunchdServiceIfPresent(
+                label: engineLaunchdLabel,
+                uid: uid,
+                servicePresent: servicePresent,
+                runLaunchctl: runLaunchctl
+            )
+        } else if (try? serviceLoaded(engineLaunchdLabel)) == true {
+            try runLaunchctl(["bootout", "\(domain)/\(engineLaunchdLabel)"], true)
+        }
+        return false
+    }
+
+    static func waitForBootstrappedEngineSocket(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        uid: uid_t = getuid(),
+        serviceLoaded: (String) throws -> Bool = { try SelfUpdate.launchctlServiceLoadedOrThrow(label: $0) },
+        waitForEngineSocket: ((URL, uid_t) throws -> Void)? = nil
+    ) throws {
+        if let waitForEngineSocket {
+            try waitForEngineSocket(homeDirectory, uid)
+        } else {
+            try defaultWaitForEngineSocket(homeDirectory: homeDirectory, uid: uid, serviceLoaded: serviceLoaded)
+        }
+    }
+
+    static func reloadRestoredEngineLaunchdIfNeeded(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        uid: uid_t = getuid(),
+        serviceLoaded: (String) throws -> Bool = { try SelfUpdate.launchctlServiceLoadedOrThrow(label: $0) },
+        servicePresent: (String) throws -> Bool = SelfUpdate.launchctlServicePresent,
+        runLaunchctl: ([String], Bool) throws -> Void = { arguments, allowFailure in
+            _ = try SelfUpdate.runLaunchctlCommand(arguments: arguments, allowFailure: allowFailure)
+        },
+        waitForEngineSocket: ((URL, uid_t) throws -> Void)? = nil
+    ) throws {
+        if try bootstrapEngineLaunchdIfNeeded(
+            homeDirectory: homeDirectory,
+            uid: uid,
+            serviceLoaded: serviceLoaded,
+            servicePresent: servicePresent,
+            runLaunchctl: runLaunchctl
+        ) {
+            try waitForBootstrappedEngineSocket(
+                homeDirectory: homeDirectory,
+                uid: uid,
+                serviceLoaded: serviceLoaded,
+                waitForEngineSocket: waitForEngineSocket
+            )
+        }
+    }
+
     static func reloadCompatibilityLaunchdJobs(
         homeDirectory: URL,
         uid: uid_t = getuid(),
         serviceLoaded: (String) throws -> Bool,
         servicePresent: (String) throws -> Bool,
         loadedServiceLabels: () throws -> [String],
-        runLaunchctl: ([String], Bool) throws -> Void
+        runLaunchctl: ([String], Bool) throws -> Void,
+        waitForEngineSocket: ((URL, uid_t) throws -> Void)? = nil,
+        reloadEngine: Bool = true
     ) throws {
         let launchAgents = homeDirectory.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
         let watchdogPlist = launchAgents.appendingPathComponent("\(watchdogLaunchdLabel).plist")
         let providerPlist = launchAgents.appendingPathComponent("\(launchdLabel).plist")
+        let enginePlist = launchAgents.appendingPathComponent("\(engineLaunchdLabel).plist")
         let providerReloadPlist = launchAgents.appendingPathComponent(
             "\(providerReloadLaunchdLabel).plist"
         )
@@ -2196,6 +2440,43 @@ struct SelfUpdate {
             } catch {
                 try? removeLaunchdHelperIfPresent(providerReloadPlist)
                 throw error
+            }
+        }
+        if reloadEngine {
+            if FileManager.default.fileExists(atPath: enginePlist.path) {
+                do {
+                    if try servicePresent(engineLaunchdLabel) {
+                        try fenceLaunchdServiceIfPresent(
+                            label: engineLaunchdLabel,
+                            uid: uid,
+                            servicePresent: servicePresent,
+                            runLaunchctl: runLaunchctl
+                        )
+                    } else if try serviceLoaded(engineLaunchdLabel) {
+                        try runLaunchctl(["bootout", "\(domain)/\(engineLaunchdLabel)"], false)
+                    }
+                    try runLaunchctl(["bootstrap", domain, enginePlist.path], false)
+                    if let waitForEngineSocket {
+                        try waitForEngineSocket(homeDirectory, uid)
+                    } else {
+                        try defaultWaitForEngineSocket(homeDirectory: homeDirectory, uid: uid, serviceLoaded: serviceLoaded)
+                    }
+                } catch {
+                    try? removeLaunchdHelperIfPresent(providerReloadPlist)
+                    throw error
+                }
+            } else if try servicePresent(engineLaunchdLabel) {
+                do {
+                    try fenceLaunchdServiceIfPresent(
+                        label: engineLaunchdLabel,
+                        uid: uid,
+                        servicePresent: servicePresent,
+                        runLaunchctl: runLaunchctl
+                    )
+                } catch {
+                    try? removeLaunchdHelperIfPresent(providerReloadPlist)
+                    throw error
+                }
             }
         }
         do {
@@ -2696,6 +2977,10 @@ struct SelfUpdate {
     }
 
     private func validateStagedCLIIdentity(_ binary: URL) throws {
+        try validateStagedBinaryIdentity(binary, identifier: "live.malibu.provider.cli")
+    }
+
+    private func validateStagedBinaryIdentity(_ binary: URL, identifier: String) throws {
         let teamID: String
         do {
             teamID = try currentSigningTeamID()
@@ -2708,7 +2993,7 @@ struct SelfUpdate {
         else {
             throw UpdateError.stagedCLIIdentityInvalid("code_object_unavailable")
         }
-        let requirementText = "identifier \"live.malibu.provider.cli\" and anchor apple generic and certificate leaf[subject.OU] = \"\(teamID)\""
+        let requirementText = "identifier \"\(identifier)\" and anchor apple generic and certificate leaf[subject.OU] = \"\(teamID)\""
         var requirement: SecRequirement?
         guard SecRequirementCreateWithString(requirementText as CFString, [], &requirement) == errSecSuccess,
               let requirement,
@@ -3236,10 +3521,15 @@ struct ProviderReleasePayloadTransaction {
         for entry in try Self.ownedEntries(in: stagingDirectory, fileManager: fileManager)
             where entry.lastPathComponent != "macprovider-cli"
         {
-            try fileManager.moveItem(
-                at: entry,
-                to: installDirectory.appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
-            )
+            let destination = installDirectory.appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
+            if entry.lastPathComponent == "malibu-engine" {
+                try markerStore.atomicCopyNoFollow(from: entry, to: destination, mode: 0o755)
+            } else {
+                try fileManager.moveItem(
+                    at: entry,
+                    to: destination
+                )
+            }
         }
         try markerStore.atomicCopyNoFollow(
             from: stagingDirectory.appendingPathComponent("macprovider-cli"),
@@ -3252,10 +3542,15 @@ struct ProviderReleasePayloadTransaction {
         try removeCurrentResources()
         let backupEntries = try Self.ownedEntries(in: backupDirectory, fileManager: fileManager)
         for entry in backupEntries where entry.lastPathComponent != "macprovider-cli" {
-            try fileManager.copyItem(
-                at: entry,
-                to: installDirectory.appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
-            )
+            let destination = installDirectory.appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
+            if entry.lastPathComponent == "malibu-engine" {
+                try markerStore.atomicCopyNoFollow(from: entry, to: destination, mode: 0o755)
+            } else {
+                try fileManager.copyItem(
+                    at: entry,
+                    to: destination
+                )
+            }
         }
         let backupBinary = backupDirectory.appendingPathComponent("macprovider-cli")
         guard fileManager.fileExists(atPath: backupBinary.path) else {
@@ -3321,15 +3616,29 @@ struct ProviderReleasePayloadTransaction {
                 throw UpdateError.missingReleaseResource("catalog-release/\(requiredName)")
             }
         }
-        let requiredLocalArtifacts = Set([
+        let stageALocalArtifacts = Set([
             "install.sh",
             "provider-launch-agent.plist.template",
             "updater-rollback.json",
             "watchdog-launch-agent.plist.template",
             "watchdog.sh",
         ])
+        let stageBLocalArtifacts = stageALocalArtifacts.union(["engine-launch-agent.plist.template"])
         let actualLocalArtifacts = try Set(fileManager.contentsOfDirectory(atPath: localArtifacts.path))
-        guard actualLocalArtifacts == requiredLocalArtifacts else {
+        let hasEngineBinary = entries.contains(where: { $0.lastPathComponent == "malibu-engine" })
+        let manifestURL = directory.appendingPathComponent(CompatibilitySetManifest.fileName)
+        let manifestDeclaresEngine: Bool = {
+            guard let data = try? Data(contentsOf: manifestURL),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let signed = obj["signed"] as? [String: Any],
+                  let components = signed["components"] as? [String: Any]
+            else { return false }
+            return components["malibu_engine"] != nil
+        }()
+        let isStageB = actualLocalArtifacts == stageBLocalArtifacts
+        guard (actualLocalArtifacts == stageALocalArtifacts && !hasEngineBinary && !manifestDeclaresEngine)
+                || (isStageB && hasEngineBinary && manifestDeclaresEngine)
+        else {
             throw UpdateError.missingReleaseResource("compatibility-set-local members")
         }
         return entries
@@ -3343,6 +3652,7 @@ struct ProviderReleasePayloadTransaction {
         ).filter { entry in
             let name = entry.lastPathComponent
             guard name == "macprovider-cli"
+                    || name == "malibu-engine"
                     || name == "mlx.metallib"
                     || name == "THIRD-PARTY-NOTICES.txt"
                     || name == CompatibilitySetManifest.fileName

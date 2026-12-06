@@ -2,6 +2,55 @@ import CryptoKit
 import Foundation
 import MacProviderCore
 
+extension ModelRuntimeServing {
+    func relayBlindPrepare(_ request: ChatCompletionRequest, privacyClass: Bool) async throws -> RelayBlindPreparedRequest {
+        _ = privacyClass
+        return try await relayBlindPrepare(request)
+    }
+}
+
+enum FleetCacheAuthorizedHandle: @unchecked Sendable {
+    case local(FleetConversationCacheGrant)
+    case remote(ChatCompletionRequestWire.FleetCacheGrantWire)
+
+    var conversationKey: String {
+        switch self {
+        case .local(let g): return g.conversationKey
+        case .remote(let w): return w.conversationKey
+        }
+    }
+}
+
+protocol FleetCacheCoordinating: Sendable {
+    func authorizeGrant(conversationKey: String, generation: UInt64) async throws -> FleetCacheAuthorizedHandle
+    func revokeAndPurge(conversationKey: String, through generation: UInt64) async throws -> Bool
+}
+
+struct LocalFleetCacheCoordinator: FleetCacheCoordinating {
+    let authority: FleetConversationCacheAuthority
+    let purge: @Sendable (String) async -> Bool
+
+    func authorizeGrant(conversationKey: String, generation: UInt64) async throws -> FleetCacheAuthorizedHandle {
+        .local(try authority.authorize(conversationKey: conversationKey, generation: generation))
+    }
+
+    func revokeAndPurge(conversationKey: String, through generation: UInt64) async throws -> Bool {
+        try await authority.revokeAndPurge(conversationKey: conversationKey, through: generation, purge: purge)
+    }
+}
+
+struct RemoteFleetCacheCoordinator: FleetCacheCoordinating {
+    let runtime: RemoteEngineRuntime
+
+    func authorizeGrant(conversationKey: String, generation: UInt64) async throws -> FleetCacheAuthorizedHandle {
+        .remote(try await runtime.authorizeFleetCacheGrant(conversationKey: conversationKey, generation: generation))
+    }
+
+    func revokeAndPurge(conversationKey: String, through generation: UInt64) async throws -> Bool {
+        await runtime.revokeAndPurgeFleetConversation(conversationKey: conversationKey, through: generation)
+    }
+}
+
 /// Normalizes an optional catalog-alias string into the `aliases:` array shape
 /// expected by `ChatCompletionRequest.validateModelMatches`. Trims whitespace
 /// and newlines to match the normalization applied to
@@ -44,7 +93,7 @@ actor InferenceRelay {
     private let relayBlindRuntime: RelayBlindProviderRuntime?
     private let privacyClassBeta: Bool
     private let postureProbe: (any PrivacyPostureProbe)?
-    private let fleetCacheAuthority: FleetConversationCacheAuthority?
+    private let fleetCacheCoordinator: (any FleetCacheCoordinating)?
     private let purgeFleetConversation: @Sendable (String) async -> Bool
     private let localUsageStore: LocalUsageStore?
     // T3-01: number of content-token deltas to accumulate per WS frame.
@@ -70,6 +119,7 @@ actor InferenceRelay {
         privacyClassBeta: Bool = false,
         postureProbe: (any PrivacyPostureProbe)? = nil,
         fleetCacheAuthority: FleetConversationCacheAuthority? = nil,
+        fleetCacheCoordinator: (any FleetCacheCoordinating)? = nil,
         purgeFleetConversation: @escaping @Sendable (String) async -> Bool = { _ in false },
         localUsageStore: LocalUsageStore? = nil,
         sendFrame: @escaping SendFrame
@@ -90,7 +140,9 @@ actor InferenceRelay {
         self.demoteAutoupdateTrust = demoteAutoupdateTrust
         self.privacyClassBeta = privacyClassBeta
         self.postureProbe = postureProbe
-        self.fleetCacheAuthority = fleetCacheAuthority
+        self.fleetCacheCoordinator = fleetCacheCoordinator ?? fleetCacheAuthority.map {
+            LocalFleetCacheCoordinator(authority: $0, purge: purgeFleetConversation)
+        }
         self.purgeFleetConversation = purgeFleetConversation
         self.localUsageStore = localUsageStore
         self.sendFrame = sendFrame
@@ -204,7 +256,7 @@ actor InferenceRelay {
             relayBlind: isRelayBlind
         )
 
-        let fleetCacheGrant: FleetConversationCacheGrant?
+        let fleetCacheGrantHandle: FleetCacheAuthorizedHandle?
         if fleetCacheMisplaced {
             try await sendNAK(
                 inReplyTo: requestID,
@@ -230,10 +282,10 @@ actor InferenceRelay {
                 return
             }
             do {
-                guard let fleetCacheAuthority else {
+                guard let fleetCacheCoordinator else {
                     throw FleetConversationCacheAuthority.AuthorityError.metadataUnavailable
                 }
-                fleetCacheGrant = try fleetCacheAuthority.authorize(
+                fleetCacheGrantHandle = try await fleetCacheCoordinator.authorizeGrant(
                     conversationKey: conversationKey,
                     generation: generation
                 )
@@ -248,7 +300,7 @@ actor InferenceRelay {
                 return
             }
         } else {
-            fleetCacheGrant = nil
+            fleetCacheGrantHandle = nil
         }
 
         let relayBlindOpened: RelayBlindProviderRuntime.OpenedRequest?
@@ -389,10 +441,10 @@ actor InferenceRelay {
         let conversationKey: String?
         let conversationCacheOnly: Bool
         if tier2Session != nil {
-            conversationKey = fleetCacheGrant?.conversationKey ?? decryptedConversationKey
+            conversationKey = fleetCacheGrantHandle?.conversationKey ?? decryptedConversationKey
             conversationCacheOnly = decryptedConversationCacheOnly
         } else {
-            conversationKey = fleetCacheGrant?.conversationKey ?? (message["conversation_key"] as? String)?
+            conversationKey = fleetCacheGrantHandle?.conversationKey ?? (message["conversation_key"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             conversationCacheOnly = Tier2ProviderSession.isJSONTrue(message["conversation_cache_only"])
         }
@@ -532,7 +584,7 @@ actor InferenceRelay {
                 maxOutputTokens: maxOutputTokens,
                 conversationKey: conversationKey?.isEmpty == false ? conversationKey : nil,
                 conversationCacheOnly: conversationCacheOnly,
-                fleetCacheGrant: fleetCacheGrant,
+                fleetCacheGrant: fleetCacheGrantHandle,
                 startedAt: startedAt,
                 streamInterval: streamInterval,
                 relayBlindOpened: relayBlindOpened,
@@ -616,12 +668,11 @@ actor InferenceRelay {
         }
 
         let purged: Bool
-        if let fleetCacheAuthority {
+        if let fleetCacheCoordinator {
             do {
-                purged = try await fleetCacheAuthority.revokeAndPurge(
+                purged = try await fleetCacheCoordinator.revokeAndPurge(
                     conversationKey: conversationKey,
-                    through: generation,
-                    purge: purgeFleetConversation
+                    through: generation
                 )
             } catch {
                 purged = false
@@ -844,7 +895,7 @@ actor InferenceRelay {
         maxOutputTokens: Int?,
         conversationKey: String?,
         conversationCacheOnly: Bool = false,
-        fleetCacheGrant: FleetConversationCacheGrant?,
+        fleetCacheGrant: FleetCacheAuthorizedHandle?,
         startedAt: Date,
         streamInterval: Int = 1,
         relayBlindOpened: RelayBlindProviderRuntime.OpenedRequest?,
@@ -862,6 +913,14 @@ actor InferenceRelay {
         }
         let privacyModel = relayBlindOpened?.request.model ?? loadedModelID ?? ""
 
+        let remoteWireGrant: ChatCompletionRequestWire.FleetCacheGrantWire?
+        if case .remote(let wireGrant) = fleetCacheGrant, privacySealer == nil {
+            remoteWireGrant = wireGrant
+        } else {
+            remoteWireGrant = nil
+        }
+
+        try? await RemoteFleetCacheScope.$currentGrant.withValue(remoteWireGrant) {
         do {
             let requestData = Data(body.utf8)
             // SPEC-037 FR-KVP11/R014: stamp ingest provenance. Relay and Tier-2
@@ -874,7 +933,12 @@ actor InferenceRelay {
                 if privacySealer != nil {
                     request = request.withConversationKey(nil)
                 } else if let fleetCacheGrant {
-                    request = request.withFleetCacheGrant(fleetCacheGrant)
+                    switch fleetCacheGrant {
+                    case .local(let grant):
+                        request = request.withFleetCacheGrant(grant)
+                    case .remote(let wireGrant):
+                        request = request.withConversationKey(wireGrant.conversationKey, cacheOnly: conversationCacheOnly)
+                    }
                 }
             } else {
                 request = try ChatCompletionRequest.parse(data: requestData)
@@ -882,7 +946,12 @@ actor InferenceRelay {
                     .withRequestID(requestID)
                     .withIngestProvenance(ingestProvenance)
                 if let fleetCacheGrant {
-                    request = request.withFleetCacheGrant(fleetCacheGrant)
+                    switch fleetCacheGrant {
+                    case .local(let grant):
+                        request = request.withFleetCacheGrant(grant)
+                    case .remote(let wireGrant):
+                        request = request.withConversationKey(wireGrant.conversationKey, cacheOnly: conversationCacheOnly)
+                    }
                 }
                 if let maxOutputTokens {
                     request = request.withMaxTokensLimit(maxOutputTokens)
@@ -892,7 +961,7 @@ actor InferenceRelay {
             if let opened = relayBlindOpened, let relayBlindRuntime {
                 let prepared: RelayBlindPreparedRequest
                 do {
-                    prepared = try await modelRuntime.relayBlindPrepare(request)
+                    prepared = try await modelRuntime.relayBlindPrepare(request, privacyClass: privacySealer != nil)
                 } catch let error as APIError where error.code == "unsupported_sampling_penalty" {
                     throw RelayBlindProviderError.unsupportedSamplingPenalty
                 } catch {
@@ -1186,6 +1255,7 @@ actor InferenceRelay {
                 stream: stream,
                 completion: completionResult
             )
+        }
         }
     }
 

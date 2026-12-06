@@ -89,10 +89,24 @@ LOCAL_ARTIFACT_FILES = {
     "watchdog_plist_template": "watchdog-launch-agent.plist.template",
     "watchdog_script": "watchdog.sh",
 }
+STAGE_B_LOCAL_ARTIFACT_FILES = {
+    **LOCAL_ARTIFACT_FILES,
+    "engine_plist_template": "engine-launch-agent.plist.template",
+}
 ROLLBACK_MEMBERS = (
     "catalog",
     "launchd",
     "malibu_app",
+    "provider_cli",
+    "release_resources",
+    "updater_rollback",
+    "watchdog",
+)
+STAGE_B_ROLLBACK_MEMBERS = (
+    "catalog",
+    "launchd",
+    "malibu_app",
+    "malibu_engine",
     "provider_cli",
     "release_resources",
     "updater_rollback",
@@ -110,6 +124,17 @@ ACTIVATION_CHECKPOINTS = (
     "binary_activated",
     "malibu_app_activated",
 )
+STAGE_B_ACTIVATION_CHECKPOINTS = (
+    "owned_resources_removed",
+    "owned_resources_activated",
+    "watchdog_script_activated",
+    "provider_plist_activated",
+    "engine_plist_activated",
+    "watchdog_plist_activated",
+    "engine_binary_activated",
+    "binary_activated",
+    "malibu_app_activated",
+)
 ROLLBACK_ORDER = (
     "release_resources",
     "catalog",
@@ -117,6 +142,16 @@ ROLLBACK_ORDER = (
     "watchdog",
     "launchd",
     "malibu_app",
+    "provider_cli",
+)
+STAGE_B_ROLLBACK_ORDER = (
+    "release_resources",
+    "catalog",
+    "updater_rollback",
+    "watchdog",
+    "launchd",
+    "malibu_app",
+    "malibu_engine",
     "provider_cli",
 )
 
@@ -276,7 +311,7 @@ def validate_artifact(value: object, expected_path: str, label: str) -> dict:
     return value
 
 
-def validate_rollback_plan(data: bytes) -> dict:
+def validate_rollback_plan(data: bytes, *, include_engine: bool = False) -> dict:
     value = strict_json(data, "updater rollback plan")
     exact_keys(
         value,
@@ -290,11 +325,13 @@ def validate_rollback_plan(data: bytes) -> dict:
         },
         "updater rollback plan",
     )
+    checkpoints = STAGE_B_ACTIVATION_CHECKPOINTS if include_engine else ACTIVATION_CHECKPOINTS
+    rollback_order = STAGE_B_ROLLBACK_ORDER if include_engine else ROLLBACK_ORDER
     expected = {
-        "activation_checkpoints": list(ACTIVATION_CHECKPOINTS),
+        "activation_checkpoints": list(checkpoints),
         "metadata_version": 1,
         "protocol": "macprovider.compatibility-set-transaction.v1",
-        "rollback_order": list(ROLLBACK_ORDER),
+        "rollback_order": list(rollback_order),
         "rollback_scope": "all_activated_local_members",
         "schema_version": ROLLBACK_PLAN_SCHEMA,
     }
@@ -340,9 +377,13 @@ def validate_payload(value: object) -> dict:
     components = value["components"]
     if not isinstance(components, dict):
         fail("signed.components: must be an object")
+    include_engine = "malibu_engine" in components
+    expected_components = {"catalog", "coordinator_admission", "launchd", "malibu_app", "provider_cli", "updater_rollback", "watchdog"}
+    if include_engine:
+        expected_components.add("malibu_engine")
     exact_keys(
         components,
-        {"catalog", "coordinator_admission", "launchd", "malibu_app", "provider_cli", "updater_rollback", "watchdog"},
+        expected_components,
         "signed.components",
     )
     validate_catalog(components["catalog"])
@@ -374,6 +415,32 @@ def validate_payload(value: object) -> dict:
     if cli["activation"] != "local" or cli["designated_identifier"] != "live.malibu.provider.cli" or cli["platform"] != "darwin-arm64" or cli["status_contract"] != "macprovider.local-status.v1":
         fail("components.provider_cli: unsupported executable identity or contract")
     string(cli["version"], "components.provider_cli.version", SEMVER)
+
+    include_engine = "malibu_engine" in components
+    if include_engine:
+        engine = components["malibu_engine"]
+        if not isinstance(engine, dict):
+            fail("components.malibu_engine: must be an object")
+        exact_keys(
+            engine,
+            {"activation", "contract", "designated_identifier", "label", "platform", "plist_template", "protocol_version", "version"},
+            "components.malibu_engine",
+        )
+        if (
+            engine["activation"] != "local"
+            or engine["contract"] != "macprovider.engine-launch-agent.v1"
+            or engine["designated_identifier"] != "live.malibu.provider.engine"
+            or engine["label"] != "live.malibu.engine"
+            or engine["platform"] != "darwin-arm64"
+        ):
+            fail("components.malibu_engine: unsupported executable identity or contract")
+        integer(engine["protocol_version"], "components.malibu_engine.protocol_version", 2, 2)
+        string(engine["version"], "components.malibu_engine.version", SEMVER)
+        validate_artifact(
+            engine["plist_template"],
+            "compatibility-set-local/engine-launch-agent.plist.template",
+            "components.malibu_engine.plist_template",
+        )
 
     launchd = components["launchd"]
     if not isinstance(launchd, dict):
@@ -445,12 +512,13 @@ def validate_payload(value: object) -> dict:
     )
     if transaction["activation"] != "crash_recoverable_local_activation_group" or transaction["autoupdate_scope"] != "compatibility_cohort":
         fail("signed.transaction: unsupported activation or autoupdate scope")
+    expected_members = list(STAGE_B_ROLLBACK_MEMBERS if include_engine else ROLLBACK_MEMBERS)
     membership = transaction["membership"]
     if not isinstance(membership, dict):
         fail("signed.transaction.membership: must be an object")
     exact_keys(membership, {"local_activation_group", "preserved_state_invariants", "required_external_gates"}, "signed.transaction.membership")
     if (
-        membership["local_activation_group"] != list(ROLLBACK_MEMBERS)
+        membership["local_activation_group"] != expected_members
         or membership["required_external_gates"] != list(REQUIRED_EXTERNAL_GATES)
         or membership["preserved_state_invariants"] != list(PRESERVED_STATE_INVARIANTS)
     ):
@@ -475,7 +543,7 @@ def validate_payload(value: object) -> dict:
     if not isinstance(rollback, dict):
         fail("signed.transaction.rollback: must be an object")
     exact_keys(rollback, {"members", "mode"}, "signed.transaction.rollback")
-    if rollback["mode"] != "local_activation_group" or rollback["members"] != list(ROLLBACK_MEMBERS):
+    if rollback["mode"] != "local_activation_group" or rollback["members"] != expected_members:
         fail("signed.transaction.rollback: must cover the canonical ordered member set")
     return value
 
@@ -484,15 +552,23 @@ def validate_payload_artifacts(payload: dict, payload_directory: pathlib.Path) -
     if not payload_directory.is_dir() or payload_directory.is_symlink():
         fail(f"payload directory must be a non-symlink directory: {payload_directory}")
     components = payload["components"]
-    descriptors = (
+    include_engine = "malibu_engine" in components
+    descriptors = [
         components["launchd"]["install_contract"],
         components["launchd"]["plist_template"],
         components["updater_rollback"]["metadata"],
         components["watchdog"]["script"],
         components["watchdog"]["plist_template"],
-    )
+    ]
+    if include_engine:
+        descriptors.append(components["malibu_engine"]["plist_template"])
+        read_regular(payload_directory / "malibu-engine", "payload malibu-engine")
+    else:
+        unexpected_engine = payload_directory / "malibu-engine"
+        if unexpected_engine.exists() or unexpected_engine.is_symlink():
+            fail("Stage A payload must not contain unmanifested malibu-engine")
     local_directory = payload_directory / "compatibility-set-local"
-    expected_names = set(LOCAL_ARTIFACT_FILES.values())
+    expected_names = set((STAGE_B_LOCAL_ARTIFACT_FILES if include_engine else LOCAL_ARTIFACT_FILES).values())
     try:
         actual_names = {entry.name for entry in local_directory.iterdir()}
     except OSError as exc:
@@ -506,7 +582,7 @@ def validate_payload_artifacts(payload: dict, payload_directory: pathlib.Path) -
         if actual != descriptor["sha256"]:
             fail(f"payload artifact digest mismatch: {descriptor['path']}")
         if descriptor["path"] == "compatibility-set-local/updater-rollback.json":
-            validate_rollback_plan(artifact_data)
+            validate_rollback_plan(artifact_data, include_engine=include_engine)
     for name, expected in components["catalog"]["files"].items():
         actual = hashlib.sha256(read_regular(payload_directory / "catalog-release" / name, f"payload catalog {name}")).hexdigest()
         if actual != expected:
@@ -628,11 +704,12 @@ def rollout(policy: str) -> dict:
     fail(f"unsupported provider admission policy: {policy}")
 
 
-def local_artifact(local_directory: pathlib.Path, name: str) -> dict:
-    filename = LOCAL_ARTIFACT_FILES[name]
+def local_artifact(local_directory: pathlib.Path, name: str, *, include_engine: bool = False) -> dict:
+    table = STAGE_B_LOCAL_ARTIFACT_FILES if include_engine else LOCAL_ARTIFACT_FILES
+    filename = table[name]
     data = read_regular(local_directory / filename, f"local compatibility artifact {filename}")
     if name == "updater_metadata":
-        validate_rollback_plan(data)
+        validate_rollback_plan(data, include_engine=include_engine)
     return {
         "path": f"compatibility-set-local/{filename}",
         "sha256": hashlib.sha256(data).hexdigest(),
@@ -654,67 +731,86 @@ def build_manifest(args: argparse.Namespace) -> dict:
         "provider CLI version",
         SEMVER,
     )
+    include_engine = bool(getattr(args, "include_engine_component", False))
+    malibu_engine_version = string(
+        getattr(args, "malibu_engine_version", None) or provider_cli_version,
+        "malibu engine version",
+        SEMVER,
+    )
     local_directory = pathlib.Path(args.local_artifacts_directory)
+    rollback_members = list(STAGE_B_ROLLBACK_MEMBERS if include_engine else ROLLBACK_MEMBERS)
+    components_map = {
+        "catalog": catalog_component(
+            pathlib.Path(args.catalog_directory),
+            pathlib.Path(args.catalog_feed_directory),
+        ),
+        "coordinator_admission": {
+            "activation": "required_remote_gate",
+            "handshake": "accepted_set_echo_v1",
+            "policy_version": "provider-admission.v1",
+            "rollout": rollout(args.provider_admission_policy),
+            "scope": "remote_coordinator_policy",
+            "version": version,
+        },
+        "launchd": {
+            "activation": "local",
+            "contract": "macprovider.launch-agent.v1",
+            "install_contract": local_artifact(local_directory, "install_contract", include_engine=include_engine),
+            "label": "live.malibu.provider",
+            "plist_template": local_artifact(local_directory, "provider_plist_template", include_engine=include_engine),
+        },
+        "malibu_app": {
+            "activation": "cli_owned_if_installed",
+            "bundle_id": "tech.malibu.app",
+            "compatibility_handoff": {
+                "delivery": "signed_dmg_transaction_member",
+                "embedded_manifest_path": "Contents/Resources/compatibility-set.json",
+                "provider_mutation": "forbidden",
+                "reader_compatibility": "backward_compatible",
+            },
+            "minimum_status_reader": 1,
+            "version": malibu_app_version,
+        },
+        "provider_cli": {
+            "activation": "local",
+            "designated_identifier": "live.malibu.provider.cli",
+            "platform": "darwin-arm64",
+            "status_contract": "macprovider.local-status.v1",
+            "version": provider_cli_version,
+        },
+        "updater_rollback": {
+            "activation": "local",
+            "metadata": local_artifact(local_directory, "updater_metadata", include_engine=include_engine),
+            "metadata_version": 1,
+            "protocol": "macprovider.compatibility-set-transaction.v1",
+        },
+        "watchdog": {
+            "activation": "local",
+            "contract": "macprovider.exact-service-pid-watchdog.v1",
+            "monitored_label": "live.malibu.provider",
+            "plist_template": local_artifact(local_directory, "watchdog_plist_template", include_engine=include_engine),
+            "script": local_artifact(local_directory, "watchdog_script", include_engine=include_engine),
+            "service_label": "live.malibu.provider-watchdog",
+        },
+    }
+    if include_engine:
+        components_map["malibu_engine"] = {
+            "activation": "local",
+            "contract": "macprovider.engine-launch-agent.v1",
+            "designated_identifier": "live.malibu.provider.engine",
+            "label": "live.malibu.engine",
+            "platform": "darwin-arm64",
+            "plist_template": local_artifact(local_directory, "engine_plist_template", include_engine=True),
+            "protocol_version": 2,
+            "version": malibu_engine_version,
+        }
     payload = {
         "artifact_binding": {
             "embedded_container_hashes": "excluded_to_avoid_self_reference",
             "mode": "signed_release_checksums",
         },
         "compatibility_set_id": f"{repository}:{tag}@{commit}",
-        "components": {
-            "catalog": catalog_component(
-                pathlib.Path(args.catalog_directory),
-                pathlib.Path(args.catalog_feed_directory),
-            ),
-            "coordinator_admission": {
-                "activation": "required_remote_gate",
-                "handshake": "accepted_set_echo_v1",
-                "policy_version": "provider-admission.v1",
-                "rollout": rollout(args.provider_admission_policy),
-                "scope": "remote_coordinator_policy",
-                "version": version,
-            },
-            "launchd": {
-                "activation": "local",
-                "contract": "macprovider.launch-agent.v1",
-                "install_contract": local_artifact(local_directory, "install_contract"),
-                "label": "live.malibu.provider",
-                "plist_template": local_artifact(local_directory, "provider_plist_template"),
-            },
-            "malibu_app": {
-                "activation": "cli_owned_if_installed",
-                "bundle_id": "tech.malibu.app",
-                "compatibility_handoff": {
-                    "delivery": "signed_dmg_transaction_member",
-                    "embedded_manifest_path": "Contents/Resources/compatibility-set.json",
-                    "provider_mutation": "forbidden",
-                    "reader_compatibility": "backward_compatible",
-                },
-                "minimum_status_reader": 1,
-                "version": malibu_app_version,
-            },
-            "provider_cli": {
-                "activation": "local",
-                "designated_identifier": "live.malibu.provider.cli",
-                "platform": "darwin-arm64",
-                "status_contract": "macprovider.local-status.v1",
-                "version": provider_cli_version,
-            },
-            "updater_rollback": {
-                "activation": "local",
-                "metadata": local_artifact(local_directory, "updater_metadata"),
-                "metadata_version": 1,
-                "protocol": "macprovider.compatibility-set-transaction.v1",
-            },
-            "watchdog": {
-                "activation": "local",
-                "contract": "macprovider.exact-service-pid-watchdog.v1",
-                "monitored_label": "live.malibu.provider",
-                "plist_template": local_artifact(local_directory, "watchdog_plist_template"),
-                "script": local_artifact(local_directory, "watchdog_script"),
-                "service_label": "live.malibu.provider-watchdog",
-            },
-        },
+        "components": components_map,
         "release": {
             "commit": commit,
             "repository": repository,
@@ -730,7 +826,7 @@ def build_manifest(args: argparse.Namespace) -> dict:
                 "protocol": "macprovider.maintenance-lease.v1",
             },
             "membership": {
-                "local_activation_group": list(ROLLBACK_MEMBERS),
+                "local_activation_group": rollback_members,
                 "required_external_gates": list(REQUIRED_EXTERNAL_GATES),
                 "preserved_state_invariants": list(PRESERVED_STATE_INVARIANTS),
             },
@@ -745,7 +841,7 @@ def build_manifest(args: argparse.Namespace) -> dict:
                 "timeout_seconds": 1200,
             },
             "rollback": {
-                "members": list(ROLLBACK_MEMBERS),
+                "members": rollback_members,
                 "mode": "local_activation_group",
             },
         },
@@ -896,6 +992,8 @@ def parser() -> argparse.ArgumentParser:
     generate.add_argument("--repository", default="Augustas11/macprovider")
     generate.add_argument("--malibu-app-version")
     generate.add_argument("--provider-cli-version")
+    generate.add_argument("--include-engine-component", action="store_true")
+    generate.add_argument("--malibu-engine-version")
     generate.add_argument("--provider-admission-policy", choices=("bridge_required", "strict_post_migration"), required=True)
     generate.add_argument("--catalog-directory", required=True)
     generate.add_argument("--catalog-feed-directory", required=True)

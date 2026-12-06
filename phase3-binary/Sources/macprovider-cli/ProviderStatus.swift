@@ -735,6 +735,7 @@ actor ProviderStatus {
     /// native-MTP admission. No path may publish `ready` or `busy` or reopen
     /// local admission under it.
     private var restartDrainFence = false
+    private var awaitingRemoteEngineLoad: Bool
     private var localCapacityWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     init(
@@ -757,6 +758,7 @@ actor ProviderStatus {
         self.modelHashAlgorithm = modelHashAlgorithm
         self.weightsManifestSHA256 = weightsManifestSHA256
         self.modelLoaded = modelLoaded
+        self.awaitingRemoteEngineLoad = !modelLoaded
         self.capacity = capacity
         self.status = modelLoaded ? .ready : .unavailable
         self.preflightCell = ProviderPreflightCell(ProviderPreflightView(
@@ -929,6 +931,18 @@ actor ProviderStatus {
     /// already active. Routing sees the provider busy with no free slot.
     /// `expectedEndAt` (the drain plus check bound) sets the refusals'
     /// retry hint.
+    private var cbAdmissionHoldObserver: (@Sendable () async -> Void)?
+    private var servedSlotsObserver: (@Sendable (Int) async -> Void)?
+    private var pendingRemoteCBHold: (active: Bool, expectedEndAt: Date?)?
+
+    func setCBAdmissionHoldObserver(_ observer: (@Sendable () async -> Void)?) {
+        cbAdmissionHoldObserver = observer
+    }
+
+    func setServedSlotsObserver(_ observer: (@Sendable (Int) async -> Void)?) {
+        servedSlotsObserver = observer
+    }
+
     func beginSelfCheckAdmissionHold(expectedEndAt: Date? = nil) async -> String? {
         guard !operatorPauseFence else { return "operator_paused" }
         guard modelLoaded, status == .ready || status == .busy else { return "provider_\(status.rawValue)" }
@@ -943,6 +957,7 @@ actor ProviderStatus {
         // drains within its bound. New local admission is fenced by the hold itself.
         preemptAdmittedLocalWork()
         await refreshAvailabilityState()
+        await cbAdmissionHoldObserver?()
         return nil
     }
 
@@ -959,6 +974,7 @@ actor ProviderStatus {
         cbAdmissionHold.lastEndedAt = Date()
         wakeLocalCapacityWaiters()
         await refreshAvailabilityState()
+        await cbAdmissionHoldObserver?()
     }
 
     /// Records a due hold that did not start (pause, drain or lifecycle lease).
@@ -1175,6 +1191,7 @@ actor ProviderStatus {
             if let applied = servedSlotsStamp, stamp < applied { return }
             servedSlotsStamp = stamp
         }
+        let previousSlots = capacity.maxConcurrency
         capacity = ProviderCapacity(
             maxContextOverride: capacity.maxContextTokens,
             maxConcurrencyOverride: max(1, slots),
@@ -1187,6 +1204,9 @@ actor ProviderStatus {
         // Publish the new slot count at once (request-capacity handler), so
         // coordinator routing does not keep the old count until a heartbeat.
         await refreshAvailabilityState()
+        if capacity.maxConcurrency != previousSlots {
+            await servedSlotsObserver?(capacity.maxConcurrency)
+        }
     }
 
     func completeTargetSwap(
@@ -1205,6 +1225,7 @@ actor ProviderStatus {
         self.modelHash = modelHash
         self.modelHashAlgorithm = modelHashAlgorithm
         self.weightsManifestSHA256 = weightsManifestSHA256
+        let previousSlots = capacity.maxConcurrency
         // SPEC-038-R011: the swap's served count and its generation land
         // together, before any await; a count stamped older than one already
         // applied is ignored.
@@ -1237,6 +1258,9 @@ actor ProviderStatus {
         }
         setSpecDecodeConfig(draftModelID: specDecodeDraftModelID, numDraftTokens: specDecodeNumDraftTokens)
         await refreshAvailabilityState()
+        if capacity.maxConcurrency != previousSlots {
+            await servedSlotsObserver?(capacity.maxConcurrency)
+        }
     }
 
     func recordError() {
@@ -1269,6 +1293,29 @@ actor ProviderStatus {
 
     func setState(_ newState: ProviderHealthState, reason: String = "state_update") {
         transition(to: newState, reason: reason)
+    }
+
+    func markRemoteEngineDisconnected(reason: String = "engine_ipc_disconnected") {
+        modelLoaded = false
+        if status != .draining {
+            transition(to: .unavailable, reason: reason)
+            if !operatorPauseFence && !localCreativeHold && !restartDrainFence {
+                awaitingRemoteEngineLoad = true
+            }
+        } else {
+            awaitingRemoteEngineLoad = false
+        }
+        publishPreflightView()
+    }
+
+    func markRemoteEngineReconnected(reason: String = "engine_ipc_reconnected") {
+        guard modelLoaded,
+              awaitingRemoteEngineLoad,
+              status == .unavailable else {
+            return
+        }
+        transition(to: .ready, reason: reason)
+        publishPreflightView()
     }
 
     func applyCoordinatorBuyerServing(
@@ -1750,8 +1797,117 @@ actor ProviderStatus {
         await refreshAvailabilityState()
     }
 
+    func syncRemoteRuntimeMetadata(
+        modelID: String?,
+        modelHash: String?,
+        modelHashAlgorithm: String?,
+        weightsManifestSHA256: String?,
+        maxContextTokens: Int?,
+        maxContextSource: MaxContextSource?,
+        slotsTotal: Int?,
+        specDecodeDraftModelID: String?,
+        specDecodeNumDraftTokens: Int?,
+        specDecodeGeneration: Int? = nil,
+        modelLoaded: Bool,
+        cbSelfCheckAdmissionHoldActive: Bool? = nil,
+        cbSelfCheckAdmissionHoldExpectedEndAt: Date? = nil
+    ) async {
+        if let cbSelfCheckAdmissionHoldActive {
+            if cbSelfCheckAdmissionHoldActive {
+                if cbAdmissionHold.active {
+                    if cbAdmissionHold.expectedEndAt != cbSelfCheckAdmissionHoldExpectedEndAt {
+                        cbAdmissionHold.expectedEndAt = cbSelfCheckAdmissionHoldExpectedEndAt
+                    }
+                    pendingRemoteCBHold = nil
+                } else {
+                    pendingRemoteCBHold = (true, cbSelfCheckAdmissionHoldExpectedEndAt)
+                }
+            } else {
+                pendingRemoteCBHold = nil
+            }
+        }
+        var changed = false
+        if let modelID, !modelID.isEmpty, self.modelID != modelID {
+            self.modelID = modelID
+            changed = true
+        }
+        if self.modelHash != modelHash {
+            self.modelHash = modelHash
+            changed = true
+        }
+        if self.modelHashAlgorithm != modelHashAlgorithm {
+            self.modelHashAlgorithm = modelHashAlgorithm
+            changed = true
+        }
+        if self.weightsManifestSHA256 != weightsManifestSHA256 {
+            self.weightsManifestSHA256 = weightsManifestSHA256
+            changed = true
+        }
+        if self.modelLoaded != modelLoaded {
+            self.modelLoaded = modelLoaded
+            changed = true
+            if !modelLoaded {
+                if status != .draining {
+                    transition(to: .unavailable, reason: "remote_model_unloaded")
+                    if !operatorPauseFence && !localCreativeHold && !restartDrainFence {
+                        awaitingRemoteEngineLoad = true
+                    }
+                } else {
+                    awaitingRemoteEngineLoad = false
+                }
+            } else if status == .unavailable, awaitingRemoteEngineLoad {
+                transition(to: .ready, reason: "remote_model_loaded")
+            }
+            publishPreflightView()
+        }
+        let targetContext = maxContextTokens ?? capacity.maxContextTokens
+        let targetSource = maxContextSource ?? capacity.maxContextSource
+        let targetSlots = slotsTotal.map { max(1, $0) } ?? capacity.maxConcurrency
+        if capacity.maxContextTokens != targetContext
+            || capacity.maxContextSource != targetSource
+            || capacity.maxConcurrency != targetSlots {
+            capacity = ProviderCapacity(
+                maxContextOverride: targetContext,
+                maxConcurrencyOverride: targetSlots,
+                throughputTPSEstimate: capacity.throughputTPSEstimate,
+                maxContextSource: targetSource,
+                throughputProbe: capacity.throughputProbe
+            )
+            changed = true
+        }
+        let normalizedDraft = modelLoaded ? Self.publicSpecDecodeDraftModelID(specDecodeDraftModelID) : nil
+        let normalizedDraftTokens = (modelLoaded && normalizedDraft != nil) ? specDecodeNumDraftTokens : nil
+        if self.specDecodeDraftModelID != normalizedDraft || self.specDecodeNumDraftTokens != normalizedDraftTokens {
+            setSpecDecodeConfig(draftModelID: specDecodeDraftModelID, numDraftTokens: specDecodeNumDraftTokens)
+            changed = true
+        }
+        if let specDecodeGeneration, self.specDecodeGeneration != specDecodeGeneration {
+            self.specDecodeGeneration = specDecodeGeneration
+            resetSpecDecodeWindow()
+            changed = true
+        }
+        if let cbSelfCheckAdmissionHoldActive {
+            if cbSelfCheckAdmissionHoldActive {
+                if !cbAdmissionHold.active, modelLoaded, status == .ready || status == .busy {
+                    changed = true
+                }
+            } else if cbAdmissionHold.active {
+                await endSelfCheckAdmissionHold(outcome: "remote_engine_cleared")
+                changed = false
+            }
+        }
+        if changed {
+            await refreshAvailabilityState()
+        }
+    }
+
     private func refreshAvailabilityState() async {
         guard modelLoaded, status == .ready || status == .busy else {
+            return
+        }
+        if let pending = pendingRemoteCBHold, pending.active, !operatorPauseFence, !cbAdmissionHold.active {
+            pendingRemoteCBHold = nil
+            _ = await beginSelfCheckAdmissionHold(expectedEndAt: pending.expectedEndAt)
             return
         }
         await refreshThermalObservation()
@@ -1831,6 +1987,8 @@ actor ProviderStatus {
         } else {
             if modelLoaded && !operatorPauseFence && status == .unavailable {
                 transition(to: .ready, reason: "local_creative_hold_ended")
+            } else if !modelLoaded && !operatorPauseFence && !restartDrainFence && status == .unavailable {
+                awaitingRemoteEngineLoad = true
             }
             reopenLocalAdmission()
             wakeLocalCapacityWaiters()
@@ -1844,10 +2002,33 @@ actor ProviderStatus {
         await creativeHoldReleaseHandler?()
     }
 
+    @discardableResult
+    private func activatePendingRemoteCBHoldStateOnlySync() -> Bool {
+        guard !operatorPauseFence,
+              !localCreativeHold,
+              !restartDrainFence,
+              modelLoaded,
+              !cbAdmissionHold.active,
+              let pending = pendingRemoteCBHold,
+              pending.active else {
+            return false
+        }
+        pendingRemoteCBHold = nil
+        cbAdmissionHold.active = true
+        cbAdmissionHoldArrivals = []
+        cbAdmissionHold.startedAt = Date()
+        cbAdmissionHold.expectedEndAt = pending.expectedEndAt
+        cbAdmissionHold.holdsTotal += 1
+        preemptAdmittedLocalWork()
+        return true
+    }
+
     func setOperatorPauseFence(_ paused: Bool) {
         operatorPauseFence = paused
         if paused {
             transition(to: .unavailable, reason: "operator_paused")
+        } else if status == .ready || status == .busy {
+            transition(to: status, reason: "operator_resumed")
         }
     }
 
@@ -1863,20 +2044,66 @@ actor ProviderStatus {
     private func transition(to requestedState: ProviderHealthState, reason requestedReason: String) -> Bool {
         var newState = requestedState
         var reason = requestedReason
+        var activatedPendingCBHold = false
+        if requestedState == .ready || requestedState == .busy {
+            if operatorPauseFence || localCreativeHold || restartDrainFence {
+                awaitingRemoteEngineLoad = false
+            } else if !modelLoaded {
+                awaitingRemoteEngineLoad = true
+            } else {
+                awaitingRemoteEngineLoad = false
+            }
+        } else {
+            awaitingRemoteEngineLoad = false
+        }
         if (operatorPauseFence || localCreativeHold), newState == .ready || newState == .busy {
             newState = .unavailable
             reason = operatorPauseFence ? "operator_paused" : "local_creative_hold"
+        }
+        if !modelLoaded, newState == .ready || newState == .busy {
+            newState = .unavailable
+            reason = "model_not_loaded"
         }
         if restartDrainFence, newState == .ready || newState == .busy || newState == .degraded {
             newState = .draining
             reason = NativeMTPAdmissionPickup.drainReason
         }
-        guard status != newState else { return false }
-        status = newState
-        transitionID = UUID().uuidString.lowercased()
-        transitionAt = Date()
-        transitionReason = reason
-        return true
+        if newState == .ready || newState == .busy {
+            if cbAdmissionHold.active {
+                newState = .busy
+                if reason != "thermal_throttled" {
+                    reason = "cb_self_check_admission_hold"
+                }
+            } else if activatePendingRemoteCBHoldStateOnlySync() {
+                activatedPendingCBHold = true
+                newState = .busy
+                if reason != "thermal_throttled" {
+                    reason = "cb_self_check_admission_hold"
+                }
+            }
+        }
+        let stateChanged = status != newState
+        if stateChanged {
+            status = newState
+            transitionID = UUID().uuidString.lowercased()
+            transitionAt = Date()
+            transitionReason = reason
+        }
+        if activatedPendingCBHold {
+            pendingRequestCapacitySlotsFree = 0
+            pendingRequestCapacitySlotsTotal = capacity.maxConcurrency
+            requestCapacityChangeHandler?(
+                requestCapacityTransitionSnapshot(
+                    state: newState,
+                    reason: reason,
+                    slotsFree: 0
+                )
+            )
+            if let observer = cbAdmissionHoldObserver {
+                Task { await observer() }
+            }
+        }
+        return stateChanged
     }
 
     /// "Today" counters roll over at 00:00 UTC, the same boundary the

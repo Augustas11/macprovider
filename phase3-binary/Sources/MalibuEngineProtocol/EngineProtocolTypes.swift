@@ -2,7 +2,7 @@ import Foundation
 import MacProviderCore
 
 public enum EngineProtocolConstants {
-    public static let protocolVersion = 1
+    public static let protocolVersion = 2
     public static let defaultEnginePort = 18080
     public static let controlStreamID: UInt64 = 0
     public static let defaultInitialStreamCredit = 64
@@ -134,8 +134,157 @@ public struct EngineTenantUsageSnapshot: Codable, Sendable, Equatable {
     }
 }
 
+public struct EngineNativeMTPStatusSnapshot: Codable, Sendable, Equatable {
+    public var supported: Bool
+    public var enabled: Bool
+    public var mode: String
+    public var family: String
+    public var proposalDepth: Int
+    public var requestsSinceReset: UInt64
+    public var proposedTokens: UInt64
+    public var acceptedTokens: UInt64
+    public var rejectedTokens: UInt64
+    public var bonusTokens: UInt64
+    public var committedTokens: UInt64
+    public var targetForwards: UInt64
+    public var mtpForwards: UInt64
+    public var preoutputFallbacks: UInt64
+    public var postoutputFailures: UInt64
+    public var capacityRejections: UInt64
+    public var acceptedByPosition: [UInt64]
+    public var verificationOverheadMS: UInt64
+    public var throughputDeltaPPM: Int
+    public var resetGeneration: UInt64
+    public var lastReason: String
+
+    enum CodingKeys: String, CodingKey {
+        case supported
+        case enabled
+        case mode
+        case family
+        case proposalDepth = "proposal_depth"
+        case requestsSinceReset = "requests_since_reset"
+        case proposedTokens = "proposed_tokens"
+        case acceptedTokens = "accepted_tokens"
+        case rejectedTokens = "rejected_tokens"
+        case bonusTokens = "bonus_tokens"
+        case committedTokens = "committed_tokens"
+        case targetForwards = "target_forwards"
+        case mtpForwards = "mtp_forwards"
+        case preoutputFallbacks = "preoutput_fallbacks"
+        case postoutputFailures = "postoutput_failures"
+        case capacityRejections = "capacity_rejections"
+        case acceptedByPosition = "accepted_by_position"
+        case verificationOverheadMS = "verification_overhead_ms"
+        case throughputDeltaPPM = "throughput_delta_ppm"
+        case resetGeneration = "reset_generation"
+        case lastReason = "last_reason"
+    }
+
+    public init(
+        supported: Bool,
+        enabled: Bool,
+        mode: String,
+        family: String,
+        proposalDepth: Int,
+        requestsSinceReset: UInt64,
+        proposedTokens: UInt64,
+        acceptedTokens: UInt64,
+        rejectedTokens: UInt64,
+        bonusTokens: UInt64,
+        committedTokens: UInt64,
+        targetForwards: UInt64,
+        mtpForwards: UInt64,
+        preoutputFallbacks: UInt64,
+        postoutputFailures: UInt64,
+        capacityRejections: UInt64,
+        acceptedByPosition: [UInt64],
+        verificationOverheadMS: UInt64,
+        throughputDeltaPPM: Int,
+        resetGeneration: UInt64,
+        lastReason: String
+    ) {
+        self.supported = supported
+        self.enabled = enabled
+        self.mode = mode
+        self.family = family
+        self.proposalDepth = proposalDepth
+        self.requestsSinceReset = requestsSinceReset
+        self.proposedTokens = proposedTokens
+        self.acceptedTokens = acceptedTokens
+        self.rejectedTokens = rejectedTokens
+        self.bonusTokens = bonusTokens
+        self.committedTokens = committedTokens
+        self.targetForwards = targetForwards
+        self.mtpForwards = mtpForwards
+        self.preoutputFallbacks = preoutputFallbacks
+        self.postoutputFailures = postoutputFailures
+        self.capacityRejections = capacityRejections
+        self.acceptedByPosition = acceptedByPosition
+        self.verificationOverheadMS = verificationOverheadMS
+        self.throughputDeltaPPM = throughputDeltaPPM
+        self.resetGeneration = resetGeneration
+        self.lastReason = lastReason
+    }
+}
+
+public struct EngineCBSelfCheckReportSnapshot: Codable, Sendable, Equatable {
+    public var decision: String
+    public var servedSlots: Int
+    public var verifiedSlots: Int
+    public var deferrals: Int
+    public var modelSHA256: String?
+    public var metallibSHA256: String?
+    public var kernelIdentifier: String?
+    public var hardwareClass: String?
+    public var osBuild: String?
+    public var runtimeBuild: String?
+    public var decodeWindow: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case decision
+        case servedSlots = "served_slots"
+        case verifiedSlots = "verified_k"
+        case deferrals
+        case modelSHA256 = "model_sha256"
+        case metallibSHA256 = "metallib_sha256"
+        case kernelIdentifier = "kernel_identifier"
+        case hardwareClass = "hardware_class"
+        case osBuild = "os_build"
+        case runtimeBuild = "runtime_build"
+        case decodeWindow = "decode_window"
+    }
+
+    public init(
+        decision: String,
+        servedSlots: Int,
+        verifiedSlots: Int,
+        deferrals: Int = 0,
+        modelSHA256: String? = nil,
+        metallibSHA256: String? = nil,
+        kernelIdentifier: String? = nil,
+        hardwareClass: String? = nil,
+        osBuild: String? = nil,
+        runtimeBuild: String? = nil,
+        decodeWindow: Int? = nil
+    ) {
+        self.decision = decision
+        self.servedSlots = servedSlots
+        self.verifiedSlots = verifiedSlots
+        self.deferrals = deferrals
+        self.modelSHA256 = modelSHA256
+        self.metallibSHA256 = metallibSHA256
+        self.kernelIdentifier = kernelIdentifier
+        self.hardwareClass = hardwareClass
+        self.osBuild = osBuild
+        self.runtimeBuild = runtimeBuild
+        self.decodeWindow = decodeWindow
+    }
+}
+
 public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
     public var instanceID: String
+    public var snapshotSequence: UInt64
     public var pid: Int
     public var binaryVersion: String
     public var startedAt: Date
@@ -159,14 +308,44 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
     public var enginePort: Int?
     public var decodePathDigest: String?
     public var engineCDHash: String?
+    public var engineTeamID: String?
+    public var engineSigningIdentifier: String?
+    public var privacyEligible: Bool?
+    public var fleetCachePurgeReady: Bool?
     public var maxContextTokens: Int?
     public var slotsTotal: Int?
     public var slotsFree: Int?
     public var throughputTPSEstimate: Double?
     public var continuousBatchingMode: String?
     public var continuousBatchingActive: Bool?
+    public var cbPolicyLoadStatus: String?
+    public var cbPolicyAuthorized: Bool?
+    public var cbPolicyReleaseID: String?
+    public var cbPolicyVersion: String?
+    public var cbPolicySHA256: String?
+    public var cbPolicySignerKeyID: String?
+    public var cbPolicyExpiresAt: String?
+    public var cbPolicyTupleSHA256: String?
+    public var cbPolicyCachedTurnsAuthorized: Bool?
+    public var cbPolicyEmergencyOffOverride: Bool?
+    public var cbLocalProofResult: String?
+    public var cbDecisionReason: String?
+    public var cbPagedKVDecision: String?
+    public var cbCacheClass: String?
+    public var cbSchedulerWaitingCount: Int?
+    public var cbSchedulerSharedForwardCalls: Int?
+    public var cbSchedulerMaxObservedBatchDepth: Int?
+    public var smallMRoute: String?
+    public var smallMRouteReason: String?
+    public var smallMRouteMixed: Bool?
+    public var smallMRouteRequests: [String: Int]?
+    public var smallMRouteAdmissions: [String: Int]?
+    public var specDecodeDraftModelID: String?
+    public var specDecodeNumDraftTokens: Int?
+    public var hasTargetCompatibleDraft: Bool?
     public var nativeMTPSupported: Bool?
     public var nativeMTPMode: String?
+    public var nativeMTPStatus: EngineNativeMTPStatusSnapshot?
     public var kvDiskActivated: Bool?
     public var kvDiskEnabled: Bool?
     public var kvDiskBytesUsed: Int64?
@@ -176,9 +355,14 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
     public var settlementRuntimeSource: String?
     public var verifiedArtifactSHA256: String?
     public var verifiedArtifactPath: String?
+    public var cbSelfCheckAdmissionHoldActive: Bool?
+    public var cbSelfCheckAdmissionHoldExpectedEndAt: Double?
+    public var cbSelfCheckReport: EngineCBSelfCheckReportSnapshot?
+    public var maxContextSourceRaw: String?
 
     enum CodingKeys: String, CodingKey {
         case instanceID = "instance_id"
+        case snapshotSequence = "snapshot_seq"
         case pid
         case binaryVersion = "binary_version"
         case startedAt = "started_at"
@@ -201,14 +385,44 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         case enginePort = "engine_port"
         case decodePathDigest = "decode_path_digest"
         case engineCDHash = "engine_cdhash"
+        case engineTeamID = "engine_team_id"
+        case engineSigningIdentifier = "engine_signing_identifier"
+        case privacyEligible = "privacy_eligible"
+        case fleetCachePurgeReady = "fleet_cache_purge_ready"
         case maxContextTokens = "max_context_tokens"
         case slotsTotal = "slots_total"
         case slotsFree = "slots_free"
         case throughputTPSEstimate = "throughput_tps_estimate"
         case continuousBatchingMode = "continuous_batching_mode"
         case continuousBatchingActive = "continuous_batching_active"
+        case cbPolicyLoadStatus = "cb_policy_load_status"
+        case cbPolicyAuthorized = "cb_policy_authorized"
+        case cbPolicyReleaseID = "cb_policy_release_id"
+        case cbPolicyVersion = "cb_policy_version"
+        case cbPolicySHA256 = "cb_policy_sha256"
+        case cbPolicySignerKeyID = "cb_policy_signer_key_id"
+        case cbPolicyExpiresAt = "cb_policy_expires_at"
+        case cbPolicyTupleSHA256 = "cb_policy_tuple_sha256"
+        case cbPolicyCachedTurnsAuthorized = "cb_policy_cached_turns_authorized"
+        case cbPolicyEmergencyOffOverride = "cb_policy_emergency_off_override"
+        case cbLocalProofResult = "cb_local_proof_result"
+        case cbDecisionReason = "cb_decision_reason"
+        case cbPagedKVDecision = "cb_paged_kv_decision"
+        case cbCacheClass = "cb_cache_class"
+        case cbSchedulerWaitingCount = "cb_scheduler_waiting_count"
+        case cbSchedulerSharedForwardCalls = "cb_scheduler_shared_forward_calls"
+        case cbSchedulerMaxObservedBatchDepth = "cb_scheduler_max_observed_batch_depth"
+        case smallMRoute = "small_m_route"
+        case smallMRouteReason = "small_m_route_reason"
+        case smallMRouteMixed = "small_m_route_mixed"
+        case smallMRouteRequests = "small_m_route_requests"
+        case smallMRouteAdmissions = "small_m_route_admissions"
+        case specDecodeDraftModelID = "spec_decode_draft_model_id"
+        case specDecodeNumDraftTokens = "spec_decode_num_draft_tokens"
+        case hasTargetCompatibleDraft = "has_target_compatible_draft"
         case nativeMTPSupported = "native_mtp_supported"
         case nativeMTPMode = "native_mtp_mode"
+        case nativeMTPStatus = "native_mtp_status"
         case kvDiskActivated = "kv_disk_activated"
         case kvDiskEnabled = "kv_disk_enabled"
         case kvDiskBytesUsed = "kv_disk_bytes_used"
@@ -218,10 +432,15 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         case settlementRuntimeSource = "settlement_runtime_source"
         case verifiedArtifactSHA256 = "verified_artifact_sha256"
         case verifiedArtifactPath = "verified_artifact_path"
+        case cbSelfCheckAdmissionHoldActive = "cb_self_check_admission_hold_active"
+        case cbSelfCheckAdmissionHoldExpectedEndAt = "cb_self_check_admission_hold_expected_end_at"
+        case cbSelfCheckReport = "cb_self_check_report"
+        case maxContextSourceRaw = "max_context_source"
     }
 
     public init(
         instanceID: String,
+        snapshotSequence: UInt64 = 0,
         pid: Int,
         binaryVersion: String,
         startedAt: Date,
@@ -244,14 +463,44 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         enginePort: Int? = nil,
         decodePathDigest: String? = nil,
         engineCDHash: String? = nil,
+        engineTeamID: String? = nil,
+        engineSigningIdentifier: String? = nil,
+        privacyEligible: Bool? = nil,
+        fleetCachePurgeReady: Bool? = nil,
         maxContextTokens: Int? = nil,
         slotsTotal: Int? = nil,
         slotsFree: Int? = nil,
         throughputTPSEstimate: Double? = nil,
         continuousBatchingMode: String? = nil,
         continuousBatchingActive: Bool? = nil,
+        cbPolicyLoadStatus: String? = nil,
+        cbPolicyAuthorized: Bool? = nil,
+        cbPolicyReleaseID: String? = nil,
+        cbPolicyVersion: String? = nil,
+        cbPolicySHA256: String? = nil,
+        cbPolicySignerKeyID: String? = nil,
+        cbPolicyExpiresAt: String? = nil,
+        cbPolicyTupleSHA256: String? = nil,
+        cbPolicyCachedTurnsAuthorized: Bool? = nil,
+        cbPolicyEmergencyOffOverride: Bool? = nil,
+        cbLocalProofResult: String? = nil,
+        cbDecisionReason: String? = nil,
+        cbPagedKVDecision: String? = nil,
+        cbCacheClass: String? = nil,
+        cbSchedulerWaitingCount: Int? = nil,
+        cbSchedulerSharedForwardCalls: Int? = nil,
+        cbSchedulerMaxObservedBatchDepth: Int? = nil,
+        smallMRoute: String? = nil,
+        smallMRouteReason: String? = nil,
+        smallMRouteMixed: Bool? = nil,
+        smallMRouteRequests: [String: Int]? = nil,
+        smallMRouteAdmissions: [String: Int]? = nil,
+        specDecodeDraftModelID: String? = nil,
+        specDecodeNumDraftTokens: Int? = nil,
+        hasTargetCompatibleDraft: Bool? = nil,
         nativeMTPSupported: Bool? = nil,
         nativeMTPMode: String? = nil,
+        nativeMTPStatus: EngineNativeMTPStatusSnapshot? = nil,
         kvDiskActivated: Bool? = nil,
         kvDiskEnabled: Bool? = nil,
         kvDiskBytesUsed: Int64? = nil,
@@ -260,9 +509,14 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         isSettlementReceiptEligible: Bool = true,
         settlementRuntimeSource: String? = nil,
         verifiedArtifactSHA256: String? = nil,
-        verifiedArtifactPath: String? = nil
+        verifiedArtifactPath: String? = nil,
+        cbSelfCheckAdmissionHoldActive: Bool? = nil,
+        cbSelfCheckAdmissionHoldExpectedEndAt: Double? = nil,
+        cbSelfCheckReport: EngineCBSelfCheckReportSnapshot? = nil,
+        maxContextSourceRaw: String? = nil
     ) {
         self.instanceID = instanceID
+        self.snapshotSequence = snapshotSequence
         self.pid = pid
         self.binaryVersion = binaryVersion
         self.startedAt = startedAt
@@ -285,14 +539,44 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         self.enginePort = enginePort
         self.decodePathDigest = decodePathDigest
         self.engineCDHash = engineCDHash
+        self.engineTeamID = engineTeamID
+        self.engineSigningIdentifier = engineSigningIdentifier
+        self.privacyEligible = privacyEligible
+        self.fleetCachePurgeReady = fleetCachePurgeReady
         self.maxContextTokens = maxContextTokens
         self.slotsTotal = slotsTotal
         self.slotsFree = slotsFree
         self.throughputTPSEstimate = throughputTPSEstimate
         self.continuousBatchingMode = continuousBatchingMode
         self.continuousBatchingActive = continuousBatchingActive
+        self.cbPolicyLoadStatus = cbPolicyLoadStatus
+        self.cbPolicyAuthorized = cbPolicyAuthorized
+        self.cbPolicyReleaseID = cbPolicyReleaseID
+        self.cbPolicyVersion = cbPolicyVersion
+        self.cbPolicySHA256 = cbPolicySHA256
+        self.cbPolicySignerKeyID = cbPolicySignerKeyID
+        self.cbPolicyExpiresAt = cbPolicyExpiresAt
+        self.cbPolicyTupleSHA256 = cbPolicyTupleSHA256
+        self.cbPolicyCachedTurnsAuthorized = cbPolicyCachedTurnsAuthorized
+        self.cbPolicyEmergencyOffOverride = cbPolicyEmergencyOffOverride
+        self.cbLocalProofResult = cbLocalProofResult
+        self.cbDecisionReason = cbDecisionReason
+        self.cbPagedKVDecision = cbPagedKVDecision
+        self.cbCacheClass = cbCacheClass
+        self.cbSchedulerWaitingCount = cbSchedulerWaitingCount
+        self.cbSchedulerSharedForwardCalls = cbSchedulerSharedForwardCalls
+        self.cbSchedulerMaxObservedBatchDepth = cbSchedulerMaxObservedBatchDepth
+        self.smallMRoute = smallMRoute
+        self.smallMRouteReason = smallMRouteReason
+        self.smallMRouteMixed = smallMRouteMixed
+        self.smallMRouteRequests = smallMRouteRequests
+        self.smallMRouteAdmissions = smallMRouteAdmissions
+        self.specDecodeDraftModelID = specDecodeDraftModelID
+        self.specDecodeNumDraftTokens = specDecodeNumDraftTokens
+        self.hasTargetCompatibleDraft = hasTargetCompatibleDraft
         self.nativeMTPSupported = nativeMTPSupported
         self.nativeMTPMode = nativeMTPMode
+        self.nativeMTPStatus = nativeMTPStatus
         self.kvDiskActivated = kvDiskActivated
         self.kvDiskEnabled = kvDiskEnabled
         self.kvDiskBytesUsed = kvDiskBytesUsed
@@ -302,6 +586,10 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         self.settlementRuntimeSource = settlementRuntimeSource
         self.verifiedArtifactSHA256 = verifiedArtifactSHA256
         self.verifiedArtifactPath = verifiedArtifactPath
+        self.cbSelfCheckAdmissionHoldActive = cbSelfCheckAdmissionHoldActive
+        self.cbSelfCheckAdmissionHoldExpectedEndAt = cbSelfCheckAdmissionHoldExpectedEndAt
+        self.cbSelfCheckReport = cbSelfCheckReport
+        self.maxContextSourceRaw = maxContextSourceRaw
     }
 
     public func statusJSONObject() -> [String: Any] {
@@ -309,6 +597,7 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         var dict: [String: Any] = [
             "instance_id": instanceID,
+            "snapshot_seq": snapshotSequence,
             "pid": pid,
             "binary_version": binaryVersion,
             "started_at": formatter.string(from: startedAt),
@@ -326,6 +615,8 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         if let enginePort { dict["engine_port"] = enginePort }
         if let decodePathDigest { dict["decode_path_digest"] = decodePathDigest }
         if let engineCDHash { dict["engine_cdhash"] = engineCDHash }
+        if let privacyEligible { dict["privacy_eligible"] = privacyEligible }
+        if let fleetCachePurgeReady { dict["fleet_cache_purge_ready"] = fleetCachePurgeReady }
         if let maxContextTokens { dict["max_context_tokens"] = maxContextTokens }
         if let slotsTotal { dict["slots_total"] = slotsTotal }
         if let slotsFree { dict["slots_free"] = slotsFree }
@@ -340,6 +631,7 @@ public struct EngineHelloRequest: Codable, Sendable, Equatable {
     public let cliVersion: String
     public let cliPID: Int
     public let authNonceHex: String?
+    public let clientNonceHex: String
     public let requestedCapabilities: [String]
     public let forceTakeover: Bool
 
@@ -348,6 +640,7 @@ public struct EngineHelloRequest: Codable, Sendable, Equatable {
         case cliVersion = "cli_version"
         case cliPID = "cli_pid"
         case authNonceHex = "auth_nonce_hex"
+        case clientNonceHex = "client_nonce_hex"
         case requestedCapabilities = "requested_capabilities"
         case forceTakeover = "force_takeover"
     }
@@ -357,6 +650,7 @@ public struct EngineHelloRequest: Codable, Sendable, Equatable {
         cliVersion: String,
         cliPID: Int = Int(getpid()),
         authNonceHex: String? = nil,
+        clientNonceHex: String = EnginePeerAuthenticator.generateRandomHex(byteCount: 32),
         requestedCapabilities: [String] = [],
         forceTakeover: Bool = false
     ) {
@@ -364,6 +658,7 @@ public struct EngineHelloRequest: Codable, Sendable, Equatable {
         self.cliVersion = cliVersion
         self.cliPID = cliPID
         self.authNonceHex = authNonceHex
+        self.clientNonceHex = clientNonceHex
         self.requestedCapabilities = requestedCapabilities
         self.forceTakeover = forceTakeover
     }
@@ -374,8 +669,58 @@ public struct EngineHelloRequest: Codable, Sendable, Equatable {
         self.cliVersion = try c.decode(String.self, forKey: .cliVersion)
         self.cliPID = try c.decode(Int.self, forKey: .cliPID)
         self.authNonceHex = try c.decodeIfPresent(String.self, forKey: .authNonceHex)
+        self.clientNonceHex = try c.decodeIfPresent(String.self, forKey: .clientNonceHex) ?? ""
         self.requestedCapabilities = try c.decodeIfPresent([String].self, forKey: .requestedCapabilities) ?? []
         self.forceTakeover = try c.decodeIfPresent(Bool.self, forKey: .forceTakeover) ?? false
+    }
+}
+
+public struct EngineHelloChallenge: Codable, Sendable, Equatable {
+    public let protocolVersion: Int
+    public let serverChallengeHex: String
+    public let enginePID: Int
+    public let engineBinaryVersion: String
+    public let engineDecodePathDigest: String?
+    public let privacyEligible: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version"
+        case serverChallengeHex = "server_challenge_hex"
+        case enginePID = "engine_pid"
+        case engineBinaryVersion = "engine_binary_version"
+        case engineDecodePathDigest = "engine_decode_path_digest"
+        case privacyEligible = "privacy_eligible"
+    }
+
+    public init(
+        protocolVersion: Int = EngineProtocolConstants.protocolVersion,
+        serverChallengeHex: String,
+        enginePID: Int = Int(getpid()),
+        engineBinaryVersion: String,
+        engineDecodePathDigest: String? = nil,
+        privacyEligible: Bool = false
+    ) {
+        self.protocolVersion = protocolVersion
+        self.serverChallengeHex = serverChallengeHex
+        self.enginePID = enginePID
+        self.engineBinaryVersion = engineBinaryVersion
+        self.engineDecodePathDigest = engineDecodePathDigest
+        self.privacyEligible = privacyEligible
+    }
+}
+
+public struct EngineHelloResponse: Codable, Sendable, Equatable {
+    public let responseMACHex: String
+    public let cliPID: Int
+
+    enum CodingKeys: String, CodingKey {
+        case responseMACHex = "response_mac_hex"
+        case cliPID = "cli_pid"
+    }
+
+    public init(responseMACHex: String, cliPID: Int = Int(getpid())) {
+        self.responseMACHex = responseMACHex
+        self.cliPID = cliPID
     }
 }
 
@@ -561,6 +906,8 @@ public struct EngineInferRequest: Codable, Sendable, Equatable {
     public let conversationCacheOnly: Bool
     public let ingestProvenance: String
     public let isRelayBlind: Bool
+    public let isPrivacyClass: Bool
+    public let expectedModelHash: String?
 
     enum CodingKeys: String, CodingKey {
         case controllerEpoch = "controller_epoch"
@@ -575,6 +922,8 @@ public struct EngineInferRequest: Codable, Sendable, Equatable {
         case conversationCacheOnly = "conversation_cache_only"
         case ingestProvenance = "ingest_provenance"
         case isRelayBlind = "is_relay_blind"
+        case isPrivacyClass = "is_privacy_class"
+        case expectedModelHash = "expected_model_hash"
     }
 
     public init(
@@ -589,7 +938,9 @@ public struct EngineInferRequest: Codable, Sendable, Equatable {
         conversationKey: String? = nil,
         conversationCacheOnly: Bool = false,
         ingestProvenance: String = KVIngestProvenance.unknown.rawValue,
-        isRelayBlind: Bool = false
+        isRelayBlind: Bool = false,
+        isPrivacyClass: Bool = false,
+        expectedModelHash: String? = nil
     ) {
         self.controllerEpoch = controllerEpoch
         self.tier = tier
@@ -603,6 +954,26 @@ public struct EngineInferRequest: Codable, Sendable, Equatable {
         self.conversationCacheOnly = conversationCacheOnly
         self.ingestProvenance = ingestProvenance
         self.isRelayBlind = isRelayBlind
+        self.isPrivacyClass = isPrivacyClass
+        self.expectedModelHash = expectedModelHash
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.controllerEpoch = try c.decode(UInt64.self, forKey: .controllerEpoch)
+        self.tier = try c.decode(EngineAdmissionTier.self, forKey: .tier)
+        self.tenantID = try c.decodeIfPresent(String.self, forKey: .tenantID)
+        self.isLocal = try c.decode(Bool.self, forKey: .isLocal)
+        self.stream = try c.decode(Bool.self, forKey: .stream)
+        self.requestID = try c.decodeIfPresent(String.self, forKey: .requestID)
+        self.model = try c.decode(String.self, forKey: .model)
+        self.rawRequestJSON = try c.decode(Data.self, forKey: .rawRequestJSON)
+        self.conversationKey = try c.decodeIfPresent(String.self, forKey: .conversationKey)
+        self.conversationCacheOnly = try c.decodeIfPresent(Bool.self, forKey: .conversationCacheOnly) ?? false
+        self.ingestProvenance = try c.decode(String.self, forKey: .ingestProvenance)
+        self.isRelayBlind = try c.decodeIfPresent(Bool.self, forKey: .isRelayBlind) ?? false
+        self.isPrivacyClass = try c.decodeIfPresent(Bool.self, forKey: .isPrivacyClass) ?? false
+        self.expectedModelHash = try c.decodeIfPresent(String.self, forKey: .expectedModelHash)
     }
 }
 
