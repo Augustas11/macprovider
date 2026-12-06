@@ -1,4 +1,5 @@
 import ArgumentParser
+import CryptoKit
 import Foundation
 import MacProviderCore
 
@@ -70,9 +71,14 @@ enum KVCacheCommandSupport {
         )
     }
 
+    static func engineNamespaceDigest() -> String {
+        let hash = SHA256.hash(data: Data("malibu-engine".utf8))
+        return hash.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
     static func hasEngineNamespaceFootprint(config: KVDiskCacheConfig) -> Bool {
         let base = URL(fileURLWithPath: (config.directory as NSString).expandingTildeInPath, isDirectory: true)
-        let dir = base.appendingPathComponent("malibu-engine", isDirectory: true)
+        let dir = base.appendingPathComponent(engineNamespaceDigest(), isDirectory: true)
         return FileManager.default.fileExists(atPath: dir.path)
     }
     static func socketPath(configPath: String?, providerIDOverride: String?) -> URL? {

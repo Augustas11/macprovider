@@ -1146,6 +1146,7 @@ struct AutoUpdater: Sendable {
         defer { withExtendedLifetime(lock) {} }
         try fenceReloadJobs()
         let restored = try markerStore.restoreBackupAwaitingPreviousReadiness(marker)
+        try? SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: markerStore.homeDirectory)
         return restored.transactionState == nil
     }
 

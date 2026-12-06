@@ -301,6 +301,8 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
     public var settlementRuntimeSource: String?
     public var verifiedArtifactSHA256: String?
     public var verifiedArtifactPath: String?
+    public var cbSelfCheckAdmissionHoldActive: Bool?
+    public var cbSelfCheckAdmissionHoldExpectedEndAt: Double?
 
     enum CodingKeys: String, CodingKey {
         case instanceID = "instance_id"
@@ -374,6 +376,8 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         case settlementRuntimeSource = "settlement_runtime_source"
         case verifiedArtifactSHA256 = "verified_artifact_sha256"
         case verifiedArtifactPath = "verified_artifact_path"
+        case cbSelfCheckAdmissionHoldActive = "cb_self_check_admission_hold_active"
+        case cbSelfCheckAdmissionHoldExpectedEndAt = "cb_self_check_admission_hold_expected_end_at"
     }
 
     public init(
@@ -447,7 +451,9 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         isSettlementReceiptEligible: Bool = true,
         settlementRuntimeSource: String? = nil,
         verifiedArtifactSHA256: String? = nil,
-        verifiedArtifactPath: String? = nil
+        verifiedArtifactPath: String? = nil,
+        cbSelfCheckAdmissionHoldActive: Bool? = nil,
+        cbSelfCheckAdmissionHoldExpectedEndAt: Double? = nil
     ) {
         self.instanceID = instanceID
         self.snapshotSequence = snapshotSequence
@@ -520,6 +526,8 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         self.settlementRuntimeSource = settlementRuntimeSource
         self.verifiedArtifactSHA256 = verifiedArtifactSHA256
         self.verifiedArtifactPath = verifiedArtifactPath
+        self.cbSelfCheckAdmissionHoldActive = cbSelfCheckAdmissionHoldActive
+        self.cbSelfCheckAdmissionHoldExpectedEndAt = cbSelfCheckAdmissionHoldExpectedEndAt
     }
 
     public func statusJSONObject() -> [String: Any] {

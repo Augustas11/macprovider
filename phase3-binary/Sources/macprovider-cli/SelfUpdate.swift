@@ -818,9 +818,7 @@ struct SelfUpdate {
         } else if hasStagedEngineBinary {
             throw UpdateError.compatibilityManifestInvalid("stage_a_unexpected_malibu_engine")
         }
-        let splitEnginePlist = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents/\(Self.engineLaunchdLabel).plist")
-        if FileManager.default.fileExists(atPath: splitEnginePlist.path),
+        if markerStore.hasActiveSplitEngineInstallation(),
            !compatibilityManifest.includesMalibuEngine
         {
             throw UpdateError.compatibilityManifestInvalid("split_engine_stage_a_downgrade_disallowed")
@@ -2170,13 +2168,110 @@ struct SelfUpdate {
         return [["bootstrap", domain, plistPath]]
     }
 
+    static func defaultWaitForEngineSocket(
+        homeDirectory: URL,
+        uid: uid_t = getuid(),
+        timeoutSeconds: TimeInterval = 900
+    ) {
+        let launchAgents = homeDirectory.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        let providerPlist = launchAgents.appendingPathComponent("\(launchdLabel).plist")
+        var socketURL = homeDirectory.appendingPathComponent("Library/Application Support/macprovider/engine/engine.sock")
+        if let data = try? Data(contentsOf: providerPlist),
+           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let args = plist["ProgramArguments"] as? [String],
+           let idx = args.firstIndex(of: "--engine-socket"),
+           idx + 1 < args.count {
+            let raw = (args[idx + 1] as NSString).expandingTildeInPath
+            if !raw.isEmpty {
+                socketURL = URL(fileURLWithPath: raw)
+            }
+        }
+        let deadline = Date().addingTimeInterval(max(1, timeoutSeconds))
+        while Date() < deadline {
+            if canConnectUnixSocket(path: socketURL.path) {
+                return
+            }
+            // If launchd is not actually running the engine (e.g., mocked launchctl tests), exit without stalling.
+            if !launchctlServiceLoaded(label: engineLaunchdLabel) {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+    }
+
+    private static func canConnectUnixSocket(path: String) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK else {
+            return false
+        }
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        guard path.utf8.count < MemoryLayout.size(ofValue: addr.sun_path) else { return false }
+        _ = path.withCString { cstr in
+            withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+                strncpy(buf.baseAddress!.assumingMemoryBound(to: CChar.self), cstr, buf.count - 1)
+            }
+        }
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        return rc == 0
+    }
+
+    static func reloadRestoredEngineLaunchdIfNeeded(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        uid: uid_t = getuid(),
+        serviceLoaded: (String) throws -> Bool = { try SelfUpdate.launchctlServiceLoadedOrThrow(label: $0) },
+        servicePresent: (String) throws -> Bool = SelfUpdate.launchctlServicePresent,
+        runLaunchctl: ([String], Bool) throws -> Void = { arguments, allowFailure in
+            _ = try SelfUpdate.runLaunchctlCommand(arguments: arguments, allowFailure: allowFailure)
+        },
+        waitForEngineSocket: ((URL, uid_t) -> Void)? = nil
+    ) throws {
+        let enginePlist = homeDirectory
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+            .appendingPathComponent("\(engineLaunchdLabel).plist")
+        let domain = "gui/\(uid)"
+        if FileManager.default.fileExists(atPath: enginePlist.path) {
+            if try servicePresent(engineLaunchdLabel) {
+                try fenceLaunchdServiceIfPresent(
+                    label: engineLaunchdLabel,
+                    uid: uid,
+                    servicePresent: servicePresent,
+                    runLaunchctl: runLaunchctl
+                )
+            } else if (try? serviceLoaded(engineLaunchdLabel)) == true {
+                try runLaunchctl(["bootout", "\(domain)/\(engineLaunchdLabel)"], true)
+            }
+            try runLaunchctl(["bootstrap", domain, enginePlist.path], false)
+            (waitForEngineSocket ?? { home, userID in
+                defaultWaitForEngineSocket(homeDirectory: home, uid: userID)
+            })(homeDirectory, uid)
+        } else if try servicePresent(engineLaunchdLabel) {
+            try fenceLaunchdServiceIfPresent(
+                label: engineLaunchdLabel,
+                uid: uid,
+                servicePresent: servicePresent,
+                runLaunchctl: runLaunchctl
+            )
+        } else if (try? serviceLoaded(engineLaunchdLabel)) == true {
+            try runLaunchctl(["bootout", "\(domain)/\(engineLaunchdLabel)"], true)
+        }
+    }
+
     static func reloadCompatibilityLaunchdJobs(
         homeDirectory: URL,
         uid: uid_t = getuid(),
         serviceLoaded: (String) throws -> Bool,
         servicePresent: (String) throws -> Bool,
         loadedServiceLabels: () throws -> [String],
-        runLaunchctl: ([String], Bool) throws -> Void
+        runLaunchctl: ([String], Bool) throws -> Void,
+        waitForEngineSocket: ((URL, uid_t) -> Void)? = nil
     ) throws {
         let launchAgents = homeDirectory.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
         let watchdogPlist = launchAgents.appendingPathComponent("\(watchdogLaunchdLabel).plist")
@@ -2239,6 +2334,9 @@ struct SelfUpdate {
                     try runLaunchctl(["bootout", "\(domain)/\(engineLaunchdLabel)"], false)
                 }
                 try runLaunchctl(["bootstrap", domain, enginePlist.path], false)
+                (waitForEngineSocket ?? { home, userID in
+                    defaultWaitForEngineSocket(homeDirectory: home, uid: userID)
+                })(homeDirectory, uid)
             } catch {
                 try? removeLaunchdHelperIfPresent(providerReloadPlist)
                 throw error

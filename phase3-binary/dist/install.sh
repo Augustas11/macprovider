@@ -12151,6 +12151,9 @@ install_plist() {
     log "Skipping launchd service install (MACPROVIDER_NO_LAUNCHD=1 expert/debug override)."
     return
   fi
+  if [ "$SPLIT_ENGINE" = "1" ] && [ "$HEADLESS" = "1" ]; then
+    die 7 "MACPROVIDER_SPLIT_ENGINE=1 is not supported with MACPROVIDER_HEADLESS=1"
+  fi
   if [ "$HEADLESS" = "1" ]; then
     log "Installing as a headless LaunchDaemon for fleet user $HEADLESS_USER."
   else
@@ -12187,6 +12190,28 @@ install_plist() {
       || die 5 "failed to publish engine launchd service plist"
     launchctl_service enable "$LAUNCHD_DOMAIN/$ENGINE_LABEL" || die 5 "failed to enable engine launchd service"
     launchctl_service bootstrap "$LAUNCHD_DOMAIN" "$ENGINE_PLIST_BOOTSTRAP_PATH" || die 5 "failed to load engine launchd service"
+    if [ "${MACPROVIDER_SKIP_ENGINE_SOCKET_WAIT:-0}" != "1" ]; then
+      local eng_sock="${MACPROVIDER_ENGINE_SOCKET:-$HOME/Library/Application Support/macprovider/engine/engine.sock}"
+      local eng_deadline=$(( $(date +%s) + ${MACPROVIDER_ENGINE_READY_TIMEOUT_S:-900} ))
+      while [ "$(date +%s)" -lt "$eng_deadline" ]; do
+        if python3 - "$eng_sock" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(1.0)
+try:
+    s.connect(sys.argv[1])
+finally:
+    s.close()
+PY
+        then
+          break
+        fi
+        if ! launchctl_service print "$LAUNCHD_DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1; then
+          die 5 "$ENGINE_LABEL exited before opening $eng_sock"
+        fi
+        sleep 1
+      done
+    fi
   else
     reclaim_launchd_service "$ENGINE_LABEL" \
       || die 5 "could not reclaim existing engine launchd service"
@@ -12211,12 +12236,13 @@ install_plist() {
 
 render_engine_plist() {
   user_home="$(xml_escape "$HOME")"
+  install_dir="$(xml_escape "$INSTALL_DIR")"
   config_path="$(xml_escape "$CONFIG_PATH")"
   engine_binary_path="$(xml_escape "$INSTALL_DIR/malibu-engine")"
   log_dir="$(xml_escape "$LOG_DIR")"
   template_path="$INSTALL_DIR/compatibility-set-local/engine-launch-agent.plist.template"
   if [ -f "$template_path" ]; then
-    python3 - "$template_path" "$engine_binary_path" "$config_path" "$log_dir" "$user_home" <<'PY'
+    python3 - "$template_path" "$engine_binary_path" "$config_path" "$log_dir" "$user_home" "$install_dir" <<'PY'
 import pathlib, sys
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 for token, value in (
@@ -12224,6 +12250,7 @@ for token, value in (
     ("__CONFIG_PATH__", sys.argv[3]),
     ("__LOG_DIR__", sys.argv[4]),
     ("__USER_HOME__", sys.argv[5]),
+    ("__INSTALL_DIR__", sys.argv[6]),
 ):
     raw = raw.replace(token, value)
 sys.stdout.write(raw)
@@ -12259,7 +12286,7 @@ PY
   <key>StandardErrorPath</key>
   <string>$log_dir/malibu-engine.err.log</string>
   <key>WorkingDirectory</key>
-  <string>$user_home/macprovider</string>
+  <string>$install_dir</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>HOME</key>
@@ -13937,12 +13964,22 @@ write_install_manifest() {
   fi
   mkdir -p "$MANIFEST_DIR"
   labels_json="[]"
-  if [ "$LAUNCHD_INSTALLED" -eq 1 ] && [ "$WATCHDOG_INSTALLED" -eq 1 ]; then
+  plists_json="[]"
+  if [ "$LAUNCHD_INSTALLED" -eq 1 ] && [ "$SPLIT_ENGINE" = "1" ] && [ "$WATCHDOG_INSTALLED" -eq 1 ]; then
+    labels_json='["live.malibu.provider","live.malibu.engine","live.malibu.provider-watchdog"]'
+    plists_json="$(printf '[\n    %s,\n    %s,\n    %s\n  ]' "$(json_escape "$PLIST_PATH")" "$(json_escape "$ENGINE_PLIST_PATH")" "$(json_escape "$WATCHDOG_PLIST_PATH")")"
+  elif [ "$LAUNCHD_INSTALLED" -eq 1 ] && [ "$SPLIT_ENGINE" = "1" ]; then
+    labels_json='["live.malibu.provider","live.malibu.engine"]'
+    plists_json="$(printf '[\n    %s,\n    %s\n  ]' "$(json_escape "$PLIST_PATH")" "$(json_escape "$ENGINE_PLIST_PATH")")"
+  elif [ "$LAUNCHD_INSTALLED" -eq 1 ] && [ "$WATCHDOG_INSTALLED" -eq 1 ]; then
     labels_json='["live.malibu.provider","live.malibu.provider-watchdog"]'
+    plists_json="$(printf '[\n    %s,\n    %s\n  ]' "$(json_escape "$PLIST_PATH")" "$(json_escape "$WATCHDOG_PLIST_PATH")")"
   elif [ "$LAUNCHD_INSTALLED" -eq 1 ]; then
     labels_json='["live.malibu.provider"]'
+    plists_json="$(printf '[\n    %s\n  ]' "$(json_escape "$PLIST_PATH")")"
   elif [ "$WATCHDOG_INSTALLED" -eq 1 ]; then
     labels_json='["live.malibu.provider-watchdog"]'
+    plists_json="$(printf '[\n    %s\n  ]' "$(json_escape "$WATCHDOG_PLIST_PATH")")"
   fi
   write_atomic_install_file "$MANIFEST_PATH" 0600 <<EOF
 {
@@ -13955,10 +13992,7 @@ write_install_manifest() {
   "binary_path": $(json_escape "$INSTALL_DIR/macprovider-cli"),
   "symlink_path": $(json_escape "$BINARY_PATH"),
   "launchd_labels": $labels_json,
-  "launchd_plists": [
-    $(json_escape "$PLIST_PATH"),
-    $(json_escape "$WATCHDOG_PLIST_PATH")
-  ],
+  "launchd_plists": $plists_json,
   "data_dirs": [
     $(json_escape "$INSTALL_DIR"),
     $(json_escape "$LOG_DIR"),
@@ -15111,6 +15145,7 @@ def release_tree_sha256(root_path):
 def validate_release_backup(root_path, expected_sha256):
     reject_owned_path(root_path)
     allowed = lambda name: name in {
+        "malibu-engine",
         "mlx.metallib",
         "THIRD-PARTY-NOTICES.txt",
         "compatibility-set.json",

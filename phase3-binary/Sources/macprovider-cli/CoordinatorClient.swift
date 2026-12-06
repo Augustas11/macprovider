@@ -6920,6 +6920,7 @@ actor CoordinatorClient {
             let outcome = markerStore.recoverOrphanedMarker(marker)
             switch outcome {
                 case .restored(let recovered):
+                    try? SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: markerStore.homeDirectory)
                     await AutoUpdateEventStore.shared.record(AutoUpdateEvent(
                         updateID: recovered.updateID,
                         currentVersion: Self.binaryVersion,
@@ -6931,6 +6932,7 @@ actor CoordinatorClient {
                         failureClass: .orphanedPendingMarker
                     ))
                 case .restoredAwaitingReadiness(let recovered):
+                    try? SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: markerStore.homeDirectory)
                     await AutoUpdateEventStore.shared.record(AutoUpdateEvent(
                         updateID: recovered.updateID,
                         currentVersion: Self.binaryVersion,

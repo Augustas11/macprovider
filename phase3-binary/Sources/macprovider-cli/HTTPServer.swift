@@ -2463,6 +2463,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: reason)
                     }
                 }
+                await releaseArbiterIfNeeded()
                 writer.writeSSEDone(trailers: trailers, completion: receiptDelivery)
             } catch where localLease?.isPreempted == true {
                 // SPEC-001-R011: a network buyer needed the slot.

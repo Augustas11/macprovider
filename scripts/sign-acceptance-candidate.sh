@@ -315,7 +315,17 @@ cli_requirement="$(codesign -d -r- "$cli_work/macprovider-cli" 2>&1)"
 grep -F 'identifier "live.malibu.provider.cli"' <<<"$cli_requirement" >/dev/null ||
   die "signed CLI lacks the stable designated requirement"
 
-if [[ -f "$cli_work/malibu-engine" && ! -L "$cli_work/malibu-engine" ]]; then
+manifest_has_engine="$(
+  python3 - "$cli_work/compatibility-set.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+comps = (doc.get("signed") or {}).get("components") or {}
+print("1" if "malibu_engine" in comps else "0")
+PY
+)"
+if [[ "$manifest_has_engine" == "1" ]]; then
+  [[ -f "$cli_work/malibu-engine" && ! -L "$cli_work/malibu-engine" ]] ||
+    die "Stage B compatibility-set declares malibu_engine but malibu-engine binary is missing"
   codesign --force \
     --options runtime \
     --timestamp \
@@ -335,6 +345,9 @@ if [[ -f "$cli_work/malibu-engine" && ! -L "$cli_work/malibu-engine" ]]; then
   signed_engine_arches="$(/usr/bin/lipo -archs "$cli_work/malibu-engine")"
   [[ "$signed_engine_arches" == "arm64" ]] ||
     die "signed engine binary is not exact arm64"
+else
+  [[ ! -e "$cli_work/malibu-engine" && ! -L "$cli_work/malibu-engine" ]] ||
+    die "Stage A compatibility-set omits malibu_engine but malibu-engine is present in payload"
 fi
 
 cli_notary="$signing_tmp/macprovider-cli-notary.zip"

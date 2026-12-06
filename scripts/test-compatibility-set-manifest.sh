@@ -495,4 +495,22 @@ if python3 "$tool" generate \
   fail "Stage B manifest generator accepted Stage A local artifacts"
 fi
 
+# Stage A payload carrying an unmanifested malibu-engine binary must fail both manifest and candidate validation.
+stage_a_smuggled="$work/payload-stage-a-smuggled"
+cp -R "$payload" "$stage_a_smuggled"
+printf 'notices\n' > "$stage_a_smuggled/THIRD-PARTY-NOTICES.txt"
+printf '#!/bin/sh\n' > "$stage_a_smuggled/macprovider-cli"
+printf 'metallib\n' > "$stage_a_smuggled/mlx.metallib"
+printf '#!/bin/sh\n' > "$stage_a_smuggled/malibu-engine"
+if python3 "$tool" validate --input "$stage_a_smuggled/compatibility-set.json" --payload-directory "$stage_a_smuggled" >/dev/null 2>&1; then
+  fail "Stage A validation accepted payload containing unmanifested malibu-engine"
+fi
+candidate_err="$work/smuggled-candidate.err"
+if python3 "$root/scripts/acceptance-candidate-metadata.py" \
+  validate-provider-payload \
+  --directory "$stage_a_smuggled" >"$work/smuggled-candidate.out" 2>"$candidate_err"; then
+  fail "acceptance-candidate-metadata accepted Stage A payload containing unmanifested malibu-engine"
+fi
+grep -F "malibu-engine" "$candidate_err" >/dev/null || fail "unexpected candidate rejection reason: $(cat "$candidate_err")"
+
 printf 'test-compatibility-set-manifest: ok\n'

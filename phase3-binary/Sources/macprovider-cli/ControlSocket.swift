@@ -1907,7 +1907,7 @@ actor ControlSocketServer {
         connection: ControlSocketConnection
     ) async {
         if let remote = await modelRuntime.remoteKVDiskPurge(mode: mode, key: key) {
-            if let legacy = await legacyProviderKVPurge?(mode, key) {
+            if remote.status != "unavailable", let legacy = await legacyProviderKVPurge?(mode, key) {
                 let status: String
                 let detail: String?
                 if legacy.failed {

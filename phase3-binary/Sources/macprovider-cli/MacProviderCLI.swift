@@ -3603,6 +3603,7 @@ struct ServeCommand: AsyncParsableCommand {
                     poolModelID = resolved.poolModelID,
                     configuredArtifactPath = resolved.modelArtifactPath,
                     configuredArtifactSHA256 = resolved.modelArtifactSHA256,
+                    supportedModels = resolved.supportedModels,
                     joiningCoordinator = !effectiveNoJoin,
                     privacyRequired = resolved.privacyClassBeta || resolved.relayBlindEnabled
                 ] in
@@ -3625,13 +3626,18 @@ struct ServeCommand: AsyncParsableCommand {
                         socketURL: socketURL,
                         timeoutSeconds: attachTimeout
                     )
+                    let allowedSupportedTargets = Set((supportedModels ?? []).map { $0.lowercased() })
+                    let supportedAuthorities = Self.localRuntimeTargetAuthorities(supportedModels: supportedModels)
+                    let engineModelID = ack.snapshot?.modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isSupportedTarget = engineModelID.map { allowedSupportedTargets.contains($0.lowercased()) } ?? false
+                    let targetAuthority = engineModelID.flatMap { supportedAuthorities[$0] ?? supportedAuthorities[$0.lowercased()] }
                     do {
                         try Self.validateAttachedEngineModel(
-                            configuredModel: configuredModel,
+                            configuredModel: isSupportedTarget ? engineModelID : configuredModel,
                             catalogModelID: catalogModelID,
                             poolModelID: poolModelID,
-                            configuredArtifactPath: configuredArtifactPath,
-                            configuredArtifactSHA256: configuredArtifactSHA256,
+                            configuredArtifactPath: isSupportedTarget ? targetAuthority?.modelArgument : configuredArtifactPath,
+                            configuredArtifactSHA256: isSupportedTarget ? targetAuthority?.artifactSHA256 : configuredArtifactSHA256,
                             joiningCoordinator: joiningCoordinator,
                             engineSnapshot: ack.snapshot
                         )
@@ -4282,20 +4288,37 @@ struct ServeCommand: AsyncParsableCommand {
                 let attachExpectedArtifactPath = resolved.modelArtifactPath
                 let attachExpectedSHA256 = startupPreflight.runtimeBinding?.loadSHA256 ?? resolved.modelArtifactSHA256
                 let attachJoiningCoordinator = !effectiveNoJoin
-                do {
+                let allowedReconnectTargets = Set((resolved.supportedModels ?? []).map { $0.lowercased() })
+                let attachCatalog = (try? AutotuneStaticInputs.decodeSignedStaticCandidateCatalog(
+                    Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8)
+                ))
+                let supportedTargetAuthorities = Self.localRuntimeTargetAuthorities(
+                    supportedModels: resolved.supportedModels,
+                    catalog: attachCatalog,
+                    artifactResolver: targetResolver
+                )
+                let validateSnapshot: @Sendable (EngineRuntimeSnapshot?) throws -> Void = { snap in
+                    let snapModelID = snap?.modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isSupportedTarget = snapModelID.map { allowedReconnectTargets.contains($0.lowercased()) } ?? false
+                    let targetAuthority = snapModelID.flatMap {
+                        supportedTargetAuthorities[$0] ?? supportedTargetAuthorities[$0.lowercased()]
+                    }
                     try Self.validateAttachedEngineModel(
-                        configuredModel: attachExpectedModel,
+                        configuredModel: isSupportedTarget ? snapModelID : attachExpectedModel,
                         catalogModelID: attachCatalogModelID,
                         poolModelID: attachPoolModelID,
-                        configuredArtifactPath: attachExpectedArtifactPath,
-                        configuredArtifactSHA256: attachExpectedSHA256,
+                        configuredArtifactPath: isSupportedTarget ? targetAuthority?.modelArgument : attachExpectedArtifactPath,
+                        configuredArtifactSHA256: isSupportedTarget ? targetAuthority?.artifactSHA256 : attachExpectedSHA256,
                         joiningCoordinator: attachJoiningCoordinator,
-                        engineSnapshot: ack.snapshot
+                        engineSnapshot: snap
                     )
                     if (resolved.privacyClassBeta || resolved.relayBlindEnabled)
-                        && ack.snapshot?.privacyEligible != true {
+                        && snap?.privacyEligible != true {
                         throw ValidationError("attached malibu-engine is not privacy_class eligible")
                     }
+                }
+                do {
+                    try validateSnapshot(ack.snapshot)
                 } catch {
                     await client.detach(keepWarm: true)
                     throw error
@@ -4307,24 +4330,7 @@ struct ServeCommand: AsyncParsableCommand {
                     client: client,
                     attachTimeoutSeconds: engineAttachTimeout
                 )
-                let allowedReconnectTargets = Set((resolved.supportedModels ?? []).map { $0.lowercased() })
-                await remote.setExpectedModelValidator { snap in
-                    let reconnectedID = snap?.modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let isSupportedTarget = reconnectedID.map { allowedReconnectTargets.contains($0.lowercased()) } ?? false
-                    try Self.validateAttachedEngineModel(
-                        configuredModel: isSupportedTarget ? reconnectedID : attachExpectedModel,
-                        catalogModelID: attachCatalogModelID,
-                        poolModelID: attachPoolModelID,
-                        configuredArtifactPath: isSupportedTarget ? nil : attachExpectedArtifactPath,
-                        configuredArtifactSHA256: isSupportedTarget ? nil : attachExpectedSHA256,
-                        joiningCoordinator: attachJoiningCoordinator,
-                        engineSnapshot: snap
-                    )
-                    if (resolved.privacyClassBeta || resolved.relayBlindEnabled)
-                        && snap?.privacyEligible != true {
-                        throw ValidationError("attached malibu-engine is not privacy_class eligible")
-                    }
-                }
+                await remote.setExpectedModelValidator(validateSnapshot)
                 await remote.setConnectionLostHandler {
                     FileHandle.standardError.write(Data(
                         "event=attach_engine stage=disconnected action=exiting_for_supervisor_restart\n".utf8
@@ -4338,6 +4344,9 @@ struct ServeCommand: AsyncParsableCommand {
                 }
                 if let slots = ack.snapshot?.slotsTotal, slots > 0 {
                     resolved.maxConcurrencyOverride = slots
+                }
+                if let maxContext = ack.snapshot?.maxContextTokens, maxContext > 0 {
+                    resolved.maxContextOverride = maxContext
                 }
                 modelRuntime = remote
                 remoteEngineRuntime = remote
@@ -6254,6 +6263,11 @@ struct ServeCommand: AsyncParsableCommand {
                     )
                 }
             } else if joiningCoordinator {
+                throw ValidationError("Attached malibu-engine did not report verified_artifact_sha256 required for coordinator join.")
+            }
+        } else if joiningCoordinator {
+            guard let actualSHA = snap.verifiedArtifactSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !actualSHA.isEmpty else {
                 throw ValidationError("Attached malibu-engine did not report verified_artifact_sha256 required for coordinator join.")
             }
         }

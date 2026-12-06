@@ -468,13 +468,141 @@ final class EngineSplitPhase2Tests: XCTestCase {
         await remote.detach(keepWarm: true)
     }
 
-    func testControlSocketKVPurgePreservesUnavailableWhenEngineUnavailableAndLegacyRuns() async throws {
+    func testControlSocketKVPurgeSkipsLegacyWhenEngineUnavailableAndRunsLegacyWhenEnginePurges() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let unavailableCalled = SplitPhase2LockedFlag()
+        let sockURL1 = dir.appendingPathComponent("engine-unavail.sock")
+        let nonceURL1 = dir.appendingPathComponent("engine-unavail.nonce")
+        let delegate1 = MockSplitPhase2IPCDelegate(kvPurgeUnavailable: true)
+        let server1 = EngineIPCServer(
+            socketURL: sockURL1,
+            nonceURL: nonceURL1,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate1
+        )
+        try server1.start()
+        defer { server1.stop() }
+
+        let client1 = EngineIPCClient(
+            socketURL: sockURL1,
+            nonceURL: nonceURL1,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack1 = try await client1.connect()
+        let remote1 = RemoteEngineRuntime(
+            socketURL: sockURL1,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack1.snapshot,
+            client: client1
+        )
+
+        let ctlSocket1 = dir.appendingPathComponent("control-unavail.sock")
+        let ctlServer1 = ControlSocketServer(
+            socketPath: ctlSocket1,
+            modelRuntime: remote1,
+            idleTimeoutSeconds: 0.2,
+            legacyProviderKVPurge: { _, _ in
+                unavailableCalled.set()
+                return (entriesRemoved: 3, bytesFreed: 128, failed: false)
+            }
+        )
+        try await ctlServer1.start()
+        let conn1 = try await ControlSocketClient.connect(socketPath: ctlSocket1)
+        try await conn1.send(.kvCachePurgeRequest(mode: "all", key: nil))
+        let response1 = try await conn1.receive(timeout: 2)
+        await conn1.close()
+        await ctlServer1.stop()
+        await remote1.detach(keepWarm: true)
+
+        guard case let .kvCachePurgeResponse(status1, entriesRemoved1, bytesFreed1, detail1) = response1 else {
+            return XCTFail("Expected kvCachePurgeResponse, got \(response1)")
+        }
+        XCTAssertEqual(status1, "unavailable")
+        XCTAssertEqual(entriesRemoved1, 0)
+        XCTAssertEqual(bytesFreed1, 0)
+        XCTAssertEqual(detail1, "disk_tier_disabled")
+        XCTAssertFalse(unavailableCalled.value, "legacyProviderKVPurge must not run when engine reports unavailable")
+
+        let legacyCalledWhenOK = SplitPhase2LockedFlag()
+        let sockURL2 = dir.appendingPathComponent("engine-ok.sock")
+        let nonceURL2 = dir.appendingPathComponent("engine-ok.nonce")
+        let delegate2 = MockSplitPhase2IPCDelegate(kvPurgeOKEntriesRemoved: 2, kvPurgeOKBytesFreed: 64)
+        let server2 = EngineIPCServer(
+            socketURL: sockURL2,
+            nonceURL: nonceURL2,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate2
+        )
+        try server2.start()
+        defer { server2.stop() }
+
+        let client2 = EngineIPCClient(
+            socketURL: sockURL2,
+            nonceURL: nonceURL2,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack2 = try await client2.connect()
+        let remote2 = RemoteEngineRuntime(
+            socketURL: sockURL2,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack2.snapshot,
+            client: client2
+        )
+
+        let ctlSocket2 = dir.appendingPathComponent("control-ok.sock")
+        let ctlServer2 = ControlSocketServer(
+            socketPath: ctlSocket2,
+            modelRuntime: remote2,
+            idleTimeoutSeconds: 0.2,
+            legacyProviderKVPurge: { _, _ in
+                legacyCalledWhenOK.set()
+                return (entriesRemoved: 3, bytesFreed: 128, failed: false)
+            }
+        )
+        try await ctlServer2.start()
+        let conn2 = try await ControlSocketClient.connect(socketPath: ctlSocket2)
+        try await conn2.send(.kvCachePurgeRequest(mode: "all", key: nil))
+        let response2 = try await conn2.receive(timeout: 2)
+        await conn2.close()
+        await ctlServer2.stop()
+        await remote2.detach(keepWarm: true)
+
+        guard case let .kvCachePurgeResponse(status2, entriesRemoved2, bytesFreed2, _) = response2 else {
+            return XCTFail("Expected kvCachePurgeResponse, got \(response2)")
+        }
+        XCTAssertTrue(legacyCalledWhenOK.value)
+        XCTAssertEqual(status2, "purge_ok")
+        XCTAssertEqual(entriesRemoved2, 5)
+        XCTAssertEqual(bytesFreed2, 192)
+    }
+
+    func testKVCacheEngineNamespaceFootprintUsesTruncatedSHA256Digest() throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let config = KVDiskCacheConfig(directory: dir.path)
+        let literalDir = dir.appendingPathComponent("malibu-engine", isDirectory: true)
+        try FileManager.default.createDirectory(at: literalDir, withIntermediateDirectories: true)
+        XCTAssertFalse(KVCacheCommandSupport.hasEngineNamespaceFootprint(config: config))
+
+        let digestDir = dir.appendingPathComponent(KVCacheCommandSupport.engineNamespaceDigest(), isDirectory: true)
+        try FileManager.default.createDirectory(at: digestDir, withIntermediateDirectories: true)
+        XCTAssertTrue(KVCacheCommandSupport.hasEngineNamespaceFootprint(config: config))
+    }
+
+    func testRemoteEngineRuntimeDetachFinishesSwapSignalsWithDetachedFailure() async throws {
         let dir = try makeShortTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let sockURL = dir.appendingPathComponent("engine.sock")
         let nonceURL = dir.appendingPathComponent("engine.nonce")
-        let delegate = MockSplitPhase2IPCDelegate(kvPurgeUnavailable: true)
+        let delegate = MockSplitPhase2IPCDelegate(allowSwitchModel: true)
         let server = EngineIPCServer(
             socketURL: sockURL,
             nonceURL: nonceURL,
@@ -499,28 +627,131 @@ final class EngineSplitPhase2Tests: XCTestCase {
             client: client
         )
 
-        let ctlSocket = dir.appendingPathComponent("control.sock")
-        let ctlServer = ControlSocketServer(
-            socketPath: ctlSocket,
-            modelRuntime: remote,
-            idleTimeoutSeconds: 0.2,
-            legacyProviderKVPurge: { _, _ in (entriesRemoved: 3, bytesFreed: 128, failed: false) }
+        let stream = await remote.swapSignals()
+        let swapTask = try await remote.beginSwap(
+            targetModelID: "mlx-community/Target-Model",
+            adoptionKnobs: nil,
+            adoptionTransactionID: nil,
+            now: Date(),
+            creativeRestore: false
         )
-        try await ctlServer.start()
-        let conn = try await ControlSocketClient.connect(socketPath: ctlSocket)
-        try await conn.send(.kvCachePurgeRequest(mode: "all", key: nil))
-        let response = try await conn.receive(timeout: 2)
-        await conn.close()
-        await ctlServer.stop()
+
+        let collector = Task<[SwapSignal], Never> {
+            var collected: [SwapSignal] = []
+            for await signal in stream {
+                collected.append(signal)
+            }
+            return collected
+        }
+
+        try? await Task.sleep(nanoseconds: 50_000_000)
         await remote.detach(keepWarm: true)
 
-        guard case let .kvCachePurgeResponse(status, entriesRemoved, bytesFreed, detail) = response else {
-            return XCTFail("Expected kvCachePurgeResponse, got \(response)")
+        let collected = await collector.value
+        XCTAssertTrue(collected.contains {
+            if case .failed(let reason) = $0.outcome { return reason == "runtime_detached" }
+            return false
+        }, "Expected .failed(reason: \"runtime_detached\"), got \(collected)")
+        do {
+            _ = try await swapTask.value
+            XCTFail("Expected swapTask to fail after detach")
+        } catch {
+            // expected
         }
-        XCTAssertEqual(status, "unavailable")
-        XCTAssertEqual(entriesRemoved, 3)
-        XCTAssertEqual(bytesFreed, 128)
-        XCTAssertEqual(detail, "disk_tier_disabled")
+    }
+
+    func testSelfUpdateReloadRestoredEngineLaunchdHandlesStageBReloadAndStageABootout() throws {
+        let home = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let launchAgents = home.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        try FileManager.default.createDirectory(at: launchAgents, withIntermediateDirectories: true)
+        let enginePlist = launchAgents.appendingPathComponent("live.malibu.engine.plist")
+        try Data("<plist/>".utf8).write(to: enginePlist)
+
+        var calls: [[String]] = []
+        var waited = false
+        try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(
+            homeDirectory: home,
+            uid: 501,
+            serviceLoaded: { _ in true },
+            servicePresent: { _ in false },
+            runLaunchctl: { args, _ in calls.append(args) },
+            waitForEngineSocket: { _, _ in waited = true }
+        )
+        XCTAssertEqual(calls, [
+            ["bootout", "gui/501/live.malibu.engine"],
+            ["bootstrap", "gui/501", enginePlist.path],
+        ])
+        XCTAssertTrue(waited)
+
+        // Stage B -> Stage A rollback: engine plist is absent, loaded engine must still be booted out.
+        try FileManager.default.removeItem(at: enginePlist)
+        calls.removeAll()
+        waited = false
+        try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(
+            homeDirectory: home,
+            uid: 501,
+            serviceLoaded: { _ in true },
+            servicePresent: { _ in false },
+            runLaunchctl: { args, _ in calls.append(args) },
+            waitForEngineSocket: { _, _ in waited = true }
+        )
+        XCTAssertEqual(calls, [
+            ["bootout", "gui/501/live.malibu.engine"],
+        ])
+        XCTAssertFalse(waited)
+    }
+
+    func testProviderConflictDetectorIsolatesProviderAndEngineLaunchdLabels() {
+        let sample = """
+        -\t0\tlive.malibu.engine
+        4321\t0\tlive.malibu.provider-helper
+        """
+        XCTAssertEqual(ProviderConflictDetector.parseLaunchdManagedPID(from: sample).found, false)
+        XCTAssertNil(ProviderConflictDetector.parseLaunchdManagedPID(from: sample).pid)
+        XCTAssertEqual(ProviderConflictDetector.parseEngineLaunchdPID(from: sample).found, true)
+        XCTAssertNil(ProviderConflictDetector.parseEngineLaunchdPID(from: sample).pid)
+
+        let running = "9876\t0\tlive.malibu.engine\n5432\t0\tlive.malibu.provider\n"
+        XCTAssertEqual(ProviderConflictDetector.parseLaunchdManagedPID(from: running).pid, 5432)
+        XCTAssertEqual(ProviderConflictDetector.parseEngineLaunchdPID(from: running).pid, 9876)
+    }
+
+    func testUninstallCommandPurgeKVDiskCacheBestEffortRunsEngineCleanupWithoutProviderID() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cacheDir = dir.appendingPathComponent("kv-cache", isDirectory: true)
+        let engineNamespaceDir = cacheDir.appendingPathComponent(KVCacheCommandSupport.engineNamespaceDigest(), isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cacheDir.path)
+        try FileManager.default.createDirectory(at: engineNamespaceDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: engineNamespaceDir.path)
+        let sentinelFile = engineNamespaceDir.appendingPathComponent("shard.kv")
+        try Data("encrypted-kv".utf8).write(to: sentinelFile)
+
+        let configPath = dir.appendingPathComponent("config.yaml")
+        let yaml = """
+        model: mlx-community/Test-Model
+        kv_disk_cache:
+          enabled: false
+          directory: \(cacheDir.path)
+        """
+        try Data(yaml.utf8).write(to: configPath)
+
+        let previous = getenv("MACPROVIDER_CONFIG").map { String(cString: $0) }
+        setenv("MACPROVIDER_CONFIG", configPath.path, 1)
+        defer {
+            if let previous { setenv("MACPROVIDER_CONFIG", previous, 1) } else { unsetenv("MACPROVIDER_CONFIG") }
+        }
+        XCTAssertNil(UninstallCommand.makeKVDiskTierForUninstall())
+        XCTAssertNotNil(UninstallCommand.makeEngineKVDiskTierForUninstall())
+
+        var warnings: [String] = []
+        await UninstallCommand.purgeKVDiskCacheBestEffort(warnings: &warnings)
+        XCTAssertTrue(warnings.contains { $0.contains("kv-cache cleanup skipped") })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sentinelFile.path))
     }
 
     func testEngineRuntimeSnapshotToRemoteRuntimeSnapshotPreservesCBAndMTPTelemetry() async throws {
@@ -693,12 +924,31 @@ private final class Phase2LockedBool: @unchecked Sendable {
     func set() { lock.lock(); flag = true; lock.unlock() }
 }
 
+private final class SplitPhase2LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return flag }
+    func set() { lock.lock(); flag = true; lock.unlock() }
+}
+
 private final class MockSplitPhase2IPCDelegate: EngineIPCServerDelegate, @unchecked Sendable {
     private let kvPurgeUnavailable: Bool
+    private let kvPurgeOKEntriesRemoved: Int?
+    private let kvPurgeOKBytesFreed: Int?
+    private let allowSwitchModel: Bool
     private let customSnapshot: EngineRuntimeSnapshot?
 
-    init(kvPurgeUnavailable: Bool = false, customSnapshot: EngineRuntimeSnapshot? = nil) {
+    init(
+        kvPurgeUnavailable: Bool = false,
+        kvPurgeOKEntriesRemoved: Int? = nil,
+        kvPurgeOKBytesFreed: Int? = nil,
+        allowSwitchModel: Bool = false,
+        customSnapshot: EngineRuntimeSnapshot? = nil
+    ) {
         self.kvPurgeUnavailable = kvPurgeUnavailable
+        self.kvPurgeOKEntriesRemoved = kvPurgeOKEntriesRemoved
+        self.kvPurgeOKBytesFreed = kvPurgeOKBytesFreed
+        self.allowSwitchModel = allowSwitchModel
         self.customSnapshot = customSnapshot
     }
 
@@ -721,6 +971,15 @@ private final class MockSplitPhase2IPCDelegate: EngineIPCServerDelegate, @unchec
         if kvPurgeUnavailable && request.action == "kv_cache_purge" {
             let payload = Data(#"{"status":"unavailable","entries_removed":0,"bytes_freed":0,"detail":"disk_tier_disabled"}"#.utf8)
             return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
+        }
+        if request.action == "kv_cache_purge",
+           let entries = kvPurgeOKEntriesRemoved,
+           let bytes = kvPurgeOKBytesFreed {
+            let payload = Data(#"{"status":"purge_ok","entries_removed":\#(entries),"bytes_freed":\#(bytes)}"#.utf8)
+            return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
+        }
+        if allowSwitchModel && request.action == "switch_model" {
+            return EngineControlResponse(requestID: request.requestID, ok: true)
         }
         return EngineControlResponse(
             requestID: request.requestID,

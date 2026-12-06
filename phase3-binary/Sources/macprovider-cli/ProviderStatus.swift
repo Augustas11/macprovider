@@ -929,6 +929,12 @@ actor ProviderStatus {
     /// already active. Routing sees the provider busy with no free slot.
     /// `expectedEndAt` (the drain plus check bound) sets the refusals'
     /// retry hint.
+    private var cbAdmissionHoldObserver: (@Sendable () async -> Void)?
+
+    func setCBAdmissionHoldObserver(_ observer: (@Sendable () async -> Void)?) {
+        cbAdmissionHoldObserver = observer
+    }
+
     func beginSelfCheckAdmissionHold(expectedEndAt: Date? = nil) async -> String? {
         guard !operatorPauseFence else { return "operator_paused" }
         guard modelLoaded, status == .ready || status == .busy else { return "provider_\(status.rawValue)" }
@@ -943,6 +949,7 @@ actor ProviderStatus {
         // drains within its bound. New local admission is fenced by the hold itself.
         preemptAdmittedLocalWork()
         await refreshAvailabilityState()
+        await cbAdmissionHoldObserver?()
         return nil
     }
 
@@ -959,6 +966,7 @@ actor ProviderStatus {
         cbAdmissionHold.lastEndedAt = Date()
         wakeLocalCapacityWaiters()
         await refreshAvailabilityState()
+        await cbAdmissionHoldObserver?()
     }
 
     /// Records a due hold that did not start (pause, drain or lifecycle lease).
@@ -1747,6 +1755,33 @@ actor ProviderStatus {
         let clamped = max(0, count)
         guard externalSlotsOccupied != clamped else { return }
         externalSlotsOccupied = clamped
+        await refreshAvailabilityState()
+    }
+
+    func syncRemoteCBAdmissionHold(active: Bool, expectedEndAt: Date?) async {
+        if active {
+            if cbAdmissionHold.active {
+                if cbAdmissionHold.expectedEndAt != expectedEndAt {
+                    cbAdmissionHold.expectedEndAt = expectedEndAt
+                }
+                return
+            }
+            _ = await beginSelfCheckAdmissionHold(expectedEndAt: expectedEndAt)
+        } else if cbAdmissionHold.active {
+            await endSelfCheckAdmissionHold(outcome: "remote_engine_cleared")
+        }
+    }
+
+    func updateRemoteSlotsTotal(_ slotsTotal: Int) async {
+        let bounded = max(1, slotsTotal)
+        guard capacity.maxConcurrency != bounded else { return }
+        capacity = ProviderCapacity(
+            maxContextOverride: capacity.maxContextTokens,
+            maxConcurrencyOverride: bounded,
+            throughputTPSEstimate: capacity.throughputTPSEstimate,
+            maxContextSource: capacity.maxContextSource,
+            throughputProbe: capacity.throughputProbe
+        )
         await refreshAvailabilityState()
     }
 

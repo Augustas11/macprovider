@@ -32,7 +32,7 @@
   <string>__LOG_DIR__/malibu-engine.err.log</string>
 
   <key>WorkingDirectory</key>
-  <string>__USER_HOME__/macprovider</string>
+  <string>__INSTALL_DIR__</string>
 
   <key>EnvironmentVariables</key>
   <dict>

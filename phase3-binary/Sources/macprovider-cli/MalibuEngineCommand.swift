@@ -103,6 +103,11 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
         )
 
         var resolved = try ConfigLoader.load(cli: cliOverrides, resolveCredentials: false)
+        let hadCoordinatorConfig = resolved.coordinatorURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hadPoolModelID = resolved.poolModelID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hadReceiptsEnabled = resolved.enableReceipts
+        let privacyConfigured = resolved.privacyClassBeta || resolved.relayBlindEnabled
+
         resolved.port = enginePort
         resolved.localOnly = true
         resolved.coordinatorURL = nil
@@ -116,6 +121,15 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
               !modelID.isEmpty else {
             throw ValidationError("No model configured. Pass --model <hf-repo-or-path> or set model in config.yaml.")
         }
+        ServeCommand.applySpeculativeSafetyGate(
+            &resolved,
+            cacheWrapValidated: ModelRuntime.productionSpeculativeCacheWrapValidated
+        )
+        try ServeCommand.runSupportedModelsPreflight(&resolved)
+        try ServeCommand.runDrainTimeoutPreflight(resolved)
+        try ServeCommand.runServingKnobsPreflight(resolved)
+        try ServeCommand.runSpecDecodeCapacityPreflight(&resolved)
+        try ServeCommand.runContinuousBatchingPreflight(resolved)
 
         let socketURL: URL
         if let rawSocket = engineSocket?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSocket.isEmpty {
@@ -141,9 +155,10 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             resolved.modelArtifactPath = rawLoadPath
         }
         let hasCatalogBinding = !(resolved.modelCatalogKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let joiningCoordinator = hasCatalogBinding || resolved.donorMode || hadPoolModelID || hadCoordinatorConfig
         let startupPreflight = try await ServeCommand.runModelArtifactPreflightOutcome(
             &resolved,
-            joiningCoordinator: hasCatalogBinding || resolved.donorMode,
+            joiningCoordinator: joiningCoordinator,
             isolateLifecycle: false,
             staticInputs: staticInputs
         )
@@ -192,7 +207,8 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
                 && posture.binaryVersion == CoordinatorClient.binaryVersion
                 && PrivacyRuntimeHardening.privacyPathBypassesDiskSinks()
         }()
-        ModelRuntime.logsStructuredFailurePreview = !resolved.privacyClassBeta
+        ModelRuntime.logsStructuredFailurePreview = !privacyConfigured
+            && !resolved.privacyClassBeta
             && !resolved.relayBlindEnabled
             && !enginePrivacyEligible
             && (resolved.logLevel == .debug || resolved.logLevel == .trace)
@@ -201,7 +217,7 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
         let emergencyOffOverride = ProcessInfo.processInfo.environment["MACPROVIDER_CB_EMERGENCY_OFF"] == "1"
             || (resolved.continuousBatchingExplicitlyConfigured && resolved.continuousBatching == .off)
         let effectiveAcceptedTuples = continuousBatchingPolicy.selection.entries.map(\.tuple)
-            + resolved.continuousBatchingAcceptedTuples
+            + ((!joiningCoordinator && !hadReceiptsEnabled) ? resolved.continuousBatchingAcceptedTuples : [])
 
         let swapNativeMTPConfig = resolved
         let swapNativeMTPCatalogTrust = startupPreflight.catalogTrust
@@ -242,7 +258,7 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
 
         let verifiedDraftModelLoadPath = try ServeCommand.runDraftModelArtifactPreflight(
             resolved,
-            joiningCoordinator: hasCatalogBinding || resolved.donorMode
+            joiningCoordinator: joiningCoordinator
         )
 
         let modelRuntime = try await ModelRuntime(
@@ -289,6 +305,15 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             switchMaxBatchByTarget: launchPlan.switchMaxBatchByTarget,
             switchContextProvenanceModelIDs: launchPlan.switchContextProvenanceModelIDs
         )
+        try await ServeCommand.validatePostLoadContinuousBatchingPreflight(resolved, runtime: modelRuntime)
+        let lateAuthorityResolver: @Sendable (String) async -> [String: ModelRuntimeTargetAuthority] = { target in
+            await ServeCommand.lateSwitchTargetAuthorities(
+                target: target,
+                supportedModels: swapNativeMTPSupportedModels,
+                artifactResolver: swapNativeMTPArtifactResolver
+            )
+        }
+        await modelRuntime.setLateSwitchTargetResolver(lateAuthorityResolver)
 
         let cbProvisional = await ServeCommand.configureInitialCBSelfCheck(
             resolved: &resolved,
@@ -377,6 +402,7 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             bootModelHash: bootRuntimeSnap.modelHash,
             bootWeightsManifestSHA256: bootRuntimeSnap.weightsManifestSHA256,
             targetAuthorities: launchPlan.targetAuthorities,
+            lateAuthorityResolver: lateAuthorityResolver,
             smallMRouteLabel: launchPlan.appliedSmallMRoute.rawValue,
             smallMRouteReason: SmallMRoute.processReason,
             smallMRouteMixed: SmallMRoute.processMixed,
@@ -387,6 +413,9 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
 
         let ipcServer = EngineIPCServer(socketURL: socketURL, delegate: bridge)
         bridge.ipcServer = ipcServer
+        await providerStatus.setCBAdmissionHoldObserver {
+            await bridge.broadcastSnapshotUpdate()
+        }
         await modelRuntime.setNativeMTPParkedTupleDiscardHandler { offer in
             await bridge.handleParkedTupleDiscarded(offer)
         }
@@ -464,14 +493,17 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             nativeMTPRemeasureTask.cancel()
             bridge.stopSwapSignalForwarding()
             ipcServer.stop()
-            Task {
-                await shutdownKVDiskTier?.shutdown()
-            }
             signalSources.forEach { $0.cancel() }
         }
 
-        try withExtendedLifetime(signalSources) {
-            try httpServer.run()
+        do {
+            try withExtendedLifetime(signalSources) {
+                try httpServer.run()
+            }
+            await shutdownKVDiskTier?.shutdown()
+        } catch {
+            await shutdownKVDiskTier?.shutdown()
+            throw error
         }
     }
 
@@ -538,7 +570,8 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
     private let smallMRouteMixed: Bool
     private let engineTeamID: String?
     private let engineCDHash: String?
-    private let targetAuthorities: [String: ModelRuntimeTargetAuthority]
+    private var targetAuthorities: [String: ModelRuntimeTargetAuthority]
+    private let lateAuthorityResolver: (@Sendable (String) async -> [String: ModelRuntimeTargetAuthority])?
     private let allowUnsignedPrivacyForTesting: Bool
     private let bootVerifiedArtifactSHA256: String?
     private let bootVerifiedArtifactPath: String?
@@ -569,6 +602,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         bootModelHash: String? = nil,
         bootWeightsManifestSHA256: String? = nil,
         targetAuthorities: [String: ModelRuntimeTargetAuthority] = [:],
+        lateAuthorityResolver: (@Sendable (String) async -> [String: ModelRuntimeTargetAuthority])? = nil,
         smallMRouteLabel: String? = nil,
         smallMRouteReason: String? = nil,
         smallMRouteMixed: Bool = false,
@@ -590,6 +624,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         self.bootModelHash = bootModelHash
         self.bootWeightsManifestSHA256 = bootWeightsManifestSHA256
         self.targetAuthorities = targetAuthorities
+        self.lateAuthorityResolver = lateAuthorityResolver
         self.verifiedArtifactSHA256 = verifiedArtifactSHA256
         self.verifiedArtifactPath = verifiedArtifactPath
         self.smallMRouteLabel = smallMRouteLabel
@@ -635,9 +670,10 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
 
     private func isControllerPrivacyEligible() -> Bool {
         if allowUnsignedPrivacyForTesting {
-            return isEnginePrivacyEligible
+            return isEnginePrivacyEligible && !PrivacyRuntimeHardening.decryptRecheckFailed
         }
         guard isEnginePrivacyEligible,
+              !PrivacyRuntimeHardening.decryptRecheckFailed,
               ipcServer?.activeControllerPeerIdentity?.isDeveloperIDSigned == true else {
             return false
         }
@@ -709,6 +745,18 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
     func restoreBootVerifiedArtifactIfUnchanged() async {
         let runtimeSnap = await modelRuntime.currentSnapshot()
         let loaded = await modelRuntime.isLoaded
+        if let modelID = runtimeSnap.modelID,
+           artifactLock.withLock({ targetAuthorities[modelID] ?? targetAuthorities[modelID.lowercased()] }) == nil,
+           let lateAuthorityResolver {
+            let fetched = await lateAuthorityResolver(modelID)
+            if !fetched.isEmpty {
+                artifactLock.withLock {
+                    for (k, v) in fetched {
+                        targetAuthorities[k] = v
+                    }
+                }
+            }
+        }
         restoreBootVerifiedArtifactIfUnchanged(
             modelID: runtimeSnap.modelID,
             modelHash: runtimeSnap.modelHash,
@@ -729,7 +777,9 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
             return
         }
         if let modelID,
-           let targetAuthority = targetAuthorities[modelID] ?? targetAuthorities[modelID.lowercased()] {
+           let targetAuthority = artifactLock.withLock({
+               targetAuthorities[modelID] ?? targetAuthorities[modelID.lowercased()]
+           }) {
             artifactLock.withLock {
                 verifiedArtifactSHA256 = targetAuthority.artifactSHA256
                 verifiedArtifactPath = targetAuthority.modelArgument
@@ -798,6 +848,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
             resetGeneration: mtp.resetGeneration,
             lastReason: mtp.lastReason.rawValue
         )
+        let cbHold = await providerStatus.selfCheckAdmissionHoldStatus()
         return EngineRuntimeSnapshot(
             instanceID: instanceID,
             snapshotSequence: seq,
@@ -869,7 +920,9 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
             isSettlementReceiptEligible: true,
             settlementRuntimeSource: "mlx",
             verifiedArtifactSHA256: isSwappingOrFailed ? nil : artifact.sha256,
-            verifiedArtifactPath: isSwappingOrFailed ? nil : artifact.path
+            verifiedArtifactPath: isSwappingOrFailed ? nil : artifact.path,
+            cbSelfCheckAdmissionHoldActive: cbHold.active,
+            cbSelfCheckAdmissionHoldExpectedEndAt: cbHold.expectedEndAt?.timeIntervalSince1970
         )
     }
 

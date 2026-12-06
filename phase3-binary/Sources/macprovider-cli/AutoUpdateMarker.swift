@@ -1280,6 +1280,10 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
                 to: staging.appendingPathComponent(entry.lastPathComponent, isDirectory: entry.hasDirectoryPath)
             )
         }
+        let preparedExternal = try prepareExternalLocalActivation(
+            from: staging.appendingPathComponent(Self.localArtifactDirectoryName, isDirectory: true),
+            installDirectory: liveDirectory
+        )
         try fsyncTree(staging)
         try removeOwnedReleaseResources(in: liveDirectory)
         fsyncDirectory(liveDirectory)
@@ -1297,8 +1301,8 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         }
         fsyncDirectory(liveDirectory)
         try cutoverCheckpoint?(.ownedResourcesActivated)
-        try activateExternalLocalMembers(
-            from: liveDirectory.appendingPathComponent(Self.localArtifactDirectoryName, isDirectory: true),
+        try commitExternalLocalMembers(
+            preparedExternal,
             installDirectory: liveDirectory,
             cutoverCheckpoint: cutoverCheckpoint
         )
@@ -2347,11 +2351,35 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         }
     }
 
-    private func activateExternalLocalMembers(
+    private struct PreparedExternalLocalActivation {
+        let providerPlist: Data
+        let watchdogPlist: Data
+        let enginePlistData: Data?
+        let stagedWatchdog: URL
+    }
+
+    func hasActiveSplitEngineInstallation(installDirectory: URL? = nil) -> Bool {
+        if fileManager.fileExists(atPath: enginePlistURL.path) {
+            return true
+        }
+        if let installDirectory,
+           let args = try? installedProviderSplitEngineArgs(installDirectory: installDirectory),
+           !args.isEmpty {
+            return true
+        }
+        guard let data = try? readRegularFileNoFollow(providerPlistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let args = plist["ProgramArguments"] as? [String],
+              args.count > 4 else {
+            return false
+        }
+        return Self.isValidSplitEngineArgs(Array(args.dropFirst(4)))
+    }
+
+    private func prepareExternalLocalActivation(
         from artifactDirectory: URL,
-        installDirectory: URL,
-        cutoverCheckpoint: ((CompatibilitySetCutoverPhase) throws -> Void)?
-    ) throws {
+        installDirectory: URL
+    ) throws -> PreparedExternalLocalActivation {
         let coordinatorHost = try installedWatchdogCoordinatorHost()
         let python3 = try installedWatchdogPython3()
         let preservedSplitEngineArgs = try installedProviderSplitEngineArgs(installDirectory: installDirectory)
@@ -2361,17 +2389,6 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         if splitEngineActive && !hasEngineTemplate {
             throw AutoUpdateMarkerError.trustedRootInvalid("split_engine_stage_a_downgrade_disallowed")
         }
-
-        let staging = installDirectory.appendingPathComponent(
-            ".macprovider-cli.external-activation-\(UUID().uuidString.lowercased())",
-            isDirectory: true
-        )
-        try fileManager.createDirectory(
-            at: staging,
-            withIntermediateDirectories: false,
-            attributes: [.posixPermissions: 0o700]
-        )
-        defer { try? fileManager.removeItem(at: staging) }
 
         let replacements = [
             "__HOME__": xmlEscape(homeDirectory.path),
@@ -2403,18 +2420,14 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
                 "__CONFIG_PATH__": xmlEscape(homeDirectory.appendingPathComponent(".config/macprovider/config.yaml").path),
                 "__LOG_DIR__": xmlEscape(homeDirectory.appendingPathComponent("Library/Logs/macprovider").path),
                 "__USER_HOME__": xmlEscape(homeDirectory.path),
+                "__INSTALL_DIR__": xmlEscape(installDirectory.path),
             ]
             let renderedEngine = try renderPlistTemplate(engineTemplateURL, replacements: engineReplacements)
             try validateEnginePlist(renderedEngine, installDirectory: installDirectory)
             enginePlistData = renderedEngine
         }
 
-        let stagedProviderPlist = staging.appendingPathComponent(Self.providerPlistName)
-        let stagedWatchdogPlist = staging.appendingPathComponent(Self.watchdogPlistName)
-        try providerPlist.write(to: stagedProviderPlist)
-        try watchdogPlist.write(to: stagedWatchdogPlist)
         let stagedWatchdog = artifactDirectory.appendingPathComponent("watchdog.sh")
-
         var activationTargets = [providerPlistURL, watchdogScriptURL, watchdogPlistURL]
         if enginePlistData != nil {
             activationTargets.append(enginePlistURL)
@@ -2422,11 +2435,47 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         for target in activationTargets {
             try ensureExternalMemberParent(target.deletingLastPathComponent())
         }
-        try atomicCopyNoFollow(from: stagedWatchdog, to: watchdogScriptURL, mode: 0o755)
+        _ = try regularFileStatNoFollow(stagedWatchdog)
+        return PreparedExternalLocalActivation(
+            providerPlist: providerPlist,
+            watchdogPlist: watchdogPlist,
+            enginePlistData: enginePlistData,
+            stagedWatchdog: stagedWatchdog
+        )
+    }
+
+    private func commitExternalLocalMembers(
+        _ prepared: PreparedExternalLocalActivation,
+        installDirectory: URL,
+        cutoverCheckpoint: ((CompatibilitySetCutoverPhase) throws -> Void)?
+    ) throws {
+        let staging = installDirectory.appendingPathComponent(
+            ".macprovider-cli.external-activation-\(UUID().uuidString.lowercased())",
+            isDirectory: true
+        )
+        try fileManager.createDirectory(
+            at: staging,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? fileManager.removeItem(at: staging) }
+
+        let stagedProviderPlist = staging.appendingPathComponent(Self.providerPlistName)
+        let stagedWatchdogPlist = staging.appendingPathComponent(Self.watchdogPlistName)
+        try prepared.providerPlist.write(to: stagedProviderPlist)
+        try prepared.watchdogPlist.write(to: stagedWatchdogPlist)
+
+        try atomicCopyNoFollow(
+            from: installDirectory
+                .appendingPathComponent(Self.localArtifactDirectoryName, isDirectory: true)
+                .appendingPathComponent("watchdog.sh"),
+            to: watchdogScriptURL,
+            mode: 0o755
+        )
         try cutoverCheckpoint?(.watchdogScriptActivated)
         try atomicCopyNoFollow(from: stagedProviderPlist, to: providerPlistURL, mode: 0o644)
         try cutoverCheckpoint?(.providerPlistActivated)
-        if let enginePlistData {
+        if let enginePlistData = prepared.enginePlistData {
             let stagedEnginePlist = staging.appendingPathComponent(Self.enginePlistName)
             try enginePlistData.write(to: stagedEnginePlist)
             try atomicCopyNoFollow(from: stagedEnginePlist, to: enginePlistURL, mode: 0o644)
@@ -2583,8 +2632,10 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
                 idx += 2
             case "--engine-attach-timeout":
                 guard idx + 1 < extraArgs.count,
-                      let seconds = Int(extraArgs[idx + 1]),
-                      (1...3600).contains(seconds)
+                      let seconds = Double(extraArgs[idx + 1]),
+                      seconds.isFinite,
+                      seconds >= 0,
+                      seconds <= 120
                 else { return false }
                 idx += 2
             default:

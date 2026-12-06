@@ -47,6 +47,7 @@ struct WedgedUpdateRecovery {
     var leaseStore: ProviderLifecycleLeaseStore? = nil
     var fenceReloadJobs: () throws -> Void = { try AutoUpdater.fenceReloadJobsIfInstalled() }
     var expectedProviderID: String? = nil
+    var reloadRestoredEngine: ((URL) throws -> Void)? = nil
 
     private var lifecycleLeaseStore: ProviderLifecycleLeaseStore {
         leaseStore ?? ProviderLifecycleLeaseStore(
@@ -162,7 +163,11 @@ struct WedgedUpdateRecovery {
             catch { return .recoveryRefused("reload helpers could not be fenced") }
             markerOutcome = markerStore.recoverOrphanedMarker(marker)
             switch markerOutcome {
-            case .restored, .restoredAwaitingReadiness: break
+            case .restored, .restoredAwaitingReadiness:
+                let reload = reloadRestoredEngine ?? { home in
+                    try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
+                }
+                try? reload(markerStore.homeDirectory)
             default: return .recoveryRefused("rollback could not safely restore the previous release")
             }
         }
@@ -293,6 +298,10 @@ struct WedgedUpdateRecovery {
                 markerStore.clearPending()
                 markerStore.removeRollbackBackups(marker)
             }
+            let reload = reloadRestoredEngine ?? { home in
+                try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
+            }
+            try? reload(markerStore.homeDirectory)
             markerStore.recordCooldown(target: marker.targetVersion, failureClass: .orphanedPendingMarker)
             return .recovered(markerOutcome: outcome, lifecycleUnfenced: true)
         } catch {

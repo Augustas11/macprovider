@@ -53,12 +53,22 @@ struct UninstallCommand: AsyncParsableCommand {
         // opens no fail-open window. Best-effort: if the PID is unresolvable or
         // the write fails the serve simply exits nonzero, and `bootout` removes
         // the job either way (no relaunch).
+        let detector = ProviderConflictDetector()
+        let launchdListOutput = try? detector.detectLaunchdOutput()
         let providerStopPID: Int32?
-        if case .launchdManaged(let pid?) = ((try? ProviderConflictDetector().detect()) ?? .none) {
+        if let launchdListOutput,
+           case (true, let pid?) = ProviderConflictDetector.parseLaunchdManagedPID(from: launchdListOutput) {
             providerStopPID = pid
         } else {
             providerStopPID = nil
             warnings.append("could not resolve running provider PID; stop-intent marker not recorded (serve will exit nonzero, launchd job still booted out)")
+        }
+        let engineStopPID: Int32?
+        if let launchdListOutput,
+           case (true, let pid?) = ProviderConflictDetector.parseEngineLaunchdPID(from: launchdListOutput) {
+            engineStopPID = pid
+        } else {
+            engineStopPID = nil
         }
         let sudoCommandRun: ([String]) throws -> Int32 = { command in
             try runProcess("/usr/bin/sudo", arguments: ["-n"] + command)
@@ -79,9 +89,18 @@ struct UninstallCommand: AsyncParsableCommand {
             systemDomain: systemDomain,
             run: launchdRun,
             beforeBootout: { label in
-                guard label == ProviderConflictDetector.launchdLabel, let pid = providerStopPID else { return }
+                let targetPID: Int32?
+                switch label {
+                case ProviderConflictDetector.launchdLabel:
+                    targetPID = providerStopPID
+                case ProviderConflictDetector.engineLaunchdLabel:
+                    targetPID = engineStopPID
+                default:
+                    targetPID = nil
+                }
+                guard let pid = targetPID else { return }
                 if !StopIntentMarker.record(targetPID: pid, reason: "uninstall", home: home) {
-                    warnings.append("failed to record stop-intent marker for provider uninstall (serve may exit nonzero)")
+                    warnings.append("failed to record stop-intent marker for \(label) uninstall (service may exit nonzero)")
                 }
             }
         )
@@ -190,15 +209,15 @@ struct UninstallCommand: AsyncParsableCommand {
     /// DEKs from a prior enabled run may remain. Never throws — uninstall must not
     /// hard-fail on a KV-cleanup hiccup (it is reversible and preserves identity).
     static func purgeKVDiskCacheBestEffort(warnings: inout [String]) async {
-        guard let tier = makeKVDiskTierForUninstall() else {
+        if let tier = makeKVDiskTierForUninstall() {
+            await purgeKVDiskCache(tier, warnings: &warnings)
+        } else {
             warnings.append(
                 "kv-cache cleanup skipped: could not resolve config/provider_id; encrypted KV "
                 + "survival data and Keychain DEKs may remain under the configured cache directory "
                 + "— run `malibu-cli kv-cache purge --all --forget` after restoring config, or "
                 + "remove the cache dir manually.")
-            return
         }
-        await purgeKVDiskCache(tier, warnings: &warnings)
         if let engineTier = makeEngineKVDiskTierForUninstall() {
             await purgeKVDiskCache(engineTier, warnings: &warnings)
         }

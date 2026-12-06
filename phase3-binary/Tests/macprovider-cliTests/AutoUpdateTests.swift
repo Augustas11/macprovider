@@ -1596,7 +1596,8 @@ final class AutoUpdateTests: XCTestCase {
         <key>Label</key><string>live.malibu.engine</string>
         <key>ProgramArguments</key><array><string>__ENGINE_BINARY_PATH__</string><string>serve</string><string>--config</string><string>__CONFIG_PATH__</string></array>
         <key>StandardOutPath</key><string>__LOG_DIR__/malibu-engine.out.log</string>
-        <key>WorkingDirectory</key><string>__USER_HOME__/macprovider</string>
+        <key>WorkingDirectory</key><string>__INSTALL_DIR__</string>
+        <key>EnvironmentVariables</key><dict><key>HOME</key><string>__USER_HOME__</string></dict>
         </dict></plist>
         """
 
@@ -1825,11 +1826,17 @@ final class AutoUpdateTests: XCTestCase {
             root: stageAPayload, privateKey: key, version: "1.8.43", providerCLIVersion: "1.8.40", malibuAppVersion: "1.8.41",
             commit: "3333333333333333333333333333333333333333", populateResources: false, includeEngine: false
         )
+        let liveCompatibilityDataBefore = try Data(contentsOf: live.appendingPathComponent("compatibility-set.json"))
         XCTAssertThrowsError(
             try store.activateReleasePayload(from: stageAPayload, newBinary: stageABin, to: liveBinary)
         ) { error in
             XCTAssertEqual(error as? AutoUpdateMarkerError, .trustedRootInvalid("split_engine_stage_a_downgrade_disallowed"))
         }
+        // Verify failed Stage A downgrade left live split-engine state completely unmutated.
+        XCTAssertEqual(try? String(contentsOf: live.appendingPathComponent("malibu-engine"), encoding: .utf8), "new-engine")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: enginePlist.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: providerPlist.path))
+        XCTAssertEqual(try Data(contentsOf: live.appendingPathComponent("compatibility-set.json")), liveCompatibilityDataBefore)
 
         // Stage A payload carrying an unmanifested malibu-engine binary must be rejected.
         try Data("smuggled-engine".utf8).write(to: stageAPayload.appendingPathComponent("malibu-engine"))

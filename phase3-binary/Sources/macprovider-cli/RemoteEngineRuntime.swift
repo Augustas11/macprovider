@@ -99,7 +99,16 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             lastAppliedSnapshotSequence = snap.snapshotSequence
         }
         latestEngineSnapshot = snap
-        await providerStatus?.setExternalSlotsOccupied(snap.externalSlotsOccupied)
+        if let providerStatus {
+            await providerStatus.setExternalSlotsOccupied(snap.externalSlotsOccupied)
+            if let holdActive = snap.cbSelfCheckAdmissionHoldActive {
+                let expectedEnd = snap.cbSelfCheckAdmissionHoldExpectedEndAt.map { Date(timeIntervalSince1970: $0) }
+                await providerStatus.syncRemoteCBAdmissionHold(active: holdActive, expectedEndAt: expectedEnd)
+            }
+            if let total = snap.slotsTotal, total > 0 {
+                await providerStatus.updateRemoteSlotsTotal(total)
+            }
+        }
         return true
     }
 
@@ -140,6 +149,10 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                     await client.detach(keepWarm: true)
                     return
                 }
+                if ack.snapshot?.modelLoaded != true, Date() < reconnectDeadline {
+                    await client.detach(keepWarm: true)
+                    continue
+                }
                 try expectedModelValidator?(ack.snapshot)
                 guard client.isConnected else {
                     continue
@@ -152,7 +165,8 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 }
                 return
             } catch {
-                // If validator rejected the reattached engine's loaded model, detach cleanly and surface lost connection.
+                // If validator rejected a loaded model (mismatch/policy), detach and fail cleanly;
+                // transient loading/disconnect states continue retrying within reconnectDeadline.
                 if !client.isConnected {
                     continue
                 }
@@ -210,6 +224,17 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         eventConsumerTask = nil
         eventStreamContinuation?.finish()
         eventStreamContinuation = nil
+        if let activeTarget = activeSwapTargetID {
+            activeSwapTargetID = nil
+            let signal = SwapSignal(targetModelID: activeTarget, outcome: .failed(reason: "runtime_detached"))
+            for cont in signalContinuations.values {
+                cont.yield(signal)
+            }
+        }
+        for cont in signalContinuations.values {
+            cont.finish()
+        }
+        signalContinuations.removeAll()
         await client.detach(keepWarm: keepWarm)
     }
 

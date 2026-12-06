@@ -102,6 +102,7 @@ public enum EnginePeerAuthenticator {
     private static let csRuntime: UInt32 = 0x0001_0000
     private static let csInvalidAllowed: UInt32 = 0x0000_0020
     private static let csDebugged: UInt32 = 0x1000_0000
+    private static let csSigned: UInt32 = 0x2000_0000
 
     private static let requiredSignedFlags: UInt32 = csValid | csHard | csKill | csRuntime
     private static let forbiddenSignedFlags: UInt32 = csAdhoc | csGetTaskAllow | csInvalidAllowed | csDebugged
@@ -169,18 +170,17 @@ public enum EnginePeerAuthenticator {
 
     private static func kernelIndicatesDeveloperIDSignedSelf() -> Bool {
         guard let flags = selfCSFlags() else { return false }
-        return (flags & csAdhoc) == 0 && (flags & csHard) != 0 && (flags & csRuntime) != 0
+        return (flags & requiredSignedFlags) == requiredSignedFlags
+            && (flags & forbiddenSignedFlags) == 0
     }
 
     private static func evaluateSelfSigningModeSync() -> EnginePeerSelfSigningMode {
         guard let flags = selfCSFlags() else {
             return .signedSelfVerificationFailed("csops_unavailable")
         }
-        let kernelSigned = (flags & csAdhoc) == 0 && (flags & csHard) != 0 && (flags & csRuntime) != 0
-        if kernelSigned {
-            guard (flags & csValid) != 0, (flags & csInvalidAllowed) == 0 else {
-                return .signedSelfVerificationFailed("kernel_cs_flags_invalid")
-            }
+        let kernelHardenedSigned = (flags & requiredSignedFlags) == requiredSignedFlags
+            && (flags & forbiddenSignedFlags) == 0
+        if kernelHardenedSigned {
             var selfCode: SecCode?
             guard SecCodeCopySelf(SecCSFlags(), &selfCode) == errSecSuccess, let selfCode else {
                 return .signedSelfVerificationFailed("seccode_copy_self_failed")
@@ -211,11 +211,8 @@ public enum EnginePeerAuthenticator {
 
         // Check whether this binary carries a Developer ID Team ID despite missing hardened flags.
         var selfCode: SecCode?
-        let copyOK = SecCodeCopySelf(SecCSFlags(), &selfCode) == errSecSuccess
-        let validityOK = copyOK && selfCode.map { SecCodeCheckValidity($0, SecCSFlags(), nil) == errSecSuccess } == true
         var observedTeamID: String?
-        var observedCDHash: String?
-        if copyOK, let selfCode {
+        if SecCodeCopySelf(SecCSFlags(), &selfCode) == errSecSuccess, let selfCode {
             var staticCode: SecStaticCode?
             if SecCodeCopyStaticCode(selfCode, SecCSFlags(), &staticCode) == errSecSuccess,
                let staticCode {
@@ -225,20 +222,17 @@ public enum EnginePeerAuthenticator {
                     SecCSFlags(rawValue: signingInformation | dynamicInformation),
                     &information
                 ) == errSecSuccess,
-                   let info = information as NSDictionary? {
-                    if let team = info[kSecCodeInfoTeamIdentifier as String] as? String, isValidTeamID(team) {
-                        observedTeamID = team
-                    }
-                    observedCDHash = (info[kSecCodeInfoUnique as String] as? Data)
-                        .map { $0.map { String(format: "%02x", $0) }.joined() }
+                   let info = information as NSDictionary?,
+                   let team = info[kSecCodeInfoTeamIdentifier as String] as? String,
+                   isValidTeamID(team) {
+                    observedTeamID = team
                 }
             }
         }
-        if validityOK, let team = observedTeamID, (flags & csAdhoc) == 0 {
-            return .developerID(teamID: team, cdhash: observedCDHash)
-        }
-        // Only treat the binary as unsigned/ad-hoc local dev if CS_ADHOC is set, or CS_VALID is unset without a Team ID.
-        if (flags & csAdhoc) != 0 || ((flags & csValid) == 0 && observedTeamID == nil) {
+        // Only treat the binary as unsigned/ad-hoc local dev when CS_ADHOC is set, or
+        // when unsigned (CS_SIGNED == 0 and CS_VALID == 0) with no Team ID.
+        if (flags & csAdhoc) != 0
+            || ((flags & csSigned) == 0 && (flags & csValid) == 0 && observedTeamID == nil) {
             return .unsignedDev
         }
         return .signedSelfVerificationFailed("non_hardened_signed_binary_invalid")

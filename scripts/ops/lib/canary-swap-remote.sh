@@ -188,7 +188,7 @@ PY
 
 verify_launch_plist() {
   python3 - "$LA_DIR/$LABEL.plist" "$INSTALL_DIR/macprovider-cli" "$CONFIG" "$LABEL" <<'PY'
-import os, plistlib, stat, sys
+import math, os, plistlib, stat, sys
 path, binary, config, label = sys.argv[1:]
 try:
     before = os.lstat(path)
@@ -225,10 +225,13 @@ def valid_split_extra(extra):
                 return False
             idx += 2
         elif tok == "--engine-attach-timeout":
-            if idx + 1 >= len(extra) or not extra[idx + 1].isdigit():
+            if idx + 1 >= len(extra):
                 return False
-            secs = int(extra[idx + 1])
-            if secs < 1 or secs > 3600:
+            try:
+                secs = float(extra[idx + 1])
+            except ValueError:
+                return False
+            if not math.isfinite(secs) or secs < 0 or secs > 120:
                 return False
             idx += 2
         else:
@@ -339,11 +342,21 @@ PY
 
 wait_for_engine_socket() {
   [ "${CANARY_SKIP_ENGINE_SOCKET_WAIT:-0}" = 1 ] && return 0
-  local sock deadline engine_pid
+  local sock timeout_s deadline engine_pid
   sock="$(resolve_engine_socket_path)"
-  deadline=$(( $(now) + ${CANARY_ENGINE_READY_TIMEOUT_S:-180} ))
+  timeout_s="${CANARY_ENGINE_READY_TIMEOUT_S:-${CANARY_READY_TIMEOUT:-900}}"
+  deadline=$(( $(now) + timeout_s ))
   while :; do
-    if [ -S "$sock" ]; then
+    if [ -S "$sock" ] && python3 - "$sock" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(1.0)
+try:
+    s.connect(sys.argv[1])
+finally:
+    s.close()
+PY
+    then
       return 0
     fi
     engine_pid="$(launchctl print "$DOMAIN/$ENGINE_LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\).*/\1/p' | head -1 || true)"
@@ -352,7 +365,7 @@ wait_for_engine_socket() {
       return 1
     }
     [ "$(now)" -lt "$deadline" ] || {
-      say "$ENGINE_LABEL did not open $sock within ${CANARY_ENGINE_READY_TIMEOUT_S:-180}s"
+      say "$ENGINE_LABEL did not open $sock within ${timeout_s}s"
       return 1
     }
     sleep 1

@@ -8,11 +8,30 @@ trap 'rm -rf "$TMP"' EXIT
 
 extract_function() {
   local name="$1"
-  awk -v start="${name}() {" '
-    $0 == start { inside=1 }
-    inside { print }
-    inside && /^}$/ { exit }
-  ' "$INSTALL_SH"
+  python3 - "$INSTALL_SH" "$name" <<'PY'
+import pathlib, re, sys
+src = pathlib.Path(sys.argv[1]).read_text()
+name = sys.argv[2]
+m = re.search(rf"(?m)^{re.escape(name)}\(\) \{{\n", src)
+if not m:
+    raise SystemExit(f"function not found: {name}")
+lines = src[m.start():].splitlines(True)
+out = []
+in_heredoc = None
+for line in lines:
+    out.append(line)
+    if in_heredoc:
+        if line.strip() == in_heredoc:
+            in_heredoc = None
+        continue
+    hm = re.search(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", line)
+    if hm:
+        in_heredoc = hm.group(1)
+        continue
+    if len(out) > 1 and line == "}\n":
+        break
+sys.stdout.write("".join(out))
+PY
 }
 
 # 1. Verify structural / transaction / recovery contracts in install.sh for split-engine.
@@ -56,15 +75,27 @@ if not (idx_marker < idx_bootstrap_engine < idx_bootstrap_provider):
     raise SystemExit("install_plist must record engine-service-created and bootstrap engine before provider")
 if 'rm -f "$ENGINE_PLIST_PATH"' not in launchd_install:
     raise SystemExit("install_plist must clean up ENGINE_PLIST_PATH when SPLIT_ENGINE=0")
+if launchd_install.index('MACPROVIDER_SPLIT_ENGINE=1 is not supported with MACPROVIDER_HEADLESS=1') > launchd_install.index('reclaim_launchd_service'):
+    raise SystemExit("install_plist must reject HEADLESS=1 + SPLIT_ENGINE=1 before reclaiming launchd jobs")
+
+manifest_fn = source[source.index("write_install_manifest() {"):source.index("start_manual_service() {")]
+if '"live.malibu.engine"' not in manifest_fn or '"$ENGINE_PLIST_PATH"' not in manifest_fn:
+    raise SystemExit("write_install_manifest must record live.malibu.engine and ENGINE_PLIST_PATH when SPLIT_ENGINE=1")
+
+backup_fn = source[source.index("def validate_release_backup("):source.index("def validate_active_marker(")]
+if '"malibu-engine"' not in backup_fn:
+    raise SystemExit("validate_release_backup must permit malibu-engine")
 PY
 
 # 2. Extract and run real installer functions for SPLIT_ENGINE=1 install and SPLIT_ENGINE=0 repair cleanup.
 for fn in \
   xml_escape \
+  json_escape \
   render_plist \
   render_engine_plist \
   reclaim_launchd_service \
-  install_plist; do
+  install_plist \
+  write_install_manifest; do
   extract_function "$fn" >> "$TMP/helpers.sh"
 done
 
@@ -99,6 +130,12 @@ export INSTALL_TX_HAD_PLIST=0
 export INSTALL_TX_HAD_ENGINE_PLIST=0
 export INSTALL_TX_HAD_WATCHDOG_PLIST=0
 export SPLIT_ENGINE=1
+export MACPROVIDER_SKIP_ENGINE_SOCKET_WAIT=1
+export LAUNCHD_INSTALLED=1
+export WATCHDOG_INSTALLED=1
+export WATCHDOG_PLIST_PATH="$HOME/Library/LaunchAgents/$WATCHDOG_LABEL.plist"
+export MANIFEST_DIR="$HOME/.local/share/macprovider"
+export MANIFEST_PATH="$MANIFEST_DIR/install-manifest.json"
 
 mkdir -p "$HOME/Library/LaunchAgents" "$CONFIG_DIR" "$INSTALL_DIR" "$INSTALL_TX_BACKUP" "$TMP/state"
 printf '#!/bin/sh\nexit 0\n' > "$INSTALL_DIR/macprovider-cli"
@@ -169,7 +206,8 @@ grep -F '<string>--attach-engine</string>' "$PLIST_PATH" >/dev/null || { echo "p
 grep -F "$INSTALL_DIR/malibu-engine" "$ENGINE_PLIST_PATH" >/dev/null || { echo "engine plist missing malibu-engine path" >&2; exit 1; }
 [ -f "$TMP/state/engine_loaded" ] || { echo "engine service was not bootstrapped" >&2; exit 1; }
 
-# Verify HEADLESS=1 + SPLIT_ENGINE=1 fails closed.
+# Verify HEADLESS=1 + SPLIT_ENGINE=1 fails closed without any launchd mutations.
+: > "$OPS_LOG"
 set +e
 (
   SPLIT_ENGINE=1
@@ -179,6 +217,16 @@ set +e
 rc=$?
 set -e
 [ "$rc" -eq 7 ] || { echo "expected exit code 7 for HEADLESS=1 + SPLIT_ENGINE=1, got $rc" >&2; exit 1; }
+[ ! -s "$OPS_LOG" ] || { echo "HEADLESS=1 + SPLIT_ENGINE=1 ran launchctl/publish before failing" >&2; exit 1; }
+
+# Case C: write_install_manifest includes live.malibu.engine and ENGINE_PLIST_PATH when SPLIT_ENGINE=1.
+write_install_manifest "1.8.320"
+python3 - "$MANIFEST_PATH" "$ENGINE_PLIST_PATH" <<'PY'
+import json, pathlib, sys
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert "live.malibu.engine" in manifest["launchd_labels"], manifest
+assert sys.argv[2] in manifest["launchd_plists"], manifest
+PY
 
 # Case B: SPLIT_ENGINE=0 repair with loaded incumbent engine boots out live.malibu.engine and removes engine plist.
 SPLIT_ENGINE=0

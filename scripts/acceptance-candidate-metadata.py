@@ -641,15 +641,16 @@ def command_validate_provider_payload(args: argparse.Namespace) -> None:
         fail(f"provider payload: unexpected top-level members {sorted(unknown)}")
     for name in required_files:
         read_regular(root / name, f"provider payload {name}")
-    if (root / "malibu-engine").exists():
-        read_regular(root / "malibu-engine", "provider payload malibu-engine")
     try:
         manifest_obj = json.loads((root / "compatibility-set.json").read_text(encoding="utf-8"))
         include_engine = isinstance(manifest_obj, dict) and "malibu_engine" in manifest_obj.get("signed", {}).get("components", {})
     except (OSError, ValueError):
         include_engine = False
+    engine_entry = root / "malibu-engine"
     if include_engine:
-        read_regular(root / "malibu-engine", "provider payload malibu-engine")
+        read_regular(engine_entry, "provider payload malibu-engine")
+    elif engine_entry.exists() or engine_entry.is_symlink():
+        fail("provider payload: Stage A payload must not contain unmanifested malibu-engine")
     for name in expected_directories:
         path = root / name
         if not path.is_dir() or path.is_symlink():

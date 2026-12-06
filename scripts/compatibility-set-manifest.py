@@ -563,6 +563,10 @@ def validate_payload_artifacts(payload: dict, payload_directory: pathlib.Path) -
     if include_engine:
         descriptors.append(components["malibu_engine"]["plist_template"])
         read_regular(payload_directory / "malibu-engine", "payload malibu-engine")
+    else:
+        unexpected_engine = payload_directory / "malibu-engine"
+        if unexpected_engine.exists() or unexpected_engine.is_symlink():
+            fail("Stage A payload must not contain unmanifested malibu-engine")
     local_directory = payload_directory / "compatibility-set-local"
     expected_names = set((STAGE_B_LOCAL_ARTIFACT_FILES if include_engine else LOCAL_ARTIFACT_FILES).values())
     try:

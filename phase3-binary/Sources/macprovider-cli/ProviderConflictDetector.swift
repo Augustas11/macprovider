@@ -37,10 +37,14 @@ struct ProviderConflictDetector {
         return .none
     }
 
-    static func parseLaunchdManagedPID(from output: String) -> (found: Bool, pid: Int32?) {
+    func detectLaunchdOutput() throws -> String {
+        try launchctlList()
+    }
+
+    static func parseLaunchdPID(from output: String, label: String) -> (found: Bool, pid: Int32?) {
         for rawLine in output.split(separator: "\n", omittingEmptySubsequences: false) {
             let fields = rawLine.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            guard fields.contains(Substring(launchdLabel)) || fields.contains(Substring(engineLaunchdLabel)) else {
+            guard fields.contains(Substring(label)) else {
                 continue
             }
             guard let first = fields.first else {
@@ -52,6 +56,14 @@ struct ProviderConflictDetector {
             return (true, Int32(first))
         }
         return (false, nil)
+    }
+
+    static func parseLaunchdManagedPID(from output: String) -> (found: Bool, pid: Int32?) {
+        parseLaunchdPID(from: output, label: launchdLabel)
+    }
+
+    static func parseEngineLaunchdPID(from output: String) -> (found: Bool, pid: Int32?) {
+        parseLaunchdPID(from: output, label: engineLaunchdLabel)
     }
 
     static func isForegroundServe(argv: [String]) -> Bool {
@@ -215,6 +227,7 @@ struct ProviderDrainer {
 
     private let uid: uid_t
     private let plistURL: URL
+    private let enginePlistURL: URL?
     private let launchctlRunner: LaunchctlRunner
     private let signalSender: SignalSender
     private let processIsRunning: ProcessRunningProbe
@@ -228,6 +241,7 @@ struct ProviderDrainer {
         uid: uid_t = getuid(),
         plistURL: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents/live.malibu.provider.plist"),
+        enginePlistURL: URL? = nil,
         launchctlRunner: @escaping LaunchctlRunner = ProviderDrainer.defaultLaunchctlRunner,
         signalSender: @escaping SignalSender = { Darwin.kill($0, $1) },
         processIsRunning: @escaping ProcessRunningProbe = ProviderDrainer.defaultProcessIsRunning,
@@ -239,6 +253,7 @@ struct ProviderDrainer {
     ) {
         self.uid = uid
         self.plistURL = plistURL
+        self.enginePlistURL = enginePlistURL
         self.launchctlRunner = launchctlRunner
         self.signalSender = signalSender
         self.processIsRunning = processIsRunning
@@ -249,12 +264,23 @@ struct ProviderDrainer {
         self.restoreSleeper = restoreSleeper
     }
 
+    private var resolvedEnginePlistURL: URL {
+        enginePlistURL ?? plistURL.deletingLastPathComponent().appendingPathComponent("live.malibu.engine.plist")
+    }
+
+    private var engineServiceTarget: String {
+        "\(launchdDomain)/\(ProviderConflictDetector.engineLaunchdLabel)"
+    }
+
     func drain(_ conflict: ProviderConflict, port: Int, graceSeconds: TimeInterval) throws -> ProviderDrainResult {
         switch conflict {
         case .none:
             return .drained
         case .launchdManaged:
             try launchctlRunner(Self.launchctlPath, ["bootout", launchdServiceTarget])
+            if FileManager.default.fileExists(atPath: resolvedEnginePlistURL.path) {
+                try? launchctlRunner(Self.launchctlPath, ["bootout", engineServiceTarget])
+            }
         case .foreground(let pid, _):
             guard signalSender(pid, SIGTERM) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -273,6 +299,10 @@ struct ProviderDrainer {
         case .none:
             return .skipped
         case .launchdManaged:
+            let enginePlist = resolvedEnginePlistURL
+            if FileManager.default.fileExists(atPath: enginePlist.path) {
+                try? launchctlRunner(Self.launchctlPath, ["bootstrap", launchdDomain, enginePlist.path])
+            }
             try bootstrapWithRetry()
             return .restored
         case .foreground(_, let argv):
