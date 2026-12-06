@@ -6744,6 +6744,43 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
         XCTAssertEqual(metrics.sharedForwardCalls, 1)
     }
 
+    /// SPEC-018 §3.12 (v0.3.30): a reasoning loop is cut on a batched row.
+    /// The window before the forced position shrinks so `</think>` is its
+    /// last step, and only that one token differs from what was sampled.
+    func testReasoningLoopGuardCutsALoopOnTheLastStepOfAWindow() async throws {
+        let close = 1500
+        let script = (0 ..< 20).map { 1000 + $0 } + Array(repeating: 7, count: 280)
+        let backend = WindowRecordingBackend(scripts: ["glm": script])
+        let allocator = try PagedKVBlockAllocator(blockSizeTokens: 32, maxPhysicalBlocks: 128)
+        let scheduler = try await makeScheduler(
+            descriptor: Self.descriptor(blockSizeTokens: 32, maxPhysicalBlocks: 128),
+            maxActiveRows: 1,
+            maxDecodeLockstepWindow: 8,
+            backend: backend,
+            allocator: allocator
+        )
+        let result = try await scheduler.submit(.init(
+            id: "glm",
+            conversationKey: "",
+            promptTokens: [1],
+            maxOutputTokens: script.count,
+            temperature: 0.0,
+            topP: 1.0,
+            reasoningLoopGuard: ReasoningLoopGuard(closeTokenID: close)
+        ))
+        var expected = script
+        expected[277] = close
+        XCTAssertEqual(result.outputTokens, expected)
+        XCTAssertEqual(result.terminalStatus, .length)
+        // Prefill samples token 0; windows of 8 cover 1...272, the capped
+        // window 273...277 ends on the forced token, and the content after
+        // `</think>` (the same repeated token) runs in full windows.
+        let windows = await backend.windowCalls()
+        XCTAssertEqual(windows.map(\.steps), Array(repeating: 8, count: 34) + [5, 8, 8, 6])
+        let decodeCalls = await backend.decodeCallCount()
+        XCTAssertEqual(decodeCalls, 0)
+    }
+
     /// Buyers see each window step's token when it is sampled, not when the
     /// whole lockstep window returns.
     func testLockstepWindowDeliversEachStepBeforeTheWindowReturns() async throws {

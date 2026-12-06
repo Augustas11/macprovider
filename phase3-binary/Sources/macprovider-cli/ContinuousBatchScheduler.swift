@@ -738,6 +738,10 @@ struct ContinuousBatchSchedulerRequest: Sendable, Equatable, Encodable {
     /// row waits while a buyer runs native MTP. Runtime-only; excluded from
     /// the idempotency fingerprint.
     let localLease: LocalPreemptionLease?
+    /// SPEC-018 §3.12 (v0.3.30): the GLM reasoning loop guard, nil when the
+    /// request has no open think block. Every committed token passes through
+    /// the row's copy. Runtime-only; excluded from the idempotency fingerprint.
+    let reasoningLoopGuard: ReasoningLoopGuard?
 
     init(
         id: String,
@@ -778,7 +782,8 @@ struct ContinuousBatchSchedulerRequest: Sendable, Equatable, Encodable {
         selfCheckCohort: ContinuousBatchSelfCheckCohort? = nil,
         ingestProvenance: KVIngestProvenance = .unknown,
         smallMRoute: SmallMRoute? = nil,
-        localLease: LocalPreemptionLease? = nil
+        localLease: LocalPreemptionLease? = nil,
+        reasoningLoopGuard: ReasoningLoopGuard? = nil
     ) {
         self.id = id
         self.conversationKey = conversationKey
@@ -824,6 +829,7 @@ struct ContinuousBatchSchedulerRequest: Sendable, Equatable, Encodable {
         self.ingestProvenance = ingestProvenance
         self.smallMRoute = smallMRoute ?? SmallMRoute.requestRoute(nativeAdmitted: self.decodePath == .nativeMTP)
         self.localLease = localLease
+        self.reasoningLoopGuard = reasoningLoopGuard
     }
 
     /// The caller releases the retained blocks; the request then runs cold.
@@ -2854,6 +2860,15 @@ actor ContinuousBatchScheduler {
         /// before returning to decode without emitting duplicate tokens.
         var recomputePrefixTokens: [Int]? = nil
         var preemptionCount = 0
+        /// The request's loop guard after the row's committed tokens; nil
+        /// until the first one (`reasoningLoopGuard`).
+        var reasoningLoopGuardState: ReasoningLoopGuard? = nil
+
+        /// SPEC-018 §3.12 (v0.3.30): the guard every committed token of this
+        /// row passes through.
+        var reasoningLoopGuard: ReasoningLoopGuard? {
+            reasoningLoopGuardState ?? request.reasoningLoopGuard
+        }
 
         var isRecomputingDecodePrefix: Bool {
             recomputePrefixTokens != nil
@@ -4450,6 +4465,11 @@ actor ContinuousBatchScheduler {
             let remaining = remainingDecodeOutputTokens(for: row)
             guard remaining > 0 else { continue }
             window = min(window, remaining)
+            // SPEC-018 §3.12 (v0.3.30): a forced `</think>` lands on the
+            // window's last step, which no later step reads.
+            if let run = row.reasoningLoopGuard?.maximumSampledRun {
+                window = min(window, run)
+            }
             if row.nativeMTPFusedOrdinaryDecode, let adaptation = row.nativeMTPAdaptation,
                adaptation.currentDepth == 0 {
                 window = min(window, Int(NativeMTPAdaptationConfig.epochCommittedTokens - adaptation.committedTokens))
@@ -4739,11 +4759,24 @@ actor ContinuousBatchScheduler {
     ) -> [NativeMTPTokenCandidate] {
         var generated = row.generatedTokens
         var selected: [NativeMTPTokenCandidate] = []
+        // SPEC-018 §3.12 (v0.3.30): the row's loop guard, advanced over this
+        // round as `advanceDecodeRow` will advance it. A forced `</think>`
+        // replaces its candidate and ends the round.
+        var loopGuard = row.reasoningLoopGuard
         for candidate in acceptedRow.tokenCandidates {
             let generatedLimit = row.generatedTokens.count + remainingDecodeOutputTokens(for: row)
             guard generated.count < generatedLimit else { break }
-            generated.append(candidate.tokenID)
-            selected.append(candidate)
+            var applied = candidate
+            var forcedEnd = false
+            if var current = loopGuard {
+                let step = current.committing(candidate, roundIndex: selected.count)
+                applied = step.candidate
+                forcedEnd = step.endsRound
+                loopGuard = current
+            }
+            generated.append(applied.tokenID)
+            selected.append(applied)
+            if forcedEnd { break }
             if matchingStopLength(
                 generated,
                 stopSequences: row.request.stopTokenSequences
@@ -6560,7 +6593,13 @@ actor ContinuousBatchScheduler {
                 // pause-time `extend` runs after the GPU step, so it must never
                 // need a fresh block from a full pool.
                 let reservedTokens = binding.currentTable.physicalBlocks.count * binding.currentTable.blockSizeTokens
-                let pauseSteps = min(remainingDecodeOutputTokens(for: row), max(0, reservedTokens - committed))
+                // The backend feeds each pause token to the next pause itself, so
+                // a forced `</think>` may only fall on the last (SPEC-018 §3.12).
+                let pauseSteps = min(
+                    remainingDecodeOutputTokens(for: row),
+                    max(0, reservedTokens - committed),
+                    row.reasoningLoopGuard?.maximumSampledRun ?? Int.max
+                )
                 guard pauseSteps > 0 else { continue }
                 armed.append(ContinuousBatchPrefillPauseRow(
                     input: ContinuousBatchDecodeInput(
@@ -6788,9 +6827,23 @@ actor ContinuousBatchScheduler {
             row.nativeMTPCounters = Self.addNativeMTPCounters(row.nativeMTPCounters,
                 NativeMTPSelfTestCounters(acceptedTokens: 0, rejectedTokens: 0, bonusTokens: 1, committedTokens: 1))
         }
-        row.generatedTokens.append(token)
-        row.currentToken = token
-        row.pendingOutputTokens.append(token)
+        // SPEC-018 §3.12 (v0.3.30): at its forced position the loop guard
+        // replaces the sampled token with `</think>`. Windows and pauses stop
+        // at `maximumSampledRun`, so no later step has read the sampled one.
+        var committed = token
+        if var loopGuard = row.reasoningLoopGuard {
+            committed = loopGuard.commit(token)
+            row.reasoningLoopGuardState = loopGuard
+            if committed != token {
+                // The backend advanced the row's grammar on the sampled token,
+                // which inside reasoning only waits for `</think>`; the forced
+                // close ends its reasoning as the serial processor chain does.
+                row.request.grammarConstraint?.didSample(token: committed)
+            }
+        }
+        row.generatedTokens.append(committed)
+        row.currentToken = committed
+        row.pendingOutputTokens.append(committed)
 
         let terminalStatus: ContinuousBatchSchedulerTerminalStatus?
         if let stopLength = matchingStopLength(
@@ -6802,7 +6855,7 @@ actor ContinuousBatchScheduler {
                 return .failed(errorCode: "continuous_batching_stop_filter_state_invalid")
             }
             row.pendingOutputTokens.removeLast(stopLength)
-            row.stopCause = stopLength == 1 && row.request.modelStopTokenIDs.contains(token)
+            row.stopCause = stopLength == 1 && row.request.modelStopTokenIDs.contains(committed)
                 ? .modelStop
                 : .requestStop
             terminalStatus = .stop

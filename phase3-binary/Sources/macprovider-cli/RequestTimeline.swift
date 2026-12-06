@@ -77,6 +77,7 @@ final class RequestTimeline: @unchecked Sendable {
     /// locked, idempotent path.
     private var markedBits: UInt8 = 0
     private var replayed = false
+    private var loopCut: Int?
 
     init(admitted: Instant = .now) {
         self.admitted = admitted
@@ -125,6 +126,20 @@ final class RequestTimeline: @unchecked Sendable {
 
     func markCancelReceived(at instant: Instant? = nil) {
         mark(.cancelReceived, at: instant)
+    }
+
+    /// SPEC-018 §3.12 (v0.3.30): the output position where the reasoning
+    /// loop guard closed the think block. The first note wins.
+    func noteReasoningLoopCut(at position: Int) {
+        lock.lock()
+        if loopCut == nil { loopCut = position }
+        lock.unlock()
+    }
+
+    var reasoningLoopCutPosition: Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return loopCut
     }
 
     /// A CB duplicate waiter attached to a row already producing output.

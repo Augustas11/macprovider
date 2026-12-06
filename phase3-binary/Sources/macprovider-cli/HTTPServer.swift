@@ -3440,6 +3440,11 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         usage["macprovider_first_token_ms"] = timeline?.firstTokenMs ?? NSNull()
         usage["macprovider_first_answer_ms"] = timeline?.firstAnswerMs ?? NSNull()
         usage["macprovider_decode_ms"] = timeline?.decodeMs ?? NSNull()
+        // SPEC-018 §3.12 (v0.3.30): present only when the reasoning loop
+        // guard closed the think block; the output position of its `</think>`.
+        if let cut = completion.timeline?.reasoningLoopCutPosition {
+            usage["macprovider_reasoning_loop_cut"] = cut
+        }
         if completion.reasoningContent != nil {
             usage["completion_tokens_details"] = ["reasoning_tokens": completion.reasoningTokens]
         }
