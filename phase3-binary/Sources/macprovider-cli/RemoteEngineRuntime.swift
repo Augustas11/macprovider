@@ -17,6 +17,8 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     private var latestEngineSnapshot: EngineRuntimeSnapshot?
     private var lastAppliedInstanceID: String?
     private var lastAppliedSnapshotSequence: UInt64 = 0
+    private var externalSlotsSyncGeneration: UInt64 = 0
+    private var snapshotSyncTask: Task<Void, Never>?
     private var providerStatus: ProviderStatus?
     private var nextHandleID: Int = 1
     private var signalContinuations: [UUID: AsyncStream<SwapSignal>.Continuation] = [:]
@@ -100,12 +102,35 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         }
         latestEngineSnapshot = snap
         if let providerStatus {
-            await syncProviderStatus(providerStatus, from: snap)
+            await enqueueProviderStatusSync(providerStatus, from: snap)
         }
         return true
     }
 
-    private func syncProviderStatus(_ providerStatus: ProviderStatus, from snap: EngineRuntimeSnapshot) async {
+    private func enqueueProviderStatusSync(
+        _ providerStatus: ProviderStatus,
+        from snap: EngineRuntimeSnapshot
+    ) async {
+        externalSlotsSyncGeneration &+= 1
+        let slotsGeneration = externalSlotsSyncGeneration
+        let previousSync = snapshotSyncTask
+        let nextSync = Task {
+            _ = await previousSync?.value
+            await self.syncProviderStatus(
+                providerStatus,
+                from: snap,
+                externalSlotsGeneration: slotsGeneration
+            )
+        }
+        snapshotSyncTask = nextSync
+        await nextSync.value
+    }
+
+    private func syncProviderStatus(
+        _ providerStatus: ProviderStatus,
+        from snap: EngineRuntimeSnapshot,
+        externalSlotsGeneration: UInt64
+    ) async {
         await providerStatus.syncRemoteRuntimeMetadata(
             modelID: snap.modelID,
             modelHash: snap.modelHash,
@@ -116,9 +141,13 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             slotsTotal: snap.slotsTotal,
             specDecodeDraftModelID: snap.specDecodeDraftModelID,
             specDecodeNumDraftTokens: snap.specDecodeNumDraftTokens,
+            specDecodeGeneration: snap.specDecodeGeneration,
             modelLoaded: snap.modelLoaded
         )
-        await providerStatus.setExternalSlotsOccupied(snap.externalSlotsOccupied)
+        await providerStatus.setExternalSlotsOccupied(
+            snap.externalSlotsOccupied,
+            generation: externalSlotsGeneration
+        )
         if let holdActive = snap.cbSelfCheckAdmissionHoldActive {
             let expectedEnd = snap.cbSelfCheckAdmissionHoldExpectedEndAt.map { Date(timeIntervalSince1970: $0) }
             await providerStatus.syncRemoteCBAdmissionHold(active: holdActive, expectedEndAt: expectedEnd)
@@ -183,6 +212,16 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                     }
                     await providerStatus?.setState(.ready, reason: "engine_ipc_reconnected")
                     _ = await applySnapshotIfNewer(snap)
+                }
+                if isDetached { return }
+                guard client.isConnected else {
+                    if var snap = latestEngineSnapshot {
+                        snap.modelLoaded = false
+                        snap.state = "disconnected"
+                        latestEngineSnapshot = snap
+                    }
+                    await providerStatus?.setState(.unavailable, reason: "engine_ipc_disconnected")
+                    continue
                 }
                 return
             } catch {
@@ -611,7 +650,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     func setProviderStatus(_ providerStatus: ProviderStatus) async {
         self.providerStatus = providerStatus
         if let snap = latestEngineSnapshot {
-            await syncProviderStatus(providerStatus, from: snap)
+            await enqueueProviderStatusSync(providerStatus, from: snap)
         }
     }
 
@@ -885,6 +924,10 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                     throw EngineIPCClientError.controlFailed(code: "swap_failed", message: reason)
                 }
             }
+            throw EngineIPCClientError.controlFailed(
+                code: "swap_stream_ended",
+                message: "Engine swap signal stream ended before terminal swap result"
+            )
         }
     }
 

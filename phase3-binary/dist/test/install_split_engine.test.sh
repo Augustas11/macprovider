@@ -95,6 +95,7 @@ for fn in \
   render_engine_plist \
   reclaim_launchd_service \
   install_plist \
+  install_binary \
   write_install_manifest \
   validate_staged_engine_manifest_parity; do
   extract_function "$fn" >> "$TMP/helpers.sh"
@@ -273,5 +274,65 @@ set +e
 rc=$?
 set -e
 [ "$rc" -eq 5 ] || { echo "expected exit 5 when engine socket never opens within timeout, got $rc" >&2; exit 1; }
+
+# Malformed compatibility-set.json must fail validate_staged_engine_manifest_parity when EMERGENCY_ROLLBACK=0.
+malformed_stage="$TMP/stage-malformed"
+mkdir -p "$malformed_stage"
+printf '{}\n' > "$malformed_stage/compatibility-set.json"
+set +e
+( EMERGENCY_ROLLBACK=0 validate_staged_engine_manifest_parity "$malformed_stage" ) >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 5 ] || { echo "expected exit 5 on malformed non-emergency compatibility-set.json, got $rc" >&2; exit 1; }
+
+# install_binary must refuse unplanned Stage B -> Stage A downgrade without overwriting macprovider-cli,
+# and must refuse SPLIT_ENGINE=1 without malibu-engine before mutating macprovider-cli.
+BIN_DIR="$TMP/bin"
+mkdir -p "$BIN_DIR"
+atomic_replace_provider_binary() { cp "$1" "$2" && chmod 755 "$2"; }
+stage_a_payload="$TMP/stage-a-only"
+mkdir -p "$stage_a_payload/compatibility-set-local"
+printf '#!/bin/sh\necho new-cli\n' > "$stage_a_payload/macprovider-cli"
+chmod 755 "$stage_a_payload/macprovider-cli"
+printf 'new-mlx\n' > "$stage_a_payload/mlx.metallib"
+printf '{"signed":{"components":{"provider_cli":{"version":"1.8.321"}}}}\n' > "$stage_a_payload/compatibility-set.json"
+printf '#!/bin/sh\necho incumbent-cli\n' > "$INSTALL_DIR/macprovider-cli"
+chmod 755 "$INSTALL_DIR/macprovider-cli"
+: > "$ENGINE_PLIST_PATH"
+set +e
+(
+  DRY_RUN=0
+  SPLIT_ENGINE_EXPLICIT=0
+  SPLIT_ENGINE=0
+  EMERGENCY_ROLLBACK=0
+  NO_LAUNCHD=1
+  staging_dir="$stage_a_payload"
+  install_binary
+) >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 5 ] || { echo "expected exit 5 on unplanned Stage B -> Stage A downgrade, got $rc" >&2; exit 1; }
+grep -F "incumbent-cli" "$INSTALL_DIR/macprovider-cli" >/dev/null || {
+  echo "unplanned Stage B -> Stage A refusal mutated macprovider-cli" >&2
+  exit 1
+}
+
+set +e
+(
+  DRY_RUN=0
+  SPLIT_ENGINE_EXPLICIT=1
+  SPLIT_ENGINE=1
+  EMERGENCY_ROLLBACK=0
+  NO_LAUNCHD=1
+  staging_dir="$stage_a_payload"
+  install_binary
+) >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 5 ] || { echo "expected exit 5 when SPLIT_ENGINE=1 lacks malibu-engine, got $rc" >&2; exit 1; }
+grep -F "incumbent-cli" "$INSTALL_DIR/macprovider-cli" >/dev/null || {
+  echo "SPLIT_ENGINE=1 Stage A refusal mutated macprovider-cli before failing" >&2
+  exit 1
+}
 
 echo "install_split_engine.test.sh PASS"

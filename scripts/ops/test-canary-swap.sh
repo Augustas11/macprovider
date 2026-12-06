@@ -704,6 +704,17 @@ cp "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine"
 verify_bytes "$T/good.tar.gz"
 run_rc 4 "Stage A payload refused while live.malibu.engine.plist exists" "$SWAP" swap --version "$CAND"
 
+# Case E: unloaded engine with live.malibu.engine.plist and matching binary SHA still bootstraps engine.
+reset_install
+rm -f "$FAKE_STATE/engine_loaded"
+cp "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine"
+: >"$T/state/engine_ops"
+verify_bytes "$T/split-same-sha.tar.gz"
+env CANARY_TEST_ENGINE_DIGEST="$ENGINE_DIGEST" CANARY_ENGINE_SOCKET="$ENGINE_SOCK" CANARY_ENGINE_READY_TIMEOUT_S=5 \
+  "$SWAP" swap --version "$CAND" >/dev/null 2>"$T/split-unloaded-bootstrap.err" || die "unloaded engine identical-SHA swap failed"
+grep -q "bootstrap" "$T/state/engine_ops" || die "unloaded live.malibu.engine.plist was not bootstrapped when SHA matched"
+[ -S "$ENGINE_SOCK" ] || die "unloaded engine swap did not wait for engine.sock"
+
 # Stage A manifest carrying an unmanifested malibu-engine binary is refused.
 make_payload "$T/smuggled-stage-a" "$CAND" none
 printf '{"signed":{"components":{"provider_cli":{"version":"%s"}}}}\n' "$CAND" >"$T/smuggled-stage-a/compatibility-set.json"

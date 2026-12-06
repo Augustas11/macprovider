@@ -167,7 +167,11 @@ struct WedgedUpdateRecovery {
                 let reload = reloadRestoredEngine ?? { home in
                     try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
                 }
-                try? reload(markerStore.homeDirectory)
+                do {
+                    try reload(markerStore.homeDirectory)
+                } catch {
+                    return .recoveryRefused("restored engine launchd reload failed: \(error)")
+                }
             default: return .recoveryRefused("rollback could not safely restore the previous release")
             }
         }
@@ -281,6 +285,10 @@ struct WedgedUpdateRecovery {
                     outcome = .restored(marker)
                 }
             }
+            let reload = reloadRestoredEngine ?? { home in
+                try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
+            }
+            try reload(markerStore.homeDirectory)
             // Retire first: a crash here leaves the existing generic rollback
             // recovery able to translate the lifecycle on the next startup.
             _ = try lifecycleStore.transition(
@@ -298,10 +306,6 @@ struct WedgedUpdateRecovery {
                 markerStore.clearPending()
                 markerStore.removeRollbackBackups(marker)
             }
-            let reload = reloadRestoredEngine ?? { home in
-                try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
-            }
-            try? reload(markerStore.homeDirectory)
             markerStore.recordCooldown(target: marker.targetVersion, failureClass: .orphanedPendingMarker)
             return .recovered(markerOutcome: outcome, lifecycleUnfenced: true)
         } catch {

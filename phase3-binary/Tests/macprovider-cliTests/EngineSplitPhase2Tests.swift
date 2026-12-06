@@ -1050,7 +1050,186 @@ final class EngineSplitPhase2Tests: XCTestCase {
             uid: 501,
             timeoutSeconds: 0.1,
             serviceLoaded: { _ in false }
-        ))
+        )) { error in
+            XCTAssertTrue("\(error)".contains("service_not_loaded"), "\(error)")
+        }
+
+        XCTAssertThrowsError(try SelfUpdate.defaultWaitForEngineSocket(
+            homeDirectory: dir,
+            uid: 501,
+            timeoutSeconds: 0.1,
+            serviceLoaded: { _ in true }
+        )) { error in
+            XCTAssertTrue("\(error)".contains("(timeout)"), "\(error)")
+        }
+    }
+
+    func testProviderStatusResumeReconcilesPendingRemoteCBHold() async throws {
+        let status = ProviderStatus(
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 8192, maxConcurrencyOverride: 2)
+        )
+        let holdObserverFired = Phase2LockedBool()
+        let capacityEvents = Phase2LockedCapacityEvents()
+        await status.setCBAdmissionHoldObserver {
+            holdObserverFired.set()
+        }
+        await status.setRequestCapacityChangeHandler { snap in
+            capacityEvents.append(snap)
+        }
+
+        await status.setOperatorPauseFence(true)
+        let expectedEnd = Date().addingTimeInterval(20)
+        await status.syncRemoteCBAdmissionHold(active: true, expectedEndAt: expectedEnd)
+        let heldWhilePaused = await status.selfCheckAdmissionHoldStatus()
+        XCTAssertFalse(heldWhilePaused.active)
+
+        await status.setOperatorPauseFence(false)
+        await status.setState(.ready, reason: "operator_resumed")
+
+        let resumedSnap = await status.snapshot()
+        let heldAfterResume = await status.selfCheckAdmissionHoldStatus()
+        XCTAssertTrue(heldAfterResume.active)
+        XCTAssertEqual(resumedSnap.status, .busy)
+        XCTAssertEqual(resumedSnap.slotsFree, 0)
+        XCTAssertEqual(resumedSnap.transitionReason, "cb_self_check_admission_hold")
+        let emitted = capacityEvents.items
+        XCTAssertEqual(emitted.last?.state, .busy)
+        XCTAssertEqual(emitted.last?.slotsFree, 0)
+        for _ in 0..<20 {
+            if holdObserverFired.value { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(holdObserverFired.value)
+    }
+
+    func testRemoteEngineRuntimeSyncsSpecDecodeGenOrderedSnapshotsAndStreamEndSwapError() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let delegate = MockSplitPhase2IPCDelegate(allowSwitchModel: true)
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack = try await client.connect()
+        let remote = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack.snapshot,
+            client: client,
+            attachTimeoutSeconds: 0.2
+        )
+        await remote.attachEventObserver()
+
+        let status = ProviderStatus(
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 8192, maxConcurrencyOverride: 1)
+        )
+        await remote.setProviderStatus(status)
+
+        // Emit snapshot sequence 5 (gen=4), then stale seq 3 (gen=2), then seq 6 (gen=7, unchanged draft ID/tokens).
+        let snap5 = EngineRuntimeSnapshot(
+            instanceID: "eng-p2",
+            snapshotSequence: 5,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 5,
+            state: "ready",
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            specDecodeGeneration: 4,
+            externalSlotsOccupied: 1,
+            maxContextTokens: 8192,
+            slotsTotal: 2,
+            slotsFree: 1,
+            specDecodeDraftModelID: "mlx-community/Draft-A",
+            specDecodeNumDraftTokens: 4
+        )
+        let snapStale3 = EngineRuntimeSnapshot(
+            instanceID: "eng-p2",
+            snapshotSequence: 3,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 3,
+            state: "ready",
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            specDecodeGeneration: 2,
+            externalSlotsOccupied: 0,
+            maxContextTokens: 8192,
+            slotsTotal: 2,
+            slotsFree: 2,
+            specDecodeDraftModelID: "mlx-community/Draft-Old",
+            specDecodeNumDraftTokens: 2
+        )
+        let snap6 = EngineRuntimeSnapshot(
+            instanceID: "eng-p2",
+            snapshotSequence: 6,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 6,
+            state: "ready",
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            specDecodeGeneration: 7,
+            externalSlotsOccupied: 0,
+            maxContextTokens: 8192,
+            slotsTotal: 2,
+            slotsFree: 2,
+            specDecodeDraftModelID: "mlx-community/Draft-A",
+            specDecodeNumDraftTokens: 4
+        )
+        server.broadcastEvent(EngineEventPush(kind: "snapshot", snapshot: snap5))
+        server.broadcastEvent(EngineEventPush(kind: "snapshot", snapshot: snapStale3))
+        server.broadcastEvent(EngineEventPush(kind: "snapshot", snapshot: snap6))
+        for _ in 0..<40 {
+            if await status.snapshot().specDecodeGeneration == 7 { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let synced = await status.snapshot()
+        XCTAssertEqual(synced.specDecodeGeneration, 7)
+        XCTAssertEqual(synced.specDecodeDraftModelID, "mlx-community/Draft-A")
+        XCTAssertEqual(synced.slotsFree, 2)
+
+        // beginSwap must throw rather than succeeding if IPC channel drops before terminal swap outcome.
+        let swapTask = try await remote.beginSwap(targetModelID: "mlx-community/Target-B")
+        server.stop()
+        do {
+            try await swapTask.value
+            XCTFail("expected beginSwap task to throw when channel closes without terminal event")
+        } catch let EngineIPCClientError.controlFailed(code, _) {
+            XCTAssertTrue(code == "swap_failed" || code == "swap_stream_ended", "unexpected code: \(code ?? "nil")")
+        }
+    }
+}
+
+private final class Phase2LockedCapacityEvents: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [RequestCapacityTransitionSnapshot] = []
+    var items: [RequestCapacityTransitionSnapshot] {
+        lock.lock(); defer { lock.unlock() }; return entries
+    }
+    func append(_ snap: RequestCapacityTransitionSnapshot) {
+        lock.lock(); entries.append(snap); lock.unlock()
     }
 }
 

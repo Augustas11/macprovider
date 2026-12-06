@@ -11018,16 +11018,20 @@ EOF
 validate_staged_engine_manifest_parity() {
   local root_dir="$1"
   [ -f "$root_dir/compatibility-set.json" ] || return 0
-  python3 - "$root_dir/compatibility-set.json" "$root_dir/malibu-engine" "$root_dir/compatibility-set-local/engine-launch-agent.plist.template" <<'PY' || die 5 "staged compatibility-set.json conflicts with split-engine artifacts"
+  python3 - "$root_dir/compatibility-set.json" "$root_dir/malibu-engine" "$root_dir/compatibility-set-local/engine-launch-agent.plist.template" "${EMERGENCY_ROLLBACK:-0}" <<'PY' || die 5 "staged compatibility-set.json conflicts with split-engine artifacts"
 import json, os, sys
+emergency = sys.argv[4] == "1"
 doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+if not isinstance(doc, dict):
+    sys.exit(0 if emergency else 1)
 signed = doc.get("signed")
-if isinstance(signed, dict) and isinstance(signed.get("components"), dict):
-    declared = "malibu_engine" in signed["components"]
-    has_bin = os.path.exists(sys.argv[2])
-    has_tpl = os.path.exists(sys.argv[3])
-    if declared != has_bin or declared != has_tpl:
-        sys.exit(1)
+if not isinstance(signed, dict) or not isinstance(signed.get("components"), dict):
+    sys.exit(0 if emergency else 1)
+declared = "malibu_engine" in signed["components"]
+has_bin = os.path.exists(sys.argv[2])
+has_tpl = os.path.exists(sys.argv[3])
+if declared != has_bin or declared != has_tpl:
+    sys.exit(1)
 PY
 }
 
@@ -11112,6 +11116,7 @@ stage_release_payload() {
   esac
   chmod +x "$staging_dir/macprovider-cli" 2>/dev/null || true
   [ -x "$staging_dir/macprovider-cli" ] || die 5 "staged macprovider-cli is not executable"
+  validate_staged_engine_manifest_parity "$staging_dir"
   MACPROVIDER_CLI_EXECUTABLE="$staging_dir/macprovider-cli"
 }
 
@@ -11921,10 +11926,22 @@ install_binary() {
   fi
   validate_staged_engine_manifest_parity "$staging_dir"
 
-  if [ "${SPLIT_ENGINE_EXPLICIT:-0}" -eq 0 ] && [ "$SPLIT_ENGINE" = "0" ] && [ -f "$staging_dir/malibu-engine" ]; then
-    if [ -f "$ENGINE_PLIST_PATH" ] || grep -qF -- "--attach-engine" "$PLIST_PATH" 2>/dev/null; then
+  local incumbent_split_installed=0
+  if [ -f "$ENGINE_PLIST_PATH" ] || grep -qF -- "--attach-engine" "$PLIST_PATH" 2>/dev/null; then
+    incumbent_split_installed=1
+  elif [ "${NO_LAUNCHD:-0}" != "1" ] && launchctl_service print "$LAUNCHD_DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1; then
+    incumbent_split_installed=1
+  fi
+
+  if [ "${SPLIT_ENGINE_EXPLICIT:-0}" -eq 0 ] && [ "$SPLIT_ENGINE" = "0" ] && [ "$incumbent_split_installed" -eq 1 ]; then
+    if [ -f "$staging_dir/malibu-engine" ]; then
       SPLIT_ENGINE=1
+    elif [ "${EMERGENCY_ROLLBACK:-0}" != "1" ]; then
+      die 5 "refusing unplanned Stage B -> Stage A downgrade without malibu-engine while split-engine install is present (set MACPROVIDER_SPLIT_ENGINE=0 to opt out)"
     fi
+  fi
+  if [ "$SPLIT_ENGINE" = "1" ] && [ ! -f "$staging_dir/malibu-engine" ]; then
+    die 5 "MACPROVIDER_SPLIT_ENGINE=1 requires malibu-engine in release payload"
   fi
 
   # CRITICAL: mlx-swift loads Metal kernels from mlx.metallib and/or

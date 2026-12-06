@@ -120,7 +120,7 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
         let cliLoadPathRaw = modelLoadPath?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cliLoadPath = (cliLoadPathRaw?.isEmpty == false) ? cliLoadPathRaw : nil
         let hadConfigArtifactPath = resolved.modelArtifactPath != nil
-        if let cliLoadPath, !hadConfigArtifactPath {
+        if let cliLoadPath {
             resolved.modelArtifactPath = cliLoadPath
         }
         let hasCatalogBinding = !(resolved.modelCatalogKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -606,7 +606,10 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
     let throughputEstimate: Double
     var engineBinaryVersion: String { CoordinatorClient.binaryVersion }
     var engineDecodePathDigest: String? { DecodePathIdentity.digest }
-    let isEnginePrivacyEligible: Bool
+    private let bootPrivacyEligible: Bool
+    var isEnginePrivacyEligible: Bool {
+        bootPrivacyEligible && !PrivacyRuntimeHardening.decryptRecheckFailed
+    }
     private let smallMRouteLabel: String?
     private let smallMRouteReason: String?
     private let smallMRouteMixed: Bool
@@ -673,7 +676,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         self.smallMRouteLabel = smallMRouteLabel
         self.smallMRouteReason = smallMRouteReason
         self.smallMRouteMixed = smallMRouteMixed
-        self.isEnginePrivacyEligible = privacyEligible
+        self.bootPrivacyEligible = privacyEligible
         self.engineTeamID = engineTeamID
         self.engineCDHash = engineCDHash
         #if DEBUG

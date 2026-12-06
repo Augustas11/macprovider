@@ -3759,6 +3759,9 @@ struct ServeCommand: AsyncParsableCommand {
             poolModelID: resolved.poolModelID
         )
         var targetResolver = CachedModelArtifactResolver()
+        if let root = resolved.modelArtifactRoot, root.hasPrefix("/") {
+            targetResolver.durableRoot = URL(fileURLWithPath: root, isDirectory: true).standardizedFileURL
+        }
         let targetAuthorities: [String: ModelRuntimeTargetAuthority]
         var memberCatalogKeys: [String: String] = [:]
         let authorizedSwitchModelIDs: [String]
@@ -3922,9 +3925,6 @@ struct ServeCommand: AsyncParsableCommand {
         // nil/empty → no alias.
         // #1816: with no catalog id, a configured pool_model_id is the alias
         // (validated by the startup preflight; never both).
-        if let root = resolved.modelArtifactRoot, root.hasPrefix("/") {
-            targetResolver.durableRoot = URL(fileURLWithPath: root, isDirectory: true).standardizedFileURL
-        }
         NativeMTPAdmissionSidecar.registerOwnedModelStoreRoot(targetResolver.durableRoot)
         // #1689 FR-20b: a recommendation-generated context is recomputed for
         // each verified switch target from the same verified config.json.

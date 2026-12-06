@@ -932,6 +932,7 @@ actor ProviderStatus {
     private var cbAdmissionHoldObserver: (@Sendable () async -> Void)?
     private var servedSlotsObserver: (@Sendable (Int) async -> Void)?
     private var pendingRemoteCBHold: (active: Bool, expectedEndAt: Date?)?
+    private var remoteCBHoldEpoch: UInt64 = 0
 
     func setCBAdmissionHoldObserver(_ observer: (@Sendable () async -> Void)?) {
         cbAdmissionHoldObserver = observer
@@ -1773,6 +1774,8 @@ actor ProviderStatus {
     }
 
     func syncRemoteCBAdmissionHold(active: Bool, expectedEndAt: Date?) async {
+        remoteCBHoldEpoch &+= 1
+        let epoch = remoteCBHoldEpoch
         if active {
             pendingRemoteCBHold = (true, expectedEndAt)
             if cbAdmissionHold.active {
@@ -1782,7 +1785,9 @@ actor ProviderStatus {
                 pendingRemoteCBHold = nil
                 return
             }
-            if await beginSelfCheckAdmissionHold(expectedEndAt: expectedEndAt) == nil {
+            let failure = await beginSelfCheckAdmissionHold(expectedEndAt: expectedEndAt)
+            guard remoteCBHoldEpoch == epoch else { return }
+            if failure == nil {
                 pendingRemoteCBHold = nil
             }
         } else {
@@ -1803,6 +1808,7 @@ actor ProviderStatus {
         slotsTotal: Int?,
         specDecodeDraftModelID: String?,
         specDecodeNumDraftTokens: Int?,
+        specDecodeGeneration: Int? = nil,
         modelLoaded: Bool
     ) async {
         var changed = false
@@ -1825,6 +1831,11 @@ actor ProviderStatus {
         if self.modelLoaded != modelLoaded {
             self.modelLoaded = modelLoaded
             changed = true
+            if !modelLoaded {
+                transition(to: .unavailable, reason: "remote_model_unloaded")
+            } else if status == .unavailable {
+                transition(to: .ready, reason: "remote_model_loaded")
+            }
         }
         let targetContext = maxContextTokens ?? capacity.maxContextTokens
         let targetSource = maxContextSource ?? capacity.maxContextSource
@@ -1845,6 +1856,11 @@ actor ProviderStatus {
         let normalizedDraftTokens = (modelLoaded && normalizedDraft != nil) ? specDecodeNumDraftTokens : nil
         if self.specDecodeDraftModelID != normalizedDraft || self.specDecodeNumDraftTokens != normalizedDraftTokens {
             setSpecDecodeConfig(draftModelID: specDecodeDraftModelID, numDraftTokens: specDecodeNumDraftTokens)
+            changed = true
+        }
+        if let specDecodeGeneration, self.specDecodeGeneration != specDecodeGeneration {
+            self.specDecodeGeneration = specDecodeGeneration
+            resetSpecDecodeWindow()
             changed = true
         }
         if changed {
@@ -1964,10 +1980,33 @@ actor ProviderStatus {
         await creativeHoldReleaseHandler?()
     }
 
+    @discardableResult
+    private func activatePendingRemoteCBHoldStateOnlySync() -> Bool {
+        guard !operatorPauseFence,
+              !localCreativeHold,
+              !restartDrainFence,
+              modelLoaded,
+              !cbAdmissionHold.active,
+              let pending = pendingRemoteCBHold,
+              pending.active else {
+            return false
+        }
+        pendingRemoteCBHold = nil
+        cbAdmissionHold.active = true
+        cbAdmissionHoldArrivals = []
+        cbAdmissionHold.startedAt = Date()
+        cbAdmissionHold.expectedEndAt = pending.expectedEndAt
+        cbAdmissionHold.holdsTotal += 1
+        preemptAdmittedLocalWork()
+        return true
+    }
+
     func setOperatorPauseFence(_ paused: Bool) {
         operatorPauseFence = paused
         if paused {
             transition(to: .unavailable, reason: "operator_paused")
+        } else if status == .ready || status == .busy {
+            transition(to: status, reason: "operator_resumed")
         }
     }
 
@@ -1983,6 +2022,7 @@ actor ProviderStatus {
     private func transition(to requestedState: ProviderHealthState, reason requestedReason: String) -> Bool {
         var newState = requestedState
         var reason = requestedReason
+        var activatedPendingCBHold = false
         if (operatorPauseFence || localCreativeHold), newState == .ready || newState == .busy {
             newState = .unavailable
             reason = operatorPauseFence ? "operator_paused" : "local_creative_hold"
@@ -1991,12 +2031,42 @@ actor ProviderStatus {
             newState = .draining
             reason = NativeMTPAdmissionPickup.drainReason
         }
-        guard status != newState else { return false }
-        status = newState
-        transitionID = UUID().uuidString.lowercased()
-        transitionAt = Date()
-        transitionReason = reason
-        return true
+        if newState == .ready || newState == .busy {
+            if cbAdmissionHold.active {
+                newState = .busy
+                if reason != "thermal_throttled" {
+                    reason = "cb_self_check_admission_hold"
+                }
+            } else if activatePendingRemoteCBHoldStateOnlySync() {
+                activatedPendingCBHold = true
+                newState = .busy
+                if reason != "thermal_throttled" {
+                    reason = "cb_self_check_admission_hold"
+                }
+            }
+        }
+        let stateChanged = status != newState
+        if stateChanged {
+            status = newState
+            transitionID = UUID().uuidString.lowercased()
+            transitionAt = Date()
+            transitionReason = reason
+        }
+        if activatedPendingCBHold {
+            pendingRequestCapacitySlotsFree = 0
+            pendingRequestCapacitySlotsTotal = capacity.maxConcurrency
+            requestCapacityChangeHandler?(
+                requestCapacityTransitionSnapshot(
+                    state: newState,
+                    reason: reason,
+                    slotsFree: 0
+                )
+            )
+            if let observer = cbAdmissionHoldObserver {
+                Task { await observer() }
+            }
+        }
+        return stateChanged
     }
 
     /// "Today" counters roll over at 00:00 UTC, the same boundary the

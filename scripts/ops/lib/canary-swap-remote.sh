@@ -923,25 +923,33 @@ else
 fi
 say "preflight ok: live $OLD_VERSION -> candidate $VERSION"
 if [ -f "$STAGE/compatibility-set.json" ]; then
-  python3 - "$STAGE/compatibility-set.json" "$STAGE/malibu-engine" <<'PY' || refuse "candidate payload has Stage A/B mismatch between compatibility-set.json and malibu-engine"
+  python3 - "$STAGE/compatibility-set.json" "$STAGE/malibu-engine" "$STAGE/compatibility-set-local/engine-launch-agent.plist.template" <<'PY' || refuse "candidate payload has Stage A/B mismatch between compatibility-set.json and split-engine artifacts"
 import json, os, sys
 doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 signed = doc.get("signed")
 if isinstance(signed, dict) and isinstance(signed.get("components"), dict):
     declared = "malibu_engine" in signed["components"]
-    present = os.path.exists(sys.argv[2])
-    if declared != present:
+    present_bin = os.path.exists(sys.argv[2])
+    present_tpl = os.path.exists(sys.argv[3])
+    if declared != present_bin or declared != present_tpl:
         sys.exit(1)
 PY
 fi
-if launchctl print "$DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1 || [ -f "$LA_DIR/$ENGINE_LABEL.plist" ]; then
+engine_loaded=0
+if launchctl print "$DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1; then
+  engine_loaded=1
+fi
+if [ "$engine_loaded" -eq 1 ] || [ -f "$LA_DIR/$ENGINE_LABEL.plist" ]; then
   [ -f "$STAGE/malibu-engine" ] || refuse "cannot swap a Stage A payload lacking malibu-engine while $ENGINE_LABEL is loaded"
   chmod 755 "$STAGE/malibu-engine"
   live_engine_sha="$(shasum -a 256 "$INSTALL_DIR/malibu-engine" 2>/dev/null | awk '{print $1}')"
   staged_engine_sha="$(shasum -a 256 "$STAGE/malibu-engine" | awk '{print $1}')"
   live_engine_digest="$(status_field "$body" engine_runtime.decode_path_digest)"
   staged_engine_digest="$("$STAGE/malibu-engine" --decode-path-digest 2>/dev/null | tr -d '\r\n' || true)"
-  if [ -n "$live_engine_sha" ] && [ "$live_engine_sha" = "$staged_engine_sha" ]; then
+  if [ "$engine_loaded" -eq 0 ]; then
+    say "$ENGINE_LABEL plist exists but job is not loaded; bootstrapping engine during swap"
+    ENGINE_NEEDS_RESTART=1
+  elif [ -n "$live_engine_sha" ] && [ "$live_engine_sha" = "$staged_engine_sha" ]; then
     say "warm $ENGINE_LABEL binary sha256 matches ($staged_engine_sha); preserving warm engine"
     ENGINE_NEEDS_RESTART=0
   elif [ "${CANARY_PRESERVE_WARM_ENGINE_ON_MATCHING_DIGEST:-0}" = 1 ] && [ -n "$live_engine_digest" ] && [ "$live_engine_digest" = "$staged_engine_digest" ]; then
