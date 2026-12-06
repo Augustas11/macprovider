@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.99 (2026-12-06, tool_calls_dropped is a billed, non-retryable 502)
+**Version:** 0.9.100 (2026-12-06, Router Backend Phase A: router-only chat completions, §1.6 disclosure, and gateway-metered receipts)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.100 (2026-12-06, Related: #2688):** Add `SPEC-006-R030` (Router Backend Phase A) and amend §1.6 and §5.5.1. Configures router-only catalog models served via the gateway's outbound router adapter on `POST /v1/chat/completions` and discovered in `GET /v1/models` for authenticated prepaid (`SPEC-052`) and stake-allowance (`SPEC-050`) accounts. Requests to router-only models refuse demo, free donation, `WalletSession` (`mps_`), Trusted Pool, `relay_blind`/privacy-class, and wholesale postpaid callers fail-closed; accept and clamp `max_completion_tokens`; strip caller identifiers (`user`); force `store: false`; isolate prefix cache keys with a rotating HMAC key; zero client-visible `usage.prompt_tokens_details.cached_tokens`; journal holds write-ahead before dispatch (`0` retries); and surface `GET /v1/receipts/{request_id}` with `receipt: "none"` and `settlement_outcome: "gateway_metered"`. §1.6 property 13 discloses that router-only requests traverse the external router backend in plaintext with no hardware attestation, no signed provider receipt, and gateway-metered settlement.
 
 **Change log v0.9.99 (2026-12-06, Related: #2675):** Amend the retryability classes and §13.4. `tool_calls_dropped` (SPEC-018 §3.1.1) is permanent (`retryable:false`): the model ran the turn and it is billed, and the identical request may fail the same way. Its non-streaming HTTP 502 carries `X-Should-Retry: false` on Chat Completions, Responses and Messages, and the gateway's id-less dedupe keeps it, streamed or not, as a delivered answer, so an identical id-less retry is replayed or refused as the durable duplicate, never run or billed again. §13.4's "502: retry" excludes it.
 
@@ -860,8 +862,9 @@ SPEC-006 default mode is Tier 1 cooperative inference. The following default-mod
 10. **Default mode makes NO private-inference, hardware-attestation, runtime-binary-attestation, provider-private-prompt, untrusted-provider, malicious-output-prevention, or provider-falsified-model-measurement detection claims. The opt-in privacy class has the separate, limited protections described on /privacy.** Any buyer-facing language, including front-door copy, docs, error messages, API responses, marketing material, and this spec, MUST be consistent with these limitations.
 11. **When sticky affinity is enabled for an account, related requests are preferentially routed to one provider for up to `routing.sticky_ttl_s`.** That provider can observe and correlate more of the buyer's traffic than under default round-robin routing. This disclosure is required only when `routing.sticky_enabled: true`; with the default `routing.sticky_enabled: false`, there is no sticky routing and no new sticky-specific privacy posture beyond properties 1-10 and 12.
 12. **Authenticated non-demo chat completions may let the serving Mac reuse an encrypted provider-local KV cache under an opaque HMAC conversation identifier. Reuse remains bounded by the conversation-cache TTL (12 hours by default); encrypted files are cleanup-bounded by the configured retention (12 hours by default) and cleanup does not extend reuse. Older provider versions may use up to 3 days for both. The identifier does not pin routing or reveal your account id to the provider. DELETE /v1/sticky durably revokes registered cache scopes; its response remains pending while a disconnected provider or coordinator restart delays provider acknowledgement. GET /v1/sticky reports whether acknowledgements remain pending without starting another revocation.**
+13. **Router-only catalog models are dispatched through the gateway's outbound router adapter rather than a local Mac provider. Prompts and responses are plaintext to the gateway and the external router backend. External routers provide no hardware attestation and emit no signed provider settlement receipts (`receipt: "none"`, settled as `gateway_metered` from gateway-observed usage). The gateway strips caller `user` labels, sets `store: false`, sends an opaque per-credential rotating HMAC `prompt_cache_key`, and scrubs `usage.prompt_tokens_details.cached_tokens` to `0` so shared-credential prefix caching cannot be probed across callers.**
 
-These limitations are deliberate. Tier 2, a future SPEC-008 milestone and not in current Tier 1 scope, would add hardware attestation, provider-leg encryption, model catalog enforcement, and untrusted-provider safety. Properties 1-10 and 12 remain normative for default mode; SPEC-049 governs the opt-in privacy class. Property 11 is conditional on `routing.sticky_enabled: true`.
+These limitations are deliberate. Tier 2, a future SPEC-008 milestone and not in current Tier 1 scope, would add hardware attestation, provider-leg encryption, model catalog enforcement, and untrusted-provider safety. Properties 1-10, 12, and 13 remain normative for default mode; SPEC-049 governs the opt-in privacy class. Property 11 is conditional on `routing.sticky_enabled: true`.
 
 Production gate: this disclosure MUST appear in substantively equivalent language in:
 
@@ -2856,6 +2859,12 @@ Response shape:
 The response MUST NOT include raw prompts, raw outputs, bearer tokens,
 private keys, or `X-MacProvider-Receipt` wire envelopes. Hash fields MAY
 be present. `surface` MUST be `metadata`.
+
+For gateway-metered routed backend charges recorded in `routed_billing_charges`
+without a coordinator `request_log` row, `GET /v1/receipts/{request_id}` returns
+HTTP 200 with `"surface": "metadata"`, `"receipt": "none"`, and one attempt entry
+carrying `"settlement_outcome": "gateway_metered"` and `"settlement_source":
+"gateway_metered"`, subject to the same owner authorization and 401/403/404 rules.
 
 ### 5.6 `GET /v1/status`
 
@@ -5806,3 +5815,65 @@ in full. It is `null` when any of the seat's requests has no recorded latency
 read returns only the authenticated account's rows; another account's swarm with
 the same `swarm_id` MUST NOT affect it, and a `swarm_id` the account has not used
 is `404` `swarm_not_found`.
+
+## SPEC-006-R030 — Router Backend Phase A: router-only chat completions, isolated routed billing, and privacy-preserving passthrough
+
+When `router_backend.enabled: true`, the gateway exposes configured router-only
+catalog models for `POST /v1/chat/completions` and merges them into
+`GET /v1/models` without enabling dual-tier Apple Silicon spillover, TEE pinning,
+or routed `/v1/messages` and `/v1/responses` (deferred to later phases).
+
+1. **Discovery (`GET /v1/models`) and status (`GET /v1/status`, `/healthz`).**
+   Enabled router-only model entries are appended additively to `GET /v1/models`
+   with `id`, `owned_by`, `max_output_tokens`, `capabilities`, and `routed: true`
+   if absent from coordinator `/v1/models`. `tier1_disclosure` adds
+   `routed_backend` disclosure metadata (`plaintext_to_router: true`,
+   `hardware_attestation: "none"`, `receipts: "none"`). `GET /v1/status` and
+   `/healthz` remain coordinator-only in Phase A.
+2. **Account eligibility (fail closed).** On `POST /v1/chat/completions` for a
+   configured router-only model, the gateway MUST refuse non-eligible callers
+   fail-closed before any outbound router call:
+   - Unauthenticated / demo callers -> HTTP 403 `routed_model_demo_forbidden`
+   - `WalletSession` (`mps_`) callers -> HTTP 403 `routed_model_wallet_session_forbidden`
+   - `relay_blind` / SPEC-049 privacy-class callers -> HTTP 400 `privacy_mode_unsatisfied`
+   - Trusted pool models and free `donation` / `wholesale_postpaid` accounts -> HTTP 402/403
+     (`routed_model_billing_unsupported`)
+   Only authenticated prepaid (`SPEC-052`) and active stake-allowance (`SPEC-050`)
+   accounts MAY dispatch to a router-only model. If the requested model collides
+   with a coordinator-served model name in Phase A, coordinator serving takes
+   precedence (dual-tier spillover is Phase B).
+3. **Isolated billing lifecycle & write-ahead journal.**
+   - Before making the outbound router HTTP call, the gateway calls coordinator
+     `POST /internal/routed-billing/admit` with `{request_id, account_id, model,
+     funding, day, max_prompt_tokens_bound, max_output_tokens_bound}`. If the
+     coordinator returns 404 or 5xx, the gateway fails closed (`503 routed_billing_unavailable`)
+     and MUST NOT fall back to free quota or dispatch the router call.
+   - After `admit` returns `{hold_id, bound_credits}`, the gateway writes a
+     durable `EffectRoutedDispatch` journal record (`hold_id`, `bound_credits`,
+     `model`, `funding`) before initiating the upstream HTTP request (`0` retries;
+     `DisallowRedirects`).
+   - Upon terminal upstream result (JSON completion, SSE completion/error,
+     timeout, or client cancel), the gateway calls `POST /internal/routed-billing/close`
+     with observed prompt/completion token counts and writes `EffectRoutedClose`.
+     Startup journal recovery closes any unsealed `EffectRoutedDispatch` hold at
+     worst-case bounded debit before serving or retrying.
+4. **Strict request/response allowlists and prefix-cache isolation.**
+   - `validateChatRequestFieldNames` accepts `max_completion_tokens` (clamped
+     identically to `max_tokens`) and `stream_options`.
+   - Outbound `routerBody` is rebuilt from a strict allowlist (mapping `max_tokens`
+     to `max_completion_tokens` clamped to model limit, setting `store: false`,
+     omitting `user`, emitting `stream_options: {"include_usage": true}` when
+     streaming, and setting `prompt_cache_key` to a rotating per-credential HMAC
+     domain tag). Only `Authorization`, `Content-Type`, and `Accept` headers are
+     sent upstream.
+   - Upstream JSON responses, SSE chunks, and error envelopes are rebuilt from
+     strict field allowlists with zero upstream headers copied. Any upstream
+     `usage.prompt_tokens_details.cached_tokens` or `cached_prompt_tokens` MUST
+     be overwritten to `0` on the buyer response and SSE usage chunk.
+5. **Concurrency and breaker isolation.** Outbound router calls pass through a
+   dedicated global semaphore, per-model semaphore, and circuit breaker isolated
+   from coordinator pools.
+6. **Private demand telemetry & stats.** Completed and failed routed requests
+   record gateway `demand_requests` with `served_path = "routed"` for the caller's
+   `/v1/usage` breakdown, without storing raw prompts, outputs, or upstream host
+   metadata.
