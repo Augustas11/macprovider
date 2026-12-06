@@ -45,7 +45,7 @@ func NewAccrualHandler(deps AccrualHandlerDeps) http.Handler {
 			_, _ = w.Write([]byte(`{"error":"unavailable"}` + "\n"))
 			return
 		}
-		raw := bearerToken(r.Header.Get("Authorization"))
+		raw := auth.ExtractBearerToken(r.Header.Get("Authorization"))
 		if raw == "" || deps.TokenStore == nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
@@ -130,7 +130,7 @@ func NewRewardAuditHandler(deps AuditHandlerDeps) http.Handler {
 			writeAuditJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "unavailable"})
 			return
 		}
-		raw := bearerToken(r.Header.Get("Authorization"))
+		raw := auth.ExtractBearerToken(r.Header.Get("Authorization"))
 		if raw == "" || deps.TokenStore == nil {
 			writeAuditJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
@@ -230,12 +230,4 @@ func nonNilStrings(in []string) []string {
 		return []string{}
 	}
 	return in
-}
-
-func bearerToken(header string) string {
-	const prefix = "Bearer "
-	if !strings.HasPrefix(header, prefix) {
-		return ""
-	}
-	return strings.TrimSpace(strings.TrimPrefix(header, prefix))
 }

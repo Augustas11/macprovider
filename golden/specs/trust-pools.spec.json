@@ -1,0 +1,108 @@
+{
+  "id": "trust-pools",
+  "name": "Trust Pool Lifecycle & Emergency Root-Compromise Freeze",
+  "spec_version": "1.0.0",
+  "description": "Models trust pool lifecycle transitions (created -> active -> paused/draining -> retired), emergency root-compromise freeze, and terminal retirement irreversibility.",
+  "db_state_mapping": {
+    "lifecycle": "trustpool.sqlite:trustpool_events reconstructed lifecycle (none | created | active | paused | draining | retired)",
+    "frozen": "trustpool_events EventRootCompromiseFrozen active flag",
+    "routable": "whether pool accepts new buyer inference traffic"
+  },
+  "variables": {
+    "lifecycle": ["none", "created", "active", "paused", "draining", "retired"],
+    "frozen": [false, true],
+    "routable": [false, true]
+  },
+  "initial": {
+    "lifecycle": "none",
+    "frozen": false,
+    "routable": false
+  },
+  "actions": [
+    {
+      "name": "CreatePool",
+      "guard": "lifecycle == 'none'",
+      "updates": {
+        "lifecycle": "'created'",
+        "routable": "False"
+      }
+    },
+    {
+      "name": "PromotePool",
+      "guard": "lifecycle == 'created' and not frozen",
+      "updates": {
+        "lifecycle": "'active'",
+        "routable": "True"
+      }
+    },
+    {
+      "name": "PausePool",
+      "guard": "lifecycle == 'active'",
+      "updates": {
+        "lifecycle": "'paused'",
+        "routable": "False"
+      }
+    },
+    {
+      "name": "ResumePool",
+      "guard": "lifecycle == 'paused' and not frozen",
+      "updates": {
+        "lifecycle": "'active'",
+        "routable": "True"
+      }
+    },
+    {
+      "name": "EmergencyFreezeRootCompromise",
+      "guard": "lifecycle in ['created', 'paused'] and not frozen",
+      "updates": {
+        "frozen": "True",
+        "routable": "False"
+      }
+    },
+    {
+      "name": "EmergencyFreezeActivePool",
+      "guard": "lifecycle == 'active' and not frozen",
+      "updates": {
+        "lifecycle": "'paused'",
+        "frozen": "True",
+        "routable": "False"
+      }
+    },
+    {
+      "name": "DrainPool",
+      "guard": "lifecycle in ['active', 'paused']",
+      "updates": {
+        "lifecycle": "'draining'",
+        "routable": "False"
+      }
+    },
+    {
+      "name": "RetirePool",
+      "guard": "lifecycle in ['created', 'paused', 'draining']",
+      "updates": {
+        "lifecycle": "'retired'",
+        "routable": "False"
+      }
+    }
+  ],
+  "invariants": [
+    {
+      "name": "OnlyActiveUnfrozenPoolIsRoutable",
+      "expr": "routable == (lifecycle == 'active' and not frozen)",
+      "description": "A pool routes traffic if and only if it is active and not root-compromise frozen."
+    },
+    {
+      "name": "FrozenPoolNeverActive",
+      "expr": "not (frozen and lifecycle == 'active')",
+      "description": "A root-compromise frozen pool can never be in active state."
+    },
+    {
+      "name": "RetiredPoolNeverRoutable",
+      "expr": "lifecycle != 'retired' or not routable",
+      "description": "A retired pool is never routable."
+    }
+  ],
+  "terminal_states": [
+    "lifecycle == 'retired'"
+  ]
+}

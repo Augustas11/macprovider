@@ -19,6 +19,22 @@ const (
 // coordinator's signed envelope byte for byte, and never verifies, re-signs,
 // filters, or caches it. The buyer client verifies the signature.
 func (s *Server) handlePrivacyDirectory(w http.ResponseWriter, r *http.Request) {
+	s.servePrivacyDirectoryRoute(w, r, relayblind.MaxIdentityDirectoryBytes, true, func(accountID string) (*http.Response, error) {
+		return s.relayBlindUpstream(r, http.MethodGet, privacyDirectoryRoute, accountID, "", nil, false, "", false)
+	})
+}
+
+// handlePrivacyDirectoryLog forwards GET /v1/privacy-class/directory/log
+// byte-for-byte with Cache-Control: no-store (SPEC-049-R028 v0.9.0).
+func (s *Server) handlePrivacyDirectoryLog(w http.ResponseWriter, r *http.Request) {
+	s.servePrivacyDirectoryRoute(w, r, relayblind.MaxDirectoryLogResponseBytes, false, func(accountID string) (*http.Response, error) {
+		return s.relayBlindUpstream(r, http.MethodGet, privacyDirectoryLogRoute, accountID, "", nil, false, "", false)
+	})
+}
+
+// servePrivacyDirectoryRoute is the single canonical handler for privacy
+// directory passthrough routes (ADR-001 / ADR-002).
+func (s *Server) servePrivacyDirectoryRoute(w http.ResponseWriter, r *http.Request, maxBytes int64, copyLogHeaders bool, fetch func(accountID string) (*http.Response, error)) {
 	setNoStoreHeaders(w.Header())
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -43,14 +59,14 @@ func (s *Server) handlePrivacyDirectory(w http.ResponseWriter, r *http.Request) 
 		writePrivacyClassError(w, privacyClassDisabled, "")
 		return
 	}
-	resp, err := s.relayBlindUpstream(r, http.MethodGet, privacyDirectoryRoute, accountID, "", nil, false, "", false)
+	resp, err := fetch(accountID)
 	if err != nil {
 		writePrivacyClassError(w, privacyClassUnavailable, "")
 		return
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, relayblind.MaxIdentityDirectoryBytes+1))
-	if err != nil || len(body) > relayblind.MaxIdentityDirectoryBytes {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil || int64(len(body)) > maxBytes {
 		writePrivacyClassError(w, privacyClassUnavailable, "")
 		return
 	}
@@ -67,68 +83,16 @@ func (s *Server) handlePrivacyDirectory(w http.ResponseWriter, r *http.Request) 
 		writePrivacyClassError(w, privacyClassUnavailable, "")
 		return
 	}
-	for _, h := range []string{
-		relayblind.DirectoryLogIndexHeader,
-		relayblind.DirectoryLogRootHashHeader,
-		relayblind.DirectoryLogEntryHashHeader,
-	} {
-		if v := resp.Header.Get(h); v != "" {
-			w.Header().Set(h, v)
+	if copyLogHeaders {
+		for _, h := range []string{
+			relayblind.DirectoryLogIndexHeader,
+			relayblind.DirectoryLogRootHashHeader,
+			relayblind.DirectoryLogEntryHashHeader,
+		} {
+			if v := resp.Header.Get(h); v != "" {
+				w.Header().Set(h, v)
+			}
 		}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
-}
-
-// handlePrivacyDirectoryLog forwards GET /v1/privacy-class/directory/log
-// byte-for-byte with Cache-Control: no-store (SPEC-049-R028 v0.9.0).
-func (s *Server) handlePrivacyDirectoryLog(w http.ResponseWriter, r *http.Request) {
-	setNoStoreHeaders(w.Header())
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
-		return
-	}
-	authn, ok := s.authenticateAny(w, r)
-	if !ok {
-		return
-	}
-	if authn.WalletSession != nil {
-		writePrivacyClassError(w, privacyClassUnavailable, privacyDirectoryWalletText)
-		return
-	}
-	accountID := relayBlindAccountID(authn)
-	if privacyBuyerIntentDenied(r, accountID, authn.Demo) {
-		writePrivacyClassError(w, privacyClassDowngrade, privacyIntentDowngradeMessage(r, accountID, authn.Demo))
-		return
-	}
-	if !s.privacyClassEnabled() {
-		writePrivacyClassError(w, privacyClassDisabled, "")
-		return
-	}
-	resp, err := s.relayBlindUpstream(r, http.MethodGet, privacyDirectoryLogRoute, accountID, "", nil, false, "", false)
-	if err != nil {
-		writePrivacyClassError(w, privacyClassUnavailable, "")
-		return
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, relayblind.MaxDirectoryLogResponseBytes+1))
-	if err != nil || len(body) > relayblind.MaxDirectoryLogResponseBytes {
-		writePrivacyClassError(w, privacyClassUnavailable, "")
-		return
-	}
-	if resp.StatusCode != http.StatusOK {
-		var wire struct {
-			Error struct {
-				Code string `json:"code"`
-			} `json:"error"`
-		}
-		if json.Unmarshal(body, &wire) == nil && privacyClassKnown(wire.Error.Code) {
-			writePrivacyClassError(w, wire.Error.Code, "")
-			return
-		}
-		writePrivacyClassError(w, privacyClassUnavailable, "")
-		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)

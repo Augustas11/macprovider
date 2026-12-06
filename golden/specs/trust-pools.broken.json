@@ -1,0 +1,15 @@
+{
+  "base_spec": "golden/specs/trust-pools.spec.json",
+  "bug_description": "Planted defect: ResumePool forgets to check `not frozen`, allowing a root-compromise frozen pool to resume routing traffic.",
+  "expected_violation": "OnlyActiveUnfrozenPoolIsRoutable",
+  "override_actions": [
+    {
+      "name": "ResumePool",
+      "guard": "lifecycle == 'paused'",
+      "updates": {
+        "lifecycle": "'active'",
+        "routable": "True"
+      }
+    }
+  ]
+}

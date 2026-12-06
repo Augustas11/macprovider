@@ -1,0 +1,14 @@
+{
+  "base_spec": "golden/specs/provider-onboarding.spec.json",
+  "bug_description": "Planted defect: RevokeAndKickProvider revokes the token in SQLite without kicking the live WS session out of the pool.",
+  "expected_violation": "NoOnlineProviderWithoutActiveToken",
+  "override_actions": [
+    {
+      "name": "RevokeAndKickProvider",
+      "guard": "token_state == 'active'",
+      "updates": {
+        "token_state": "'revoked'"
+      }
+    }
+  ]
+}

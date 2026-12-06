@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 	"github.com/augstar/macprovider-coordinator/internal/tier2"
@@ -464,7 +465,7 @@ func (s *LiveMDAService) HandleDeviceBinding(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "token validation unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	raw := bearerFromAuthorization(r.Header.Get("Authorization"))
+	raw := auth.ExtractBearerToken(r.Header.Get("Authorization"))
 	if raw == "" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -552,15 +553,6 @@ func writeClaimError(w http.ResponseWriter, err error) {
 	default:
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	}
-}
-
-func bearerFromAuthorization(h string) string {
-	const prefix = "Bearer "
-	trimmed := strings.TrimSpace(h)
-	if !strings.HasPrefix(trimmed, prefix) {
-		return ""
-	}
-	return strings.TrimSpace(trimmed[len(prefix):])
 }
 
 // HandleMDACommandWebhook is the MicroMDM command-webhook receiver. Point

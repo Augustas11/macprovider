@@ -1,0 +1,16 @@
+{
+  "base_spec": "golden/specs/buyer-auth.spec.json",
+  "bug_description": "Planted defect: ConsumeOAuthHandoff forgets to guard handoff_status == 'pending', allowing replay consumption of an already-consumed handoff token.",
+  "expected_violation": "HandoffConsumedAtMostOnce",
+  "override_actions": [
+    {
+      "name": "ConsumeOAuthHandoff",
+      "guard": "account_status == 'active' and handoff_status in ['pending', 'consumed'] and active_keys < 2 and handoff_consumptions < 2",
+      "updates": {
+        "handoff_status": "'consumed'",
+        "active_keys": "active_keys + 1",
+        "handoff_consumptions": "handoff_consumptions + 1"
+      }
+    }
+  ]
+}

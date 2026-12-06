@@ -1,0 +1,81 @@
+{
+  "id": "inference-loop",
+  "name": "Core Inference Dispatch, Slot Lease & Single-Terminal Settlement",
+  "spec_version": "1.0.0",
+  "description": "Models buyer chat completion dispatch, provider slot booking/release, SSE stream ordering (open -> holding_finish -> done), and once-only terminal settlement (settled or refunded).",
+  "db_state_mapping": {
+    "slot_held": "coordinator:pool slot booked (bool)",
+    "stream_state": "gateway:streamOrdering FSM (open | holding_finish | done)",
+    "settlement_state": "gateway:SettlementEffectMachine (open | held | settled | refunded)",
+    "terminal_writes": "count of terminal settlement journal writes"
+  },
+  "variables": {
+    "slot_held": [false, true],
+    "stream_state": ["open", "holding_finish", "done"],
+    "settlement_state": ["open", "held", "settled", "refunded"],
+    "terminal_writes": [0, 1, 2]
+  },
+  "initial": {
+    "slot_held": false,
+    "stream_state": "open",
+    "settlement_state": "open",
+    "terminal_writes": 0
+  },
+  "actions": [
+    {
+      "name": "ReserveSlotAndHold",
+      "guard": "not slot_held and stream_state == 'open' and settlement_state == 'open'",
+      "updates": {
+        "slot_held": "True",
+        "settlement_state": "'held'"
+      }
+    },
+    {
+      "name": "ObserveFinishChunk",
+      "guard": "slot_held and stream_state == 'open' and settlement_state == 'held'",
+      "updates": {
+        "stream_state": "'holding_finish'"
+      }
+    },
+    {
+      "name": "ObserveDoneAndSettle",
+      "guard": "slot_held and stream_state == 'holding_finish' and settlement_state == 'held'",
+      "updates": {
+        "slot_held": "False",
+        "stream_state": "'done'",
+        "settlement_state": "'settled'",
+        "terminal_writes": "terminal_writes + 1"
+      }
+    },
+    {
+      "name": "AbortAndRefund",
+      "guard": "slot_held and stream_state in ['open', 'holding_finish'] and settlement_state == 'held'",
+      "updates": {
+        "slot_held": "False",
+        "stream_state": "'done'",
+        "settlement_state": "'refunded'",
+        "terminal_writes": "terminal_writes + 1"
+      }
+    }
+  ],
+  "invariants": [
+    {
+      "name": "SingleTerminalSettlement",
+      "expr": "terminal_writes <= 1",
+      "description": "Every inference request reaches at most one terminal settlement effect (settled or refunded)."
+    },
+    {
+      "name": "SlotReleasedOnDone",
+      "expr": "stream_state != 'done' or not slot_held",
+      "description": "A provider slot is never leaked once the stream reaches done."
+    },
+    {
+      "name": "TerminalStateMatchesWriteCount",
+      "expr": "(settlement_state in ['settled', 'refunded']) == (terminal_writes == 1)",
+      "description": "Terminal settlement state matches exactly one terminal write."
+    }
+  ],
+  "terminal_states": [
+    "stream_state == 'done' and settlement_state in ['settled', 'refunded'] and not slot_held"
+  ]
+}

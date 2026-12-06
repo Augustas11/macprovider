@@ -448,7 +448,10 @@ func (h *Handler) HandleAppTrackRegister(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
-	currentBearer := bearerFromRequest(r)
+	var currentBearer *string
+	if tok := auth.ExtractBearerToken(r.Header.Get("Authorization")); tok != "" {
+		currentBearer = &tok
+	}
 	bearerExempt := false
 	if h.ReferralPolicy.RequireForRegistration && currentBearer != nil {
 		boundProviderID, ok, validateErr := h.AuthTokenStore.ValidateToken(r.Context(), *currentBearer)
@@ -818,19 +821,6 @@ func (h *Handler) clientDataHash(req RegisterRequest) [32]byte {
 		return sha256.Sum256(nil)
 	}
 	return sha256.Sum256(canonical)
-}
-
-func bearerFromRequest(r *http.Request) *string {
-	raw := strings.TrimSpace(r.Header.Get("Authorization"))
-	token, ok := strings.CutPrefix(raw, "Bearer ")
-	if !ok {
-		return nil
-	}
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return nil
-	}
-	return &token
 }
 
 func writeReferralError(w http.ResponseWriter, err error) {

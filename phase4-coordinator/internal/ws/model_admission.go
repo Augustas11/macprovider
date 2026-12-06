@@ -2329,7 +2329,7 @@ func (s *Server) authenticateProviderReadOnly(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusServiceUnavailable, modelAdmissionError("provider_tokens_unavailable", "provider tokens unavailable"))
 		return "", false
 	}
-	raw := bearerToken(r.Header.Get("Authorization"))
+	raw := auth.ExtractBearerToken(r.Header.Get("Authorization"))
 	if raw == "" {
 		writeJSON(w, http.StatusUnauthorized, modelAdmissionError("unauthorized", "provider bearer token required"))
 		return "", false

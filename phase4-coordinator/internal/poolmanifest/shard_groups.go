@@ -9,8 +9,9 @@ package poolmanifest
 import (
 	"bytes"
 	"errors"
-	"regexp"
 	"sort"
+
+	"github.com/augstar/macprovider-coordinator/internal/providerid"
 )
 
 // ExtensionPoolShardGroupsV1 is the SPEC-051-R028 extension id.
@@ -18,13 +19,10 @@ const ExtensionPoolShardGroupsV1 = "pool_shard_groups/v1"
 
 // Closed bounds (SPEC-051-R028).
 const (
-	MaxPoolShardGroups    = 64
-	MinShardGroupMembers  = 2
-	MaxShardGroupMembers  = 8
-	maxShardGroupIDLength = 64
+	MaxPoolShardGroups   = 64
+	MinShardGroupMembers = 2
+	MaxShardGroupMembers = 8
 )
-
-var shardGroupProviderIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,64}$`)
 
 var (
 	errShardGroupsBound    = errors.New("poolmanifest: pool_shard_groups exceeds 64 entries")
@@ -185,7 +183,7 @@ func (pc PolicyCore) validateShardGroups() error {
 		if i > 0 && g.GroupProviderID <= groups[i-1].GroupProviderID {
 			return errShardGroupsOrder
 		}
-		if len(g.GroupProviderID) > maxShardGroupIDLength || !shardGroupProviderIDPattern.MatchString(g.GroupProviderID) {
+		if providerid.Validate(g.GroupProviderID) != nil {
 			return errShardGroupID
 		}
 		if !native[g.PoolModelID] {

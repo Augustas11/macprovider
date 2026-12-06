@@ -204,7 +204,7 @@ func NewOwnerSelfProbeHandlerWithDispatcher(store *Store, gate *OwnerSelfProbeGa
 }
 
 func ownerSelfProbeSessionID(r *http.Request) (string, bool) {
-	if bearer := bearerFromAuthorization(r.Header.Get("Authorization")); bearer != "" {
+	if bearer := ExtractBearerToken(r.Header.Get("Authorization")); bearer != "" {
 		return bearer, false
 	}
 	// SPEC-014 v0.11: only the host-locked __Host-mp_session cookie may

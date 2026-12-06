@@ -1,0 +1,16 @@
+{
+  "base_spec": "golden/specs/billing-settlement.spec.json",
+  "bug_description": "Planted defect: ChargePrepaidHold forgets to guard hold_status == 'closed', allowing a hold to be charged twice and overdrawing spent_units > paid_units.",
+  "expected_violation": "BalanceConservation",
+  "override_actions": [
+    {
+      "name": "ChargePrepaidHold",
+      "guard": "hold_status in ['closed', 'charged'] and spent_units < 3",
+      "updates": {
+        "hold_status": "'charged'",
+        "held_units": "0",
+        "spent_units": "spent_units + 1"
+      }
+    }
+  ]
+}

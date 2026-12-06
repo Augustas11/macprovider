@@ -45,7 +45,7 @@ func (s *Store) MintProviderTokenAppTrackWithReferralAttempt(
 		strings.TrimSpace(attempt.Nonce) == "" || attempt.AttemptTS.IsZero() {
 		return "", ErrReferralConflict
 	}
-	if len(tokenCandidate) != 64 || !isLowerHexToken(tokenCandidate) {
+	if !IsProviderTokenShape(tokenCandidate) {
 		return "", ErrReferralConflict
 	}
 
@@ -99,15 +99,6 @@ INSERT INTO apptrack_pending_referral_mints (
 		return "", err
 	}
 	return token, nil
-}
-
-func isLowerHexToken(value string) bool {
-	for _, r := range value {
-		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
-			return false
-		}
-	}
-	return true
 }
 
 // AcknowledgeAppTrackReferralMint removes the saga only after PostgreSQL has

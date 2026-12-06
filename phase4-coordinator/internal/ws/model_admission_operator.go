@@ -227,7 +227,7 @@ func (s *Server) authorizedModelAdmissionOperator(w http.ResponseWriter, r *http
 	// a bearer equal to it is refused BEFORE any named match, so a named
 	// entry that (mis)configures the same secret cannot lend the shared key
 	// an attribution.
-	if s.sharedOperatorKeyBearer(r) || !s.secretIsNotAProviderToken(r.Context(), bearerToken(r.Header.Get("Authorization"))) {
+	if s.sharedOperatorKeyBearer(r) || !s.secretIsNotAProviderToken(r.Context(), auth.ExtractBearerToken(r.Header.Get("Authorization"))) {
 		writeJSON(w, http.StatusUnauthorized, modelAdmissionError("invalid_operator_token", "unauthorized"))
 		return "", false
 	}

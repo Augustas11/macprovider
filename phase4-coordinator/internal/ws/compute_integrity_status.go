@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/computeintegrity"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 )
@@ -93,7 +94,7 @@ func (s *Server) handleProviderComputeIntegrity(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"message": "compute-integrity status unavailable", "code": "compute_integrity_status_unavailable"}})
 		return
 	}
-	raw := bearerToken(r.Header.Get("Authorization"))
+	raw := auth.ExtractBearerToken(r.Header.Get("Authorization"))
 	if raw == "" {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]any{"message": "provider bearer token required", "code": "unauthorized"}})
 		return
@@ -153,12 +154,4 @@ func (s *Server) computeIntegrityStatuses(ctx context.Context, providerID string
 		return nil, nil, err
 	}
 	return statuses, scoring, nil
-}
-
-func bearerToken(header string) string {
-	const prefix = "Bearer "
-	if !strings.HasPrefix(header, prefix) {
-		return ""
-	}
-	return strings.TrimSpace(strings.TrimPrefix(header, prefix))
 }
