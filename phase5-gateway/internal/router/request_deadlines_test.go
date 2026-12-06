@@ -289,6 +289,10 @@ func TestStreamCeilingGrantsPromptPrefillTime(t *testing.T) {
 	if got, want := s.relayBlindStreamCeiling(env), 1520*time.Second; got != want {
 		t.Fatalf("relay-blind ceiling=%s want %s", got, want)
 	}
+	huge := relayblind.Envelope{MaxOutputTokens: 8, InputTokenUpperBound: 1<<63 - 9}
+	if got := s.relayBlindStreamCeiling(huge); got != max {
+		t.Fatalf("relay-blind ceiling for a huge bound=%s want the maximum %s", got, max)
+	}
 }
 
 // TestEffectiveStreamCeilingClampsStructuredOutput pins the deliberate
