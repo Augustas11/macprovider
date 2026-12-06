@@ -209,9 +209,11 @@ public enum EnginePeerAuthenticator {
             return .developerID(teamID: team, cdhash: unique)
         }
 
-        // Check whether this binary carries a Developer ID Team ID despite missing hardened flags.
+        // Check whether this binary carries a Developer ID Team ID or ad-hoc CodeDirectory flag
+        // despite missing hardened runtime flags.
         var selfCode: SecCode?
         var observedTeamID: String?
+        var observedStaticFlags: UInt32?
         if SecCodeCopySelf(SecCSFlags(), &selfCode) == errSecSuccess, let selfCode {
             var staticCode: SecStaticCode?
             if SecCodeCopyStaticCode(selfCode, SecCSFlags(), &staticCode) == errSecSuccess,
@@ -222,17 +224,37 @@ public enum EnginePeerAuthenticator {
                     SecCSFlags(rawValue: signingInformation | dynamicInformation),
                     &information
                 ) == errSecSuccess,
-                   let info = information as NSDictionary?,
-                   let team = info[kSecCodeInfoTeamIdentifier as String] as? String,
-                   isValidTeamID(team) {
-                    observedTeamID = team
+                   let info = information as NSDictionary? {
+                    observedStaticFlags = (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value
+                    if let team = info[kSecCodeInfoTeamIdentifier as String] as? String,
+                       isValidTeamID(team) {
+                        observedTeamID = team
+                    }
                 }
             }
         }
-        // Only treat the binary as unsigned/ad-hoc local dev when CS_ADHOC is set, or
-        // when unsigned (CS_SIGNED == 0 and CS_VALID == 0) with no Team ID.
-        if (flags & csAdhoc) != 0
-            || ((flags & csSigned) == 0 && (flags & csValid) == 0 && observedTeamID == nil) {
+        return classifyNonHardenedSelfSigningMode(
+            kernelCSFlags: flags,
+            staticCodeFlags: observedStaticFlags,
+            observedTeamID: observedTeamID
+        )
+    }
+
+    /// Classifies a binary that failed the hardened Developer ID check into `.unsignedDev` (ad-hoc
+    /// or unsigned local dev build) or fail-closed `.signedSelfVerificationFailed`.
+    /// On Apple Silicon macOS, linker-signed and `codesign -s -` binaries expose `kSecCodeSignatureAdhoc`
+    /// (`0x2`) in `kSecCodeInfoFlags` even when kernel `csops(CS_OPS_STATUS)` clears bit `0x2`.
+    internal static func classifyNonHardenedSelfSigningMode(
+        kernelCSFlags: UInt32,
+        staticCodeFlags: UInt32?,
+        observedTeamID: String?
+    ) -> EnginePeerSelfSigningMode {
+        guard observedTeamID == nil else {
+            return .signedSelfVerificationFailed("non_hardened_signed_binary_invalid")
+        }
+        let isAdhoc = (kernelCSFlags & csAdhoc) != 0 || ((staticCodeFlags ?? 0) & csAdhoc) != 0
+        let isUnsigned = (kernelCSFlags & csSigned) == 0 && (kernelCSFlags & csValid) == 0
+        if isAdhoc || isUnsigned {
             return .unsignedDev
         }
         return .signedSelfVerificationFailed("non_hardened_signed_binary_invalid")
