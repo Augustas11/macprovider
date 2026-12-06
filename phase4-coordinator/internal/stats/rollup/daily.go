@@ -82,7 +82,7 @@ func queryDailySeries(ctx context.Context, db *sql.DB, sinceUnix int64, now time
 	}
 	if routedReg.Valid {
 		rc, err := db.QueryContext(ctx, `
-            SELECT (charged_at AT TIME ZONE 'UTC')::date AS day,
+            SELECT (charged_at AT TIME ZONE 'UTC')::date AS bucket_day,
                    COUNT(DISTINCT request_id)::BIGINT,
                    COALESCE(SUM(prompt_tokens), 0)::BIGINT,
                    COALESCE(SUM(completion_tokens), 0)::BIGINT
@@ -90,7 +90,7 @@ func queryDailySeries(ctx context.Context, db *sql.DB, sinceUnix int64, now time
              WHERE charged_at >= $1 AND charged_at < $2
                AND ($3 = 0 OR EXTRACT(EPOCH FROM charged_at) >= $3)
                AND settle_reason IN ('completed', 'stream_error_with_usage', 'stream_truncated_with_usage', 'client_disconnect_with_usage')
-             GROUP BY day
+             GROUP BY bucket_day
         `, start, end, sinceUnix)
 		if err != nil {
 			return nil, fmt.Errorf("daily routed select: %w", err)

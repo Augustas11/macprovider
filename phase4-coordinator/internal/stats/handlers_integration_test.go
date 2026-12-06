@@ -171,7 +171,8 @@ func TestAC1_OverviewJSONShape(t *testing.T) {
 	}
 	required := []string{
 		"tokens_served_total", "tokens_in_total", "tokens_out_total",
-		"requests_total", "nodes_online", "nodes_hardware_attested",
+		"requests_total", "routed_tokens_in_total", "routed_tokens_out_total",
+		"routed_requests_total", "nodes_online", "nodes_hardware_attested",
 		"bandwidth_gb_per_s", "network_power_kw",
 		"network_utilization_pct", "gpu_cores_total", "cpu_cores_total",
 		"unified_ram_gb_total", "avg_tokens_per_request", "models_serving",
