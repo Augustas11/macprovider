@@ -986,4 +986,22 @@ router_backend:
 	if _, err := Load(writeTempConfig(t, okRaw)); err != nil {
 		t.Fatalf("expected valid loopback router_backend config, got %v", err)
 	}
+
+	// R3-L3: Router backend timeout exceeding 3h coordinator reaper ceiling rejected.
+	tooLongRaw := baseYAML + `
+router_backend:
+  enabled: true
+  base_url: "http://127.0.0.1:8080"
+  api_key: "secret"
+  cache_key_secret: "cache-secret"
+  timeout_s: 10800
+  models:
+    - id: "qwen/qwen-4"
+      upstream_id: "qwen/qwen-4"
+      max_output_tokens: 65536
+      context_window: 131072
+`
+	if _, err := Load(writeTempConfig(t, tooLongRaw)); err == nil || !strings.Contains(err.Error(), "coordinator routed hold reaper age") {
+		t.Fatalf("expected 3h coordinator routed hold reaper age rejection, got %v", err)
+	}
 }

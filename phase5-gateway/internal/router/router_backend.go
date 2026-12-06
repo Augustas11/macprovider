@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"strconv"
@@ -27,14 +28,14 @@ import (
 )
 
 const (
-	routedBillingAdmitPath   = "/internal/routed-billing/admit"
-	routedBillingClosePath   = "/internal/routed-billing/close"
-	routedBillingTimeout     = 5 * time.Second
-	routedCacheEpoch         = 12 * time.Hour
-	routedMaxResponseBytes   = 8 << 20
-	routedMaxStreamBytes     = 16 << 20
+	routedBillingAdmitPath      = "/internal/routed-billing/admit"
+	routedBillingClosePath      = "/internal/routed-billing/close"
+	routedBillingTimeout        = 5 * time.Second
+	routedCacheEpoch            = 12 * time.Hour
+	routedMaxResponseBytes      = 8 << 20
+	routedMaxStreamBytes        = 16 << 20
 	routedMaxStreamBytesCeiling = 256 << 20
-	routedMaxSSELineBytes    = 1 << 20
+	routedMaxSSELineBytes       = 1 << 20
 )
 
 var (
@@ -98,6 +99,9 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 	if nonStreamTimeout > nonStreamHeaderTimeout {
 		nonStreamHeaderTimeout = nonStreamTimeout
 	}
+	// Ensure upCtx deadline deterministically fires before Transport.ResponseHeaderTimeout
+	// on non-streaming requests so there is no timer race.
+	nonStreamHeaderTimeout += 30 * time.Second
 	return &routerBackendManager{
 		cfg:             cfg,
 		ordered:         append([]config.RouterBackendModelConfig(nil), cfg.Models...),
@@ -987,12 +991,9 @@ func (s *Server) handleRoutedChat(
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return
 		}
-		if errors.Is(upCtx.Err(), context.DeadlineExceeded) {
-			if reqSent {
-				closeHold(0, 0, true, "upstream_header_timeout")
-			} else {
-				closeHold(0, 0, false, "upstream_transport_error")
-			}
+		if errors.Is(upCtx.Err(), context.DeadlineExceeded) || isTimeoutError(err) {
+			s.routerBackend.recordFailure(s.now().UTC())
+			closeHold(0, 0, false, "upstream_header_timeout")
 			demand.markGatewayFailure(http.StatusGatewayTimeout, "routed_backend_unavailable")
 			writeError(w, http.StatusGatewayTimeout, "api_error", "routed_backend_unavailable", "Routed backend request timed out")
 			return
@@ -1243,7 +1244,7 @@ func relayRoutedSSE(
 			relayedContent = true
 		}
 		if hasUsage {
-			if !(p == 0 && c == 0 && (relayedContent || sawUsage)) {
+			if p > 0 || c > 0 {
 				if p > promptTok {
 					promptTok = p
 				}
@@ -1477,4 +1478,9 @@ func copyNumberJSON(src map[string]json.RawMessage, dst map[string]any, keys ...
 			dst[k] = n
 		}
 	}
+}
+
+func isTimeoutError(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }

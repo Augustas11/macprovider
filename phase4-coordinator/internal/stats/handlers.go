@@ -77,7 +77,7 @@ func (h *Handler) routabilityStaleProbe(ctx context.Context, now time.Time) (boo
 
 // overviewResponse mirrors the locked §5.1 wire shape:
 //
-//	{ generated_at, stale_after, network{14 metrics + source labels},
+//	{ generated_at, stale_after, network{17 metrics + source labels},
 //	  timeseries{rpm_30m{bucket_seconds, points[]},
 //	             tpm_30m{bucket_seconds, points[]}} }
 type overviewResponse struct {

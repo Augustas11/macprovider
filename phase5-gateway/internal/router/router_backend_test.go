@@ -1025,6 +1025,11 @@ func TestRouterBackendRound2RemediationSuite(t *testing.T) {
 			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\n")
 			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}\n\n")
 			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		case "sse_leading_zero_usage_then_error":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"mid-stream fail\"}}\n\n")
 		case "sse_mid_disconnect":
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk1\"}}]}\n\n")
@@ -1047,6 +1052,8 @@ func TestRouterBackendRound2RemediationSuite(t *testing.T) {
 		}
 	}))
 	defer upstreamSrv.Close()
+	defer upstreamSrv.CloseClientConnections()
+	defer close(streamRelease)
 
 	var closeFailCount atomic.Int32
 	var closedMu sync.Mutex
@@ -1185,27 +1192,269 @@ func TestRouterBackendRound2RemediationSuite(t *testing.T) {
 		t.Fatalf("R2-M3 recovery did not replay measured close: %+v", recClose)
 	}
 
-	// R2-L9: Mid-stream client disconnect does NOT trip circuit breaker and settles UseBound:true.
+	// R3-L2: Leading (0,0) SSE usage chunk before content must NOT latch sawUsage=true; mid-stream error settles at UseBound:true.
+	srv.routerBackend.recordSuccess()
+	upstreamMode.Store("sse_leading_zero_usage_then_error")
+	reqLeadZero := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	reqLeadZero.Header.Set("Content-Type", "application/json")
+	reqLeadZero.Header.Set("Authorization", "Bearer "+key)
+	h.ServeHTTP(httptest.NewRecorder(), reqLeadZero)
+	closedMu.Lock()
+	lastLeadZero := closedReqs[len(closedReqs)-1]
+	closedMu.Unlock()
+	if !lastLeadZero.UseBound || lastLeadZero.SettleReason != "stream_incomplete" {
+		t.Fatalf("R3-L2 expected UseBound:true (stream_incomplete) after leading 0/0 usage + content + error, got %+v", lastLeadZero)
+	}
+
+	// R2-L9: Two mid-stream client disconnects (matching BreakerFailureThreshold=2) must NOT trip breaker and must both settle UseBound:true.
 	srv.routerBackend.recordSuccess()
 	upstreamMode.Store("sse_mid_disconnect")
-	ctxMid, cancelMid := context.WithCancel(context.Background())
-	doneCh := make(chan struct{})
-	go func() {
-		defer close(doneCh)
-		reqMid := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":true,"messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctxMid)
-		reqMid.Header.Set("Content-Type", "application/json")
-		reqMid.Header.Set("Authorization", "Bearer "+key)
-		h.ServeHTTP(httptest.NewRecorder(), reqMid)
-	}()
-	select {
-	case <-streamStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for SSE stream to start")
+	for attempt := 0; attempt < 2; attempt++ {
+		beforeMid := len(closedReqs)
+		ctxMid, cancelMid := context.WithCancel(context.Background())
+		clientSawChunk := make(chan struct{})
+		var chunkOnce sync.Once
+		nw := &sseChunkNotifier{
+			ResponseWriter: httptest.NewRecorder(),
+			onWrite: func(p []byte) {
+				if bytes.Contains(p, []byte("chunk1")) {
+					chunkOnce.Do(func() { close(clientSawChunk) })
+				}
+			},
+		}
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			reqMid := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":true,"messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctxMid)
+			reqMid.Header.Set("Content-Type", "application/json")
+			reqMid.Header.Set("Authorization", "Bearer "+key)
+			h.ServeHTTP(nw, reqMid)
+		}()
+		select {
+		case <-clientSawChunk:
+		case <-time.After(2 * time.Second):
+			cancelMid()
+			t.Fatalf("attempt %d: timed out waiting for client SSE chunk", attempt)
+		}
+		cancelMid()
+		<-doneCh
+		closedMu.Lock()
+		if len(closedReqs) <= beforeMid {
+			closedMu.Unlock()
+			t.Fatalf("attempt %d: expected closeHold record on mid-stream disconnect", attempt)
+		}
+		lastMid := closedReqs[len(closedReqs)-1]
+		closedMu.Unlock()
+		if !lastMid.UseBound || lastMid.SettleReason != "client_disconnect_without_usage" {
+			t.Fatalf("attempt %d: expected UseBound:true client_disconnect_without_usage, got %+v", attempt, lastMid)
+		}
 	}
-	cancelMid()
-	close(streamRelease)
-	<-doneCh
 	if srv.routerBackend.breakerOpen(fixedNow()) {
-		t.Fatal("mid-stream client disconnect must not open breaker")
+		t.Fatal("mid-stream client disconnects must not open breaker")
+	}
+}
+
+func TestRouterBackendRound3TimeoutAndStreamCapSuite(t *testing.T) {
+	var upstreamMode atomic.Value
+	upstreamMode.Store("slow_nonstream_ok")
+	reqReceived := make(chan struct{}, 8)
+	hangRelease := make(chan struct{})
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch upstreamMode.Load().(string) {
+		case "slow_nonstream_ok":
+			// Exceeds router_backend.timeout_s (1s) but completes within NonStreamRequestTimeout (3s).
+			select {
+			case <-time.After(1200 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "slow-ok"}, "finish_reason": "stop"}},
+				"usage":   map[string]any{"prompt_tokens": 11, "completion_tokens": 5},
+			})
+		case "hang_before_headers":
+			select {
+			case reqReceived <- struct{}{}:
+			default:
+			}
+			select {
+			case <-hangRelease:
+			case <-r.Context().Done():
+			}
+		case "large_sse_stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			// Emit ~17 MiB across valid SSE chunks (>16 MiB default cap, <32 MiB scaled cap for max_output_tokens=16384).
+			chunkText := strings.Repeat("a", 8192)
+			line := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + chunkText + "\"}}]}\n\n"
+			for i := 0; i < 2200; i++ {
+				if _, err := io.WriteString(w, line); err != nil {
+					return
+				}
+			}
+			_, _ = io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":1000}}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}
+	}))
+	defer upstreamSrv.Close()
+	defer upstreamSrv.CloseClientConnections()
+	defer close(hangRelease)
+
+	var closedMu sync.Mutex
+	var closedReqs []routedBillingCloseRequest
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case "/internal/routed-billing/admit":
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "rh_" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, NormalizedModel: req.Model, Funding: "prepaid", Day: "2026-12-06", BoundCredits: 500,
+			})
+		case "/internal/routed-billing/close":
+			var req routedBillingCloseRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			closedMu.Lock()
+			closedReqs = append(closedReqs, req)
+			closedMu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 10})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer coordSrv.Close()
+
+	cfg := config.Default()
+	cfg.Features.RelayBlindRequests.Enabled = false
+	cfg.Features.PrivacyClass.Enabled = false
+	cfg.Auth.KeyHashSecret = "test-key-hash-secret"
+	cfg.Auth.Demo.SigningSecret = "test-demo-secret"
+	cfg.Coordinator.OperatorKey = "operator-key"
+	cfg.Coordinator.ServiceToken = "service-token"
+	testRouterBackendConfig(coordSrv.URL, upstreamSrv.URL)(&cfg)
+	cfg.RouterBackend.TimeoutSeconds = 1
+	cfg.Timeouts.NonStreamRequestSeconds = 3
+	cfg.Timeouts.CoordinatorConnectSeconds = 1
+	cfg.RouterBackend.BreakerFailureThreshold = 2
+	cfg.RouterBackend.Models[0].MaxOutputTokens = 16384
+	cfg.Storage.DBPath = t.TempDir() + "/gw.db"
+	store, err := sqlite.Open(context.Background(), cfg.Storage.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	srv := New(cfg, store, fakeOAuth{}, WithNow(fixedNow))
+	h := srv.Handler()
+	key := createAccountAndKey(t, store, cfg, "acct-r3")
+
+	// R2-M1: Non-stream generation exceeding timeout_s (1s) succeeds within NonStreamRequestTimeout (3s).
+	upstreamMode.Store("slow_nonstream_ok")
+	reqSlow := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`))
+	reqSlow.Header.Set("Content-Type", "application/json")
+	reqSlow.Header.Set("Authorization", "Bearer "+key)
+	recSlow := httptest.NewRecorder()
+	h.ServeHTTP(recSlow, reqSlow)
+	if recSlow.Code != http.StatusOK {
+		t.Fatalf("R2-M1 expected 200 for non-stream within NonStreamRequestTimeout, got %d %s", recSlow.Code, recSlow.Body.String())
+	}
+
+	// R2-M2: >16 MiB SSE stream succeeds when max_output_tokens scales cap to 32 MiB and settles measured usage.
+	upstreamMode.Store("large_sse_stream")
+	reqBig := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":true,"max_tokens":16384,"messages":[{"role":"user","content":"hi"}]}`))
+	reqBig.Header.Set("Content-Type", "application/json")
+	reqBig.Header.Set("Authorization", "Bearer "+key)
+	recBig := httptest.NewRecorder()
+	h.ServeHTTP(recBig, reqBig)
+	if recBig.Code != http.StatusOK || !strings.Contains(recBig.Body.String(), "[DONE]") {
+		t.Fatalf("R2-M2 expected 200 + [DONE] for >16 MiB scaled stream, got code=%d body_len=%d", recBig.Code, recBig.Body.Len())
+	}
+	closedMu.Lock()
+	bigClose := closedReqs[len(closedReqs)-1]
+	closedMu.Unlock()
+	if bigClose.UseBound || bigClose.PromptTokens != 20 || bigClose.CompletionTokens != 1000 {
+		t.Fatalf("R2-M2 expected measured (20,1000) close, got %+v", bigClose)
+	}
+
+	// R3-M1 (post-dispatch client disconnect): buyer cancels after upstream receives request -> UseBound:true, breaker stays closed even after 2 disconnects.
+	upstreamMode.Store("hang_before_headers")
+	for attempt := 0; attempt < 2; attempt++ {
+		beforeDisc := len(closedReqs)
+		ctxDisc, cancelDisc := context.WithCancel(context.Background())
+		doneDisc := make(chan struct{})
+		go func() {
+			defer close(doneDisc)
+			reqDisc := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctxDisc)
+			reqDisc.Header.Set("Content-Type", "application/json")
+			reqDisc.Header.Set("Authorization", "Bearer "+key)
+			h.ServeHTTP(httptest.NewRecorder(), reqDisc)
+		}()
+		select {
+		case <-reqReceived:
+		case <-time.After(2 * time.Second):
+			cancelDisc()
+			t.Fatalf("attempt %d: timed out waiting for upstream to receive post-dispatch request", attempt)
+		}
+		cancelDisc()
+		<-doneDisc
+		closedMu.Lock()
+		if len(closedReqs) <= beforeDisc {
+			closedMu.Unlock()
+			t.Fatalf("attempt %d: expected closeHold on post-dispatch disconnect", attempt)
+		}
+		discClose := closedReqs[len(closedReqs)-1]
+		closedMu.Unlock()
+		if !discClose.UseBound || discClose.SettleReason != "client_disconnect_after_dispatch" {
+			t.Fatalf("R3-M1 expected UseBound:true client_disconnect_after_dispatch, got %+v", discClose)
+		}
+	}
+	if srv.routerBackend.breakerOpen(fixedNow()) {
+		t.Fatal("post-dispatch client disconnects must not open breaker")
+	}
+
+	// R3-M1 (upstream header timeout): both stream=true (ResponseHeaderTimeout=1s) and stream=false (upCtx=3s) return 504, settle 0 credits, and open breaker after 2 timeouts.
+	for _, tc := range []struct {
+		name   string
+		stream string
+	}{
+		{"stream_header_timeout", "true"},
+		{"nonstream_header_timeout", "false"},
+	} {
+		reqTO := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":`+tc.stream+`,"messages":[{"role":"user","content":"hi"}]}`))
+		reqTO.Header.Set("Content-Type", "application/json")
+		reqTO.Header.Set("Authorization", "Bearer "+key)
+		recTO := httptest.NewRecorder()
+		h.ServeHTTP(recTO, reqTO)
+		if recTO.Code != http.StatusGatewayTimeout {
+			t.Fatalf("R3-M1 %s expected 504, got %d %s", tc.name, recTO.Code, recTO.Body.String())
+		}
+		closedMu.Lock()
+		toClose := closedReqs[len(closedReqs)-1]
+		closedMu.Unlock()
+		if toClose.UseBound || toClose.PromptTokens != 0 || toClose.CompletionTokens != 0 || toClose.SettleReason != "upstream_header_timeout" {
+			t.Fatalf("R3-M1 %s expected 0-credit upstream_header_timeout, got %+v", tc.name, toClose)
+		}
+	}
+	if !srv.routerBackend.breakerOpen(fixedNow()) {
+		t.Fatal("R3-M1 expected upstream header timeouts to trip global breaker at threshold=2")
+	}
+}
+
+type sseChunkNotifier struct {
+	http.ResponseWriter
+	onWrite func([]byte)
+}
+
+func (n *sseChunkNotifier) Write(p []byte) (int, error) {
+	if n.onWrite != nil {
+		n.onWrite(p)
+	}
+	return n.ResponseWriter.Write(p)
+}
+
+func (n *sseChunkNotifier) Flush() {
+	if f, ok := n.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
 	}
 }

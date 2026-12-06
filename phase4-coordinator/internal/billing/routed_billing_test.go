@@ -382,4 +382,63 @@ func TestRoutedBillingOverageOptOutDonationZeroBalanceAndReaper(t *testing.T) {
 	if err != nil || !ok || charge.GrossCredits != 200 || charge.SettleReason != "stale_hold_reaped" {
 		t.Fatalf("reaped charge mismatch: ok=%v err=%v charge=%+v", ok, err, charge)
 	}
+
+	// R2-L4: Zero remaining allowance skips allowance tier in RoutedFundingAuto (falls back to prepaid if overage=true, else ErrRoutedAllowanceExhausted).
+	seedAllowanceGrant(t, store, "acct-zero-allow", day, 100)
+	if err := store.SetAllowanceOverage(ctx, "acct-zero-allow", false, now); err != nil {
+		t.Fatalf("SetAllowanceOverage: %v", err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-zero-allow",
+		RequestID:           "routed-drain-allow",
+		Model:               "qwen-4-35b-a3b-uncensored",
+		NormalizedModel:     "qwen-4-35b-a3b-uncensored",
+		Funding:             RoutedFundingAuto,
+		Day:                 day,
+		MaxPromptTokens:     100_000,
+		MaxOutputTokens:     0,
+		PromptRatePerMtok:   1000,
+		CompletionRateMtok:  2000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now,
+	}); err != nil {
+		t.Fatalf("AdmitRoutedHold drain allowance: %v", err)
+	}
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-zero-allow",
+		RequestID:           "routed-zero-allow-exhausted",
+		Model:               "qwen-4-35b-a3b-uncensored",
+		NormalizedModel:     "qwen-4-35b-a3b-uncensored",
+		Funding:             RoutedFundingAuto,
+		Day:                 day,
+		MaxPromptTokens:     10_000,
+		MaxOutputTokens:     0,
+		PromptRatePerMtok:   1,
+		CompletionRateMtok:  1,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now,
+	}); !errors.Is(err, ErrRoutedAllowanceExhausted) {
+		t.Fatalf("expected ErrRoutedAllowanceExhausted when remaining allowance is 0, got %v", err)
+	}
+	seedPrepaidAccount(t, store, "acct-zero-allow", 50)
+	if err := store.SetAllowanceOverage(ctx, "acct-zero-allow", true, now); err != nil {
+		t.Fatalf("SetAllowanceOverage true: %v", err)
+	}
+	fallbackHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-zero-allow",
+		RequestID:           "routed-zero-allow-fallback",
+		Model:               "qwen-4-35b-a3b-uncensored",
+		NormalizedModel:     "qwen-4-35b-a3b-uncensored",
+		Funding:             RoutedFundingAuto,
+		Day:                 day,
+		MaxPromptTokens:     10_000,
+		MaxOutputTokens:     0,
+		PromptRatePerMtok:   1000,
+		CompletionRateMtok:  2000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now,
+	})
+	if err != nil || fallbackHold.Funding != RoutedFundingPrepaid {
+		t.Fatalf("expected fallback to prepaid when remaining allowance is 0 and overage=true, got hold=%+v err=%v", fallbackHold, err)
+	}
 }

@@ -5864,12 +5864,7 @@ or routed `/v1/messages` and `/v1/responses` (deferred to later phases).
      durable `EffectRoutedDispatch` journal record (`hold_id`, `bound_credits`,
      `model`, `funding`) before initiating the upstream HTTP request (`0` retries;
      `DisallowRedirects`; HTTPS non-loopback `base_url`).
-   - Pre-response upstream transport/status errors settle at `0` credits; valid
-     responses lacking usable `usage` or mid-response disconnects without usage
-     settle at `bound_credits`; client disconnects do not trip the circuit breaker.
-     Startup journal recovery bypasses grace for `EffectRoutedDispatch` before
-     listening, while periodic recovery skips live in-flight holds and respects
-     `max(grace, router_backend.timeout_s + 30s)`.
+   - Pre-response upstream transport/timeout/status errors and explicit upstream error payloads with zero relayed choice content settle at `0` credits; valid responses lacking usable `usage` or post-dispatch/mid-response client disconnects without usage settle at `bound_credits`; client disconnects do not trip the circuit breaker. Transient inline close failures retry up to 3 times before persisting a durable `EffectRoutedClose` journal record for measured recovery. Startup journal recovery bypasses grace for `EffectRoutedDispatch` before listening, while periodic recovery skips live in-flight holds and respects `max(grace, router_backend.timeout_s + 30s)`.
 4. **Strict request/response allowlists and prefix-cache isolation.**
    - `validateChatRequestFieldNames` accepts `max_completion_tokens` (clamped
      identically to `max_tokens`) and `stream_options`.

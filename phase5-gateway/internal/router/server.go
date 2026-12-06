@@ -94,10 +94,10 @@ type Server struct {
 	demandRetentionStop                   chan struct{}
 	// modelSlots holds the limits.model_shared_concurrency places, keyed by
 	// normalized model id. Read-only after New.
-	modelSlots    map[string]*modelSlots
-	modelSlotWait time.Duration
-	routerBackend *routerBackendManager
-	routedMu      sync.Mutex
+	modelSlots     map[string]*modelSlots
+	modelSlotWait  time.Duration
+	routerBackend  *routerBackendManager
+	routedMu       sync.Mutex
 	routedInFlight map[string]struct{}
 }
 

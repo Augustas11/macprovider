@@ -968,6 +968,17 @@ func (c Config) Validate() error {
 		return fmt.Errorf("quotas.reservation_max_age_hours (%d) must exceed the longest request bound (%ds, max of stream_ceiling_max_seconds and effective non_stream_request_seconds) by at least 60s",
 			c.Quotas.ReservationMaxAgeHours, longestRequestSeconds)
 	}
+	if c.RouterBackend.Enabled {
+		const routedHoldReaperSeconds = 3 * 3600
+		longestRoutedSeconds := longestRequestSeconds
+		if c.RouterBackend.TimeoutSeconds > longestRoutedSeconds {
+			longestRoutedSeconds = c.RouterBackend.TimeoutSeconds
+		}
+		if int64(longestRoutedSeconds)+60 > routedHoldReaperSeconds {
+			return fmt.Errorf("router_backend longest request bound (%ds, max of router_backend.timeout_s, timeouts.stream_ceiling_max_seconds, and effective non_stream_request_seconds) + 60s must not exceed coordinator routed hold reaper age (%ds)",
+				longestRoutedSeconds, routedHoldReaperSeconds)
+		}
+	}
 	if c.Timeouts.NonStreamRequestSeconds > 0 && c.Timeouts.NonStreamRequestSeconds < c.Timeouts.CoordinatorConnectSeconds {
 		return fmt.Errorf("timeouts.non_stream_request_seconds (%d) must be >= timeouts.coordinator_connect_seconds (%d), or 0 to inherit coordinator_request_seconds",
 			c.Timeouts.NonStreamRequestSeconds, c.Timeouts.CoordinatorConnectSeconds)
