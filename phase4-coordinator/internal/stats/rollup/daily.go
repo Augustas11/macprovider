@@ -89,6 +89,7 @@ func queryDailySeries(ctx context.Context, db *sql.DB, sinceUnix int64, now time
               FROM routed_billing_charges
              WHERE charged_at >= $1 AND charged_at < $2
                AND ($3 = 0 OR EXTRACT(EPOCH FROM charged_at) >= $3)
+               AND settle_reason IN ('completed', 'stream_error_with_usage', 'stream_truncated_with_usage', 'client_disconnect_with_usage')
              GROUP BY day
         `, start, end, sinceUnix)
 		if err != nil {

@@ -2394,12 +2394,27 @@ def sc_rollback(args, targets, backup, exc):
 # upstream IDs: only model count, enabled flag, and config sha256.
 
 RB_MAX_BYTES = 256 * 1024
+RB_MODEL_MAX_OUTPUT_CEILING = 262144
 RB_ENV_REF = re.compile(r"^env:[A-Z][A-Z0-9_]*$")
 RB_INT_FIELDS = ("timeout_s", "max_concurrency", "per_model_concurrency",
                  "breaker_failure_threshold", "breaker_cooldown_s")
 RB_TOP_FIELDS = frozenset(("enabled", "base_url", "api_key", "cache_key_secret", "models") + RB_INT_FIELDS)
 RB_MODEL_BOOL_FIELDS = ("reasoning", "tools", "response_format")
 RB_MODEL_FIELDS = frozenset(("id", "upstream_id", "owned_by", "max_output_tokens", "context_window") + RB_MODEL_BOOL_FIELDS)
+RB_STRIP_NAMESPACES = frozenset(("mlx-community", "openai", "google", "meta-llama", "nvidia", "qwen"))
+RB_STRIP_SUFFIXES = ("-free", "-mxfp4-q8", "-4bit", "-8bit")
+
+
+def _rb_normalize_model_key(mid):
+    key = mid.strip().lower()
+    if "/" in key:
+        ns, rest = key.split("/", 1)
+        if ns in RB_STRIP_NAMESPACES:
+            key = rest
+    for suffix in RB_STRIP_SUFFIXES:
+        if key.endswith(suffix):
+            key = key[:-len(suffix)]
+    return key
 
 
 def _rb_validate_url(raw_url):
@@ -2411,6 +2426,8 @@ def _rb_validate_url(raw_url):
     host = (parsed.hostname or "").lower()
     if not host:
         raise Refused("router_backend.base_url must include a host")
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        raise Refused("router_backend.base_url must not contain userinfo, query, or fragment")
     if parsed.scheme == "https":
         return raw_url
     if parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
@@ -2468,6 +2485,7 @@ def _rb_validate_models(models, require_non_empty):
     if not isinstance(models, list) or (require_non_empty and len(models) == 0):
         raise Refused("router_backend.models must be a non-empty list")
     seen_lower = set()
+    seen_norm = {}
     normalized = []
     for idx, item in enumerate(models):
         if not isinstance(item, dict):
@@ -2482,12 +2500,18 @@ def _rb_validate_models(models, require_non_empty):
         if lower in seen_lower:
             raise Refused("router_backend.models[%d].id duplicates an earlier model ID" % idx)
         seen_lower.add(lower)
+        norm = _rb_normalize_model_key(mid)
+        if not norm:
+            raise Refused("router_backend.models[%d].id normalizes to empty string" % idx)
+        if norm in seen_norm:
+            raise Refused("router_backend.models[%d].id collides with %s under normalization" % (idx, seen_norm[norm]))
+        seen_norm[norm] = mid
         uid = item.get("upstream_id")
         if not isinstance(uid, str) or not uid.strip() or uid != uid.strip() or not PRINTABLE.match(uid):
             raise Refused("router_backend.models[%d].upstream_id must be a trimmed non-empty printable string" % idx)
         mot = item.get("max_output_tokens")
-        if type(mot) is not int or not 0 < mot <= INT64_MAX:
-            raise Refused("router_backend.models[%d].max_output_tokens must be a positive integer" % idx)
+        if type(mot) is not int or not 0 < mot <= RB_MODEL_MAX_OUTPUT_CEILING:
+            raise Refused("router_backend.models[%d].max_output_tokens must be a positive integer <= %d" % (idx, RB_MODEL_MAX_OUTPUT_CEILING))
         cw = item.get("context_window")
         if type(cw) is not int or not 0 < cw <= INT64_MAX:
             raise Refused("router_backend.models[%d].context_window must be a positive integer" % idx)
@@ -2597,9 +2621,12 @@ def rb_render_gateway_yaml(gateway_raw, cfg):
     if not block.endswith("\n"):
         block += "\n"
     lines = text.splitlines(keepends=True)
+    matches = [idx for idx, line in enumerate(lines) if re.match(r"^router_backend[ \t]*:", line)]
+    if len(matches) > 1:
+        raise Refused("gateway.yaml contains multiple top-level router_backend keys")
     start = None
     for idx, line in enumerate(lines):
-        if re.match(r"^router_backend:[ \t]*(?:#.*)?\r?\n?$", line):
+        if re.match(r"^router_backend[ \t]*:[ \t]*(?:\{\}|null|~)?[ \t]*(?:#.*)?\r?\n?$", line):
             start = idx
             break
     if start is not None:
@@ -2615,7 +2642,7 @@ def rb_render_gateway_yaml(gateway_raw, cfg):
             end -= 1
         rendered_lines = lines[:start] + [block] + lines[end:]
     else:
-        if re.match(r"^router_backend:", text, re.M):
+        if re.search(r"^router_backend[ \t]*:", text, re.M):
             raise Refused("gateway.yaml uses an inline router_backend shape that cannot be edited safely in place")
         prefix = text if (not text or text.endswith("\n")) else text + "\n"
         if prefix and not prefix.endswith("\n\n"):
@@ -2687,13 +2714,38 @@ def rb_rollback(args, original, written, backup, exc):
                   "verified) and the gateway restarted onto it (/healthz answered, boot verified)" % failure(exc))
 
 
+def _rb_gateway_proc_context(args, pid):
+    proc = os.path.join(args.proc, pid)
+    with open(os.path.join(proc, "environ"), "rb") as f:
+        env = dict(e.decode().split("=", 1) for e in f.read().split(b"\0") if b"=" in e)
+    exe = os.path.realpath(os.path.join(proc, "exe"))
+    uid = gid = None
+    with open(os.path.join(proc, "status")) as f:
+        for line in f:
+            if line.startswith("Uid:"):
+                uid = int(line.split()[1])
+            elif line.startswith("Gid:"):
+                gid = int(line.split()[1])
+    return exe, env, uid, gid
+
+
 def apply_router_backend(args):
     if os.path.dirname(args.rb_staged) != os.path.dirname(args.gateway_config):
         raise Refused("the staged router-backend config must sit next to gateway.yaml")
+    safe_parent(args.gateway_config)
+    if os.path.islink(args.gateway_config):
+        raise Refused("gateway.yaml must not be a symlink")
     try:
         with guard(args):
             cfg = read_rb_staged(args)
             gw_pid = sc_running_gateway(args)
+            gw_exe, gw_env, gw_uid, gw_gid = _rb_gateway_proc_context(args, gw_pid)
+            for field in ("api_key", "cache_key_secret"):
+                ref = cfg.get(field) or ""
+                if ref.startswith("env:"):
+                    var = ref[4:]
+                    if not gw_env.get(var, "").strip():
+                        raise Refused("gateway process environment is missing non-empty %s for router_backend.%s" % (var, field))
             gateway_raw, _ = sc_load(args.gateway_config, "gateway.yaml")
             new_gateway = rb_render_gateway_yaml(gateway_raw, cfg)
             result = {
@@ -2720,6 +2772,10 @@ def apply_router_backend(args):
             result["backup"] = backup
             tmp = write_like(args.gateway_config, new_gateway, args.gateway_config)
             try:
+                if os.path.isfile(gw_exe) and os.access(gw_exe, os.X_OK):
+                    check = as_service([gw_exe, "-config", tmp, "-check"], gw_env, gw_uid, gw_gid, 30)
+                    if check.returncode != 0:
+                        raise Refused("the running gateway binary rejected the rendered config (-check)")
                 install(tmp, args.gateway_config)
                 sc_restart_gateway(args, gw_pid)
             except Exception as exc:

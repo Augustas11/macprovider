@@ -3,11 +3,13 @@ package router
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -525,4 +527,478 @@ func TestRouterBackendStreamingSSEZeroRetriesNoRedirectAndCrashRecovery(t *testi
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for crash recovery close")
 	}
+}
+
+func TestRouterBackendAuditRemediationSuite(t *testing.T) {
+	var upstreamMode atomic.Value
+	upstreamMode.Store("normal")
+	var upstreamHits atomic.Int32
+	var closedMu sync.Mutex
+	var closedReqs []routedBillingCloseRequest
+	var seenUpBodies []map[string]any
+	seenRequests := map[string]int{}
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		b, _ := io.ReadAll(r.Body)
+		var decoded map[string]any
+		_ = json.Unmarshal(b, &decoded)
+		closedMu.Lock()
+		seenUpBodies = append(seenUpBodies, decoded)
+		closedMu.Unlock()
+
+		switch upstreamMode.Load().(string) {
+		case "null_err_ok":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":                 "up-should-be-replaced",
+				"system_fingerprint": "fp-leak",
+				"error":              nil,
+				"object":             "chat.completion",
+				"choices": []any{
+					map[string]any{
+						"index": 0,
+						"message": map[string]any{
+							"role":    "assistant",
+							"content": nil,
+							"tool_calls": []any{
+								map[string]any{
+									"index":          0,
+									"id":             "call_1",
+									"type":           "function",
+									"internal_trace": "secret-trace",
+									"function": map[string]any{
+										"name":      "lookup",
+										"arguments": "{}",
+										"secret":    "drop",
+									},
+								},
+							},
+						},
+						"finish_reason": "tool_calls",
+					},
+				},
+				"usage": map[string]any{"prompt_tokens": 11, "completion_tokens": 7},
+			})
+		case "missing_usage":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":      "up-no-usage",
+				"object":  "chat.completion",
+				"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "hi"}, "finish_reason": "stop"}},
+			})
+		case "empty_choices":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":      "up-empty-choices",
+				"object":  "chat.completion",
+				"choices": []any{},
+				"usage":   map[string]any{"prompt_tokens": 5, "completion_tokens": 1},
+			})
+		case "neg_usage":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":      "up-neg-usage",
+				"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "ok"}, "finish_reason": "stop"}},
+				"usage":   map[string]any{"prompt_tokens": -5, "completion_tokens": 3},
+			})
+		case "sse_trailing_empty_and_multiline":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"id\":\"u1\",\"error\":null,\"choices\":[{\"index\":0,\n")
+			_, _ = io.WriteString(w, "data: \"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":6}}\n\n")
+			_, _ = io.WriteString(w, "data: {\"id\":\"u2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{}}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		case "sse_fail_midstream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {bad json}\n\n")
+		case "upstream_402":
+			writeJSON(w, http.StatusPaymentRequired, map[string]any{
+				"error": map[string]any{"message": "upstream vendor account billing delinquent secret-details"},
+			})
+		case "upstream_400":
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": map[string]any{"message": "internal vendor schema trace https://internal.example/x"},
+			})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "ok"}, "finish_reason": "stop"}},
+				"usage":   map[string]any{"prompt_tokens": 8, "completion_tokens": 4},
+			})
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	var admitErrCode atomic.Value
+	var admitStatus atomic.Int32
+	admitStatus.Store(0)
+	var poolzOverride atomic.Value
+	poolzOverride.Store("empty")
+	var closeStatus atomic.Int32
+	closeStatus.Store(http.StatusOK)
+
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			switch poolzOverride.Load().(string) {
+			case "error":
+				http.Error(w, "down", http.StatusInternalServerError)
+			case "coord_serves":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"pool": []any{
+						map[string]any{
+							"provider_id":      "p-local-1",
+							"model_id":         "deepseek/deepseek-v4.1-flash-uncensored",
+							"available":        true,
+							"routing_eligible": true,
+							"slots_free":       1,
+							"slots_total":      1,
+						},
+					},
+				})
+			default:
+				writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+			}
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
+		case "/v1/chat/completions":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id": "coord-served", "object": "chat.completion", "model": "deepseek/deepseek-v4.1-flash-uncensored",
+				"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "from-coordinator"}, "finish_reason": "stop"}},
+				"usage":   map[string]any{"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+			})
+		case "/internal/routed-billing/admit":
+			if st := int(admitStatus.Load()); st != 0 {
+				code, _ := admitErrCode.Load().(string)
+				writeJSON(w, st, map[string]any{"error": map[string]string{"type": "error", "code": code, "message": code}})
+				return
+			}
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			closedMu.Lock()
+			seenRequests[req.RequestID]++
+			cnt := seenRequests[req.RequestID]
+			closedMu.Unlock()
+			if cnt > 1 {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "routed_hold_conflict", "message": "request_id already admitted"}})
+				return
+			}
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "rh_" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, NormalizedModel: req.Model, Funding: "prepaid", Day: "2026-12-06", BoundCredits: 1000,
+			})
+		case "/internal/routed-billing/close":
+			var req routedBillingCloseRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			closedMu.Lock()
+			closedReqs = append(closedReqs, req)
+			closedMu.Unlock()
+			if st := int(closeStatus.Load()); st != http.StatusOK {
+				writeJSON(w, st, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "bad", "message": "bad"}})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 10})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer coordSrv.Close()
+
+	jnl, err := journal.Open(journal.Options{Dir: t.TempDir(), Fsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jnl.Close()
+
+	cfg := config.Default()
+	cfg.Features.RelayBlindRequests.Enabled = false
+	cfg.Features.PrivacyClass.Enabled = false
+	cfg.Auth.KeyHashSecret = "test-key-hash-secret"
+	cfg.Auth.Demo.SigningSecret = "test-demo-secret"
+	cfg.Auth.WholesaleAccountIDs = []string{"acct-wholesale"}
+	cfg.Coordinator.OperatorKey = "operator-key"
+	cfg.Coordinator.ServiceToken = "service-token"
+	cfg.Quotas.AccountConcurrency = 1
+	testRouterBackendConfig(coordSrv.URL, upstreamSrv.URL)(&cfg)
+	cfg.RouterBackend.BreakerFailureThreshold = 2
+	cfg.RouterBackend.Models = []config.RouterBackendModelConfig{
+		{
+			ID:              "deepseek/deepseek-v4.1-flash-uncensored",
+			UpstreamID:      "deepseek/deepseek-v4.1-flash-uncensored",
+			MaxOutputTokens: 65536, // > default 32768 (M8)
+			ContextWindow:   131072,
+			Tools:           true,
+		},
+	}
+	dbPath := t.TempDir() + "/gw.db"
+	cfg.Storage.DBPath = dbPath
+	store, err := sqlite.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	srv := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithSettlementJournal(jnl))
+	h := srv.Handler()
+	key := createAccountAndKey(t, store, cfg, "acct-suite")
+	wholesaleKey := createAccountAndKey(t, store, cfg, "acct-wholesale")
+	demoMgr := auth.NewDemoManager(cfg.Auth.Demo.SigningSecret)
+	demoTok, _, err := demoMgr.Issue("192.0.2.11", fixedNow(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	postChat := func(bearer string, reqID string, headers map[string]string, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		if reqID != "" {
+			req.Header.Set("X-Request-ID", reqID)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// L2: /v1/models omits routed models for demo and wholesale, emits max_context_tokens & capabilities.vision=false for regular buyer.
+	for _, tc := range []struct {
+		name    string
+		bearer  string
+		demo    string
+		wantHas bool
+	}{
+		{"regular", key, "", true},
+		{"demo", "", demoTok, false},
+		{"wholesale", wholesaleKey, "", false},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		if tc.bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.bearer)
+		} else {
+			req.Header.Set("X-Demo-Token", tc.demo)
+			req.RemoteAddr = "192.0.2.11:1234"
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		has := strings.Contains(rec.Body.String(), "deepseek/deepseek-v4.1-flash-uncensored")
+		if has != tc.wantHas {
+			t.Fatalf("/v1/models %s routed visible=%v want %v body=%s", tc.name, has, tc.wantHas, rec.Body.String())
+		}
+		if tc.wantHas && (!strings.Contains(rec.Body.String(), `"max_context_tokens":131072`) || !strings.Contains(rec.Body.String(), `"vision":false`)) {
+			t.Fatalf("/v1/models regular missing max_context_tokens or vision:false: %s", rec.Body.String())
+		}
+	}
+
+	// C1 + M1 + M8: "error":null allowed, id rewritten, system_fingerprint stripped, tool_calls allowlisted, max_output_tokens 65536 honored, replay X-Request-ID rejected with 409 and 0 second upstream hit.
+	upstreamMode.Store("null_err_ok")
+	reqUUID := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	recOK := postChat(key, reqUUID, nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("null_err_ok status=%d body=%s", recOK.Code, recOK.Body.String())
+	}
+	if !strings.Contains(recOK.Body.String(), `"id":"chatcmpl-`+reqUUID+`"`) || strings.Contains(recOK.Body.String(), "system_fingerprint") || strings.Contains(recOK.Body.String(), "internal_trace") || strings.Contains(recOK.Body.String(), `"secret":"drop"`) {
+		t.Fatalf("response sanitization/id rewrite failed: %s", recOK.Body.String())
+	}
+	closedMu.Lock()
+	mctSent, _ := seenUpBodies[0]["max_completion_tokens"].(float64)
+	closedMu.Unlock()
+	if int64(mctSent) != 65536 {
+		t.Fatalf("max_completion_tokens=%v, want 65536 (M8)", mctSent)
+	}
+	hitsBeforeReplay := upstreamHits.Load()
+	recReplay := postChat(key, reqUUID, nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`)
+	if recReplay.Code != http.StatusConflict || upstreamHits.Load() != hitsBeforeReplay {
+		t.Fatalf("C1 replay expected 409 & 0 hits, got status=%d hits=%d->%d body=%s", recReplay.Code, hitsBeforeReplay, upstreamHits.Load(), recReplay.Body.String())
+	}
+	assertErrorCode(t, recReplay.Body.String(), "duplicate_request_id")
+
+	// C2: missing usage and negative usage settle with UseBound:true ("completed_without_usage"); empty choices rejected as 502.
+	for _, modeName := range []string{"missing_usage", "neg_usage"} {
+		upstreamMode.Store(modeName)
+		rec := postChat(key, "", nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s expected 200 fallback, got %d %s", modeName, rec.Code, rec.Body.String())
+		}
+		closedMu.Lock()
+		last := closedReqs[len(closedReqs)-1]
+		closedMu.Unlock()
+		if !last.UseBound || last.SettleReason != "completed_without_usage" {
+			t.Fatalf("%s expected UseBound completed_without_usage close, got %+v", modeName, last)
+		}
+	}
+	upstreamMode.Store("empty_choices")
+	if rec := postChat(key, "", nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`); rec.Code != http.StatusBadGateway {
+		t.Fatalf("empty_choices expected 502, got %d", rec.Code)
+	}
+	srv.routerBackend.recordSuccess()
+
+	// C2 + H2 + H3: Multi-line SSE data + trailing empty usage preserves (14,6), and SQLite demand_events records success.
+	upstreamMode.Store("sse_trailing_empty_and_multiline")
+	recSSE := postChat(key, "", nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if recSSE.Code != http.StatusOK {
+		t.Fatalf("multiline SSE status=%d body=%s", recSSE.Code, recSSE.Body.String())
+	}
+	closedMu.Lock()
+	lastSSE := closedReqs[len(closedReqs)-1]
+	closedMu.Unlock()
+	if lastSSE.PromptTokens != 14 || lastSSE.CompletionTokens != 6 || lastSSE.UseBound || lastSSE.SettleReason != "completed" {
+		t.Fatalf("SSE trailing {} clobbered tokens: %+v", lastSSE)
+	}
+
+	// H2: Failed SSE records valid failure_reason in SQLite demand_events.
+	upstreamMode.Store("sse_fail_midstream")
+	recSSEFail := postChat(key, "", nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if recSSEFail.Code != http.StatusOK {
+		t.Fatalf("SSE fail header expected 200, got %d", recSSEFail.Code)
+	}
+	srv.routerBackend.recordSuccess()
+	sqlDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	var succCount, failCount int
+	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM demand_events WHERE terminal_result = 'success'`).Scan(&succCount); err != nil || succCount == 0 {
+		t.Fatalf("expected >=1 demand_events success rows, got %d err=%v", succCount, err)
+	}
+	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM demand_events WHERE terminal_result = 'failure' AND failure_reason = 'upstream_provider_failure'`).Scan(&failCount); err != nil || failCount == 0 {
+		t.Fatalf("expected >=1 demand_events upstream_provider_failure rows, got %d err=%v", failCount, err)
+	}
+
+	// M1: Upstream 400 scrubs raw message; upstream 402 converts to 502 routed_backend_unavailable and counts toward breaker.
+	upstreamMode.Store("upstream_400")
+	rec400 := postChat(key, "", nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`)
+	if rec400.Code != http.StatusBadRequest || strings.Contains(rec400.Body.String(), "internal.example") {
+		t.Fatalf("upstream 400 leaked raw message: %d %s", rec400.Code, rec400.Body.String())
+	}
+	upstreamMode.Store("upstream_402")
+	rec402 := postChat(key, "", nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`)
+	if rec402.Code != http.StatusBadGateway || strings.Contains(rec402.Body.String(), "secret-details") {
+		t.Fatalf("upstream 402 expected scrubbed 502, got %d %s", rec402.Code, rec402.Body.String())
+	}
+	srv.routerBackend.recordSuccess()
+
+	// M2 + M4: Swarm header, Engine-Select header, max_tokens:0, and image_url rejected cleanly before admit/upstream.
+	hitsBeforeGates := upstreamHits.Load()
+	if rec := postChat(key, "", map[string]string{swarmIDHeader: "sw-1"}, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("swarm header expected 400, got %d", rec.Code)
+	}
+	if rec := postChat(key, "", map[string]string{engineSelectHeader: "mlx"}, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("engine-select header expected 403, got %d", rec.Code)
+	}
+	if rec := postChat(key, "", nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","max_tokens":0,"messages":[{"role":"user","content":"hi"}]}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("max_tokens:0 expected 400, got %d", rec.Code)
+	}
+	if rec := postChat(key, "", nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://x.invalid/a.png"}}]}]}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "unsupported_media") {
+		t.Fatalf("image_url expected 400 unsupported_media, got %d %s", rec.Code, rec.Body.String())
+	}
+	if upstreamHits.Load() != hitsBeforeGates {
+		t.Fatalf("gate checks hit upstream: %d -> %d", hitsBeforeGates, upstreamHits.Load())
+	}
+
+	// M5: Coordinator routed_model_billing_unsupported propagates as 403.
+	admitStatus.Store(http.StatusForbidden)
+	admitErrCode.Store("routed_model_billing_unsupported")
+	recM5 := postChat(key, "", nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`)
+	if recM5.Code != http.StatusForbidden {
+		t.Fatalf("M5 expected 403, got %d %s", recM5.Code, recM5.Body.String())
+	}
+	assertErrorCode(t, recM5.Body.String(), "routed_model_billing_unsupported")
+	admitStatus.Store(0)
+
+	// H5: Authoritative coordinator-first precedence on cold/flushed /poolz cache & fail-closed on /poolz outage.
+	srv.flushStatusCache()
+	poolzOverride.Store("coord_serves")
+	recCoordFirst := postChat(key, "", nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`)
+	if recCoordFirst.Code != http.StatusOK || !strings.Contains(recCoordFirst.Body.String(), "from-coordinator") {
+		t.Fatalf("H5 expected coordinator-first dispatch, got %d %s", recCoordFirst.Code, recCoordFirst.Body.String())
+	}
+	srv.flushStatusCache()
+	poolzOverride.Store("error")
+	recPoolzErr := postChat(key, "", nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`)
+	if recPoolzErr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("H5 expected fail-closed 503 on /poolz outage, got %d %s", recPoolzErr.Code, recPoolzErr.Body.String())
+	}
+	poolzOverride.Store("empty")
+	srv.flushStatusCache()
+
+	// H1: In-flight routedHoldID skipped by periodic recovery, bypassed on startup, and 400 close quarantines after 10 passes.
+	untrack := srv.trackRoutedHold("rh_live_inflight")
+	if err := jnl.WriteEffect(journal.Record{
+		Version: journal.RecordVersion, Kind: journal.KindEffect,
+		AccountID: "acct-suite", RequestID: "req-inflight", Effect: journal.EffectRoutedDispatch,
+		WrittenAtUnixMS: fixedNow().Add(-5 * time.Minute).UnixMilli(), RoutedHoldID: "rh_live_inflight",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sumSkip, err := srv.RecoverSettlementJournal(context.Background(), 10)
+	if err != nil || sumSkip.Skipped != 1 || sumSkip.Settled != 0 {
+		t.Fatalf("H1 in-flight should skip, got %+v err=%v", sumSkip, err)
+	}
+	untrack()
+
+	if err := jnl.WriteEffect(journal.Record{
+		Version: journal.RecordVersion, Kind: journal.KindEffect,
+		AccountID: "acct-suite", RequestID: "req-recent-crash", Effect: journal.EffectRoutedDispatch,
+		WrittenAtUnixMS: fixedNow().Add(-time.Second).UnixMilli(), RoutedHoldID: "rh_recent_crash",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sumStartup, err := srv.RecoverSettlementJournalStartup(context.Background(), 10)
+	if err != nil || sumStartup.Settled < 2 {
+		t.Fatalf("H1 startup should settle both holds bypassing grace, got %+v err=%v", sumStartup, err)
+	}
+
+	closeStatus.Store(http.StatusBadRequest)
+	if err := jnl.WriteEffect(journal.Record{
+		Version: journal.RecordVersion, Kind: journal.KindEffect,
+		AccountID: "acct-suite", RequestID: "req-q-400", Effect: journal.EffectRoutedDispatch,
+		WrittenAtUnixMS: fixedNow().Add(-5 * time.Minute).UnixMilli(), RoutedHoldID: "rh_q_400",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var sumQ SettlementJournalRecoverySummary
+	for i := 0; i < settlementJournalMaxConflictAttempts; i++ {
+		sumQ, err = srv.RecoverSettlementJournal(context.Background(), 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sumQ.Quarantined != 1 {
+		t.Fatalf("H1 repeated 400 close should quarantine on attempt %d, got %+v", settlementJournalMaxConflictAttempts, sumQ)
+	}
+	closeStatus.Store(http.StatusOK)
+
+	// H3: Client disconnect does NOT trip circuit breaker, and pre-response transport failure settles UseBound:false.
+	srv.routerBackend.recordSuccess()
+	ctxDisc, cancelDisc := context.WithCancel(context.Background())
+	cancelDisc()
+	reqDisc := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctxDisc)
+	reqDisc.Header.Set("Content-Type", "application/json")
+	reqDisc.Header.Set("Authorization", "Bearer "+key)
+	h.ServeHTTP(httptest.NewRecorder(), reqDisc)
+	if srv.routerBackend.breakerOpen(fixedNow()) {
+		t.Fatal("H3 client disconnect must not open breaker")
+	}
+
+	// Pre-response dial error charges 0 credits (UseBound:false).
+	srvDial := New(func() config.Config {
+		c := cfg
+		c.RouterBackend.BaseURL = "http://127.0.0.1:1"
+		return c
+	}(), store, fakeOAuth{}, WithNow(fixedNow), WithSettlementJournal(jnl))
+	closedBeforeDial := len(closedReqs)
+	recDial := httptest.NewRecorder()
+	reqDial := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`))
+	reqDial.Header.Set("Content-Type", "application/json")
+	reqDial.Header.Set("Authorization", "Bearer "+key)
+	srvDial.Handler().ServeHTTP(recDial, reqDial)
+	if recDial.Code != http.StatusBadGateway {
+		t.Fatalf("dial error expected 502, got %d", recDial.Code)
+	}
+	closedMu.Lock()
+	dialClose := closedReqs[len(closedReqs)-1]
+	if len(closedReqs) <= closedBeforeDial || dialClose.UseBound || dialClose.PromptTokens != 0 || dialClose.CompletionTokens != 0 || dialClose.SettleReason != "upstream_transport_error" {
+		closedMu.Unlock()
+		t.Fatalf("H3 pre-response dial error expected UseBound:false 0-credit close, got %+v", dialClose)
+	}
+	closedMu.Unlock()
 }

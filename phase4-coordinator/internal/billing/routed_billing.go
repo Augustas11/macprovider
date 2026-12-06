@@ -68,6 +68,7 @@ var (
 	ErrRoutedHoldConflict        = errors.New("routed billing: hold conflict")
 	ErrRoutedInsufficientPrepaid = errors.New("routed billing: insufficient prepaid balance")
 	ErrRoutedAllowanceExhausted  = errors.New("routed billing: allowance exhausted")
+	ErrRoutedBillingUnsupported  = errors.New("routed billing: account billing mode unsupported")
 )
 
 const (
@@ -183,8 +184,8 @@ func newRoutedHoldID() (string, error) {
 }
 
 // AdmitRoutedHold atomically checks joint prepaid/allowance balances and creates
-// an active routed hold inside one BEGIN IMMEDIATE transaction. Calling it again
-// with the same account_id + request_id returns the stored hold idempotently.
+// an active routed hold inside one BEGIN IMMEDIATE transaction. Any reuse of a
+// previously admitted request_id fails closed with ErrRoutedHoldConflict.
 func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (RoutedHold, error) {
 	in.AccountID = strings.TrimSpace(in.AccountID)
 	in.RequestID = strings.TrimSpace(in.RequestID)
@@ -196,6 +197,9 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 	}
 	if in.AccountID == "" || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" {
 		return RoutedHold{}, ErrRoutedInvalid
+	}
+	if in.MaxPromptTokens <= 0 && in.MaxOutputTokens <= 0 {
+		return RoutedHold{}, fmt.Errorf("%w: token bounds must be positive", ErrRoutedInvalid)
 	}
 	if in.Funding != RoutedFundingAuto && in.Funding != RoutedFundingPrepaid && in.Funding != RoutedFundingAllowance {
 		return RoutedHold{}, fmt.Errorf("%w: invalid funding %q", ErrRoutedInvalid, in.Funding)
@@ -222,16 +226,12 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 
 	var out RoutedHold
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		existing, found, err := scanRoutedHoldByRequestID(ctx, conn, in.RequestID)
+		_, found, err := scanRoutedHoldByRequestID(ctx, conn, in.RequestID)
 		if err != nil {
 			return err
 		}
 		if found {
-			if existing.AccountID != in.AccountID {
-				return fmt.Errorf("%w: request_id already bound to another account", ErrRoutedHoldConflict)
-			}
-			out = existing
-			return nil
+			return fmt.Errorf("%w: request_id already admitted", ErrRoutedHoldConflict)
 		}
 
 		chosenFunding := in.Funding
@@ -240,18 +240,25 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			if err != nil {
 				return err
 			}
-			if granted > 0 && remainingAllowance(granted, spent, held) >= boundCredits {
+			overage, err := allowanceOverage(ctx, conn, in.AccountID)
+			if err != nil {
+				return err
+			}
+			var prepaidKnown int
+			if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?)`, in.AccountID).Scan(&prepaidKnown); err != nil {
+				return fmt.Errorf("routed billing: prepaid lookup: %w", err)
+			}
+			switch {
+			case granted > 0 && remainingAllowance(granted, spent, held) >= boundCredits:
 				chosenFunding = RoutedFundingAllowance
-			} else {
-				var prepaidKnown int
-				if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?)`, in.AccountID).Scan(&prepaidKnown); err != nil {
-					return fmt.Errorf("routed billing: prepaid lookup: %w", err)
-				}
-				if prepaidKnown == 0 && granted > 0 {
+			case granted > 0:
+				if !overage || prepaidKnown == 0 {
 					return ErrRoutedAllowanceExhausted
 				}
+				chosenFunding = RoutedFundingPrepaid
+			default:
 				if prepaidKnown == 0 {
-					return ErrRoutedInsufficientPrepaid
+					return ErrRoutedBillingUnsupported
 				}
 				chosenFunding = RoutedFundingPrepaid
 			}
@@ -264,13 +271,13 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 				return fmt.Errorf("routed billing: prepaid lookup: %w", err)
 			}
 			if prepaidKnown == 0 {
-				return ErrRoutedInsufficientPrepaid
+				return ErrRoutedBillingUnsupported
 			}
 			bal, err := prepaidBalance(ctx, conn, in.AccountID)
 			if err != nil {
 				return err
 			}
-			if boundCredits > bal.Available() || (boundCredits > 0 && bal.Available() <= 0) {
+			if bal.Available() <= 0 || boundCredits > bal.Available() {
 				return ErrRoutedInsufficientPrepaid
 			}
 		case RoutedFundingAllowance:
@@ -448,6 +455,57 @@ func (s *Store) CountStaleRoutedHolds(ctx context.Context, olderThan time.Durati
 		return 0, fmt.Errorf("routed billing: count stale holds: %w", err)
 	}
 	return count, nil
+}
+
+// ReapStaleRoutedHolds closes up to limit active routed holds older than
+// olderThan at their bound credits so abandoned requests never strand funds.
+func (s *Store) ReapStaleRoutedHolds(ctx context.Context, olderThan time.Duration, limit int, now time.Time) (int, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	cutoff := now.UTC().Add(-olderThan).Format(time.RFC3339Nano)
+	rows, err := s.db.QueryContext(ctx, `SELECT hold_id FROM routed_holds WHERE status = 'active' AND created_at < ? ORDER BY created_at ASC LIMIT ?`, cutoff, limit)
+	if err != nil {
+		return 0, fmt.Errorf("routed billing: list stale holds: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("routed billing: scan stale hold: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, fmt.Errorf("routed billing: stale hold rows: %w", err)
+	}
+	_ = rows.Close()
+
+	closed := 0
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return closed, ctx.Err()
+		}
+		_, closeErr := s.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID:       id,
+			UseBound:     true,
+			SettleReason: "stale_hold_reaped",
+			Now:          now,
+		})
+		if closeErr != nil {
+			if errors.Is(closeErr, ErrRoutedHoldNotFound) || errors.Is(closeErr, ErrRoutedHoldConflict) {
+				continue
+			}
+			return closed, closeErr
+		}
+		closed++
+	}
+	return closed, nil
 }
 
 // LookupRoutedBillingCharge fetches a closed routed charge by buyer request_id.

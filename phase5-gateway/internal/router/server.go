@@ -97,6 +97,8 @@ type Server struct {
 	modelSlots    map[string]*modelSlots
 	modelSlotWait time.Duration
 	routerBackend *routerBackendManager
+	routedMu      sync.Mutex
+	routedInFlight map[string]struct{}
 }
 
 // readStore returns the read-only view of the database. M2-4: this
@@ -227,6 +229,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		modelSlots:               newModelSlots(cfg.Limits.ModelSharedConcurrency),
 		modelSlotWait:            modelSlotWait,
 		routerBackend:            newRouterBackendManager(cfg.RouterBackend, cfg.Auth.KeyHashSecret),
+		routedInFlight:           make(map[string]struct{}),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -464,7 +467,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	sanitizeModelsResponse(body, poolID)
 	annotateModelOutputLimits(body, s.cfg.Limits, authn.Demo)
-	s.mergeRouterBackendModels(body, poolID, authn.Demo)
+	if !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
+		s.mergeRouterBackendModels(body, poolID, false)
+	}
 	disclosure, ok := s.tier1DisclosureForModels(body, r.Context())
 	if !ok {
 		writeError(w, http.StatusBadGateway, "api_error", "tier2_metadata_unavailable", "Coordinator Tier-2 metadata unavailable")
@@ -2097,6 +2102,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"insufficient_balance":                  true,
 	"allowance_exhausted":                   true,
 	"routed_backend_error":                  true,
+	"unsupported_media":                     true,
 }
 
 func gatewayRetryable(code string) bool {

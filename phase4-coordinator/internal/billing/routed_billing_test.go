@@ -116,8 +116,8 @@ func TestRoutedBillingJointPrepaidBalanceAndCompatFloor(t *testing.T) {
 		t.Fatalf("BoundCredits=%d, want 200", hold.BoundCredits)
 	}
 
-	// Idempotent admit returns same hold.
-	holdAgain, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+	// C1: Duplicate request_id fails closed with ErrRoutedHoldConflict even while active.
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
 		AccountID:           "acct-prepaid",
 		RequestID:           "routed-req-ok",
 		Model:               "deepseek/deepseek-v4.1-flash-uncensored",
@@ -129,9 +129,8 @@ func TestRoutedBillingJointPrepaidBalanceAndCompatFloor(t *testing.T) {
 		CompletionRateMtok:  2000,
 		GlobalMultiplierPPM: 1_000_000,
 		Now:                 now,
-	})
-	if err != nil || holdAgain.HoldID != hold.HoldID {
-		t.Fatalf("idempotent AdmitRoutedHold mismatch: got (%v, %v) want %q", holdAgain.HoldID, err, hold.HoldID)
+	}); !errors.Is(err, ErrRoutedHoldConflict) {
+		t.Fatalf("expected ErrRoutedHoldConflict on active duplicate request_id, got %v", err)
 	}
 
 	// Compat floor is now 8.
@@ -201,6 +200,23 @@ func TestRoutedBillingJointPrepaidBalanceAndCompatFloor(t *testing.T) {
 	if _, statusOther, err := store.LookupBuyerReceipt(ctx, "other-acct", "routed-req-ok", false); err != nil || statusOther != http.StatusForbidden {
 		t.Fatalf("expected 403 for non-owner receipt lookup, got status=%d err=%v", statusOther, err)
 	}
+
+	// C1: Post-close replay of the same request_id also fails closed with ErrRoutedHoldConflict.
+	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-prepaid",
+		RequestID:           "routed-req-ok",
+		Model:               "deepseek/deepseek-v4.1-flash-uncensored",
+		NormalizedModel:     "deepseek/deepseek-v4.1-flash-uncensored",
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     100_000,
+		MaxOutputTokens:     50_000,
+		PromptRatePerMtok:   1000,
+		CompletionRateMtok:  2000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now.Add(3 * time.Second),
+	}); !errors.Is(err, ErrRoutedHoldConflict) {
+		t.Fatalf("expected ErrRoutedHoldConflict on closed request_id replay, got %v", err)
+	}
 }
 
 func TestRoutedBillingJointAllowanceBalance(t *testing.T) {
@@ -264,5 +280,106 @@ func TestRoutedBillingJointAllowanceBalance(t *testing.T) {
 	stale, err := store.CountStaleRoutedHolds(ctx, time.Millisecond, now.Add(2*time.Minute))
 	if err != nil || stale != 0 {
 		t.Fatalf("CountStaleRoutedHolds=%d err=%v", stale, err)
+	}
+}
+
+func TestRoutedBillingOverageOptOutDonationZeroBalanceAndReaper(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	day := "2026-12-06"
+
+	// M5: Account with neither prepaid balance nor allowance grant is refused as unsupported.
+	_, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-donation",
+		RequestID:           "routed-donation-1",
+		Model:               "qwen-4-35b-a3b-uncensored",
+		NormalizedModel:     "qwen-4-35b-a3b-uncensored",
+		Funding:             RoutedFundingAuto,
+		Day:                 day,
+		MaxPromptTokens:     100_000,
+		MaxOutputTokens:     50_000,
+		PromptRatePerMtok:   1000,
+		CompletionRateMtok:  2000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now,
+	})
+	if !errors.Is(err, ErrRoutedBillingUnsupported) {
+		t.Fatalf("expected ErrRoutedBillingUnsupported for donation account, got %v", err)
+	}
+
+	// H4: Auto funding respects allowanceOverage=false even when prepaid balance exists.
+	seedAllowanceGrant(t, store, "acct-optout", day, 100)
+	seedPrepaidAccount(t, store, "acct-optout", 5000)
+	if err := store.SetAllowanceOverage(ctx, "acct-optout", false, now); err != nil {
+		t.Fatalf("SetAllowanceOverage: %v", err)
+	}
+	_, err = store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-optout",
+		RequestID:           "routed-optout-1",
+		Model:               "qwen-4-35b-a3b-uncensored",
+		NormalizedModel:     "qwen-4-35b-a3b-uncensored",
+		Funding:             RoutedFundingAuto,
+		Day:                 day,
+		MaxPromptTokens:     200_000,
+		MaxOutputTokens:     0,
+		PromptRatePerMtok:   1000,
+		CompletionRateMtok:  2000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now,
+	})
+	if !errors.Is(err, ErrRoutedAllowanceExhausted) {
+		t.Fatalf("expected ErrRoutedAllowanceExhausted when overage=false, got %v", err)
+	}
+
+	// H4: Zero available prepaid balance cannot admit even tiny/0-credit requests.
+	seedPrepaidAccount(t, store, "acct-zero", 10)
+	if _, err := store.AdmitPrepaid(ctx, "acct-zero", "local-drain", "m", 10, true, now); err != nil {
+		t.Fatalf("AdmitPrepaid drain: %v", err)
+	}
+	_, err = store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-zero",
+		RequestID:           "routed-zero-1",
+		Model:               "qwen-4-35b-a3b-uncensored",
+		NormalizedModel:     "qwen-4-35b-a3b-uncensored",
+		Funding:             RoutedFundingPrepaid,
+		Day:                 day,
+		MaxPromptTokens:     10,
+		MaxOutputTokens:     10,
+		PromptRatePerMtok:   1,
+		CompletionRateMtok:  1,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now,
+	})
+	if !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+		t.Fatalf("expected ErrRoutedInsufficientPrepaid when available <= 0, got %v", err)
+	}
+
+	// H4: ReapStaleRoutedHolds closes abandoned holds at BoundCredits.
+	seedPrepaidAccount(t, store, "acct-reap", 1000)
+	staleHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct-reap",
+		RequestID:           "routed-stale-1",
+		Model:               "qwen-4-35b-a3b-uncensored",
+		NormalizedModel:     "qwen-4-35b-a3b-uncensored",
+		Funding:             RoutedFundingPrepaid,
+		Day:                 day,
+		MaxPromptTokens:     100_000,
+		MaxOutputTokens:     50_000,
+		PromptRatePerMtok:   1000,
+		CompletionRateMtok:  2000,
+		GlobalMultiplierPPM: 1_000_000,
+		Now:                 now,
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold stale: %v", err)
+	}
+	reaped, err := store.ReapStaleRoutedHolds(ctx, 10*time.Minute, 10, now.Add(20*time.Minute))
+	if err != nil || reaped != 1 {
+		t.Fatalf("ReapStaleRoutedHolds got reaped=%d err=%v, want 1", reaped, err)
+	}
+	charge, ok, err := store.LookupRoutedBillingCharge(ctx, staleHold.RequestID)
+	if err != nil || !ok || charge.GrossCredits != 200 || charge.SettleReason != "stale_hold_reaped" {
+		t.Fatalf("reaped charge mismatch: ok=%v err=%v charge=%+v", ok, err, charge)
 	}
 }

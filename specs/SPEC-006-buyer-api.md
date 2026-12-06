@@ -5825,38 +5825,48 @@ or routed `/v1/messages` and `/v1/responses` (deferred to later phases).
 
 1. **Discovery (`GET /v1/models`) and status (`GET /v1/status`, `/healthz`).**
    Enabled router-only model entries are appended additively to `GET /v1/models`
-   with `id`, `owned_by`, `max_output_tokens`, `capabilities`, and `routed: true`
-   if absent from coordinator `/v1/models`. `tier1_disclosure` adds
-   `routed_backend` disclosure metadata (`plaintext_to_router: true`,
-   `hardware_attestation: "none"`, `receipts: "none"`). `GET /v1/status` and
-   `/healthz` remain coordinator-only in Phase A.
-2. **Account eligibility (fail closed).** On `POST /v1/chat/completions` for a
-   configured router-only model, the gateway MUST refuse non-eligible callers
-   fail-closed before any outbound router call:
+   only for eligible callers (hidden from Demo, `WalletSession`, and wholesale
+   callers) with `id`, `owned_by`, `max_output_tokens`, `context_length`,
+   `max_context_tokens`, `capabilities` (including `vision: false`), and
+   `routed: true` if absent from coordinator `/v1/models`. Each model's
+   `max_output_tokens` defaults to `router_backend.models[].max_output_tokens`
+   unless explicitly overridden by `limits.model_max_output_tokens`.
+   `tier1_disclosure` adds `routed_backend` disclosure metadata
+   (`plaintext_to_router: true`, `hardware_attestation: "none"`,
+   `receipts: "none"`). `GET /v1/status` and `/healthz` remain coordinator-only
+   in Phase A.
+2. **Account eligibility & Phase A request gates (fail closed).** On
+   `POST /v1/chat/completions` for a configured router-only model, the gateway
+   MUST enforce fail-closed gates before any outbound router call:
    - Unauthenticated / demo callers -> HTTP 403 `routed_model_demo_forbidden`
    - `WalletSession` (`mps_`) callers -> HTTP 403 `routed_model_wallet_session_forbidden`
+   - `/v1/messages`, `/v1/responses`, `/v1/swarm/*`, or hosted swarm seats -> HTTP 400 `routed_model_endpoint_unsupported`
    - `relay_blind` / SPEC-049 privacy-class callers -> HTTP 400 `privacy_mode_unsatisfied`
-   - Trusted pool models and free `donation` / `wholesale_postpaid` accounts -> HTTP 402/403
-     (`routed_model_billing_unsupported`)
+   - Trusted pool / engine selectors and free `donation` / `wholesale_postpaid` accounts -> HTTP 403 `routed_model_billing_unsupported`
+   - Non-positive `max_tokens` or `max_completion_tokens` (`< 1`) -> HTTP 400 `max_tokens_exceeded`
+   - Non-text multimodal `content` parts (such as `image_url`) -> HTTP 400 `unsupported_media`
    Only authenticated prepaid (`SPEC-052`) and active stake-allowance (`SPEC-050`)
-   accounts MAY dispatch to a router-only model. If the requested model collides
-   with a coordinator-served model name in Phase A, coordinator serving takes
-   precedence (dual-tier spillover is Phase B).
+   accounts MAY dispatch to a router-only model (governed by coordinator credit
+   holds and gateway per-account concurrency limits `account_concurrency_exceeded`,
+   not free-tier daily token quotas). Coordinator-first precedence refreshes `/poolz`
+   on cold/expired cache and fails closed (`503 coordinator_unavailable`) if
+   coordinator status is unreachable.
 3. **Isolated billing lifecycle & write-ahead journal.**
    - Before making the outbound router HTTP call, the gateway calls coordinator
      `POST /internal/routed-billing/admit` with `{request_id, account_id, model,
-     funding, day, max_prompt_tokens_bound, max_output_tokens_bound}`. If the
-     coordinator returns 404 or 5xx, the gateway fails closed (`503 routed_billing_unavailable`)
-     and MUST NOT fall back to free quota or dispatch the router call.
+     funding, day, max_prompt_tokens_bound, max_output_tokens_bound}`. Duplicate
+     `request_id` admissions return HTTP 409 `duplicate_request_id` without
+     dispatching upstream; 404 or 5xx fails closed (`503 routed_billing_unavailable`).
    - After `admit` returns `{hold_id, bound_credits}`, the gateway writes a
      durable `EffectRoutedDispatch` journal record (`hold_id`, `bound_credits`,
      `model`, `funding`) before initiating the upstream HTTP request (`0` retries;
-     `DisallowRedirects`).
-   - Upon terminal upstream result (JSON completion, SSE completion/error,
-     timeout, or client cancel), the gateway calls `POST /internal/routed-billing/close`
-     with observed prompt/completion token counts and writes `EffectRoutedClose`.
-     Startup journal recovery closes any unsealed `EffectRoutedDispatch` hold at
-     worst-case bounded debit before serving or retrying.
+     `DisallowRedirects`; HTTPS non-loopback `base_url`).
+   - Pre-response upstream transport/status errors settle at `0` credits; valid
+     responses lacking usable `usage` or mid-response disconnects without usage
+     settle at `bound_credits`; client disconnects do not trip the circuit breaker.
+     Startup journal recovery bypasses grace for `EffectRoutedDispatch` before
+     listening, while periodic recovery skips live in-flight holds and respects
+     `max(grace, router_backend.timeout_s + 30s)`.
 4. **Strict request/response allowlists and prefix-cache isolation.**
    - `validateChatRequestFieldNames` accepts `max_completion_tokens` (clamped
      identically to `max_tokens`) and `stream_options`.

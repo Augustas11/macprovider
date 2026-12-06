@@ -1129,6 +1129,7 @@ func TestRoutedBillingChargesMigrationShape(t *testing.T) {
 		"ADD COLUMN IF NOT EXISTS routed_requests",
 		"CREATE TABLE IF NOT EXISTS routed_billing_charges",
 		"stats_billing_mirror_upsert_routed_charge",
+		"ON CONFLICT DO NOTHING",
 		"GRANT SELECT ON routed_billing_charges TO stats_rollup",
 		"REVOKE ALL ON routed_billing_charges FROM provider_portal",
 	} {

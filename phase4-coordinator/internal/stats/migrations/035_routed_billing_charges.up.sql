@@ -53,7 +53,7 @@ AS $$
         p_funding, p_day, p_prompt_tokens, p_completion_tokens,
         p_gross_credits, p_settle_reason, p_charged_at
     )
-    ON CONFLICT (request_id) DO NOTHING;
+    ON CONFLICT DO NOTHING;
 $$;
 
 DO $$

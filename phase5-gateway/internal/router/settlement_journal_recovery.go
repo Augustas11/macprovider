@@ -73,7 +73,18 @@ type SettlementJournalRecoverySummary struct {
 // call keyed by (account_id, request_id), so running it twice — or racing it
 // against the SPEC-022 reconciler — cannot bill twice. A second pass over an
 // already-recovered journal recovers nothing.
+// RecoverSettlementJournalStartup re-drives unsealed settlement effects before
+// the gateway begins listening; routed dispatch effects bypass the in-flight
+// grace window because no routed request can be live yet.
+func (s *Server) RecoverSettlementJournalStartup(ctx context.Context, limit int) (SettlementJournalRecoverySummary, error) {
+	return s.recoverSettlementJournal(ctx, limit, true)
+}
+
 func (s *Server) RecoverSettlementJournal(ctx context.Context, limit int) (SettlementJournalRecoverySummary, error) {
+	return s.recoverSettlementJournal(ctx, limit, false)
+}
+
+func (s *Server) recoverSettlementJournal(ctx context.Context, limit int, startup bool) (SettlementJournalRecoverySummary, error) {
 	if limit <= 0 {
 		limit = defaultSettlementJournalRecoveryLimit
 	}
@@ -92,6 +103,10 @@ func (s *Server) RecoverSettlementJournal(ctx context.Context, limit int) (Settl
 
 	now := s.now().UTC()
 	grace := time.Duration(s.cfg.Settlement.JournalRecoveryGraceSeconds) * time.Second
+	routedGrace := grace
+	if rbTimeout := time.Duration(s.cfg.RouterBackend.TimeoutSeconds+30) * time.Second; rbTimeout > routedGrace {
+		routedGrace = rbTimeout
+	}
 	for _, rec := range scan.Unsealed {
 		if summary.Scanned >= limit {
 			break
@@ -103,7 +118,14 @@ func (s *Server) RecoverSettlementJournal(ctx context.Context, limit int) (Settl
 		// flight on its request goroutine — the arm happens BEFORE the
 		// settle. Re-driving it there would race the live settle for the
 		// same reservation. Waiting costs nothing: the effect is durable.
-		if grace > 0 && now.Sub(rec.WrittenAt()) < grace {
+		if rec.Effect == journal.EffectRoutedDispatch {
+			if !startup {
+				if s.isRoutedHoldInFlight(rec.RoutedHoldID) || (routedGrace > 0 && now.Sub(rec.WrittenAt()) < routedGrace) {
+					summary.Skipped++
+					continue
+				}
+			}
+		} else if grace > 0 && now.Sub(rec.WrittenAt()) < grace {
 			summary.Skipped++
 			continue
 		}
@@ -390,6 +412,21 @@ func (s *Server) redriveRoutedDispatchEffect(ctx context.Context, rec journal.Re
 			s.sealSettlementEffect(key, journal.SealSettled)
 			s.journalAttempts.clear(key)
 			return journal.RecoveredSettled, nil
+		}
+		if cErr.Status >= 400 && cErr.Status < 500 {
+			attempts := s.journalAttempts.next(key)
+			if attempts >= settlementJournalMaxConflictAttempts {
+				return s.quarantineSettlementEffect(key, "routed_close_rejected", attempts), nil
+			}
+			slog.Warn("gateway settlement journal routed close returned permanent client error; retrying before quarantine",
+				"account_id", rec.AccountID,
+				"request_id", rec.RequestID,
+				"hold_id", rec.RoutedHoldID,
+				"status", cErr.Status,
+				"attempts", attempts,
+				"max_attempts", settlementJournalMaxConflictAttempts,
+			)
+			return journal.RecoveredRetry, nil
 		}
 		return "", cErr
 	}

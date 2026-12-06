@@ -56,6 +56,11 @@ func runOverviewTick(ctx context.Context, db *sql.DB, cfg Config, snap SnapshotP
 		idle = idlePrewarmOverview{SkipsByReasonLast1hJSON: []byte(`{}`)}
 	}
 
+	hasRoutedOverviewCols, err := hasRoutedOverviewColumns(ctx, db)
+	if err != nil {
+		return fmt.Errorf("overview schema check: %w", err)
+	}
+
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("overview begin: %w", err)
@@ -67,7 +72,7 @@ func runOverviewTick(ctx context.Context, db *sql.DB, cfg Config, snap SnapshotP
 		}
 	}()
 
-	const upsert = `
+	const fullUpsert = `
         INSERT INTO stats_overview_current (
             singleton, generated_at,
             tokens_in, tokens_out, requests,
@@ -110,17 +115,69 @@ func runOverviewTick(ctx context.Context, db *sql.DB, cfg Config, snap SnapshotP
             idle_prewarm_pool_pct_with_b1_active = EXCLUDED.idle_prewarm_pool_pct_with_b1_active,
             idle_prewarm_skips_by_reason_last_1h = EXCLUDED.idle_prewarm_skips_by_reason_last_1h
     `
-	if _, err := tx.ExecContext(ctx, upsert,
-		now,
-		tokensIn, tokensOut, requests,
-		routedTokensIn, routedTokensOut, routedRequests,
-		live.NodesOnline, live.NodesHardwareAttested,
-		live.BandwidthGBPerSec, live.NetworkPowerKW,
-		live.NetworkUtilizationPct,
-		live.GPUCoresTotal, live.CPUCoresTotal,
-		live.UnifiedRAMGBTotal, live.ModelsServing,
-		idle.PoolPctWithB1Active, string(idle.SkipsByReasonLast1hJSON),
-	); err != nil {
+	const legacyUpsert = `
+        INSERT INTO stats_overview_current (
+            singleton, generated_at,
+            tokens_in, tokens_out, requests,
+            nodes_online, nodes_hardware_attested,
+            bandwidth_gb_per_s, network_power_kw,
+            network_utilization_pct,
+            gpu_cores_total, cpu_cores_total,
+            unified_ram_gb_total, models_serving,
+            idle_prewarm_pool_pct_with_b1_active,
+            idle_prewarm_skips_by_reason_last_1h
+        ) VALUES (
+            TRUE, $1,
+            $2, $3, $4,
+            $5, $6,
+            $7, $8,
+            $9,
+            $10, $11,
+            $12, $13,
+            $14, $15::jsonb
+        )
+        ON CONFLICT (singleton) DO UPDATE SET
+            generated_at = EXCLUDED.generated_at,
+            tokens_in = EXCLUDED.tokens_in,
+            tokens_out = EXCLUDED.tokens_out,
+            requests = EXCLUDED.requests,
+            nodes_online = EXCLUDED.nodes_online,
+            nodes_hardware_attested = EXCLUDED.nodes_hardware_attested,
+            bandwidth_gb_per_s = EXCLUDED.bandwidth_gb_per_s,
+            network_power_kw = EXCLUDED.network_power_kw,
+            network_utilization_pct = EXCLUDED.network_utilization_pct,
+            gpu_cores_total = EXCLUDED.gpu_cores_total,
+            cpu_cores_total = EXCLUDED.cpu_cores_total,
+            unified_ram_gb_total = EXCLUDED.unified_ram_gb_total,
+            models_serving = EXCLUDED.models_serving,
+            idle_prewarm_pool_pct_with_b1_active = EXCLUDED.idle_prewarm_pool_pct_with_b1_active,
+            idle_prewarm_skips_by_reason_last_1h = EXCLUDED.idle_prewarm_skips_by_reason_last_1h
+    `
+	if hasRoutedOverviewCols {
+		_, err = tx.ExecContext(ctx, fullUpsert,
+			now,
+			tokensIn, tokensOut, requests,
+			routedTokensIn, routedTokensOut, routedRequests,
+			live.NodesOnline, live.NodesHardwareAttested,
+			live.BandwidthGBPerSec, live.NetworkPowerKW,
+			live.NetworkUtilizationPct,
+			live.GPUCoresTotal, live.CPUCoresTotal,
+			live.UnifiedRAMGBTotal, live.ModelsServing,
+			idle.PoolPctWithB1Active, string(idle.SkipsByReasonLast1hJSON),
+		)
+	} else {
+		_, err = tx.ExecContext(ctx, legacyUpsert,
+			now,
+			tokensIn, tokensOut, requests,
+			live.NodesOnline, live.NodesHardwareAttested,
+			live.BandwidthGBPerSec, live.NetworkPowerKW,
+			live.NetworkUtilizationPct,
+			live.GPUCoresTotal, live.CPUCoresTotal,
+			live.UnifiedRAMGBTotal, live.ModelsServing,
+			idle.PoolPctWithB1Active, string(idle.SkipsByReasonLast1hJSON),
+		)
+	}
+	if err != nil {
 		return fmt.Errorf("overview upsert: %w", err)
 	}
 
@@ -172,6 +229,20 @@ func queryOverviewCumulatives(ctx context.Context, db *sql.DB, sinceUnix int64, 
 	return row.Scan(tokensIn, tokensOut, requests)
 }
 
+func hasRoutedOverviewColumns(ctx context.Context, db *sql.DB) (bool, error) {
+	var count int
+	if err := db.QueryRowContext(ctx, `
+        SELECT COUNT(*)
+          FROM information_schema.columns
+         WHERE table_schema = current_schema()
+           AND table_name = 'stats_overview_current'
+           AND column_name IN ('routed_tokens_in', 'routed_tokens_out', 'routed_requests')
+    `).Scan(&count); err != nil {
+		return false, err
+	}
+	return count == 3, nil
+}
+
 func queryRoutedCumulatives(ctx context.Context, db *sql.DB, sinceUnix int64) (tokensIn, tokensOut, requests int64, err error) {
 	var reg sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT to_regclass('public.routed_billing_charges')`).Scan(&reg); err != nil {
@@ -186,6 +257,7 @@ func queryRoutedCumulatives(ctx context.Context, db *sql.DB, sinceUnix int64) (t
                COUNT(DISTINCT request_id)::BIGINT
           FROM routed_billing_charges
          WHERE ($1 = 0 OR EXTRACT(EPOCH FROM charged_at) >= $1)
+           AND settle_reason IN ('completed', 'stream_error_with_usage', 'stream_truncated_with_usage', 'client_disconnect_with_usage')
     `, sinceUnix).Scan(&tokensIn, &tokensOut, &requests)
 	return tokensIn, tokensOut, requests, err
 }

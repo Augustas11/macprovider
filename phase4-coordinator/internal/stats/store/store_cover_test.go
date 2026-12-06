@@ -330,6 +330,22 @@ func TestOverviewMapsColumnsAndNoRows(t *testing.T) {
 	if _, err := s.Overview(ctx); err == nil {
 		t.Fatal("expected error")
 	}
+
+	// Pre-035 Postgres fallback: missing routed_tokens_in falls back cleanly to 15-column query.
+	sLegacy, fLegacy := newFake(t, func(q string) fakeResult {
+		if strings.Contains(q, "routed_tokens_in") {
+			return fakeResult{err: errors.New(`pq: column "routed_tokens_in" does not exist (42703)`)}
+		}
+		return fakeResult{
+			cols: make([]string, 15),
+			rows: [][]driver.Value{{t0, int64(11), int64(22), int64(33), int64(4), int64(3), int64(500), float64(1.5),
+				int64(66), int64(7), int64(8), int64(9), int64(2), int64(40), []byte(`{"x":1}`)}},
+		}
+	})
+	oLegacy, err := sLegacy.Overview(ctx)
+	if err != nil || oLegacy == nil || oLegacy.TokensIn != 11 || oLegacy.RoutedTokensIn != 0 || len(fLegacy.calls) != 2 {
+		t.Fatalf("legacy fallback failed: o=%+v err=%v calls=%d", oLegacy, err, len(fLegacy.calls))
+	}
 }
 
 func TestProviderIdlePrewarmAggregatesAndUsesOneHourCutoff(t *testing.T) {

@@ -161,6 +161,8 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient prepaid balance")
 		case errors.Is(err, billing.ErrRoutedAllowanceExhausted):
 			writeError(w, http.StatusTooManyRequests, "insufficient_quota", "allowance_exhausted", "Daily stake allowance exhausted")
+		case errors.Is(err, billing.ErrRoutedBillingUnsupported):
+			writeError(w, http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Account billing mode is unsupported on routed models")
 		case errors.Is(err, billing.ErrRoutedHoldConflict):
 			writeError(w, http.StatusConflict, "invalid_request_error", "routed_hold_conflict", err.Error())
 		case errors.Is(err, billing.ErrRoutedInvalid):

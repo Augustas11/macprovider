@@ -1324,6 +1324,7 @@ func runCoordinator() (exitCode int) {
 	// SPEC-022-R012.8: runs whether or not the trusted-pool feature is on,
 	// because disabling it is one way to stop pool traffic before a rollback.
 	startPoolSettlementExpirySweeper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
+	startRoutedHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startProviderEarningsRollupRefresher(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	if privacyAuthority != nil {
 		buyerOpts = append(buyerOpts, buyer.WithPrivacyAuthority(privacyAuthority))
@@ -1342,7 +1343,7 @@ func runCoordinator() (exitCode int) {
 	providerMux.Handle("/v1/pool/check", buyerServer.Handler())
 	routedBillingHandler := newRoutedBillingHandler(&cfg, billingStore, buyerServer, logger)
 	if routedBillingHandler != nil {
-		providerMux.Handle(routedbilling.Prefix, routedBillingHandler)
+		providerMux.Handle(routedbilling.Prefix, withMoneySQLiteActivity(routedBillingHandler, moneySQLiteActivity))
 	}
 	providerMux.Handle("/internal/", buyerServer.InternalHandler())
 	if cfg.SourceEvidence.Enabled {
@@ -3295,6 +3296,56 @@ func startPoolSettlementExpirySweeper(ctx context.Context, sweeper poolSettlemen
 		}
 		sweep()
 		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				sweepIfIdle()
+			}
+		}
+	}()
+}
+
+const (
+	routedHoldReaperInterval = 5 * time.Minute
+	routedHoldReaperAge      = 15 * time.Minute
+	routedHoldReaperLimit    = 100
+)
+
+type routedHoldReaper interface {
+	ReapStaleRoutedHolds(context.Context, time.Duration, int, time.Time) (int, error)
+}
+
+func startRoutedHoldReaper(ctx context.Context, reaper routedHoldReaper, idle moneySQLiteIdleTracker, logger zerolog.Logger) {
+	if reaper == nil {
+		return
+	}
+	go func() {
+		attempts := newMoneySQLiteMaintenanceAttemptState(time.Now())
+		sweep := func() {
+			attempts.MarkAttempt(time.Now())
+			sweepCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			now := time.Now().UTC()
+			closed, err := reaper.ReapStaleRoutedHolds(sweepCtx, routedHoldReaperAge, routedHoldReaperLimit, now)
+			if err != nil && ctx.Err() == nil {
+				logger.Error().Err(err).Int("closed", closed).Msg("routed hold reaper failed")
+				return
+			}
+			if closed > 0 {
+				logger.Info().Int("closed", closed).Msg("reaped stale active routed holds at bound credits")
+			}
+		}
+		sweepIfIdle := func() {
+			if shouldYieldMoneySQLiteMaintenance(idle, moneySQLiteMaintenanceMinIdle, attempts, moneySQLiteMaintenanceMaxDeferral, time.Now()) {
+				logger.Debug().Msg("routed hold reaper skipped during active buyer money-path traffic")
+				return
+			}
+			sweep()
+		}
+		ticker := time.NewTicker(routedHoldReaperInterval)
 		defer ticker.Stop()
 		for {
 			select {

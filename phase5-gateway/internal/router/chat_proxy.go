@@ -394,6 +394,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		// provider as X-MacProvider-Internal-Max-Output-Tokens, and reservation,
 		// stream ceiling and usage bounds all use it.
 		maxTokens = min(*chat.MaxTokens, maxAllowed)
+	} else if mct, present, err := parseOptionalTokenInt(chat.MaxCompletionTokens); err == nil && present && mct > 0 {
+		// Keep quota/ceiling clamping aligned with buyer/server.go for positive
+		// max_completion_tokens while preserving legacy unspecified handling for <= 0.
+		maxTokens = min(mct, maxAllowed)
 	}
 	demand.setRequest(chat, "", "", maxTokens)
 	// Arm swarm recording only after wallet-session signature verification,
@@ -409,9 +413,17 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.routerBackend != nil {
-		if _, isRouted := s.routerBackend.matchModel(chat.Model); isRouted && !s.coordinatorServesModel(chat.Model) {
-			s.handleRoutedChat(w, r, authn, subject, requestedPrivacy, body, chat, maxTokens, demand)
-			return
+		if _, isRouted := s.routerBackend.matchModel(chat.Model); isRouted {
+			coordServes, poolErr := s.coordinatorServesModel(r.Context(), chat.Model)
+			if poolErr != nil {
+				demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
+				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator status unavailable")
+				return
+			}
+			if !coordServes {
+				s.handleRoutedChat(w, r, authn, subject, requestedPrivacy, body, chat, demand)
+				return
+			}
 		}
 	}
 	// SPEC-042-R002: authorize any Trusted Pool selection BEFORE quota

@@ -19,10 +19,13 @@ does NOT live in this SPEC body.
 `routed_billing_charges` alongside `request_log` into PostgreSQL.
 `stats_overview_current` adds cumulative `routed_tokens_in`,
 `routed_tokens_out`, and `routed_requests`; `tokens_in`, `tokens_out`,
-`requests`, `timeseries_daily_90d`, and `/v1/stats/overview` fold completed
-routed charges into cumulative totals and expose additive
-`routed_tokens_in_total`, `routed_tokens_out_total`, and
-`routed_requests_total` fields. Leaderboards and per-provider earnings
+`requests`, `timeseries_daily_90d`, and `/v1/stats/overview` fold usage-backed
+served routed charges (`settle_reason IN ('completed', 'stream_error_with_usage',
+'stream_truncated_with_usage', 'client_disconnect_with_usage')`) into cumulative
+totals — excluding zero-token failures and bound-only recovery closes — and
+expose additive `routed_tokens_in_total`, `routed_tokens_out_total`, and
+`routed_requests_total` fields (remaining backward-compatible during rollout
+before migration `035` applies). Leaderboards and per-provider earnings
 exclude routed charges (no provider attribution).
 
 **v0.2.3 (2026-12-05 — stats rate limits and error caching):**

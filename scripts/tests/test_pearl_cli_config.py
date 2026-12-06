@@ -901,6 +901,18 @@ class RouterBackendConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(pcc.Refused, "positive integer"):
             bad = dict(self.SAMPLE, models=[dict(self.SAMPLE["models"][0], max_output_tokens=0)])
             pcc.rb_validate(bad)
+        with self.assertRaisesRegex(pcc.Refused, "262144"):
+            bad = dict(self.SAMPLE, models=[dict(self.SAMPLE["models"][0], max_output_tokens=300000)])
+            pcc.rb_validate(bad)
+        with self.assertRaisesRegex(pcc.Refused, "collides"):
+            col = dict(self.SAMPLE, models=[
+                dict(self.SAMPLE["models"][0], id="openai/gpt-oss-120b"),
+                dict(self.SAMPLE["models"][0], id="gpt-oss-120b"),
+            ])
+            pcc.rb_validate(col)
+        with self.assertRaisesRegex(pcc.Refused, "userinfo, query, or fragment"):
+            bad = dict(self.SAMPLE, base_url="https://router.example.invalid/v1?x=1")
+            pcc.rb_validate(bad)
         with self.assertRaisesRegex(pcc.Refused, "positive integer"):
             bad = dict(self.SAMPLE, models=[dict(self.SAMPLE["models"][0], context_window=-1)])
             pcc.rb_validate(bad)
@@ -935,6 +947,17 @@ class RouterBackendConfigTest(unittest.TestCase):
         loaded = yaml.safe_load(replaced)
         self.assertEqual(loaded["router_backend"], cfg)
         self.assertEqual(loaded["timeouts"], {"stream_ceiling_max_seconds": 3600})
+
+        # Empty inline '{}' shape replaces cleanly; mid-file inline shape refuses instead of appending duplicate.
+        empty_inline = b"listen:\n  port: 8080\nrouter_backend: {}\n"
+        replaced_empty = pcc.rb_render_gateway_yaml(empty_inline, cfg)
+        self.assertEqual(yaml.safe_load(replaced_empty)["router_backend"], cfg)
+        mid_inline = b"listen:\n  port: 8080\nrouter_backend: {enabled: false}\n"
+        with self.assertRaisesRegex(pcc.Refused, "inline"):
+            pcc.rb_render_gateway_yaml(mid_inline, cfg)
+        duplicate_keys = b"router_backend:\n  enabled: false\nrouter_backend:\n  enabled: true\n"
+        with self.assertRaisesRegex(pcc.Refused, "multiple"):
+            pcc.rb_render_gateway_yaml(duplicate_keys, cfg)
 
 
 if __name__ == "__main__":

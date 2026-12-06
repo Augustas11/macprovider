@@ -1,7 +1,10 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -204,18 +207,27 @@ type ModelSharedConcurrency struct {
 // a typo cannot turn one request into an unbounded quota reservation.
 const ModelMaxOutputTokensCeiling int64 = 262144
 
-// MaxOutputTokensForModel returns the buyer output-token limit for model:
-// its limits.model_max_output_tokens entry, else max_tokens_per_request.
-func (l LimitsConfig) MaxOutputTokensForModel(model string) int64 {
+// ExplicitModelMaxOutputTokens returns any configured per-model override for
+// model without falling back to MaxTokensPerRequest.
+func (l LimitsConfig) ExplicitModelMaxOutputTokens(model string) (int64, bool) {
 	if len(l.ModelMaxOutputTokens) > 0 {
 		want := NormalizeModelKey(model)
 		if want != "" {
 			for key, limit := range l.ModelMaxOutputTokens {
 				if NormalizeModelKey(key) == want {
-					return limit
+					return limit, true
 				}
 			}
 		}
+	}
+	return 0, false
+}
+
+// MaxOutputTokensForModel returns the buyer output-token limit for model:
+// its limits.model_max_output_tokens entry, else max_tokens_per_request.
+func (l LimitsConfig) MaxOutputTokensForModel(model string) int64 {
+	if limit, ok := l.ExplicitModelMaxOutputTokens(model); ok {
+		return limit
 	}
 	return l.MaxTokensPerRequest
 }
@@ -590,6 +602,24 @@ func Load(path string) (Config, error) {
 	}
 	if err := yaml.Unmarshal(b, &cfg); err != nil {
 		return Config{}, err
+	}
+	var strictRB struct {
+		RouterBackend yaml.Node `yaml:"router_backend"`
+	}
+	if err := yaml.Unmarshal(b, &strictRB); err != nil {
+		return Config{}, err
+	}
+	if strictRB.RouterBackend.Kind != 0 {
+		rbBytes, err := yaml.Marshal(&strictRB.RouterBackend)
+		if err != nil {
+			return Config{}, err
+		}
+		dec := yaml.NewDecoder(bytes.NewReader(rbBytes))
+		dec.KnownFields(true)
+		var decoded RouterBackendConfig
+		if err := dec.Decode(&decoded); err != nil && !errors.Is(err, io.EOF) {
+			return Config{}, fmt.Errorf("router_backend: %w", err)
+		}
 	}
 	var explicit struct {
 		Features struct {
@@ -1023,21 +1053,34 @@ func (c Config) Validate() error {
 			return fmt.Errorf("auth.oauth.return_to_allowlist[%d] origin %q missing matching cors.allowed_origins entry", i, origin)
 		}
 	}
-	if err := validateRouterBackendConfig(c.RouterBackend); err != nil {
+	if err := validateRouterBackendConfig(c.RouterBackend, c.Auth.KeyHashSecret); err != nil {
 		return err
 	}
 	return nil
 }
 
-func validateRouterBackendConfig(rb RouterBackendConfig) error {
+func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) error {
 	if !rb.Enabled {
 		return nil
 	}
-	if err := requireURL("router_backend.base_url", rb.BaseURL); err != nil {
-		return err
+	u, err := url.Parse(strings.TrimSpace(rb.BaseURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("router_backend.base_url must be an absolute URL")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("router_backend.base_url must not contain userinfo, query, or fragment")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
+	if scheme != "https" && !(scheme == "http" && isLoopback) {
+		return fmt.Errorf("router_backend.base_url must use https:// for non-loopback hosts")
 	}
 	if strings.TrimSpace(rb.APIKey) == "" {
 		return fmt.Errorf("router_backend.api_key must be set when router_backend.enabled is true")
+	}
+	if strings.TrimSpace(rb.CacheKeySecret) == "" && strings.TrimSpace(keyHashSecret) == "" {
+		return fmt.Errorf("router_backend.cache_key_secret or auth.key_hash_secret must be set when router_backend.enabled is true")
 	}
 	if rb.TimeoutSeconds <= 0 {
 		return fmt.Errorf("router_backend.timeout_s must be > 0")

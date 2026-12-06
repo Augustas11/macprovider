@@ -373,6 +373,21 @@ FORCE_RESTART=1 CONFIG_MODE=preserve-live \
 - **stats-inventory-sync timer.** The "left stopped" message refers to the
   timer, which has been disabled since 2026-09-30. Leave it as it was.
 
+## Router backend
+
+Phase A router-only models (`SPEC-006-R030`, `Related: #2688`) deploy in this
+order through `scripts/ops/`:
+
+1. Roll coordinator first (`pearl-runtime.sh`), exposing
+   `/internal/routed-billing/admit` and `/internal/routed-billing/close`
+   with backward-compatible pre-035 stats queries.
+2. Run `PEARL_RUNTIME_TASK=stats-migrate scripts/ops/pearl-runtime.sh next --run`
+   to apply migration `035_routed_billing_charges`.
+3. Activate catalog & rate-card rows via `scripts/ops/catalog-activate.sh`.
+4. Deploy the updated gateway binary, then install the private `router_backend`
+   config block into `gateway.yaml` with
+   `PEARL_RUNTIME_TASK=router-backend scripts/ops/pearl-runtime.sh next --run`.
+
 ## After any Pearl change
 
 - Health and version:

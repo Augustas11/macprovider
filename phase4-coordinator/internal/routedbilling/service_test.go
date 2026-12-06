@@ -162,4 +162,30 @@ func TestRoutedBillingServiceAuthPricingAdmitAndClose(t *testing.T) {
 	if err != nil || bal.Available() != 850 {
 		t.Fatalf("unexpected prepaid balance after close: %+v err=%v", bal, err)
 	}
+
+	// C1: Duplicate request_id returns 409 Conflict routed_hold_conflict.
+	recDup := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID:            "acct-1",
+		RequestID:            "req-qwen-1",
+		Model:                "qwen/qwen-4-35b-a3b-uncensored",
+		Funding:              "prepaid",
+		MaxPromptTokensBound: 1000,
+		MaxOutputTokensBound: 1000,
+	})
+	if recDup.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate request_id, got %d body=%s", recDup.Code, recDup.Body.String())
+	}
+
+	// M5: Donation / unbacked account gets 403 routed_model_billing_unsupported.
+	recDonation := doReq(t, svc, "svc-token-test", "admit", admitRequest{
+		AccountID:            "acct-donation",
+		RequestID:            "req-donation-1",
+		Model:                "qwen/qwen-4-35b-a3b-uncensored",
+		Funding:              "auto",
+		MaxPromptTokensBound: 1000,
+		MaxOutputTokensBound: 1000,
+	})
+	if recDonation.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 routed_model_billing_unsupported, got %d body=%s", recDonation.Code, recDonation.Body.String())
+	}
 }

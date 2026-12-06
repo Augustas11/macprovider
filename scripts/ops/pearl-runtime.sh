@@ -1448,15 +1448,16 @@ rb_internal() {
   rb_local_record
   [ -z "$RB_ERR" ] || refuse "$RB_ERR"
   [ "$RB_SHA" = "${1:-}" ] || refuse "the local router-backend config changed since status (sha256 ${RB_SHA:0:12}, expected ${1:-?}); run status again"
-  local staged rc=0
+  local staged staged_q rc=0
   staged="$(dirname "$PEARL_GATEWAY_CONFIG")/.router-backend.staging"
-  pearl_ssh "set -eu; umask 077; s=$staged; rm -f -- \"\$s\"; set -o noclobber; cat > \"\$s\"" < "$RB_CANON" || rc=$?
+  staged_q="$(printf '%q' "$staged")"
+  pearl_ssh "set -eu; umask 077; s=$staged_q; rm -f -- \"\$s\"; set -o noclobber; cat > \"\$s\"" < "$RB_CANON" || rc=$?
   if [ "$rc" = 0 ]; then
-    pearl_ssh "python3 - apply-router-backend $SC_LAYOUT --rb-staged $staged --rb-sha256 $RB_SHA" \
+    pearl_ssh "python3 - apply-router-backend $SC_LAYOUT --rb-staged $staged_q --rb-sha256 $RB_SHA" \
       < "$OPS_LIB_DIR/pearl-cli-config.py" || rc=$?
   fi
   if [ "$rc" != 0 ]; then
-    pearl_ssh "rm -f -- $staged" </dev/null || log "could not remove $staged on Pearl; remove it by hand"
+    pearl_ssh "rm -f -- $staged_q" </dev/null || log "could not remove $staged on Pearl; remove it by hand"
     return "$rc"
   fi
 }
