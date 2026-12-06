@@ -163,6 +163,7 @@ The exploratory goal matrix does not constitute admission qualification.
 
 | PR | Change | Status |
 |---|---|---|
+| [#2689](https://github.com/Augustas11/macprovider/pull/2689) | Split-engine Phase 2: Stage B packaging (`COMPATIBILITY_SET_INCLUDE_ENGINE=1`), `malibu-engine` IPC parity/security/auto-update rollback, and `install.sh` split-engine lifecycle (Related: #2610) | merged (`fd1c0b6f6`); Stage B remains off by default until real-Mac acceptance + Stage B packaging flip |
 
 ## CLI release 1.8.323 (2026-12-06)
 
