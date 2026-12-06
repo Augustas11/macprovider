@@ -4,6 +4,15 @@
 
 - **Open (epic #2617):** turn payouts on. SPEC-016 §9 first: a funded payout wallet with a tested backup, two independent RPC providers, payout limits and alerts. Done when `payout.enabled` is true and a provider has received a USDC payout confirmed on Base.
 
+## Pearl runtime `v1.8.324` — LIVE (2026-12-07)
+
+- **Deployed:** `d86506f65`, release run `47713512399`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.324`, `buyer_hold: false`, stats migrations `35/35` (`035_routed_billing_charges` applied). Measured apply downtime `77 s`, buyer-visible downtime `89 s`.
+- **Included (PR #2692, `Related: #2688`, merged `6b1dfb2be`):** Phase A router-only `POST /v1/chat/completions` and `GET /v1/models` merge, isolated routed billing (`routed_holds` / `routed_billing_charges`, advancing `billing_compat_contract` to `8` on first real insert), and `billingmirror` stats (`035_routed_billing_charges`).
+- **Catalog & rate card:** signed catalog `published-2026-12-06-router-backend-phase-a-v308` activated via `scripts/ops/catalog-activate.sh` (`CATALOG_PRICING_ACK=441bc3a120c0a9313f74619a8062c650c1e9c3e3c0425899e1f2a6e2719da854`, `live_verified`, `gateway_proof` HTTP 200 request `aedf70f7-a492-4b80-a259-599142e3e1bf`); `https://api.malibu.tech/v1/rate-card` serves all 4 Phase A rows (`deepseek/deepseek-v4.1-flash-uncensored`, `moonshotai/kimi-k3.1-pro-uncensored`, `qwen-4-35b-a3b-uncensored`, `zai-org/glm-5.3-uncensored`).
+- **Gateway `router_backend`:** activated in Pearl `gateway.yaml` via `PEARL_RUNTIME_TASK=router-backend scripts/ops/pearl-runtime.sh` (`4` models, config sha256 `d2fe686b7cc4`, `tier1_disclosure.routed_backend.enabled: true`).
+- **Live checks verified:** `GET /v1/models` returns all 4 Phase A models; `GET /v1/stats/overview` exposes `routed_*` metrics; Phase A fail-closed `403` guards verified for wholesale (`d8f2435a-f3bd-4ebf-9c58-250d63c96a36`) and unfunded/free-tier (`212f46dd-9712-4dba-bcaa-dd717cee744c`) buyers; local `qwen3-8b` non-regression returned HTTP 200.
+- **Open live verification (`Related: #2688`):** no funded `prepaid_balances` or `allowance_grants` account exists on Pearl yet (`billing_compat_floor` remains `6`). Send one funded prepaid or stake-allowance `POST /v1/chat/completions` probe on `deepseek/deepseek-v4.1-flash-uncensored` to confirm HTTP 200, `routed_billing_charges` settlement, and `billing_compat_contract = 8`.
+
 ## Pearl runtime `v1.8.322` — LIVE (2026-12-06)
 
 - **Deployed:** `0236c66af`, release run `47625102256`, approved by `antfleet-ops`, applied via `scripts/ops/pearl-runtime.sh`; coordinator and gateway both report `v1.8.322`, no stats migrations pending. Buyers were held for 97 s. Live check passed: buyer chat completions through the gateway returned 200 after the apply (request `99bf398b-675a-4014-82a6-8e47ef155696`).
