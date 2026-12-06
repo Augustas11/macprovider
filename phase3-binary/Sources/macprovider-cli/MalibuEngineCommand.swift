@@ -117,6 +117,15 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
         resolved.relayBlindEnabled = false
         resolved.privacyClassBeta = false
 
+        let cliLoadPathRaw = modelLoadPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cliLoadPath = (cliLoadPathRaw?.isEmpty == false) ? cliLoadPathRaw : nil
+        let hadConfigArtifactPath = resolved.modelArtifactPath != nil
+        if let cliLoadPath, !hadConfigArtifactPath {
+            resolved.modelArtifactPath = cliLoadPath
+        }
+        let hasCatalogBinding = !(resolved.modelCatalogKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let joiningCoordinator = hasCatalogBinding || resolved.donorMode || hadPoolModelID || hadCoordinatorConfig
+
         guard let modelID = resolved.model?.trimmingCharacters(in: .whitespacesAndNewlines),
               !modelID.isEmpty else {
             throw ValidationError("No model configured. Pass --model <hf-repo-or-path> or set model in config.yaml.")
@@ -151,11 +160,16 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
         let localAPIKey = try LocalAPIKeyStore.loadOrCreate(path: resolved.localAPIKeyPath)
         let fleetCacheAuthority = FleetConversationCacheAuthority()
         let staticInputs = AutotuneStaticInputs().bypassingLocalCache()
-        if let rawLoadPath = modelLoadPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rawLoadPath.isEmpty {
-            resolved.modelArtifactPath = rawLoadPath
+        let allowOfflineUnverifiedLoadPath = (cliLoadPath != nil)
+            && !hadConfigArtifactPath
+            && resolved.modelArtifactSHA256 == nil
+            && !joiningCoordinator
+            && !resolved.donorMode
+        if allowOfflineUnverifiedLoadPath {
+            resolved.modelArtifactPath = nil
+        } else if let cliLoadPath {
+            resolved.modelArtifactPath = cliLoadPath
         }
-        let hasCatalogBinding = !(resolved.modelCatalogKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let joiningCoordinator = hasCatalogBinding || resolved.donorMode || hadPoolModelID || hadCoordinatorConfig
         let startupPreflight = try await ServeCommand.runModelArtifactPreflightOutcome(
             &resolved,
             joiningCoordinator: joiningCoordinator,
@@ -175,7 +189,7 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             catalogModelID: resolved.modelCatalogModelID,
             poolModelID: resolved.poolModelID
         )
-        let effectiveModelLoadPath = startupPreflight.runtimeBinding?.loadPath ?? modelLoadPath ?? resolved.modelArtifactPath
+        let effectiveModelLoadPath = startupPreflight.runtimeBinding?.loadPath ?? cliLoadPath ?? resolved.modelArtifactPath
         let loadPath = effectiveModelLoadPath ?? modelID
         if let family = ModelRuntime.localModelFamily(loadPath),
            let mb = ModelRuntime.applyMLXCommandBufferBudget(modelFamily: family) {
@@ -416,6 +430,10 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
         await providerStatus.setCBAdmissionHoldObserver {
             await bridge.broadcastSnapshotUpdate()
         }
+        await providerStatus.setServedSlotsObserver { newSlots in
+            await admissionArbiter.updateCapacity(totalSlots: max(1, newSlots))
+            await bridge.broadcastSnapshotUpdate()
+        }
         await modelRuntime.setNativeMTPParkedTupleDiscardHandler { offer in
             await bridge.handleParkedTupleDiscarded(offer)
         }
@@ -441,7 +459,7 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
                 lifecycleLease: { nil },
                 verdictRecorder: launchPlan.smallMRouteVerdictRecorder,
                 turn: cbSelfCheckTurn,
-                published: { false },
+                published: { await bridge.broadcastSnapshotUpdate() },
                 memberAdmissionHold: nil,
                 log: { line in FileHandle.standardError.write(Data((line + "\n").utf8)) }
             )
@@ -552,6 +570,30 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
     }
 }
 
+private actor EngineSnapshotSerializer {
+    private var lastTask: Task<Void, Never>?
+
+    func run(_ op: @escaping @Sendable () async -> Void) async {
+        let previous = lastTask
+        let task = Task {
+            await previous?.value
+            await op()
+        }
+        lastTask = task
+        await task.value
+    }
+
+    func capture<T: Sendable>(_ op: @escaping @Sendable () async -> T) async -> T {
+        let previous = lastTask
+        let task = Task<T, Never> {
+            await previous?.value
+            return await op()
+        }
+        lastTask = Task { _ = await task.value }
+        return await task.value
+    }
+}
+
 final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
     let instanceID = UUID().uuidString.lowercased()
     let startedAt = Date()
@@ -583,6 +625,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
     private var verifiedArtifactPath: String?
     private let snapshotSeqLock = NSLock()
     private var nextSnapshotSeq: UInt64 = 1
+    private let snapshotSerializer = EngineSnapshotSerializer()
     private let diskInspectionLock = NSLock()
     private var cachedDiskInspection: (at: Date, inspection: KVInspection?)?
     weak var ipcServer: EngineIPCServer?
@@ -685,10 +728,8 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
     }
 
     func handleParkedTupleDiscarded(_ offer: NativeMTPPublishedTupleOffer) async {
-        guard let ipcServer else { return }
         let detail = try? EngineJSONCodec.encode(NativeMTPPublishedTupleOfferWire(offer))
-        let snap = await currentEngineSnapshot()
-        ipcServer.broadcastEvent(EngineEventPush(kind: "native_mtp_parked_discard", snapshot: snap, detailJSON: detail))
+        await broadcastEvent(kind: "native_mtp_parked_discard", detailJSON: detail)
     }
 
     func startSwapSignalForwarding() async {
@@ -714,8 +755,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                     detail["reason"] = reason
                 }
                 let detailData = try? JSONSerialization.data(withJSONObject: detail)
-                let snap = await self.currentEngineSnapshot()
-                self.ipcServer?.broadcastEvent(EngineEventPush(kind: "swap_signal", snapshot: snap, detailJSON: detailData))
+                await self.broadcastEvent(kind: "swap_signal", detailJSON: detailData)
             }
         }
     }
@@ -725,10 +765,16 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         swapForwarderTask = nil
     }
 
-    func broadcastSnapshotUpdate() async {
+    func broadcastEvent(kind: String, detailJSON: Data? = nil) async {
         guard let ipcServer else { return }
-        let snap = await currentEngineSnapshot()
-        ipcServer.broadcastEvent(EngineEventPush(kind: "snapshot_update", snapshot: snap))
+        await snapshotSerializer.run { [self] in
+            let snap = await self.buildEngineSnapshotUnlocked()
+            ipcServer.broadcastEvent(EngineEventPush(kind: kind, snapshot: snap, detailJSON: detailJSON))
+        }
+    }
+
+    func broadcastSnapshotUpdate() async {
+        await broadcastEvent(kind: "snapshot_update")
     }
 
     func currentVerifiedArtifact() -> (sha256: String?, path: String?) {
@@ -800,7 +846,12 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
     }
 
     func currentEngineSnapshot() async -> EngineRuntimeSnapshot {
-        let seq = allocateSnapshotSequence()
+        await snapshotSerializer.capture { [self] in
+            await self.buildEngineSnapshotUnlocked()
+        }
+    }
+
+    private func buildEngineSnapshotUnlocked() async -> EngineRuntimeSnapshot {
         let runtimeSnap = await modelRuntime.currentSnapshot()
         let isLoaded = await modelRuntime.isLoaded
         let statusSnap = await providerStatus.snapshot()
@@ -809,6 +860,8 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
         let extInFlight = await admissionArbiter.externalRequestsInFlight
         let extSlotsOccupied = await admissionArbiter.externalSlotsOccupied
         let freeMalibuSlots = await admissionArbiter.malibuSlotsFree
+        let cbHold = await providerStatus.selfCheckAdmissionHoldStatus()
+        let seq = allocateSnapshotSequence()
 
         let kvEntries = cacheCounters.models.reduce(0) { $0 + $1.entries }
         let kvBytes = cacheCounters.models.reduce(0) { $0 + $1.bytes }
@@ -848,7 +901,21 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
             resetGeneration: mtp.resetGeneration,
             lastReason: mtp.lastReason.rawValue
         )
-        let cbHold = await providerStatus.selfCheckAdmissionHoldStatus()
+        let cbSelfCheckWire = runtimeSnap.continuousBatching?.selfCheck.map {
+            EngineCBSelfCheckReportSnapshot(
+                decision: $0.decision,
+                servedSlots: $0.servedSlots,
+                verifiedSlots: $0.verifiedSlots,
+                deferrals: $0.deferrals,
+                modelSHA256: $0.modelSHA256,
+                metallibSHA256: $0.metallibSHA256,
+                kernelIdentifier: $0.kernelIdentifier,
+                hardwareClass: $0.hardwareClass,
+                osBuild: $0.osBuild,
+                runtimeBuild: $0.runtimeBuild,
+                decodeWindow: $0.decodeWindow
+            )
+        }
         return EngineRuntimeSnapshot(
             instanceID: instanceID,
             snapshotSequence: seq,
@@ -876,7 +943,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
             engineCDHash: engineCDHash,
             engineTeamID: engineTeamID,
             engineSigningIdentifier: EnginePeerSigningIdentifiers.engine,
-            privacyEligible: isEnginePrivacyEligible,
+            privacyEligible: isEnginePrivacyEligible && !PrivacyRuntimeHardening.decryptRecheckFailed,
             fleetCachePurgeReady: fleetCacheAuthority.isAvailable,
             maxContextTokens: statusSnap.capacity.maxContextTokens,
             slotsTotal: statusSnap.capacity.maxConcurrency,
@@ -922,7 +989,9 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
             verifiedArtifactSHA256: isSwappingOrFailed ? nil : artifact.sha256,
             verifiedArtifactPath: isSwappingOrFailed ? nil : artifact.path,
             cbSelfCheckAdmissionHoldActive: cbHold.active,
-            cbSelfCheckAdmissionHoldExpectedEndAt: cbHold.expectedEndAt?.timeIntervalSince1970
+            cbSelfCheckAdmissionHoldExpectedEndAt: cbHold.expectedEndAt?.timeIntervalSince1970,
+            cbSelfCheckReport: cbSelfCheckWire,
+            maxContextSourceRaw: statusSnap.capacity.maxContextSource.rawValue
         )
     }
 
@@ -951,13 +1020,57 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                 let data = try JSONSerialization.data(withJSONObject: counters.jsonObject)
                 return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: data)
 
+            case "switch_knobs":
+                guard let args = request.argumentsJSON,
+                      let obj = try? JSONSerialization.jsonObject(with: args) as? [String: Any],
+                      let target = obj["target_model_id"] as? String else {
+                    return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "invalid_arguments", errorMessage: "target_model_id required")
+                }
+                guard let knobs = await modelRuntime.switchKnobs(for: target) else {
+                    let empty = Data("{}".utf8)
+                    return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: empty)
+                }
+                var payload: [String: Any] = [
+                    "present": true,
+                    "max_context": knobs.maxContext,
+                    "max_batch": knobs.maxBatch,
+                    "context_source": knobs.contextSource.rawValue,
+                ]
+                if let kvBits = knobs.kvBits {
+                    payload["kv_bits"] = kvBits
+                }
+                let data = try JSONSerialization.data(withJSONObject: payload)
+                return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: data)
+
             case "switch_model":
                 guard let args = request.argumentsJSON,
                       let obj = try? JSONSerialization.jsonObject(with: args) as? [String: Any],
                       let target = obj["target_model_id"] as? String else {
                     return EngineControlResponse(requestID: request.requestID, ok: false, errorCode: "invalid_arguments", errorMessage: "target_model_id required")
                 }
-                let swapTask = try await modelRuntime.beginSwap(targetModelID: target)
+                let adoptionKnobs: ModelRuntimeAdoptionServeKnobs?
+                if let knobsObj = obj["adoption_knobs"] as? [String: Any],
+                   let maxContext = knobsObj["max_context"] as? Int,
+                   let maxBatch = knobsObj["max_batch"] as? Int {
+                    let contextSource = (knobsObj["context_source"] as? String).flatMap(MaxContextSource.init(rawValue:)) ?? .recommendationAdoption
+                    adoptionKnobs = ModelRuntimeAdoptionServeKnobs(
+                        kvBits: knobsObj["kv_bits"] as? Int,
+                        maxContext: maxContext,
+                        maxBatch: maxBatch,
+                        contextSource: contextSource
+                    )
+                } else {
+                    adoptionKnobs = await modelRuntime.switchKnobs(for: target)
+                }
+                let adoptionTransactionID = obj["adoption_transaction_id"] as? String
+                let creativeRestore = (obj["creative_restore"] as? Bool) ?? false
+                let swapTask = try await modelRuntime.beginSwap(
+                    targetModelID: target,
+                    adoptionKnobs: adoptionKnobs,
+                    adoptionTransactionID: adoptionTransactionID,
+                    now: Date(),
+                    creativeRestore: creativeRestore
+                )
                 clearVerifiedArtifact()
                 Task { [weak self] in
                     _ = try? await swapTask.value

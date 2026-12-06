@@ -77,9 +77,11 @@ struct UninstallCommand: AsyncParsableCommand {
             ? sudoCommandRun
             : { arguments in try runProcess("/bin/launchctl", arguments: arguments) }
         let enginePlistURL = home.appendingPathComponent("Library/LaunchAgents/live.malibu.engine.plist")
+        let enginePresentInLaunchd = engineStopPID != nil
+            || (launchdListOutput.map { ProviderConflictDetector.parseEngineLaunchdPID(from: $0).found } ?? false)
         var stopLabels = manifest.launchdLabels
         if !systemDomain,
-           (FileManager.default.fileExists(atPath: enginePlistURL.path) || stopLabels.contains("live.malibu.engine")),
+           (FileManager.default.fileExists(atPath: enginePlistURL.path) || enginePresentInLaunchd || stopLabels.contains("live.malibu.engine")),
            !stopLabels.contains("live.malibu.engine") {
             stopLabels.append("live.malibu.engine")
         }
@@ -209,9 +211,12 @@ struct UninstallCommand: AsyncParsableCommand {
     /// DEKs from a prior enabled run may remain. Never throws — uninstall must not
     /// hard-fail on a KV-cleanup hiccup (it is reversible and preserves identity).
     static func purgeKVDiskCacheBestEffort(warnings: inout [String]) async {
+        let tierResolved: Bool
         if let tier = makeKVDiskTierForUninstall() {
+            tierResolved = true
             await purgeKVDiskCache(tier, warnings: &warnings)
         } else {
+            tierResolved = false
             warnings.append(
                 "kv-cache cleanup skipped: could not resolve config/provider_id; encrypted KV "
                 + "survival data and Keychain DEKs may remain under the configured cache directory "
@@ -220,6 +225,8 @@ struct UninstallCommand: AsyncParsableCommand {
         }
         if let engineTier = makeEngineKVDiskTierForUninstall() {
             await purgeKVDiskCache(engineTier, warnings: &warnings)
+        } else if tierResolved {
+            warnings.append("kv-cache engine cleanup skipped: could not reload config for malibu-engine namespace")
         }
     }
 

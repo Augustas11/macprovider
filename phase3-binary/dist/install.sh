@@ -139,6 +139,8 @@ PLIST_BOOTSTRAP_PATH="$LAUNCHD_BOOTSTRAP_DIR/live.malibu.provider.plist"
 ENGINE_PLIST_PATH="$LAUNCHD_MANAGED_DIR/live.malibu.engine.plist"
 ENGINE_PLIST_BOOTSTRAP_PATH="$LAUNCHD_BOOTSTRAP_DIR/live.malibu.engine.plist"
 SPLIT_ENGINE="${MACPROVIDER_SPLIT_ENGINE:-0}"
+SPLIT_ENGINE_EXPLICIT=0
+[ -n "${MACPROVIDER_SPLIT_ENGINE+x}" ] && SPLIT_ENGINE_EXPLICIT=1
 LEGACY_PLIST_PATH="$LAUNCHD_MANAGED_DIR/live.streamvc.macprovider.plist"
 LEGACY_PLIST_BOOTSTRAP_PATH="$LAUNCHD_BOOTSTRAP_DIR/live.streamvc.macprovider.plist"
 LOG_DIR="$HOME/Library/Logs/macprovider"
@@ -10854,6 +10856,7 @@ validate_staged_entries() {
   entries="$1"
   label="$2"
   has_binary=0
+  has_engine_binary=0
   has_metallib=0
   has_bundle=0
   has_bundled_metallib=0
@@ -10867,6 +10870,7 @@ validate_staged_entries() {
   has_catalog_rate_card=0
   has_catalog_rate_card_signature=0
   has_compatibility_set=0
+  has_local_engine_plist=0
   has_local_install_contract=0
   has_local_provider_plist=0
   has_local_updater_metadata=0
@@ -10891,6 +10895,7 @@ validate_staged_entries() {
         has_binary=1
         ;;
       malibu-engine)
+        has_engine_binary=1
         ;;
       mlx.metallib)
         has_metallib=1
@@ -10907,6 +10912,7 @@ validate_staged_entries() {
       compatibility-set-local|compatibility-set-local/)
         ;;
       compatibility-set-local/engine-launch-agent.plist.template)
+        has_local_engine_plist=1
         ;;
       compatibility-set-local/install.sh)
         has_local_install_contract=1
@@ -11005,7 +11011,24 @@ EOF
       [ "$has_local_watchdog_plist" -eq 1 ] || die 5 "$label does not contain the watchdog launchd template"
       [ "$has_local_watchdog_script" -eq 1 ] || die 5 "$label does not contain the watchdog script"
     fi
+    [ "$has_engine_binary" -eq "$has_local_engine_plist" ] || die 5 "$label has mismatched malibu-engine binary and engine launchd template"
   fi
+}
+
+validate_staged_engine_manifest_parity() {
+  local root_dir="$1"
+  [ -f "$root_dir/compatibility-set.json" ] || return 0
+  python3 - "$root_dir/compatibility-set.json" "$root_dir/malibu-engine" "$root_dir/compatibility-set-local/engine-launch-agent.plist.template" <<'PY' || die 5 "staged compatibility-set.json conflicts with split-engine artifacts"
+import json, os, sys
+doc = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+signed = doc.get("signed")
+if isinstance(signed, dict) and isinstance(signed.get("components"), dict):
+    declared = "malibu_engine" in signed["components"]
+    has_bin = os.path.exists(sys.argv[2])
+    has_tpl = os.path.exists(sys.argv[3])
+    if declared != has_bin or declared != has_tpl:
+        sys.exit(1)
+PY
 }
 
 # Gatekeeper (`spctl -a -t install`) is the notarization/tamper gate and works
@@ -11896,6 +11919,13 @@ install_binary() {
   if [ -z "$staging_dir" ] || [ ! -x "$staging_dir/macprovider-cli" ]; then
     stage_release_payload
   fi
+  validate_staged_engine_manifest_parity "$staging_dir"
+
+  if [ "${SPLIT_ENGINE_EXPLICIT:-0}" -eq 0 ] && [ "$SPLIT_ENGINE" = "0" ] && [ -f "$staging_dir/malibu-engine" ]; then
+    if [ -f "$ENGINE_PLIST_PATH" ] || grep -qF -- "--attach-engine" "$PLIST_PATH" 2>/dev/null; then
+      SPLIT_ENGINE=1
+    fi
+  fi
 
   # CRITICAL: mlx-swift loads Metal kernels from mlx.metallib and/or
   # .bundle directories adjacent to the binary. We install the REAL binary
@@ -11911,7 +11941,7 @@ install_binary() {
   if [ -f "$staging_dir/malibu-engine" ]; then
     atomic_replace_provider_binary "$staging_dir/malibu-engine" "$real_engine_binary" \
       || die 5 "could not atomically activate the verified engine binary"
-  else
+  elif [ "${NO_LAUNCHD:-0}" != "1" ]; then
     rm -f "$real_engine_binary"
   fi
 
@@ -12192,7 +12222,9 @@ install_plist() {
     launchctl_service bootstrap "$LAUNCHD_DOMAIN" "$ENGINE_PLIST_BOOTSTRAP_PATH" || die 5 "failed to load engine launchd service"
     if [ "${MACPROVIDER_SKIP_ENGINE_SOCKET_WAIT:-0}" != "1" ]; then
       local eng_sock="${MACPROVIDER_ENGINE_SOCKET:-$HOME/Library/Application Support/macprovider/engine/engine.sock}"
-      local eng_deadline=$(( $(date +%s) + ${MACPROVIDER_ENGINE_READY_TIMEOUT_S:-900} ))
+      local eng_ready_timeout_s="${MACPROVIDER_ENGINE_READY_TIMEOUT_S:-900}"
+      local eng_deadline=$(( $(date +%s) + eng_ready_timeout_s ))
+      local eng_sock_ready=0
       while [ "$(date +%s)" -lt "$eng_deadline" ]; do
         if python3 - "$eng_sock" <<'PY' >/dev/null 2>&1
 import socket, sys
@@ -12204,6 +12236,7 @@ finally:
     s.close()
 PY
         then
+          eng_sock_ready=1
           break
         fi
         if ! launchctl_service print "$LAUNCHD_DOMAIN/$ENGINE_LABEL" >/dev/null 2>&1; then
@@ -12211,6 +12244,7 @@ PY
         fi
         sleep 1
       done
+      [ "$eng_sock_ready" -eq 1 ] || die 5 "$ENGINE_LABEL did not open $eng_sock within ${eng_ready_timeout_s}s"
     fi
   else
     reclaim_launchd_service "$ENGINE_LABEL" \
@@ -14633,6 +14667,7 @@ PY
   provider_component_version="$(tr -d '\r\n' < "$provider_component_version_file")"
   validate_staged_acceptance_provider_component "$provider_component_version"
   validate_acceptance_provider_component_target "$provider_component_version"
+  validate_staged_engine_manifest_parity "$staging_dir"
   log "Acceptance compatibility-set signature and exact candidate identity verified."
 }
 

@@ -228,6 +228,60 @@ public struct EngineNativeMTPStatusSnapshot: Codable, Sendable, Equatable {
     }
 }
 
+public struct EngineCBSelfCheckReportSnapshot: Codable, Sendable, Equatable {
+    public var decision: String
+    public var servedSlots: Int
+    public var verifiedSlots: Int
+    public var deferrals: Int
+    public var modelSHA256: String?
+    public var metallibSHA256: String?
+    public var kernelIdentifier: String?
+    public var hardwareClass: String?
+    public var osBuild: String?
+    public var runtimeBuild: String?
+    public var decodeWindow: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case decision
+        case servedSlots = "served_slots"
+        case verifiedSlots = "verified_k"
+        case deferrals
+        case modelSHA256 = "model_sha256"
+        case metallibSHA256 = "metallib_sha256"
+        case kernelIdentifier = "kernel_identifier"
+        case hardwareClass = "hardware_class"
+        case osBuild = "os_build"
+        case runtimeBuild = "runtime_build"
+        case decodeWindow = "decode_window"
+    }
+
+    public init(
+        decision: String,
+        servedSlots: Int,
+        verifiedSlots: Int,
+        deferrals: Int = 0,
+        modelSHA256: String? = nil,
+        metallibSHA256: String? = nil,
+        kernelIdentifier: String? = nil,
+        hardwareClass: String? = nil,
+        osBuild: String? = nil,
+        runtimeBuild: String? = nil,
+        decodeWindow: Int? = nil
+    ) {
+        self.decision = decision
+        self.servedSlots = servedSlots
+        self.verifiedSlots = verifiedSlots
+        self.deferrals = deferrals
+        self.modelSHA256 = modelSHA256
+        self.metallibSHA256 = metallibSHA256
+        self.kernelIdentifier = kernelIdentifier
+        self.hardwareClass = hardwareClass
+        self.osBuild = osBuild
+        self.runtimeBuild = runtimeBuild
+        self.decodeWindow = decodeWindow
+    }
+}
+
 public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
     public var instanceID: String
     public var snapshotSequence: UInt64
@@ -303,6 +357,8 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
     public var verifiedArtifactPath: String?
     public var cbSelfCheckAdmissionHoldActive: Bool?
     public var cbSelfCheckAdmissionHoldExpectedEndAt: Double?
+    public var cbSelfCheckReport: EngineCBSelfCheckReportSnapshot?
+    public var maxContextSourceRaw: String?
 
     enum CodingKeys: String, CodingKey {
         case instanceID = "instance_id"
@@ -378,6 +434,8 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         case verifiedArtifactPath = "verified_artifact_path"
         case cbSelfCheckAdmissionHoldActive = "cb_self_check_admission_hold_active"
         case cbSelfCheckAdmissionHoldExpectedEndAt = "cb_self_check_admission_hold_expected_end_at"
+        case cbSelfCheckReport = "cb_self_check_report"
+        case maxContextSourceRaw = "max_context_source"
     }
 
     public init(
@@ -453,7 +511,9 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         verifiedArtifactSHA256: String? = nil,
         verifiedArtifactPath: String? = nil,
         cbSelfCheckAdmissionHoldActive: Bool? = nil,
-        cbSelfCheckAdmissionHoldExpectedEndAt: Double? = nil
+        cbSelfCheckAdmissionHoldExpectedEndAt: Double? = nil,
+        cbSelfCheckReport: EngineCBSelfCheckReportSnapshot? = nil,
+        maxContextSourceRaw: String? = nil
     ) {
         self.instanceID = instanceID
         self.snapshotSequence = snapshotSequence
@@ -528,6 +588,8 @@ public struct EngineRuntimeSnapshot: Codable, Sendable, Equatable {
         self.verifiedArtifactPath = verifiedArtifactPath
         self.cbSelfCheckAdmissionHoldActive = cbSelfCheckAdmissionHoldActive
         self.cbSelfCheckAdmissionHoldExpectedEndAt = cbSelfCheckAdmissionHoldExpectedEndAt
+        self.cbSelfCheckReport = cbSelfCheckReport
+        self.maxContextSourceRaw = maxContextSourceRaw
     }
 
     public func statusJSONObject() -> [String: Any] {

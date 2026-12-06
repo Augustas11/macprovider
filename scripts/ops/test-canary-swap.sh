@@ -690,12 +690,29 @@ verify_bytes "$T/split-same-sha.tar.gz"
 env CANARY_TEST_ENGINE_DIGEST="$ENGINE_DIGEST" \
   "$SWAP" swap --version "$CAND" >/dev/null 2>"$T/split-plist.err" || die "verify_launch_plist rejected valid --attach-engine plist"
 
-# Case D: Stage A payload (without malibu-engine) is refused while live.malibu.engine is loaded.
+# Case D: Stage A payload (without malibu-engine) is refused while live.malibu.engine is loaded OR its plist is present.
 reset_install
 touch "$FAKE_STATE/engine_loaded"
 cp "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine"
 verify_bytes "$T/good.tar.gz"
 run_rc 4 "Stage A payload refused while live.malibu.engine is loaded" "$SWAP" swap --version "$CAND"
+
+# Unloaded engine with live.malibu.engine.plist present also refuses Stage A downgrade.
+reset_install
+rm -f "$FAKE_STATE/engine_loaded"
+cp "$T/split-old/malibu-engine" "$FAKE_INSTALL/malibu-engine"
+verify_bytes "$T/good.tar.gz"
+run_rc 4 "Stage A payload refused while live.malibu.engine.plist exists" "$SWAP" swap --version "$CAND"
+
+# Stage A manifest carrying an unmanifested malibu-engine binary is refused.
+make_payload "$T/smuggled-stage-a" "$CAND" none
+printf '{"signed":{"components":{"provider_cli":{"version":"%s"}}}}\n' "$CAND" >"$T/smuggled-stage-a/compatibility-set.json"
+cp "$T/split-old/malibu-engine" "$T/smuggled-stage-a/malibu-engine"
+tar -czf "$T/smuggled-stage-a.tar.gz" -C "$T/smuggled-stage-a" $PAYLOAD_MEMBERS malibu-engine
+reset_install
+rm -f "$FAKE_STATE/engine_loaded" "$HOME/Library/LaunchAgents/live.malibu.engine.plist"
+verify_bytes "$T/smuggled-stage-a.tar.gz"
+run_rc 4 "Stage A payload smuggling unmanifested malibu-engine refused" "$SWAP" swap --version "$CAND"
 
 if [ -f "$FAKE_STATE/sock.pid" ]; then
   kill "$(cat "$FAKE_STATE/sock.pid")" 2>/dev/null || true

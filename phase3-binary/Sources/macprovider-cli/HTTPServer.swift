@@ -1788,6 +1788,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         settlementDisposition: completion.settlementDisposition,
                         terminalStateTSUnixMS: terminalStateTSUnixMS
                     )
+                    await releaseArbiterIfNeeded()
                     switch receipt {
                     case .issued(let header):
                         let tokensOut = Int64(completion.generatedCompletionTokens)
@@ -1807,6 +1808,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
 	                    if providerRequestStarted {
 	                        await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: false, localLease: localLease, warmMember: warmMember)
 	                    }
+	                    await releaseArbiterIfNeeded()
 	                    if disconnect.isDisconnected {
 	                        writer.close()
 	                    } else {
@@ -1828,6 +1830,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
 	                        await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: false, localLease: localLease, warmMember: warmMember)
 	                    }
 	                    ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: .preTokenCancel)
+	                    await releaseArbiterIfNeeded()
 	                    if disconnect.isDisconnected {
 	                        // Nothing is written to the closed socket.
 	                        writer.close()
@@ -1840,6 +1843,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
 	                        await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: true, localLease: localLease, warmMember: warmMember)
 	                    }
 	                    ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: .modelSwapViolation)
+	                    await releaseArbiterIfNeeded()
 	                    writer.writeJSON(status: .serviceUnavailable, body: Self.swapDrainTimeoutEnvelope())
 	                } catch let apiErr as APIError {
 	                    CBTrace.log(auditRequestID, "http_catch_api_error")
@@ -1856,6 +1860,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                             modelHashSource: fallbackHashSource,
                             runtimeSettlementEligible: modelRuntime.isSettlementReceiptEligible
                         )
+                        await releaseArbiterIfNeeded()
                         switch receipt {
                         case .issued(let header, let ttftMs, let unixTs):
                             writer.writeAPIError(apiErr, extraHeaders: [(Self.receiptHeaderName, header)]) { delivered in
@@ -1873,6 +1878,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         }
                     } catch {
                         ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: .constructionFailed)
+                        await releaseArbiterIfNeeded()
                         writer.writeAPIError(apiErr)
                     }
 	                } catch {
@@ -1896,6 +1902,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                             modelHashSource: fallbackHashSource,
                             runtimeSettlementEligible: modelRuntime.isSettlementReceiptEligible
                         )
+                        await releaseArbiterIfNeeded()
                         switch receipt {
                         case .issued(let header, let ttftMs, let unixTs):
                             writer.writeAPIError(apiError, extraHeaders: [(Self.receiptHeaderName, header)]) { delivered in
@@ -1913,6 +1920,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         }
                     } catch {
                         ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: .constructionFailed)
+                        await releaseArbiterIfNeeded()
                         writer.writeAPIError(apiError)
                     }
                 }
@@ -2370,6 +2378,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     if settlementMetadata != nil {
                         ReceiptAudit.emitOmitted(providerID: providerID, requestID: logRequestID, reason: .writeFailed)
                     }
+                    await releaseArbiterIfNeeded()
                     writer.close()
                     return
                 }
@@ -2445,6 +2454,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         settlementDisposition: completion.settlementDisposition,
                         terminalStateTSUnixMS: terminalStateTSUnixMS
                     )
+                    await releaseArbiterIfNeeded()
                     switch receipt {
                     case .issued(let header):
                         trailers = Self.receiptExtraHeaders(header: header, settlementMetadata: settlementMetadata, terminalStateTSUnixMS: terminalStateTSUnixMS)
@@ -2471,6 +2481,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: false, localLease: localLease, warmMember: warmMember)
                 }
                 let preempted = APIError.localPreempted(running: providerRequestStarted)
+                await releaseArbiterIfNeeded()
                 if disconnect.isDisconnected {
                     writer.close()
                 } else if sseStarted {
@@ -2483,6 +2494,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 if providerRequestStarted {
                     await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: true, localLease: localLease, warmMember: warmMember)
                 }
+                await releaseArbiterIfNeeded()
                 if sseStarted {
                     // SPEC-038 `:614` "or equivalent": the SSE head is long
                     // committed when the scheduler rejects, so the bound
@@ -2509,6 +2521,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 if providerRequestStarted {
                     await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: false, localLease: localLease, warmMember: warmMember)
                 }
+                await releaseArbiterIfNeeded()
                 if disconnect.isDisconnected {
                     // Nothing can reach a closed connection. A receipt that
                     // was due is recorded as undeliverable.
@@ -2537,6 +2550,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 if providerRequestStarted {
                     await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: true, localLease: localLease, warmMember: warmMember)
                 }
+                await releaseArbiterIfNeeded()
                 if sseStarted {
                     writer.writeSSEJSON(Self.swapDrainTimeoutEnvelope())
                     writer.writeSSEDone()
@@ -2552,6 +2566,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     error: error,
                     sseStarted: sseStarted
                 )
+                await releaseArbiterIfNeeded()
                 if sseStarted {
                     writer.writeSSEJSON(apiError.envelope)
                     writer.writeSSEDone()

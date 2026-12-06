@@ -919,6 +919,56 @@ final class MalibuEngineProtocolTests: XCTestCase {
         XCTAssertEqual(client.latestSnapshot()?.state, "ready_12")
         await client.close()
     }
+
+    func testClientAcceptsLowerSnapshotSequenceAcrossEngineInstanceRestart() async throws {
+        let dir = URL(fileURLWithPath: "/tmp/mep-\(UUID().uuidString.prefix(8).lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let delegate = MockEngineIPCDelegate(initialSnapshotSequence: 50)
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        _ = try await client.connect()
+        XCTAssertEqual(client.latestSnapshot()?.snapshotSequence, 50)
+        XCTAssertEqual(client.latestSnapshot()?.instanceID, "engine-test-1")
+
+        let restartedSnap = EngineRuntimeSnapshot(
+            instanceID: "engine-test-2",
+            snapshotSequence: 1,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 1,
+            state: "warm",
+            modelID: "mlx-community/Qwen3-8B-4bit",
+            modelLoaded: true
+        )
+        server.broadcastEvent(EngineEventPush(kind: "snapshot", snapshot: restartedSnap))
+        for _ in 0..<30 {
+            if client.latestSnapshot()?.instanceID == "engine-test-2" { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(client.latestSnapshot()?.instanceID, "engine-test-2")
+        XCTAssertEqual(client.latestSnapshot()?.snapshotSequence, 1)
+        await client.close()
+    }
 }
 
 private final class EarlyCancelDelegate: EngineIPCServerDelegate, @unchecked Sendable {

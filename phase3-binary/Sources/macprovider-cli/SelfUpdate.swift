@@ -2171,8 +2171,9 @@ struct SelfUpdate {
     static func defaultWaitForEngineSocket(
         homeDirectory: URL,
         uid: uid_t = getuid(),
-        timeoutSeconds: TimeInterval = 900
-    ) {
+        timeoutSeconds: TimeInterval = 900,
+        serviceLoaded: (String) throws -> Bool = { try SelfUpdate.launchctlServiceLoadedOrThrow(label: $0) }
+    ) throws {
         let launchAgents = homeDirectory.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
         let providerPlist = launchAgents.appendingPathComponent("\(launchdLabel).plist")
         var socketURL = homeDirectory.appendingPathComponent("Library/Application Support/macprovider/engine/engine.sock")
@@ -2186,17 +2187,20 @@ struct SelfUpdate {
                 socketURL = URL(fileURLWithPath: raw)
             }
         }
-        let deadline = Date().addingTimeInterval(max(1, timeoutSeconds))
+        let deadline = Date().addingTimeInterval(max(0.05, timeoutSeconds))
         while Date() < deadline {
             if canConnectUnixSocket(path: socketURL.path) {
                 return
             }
-            // If launchd is not actually running the engine (e.g., mocked launchctl tests), exit without stalling.
-            if !launchctlServiceLoaded(label: engineLaunchdLabel) {
-                return
+            if (try? serviceLoaded(engineLaunchdLabel)) != true {
+                throw UpdateError.processFailed("wait_for_engine_socket \(socketURL.path) (service_not_loaded)", 1)
             }
             Thread.sleep(forTimeInterval: 0.5)
         }
+        if canConnectUnixSocket(path: socketURL.path) {
+            return
+        }
+        throw UpdateError.processFailed("wait_for_engine_socket \(socketURL.path) (timeout)", 1)
     }
 
     private static func canConnectUnixSocket(path: String) -> Bool {
@@ -2231,7 +2235,7 @@ struct SelfUpdate {
         runLaunchctl: ([String], Bool) throws -> Void = { arguments, allowFailure in
             _ = try SelfUpdate.runLaunchctlCommand(arguments: arguments, allowFailure: allowFailure)
         },
-        waitForEngineSocket: ((URL, uid_t) -> Void)? = nil
+        waitForEngineSocket: ((URL, uid_t) throws -> Void)? = nil
     ) throws {
         let enginePlist = homeDirectory
             .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
@@ -2249,9 +2253,11 @@ struct SelfUpdate {
                 try runLaunchctl(["bootout", "\(domain)/\(engineLaunchdLabel)"], true)
             }
             try runLaunchctl(["bootstrap", domain, enginePlist.path], false)
-            (waitForEngineSocket ?? { home, userID in
-                defaultWaitForEngineSocket(homeDirectory: home, uid: userID)
-            })(homeDirectory, uid)
+            if let waitForEngineSocket {
+                try waitForEngineSocket(homeDirectory, uid)
+            } else {
+                try defaultWaitForEngineSocket(homeDirectory: homeDirectory, uid: uid, serviceLoaded: serviceLoaded)
+            }
         } else if try servicePresent(engineLaunchdLabel) {
             try fenceLaunchdServiceIfPresent(
                 label: engineLaunchdLabel,
@@ -2271,7 +2277,7 @@ struct SelfUpdate {
         servicePresent: (String) throws -> Bool,
         loadedServiceLabels: () throws -> [String],
         runLaunchctl: ([String], Bool) throws -> Void,
-        waitForEngineSocket: ((URL, uid_t) -> Void)? = nil
+        waitForEngineSocket: ((URL, uid_t) throws -> Void)? = nil
     ) throws {
         let launchAgents = homeDirectory.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
         let watchdogPlist = launchAgents.appendingPathComponent("\(watchdogLaunchdLabel).plist")
@@ -2334,9 +2340,11 @@ struct SelfUpdate {
                     try runLaunchctl(["bootout", "\(domain)/\(engineLaunchdLabel)"], false)
                 }
                 try runLaunchctl(["bootstrap", domain, enginePlist.path], false)
-                (waitForEngineSocket ?? { home, userID in
-                    defaultWaitForEngineSocket(homeDirectory: home, uid: userID)
-                })(homeDirectory, uid)
+                if let waitForEngineSocket {
+                    try waitForEngineSocket(homeDirectory, uid)
+                } else {
+                    try defaultWaitForEngineSocket(homeDirectory: homeDirectory, uid: uid, serviceLoaded: serviceLoaded)
+                }
             } catch {
                 try? removeLaunchdHelperIfPresent(providerReloadPlist)
                 throw error

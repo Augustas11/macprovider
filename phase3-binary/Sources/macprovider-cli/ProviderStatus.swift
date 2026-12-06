@@ -930,9 +930,15 @@ actor ProviderStatus {
     /// `expectedEndAt` (the drain plus check bound) sets the refusals'
     /// retry hint.
     private var cbAdmissionHoldObserver: (@Sendable () async -> Void)?
+    private var servedSlotsObserver: (@Sendable (Int) async -> Void)?
+    private var pendingRemoteCBHold: (active: Bool, expectedEndAt: Date?)?
 
     func setCBAdmissionHoldObserver(_ observer: (@Sendable () async -> Void)?) {
         cbAdmissionHoldObserver = observer
+    }
+
+    func setServedSlotsObserver(_ observer: (@Sendable (Int) async -> Void)?) {
+        servedSlotsObserver = observer
     }
 
     func beginSelfCheckAdmissionHold(expectedEndAt: Date? = nil) async -> String? {
@@ -1183,6 +1189,7 @@ actor ProviderStatus {
             if let applied = servedSlotsStamp, stamp < applied { return }
             servedSlotsStamp = stamp
         }
+        let previousSlots = capacity.maxConcurrency
         capacity = ProviderCapacity(
             maxContextOverride: capacity.maxContextTokens,
             maxConcurrencyOverride: max(1, slots),
@@ -1195,6 +1202,9 @@ actor ProviderStatus {
         // Publish the new slot count at once (request-capacity handler), so
         // coordinator routing does not keep the old count until a heartbeat.
         await refreshAvailabilityState()
+        if capacity.maxConcurrency != previousSlots {
+            await servedSlotsObserver?(capacity.maxConcurrency)
+        }
     }
 
     func completeTargetSwap(
@@ -1213,6 +1223,7 @@ actor ProviderStatus {
         self.modelHash = modelHash
         self.modelHashAlgorithm = modelHashAlgorithm
         self.weightsManifestSHA256 = weightsManifestSHA256
+        let previousSlots = capacity.maxConcurrency
         // SPEC-038-R011: the swap's served count and its generation land
         // together, before any await; a count stamped older than one already
         // applied is ignored.
@@ -1245,6 +1256,9 @@ actor ProviderStatus {
         }
         setSpecDecodeConfig(draftModelID: specDecodeDraftModelID, numDraftTokens: specDecodeNumDraftTokens)
         await refreshAvailabilityState()
+        if capacity.maxConcurrency != previousSlots {
+            await servedSlotsObserver?(capacity.maxConcurrency)
+        }
     }
 
     func recordError() {
@@ -1760,15 +1774,81 @@ actor ProviderStatus {
 
     func syncRemoteCBAdmissionHold(active: Bool, expectedEndAt: Date?) async {
         if active {
+            pendingRemoteCBHold = (true, expectedEndAt)
             if cbAdmissionHold.active {
                 if cbAdmissionHold.expectedEndAt != expectedEndAt {
                     cbAdmissionHold.expectedEndAt = expectedEndAt
                 }
+                pendingRemoteCBHold = nil
                 return
             }
-            _ = await beginSelfCheckAdmissionHold(expectedEndAt: expectedEndAt)
-        } else if cbAdmissionHold.active {
-            await endSelfCheckAdmissionHold(outcome: "remote_engine_cleared")
+            if await beginSelfCheckAdmissionHold(expectedEndAt: expectedEndAt) == nil {
+                pendingRemoteCBHold = nil
+            }
+        } else {
+            pendingRemoteCBHold = nil
+            if cbAdmissionHold.active {
+                await endSelfCheckAdmissionHold(outcome: "remote_engine_cleared")
+            }
+        }
+    }
+
+    func syncRemoteRuntimeMetadata(
+        modelID: String?,
+        modelHash: String?,
+        modelHashAlgorithm: String?,
+        weightsManifestSHA256: String?,
+        maxContextTokens: Int?,
+        maxContextSource: MaxContextSource?,
+        slotsTotal: Int?,
+        specDecodeDraftModelID: String?,
+        specDecodeNumDraftTokens: Int?,
+        modelLoaded: Bool
+    ) async {
+        var changed = false
+        if let modelID, !modelID.isEmpty, self.modelID != modelID {
+            self.modelID = modelID
+            changed = true
+        }
+        if self.modelHash != modelHash {
+            self.modelHash = modelHash
+            changed = true
+        }
+        if self.modelHashAlgorithm != modelHashAlgorithm {
+            self.modelHashAlgorithm = modelHashAlgorithm
+            changed = true
+        }
+        if self.weightsManifestSHA256 != weightsManifestSHA256 {
+            self.weightsManifestSHA256 = weightsManifestSHA256
+            changed = true
+        }
+        if self.modelLoaded != modelLoaded {
+            self.modelLoaded = modelLoaded
+            changed = true
+        }
+        let targetContext = maxContextTokens ?? capacity.maxContextTokens
+        let targetSource = maxContextSource ?? capacity.maxContextSource
+        let targetSlots = slotsTotal.map { max(1, $0) } ?? capacity.maxConcurrency
+        if capacity.maxContextTokens != targetContext
+            || capacity.maxContextSource != targetSource
+            || capacity.maxConcurrency != targetSlots {
+            capacity = ProviderCapacity(
+                maxContextOverride: targetContext,
+                maxConcurrencyOverride: targetSlots,
+                throughputTPSEstimate: capacity.throughputTPSEstimate,
+                maxContextSource: targetSource,
+                throughputProbe: capacity.throughputProbe
+            )
+            changed = true
+        }
+        let normalizedDraft = Self.publicSpecDecodeDraftModelID(specDecodeDraftModelID)
+        let normalizedDraftTokens = (modelLoaded && normalizedDraft != nil) ? specDecodeNumDraftTokens : nil
+        if self.specDecodeDraftModelID != normalizedDraft || self.specDecodeNumDraftTokens != normalizedDraftTokens {
+            setSpecDecodeConfig(draftModelID: specDecodeDraftModelID, numDraftTokens: specDecodeNumDraftTokens)
+            changed = true
+        }
+        if changed {
+            await refreshAvailabilityState()
         }
     }
 
@@ -1787,6 +1867,11 @@ actor ProviderStatus {
 
     private func refreshAvailabilityState() async {
         guard modelLoaded, status == .ready || status == .busy else {
+            return
+        }
+        if let pending = pendingRemoteCBHold, pending.active, !operatorPauseFence, !cbAdmissionHold.active {
+            pendingRemoteCBHold = nil
+            _ = await beginSelfCheckAdmissionHold(expectedEndAt: pending.expectedEndAt)
             return
         }
         await refreshThermalObservation()

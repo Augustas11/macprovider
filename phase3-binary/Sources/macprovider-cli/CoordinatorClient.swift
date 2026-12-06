@@ -6920,7 +6920,21 @@ actor CoordinatorClient {
             let outcome = markerStore.recoverOrphanedMarker(marker)
             switch outcome {
                 case .restored(let recovered):
-                    try? SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: markerStore.homeDirectory)
+                    do {
+                        try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: markerStore.homeDirectory)
+                    } catch {
+                        await AutoUpdateEventStore.shared.record(AutoUpdateEvent(
+                            updateID: recovered.updateID,
+                            currentVersion: Self.binaryVersion,
+                            targetVersion: recovered.targetVersion,
+                            phase: .rollback,
+                            outcome: .failure,
+                            reason: "engine_launchd_reload_failed",
+                            attempt: 1,
+                            failureClass: .orphanedPendingMarker
+                        ))
+                        return
+                    }
                     await AutoUpdateEventStore.shared.record(AutoUpdateEvent(
                         updateID: recovered.updateID,
                         currentVersion: Self.binaryVersion,
@@ -6932,7 +6946,21 @@ actor CoordinatorClient {
                         failureClass: .orphanedPendingMarker
                     ))
                 case .restoredAwaitingReadiness(let recovered):
-                    try? SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: markerStore.homeDirectory)
+                    do {
+                        try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: markerStore.homeDirectory)
+                    } catch {
+                        await AutoUpdateEventStore.shared.record(AutoUpdateEvent(
+                            updateID: recovered.updateID,
+                            currentVersion: Self.binaryVersion,
+                            targetVersion: recovered.targetVersion,
+                            phase: .rollback,
+                            outcome: .failure,
+                            reason: "engine_launchd_reload_failed",
+                            attempt: 1,
+                            failureClass: .orphanedPendingMarker
+                        ))
+                        return
+                    }
                     await AutoUpdateEventStore.shared.record(AutoUpdateEvent(
                         updateID: recovered.updateID,
                         currentVersion: Self.binaryVersion,

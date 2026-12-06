@@ -95,7 +95,8 @@ for fn in \
   render_engine_plist \
   reclaim_launchd_service \
   install_plist \
-  write_install_manifest; do
+  write_install_manifest \
+  validate_staged_engine_manifest_parity; do
   extract_function "$fn" >> "$TMP/helpers.sh"
 done
 
@@ -239,5 +240,38 @@ grep -F "launchctl bootout $LAUNCHD_DOMAIN/$ENGINE_LABEL" "$OPS_LOG" >/dev/null 
   echo "SPLIT_ENGINE=0 repair did not boot out live.malibu.engine" >&2
   exit 1
 }
+
+# Case D: validate_staged_engine_manifest_parity rejects Stage A payload carrying malibu-engine or template,
+# and install_plist fails if socket wait times out while engine stays loaded.
+stage_a_bad="$TMP/stage-a-smuggled"
+mkdir -p "$stage_a_bad/compatibility-set-local"
+printf '{"signed":{"components":{"provider_cli":{"version":"1.8.320"}}}}\n' > "$stage_a_bad/compatibility-set.json"
+printf '#!/bin/sh\n' > "$stage_a_bad/malibu-engine"
+set +e
+( validate_staged_engine_manifest_parity "$stage_a_bad" ) >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 5 ] || { echo "expected exit 5 on Stage A smuggled malibu-engine, got $rc" >&2; exit 1; }
+
+rm -f "$stage_a_bad/malibu-engine"
+printf '<plist/>' > "$stage_a_bad/compatibility-set-local/engine-launch-agent.plist.template"
+set +e
+( validate_staged_engine_manifest_parity "$stage_a_bad" ) >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 5 ] || { echo "expected exit 5 on Stage A smuggled engine template, got $rc" >&2; exit 1; }
+
+# Engine socket timeout while launchd keeps engine loaded must die 5 rather than proceeding.
+set +e
+(
+  SPLIT_ENGINE=1
+  MACPROVIDER_SKIP_ENGINE_SOCKET_WAIT=0
+  MACPROVIDER_ENGINE_SOCKET="$TMP/never-created.sock"
+  MACPROVIDER_ENGINE_READY_TIMEOUT_S=1
+  install_plist "mlx-community/Test" "prov-1" "https://coordinator.test"
+) >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 5 ] || { echo "expected exit 5 when engine socket never opens within timeout, got $rc" >&2; exit 1; }
 
 echo "install_split_engine.test.sh PASS"

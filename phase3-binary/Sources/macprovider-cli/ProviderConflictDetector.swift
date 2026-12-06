@@ -72,9 +72,9 @@ struct ProviderConflictDetector {
         }
 
         for index in argv.indices {
-            // Match only the canonical binary names (`macprovider-cli serve` or `malibu-engine serve`).
+            // Match only the canonical provider binary (`macprovider-cli serve`), never `malibu-engine`.
             let base = URL(fileURLWithPath: argv[index]).lastPathComponent
-            guard base == "macprovider-cli" || base == "malibu-engine" else {
+            guard base == "macprovider-cli" else {
                 continue
             }
             let serveIndex = argv.index(after: index)

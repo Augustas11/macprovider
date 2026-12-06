@@ -100,16 +100,29 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         }
         latestEngineSnapshot = snap
         if let providerStatus {
-            await providerStatus.setExternalSlotsOccupied(snap.externalSlotsOccupied)
-            if let holdActive = snap.cbSelfCheckAdmissionHoldActive {
-                let expectedEnd = snap.cbSelfCheckAdmissionHoldExpectedEndAt.map { Date(timeIntervalSince1970: $0) }
-                await providerStatus.syncRemoteCBAdmissionHold(active: holdActive, expectedEndAt: expectedEnd)
-            }
-            if let total = snap.slotsTotal, total > 0 {
-                await providerStatus.updateRemoteSlotsTotal(total)
-            }
+            await syncProviderStatus(providerStatus, from: snap)
         }
         return true
+    }
+
+    private func syncProviderStatus(_ providerStatus: ProviderStatus, from snap: EngineRuntimeSnapshot) async {
+        await providerStatus.syncRemoteRuntimeMetadata(
+            modelID: snap.modelID,
+            modelHash: snap.modelHash,
+            modelHashAlgorithm: snap.modelHashAlgorithm,
+            weightsManifestSHA256: snap.weightsManifestSHA256,
+            maxContextTokens: snap.maxContextTokens,
+            maxContextSource: snap.maxContextSourceRaw.flatMap(MaxContextSource.init(rawValue:)),
+            slotsTotal: snap.slotsTotal,
+            specDecodeDraftModelID: snap.specDecodeDraftModelID,
+            specDecodeNumDraftTokens: snap.specDecodeNumDraftTokens,
+            modelLoaded: snap.modelLoaded
+        )
+        await providerStatus.setExternalSlotsOccupied(snap.externalSlotsOccupied)
+        if let holdActive = snap.cbSelfCheckAdmissionHoldActive {
+            let expectedEnd = snap.cbSelfCheckAdmissionHoldExpectedEndAt.map { Date(timeIntervalSince1970: $0) }
+            await providerStatus.syncRemoteCBAdmissionHold(active: holdActive, expectedEndAt: expectedEnd)
+        }
     }
 
     private func handleChannelDisconnected() async {
@@ -122,6 +135,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             snap.state = "disconnected"
             latestEngineSnapshot = snap
         }
+        await providerStatus?.setState(.unavailable, reason: "engine_ipc_disconnected")
         if let activeTarget = activeSwapTargetID {
             activeSwapTargetID = nil
             let signal = SwapSignal(targetModelID: activeTarget, outcome: .failed(reason: "engine_ipc_disconnected"))
@@ -153,6 +167,12 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                     await client.detach(keepWarm: true)
                     continue
                 }
+                if ack.snapshot?.modelLoaded != true {
+                    throw EngineIPCClientError.controlFailed(
+                        code: "model_not_loaded",
+                        message: "Engine reconnected with model_loaded=false"
+                    )
+                }
                 try expectedModelValidator?(ack.snapshot)
                 guard client.isConnected else {
                     continue
@@ -161,6 +181,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                     if snap.instanceID != lastAppliedInstanceID {
                         lastAppliedSnapshotSequence = 0
                     }
+                    await providerStatus?.setState(.ready, reason: "engine_ipc_reconnected")
                     _ = await applySnapshotIfNewer(snap)
                 }
                 return
@@ -589,6 +610,9 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
 
     func setProviderStatus(_ providerStatus: ProviderStatus) async {
         self.providerStatus = providerStatus
+        if let snap = latestEngineSnapshot {
+            await syncProviderStatus(providerStatus, from: snap)
+        }
     }
 
     nonisolated var isSettlementReceiptEligible: Bool {
@@ -783,7 +807,22 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     }
 
     func switchKnobs(for targetModelID: String) async -> ModelRuntimeAdoptionServeKnobs? {
-        nil
+        guard let args = try? JSONSerialization.data(withJSONObject: ["target_model_id": targetModelID]),
+              let resp = try? await client.control(action: "switch_knobs", argumentsData: args, timeoutSeconds: 5),
+              let payload = resp.payloadJSON,
+              let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+              (obj["present"] as? Bool) == true,
+              let maxContext = obj["max_context"] as? Int,
+              let maxBatch = obj["max_batch"] as? Int else {
+            return nil
+        }
+        let contextSource = (obj["context_source"] as? String).flatMap(MaxContextSource.init(rawValue:)) ?? .recommendationAdoption
+        return ModelRuntimeAdoptionServeKnobs(
+            kvBits: obj["kv_bits"] as? Int,
+            maxContext: maxContext,
+            maxBatch: maxBatch,
+            contextSource: contextSource
+        )
     }
 
     func beginSwap(
@@ -793,7 +832,25 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         now: Date,
         creativeRestore: Bool
     ) async throws -> Task<Void, Error> {
-        let args = try JSONSerialization.data(withJSONObject: ["target_model_id": targetModelID])
+        var reqObj: [String: Any] = [
+            "target_model_id": targetModelID,
+            "creative_restore": creativeRestore,
+        ]
+        if let adoptionTransactionID {
+            reqObj["adoption_transaction_id"] = adoptionTransactionID
+        }
+        if let adoptionKnobs {
+            var knobsObj: [String: Any] = [
+                "max_context": adoptionKnobs.maxContext,
+                "max_batch": adoptionKnobs.maxBatch,
+                "context_source": adoptionKnobs.contextSource.rawValue,
+            ]
+            if let kvBits = adoptionKnobs.kvBits {
+                knobsObj["kv_bits"] = kvBits
+            }
+            reqObj["adoption_knobs"] = knobsObj
+        }
+        let args = try JSONSerialization.data(withJSONObject: reqObj)
         let signals = await swapSignals()
         activeSwapTargetID = targetModelID
         do {
@@ -832,8 +889,9 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     }
 
     func servedContext() async -> (tokens: Int, source: MaxContextSource)? {
-        guard let tokens = currentEngineSnapshotSync()?.maxContextTokens else { return nil }
-        return (tokens, .operatorConfig)
+        guard let snap = currentEngineSnapshotSync(), let tokens = snap.maxContextTokens else { return nil }
+        let source = snap.maxContextSourceRaw.flatMap(MaxContextSource.init(rawValue:)) ?? .operatorConfig
+        return (tokens, source)
     }
 
     func prepareModelAdoption(_ request: ModelAdoptionAuthorityWire, now: Date) async -> ModelAdoptionPrepareResultWire {
@@ -992,7 +1050,22 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 slotsTotal: totalSlots,
                 slotsFree: freeSlots,
                 sharedForwardCalls: snap?.cbSchedulerSharedForwardCalls ?? 0
-            )
+            ),
+            selfCheck: snap?.cbSelfCheckReport.map {
+                ContinuousBatchingSelfCheckReport(
+                    decision: $0.decision,
+                    servedSlots: $0.servedSlots,
+                    verifiedSlots: $0.verifiedSlots,
+                    deferrals: $0.deferrals,
+                    modelSHA256: $0.modelSHA256,
+                    metallibSHA256: $0.metallibSHA256,
+                    kernelIdentifier: $0.kernelIdentifier,
+                    hardwareClass: $0.hardwareClass,
+                    osBuild: $0.osBuild,
+                    runtimeBuild: $0.runtimeBuild,
+                    decodeWindow: $0.decodeWindow
+                )
+            }
         )
         let nativeSupported = snap?.nativeMTPSupported ?? false
         let nativeMode = snap?.nativeMTPMode.flatMap(NativeMTPStatusMode.init(rawValue:)) ?? .off

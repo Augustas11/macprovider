@@ -900,7 +900,8 @@ final class EngineSplitPhase2Tests: XCTestCase {
             },
             servicePresent: { _ in false },
             loadedServiceLabels: { [SelfUpdate.engineLaunchdLabel] },
-            runLaunchctl: { commands.append(($0, $1)) }
+            runLaunchctl: { commands.append(($0, $1)) },
+            waitForEngineSocket: { _, _ in }
         )
 
         let rendered = commands.map { $0.0.joined(separator: " ") }
@@ -914,6 +915,142 @@ final class EngineSplitPhase2Tests: XCTestCase {
         XCTAssertTrue(rendered.contains {
             $0.contains("bootstrap gui/501 \(launchAgents.appendingPathComponent("\(SelfUpdate.providerReloadLaunchdLabel).plist").path)")
         })
+    }
+
+    func testProviderConflictDetectorIgnoresMalibuEngineServeProcess() {
+        XCTAssertFalse(ProviderConflictDetector.isForegroundServe(argv: ["/opt/malibu/malibu-engine", "serve", "--config", "/tmp/c.yaml"]))
+        XCTAssertTrue(ProviderConflictDetector.isForegroundServe(argv: ["/opt/malibu/macprovider-cli", "serve", "--config", "/tmp/c.yaml"]))
+    }
+
+    func testProviderStatusServedSlotsObserverUpdatesEngineAdmissionArbiter() async {
+        let status = ProviderStatus(
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 8192, maxConcurrencyOverride: 1)
+        )
+        let tenantSpec = EngineTenantSpec(tenantID: "t1", tokenSHA256: String(repeating: "a", count: 64), maxSlots: 2)
+        let arbiter = EngineAdmissionArbiter(
+            totalSlots: 1,
+            reservedMalibuSlots: 1,
+            tenantStore: EngineExternalTenantStore(specs: [tenantSpec])
+        )
+        await status.setServedSlotsObserver { newSlots in
+            await arbiter.updateCapacity(totalSlots: max(1, newSlots))
+        }
+        await status.updateServedSlots(3, stamp: 1)
+        let ext1 = await arbiter.admitExternal(tenant: tenantSpec, preemptLocal: {})
+        guard case .admitted = ext1 else {
+            return XCTFail("Expected external admission after servedSlots promotion to 3, got \(ext1)")
+        }
+        let statusSnap = await status.snapshot()
+        XCTAssertEqual(statusSnap.capacity.maxConcurrency, 3)
+    }
+
+    func testRemoteEngineRuntimePropagatesCBSelfCheckReportMaxContextSourceAndDisconnectUnavailable() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let reportSnap = EngineCBSelfCheckReportSnapshot(
+            decision: "granted",
+            servedSlots: 4,
+            verifiedSlots: 4,
+            deferrals: 0,
+            modelSHA256: String(repeating: "a", count: 64),
+            metallibSHA256: String(repeating: "b", count: 64),
+            kernelIdentifier: "kern-1",
+            hardwareClass: "M3Ultra",
+            osBuild: "25A1",
+            runtimeBuild: "mlx-1",
+            decodeWindow: 16
+        )
+        let initialSnap = EngineRuntimeSnapshot(
+            instanceID: "eng-cb-1",
+            snapshotSequence: 2,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 10,
+            state: "warm",
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            maxContextTokens: 16384,
+            slotsTotal: 4,
+            slotsFree: 4,
+            continuousBatchingMode: "on",
+            continuousBatchingActive: true,
+            cbSelfCheckAdmissionHoldActive: true,
+            cbSelfCheckAdmissionHoldExpectedEndAt: Date().addingTimeInterval(30).timeIntervalSince1970,
+            cbSelfCheckReport: reportSnap,
+            maxContextSourceRaw: MaxContextSource.recommendationAdoption.rawValue
+        )
+        let delegate = MockSplitPhase2IPCDelegate(customSnapshot: initialSnap)
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack = try await client.connect()
+        let remote = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack.snapshot,
+            client: client,
+            attachTimeoutSeconds: 0.2
+        )
+        await remote.attachEventObserver()
+
+        let status = ProviderStatus(
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 8192, maxConcurrencyOverride: 1)
+        )
+        await remote.setProviderStatus(status)
+        let syncedStatus = await status.snapshot()
+        XCTAssertEqual(syncedStatus.capacity.maxContextTokens, 16384)
+        XCTAssertEqual(syncedStatus.capacity.maxContextSource, .recommendationAdoption)
+        XCTAssertEqual(syncedStatus.capacity.maxConcurrency, 4)
+        let cbHold = await status.selfCheckAdmissionHoldStatus()
+        XCTAssertTrue(cbHold.active)
+
+        let runtimeSnap = await remote.currentSnapshot()
+        XCTAssertEqual(runtimeSnap.continuousBatching?.selfCheck?.servedSlots, 4)
+        XCTAssertEqual(runtimeSnap.continuousBatching?.selfCheck?.decision, "granted")
+        let servedCtx = await remote.servedContext()
+        XCTAssertEqual(servedCtx?.tokens, 16384)
+        XCTAssertEqual(servedCtx?.source, MaxContextSource.recommendationAdoption)
+
+        server.stop()
+        for _ in 0..<40 {
+            if await status.snapshot().status == .unavailable { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let unavailableSnap = await status.snapshot()
+        XCTAssertEqual(unavailableSnap.status, .unavailable)
+    }
+
+    func testSelfUpdateDefaultWaitForEngineSocketThrowsOnUnloadedOrTimedOutEngine() throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        XCTAssertThrowsError(try SelfUpdate.defaultWaitForEngineSocket(
+            homeDirectory: dir,
+            uid: 501,
+            timeoutSeconds: 0.1,
+            serviceLoaded: { _ in false }
+        ))
     }
 }
 

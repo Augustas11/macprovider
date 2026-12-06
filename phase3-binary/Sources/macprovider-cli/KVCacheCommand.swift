@@ -196,20 +196,35 @@ struct KVCachePurgeCommand: AsyncParsableCommand {
             return
         }
 
-        let tier = try KVCacheCommandSupport.makeTier(configPath: config, providerIDOverride: providerID)
-        let result: KVPurgeResult
-        switch mode {
-        case "all_forget": result = await tier.purgeAllAndForget()
-        case "all": result = await tier.purgeAll()
-        default: result = await tier.purge(rawKey: rawKey)
+        var providerEntriesRemoved = 0
+        var providerBytesFreed = 0
+        var providerResult: KVPurgeResult?
+        var missingProviderIDError: Error?
+        do {
+            let tier = try KVCacheCommandSupport.makeTier(configPath: config, providerIDOverride: providerID)
+            let res: KVPurgeResult
+            switch mode {
+            case "all_forget": res = await tier.purgeAllAndForget()
+            case "all": res = await tier.purgeAll()
+            default: res = await tier.purge(rawKey: rawKey)
+            }
+            await tier.shutdown()
+            providerResult = res
+            if case let .ok(entriesRemoved, bytesFreed) = res {
+                providerEntriesRemoved = entriesRemoved
+                providerBytesFreed = bytesFreed
+            }
+        } catch KVCacheCommandError.missingProviderID {
+            missingProviderIDError = KVCacheCommandError.missingProviderID
         }
-        await tier.shutdown()
 
         var extraEntriesRemoved = 0
         var extraBytesFreed = 0
         var extraFailure: KVReasonDetail?
+        var ranEnginePurge = false
         if let engineTier = KVCacheCommandSupport.makeEngineTier(configPath: config, providerIDOverride: providerID),
            mode == "all" || mode == "all_forget" || KVCacheCommandSupport.hasEngineNamespaceFootprint(config: engineTier.config) {
+            ranEnginePurge = true
             let engineResult: KVPurgeResult
             switch mode {
             case "all_forget": engineResult = await engineTier.purgeAllAndForget()
@@ -235,21 +250,32 @@ struct KVCachePurgeCommand: AsyncParsableCommand {
             throw ExitCode(1)
         }
 
-        switch result {
-        case let .ok(entriesRemoved, bytesFreed):
+        if let providerResult {
+            switch providerResult {
+            case .ok:
+                KVCacheCommandSupport.emit([
+                    "status": "purge_ok",
+                    "mode": mode,
+                    "entries_removed": providerEntriesRemoved + extraEntriesRemoved,
+                    "bytes_freed": providerBytesFreed + extraBytesFreed,
+                ])
+            case let .failed(detail):
+                KVCacheCommandSupport.emit([
+                    "status": "purge_failed",
+                    "mode": mode,
+                    "detail": detail.rawValue,
+                ])
+                throw ExitCode(1)
+            }
+        } else if ranEnginePurge {
             KVCacheCommandSupport.emit([
                 "status": "purge_ok",
                 "mode": mode,
-                "entries_removed": entriesRemoved + extraEntriesRemoved,
-                "bytes_freed": bytesFreed + extraBytesFreed,
+                "entries_removed": extraEntriesRemoved,
+                "bytes_freed": extraBytesFreed,
             ])
-        case let .failed(detail):
-            KVCacheCommandSupport.emit([
-                "status": "purge_failed",
-                "mode": mode,
-                "detail": detail.rawValue,
-            ])
-            throw ExitCode(1)
+        } else if let missingProviderIDError {
+            throw missingProviderIDError
         }
     }
 }

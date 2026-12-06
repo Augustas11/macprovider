@@ -722,7 +722,9 @@ public final class EngineIPCClient: @unchecked Sendable {
 
     /// Caller must hold `lock`.
     private func updateCachedSnapshotIfNewer(_ snapshot: EngineRuntimeSnapshot) {
-        if let existing = cachedSnapshot, snapshot.snapshotSequence < existing.snapshotSequence {
+        if let existing = cachedSnapshot,
+           existing.instanceID == snapshot.instanceID,
+           snapshot.snapshotSequence < existing.snapshotSequence {
             return
         }
         cachedSnapshot = snapshot

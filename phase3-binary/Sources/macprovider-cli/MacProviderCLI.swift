@@ -3602,6 +3602,7 @@ struct ServeCommand: AsyncParsableCommand {
                     catalogModelID = resolved.modelCatalogModelID,
                     poolModelID = resolved.poolModelID,
                     configuredArtifactPath = resolved.modelArtifactPath,
+                    configuredArtifactRoot = resolved.modelArtifactRoot,
                     configuredArtifactSHA256 = resolved.modelArtifactSHA256,
                     supportedModels = resolved.supportedModels,
                     joiningCoordinator = !effectiveNoJoin,
@@ -3627,17 +3628,29 @@ struct ServeCommand: AsyncParsableCommand {
                         timeoutSeconds: attachTimeout
                     )
                     let allowedSupportedTargets = Set((supportedModels ?? []).map { $0.lowercased() })
-                    let supportedAuthorities = Self.localRuntimeTargetAuthorities(supportedModels: supportedModels)
+                    var attachArtifactResolver = CachedModelArtifactResolver()
+                    if let configuredArtifactRoot, configuredArtifactRoot.hasPrefix("/") {
+                        attachArtifactResolver.durableRoot = URL(fileURLWithPath: configuredArtifactRoot, isDirectory: true).standardizedFileURL
+                    }
+                    let liveAttachCatalog = await AutotuneStaticInputs().loadCandidateCatalog().value
+                    let supportedAuthorities = Self.localRuntimeTargetAuthorities(
+                        supportedModels: supportedModels,
+                        catalog: liveAttachCatalog,
+                        artifactResolver: attachArtifactResolver
+                    )
                     let engineModelID = ack.snapshot?.modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
                     let isSupportedTarget = engineModelID.map { allowedSupportedTargets.contains($0.lowercased()) } ?? false
                     let targetAuthority = engineModelID.flatMap { supportedAuthorities[$0] ?? supportedAuthorities[$0.lowercased()] }
+                    let useSupportedTarget = isSupportedTarget
+                        && targetAuthority != nil
+                        && (engineModelID?.lowercased() != configuredModel?.lowercased() || configuredArtifactSHA256 == nil)
                     do {
                         try Self.validateAttachedEngineModel(
-                            configuredModel: isSupportedTarget ? engineModelID : configuredModel,
+                            configuredModel: useSupportedTarget ? engineModelID : configuredModel,
                             catalogModelID: catalogModelID,
                             poolModelID: poolModelID,
-                            configuredArtifactPath: isSupportedTarget ? targetAuthority?.modelArgument : configuredArtifactPath,
-                            configuredArtifactSHA256: isSupportedTarget ? targetAuthority?.artifactSHA256 : configuredArtifactSHA256,
+                            configuredArtifactPath: useSupportedTarget ? targetAuthority?.modelArgument : configuredArtifactPath,
+                            configuredArtifactSHA256: useSupportedTarget ? targetAuthority?.artifactSHA256 : configuredArtifactSHA256,
                             joiningCoordinator: joiningCoordinator,
                             engineSnapshot: ack.snapshot
                         )
@@ -4289,9 +4302,7 @@ struct ServeCommand: AsyncParsableCommand {
                 let attachExpectedSHA256 = startupPreflight.runtimeBinding?.loadSHA256 ?? resolved.modelArtifactSHA256
                 let attachJoiningCoordinator = !effectiveNoJoin
                 let allowedReconnectTargets = Set((resolved.supportedModels ?? []).map { $0.lowercased() })
-                let attachCatalog = (try? AutotuneStaticInputs.decodeSignedStaticCandidateCatalog(
-                    Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8)
-                ))
+                let attachCatalog = await AutotuneStaticInputs().loadCandidateCatalog().value
                 let supportedTargetAuthorities = Self.localRuntimeTargetAuthorities(
                     supportedModels: resolved.supportedModels,
                     catalog: attachCatalog,
@@ -4303,12 +4314,15 @@ struct ServeCommand: AsyncParsableCommand {
                     let targetAuthority = snapModelID.flatMap {
                         supportedTargetAuthorities[$0] ?? supportedTargetAuthorities[$0.lowercased()]
                     }
+                    let useSupportedTarget = isSupportedTarget
+                        && targetAuthority != nil
+                        && (snapModelID?.lowercased() != attachExpectedModel?.lowercased() || attachExpectedSHA256 == nil)
                     try Self.validateAttachedEngineModel(
-                        configuredModel: isSupportedTarget ? snapModelID : attachExpectedModel,
+                        configuredModel: useSupportedTarget ? snapModelID : attachExpectedModel,
                         catalogModelID: attachCatalogModelID,
                         poolModelID: attachPoolModelID,
-                        configuredArtifactPath: isSupportedTarget ? targetAuthority?.modelArgument : attachExpectedArtifactPath,
-                        configuredArtifactSHA256: isSupportedTarget ? targetAuthority?.artifactSHA256 : attachExpectedSHA256,
+                        configuredArtifactPath: useSupportedTarget ? targetAuthority?.modelArgument : attachExpectedArtifactPath,
+                        configuredArtifactSHA256: useSupportedTarget ? targetAuthority?.artifactSHA256 : attachExpectedSHA256,
                         joiningCoordinator: attachJoiningCoordinator,
                         engineSnapshot: snap
                     )
