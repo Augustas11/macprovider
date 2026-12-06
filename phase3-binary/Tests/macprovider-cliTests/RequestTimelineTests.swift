@@ -232,6 +232,27 @@ final class RequestTimelineTests: XCTestCase {
             XCTAssertTrue(untimed[key] is NSNull, key)
         }
     }
+
+    /// SPEC-018 §3.12 (v0.3.30), audit ADV-10: the loop guard's cut is in
+    /// usage only when it fired.
+    func testUsageCarriesTheReasoningLoopCutOnlyWhenTheGuardFired() {
+        let cut = RequestTimeline()
+        cut.noteReasoningLoopCut(at: 277)
+        let usage = RouterHandler.usage(CompletionResult(
+            content: "", finishReason: "stop", promptTokens: 1, completionTokens: 300,
+            settlementDisposition: .eligibleOwner, timeline: cut
+        ))
+        XCTAssertEqual(usage["macprovider_reasoning_loop_cut"] as? Int, 277)
+        let untouched = RouterHandler.usage(CompletionResult(
+            content: "", finishReason: "stop", promptTokens: 1, completionTokens: 1,
+            settlementDisposition: .eligibleOwner, timeline: RequestTimeline()
+        ))
+        XCTAssertNil(untouched["macprovider_reasoning_loop_cut"])
+        let untimed = RouterHandler.usage(CompletionResult(
+            content: "", finishReason: "stop", promptTokens: 1, completionTokens: 1, settlementDisposition: .eligibleOwner
+        ))
+        XCTAssertNil(untimed["macprovider_reasoning_loop_cut"])
+    }
 }
 
 private final class LockedChunks: @unchecked Sendable {

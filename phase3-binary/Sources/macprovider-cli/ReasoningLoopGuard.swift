@@ -14,8 +14,10 @@ import MLXLMCommon
 /// `forcedTokenDelay` positions later is replaced by the template's
 /// `</think>` control token. The delay is the serial decoder's pipeline
 /// depth: when a token reaches the host, the next position is already
-/// queued. Every serving path applies the same delay, so one request yields
-/// the same tokens serial, batched or native-MTP. The forced token lands
+/// queued. Every path a guarded request can take (the serial `TokenIterator`,
+/// continuous batching and its native-MTP rounds) applies the same delay, so
+/// one request yields the same tokens on each. The serial native-MTP and
+/// draft-model iterators never serve one (SPEC-018 §3.12). The forced token lands
 /// `256 + p` tokens after the loop began.
 ///
 /// The guard is a pure value fed one committed token at a time. Content and
@@ -26,8 +28,13 @@ struct ReasoningLoopGuard: Sendable, Equatable {
     static let forcedTokenDelay = 2
 
     /// Emergency kill switch, read once per process.
-    static let disabledByEnvironment =
-        ProcessInfo.processInfo.environment["MACPROVIDER_REASONING_LOOP_GUARD_OFF"] == "1"
+    static let disabledByEnvironment = ReasoningLoopGuard.isDisabled(environment: ProcessInfo.processInfo.environment)
+
+    /// Whether `environment` turns the guard off
+    /// (`MACPROVIDER_REASONING_LOOP_GUARD_OFF=1`, exactly).
+    static func isDisabled(environment: [String: String]) -> Bool {
+        environment["MACPROVIDER_REASONING_LOOP_GUARD_OFF"] == "1"
+    }
 
     let closeTokenID: Int
     /// Output position of the next committed token.
@@ -36,7 +43,8 @@ struct ReasoningLoopGuard: Sendable, Equatable {
     private(set) var reasoning = true
     /// Position that must carry `</think>`, once the guard has fired.
     private(set) var forcedPosition: Int?
-    /// Position where the guard closed the block.
+    /// Position where the guard replaced a sampled token with `</think>`;
+    /// nil when the model sampled `</think>` there itself.
     private(set) var cutPosition: Int?
     private var recent: [Int] = []
     private var runs = [Int](repeating: 0, count: ReasoningLoopGuard.maximumPeriod)
@@ -47,9 +55,13 @@ struct ReasoningLoopGuard: Sendable, Equatable {
 
     /// The guard for a request whose rendered prompt leaves a GLM `<think>`
     /// open and whose tokenizer has `</think>` as a control token; nil
-    /// otherwise.
-    static func forRequest(_ request: ChatCompletionRequest, tokenizer: any MLXLMCommon.Tokenizer) -> ReasoningLoopGuard? {
-        guard !disabledByEnvironment,
+    /// otherwise, and always nil when `disabled` (the kill switch).
+    static func forRequest(
+        _ request: ChatCompletionRequest,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        disabled: Bool = ReasoningLoopGuard.disabledByEnvironment
+    ) -> ReasoningLoopGuard? {
+        guard !disabled,
               request.outputTraits.reasoningOpen,
               ModelRuntime.toolGrammar(for: request) == .glm,
               let closeTokenID = ControlTokenTable.of(tokenizer)?.idsByText["</think>"]
@@ -66,8 +78,8 @@ struct ReasoningLoopGuard: Sendable, Equatable {
         guard reasoning else { return sampled }
         var token = sampled
         if forcedPosition == index {
+            if sampled != closeTokenID { cutPosition = index }
             token = closeTokenID
-            cutPosition = index
         }
         if token == closeTokenID {
             reasoning = false
@@ -119,17 +131,19 @@ struct ReasoningLoopGuard: Sendable, Equatable {
         ), true)
     }
 
-    /// The position where the guard closed the block in a finished output,
-    /// by replaying it; nil when the guard never closed it, or when the
-    /// output does not carry `</think>` where the guard would have put it.
+    /// The forced position of a finished output, by replaying it: where the
+    /// guard requires `</think>` and the output carries it; nil when the
+    /// guard never fired, or the block closed before the forced position.
+    /// A replay cannot tell a forced `</think>` from one the model sampled
+    /// there itself; the caller rules that out (`ReasoningLoopSerialReport`).
     func cutPosition(replaying tokens: [Int]) -> Int? {
         var replay = ReasoningLoopGuard(closeTokenID: closeTokenID)
-        for token in tokens {
+        for (index, token) in tokens.enumerated() {
+            let forced = replay.forcedPosition == index
             _ = replay.commit(token)
-            if !replay.reasoning { break }
+            guard replay.reasoning else { return forced && token == closeTokenID ? index : nil }
         }
-        guard let cut = replay.cutPosition, cut < tokens.count, tokens[cut] == closeTokenID else { return nil }
-        return cut
+        return nil
     }
 }
 
@@ -142,12 +156,15 @@ struct ReasoningLoopGuard: Sendable, Equatable {
 final class ReasoningLoopGuardSerialState: @unchecked Sendable {
     private let lock = NSLock()
     private var loopGuard: ReasoningLoopGuard
+    /// Where the forced position's own choice is recorded for usage.
+    private let report: ReasoningLoopSerialReport?
     /// Sampled tokens not yet committed to the guard, oldest first.
     private var pending: [MLXArray] = []
     private var sampledCount = 0
 
-    init(_ loopGuard: ReasoningLoopGuard) {
+    init(_ loopGuard: ReasoningLoopGuard, report: ReasoningLoopSerialReport? = nil) {
         self.loopGuard = loopGuard
+        self.report = report
     }
 
     func process(logits: MLXArray) -> MLXArray {
@@ -169,6 +186,9 @@ final class ReasoningLoopGuardSerialState: @unchecked Sendable {
               let previous = pending.last,
               closeTokenID >= 0, closeTokenID < vocabulary
         else { return logits }
+        // Whether the model's own most likely token here is `</think>`, kept
+        // on the device until the request ends (SPEC-018 §3.12 usage).
+        report?.noteForcedPosition(modelChoice: argMax(logits, axis: -1) .== MLXArray([Int32(closeTokenID)]))
         var values = [Float](repeating: -.infinity, count: vocabulary)
         values[closeTokenID] = 0
         let alreadyClosed = previous.reshaped([-1, 1]) .== MLXArray([Int32(closeTokenID)])
@@ -187,7 +207,7 @@ final class ReasoningLoopGuardSerialState: @unchecked Sendable {
     func copy() -> ReasoningLoopGuardSerialState {
         lock.lock()
         defer { lock.unlock() }
-        let clone = ReasoningLoopGuardSerialState(loopGuard)
+        let clone = ReasoningLoopGuardSerialState(loopGuard, report: report)
         clone.pending = pending
         clone.sampledCount = sampledCount
         return clone
@@ -212,28 +232,57 @@ struct ReasoningLoopGuardLogitProcessor: LogitProcessor {
     }
 }
 
+/// One serial request's guard and what its processor saw at the forced
+/// position, read when the request ends. The serial processor masks the
+/// forced position before sampling, so the usage cut is ruled out there when
+/// the model's own most likely token was already `</think>` (exactly the
+/// model's own token under greedy decoding).
+final class ReasoningLoopSerialReport: @unchecked Sendable {
+    let loopGuard: ReasoningLoopGuard
+    private let lock = NSLock()
+    private var modelChoice: MLXArray?
+
+    init(_ loopGuard: ReasoningLoopGuard) {
+        self.loopGuard = loopGuard
+    }
+
+    func noteForcedPosition(modelChoice: MLXArray) {
+        lock.lock()
+        self.modelChoice = modelChoice
+        lock.unlock()
+    }
+
+    /// The output position where the guard closed the block of the finished
+    /// `generatedTokens`; nil when it never did, or when the model's own
+    /// choice there was `</think>`.
+    func cutPosition(generatedTokens: [Int]) -> Int? {
+        guard let cut = loopGuard.cutPosition(replaying: generatedTokens) else { return nil }
+        lock.lock()
+        let choice = modelChoice
+        lock.unlock()
+        if let choice, choice.asArray(Bool.self).contains(true) { return nil }
+        return cut
+    }
+}
+
 extension GenerationComponents {
     /// The ordinary serial iterator's components with the request's loop
     /// guard appended, after every other processor. A fresh guard state per
-    /// generation.
-    func appendingReasoningLoopGuard(_ loopGuard: ReasoningLoopGuard?) -> GenerationComponents {
-        guard let loopGuard else { return self }
+    /// generation; every one reports to `report`.
+    func appendingReasoningLoopGuard(_ report: ReasoningLoopSerialReport?) -> GenerationComponents {
+        guard let report else { return self }
         return appendingLogitProcessor {
-            ReasoningLoopGuardLogitProcessor(state: ReasoningLoopGuardSerialState(loopGuard))
+            ReasoningLoopGuardLogitProcessor(state: ReasoningLoopGuardSerialState(report.loopGuard, report: report))
         }
     }
 }
 
 extension ModelRuntime {
     /// Records where the loop guard closed a finished request's think block
-    /// (usage `macprovider_reasoning_loop_cut`) and logs it once.
-    static func noteReasoningLoopCut(
-        _ loopGuard: ReasoningLoopGuard?,
-        generatedTokens: [Int],
-        path: String,
-        on timeline: RequestTimeline
-    ) {
-        guard let loopGuard, let cut = loopGuard.cutPosition(replaying: generatedTokens) else { return }
+    /// (usage `macprovider_reasoning_loop_cut`) and logs it once; nothing
+    /// when `cut` is nil.
+    static func noteReasoningLoopCut(at cut: Int?, path: String, on timeline: RequestTimeline) {
+        guard let cut else { return }
         timeline.noteReasoningLoopCut(at: cut)
         FileHandle.standardError.write(Data("event=reasoning_loop_guard_cut path=\(path) position=\(cut)\n".utf8))
     }

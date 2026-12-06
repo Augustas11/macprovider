@@ -1049,6 +1049,10 @@ struct ContinuousBatchSchedulerResult: Sendable, Equatable {
     /// tuple disable moved to ordinary mid-request reports `.ordinary`.
     /// Not compared by `==`.
     var finalDecodePath: DecodePath? = nil
+    /// SPEC-018 §3.12 (v0.3.30): the output position where the reasoning
+    /// loop guard replaced a sampled token with `</think>`; nil when it did
+    /// not. Display-only (usage), not compared by `==`.
+    var reasoningLoopCutPosition: Int? = nil
 
     func withSettlementDisposition(
         _ disposition: ContinuousBatchSettlementDisposition
@@ -1074,7 +1078,8 @@ struct ContinuousBatchSchedulerResult: Sendable, Equatable {
             selfCheckCohortDecodeTokens: selfCheckCohortDecodeTokens,
             selfCheckCohortDecodeSeconds: selfCheckCohortDecodeSeconds,
             servedPath: servedPath,
-            finalDecodePath: finalDecodePath
+            finalDecodePath: finalDecodePath,
+            reasoningLoopCutPosition: reasoningLoopCutPosition
         )
     }
 
@@ -1100,7 +1105,8 @@ struct ContinuousBatchSchedulerResult: Sendable, Equatable {
             selfCheckCohortDecodeTokens: selfCheckCohortDecodeTokens,
             selfCheckCohortDecodeSeconds: selfCheckCohortDecodeSeconds,
             servedPath: servedPath,
-            finalDecodePath: finalDecodePath
+            finalDecodePath: finalDecodePath,
+            reasoningLoopCutPosition: reasoningLoopCutPosition
         )
     }
 
@@ -1917,6 +1923,14 @@ protocol ContinuousBatchSchedulerBackend: Sendable {
     /// result for the request. Implementations that keep no row-local state can
     /// rely on the default no-op.
     func finish(requestID: String)
+    /// SPEC-018 §3.12 (v0.3.30): the scheduler committed `token` (the
+    /// reasoning loop guard's `</think>`) at output `position` of a native
+    /// row riding an ordinary decode step, in place of the token the step
+    /// sampled. The drafter column buffered for that position MUST carry
+    /// `token`, so the next catch-up advances the drafter on the committed
+    /// prefix. Called on the scheduler actor, possibly before the window that
+    /// sampled `position` has stored its columns. The default does nothing.
+    func replaceNativeMTPDrafterColumnToken(requestID: String, position: Int, token: Int)
     /// Returns only after in-flight calls have stopped accessing row bindings.
     func cancelInFlight() async
     /// Arm ordinary rows that may take one decode step at a prefill-tile
@@ -1957,6 +1971,8 @@ extension ContinuousBatchSchedulerBackend {
     var prefillForwardTokenCap: Int? { nil }
     var nativeMTPExactVerifyPositionLimit: Int? { nil }
     var gpuTurnParticipant: GPUTurnParticipant? { nil }
+
+    func replaceNativeMTPDrafterColumnToken(requestID: String, position: Int, token: Int) {}
 
     func proposeNativeMTPPackedRound(
         rows: [ContinuousBatchNativeMTPProposalInput]
@@ -2863,6 +2879,9 @@ actor ContinuousBatchScheduler {
         /// The request's loop guard after the row's committed tokens; nil
         /// until the first one (`reasoningLoopGuard`).
         var reasoningLoopGuardState: ReasoningLoopGuard? = nil
+        /// The output position where the guard replaced a sampled token
+        /// (`ContinuousBatchSchedulerResult.reasoningLoopCutPosition`).
+        var reasoningLoopCut: Int? = nil
 
         /// SPEC-018 §3.12 (v0.3.30): the guard every committed token of this
         /// row passes through.
@@ -4753,12 +4772,15 @@ actor ContinuousBatchScheduler {
         nativeMTPReservedRoundBytes
     }
 
+    /// The candidates the row commits from this round, and the output
+    /// position where the loop guard replaced one, if it did.
     private func nativeMTPCandidatesToApply(
         acceptedRow: NativeMTPAcceptedRow,
         row: Row
-    ) -> [NativeMTPTokenCandidate] {
+    ) -> (candidates: [NativeMTPTokenCandidate], loopCut: Int?) {
         var generated = row.generatedTokens
         var selected: [NativeMTPTokenCandidate] = []
+        var loopCut: Int?
         // SPEC-018 §3.12 (v0.3.30): the row's loop guard, advanced over this
         // round as `advanceDecodeRow` will advance it. A forced `</think>`
         // replaces its candidate and ends the round.
@@ -4774,6 +4796,7 @@ actor ContinuousBatchScheduler {
                 forcedEnd = step.endsRound
                 loopGuard = current
             }
+            if forcedEnd { loopCut = generated.count }
             generated.append(applied.tokenID)
             selected.append(applied)
             if forcedEnd { break }
@@ -4784,7 +4807,7 @@ actor ContinuousBatchScheduler {
                 break
             }
         }
-        return selected
+        return (selected, loopCut)
     }
 
     private func abortNativeMTPRound(_ prepared: [PreparedNativeMTPRow]) async throws {
@@ -5538,6 +5561,7 @@ actor ContinuousBatchScheduler {
             acceptedByID[accepted.schedulerRowID] = accepted
         }
         var candidatesByID: [String: [NativeMTPTokenCandidate]] = [:]
+        var loopCutByID: [String: Int] = [:]
         var proposalCountByID: [String: Int] = [:]
         var committedProposalCountByID: [String: Int] = [:]
         var invalidCandidateIDs: Set<String> = []
@@ -5545,8 +5569,9 @@ actor ContinuousBatchScheduler {
         finalizeRows.reserveCapacity(prepared.count)
         for item in prepared {
             guard let accepted = acceptedByID[item.row.request.id] else { continue }
-            let selected = nativeMTPCandidatesToApply(acceptedRow: accepted, row: item.row)
+            let (selected, loopCut) = nativeMTPCandidatesToApply(acceptedRow: accepted, row: item.row)
             candidatesByID[item.row.request.id] = selected
+            loopCutByID[item.row.request.id] = loopCut
             if selected.contains(where: { !(0..<configuration.vocabularySize).contains($0.tokenID) }) {
                 invalidCandidateIDs.insert(item.row.request.id)
             }
@@ -5806,6 +5831,11 @@ actor ContinuousBatchScheduler {
                 activeDecode[item.row.request.id] = active
             }
             labNativeMTPLoadGateRecorder?.recordNativeRound(requestID: item.row.request.id)
+            // SPEC-018 §3.12: the forced `</think>` arrives here already in
+            // place of its candidate, so `advanceDecodeRow` cannot see the cut.
+            if let loopCut = loopCutByID[item.row.request.id] {
+                activeDecode[item.row.request.id]?.reasoningLoopCut = loopCut
+            }
             for candidate in candidatesByID[item.row.request.id] ?? [] {
                 guard activeDecode[item.row.request.id] != nil else { break }
                 await applyToken(candidate.tokenID, to: item.row)
@@ -6839,6 +6869,16 @@ actor ContinuousBatchScheduler {
                 // which inside reasoning only waits for `</think>`; the forced
                 // close ends its reasoning as the serial processor chain does.
                 row.request.grammarConstraint?.didSample(token: committed)
+                row.reasoningLoopCut = row.generatedTokens.count
+                // A native row on an ordinary step buffered a drafter column
+                // with the sampled token; the drafter must see `</think>`.
+                if row.usesNativeMTP {
+                    backend.replaceNativeMTPDrafterColumnToken(
+                        requestID: row.request.id,
+                        position: row.generatedTokens.count,
+                        token: committed
+                    )
+                }
             }
         }
         row.generatedTokens.append(committed)
@@ -8790,7 +8830,8 @@ actor ContinuousBatchScheduler {
             selfCheckCohortDecodeTokens: Self.selfCheckCohortDecodeTokens(of: row),
             selfCheckCohortDecodeSeconds: Self.selfCheckCohortDecodeSeconds(of: row),
             servedPath: servedPath(of: row),
-            finalDecodePath: row.decodePath
+            finalDecodePath: row.decodePath,
+            reasoningLoopCutPosition: isSuccessful ? row.reasoningLoopCut : nil
         )
         complete(requestID: row.request.id, result: result)
     }
@@ -8828,7 +8869,8 @@ actor ContinuousBatchScheduler {
             selfCheckCohortDecodeTokens: Self.selfCheckCohortDecodeTokens(of: row),
             selfCheckCohortDecodeSeconds: Self.selfCheckCohortDecodeSeconds(of: row),
             servedPath: servedPath(of: row),
-            finalDecodePath: row.decodePath
+            finalDecodePath: row.decodePath,
+            reasoningLoopCutPosition: isSuccessful ? row.reasoningLoopCut : nil
         )
         complete(requestID: row.request.id, result: result)
     }

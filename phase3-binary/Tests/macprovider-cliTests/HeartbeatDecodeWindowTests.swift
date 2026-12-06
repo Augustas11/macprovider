@@ -304,4 +304,23 @@ final class HeartbeatDecodeWindowTests: XCTestCase {
             XCTAssertTrue(usage[key] is NSNull, key)
         }
     }
+
+    /// SPEC-018 §3.12 (v0.3.30), audit ADV-10: the relay's usage carries the
+    /// loop guard's cut only when it fired, attested or not.
+    func testRelayUsageCarriesTheReasoningLoopCutOnlyWhenTheGuardFired() {
+        let cut = RequestTimeline()
+        cut.noteReasoningLoopCut(at: 277)
+        for disposition in [ContinuousBatchSettlementDisposition.eligibleOwner, .usageUnattested] {
+            let usage = InferenceRelay.usage(CompletionResult(
+                content: "answer", finishReason: "stop", promptTokens: 5, completionTokens: 300,
+                settlementDisposition: disposition, timeline: cut
+            ))
+            XCTAssertEqual(usage["macprovider_reasoning_loop_cut"] as? Int, 277)
+            let untouched = InferenceRelay.usage(CompletionResult(
+                content: "answer", finishReason: "stop", promptTokens: 5, completionTokens: 4,
+                settlementDisposition: disposition, timeline: RequestTimeline()
+            ))
+            XCTAssertNil(untouched["macprovider_reasoning_loop_cut"])
+        }
+    }
 }

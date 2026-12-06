@@ -23,7 +23,10 @@ SPEC-018 is the **provider-side response synthesis contract** for OpenAI-wire to
   `max_tokens`: the provider closes the think block itself (the reasoning
   loop guard below). Content, tool calls, `clear_thinking` and history
   rendering are unchanged, and the guard changes no continuous-batching or
-  native-MTP eligibility.
+  native-MTP eligibility. The serial, continuous-batching and native-MTP
+  paths a guarded request takes give it the same tokens; a held native row
+  hands its drafter the forced token. Parity harnesses run with the guard
+  off. Registers `SPEC-018-R013`.
 - **v0.3.29 (2026-12-06, Related: #2675):** §3.1 `glm`, `minimax` and
   `inkling2`, new §3.1.1. Amends v0.3.13 (and the same clause in v0.3.18 and
   v0.3.20): an auto-mode turn whose every call was dropped and whose content
@@ -1463,14 +1466,29 @@ the generated text up to the first `</think>` is reasoning:
   model closed the block at the position in between. The block therefore
   closes at most `256 + p` tokens after the loop began, and the model goes on
   to answer. Tokens after the first `</think>` (content and tool-call
-  arguments) are never inspected or changed. Serial, continuous-batching
-  and native-MTP decoding produce the same tokens: a batched window ends at
-  the forced position, and in a native-MTP round the forced token is a
-  correction that keeps only the proposals before it. When the guard fires,
-  `usage.macprovider_reasoning_loop_cut` carries the output token position
-  it closed (absent otherwise), and the provider logs
-  `event=reasoning_loop_guard_cut`. `MACPROVIDER_REASONING_LOOP_GUARD_OFF=1`
-  is the emergency kill switch.
+  arguments) are never inspected or changed. Every path a guarded request
+  can take produces the same tokens: the serial `TokenIterator`, continuous
+  batching and its native-MTP rounds. A batched window or prefill pause ends
+  at the forced position; in a native-MTP round the forced token is a
+  correction that keeps only the proposals before it; a native row held at
+  depth zero on ordinary decode steps gives its buffered drafter column the
+  forced token, so the drafter catch-up sees `</think>`. The serial
+  native-MTP iterator (only the Inkling 2 DSpark tuple, whose prompt never
+  leaves `<think>` open) and the draft-model speculative route (never taken
+  when the prompt leaves `<think>` open) never serve a guarded request.
+  When the guard replaces a sampled token,
+  `usage.macprovider_reasoning_loop_cut` carries that output token position
+  and the provider logs `event=reasoning_loop_guard_cut`. Both are absent
+  when the model's own token at the forced position was `</think>`; on the
+  serial path, whose processor sets the forced position before sampling,
+  that is the model's most likely token there, which is the sampled one
+  under greedy decoding. `MACPROVIDER_REASONING_LOOP_GUARD_OFF=1` is the
+  emergency kill switch. The guard changes greedy tokens of a looping
+  reasoning against an unguarded reference (`glm-parity`, SPEC-048
+  exactness against mlx-lm), so parity and exactness harnesses compare with
+  `MACPROVIDER_REASONING_LOOP_GUARD_OFF=1` set, or on prompts whose
+  reasoning does not loop; output that does not loop is token-identical
+  either way. Registers `SPEC-018-R013`.
 - The receipt output hash (SPEC-015) covers `content`, `tool_calls` and
   `finish_reason` as before; `reasoning_content` is not part of it in this
   version.

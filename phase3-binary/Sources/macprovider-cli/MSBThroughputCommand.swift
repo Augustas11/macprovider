@@ -2842,6 +2842,10 @@ private final class MSBSchedulerWindowTimingBackend: ContinuousBatchSchedulerBac
         inner.finish(requestID: requestID)
     }
 
+    func replaceNativeMTPDrafterColumnToken(requestID: String, position: Int, token: Int) {
+        inner.replaceNativeMTPDrafterColumnToken(requestID: requestID, position: position, token: token)
+    }
+
     func cancelInFlight() async {
         await inner.cancelInFlight()
     }

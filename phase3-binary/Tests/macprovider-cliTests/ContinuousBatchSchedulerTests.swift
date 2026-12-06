@@ -6779,6 +6779,178 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
         XCTAssertEqual(windows.map(\.steps), Array(repeating: 8, count: 34) + [5, 8, 8, 6])
         let decodeCalls = await backend.decodeCallCount()
         XCTAssertEqual(decodeCalls, 0)
+        XCTAssertEqual(result.reasoningLoopCutPosition, 277)
+    }
+
+    /// SPEC-018 §3.12, audit ADV-5: a row whose model samples `</think>`
+    /// itself at the forced position keeps every token and reports no cut.
+    func testReasoningLoopGuardReportsNoCutWhenTheModelClosesAtTheForcedPosition() async throws {
+        let close = 1500
+        let script = (0 ..< 20).map { 1000 + $0 } + Array(repeating: 7, count: 257) + [close]
+            + Array(repeating: 42, count: 22)
+        let backend = ScriptedBackend(scripts: ["glm": script])
+        let scheduler = try await makeScheduler(
+            descriptor: Self.descriptor(maxPhysicalBlocks: 512),
+            maxActiveRows: 1,
+            tokenDeliveryBufferLimit: 512,
+            backend: backend,
+            allocator: try PagedKVBlockAllocator(blockSizeTokens: 4, maxPhysicalBlocks: 512)
+        )
+        let result = try await scheduler.submit(.init(
+            id: "glm",
+            conversationKey: "",
+            promptTokens: [1],
+            maxOutputTokens: script.count,
+            temperature: 0.0,
+            topP: 1.0,
+            reasoningLoopGuard: ReasoningLoopGuard(closeTokenID: close)
+        ))
+        XCTAssertEqual(result.outputTokens, script)
+        XCTAssertNil(result.reasoningLoopCutPosition)
+    }
+
+    /// SPEC-018 §3.12, audit M1: a native-MTP row held at depth zero by the
+    /// load gate rides ordinary decode steps that buffer drafter columns.
+    /// When the guard replaces the token sampled at the forced position, the
+    /// backend is told to rewrite that position's buffered column, so the
+    /// drafter catch-up of the next native round sees `</think>`.
+    func testReasoningLoopGuardOnAHeldNativeRowRewritesItsDrafterColumn() async throws {
+        let close = 1500
+        let gate = AsyncGate()
+        let script = (0 ..< 20).map { 1000 + $0 } + Array(repeating: 7, count: 300)
+        let backend = ScriptedBackend(
+            scripts: ["gated": script, "ordinary": Array(repeating: 31, count: 700)],
+            prefillTokens: ["gated": 1000, "ordinary": 31],
+            prefillGate: gate
+        )
+        let allocator = try PagedKVBlockAllocator(blockSizeTokens: 4, maxPhysicalBlocks: 512)
+        let scheduler = try await makeScheduler(
+            descriptor: Self.descriptor(maxPhysicalBlocks: 512),
+            maxActiveRows: 2,
+            tokenDeliveryBufferLimit: 1024,
+            maxPrefillRowsPerIteration: 2,
+            backend: backend,
+            allocator: allocator
+        )
+        let native = Task {
+            try await scheduler.submit(Self.nativeRequest(
+                id: "gated", promptTokens: [10], maxOutputTokens: 300, proposals: [], maximumDepth: 1,
+                maximumActiveRows: 1, reasoningLoopGuard: ReasoningLoopGuard(closeTokenID: close)))
+        }
+        try await eventually { await backend.prefillCallCount() == 1 }
+        // The ordinary row outlives the native one, so the load gate holds
+        // the native row at depth zero for its whole decode.
+        let ordinary = Task {
+            try await scheduler.submit(.init(
+                id: "ordinary", conversationKey: "", promptTokens: [30], maxOutputTokens: 600,
+                temperature: 0.0, topP: 1.0))
+        }
+        try await eventually { await scheduler.metrics().waitingCount >= 1 }
+        await gate.open()
+        let nativeResult = try await native.value
+        let ordinaryResult = try await ordinary.value
+
+        var expected = Array(script.prefix(300))
+        expected[277] = close
+        XCTAssertEqual(nativeResult.outputTokens, expected)
+        XCTAssertEqual(nativeResult.reasoningLoopCutPosition, 277)
+        XCTAssertEqual(ordinaryResult.outputTokens, Array(repeating: 31, count: 600))
+        let captures = await backend.decodeCaptureFlags()
+        XCTAssertTrue(captures.contains { $0["gated"] == true }, "the native row never rode a held step")
+        XCTAssertEqual(
+            backend.replacedDrafterColumnTokens(),
+            [DrafterColumnToken(requestID: "gated", position: 277, token: close)])
+    }
+
+    /// SPEC-018 §3.12, audits L5 / ADV-10: a forced `</think>` in the middle
+    /// of a native-MTP round is a correction. Finalize keeps the proposals
+    /// before it and the forced token, which is the next round's input.
+    func testReasoningLoopGuardMidRoundNativeMTPCutFinalizesAsACorrection() async throws {
+        let close = 1500
+        // Proposals of 7 are rejected through the distinct prefix (one token
+        // per round), then accepted with a bonus (two per round) from
+        // position 20, so position 277 is the second of the round at 276.
+        let script = (0 ..< 20).map { 1000 + $0 } + Array(repeating: 7, count: 300)
+        let backend = ScriptedBackend(scripts: ["mtp": script], repeatedNativeProposals: ["mtp": [7]])
+        let scheduler = try await makeScheduler(
+            descriptor: Self.descriptor(maxPhysicalBlocks: 512),
+            maxActiveRows: 1,
+            tokenDeliveryBufferLimit: 512,
+            backend: backend,
+            allocator: try PagedKVBlockAllocator(blockSizeTokens: 4, maxPhysicalBlocks: 512)
+        )
+        let result = try await scheduler.submit(Self.nativeRequest(
+            id: "mtp", promptTokens: [1], maxOutputTokens: 300, proposals: [], maximumDepth: 1,
+            reasoningLoopGuard: ReasoningLoopGuard(closeTokenID: close)))
+        var expected = Array(script.prefix(300))
+        expected[277] = close
+        XCTAssertEqual(result.outputTokens, expected)
+        XCTAssertEqual(result.reasoningLoopCutPosition, 277)
+
+        let forced = await backend.nativeFinalizations().flatMap { $0 }
+            .filter { $0.requestID == "mtp" && $0.acceptedTokenIDs.contains(close) }
+        XCTAssertEqual(forced.count, 1)
+        let finalized = try XCTUnwrap(forced.first)
+        XCTAssertEqual(finalized.acceptedTokenIDs, [7, close])
+        XCTAssertEqual(finalized.committedProposalTokenCount, 1)
+        XCTAssertEqual(finalized.committedInputTokenCount, 2)
+        XCTAssertTrue(finalized.shouldCommit)
+        let inputs = await backend.nativeVerifyCurrentTokens()
+        XCTAssertTrue(inputs.contains { $0["mtp"] == close }, "the next round starts from the forced token")
+        XCTAssertTrue(backend.replacedDrafterColumnTokens().isEmpty, "a native round finalizes the forced token itself")
+    }
+
+    /// SPEC-018 §3.12, audits L5 / ADV-10: a prefill pause feeds each pause
+    /// token to the next pause itself, so a running row's pause budget ends
+    /// at the guard's forced position.
+    func testReasoningLoopGuardCapsAPrefillPauseAtTheForcedPosition() async throws {
+        let close = 1500
+        // The guard has already seen 274 reasoning tokens: 20 distinct, then
+        // 254 of a period-1 loop. The row's own output continues the loop, so
+        // the guard fires at row position 1 and forces row position 3.
+        var loopGuard = ReasoningLoopGuard(closeTokenID: close)
+        for token in (0 ..< 20).map({ 1000 + $0 }) + Array(repeating: 7, count: 254) {
+            _ = loopGuard.commit(token)
+        }
+        XCTAssertEqual(loopGuard.maximumSampledRun, 4)
+        let script = Array(repeating: 7, count: 8)
+        let backend = PrefillPauseBackend(scripts: ["running": script, "long": [77]])
+        let configuration = ContinuousBatchSchedulerConfiguration(
+            descriptor: Self.descriptor(blockSizeTokens: 128, maxPhysicalBlocks: 64),
+            tuple: Self.tuple(), maxActiveRows: 2, decodeHeadroomTokens: 1,
+            maxPrefillTokensPerIteration: 128, maxPromptChunkTokens: 64,
+            referencePrefillStepSize: DeepseekV4ContinuousBatchBackend.prefillChunkTokens,
+            tokenDeliveryBufferLimit: 64,
+            snapshot: .init(modelID: Self.modelID, modelSHA256: Self.modelSHA, weightsGeneration: 1)
+        )
+        let scheduler = ContinuousBatchScheduler(
+            configuration: configuration,
+            allocator: try PagedKVBlockAllocator(blockSizeTokens: 128, maxPhysicalBlocks: 64),
+            backend: backend, replayAuthority: TestReplayAuthority()
+        )
+        let installed = await scheduler.installLabBatchComposition(["running", "long"])
+        XCTAssertTrue(installed)
+        let running = Task {
+            try await scheduler.submit(.init(
+                id: "running", conversationKey: "", promptTokens: [1], maxOutputTokens: script.count,
+                reasoningLoopGuard: loopGuard))
+        }
+        try await eventually { await scheduler.metrics().waitingCount == 1 }
+        let long = Task {
+            try await scheduler.submit(.init(
+                id: "long", conversationKey: "",
+                promptTokens: Array(repeating: 3, count: 256), maxOutputTokens: 1))
+        }
+        let runningResult = try await running.value
+        _ = try await long.value
+        XCTAssertEqual(runningResult.outputTokens, [7, 7, 7, close, 7, 7, 7, 7])
+        XCTAssertEqual(runningResult.reasoningLoopCutPosition, 3)
+        let tiles = await backend.armedPauseTiles().filter { $0.requestID == "running" }
+        XCTAssertFalse(tiles.isEmpty, "the running row never paused")
+        for tile in tiles {
+            // The forced position is never a pause step that another follows.
+            XCTAssertFalse(tile.start <= 3 && 3 < tile.start + tile.steps - 1, "\(tile)")
+        }
     }
 
     /// Buyers see each window step's token when it is sampled, not when the
@@ -11812,7 +11984,8 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
         adaptationConfig: NativeMTPAdaptationConfig? = nil,
         integrityProbe: Bool = false,
         familyAdapter: String? = nil,
-        smallMRoute: macprovider_cli.SmallMRoute? = nil
+        smallMRoute: macprovider_cli.SmallMRoute? = nil,
+        reasoningLoopGuard: ReasoningLoopGuard? = nil
     ) -> ContinuousBatchSchedulerRequest {
         let bytesByDepth = completeWindowBytesByDepth
             ?? Array(repeating: completeWindowBytes, count: maximumDepth + 1)
@@ -11834,7 +12007,8 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
             nativeMTPProposalTokens: proposals,
             nativeMTPAdaptationDirective: directive,
             nativeMTPAdaptationConfig: adaptationConfig,
-            smallMRoute: smallMRoute
+            smallMRoute: smallMRoute,
+            reasoningLoopGuard: reasoningLoopGuard
         )
     }
 
@@ -12761,6 +12935,7 @@ private actor PrefillPauseBackend: ContinuousBatchSchedulerBackend {
     private var sink: (@Sendable ([ContinuousBatchPrefillPauseStep]) -> Void)?
     private var pauseCalls = 0
     private var armedIDs: [[String]] = []
+    private var armedTiles: [PrefillPauseTile] = []
     private var prefillLog: [(id: String, tokens: Int)] = []
     private var prefillRouteLog: [String: macprovider_cli.SmallMRoute?] = [:]
 
@@ -12793,6 +12968,9 @@ private actor PrefillPauseBackend: ContinuousBatchSchedulerBackend {
         for row in rows { prefillRouteLog[row.requestID] = SmallMRouteScope.current }
         if let sink, !armed.isEmpty {
             armedIDs.append(armed.map(\.input.requestID))
+            armedTiles.append(contentsOf: armed.map {
+                PrefillPauseTile(requestID: $0.input.requestID, start: $0.input.generatedTokens.count, steps: $0.stepsLeft)
+            })
             var current = armed
             for _ in 0..<2 {
                 let steps = current.map { row -> ContinuousBatchPrefillPauseStep in
@@ -12841,6 +13019,7 @@ private actor PrefillPauseBackend: ContinuousBatchSchedulerBackend {
 
     func pauseCallCount() -> Int { pauseCalls }
     func armedRequestIDs() -> [[String]] { armedIDs }
+    func armedPauseTiles() -> [PrefillPauseTile] { armedTiles }
     func prefillRoute(id: String) -> macprovider_cli.SmallMRoute?? { prefillRouteLog[id] }
     func prefillChunks(id: String) -> [Int] { prefillLog.filter { $0.id == id }.map(\.tokens) }
 }
@@ -13241,6 +13420,7 @@ private actor NativeVerifyOnlyBackend: ContinuousBatchSchedulerBackend {
 
 private actor ScriptedBackend: ContinuousBatchSchedulerBackend {
     private nonisolated let finishRecorder = RequestFinishRecorder()
+    private nonisolated let drafterColumnTokenRecorder = DrafterColumnTokenRecorder()
     /// Acts as a serial-cohort prefill backend (`glm5_next`): a group whose
     /// flattened tokens pass this cap runs each row in its own forward.
     nonisolated let prefillForwardTokenCap: Int?
@@ -13635,6 +13815,14 @@ private actor ScriptedBackend: ContinuousBatchSchedulerBackend {
         finishRecorder.record(requestID)
     }
 
+    nonisolated func replaceNativeMTPDrafterColumnToken(requestID: String, position: Int, token: Int) {
+        drafterColumnTokenRecorder.record(DrafterColumnToken(requestID: requestID, position: position, token: token))
+    }
+
+    nonisolated func replacedDrafterColumnTokens() -> [DrafterColumnToken] {
+        drafterColumnTokenRecorder.snapshot()
+    }
+
     func recurrentSnapshots() -> [String: [Int]] { recurrentSnapshotLog }
     func serialMaterializations() -> [String: [Int]] { serialMaterializeLog }
     func prefillCallCount() -> Int { prefillRowsLog.count }
@@ -13697,6 +13885,37 @@ private final class RequestFinishRecorder: @unchecked Sendable {
 }
 
 private struct BackendFailure: Error {}
+
+/// One `replaceNativeMTPDrafterColumnToken` call (SPEC-018 §3.12).
+private struct DrafterColumnToken: Sendable, Equatable {
+    let requestID: String
+    let position: Int
+    let token: Int
+}
+
+private final class DrafterColumnTokenRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls: [DrafterColumnToken] = []
+
+    func record(_ call: DrafterColumnToken) {
+        lock.lock()
+        calls.append(call)
+        lock.unlock()
+    }
+
+    func snapshot() -> [DrafterColumnToken] {
+        lock.lock()
+        defer { lock.unlock() }
+        return calls
+    }
+}
+
+/// One armed prefill-pause row: its next output position and step budget.
+private struct PrefillPauseTile: Sendable, Equatable {
+    let requestID: String
+    let start: Int
+    let steps: Int
+}
 
 private actor RequestRetirementGateBackend: ContinuousBatchSchedulerBackend {
     private let target = AsyncGate()

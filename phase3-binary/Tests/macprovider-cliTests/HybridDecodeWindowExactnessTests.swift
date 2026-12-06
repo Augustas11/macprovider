@@ -186,6 +186,44 @@ final class HybridDecodeWindowExactnessTests: XCTestCase {
         }
     }
 
+    /// SPEC-018 §3.12 (v0.3.30), audit M1: when the scheduler commits the
+    /// reasoning loop guard's `</think>` in place of the token a held row
+    /// sampled, the column buffered for that position carries `</think>`,
+    /// both when the window had already stored its columns and when the
+    /// replacement arrives first (a streamed step). The drafter catch-up
+    /// (`flushNativeMTPDrafterColumns`) reads exactly these columns.
+    func testForcedTokenRewritesTheHeldRowsBufferedColumn() async throws {
+        try requireMetal()
+        let target = try Self.tinyQwen35()
+        let batch = try await Self.prefill(
+            target: target,
+            prompts: [Self.tinyPrompt(length: 513, salt: 3)],
+            drafterContainer: MTPDrafterContainer(context: MTPDrafterContext(
+                configuration: ModelConfiguration(id: "mtp"),
+                model: HybridWindowPromptMTPDrafter()
+            ))
+        )
+        batch.captureRows = [0]
+        let id = batch.id(0)
+        let close = 31
+        try await batch.decode(steps: 4)
+        // Already stored: the window's last position.
+        let stored = batch.generated[0].count - 1
+        batch.backend.replaceNativeMTPDrafterColumnToken(requestID: id, position: stored, token: close)
+        // Not stored yet: the last position of the next window.
+        let pending = batch.generated[0].count + 3
+        batch.backend.replaceNativeMTPDrafterColumnToken(requestID: id, position: pending, token: close)
+        try await batch.decode(steps: 4)
+
+        // Column `i` is output position `i + 1`: prefill sampled position 0.
+        var expected = Array(batch.generated[0].dropFirst())
+        expected[stored - 1] = close
+        expected[pending - 1] = close
+        let columns = batch.backend.nativeMTPPendingDrafterColumnsForTest(requestID: id)
+        XCTAssertEqual(columns.map(\.token), expected)
+        XCTAssertEqual(batch.backend.nativeMTPDrafterSnapshotForTest(requestID: id).pendingColumns, 8)
+    }
+
     /// A row whose stop sequence matches mid-window keeps decoding to the end
     /// of the window, so its recurrent state ends past the stop. The backend
     /// must still hand back the state at exactly the stop boundary (model

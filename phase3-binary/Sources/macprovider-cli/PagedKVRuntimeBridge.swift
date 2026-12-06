@@ -1043,6 +1043,13 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
     /// rows go straight to the state a flush would give them
     /// (`storePromptFreeHeldDrafterState`).
     private var nativeMTPPendingDrafterColumns: [String: [(token: Int, hidden: MLXArray)]] = [:]
+    /// The output position just past a row's last buffered column, set when
+    /// a window stores its columns (`replaceNativeMTPDrafterColumnToken`).
+    private var nativeMTPPendingDrafterColumnEnd: [String: Int] = [:]
+    /// SPEC-018 §3.12 (v0.3.30): a committed token the scheduler put in
+    /// place of a sampled one before the window that sampled it stored its
+    /// columns; applied when they are stored.
+    private var nativeMTPDrafterColumnTokenOverrides: [String: (position: Int, token: Int)] = [:]
     /// SPEC-048-R009 (0.1.119): a native row's target hidden state from its
     /// terminal-token forward (`commitTerminalKV`), an owned `[1, 1, hidden]`
     /// copy at `position`, for the retained head (`snapshotNativeMTPDrafter`).
@@ -3433,6 +3440,8 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
             nativeMTPDrafterStates.removeAll()
             nativeMTPDrafterSeedTokens.removeAll()
             nativeMTPPendingDrafterColumns.removeAll()
+            nativeMTPPendingDrafterColumnEnd.removeAll()
+            nativeMTPDrafterColumnTokenOverrides.removeAll()
             nativeMTPTerminalHidden.removeAll()
             #if DEBUG || MACPROVIDER_LAB_HARNESS
             nativeMTPDrafterRecomputeDigests.removeAll()
@@ -4110,9 +4119,19 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
         if !capturedColumns.isEmpty {
             eval(capturedColumns.values.flatMap { $0.map(\.hidden) })
             lock.lock()
-            for (index, columns) in capturedColumns {
-                nativeMTPPendingDrafterColumns[supportedInputs[index].requestID, default: []]
-                    .append(contentsOf: columns)
+            for (index, captured) in capturedColumns {
+                let requestID = supportedInputs[index].requestID
+                // Column `i` holds the token sampled at output position
+                // `samplerStep + i`.
+                let start = supportedInputs[index].samplerStep
+                var columns = captured
+                if let override = nativeMTPDrafterColumnTokenOverrides[requestID],
+                   override.position >= start, override.position < start + columns.count {
+                    columns[override.position - start].token = override.token
+                    nativeMTPDrafterColumnTokenOverrides.removeValue(forKey: requestID)
+                }
+                nativeMTPPendingDrafterColumns[requestID, default: []].append(contentsOf: columns)
+                nativeMTPPendingDrafterColumnEnd[requestID] = start + columns.count
             }
             lock.unlock()
         }
@@ -4808,6 +4827,24 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
         lock.unlock()
     }
 
+    /// SPEC-018 §3.12 (v0.3.30): the buffered columns are the row's
+    /// consecutive committed positions up to `nativeMTPPendingDrafterColumnEnd`,
+    /// so a column already stored is rewritten in place; one not stored yet
+    /// (a streamed window step) is rewritten when its window stores it.
+    func replaceNativeMTPDrafterColumnToken(requestID: String, position: Int, token: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let end = nativeMTPPendingDrafterColumnEnd[requestID], position < end else {
+            nativeMTPDrafterColumnTokenOverrides[requestID] = (position, token)
+            return
+        }
+        guard var columns = nativeMTPPendingDrafterColumns[requestID] else { return }
+        let index = columns.count - (end - position)
+        guard index >= 0 else { return }
+        columns[index].token = token
+        nativeMTPPendingDrafterColumns[requestID] = columns
+    }
+
     private func pendingNativeMTPDrafterColumnCount(for requestID: String) -> Int {
         lock.lock()
         defer { lock.unlock() }
@@ -5182,6 +5219,8 @@ final class PagedKVSharedForwardBackend: ContinuousBatchSchedulerBackend, @unche
         nativeMTPDrafterStates.removeValue(forKey: requestID)
         nativeMTPDrafterSeedTokens.removeValue(forKey: requestID)
         nativeMTPPendingDrafterColumns.removeValue(forKey: requestID)
+        nativeMTPPendingDrafterColumnEnd.removeValue(forKey: requestID)
+        nativeMTPDrafterColumnTokenOverrides.removeValue(forKey: requestID)
         nativeMTPTerminalHidden.removeValue(forKey: requestID)
         #if DEBUG || MACPROVIDER_LAB_HARNESS
         nativeMTPDrafterRecomputeDigests.removeValue(forKey: requestID)
