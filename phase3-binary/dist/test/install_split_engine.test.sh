@@ -152,6 +152,13 @@ cat > "$TMP/harness.sh" <<'SH'
 log() { printf '%s\n' "$*"; }
 die() { local rc="$1"; shift; printf 'DIE(%s): %s\n' "$rc" "$*" >&2; exit "$rc"; }
 run() { "$@"; }
+plutil() {
+  if [ "${1:-}" = "-lint" ] && [ -n "${2:-}" ]; then
+    python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' "$2"
+    return $?
+  fi
+  return 0
+}
 assert_install_lock_ownership() { return 0; }
 headless_acceptance_repair_mode() { return 1; }
 write_atomic_install_file() { cat > "$1"; }
