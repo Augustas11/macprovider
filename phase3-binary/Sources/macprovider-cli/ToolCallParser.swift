@@ -381,14 +381,17 @@ enum ToolCallParser {
 
     /// GLM `NAME<arg_key>K</arg_key><arg_value>V</arg_value>…`. The template
     /// writes string values raw and every other value as JSON, so a value is
-    /// typed by its declared schema: `string` stays literal text, a declared
-    /// non-string must be strict JSON of that type, and an undeclared one is
-    /// JSON when it parses, else text.
+    /// typed by its declared schema: a declared string (`string`, or a
+    /// nullable string, `declaredStringAcceptsNull`) stays literal text, a
+    /// declared non-string must be strict JSON of that type, and an undeclared
+    /// one is JSON when it parses, else text.
     static func glmCall(_ body: String, schemas: [String: JSONValue]?) throws -> ToolCall {
         let nameEnd = body.range(of: "<arg_key>")?.lowerBound ?? body.endIndex
         let name = body[..<nameEnd].trimmingCharacters(in: .whitespacesAndNewlines)
         guard isValidToolFunctionName(name) else { throw ParseError.invalidShape }
         let schema = schemas?[name]
+        var properties: [String: JSONValue] = [:]
+        if case .object(let object)? = schema, case .object(let declared)? = object["properties"] { properties = declared }
         var arguments: [String: JSONValue] = [:]
         var cursor = nameEnd
         while cursor < body.endIndex {
@@ -408,7 +411,11 @@ enum ToolCallParser {
             for marker in ["<arg_key>", "<arg_value>", "<tool_call>", "</tool_call>"] where raw.contains(marker) {
                 throw ParseError.invalidArguments
             }
-            arguments[key] = try glmValue(raw, type: explicitParameterType(key, schema: schema))
+            if let acceptsNull = declaredStringAcceptsNull(properties[key]) {
+                arguments[key] = declaredStringValue(raw, acceptsNull: acceptsNull)
+            } else {
+                arguments[key] = try glmValue(raw, type: explicitParameterType(key, schema: schema))
+            }
             cursor = valueClose.upperBound
         }
         let value = JSONValue.object(arguments)
@@ -881,11 +888,15 @@ enum ToolCallParser {
         default:
             break
         }
+        // A declared string, nullable or not (`anyOf` included), as for `glm`.
+        let stringAcceptsNull = declaredStringAcceptsNull(schema)
+        if stringAcceptsNull != nil { type = "string" }
         switch node {
         case .text(let raw):
-            // The template omits a None value and writes strings raw, so
-            // `null` for a type that admits text is the literal text; for a
-            // nullable non-string type it is JSON null.
+            // Strings are written raw, so `null` is JSON null for a nullable
+            // string (as for `glm`) and for a nullable non-string type, and
+            // literal text for a plain string or a mixed union with `string`.
+            if let stringAcceptsNull { return declaredStringValue(raw, acceptsNull: stringAcceptsNull) }
             if nullable, type != "string", raw.trimmingCharacters(in: .whitespacesAndNewlines) == "null" { return .null }
             guard raw.isEmpty else { return try glmValue(raw, type: type) }
             switch type {
@@ -1708,6 +1719,59 @@ enum ToolCallParser {
             return nil
         }
         return type
+    }
+
+    /// SPEC-018 v0.3.28 (#2676): a property is a declared string when its
+    /// declared types, less `null`, are exactly `string`. The types come from
+    /// `type` (a name or a list of names), else from the `type` of each
+    /// `anyOf` / `oneOf` branch (Pydantic `Optional[str]`). Returns whether the
+    /// string also accepts null, or nil when the property is not a declared
+    /// string: no schema, a branch without a `type` (`$ref`, `{}`), or a mixed
+    /// union such as `["string", "integer"]`.
+    static func declaredStringAcceptsNull(_ property: JSONValue?) -> Bool? {
+        guard case .object(let object)? = property else { return nil }
+        var names: Set<String> = []
+        if let type = object["type"] {
+            guard let typeNames = schemaTypeNames(type) else { return nil }
+            names = typeNames
+        } else {
+            for key in ["anyOf", "oneOf"] {
+                guard case .array(let branches)? = object[key] else { continue }
+                for branch in branches {
+                    guard case .object(let branchObject) = branch, let type = branchObject["type"],
+                          let typeNames = schemaTypeNames(type) else { return nil }
+                    names.formUnion(typeNames)
+                }
+            }
+        }
+        let acceptsNull = names.remove("null") != nil
+        guard names == Set(["string"]) else { return nil }
+        return acceptsNull
+    }
+
+    /// The type names of a schema `type` value: one name or a list of names.
+    private static func schemaTypeNames(_ type: JSONValue) -> Set<String>? {
+        switch type {
+        case .string(let name):
+            return [name]
+        case .array(let values):
+            var names: Set<String> = []
+            for value in values {
+                guard case .string(let name) = value else { return nil }
+                names.insert(name)
+            }
+            return names
+        default:
+            return nil
+        }
+    }
+
+    /// A declared-string value (`declaredStringAcceptsNull`): the literal
+    /// text, except that `null` is JSON null when the string accepts null.
+    /// The GLM template writes a None argument as `null` and a string raw.
+    private static func declaredStringValue(_ raw: String, acceptsNull: Bool) -> JSONValue {
+        if acceptsNull, raw.trimmingCharacters(in: .whitespacesAndNewlines) == "null" { return .null }
+        return .string(raw)
     }
 
     /// Jinja writes a boolean or null argument as Python does (`True`, `None`),
