@@ -6,7 +6,7 @@ import MalibuEngineProtocol
 import NIO
 import NIOHTTP1
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class EngineSplitPhase2Tests: XCTestCase {
     private func makeShortTempDir() throws -> URL {
