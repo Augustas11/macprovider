@@ -78,13 +78,13 @@ enum MalibuSection: String, CaseIterable, Identifiable, Hashable {
 @MainActor
 final class MalibuNavigation: ObservableObject {
     enum AutomationsTab: String, CaseIterable, Identifiable {
-        case agents, tasks, swarms
+        case swarms, agents, tasks
         var id: String { rawValue }
         var title: String {
             switch self {
+            case .swarms: return "Swarms"
             case .agents: return "Agents"
             case .tasks: return "Tasks"
-            case .swarms: return "Swarms"
             }
         }
     }
@@ -99,7 +99,7 @@ final class MalibuNavigation: ObservableObject {
         }
     }
     @Published var modelsTab: ModelsHubTab = .recommended
-    @Published var automationsTab: AutomationsTab = .agents
+    @Published var automationsTab: AutomationsTab = .swarms
     @Published var swarmID: UUID?
     @Published var settingsTab: SettingsTab = .general
 

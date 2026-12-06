@@ -5,8 +5,8 @@ Status: DRAFT v0.51.0 · Owner: @Augustas11 · Target: 2026 Q3
 **Change log v0.51.0 (2026-12-06, Related: #2672, #2669):**
 Consolidates the sidebar from 11 entries to 7 primary sections (`Chat`, `Apps`,
 `Create`, `Automations` in group 1; `Models`, `Usage`, `Earn` in group 2) plus
-the utility `Settings` destination (R001, R020). Merges `Agents`, `Tasks` and
-`Swarms` into `Automations` with segmented tabs; unifies local and gateway
+the utility `Settings` destination (R001, R020). Merges `Swarms`, `Agents` and
+`Tasks` into `Automations` with segmented tabs (defaulting to `Swarms`); unifies local and gateway
 coding harnesses and editor configs into `Apps` (`SPEC-025-R012`, `R016`)
 backed by unconditional `0600` local API key setup on serve; folds `Diagnostics`
 and adds `Developer mode` in `Settings` (4 tabs, removing the single-option
@@ -1329,7 +1329,7 @@ errors. These surfaces MUST NOT introduce privacy claims.
   buyer key. This Mac runs are local work and MUST never count as earnings.
 - **SPEC-025-R020 Agent and Task navigation.** The sidebar MUST list, in
   order, **Chat, Apps, Create, Automations** (Workspace & Automation, with
-  **Automations** hosting segmented tabs for **Agents, Tasks, Swarms**), and
+  **Automations** hosting segmented tabs for **Swarms, Agents, Tasks** with **Swarms** selected by default), and
   **Models, Usage, Earn** (Engine & Network), then the separate
   **Settings** utility item (which hosts **General, Tools & MCP, Provider & Payout,
   Diagnostics** tabs). Persisted legacy section selections (such as `terminal`,

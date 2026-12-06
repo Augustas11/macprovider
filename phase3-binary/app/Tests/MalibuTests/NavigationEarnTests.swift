@@ -29,6 +29,8 @@ final class NavigationEarnTests: XCTestCase {
     func testAgentTaskSidebarOrderAndLabels() {
         XCTAssertEqual(MalibuSection.allCases.map(\.title),
                        ["Chat", "Apps", "Create", "Automations", "Models", "Usage", "Earn", "Settings"])
+        XCTAssertEqual(MalibuNavigation.AutomationsTab.allCases, [.swarms, .agents, .tasks])
+        XCTAssertEqual(MalibuNavigation().automationsTab, .swarms)
         let agentsNav = MalibuNavigation(persistedValue: "agents")
         XCTAssertEqual(agentsNav.selection, .automations)
         XCTAssertEqual(agentsNav.automationsTab, .agents)

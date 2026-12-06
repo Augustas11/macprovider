@@ -80,7 +80,7 @@ final class ScreenGalleryTests: XCTestCase {
                 for section in MalibuSection.allCases {
                     navigation.show(section)
                     if section == .automations {
-                        navigation.automationsTab = .agents
+                        navigation.automationsTab = .swarms
                         navigation.swarmID = nil
                     }
                     if section == .settings {
@@ -93,6 +93,8 @@ final class ScreenGalleryTests: XCTestCase {
                     try await draw(window, to: output.appendingPathComponent("\(section.rawValue)-\(width)-\(scheme).png"))
                 }
                 navigation.show(.automations)
+                navigation.automationsTab = .agents
+                try await draw(window, to: output.appendingPathComponent("automations-agents-\(width)-\(scheme).png"))
                 navigation.automationsTab = .tasks
                 try await draw(window, to: output.appendingPathComponent("automations-tasks-\(width)-\(scheme).png"))
                 navigation.showSwarm(flow.id)
