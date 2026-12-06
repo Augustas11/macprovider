@@ -2968,6 +2968,35 @@ struct ServeCommand: AsyncParsableCommand {
         }
     }
 
+    static func resolveAndValidateServeConfig(
+        attachEngine: Bool,
+        load: (_ resolveCredentials: Bool) throws -> AppConfig,
+        loadAfterNonCredentialValidation: ((_ validate: (AppConfig) throws -> Void) throws -> AppConfig)? = nil,
+        canonicalReexec: (AppConfig) throws -> Void,
+        harden: (AppConfig) throws -> Void,
+        automatic: PrivacyAutoEnrollmentHooks? = nil,
+        sameLabIdentityInputs: ((AppConfig, AppConfig) -> Bool)? = nil,
+        automaticPostHardenCheckpoint: ((AppConfig) throws -> Void)? = nil
+    ) throws -> AppConfig {
+        let resolved = try resolveServeConfig(
+            load: load,
+            loadAfterNonCredentialValidation: loadAfterNonCredentialValidation,
+            canonicalReexec: { config in
+                try validateSplitEnginePrivacySupport(attachEngine: attachEngine, config: config)
+                try canonicalReexec(config)
+            },
+            harden: { config in
+                try validateSplitEnginePrivacySupport(attachEngine: attachEngine, config: config)
+                try harden(config)
+            },
+            automatic: automatic,
+            sameLabIdentityInputs: sameLabIdentityInputs,
+            automaticPostHardenCheckpoint: automaticPostHardenCheckpoint
+        )
+        try validateSplitEnginePrivacySupport(attachEngine: attachEngine, config: resolved)
+        return resolved
+    }
+
     /// SPEC-049-R007/R024 ordering. Privacy mode is decided from non-secret
     /// inputs only (flag > `MACPROVIDER_PRIVACY_CLASS_BETA` > `privacy_class_beta`,
     /// and an explicit `relay_blind_enabled: false` opts out). In privacy mode
@@ -3145,7 +3174,8 @@ struct ServeCommand: AsyncParsableCommand {
         } else {
             labConfigChangeCheckpoint = nil
         }
-        var resolved = try Self.resolveServeConfig(
+        var resolved = try Self.resolveAndValidateServeConfig(
+            attachEngine: attachEngine,
             load: { resolveCredentials in
                 try ConfigLoader.load(cli: cliOverrides, resolveCredentials: resolveCredentials)
             },
@@ -3156,7 +3186,6 @@ struct ServeCommand: AsyncParsableCommand {
                 )
             },
             canonicalReexec: { loaded in
-                try Self.validateSplitEnginePrivacySupport(attachEngine: attachEngine, config: loaded)
                 // #616/#610: repair a stale PATH regular-file entrypoint to install
                 // authority, then re-exec into that canonical binary when this process
                 // was launched from a non-canonical path. PATH repair alone does not
@@ -3171,7 +3200,6 @@ struct ServeCommand: AsyncParsableCommand {
                 }
             },
             harden: { loaded in
-                try Self.validateSplitEnginePrivacySupport(attachEngine: attachEngine, config: loaded)
                 _ = try Self.validatePrivacyLabIdentityScopeIfRequested(
                     config: loaded,
                     isolateLifecycle: isolateLifecycleForPrivacy,
@@ -3220,7 +3248,6 @@ struct ServeCommand: AsyncParsableCommand {
                 }
             }
         )
-        try Self.validateSplitEnginePrivacySupport(attachEngine: attachEngine, config: resolved)
 
         let effectiveLocalOnly = localOnly || resolved.localOnly
         let effectiveNoJoin = noJoin || effectiveLocalOnly

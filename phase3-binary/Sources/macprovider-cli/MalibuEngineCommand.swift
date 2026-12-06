@@ -376,30 +376,10 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
         ))
         await modelRuntime.setProviderStatus(providerStatus)
 
-        var kvDiskTier: KVDiskTier?
-        if resolved.kvDiskCache.enabled {
-            let kvTTL = Int(ConversationCache.Config.fromEnvironment().ttlSeconds)
-            let tier = KVDiskTier(
-                config: resolved.kvDiskCache,
-                namespaceID: "malibu-engine",
-                eligibilityTTLSeconds: kvTTL,
-                keychain: KVSecItemKeychain(itemLabel: KVSecItemKeychain.engineItemLabel),
-                keychainServiceRoot: KVKeychainNaming.engineRoot
-            )
-            await modelRuntime.registerKVDiskTierForPurge(tier)
-            switch await tier.activateForServeDetailed() {
-            case .activated:
-                await modelRuntime.attachKVDiskTier(tier)
-                kvDiskTier = tier
-            case .dormantLock, .dormantKeychain:
-                kvDiskTier = tier
-                Task { [modelRuntime] in
-                    await tier.retryActivationUntilAcquired { await modelRuntime.attachKVDiskTier(tier) }
-                }
-            case .quarantined, .disabled:
-                break
-            }
-        }
+        let kvDiskTier = await Self.configureEngineKVDiskTier(
+            config: resolved.kvDiskCache,
+            modelRuntime: modelRuntime
+        )
 
         let bootRuntimeSnap = await modelRuntime.currentSnapshot()
         let bridge = EngineServerBridge(
@@ -522,6 +502,36 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
         } catch {
             await shutdownKVDiskTier?.shutdown()
             throw error
+        }
+    }
+
+    static func configureEngineKVDiskTier(
+        config: KVDiskCacheConfig,
+        modelRuntime: ModelRuntime,
+        keychain: any KVKeychain = KVSecItemKeychain(itemLabel: KVSecItemKeychain.engineItemLabel),
+        keychainServiceRoot: String = KVKeychainNaming.engineRoot
+    ) async -> KVDiskTier? {
+        let kvTTL = Int(ConversationCache.Config.fromEnvironment().ttlSeconds)
+        let tier = KVDiskTier(
+            config: config,
+            namespaceID: "malibu-engine",
+            eligibilityTTLSeconds: kvTTL,
+            keychain: keychain,
+            keychainServiceRoot: keychainServiceRoot
+        )
+        // SPEC-037 FR-KVP8: register unconditionally so purge commands succeed even when enabled=false.
+        await modelRuntime.registerKVDiskTierForPurge(tier)
+        switch await tier.activateForServeDetailed() {
+        case .activated:
+            await modelRuntime.attachKVDiskTier(tier)
+            return tier
+        case .dormantLock, .dormantKeychain:
+            Task { [modelRuntime] in
+                await tier.retryActivationUntilAcquired { await modelRuntime.attachKVDiskTier(tier) }
+            }
+            return tier
+        case .quarantined, .disabled:
+            return nil
         }
     }
 
@@ -919,6 +929,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                 decodeWindow: $0.decodeWindow
             )
         }
+        let runtimePurgeReady = fleetCacheAuthority.isAvailable ? (await modelRuntime.isFleetCachePurgeReady()) : false
         return EngineRuntimeSnapshot(
             instanceID: instanceID,
             snapshotSequence: seq,
@@ -947,7 +958,7 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
             engineTeamID: engineTeamID,
             engineSigningIdentifier: EnginePeerSigningIdentifiers.engine,
             privacyEligible: isEnginePrivacyEligible && !PrivacyRuntimeHardening.decryptRecheckFailed,
-            fleetCachePurgeReady: fleetCacheAuthority.isAvailable,
+            fleetCachePurgeReady: runtimePurgeReady,
             maxContextTokens: statusSnap.capacity.maxContextTokens,
             slotsTotal: statusSnap.capacity.maxConcurrency,
             slotsFree: freeMalibuSlots,
@@ -1125,7 +1136,8 @@ final class EngineServerBridge: EngineIPCServerDelegate, @unchecked Sendable {
                 return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
 
             case "fleet_cache_status":
-                let payload = try JSONSerialization.data(withJSONObject: ["ready": fleetCacheAuthority.isAvailable])
+                let ready = fleetCacheAuthority.isAvailable ? (await modelRuntime.isFleetCachePurgeReady()) : false
+                let payload = try JSONSerialization.data(withJSONObject: ["ready": ready])
                 return EngineControlResponse(requestID: request.requestID, ok: true, payloadJSON: payload)
 
             case "fleet_cache_authorize":

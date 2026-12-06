@@ -1294,9 +1294,31 @@ actor ProviderStatus {
         transition(to: newState, reason: reason)
     }
 
+    private static func shouldPromoteUnavailableToReadyOnRemoteLoad(reason: String) -> Bool {
+        switch reason {
+        case "engine_ipc_disconnected", "remote_model_unloaded", "model_not_loaded":
+            return true
+        default:
+            return false
+        }
+    }
+
     func markRemoteEngineDisconnected(reason: String = "engine_ipc_disconnected") {
         modelLoaded = false
-        transition(to: .unavailable, reason: reason)
+        if status != .draining {
+            transition(to: .unavailable, reason: reason)
+        }
+        publishPreflightView()
+    }
+
+    func markRemoteEngineReconnected(reason: String = "engine_ipc_reconnected") {
+        guard modelLoaded,
+              status == .unavailable,
+              Self.shouldPromoteUnavailableToReadyOnRemoteLoad(reason: transitionReason) else {
+            return
+        }
+        transition(to: .ready, reason: reason)
+        publishPreflightView()
     }
 
     func applyCoordinatorBuyerServing(
@@ -1778,31 +1800,6 @@ actor ProviderStatus {
         await refreshAvailabilityState()
     }
 
-    func syncRemoteCBAdmissionHold(active: Bool, expectedEndAt: Date?) async {
-        remoteCBHoldEpoch &+= 1
-        let epoch = remoteCBHoldEpoch
-        if active {
-            pendingRemoteCBHold = (true, expectedEndAt)
-            if cbAdmissionHold.active {
-                if cbAdmissionHold.expectedEndAt != expectedEndAt {
-                    cbAdmissionHold.expectedEndAt = expectedEndAt
-                }
-                pendingRemoteCBHold = nil
-                return
-            }
-            let failure = await beginSelfCheckAdmissionHold(expectedEndAt: expectedEndAt)
-            guard remoteCBHoldEpoch == epoch else { return }
-            if failure == nil {
-                pendingRemoteCBHold = nil
-            }
-        } else {
-            pendingRemoteCBHold = nil
-            if cbAdmissionHold.active {
-                await endSelfCheckAdmissionHold(outcome: "remote_engine_cleared")
-            }
-        }
-    }
-
     func syncRemoteRuntimeMetadata(
         modelID: String?,
         modelHash: String?,
@@ -1854,10 +1851,14 @@ actor ProviderStatus {
             self.modelLoaded = modelLoaded
             changed = true
             if !modelLoaded {
-                transition(to: .unavailable, reason: "remote_model_unloaded")
-            } else if status == .unavailable {
+                if status != .draining {
+                    transition(to: .unavailable, reason: "remote_model_unloaded")
+                }
+            } else if status == .unavailable,
+                      Self.shouldPromoteUnavailableToReadyOnRemoteLoad(reason: transitionReason) {
                 transition(to: .ready, reason: "remote_model_loaded")
             }
+            publishPreflightView()
         }
         let targetContext = maxContextTokens ?? capacity.maxContextTokens
         let targetSource = maxContextSource ?? capacity.maxContextSource
@@ -1898,19 +1899,6 @@ actor ProviderStatus {
         if changed {
             await refreshAvailabilityState()
         }
-    }
-
-    func updateRemoteSlotsTotal(_ slotsTotal: Int) async {
-        let bounded = max(1, slotsTotal)
-        guard capacity.maxConcurrency != bounded else { return }
-        capacity = ProviderCapacity(
-            maxContextOverride: capacity.maxContextTokens,
-            maxConcurrencyOverride: bounded,
-            throughputTPSEstimate: capacity.throughputTPSEstimate,
-            maxContextSource: capacity.maxContextSource,
-            throughputProbe: capacity.throughputProbe
-        )
-        await refreshAvailabilityState()
     }
 
     private func refreshAvailabilityState() async {

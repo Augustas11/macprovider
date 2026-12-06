@@ -82,6 +82,8 @@ struct AutoUpdater: Sendable {
     typealias EvictStaleLocalStatusOwner = @Sendable (_ targetVersion: String, _ expectedExecutablePath: String) async -> Void
     typealias LocalStatusProbe = @Sendable (_ port: Int) async throws -> [String: Any]
     typealias ReloadRestoredEngine = @Sendable (URL) throws -> Void
+    typealias ReloadEngineBeforeHandoff = @Sendable (URL) async throws -> Void
+    typealias SetUpdaterEngineReloadInProgress = @Sendable (Bool) async -> Void
     /// Runs `body` on the coordinator session's actor with its live snapshot,
     /// so nothing about the session can change while `body` runs.
     typealias LiveRevocation = @Sendable (_ body: @Sendable (LiveDowngradeAuthorization) throws -> Void) async throws -> Void
@@ -127,6 +129,8 @@ struct AutoUpdater: Sendable {
     let evictStaleLocalStatusOwner: EvictStaleLocalStatusOwner
     let localStatusProbe: LocalStatusProbe
     let reloadRestoredEngine: ReloadRestoredEngine
+    let reloadEngineBeforeHandoff: ReloadEngineBeforeHandoff
+    let setUpdaterEngineReloadInProgress: SetUpdaterEngineReloadInProgress
 
     init(
         config: AppConfig,
@@ -142,7 +146,7 @@ struct AutoUpdater: Sendable {
         trustProvider: @escaping TrustProvider,
         drain: @escaping Drain,
         sendReady: @escaping SendReady,
-        restartLaunchd: @escaping Restart = { try AutoUpdater.restartLaunchdIfInstalled() },
+        restartLaunchd: Restart? = nil,
         fenceReloadJobs: @escaping FenceReloadJobs = { try AutoUpdater.fenceReloadJobsIfInstalled() },
         currentBinaryURL: @escaping @Sendable () -> URL? = {
             AutoUpdateMarkerStore().resolveCanonicalInstallBinary(
@@ -162,9 +166,9 @@ struct AutoUpdater: Sendable {
                 expectedExecutablePath: expectedExecutablePath
             )
         },
-        reloadRestoredEngine: @escaping ReloadRestoredEngine = { home in
-            try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
-        }
+        reloadRestoredEngine: ReloadRestoredEngine? = nil,
+        reloadEngineBeforeHandoff: ReloadEngineBeforeHandoff? = nil,
+        setUpdaterEngineReloadInProgress: @escaping SetUpdaterEngineReloadInProgress = { _ in }
     ) {
         self.config = config
         self.currentVersion = currentVersion
@@ -179,7 +183,21 @@ struct AutoUpdater: Sendable {
         self.trustProvider = trustProvider
         self.drain = drain
         self.sendReady = sendReady
-        self.restartLaunchd = restartLaunchd
+        if let restartLaunchd {
+            self.restartLaunchd = restartLaunchd
+            self.reloadRestoredEngine = reloadRestoredEngine ?? { _ in }
+            self.reloadEngineBeforeHandoff = reloadEngineBeforeHandoff ?? { _ in }
+        } else {
+            self.restartLaunchd = { try AutoUpdater.restartLaunchdIfInstalled(reloadEngine: false) }
+            self.reloadRestoredEngine = reloadRestoredEngine ?? { home in
+                try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
+            }
+            self.reloadEngineBeforeHandoff = reloadEngineBeforeHandoff ?? { home in
+                try await Task.detached(priority: .userInitiated) {
+                    try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
+                }.value
+            }
+        }
         self.fenceReloadJobs = fenceReloadJobs
         self.currentBinaryURL = currentBinaryURL
         self.rollbackObserverAvailable = rollbackObserverAvailable
@@ -189,7 +207,7 @@ struct AutoUpdater: Sendable {
         self.lifecycleLeaseStore = lifecycleLeaseStore
         self.evictStaleLocalStatusOwner = evictStaleLocalStatusOwner
         self.localStatusProbe = localStatusProbe
-        self.reloadRestoredEngine = reloadRestoredEngine
+        self.setUpdaterEngineReloadInProgress = setUpdaterEngineReloadInProgress
     }
 
     /// Lightweight outcome of a single coordinator-recommendation cycle, used by
@@ -513,6 +531,7 @@ struct AutoUpdater: Sendable {
                     operationID: "autoupdate:\(updateID)",
                     targetVersion: target,
                     readinessTimeoutSeconds: prepared.compatibilityManifest.readinessTimeoutSeconds,
+                    maintenanceLeaseDurationSeconds: prepared.compatibilityManifest.maintenanceLeaseSeconds,
                     // The restart into the older release runs inside the same
                     // critical section; a refusal rolls the swap back.
                     restartCriticalSection: downgradeCriticalSection(
@@ -530,6 +549,7 @@ struct AutoUpdater: Sendable {
                 if let maintenanceLease {
                     _ = try? lifecycleLeaseStore.clear(ifLeaseID: maintenanceLease.leaseID)
                 }
+                await setUpdaterEngineReloadInProgress(false)
                 startupHandoffPrepared = false
                 await fail(updateID: updateID, target: target, phase: .restart, failure: .other, reason: Self.redactedReason(for: error), extraMetadata: downgradeMetadata)
                 return .forwardProgress
@@ -761,7 +781,8 @@ struct AutoUpdater: Sendable {
                     maintenanceLease: maintenanceLease,
                     operationID: "autoupdate:\(updateID)",
                     targetVersion: providerTarget,
-                    readinessTimeoutSeconds: prepared.compatibilityManifest.readinessTimeoutSeconds
+                    readinessTimeoutSeconds: prepared.compatibilityManifest.readinessTimeoutSeconds,
+                    maintenanceLeaseDurationSeconds: prepared.compatibilityManifest.maintenanceLeaseSeconds
                 )
                 startupHandoffPrepared = true
             } catch {
@@ -772,6 +793,7 @@ struct AutoUpdater: Sendable {
                 if let maintenanceLease {
                     _ = try? lifecycleLeaseStore.clear(ifLeaseID: maintenanceLease.leaseID)
                 }
+                await setUpdaterEngineReloadInProgress(false)
                 startupHandoffPrepared = false
                 await failR005(target: providerTarget, phase: .restart, failure: .other, reason: Self.redactedReason(for: error))
                 return
@@ -896,6 +918,7 @@ struct AutoUpdater: Sendable {
         operationID: String,
         targetVersion: String,
         readinessTimeoutSeconds: Int,
+        maintenanceLeaseDurationSeconds: Int = 600,
         restartCriticalSection: CriticalSection? = nil
     ) async throws {
         guard let lease = maintenanceLease,
@@ -905,6 +928,26 @@ struct AutoUpdater: Sendable {
         else {
             throw ProviderLifecycleLeaseError.invalidHandoffField("provider_id")
         }
+        await setUpdaterEngineReloadInProgress(true)
+        let leaseStore = lifecycleLeaseStore
+        let leaseID = lease.leaseID
+        let leaseRenewalDuration = TimeInterval(max(60, maintenanceLeaseDurationSeconds))
+        let renewalTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                if Task.isCancelled { break }
+                _ = try? leaseStore.renew(leaseID: leaseID, duration: leaseRenewalDuration)
+            }
+        }
+        do {
+            try await reloadEngineBeforeHandoff(markerStore.homeDirectory)
+        } catch {
+            renewalTask.cancel()
+            throw error
+        }
+        renewalTask.cancel()
+        _ = try? leaseStore.renew(leaseID: leaseID, duration: leaseRenewalDuration)
+
         _ = try lifecycleLeaseStore.prepareStartupHandoff(
             maintenanceLeaseID: lease.leaseID,
             operationID: operationID,
@@ -1014,14 +1057,21 @@ struct AutoUpdater: Sendable {
         maintenanceLease: ProviderLifecycleLeaseRecord?,
         operationID: String,
         targetVersion: String,
-        readinessTimeoutSeconds: Int
+        readinessTimeoutSeconds: Int,
+        maintenanceLeaseDurationSeconds: Int = 600
     ) async throws {
-        try await prepareStartupHandoffEvictAndRestart(
-            maintenanceLease: maintenanceLease,
-            operationID: operationID,
-            targetVersion: targetVersion,
-            readinessTimeoutSeconds: readinessTimeoutSeconds
-        )
+        do {
+            try await prepareStartupHandoffEvictAndRestart(
+                maintenanceLease: maintenanceLease,
+                operationID: operationID,
+                targetVersion: targetVersion,
+                readinessTimeoutSeconds: readinessTimeoutSeconds,
+                maintenanceLeaseDurationSeconds: maintenanceLeaseDurationSeconds
+            )
+        } catch {
+            await setUpdaterEngineReloadInProgress(false)
+            throw error
+        }
     }
 
     func rollbackCommittedSwapAfterRestartFailureForTest(_ marker: AutoUpdatePendingMarker) {
@@ -1501,7 +1551,7 @@ struct AutoUpdater: Sendable {
             && manifest.launchdDomain == "gui/\(uid)"
     }
 
-    static func restartLaunchdIfInstalled() throws {
+    static func restartLaunchdIfInstalled(reloadEngine: Bool = true) throws {
         let homeDirectory = FileManager.default.homeDirectoryForCurrentUser
         let launchAgents = homeDirectory.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
         let hasProviderPlist = [
@@ -1525,7 +1575,8 @@ struct AutoUpdater: Sendable {
                     arguments: arguments,
                     allowFailure: allowFailure
                 )
-            }
+            },
+            reloadEngine: reloadEngine
         )
     }
 

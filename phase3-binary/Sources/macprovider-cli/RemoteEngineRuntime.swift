@@ -33,6 +33,16 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     private var expectedModelValidator: (@Sendable (EngineRuntimeSnapshot?) throws -> Void)?
     private var isHandlingDisconnect = false
     private var isDetached = false
+    private var updaterEngineReloadInProgress = false
+
+    func setUpdaterEngineReloadInProgress(_ inProgress: Bool) {
+        updaterEngineReloadInProgress = inProgress
+        if !inProgress, !isDetached, !client.isConnected, !isHandlingDisconnect {
+            Task { [weak self] in
+                await self?.handleChannelDisconnected()
+            }
+        }
+    }
 
     init(
         socketURL: URL,
@@ -63,7 +73,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     }
 
     /// F-5: Consume all incoming engine event pushes strictly in order via one serial AsyncStream consumer.
-    func attachEventObserver() {
+    func attachEventObserver() async {
         eventConsumerTask?.cancel()
         eventStreamContinuation?.finish()
         let (stream, continuation) = AsyncStream<EngineEventPush>.makeStream()
@@ -81,6 +91,9 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             Task { [weak self] in
                 await self?.handleChannelDisconnected()
             }
+        }
+        if client.isConnected, let cached = client.latestSnapshot() {
+            _ = await applySnapshotIfNewer(cached)
         }
         if !client.isConnected {
             Task { [weak self] in
@@ -187,10 +200,15 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             }
         }
 
-        let reconnectDeadline = Date().addingTimeInterval(min(attachTimeoutSeconds, 60))
+        var reconnectDeadline = Date().addingTimeInterval(min(attachTimeoutSeconds, 60))
         var attempt = 0
-        while Date() < reconnectDeadline {
+        while Date() < reconnectDeadline || updaterEngineReloadInProgress {
             if isDetached { return }
+            if updaterEngineReloadInProgress {
+                reconnectDeadline = Date().addingTimeInterval(min(attachTimeoutSeconds, 60))
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                continue
+            }
             attempt += 1
             let sleepSeconds: Double = switch attempt {
             case 1: 0.25
@@ -225,12 +243,15 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                     if snap.instanceID != lastAppliedInstanceID {
                         lastAppliedSnapshotSequence = 0
                     }
-                    _ = await applySnapshotIfNewer(snap)
+                    let applied = await applySnapshotIfNewer(snap)
+                    if !applied, let newer = latestEngineSnapshot, let providerStatus {
+                        await enqueueProviderStatusSync(providerStatus, from: newer)
+                    }
                 }
                 if latestEngineSnapshot?.modelLoaded == true,
                    client.isConnected,
                    !isDetached {
-                    await providerStatus?.setState(.ready, reason: "engine_ipc_reconnected")
+                    await providerStatus?.markRemoteEngineReconnected(reason: "engine_ipc_reconnected")
                 }
                 if isDetached { return }
                 guard client.isConnected else {

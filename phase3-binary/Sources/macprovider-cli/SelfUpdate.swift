@@ -1543,6 +1543,58 @@ struct SelfUpdate {
             }
             throw error
         }
+        let preReloadedEngineForRestart = restartLaunchd == nil
+            && replaceBinary == nil
+            && hasInstalledProviderLaunchdPlist()
+        if preReloadedEngineForRestart {
+            let leaseDuration = TimeInterval(compatibilityManifest?.maintenanceLeaseSeconds ?? 10 * 60)
+            let lease = maintenanceLease
+            let renewalTask: Task<Void, Never>? = lease.map { activeLease in
+                let store = lifecycleLeaseStore
+                return Task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 30_000_000_000)
+                        if Task.isCancelled { break }
+                        _ = try? store.renew(leaseID: activeLease.leaseID, duration: leaseDuration)
+                    }
+                }
+            }
+            let homeDir = markerStore.homeDirectory
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try Self.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: homeDir)
+                }.value
+                renewalTask?.cancel()
+                if let lease {
+                    _ = try? lifecycleLeaseStore.renew(leaseID: lease.leaseID, duration: leaseDuration)
+                }
+            } catch let restartError {
+                renewalTask?.cancel()
+                do {
+                    _ = try lifecycleStateStore.transition(
+                        to: .rollbackInProgress,
+                        reasonCode: "updated_service_restart_failed",
+                        writer: .updater,
+                        compatibilitySetID: compatibilityManifest?.compatibilitySetID,
+                        operationID: lifecycleOperationID
+                    )
+                    try restoreAppliedUpdate(pendingMarker, reloadLaunchdJobs: rollbackReplacement == nil)
+                    if let maintenanceLease {
+                        _ = try? lifecycleLeaseStore.clear(ifLeaseID: maintenanceLease.leaseID)
+                    }
+                    startupHandoffPrepared = false
+                } catch let rollbackError {
+                    throw UpdateError.restartFailedRollbackFailed(
+                        restart: String(describing: restartError),
+                        rollback: String(describing: rollbackError)
+                    )
+                }
+                throw UpdateError.restartFailedRollbackRestored(
+                    restart: String(describing: restartError),
+                    recoveryCommand: restartRecoveryCommand()
+                )
+            }
+        }
         if let lease = maintenanceLease, let current {
             do {
                 guard let providerID = providerID?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1575,7 +1627,7 @@ struct SelfUpdate {
             if let restartLaunchd {
                 try restartLaunchd()
             } else {
-                try restartLaunchdIfInstalled()
+                try restartLaunchdIfInstalled(reloadEngine: !preReloadedEngineForRestart)
             }
         } catch let restartError {
             do {
@@ -1675,12 +1727,21 @@ struct SelfUpdate {
         guard let pendingMarker else {
             throw UpdateError.rollbackUnavailable
         }
-        let restored = try markerStore.restoreBackupAwaitingPreviousReadiness(pendingMarker)
+        let home = markerStore.homeDirectory
+        let shouldReloadEngineBeforeDeadlineBump = reloadLaunchdJobs && restartLaunchd == nil
+        let restored = try markerStore.restoreBackupAwaitingPreviousReadiness(
+            pendingMarker,
+            beforeMarkAwaitingReadiness: {
+                if shouldReloadEngineBeforeDeadlineBump {
+                    try Self.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
+                }
+            }
+        )
         if reloadLaunchdJobs {
             if let restartLaunchd {
                 try restartLaunchd()
             } else {
-                try restartLaunchdIfInstalled()
+                try restartLaunchdIfInstalled(reloadEngine: false)
             }
         }
         if restored.transactionState == nil {
@@ -2071,10 +2132,11 @@ struct SelfUpdate {
         return false
     }
 
-    private func restartLaunchdIfInstalled() throws {
-        let homeDirectory = FileManager.default.homeDirectoryForCurrentUser
+    private func hasInstalledProviderLaunchdPlist(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
         let launchAgents = homeDirectory.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
-        let hasProviderPlist = [
+        return [
             Self.launchdLabel,
             Self.legacyLaunchdLabel,
         ].contains { label in
@@ -2082,7 +2144,11 @@ struct SelfUpdate {
                 atPath: launchAgents.appendingPathComponent("\(label).plist").path
             )
         }
-        guard hasProviderPlist else {
+    }
+
+    private func restartLaunchdIfInstalled(reloadEngine: Bool = true) throws {
+        let homeDirectory = FileManager.default.homeDirectoryForCurrentUser
+        guard hasInstalledProviderLaunchdPlist(homeDirectory: homeDirectory) else {
             return
         }
         do {
@@ -2096,7 +2162,8 @@ struct SelfUpdate {
                         arguments: arguments,
                         allowFailure: allowFailure
                     )
-                }
+                },
+                reloadEngine: reloadEngine
             )
         } catch {
             throw LaunchdRestartFailure(
@@ -2277,7 +2344,8 @@ struct SelfUpdate {
         servicePresent: (String) throws -> Bool,
         loadedServiceLabels: () throws -> [String],
         runLaunchctl: ([String], Bool) throws -> Void,
-        waitForEngineSocket: ((URL, uid_t) throws -> Void)? = nil
+        waitForEngineSocket: ((URL, uid_t) throws -> Void)? = nil,
+        reloadEngine: Bool = true
     ) throws {
         let launchAgents = homeDirectory.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
         let watchdogPlist = launchAgents.appendingPathComponent("\(watchdogLaunchdLabel).plist")
@@ -2327,39 +2395,41 @@ struct SelfUpdate {
                 throw error
             }
         }
-        if FileManager.default.fileExists(atPath: enginePlist.path) {
-            do {
-                if try servicePresent(engineLaunchdLabel) {
+        if reloadEngine {
+            if FileManager.default.fileExists(atPath: enginePlist.path) {
+                do {
+                    if try servicePresent(engineLaunchdLabel) {
+                        try fenceLaunchdServiceIfPresent(
+                            label: engineLaunchdLabel,
+                            uid: uid,
+                            servicePresent: servicePresent,
+                            runLaunchctl: runLaunchctl
+                        )
+                    } else if try serviceLoaded(engineLaunchdLabel) {
+                        try runLaunchctl(["bootout", "\(domain)/\(engineLaunchdLabel)"], false)
+                    }
+                    try runLaunchctl(["bootstrap", domain, enginePlist.path], false)
+                    if let waitForEngineSocket {
+                        try waitForEngineSocket(homeDirectory, uid)
+                    } else {
+                        try defaultWaitForEngineSocket(homeDirectory: homeDirectory, uid: uid, serviceLoaded: serviceLoaded)
+                    }
+                } catch {
+                    try? removeLaunchdHelperIfPresent(providerReloadPlist)
+                    throw error
+                }
+            } else if try servicePresent(engineLaunchdLabel) {
+                do {
                     try fenceLaunchdServiceIfPresent(
                         label: engineLaunchdLabel,
                         uid: uid,
                         servicePresent: servicePresent,
                         runLaunchctl: runLaunchctl
                     )
-                } else if try serviceLoaded(engineLaunchdLabel) {
-                    try runLaunchctl(["bootout", "\(domain)/\(engineLaunchdLabel)"], false)
+                } catch {
+                    try? removeLaunchdHelperIfPresent(providerReloadPlist)
+                    throw error
                 }
-                try runLaunchctl(["bootstrap", domain, enginePlist.path], false)
-                if let waitForEngineSocket {
-                    try waitForEngineSocket(homeDirectory, uid)
-                } else {
-                    try defaultWaitForEngineSocket(homeDirectory: homeDirectory, uid: uid, serviceLoaded: serviceLoaded)
-                }
-            } catch {
-                try? removeLaunchdHelperIfPresent(providerReloadPlist)
-                throw error
-            }
-        } else if try servicePresent(engineLaunchdLabel) {
-            do {
-                try fenceLaunchdServiceIfPresent(
-                    label: engineLaunchdLabel,
-                    uid: uid,
-                    servicePresent: servicePresent,
-                    runLaunchctl: runLaunchctl
-                )
-            } catch {
-                try? removeLaunchdHelperIfPresent(providerReloadPlist)
-                throw error
             }
         }
         do {

@@ -706,6 +706,10 @@ actor CoordinatorClient {
     private var inferenceRelay: InferenceRelay?
     private let localUsageStore: LocalUsageStore?
     private static let fleetConversationCacheAuthority = FleetConversationCacheAuthority()
+    private let fleetConversationCacheAuthorityOverride: FleetConversationCacheAuthority?
+    private var localFleetConversationCacheAuthority: FleetConversationCacheAuthority {
+        fleetConversationCacheAuthorityOverride ?? Self.fleetConversationCacheAuthority
+    }
     private let relayBlindRuntime: RelayBlindProviderRuntime?
     private let privacyPostureProbe: (any PrivacyPostureProbe)?
     private let privacyPostureResponder: PrivacyPostureResponder?
@@ -1053,6 +1057,7 @@ actor CoordinatorClient {
         lifecycleOperationID: String? = nil,
         operatorPausedInitially: Bool = false,
         localUsageStore: LocalUsageStore? = nil,
+        fleetConversationCacheAuthority: FleetConversationCacheAuthority? = nil,
         watchdogExitPreparation: @escaping @Sendable () -> Void = {},
         // Issue #189: injectable in tests; production uses Darwin.exit(1)
         // so the launchd KeepAlive contract recovers the wedged process.
@@ -1108,6 +1113,7 @@ actor CoordinatorClient {
         self.appConfig = config
         self.providerStatus = providerStatus
         self.localUsageStore = localUsageStore
+        self.fleetConversationCacheAuthorityOverride = fleetConversationCacheAuthority
         self.drainTimeoutSeconds = config.drainTimeoutSeconds
         // SPEC-001 v1.1.2 / SPEC-002 v1.0.4 F-2: provider_id is the operator-issued
         // stable identifier matching coordinator's config.providers[] map. If unset,
@@ -2677,7 +2683,7 @@ actor CoordinatorClient {
             },
             privacyClassBeta: appConfig.privacyClassBeta,
             postureProbe: privacyPostureProbe,
-            fleetCacheAuthority: (modelRuntime is RemoteEngineRuntime) ? nil : Self.fleetConversationCacheAuthority,
+            fleetCacheAuthority: (modelRuntime is RemoteEngineRuntime) ? nil : localFleetConversationCacheAuthority,
             fleetCacheCoordinator: (modelRuntime as? RemoteEngineRuntime).map { RemoteFleetCacheCoordinator(runtime: $0) },
             purgeFleetConversation: { [modelRuntime] conversationKey in
                 guard let runtime = modelRuntime as? any EngineControlProviding else { return false }
@@ -7852,7 +7858,8 @@ actor CoordinatorClient {
     }
 
     private func makeCoordinatorRecommendationUpdater() -> AutoUpdater {
-        AutoUpdater(
+        let remoteEngine = bootModelRuntime as? RemoteEngineRuntime
+        return AutoUpdater(
             config: appConfig,
             currentVersion: Self.binaryVersion,
             providerStatus: providerStatus,
@@ -7863,7 +7870,10 @@ actor CoordinatorClient {
             markerStore: autoupdateMarkerStore,
             trustProvider: { await self.currentAutoupdateTrustState() },
             drain: { target in try await self.autoupdateDrain(target: target) },
-            sendReady: { try await self.sendStateUpdate(state: .ready, reason: "autoupdate_timeout_skipped_ready") }
+            sendReady: { try await self.sendStateUpdate(state: .ready, reason: "autoupdate_timeout_skipped_ready") },
+            setUpdaterEngineReloadInProgress: { inProgress in
+                await remoteEngine?.setUpdaterEngineReloadInProgress(inProgress)
+            }
         )
     }
 
@@ -8117,6 +8127,7 @@ actor CoordinatorClient {
         // live session state (not captured here), and falls back to the local drain
         // if the session dropped between discovery and drain. Signed-release
         // authority for the swap is unchanged.
+        let remoteEngine = bootModelRuntime as? RemoteEngineRuntime
         let updater = AutoUpdater(
             config: appConfig,
             currentVersion: Self.binaryVersion,
@@ -8124,7 +8135,10 @@ actor CoordinatorClient {
             markerStore: autoupdateMarkerStore,
             trustProvider: { await self.currentAutoupdateTrustState() },
             drain: { target in await self.signedRecoveryDrain(target: target) },
-            sendReady: { try await self.signedRecoverySendReady() }
+            sendReady: { try await self.signedRecoverySendReady() },
+            setUpdaterEngineReloadInProgress: { inProgress in
+                await remoteEngine?.setUpdaterEngineReloadInProgress(inProgress)
+            }
         )
         var attribution: [String: String] = [:]
         var preSwapGuard: (@Sendable () async -> String?)?
@@ -9725,7 +9739,7 @@ actor CoordinatorClient {
         if modelRuntime is RemoteEngineRuntime {
             return await runtime.isFleetCachePurgeReady()
         }
-        guard Self.fleetConversationCacheAuthority.isAvailable else { return false }
+        guard localFleetConversationCacheAuthority.isAvailable else { return false }
         return await runtime.isFleetCachePurgeReady()
     }
 

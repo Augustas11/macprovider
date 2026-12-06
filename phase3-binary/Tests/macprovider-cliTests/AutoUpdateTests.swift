@@ -5690,6 +5690,114 @@ final class AutoUpdateTests: XCTestCase {
         XCTAssertEqual(pending.markerDeadline, activeMarker.markerDeadline)
         XCTAssertNotEqual(pending.transactionState, .awaitingPreviousReadiness)
     }
+
+    func testStageBEngineReloadExceedingHandoffDurationPreparesFreshUnexpiredHandoff() async throws {
+        let fixture = try TempHome()
+        let store = AutoUpdateMarkerStore(homeDirectory: fixture.url)
+        let binDir = fixture.url.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let binary = binDir.appendingPathComponent("macprovider-cli")
+        try Data("new-stage-b-binary".utf8).write(to: binary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+        let binarySHA256 = try AutoUpdateMarkerStore.sha256(file: binary)
+
+        let t0WallMs: Int64 = 1_784_016_000_000
+        let t0MonoNs: Int64 = 500_000_000_000
+        let fakeClock = LockedFakeLeaseClock(wallMilliseconds: t0WallMs, monotonicNanoseconds: t0MonoNs)
+        let leaseEnv = ProviderLifecycleLeaseEnvironment(
+            wallMilliseconds: { fakeClock.wallMilliseconds },
+            monotonicNanoseconds: { fakeClock.monotonicNanoseconds },
+            bootSession: { "boot-stage-b" },
+            processStartMicroseconds: { _ in 123_456 },
+            processID: { 4_321 },
+            launchdServiceProcessID: { label in
+                label == SelfUpdate.launchdLabel ? 4_321 : nil
+            },
+            executablePath: { pid in
+                pid == 4_321 ? binary.path : nil
+            },
+            executableSHA256: { path in
+                path == binary.path ? binarySHA256 : nil
+            }
+        )
+        let leaseStore = ProviderLifecycleLeaseStore(
+            url: ProviderLifecycleLeaseStore.candidateURL(rootDirectory: fixture.url),
+            environment: leaseEnv
+        )
+        let operationID = "autoupdate:bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+        let lease = try leaseStore.acquire(kind: .maintenance, operationID: operationID, duration: 600)
+
+        var config = AppConfig.defaults(configPath: fixture.url.appendingPathComponent("config.yaml").path)
+        config.providerID = "provider-stage-b"
+        let order = LockedStringRecorder()
+        let updater = AutoUpdater(
+            config: config,
+            currentVersion: "1.8.109",
+            providerStatus: ProviderStatus(
+                modelID: "mlx-community/Test-Model",
+                modelLoaded: true,
+                capacity: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: nil)
+            ),
+            markerStore: store,
+            trustProvider: {
+                AutoUpdateTrustState(
+                    v2Accepted: true,
+                    tier: "pinned",
+                    encryptedLegValid: true,
+                    attestationRequired: false,
+                    attestationSatisfied: true,
+                    tokenConfigured: true,
+                    tokenValidated: true,
+                    bearerlessDuplicate: false,
+                    connected: true
+                )
+            },
+            drain: { _ in true },
+            sendReady: {},
+            restartLaunchd: { order.append("restart") },
+            fenceReloadJobs: {},
+            currentBinaryURL: { binary },
+            rollbackObserverAvailable: { true },
+            launchdProviderAvailable: { true },
+            lifecycleLeaseStore: leaseStore,
+            evictStaleLocalStatusOwner: { _, _ in order.append("evict") },
+            reloadEngineBeforeHandoff: { _ in
+                order.append("reload_engine")
+                // Engine cold-load + socket wait exceeds the 60 s startup handoff window.
+                fakeClock.advance(seconds: 90)
+            },
+            setUpdaterEngineReloadInProgress: { inProgress in
+                order.append("reload_guard:\(inProgress)")
+            }
+        )
+
+        try await updater.prepareStartupHandoffEvictAndRestartForTest(
+            maintenanceLease: lease,
+            operationID: operationID,
+            targetVersion: "1.8.110",
+            readinessTimeoutSeconds: 300,
+            maintenanceLeaseDurationSeconds: 600
+        )
+
+        XCTAssertEqual(order.snapshot(), ["reload_guard:true", "reload_engine", "evict", "restart"])
+        guard case let .valid(record) = leaseStore.inspect() else {
+            XCTFail("expected valid lease with freshly prepared startup handoff")
+            return
+        }
+        let handoff = try XCTUnwrap(record.startupHandoff)
+        XCTAssertEqual(handoff.state, .prepared)
+        XCTAssertEqual(handoff.issuedWallMilliseconds, t0WallMs + 90_000)
+        XCTAssertEqual(handoff.expiresWallMilliseconds, t0WallMs + 150_000)
+
+        fakeClock.advance(seconds: 5)
+        let adopted = try leaseStore.adoptStartupHandoff(
+            operationID: operationID,
+            providerID: "provider-stage-b",
+            serviceIdentity: SelfUpdate.launchdLabel
+        )
+        XCTAssertEqual(adopted.kind, .startup)
+        XCTAssertEqual(adopted.startupHandoff?.state, .adopted)
+    }
 }
 
 private extension ISO8601DateFormatter {
@@ -5736,6 +5844,32 @@ private final class LockedStringRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return values
+    }
+}
+
+private final class LockedFakeLeaseClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentWallMilliseconds: Int64
+    private var currentMonotonicNanoseconds: Int64
+
+    init(wallMilliseconds: Int64, monotonicNanoseconds: Int64) {
+        self.currentWallMilliseconds = wallMilliseconds
+        self.currentMonotonicNanoseconds = monotonicNanoseconds
+    }
+
+    var wallMilliseconds: Int64 {
+        lock.lock(); defer { lock.unlock() }; return currentWallMilliseconds
+    }
+
+    var monotonicNanoseconds: Int64 {
+        lock.lock(); defer { lock.unlock() }; return currentMonotonicNanoseconds
+    }
+
+    func advance(seconds: Int64) {
+        lock.lock()
+        currentWallMilliseconds += seconds * 1_000
+        currentMonotonicNanoseconds += seconds * 1_000_000_000
+        lock.unlock()
     }
 }
 
