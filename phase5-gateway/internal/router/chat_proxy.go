@@ -446,9 +446,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// coordinator buffers the whole response and there is no intermediate
 	// phase to observe. Both are measured from gateway first byte of request
 	// (AC-V2-9), so this is not a budget extension for non-streaming.
+	// The prompt estimate also sizes the stream ceiling (SPEC-006 §17.5.1), so
+	// it is taken here, after the last rewrite of body above.
+	promptEstimate := estimatePromptTokens(body)
 	requestBound := s.cfg.NonStreamRequestTimeout()
 	if chat.Stream {
-		requestBound = s.effectiveStreamCeiling(maxTokens, structuredStreaming)
+		requestBound = s.effectiveStreamCeiling(maxTokens, promptEstimate, structuredStreaming)
 		deadlines.armCeiling(requestBound)
 	} else {
 		deadlines.armPhaseFromStart(deadlinePhaseNonStreamWall, requestBound)
@@ -593,7 +596,6 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			}()
 		}
 	}
-	promptEstimate := estimatePromptTokens(body)
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 		adapter.setPromptEstimate(promptEstimate)
 	}
@@ -2386,10 +2388,7 @@ func adaptiveDecodeIdleTimeout(model string, cfg config.Config, contextTokens in
 		prefill := sharedMax
 		if contextTokens > 0 {
 			maxSeconds := int64(sharedMax / time.Second)
-			seconds := contextTokens / rate
-			if contextTokens%rate != 0 {
-				seconds++
-			}
+			seconds := cfg.PrefillAllowanceSeconds(contextTokens)
 			if seconds < maxSeconds {
 				prefill = time.Duration(seconds) * time.Second
 			}

@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.97 (2026-12-05, conversation keys scoped per credential)
+**Version:** 0.9.98 (2026-12-06, stream ceiling grants prompt prefill time)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.98 (2026-12-06):** Amend §17.5.1 and SPEC-006-R026. The stream ceiling now adds the prompt's prefill allowance, `ceil(estimated_prompt_tokens / first_token_prefill_tokens_per_second)` seconds, to both the max_tokens term and its `coordinator_request_seconds` floor, still capped by `stream_ceiling_max_seconds`. Before, a cold 122K-token GLM prompt with `max_tokens` 8 got the 300 s floor while its first-token phase allowed 1520 s, so the ceiling cut the stream mid-prefill with `request_timeout`. A relay-blind envelope uses its validated `input_token_upper_bound` as the prompt estimate. Structured-output streams keep the SPEC-019 300 s sub-ceiling.
 
 **Change log v0.9.97 (2026-12-05):** Amend §1.3 and SPEC-006-R012/R014 (§5.4.1). The `conv:` key is now scoped to the credential that sent the request as well as the account: the API key id (`key:<key_id>`) or the wallet session id (`wallet_session:<session_id>`). Two keys or wallet sessions of one account therefore never share a provider prompt cache, so one cannot read cache hits or timing to test guesses about the other's prompts. The HMAC now length-prefixes each field under the domain `spec006-v0.8-sticky-conversation-v2`. On Chat and Responses, a string `user` field (trimmed, non-empty, at most 256 bytes) also partitions the auto-prefix tag, so an app that names its end users keeps their cached prefixes apart. The gateway's id-less duplicate replay is keyed per API key too. Deploying this changes every key once: provider caches and any sticky entries start cold.
 
@@ -4487,7 +4489,16 @@ Quota settlement MUST follow Section 17.7.
 A streaming request is bounded by a ceiling armed once at gateway first byte
 of request and never re-armed: `clamp(stream_ceiling_floor_seconds +
 max_tokens * stream_ceiling_per_token_ms, >= coordinator_request_seconds, <=
-stream_ceiling_max_seconds)`, default maximum 3600 s. A plain stream that
+stream_ceiling_max_seconds)`, default maximum 3600 s. (v0.9.98) Both the
+max_tokens term and the `coordinator_request_seconds` floor are first raised by
+the prompt's prefill allowance, `ceil(estimated_prompt_tokens /
+first_token_prefill_tokens_per_second)` seconds (SPEC-006-R026), the same
+allowance the first-token phase grants; the maximum still binds, and a
+`coordinator_request_seconds` above it still floors the result. The ceiling
+counts from the first byte of the request and the first-token phase from the
+commit of streaming headers, so admission time still counts against the
+ceiling. A relay-blind envelope, whose prompt the gateway cannot see, uses its
+validated `input_token_upper_bound` as the prompt estimate. A plain stream that
 reaches it MUST end as specified in SPEC-006-R024 (`request_timeout`).
 Structured-output streams keep the SPEC-019 AC-V2-9 300 s sub-ceiling and its
 `provider_timeout` envelope. The first-token and decode-idle deadlines keep
@@ -5479,7 +5490,8 @@ it), where `first_token` is the existing
 bytes / 4 plus image allowances). `first_token_prefill_tokens_per_second`
 defaults to 100 (DeepSeek-V4 prefills about 280 tok/s on a Studio, so this
 covers a 2.8x slower provider); 0 disables scaling. Bound: the stream ceiling
-still applies from the first byte of the request, and a buyer can extend its
+still applies from the first byte of the request (since v0.9.98 it includes
+the same prefill allowance, §17.5.1), and a buyer can extend its
 own first-token wait only by sending a longer prompt, which the request-body
 cap (§17.1) and its prompt billing already bound. Example: `first_token`
 300 s and a 131k-token prompt give 1611 s.
