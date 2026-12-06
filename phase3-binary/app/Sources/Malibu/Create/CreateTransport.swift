@@ -34,17 +34,18 @@ enum CreatePhase: String, CaseIterable, Sendable {
     var busy: Bool { ![.idle, .warm, .recoveryRequired].contains(self) }
 }
 
-struct CreateStatus: Equatable, Sendable {
+struct CreateStatus: Equatable, Sendable, Identifiable {
     static let defaultModelName = "stabilityai/sdxl-turbo"
     static let defaultModelSizeBytes: Int64 = 6_941_184_574
 
+    var id: String { "\(phase.rawValue)-\(modelName)-\(modelSizeBytes)" }
     let phase: CreatePhase
     let progress: Double?
     let downloadedBytes: Int64?
     let totalBytes: Int64?
     let physicalMemory: UInt64
     let unavailableReason: String?
-    let modelInstalled: Bool
+    let modelInstalled: Bool?
     let modelName: String
     let modelSizeBytes: Int64
 
@@ -55,7 +56,7 @@ struct CreateStatus: Equatable, Sendable {
         totalBytes: Int64?,
         physicalMemory: UInt64,
         unavailableReason: String?,
-        modelInstalled: Bool = false,
+        modelInstalled: Bool? = nil,
         modelName: String = CreateStatus.defaultModelName,
         modelSizeBytes: Int64 = CreateStatus.defaultModelSizeBytes
     ) {
@@ -97,7 +98,7 @@ struct CreateStatus: Equatable, Sendable {
         } else {
             reason = "This Mac does not have enough available memory to create images."
         }
-        let modelInstalled = (image["model_installed"] as? Bool) ?? false
+        let modelInstalled = image["model_installed"] as? Bool
         let modelName = (image["model_name"] as? String) ?? defaultModelName
         let modelSizeBytes = (image["model_size_bytes"] as? NSNumber)?.int64Value ?? defaultModelSizeBytes
         return Self(phase: phase, progress: progress,
@@ -157,12 +158,21 @@ final class LocalCreateTransport: CreateTransport {
     }
     init() { session = URLSession(configuration: Self.sessionConfiguration()) }
     deinit { session.invalidateAndCancel() }
-    static func request(at endpoint: ChatEndpoint, path: String, body: Data?, operationID: UUID? = nil) -> URLRequest {
+    static func request(
+        at endpoint: ChatEndpoint,
+        path: String,
+        body: Data?,
+        operationID: UUID? = nil,
+        localKey: String? = LocalAPIKeyReader.readLocalKey()
+    ) -> URLRequest {
         var request = URLRequest(url: endpoint.url(path))
         request.httpMethod = "POST"
         request.setValue("local-app", forHTTPHeaderField: "X-MacProvider-Origin")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = path == "/v1/images/generations" ? generationTimeout : 60
+        if let localKey, !localKey.isEmpty {
+            request.setValue("Bearer \(localKey)", forHTTPHeaderField: "Authorization")
+        }
         if let operationID { request.setValue(operationID.uuidString, forHTTPHeaderField: "X-MacProvider-Image-Operation-ID") }
         request.httpBody = body
         return request

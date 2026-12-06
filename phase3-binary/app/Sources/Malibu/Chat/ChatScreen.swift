@@ -156,6 +156,16 @@ struct ChatScreen: View {
                         .accessibilityHidden(true)
                         .frame(width: 0, height: 0)
                         .opacity(0)
+                    Button("Read latest answer") {
+                        if let target = store.turns.last(where: { $0.complete && !$0.answer.isEmpty }) {
+                            speaker.toggle(target.answer, id: target.id)
+                        }
+                    }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .disabled(store.isRunning || store.turns.last(where: { $0.complete && !$0.answer.isEmpty }) == nil)
+                    .accessibilityHidden(true)
+                    .frame(width: 0, height: 0)
+                    .opacity(0)
                 }
                 .buttonStyle(.borderless)
             }
@@ -380,11 +390,7 @@ struct ChatScreen: View {
     @ViewBuilder
     private func readAloud(_ turn: ChatTurn) -> some View {
         if turn.complete && !turn.answer.isEmpty {
-            if turn.id == store.turns.last?.id {
-                speakControl(turn).keyboardShortcut("r", modifiers: [.command, .shift])
-            } else {
-                speakControl(turn)
-            }
+            speakControl(turn)
         }
     }
 

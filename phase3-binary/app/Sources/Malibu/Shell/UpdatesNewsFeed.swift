@@ -52,6 +52,18 @@ struct MalibuNewsItem: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+private final class UpdatesNewsNoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 /// Fetches published Malibu network news, new models, and release highlights
 /// with a 256 KiB cap, ETag caching, and graceful GitHub Releases + offline fallback.
 @MainActor
@@ -67,20 +79,44 @@ final class UpdatesNewsStore: ObservableObject {
     private let feedURL: URL
     private let releasesURL: URL
     private let session: URLSession
+    private let ownedSession: URLSession?
     private let preferences: AppPreferences
     private var cachedETag: String?
     private var lastFetchAttempt: Date?
 
+    private static func makeEphemeralSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 20
+        return URLSession(configuration: config, delegate: UpdatesNewsNoRedirect(), delegateQueue: nil)
+    }
+
     init(
         feedURL: URL = UpdatesNewsStore.newsFeedURL,
         releasesURL: URL = UpdatesNewsStore.gitHubReleasesURL,
-        session: URLSession = .shared,
+        session: URLSession? = nil,
         preferences: AppPreferences = .shared
     ) {
         self.feedURL = feedURL
         self.releasesURL = releasesURL
-        self.session = session
+        if let session {
+            self.session = session
+            self.ownedSession = nil
+        } else {
+            let ephemeral = Self.makeEphemeralSession()
+            self.session = ephemeral
+            self.ownedSession = ephemeral
+        }
         self.preferences = preferences
+    }
+
+    deinit {
+        ownedSession?.invalidateAndCancel()
     }
 
     var hasUnread: Bool {
@@ -112,6 +148,7 @@ final class UpdatesNewsStore: ObservableObject {
         }
         if let releaseItems = await fetchGitHubReleases(), !releaseItems.isEmpty {
             items = releaseItems
+            cachedETag = nil
             lastUpdated = Date()
             sourceNote = "Showing release notes from GitHub."
             return
@@ -123,7 +160,7 @@ final class UpdatesNewsStore: ObservableObject {
         var request = URLRequest(url: feedURL)
         request.timeoutInterval = 10
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let cachedETag {
+        if let cachedETag, lastUpdated != nil {
             request.setValue(cachedETag, forHTTPHeaderField: "If-None-Match")
         }
         guard let (data, response) = try? await LatestReleaseClient.boundedData(for: request, session: session),
@@ -131,15 +168,17 @@ final class UpdatesNewsStore: ObservableObject {
             return nil
         }
         if http.statusCode == 304 {
-            return items
+            return lastUpdated != nil ? items : nil
         }
-        guard (200..<300).contains(http.statusCode) else {
+        guard (200..<300).contains(http.statusCode),
+              let parsed = Self.parseNewsFeed(data),
+              !parsed.isEmpty else {
             return nil
         }
         if let etag = http.value(forHTTPHeaderField: "ETag") {
             cachedETag = etag
         }
-        return Self.parseNewsFeed(data)
+        return parsed
     }
 
     private func fetchGitHubReleases() async -> [MalibuNewsItem]? {
@@ -152,6 +191,18 @@ final class UpdatesNewsStore: ObservableObject {
             return nil
         }
         return Self.parseGitHubReleases(data)
+    }
+
+    static func validatedExternalURL(_ raw: String?) -> URL? {
+        guard let raw, !raw.isEmpty,
+              let components = URLComponents(string: raw),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
+              let host = components.host, !host.isEmpty else {
+            return nil
+        }
+        return components.url
     }
 
     static func parseNewsFeed(_ data: Data) -> [MalibuNewsItem]? {
@@ -168,7 +219,7 @@ final class UpdatesNewsStore: ObservableObject {
             }
             let cat = (entry["category"] as? String).flatMap(MalibuNewsItem.Category.init(rawValue:)) ?? .network
             let date = (entry["published_at"] as? String).flatMap { iso.date(from: $0) }
-            let url = (entry["url"] as? String).flatMap(URL.init(string:))
+            let url = validatedExternalURL(entry["url"] as? String)
             return MalibuNewsItem(id: id, title: title, summary: summary, category: cat, publishedAt: date, url: url)
         }
         return parsed.isEmpty ? nil : parsed
@@ -192,7 +243,7 @@ final class UpdatesNewsStore: ObservableObject {
                 .prefix(2)
                 .joined(separator: " ") ?? "Provider software and Malibu app release."
             let date = (entry["published_at"] as? String).flatMap { iso.date(from: $0) }
-            let url = (entry["html_url"] as? String).flatMap(URL.init(string:))
+            let url = validatedExternalURL(entry["html_url"] as? String)
             return MalibuNewsItem(
                 id: "release-\(tag)",
                 title: name,
@@ -315,9 +366,12 @@ struct UpdatesNewsPopover: View {
         }
         .padding(16)
         .frame(width: 360)
-        .onAppear {
+        .task {
             store.markSeen()
-            Task { await store.refresh() }
+            await store.refresh()
+            if !Task.isCancelled {
+                store.markSeen()
+            }
         }
         .accessibilityIdentifier("malibu.updates.popover")
     }

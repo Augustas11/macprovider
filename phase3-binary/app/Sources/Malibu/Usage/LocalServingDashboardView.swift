@@ -149,7 +149,7 @@ struct LocalServingDashboardView: View {
                     )
                 }
 
-                if totals.requests == 0 && !store.showingPersistedFallback {
+                if totals.requests == 0 && !(store.showingPersistedFallback && store.statsRange == .session && (store.snapshot?.allTime.requests ?? 0) > 0) {
                     ShellPanel {
                         Text("No local requests recorded yet. Start a message in Chat or connect Claude Code / Codex in Apps to measure live prefill and decode speeds.")
                             .font(.caption)

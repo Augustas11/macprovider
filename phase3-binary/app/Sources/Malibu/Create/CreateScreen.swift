@@ -50,7 +50,7 @@ struct CreateScreen: View {
                             Text(reason).foregroundStyle(.secondary)
                             Button("Retry") { Task { await store.refresh(port: ProviderConfig.readHTTPPort()) } }
                         }.accessibilityIdentifier("malibu.create.unavailable")
-                    } else if let status = store.status, !status.modelInstalled, status.phase == .idle {
+                    } else if let status = store.status, status.modelInstalled == false, status.phase == .idle {
                         downloadBanner(status: status)
                     }
 
@@ -133,10 +133,8 @@ struct CreateScreen: View {
             }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
         }
         .accessibilityIdentifier("malibu.create.screen")
-        .sheet(isPresented: $store.showingDownloadConfirm) {
-            if let status = store.status {
-                CreateDownloadConfirmSheet(store: store, status: status)
-            }
+        .sheet(item: $store.pendingDownloadConfirm) { status in
+            CreateDownloadConfirmSheet(store: store, status: status)
         }
         .task {
             while !Task.isCancelled {
@@ -202,7 +200,7 @@ private struct CreateDownloadConfirmSheet: View {
             }
             HStack {
                 Spacer()
-                Button("Cancel") { store.showingDownloadConfirm = false }
+                Button("Cancel") { store.pendingDownloadConfirm = nil }
                     .keyboardShortcut(.cancelAction)
                 Button("Download & Generate") { store.confirmDownloadAndGenerate() }
                     .buttonStyle(.borderedProminent)

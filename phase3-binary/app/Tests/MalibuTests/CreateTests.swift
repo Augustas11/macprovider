@@ -89,12 +89,15 @@ final class CreateTests: XCTestCase {
         XCTAssertEqual(object["seed"] as? Int, 42)
         let operationID = UUID()
         for path in ["/v1/images/generations", "/v1/images/generations/cancel"] {
-            let request = LocalCreateTransport.request(at: try ChatEndpoint(port: 8080), path: path, body: body, operationID: operationID)
-            XCTAssertEqual(request.value(forHTTPHeaderField: "X-MacProvider-Image-Operation-ID"), operationID.uuidString)
-            XCTAssertEqual(request.url?.host, "127.0.0.1")
-            XCTAssertEqual(request.value(forHTTPHeaderField: "X-MacProvider-Origin"), "local-app")
-            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
-            if path == "/v1/images/generations" { XCTAssertEqual(request.timeoutInterval, 24 * 60 * 60) }
+            let unauth = LocalCreateTransport.request(at: try ChatEndpoint(port: 8080), path: path, body: body, operationID: operationID, localKey: nil)
+            XCTAssertEqual(unauth.value(forHTTPHeaderField: "X-MacProvider-Image-Operation-ID"), operationID.uuidString)
+            XCTAssertEqual(unauth.url?.host, "127.0.0.1")
+            XCTAssertEqual(unauth.value(forHTTPHeaderField: "X-MacProvider-Origin"), "local-app")
+            XCTAssertNil(unauth.value(forHTTPHeaderField: "Authorization"))
+            if path == "/v1/images/generations" { XCTAssertEqual(unauth.timeoutInterval, 24 * 60 * 60) }
+
+            let authed = LocalCreateTransport.request(at: try ChatEndpoint(port: 8080), path: path, body: body, operationID: operationID, localKey: "mlbu_local_testkey_1234567890")
+            XCTAssertEqual(authed.value(forHTTPHeaderField: "Authorization"), "Bearer mlbu_local_testkey_1234567890")
         }
     }
 
@@ -215,12 +218,18 @@ final class CreateTests: XCTestCase {
         XCTAssertEqual(store.status?.modelName, CreateStatus.defaultModelName)
         XCTAssertEqual(store.status?.modelSizeBytes, CreateStatus.defaultModelSizeBytes)
 
+        store.seed = "not-a-number"
         store.generate()
-        XCTAssertTrue(store.showingDownloadConfirm)
+        XCTAssertNil(store.pendingDownloadConfirm)
+        XCTAssertNotNil(store.notice)
+        store.seed = ""
+
+        store.generate()
+        XCTAssertNotNil(store.pendingDownloadConfirm)
         XCTAssertFalse(store.isRunning)
 
         store.confirmDownloadAndGenerate()
-        XCTAssertFalse(store.showingDownloadConfirm)
+        XCTAssertNil(store.pendingDownloadConfirm)
         await store.waitForGeneration()
         XCTAssertEqual(store.images.count, 1)
 
@@ -228,6 +237,71 @@ final class CreateTests: XCTestCase {
         XCTAssertFalse(store.canGenerate)
         store.target = .thisMac
         XCTAssertTrue(store.canGenerate)
+    }
+
+    func testOmittedModelInstalledDoesNotTriggerFalseDownloadConfirmation() async throws {
+        let legacyData = try JSONSerialization.data(withJSONObject: [
+            "local_status_contract": ["capabilities": ["local_image_generation_v1"]],
+            "local_image_generation": [
+                "state": "idle",
+                "physical_memory_bytes": UInt64(32) * 1_073_741_824,
+                "available": true
+            ]
+        ])
+        let legacyStatus = try CreateStatus.parse(legacyData)
+        XCTAssertNil(legacyStatus.modelInstalled)
+
+        let home = try temporaryHome(); defer { try? FileManager.default.removeItem(at: home) }
+        let transport = FakeCreateTransport()
+        transport.image = try png()
+        transport.current = legacyStatus
+        let store = CreateStore(transport: transport, gallery: CreateGallery(home: home))
+        store.prompt = "A quiet lake"
+        await store.refresh(port: 8080)
+
+        XCTAssertFalse(store.needsModelDownloadConfirmation)
+        store.generate()
+        XCTAssertNil(store.pendingDownloadConfirm)
+        await store.waitForGeneration()
+        XCTAssertEqual(store.images.count, 1)
+    }
+
+    func testConfirmDownloadShowsNoticeIfProviderBecomesUnavailableWhileSheetOpen() async throws {
+        let home = try temporaryHome(); defer { try? FileManager.default.removeItem(at: home) }
+        let transport = FakeCreateTransport()
+        transport.current = try status(modelInstalled: false)
+        let store = CreateStore(transport: transport, gallery: CreateGallery(home: home))
+        store.prompt = "A quiet lake"
+        await store.refresh(port: 8080)
+
+        store.generate()
+        XCTAssertNotNil(store.pendingDownloadConfirm)
+
+        transport.failure = .unavailable
+        await store.refresh(port: 8080)
+
+        store.confirmDownloadAndGenerate()
+        XCTAssertNil(store.pendingDownloadConfirm)
+        XCTAssertNotNil(store.notice)
+    }
+
+    func testConfirmDownloadShowsNoticeIfProviderBecomesBusyOrRejectedWhileSheetOpen() async throws {
+        let home = try temporaryHome(); defer { try? FileManager.default.removeItem(at: home) }
+        let transport = FakeCreateTransport()
+        transport.current = try status(modelInstalled: false)
+        let store = CreateStore(transport: transport, gallery: CreateGallery(home: home))
+        store.prompt = "A quiet lake"
+        await store.refresh(port: 8080)
+
+        store.generate()
+        XCTAssertNotNil(store.pendingDownloadConfirm)
+
+        transport.current = try status(phase: .generating, modelInstalled: false)
+        await store.refresh(port: 8080)
+
+        store.confirmDownloadAndGenerate()
+        XCTAssertNil(store.pendingDownloadConfirm)
+        XCTAssertEqual(store.notice, "The local provider is busy. Wait for it to finish and try again.")
     }
 
     private func status(phase: CreatePhase = .idle, ram: UInt64 = 32, available: Bool = true, modelInstalled: Bool = true) throws -> CreateStatus {

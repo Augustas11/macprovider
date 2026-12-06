@@ -337,6 +337,11 @@ struct MainShellView: View {
         .task { await agent.runLiveActivityPolling() }
         // #2536: buyer usage for the sidebar meter and the Usage screen.
         .task { await usageStore.runRefreshLoop() }
+        // #2672: refresh Updates & News badge in background (skipped during XCTest).
+        .task {
+            guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+            await updatesNewsStore.refresh()
+        }
         // The chosen action runs after the palette closes, so it can open its
         // own sheet.
         .sheet(isPresented: $showingCommandPalette, onDismiss: {
@@ -504,6 +509,7 @@ struct MainShellView: View {
                 openDiagnostics: navigation.showDiagnostics,
                 browseModels: { navigation.showModels(.browse) },
                 onThisMacModels: { navigation.showModels(.onThisMac) },
+                openInvites: { navigation.showSettings(.providerAndPayout) },
                 onExportDiagnostics: onExportDiagnostics,
                 onResetProvider: onResetProvider
             )

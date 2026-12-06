@@ -7,6 +7,7 @@ struct EarnScreen: View {
     var openDiagnostics: (() -> Void)? = nil
     let browseModels: () -> Void
     let onThisMacModels: () -> Void
+    var openInvites: (() -> Void)? = nil
     let onExportDiagnostics: () -> Void
     let onResetProvider: () -> Void
 
@@ -23,6 +24,7 @@ struct EarnScreen: View {
             onResetProvider: onResetProvider,
             browseModels: browseModels,
             onThisMacModels: onThisMacModels,
+            openInvites: openInvites,
             includesProviderDetails: true
         )
     }

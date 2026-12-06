@@ -97,20 +97,17 @@ struct AppsScreen: View {
     @ObservedObject private var catalog: HarnessCatalog
     @ObservedObject private var connectedStore: ConnectedAppsStore
     @ObservedObject private var privacy = ManagedPrivacyConsumer.shared
+    @ObservedObject private var projects = ProjectFolderStore.shared
 
-    @State private var selectedApp: CodingAppChoice = .claudeCode
-    @State private var target: RunTarget = .thisMac
     @State private var capabilities: LocalAPICapabilities?
     @State private var localKey: String? = LocalAPIKeyReader.readLocalKey()
     @State private var localKeyError: String?
     @State private var revealLocalKey = false
     @State private var selectedSnippet: LocalAPISnippetKind = .curl
     @State private var copiedTarget: String?
-    @State private var customExecutables: [CodingAppChoice: URL] = [:]
     @State private var buyerKeyDraft = ""
     @State private var showLocalAdvanced = false
     @State private var showNetworkAdvanced = false
-    @State private var showingSetupOnly = true
     @AppStorage(ManagedPrivacyConsumer.budgetPreference) private var privacyBudgetUSD = "1.00"
 
     init(workspace: TerminalWorkspace, agent: MalibuAgent) {
@@ -121,6 +118,8 @@ struct AppsScreen: View {
         self.connectedStore = workspace.models
     }
 
+    private var selectedApp: CodingAppChoice { workspace.selectedApp }
+    private var target: RunTarget { workspace.target }
     private var port: Int { ProviderConfig.readDirectInferencePort() ?? 8080 }
     private var baseURL: String { "http://127.0.0.1:\(port)" }
     private var localModelID: String {
@@ -131,7 +130,7 @@ struct AppsScreen: View {
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider()
-            if !tabs.sessions.isEmpty && !showingSetupOnly {
+            if !tabs.sessions.isEmpty && !workspace.showingSetupOnly {
                 activeTerminalWorkspace
             } else {
                 setupScrollView
@@ -146,19 +145,23 @@ struct AppsScreen: View {
                 connectedStore.loadModels()
             }
         }
-        .onChange(of: selectedApp) { _, chosen in
+        .task(id: "\(agent.snapshot.state.rawValue)-\(agent.snapshot.currentModelID ?? "")-\(agent.snapshot.currentModelLoaded ?? false)-\(port)") {
+            localKey = LocalAPIKeyReader.readLocalKey()
+            await probeLocalCapabilities()
+        }
+        .onChange(of: workspace.selectedApp) { _, chosen in
             syncConnectedApp(for: chosen)
-            if target == .thisMac && !chosen.supportsThisMac {
-                target = .network
-            } else if target == .network && !chosen.supportsNetwork {
-                target = .thisMac
+            if workspace.target == .thisMac && !chosen.supportsThisMac {
+                workspace.target = .network
+            } else if workspace.target == .network && !chosen.supportsNetwork {
+                workspace.target = .thisMac
             }
         }
         .onChange(of: tabs.sessions.count) { oldCount, newCount in
             if newCount > oldCount {
-                showingSetupOnly = false
+                workspace.showingSetupOnly = false
             } else if newCount == 0 {
-                showingSetupOnly = true
+                workspace.showingSetupOnly = true
             }
         }
         .onDisappear { connectedStore.cancel() }
@@ -169,19 +172,35 @@ struct AppsScreen: View {
             Text("Apps")
                 .font(.title2.weight(.semibold))
             if !tabs.sessions.isEmpty {
-                MalibuSegmentedPicker("Apps view", selection: $showingSetupOnly) {
+                MalibuSegmentedPicker("Apps view", selection: $workspace.showingSetupOnly) {
                     Text("Configure & Launch").tag(true)
                     Text("Terminal (\(tabs.sessions.count))").tag(false)
                 }
                 .fixedSize()
             }
             Spacer()
-            Button("New Shell", systemImage: "terminal") {
-                _ = tabs.add(.shell)
-                if let active = tabs.sessions.first(where: { $0.id == tabs.selection }), !active.started {
-                    active.start(executable: nil, model: nil, loginPath: nil)
+            let folder = activeWorkingDirectory
+            Menu {
+                Button("Choose folder…") { chooseWorkingDirectory() }
+                if workspace.workingDirectory != nil {
+                    Button("Follow project folder") { workspace.workingDirectory = nil }
                 }
-                showingSetupOnly = false
+            } label: {
+                Label(folder.map { ShellText.display($0.lastPathComponent, maxLength: 24) } ?? "Folder…", systemImage: "folder")
+            }
+            .menuStyle(.borderlessButton)
+            .help(folder?.path ?? "Choose starting working folder for new terminal tabs")
+            .accessibilityIdentifier("malibu.apps.working-folder")
+            Button("New Shell", systemImage: "terminal") {
+                if let active = tabs.add(.shell) {
+                    if let folder = validatedWorkspaceFolder() {
+                        active.workingDirectory = folder
+                    }
+                    if !active.started {
+                        active.start(executable: nil, model: nil, loginPath: nil)
+                    }
+                }
+                workspace.showingSetupOnly = false
             }
             .disabled(tabs.sessions.count >= TerminalTabs.limit)
         }
@@ -215,7 +234,7 @@ struct AppsScreen: View {
                     let isSelected = selectedApp == app
                     let detected = isAppInstalled(app)
                     Button {
-                        selectedApp = app
+                        workspace.selectedApp = app
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: app.systemImage)
@@ -255,7 +274,7 @@ struct AppsScreen: View {
     private var step2PickTargetAndActivate: some View {
         ShellPanel("2. Choose where \(selectedApp.rawValue) runs") {
             VStack(alignment: .leading, spacing: 12) {
-                MalibuSegmentedPicker("Run target", selection: $target) {
+                MalibuSegmentedPicker("Run target", selection: $workspace.target) {
                     ForEach(RunTarget.allCases) { item in
                         Text(item.rawValue).tag(item)
                     }
@@ -302,18 +321,25 @@ struct AppsScreen: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
-                Text("Local key exists, but the running provider needs a reload to enable loopback bearer auth.")
+                Text("Local key is saved, but the running provider has not loaded it yet. Restart the provider or reopen Malibu, then refresh.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            if !localBearerReady {
+            if localKey == nil {
                 Button("Enable Local API") {
                     enableLocalAPINow()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .accessibilityIdentifier("malibu.apps.enable-local-api")
+            } else if capabilities != nil && capabilities?.bearerAuth == false {
+                Button("Refresh") {
+                    Task { await probeLocalCapabilities() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityIdentifier("malibu.apps.refresh-capabilities")
             }
         }
 
@@ -415,12 +441,14 @@ struct AppsScreen: View {
                             .buttonStyle(.bordered)
                     }
                 } else {
+                    let wireReady = capabilities?.model?.isEmpty == false
+                        && capabilities?.supports(localHarness.requiredWire) == true
                     HStack(spacing: 10) {
                         Button("Launch in Terminal", systemImage: "play.fill") {
                             launchLocalInTerminal(localHarness)
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(!localBearerReady || resolvedExecutable(for: selectedApp) == nil)
+                        .disabled(!localBearerReady || !wireReady || resolvedExecutable(for: selectedApp) == nil)
                         .accessibilityIdentifier("malibu.apps.launch")
 
                         copyButton(id: "cmd", label: "Copy command", text: spec.shellOneLiner)
@@ -474,12 +502,46 @@ struct AppsScreen: View {
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
+                    let managedApp = selectedApp.connectedApp
+                    let networkSetupReady = managedApp.map {
+                        connectedStore.isManagedSetupReady(for: $0, expectedModelID: connectedStore.selectedModel?.id)
+                    } ?? true
+                    if let managedApp, !networkSetupReady {
+                        let hasExisting = connectedStore.hasExistingManagedSetup(for: managedApp)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                if hasExisting {
+                                    Button("Restore setup") {
+                                        syncConnectedApp(for: selectedApp)
+                                        connectedStore.restore()
+                                    }
+                                        .buttonStyle(.bordered)
+                                        .disabled(connectedStore.busy)
+                                }
+                                Button("Preview setup") {
+                                    syncConnectedApp(for: selectedApp)
+                                    connectedStore.executable = resolvedExecutable(for: selectedApp)
+                                    connectedStore.preview()
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(connectedStore.selectedModel == nil || resolvedExecutable(for: selectedApp) == nil || connectedStore.busy)
+                                Button("Set up \(managedApp.rawValue)") { connectedStore.setup() }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(!connectedStore.canSetup)
+                            }
+                            if hasExisting {
+                                Text("Restore the previous setup before switching gateway models.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                     HStack(spacing: 10) {
                         Button("Launch in Terminal", systemImage: "play.fill") {
                             launchNetworkInTerminal()
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(!connectedStore.hasBuyerKey || connectedStore.selectedModel == nil || resolvedExecutable(for: selectedApp) == nil || connectedStore.busy)
+                        .disabled(!connectedStore.hasBuyerKey || connectedStore.selectedModel == nil || resolvedExecutable(for: selectedApp) == nil || connectedStore.busy || !networkSetupReady)
                         .accessibilityIdentifier("malibu.apps.launch")
 
                         if resolvedExecutable(for: selectedApp) == nil {
@@ -565,6 +627,9 @@ struct AppsScreen: View {
                     .disabled(connectedStore.busy)
             }
             if selectedApp != .claudeCode {
+                let managedSetupReady = selectedApp.connectedApp.map {
+                    connectedStore.isManagedSetupReady(for: $0, expectedModelID: connectedStore.selectedModel?.id)
+                } ?? false
                 HStack(spacing: 8) {
                     Button("Preview setup") {
                         syncConnectedApp(for: selectedApp)
@@ -573,8 +638,16 @@ struct AppsScreen: View {
                     }
                     .disabled(connectedStore.selectedModel == nil || resolvedExecutable(for: selectedApp) == nil || connectedStore.busy)
                     Button("Set up") { connectedStore.setup() }.disabled(!connectedStore.canSetup)
-                    Button("Open in Terminal.app") { connectedStore.launch() }.disabled(connectedStore.busy)
-                    Button("Restore setup") { connectedStore.restore() }.disabled(connectedStore.busy)
+                    Button("Open in Terminal.app") {
+                        syncConnectedApp(for: selectedApp)
+                        connectedStore.launch()
+                    }
+                    .disabled(!connectedStore.hasBuyerKey || connectedStore.selectedModel == nil || resolvedExecutable(for: selectedApp) == nil || connectedStore.busy || !managedSetupReady)
+                    Button("Restore setup") {
+                        syncConnectedApp(for: selectedApp)
+                        connectedStore.restore()
+                    }
+                    .disabled(connectedStore.busy)
                 }
                 Button("Test endpoint (uses buyer credit)") { connectedStore.testEndpoint() }
                     .disabled(connectedStore.selectedModel == nil || connectedStore.busy)
@@ -640,16 +713,46 @@ struct AppsScreen: View {
     }
 
     private func resolvedExecutable(for app: CodingAppChoice) -> URL? {
-        if let custom = customExecutables[app] { return custom }
+        if let custom = workspace.customExecutables[app] { return custom }
         if let cmd = app.binaryCommand, let found = catalog.executable(for: cmd) { return found.url }
         if let th = app.terminalHarness, let found = catalog.executables[th] { return found.url }
         return nil
     }
 
+    private var activeWorkingDirectory: URL? {
+        validatedWorkspaceFolder() ?? projects.activeFolder
+    }
+
+    private func validatedWorkspaceFolder() -> URL? {
+        guard let dir = workspace.workingDirectory else { return nil }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            return nil
+        }
+        return dir
+    }
+
     private func resolvedLoginPath(for app: CodingAppChoice) -> String {
         if let cmd = app.binaryCommand, let found = catalog.executable(for: cmd) { return found.loginPath }
         if let th = app.terminalHarness, let found = catalog.executables[th] { return found.loginPath }
-        return ProcessInfo.processInfo.environment["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        if let envPath = ProcessInfo.processInfo.environment["PATH"],
+           let validated = HarnessCatalog.validatedLoginPath(envPath) {
+            return validated
+        }
+        return "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    }
+
+    private func chooseWorkingDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = activeWorkingDirectory
+        panel.message = "Choose a working folder for new Apps terminal tabs."
+        if panel.runModal() == .OK, let url = panel.url {
+            workspace.workingDirectory = url
+        }
     }
 
     private func chooseCustomExecutable(for app: CodingAppChoice) {
@@ -659,7 +762,7 @@ struct AppsScreen: View {
         panel.message = "Locate the \(app.rawValue) CLI binary."
         if panel.runModal() == .OK, let url = panel.url?.resolvingSymlinksInPath(),
            FileManager.default.isExecutableFile(atPath: url.path) {
-            customExecutables[app] = url
+            workspace.customExecutables[app] = url
         }
     }
 
@@ -684,6 +787,9 @@ struct AppsScreen: View {
         let path = resolvedLoginPath(for: selectedApp)
         let harness = selectedApp.terminalHarness ?? .shell
         guard let session = tabs.add(harness, customTitle: "\(selectedApp.rawValue) · Local") else { return }
+        if let folder = validatedWorkspaceFolder() {
+            session.workingDirectory = folder
+        }
         session.startLocal(
             harness: localHarness,
             executable: exec,
@@ -691,7 +797,7 @@ struct AppsScreen: View {
             baseURL: baseURL,
             model: localModelID
         )
-        showingSetupOnly = false
+        workspace.showingSetupOnly = false
     }
 
     private func launchNetworkInTerminal() {
@@ -699,24 +805,35 @@ struct AppsScreen: View {
         if let app = selectedApp.connectedApp {
             connectedStore.app = app
             connectedStore.executable = resolvedExecutable(for: selectedApp)
-            if (try? connectedStore.validateManagedLaunch(app)) == nil {
-                connectedStore.preview()
-                if connectedStore.canSetup {
-                    connectedStore.setup()
-                }
+            do {
+                _ = try connectedStore.validateManagedLaunch(app)
+            } catch {
+                connectedStore.status = (error as? ConnectedAppsError)?.localizedDescription
+                    ?? ConnectedAppsError.conflict.localizedDescription
+                return
+            }
+            guard connectedStore.isManagedSetupReady(for: app, expectedModelID: connectedStore.selectedModel?.id) else {
+                connectedStore.status = "Preview and set up \(selectedApp.rawValue) for the selected model before launching."
+                return
             }
         }
         guard let session = tabs.add(th, customTitle: "\(selectedApp.rawValue) · Network") else { return }
+        if let folder = validatedWorkspaceFolder() {
+            session.workingDirectory = folder
+        }
         session.start(
             executable: resolvedExecutable(for: selectedApp),
             model: connectedStore.selectedModel,
             loginPath: resolvedLoginPath(for: selectedApp)
         )
-        showingSetupOnly = false
+        workspace.showingSetupOnly = false
     }
 
     private func probeLocalCapabilities() async {
-        guard let url = URL(string: "\(baseURL)/v1/capabilities") else { return }
+        guard let url = URL(string: "\(baseURL)/v1/capabilities") else {
+            capabilities = nil
+            return
+        }
         let config = LocalChatTransport.sessionConfiguration()
         config.timeoutIntervalForRequest = 3
         let session = URLSession(configuration: config)
@@ -726,6 +843,8 @@ struct AppsScreen: View {
         if let (data, resp) = try? await session.data(for: req),
            let http = resp as? HTTPURLResponse, http.statusCode == 200 {
             capabilities = LocalAPICapabilities.parse(data)
+        } else {
+            capabilities = nil
         }
     }
 

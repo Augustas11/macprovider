@@ -148,6 +148,7 @@ struct DashboardView: View {
     let onResetProvider: () -> Void
     var browseModels: (() -> Void)? = nil
     var onThisMacModels: (() -> Void)? = nil
+    var openInvites: (() -> Void)? = nil
     var includesProviderDetails = false
     @State var providerDetailsExpanded = false
     @State private var showAddWalletSheet = false
@@ -192,7 +193,7 @@ struct DashboardView: View {
                     Text(DashboardCopy.invitesNudge)
                         .font(.callout)
                     Spacer()
-                    Button(DashboardCopy.openInvites) { navigate(.settings) }
+                    Button(DashboardCopy.openInvites) { (openInvites ?? { navigate(.settings) })() }
                 }
                 .padding(.horizontal, 4)
             }

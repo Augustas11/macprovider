@@ -263,6 +263,7 @@ final class LocalServingStatsStore: ObservableObject {
     @Published private(set) var showingPersistedFallback = false
 
     private var refreshGeneration: UInt64 = 0
+    private var didAutoSelectAllTimeOffline = false
     private let fetcher: @Sendable (Int, String?, String?) async throws -> LocalServingSnapshot
     private let clearer: @Sendable () async throws -> Void
     private let diskFallback: @Sendable (Int, String?, String?) async -> LocalServingSnapshot?
@@ -347,8 +348,10 @@ final class LocalServingStatsStore: ObservableObject {
         }
         let modelArg = selectedModel.isEmpty ? nil : selectedModel
         let scopeArg = scopeFilter.queryValue
+        var preSeededFallback: LocalServingSnapshot?
         if snapshot == nil, let persisted = await diskFallback(windowDays, modelArg, scopeArg) {
             guard gen == refreshGeneration else { return }
+            preSeededFallback = persisted
             snapshot = persisted
             isLiveSource = false
             showingPersistedFallback = true
@@ -360,6 +363,7 @@ final class LocalServingStatsStore: ObservableObject {
             snapshot = next
             isLiveSource = true
             showingPersistedFallback = false
+            didAutoSelectAllTimeOffline = false
             lastUpdated = Date()
             errorMessage = nil
         } catch is CancellationError {
@@ -367,20 +371,29 @@ final class LocalServingStatsStore: ObservableObject {
         } catch let error as URLError where error.code == .cancelled {
             return
         } catch {
-            if let persisted = await diskFallback(windowDays, modelArg, scopeArg) {
+            let persisted: LocalServingSnapshot?
+            if let preSeededFallback {
+                persisted = preSeededFallback
+            } else {
+                persisted = await diskFallback(windowDays, modelArg, scopeArg)
+            }
+            if let persisted {
                 guard gen == refreshGeneration else { return }
                 snapshot = persisted
                 isLiveSource = false
                 showingPersistedFallback = true
                 lastUpdated = Date()
                 errorMessage = nil
-                if statsRange == .session && persisted.allTime.requests > 0 {
+                if !didAutoSelectAllTimeOffline, statsRange == .session, persisted.allTime.requests > 0 {
                     statsRange = .allTime
+                    didAutoSelectAllTimeOffline = true
                 }
             } else {
                 guard gen == refreshGeneration else { return }
+                snapshot = nil
                 isLiveSource = false
                 showingPersistedFallback = false
+                didAutoSelectAllTimeOffline = false
                 errorMessage = "Local engine is not running on this Mac. Start a model in Chat or Models to view live serving stats."
             }
         }

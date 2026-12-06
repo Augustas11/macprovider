@@ -27,7 +27,7 @@ struct UsageScreen: View {
         self.agent = agent
         self.models = models ?? .shared
         self.openTerminal = openTerminal
-        let initial: Surface = (agent != nil && store.phase == .noKey) ? .thisMac : .network
+        let initial: Surface = (agent != nil && !store.hasSavedKey) ? .thisMac : .network
         _surface = State(initialValue: initial)
     }
 
@@ -54,6 +54,13 @@ struct UsageScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollIndicators(.visible)
+        .task(id: surface) {
+            let shouldRefresh = (!store.hasSavedKey && store.phase != .noKey)
+                || (surface == .network && (store.hasSavedKey || store.phase != .noKey))
+            if shouldRefresh {
+                Task { await store.refresh() }
+            }
+        }
         .accessibilityIdentifier("malibu.usage")
     }
 

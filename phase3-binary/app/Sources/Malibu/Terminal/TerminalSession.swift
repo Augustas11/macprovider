@@ -142,6 +142,53 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable {
     /// Launches a local coding tool inside an embedded PTY against this Mac's
     /// loopback API, reading the 0600 `~/.config/macprovider/local-api.key`
     /// inside a `set +x` launcher script so no secret appears in argv.
+    static func buildLocalLaunchScript(
+        spec: LocalHarnessLaunchSpec,
+        executablePath: String,
+        keyFilePath: String
+    ) throws -> String {
+        let placeholder = LocalAPIHarness.keyFileSubshellPlaceholder
+        var envLines: [String] = []
+        for key in spec.env.keys.sorted() {
+            guard ProcessEnvironmentSanitizer.isSafeKey(key) else {
+                throw ConnectedAppsError.invalidConfiguration
+            }
+            let value = spec.env[key] ?? ""
+            if value == placeholder {
+                envLines.append("\(key)=\"$KEY_VALUE\"")
+            } else if value.contains(placeholder) {
+                let segments = value.components(separatedBy: placeholder).map { segment in
+                    segment.isEmpty ? "" : ConnectedAppConfiguration.shell(segment)
+                }
+                envLines.append("\(key)=\(segments.joined(separator: "\"$KEY_VALUE\""))")
+            } else {
+                envLines.append("\(key)=\(ConnectedAppConfiguration.shell(value))")
+            }
+            envLines.append("export \(key)")
+        }
+        let argPart = spec.args.map(ConnectedAppConfiguration.shell).joined(separator: " ")
+        let execLine = argPart.isEmpty
+            ? "exec \(ConnectedAppConfiguration.shell(executablePath))"
+            : "exec \(ConnectedAppConfiguration.shell(executablePath)) \(argPart)"
+        return """
+        #!/bin/sh
+        set +x
+        set -eu
+        KEY_FILE=\(ConnectedAppConfiguration.shell(keyFilePath))
+        if [ ! -f "$KEY_FILE" ] || [ -L "$KEY_FILE" ]; then exit 1; fi
+        KEY_VALUE=$(/bin/cat -- "$KEY_FILE")
+        OLD_LC_ALL="${LC_ALL-}"
+        LC_ALL=C
+        case "$KEY_VALUE" in
+          ""|*[!A-Za-z0-9_-]*) exit 1 ;;
+        esac
+        if [ -n "$OLD_LC_ALL" ]; then LC_ALL="$OLD_LC_ALL"; else unset LC_ALL; fi
+        \(envLines.joined(separator: "\n"))
+        \(execLine)
+
+        """
+    }
+
     func startLocal(
         harness localHarness: LocalAPIHarness,
         executable: URL?,
@@ -164,7 +211,7 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable {
             return
         }
         do {
-            let keyURL = home.appendingPathComponent(".config/macprovider/local-api.key")
+            let keyURL = LocalAPIKeyReader.keyFileURL(homeDirectory: home)
             guard LocalAPIKeyReader.readLocalKey(homeDirectory: home) != nil else {
                 message = "Enable Local API first so \(localHarness.displayName) can authenticate."
                 return
@@ -172,30 +219,11 @@ final class TerminalSession: NSObject, ObservableObject, Identifiable {
             let spec = localHarness.launchSpec(baseURL: baseURL, model: model, apiKey: "")
             let dir = home.appendingPathComponent("Library/Application Support/Malibu/clients/local/\(UUID().uuidString)", isDirectory: true)
             let script = dir.appendingPathComponent("Launch.command")
-            var envLines: [String] = []
-            for key in spec.env.keys.sorted() {
-                let value = spec.env[key] ?? ""
-                if value == LocalAPIHarness.keyFileSubshellPlaceholder {
-                    envLines.append("\(key)=$(/bin/cat -- \"$KEY_FILE\")")
-                } else {
-                    envLines.append("\(key)=\(ConnectedAppConfiguration.shell(value))")
-                }
-                envLines.append("export \(key)")
-            }
-            let argPart = spec.args.map(ConnectedAppConfiguration.shell).joined(separator: " ")
-            let execLine = argPart.isEmpty
-                ? "exec \(ConnectedAppConfiguration.shell(executable.path))"
-                : "exec \(ConnectedAppConfiguration.shell(executable.path)) \(argPart)"
-            let scriptText = """
-            #!/bin/sh
-            set +x
-            set -eu
-            KEY_FILE=\(ConnectedAppConfiguration.shell(keyURL.path))
-            if [ ! -f "$KEY_FILE" ] || [ -L "$KEY_FILE" ]; then exit 1; fi
-            \(envLines.joined(separator: "\n"))
-            \(execLine)
-
-            """
+            let scriptText = try Self.buildLocalLaunchScript(
+                spec: spec,
+                executablePath: executable.path,
+                keyFilePath: keyURL.path
+            )
             try ConnectedConfigTransaction.replace(
                 script,
                 expected: ConnectedConfigSnapshot(bytes: nil, mode: nil),
@@ -412,4 +440,9 @@ final class TerminalWorkspace: ObservableObject {
     let tabs = TerminalTabs()
     let catalog = HarnessCatalog()
     let models = ConnectedAppsStore()
+    @Published var selectedApp: AppsScreen.CodingAppChoice = .claudeCode
+    @Published var target: AppsScreen.RunTarget = .thisMac
+    @Published var customExecutables: [AppsScreen.CodingAppChoice: URL] = [:]
+    @Published var showingSetupOnly = true
+    @Published var workingDirectory: URL?
 }

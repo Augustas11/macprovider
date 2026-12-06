@@ -15,7 +15,7 @@ final class CreateStore: ObservableObject {
     @Published var size = "512x512"
     @Published var steps = 4
     @Published var seed = ""
-    @Published var showingDownloadConfirm = false
+    @Published var pendingDownloadConfirm: CreateStatus?
     @Published private(set) var status: CreateStatus?
     @Published private(set) var images: [CreateImage] = []
     @Published private(set) var isRunning = false
@@ -24,6 +24,7 @@ final class CreateStore: ObservableObject {
     private let transport: any CreateTransport
     private let gallery: CreateGallery
     private var task: Task<Void, Never>?
+    private var activeGenerationID: UUID?
     private var endpoint: ChatEndpoint?
 
     init(transport: (any CreateTransport)? = nil, gallery: CreateGallery = CreateGallery()) {
@@ -58,7 +59,7 @@ final class CreateStore: ObservableObject {
         let slowMin = max(fastMin + 1, Int((Double(bytes) / 10_000_000.0 / 60.0).rounded(.up)))
         return "Roughly \(fastMin)–\(slowMin) min depending on connection"
     }
-    func refresh(port: Int?) async {
+    func refresh(port: Int?, forceClearWhileRunning: Bool = false) async {
         do {
             guard let port else { throw CreateFailure.unavailable }
             let endpoint = try ChatEndpoint(port: port)
@@ -68,45 +69,78 @@ final class CreateStore: ObservableObject {
             if !fresh.supportsLargeImages { size = "512x512" }
         } catch is CancellationError {
         } catch {
+            guard forceClearWhileRunning || !isRunning else { return }
             status = nil; endpoint = nil
             unavailableReason = (error as? CreateFailure)?.localizedDescription ?? "The local provider is unavailable. Start the provider and try again."
         }
     }
     func generate() {
         guard canGenerate, let endpoint, let status else { return }
-        if !status.modelInstalled {
-            showingDownloadConfirm = true
-            return
+        do {
+            let request = try CreateRequest(prompt: prompt, size: size, steps: steps, seed: seed, physicalMemory: status.physicalMemory)
+            notice = nil
+            if status.modelInstalled == false {
+                pendingDownloadConfirm = status
+                return
+            }
+            startGeneration(at: endpoint, request: request)
+        } catch {
+            notice = error.localizedDescription
         }
-        startGeneration(at: endpoint, physicalMemory: status.physicalMemory)
     }
     func confirmDownloadAndGenerate() {
-        showingDownloadConfirm = false
-        guard canGenerate, let endpoint, let status else { return }
-        startGeneration(at: endpoint, physicalMemory: status.physicalMemory)
-    }
-    private func startGeneration(at endpoint: ChatEndpoint, physicalMemory: UInt64) {
-        do {
-            let request = try CreateRequest(prompt: prompt, size: size, steps: steps, seed: seed, physicalMemory: physicalMemory)
-            isRunning = true; notice = nil
-            task = Task { [weak self] in
-                guard let self else { return }
-                defer { self.isRunning = false; self.task = nil }
-                do {
-                    let data = try await self.transport.generate(at: endpoint, request: request)
-                    try Task.checkCancellation()
-                    let image = try self.gallery.save(data)
-                    self.images.insert(image, at: 0)
-                } catch is CancellationError {
-                    self.notice = "Creation cancelled. Restoring customer work."
-                } catch let error as URLError where error.code == .cancelled {
-                    self.notice = "Creation cancelled. Restoring customer work."
-                } catch {
-                    self.notice = Self.creationFailureMessage(error)
-                }
-                await self.refresh(port: endpoint.port)
+        let confirmed = pendingDownloadConfirm
+        pendingDownloadConfirm = nil
+        guard let endpoint, let status else {
+            if confirmed != nil {
+                notice = unavailableReason ?? "The local provider became unavailable. Wait for it to reconnect and try again."
             }
-        } catch { notice = error.localizedDescription }
+            return
+        }
+        guard canGenerate else {
+            if confirmed != nil {
+                notice = unavailableReason
+                    ?? (status.phase.busy
+                        ? "The local provider is busy. Wait for it to finish and try again."
+                        : "Unable to start image creation.")
+            }
+            return
+        }
+        do {
+            let request = try CreateRequest(prompt: prompt, size: size, steps: steps, seed: seed, physicalMemory: status.physicalMemory)
+            notice = nil
+            startGeneration(at: endpoint, request: request)
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+    private func startGeneration(at endpoint: ChatEndpoint, request: CreateRequest) {
+        let runID = UUID()
+        activeGenerationID = runID
+        isRunning = true; notice = nil
+        task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeGenerationID == runID {
+                    self.isRunning = false
+                    self.task = nil
+                    self.activeGenerationID = nil
+                }
+            }
+            do {
+                let data = try await self.transport.generate(at: endpoint, request: request)
+                try Task.checkCancellation()
+                let image = try self.gallery.save(data)
+                self.images.insert(image, at: 0)
+            } catch is CancellationError {
+                self.notice = "Creation cancelled. Restoring customer work."
+            } catch let error as URLError where error.code == .cancelled {
+                self.notice = "Creation cancelled. Restoring customer work."
+            } catch {
+                self.notice = Self.creationFailureMessage(error)
+            }
+            await self.refresh(port: endpoint.port, forceClearWhileRunning: true)
+        }
     }
     func cancel() async {
         guard let endpoint else { task?.cancel(); return }

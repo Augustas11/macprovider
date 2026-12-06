@@ -115,4 +115,61 @@ final class LocalServingStatsTests: XCTestCase {
         stopped.state = .idle
         XCTAssertEqual(EngineUsageLiveState.resolve(snapshot: stopped, liveFetchSucceeded: false), .stopped)
     }
+
+    func testOfflinePollPreservesUserRangeChoiceAndClearsStaleSnapshotWhenNoDB() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("malibu-app-usage-poll-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("usage.sqlite")
+        let writer = try LocalUsageStore(path: dbURL.path)
+        writer.record(
+            model: "mlx-community/Qwen3-8B-4bit",
+            scope: .local,
+            promptTokens: 100,
+            cachedTokens: 0,
+            outputTokens: 50,
+            prefillMS: 100,
+            decodeMS: 500
+        )
+
+        let offlineStore = LocalServingStatsStore(
+            fetcher: { _, _, _ in throw URLError(.cannotConnectToHost) },
+            clearer: {},
+            diskFallback: { days, model, scope in
+                LocalServingStatsStore.readPersistedSnapshot(path: dbURL.path, days: days, model: model, scope: scope)
+            }
+        )
+        await offlineStore.refresh()
+        XCTAssertEqual(offlineStore.statsRange, .allTime)
+        offlineStore.statsRange = .session
+        await offlineStore.refresh()
+        XCTAssertEqual(offlineStore.statsRange, .session)
+
+        let emptyTotals = LocalServingTotals(
+            requests: 0, promptTokens: 0, cachedTokens: 0, outputTokens: 0,
+            totalTokens: 0, cacheEfficiencyPct: 0, avgPrefillTokPerSec: nil, avgDecodeTokPerSec: nil
+        )
+        let liveSnapshot = LocalServingSnapshot(
+            session: emptyTotals, allTime: emptyTotals, history: emptyTotals,
+            models: [], availableModels: [], hourlyTrend: [Int64](repeating: 0, count: 24),
+            heatmap: [], windowDays: 7, retentionDays: 400
+        )
+        var shouldFail = false
+        let transitionStore = LocalServingStatsStore(
+            fetcher: { _, _, _ in
+                if shouldFail { throw URLError(.cannotConnectToHost) }
+                return liveSnapshot
+            },
+            clearer: {},
+            diskFallback: { _, _, _ in nil }
+        )
+        await transitionStore.refresh()
+        XCTAssertNotNil(transitionStore.snapshot)
+        shouldFail = true
+        await transitionStore.refresh()
+        XCTAssertNil(transitionStore.snapshot)
+        XCTAssertNotNil(transitionStore.errorMessage)
+    }
 }

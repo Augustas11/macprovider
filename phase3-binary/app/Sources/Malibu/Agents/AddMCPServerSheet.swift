@@ -254,7 +254,10 @@ struct AddMCPServerSheet: View {
     private var canSubmit: Bool {
         if existingCount >= maxServers { return false }
         if mode == .pasteJSON {
-            return ((try? Self.parseMCPServersJSON(jsonInput))?.isEmpty == false)
+            guard let parsed = try? Self.parseMCPServersJSON(jsonInput), !parsed.isEmpty else {
+                return false
+            }
+            return parsed.count <= max(0, maxServers - existingCount)
         }
         return builtFormServer()?.isAcceptable == true
     }
@@ -273,7 +276,7 @@ struct AddMCPServerSheet: View {
         for row in envRows {
             let k = row.key.trimmingCharacters(in: .whitespacesAndNewlines)
             if k.isEmpty && row.value.isEmpty { continue }
-            guard !k.isEmpty, !Self.isBlockedEnvironmentKey(k) else { return nil }
+            guard ProcessEnvironmentSanitizer.isSafeKey(k) else { return nil }
             env[k] = row.value
         }
         guard (try? ProcessEnvironmentSanitizer.sanitized(extraEnvironment: env)) != nil else { return nil }
@@ -367,10 +370,26 @@ struct AddMCPServerSheet: View {
             }
             let url = (entry["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let command = (entry["command"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let arguments = (entry["args"] as? [String]) ?? []
-            let env = (entry["env"] as? [String: String]) ?? [:]
+            let arguments: [String]
+            if let rawArgs = entry["args"] {
+                guard let typed = rawArgs as? [String] else {
+                    throw NSError(domain: "Malibu.MCP", code: 6, userInfo: [NSLocalizedDescriptionKey: "Server '\(key)' 'args' must be an array of strings."])
+                }
+                arguments = typed
+            } else {
+                arguments = []
+            }
+            let env: [String: String]
+            if let rawEnv = entry["env"] {
+                guard let typed = rawEnv as? [String: String] else {
+                    throw NSError(domain: "Malibu.MCP", code: 7, userInfo: [NSLocalizedDescriptionKey: "Server '\(key)' 'env' must be an object of string values."])
+                }
+                env = typed
+            } else {
+                env = [:]
+            }
             if !env.isEmpty {
-                for envKey in env.keys where isBlockedEnvironmentKey(envKey) {
+                for envKey in env.keys where !ProcessEnvironmentSanitizer.isSafeKey(envKey) {
                     throw NSError(domain: "Malibu.MCP", code: 5, userInfo: [NSLocalizedDescriptionKey: "Environment variable '\(envKey)' is not allowed."])
                 }
                 _ = try ProcessEnvironmentSanitizer.sanitized(extraEnvironment: env)
@@ -392,10 +411,5 @@ struct AddMCPServerSheet: View {
             throw NSError(domain: "Malibu.MCP", code: 4, userInfo: [NSLocalizedDescriptionKey: "No MCP servers found in JSON."])
         }
         return out
-    }
-
-    private static func isBlockedEnvironmentKey(_ key: String) -> Bool {
-        let upper = key.uppercased()
-        return upper.hasPrefix("DYLD_") || upper.hasPrefix("LD_")
     }
 }

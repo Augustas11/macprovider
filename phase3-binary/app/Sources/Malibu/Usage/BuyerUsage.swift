@@ -435,6 +435,8 @@ final class BuyerUsageStore: ObservableObject {
     /// well inside the gateway's 30 reads a minute.
     static let requestRefreshMinimumGap: TimeInterval = 10
 
+    var hasSavedKey: Bool { hasKey() }
+
     init(
         hasKey: @escaping () -> Bool = { ConnectedBuyerKeychain.exists() },
         readKey: @escaping () throws -> String = { try ConnectedBuyerKeychain.read() },
