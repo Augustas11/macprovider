@@ -1357,6 +1357,250 @@ final class EngineSplitPhase2Tests: XCTestCase {
         XCTAssertTrue(holdState.active)
         XCTAssertFalse(capacityEvents.items.contains { $0.state == .ready })
     }
+
+    func testAttachEngineRejectsRelayBlindWithoutPrivacyClassBeta() throws {
+        var relayOnly = AppConfig.defaults(configPath: "/tmp/provider.yaml")
+        relayOnly.relayBlindEnabled = true
+        relayOnly.privacyClassBeta = false
+        XCTAssertThrowsError(try ServeCommand.validateSplitEnginePrivacySupport(attachEngine: true, config: relayOnly))
+
+        var privacyOnly = AppConfig.defaults(configPath: "/tmp/provider.yaml")
+        privacyOnly.relayBlindEnabled = false
+        privacyOnly.privacyClassBeta = true
+        XCTAssertThrowsError(try ServeCommand.validateSplitEnginePrivacySupport(attachEngine: true, config: privacyOnly))
+
+        XCTAssertNoThrow(try ServeCommand.validateSplitEnginePrivacySupport(attachEngine: false, config: relayOnly))
+
+        var ordinary = AppConfig.defaults(configPath: "/tmp/provider.yaml")
+        ordinary.relayBlindEnabled = false
+        ordinary.privacyClassBeta = false
+        XCTAssertNoThrow(try ServeCommand.validateSplitEnginePrivacySupport(attachEngine: true, config: ordinary))
+    }
+
+    func testDisconnectClearsModelLoadedAndPostHelloSnapshotClearsEndedCBHoldAndResolvesReconnectRace() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+
+        let delegate1 = MockSplitPhase2IPCDelegate()
+        let server1 = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate1
+        )
+        try server1.start()
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack1 = try await client.connect()
+        let remote = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack1.snapshot,
+            client: client,
+            attachTimeoutSeconds: 3.0
+        )
+        let status = ProviderStatus(
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 8192, maxConcurrencyOverride: 2)
+        )
+        await remote.setProviderStatus(status)
+        await remote.attachEventObserver()
+
+        // M-3 Trace A: disconnecting clears modelLoaded so setState(.ready) during reconnect window stays unavailable.
+        server1.stop()
+        for _ in 0..<40 {
+            let s = await status.snapshot()
+            if s.status == .unavailable && !s.modelLoaded { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let disconnectedSnap = await status.snapshot()
+        XCTAssertEqual(disconnectedSnap.status, .unavailable)
+        XCTAssertFalse(disconnectedSnap.modelLoaded)
+        await status.setState(.ready, reason: "operator_resumed")
+        let stillUnavailable = await status.snapshot()
+        XCTAssertEqual(stillUnavailable.status, .unavailable)
+        XCTAssertFalse(stillUnavailable.modelLoaded)
+
+        // M-4 + M-3 Trace B: helloAck captures seq=1 (CB hold active), then post-registration push delivers seq=2 (hold ended).
+        let staleAckHold = EngineRuntimeSnapshot(
+            instanceID: "eng-m4",
+            snapshotSequence: 1,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 1,
+            state: "warm",
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            privacyEligible: true,
+            maxContextTokens: 8192,
+            slotsTotal: 2,
+            slotsFree: 0,
+            cbSelfCheckAdmissionHoldActive: true,
+            cbSelfCheckAdmissionHoldExpectedEndAt: Date().addingTimeInterval(30).timeIntervalSince1970
+        )
+        let freshPushHoldEnded = EngineRuntimeSnapshot(
+            instanceID: "eng-m4",
+            snapshotSequence: 2,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 2,
+            state: "ready",
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            privacyEligible: true,
+            maxContextTokens: 8192,
+            slotsTotal: 2,
+            slotsFree: 2,
+            cbSelfCheckAdmissionHoldActive: false
+        )
+        let sequenceDelegate = SequenceSplitPhase2IPCDelegate(snapshots: [staleAckHold, freshPushHoldEnded])
+        let server2 = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: sequenceDelegate
+        )
+        try server2.start()
+        defer { server2.stop() }
+
+        for _ in 0..<80 {
+            let s = await status.snapshot()
+            let hold = await status.selfCheckAdmissionHoldStatus()
+            if s.status == .ready && s.slotsFree == 2 && !hold.active { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let recovered = await status.snapshot()
+        let holdAfter = await status.selfCheckAdmissionHoldStatus()
+        XCTAssertEqual(recovered.status, .ready)
+        XCTAssertTrue(recovered.modelLoaded)
+        XCTAssertEqual(recovered.slotsFree, 2)
+        XCTAssertFalse(holdAfter.active)
+    }
+
+    func testSplitModeAdvertisesFleetCacheProtocolWithoutCLIFlockContention() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storageURL = dir.appendingPathComponent("fleet-cache-revocations.json")
+        let owner1 = FleetConversationCacheAuthority(storageURL: storageURL)
+        let contended2 = FleetConversationCacheAuthority(storageURL: storageURL)
+        XCTAssertTrue(owner1.isAvailable)
+        XCTAssertFalse(contended2.isAvailable)
+
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let fleetReadySnap = EngineRuntimeSnapshot(
+            instanceID: "eng-fleet",
+            snapshotSequence: 1,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 1,
+            state: "ready",
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            privacyEligible: true,
+            fleetCachePurgeReady: true,
+            maxContextTokens: 8192,
+            slotsTotal: 1,
+            slotsFree: 1
+        )
+        let delegate = MockSplitPhase2IPCDelegate(customSnapshot: fleetReadySnap)
+        let server = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack = try await client.connect()
+        let remote = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack.snapshot,
+            client: client,
+            attachTimeoutSeconds: 0.2
+        )
+        let status = ProviderStatus(
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 8192, maxConcurrencyOverride: 1)
+        )
+        var cfg = AppConfig.defaults(configPath: dir.appendingPathComponent("config.yaml").path)
+        cfg.coordinatorURL = "wss://coordinator.test/ws/provider"
+        cfg.providerID = "prov-fleet-split"
+        cfg.providerToken = "tok-fleet-split"
+        let coordinator = try XCTUnwrap(CoordinatorClient(
+            config: cfg,
+            modelRuntime: remote,
+            providerStatus: status
+        ))
+        let hello = await coordinator.helloMessage()
+        XCTAssertEqual(hello["fleet_cache_protocol"] as? Int, 1)
+    }
+}
+
+private final class SequenceSplitPhase2IPCDelegate: EngineIPCServerDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshots: [EngineRuntimeSnapshot]
+    private var index = 0
+
+    init(snapshots: [EngineRuntimeSnapshot]) {
+        self.snapshots = snapshots
+    }
+
+    func currentEngineSnapshot() async -> EngineRuntimeSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        let snap = snapshots[min(index, snapshots.count - 1)]
+        if index + 1 < snapshots.count {
+            index += 1
+        }
+        return snap
+    }
+
+    func handleControlRequest(_ request: EngineControlRequest) async -> EngineControlResponse {
+        EngineControlResponse(requestID: request.requestID, ok: true)
+    }
+
+    func runInferenceStream(
+        _ request: EngineInferRequest,
+        streamID: UInt64,
+        onAdmitted: @escaping @Sendable (EngineInferAdmitted) async -> Void,
+        onChunk: @escaping @Sendable (EngineInferChunk) async -> Void,
+        shouldCancel: @escaping @Sendable () -> Bool
+    ) async throws -> EngineInferComplete {
+        EngineInferComplete(
+            content: "ok",
+            finishReason: "stop",
+            promptTokens: 1,
+            completionTokens: 1,
+            modelHashObserved: nil,
+            settlementDisposition: "eligible_owner"
+        )
+    }
+
+    func handleControllerDetach(controllerEpoch: UInt64, keepWarm: Bool) async {}
 }
 
 private final class Phase2LockedCapacityEvents: @unchecked Sendable {

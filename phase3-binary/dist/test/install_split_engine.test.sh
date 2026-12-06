@@ -352,4 +352,20 @@ rc=$?
 set -e
 [ "$rc" -eq 5 ] || { echo "expected exit 5 when MACPROVIDER_SPLIT_ENGINE='' on Stage B -> Stage A downgrade, got $rc" >&2; exit 1; }
 
+# H-1: Stage A "no start" install (LAUNCHD_INSTALLED=0, WATCHDOG_INSTALLED=0) keeps launchd_plists populated for #1289 repair.
+(
+  SPLIT_ENGINE=0
+  LAUNCHD_INSTALLED=0
+  WATCHDOG_INSTALLED=0
+  write_install_manifest "1.8.320"
+  python3 - "$MANIFEST_PATH" "$PLIST_PATH" "$WATCHDOG_PLIST_PATH" "$ENGINE_PLIST_PATH" <<'PY'
+import json, pathlib, sys
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert manifest["launchd_labels"] == [], manifest
+assert sys.argv[2] in manifest["launchd_plists"], manifest
+assert sys.argv[3] in manifest["launchd_plists"], manifest
+assert sys.argv[4] not in manifest["launchd_plists"], manifest
+PY
+)
+
 echo "install_split_engine.test.sh PASS"

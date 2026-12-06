@@ -1294,6 +1294,11 @@ actor ProviderStatus {
         transition(to: newState, reason: reason)
     }
 
+    func markRemoteEngineDisconnected(reason: String = "engine_ipc_disconnected") {
+        modelLoaded = false
+        transition(to: .unavailable, reason: reason)
+    }
+
     func applyCoordinatorBuyerServing(
         _ latest: Bool?,
         forAssignedID fetchedAssignedID: String? = nil
@@ -1809,8 +1814,25 @@ actor ProviderStatus {
         specDecodeDraftModelID: String?,
         specDecodeNumDraftTokens: Int?,
         specDecodeGeneration: Int? = nil,
-        modelLoaded: Bool
+        modelLoaded: Bool,
+        cbSelfCheckAdmissionHoldActive: Bool? = nil,
+        cbSelfCheckAdmissionHoldExpectedEndAt: Date? = nil
     ) async {
+        if let cbSelfCheckAdmissionHoldActive {
+            remoteCBHoldEpoch &+= 1
+            if cbSelfCheckAdmissionHoldActive {
+                if cbAdmissionHold.active {
+                    if cbAdmissionHold.expectedEndAt != cbSelfCheckAdmissionHoldExpectedEndAt {
+                        cbAdmissionHold.expectedEndAt = cbSelfCheckAdmissionHoldExpectedEndAt
+                    }
+                    pendingRemoteCBHold = nil
+                } else {
+                    pendingRemoteCBHold = (true, cbSelfCheckAdmissionHoldExpectedEndAt)
+                }
+            } else {
+                pendingRemoteCBHold = nil
+            }
+        }
         var changed = false
         if let modelID, !modelID.isEmpty, self.modelID != modelID {
             self.modelID = modelID
@@ -1862,6 +1884,16 @@ actor ProviderStatus {
             self.specDecodeGeneration = specDecodeGeneration
             resetSpecDecodeWindow()
             changed = true
+        }
+        if let cbSelfCheckAdmissionHoldActive {
+            if cbSelfCheckAdmissionHoldActive {
+                if !cbAdmissionHold.active, modelLoaded, status == .ready || status == .busy {
+                    changed = true
+                }
+            } else if cbAdmissionHold.active {
+                await endSelfCheckAdmissionHold(outcome: "remote_engine_cleared")
+                changed = false
+            }
         }
         if changed {
             await refreshAvailabilityState()

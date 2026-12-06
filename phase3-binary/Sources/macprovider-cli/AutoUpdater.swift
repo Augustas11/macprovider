@@ -81,6 +81,7 @@ struct AutoUpdater: Sendable {
     typealias Availability = @Sendable () -> Bool
     typealias EvictStaleLocalStatusOwner = @Sendable (_ targetVersion: String, _ expectedExecutablePath: String) async -> Void
     typealias LocalStatusProbe = @Sendable (_ port: Int) async throws -> [String: Any]
+    typealias ReloadRestoredEngine = @Sendable (URL) throws -> Void
     /// Runs `body` on the coordinator session's actor with its live snapshot,
     /// so nothing about the session can change while `body` runs.
     typealias LiveRevocation = @Sendable (_ body: @Sendable (LiveDowngradeAuthorization) throws -> Void) async throws -> Void
@@ -125,6 +126,7 @@ struct AutoUpdater: Sendable {
     let lifecycleLeaseStore: ProviderLifecycleLeaseStore
     let evictStaleLocalStatusOwner: EvictStaleLocalStatusOwner
     let localStatusProbe: LocalStatusProbe
+    let reloadRestoredEngine: ReloadRestoredEngine
 
     init(
         config: AppConfig,
@@ -159,6 +161,9 @@ struct AutoUpdater: Sendable {
                 targetVersion: targetVersion,
                 expectedExecutablePath: expectedExecutablePath
             )
+        },
+        reloadRestoredEngine: @escaping ReloadRestoredEngine = { home in
+            try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
         }
     ) {
         self.config = config
@@ -184,6 +189,7 @@ struct AutoUpdater: Sendable {
         self.lifecycleLeaseStore = lifecycleLeaseStore
         self.evictStaleLocalStatusOwner = evictStaleLocalStatusOwner
         self.localStatusProbe = localStatusProbe
+        self.reloadRestoredEngine = reloadRestoredEngine
     }
 
     /// Lightweight outcome of a single coordinator-recommendation cycle, used by
@@ -1145,8 +1151,14 @@ struct AutoUpdater: Sendable {
     ) throws -> Bool {
         defer { withExtendedLifetime(lock) {} }
         try fenceReloadJobs()
-        let restored = try markerStore.restoreBackupAwaitingPreviousReadiness(marker)
-        try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: markerStore.homeDirectory)
+        let reload = reloadRestoredEngine
+        let home = markerStore.homeDirectory
+        let restored = try markerStore.restoreBackupAwaitingPreviousReadiness(
+            marker,
+            beforeMarkAwaitingReadiness: {
+                try reload(home)
+            }
+        )
         return restored.transactionState == nil
     }
 

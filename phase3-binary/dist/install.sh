@@ -14016,22 +14016,21 @@ write_install_manifest() {
   fi
   mkdir -p "$MANIFEST_DIR"
   labels_json="[]"
-  plists_json="[]"
   if [ "$LAUNCHD_INSTALLED" -eq 1 ] && [ "$SPLIT_ENGINE" = "1" ] && [ "$WATCHDOG_INSTALLED" -eq 1 ]; then
     labels_json='["live.malibu.provider","live.malibu.engine","live.malibu.provider-watchdog"]'
-    plists_json="$(printf '[\n    %s,\n    %s,\n    %s\n  ]' "$(json_escape "$PLIST_PATH")" "$(json_escape "$ENGINE_PLIST_PATH")" "$(json_escape "$WATCHDOG_PLIST_PATH")")"
   elif [ "$LAUNCHD_INSTALLED" -eq 1 ] && [ "$SPLIT_ENGINE" = "1" ]; then
     labels_json='["live.malibu.provider","live.malibu.engine"]'
-    plists_json="$(printf '[\n    %s,\n    %s\n  ]' "$(json_escape "$PLIST_PATH")" "$(json_escape "$ENGINE_PLIST_PATH")")"
   elif [ "$LAUNCHD_INSTALLED" -eq 1 ] && [ "$WATCHDOG_INSTALLED" -eq 1 ]; then
     labels_json='["live.malibu.provider","live.malibu.provider-watchdog"]'
-    plists_json="$(printf '[\n    %s,\n    %s\n  ]' "$(json_escape "$PLIST_PATH")" "$(json_escape "$WATCHDOG_PLIST_PATH")")"
   elif [ "$LAUNCHD_INSTALLED" -eq 1 ]; then
     labels_json='["live.malibu.provider"]'
-    plists_json="$(printf '[\n    %s\n  ]' "$(json_escape "$PLIST_PATH")")"
   elif [ "$WATCHDOG_INSTALLED" -eq 1 ]; then
     labels_json='["live.malibu.provider-watchdog"]'
-    plists_json="$(printf '[\n    %s\n  ]' "$(json_escape "$WATCHDOG_PLIST_PATH")")"
+  fi
+  if [ "$SPLIT_ENGINE" = "1" ]; then
+    plists_json="$(printf '[\n    %s,\n    %s,\n    %s\n  ]' "$(json_escape "$PLIST_PATH")" "$(json_escape "$ENGINE_PLIST_PATH")" "$(json_escape "$WATCHDOG_PLIST_PATH")")"
+  else
+    plists_json="$(printf '[\n    %s,\n    %s\n  ]' "$(json_escape "$PLIST_PATH")" "$(json_escape "$WATCHDOG_PLIST_PATH")")"
   fi
   write_atomic_install_file "$MANIFEST_PATH" 0600 <<EOF
 {

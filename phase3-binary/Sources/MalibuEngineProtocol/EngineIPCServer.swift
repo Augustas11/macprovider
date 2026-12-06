@@ -816,6 +816,13 @@ public final class EngineIPCServer: @unchecked Sendable {
                             EngineWireFrame(streamID: 0, opcode: .helloAck, payload: data),
                             promise: nil
                         )
+                        Task { [weak self] in
+                            guard let self,
+                                  let refreshed = await self.delegate?.currentEngineSnapshot() else {
+                                return
+                            }
+                            self.broadcastEvent(EngineEventPush(kind: "snapshot", snapshot: refreshed))
+                        }
                     }
                 }
             }

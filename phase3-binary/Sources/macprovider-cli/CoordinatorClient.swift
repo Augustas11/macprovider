@@ -9721,9 +9721,11 @@ actor CoordinatorClient {
     }
 
     private func advertisesFleetCacheProtocol() async -> Bool {
-        guard Self.fleetConversationCacheAuthority.isAvailable,
-              let runtime = modelRuntime as? any EngineControlProviding
-        else { return false }
+        guard let runtime = modelRuntime as? any EngineControlProviding else { return false }
+        if modelRuntime is RemoteEngineRuntime {
+            return await runtime.isFleetCachePurgeReady()
+        }
+        guard Self.fleetConversationCacheAuthority.isAvailable else { return false }
         return await runtime.isFleetCachePurgeReady()
     }
 

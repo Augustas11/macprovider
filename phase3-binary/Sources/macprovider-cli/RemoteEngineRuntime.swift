@@ -143,6 +143,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         expectedConnectionEpoch: UInt64
     ) async {
         guard canSyncProviderStatus(expectedEpoch: expectedConnectionEpoch) else { return }
+        let holdExpectedEnd = snap.cbSelfCheckAdmissionHoldExpectedEndAt.map { Date(timeIntervalSince1970: $0) }
         await providerStatus.syncRemoteRuntimeMetadata(
             modelID: snap.modelID,
             modelHash: snap.modelHash,
@@ -154,18 +155,15 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             specDecodeDraftModelID: snap.specDecodeDraftModelID,
             specDecodeNumDraftTokens: snap.specDecodeNumDraftTokens,
             specDecodeGeneration: snap.specDecodeGeneration,
-            modelLoaded: snap.modelLoaded
+            modelLoaded: snap.modelLoaded,
+            cbSelfCheckAdmissionHoldActive: snap.cbSelfCheckAdmissionHoldActive,
+            cbSelfCheckAdmissionHoldExpectedEndAt: holdExpectedEnd
         )
         guard canSyncProviderStatus(expectedEpoch: expectedConnectionEpoch) else { return }
         await providerStatus.setExternalSlotsOccupied(
             snap.externalSlotsOccupied,
             generation: externalSlotsGeneration
         )
-        guard canSyncProviderStatus(expectedEpoch: expectedConnectionEpoch) else { return }
-        if let holdActive = snap.cbSelfCheckAdmissionHoldActive {
-            let expectedEnd = snap.cbSelfCheckAdmissionHoldExpectedEndAt.map { Date(timeIntervalSince1970: $0) }
-            await providerStatus.syncRemoteCBAdmissionHold(active: holdActive, expectedEndAt: expectedEnd)
-        }
     }
 
     private func handleChannelDisconnected() async {
@@ -180,7 +178,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             latestEngineSnapshot = snap
         }
         _ = await snapshotSyncTask?.value
-        await providerStatus?.setState(.unavailable, reason: "engine_ipc_disconnected")
+        await providerStatus?.markRemoteEngineDisconnected(reason: "engine_ipc_disconnected")
         if let activeTarget = activeSwapTargetID {
             activeSwapTargetID = nil
             let signal = SwapSignal(targetModelID: activeTarget, outcome: .failed(reason: "engine_ipc_disconnected"))
@@ -227,13 +225,12 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                     if snap.instanceID != lastAppliedInstanceID {
                         lastAppliedSnapshotSequence = 0
                     }
-                    let applied = await applySnapshotIfNewer(snap)
-                    if applied,
-                       latestEngineSnapshot?.modelLoaded == true,
-                       client.isConnected,
-                       !isDetached {
-                        await providerStatus?.setState(.ready, reason: "engine_ipc_reconnected")
-                    }
+                    _ = await applySnapshotIfNewer(snap)
+                }
+                if latestEngineSnapshot?.modelLoaded == true,
+                   client.isConnected,
+                   !isDetached {
+                    await providerStatus?.setState(.ready, reason: "engine_ipc_reconnected")
                 }
                 if isDetached { return }
                 guard client.isConnected else {
@@ -244,7 +241,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                         latestEngineSnapshot = snap
                     }
                     _ = await snapshotSyncTask?.value
-                    await providerStatus?.setState(.unavailable, reason: "engine_ipc_disconnected")
+                    await providerStatus?.markRemoteEngineDisconnected(reason: "engine_ipc_disconnected")
                     continue
                 }
                 return
@@ -260,7 +257,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         }
 
         if isDetached { return }
-        await providerStatus?.setState(.unavailable, reason: "engine_ipc_disconnected")
+        await providerStatus?.markRemoteEngineDisconnected(reason: "engine_ipc_disconnected")
         connectionLostHandler?()
     }
 

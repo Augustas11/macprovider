@@ -2960,6 +2960,14 @@ struct ServeCommand: AsyncParsableCommand {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    static func validateSplitEnginePrivacySupport(attachEngine: Bool, config: AppConfig) throws {
+        if attachEngine && (config.privacyClassBeta || config.relayBlindEnabled) {
+            throw ValidationError(
+                "split-engine (--attach-engine) is not supported with privacy_class_beta or relay_blind_enabled until SPEC-049 defines dual-binary attestation"
+            )
+        }
+    }
+
     /// SPEC-049-R007/R024 ordering. Privacy mode is decided from non-secret
     /// inputs only (flag > `MACPROVIDER_PRIVACY_CLASS_BETA` > `privacy_class_beta`,
     /// and an explicit `relay_blind_enabled: false` opts out). In privacy mode
@@ -3148,6 +3156,7 @@ struct ServeCommand: AsyncParsableCommand {
                 )
             },
             canonicalReexec: { loaded in
+                try Self.validateSplitEnginePrivacySupport(attachEngine: attachEngine, config: loaded)
                 // #616/#610: repair a stale PATH regular-file entrypoint to install
                 // authority, then re-exec into that canonical binary when this process
                 // was launched from a non-canonical path. PATH repair alone does not
@@ -3162,11 +3171,7 @@ struct ServeCommand: AsyncParsableCommand {
                 }
             },
             harden: { loaded in
-                if attachEngine && (loaded.privacyClassBeta || loaded.relayBlindEnabled) {
-                    throw ValidationError(
-                        "split-engine (--attach-engine) is not supported with privacy_class_beta or relay_blind_enabled until SPEC-049 defines dual-binary attestation"
-                    )
-                }
+                try Self.validateSplitEnginePrivacySupport(attachEngine: attachEngine, config: loaded)
                 _ = try Self.validatePrivacyLabIdentityScopeIfRequested(
                     config: loaded,
                     isolateLifecycle: isolateLifecycleForPrivacy,
@@ -3215,6 +3220,7 @@ struct ServeCommand: AsyncParsableCommand {
                 }
             }
         )
+        try Self.validateSplitEnginePrivacySupport(attachEngine: attachEngine, config: resolved)
 
         let effectiveLocalOnly = localOnly || resolved.localOnly
         let effectiveNoJoin = noJoin || effectiveLocalOnly

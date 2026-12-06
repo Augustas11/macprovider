@@ -2258,7 +2258,7 @@ struct SelfUpdate {
             } else {
                 try defaultWaitForEngineSocket(homeDirectory: homeDirectory, uid: uid, serviceLoaded: serviceLoaded)
             }
-        } else if try servicePresent(engineLaunchdLabel) {
+        } else if (try? servicePresent(engineLaunchdLabel)) == true {
             try fenceLaunchdServiceIfPresent(
                 label: engineLaunchdLabel,
                 uid: uid,
