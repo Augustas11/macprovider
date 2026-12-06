@@ -3065,8 +3065,22 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         snapshot: RuntimeSnapshot,
         settlementMetadata: SettlementReceiptMetadata? = nil
     ) -> ReceiptModelHashSource {
+        resolveModelHashSource(
+            warmSwapEnabled: warmSwapEnabled,
+            modelHash: snapshot.modelHash,
+            settlementMetadata: settlementMetadata
+        )
+    }
+
+    /// The same resolution from the served snapshot's model hash alone, for
+    /// a turn that ended in an error carrying it (SPEC-018 §3.1.1).
+    static func resolveModelHashSource(
+        warmSwapEnabled: Bool,
+        modelHash: String?,
+        settlementMetadata: SettlementReceiptMetadata? = nil
+    ) -> ReceiptModelHashSource {
         if settlementMetadata != nil {
-            guard let hash = snapshot.modelHash else {
+            guard let hash = modelHash else {
                 // The v0.4 settlement branch requires `.captured`;
                 // returning non-captured provenance makes receipt
                 // construction fail closed as `construction_failed`.
@@ -3075,7 +3089,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             return .captured(hash)
         }
         if warmSwapEnabled {
-            if let hash = snapshot.modelHash {
+            if let hash = modelHash {
                 return .captured(hash)
             }
             // Warm-swap is on; SPEC-011 R-3.4.1 should have produced

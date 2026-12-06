@@ -11,11 +11,53 @@ enum ToolCallParser {
     /// `droppedMalformedCalls`: the output held call markup but no call
     /// survived, so `cleanedContent` is the prose outside the calls, not the
     /// raw output (GLM, #2259).
+    /// `droppedCalls`: each call the GLM, MiniMax and Inkling 2 parsers
+    /// dropped, in the order found (#2675).
     struct ParsedToolCalls {
         let cleanedContent: String?
         let toolCalls: [ToolCall]
         let leadingContent: String?
         var droppedMalformedCalls = false
+        var droppedCalls: [DroppedToolCall] = []
+    }
+
+    /// One dropped call (SPEC-018 §3.1, #2675): its function name when the
+    /// markup held a valid one, and why it was dropped.
+    struct DroppedToolCall: Equatable, Sendable {
+        enum Reason: String, Sendable {
+            case undeclaredFunction = "undeclared_function"
+            case invalidArguments = "invalid_arguments"
+            case malformedCall = "malformed_call"
+            case truncatedCall = "truncated_call"
+            case byteCapExceeded = "byte_cap_exceeded"
+        }
+
+        let name: String?
+        let reason: Reason
+    }
+
+    /// The reason for a call the parser failed to read. `unclosed`: the
+    /// call ran to the end of the output without its close.
+    private static func dropReason(_ error: Error, unclosed: Bool) -> DroppedToolCall.Reason {
+        switch error as? ParseError {
+        case .undeclaredFunction?: return .undeclaredFunction
+        case .invalidArguments?: return .invalidArguments
+        case .byteCapExceeded?, .responseByteCapExceeded?: return .byteCapExceeded
+        default: return unclosed ? .truncatedCall : .malformedCall
+        }
+    }
+
+    /// `text` when it is a valid function name, else nil: a name quoted in an
+    /// error must never carry markup.
+    private static func validName<S: StringProtocol>(_ text: S) -> String? {
+        let name = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return isValidToolFunctionName(name) ? name : nil
+    }
+
+    /// Dropped calls in the order the output held them (#2675): a byte-cap
+    /// fail-closed drops the calls it had kept after the ones it found later.
+    private static func inOrderFound(_ dropped: [(position: Int, call: DroppedToolCall)]) -> [DroppedToolCall] {
+        dropped.sorted { $0.position < $1.position }.map(\.call)
     }
 
     /// Family-selected parse, for callers without a loaded template.
@@ -53,7 +95,8 @@ enum ToolCallParser {
             cleanedContent: parsed.cleanedContent,
             toolCalls: uniqueCappedCalls(parsed.toolCalls),
             leadingContent: parsed.leadingContent,
-            droppedMalformedCalls: parsed.droppedMalformedCalls
+            droppedMalformedCalls: parsed.droppedMalformedCalls,
+            droppedCalls: parsed.droppedCalls
         )
     }
 
@@ -250,13 +293,19 @@ enum ToolCallParser {
         let start = "<tool_call>", end = "</tool_call>"
         guard let first = rawOutput.range(of: start) else {
             guard glmCallMarkup.contains(where: { rawOutput.contains($0) }) else { return nil }
-            return ParsedToolCalls(cleanedContent: glmProse(rawOutput), toolCalls: [], leadingContent: nil, droppedMalformedCalls: true)
+            return ParsedToolCalls(
+                cleanedContent: glmProse(rawOutput), toolCalls: [], leadingContent: nil, droppedMalformedCalls: true,
+                droppedCalls: [DroppedToolCall(name: nil, reason: .malformedCall)]
+            )
         }
         var calls: [ToolCall] = []
+        var dropped: [(position: Int, call: DroppedToolCall)] = []
+        var callPositions: [Int] = []
         var prose = ""
         var responseBytes = 0
         var capFailure: ParseError?
         var searchFrom = rawOutput.startIndex
+        var position = 0
         while let open = rawOutput.range(of: start, range: searchFrom..<rawOutput.endIndex) {
             prose += glmStrippingCallMarkup(rawOutput[searchFrom..<open.lowerBound])
             var bodyStart = open.upperBound
@@ -266,11 +315,14 @@ enum ToolCallParser {
                 bodyStart = last.upperBound
             }
             let body = String(rawOutput[bodyStart..<bodyEnd])
+            var parsedName: String?
+            position += 1
             do {
                 if close == nil, body.contains(start) { throw ParseError.missingEndDelimiter }
                 let call = bodyStart == open.upperBound
                     ? try glmCallRepairing(body, modelID: modelID, schemas: schemas)
                     : try glmCall(body, schemas: schemas)
+                parsedName = call.functionName
                 if let allowedFunctionNames, !allowedFunctionNames.contains(call.functionName) {
                     throw ParseError.undeclaredFunction
                 }
@@ -279,12 +331,22 @@ enum ToolCallParser {
                 guard responseBytes + bytes <= SPEC018_ARGUMENTS_PER_RESPONSE_BYTE_CAP else { throw ParseError.responseByteCapExceeded }
                 responseBytes += bytes
                 calls.append(call)
+                callPositions.append(position)
             } catch ParseError.byteCapExceeded {
                 capFailure = capFailure ?? .byteCapExceeded
+                dropped.append((position: position, call: DroppedToolCall(name: parsedName, reason: .byteCapExceeded)))
             } catch ParseError.responseByteCapExceeded {
                 capFailure = capFailure ?? .responseByteCapExceeded
+                dropped.append((position: position, call: DroppedToolCall(name: parsedName, reason: .byteCapExceeded)))
             } catch {
                 glmWarning("dropped malformed GLM tool call for \(modelID): \(error)", modelID: modelID)
+                let name = parsedName ?? validName(glmStrippingCallMarkup(body[..<(body.range(of: "<arg_key>")?.lowerBound ?? body.endIndex)]))
+                // ADV2-1: a body the output cut before its close is truncated
+                // whatever its parse or the allow-list made of it: a cut name
+                // (`<tool_call>get`) reads as an undeclared zero-argument call.
+                // Byte-cap failures are caught above and keep their reason.
+                let reason: DroppedToolCall.Reason = close == nil ? .truncatedCall : dropReason(error, unclosed: false)
+                dropped.append((position: position, call: DroppedToolCall(name: name, reason: reason)))
             }
             searchFrom = close?.upperBound ?? rawOutput.endIndex
             if close == nil { break }
@@ -292,12 +354,16 @@ enum ToolCallParser {
         prose += glmStrippingCallMarkup(rawOutput[searchFrom...])
         if let capFailure {
             glmWarning("GLM tool-call output failed closed for \(modelID): \(capFailure)", modelID: modelID)
+            dropped += zip(callPositions, calls).map { (position: $0, call: DroppedToolCall(name: $1.functionName, reason: .byteCapExceeded)) }
             calls = []
         }
         guard calls.isEmpty else {
             return ParsedToolCalls(cleanedContent: nil, toolCalls: calls, leadingContent: glmProse(rawOutput[..<first.lowerBound]))
         }
-        return ParsedToolCalls(cleanedContent: isBlank(prose) ? nil : prose, toolCalls: [], leadingContent: nil, droppedMalformedCalls: true)
+        return ParsedToolCalls(
+            cleanedContent: isBlank(prose) ? nil : prose, toolCalls: [], leadingContent: nil, droppedMalformedCalls: true,
+            droppedCalls: inOrderFound(dropped)
+        )
     }
 
     /// The streaming decode re-parses the growing output on every step with
@@ -567,10 +633,19 @@ enum ToolCallParser {
     ) -> ParsedToolCalls? {
         guard let first = nextInklingCallFrame(in: rawOutput[...]) else { return nil }
         var calls: [ToolCall] = []
+        var dropped: [(position: Int, call: DroppedToolCall)] = []
+        var callPositions: [Int] = []
+        var position = 0
+        // Frames between and after the call frames (#2675): their content is
+        // prose when every call is dropped, as GLM and MiniMax count it.
+        var laterText = ""
+        var failedClosed = false
         var rest = rawOutput[first.lowerBound...]
         var total = 0
         var frameEnd = rawOutput.startIndex
         while let frame = nextInklingCallFrame(in: rest) {
+            laterText += rest[rest.startIndex..<frame.lowerBound]
+            position += 1
             let header = rest[rest.index(frame.lowerBound, offsetBy: Inkling.messageModel.count)..<frame.opener.lowerBound]
             // The object is scanned in place (no copy of the rest per frame),
             // and the next frame is searched for after it and after the
@@ -587,12 +662,15 @@ enum ToolCallParser {
                 in: rawOutput, from: objectStart, before: frameEnd, header: String(header)
             ) else {
                 glmWarning("dropped unclosed Inkling 2 tool call for \(modelID)", modelID: modelID)
+                dropped.append((position: position, call: DroppedToolCall(name: validName(header), reason: .truncatedCall)))
                 rest = rawOutput[frameEnd...]
                 continue
             }
             rest = rawOutput[rawOutput.utf8.index(objectStart, offsetBy: written)...]
+            var parsedName: String?
             do {
                 let call = try inklingCall(object, header: String(header))
+                parsedName = call.functionName
                 if let allowedFunctionNames, !allowedFunctionNames.contains(call.functionName) {
                     throw ParseError.undeclaredFunction
                 }
@@ -601,17 +679,33 @@ enum ToolCallParser {
                 total += bytes
                 guard total <= SPEC018_ARGUMENTS_PER_RESPONSE_BYTE_CAP else {
                     glmWarning("Inkling 2 tool-call output failed closed for \(modelID): response byte cap", modelID: modelID)
+                    dropped += zip(callPositions + [position], calls + [call]).map {
+                        (position: $0, call: DroppedToolCall(name: $1.functionName, reason: .byteCapExceeded))
+                    }
                     calls = []
+                    failedClosed = true
                     break
                 }
                 calls.append(call)
+                callPositions.append(position)
             } catch {
                 glmWarning("dropped malformed Inkling 2 tool call for \(modelID): \(error)", modelID: modelID)
+                dropped.append((position: position, call: DroppedToolCall(name: parsedName ?? validName(header), reason: dropReason(error, unclosed: false))))
             }
         }
         let prose = inklingProse(rawOutput[..<first.lowerBound])
         guard !calls.isEmpty else {
-            return ParsedToolCalls(cleanedContent: prose, toolCalls: [], leadingContent: nil, droppedMalformedCalls: true)
+            // A fail-closed parse stopped inside the calls: what follows is
+            // not read as prose.
+            // Only content frames count: a thinking frame stays reasoning.
+            let allProse = failedClosed
+                ? prose
+                : inklingProse(rawOutput[..<first.lowerBound] + Inkling.split(laterText + rest).answer)
+            return ParsedToolCalls(
+                cleanedContent: allProse,
+                toolCalls: [], leadingContent: nil, droppedMalformedCalls: true,
+                droppedCalls: inOrderFound(dropped)
+            )
         }
         return ParsedToolCalls(cleanedContent: nil, toolCalls: calls, leadingContent: prose)
     }
@@ -718,9 +812,15 @@ enum ToolCallParser {
         let start = miniMaxCallsStart, end = miniMaxCallsEnd
         guard let first = rawOutput.range(of: start) else {
             guard rawOutput.contains(miniMaxNamespace) else { return nil }
-            return ParsedToolCalls(cleanedContent: miniMaxProse(rawOutput), toolCalls: [], leadingContent: nil, droppedMalformedCalls: true)
+            return ParsedToolCalls(
+                cleanedContent: miniMaxProse(rawOutput), toolCalls: [], leadingContent: nil, droppedMalformedCalls: true,
+                droppedCalls: [DroppedToolCall(name: nil, reason: .malformedCall)]
+            )
         }
         var calls: [ToolCall] = []
+        var dropped: [(position: Int, call: DroppedToolCall)] = []
+        var callPositions: [Int] = []
+        var position = 0
         var prose = ""
         var responseBytes = 0
         var capFailure: ParseError?
@@ -738,10 +838,20 @@ enum ToolCallParser {
                 // The output may have been cut inside an argument that
                 // quotes the opener.
                 glmWarning("dropped unclosed MiniMax tool-call wrapper for \(modelID)", modelID: modelID)
+                position += 1
+                dropped.append((position: position, call: DroppedToolCall(name: nil, reason: .truncatedCall)))
             } else {
-                for invoke in miniMaxInvokes(body) {
+                let invokes = miniMaxInvokes(body)
+                if invokes.isEmpty {
+                    position += 1
+                    dropped.append((position: position, call: DroppedToolCall(name: nil, reason: close == nil ? .truncatedCall : .malformedCall)))
+                }
+                for (index, invoke) in invokes.enumerated() {
+                    var parsedName: String?
+                    position += 1
                     do {
                         let call = try miniMaxCall(invoke, schemas: schemas)
+                        parsedName = call.functionName
                         if let allowedFunctionNames, !allowedFunctionNames.contains(call.functionName) {
                             throw ParseError.undeclaredFunction
                         }
@@ -750,12 +860,20 @@ enum ToolCallParser {
                         guard responseBytes + bytes <= SPEC018_ARGUMENTS_PER_RESPONSE_BYTE_CAP else { throw ParseError.responseByteCapExceeded }
                         responseBytes += bytes
                         calls.append(call)
+                        callPositions.append(position)
                     } catch ParseError.byteCapExceeded {
                         capFailure = capFailure ?? .byteCapExceeded
+                        dropped.append((position: position, call: DroppedToolCall(name: parsedName, reason: .byteCapExceeded)))
                     } catch ParseError.responseByteCapExceeded {
                         capFailure = capFailure ?? .responseByteCapExceeded
+                        dropped.append((position: position, call: DroppedToolCall(name: parsedName, reason: .byteCapExceeded)))
                     } catch {
                         glmWarning("dropped malformed MiniMax tool call for \(modelID): \(error)", modelID: modelID)
+                        // The last invoke of an unclosed wrapper ran to the end of the output.
+                        dropped.append((position: position, call: DroppedToolCall(
+                            name: parsedName ?? miniMaxInvokeName(invoke),
+                            reason: dropReason(error, unclosed: close == nil && index == invokes.count - 1)
+                        )))
                     }
                 }
             }
@@ -765,12 +883,24 @@ enum ToolCallParser {
         prose += miniMaxStrippingMarkup(rawOutput[searchFrom...])
         if let capFailure {
             glmWarning("MiniMax tool-call output failed closed for \(modelID): \(capFailure)", modelID: modelID)
+            dropped += zip(callPositions, calls).map { (position: $0, call: DroppedToolCall(name: $1.functionName, reason: .byteCapExceeded)) }
             calls = []
         }
         guard calls.isEmpty else {
             return ParsedToolCalls(cleanedContent: nil, toolCalls: calls, leadingContent: miniMaxProse(rawOutput[..<first.lowerBound]))
         }
-        return ParsedToolCalls(cleanedContent: isBlank(prose) ? nil : prose, toolCalls: [], leadingContent: nil, droppedMalformedCalls: true)
+        return ParsedToolCalls(
+            cleanedContent: isBlank(prose) ? nil : prose, toolCalls: [], leadingContent: nil, droppedMalformedCalls: true,
+            droppedCalls: inOrderFound(dropped)
+        )
+    }
+
+    /// The name in an invoke's `ns<invoke name="NAME"`, when it is valid.
+    private static func miniMaxInvokeName(_ invoke: Substring) -> String? {
+        guard invoke.hasPrefix(miniMaxInvokeOpen) else { return nil }
+        let nameStart = invoke.index(invoke.startIndex, offsetBy: miniMaxInvokeOpen.count)
+        guard let quote = invoke[nameStart...].firstIndex(of: "\"") else { return nil }
+        return validName(invoke[nameStart..<quote])
     }
 
     /// The invokes of one wrapper body, each from its `ns<invoke name="` to

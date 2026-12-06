@@ -211,7 +211,8 @@ var spec018RetryableByCode = map[string]bool{
 	"invalid_tool_choice":              false,
 	"unsupported_tool_choice":          false,
 	"unsupported_tool_schema":          false,
-	"tool_selection_validation_failed": false, // client request-shape validation, permanent
+	"tool_selection_validation_failed": false, // guaranteed tool selection the output broke; the same request fails the same way
+	"tool_calls_dropped":               false, // SPEC-018 §3.1.1: billed completed turn whose tool calls were all dropped
 	"pool_status_not_found":            false, // pool status lookup is non-enumerating for unknown/unauthorized pools
 	"pool_status_unavailable":          true,  // transient durable status reconstruction/read fault
 	"pool_policy_not_found":            false, // pool policy lookup is non-enumerating for unknown/unauthorized pools
@@ -2661,6 +2662,8 @@ type chatRequest struct {
 	multiTurnToolHistory bool
 	// declaresTools records a non-empty `tools` array (SPEC-018 §3.2 gate).
 	declaresTools bool
+	// structuredOutput records a json_object or json_schema response_format.
+	structuredOutput bool
 	// nonStrictSchemaLegacyRejection is set when response_format runs in
 	// SPEC-019 §1a non-strict mode. It holds the pre-inference 400 a coordinator
 	// and provider CLI before v0.3.0 returned for the same body, which selection
@@ -3223,7 +3226,7 @@ func (s *Server) forwardStreamSequence(
 				tr = classifyStreamResult(result, status, attempt)
 				nativeResult = result
 			}
-			if tr.attempt.ErrorCode == "tool_selection_validation_failed" {
+			if tr.attempt.ErrorCode == "tool_selection_validation_failed" || tr.attempt.ErrorCode == toolCallsDroppedCode {
 				tr.retryable = false
 				tr.failoverEligible = false
 			}
@@ -4410,6 +4413,7 @@ func (s *Server) forwardWSNonStreaming(w http.ResponseWriter, r *http.Request, r
 				chunks = nil
 			}
 		case end := <-relay.Done:
+			end = toolCallsDroppedEndForRequest(end, state)
 			servedPath := s.servedPathFor(r, provider, end)
 			for chunks != nil {
 				select {
@@ -4448,6 +4452,9 @@ func (s *Server) forwardWSNonStreaming(w http.ResponseWriter, r *http.Request, r
 				if providerCancelledWhileConnected(r, end) {
 					writeError(w, http.StatusBadGateway, "provider_error", "Selected provider failed; buyer should retry")
 					return wsForwardFailed, s.providerCancelAttempt(provider, requestID, status, nil, settlementOutputUnavailableFor(billing.TerminalStateProviderError))
+				}
+				if end.Status == toolCallsDroppedCode {
+					return s.forwardToolCallsDroppedNonStreaming(w, r, requestID, provider, end, logSuccess, declareOutcomeTrailers, state, billingAttemptN, started)
 				}
 				writeWSEndError(w, end)
 				attempt := requestLogAttempt{Status: status, Error: requestLogEndErrorMessage(end), ErrorCode: spec001EndStatus(end.Status)}
@@ -4946,6 +4953,7 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 				return result, progressAttempt("", faultFlag)
 			}
 		case end := <-relay.Done:
+			end = toolCallsDroppedEndForRequest(end, state)
 			servedPath := s.servedPathFor(r, provider, end)
 			for chunks != nil {
 				select {
@@ -4986,7 +4994,9 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 			}
 			// Read once: the pre- and post-commit branches must agree.
 			providerCancel := providerCancelledWhileConnected(r, end)
-			if !committed && end.Status != "complete" && (end.Status != "cancelled" || providerCancel) {
+			// tool_calls_dropped is a completed turn: it commits and settles
+			// below, never fails over (SPEC-018 §3.1.1).
+			if !committed && end.Status != "complete" && end.Status != toolCallsDroppedCode && (end.Status != "cancelled" || providerCancel) {
 				status := wsEndHTTPStatus(end.Status)
 				if providerCancel {
 					// Nothing reached the buyer: fail over like any other
@@ -5052,7 +5062,17 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 			if end.Status == "complete" && s.zeroTokenFault(end, finishReason) {
 				attempt.FaultFlag = billing.FaultBreakerQualifying
 			}
-			if end.Status == "complete" && !toolFinal.finalCloseOK() {
+			// A dropped-call turn that relayed a tool-call delta sent the
+			// buyer an unusable call (SPEC-018 §3.1.1). An honest Qwen turn
+			// does this, so it is no provider fault: the buyer gets the
+			// tool-final error and pays nothing, whatever the provider signed.
+			droppedAfterCall := end.Status == toolCallsDroppedCode && !providerCancel && toolFinal.toolOpened
+			if droppedAfterCall {
+				writeSSEError(w, "Provider closed before tool-call stream completed", "tool_call_final_close_failed")
+				attempt = droppedAfterToolCallAttempt(http.StatusOK, acct.outputAt(terminalStateFromAttempt(http.StatusOK, "Provider closed before tool-call stream completed", "tool_call_final_close_failed"), terminalTS))
+			}
+			toolCloseFailed := end.Status == "complete" && !toolFinal.finalCloseOK()
+			if toolCloseFailed {
 				writeSSEError(w, "Provider closed before tool-call stream completed", "tool_call_final_close_failed")
 				if s.streamingDowngrade != nil {
 					s.streamingDowngrade.recordMalformed(streamingBuyer, provider.ProviderID, s.now())
@@ -5065,7 +5085,21 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 					attempt.EstimatedCompTokens = s.estimatedCompletionTokensFromBytes(acct.deliveredBytes())
 				}
 			}
-			if end.Status != "complete" && end.Status != "cancelled" {
+			if end.Status == toolCallsDroppedCode && !providerCancel && !droppedAfterCall {
+				// SPEC-018 §3.1.1: billed like a completed reply (FaultNone,
+				// the adopted usage, the normal_done output above); the
+				// buyer gets the provider's message naming the dropped calls.
+				attempt.Error = requestLogEndErrorMessage(end)
+				attempt.ErrorCode = toolCallsDroppedCode
+				message := toolCallsDroppedMessage(end.Error)
+				if attempt.CompletionTokens != nil && acct.deliveredBytes() == 0 {
+					// Nothing generated was streamed: bound the completion
+					// by the delivered message, as the non-streaming reply is.
+					attempt.EstimatedCompTokens = toolCallsDroppedCompletionCeiling(r, message)
+				}
+				prompt, billedCached, observedCached, completion := toolCallsDroppedBilledUsage(&attempt, state, billingAttemptN)
+				_ = writeSSEToolCallsDropped(w, message, requestID, prompt, billedCached, observedCached, completion)
+			} else if end.Status != "complete" && end.Status != "cancelled" && !droppedAfterCall {
 				if isSpec019ProviderDetailCode(end.Status) {
 					// SPEC-019 §8: honor the provider-supplied end.Retryable
 					// override on the synthesized SSE error, mirroring the
@@ -5250,6 +5284,7 @@ func (s *Server) forwardWSStreamingBuffered(w http.ResponseWriter, r *http.Reque
 				return wsForwardComplete, requestLogAttempt{Status: http.StatusOK, EstimatedCompTokens: s.estimatedCompletionTokensFromBytes(acct.deliveredBytes())}
 			}
 		case end := <-relay.Done:
+			end = toolCallsDroppedEndForRequest(end, state)
 			servedPath := s.servedPathFor(r, provider, end)
 			// The relay can queue its end while response chunks are still buffered.
 			// Drain the already-published tail before deciding a guaranteed outcome.
@@ -5283,6 +5318,113 @@ func (s *Server) forwardWSStreamingBuffered(w http.ResponseWriter, r *http.Reque
 				// request exceeded the provider's context.
 				markProviderDone()
 				return wsForwardContextExceeded, requestLogAttempt{Status: wsEndHTTPStatus(end.Status), Error: requestLogEndErrorMessage(end), ErrorCode: end.Status}
+			}
+			if end.Status == toolCallsDroppedCode {
+				// The buffered stream is delivered below: drain the
+				// already-published tail into it first.
+			drainDroppedTail:
+				for {
+					select {
+					case tail, ok := <-relay.Chunks:
+						if !ok {
+							break drainDroppedTail
+						}
+						acct.provider([]byte(tail.Data))
+						checked, stop, err := guard.CheckStreamingChunk(tail.Data)
+						if err != nil {
+							markProviderDone()
+							return wsForwardFailed, requestLogAttempt{Status: http.StatusBadGateway, Error: "Provider returned invalid Tier2 output encoding", ErrorCode: "tier2_output_encoding_invalid", FaultFlag: billing.FaultBreakerQualifying, SettlementOutput: settlementOutputUnavailableFor(billing.TerminalStateProviderError)}
+						}
+						if stop {
+							markProviderDone()
+							return wsForwardComplete, requestLogAttempt{Status: http.StatusOK, EstimatedCompTokens: s.estimatedCompletionTokensFromBytes(acct.deliveredBytes())}
+						}
+						if sanitized, p, cached, c := sseBlockWithCachedPromptTokens([]byte(checked), state, billingAttemptN); p != nil || cached != nil || c != nil {
+							checked = string(sanitized)
+						}
+						rewritten, err := toolFinal.rewriteAndObserve(checked)
+						if err != nil || raw.Len() > int(maxUpstreamResponseBodyBytes)-len(rewritten) {
+							if s.streamingDowngrade != nil {
+								s.streamingDowngrade.recordMalformed(streamingBuyer, provider.ProviderID, s.now())
+							}
+							markProviderDone()
+							return wsForwardFailed, requestLogAttempt{Status: http.StatusBadGateway, Error: "Provider emitted malformed buffered tool-call stream", ErrorCode: "provider_stream_downgraded", FaultFlag: billing.FaultBreakerQualifying, SettlementOutput: settlementOutputUnavailableFor(billing.TerminalStateProviderError)}
+						}
+						raw.WriteString(rewritten)
+					default:
+						break drainDroppedTail
+					}
+				}
+			}
+			if end.Status == toolCallsDroppedCode && toolFinal.toolOpened {
+				// A dropped-call turn that opened a tool call (SPEC-018
+				// §3.1.1, an honest Qwen shape): nothing of the buffered
+				// stream is sent, no provider fault, and the buyer pays
+				// nothing.
+				markProviderDone()
+				return wsForwardFailed, droppedAfterToolCallAttempt(http.StatusBadGateway, settlementOutputUnavailableFor(billing.TerminalStateProviderError))
+			}
+			if end.Status == toolCallsDroppedCode {
+				// SPEC-018 §3.1.1: deliver the buffered stream (reasoning and
+				// any whitespace content) as the incremental path does, then
+				// the provider's message naming the dropped calls. The turn
+				// bills like a completed reply over what was delivered, the
+				// output the provider's normal_done receipt binds.
+				out, err := consolidatedToolCallSSEForSelection(raw.Bytes(), false)
+				if err == nil {
+					err = acct.validate(out)
+				}
+				if err != nil {
+					if s.streamingDowngrade != nil {
+						s.streamingDowngrade.recordMalformed(streamingBuyer, provider.ProviderID, s.now())
+					}
+					markProviderDone()
+					return wsForwardFailed, requestLogAttempt{Status: http.StatusBadGateway, Error: "Provider emitted malformed settlement stream", ErrorCode: "provider_stream_downgraded", FaultFlag: billing.FaultBreakerQualifying, SettlementOutput: settlementOutputUnavailableFor(billing.TerminalStateProviderError)}
+				}
+				markProviderDone()
+				terminalTS := int64(0)
+				if providerTS, ok := trustedProviderTerminalStateTSInt(end.TerminalStateTSUnixMS, started, time.Now().UTC()); ok {
+					terminalTS = providerTS
+				}
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				w.Header().Set("X-Accel-Buffering", "no")
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set("X-MacProvider-Provider", provider.ProviderID)
+				w.Header().Set(engineResponseHeader, providerEngineClass(provider))
+				w.Header().Set("X-MacProvider-Route", provider.AssignedID)
+				w.Header().Set(streamingModeHeader, streamingMode)
+				if r.Context().Err() != nil || s.poolAttemptCancelledBeforeCommit(r, state, provider.ProviderID) {
+					return wsForwardCancelled, requestLogAttempt{}
+				}
+				w.WriteHeader(http.StatusOK)
+				acct.render(out)
+				var writeErr error
+				recorded := relay.RecordDelivered(func() {
+					var n int
+					n, writeErr = w.Write(out)
+					acct.written(out[:n])
+				})
+				attempt := requestLogAttempt{Status: http.StatusOK, Error: requestLogEndErrorMessage(end), ErrorCode: toolCallsDroppedCode, FaultFlag: billing.FaultNone, SettlementOutput: acct.outputAt(billing.TerminalStateNormalDone, terminalTS), SettlementReceipt: normalizeReceiptHeaderValue(end.Receipt)}
+				usage := acct.completionUsage(end.Usage)
+				attempt.PromptTokens, attempt.CachedPromptTokens, attempt.CompletionTokens = usage.prompt, usage.cached, usage.completion
+				attempt.EstimatedCompTokens = acct.completionEstimate(s, r, state, usage.completion)
+				message := toolCallsDroppedMessage(end.Error)
+				if attempt.CompletionTokens != nil && acct.deliveredBytes() == 0 {
+					// Nothing generated was buffered: bound the completion
+					// by the delivered message, as the non-streaming reply is.
+					attempt.EstimatedCompTokens = toolCallsDroppedCompletionCeiling(r, message)
+				}
+				prompt, billedCached, observedCached, completion := toolCallsDroppedBilledUsage(&attempt, state, billingAttemptN)
+				if !recorded || writeErr != nil || !writeSSEToolCallsDropped(w, message, requestID, prompt, billedCached, observedCached, completion) {
+					// As for a buffered completed reply: the buyer did not
+					// receive the whole reply, so this is a buyer_cancel over
+					// the delivered prefix, never the provider's normal_done.
+					relay.Cancel("buyer_disconnected")
+					cancelled := requestLogAttempt{Status: http.StatusOK, Error: "Buyer disconnected during buffered streaming", FaultFlag: billing.FaultNone, SettlementOutput: acct.output(billing.TerminalStateBuyerCancel)}
+					acct.applyUsage(s, r, state, &cancelled, acct.billableUsage())
+					return wsForwardCancelled, cancelled
+				}
+				return wsForwardComplete, attempt
 			}
 			if end.Status != "complete" {
 				if toolFinal.toolOpened && s.streamingDowngrade != nil {
@@ -7193,6 +7335,11 @@ func validateChatRequestDetailed(body []byte) (chatRequest, int, string, string,
 			return req, status, code, msg, ""
 		}
 		req.nonStrictSchemaLegacyRejection = legacy
+		var rf struct {
+			Type string `json:"type"`
+		}
+		_ = json.Unmarshal(v, &rf)
+		req.structuredOutput = rf.Type == "json_object" || rf.Type == "json_schema"
 	}
 	if v, ok := raw["max_tokens"]; ok && !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
 		_ = json.Unmarshal(v, &req.maxTokens)
@@ -8623,6 +8770,10 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 		state.multiTurnToolHistory = req.multiTurnToolHistory
 		state.nonStrictJSONSchema = req.nonStrictSchemaLegacyRejection != nil
 		state.toolSelection = req.toolSelection
+		// SPEC-018 §3.1.1: only a turn that declared tools under auto
+		// tool_choice and asked for no structured output can end in
+		// tool_calls_dropped.
+		state.toolCallsDroppedAccepted = req.declaresTools && req.toolSelection == nil && !req.structuredOutput
 		state.hasVision = req.hasVision
 	}
 	trustedInternalRouting := false
@@ -11769,7 +11920,7 @@ func spec001StatusFromBody(body []byte) string {
 
 func spec001EndStatus(status string) string {
 	switch status {
-	case "error_model_not_loaded", "error_context_exceeded", "error_queue_full", "error_internal", "malformed_json_response", "json_schema_validation_failed", "response_byte_cap_exceeded", "provider_timeout", "tool_selection_validation_failed":
+	case "error_model_not_loaded", "error_context_exceeded", "error_queue_full", "error_internal", "malformed_json_response", "json_schema_validation_failed", "response_byte_cap_exceeded", "provider_timeout", "tool_selection_validation_failed", toolCallsDroppedCode:
 		return status
 	default:
 		return ""
@@ -12172,7 +12323,7 @@ func spec018ErrorType(code, fallback string) string {
 		return "invalid_request_error"
 	case "byte_cap_exceeded", "response_byte_cap_exceeded", "malformed_tool_call_final_json":
 		return "upstream_provider_error"
-	case "malformed_json_response", "json_schema_validation_failed", "tool_selection_validation_failed":
+	case "malformed_json_response", "json_schema_validation_failed", "tool_selection_validation_failed", toolCallsDroppedCode:
 		return "upstream_provider_error"
 	case "provider_timeout":
 		return "api_error"

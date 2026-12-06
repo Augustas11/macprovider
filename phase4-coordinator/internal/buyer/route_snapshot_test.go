@@ -2587,31 +2587,36 @@ func registerSettlementProvider(registry *pool.Registry, providerID, assignedID,
 }
 
 func registerSettlementWSProvider(registry *pool.Registry, providerID, assignedID string, throughput float64, receiptPubkey []byte) {
+	registerSettlementWSProviderForModel(registry, providerID, assignedID, "model-a", throughput, receiptPubkey, nil)
+}
+
+func registerSettlementWSProviderForModel(registry *pool.Registry, providerID, assignedID, modelID string, throughput float64, receiptPubkey []byte, toolSelection []pool.ToolSelectionCapability) {
 	now := time.Now().UTC()
 	registry.Register(&pool.Provider{
-		ProviderID:            providerID,
-		AssignedID:            assignedID,
-		Hostname:              providerID + ".local",
-		ModelID:               "model-a",
-		ModelParamsB:          7,
-		RAMGB:                 16,
-		MaxContextTokens:      20000,
-		MaxConcurrency:        1,
-		SlotsFree:             1,
-		SlotsTotal:            1,
-		ThroughputTPSEstimate: throughput,
-		EndpointURL:           "ws://provider.local",
-		Tier:                  pool.TierPinned,
-		InferencePath:         pool.InferencePathWSTunneled,
-		State:                 pool.StateReady,
-		LastHeartbeatAt:       now,
-		ConnectedAt:           now,
-		BinaryVersion:         "0.1.0",
-		ModelHash:             buyerTestHash,
-		ModelHashAlgorithm:    modelidentity.SnapshotManifestV1,
-		ExpectedModelHash:     buyerTestHash,
-		HashStatus:            pool.HashStatusVerified,
-		ReceiptPubkey:         append([]byte(nil), receiptPubkey...),
+		ProviderID:                providerID,
+		AssignedID:                assignedID,
+		Hostname:                  providerID + ".local",
+		ModelID:                   modelID,
+		ToolSelectionCapabilities: toolSelection,
+		ModelParamsB:              7,
+		RAMGB:                     16,
+		MaxContextTokens:          20000,
+		MaxConcurrency:            1,
+		SlotsFree:                 1,
+		SlotsTotal:                1,
+		ThroughputTPSEstimate:     throughput,
+		EndpointURL:               "ws://provider.local",
+		Tier:                      pool.TierPinned,
+		InferencePath:             pool.InferencePathWSTunneled,
+		State:                     pool.StateReady,
+		LastHeartbeatAt:           now,
+		ConnectedAt:               now,
+		BinaryVersion:             "0.1.0",
+		ModelHash:                 buyerTestHash,
+		ModelHashAlgorithm:        modelidentity.SnapshotManifestV1,
+		ExpectedModelHash:         buyerTestHash,
+		HashStatus:                pool.HashStatusVerified,
+		ReceiptPubkey:             append([]byte(nil), receiptPubkey...),
 	}, nil)
 	slotsFree := 1
 	registry.ApplyStateUpdate(providerID, assignedID, pool.StateUpdate{State: pool.StateReady, SlotsFree: &slotsFree, At: now})

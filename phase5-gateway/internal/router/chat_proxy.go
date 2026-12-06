@@ -1259,6 +1259,10 @@ func (s *Server) forwardNonStreamingChat(w http.ResponseWriter, r *http.Request,
 			s.passThroughReceiptEligibleProviderError(w, r, resp, subject, body, promptEstimate, maxUsageTokens, maxTokens)
 			return
 		}
+		if isToolCallsDroppedResponse(resp, body) {
+			s.passThroughBilledToolCallsDropped(w, r, resp, subject, body, promptEstimate, maxUsageTokens, maxTokens, window)
+			return
+		}
 		if coordinatorValidationError(resp.StatusCode, body) {
 			passNoProvider()
 			return
@@ -1662,10 +1666,24 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 	// event whose blank-line separator has not arrived yet. A gateway
 	// terminal written then would join that event, so it is closed first.
 	eventOpen := false
+	// finishTerminalStructuredError settles a stream that ended in a
+	// pass-through terminal error. tool_calls_dropped is a completed turn and
+	// bills its reported usage (SPEC-018 §3.1.1); every other code refunds.
+	finishTerminalStructuredError := func() {
+		if terminalStructuredErrorCode != toolCallsDroppedCode {
+			refundTerminalStructuredError()
+			return
+		}
+		if reported != nil && !invalidReportedUsage {
+			settleReported(toolCallsDroppedCode)
+			return
+		}
+		s.settleStreamingAfterCommitWithCoordinatorFinality(r, subject, promptEstimate, gatewayContentEstimatedCompletion(), maxUsageTokens, "gateway_estimated", toolCallsDroppedCode, reservationWindow, resp)
+	}
 	settleIdleTimeout := func(ceiling bool) {
 		cancelCoordinator()
 		if terminalStructuredErrorCode != "" {
-			refundTerminalStructuredError()
+			finishTerminalStructuredError()
 			return
 		}
 		if eventOpen {
@@ -1760,7 +1778,12 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 					if flusher != nil {
 						flusher.Flush()
 					}
-					refundTerminalStructuredError()
+					if terminalStructuredErrorCode == toolCallsDroppedCode {
+						// Settled at EOF, after the coordinator's
+						// finality trailers arrive.
+						return true
+					}
+					finishTerminalStructuredError()
 					return false
 				}
 			} else {
@@ -1779,6 +1802,23 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 				cleanLengthTerminalFrame := sseErrorDeliveredClean(w, terminalCode)
 				if isPassThroughTerminalSSEErrorCode(terminalCode) && !cleanLengthTerminalFrame {
 					terminalStructuredErrorCode = terminalCode
+					if terminalCode == toolCallsDroppedCode {
+						// SPEC-018 §3.1.1: a billed terminal. Its usage came in
+						// the chunk before it. It is the turn's delivered,
+						// billed answer, so the capture is kept: an identical
+						// id-less retry replays it instead of running and
+						// billing the turn again (N2). A failed write still
+						// poisons the capture (statusWriter.Write).
+						if _, err := w.Write(line); err != nil {
+							slog.Warn("streaming buyer write failed", "request_id", requestID(r), "error", err)
+							finishTerminalStructuredError()
+							return false
+						}
+						if flusher != nil {
+							flusher.Flush()
+						}
+						return true
+					}
 					// #762: a 200 stream that ends in a SPEC-019 terminal
 					// error envelope is refunded, not an answer. Caching it
 					// would replay a stale provider error to a retry that
@@ -2186,7 +2226,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 		// or provider_disconnected) over the already-forwarded
 		// SPEC-019 error and emit a positive usage_events outcome.
 		if terminalStructuredErrorCode != "" {
-			refundTerminalStructuredError()
+			finishTerminalStructuredError()
 			return
 		}
 		// SPEC-002 § FR-B6 / issue #186: an unexpected read error on
@@ -2218,7 +2258,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 		return
 	}
 	if terminalStructuredErrorCode != "" {
-		refundTerminalStructuredError()
+		finishTerminalStructuredError()
 		return
 	}
 	terminalLines, orderingErr := ordering.flush()
@@ -2660,6 +2700,52 @@ func (s *Server) passThroughReceiptEligibleProviderError(w http.ResponseWriter, 
 	w.WriteHeader(clientStatus)
 	_, _ = w.Write(clientBody)
 }
+
+// toolCallsDroppedCode is the coordinator terminal for an auto tool_choice
+// turn whose tool calls were all dropped (SPEC-018 §3.1.1). It is a
+// completed, billed turn: the body or the chunk before the error carries its
+// usage, and it is never refunded like the SPEC-019 codes.
+const toolCallsDroppedCode = "tool_calls_dropped"
+
+func isToolCallsDroppedResponse(resp *http.Response, body []byte) bool {
+	return resp != nil && resp.StatusCode == http.StatusBadGateway && openAIErrorCode(body) == toolCallsDroppedCode
+}
+
+// passThroughBilledToolCallsDropped settles a non-streaming tool_calls_dropped
+// reply like a completed one, from the usage beside the error and the
+// coordinator's finality, then passes the error, which names the dropped
+// calls, through to the buyer. The reply is billed, so it tells SDK retry
+// loops not to re-send it (X-Should-Retry: false) and is kept for the id-less
+// retry dedupe like a delivered 2xx.
+func (s *Server) passThroughBilledToolCallsDropped(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, body []byte, promptEstimate, maxUsageTokens, maxTokens int64, window string) {
+	prompt, completion, source := promptEstimate, int64(0), "gateway_estimated"
+	if usage, ok, err := usageFromJSON(body, maxUsageTokens, maxTokens); ok && err == nil {
+		usage = relayBlindBoundSettlementUsage(r, usage)
+		prompt, completion, source = usage.PromptTokens, usage.CompletionTokens, "provider_reported"
+		if demand := demandTelemetryFromContext(r.Context()); demand != nil {
+			demand.setTokenUsage(usage)
+		}
+	}
+	finality := coordinatorNonStreamingSettlementFinality(resp, s.settlementFinalityBinding(r, subject))
+	if finality.Reason != missingSettlementFinalityTrailer || !s.settleMissingFinalityTrailerAsObserve(r, subject, prompt, completion, maxUsageTokens, source, toolCallsDroppedCode, window, resp) {
+		if !s.settleBeforeResponseWithFinality(w, r, subject, prompt, completion, maxUsageTokens, source, toolCallsDroppedCode, finality, resp.Header, false) {
+			return
+		}
+	}
+	copyReceiptEligibleHeadersWithoutPoolModelDisclosure(w.Header(), resp.Header)
+	w.Header().Set("X-Request-ID", requestID(r))
+	w.Header().Set("Content-Type", contentTypeOrJSON(resp.Header))
+	w.Header().Set(shouldRetryHeader, "false")
+	if sw, ok := unwrapStatusWriter(w); ok {
+		sw.billedReply = true
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(body)
+}
+
+// shouldRetryHeader is the response header the OpenAI and Anthropic SDKs
+// read before their status-based retry.
+const shouldRetryHeader = "X-Should-Retry"
 
 func isNullUsageProviderError(body []byte) bool {
 	switch openAIErrorCode(body) {
@@ -4399,7 +4485,7 @@ func isPassThroughTerminalSSEErrorCode(code string) bool {
 	// Rewriting them to stream_malformed made Pi/openai-python treat a
 	// structured parse failure as a generic malformed stream.
 	switch code {
-	case "malformed_tool_call", "malformed_tool_call_final_json", "tool_selection_validation_failed":
+	case "malformed_tool_call", "malformed_tool_call_final_json", "tool_selection_validation_failed", toolCallsDroppedCode:
 		return true
 	default:
 		return false
@@ -4490,6 +4576,10 @@ type statusWriter struct {
 	// truncated stream would hand a retry a worse answer than a fresh
 	// dispatch, so poisoned responses are dropped, not cached.
 	poisoned bool
+	// billedReply marks a non-2xx reply that settled like a completed turn
+	// (SPEC-018 §3.1.1 tool_calls_dropped). It is a delivered, billed answer,
+	// so an identical id-less retry must replay it, never run and bill again.
+	billedReply bool
 }
 
 type transformedDedupeCapture interface {
@@ -4513,8 +4603,12 @@ func (sw *statusWriter) dedupePublishable() bool {
 }
 
 func (sw *statusWriter) dedupeDelivered2xx() bool {
-	return sw.captureArmed && !sw.poisoned &&
-		sw.statusCode >= 200 && sw.statusCode < 300
+	return sw.captureArmed && !sw.poisoned && sw.deliveredReplyStatus()
+}
+
+// deliveredReplyStatus reports a 2xx or a billed non-2xx reply (billedReply).
+func (sw *statusWriter) deliveredReplyStatus() bool {
+	return sw.statusCode >= 200 && sw.statusCode < 300 || sw.billedReply
 }
 
 // dedupeDeliveredButUncacheable reports a fully-delivered, unpoisoned 2xx
@@ -4522,8 +4616,7 @@ func (sw *statusWriter) dedupeDelivered2xx() bool {
 // billed, so its fp->request_id mapping must survive as a body-less stub
 // even though replay is unavailable (audit R2, code HIGH).
 func (sw *statusWriter) dedupeDeliveredButUncacheable() bool {
-	return sw.captureArmed && !sw.poisoned && sw.overflowed &&
-		sw.statusCode >= 200 && sw.statusCode < 300
+	return sw.captureArmed && !sw.poisoned && sw.overflowed && sw.deliveredReplyStatus()
 }
 
 func (sw *statusWriter) dedupeCapture() []byte {

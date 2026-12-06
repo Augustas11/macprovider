@@ -2618,6 +2618,45 @@
       }
     },
     {
+      "requirement_id": "SPEC-018-R012",
+      "spec_id": "SPEC-018",
+      "state": "pending",
+      "implementation": [
+        "phase3-binary/Sources/macprovider-cli/ModelRuntime.swift:static func droppedToolCallsError",
+        "phase3-binary/Sources/macprovider-cli/ModelRuntime.swift:private static func parseToolCallsIfRequested",
+        "phase3-binary/Sources/macprovider-cli/ToolCallParser.swift:struct DroppedToolCall",
+        "phase3-binary/Sources/macprovider-cli/InferenceRelay.swift:static func errorEndFrame",
+        "phase3-binary/Sources/macprovider-cli/InferenceRelay.swift:static func toolCallsDroppedReceiptCompletion",
+        "phase3-binary/Sources/macprovider-cli/InferenceRelay.swift:private static func sendToolCallsDroppedEndFrame",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped.go:func toolCallsDroppedEndForRequest",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped.go:func (s *Server) forwardToolCallsDroppedNonStreaming",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped.go:func writeSSEToolCallsDropped",
+        "phase5-gateway/internal/router/chat_proxy.go:func (s *Server) passThroughBilledToolCallsDropped"
+      ],
+      "tests": [
+        "phase3-binary/Tests/macprovider-cliTests/DroppedToolCallTurnTests.swift:final class DroppedToolCallTurnTests",
+        "phase3-binary/Tests/macprovider-cliTests/GLMPartialToolCallTests.swift:final class GLMPartialToolCallTests",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped_test.go:func TestWSNonStreamingToolCallsDroppedIsBilledAndNamesTheCalls",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped_test.go:func TestWSStreamingToolCallsDroppedAfterReasoningIsBilledAndNamesTheCalls",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped_test.go:func TestWSStreamingToolCallsDroppedBeforeAnyOutputIsBilledNotRetried",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped_test.go:func TestWSToolCallsDroppedWithoutAValidReceiptFailsSafe",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped_test.go:func TestWSToolCallsDroppedOutsideAutoToolsTakesTheFaultPath",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped_internal_test.go:func TestWSBufferedToolCallsDroppedIsBilled",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped_internal_test.go:func TestWSBufferedToolCallsDroppedWriteFailureIsABuyerCancel",
+        "phase4-coordinator/internal/buyer/tool_calls_dropped_internal_test.go:func TestToolCallsDroppedEndForRequestGate",
+        "phase5-gateway/internal/router/tool_calls_dropped_test.go:func TestToolCallsDroppedIsPassedThroughAndBilled",
+        "phase5-gateway/internal/router/tool_calls_dropped_test.go:func TestStreamingToolCallsDroppedSettlesAfterFinalityTrailers"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "UNKNOWN",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2675",
+        "rationale": "SPEC-018 v0.3.29 §3.1.1: an auto-mode GLM, MiniMax M3 or Inkling 2 turn with no prose whose every tool call was dropped ends in the billed tool_calls_dropped error naming the calls. The provider signs the turn's normal_done v0.4 receipt over the output the buyer received and the coordinator verifies it on every WS path, accepting the code only from an auto-mode request with declared tools and no structured response_format; the non-streaming 502 carries X-Should-Retry: false and the gateway's id-less dedupe keeps the billed reply. Provider, coordinator and gateway unit coverage lands here; production remains pending the Pearl runtime apply (coordinator and gateway), then the next signed CLI release (that order)."
+      }
+    },
+    {
       "requirement_id": "SPEC-020-R001",
       "spec_id": "SPEC-020",
       "state": "pending",
