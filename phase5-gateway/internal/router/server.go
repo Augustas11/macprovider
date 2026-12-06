@@ -94,8 +94,11 @@ type Server struct {
 	demandRetentionStop                   chan struct{}
 	// modelSlots holds the limits.model_shared_concurrency places, keyed by
 	// normalized model id. Read-only after New.
-	modelSlots    map[string]*modelSlots
-	modelSlotWait time.Duration
+	modelSlots     map[string]*modelSlots
+	modelSlotWait  time.Duration
+	routerBackend  *routerBackendManager
+	routedMu       sync.Mutex
+	routedInFlight map[string]struct{}
 }
 
 // readStore returns the read-only view of the database. M2-4: this
@@ -225,6 +228,8 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		publicFeedCache:          make(map[string]publicFeedCacheEntry),
 		modelSlots:               newModelSlots(cfg.Limits.ModelSharedConcurrency),
 		modelSlotWait:            modelSlotWait,
+		routerBackend:            newRouterBackendManager(cfg.RouterBackend, cfg.Auth.KeyHashSecret, cfg.NonStreamRequestTimeout()),
+		routedInFlight:           make(map[string]struct{}),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -462,6 +467,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	sanitizeModelsResponse(body, poolID)
 	annotateModelOutputLimits(body, s.cfg.Limits, authn.Demo)
+	if !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
+		s.mergeRouterBackendModels(body, poolID, false)
+	}
 	disclosure, ok := s.tier1DisclosureForModels(body, r.Context())
 	if !ok {
 		writeError(w, http.StatusBadGateway, "api_error", "tier2_metadata_unavailable", "Coordinator Tier-2 metadata unavailable")
@@ -1915,9 +1923,12 @@ var gatewayRetryableByCode = map[string]bool{
 	// Operator-controlled capacity pauses (M-R2-3 + sweep): the wording on
 	// all three ("paused"/"closed ... while capacity catches up") already
 	// promises the buyer this resolves with time; the code must agree.
-	"public_api_paused":      true,
-	"demo_paused":            true,
-	"capacity_signup_closed": true,
+	"public_api_paused":          true,
+	"demo_paused":                true,
+	"capacity_signup_closed":     true,
+	"routed_billing_unavailable": true,
+	"routed_backend_unavailable": true,
+	"routed_backend_busy":        true,
 }
 
 // gatewayPermanentCodes is the explicit "yes, false is correct" allow-list
@@ -2082,6 +2093,16 @@ var gatewayPermanentCodes = map[string]bool{
 	// producing. The same request runs into the same limit, and an automatic
 	// retry re-bills the partial output; the buyer lowers max_tokens instead.
 	"request_timeout": true,
+	// SPEC-006-R030 Router Backend Phase A permanent client/billing errors.
+	"routed_model_demo_forbidden":           true,
+	"routed_model_wallet_session_forbidden": true,
+	"routed_model_billing_unsupported":      true,
+	"routed_model_endpoint_unsupported":     true,
+	"routed_model_unpriced":                 true,
+	"insufficient_balance":                  true,
+	"allowance_exhausted":                   true,
+	"routed_backend_error":                  true,
+	"unsupported_media":                     true,
 }
 
 func gatewayRetryable(code string) bool {

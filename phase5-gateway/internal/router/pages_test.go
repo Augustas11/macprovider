@@ -60,6 +60,10 @@ var tier1DisclosureText = []disclosureItem{
 		Key:  "prefix_cache",
 		Text: prefixCacheDisclosureText,
 	},
+	{
+		Key:  "routed_backend",
+		Text: routedBackendDisclosureText,
+	},
 }
 
 func TestDocsRedirectsToTheSite(t *testing.T) {

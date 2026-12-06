@@ -112,8 +112,10 @@ func prepaidBalance(ctx context.Context, q allowanceDB, accountID string) (Prepa
 	var b PrepaidBalance
 	err := q.QueryRowContext(ctx, `
 SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1), 0),
-       COALESCE((SELECT spent_credits FROM prepaid_balances WHERE account_id = ?1), 0),
-       COALESCE((SELECT SUM(bound_credits) FROM prepaid_holds WHERE account_id = ?1 AND status <> 'charged'), 0)`,
+       COALESCE((SELECT spent_credits FROM prepaid_balances WHERE account_id = ?1), 0)
+     + COALESCE((SELECT SUM(gross_credits) FROM routed_billing_charges WHERE account_id = ?1 AND funding = 'prepaid'), 0),
+       COALESCE((SELECT SUM(bound_credits) FROM prepaid_holds WHERE account_id = ?1 AND status <> 'charged'), 0)
+     + COALESCE((SELECT SUM(bound_credits) FROM routed_holds WHERE account_id = ?1 AND funding = 'prepaid' AND status = 'active'), 0)`,
 		accountID).Scan(&b.PaidCredits, &b.SpentCredits, &b.HeldCredits)
 	if err != nil {
 		return PrepaidBalance{}, fmt.Errorf("prepaid: balance: %w", err)

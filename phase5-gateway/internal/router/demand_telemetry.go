@@ -273,6 +273,24 @@ func (d *demandTelemetryState) markGatewayFailure(status int, code string) {
 	d.eligibleProviderExists = demandEligibleProviderExists(d.failureReason)
 }
 
+func (d *demandTelemetryState) setRoutedPath(path string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.serving.servedPath = path
+}
+
+func (d *demandTelemetryState) markRoutedStreamError(prompt, completion int64, code string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.promptTokens = maxInt64(prompt, 0)
+	d.completionTokens = maxInt64(completion, 0)
+	d.cachedPromptTokens = 0
+	d.totalTokens = d.promptTokens + d.completionTokens
+	d.terminalResult = "failure"
+	d.failureReason = normalizeDemandFailureReason(http.StatusBadGateway, code)
+	d.eligibleProviderExists = true
+}
+
 func (d *demandTelemetryState) snapshot(now time.Time, status int) (storage.DemandEvent, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -458,7 +476,7 @@ func demandRoutedModelFromJSON(body []byte) string {
 
 func demandTerminalFromOutcome(outcome string) (string, string) {
 	switch strings.TrimSpace(outcome) {
-	case "ok", "unverified_streaming":
+	case "ok", "completed", "unverified_streaming":
 		return "success", ""
 	case "client_disconnect":
 		return "cancellation", "buyer_cancelled"
@@ -501,11 +519,17 @@ func normalizeDemandFailureReason(status int, code string) string {
 		return "no_provider"
 	case "no_provider_available":
 		return "all_providers_busy"
+	case "routed_backend_busy":
+		return "all_providers_busy"
 	case "quota_exhausted", "allowance_exhausted", "insufficient_balance":
 		// allowance_exhausted is the coordinator's SPEC-050-R007 refusal once
 		// the stake allowance is spent and overage is off: a buyer limit.
 		return "quota_exhausted"
-	case "n_must_be_1", "invalid_request", "invalid_engine_selection":
+	case "n_must_be_1", "invalid_request", "invalid_engine_selection",
+		"routed_model_demo_forbidden", "routed_model_wallet_session_forbidden",
+		"routed_model_endpoint_unsupported", "routed_model_billing_unsupported",
+		"routed_model_unpriced", "routed_backend_error", "duplicate_request_id",
+		"unsupported_media":
 		return "gateway_rejection"
 	case "account_request_rate_exceeded", "account_concurrency_exceeded", "demo_concurrency_exceeded":
 		return "tenant_concurrency_limited"
@@ -519,7 +543,8 @@ func normalizeDemandFailureReason(status int, code string) string {
 		return "trust_routing_rejection"
 	case "error_queue_full":
 		return "all_providers_busy"
-	case "coordinator_unavailable", "provider_timeout", "upstream_provider_error", "invalid_provider_response", "invalid_provider_usage", "stream_malformed", "stream_truncated", "error_model_not_loaded", "error_internal", "malformed_json_response", "json_schema_validation_failed":
+	case "coordinator_unavailable", "provider_timeout", "upstream_provider_error", "invalid_provider_response", "invalid_provider_usage", "stream_malformed", "stream_truncated", "error_model_not_loaded", "error_internal", "malformed_json_response", "json_schema_validation_failed",
+		"routed_backend_unavailable", "routed_billing_unavailable":
 		return "upstream_provider_failure"
 	default:
 		return demandFallbackFailureReason(status)
@@ -542,8 +567,11 @@ func normalizeProviderFailureReason(status int, code string) string {
 
 func knownDemandFailureCode(code string) bool {
 	switch code {
-	case "", "model_not_found", "no_provider_available", "quota_exhausted", "allowance_exhausted", "insufficient_balance",
+	case "", "model_not_found", "no_provider_available", "routed_backend_busy", "quota_exhausted", "allowance_exhausted", "insufficient_balance",
 		"n_must_be_1", "invalid_request", "invalid_engine_selection",
+		"routed_model_demo_forbidden", "routed_model_wallet_session_forbidden",
+		"routed_model_endpoint_unsupported", "routed_model_billing_unsupported",
+		"routed_model_unpriced", "routed_backend_error", "duplicate_request_id", "unsupported_media",
 		"account_request_rate_exceeded", "account_concurrency_exceeded", "demo_concurrency_exceeded",
 		"context_exceeds_capacity", "context_length_exceeded", "max_tokens_exceeded", "error_context_exceeded",
 		"unsupported_tools", "tool_calling_unsupported", "structured_output_unsupported",
@@ -551,7 +579,8 @@ func knownDemandFailureCode(code string) bool {
 		"engine_selection_required", "unsupported_engine", "engine_unavailable",
 		"error_queue_full", "coordinator_unavailable", "provider_timeout", "upstream_provider_error", "invalid_provider_response",
 		"invalid_provider_usage", "stream_malformed", "stream_truncated", "error_model_not_loaded",
-		"error_internal", "malformed_json_response", "json_schema_validation_failed":
+		"error_internal", "malformed_json_response", "json_schema_validation_failed",
+		"routed_backend_unavailable", "routed_billing_unavailable":
 		return true
 	default:
 		return false

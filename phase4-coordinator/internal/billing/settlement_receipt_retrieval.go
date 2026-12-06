@@ -15,6 +15,7 @@ type BuyerReceiptView struct {
 	SchemaVersion             string                    `json:"schema_version"`
 	RequestID                 string                    `json:"request_id"`
 	Surface                   string                    `json:"surface"`
+	Receipt                   string                    `json:"receipt,omitempty"`
 	PendingQuarantinedVisible bool                      `json:"pending_quarantined_visible"`
 	Attempts                  []BuyerReceiptAttemptView `json:"attempts"`
 }
@@ -23,6 +24,7 @@ type BuyerReceiptAttemptView struct {
 	AttemptN                      int64  `json:"attempt_n"`
 	SettlementOutcome             string `json:"settlement_outcome"`
 	ReceiptResult                 string `json:"receipt_result"`
+	SettlementSource              string `json:"settlement_source,omitempty"`
 	Reason                        string `json:"reason,omitempty"`
 	Closed                        bool   `json:"closed"`
 	TerminalState                 string `json:"terminal_state,omitempty"`
@@ -55,7 +57,7 @@ func (s *Store) LookupBuyerReceipt(ctx context.Context, accountID, requestID str
 		return BuyerReceiptView{}, 0, err
 	}
 	if len(owners) == 0 {
-		return BuyerReceiptView{}, http.StatusNotFound, nil
+		return s.lookupRoutedBuyerReceipt(ctx, accountID, requestID, operator)
 	}
 	authorizedAccount := ""
 	if operator {

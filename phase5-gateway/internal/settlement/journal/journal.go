@@ -86,7 +86,11 @@ const (
 // settlement performed by chat_proxy.settleAfterCommit. The field is part of
 // the record key so a later effect (e.g. the SPEC-022 hold marker) can be
 // added without rewriting existing journals.
-const EffectSettle = "settle"
+const (
+	EffectSettle         = "settle"
+	EffectRoutedDispatch = "routed_dispatch"
+	EffectRoutedClose    = "routed_close"
+)
 
 // Seal results.
 const (
@@ -162,6 +166,15 @@ type Record struct {
 	// re-driven settlement writes it onto the reservation. Empty keeps the
 	// reservation's own.
 	FundingSource string `json:"funding_source,omitempty"`
+
+	// Routed backend hold metadata (SPEC-006-R030).
+	RoutedHoldID       string `json:"routed_hold_id,omitempty"`
+	RoutedBoundCredits int64  `json:"routed_bound_credits,omitempty"`
+	RoutedModel        string `json:"routed_model,omitempty"`
+	RoutedFunding      string `json:"routed_funding,omitempty"`
+	RoutedDay          string `json:"routed_day,omitempty"`
+	RoutedUseBound     bool   `json:"routed_use_bound,omitempty"`
+	RoutedSettleReason string `json:"routed_settle_reason,omitempty"`
 
 	// Seal payload (kind == KindSeal): SealSettled or SealUsageEvent.
 	Result string `json:"result,omitempty"`

@@ -1,7 +1,10 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -15,23 +18,48 @@ import (
 )
 
 type Config struct {
-	Listen      ListenConfig      `yaml:"listen"`
-	Proxy       ProxyConfig       `yaml:"proxy"`
-	Public      PublicConfig      `yaml:"public"`
-	Coordinator CoordinatorConfig `yaml:"coordinator"`
-	Storage     StorageConfig     `yaml:"storage"`
-	Auth        AuthConfig        `yaml:"auth"`
-	Quotas      QuotasConfig      `yaml:"quotas"`
-	Limits      LimitsConfig      `yaml:"limits"`
-	KillSwitch  KillSwitchConfig  `yaml:"kill_switch"`
-	Capacity    CapacityConfig    `yaml:"capacity"`
-	Timeouts    TimeoutsConfig    `yaml:"timeouts"`
-	Settlement  SettlementConfig  `yaml:"settlement"`
-	CORS        CORSConfig        `yaml:"cors"`
-	Routing     RoutingConfig     `yaml:"routing"`
-	Retry503    Retry503Config    `yaml:"retry_503"`
-	Explorer    ExplorerConfig    `yaml:"explorer"`
-	Features    FeaturesConfig    `yaml:"features"`
+	Listen        ListenConfig        `yaml:"listen"`
+	Proxy         ProxyConfig         `yaml:"proxy"`
+	Public        PublicConfig        `yaml:"public"`
+	Coordinator   CoordinatorConfig   `yaml:"coordinator"`
+	Storage       StorageConfig       `yaml:"storage"`
+	Auth          AuthConfig          `yaml:"auth"`
+	Quotas        QuotasConfig        `yaml:"quotas"`
+	Limits        LimitsConfig        `yaml:"limits"`
+	KillSwitch    KillSwitchConfig    `yaml:"kill_switch"`
+	Capacity      CapacityConfig      `yaml:"capacity"`
+	Timeouts      TimeoutsConfig      `yaml:"timeouts"`
+	Settlement    SettlementConfig    `yaml:"settlement"`
+	CORS          CORSConfig          `yaml:"cors"`
+	Routing       RoutingConfig       `yaml:"routing"`
+	Retry503      Retry503Config      `yaml:"retry_503"`
+	Explorer      ExplorerConfig      `yaml:"explorer"`
+	Features      FeaturesConfig      `yaml:"features"`
+	RouterBackend RouterBackendConfig `yaml:"router_backend"`
+}
+
+type RouterBackendConfig struct {
+	Enabled                 bool                       `yaml:"enabled"`
+	BaseURL                 string                     `yaml:"base_url"`
+	APIKey                  string                     `yaml:"api_key"`
+	TimeoutSeconds          int                        `yaml:"timeout_s"`
+	MaxConcurrency          int                        `yaml:"max_concurrency"`
+	PerModelConcurrency     int                        `yaml:"per_model_concurrency"`
+	CacheKeySecret          string                     `yaml:"cache_key_secret"`
+	BreakerFailureThreshold int                        `yaml:"breaker_failure_threshold"`
+	BreakerCooldownSeconds  int                        `yaml:"breaker_cooldown_s"`
+	Models                  []RouterBackendModelConfig `yaml:"models"`
+}
+
+type RouterBackendModelConfig struct {
+	ID              string `yaml:"id"`
+	UpstreamID      string `yaml:"upstream_id"`
+	OwnedBy         string `yaml:"owned_by"`
+	MaxOutputTokens int64  `yaml:"max_output_tokens"`
+	ContextWindow   int    `yaml:"context_window"`
+	Reasoning       bool   `yaml:"reasoning"`
+	Tools           bool   `yaml:"tools"`
+	ResponseFormat  bool   `yaml:"response_format"`
 }
 
 type ListenConfig struct {
@@ -179,18 +207,27 @@ type ModelSharedConcurrency struct {
 // a typo cannot turn one request into an unbounded quota reservation.
 const ModelMaxOutputTokensCeiling int64 = 262144
 
-// MaxOutputTokensForModel returns the buyer output-token limit for model:
-// its limits.model_max_output_tokens entry, else max_tokens_per_request.
-func (l LimitsConfig) MaxOutputTokensForModel(model string) int64 {
+// ExplicitModelMaxOutputTokens returns any configured per-model override for
+// model without falling back to MaxTokensPerRequest.
+func (l LimitsConfig) ExplicitModelMaxOutputTokens(model string) (int64, bool) {
 	if len(l.ModelMaxOutputTokens) > 0 {
 		want := NormalizeModelKey(model)
 		if want != "" {
 			for key, limit := range l.ModelMaxOutputTokens {
 				if NormalizeModelKey(key) == want {
-					return limit
+					return limit, true
 				}
 			}
 		}
+	}
+	return 0, false
+}
+
+// MaxOutputTokensForModel returns the buyer output-token limit for model:
+// its limits.model_max_output_tokens entry, else max_tokens_per_request.
+func (l LimitsConfig) MaxOutputTokensForModel(model string) int64 {
+	if limit, ok := l.ExplicitModelMaxOutputTokens(model); ok {
+		return limit
 	}
 	return l.MaxTokensPerRequest
 }
@@ -546,6 +583,14 @@ func Default() Config {
 			ReplayMaxBytesPerAccount:   4 * 1024 * 1024,
 			Algorithms:                 []string{"x25519-hkdf-sha256-a256gcm-v1"},
 		}, PrivacyClass: PrivacyClassConfig{Enabled: true}},
+		RouterBackend: RouterBackendConfig{
+			Enabled:                 false,
+			TimeoutSeconds:          120,
+			MaxConcurrency:          16,
+			PerModelConcurrency:     8,
+			BreakerFailureThreshold: 5,
+			BreakerCooldownSeconds:  30,
+		},
 	}
 }
 
@@ -557,6 +602,24 @@ func Load(path string) (Config, error) {
 	}
 	if err := yaml.Unmarshal(b, &cfg); err != nil {
 		return Config{}, err
+	}
+	var strictRB struct {
+		RouterBackend yaml.Node `yaml:"router_backend"`
+	}
+	if err := yaml.Unmarshal(b, &strictRB); err != nil {
+		return Config{}, err
+	}
+	if strictRB.RouterBackend.Kind != 0 {
+		rbBytes, err := yaml.Marshal(&strictRB.RouterBackend)
+		if err != nil {
+			return Config{}, err
+		}
+		dec := yaml.NewDecoder(bytes.NewReader(rbBytes))
+		dec.KnownFields(true)
+		var decoded RouterBackendConfig
+		if err := dec.Decode(&decoded); err != nil && !errors.Is(err, io.EOF) {
+			return Config{}, fmt.Errorf("router_backend: %w", err)
+		}
 	}
 	var explicit struct {
 		Features struct {
@@ -613,6 +676,8 @@ func (c *Config) resolveEnv() error {
 		{"auth.oauth.github.client_secret", &c.Auth.OAuth.GitHub.ClientSecret},
 		{"auth.demo.signing_secret", &c.Auth.Demo.SigningSecret},
 		{"auth.wallet_sessions.wallet_fingerprint_secret", &c.Auth.WalletSessions.WalletFingerprintSecret},
+		{"router_backend.api_key", &c.RouterBackend.APIKey},
+		{"router_backend.cache_key_secret", &c.RouterBackend.CacheKeySecret},
 	} {
 		v, err := resolveEnvValue(f.field, *f.dst)
 		if err != nil {
@@ -903,6 +968,17 @@ func (c Config) Validate() error {
 		return fmt.Errorf("quotas.reservation_max_age_hours (%d) must exceed the longest request bound (%ds, max of stream_ceiling_max_seconds and effective non_stream_request_seconds) by at least 60s",
 			c.Quotas.ReservationMaxAgeHours, longestRequestSeconds)
 	}
+	if c.RouterBackend.Enabled {
+		const routedHoldReaperSeconds = 3 * 3600
+		longestRoutedSeconds := longestRequestSeconds
+		if c.RouterBackend.TimeoutSeconds > longestRoutedSeconds {
+			longestRoutedSeconds = c.RouterBackend.TimeoutSeconds
+		}
+		if int64(longestRoutedSeconds)+60 > routedHoldReaperSeconds {
+			return fmt.Errorf("router_backend longest request bound (%ds, max of router_backend.timeout_s, timeouts.stream_ceiling_max_seconds, and effective non_stream_request_seconds) + 60s must not exceed coordinator routed hold reaper age (%ds)",
+				longestRoutedSeconds, routedHoldReaperSeconds)
+		}
+	}
 	if c.Timeouts.NonStreamRequestSeconds > 0 && c.Timeouts.NonStreamRequestSeconds < c.Timeouts.CoordinatorConnectSeconds {
 		return fmt.Errorf("timeouts.non_stream_request_seconds (%d) must be >= timeouts.coordinator_connect_seconds (%d), or 0 to inherit coordinator_request_seconds",
 			c.Timeouts.NonStreamRequestSeconds, c.Timeouts.CoordinatorConnectSeconds)
@@ -986,6 +1062,73 @@ func (c Config) Validate() error {
 		origin := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 		if _, ok := corsOrigins[origin]; !ok {
 			return fmt.Errorf("auth.oauth.return_to_allowlist[%d] origin %q missing matching cors.allowed_origins entry", i, origin)
+		}
+	}
+	if err := validateRouterBackendConfig(c.RouterBackend, c.Auth.KeyHashSecret); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) error {
+	if !rb.Enabled {
+		return nil
+	}
+	u, err := url.Parse(strings.TrimSpace(rb.BaseURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("router_backend.base_url must be an absolute URL")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("router_backend.base_url must not contain userinfo, query, or fragment")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
+	if scheme != "https" && !(scheme == "http" && isLoopback) {
+		return fmt.Errorf("router_backend.base_url must use https:// for non-loopback hosts")
+	}
+	if strings.TrimSpace(rb.APIKey) == "" {
+		return fmt.Errorf("router_backend.api_key must be set when router_backend.enabled is true")
+	}
+	if strings.TrimSpace(rb.CacheKeySecret) == "" && strings.TrimSpace(keyHashSecret) == "" {
+		return fmt.Errorf("router_backend.cache_key_secret or auth.key_hash_secret must be set when router_backend.enabled is true")
+	}
+	if rb.TimeoutSeconds <= 0 {
+		return fmt.Errorf("router_backend.timeout_s must be > 0")
+	}
+	if rb.MaxConcurrency <= 0 || rb.PerModelConcurrency <= 0 {
+		return fmt.Errorf("router_backend concurrency limits must be > 0")
+	}
+	if rb.BreakerFailureThreshold <= 0 || rb.BreakerCooldownSeconds <= 0 {
+		return fmt.Errorf("router_backend breaker settings must be > 0")
+	}
+	if len(rb.Models) == 0 {
+		return fmt.Errorf("router_backend.models must contain at least one model when router_backend.enabled is true")
+	}
+	seenIDs := make(map[string]struct{}, len(rb.Models))
+	seenNorm := make(map[string]string, len(rb.Models))
+	for i, m := range rb.Models {
+		id := strings.TrimSpace(m.ID)
+		norm := NormalizeModelKey(id)
+		if id == "" || norm == "" {
+			return fmt.Errorf("router_backend.models[%d].id must be non-empty", i)
+		}
+		if _, dup := seenIDs[id]; dup {
+			return fmt.Errorf("router_backend.models[%d].id duplicates %q", i, id)
+		}
+		if prev, dup := seenNorm[norm]; dup {
+			return fmt.Errorf("router_backend.models[%d].id %q collides with %q under normalization", i, id, prev)
+		}
+		seenIDs[id] = struct{}{}
+		seenNorm[norm] = id
+		if strings.TrimSpace(m.UpstreamID) == "" {
+			return fmt.Errorf("router_backend.models[%d].upstream_id must be non-empty", i)
+		}
+		if m.MaxOutputTokens <= 0 || m.MaxOutputTokens > ModelMaxOutputTokensCeiling {
+			return fmt.Errorf("router_backend.models[%d].max_output_tokens must be in 1..%d", i, ModelMaxOutputTokensCeiling)
+		}
+		if m.ContextWindow <= 0 {
+			return fmt.Errorf("router_backend.models[%d].context_window must be > 0", i)
 		}
 	}
 	return nil

@@ -7833,6 +7833,10 @@ var gatewayEmittedErrorCodes = []string{
 	"wallet_session_scope_mismatch", "wallet_session_signature_invalid",
 	"wallet_session_signature_stale", "wallet_session_storage_conflict", "wallet_session_store_failed",
 	"wallet_sessions_disabled",
+	"routed_billing_unavailable", "routed_backend_unavailable", "routed_backend_busy",
+	"routed_model_demo_forbidden", "routed_model_wallet_session_forbidden", "routed_model_billing_unsupported",
+	"routed_model_endpoint_unsupported", "routed_model_unpriced", "insufficient_balance",
+	"allowance_exhausted", "routed_backend_error", "unsupported_media",
 }
 
 // TestGatewayErrorCodeCompleteness closes L-R2-2 (round-2 3-lane re-audit):

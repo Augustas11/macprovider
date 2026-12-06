@@ -1,40 +1,40 @@
 {
   "feeds": {
     "autotune-artifacts.json": {
-      "bytes": 35667,
-      "sha256": "b6755921cc03c3a095feccafbbae040eb8b135a09f379f5163edb281a651caf8",
+      "bytes": 35639,
+      "sha256": "d418fb9b1d085780cf313a4e28690afb31711a6eb955c0b90412560f68e65d44",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-05-uncensored-qwen-venice-recommendable-v307"
+      "version": "published-2026-12-06-router-backend-phase-a-v308"
     },
     "autotune-candidates.json": {
-      "bytes": 43400,
-      "sha256": "203ce5945644e6d070360c2f168906558fc10253f55c1b21d9d4d856e7cb3084",
+      "bytes": 43386,
+      "sha256": "8a742939582eff54c7f0c391a1a27d8bcce182f8b745af264648045481395cef",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-05-uncensored-qwen-venice-recommendable-v307"
+      "version": "published-2026-12-06-router-backend-phase-a-v308"
     },
     "continuous-batching-policy.json": {
-      "bytes": 9585,
-      "sha256": "c760acc4db9453fb565c8c8aaa8047a2414df6a5c8b575be729a215bf8c9ef64",
+      "bytes": 9571,
+      "sha256": "da5f01ddc30d2423b3ce4b6c04c86a5923e9f429ddcb281fdd7ad0891f7e540c",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-05-uncensored-qwen-venice-recommendable-v307"
+      "version": "published-2026-12-06-router-backend-phase-a-v308"
     },
     "demand-rank.json": {
-      "bytes": 4430,
-      "sha256": "3132af6c49bc2e558be6d6133da1c9ce0b468b081f61d56f47516d98624319ad",
+      "bytes": 4416,
+      "sha256": "00b0968ee98bf19562f86b8f25e9a5ccef8606fc68b2361d171d3b9f9198f923",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-05-uncensored-qwen-venice-recommendable-v307"
+      "version": "published-2026-12-06-router-backend-phase-a-v308"
     },
     "native-mtp-admission.json": {
-      "bytes": 94765,
-      "sha256": "10b12d45902cf19efe807a560e63e8a20ac37c8e6c187649ca90645567b13e22",
+      "bytes": 94751,
+      "sha256": "498b260cbadd88bb06b5920fe624972db3719a112c546fd4d31ed811602f200d",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-05-uncensored-qwen-venice-recommendable-v307"
+      "version": "published-2026-12-06-router-backend-phase-a-v308"
     },
     "rate-card.json": {
-      "bytes": 7202,
-      "sha256": "20c87bebd2745c74854f3dd73b56347ce2a0e65b6e65ced91701cead5ec53394",
+      "bytes": 7995,
+      "sha256": "a140e49dc9544174878a15dd0383865eb44c4f40a59fd552d5595e79ee86a7b1",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "2ea415c4d527f2de3c47025e9f3d14b2d6b834b915feb4da55be0686b4deb2f7"
+      "version": "47d29bcfc7dc94314faa86da8b3011dae2b0bb372b1748fa826619e8ee1cfac8"
     },
     "tier2-catalog.json": {
       "bytes": 15367,
@@ -43,8 +43,8 @@
       "version": "macprovider-tier2-model-catalog-2026-12-04-venice-uncensored-24b-v1"
     }
   },
-  "generated_at": "2026-12-05T02:59:00Z",
+  "generated_at": "2026-12-06T08:00:00Z",
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-05-uncensored-qwen-venice-recommendable-v307",
+  "release_id": "published-2026-12-06-router-backend-phase-a-v308",
   "schema_version": "macprovider.autotune-release.v1"
 }

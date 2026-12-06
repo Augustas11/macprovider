@@ -4,6 +4,16 @@ Per SPEC-017 §8.5. Each entry cites the PR(s) that landed the
 delta, the SPEC version delivered, and a one-line summary suitable
 for a partner-facing announcement.
 
+## v0.2.4 — 2026-12-06
+
+`GET /v1/stats/overview` folds completed routed-backend token and request
+counts mirrored from coordinator `routed_billing_charges` into cumulative
+`tokens_in_total`, `tokens_out_total`, `tokens_served_total`, and
+`requests_total`, and exposes additive `routed_tokens_in_total`,
+`routed_tokens_out_total`, and `routed_requests_total` fields.
+
+Related: Augustas11/macprovider#2688.
+
 ## v0.2.2 — 2026-11-14
 
 `GET /v1/stats/routability`, `/v1/stats/models` and

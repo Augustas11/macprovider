@@ -43,6 +43,14 @@ func (s *Server) economicsSnapshotForModel(model string) economicsSnapshot {
 	}
 }
 
+// CurrentRewardsConfig returns the active live rewards configuration snapshot.
+func (s *Server) CurrentRewardsConfig() config.RewardsConfig {
+	s.economicsMu.RLock()
+	defer s.economicsMu.RUnlock()
+	_, cfg, _ := s.billingState()
+	return cfg
+}
+
 // rateCardServeState is what /v1/rate-card(.sig) serve: the signed feed pair
 // and, for the unsigned fallback, the table it is derived from.
 type rateCardServeState struct {

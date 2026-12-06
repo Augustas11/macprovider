@@ -76,6 +76,44 @@ func queryDailySeries(ctx context.Context, db *sql.DB, sinceUnix int64, now time
 		return nil, fmt.Errorf("daily rows: %w", err)
 	}
 
+	var routedReg sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass('public.routed_billing_charges')`).Scan(&routedReg); err != nil {
+		return nil, fmt.Errorf("daily routed check: %w", err)
+	}
+	if routedReg.Valid {
+		rc, err := db.QueryContext(ctx, `
+            SELECT (charged_at AT TIME ZONE 'UTC')::date AS bucket_day,
+                   COUNT(DISTINCT request_id)::BIGINT,
+                   COALESCE(SUM(prompt_tokens), 0)::BIGINT,
+                   COALESCE(SUM(completion_tokens), 0)::BIGINT
+              FROM routed_billing_charges
+             WHERE charged_at >= $1 AND charged_at < $2
+               AND ($3 = 0 OR EXTRACT(EPOCH FROM charged_at) >= $3)
+               AND settle_reason IN ('completed', 'stream_error_with_usage', 'stream_truncated_with_usage', 'client_disconnect_with_usage')
+             GROUP BY bucket_day
+        `, start, end, sinceUnix)
+		if err != nil {
+			return nil, fmt.Errorf("daily routed select: %w", err)
+		}
+		defer rc.Close()
+		for rc.Next() {
+			var row dailyBucket
+			if err := rc.Scan(&row.Day, &row.Requests, &row.InTok, &row.OutTok); err != nil {
+				return nil, fmt.Errorf("daily routed scan: %w", err)
+			}
+			key := row.Day.UTC().Format("2006-01-02")
+			existing := byDay[key]
+			existing.Day = row.Day
+			existing.Requests += row.Requests
+			existing.InTok += row.InTok
+			existing.OutTok += row.OutTok
+			byDay[key] = existing
+		}
+		if err := rc.Err(); err != nil {
+			return nil, fmt.Errorf("daily routed rows: %w", err)
+		}
+	}
+
 	out := make([]dailyBucket, 0, dailySeriesDays)
 	for day := start; day.Before(end); day = day.AddDate(0, 0, 1) {
 		key := day.Format("2006-01-02")

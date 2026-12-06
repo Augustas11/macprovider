@@ -2667,6 +2667,13 @@ PRE_ACTIVATION_REWEIGHTED_DEMAND_ROWS = {
     "zai-org/glm-5.3-flash": {"demand_weight": 0.25, "rank": None},
     "zai-org/glm-5.3-flash-uncensored": {"demand_weight": 0.15, "rank": None},
 }
+# #2688 router-backend Phase A rate rows added in v308 without candidate rows.
+PRE_ACTIVATION_NON_CANDIDATE_RATE_ROWS = {
+    "deepseek/deepseek-v4.1-flash-uncensored",
+    "moonshotai/kimi-k3.1-pro-uncensored",
+    "qwen-4-35b-a3b-uncensored",
+    "zai-org/glm-5.3-uncensored",
+}
 
 
 class HermeticRelease:
@@ -2820,7 +2827,7 @@ class HermeticRelease:
                 demand["rows"].pop(key, None)
             demand_path.write_bytes(catalog_release.canonical_bytes(demand))
             self.strip_tier2_models(admitted_model_ids)
-            self.strip_promoted_rate_rows(admitted)
+        self.strip_promoted_rate_rows(admitted | PRE_ACTIVATION_NON_CANDIDATE_RATE_ROWS)
         self.restore_pre_activation_rates()
         # #2548 item 4 (v300) lowered openai/gpt-oss-20b min_ram_gb 24 -> 20 and
         # appended a note; restore the 2026-09-25 pre-activation bytes.
@@ -2971,6 +2978,7 @@ class HermeticRelease:
         "STATIC_DIR": "static",
         "KEYS_PATH": "catalog/trusted-keys.json",
         "MANIFEST_PATH": "catalog/release.json",
+        "MANIFEST_SIGNATURE_PATH": "catalog/release.json.sig",
         "LEDGER_PATH": "catalog/release-ledger.json",
         "TIER2_BINDING_PATH": "catalog/tier2-identity-binding.json",
         "TIER2_CATALOG_PATH": "catalog/tier2-catalog.json",

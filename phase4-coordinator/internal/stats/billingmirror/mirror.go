@@ -24,7 +24,8 @@ const (
 	DefaultOverlapRows = 1000
 	DefaultRunTimeout  = 25 * time.Second
 
-	StateSource = "sqlite-ledger-request-credits"
+	StateSource       = "sqlite-ledger-request-credits"
+	RoutedStateSource = "sqlite-routed-billing-charges"
 )
 
 type Options struct {
@@ -48,7 +49,27 @@ type Result struct {
 	SweepAfterID        int64
 	SourceMaxID         int64
 	PendingRequestRows  int64
+	RoutedRowsRead      int
+	RoutedRowsUpserted  int
+	LastRoutedChargeID  int64
+	SourceMaxRoutedID   int64
+	PendingRoutedRows   int64
 	DryRun              bool
+}
+
+type RoutedCharge struct {
+	SQLiteChargeID   int64
+	HoldID           string
+	RequestID        string
+	Model            string
+	NormalizedModel  string
+	Funding          string
+	Day              string
+	PromptTokens     int64
+	CompletionTokens int64
+	GrossCredits     int64
+	SettleReason     string
+	ChargedAt        time.Time
 }
 
 type RequestCredit struct {
@@ -110,6 +131,7 @@ func Run(parent context.Context, opts Options) (Result, error) {
 
 	var pg *sql.DB
 	var state State
+	var routedState State
 	if !opts.DryRun {
 		pg, err = OpenPostgres(opts.PostgresDSN)
 		if err != nil {
@@ -122,6 +144,10 @@ func Run(parent context.Context, opts Options) (Result, error) {
 			}
 		}
 		state, err = LoadState(ctx, pg)
+		if err != nil {
+			return Result{}, err
+		}
+		routedState, err = LoadStateSource(ctx, pg, RoutedStateSource)
 		if err != nil {
 			return Result{}, err
 		}
@@ -176,32 +202,59 @@ func Run(parent context.Context, opts Options) (Result, error) {
 			nextSweepAfterID = 0
 		}
 	}
+	maxRoutedID, err := FetchMaxRoutedChargeID(ctx, source)
+	if err != nil {
+		return Result{}, err
+	}
+	var routedRows []RoutedCharge
+	nextRoutedID := routedState.LastRequestID
+	for batch := 0; batch < opts.MaxBatches; batch++ {
+		batchRows, err := FetchRoutedCharges(ctx, source, nextRoutedID, opts.BatchSize)
+		if err != nil {
+			return Result{}, err
+		}
+		if len(batchRows) == 0 {
+			break
+		}
+		routedRows = append(routedRows, batchRows...)
+		nextRoutedID = maxRoutedChargeID(batchRows, nextRoutedID)
+		if len(batchRows) < opts.BatchSize {
+			break
+		}
+	}
 	providers, err := FetchProviderIdentities(ctx, source)
 	if err != nil {
 		return Result{}, err
 	}
 	result := Result{
-		RequestRowsRead:  len(rows),
-		ProviderRowsRead: len(providers),
-		DryRun:           opts.DryRun,
-		LastRequestID:    nextLastRequestID,
-		SweepAfterID:     nextSweepAfterID,
-		SourceMaxID:      maxSourceID,
+		RequestRowsRead:    len(rows),
+		ProviderRowsRead:   len(providers),
+		LastRequestID:      nextLastRequestID,
+		SweepAfterID:       nextSweepAfterID,
+		SourceMaxID:        maxSourceID,
+		RoutedRowsRead:     len(routedRows),
+		LastRoutedChargeID: nextRoutedID,
+		SourceMaxRoutedID:  maxRoutedID,
+		DryRun:             opts.DryRun,
 	}
 	if maxSourceID > result.LastRequestID {
 		result.PendingRequestRows = maxSourceID - result.LastRequestID
 	}
+	if maxRoutedID > result.LastRoutedChargeID {
+		result.PendingRoutedRows = maxRoutedID - result.LastRoutedChargeID
+	}
 	if opts.DryRun {
-		fmt.Fprintf(out, "would upsert %d request credit rows and ensure %d provider identities (last_request_id=%d source_max_id=%d pending_request_rows=%d sweep_after_id=%d)\n", result.RequestRowsRead, result.ProviderRowsRead, result.LastRequestID, result.SourceMaxID, result.PendingRequestRows, result.SweepAfterID)
+		fmt.Fprintf(out, "would upsert %d request credit rows and ensure %d provider identities (last_request_id=%d source_max_id=%d pending_request_rows=%d sweep_after_id=%d routed_rows=%d last_routed_id=%d)\n", result.RequestRowsRead, result.ProviderRowsRead, result.LastRequestID, result.SourceMaxID, result.PendingRequestRows, result.SweepAfterID, result.RoutedRowsRead, result.LastRoutedChargeID)
 		return result, nil
 	}
 
-	if err := Apply(ctx, pg, rows, providers, State{LastRequestID: result.LastRequestID, SweepAfterID: result.SweepAfterID}); err != nil {
+	if err := ApplyWithRouted(ctx, pg, rows, providers, State{LastRequestID: result.LastRequestID, SweepAfterID: result.SweepAfterID}, routedRows, result.LastRoutedChargeID); err != nil {
 		return Result{}, err
 	}
 	result.RequestRowsUpserted = len(rows)
 	result.ProviderRowsEnsured = len(providers)
-	fmt.Fprintf(out, "upserted %d request credit rows and ensured %d provider identities (last_request_id=%d source_max_id=%d pending_request_rows=%d sweep_after_id=%d)\n", result.RequestRowsUpserted, result.ProviderRowsEnsured, result.LastRequestID, result.SourceMaxID, result.PendingRequestRows, result.SweepAfterID)
+	result.RoutedRowsUpserted = len(routedRows)
+	fmt.Fprintf(out, "upserted %d request credit rows and ensured %d provider identities (last_request_id=%d source_max_id=%d pending_request_rows=%d sweep_after_id=%d routed_rows=%d last_routed_id=%d)\n", result.RequestRowsUpserted, result.ProviderRowsEnsured, result.LastRequestID, result.SourceMaxID, result.PendingRequestRows, result.SweepAfterID, result.RoutedRowsUpserted, result.LastRoutedChargeID)
 	return result, nil
 }
 
@@ -289,6 +342,70 @@ func FetchMaxRequestCreditID(ctx context.Context, db *sql.DB) (int64, error) {
 		return 0, nil
 	}
 	return maxID.Int64, nil
+}
+
+func FetchMaxRoutedChargeID(ctx context.Context, db *sql.DB) (int64, error) {
+	exists, err := sqliteObjectExists(ctx, db, "routed_billing_charges")
+	if err != nil || !exists {
+		return 0, err
+	}
+	var maxID sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT MAX(charge_id) FROM routed_billing_charges`).Scan(&maxID); err != nil {
+		return 0, fmt.Errorf("select max routed_billing_charges id: %w", err)
+	}
+	if !maxID.Valid {
+		return 0, nil
+	}
+	return maxID.Int64, nil
+}
+
+func FetchRoutedCharges(ctx context.Context, db *sql.DB, startID int64, limit int) ([]RoutedCharge, error) {
+	exists, err := sqliteObjectExists(ctx, db, "routed_billing_charges")
+	if err != nil || !exists {
+		return nil, err
+	}
+	cur, err := db.QueryContext(ctx, `
+SELECT charge_id, hold_id, request_id, model, normalized_model, funding, day,
+       prompt_tokens, completion_tokens, gross_credits, settle_reason, charged_at
+  FROM routed_billing_charges
+ WHERE charge_id > ?
+ ORDER BY charge_id
+ LIMIT ?`, startID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("select routed_billing_charges: %w", err)
+	}
+	defer cur.Close()
+	var out []RoutedCharge
+	for cur.Next() {
+		var row RoutedCharge
+		var chargedAt sql.NullString
+		if err := cur.Scan(
+			&row.SQLiteChargeID, &row.HoldID, &row.RequestID, &row.Model, &row.NormalizedModel,
+			&row.Funding, &row.Day, &row.PromptTokens, &row.CompletionTokens,
+			&row.GrossCredits, &row.SettleReason, &chargedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan routed_billing_charges: %w", err)
+		}
+		row.ChargedAt, err = parseRequiredTime(chargedAt, "charged_at")
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := cur.Err(); err != nil {
+		return nil, fmt.Errorf("iterate routed_billing_charges: %w", err)
+	}
+	return out, nil
+}
+
+func maxRoutedChargeID(rows []RoutedCharge, floor int64) int64 {
+	out := floor
+	for _, r := range rows {
+		if r.SQLiteChargeID > out {
+			out = r.SQLiteChargeID
+		}
+	}
+	return out
 }
 
 func FetchRequestCreditsThrough(ctx context.Context, db *sql.DB, startID, endID int64, limit int) ([]RequestCredit, error) {
@@ -555,6 +672,10 @@ SELECT provider_id,
 }
 
 func Apply(ctx context.Context, db *sql.DB, rows []RequestCredit, providers []ProviderIdentity, state State) error {
+	return ApplyWithRouted(ctx, db, rows, providers, state, nil, 0)
+}
+
+func ApplyWithRouted(ctx context.Context, db *sql.DB, rows []RequestCredit, providers []ProviderIdentity, state State, routedRows []RoutedCharge, lastRoutedID int64) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin mirror transaction: %w", err)
@@ -585,6 +706,16 @@ func Apply(ctx context.Context, db *sql.DB, rows []RequestCredit, providers []Pr
 	if err := SaveState(ctx, tx, state); err != nil {
 		return err
 	}
+	for _, rc := range routedRows {
+		if err := upsertRoutedCharge(ctx, tx, rc); err != nil {
+			return err
+		}
+	}
+	if len(routedRows) > 0 || lastRoutedID > 0 {
+		if err := SaveStateSource(ctx, tx, RoutedStateSource, State{LastRequestID: lastRoutedID}); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit mirror transaction: %w", err)
 	}
@@ -602,17 +733,37 @@ func EnsureSchema(ctx context.Context, db *sql.DB) error {
 }
 
 func LoadState(ctx context.Context, db *sql.DB) (State, error) {
+	return LoadStateSource(ctx, db, StateSource)
+}
+
+func LoadStateSource(ctx context.Context, db *sql.DB, source string) (State, error) {
 	var state State
-	if err := db.QueryRowContext(ctx, `SELECT last_request_credit_id, sweep_after_request_credit_id FROM stats_billing_mirror_load_state($1)`, StateSource).Scan(&state.LastRequestID, &state.SweepAfterID); err != nil {
-		return State{}, fmt.Errorf("load mirror state: %w", err)
+	if err := db.QueryRowContext(ctx, `SELECT last_request_credit_id, sweep_after_request_credit_id FROM stats_billing_mirror_load_state($1)`, source).Scan(&state.LastRequestID, &state.SweepAfterID); err != nil {
+		return State{}, fmt.Errorf("load mirror state (%s): %w", source, err)
 	}
 	return state, nil
 }
 
 func SaveState(ctx context.Context, tx *sql.Tx, state State) error {
+	return SaveStateSource(ctx, tx, StateSource, state)
+}
+
+func SaveStateSource(ctx context.Context, tx *sql.Tx, source string, state State) error {
 	if _, err := tx.ExecContext(ctx, `SELECT stats_billing_mirror_save_state($1, $2, $3)`,
-		StateSource, state.LastRequestID, state.SweepAfterID); err != nil {
-		return fmt.Errorf("save mirror state: %w", err)
+		source, state.LastRequestID, state.SweepAfterID); err != nil {
+		return fmt.Errorf("save mirror state (%s): %w", source, err)
+	}
+	return nil
+}
+
+func upsertRoutedCharge(ctx context.Context, tx *sql.Tx, row RoutedCharge) error {
+	if _, err := tx.ExecContext(ctx, `SELECT stats_billing_mirror_upsert_routed_charge(
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+)`,
+		row.SQLiteChargeID, row.HoldID, row.RequestID, row.Model, row.NormalizedModel,
+		row.Funding, row.Day, row.PromptTokens, row.CompletionTokens,
+		row.GrossCredits, row.SettleReason, row.ChargedAt); err != nil {
+		return fmt.Errorf("upsert routed charge %q: %w", row.RequestID, err)
 	}
 	return nil
 }
@@ -1050,6 +1201,65 @@ BEGIN
         GRANT EXECUTE ON FUNCTION stats_billing_mirror_save_state(TEXT, BIGINT, BIGINT) TO stats_billing_mirror_writer;
         GRANT EXECUTE ON FUNCTION stats_billing_mirror_ensure_provider(TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ) TO stats_billing_mirror_writer;
         GRANT EXECUTE ON FUNCTION stats_billing_mirror_upsert_request_credit(BIGINT, TEXT, INTEGER, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, TIMESTAMPTZ, BIGINT, BIGINT, BIGINT, TEXT, BIGINT, TEXT, BOOLEAN, TEXT, BOOLEAN, TEXT, TEXT, BOOLEAN, BOOLEAN) TO stats_billing_mirror_writer;
+    END IF;
+END $$`,
+	`CREATE TABLE IF NOT EXISTS routed_billing_charges (
+    sqlite_charge_id BIGINT PRIMARY KEY,
+    hold_id TEXT NOT NULL UNIQUE,
+    request_id TEXT NOT NULL UNIQUE,
+    model TEXT NOT NULL,
+    normalized_model TEXT NOT NULL,
+    funding TEXT NOT NULL CHECK (funding IN ('prepaid','allowance')),
+    day TEXT NOT NULL,
+    prompt_tokens BIGINT NOT NULL CHECK (prompt_tokens >= 0),
+    completion_tokens BIGINT NOT NULL CHECK (completion_tokens >= 0),
+    gross_credits BIGINT NOT NULL CHECK (gross_credits >= 0),
+    settle_reason TEXT NOT NULL,
+    charged_at TIMESTAMPTZ NOT NULL
+)`,
+	`CREATE INDEX IF NOT EXISTS idx_routed_billing_charges_charged_at ON routed_billing_charges (charged_at)`,
+	`CREATE OR REPLACE FUNCTION stats_billing_mirror_upsert_routed_charge(
+    p_sqlite_charge_id BIGINT,
+    p_hold_id TEXT,
+    p_request_id TEXT,
+    p_model TEXT,
+    p_normalized_model TEXT,
+    p_funding TEXT,
+    p_day TEXT,
+    p_prompt_tokens BIGINT,
+    p_completion_tokens BIGINT,
+    p_gross_credits BIGINT,
+    p_settle_reason TEXT,
+    p_charged_at TIMESTAMPTZ
+)
+RETURNS void
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+    INSERT INTO routed_billing_charges (
+        sqlite_charge_id, hold_id, request_id, model, normalized_model,
+        funding, day, prompt_tokens, completion_tokens,
+        gross_credits, settle_reason, charged_at
+    ) VALUES (
+        p_sqlite_charge_id, p_hold_id, p_request_id, p_model, p_normalized_model,
+        p_funding, p_day, p_prompt_tokens, p_completion_tokens,
+        p_gross_credits, p_settle_reason, p_charged_at
+    )
+    ON CONFLICT DO NOTHING;
+$$`,
+	`DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'stats_rollup') THEN
+        GRANT SELECT ON routed_billing_charges TO stats_rollup;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'provider_portal') THEN
+        REVOKE ALL ON routed_billing_charges FROM provider_portal;
+    END IF;
+    REVOKE ALL ON FUNCTION stats_billing_mirror_upsert_routed_charge(BIGINT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, BIGINT, BIGINT, BIGINT, TEXT, TIMESTAMPTZ) FROM PUBLIC;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'stats_billing_mirror_writer') THEN
+        REVOKE ALL ON routed_billing_charges FROM stats_billing_mirror_writer;
+        GRANT EXECUTE ON FUNCTION stats_billing_mirror_upsert_routed_charge(BIGINT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, BIGINT, BIGINT, BIGINT, TEXT, TIMESTAMPTZ) TO stats_billing_mirror_writer;
     END IF;
 END $$`,
 }

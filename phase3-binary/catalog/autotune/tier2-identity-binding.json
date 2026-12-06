@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "203ce5945644e6d070360c2f168906558fc10253f55c1b21d9d4d856e7cb3084",
-  "generated_at": "2026-12-05T02:59:00Z",
+  "autotune_candidates_sha256": "8a742939582eff54c7f0c391a1a27d8bcce182f8b745af264648045481395cef",
+  "generated_at": "2026-12-06T08:00:00Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -249,6 +249,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-05-uncensored-qwen-venice-recommendable-v307",
+  "release_id": "published-2026-12-06-router-backend-phase-a-v308",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }

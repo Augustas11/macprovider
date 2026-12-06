@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -33,6 +34,8 @@ type Store struct {
 	// SELECT. Production reads are best-effort (atomic int64);
 	// no semantic effect on the request path.
 	lookupHashCount atomic.Int64
+
+	routedOverviewColsReady atomic.Bool
 }
 
 // New wraps a *sql.DB authenticated as stats_reader.
@@ -144,6 +147,9 @@ type OverviewRow struct {
 	TokensIn              int64
 	TokensOut             int64
 	Requests              int64
+	RoutedTokensIn        int64
+	RoutedTokensOut       int64
+	RoutedRequests        int64
 	NodesOnline           int
 	NodesHardwareAttested int
 	BandwidthGBPerSec     int64
@@ -162,8 +168,32 @@ type IdlePrewarmOverview struct {
 	SkipsByReasonLast1hJSON []byte
 }
 
+func isMissingRoutedOverviewColumnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "routed_tokens_in") &&
+		(strings.Contains(msg, "does not exist") || strings.Contains(msg, "no such column") || strings.Contains(msg, "42703"))
+}
+
 func (s *Store) Overview(ctx context.Context) (*OverviewRow, error) {
-	const q = `
+	const fullQ = `
+        SELECT generated_at,
+               tokens_in, tokens_out, requests,
+               routed_tokens_in, routed_tokens_out, routed_requests,
+               nodes_online, nodes_hardware_attested,
+               bandwidth_gb_per_s, network_power_kw,
+               network_utilization_pct,
+               gpu_cores_total, cpu_cores_total,
+               unified_ram_gb_total, models_serving,
+               idle_prewarm_pool_pct_with_b1_active,
+               idle_prewarm_skips_by_reason_last_1h
+          FROM stats_overview_current
+         WHERE singleton = TRUE
+         LIMIT 1
+    `
+	const legacyQ = `
         SELECT generated_at,
                tokens_in, tokens_out, requests,
                nodes_online, nodes_hardware_attested,
@@ -178,9 +208,10 @@ func (s *Store) Overview(ctx context.Context) (*OverviewRow, error) {
          LIMIT 1
     `
 	var r OverviewRow
-	if err := s.db.QueryRowContext(ctx, q).Scan(
+	err := s.db.QueryRowContext(ctx, fullQ).Scan(
 		&r.GeneratedAt,
 		&r.TokensIn, &r.TokensOut, &r.Requests,
+		&r.RoutedTokensIn, &r.RoutedTokensOut, &r.RoutedRequests,
 		&r.NodesOnline, &r.NodesHardwareAttested,
 		&r.BandwidthGBPerSec, &r.NetworkPowerKW,
 		&r.NetworkUtilizationPct,
@@ -188,13 +219,36 @@ func (s *Store) Overview(ctx context.Context) (*OverviewRow, error) {
 		&r.UnifiedRAMGBTotal, &r.ModelsServing,
 		&r.IdlePrewarm.PoolPctWithB1Active,
 		&r.IdlePrewarm.SkipsByReasonLast1hJSON,
-	); err != nil {
-		if err == sql.ErrNoRows {
+	)
+	if err == nil {
+		s.routedOverviewColsReady.Store(true)
+		return &r, nil
+	}
+	if err == sql.ErrNoRows {
+		s.routedOverviewColsReady.Store(true)
+		return nil, nil
+	}
+	if !s.routedOverviewColsReady.Load() && isMissingRoutedOverviewColumnErr(err) {
+		legacyErr := s.db.QueryRowContext(ctx, legacyQ).Scan(
+			&r.GeneratedAt,
+			&r.TokensIn, &r.TokensOut, &r.Requests,
+			&r.NodesOnline, &r.NodesHardwareAttested,
+			&r.BandwidthGBPerSec, &r.NetworkPowerKW,
+			&r.NetworkUtilizationPct,
+			&r.GPUCoresTotal, &r.CPUCoresTotal,
+			&r.UnifiedRAMGBTotal, &r.ModelsServing,
+			&r.IdlePrewarm.PoolPctWithB1Active,
+			&r.IdlePrewarm.SkipsByReasonLast1hJSON,
+		)
+		if legacyErr == sql.ErrNoRows {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("overview select: %w", err)
+		if legacyErr != nil {
+			return nil, fmt.Errorf("overview select: %w", legacyErr)
+		}
+		return &r, nil
 	}
-	return &r, nil
+	return nil, fmt.Errorf("overview select: %w", err)
 }
 
 // ProviderIdlePrewarmSummary is the provider-bound portal projection for the

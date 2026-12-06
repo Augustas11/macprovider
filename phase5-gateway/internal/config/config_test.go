@@ -904,3 +904,104 @@ features:
 		t.Fatalf("expected both disabled, got relay_blind=%v privacy_class=%v", cfg.Features.RelayBlindRequests.Enabled, cfg.Features.PrivacyClass.Enabled)
 	}
 }
+
+func TestValidateRouterBackendHardening(t *testing.T) {
+	baseYAML := `
+auth:
+  key_hash: sha256
+  demo:
+    signing_secret: "fedcba9876543210fedcba9876543210"
+  oauth:
+    github:
+      client_id: "id"
+      client_secret: "secret"
+coordinator:
+  operator_key: "operator-key-0123456789abcdef"
+  service_token: "service-token-0123456789abcdef"
+`
+	// Unknown field under router_backend fails Load.
+	unknownRaw := baseYAML + `
+router_backend:
+  enabled: true
+  base_url: "https://router.example.invalid"
+  api_key: "secret"
+  cache_key_secret: "cache-secret"
+  bogus_field: 1
+  models:
+    - id: "qwen/qwen-4"
+      upstream_id: "qwen/qwen-4"
+      max_output_tokens: 4096
+      context_window: 32768
+`
+	if _, err := Load(writeTempConfig(t, unknownRaw)); err == nil || !strings.Contains(err.Error(), "bogus_field") {
+		t.Fatalf("expected unknown router_backend field error, got %v", err)
+	}
+
+	// Empty cache secret with empty key_hash_secret fails.
+	noSecretRaw := baseYAML + `
+router_backend:
+  enabled: true
+  base_url: "https://router.example.invalid"
+  api_key: "secret"
+  models:
+    - id: "qwen/qwen-4"
+      upstream_id: "qwen/qwen-4"
+      max_output_tokens: 4096
+      context_window: 32768
+`
+	if _, err := Load(writeTempConfig(t, noSecretRaw)); err == nil || !strings.Contains(err.Error(), "cache_key_secret") {
+		t.Fatalf("expected missing cache_key_secret error, got %v", err)
+	}
+
+	// Non-loopback http:// rejected.
+	httpRaw := baseYAML + `
+router_backend:
+  enabled: true
+  base_url: "http://router.example.invalid"
+  api_key: "secret"
+  cache_key_secret: "cache-secret"
+  models:
+    - id: "qwen/qwen-4"
+      upstream_id: "qwen/qwen-4"
+      max_output_tokens: 4096
+      context_window: 32768
+`
+	if _, err := Load(writeTempConfig(t, httpRaw)); err == nil || !strings.Contains(err.Error(), "https://") {
+		t.Fatalf("expected https:// rejection, got %v", err)
+	}
+
+	// Loopback http:// with cache_key_secret succeeds.
+	okRaw := baseYAML + `
+router_backend:
+  enabled: true
+  base_url: "http://127.0.0.1:8080"
+  api_key: "secret"
+  cache_key_secret: "cache-secret"
+  models:
+    - id: "qwen/qwen-4"
+      upstream_id: "qwen/qwen-4"
+      max_output_tokens: 65536
+      context_window: 131072
+`
+	if _, err := Load(writeTempConfig(t, okRaw)); err != nil {
+		t.Fatalf("expected valid loopback router_backend config, got %v", err)
+	}
+
+	// R3-L3: Router backend timeout exceeding 3h coordinator reaper ceiling rejected.
+	tooLongRaw := baseYAML + `
+router_backend:
+  enabled: true
+  base_url: "http://127.0.0.1:8080"
+  api_key: "secret"
+  cache_key_secret: "cache-secret"
+  timeout_s: 10800
+  models:
+    - id: "qwen/qwen-4"
+      upstream_id: "qwen/qwen-4"
+      max_output_tokens: 65536
+      context_window: 131072
+`
+	if _, err := Load(writeTempConfig(t, tooLongRaw)); err == nil || !strings.Contains(err.Error(), "coordinator routed hold reaper age") {
+		t.Fatalf("expected 3h coordinator routed hold reaper age rejection, got %v", err)
+	}
+}

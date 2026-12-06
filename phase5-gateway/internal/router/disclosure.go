@@ -18,6 +18,7 @@ type tier1Disclosure struct {
 	Tier2Milestone              string                                 `json:"tier2_milestone"`
 	StickyAffinity              *stickyAffinityDisclosure              `json:"sticky_affinity"`
 	PrefixCache                 *prefixCacheDisclosure                 `json:"prefix_cache"`
+	RoutedBackend               *routedBackendDisclosure               `json:"routed_backend,omitempty"`
 	RelayBlindRequestEncryption *relayBlindRequestEncryptionDisclosure `json:"relay_blind_request_encryption,omitempty"`
 	OperatorConstrainedPrivacy  *operatorConstrainedPrivacyDisclosure  `json:"operator_constrained_privacy,omitempty"`
 	ModelVerificationLimit      string                                 `json:"model_verification_limit"`
@@ -39,6 +40,18 @@ type prefixCacheDisclosure struct {
 	Enabled     bool   `json:"enabled"`
 	Description string `json:"description"`
 }
+
+type routedBackendDisclosure struct {
+	Enabled             bool   `json:"enabled"`
+	PlaintextToRouter   bool   `json:"plaintext_to_router"`
+	HardwareAttestation string `json:"hardware_attestation"`
+	Receipts            string `json:"receipts"`
+	Description         string `json:"description"`
+}
+
+// routedBackendDisclosureText is SPEC-006 v0.9.100 §1.6 property 13. Keep this
+// string byte-identical across disclosure.go and SPEC-006.
+const routedBackendDisclosureText = "Router-only catalog models are dispatched through the gateway's outbound router adapter rather than a local Mac provider. Prompts and responses are plaintext to the gateway and the external router backend. External routers provide no hardware attestation and emit no signed provider settlement receipts (`receipt: \"none\"`, settled as `gateway_metered` from gateway-observed usage). The gateway strips caller `user` labels, sets `store: false`, sends an opaque per-credential rotating HMAC `prompt_cache_key`, and scrubs `usage.prompt_tokens_details.cached_tokens` to `0` so shared-credential prefix caching cannot be probed across callers."
 
 // prefixCacheDisclosureText is SPEC-006 v0.9.28 §1.6 property 12. Keep this
 // string byte-identical across disclosure.go and SPEC-006 —
@@ -498,6 +511,15 @@ func (s *Server) makeTier1Disclosure(ctxs ...context.Context) tier1Disclosure {
 			Enabled:     true,
 			Description: prefixCacheDisclosureText,
 		},
+	}
+	if s.cfg.RouterBackend.Enabled {
+		disclosure.RoutedBackend = &routedBackendDisclosure{
+			Enabled:             true,
+			PlaintextToRouter:   true,
+			HardwareAttestation: "none",
+			Receipts:            "none",
+			Description:         routedBackendDisclosureText,
+		}
 	}
 	s.applyRelayBlindDisclosure(&disclosure)
 	if s.cfg.Routing.StickyEnabled {

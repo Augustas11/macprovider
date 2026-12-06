@@ -106,6 +106,10 @@ var knownDemandModelSpellings = []string{
 	"prism-ml/Ternary-Bonsai-2-2B-mlx-2bit",
 	"qwen2-vl-2b-instruct",
 	"mlx-community/Qwen2-VL-2B-Instruct-4bit",
+	"deepseek/deepseek-v4.1-flash-uncensored",
+	"moonshotai/kimi-k3.1-pro-uncensored",
+	"zai-org/glm-5.3-uncensored",
+	"qwen/qwen-4-35b-a3b-uncensored",
 }
 
 var knownDemandModelKeys = func() map[string]struct{} {

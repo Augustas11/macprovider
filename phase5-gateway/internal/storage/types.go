@@ -191,7 +191,7 @@ var (
 	DemandStreamingModes = []string{"incremental", "buffered_kill_switch", "buffered_provider_downgrade", "buffered_tool_selection"}
 	// DemandServedPaths is the served_path vocabulary (SPEC-002-R007). The
 	// store enforces it at insert; the column only bounds the length.
-	DemandServedPaths = []string{"serial", "continuous_batching", "native_mtp", "shard_group", "unknown"}
+	DemandServedPaths = []string{"serial", "continuous_batching", "native_mtp", "shard_group", "routed", "unknown"}
 )
 
 // DemandServedRowsMax bounds demand_events.served_rows.

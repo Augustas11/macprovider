@@ -832,5 +832,179 @@ class ReferenceOperatorsTest(unittest.TestCase):
                 self.plan(text)
 
 
+class RouterBackendConfigTest(unittest.TestCase):
+    """#2688 validate-router-backend and gateway.yaml router_backend editing."""
+
+    SAMPLE = {
+        "enabled": True,
+        "base_url": "https://router.example.invalid/v1",
+        "api_key": "env:MALIBU_ROUTER_API_KEY",
+        "timeout_s": 120,
+        "max_concurrency": 16,
+        "per_model_concurrency": 8,
+        "cache_key_secret": "env:MALIBU_ROUTER_CACHE_SECRET",
+        "breaker_failure_threshold": 5,
+        "breaker_cooldown_s": 30,
+        "models": [
+            {
+                "id": "zai-org/glm-5.3-uncensored",
+                "upstream_id": "zai-org/glm-5.3-uncensored",
+                "owned_by": "malibu-router",
+                "max_output_tokens": 16384,
+                "context_window": 131072,
+                "reasoning": True,
+                "tools": True,
+            }
+        ],
+    }
+
+    def test_validate_accepts_json_and_yaml_and_hides_secrets(self):
+        import io
+        import yaml
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chmod(tmp, 0o700)
+            for suffix, payload in (
+                (".json", json.dumps({"router_backend": self.SAMPLE})),
+                (".yaml", yaml.safe_dump({"router_backend": self.SAMPLE})),
+            ):
+                p = os.path.join(tmp, "rb" + suffix)
+                fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    f.write(payload)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    pcc.main(["validate-router-backend", p])
+                out = buf.getvalue().strip()
+                parsed = json.loads(out)
+                self.assertEqual(parsed["enabled"], True)
+                self.assertEqual(parsed["model_count"], 1)
+                self.assertRegex(parsed["config_sha256"], r"^[0-9a-f]{64}$")
+                self.assertNotIn("router.example.invalid", out)
+                self.assertNotIn("MALIBU_ROUTER_API_KEY", out)
+                self.assertNotIn("zai-org", out)
+
+    def test_validate_refuses_raw_secret_duplicate_id_and_bad_limits(self):
+        with self.assertRaisesRegex(pcc.Refused, "env:VAR_NAME"):
+            bad = dict(self.SAMPLE, api_key="sk-raw-secret-literal")
+            pcc.rb_validate(bad)
+        with self.assertRaisesRegex(pcc.Refused, "https://"):
+            bad = dict(self.SAMPLE, base_url="http://router.example.invalid/v1")
+            pcc.rb_validate(bad)
+        with self.assertRaisesRegex(pcc.Refused, "duplicates"):
+            dup = dict(self.SAMPLE, models=[
+                dict(self.SAMPLE["models"][0], id="Model/A"),
+                dict(self.SAMPLE["models"][0], id="model/a"),
+            ])
+            pcc.rb_validate(dup)
+        with self.assertRaisesRegex(pcc.Refused, "positive integer"):
+            bad = dict(self.SAMPLE, models=[dict(self.SAMPLE["models"][0], max_output_tokens=0)])
+            pcc.rb_validate(bad)
+        with self.assertRaisesRegex(pcc.Refused, "262144"):
+            bad = dict(self.SAMPLE, models=[dict(self.SAMPLE["models"][0], max_output_tokens=300000)])
+            pcc.rb_validate(bad)
+        with self.assertRaisesRegex(pcc.Refused, "collides"):
+            col = dict(self.SAMPLE, models=[
+                dict(self.SAMPLE["models"][0], id="openai/gpt-oss-120b"),
+                dict(self.SAMPLE["models"][0], id="gpt-oss-120b"),
+            ])
+            pcc.rb_validate(col)
+        with self.assertRaisesRegex(pcc.Refused, "userinfo, query, or fragment"):
+            bad = dict(self.SAMPLE, base_url="https://router.example.invalid/v1?x=1")
+            pcc.rb_validate(bad)
+        with self.assertRaisesRegex(pcc.Refused, "positive integer"):
+            bad = dict(self.SAMPLE, models=[dict(self.SAMPLE["models"][0], context_window=-1)])
+            pcc.rb_validate(bad)
+
+    def test_render_gateway_yaml_insert_replace_and_idempotent(self):
+        import yaml
+
+        cfg = pcc.rb_validate(self.SAMPLE)
+        base = (
+            "# gateway header\n"
+            "listen:\n"
+            "  bind_address: 127.0.0.1\n"
+            "  port: 8080\n"
+        ).encode()
+        inserted = pcc.rb_render_gateway_yaml(base, cfg)
+        self.assertIn(b"# gateway header\n", inserted)
+        self.assertEqual(yaml.safe_load(inserted)["router_backend"], cfg)
+        # Replacing with identical config leaves exact bytes untouched.
+        self.assertEqual(pcc.rb_render_gateway_yaml(inserted, cfg), inserted)
+        # Updating in place preserves following sections and comments.
+        with_following = (
+            "# top\n"
+            "router_backend:\n"
+            "  enabled: false\n\n"
+            "# tail\n"
+            "timeouts:\n"
+            "  stream_ceiling_max_seconds: 3600\n"
+        ).encode()
+        replaced = pcc.rb_render_gateway_yaml(with_following, cfg)
+        self.assertIn(b"# top\n", replaced)
+        self.assertIn(b"# tail\n", replaced)
+        loaded = yaml.safe_load(replaced)
+        self.assertEqual(loaded["router_backend"], cfg)
+        self.assertEqual(loaded["timeouts"], {"stream_ceiling_max_seconds": 3600})
+
+        # Empty inline '{}' shape replaces cleanly; mid-file inline shape refuses instead of appending duplicate.
+        empty_inline = b"listen:\n  port: 8080\nrouter_backend: {}\n"
+        replaced_empty = pcc.rb_render_gateway_yaml(empty_inline, cfg)
+        self.assertEqual(yaml.safe_load(replaced_empty)["router_backend"], cfg)
+        mid_inline = b"listen:\n  port: 8080\nrouter_backend: {enabled: false}\n"
+        with self.assertRaisesRegex(pcc.Refused, "inline"):
+            pcc.rb_render_gateway_yaml(mid_inline, cfg)
+        duplicate_keys = b"router_backend:\n  enabled: false\nrouter_backend:\n  enabled: true\n"
+        with self.assertRaisesRegex(pcc.Refused, "multiple"):
+            pcc.rb_render_gateway_yaml(duplicate_keys, cfg)
+
+    def test_apply_router_backend_preinstall_check_failure_does_not_rollback_restart(self):
+        import types
+        from contextlib import nullcontext
+        from unittest import mock
+
+        cfg = pcc.rb_validate(self.SAMPLE)
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chmod(tmp, 0o700)
+            gw_cfg = os.path.join(tmp, "gateway.yaml")
+            staged = os.path.join(tmp, ".router-backend.staging")
+            gw_exe = os.path.join(tmp, "gateway-bin")
+            with open(gw_cfg, "wb") as f:
+                f.write(b"listen:\n  port: 8080\n")
+            with open(staged, "wb") as f:
+                f.write(pcc.rb_canonical(cfg))
+            os.chmod(staged, 0o600)
+            with open(gw_exe, "wb") as f:
+                f.write(b"#!/bin/sh\nexit 0\n")
+            os.chmod(gw_exe, 0o755)
+            args = types.SimpleNamespace(
+                rb_staged=staged,
+                rb_sha256=pcc.rb_digest(cfg),
+                gateway_config=gw_cfg,
+                backup_root=os.path.join(tmp, "backups"),
+                gateway_unit="macprovider-gateway.service",
+            )
+            fake_proc = (
+                gw_exe,
+                {"MALIBU_ROUTER_API_KEY": "k", "MALIBU_ROUTER_CACHE_SECRET": "s"},
+                os.geteuid(),
+                os.getegid(),
+            )
+            with mock.patch.object(pcc, "guard", return_value=nullcontext()), \
+                 mock.patch.object(pcc, "safe_parent"), \
+                 mock.patch.object(pcc, "sc_running_gateway", return_value="123"), \
+                 mock.patch.object(pcc, "_rb_gateway_proc_context", return_value=fake_proc), \
+                 mock.patch.object(pcc, "as_service", return_value=types.SimpleNamespace(returncode=1)), \
+                 mock.patch.object(pcc, "rb_rollback") as rollback_mock, \
+                 mock.patch.object(pcc, "sc_restart_gateway") as restart_mock:
+                with self.assertRaisesRegex(pcc.Refused, "-check"):
+                    pcc.apply_router_backend(args)
+                rollback_mock.assert_not_called()
+                restart_mock.assert_not_called()
+            with open(gw_cfg, "rb") as f:
+                self.assertEqual(f.read(), b"listen:\n  port: 8080\n")
+
+
 if __name__ == "__main__":
     unittest.main()

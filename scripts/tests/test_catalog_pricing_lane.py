@@ -466,6 +466,11 @@ class EffectiveDiffTests(unittest.TestCase):
                 ("hygaard/sage-s2.1-flash-oq4e-mtp", "default", "hygaard/sage-s2.1-flash-oq4e-mtp"),
                 ("mlx-community/sage-s2.1-flash-oq4e-mtp", "default", "hygaard/sage-s2.1-flash-oq4e-mtp"),
                 ("sage-s2.1-flash-oq4e-mtp", "default", "hygaard/sage-s2.1-flash-oq4e-mtp"),
+                ("deepseek/deepseek-v4.1-flash-uncensored", "default", "deepseek/deepseek-v4.1-flash-uncensored"),
+                ("moonshotai/kimi-k3.1-pro-uncensored", "default", "moonshotai/kimi-k3.1-pro-uncensored"),
+                ("qwen-4-35b-a3b-uncensored", "default", "qwen-4-35b-a3b-uncensored"),
+                ("qwen/qwen-4-35b-a3b-uncensored", "default", "qwen-4-35b-a3b-uncensored"),
+                ("zai-org/glm-5.3-uncensored", "default", "zai-org/glm-5.3-uncensored"),
             },
         )
         for bad in (

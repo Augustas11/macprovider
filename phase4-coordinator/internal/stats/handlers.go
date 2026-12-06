@@ -77,7 +77,7 @@ func (h *Handler) routabilityStaleProbe(ctx context.Context, now time.Time) (boo
 
 // overviewResponse mirrors the locked §5.1 wire shape:
 //
-//	{ generated_at, stale_after, network{14 metrics + source labels},
+//	{ generated_at, stale_after, network{17 metrics + source labels},
 //	  timeseries{rpm_30m{bucket_seconds, points[]},
 //	             tpm_30m{bucket_seconds, points[]}} }
 type overviewResponse struct {
@@ -88,13 +88,16 @@ type overviewResponse struct {
 	IdlePrewarm overviewIdlePrewarmSummary `json:"idle_prewarm"`
 }
 
-// overviewNetwork is the §5.1.1 schema: 14 numeric metrics plus
+// overviewNetwork is the §5.1.1 schema: 17 numeric metrics plus
 // estimate-source labels for synthetic hardware capacity fields.
 type overviewNetwork struct {
 	TokensServedTotal       int64                           `json:"tokens_served_total"`
 	TokensInTotal           int64                           `json:"tokens_in_total"`
 	TokensOutTotal          int64                           `json:"tokens_out_total"`
 	RequestsTotal           int64                           `json:"requests_total"`
+	RoutedTokensInTotal     int64                           `json:"routed_tokens_in_total"`
+	RoutedTokensOutTotal    int64                           `json:"routed_tokens_out_total"`
+	RoutedRequestsTotal     int64                           `json:"routed_requests_total"`
 	NodesOnline             int                             `json:"nodes_online"`
 	NodesHardwareAttested   int                             `json:"nodes_hardware_attested"`
 	BandwidthGBPerSec       int64                           `json:"bandwidth_gb_per_s"`
@@ -219,6 +222,9 @@ func (h *Handler) handleOverview(w http.ResponseWriter, r *http.Request, ar auth
 			TokensInTotal:         ov.TokensIn,
 			TokensOutTotal:        ov.TokensOut,
 			RequestsTotal:         ov.Requests,
+			RoutedTokensInTotal:   ov.RoutedTokensIn,
+			RoutedTokensOutTotal:  ov.RoutedTokensOut,
+			RoutedRequestsTotal:   ov.RoutedRequests,
 			NodesOnline:           ov.NodesOnline,
 			NodesHardwareAttested: ov.NodesHardwareAttested,
 			BandwidthGBPerSec:     ov.BandwidthGBPerSec,

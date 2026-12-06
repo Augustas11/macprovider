@@ -501,3 +501,62 @@ VALUES (1, 'req-archived-verified', 1, 1, '2026-10-30T00:00:00Z'),
 		}
 	}
 }
+
+func TestRunDryRunIncludesRoutedBillingCharges(t *testing.T) {
+	dbPath := seedSQLite(t)
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+CREATE TABLE routed_billing_charges (
+    charge_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hold_id TEXT NOT NULL UNIQUE,
+    request_id TEXT NOT NULL UNIQUE,
+    account_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    normalized_model TEXT NOT NULL,
+    funding TEXT NOT NULL,
+    day TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL,
+    completion_tokens INTEGER NOT NULL,
+    cached_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    prompt_rate_per_mtok INTEGER NOT NULL,
+    completion_rate_per_mtok INTEGER NOT NULL,
+    global_multiplier_ppm INTEGER NOT NULL,
+    provider_share_bps INTEGER NOT NULL DEFAULT 0,
+    gross_credits INTEGER NOT NULL,
+    provider_credits INTEGER NOT NULL DEFAULT 0,
+    operator_credits INTEGER NOT NULL,
+    settle_reason TEXT NOT NULL,
+    charged_at TEXT NOT NULL
+);
+INSERT INTO routed_billing_charges (
+    hold_id, request_id, account_id, model, normalized_model, funding, day,
+    prompt_tokens, completion_tokens, prompt_rate_per_mtok, completion_rate_per_mtok,
+    global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at
+) VALUES (
+    'rh_1', 'routed-req-1', 'acct-secret', 'deepseek/deepseek-v4.1-flash-uncensored',
+    'deepseek/deepseek-v4.1-flash-uncensored', 'prepaid', '2026-12-06',
+    120, 80, 1000, 2000, 1000000, 28, 28, 'completed', '2026-12-06T12:00:00Z'
+);`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	var out bytes.Buffer
+	res, err := Run(context.Background(), Options{
+		SQLitePath:  dbPath,
+		DryRun:      true,
+		BatchSize:   10,
+		OverlapRows: 1,
+		SweepRows:   1,
+		Stdout:      &out,
+	})
+	if err != nil {
+		t.Fatalf("Run(dry-run) error = %v", err)
+	}
+	if res.RoutedRowsRead != 1 || res.LastRoutedChargeID != 1 {
+		t.Fatalf("unexpected routed result: %+v", res)
+	}
+}

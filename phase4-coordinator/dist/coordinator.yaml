@@ -521,6 +521,23 @@ rewards:
       prompt_credits_per_mtok: 96000         # $0.096/M
       prompt_cache_hit_credits_per_mtok: 24000 # $0.024/M prefix-cache hit
       completion_credits_per_mtok: 320000     # $0.32/M
+    # #2688 router backend Phase A rows (prompt_cache_hit_* and provider share 0 bps do not apply to routed rows)
+    deepseek/deepseek-v4.1-flash-uncensored: # #2688 router backend Phase A row
+      prompt_credits_per_mtok: 120000        # $0.12/M
+      prompt_cache_hit_credits_per_mtok: 30000 # $0.03/M prefix-cache hit
+      completion_credits_per_mtok: 480000    # $0.48/M
+    moonshotai/kimi-k3.1-pro-uncensored:   # #2688 router backend Phase A row
+      prompt_credits_per_mtok: 400000        # $0.40/M
+      prompt_cache_hit_credits_per_mtok: 100000 # $0.10/M prefix-cache hit
+      completion_credits_per_mtok: 1600000   # $1.60/M
+    qwen-4-35b-a3b-uncensored:             # #2688 router backend Phase A row (normalized from qwen/qwen-4-35b-a3b-uncensored)
+      prompt_credits_per_mtok: 120000        # $0.12/M
+      prompt_cache_hit_credits_per_mtok: 30000 # $0.03/M prefix-cache hit
+      completion_credits_per_mtok: 720000    # $0.72/M
+    zai-org/glm-5.3-uncensored:            # #2688 router backend Phase A row
+      prompt_credits_per_mtok: 400000        # $0.40/M
+      prompt_cache_hit_credits_per_mtok: 100000 # $0.10/M prefix-cache hit
+      completion_credits_per_mtok: 1600000   # $1.60/M
 
 # SPEC-015 / SPEC-022 settlement policy.
 #

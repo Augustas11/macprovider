@@ -108,7 +108,7 @@ func main() {
 	// process, which nothing would ever restart the gateway to fix.
 	if cfg.Settlement.JournalEnabled {
 		recoverCtx, cancel := context.WithTimeout(ctx, settlementJournalRecoveryTimeout)
-		summary, err := gatewayRouter.RecoverSettlementJournal(recoverCtx, cfg.Settlement.JournalRecoveryBatchLimit)
+		summary, err := gatewayRouter.RecoverSettlementJournalStartup(recoverCtx, cfg.Settlement.JournalRecoveryBatchLimit)
 		cancel()
 		if err != nil {
 			// CRITICAL but not fatal: refusing to serve because recovery
