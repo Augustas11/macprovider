@@ -18294,6 +18294,19 @@ maxTokens: maxTokens,
         )
     }
 
+    /// SPEC-018 §3.1 (#2675): an auto-mode turn whose every call was dropped
+    /// and that has no prose. The guaranteed-selection output error (§3.11):
+    /// its code is the one the coordinator and gateway pass to the buyer with
+    /// the message, which names each dropped call and why.
+    static func droppedToolCallsError(_ dropped: [ToolCallParser.DroppedToolCall]) -> APIError {
+        let calls = dropped.isEmpty
+            ? "call markup without a complete call (malformed_call)"
+            : dropped.map { "\($0.name ?? "unnamed call") (\($0.reason.rawValue))" }.joined(separator: ", ")
+        return ToolSelectionPolicy.outputError(
+            "The model's tool calls were all dropped and it wrote no other content: \(calls). No tool call was returned; the same request may fail the same way."
+        )
+    }
+
     static func harmonyResponseError(for failure: HarmonyResponseParser.Failure?) -> APIError {
         switch failure {
         case .perCallByteCapExceeded:
@@ -18456,12 +18469,19 @@ maxTokens: maxTokens,
         )
         guard !parsed.toolCalls.isEmpty else {
             // GLM (#2259): calls that were all dropped leave only the prose
-            // outside them, never their markup. Otherwise the text, with
-            // quoted call syntax marked as the stream marked it
-            // (`QuotedCallMarkup`; the marks are stripped at the boundary).
-            return (parsed.droppedMalformedCalls
-                ? parsed.cleanedContent ?? ""
-                : QuotedCallMarkup.marking(text, grammar: toolGrammar(for: request)), [])
+            // outside them, never their markup. With no prose the turn fails
+            // with an error naming the dropped calls (#2675), never an empty
+            // reply. Otherwise the text, with quoted call syntax marked as
+            // the stream marked it (`QuotedCallMarkup`; the marks are
+            // stripped at the boundary).
+            guard parsed.droppedMalformedCalls else {
+                return (QuotedCallMarkup.marking(text, grammar: toolGrammar(for: request)), [])
+            }
+            let prose = parsed.cleanedContent ?? ""
+            guard !prose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw droppedToolCallsError(parsed.droppedCalls)
+            }
+            return (prose, [])
         }
         // Prose the model wrote before its first call is kept as content.
         let prose = parsed.leadingContent ?? ""

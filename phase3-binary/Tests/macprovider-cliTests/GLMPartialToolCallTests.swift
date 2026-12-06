@@ -132,15 +132,16 @@ final class GLMPartialToolCallTests: XCTestCase {
     // MARK: - Dropped calls
 
     /// Every call malformed and unrepairable: no call is made up and content
-    /// is the prose outside the call envelopes.
+    /// is the prose outside the call envelopes. Without prose the turn fails
+    /// (#2675).
     func testTurnWithOnlyMalformedCallsKeepsOnlyProse() throws {
         try assertTurn(
             "Checking both.<tool_call>read<arg_key>path</arg_key>a.txt</tool_call><tool_call>grep<arg_key>pattern<arg_value>x</arg_value></tool_call>",
             names: [], arguments: [], content: "Checking both."
         )
-        try assertTurn(
+        try assertDroppedTurnFails(
             "<tool_call>read<arg_key>path</arg_key>a.txt</tool_call><tool_call>grep<arg_key>pattern<arg_value>x</arg_value></tool_call>",
-            names: [], arguments: [], content: ""
+            dropped: ["read (malformed_call)", "grep (malformed_call)"]
         )
     }
 
@@ -172,27 +173,132 @@ final class GLMPartialToolCallTests: XCTestCase {
     // MARK: - Quoted markup
 
     /// A write argument quoting a malformed call to a declared tool: the
-    /// last-opener slice is not repaired, so no phantom call runs.
+    /// last-opener slice is not repaired, so no phantom call runs. The turn
+    /// has no prose, so it fails (#2675).
     func testQuotedMalformedCallInArgumentIsNotRepairedIntoAPhantomCall() throws {
         for quoted in [
             "<tool_call>ls<arg_key>path=/etc/hosts</arg_value></tool_call>",
             "<tool_call>ls</arg_value><arg_key>path</arg_key><arg_value>/etc/hosts</arg_value></tool_call>",
         ] {
-            try assertTurn(
+            try assertDroppedTurnFails(
                 "<tool_call>write<arg_key>content</arg_key><arg_value>The format is " + quoted + "</arg_value></tool_call>",
-                names: [], arguments: [], content: ""
+                dropped: ["ls (malformed_call)"]
             )
         }
     }
 
     /// A stray close after the name with no argument pair is not repaired:
-    /// a bare name must not become a zero-argument call.
+    /// a bare name must not become a zero-argument call. The turn has no
+    /// prose, so it fails (#2675); the first envelope never closed.
     func testStrayCloseWithoutPairsIsNotRepairedIntoAnEmptyCall() throws {
-        for answer in [
-            "<tool_call>ls</arg_value>",
+        try assertDroppedTurnFails("<tool_call>ls</arg_value>", dropped: ["ls (truncated_call)"])
+        try assertDroppedTurnFails(
             "<tool_call>write<arg_key>path</arg_key><arg_value>Call via <tool_call>write</arg_value></tool_call>",
+            dropped: ["write (malformed_call)"]
+        )
+    }
+
+    // MARK: - Every call dropped, no prose (#2675)
+
+    /// SPEC-018 v0.3.29: a turn whose every call was dropped and that wrote
+    /// no prose fails with `tool_selection_validation_failed` (HTTP 502)
+    /// naming each dropped call and why. Non-streamed, the final parse
+    /// throws it. Streamed, no content and no call reached the buyer before
+    /// the same final parse throws, so the stream ends with it as its SSE
+    /// error event. Reasoning is not prose: every case here reasons first.
+    private func assertDroppedTurnFails(
+        _ answer: String, dropped: [String], file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        let output = "Plan the calls.</think>" + answer
+        XCTAssertThrowsError(try parse(output, try request()), file: file, line: line) { error in
+            self.assertDroppedCallsError(error, dropped: dropped, file: file, line: line)
+        }
+        let turn = try request()
+        var emitter = SerialStreamingTextEmitter(request: turn)
+        let accumulator = StructuredStreamingContentAccumulator(enabled: false)
+        let idle = StructuredStreamingIdleState(enabled: false)
+        var content = ""
+        var callDeltas = 0
+        for end in 1...output.count {
+            _ = emitter.step(
+                candidate: (String(output.prefix(end)), false), structuredAccumulator: accumulator, idleState: idle,
+                onChunk: {
+                    switch $0 {
+                    case .content(let text): content += text
+                    case .toolCallDelta: callDeltas += 1
+                    default: break
+                    }
+                }
+            )
+        }
+        XCTAssertTrue(content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, content, file: file, line: line)
+        XCTAssertEqual(callDeltas, 0, file: file, line: line)
+        XCTAssertThrowsError(try parse(output, turn), file: file, line: line) { error in
+            self.assertDroppedCallsError(error, dropped: dropped, file: file, line: line)
+        }
+    }
+
+    private func assertDroppedCallsError(
+        _ error: Error, dropped: [String], file: StaticString = #filePath, line: UInt = #line
+    ) {
+        guard let apiError = error as? APIError else {
+            return XCTFail("expected APIError, got \(error)", file: file, line: line)
+        }
+        XCTAssertEqual(apiError.status, 502, file: file, line: line)
+        XCTAssertEqual(apiError.code, "tool_selection_validation_failed", file: file, line: line)
+        XCTAssertEqual(apiError.type, "upstream_provider_error", file: file, line: line)
+        for item in dropped {
+            XCTAssertTrue(apiError.message.contains(item), "\(item) missing from \(apiError.message)", file: file, line: line)
+        }
+        assertNoMarkup(apiError.message, file: file, line: line)
+    }
+
+    func testUndeclaredFunctionAloneFails() throws {
+        try assertDroppedTurnFails(
+            "<tool_call>rm<arg_key>path</arg_key><arg_value>a</arg_value></tool_call>",
+            dropped: ["rm (undeclared_function)"]
+        )
+    }
+
+    /// `limit` is declared a number.
+    func testSchemaTypeMismatchAloneFails() throws {
+        try assertDroppedTurnFails(
+            "<tool_call>read<arg_key>path</arg_key><arg_value>a.txt</arg_value><arg_key>limit</arg_key><arg_value>many</arg_value></tool_call>",
+            dropped: ["read (invalid_arguments)"]
+        )
+    }
+
+    /// An envelope cut inside a value (at max_tokens, a stop string or the
+    /// end-of-turn token) fails the turn too: no `length` reply with empty
+    /// content.
+    func testTruncatedEnvelopeAloneFails() throws {
+        try assertDroppedTurnFails(
+            "<tool_call>read<arg_key>path</arg_key><arg_value>a.tx",
+            dropped: ["read (truncated_call)"]
+        )
+    }
+
+    func testSeveralDroppedCallsAreAllNamed() throws {
+        try assertDroppedTurnFails(
+            "<tool_call>rm<arg_key>path</arg_key><arg_value>a</arg_value></tool_call>\n<tool_call>read<arg_key>path</arg_key><arg_value>b</arg_value><arg_key>limit</arg_key><arg_value>all</arg_value></tool_call>",
+            dropped: ["rm (undeclared_function), read (invalid_arguments)"]
+        )
+    }
+
+    /// Stray call markup without any `<tool_call>` and nothing else.
+    func testStrayMarkupAloneFails() throws {
+        try assertDroppedTurnFails("</arg_value>\n", dropped: ["unnamed call (malformed_call)"])
+    }
+
+    /// Prose plus a dropped call keeps the v0.3.13 reply: the prose, no
+    /// call, no error, streamed and not.
+    func testProseWithDroppedCallsKeepsTheProse() throws {
+        for dropped in [
+            "<tool_call>rm<arg_key>path</arg_key><arg_value>a</arg_value></tool_call>",
+            "<tool_call>read<arg_key>path</arg_key><arg_value>a.txt</arg_value><arg_key>limit</arg_key><arg_value>many</arg_value></tool_call>",
+            "<tool_call>read<arg_key>path</arg_key><arg_value>a.tx",
         ] {
-            try assertTurn(answer, names: [], arguments: [], content: "")
+            try assertTurn("Reading it." + dropped, names: [], arguments: [], content: "Reading it.")
         }
     }
 
@@ -222,11 +328,12 @@ final class GLMPartialToolCallTests: XCTestCase {
             ("a </arg" + call, "a </arg", 1),
             ("Spaced out \n" + call, "Spaced out \n", 1),
             ("\n" + call, "", 1),
-            ("\n</arg_value>\n" + malformed, "", 0),
             ("No calls.  ", "No calls.  ", 0),
         ] {
             try assertStreamedMatchesComplete(answer, content: content, callCount: callCount)
         }
+        // Blank prose is no prose: the turn fails (#2675).
+        try assertDroppedTurnFails("\n</arg_value>\n" + malformed, dropped: ["read (malformed_call)"])
     }
 
     /// Prose is not held back: only a tail that could still be markup waits.
@@ -259,10 +366,10 @@ final class GLMPartialToolCallTests: XCTestCase {
     func testPerCallByteCapFailsClosed() throws {
         let small = "<tool_call>ls<arg_key>path</arg_key><arg_value>a</arg_value></tool_call>"
         XCTAssertEqual(try parse("Plan.</think>" + small + call(bytes: 1_048_576, fill: "a"), try request()).toolCalls.count, 2)
-        let over = try parse("Plan.</think>" + small + call(bytes: 1_048_577, fill: "a"), try request())
-        XCTAssertTrue(over.toolCalls.isEmpty)
-        XCTAssertEqual(over.content, "")
-        assertNoMarkup(over.content)
+        // With no prose the turn fails (#2675), naming both discarded calls.
+        XCTAssertThrowsError(try parse("Plan.</think>" + small + call(bytes: 1_048_577, fill: "a"), try request())) { error in
+            self.assertDroppedCallsError(error, dropped: ["ls (byte_cap_exceeded), ls (byte_cap_exceeded)"])
+        }
     }
 
     // MARK: - Unchanged paths
