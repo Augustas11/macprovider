@@ -240,6 +240,24 @@
 #   PEARL_GATEWAY_UNIT (default macprovider-gateway), PEARL_GATEWAY_HEALTHZ_URL
 #   (default http://127.0.0.1:9443/healthz) and the Pearl layout above.
 #
+# One-time task (PEARL_RUNTIME_TASK=router-backend): install or update the
+# gateway router_backend block from a private config file outside git (#2688):
+#   1 config            read-only: private ROUTER_BACKEND_CONFIG_FILE (JSON or
+#                       YAML, mode 0600, api_key as env:VAR_NAME) validated by
+#                       lib/pearl-cli-config.py validate-router-backend; prints
+#                       only enabled, model_count, and config sha256
+#   2 pearl_state       read-only: gateway.yaml router_backend hash, model count,
+#                       and whether the running gateway booted with on-disk bytes
+#   3 router_backend    under the live-ops lock and both Pearl locks: stage the
+#                       canonical config root-only next to gateway.yaml, update
+#                       the router_backend block (0600 backup), restart the
+#                       gateway once, and prove /healthz + boot; restore on error
+#   Done when gateway.yaml matches the config sha256 and the running gateway
+#   booted with those bytes.
+#   Env: ROUTER_BACKEND_CONFIG_FILE (private file outside any git worktree,
+#   mode 0600), PEARL_GATEWAY_CONFIG, PEARL_GATEWAY_UNIT,
+#   PEARL_GATEWAY_HEALTHZ_URL and the Pearl layout above.
+#
 # Env (or ~/.config/macprovider/ops.env): COORDINATOR_URL, GATEWAY_URL,
 # PEARL_SSH, PEARL_RUNTIME_VERSION, UPDATER_WAIT_MAX_S (default 2700),
 # PEARL_COORDINATOR_ENV (default /etc/macprovider/coordinator.env),
@@ -392,6 +410,8 @@ UB_DOC="docs/runbooks/catalog-release-decision-tree.md"
 UB_DOWNTIME="none: installs the updater, the Tier-2 enforcement watchdog, the config guard and their units, then systemctl daemon-reload; no coordinator, gateway or provider restart"
 SC_DOC="docs/runbooks/pearl-coordinator-rollout.md#streaming-walls-one-time"
 SC_DOWNTIME="one coordinator restart (about 5-40 seconds: in-flight requests drain, then it starts), then one gateway restart (up to 40 seconds of drain, then it starts); buyer and provider traffic is interrupted for each, and a stream still open when either stops is cut. If a restart or its check fails, the three files are restored and both services restart once more"
+RB_DOC="docs/runbooks/pearl-coordinator-rollout.md#router-backend"
+RB_DOWNTIME="one gateway restart (up to 40 seconds of drain, then it starts); buyer traffic through the gateway is interrupted for that time, and an open stream when it stops is cut. If the restart or /healthz check fails, gateway.yaml is restored and the gateway restarts once more"
 VQ_DOWNTIME="one coordinator restart, about 5-40 seconds (in-flight requests drain, then the coordinator starts); buyer and provider traffic through the coordinator is interrupted for that time. If the post-restart check fails, the overlay is restored and the coordinator restarts once more"
 RO_DOWNTIME="$VQ_DOWNTIME"
 
@@ -1332,6 +1352,115 @@ sc_internal() {
   pearl_ssh "python3 - apply-stream-ceiling $SC_LAYOUT" < "$OPS_LIB_DIR/pearl-cli-config.py"
 }
 
+# rb_local_record: validate ROUTER_BACKEND_CONFIG_FILE into RB_SHA, RB_ENABLED,
+# RB_COUNT and the canonical copy RB_CANON, or leave RB_ERR set. Never stores
+# or prints upstream URLs or api_key references.
+rb_local_record() {
+  RB_SHA=""; RB_ENABLED=""; RB_COUNT=""; RB_ERR=""; RB_CANON="$OPS_TMP_DIR/router-backend.json"
+  local file="${ROUTER_BACKEND_CONFIG_FILE:-}" real out
+  if [ -z "$file" ]; then
+    RB_ERR="ROUTER_BACKEND_CONFIG_FILE is unset: set it to the private router-backend config file (JSON or YAML, mode 0600, outside git)"
+    return
+  fi
+  real="$(python3 -I -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$file")"
+  if python3 -I -c 'import os,sys
+d=os.path.dirname(sys.argv[1])
+while True:
+    if os.path.lexists(os.path.join(d,".git")): sys.exit(0)
+    if os.path.dirname(d)==d: sys.exit(1)
+    d=os.path.dirname(d)' "$real"; then
+    RB_ERR="ROUTER_BACKEND_CONFIG_FILE is inside a git repository; keep private backend config outside it"
+    return
+  fi
+  rm -f "$RB_CANON"
+  if ! out="$(python3 -I "$OPS_LIB_DIR/pearl-cli-config.py" validate-router-backend "$file" "$RB_CANON" 2>&1)"; then
+    RB_ERR="the router-backend config is refused: $(printf '%s' "$out" | tail -n 1 | cut -c1-300)"
+    return
+  fi
+  RB_SHA="$(json_field_str "$out" 'd["config_sha256"]')"
+  RB_ENABLED="$(json_field_str "$out" 'd["enabled"]')"
+  RB_COUNT="$(json_field_str "$out" 'd["model_count"]')"
+}
+
+gather_router_backend() {
+  OPS_SCOPE="router-backend"
+  NEXT_RUNBOOK="$RB_DOC"
+  stream_ceiling_layout
+  rb_local_record
+  if [ -n "$RB_ERR" ]; then
+    step config pending "$RB_ERR"
+  else
+    step config "done" "enabled=$RB_ENABLED models=$RB_COUNT sha256 ${RB_SHA:0:12}"
+    fact local_router_backend_sha256 "$RB_SHA"
+    fact local_router_backend_model_count "$RB_COUNT"
+  fi
+  if [ -z "${PEARL_SSH:-}" ]; then
+    step pearl_state blocked "PEARL_SSH is unset"
+    set_next pearl_state blocked "Read the router-backend state on Pearl" "" "PEARL_SSH is unset"
+    return
+  fi
+  local facts
+  if ! facts="$(pearl_ssh "python3 - rb-facts $SC_LAYOUT" < "$OPS_LIB_DIR/pearl-cli-config.py" 2>"$OPS_TMP_DIR/rb.err")" ||
+    [ -z "$(json_field_str "$facts" 'd["applied"]')" ]; then
+    step pearl_state blocked "cannot read the router-backend state on Pearl"
+    set_next pearl_state blocked "Read the router-backend state on Pearl" "" \
+      "rb-facts over ssh failed: $(tail -n 1 "$OPS_TMP_DIR/rb.err" | safe_remote_output | cut -c1-200)"
+    return
+  fi
+  local rsha rcount renabled rapplied rvalid
+  rsha="$(json_field_str "$facts" 'd["config_sha256"]')"
+  rcount="$(json_field_str "$facts" 'd["model_count"]')"
+  renabled="$(json_field_str "$facts" 'd["enabled"]')"
+  rapplied="$(json_field_str "$facts" 'd["applied"]')"
+  rvalid="$(json_field_str "$facts" 'd["valid"]')"
+  fact pearl_rb_config_sha256 "${rsha:-absent}"
+  fact pearl_rb_model_count "$rcount"
+  fact pearl_rb_enabled "$renabled"
+  fact pearl_gateway_config_applied "$rapplied"
+  step pearl_state "done" "gateway router_backend=${rsha:0:12} models=$rcount applied=$rapplied"
+  if [ "$rvalid" != true ]; then
+    step router_backend blocked "gateway.yaml router_backend fails validation"
+    set_next router_backend blocked "Reconcile gateway.yaml router_backend on Pearl" "" \
+      "gateway.yaml router_backend is invalid ($(json_field_str "$facts" 'd["invalid_reason"]' | cut -c1-200))"
+    return
+  fi
+  if [ -n "$RB_ERR" ]; then
+    step router_backend pending ""
+    set_next config blocked "Provide the private router-backend config file" "" "$RB_ERR"
+    return
+  fi
+  if [ "$rapplied" = true ] && [ "$rsha" = "$RB_SHA" ]; then
+    step router_backend "done" "router_backend sha256 ${rsha:0:12} ($rcount models) is live"
+    set_next "done" "done" "the router-backend config is in gateway.yaml and loaded" ""
+    return
+  fi
+  step router_backend pending ""
+  set_next router_backend mutate "Install router_backend (sha256 ${RB_SHA:0:12}, $RB_COUNT models) into Pearl gateway.yaml and restart the gateway" \
+    "scripts/ops/pearl-runtime.sh _router-backend $RB_SHA"
+  next_meta router_backend "$RB_DOC" "$RB_DOWNTIME"
+}
+
+rb_internal() {
+  [ "${MACPROVIDER_OPS_ENTRYPOINT:-}" = 1 ] ||
+    refuse "_router-backend runs only from 'PEARL_RUNTIME_TASK=router-backend $0 next --run' (live-ops lock, downtime banner)"
+  require_pearl_ssh
+  stream_ceiling_layout
+  rb_local_record
+  [ -z "$RB_ERR" ] || refuse "$RB_ERR"
+  [ "$RB_SHA" = "${1:-}" ] || refuse "the local router-backend config changed since status (sha256 ${RB_SHA:0:12}, expected ${1:-?}); run status again"
+  local staged rc=0
+  staged="$(dirname "$PEARL_GATEWAY_CONFIG")/.router-backend.staging"
+  pearl_ssh "set -eu; umask 077; s=$staged; rm -f -- \"\$s\"; set -o noclobber; cat > \"\$s\"" < "$RB_CANON" || rc=$?
+  if [ "$rc" = 0 ]; then
+    pearl_ssh "python3 - apply-router-backend $SC_LAYOUT --rb-staged $staged --rb-sha256 $RB_SHA" \
+      < "$OPS_LIB_DIR/pearl-cli-config.py" || rc=$?
+  fi
+  if [ "$rc" != 0 ]; then
+    pearl_ssh "rm -f -- $staged" </dev/null || log "could not remove $staged on Pearl; remove it by hand"
+    return "$rc"
+  fi
+}
+
 # The guard-bearing writers the updater bundle installs: "installed repo-path"
 # (a subset of scripts/pricing-lane-installed-writers.txt).
 ub_writers() {
@@ -1628,6 +1757,7 @@ gather() {
       compute-integrity-reference-operators) gather_reference_operators; return ;;
       updater-bundle) gather_updater_bundle; return ;;
       stream-ceiling) gather_stream_ceiling; return ;;
+      router-backend) gather_router_backend; return ;;
       *) refuse "unknown PEARL_RUNTIME_TASK: $PEARL_RUNTIME_TASK" ;;
     esac
   fi
@@ -1980,6 +2110,7 @@ internal() {
     _compute-integrity-reference-operators) shift; ro_internal "$@" ;;
     _updater-bundle) shift; ub_internal "$@" ;;
     _stream-ceiling) sc_internal ;;
+    _router-backend) shift; rb_internal "$@" ;;
     _apply-downtime) shift; apply_downtime_internal "$@" ;;
     *) usage >&2; exit 2 ;;
   esac

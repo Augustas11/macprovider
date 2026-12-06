@@ -832,5 +832,110 @@ class ReferenceOperatorsTest(unittest.TestCase):
                 self.plan(text)
 
 
+class RouterBackendConfigTest(unittest.TestCase):
+    """#2688 validate-router-backend and gateway.yaml router_backend editing."""
+
+    SAMPLE = {
+        "enabled": True,
+        "base_url": "https://router.example.invalid/v1",
+        "api_key": "env:MALIBU_ROUTER_API_KEY",
+        "timeout_s": 120,
+        "max_concurrency": 16,
+        "per_model_concurrency": 8,
+        "cache_key_secret": "env:MALIBU_ROUTER_CACHE_SECRET",
+        "breaker_failure_threshold": 5,
+        "breaker_cooldown_s": 30,
+        "models": [
+            {
+                "id": "zai-org/glm-5.3-uncensored",
+                "upstream_id": "zai-org/glm-5.3-uncensored",
+                "owned_by": "malibu-router",
+                "max_output_tokens": 16384,
+                "context_window": 131072,
+                "reasoning": True,
+                "tools": True,
+            }
+        ],
+    }
+
+    def test_validate_accepts_json_and_yaml_and_hides_secrets(self):
+        import io
+        import yaml
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chmod(tmp, 0o700)
+            for suffix, payload in (
+                (".json", json.dumps({"router_backend": self.SAMPLE})),
+                (".yaml", yaml.safe_dump({"router_backend": self.SAMPLE})),
+            ):
+                p = os.path.join(tmp, "rb" + suffix)
+                fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    f.write(payload)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    pcc.main(["validate-router-backend", p])
+                out = buf.getvalue().strip()
+                parsed = json.loads(out)
+                self.assertEqual(parsed["enabled"], True)
+                self.assertEqual(parsed["model_count"], 1)
+                self.assertRegex(parsed["config_sha256"], r"^[0-9a-f]{64}$")
+                self.assertNotIn("router.example.invalid", out)
+                self.assertNotIn("MALIBU_ROUTER_API_KEY", out)
+                self.assertNotIn("zai-org", out)
+
+    def test_validate_refuses_raw_secret_duplicate_id_and_bad_limits(self):
+        with self.assertRaisesRegex(pcc.Refused, "env:VAR_NAME"):
+            bad = dict(self.SAMPLE, api_key="sk-raw-secret-literal")
+            pcc.rb_validate(bad)
+        with self.assertRaisesRegex(pcc.Refused, "https://"):
+            bad = dict(self.SAMPLE, base_url="http://router.example.invalid/v1")
+            pcc.rb_validate(bad)
+        with self.assertRaisesRegex(pcc.Refused, "duplicates"):
+            dup = dict(self.SAMPLE, models=[
+                dict(self.SAMPLE["models"][0], id="Model/A"),
+                dict(self.SAMPLE["models"][0], id="model/a"),
+            ])
+            pcc.rb_validate(dup)
+        with self.assertRaisesRegex(pcc.Refused, "positive integer"):
+            bad = dict(self.SAMPLE, models=[dict(self.SAMPLE["models"][0], max_output_tokens=0)])
+            pcc.rb_validate(bad)
+        with self.assertRaisesRegex(pcc.Refused, "positive integer"):
+            bad = dict(self.SAMPLE, models=[dict(self.SAMPLE["models"][0], context_window=-1)])
+            pcc.rb_validate(bad)
+
+    def test_render_gateway_yaml_insert_replace_and_idempotent(self):
+        import yaml
+
+        cfg = pcc.rb_validate(self.SAMPLE)
+        base = (
+            "# gateway header\n"
+            "listen:\n"
+            "  bind_address: 127.0.0.1\n"
+            "  port: 8080\n"
+        ).encode()
+        inserted = pcc.rb_render_gateway_yaml(base, cfg)
+        self.assertIn(b"# gateway header\n", inserted)
+        self.assertEqual(yaml.safe_load(inserted)["router_backend"], cfg)
+        # Replacing with identical config leaves exact bytes untouched.
+        self.assertEqual(pcc.rb_render_gateway_yaml(inserted, cfg), inserted)
+        # Updating in place preserves following sections and comments.
+        with_following = (
+            "# top\n"
+            "router_backend:\n"
+            "  enabled: false\n\n"
+            "# tail\n"
+            "timeouts:\n"
+            "  stream_ceiling_max_seconds: 3600\n"
+        ).encode()
+        replaced = pcc.rb_render_gateway_yaml(with_following, cfg)
+        self.assertIn(b"# top\n", replaced)
+        self.assertIn(b"# tail\n", replaced)
+        loaded = yaml.safe_load(replaced)
+        self.assertEqual(loaded["router_backend"], cfg)
+        self.assertEqual(loaded["timeouts"], {"stream_ceiling_max_seconds": 3600})
+
+
 if __name__ == "__main__":
     unittest.main()

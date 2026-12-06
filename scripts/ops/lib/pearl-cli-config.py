@@ -2386,6 +2386,354 @@ def sc_rollback(args, targets, backup, exc):
                   "and both services were restarted onto them (/healthz answered, boot verified)" % failure(exc))
 
 
+# --- router-backend gateway config (#2688) -----------------------------------
+#
+# Used by scripts/ops/pearl-runtime.sh PEARL_RUNTIME_TASK=router-backend.
+# The config names upstream base URLs and env:VAR secret references, so it
+# never enters this public repository and nothing here prints URLs, keys, or
+# upstream IDs: only model count, enabled flag, and config sha256.
+
+RB_MAX_BYTES = 256 * 1024
+RB_ENV_REF = re.compile(r"^env:[A-Z][A-Z0-9_]*$")
+RB_INT_FIELDS = ("timeout_s", "max_concurrency", "per_model_concurrency",
+                 "breaker_failure_threshold", "breaker_cooldown_s")
+RB_TOP_FIELDS = frozenset(("enabled", "base_url", "api_key", "cache_key_secret", "models") + RB_INT_FIELDS)
+RB_MODEL_BOOL_FIELDS = ("reasoning", "tools", "response_format")
+RB_MODEL_FIELDS = frozenset(("id", "upstream_id", "owned_by", "max_output_tokens", "context_window") + RB_MODEL_BOOL_FIELDS)
+
+
+def _rb_validate_url(raw_url):
+    from urllib.parse import urlsplit
+
+    if not isinstance(raw_url, str) or raw_url.strip() != raw_url or not raw_url or any(ch.isspace() for ch in raw_url):
+        raise Refused("router_backend.base_url must be a non-empty URL with no whitespace")
+    parsed = urlsplit(raw_url)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise Refused("router_backend.base_url must include a host")
+    if parsed.scheme == "https":
+        return raw_url
+    if parsed.scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        return raw_url
+    raise Refused("router_backend.base_url must use https:// (or loopback http:// for local tests)")
+
+
+def rb_validate(doc):
+    """Validate and canonicalize a router_backend dict (never echoing secrets/URLs)."""
+    if not isinstance(doc, dict):
+        raise Refused("the router-backend config must be a mapping")
+    if set(doc) == {"router_backend"} and isinstance(doc["router_backend"], dict):
+        doc = doc["router_backend"]
+    unknown = set(doc) - RB_TOP_FIELDS
+    if unknown:
+        raise Refused("router_backend has unknown field(s): %s" % ", ".join(sorted(unknown)))
+    enabled = doc.get("enabled")
+    if type(enabled) is not bool:
+        raise Refused("router_backend.enabled must be a boolean")
+    out = {"enabled": enabled}
+    for field in RB_INT_FIELDS:
+        if field in doc and doc[field] is not None:
+            val = doc[field]
+            if type(val) is not int or not 0 < val <= INT64_MAX:
+                raise Refused("router_backend.%s must be a positive integer" % field)
+            out[field] = val
+    if "cache_key_secret" in doc and doc["cache_key_secret"] not in (None, ""):
+        secret_ref = doc["cache_key_secret"]
+        if not isinstance(secret_ref, str) or not RB_ENV_REF.match(secret_ref):
+            raise Refused("router_backend.cache_key_secret must be an env:VAR_NAME reference")
+        out["cache_key_secret"] = secret_ref
+    if not enabled:
+        if "base_url" in doc and doc["base_url"] not in (None, ""):
+            out["base_url"] = _rb_validate_url(doc["base_url"])
+        if "api_key" in doc and doc["api_key"] not in (None, ""):
+            if not isinstance(doc["api_key"], str) or not RB_ENV_REF.match(doc["api_key"]):
+                raise Refused("router_backend.api_key must be an env:VAR_NAME reference")
+            out["api_key"] = doc["api_key"]
+        if "models" in doc and doc["models"] is not None:
+            out["models"] = _rb_validate_models(doc["models"], require_non_empty=False)
+        return out
+    out["base_url"] = _rb_validate_url(doc.get("base_url"))
+    api_key = doc.get("api_key")
+    if not isinstance(api_key, str) or not RB_ENV_REF.match(api_key):
+        raise Refused("router_backend.api_key must be an env:VAR_NAME reference (never a raw secret)")
+    out["api_key"] = api_key
+    for field in RB_INT_FIELDS:
+        if field not in out:
+            raise Refused("router_backend.%s is required when enabled is true" % field)
+    out["models"] = _rb_validate_models(doc.get("models"), require_non_empty=True)
+    return out
+
+
+def _rb_validate_models(models, require_non_empty):
+    if not isinstance(models, list) or (require_non_empty and len(models) == 0):
+        raise Refused("router_backend.models must be a non-empty list")
+    seen_lower = set()
+    normalized = []
+    for idx, item in enumerate(models):
+        if not isinstance(item, dict):
+            raise Refused("router_backend.models[%d] must be a mapping" % idx)
+        unknown = set(item) - RB_MODEL_FIELDS
+        if unknown:
+            raise Refused("router_backend.models[%d] has unknown field(s): %s" % (idx, ", ".join(sorted(unknown))))
+        mid = item.get("id")
+        if not isinstance(mid, str) or not mid.strip() or mid != mid.strip() or not PRINTABLE.match(mid):
+            raise Refused("router_backend.models[%d].id must be a trimmed non-empty printable string" % idx)
+        lower = mid.lower()
+        if lower in seen_lower:
+            raise Refused("router_backend.models[%d].id duplicates an earlier model ID" % idx)
+        seen_lower.add(lower)
+        uid = item.get("upstream_id")
+        if not isinstance(uid, str) or not uid.strip() or uid != uid.strip() or not PRINTABLE.match(uid):
+            raise Refused("router_backend.models[%d].upstream_id must be a trimmed non-empty printable string" % idx)
+        mot = item.get("max_output_tokens")
+        if type(mot) is not int or not 0 < mot <= INT64_MAX:
+            raise Refused("router_backend.models[%d].max_output_tokens must be a positive integer" % idx)
+        cw = item.get("context_window")
+        if type(cw) is not int or not 0 < cw <= INT64_MAX:
+            raise Refused("router_backend.models[%d].context_window must be a positive integer" % idx)
+        entry = {
+            "id": mid,
+            "upstream_id": uid,
+            "max_output_tokens": mot,
+            "context_window": cw,
+        }
+        if "owned_by" in item and item["owned_by"] not in (None, ""):
+            ob = item["owned_by"]
+            if not isinstance(ob, str) or not ob.strip() or ob != ob.strip() or not PRINTABLE.match(ob):
+                raise Refused("router_backend.models[%d].owned_by must be a trimmed printable string" % idx)
+            entry["owned_by"] = ob
+        for bfield in RB_MODEL_BOOL_FIELDS:
+            if bfield in item and item[bfield] is not None:
+                if type(item[bfield]) is not bool:
+                    raise Refused("router_backend.models[%d].%s must be a boolean" % (idx, bfield))
+                if item[bfield]:
+                    entry[bfield] = True
+        normalized.append(entry)
+    return normalized
+
+
+def rb_canonical(cfg):
+    return json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode()
+
+
+def rb_digest(cfg):
+    return hashlib.sha256(rb_canonical(cfg)).hexdigest()
+
+
+def rb_summary(cfg):
+    return {
+        "config_sha256": rb_digest(cfg),
+        "enabled": bool(cfg["enabled"]),
+        "model_count": len(cfg.get("models") or []),
+    }
+
+
+def rb_parse(raw):
+    """A validated router_backend dict from JSON (or YAML) bytes."""
+    if len(raw) > RB_MAX_BYTES:
+        raise Refused("the router-backend config is larger than %d bytes" % RB_MAX_BYTES)
+
+    def pairs(items):
+        keys = [k for k, _ in items]
+        if len(set(keys)) != len(keys):
+            raise Refused("the router-backend config has a duplicate key")
+        return dict(items)
+
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise Refused("the router-backend config is not UTF-8")
+    try:
+        doc = json.loads(text, object_pairs_hook=pairs)
+    except ValueError:
+        import yaml
+
+        class Strict(yaml.SafeLoader):
+            pass
+
+        def mapping(loader, node):
+            keys = [loader.construct_object(k) for k, _ in node.value]
+            if len(set(map(str, keys))) != len(keys):
+                raise Refused("the router-backend config has a duplicate key")
+            return loader.construct_mapping(node)
+
+        Strict.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+        try:
+            doc = yaml.load(text, Loader=Strict)
+        except yaml.YAMLError:
+            raise Refused("the router-backend config is neither JSON nor YAML")
+    return rb_validate(doc)
+
+
+def validate_rb_file(path, out=None):
+    cfg = rb_parse(read_private_record(path, RB_MAX_BYTES, "router-backend config"))
+    if out:
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(rb_canonical(cfg))
+    return rb_summary(cfg)
+
+
+def rb_render_gateway_yaml(gateway_raw, cfg):
+    """Insert or replace top-level router_backend: in gateway.yaml bytes,
+    preserving surrounding keys/comments and verifying the YAML AST delta."""
+    import yaml
+
+    text = gateway_raw.decode("utf-8")
+    existing = yaml.safe_load(text) or {}
+    if not isinstance(existing, dict):
+        raise Refused("gateway.yaml must be a YAML mapping")
+    expected = copy.deepcopy(existing)
+    expected["router_backend"] = cfg
+    if (yaml.safe_load(text) or {}) == expected and "router_backend" in existing:
+        # Check if already identical after normalization? Only return gateway_raw
+        # if parsed AST already equals expected AND formatting matches block,
+        # or if re-rendering produces identical AST when we still want canonical
+        # representation. Returning gateway_raw when existing.get("router_backend") == cfg
+        # keeps idempotency without touching manual formatting!
+        return gateway_raw
+
+    block = yaml.safe_dump({"router_backend": cfg}, sort_keys=False, default_flow_style=False)
+    if not block.endswith("\n"):
+        block += "\n"
+    lines = text.splitlines(keepends=True)
+    start = None
+    for idx, line in enumerate(lines):
+        if re.match(r"^router_backend:[ \t]*(?:#.*)?\r?\n?$", line):
+            start = idx
+            break
+    if start is not None:
+        end = start + 1
+        while end < len(lines):
+            line = lines[end]
+            if line.strip() == "" or line.lstrip().startswith("#") or line[0].isspace():
+                end += 1
+                continue
+            break
+        # Keep any blank lines or column-0 section comments right before the next top-level key.
+        while end > start + 1 and (lines[end - 1].strip() == "" or lines[end - 1].startswith("#")):
+            end -= 1
+        rendered_lines = lines[:start] + [block] + lines[end:]
+    else:
+        if re.match(r"^router_backend:", text, re.M):
+            raise Refused("gateway.yaml uses an inline router_backend shape that cannot be edited safely in place")
+        prefix = text if (not text or text.endswith("\n")) else text + "\n"
+        if prefix and not prefix.endswith("\n\n"):
+            prefix += "\n"
+        rendered_lines = [prefix, block]
+    new_text = "".join(rendered_lines)
+    if (yaml.safe_load(new_text) or {}) != expected:
+        raise Refused("the gateway.yaml router_backend edit changed other keys")
+    return new_text.encode("utf-8")
+
+
+def rb_facts(args):
+    """Read-only: gateway router_backend state and whether the running gateway
+    booted with the on-disk gateway.yaml. Never prints URLs or secrets."""
+    _, gateway = sc_load(args.gateway_config, "gateway.yaml")
+    rb = gateway.get("router_backend")
+    out = {
+        "applied": sc_gateway_applied(args),
+        "present": isinstance(rb, dict),
+        "config_sha256": "",
+        "enabled": False,
+        "model_count": 0,
+        "valid": True,
+        "invalid_reason": "",
+    }
+    if isinstance(rb, dict):
+        try:
+            validated = rb_validate(rb)
+            out["config_sha256"] = rb_digest(validated)
+            out["enabled"] = bool(validated["enabled"])
+            out["model_count"] = len(validated.get("models") or [])
+        except Refused as exc:
+            out["valid"] = False
+            out["invalid_reason"] = str(exc)
+    elif rb is not None:
+        out["valid"] = False
+        out["invalid_reason"] = "router_backend in gateway.yaml is not a mapping"
+    print(json.dumps(out, sort_keys=True))
+
+
+def read_rb_staged(args):
+    raw = read_private_record(args.rb_staged, RB_MAX_BYTES, "staged router-backend config")
+    cfg = rb_parse(raw)
+    if rb_digest(cfg) != args.rb_sha256 or raw != rb_canonical(cfg):
+        raise Refused("the staged router-backend config differs from the validated local record")
+    return cfg
+
+
+def rb_rollback(args, original, written, backup, exc):
+    try:
+        sc_put_back(args.gateway_config, original, written, "gateway.yaml")
+    except Exception as rexc:
+        raise Refused("the router-backend install or gateway restart failed (%s) and restoring gateway.yaml failed "
+                      "(%s): gateway.yaml and the running gateway are UNPROVEN; compare %s with the backup in %s, "
+                      "then check the gateway and run status now"
+                      % (failure(exc), failure(rexc), args.gateway_config, backup))
+    try:
+        sc_after_config_second(args)
+        if subprocess.run(["systemctl", "restart", args.gateway_unit], timeout=120, capture_output=True).returncode != 0:
+            raise Refused("systemctl restart failed")
+        healthz(args.gateway_healthz)
+        if not sc_gateway_applied(args):
+            raise Refused("the gateway did not start after its restored config was written")
+    except Exception as gexc:
+        raise Refused("the router-backend install or gateway restart failed (%s); gateway.yaml is restored (bytes "
+                      "verified) but gateway recovery is UNPROVEN (%s): check the gateway and run status now"
+                      % (failure(exc), failure(gexc)))
+    raise Refused("the router-backend install or gateway restart failed (%s); gateway.yaml is restored (bytes "
+                  "verified) and the gateway restarted onto it (/healthz answered, boot verified)" % failure(exc))
+
+
+def apply_router_backend(args):
+    if os.path.dirname(args.rb_staged) != os.path.dirname(args.gateway_config):
+        raise Refused("the staged router-backend config must sit next to gateway.yaml")
+    try:
+        with guard(args):
+            cfg = read_rb_staged(args)
+            gw_pid = sc_running_gateway(args)
+            gateway_raw, _ = sc_load(args.gateway_config, "gateway.yaml")
+            new_gateway = rb_render_gateway_yaml(gateway_raw, cfg)
+            result = {
+                "changed": new_gateway != gateway_raw,
+                "config_sha256": args.rb_sha256,
+                "model_count": len(cfg.get("models") or []),
+            }
+            if new_gateway == gateway_raw:
+                if sc_gateway_applied(args):
+                    print(json.dumps(result, sort_keys=True))
+                    return
+                sc_restart_gateway(args, gw_pid)
+                result["restarted"] = True
+                result["recovered_unapplied_config"] = True
+                print(json.dumps(result, sort_keys=True))
+                return
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            os.makedirs(args.backup_root, mode=0o700, exist_ok=True)
+            backup = tempfile.mkdtemp(prefix="%s-router-backend-" % stamp, dir=args.backup_root)
+            os.chmod(backup, 0o700)
+            fd = os.open(os.path.join(backup, "gateway.yaml"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(gateway_raw)
+            result["backup"] = backup
+            tmp = write_like(args.gateway_config, new_gateway, args.gateway_config)
+            try:
+                install(tmp, args.gateway_config)
+                sc_restart_gateway(args, gw_pid)
+            except Exception as exc:
+                rb_rollback(args, gateway_raw, new_gateway, backup, exc)
+            finally:
+                if os.path.lexists(tmp):
+                    os.unlink(tmp)
+            result["restarted"] = True
+            print(json.dumps(result, sort_keys=True))
+    finally:
+        if os.path.lexists(args.rb_staged):
+            os.unlink(args.rb_staged)
+
+
 def apply_stream_ceiling(args):
     import yaml
 
@@ -2483,6 +2831,22 @@ def main(argv):
             sys.stderr.write("pearl-cli-config: REFUSED: record unreadable (%s)\n" % type(exc).__name__)
             sys.exit(3)
         return
+    if argv[:1] == ["validate-router-backend"]:
+        # Local, read-only (OUT, when given, is a new 0600 file holding the
+        # canonical router_backend JSON for staging): prints only enabled,
+        # model_count, and config_sha256 (never URLs, secrets, or upstream IDs).
+        if len(argv) not in (2, 3):
+            sys.stderr.write("usage: pearl-cli-config.py validate-router-backend PATH [OUT]\n")
+            sys.exit(2)
+        try:
+            print(json.dumps(validate_rb_file(argv[1], argv[2] if len(argv) == 3 else None), sort_keys=True))
+        except Refused as exc:
+            sys.stderr.write("pearl-cli-config: REFUSED: %s\n" % exc)
+            sys.exit(3)
+        except OSError as exc:
+            sys.stderr.write("pearl-cli-config: REFUSED: config unreadable (%s)\n" % type(exc).__name__)
+            sys.exit(3)
+        return
     if argv[:1] == ["validate-reference-operators"]:
         # Local, read-only: prints the count, the sha256 and the hex of the
         # canonical list (the apply argument), never the keys as text. LIST
@@ -2519,7 +2883,7 @@ def main(argv):
     p.add_argument("cmd", choices=["apply", "ci-facts", "apply-compute-integrity", "vq-facts",
                                    "apply-vision-qualification", "buc-facts", "apply-buyer-ux-conformance",
                                    "sc-facts", "apply-stream-ceiling", "ro-facts",
-                                   "apply-reference-operators"])
+                                   "apply-reference-operators", "rb-facts", "apply-router-backend"])
     p.add_argument("--config", required=True)
     p.add_argument("--overlay", required=True)
     p.add_argument("--unit", required=True)
@@ -2547,11 +2911,13 @@ def main(argv):
     p.add_argument("--gateway-config", metavar="PATH")
     p.add_argument("--gateway-unit", metavar="UNIT")
     p.add_argument("--gateway-healthz", metavar="URL")
+    p.add_argument("--rb-staged", metavar="PATH")
+    p.add_argument("--rb-sha256", metavar="SHA256")
     args = p.parse_args(argv)
     try:
         if args.cmd == "apply":
             apply(args)
-        elif args.cmd in ("sc-facts", "apply-stream-ceiling"):
+        elif args.cmd in ("sc-facts", "apply-stream-ceiling", "rb-facts", "apply-router-backend"):
             if not re.match(r"^/[A-Za-z0-9._/-]+$", args.gateway_config or "") or \
                     not re.match(r"^[A-Za-z0-9@._-]+$", args.gateway_unit or "") or \
                     not re.match(r"^http://(127\.0\.0\.1|\[::1\]|localhost):[0-9]+/[A-Za-z0-9._/-]*$",
@@ -2560,8 +2926,14 @@ def main(argv):
                               "are required")
             if args.cmd == "sc-facts":
                 sc_facts(args)
-            else:
+            elif args.cmd == "apply-stream-ceiling":
                 apply_stream_ceiling(args)
+            elif args.cmd == "rb-facts":
+                rb_facts(args)
+            else:
+                if not args.rb_staged or not LOWER_HEX64.match(args.rb_sha256 or ""):
+                    raise Refused("--rb-staged and --rb-sha256 are required")
+                apply_router_backend(args)
         elif args.cmd == "ro-facts":
             ro_facts(args)
         elif args.cmd == "apply-reference-operators":
