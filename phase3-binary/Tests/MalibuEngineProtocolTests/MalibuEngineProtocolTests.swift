@@ -505,6 +505,57 @@ final class MalibuEngineProtocolTests: XCTestCase {
         XCTAssertEqual(devMode, .unsignedDev)
     }
 
+    func testNonHardenedSelfSigningClassificationHandlesAppleSiliconAdhocFlags() {
+        XCTAssertEqual(
+            EnginePeerAuthenticator.classifyNonHardenedSelfSigningMode(
+                kernelCSFlags: 0x2202_0201,
+                staticCodeFlags: 0x0002_0002,
+                observedTeamID: nil
+            ),
+            .unsignedDev
+        )
+        XCTAssertEqual(
+            EnginePeerAuthenticator.classifyNonHardenedSelfSigningMode(
+                kernelCSFlags: 0x2200_0201,
+                staticCodeFlags: 0x0000_0002,
+                observedTeamID: nil
+            ),
+            .unsignedDev
+        )
+        XCTAssertEqual(
+            EnginePeerAuthenticator.classifyNonHardenedSelfSigningMode(
+                kernelCSFlags: 0,
+                staticCodeFlags: nil,
+                observedTeamID: nil
+            ),
+            .unsignedDev
+        )
+        XCTAssertEqual(
+            EnginePeerAuthenticator.classifyNonHardenedSelfSigningMode(
+                kernelCSFlags: 0x2200_0201,
+                staticCodeFlags: 0x0000_0000,
+                observedTeamID: "YF7XNRJUG4"
+            ),
+            .signedSelfVerificationFailed("non_hardened_signed_binary_invalid")
+        )
+        XCTAssertEqual(
+            EnginePeerAuthenticator.classifyNonHardenedSelfSigningMode(
+                kernelCSFlags: 0x2200_0201,
+                staticCodeFlags: 0x0000_0000,
+                observedTeamID: nil
+            ),
+            .signedSelfVerificationFailed("non_hardened_signed_binary_invalid")
+        )
+        XCTAssertEqual(
+            EnginePeerAuthenticator.classifyNonHardenedSelfSigningMode(
+                kernelCSFlags: 0x2200_0201,
+                staticCodeFlags: 0x0000_0002,
+                observedTeamID: "YF7XNRJUG4"
+            ),
+            .signedSelfVerificationFailed("non_hardened_signed_binary_invalid")
+        )
+    }
+
     func testF9ExternalTenantStoreCountsFailedTokensAndPrunesRPMTimestampsWhenNilCap() throws {
         let token = "tok_f9"
         let spec = EngineTenantSpec(
