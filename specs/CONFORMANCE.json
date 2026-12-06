@@ -2653,27 +2653,7 @@
         "verdict": "UNKNOWN",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2675",
-        "rationale": "SPEC-018 v0.3.29 §3.1.1: an auto-mode GLM, MiniMax M3 or Inkling 2 turn with no prose whose every tool call was dropped ends in the billed tool_calls_dropped error naming the calls. The provider signs the turn's normal_done v0.4 receipt over the output the buyer received and the coordinator verifies it on every WS path, accepting the code only from an auto-mode request with declared tools and no structured response_format; the non-streaming 502 carries X-Should-Retry: false and the gateway's id-less dedupe keeps the billed reply. Provider, coordinator and gateway unit coverage lands here; production remains pending the gateway and coordinator rollouts, then the next signed CLI release (that order)."
-      }
-    },
-    {
-      "requirement_id": "SPEC-018-R013",
-      "spec_id": "SPEC-018",
-      "state": "pending",
-      "implementation": [
-        "phase3-binary/Sources/macprovider-cli/ReasoningLoopGuard.swift:static func forRequest",
-        "phase3-binary/Sources/macprovider-cli/ReasoningLoopGuard.swift:struct ReasoningLoopGuardLogitProcessor"
-      ],
-      "tests": [
-        "phase3-binary/Tests/macprovider-cliTests/ReasoningLoopGuardTests.swift:final class ReasoningLoopGuardTests"
-      ],
-      "journeys": [],
-      "evidence": [],
-      "gap": {
-        "verdict": "UNKNOWN",
-        "owner": "@Augustas11",
-        "issue": "https://github.com/Augustas11/macprovider/issues/2677",
-        "rationale": "SPEC-018 v0.3.30 §3.12: GLM reasoning that collapses into a short repeated cycle is closed with </think> by the reasoning loop guard on serial, continuous-batching and native-MTP decoding. Unit coverage lands here; production remains pending the next signed CLI release."
+        "rationale": "SPEC-018 v0.3.29 §3.1.1: an auto-mode GLM, MiniMax M3 or Inkling 2 turn with no prose whose every tool call was dropped ends in the billed tool_calls_dropped error naming the calls. The provider signs the turn's normal_done v0.4 receipt over the output the buyer received and the coordinator verifies it on every WS path, accepting the code only from an auto-mode request with declared tools and no structured response_format; the non-streaming 502 carries X-Should-Retry: false and the gateway's id-less dedupe keeps the billed reply. Provider, coordinator and gateway unit coverage lands here; production remains pending the Pearl runtime apply (coordinator and gateway), then the next signed CLI release (that order)."
       }
     },
     {

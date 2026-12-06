@@ -50,6 +50,14 @@ SPEC-018 is the **provider-side response synthesis contract** for OpenAI-wire to
   keeps the billed reply; a structured `response_format` keeps the empty
   reply; a `glm` call cut inside its name at `max_tokens` is
   `truncated_call`; the rollout order is gateway, coordinator, CLI.)
+  (Corrected in place by the third audit fix: the message bound on the
+  completion is capped at the longest honest message; a buffered stream
+  delivers what it held before the error and binds that content; a failed
+  buffered flush is a `buyer_cancel`; a stream that relayed a tool-call
+  delta before the code ends in `tool_call_final_close_failed`, free to the
+  buyer and with no breaker fault (an honest Qwen shape); a non-streaming
+  Messages reply is replayed to an identical id-less retry; the rollout is
+  one Pearl runtime apply before the CLI cut; known residuals are listed.)
   Registers `SPEC-018-R012`.
 - **v0.3.28 (2026-12-06, Related: #2676):** §3.1 `glm` and `minimax`: a
   property whose declared types, less `null`, are exactly `string` is a
@@ -790,8 +798,11 @@ settles like a completed reply, not like the §3.11 failure:
   breaker fault, the settlement output is `normal_done` (SPEC-015 §N.7), and
   the attempt is not retried or failed over. The completion is bounded
   (SPEC-005 §6.8) by the delivered text: the streamed reasoning, or, when
-  nothing generated was delivered (a non-streaming or buffered reply), the
-  error message.
+  nothing generated was delivered (a non-streaming reply or an empty
+  stream), the error message. That message bound never exceeds the bound of
+  the longest message an honest provider builds (its fixed text, 16 names
+  of 64 bytes with the longest reason, and the count of the rest), so a
+  provider that pads the message does not raise it.
 - The coordinator sends the same bounded usage to the gateway: beside
   `error` in the non-streaming body, and in the usage chunk before the
   streamed error event. The gateway debits it with the coordinator's
@@ -806,10 +817,11 @@ settles like a completed reply, not like the §3.11 failure:
   SPEC-022) on the error frame, built as for a `complete` frame:
   `terminal_state` `normal_done`, the usage the frame reports, and an
   output hash over what the buyer received of the generated output. The
-  error body is not generated output, so a non-streaming or buffered turn
-  binds empty content; a streamed turn binds the `delta.content` its
-  frames carried (reasoning is never content, and the held blank start is
-  never sent, so this is empty too). `finish_reason` is null and there are
+  error body is not generated output, so a non-streaming turn binds empty
+  content; a streamed turn, incremental or buffered, binds the
+  `delta.content` its frames carried (reasoning is never content, and the
+  held blank start is never sent, so this is normally empty; whitespace
+  sent before the calls is bound as sent). `finish_reason` is null and there are
   no tool calls. The provider signs only for a dispatch with settlement
   metadata, under the disposition and model hash of the result that ran
   the turn, and, streamed, only when every frame it accepted was sent and
@@ -821,8 +833,20 @@ settles like a completed reply, not like the §3.11 failure:
   hash the output the coordinator recorded. The credit stays bounded by
   the ceiling above. A missing or invalid receipt takes the existing
   fail-safe: pending until the receipt deadline, or quarantined.
-- A buffered reply the buyer's connection did not take is a
-  `buyer_cancel` over the empty prefix, as for a buffered completed reply.
+- A buffered stream delivers the frames it held (reasoning, any
+  whitespace content), then the usage chunk and the error event, as the
+  incremental path does. A buffered reply the buyer's connection did not
+  take, its write or its flush failing, is a `buyer_cancel` over the
+  delivered prefix, as for a buffered completed reply.
+- A stream that relayed a tool-call delta before the code sent the buyer an
+  unusable call. An honest Qwen turn does this (an incremental stream opens
+  a declared call before its arguments are dropped), so it is not a provider
+  fault. The buyer gets the `tool_call_final_close_failed` error (incremental:
+  the SSE error event after the relayed frames; buffered: nothing of the
+  stream, a 502) and pays nothing: the attempt carries no usage, no estimate
+  and no receipt, even when the provider signed one, so it bills zero as a
+  buyer cancel that delivered nothing does. It is not breaker-qualifying and
+  does not count toward the malformed-stream downgrade.
 
 **Acceptance.** The coordinator accepts the code only from a request that
 declared tools, with `tool_choice` omitted, `null` or `"auto"`, and no
@@ -837,16 +861,32 @@ failure and is billed again. So the coordinator and the gateway set
 `X-Should-Retry: false` on the non-streaming 502 on every surface (the
 OpenAI and Anthropic SDKs honour it), and the gateway's id-less dedupe
 keeps the billed reply, streamed or not, as a delivered answer: an
-identical id-less retry inside the window is replayed, or answered with
-the durable `duplicate_request_id` 409 when no replay body was kept (a
-non-streaming Messages reply), and is never dispatched or billed again.
+identical id-less retry inside the window is replayed with
+`X-Should-Retry: false` (the Messages body included), or answered with the
+durable `duplicate_request_id` 409 when no replay body was kept (a reply
+over the replay cap), and is never dispatched or billed again.
 
-**Rollout.** The gateway and then the coordinator deploy before the CLI
-release that sends the code. A coordinator without this version does not
-know the status: it treats the frame as a retryable provider failure,
-fails over and refunds, so the old empty-reply loop is replaced by a
-retried 502 until it deploys. The CLI release train records this as
-pending.
+**Rollout.** The Pearl runtime (coordinator and gateway, one
+`scripts/ops/pearl-runtime.sh` apply) goes live before the CLI cut that
+sends the code. An old coordinator treats the code as a provider fault:
+free retried 502s, failover, and breaker-qualifying after stream
+commitment. The CLI release train keeps the cut blocked until the runtime
+is live, and the coordinator release train names the deploy.
+
+**Known residuals.** Each fails safe or is diagnostic only:
+
+- A streamed Qwen turn that opened a declared call delta and then dropped
+  the call has no receipt (the provider signs no stream that carried a tool
+  call). The coordinator takes it as the free, no-fault
+  `tool_call_final_close_failed` above: no breaker, not billed, so the
+  provider is not paid for the turn.
+- A privacy-class (sealed) turn keeps the receipt-less error frame, so it
+  settles fail-safe (pending, then quarantined and refunded), as
+  relay-blind dispatches do.
+- An unclosed final `glm` envelope that fails for another reason at the end
+  of the turn reports `malformed_call` (or `truncated_call` at
+  `max_tokens`), not `undeclared_function` or `invalid_arguments`. Status
+  and billing are unchanged; only the message differs.
 
 The code reaches the buyer on the coordinator's `spec001EndStatus` list and
 the gateway's pass-through terminal SSE codes. It is not on the SPEC-019

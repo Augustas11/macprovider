@@ -375,6 +375,94 @@ func TestWSToolCallsDroppedOutsideAutoToolsTakesTheFaultPath(t *testing.T) {
 	}
 }
 
+// ADV3-4 (R3-SEC-3): the same gate holds on the streaming and buffered
+// paths, after a reasoning chunk was relayed.
+func TestWSStreamingToolCallsDroppedOutsideAutoToolsTakesTheFaultPath(t *testing.T) {
+	chunk := `data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning_content":"thinking about tools"}}]}` + "\n\n"
+	cases := map[string]string{
+		"tool_choice none": droppedToolsBody(`,"stream":true,"tool_choice":"none"`),
+		"required":         droppedToolsBody(`,"stream":true,"tool_choice":"required","max_tokens":256`),
+		"json_object":      droppedToolsBody(`,"stream":true,"response_format":{"type":"json_object"}`),
+	}
+	for _, buffered := range []bool{false, true} {
+		for name, body := range cases {
+			t.Run(name+map[bool]string{false: "/incremental", true: "/buffered"}[buffered], func(t *testing.T) {
+				if buffered {
+					t.Setenv("COORDINATOR_STREAMING_FORCE_BUFFERED", "1")
+				}
+				var dispatches atomic.Int32
+				h := droppedCallsHarness(t, "tool-calls-dropped-stream-gate-catalog", []string{chunk}, 40, signedDroppedCallsReceipt(40), &dispatches)
+				rr := h.post(t, []byte(body))
+				if strings.Contains(rr.Body.String(), `"code":"tool_calls_dropped"`) || rr.Header().Get("X-Should-Retry") != "" {
+					t.Fatalf("status=%d body=%s, want the fault path, never a billed dropped-call reply", rr.Code, rr.Body.String())
+				}
+				if gross, provider := ledgerPriced(t, h.dbPath); gross != 0 || provider != 0 {
+					t.Fatalf("ledger gross=%d provider=%d, want nothing billed", gross, provider)
+				}
+			})
+		}
+	}
+}
+
+// R3-1: a buffered turn delivers its buffered whitespace content before the
+// error, and the provider's receipt over that content verifies.
+func TestWSBufferedToolCallsDroppedAfterWhitespaceContentVerifies(t *testing.T) {
+	t.Setenv("COORDINATOR_STREAMING_FORCE_BUFFERED", "1")
+	reasoning, _ := json.Marshal(map[string]any{"id": "c", "object": "chat.completion.chunk", "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"reasoning_content": strings.Repeat("Let me think about which tool to call. ", 20)}}}})
+	content := `data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"\n"}}]}` + "\n\n"
+	receipt := func(t *testing.T, h *buyerCancelHarness, meta *providerws.SettlementReceiptMetadata, ts int64) string {
+		return signedNormalDoneReceipt(t, h.key, meta, "\n", 5, 40, ts)
+	}
+	var dispatches atomic.Int32
+	h := droppedCallsHarness(t, "tool-calls-dropped-buffered-catalog", []string{"data: " + string(reasoning) + "\n\n", content}, 40, receipt, &dispatches)
+	rr := h.post(t, []byte(droppedToolsBody(`,"stream":true`)))
+	body := rr.Body.String()
+	if rr.Code != http.StatusOK || rr.Header().Get("X-MacProvider-Streaming-Mode") != "buffered_kill_switch" {
+		t.Fatalf("status=%d headers=%v body=%s", rr.Code, rr.Header(), body)
+	}
+	if c, e := strings.Index(body, `"content":"\n"`), strings.Index(body, `"code":"tool_calls_dropped"`); c < 0 || e < c {
+		t.Fatalf("body=%s, want the buffered content, then the error", body)
+	}
+	assertDroppedCallsBilled(t, queryDroppedCallsLedger(t, h.dbPath), http.StatusOK, 40, 40)
+	assertDroppedCallsVerified(t, h, 40)
+}
+
+// ADV3-1 / R3-2: a streamed dropped-call turn that relayed a tool-call delta
+// ends in the tool-final error and is free to the buyer, even with a signed
+// receipt. An honest Qwen turn does this, so it is no provider fault: no
+// breaker-qualifying fault and no malformed-stream downgrade, so the buyer's
+// later streams stay incremental.
+func TestWSStreamingToolCallsDroppedAfterAnOpenedCallIsFreeAndNoFault(t *testing.T) {
+	opened := `data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"pa"}}]}}]}` + "\n\n"
+	var dispatches atomic.Int32
+	h := droppedCallsHarness(t, "tool-calls-dropped-opened-catalog", []string{opened}, 40, signedDroppedCallsReceipt(40), &dispatches)
+	for i := 0; i < 4; i++ {
+		rr := h.post(t, []byte(droppedToolsBody(`,"stream":true`)))
+		body := rr.Body.String()
+		if !strings.Contains(body, `"tool_call_final_close_failed"`) || strings.Contains(body, `"code":"tool_calls_dropped"`) {
+			t.Fatalf("request %d: status=%d body=%s, want the tool_call_final_close_failed error", i, rr.Code, body)
+		}
+		if mode := rr.Header().Get("X-MacProvider-Streaming-Mode"); mode != "incremental" {
+			t.Fatalf("request %d: streaming mode=%q, want incremental: no malformed-stream downgrade", i, mode)
+		}
+	}
+	if gross, provider := ledgerPriced(t, h.dbPath); gross != 0 || provider != 0 {
+		t.Fatalf("ledger gross=%d provider=%d, want nothing billed despite the signed receipt", gross, provider)
+	}
+	db, err := sql.Open("sqlite", h.dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+	var faulted int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM ledger_request_credits WHERE fault_flag = ?`, billing.FaultBreakerQualifying).Scan(&faulted); err != nil {
+		t.Fatalf("query ledger: %v", err)
+	}
+	if faulted != 0 {
+		t.Fatalf("breaker-qualifying rows=%d, want none", faulted)
+	}
+}
+
 // A guaranteed (required/named) selection failure keeps its zero price.
 func TestWSNonStreamingToolSelectionFailureStaysUnpriced(t *testing.T) {
 	h := newBuyerCancelHarness(t, "tool-selection-unpriced-catalog", func(h *buyerCancelHarness, ctx context.Context, requestID string, meta *providerws.SettlementReceiptMetadata) *providerws.RelayStream {

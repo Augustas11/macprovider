@@ -249,6 +249,12 @@ func (a *anthropicMessagesAdapter) Write(p []byte) (int, error) {
 	}
 	if a.status != http.StatusOK {
 		_, _ = a.body.Write(p)
+		if !a.stream && openAIErrorCode(a.body.Bytes()) == toolCallsDroppedCode {
+			// A billed reply is written now, inside the handler, so the
+			// id-less dedupe captures it and replays it (SPEC-018 §3.1.1).
+			a.writeBufferedAnthropicError(a.status)
+			return len(p), a.writeErr
+		}
 		return len(p), nil
 	}
 	if !a.stream {
@@ -339,6 +345,9 @@ func (a *anthropicMessagesAdapter) finish() {
 }
 
 func (a *anthropicMessagesAdapter) writeBufferedAnthropicError(status int) {
+	if a.wroteBody {
+		return
+	}
 	typ, code, msg, retryable := anthropicErrorFromOpenAIError(a.body.Bytes())
 	if code == toolCallsDroppedCode {
 		// SPEC-018 §3.1.1: the turn is billed, so its usage stays beside
@@ -348,15 +357,21 @@ func (a *anthropicMessagesAdapter) writeBufferedAnthropicError(status int) {
 		}
 		if json.Unmarshal(a.body.Bytes(), &billed) == nil && billed.Usage != nil {
 			setGatewayRetryAfter(a.dst, status, code, retryable)
-			writeJSON(a.dst, status, map[string]any{
+			body, _ := json.Marshal(map[string]any{
 				"type":  "error",
 				"error": map[string]any{"type": typ, "message": msg, "code": code, "retryable": retryable},
 				"usage": anthropicUsageFromChat(*billed.Usage),
 			})
+			a.dst.Header().Set("Content-Type", "application/json")
+			a.dst.WriteHeader(status)
+			// Through writeBytes, so the id-less dedupe captures the reply.
+			a.writeBytes(append(body, '\n'))
+			a.wroteBody = true
 			return
 		}
 	}
 	writeAnthropicMessagesError(a.dst, status, typ, code, msg, retryable)
+	a.wroteBody = true
 }
 
 func (a *anthropicMessagesAdapter) prepareNonStreamingResponse(body []byte) error {

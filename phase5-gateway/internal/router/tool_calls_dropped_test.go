@@ -127,8 +127,15 @@ func TestToolCallsDroppedIsPassedThroughAndBilled(t *testing.T) {
 				if hits != 1 {
 					t.Fatalf("hits=%d after an identical retry, want 1", hits)
 				}
-				if retry.Code >= 200 && retry.Code < 300 && !stream {
-					t.Fatalf("retry status=%d body=%s, want the billed error again or the duplicate refusal", retry.Code, retry.Body.String())
+				if !stream {
+					// ADV3-3/ADV3-4: every surface replays the billed error,
+					// with its X-Should-Retry: false, not a duplicate 409.
+					if retry.Code != http.StatusBadGateway || !strings.Contains(retry.Body.String(), "rm_rf (undeclared_function)") {
+						t.Fatalf("retry status=%d body=%s, want the billed error replayed", retry.Code, retry.Body.String())
+					}
+					if got := retry.Header().Get("X-Should-Retry"); got != "false" {
+						t.Fatalf("retry X-Should-Retry=%q, want false", got)
+					}
 				}
 				if events := droppedCallsUsageEvents(t, dbPath, "acct_dropped_calls"); len(events) != 1 {
 					t.Fatalf("usage events after retry=%+v, want still one debit", events)
@@ -165,7 +172,8 @@ func TestAnthropicStreamToolCallsDroppedEndsAtTheError(t *testing.T) {
 // coordinator's finality trailers arrive, never from the usage chunk alone:
 // a verified finality holds the reservation for the reconciler with the
 // reported 7/11 tool_calls_dropped candidate; a pending one holds it too. In
-// neither case is it refunded or debited before the coordinator's verdict.
+// neither case is it refunded or debited before the coordinator's verdict. A
+// quarantined finality refunds it, which only settlement at EOF can do.
 func TestStreamingToolCallsDroppedSettlesAfterFinalityTrailers(t *testing.T) {
 	stream := "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking about tools\"}}]}\n\n" +
 		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":11,\"total_tokens\":18}}\n\n" +
@@ -173,10 +181,13 @@ func TestStreamingToolCallsDroppedSettlesAfterFinalityTrailers(t *testing.T) {
 		"data: [DONE]\n\n"
 	for name, tc := range map[string]struct {
 		outcome, result, closed, reason string
-		pending                         bool
+		pending, refunded               bool
 	}{
 		"verified": {outcome: "verified", result: "valid", closed: "true", reason: "receipt_verified"},
 		"pending":  {outcome: "pending", result: "missing", closed: "false", reason: "receipt_pending", pending: true},
+		// Settled at EOF from the trailer, this refunds; settled early from
+		// the usage chunk it would be a missing-trailer hold.
+		"quarantined": {outcome: "quarantined", result: "invalid", closed: "true", reason: "receipt_invalid", refunded: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			account := "acct_dropped_calls_trailer_" + name
@@ -203,6 +214,15 @@ func TestStreamingToolCallsDroppedSettlesAfterFinalityTrailers(t *testing.T) {
 				t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
 			}
 			snapshot := gatewaySettlementSnapshot(t, dbPath, account)
+			if tc.refunded {
+				if snapshot.settledRows != 0 || snapshot.refundedRows != 1 || snapshot.heldRows != 0 {
+					t.Fatalf("reservations=%+v, want the trailer's refund applied at EOF", snapshot)
+				}
+				if events := droppedCallsUsageEvents(t, dbPath, account); len(events) != 0 {
+					t.Fatalf("usage events=%+v, want no debit for a quarantined turn", events)
+				}
+				return
+			}
 			if snapshot.settledRows != 0 || snapshot.refundedRows != 0 || snapshot.heldRows != 1 {
 				t.Fatalf("reservations=%+v, want one hold awaiting the coordinator's verdict", snapshot)
 			}

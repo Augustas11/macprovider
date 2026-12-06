@@ -5062,7 +5062,17 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 			if end.Status == "complete" && s.zeroTokenFault(end, finishReason) {
 				attempt.FaultFlag = billing.FaultBreakerQualifying
 			}
-			if end.Status == "complete" && !toolFinal.finalCloseOK() {
+			// A dropped-call turn that relayed a tool-call delta sent the
+			// buyer an unusable call (SPEC-018 §3.1.1). An honest Qwen turn
+			// does this, so it is no provider fault: the buyer gets the
+			// tool-final error and pays nothing, whatever the provider signed.
+			droppedAfterCall := end.Status == toolCallsDroppedCode && !providerCancel && toolFinal.toolOpened
+			if droppedAfterCall {
+				writeSSEError(w, "Provider closed before tool-call stream completed", "tool_call_final_close_failed")
+				attempt = droppedAfterToolCallAttempt(http.StatusOK, acct.outputAt(terminalStateFromAttempt(http.StatusOK, "Provider closed before tool-call stream completed", "tool_call_final_close_failed"), terminalTS))
+			}
+			toolCloseFailed := end.Status == "complete" && !toolFinal.finalCloseOK()
+			if toolCloseFailed {
 				writeSSEError(w, "Provider closed before tool-call stream completed", "tool_call_final_close_failed")
 				if s.streamingDowngrade != nil {
 					s.streamingDowngrade.recordMalformed(streamingBuyer, provider.ProviderID, s.now())
@@ -5075,7 +5085,7 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 					attempt.EstimatedCompTokens = s.estimatedCompletionTokensFromBytes(acct.deliveredBytes())
 				}
 			}
-			if end.Status == toolCallsDroppedCode && !providerCancel {
+			if end.Status == toolCallsDroppedCode && !providerCancel && !droppedAfterCall {
 				// SPEC-018 §3.1.1: billed like a completed reply (FaultNone,
 				// the adopted usage, the normal_done output above); the
 				// buyer gets the provider's message naming the dropped calls.
@@ -5085,11 +5095,11 @@ func (s *Server) forwardWSStreaming(w http.ResponseWriter, r *http.Request, requ
 				if attempt.CompletionTokens != nil && acct.deliveredBytes() == 0 {
 					// Nothing generated was streamed: bound the completion
 					// by the delivered message, as the non-streaming reply is.
-					attempt.EstimatedCompTokens = reportedCompletionCeiling(r, message)
+					attempt.EstimatedCompTokens = toolCallsDroppedCompletionCeiling(r, message)
 				}
 				prompt, billedCached, observedCached, completion := toolCallsDroppedBilledUsage(&attempt, state, billingAttemptN)
 				_ = writeSSEToolCallsDropped(w, message, requestID, prompt, billedCached, observedCached, completion)
-			} else if end.Status != "complete" && end.Status != "cancelled" {
+			} else if end.Status != "complete" && end.Status != "cancelled" && !droppedAfterCall {
 				if isSpec019ProviderDetailCode(end.Status) {
 					// SPEC-019 §8: honor the provider-supplied end.Retryable
 					// override on the synthesized SSE error, mirroring the
@@ -5310,9 +5320,72 @@ func (s *Server) forwardWSStreamingBuffered(w http.ResponseWriter, r *http.Reque
 				return wsForwardContextExceeded, requestLogAttempt{Status: wsEndHTTPStatus(end.Status), Error: requestLogEndErrorMessage(end), ErrorCode: end.Status}
 			}
 			if end.Status == toolCallsDroppedCode {
-				// Nothing of a buffered stream reached the buyer: settle like
-				// a non-streaming tool_calls_dropped (SPEC-018 §3.1.1).
+				// The buffered stream is delivered below: drain the
+				// already-published tail into it first.
+			drainDroppedTail:
+				for {
+					select {
+					case tail, ok := <-relay.Chunks:
+						if !ok {
+							break drainDroppedTail
+						}
+						acct.provider([]byte(tail.Data))
+						checked, stop, err := guard.CheckStreamingChunk(tail.Data)
+						if err != nil {
+							markProviderDone()
+							return wsForwardFailed, requestLogAttempt{Status: http.StatusBadGateway, Error: "Provider returned invalid Tier2 output encoding", ErrorCode: "tier2_output_encoding_invalid", FaultFlag: billing.FaultBreakerQualifying, SettlementOutput: settlementOutputUnavailableFor(billing.TerminalStateProviderError)}
+						}
+						if stop {
+							markProviderDone()
+							return wsForwardComplete, requestLogAttempt{Status: http.StatusOK, EstimatedCompTokens: s.estimatedCompletionTokensFromBytes(acct.deliveredBytes())}
+						}
+						if sanitized, p, cached, c := sseBlockWithCachedPromptTokens([]byte(checked), state, billingAttemptN); p != nil || cached != nil || c != nil {
+							checked = string(sanitized)
+						}
+						rewritten, err := toolFinal.rewriteAndObserve(checked)
+						if err != nil || raw.Len() > int(maxUpstreamResponseBodyBytes)-len(rewritten) {
+							if s.streamingDowngrade != nil {
+								s.streamingDowngrade.recordMalformed(streamingBuyer, provider.ProviderID, s.now())
+							}
+							markProviderDone()
+							return wsForwardFailed, requestLogAttempt{Status: http.StatusBadGateway, Error: "Provider emitted malformed buffered tool-call stream", ErrorCode: "provider_stream_downgraded", FaultFlag: billing.FaultBreakerQualifying, SettlementOutput: settlementOutputUnavailableFor(billing.TerminalStateProviderError)}
+						}
+						raw.WriteString(rewritten)
+					default:
+						break drainDroppedTail
+					}
+				}
+			}
+			if end.Status == toolCallsDroppedCode && toolFinal.toolOpened {
+				// A dropped-call turn that opened a tool call (SPEC-018
+				// §3.1.1, an honest Qwen shape): nothing of the buffered
+				// stream is sent, no provider fault, and the buyer pays
+				// nothing.
 				markProviderDone()
+				return wsForwardFailed, droppedAfterToolCallAttempt(http.StatusBadGateway, settlementOutputUnavailableFor(billing.TerminalStateProviderError))
+			}
+			if end.Status == toolCallsDroppedCode {
+				// SPEC-018 §3.1.1: deliver the buffered stream (reasoning and
+				// any whitespace content) as the incremental path does, then
+				// the provider's message naming the dropped calls. The turn
+				// bills like a completed reply over what was delivered, the
+				// output the provider's normal_done receipt binds.
+				out, err := consolidatedToolCallSSEForSelection(raw.Bytes(), false)
+				if err == nil {
+					err = acct.validate(out)
+				}
+				if err != nil {
+					if s.streamingDowngrade != nil {
+						s.streamingDowngrade.recordMalformed(streamingBuyer, provider.ProviderID, s.now())
+					}
+					markProviderDone()
+					return wsForwardFailed, requestLogAttempt{Status: http.StatusBadGateway, Error: "Provider emitted malformed settlement stream", ErrorCode: "provider_stream_downgraded", FaultFlag: billing.FaultBreakerQualifying, SettlementOutput: settlementOutputUnavailableFor(billing.TerminalStateProviderError)}
+				}
+				markProviderDone()
+				terminalTS := int64(0)
+				if providerTS, ok := trustedProviderTerminalStateTSInt(end.TerminalStateTSUnixMS, started, time.Now().UTC()); ok {
+					terminalTS = providerTS
+				}
 				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 				w.Header().Set("X-Accel-Buffering", "no")
 				w.Header().Set("Cache-Control", "no-cache")
@@ -5323,20 +5396,33 @@ func (s *Server) forwardWSStreamingBuffered(w http.ResponseWriter, r *http.Reque
 				if r.Context().Err() != nil || s.poolAttemptCancelledBeforeCommit(r, state, provider.ProviderID) {
 					return wsForwardCancelled, requestLogAttempt{}
 				}
-				message := toolCallsDroppedMessage(end.Error)
-				attempt := undeliveredToolCallsDroppedAttempt(r, end, http.StatusOK, message, started)
-				prompt, billedCached, observedCached, completion := toolCallsDroppedBilledUsage(&attempt, state, billingAttemptN)
 				w.WriteHeader(http.StatusOK)
-				if !writeSSEToolCallsDropped(w, message, requestID, prompt, billedCached, observedCached, completion) {
+				acct.render(out)
+				var writeErr error
+				recorded := relay.RecordDelivered(func() {
+					var n int
+					n, writeErr = w.Write(out)
+					acct.written(out[:n])
+				})
+				attempt := requestLogAttempt{Status: http.StatusOK, Error: requestLogEndErrorMessage(end), ErrorCode: toolCallsDroppedCode, FaultFlag: billing.FaultNone, SettlementOutput: acct.outputAt(billing.TerminalStateNormalDone, terminalTS), SettlementReceipt: normalizeReceiptHeaderValue(end.Receipt)}
+				usage := acct.completionUsage(end.Usage)
+				attempt.PromptTokens, attempt.CachedPromptTokens, attempt.CompletionTokens = usage.prompt, usage.cached, usage.completion
+				attempt.EstimatedCompTokens = acct.completionEstimate(s, r, state, usage.completion)
+				message := toolCallsDroppedMessage(end.Error)
+				if attempt.CompletionTokens != nil && acct.deliveredBytes() == 0 {
+					// Nothing generated was buffered: bound the completion
+					// by the delivered message, as the non-streaming reply is.
+					attempt.EstimatedCompTokens = toolCallsDroppedCompletionCeiling(r, message)
+				}
+				prompt, billedCached, observedCached, completion := toolCallsDroppedBilledUsage(&attempt, state, billingAttemptN)
+				if !recorded || writeErr != nil || !writeSSEToolCallsDropped(w, message, requestID, prompt, billedCached, observedCached, completion) {
 					// As for a buffered completed reply: the buyer did not
-					// receive the reply, so this is a buyer_cancel over the
-					// empty prefix, never the provider's normal_done.
+					// receive the whole reply, so this is a buyer_cancel over
+					// the delivered prefix, never the provider's normal_done.
+					relay.Cancel("buyer_disconnected")
 					cancelled := requestLogAttempt{Status: http.StatusOK, Error: "Buyer disconnected during buffered streaming", FaultFlag: billing.FaultNone, SettlementOutput: acct.output(billing.TerminalStateBuyerCancel)}
 					acct.applyUsage(s, r, state, &cancelled, acct.billableUsage())
 					return wsForwardCancelled, cancelled
-				}
-				if flusher, ok := w.(http.Flusher); ok {
-					flusher.Flush()
 				}
 				return wsForwardComplete, attempt
 			}

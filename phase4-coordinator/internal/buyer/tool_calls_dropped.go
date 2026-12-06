@@ -27,6 +27,20 @@ const toolCallsDroppedMessageMaxBytes = 4096
 
 const toolCallsDroppedFallbackMessage = "The model's tool calls were all dropped and it wrote no other content."
 
+// toolCallsDroppedHonestMessageMaxBytes is the longest message an honest
+// provider builds (ModelRuntime.droppedToolCallsError): its fixed text around
+// at most 16 named calls, each a function name of at most 64 bytes with the
+// longest reason, then the count of the calls not named.
+const toolCallsDroppedHonestMessageMaxBytes = len("The model's tool calls were all dropped and it wrote no other content: ") +
+	16*(64+len(" (undeclared_function), ")) +
+	len(", and 9223372036854775807 more") +
+	len(". No tool call was returned; the same request may fail the same way.")
+
+// toolCallsDroppedHonestCeilingText prices that budget at the highest ASCII
+// weight per byte (a run of digits); the honest message is ASCII, so its
+// ceiling is never above this text's.
+var toolCallsDroppedHonestCeilingText = strings.Repeat("0", toolCallsDroppedHonestMessageMaxBytes)
+
 // shouldRetryHeader is the response header the OpenAI and Anthropic SDKs
 // read before their status-based retry. A billed tool_calls_dropped reply is
 // a 502 those SDKs would otherwise re-send, billing the turn again.
@@ -106,11 +120,11 @@ func toolCallsDroppedBilledUsage(attempt *requestLogAttempt, state *forwardState
 	return prompt, billedCached, observedCached, completion
 }
 
-// undeliveredToolCallsDroppedAttempt is the attempt for a tool_calls_dropped
-// terminal whose generated text never reached the buyer (a non-streaming or
-// buffered reply). It bills the provider's usage; the completion is bounded
-// by the delivered message, which names the dropped calls, as a completed
-// reply's is bounded by its delivered text (SPEC-005 §6.8). It carries the
+// undeliveredToolCallsDroppedAttempt is the attempt for a non-streaming
+// tool_calls_dropped terminal, whose generated text never reached the buyer.
+// It bills the provider's usage; the completion is bounded by the delivered
+// message, which names the dropped calls, as a completed reply's is bounded
+// by its delivered text (SPEC-005 §6.8). It carries the
 // provider's normal_done receipt over the empty delivered output, as a
 // completed reply carries its receipt (SPEC-022).
 func undeliveredToolCallsDroppedAttempt(r *http.Request, end providerws.InferenceResponseEnd, status int, message string, started time.Time) requestLogAttempt {
@@ -121,7 +135,7 @@ func undeliveredToolCallsDroppedAttempt(r *http.Request, end providerws.Inferenc
 	promptTok, cachedTok, completionTok := tokenPointersFromUsageObject(end.Usage)
 	var estimate *int64
 	if completionTok != nil {
-		estimate = reportedCompletionCeiling(r, message)
+		estimate = toolCallsDroppedCompletionCeiling(r, message)
 	}
 	return requestLogAttempt{
 		Status:              status,
@@ -135,6 +149,28 @@ func undeliveredToolCallsDroppedAttempt(r *http.Request, end providerws.Inferenc
 		SettlementOutput:    settlementOutputForContentAt("", nil, nil, billing.TerminalStateNormalDone, terminalTS),
 		SettlementReceipt:   normalizeReceiptHeaderValue(end.Receipt),
 	}
+}
+
+// toolCallsDroppedCompletionCeiling bounds the completion of a dropped-call
+// turn that delivered no generated text: the ceiling of the delivered message,
+// never above that of the longest honest message, so padding the
+// provider-chosen message does not raise it (R3-SEC-1).
+func toolCallsDroppedCompletionCeiling(r *http.Request, message string) *int64 {
+	ceiling := reportedCompletionCeiling(r, message)
+	if honest := reportedCompletionCeiling(r, toolCallsDroppedHonestCeilingText); *honest < *ceiling {
+		return honest
+	}
+	return ceiling
+}
+
+// droppedAfterToolCallAttempt is the attempt for a stream that relayed a
+// tool-call delta and then ended tool_calls_dropped (SPEC-018 §3.1.1). The
+// buyer received an unusable call, so it pays nothing: no usage, no
+// estimate and no receipt, the zero-priced attempt of a buyer cancel that
+// delivered nothing. An honest Qwen turn ends this way, so it is no provider
+// fault: no breaker and no malformed-stream downgrade.
+func droppedAfterToolCallAttempt(status int, output *billing.SettlementOutput) requestLogAttempt {
+	return requestLogAttempt{Status: status, Error: "Provider closed before tool-call stream completed", ErrorCode: "tool_call_final_close_failed", FaultFlag: billing.FaultNone, SettlementOutput: output}
 }
 
 func toolCallsDroppedError(message, requestID string) map[string]any {
@@ -163,7 +199,8 @@ func toolCallsDroppedJSONBody(message, requestID string, prompt, billedCached, o
 
 // writeSSEToolCallsDropped ends a stream with a usage chunk, then the
 // standalone terminal error (SPEC-006 §17.7.1 keeps usage out of the error
-// envelope), then [DONE]. It reports whether the buyer accepted every byte.
+// envelope), then [DONE], and flushes. It reports whether the buyer accepted
+// every byte, the flush included.
 func writeSSEToolCallsDropped(w http.ResponseWriter, message, requestID string, prompt, billedCached, observedCached, completion int64) bool {
 	usageChunk := chatResponseWithCompleteUsage([]byte(`{"choices":[]}`), prompt, billedCached, observedCached, completion)
 	payload, _ := json.Marshal(map[string]any{"error": toolCallsDroppedError(message, requestID)})
@@ -173,8 +210,7 @@ func writeSSEToolCallsDropped(w http.ResponseWriter, message, requestID string, 
 	out = append(out, "\n\ndata: "...)
 	out = append(out, payload...)
 	out = append(out, "\n\ndata: [DONE]\n\n"...)
-	_, err := w.Write(out)
-	return err == nil
+	return writeDelivered(w, out)
 }
 
 // forwardToolCallsDroppedNonStreaming answers a non-streaming
