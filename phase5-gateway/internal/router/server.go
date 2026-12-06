@@ -228,7 +228,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		publicFeedCache:          make(map[string]publicFeedCacheEntry),
 		modelSlots:               newModelSlots(cfg.Limits.ModelSharedConcurrency),
 		modelSlotWait:            modelSlotWait,
-		routerBackend:            newRouterBackendManager(cfg.RouterBackend, cfg.Auth.KeyHashSecret),
+		routerBackend:            newRouterBackendManager(cfg.RouterBackend, cfg.Auth.KeyHashSecret, cfg.NonStreamRequestTimeout()),
 		routedInFlight:           make(map[string]struct{}),
 	}
 	for _, opt := range opts {

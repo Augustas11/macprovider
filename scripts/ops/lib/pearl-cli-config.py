@@ -2776,10 +2776,11 @@ def apply_router_backend(args):
                     check = as_service([gw_exe, "-config", tmp, "-check"], gw_env, gw_uid, gw_gid, 30)
                     if check.returncode != 0:
                         raise Refused("the running gateway binary rejected the rendered config (-check)")
-                install(tmp, args.gateway_config)
-                sc_restart_gateway(args, gw_pid)
-            except Exception as exc:
-                rb_rollback(args, gateway_raw, new_gateway, backup, exc)
+                try:
+                    install(tmp, args.gateway_config)
+                    sc_restart_gateway(args, gw_pid)
+                except Exception as exc:
+                    rb_rollback(args, gateway_raw, new_gateway, backup, exc)
             finally:
                 if os.path.lexists(tmp):
                     os.unlink(tmp)

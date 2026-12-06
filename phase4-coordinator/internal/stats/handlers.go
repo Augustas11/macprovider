@@ -88,7 +88,7 @@ type overviewResponse struct {
 	IdlePrewarm overviewIdlePrewarmSummary `json:"idle_prewarm"`
 }
 
-// overviewNetwork is the §5.1.1 schema: 14 numeric metrics plus
+// overviewNetwork is the §5.1.1 schema: 17 numeric metrics plus
 // estimate-source labels for synthetic hardware capacity fields.
 type overviewNetwork struct {
 	TokensServedTotal       int64                           `json:"tokens_served_total"`

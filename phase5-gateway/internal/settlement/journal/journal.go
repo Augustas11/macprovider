@@ -173,6 +173,8 @@ type Record struct {
 	RoutedModel        string `json:"routed_model,omitempty"`
 	RoutedFunding      string `json:"routed_funding,omitempty"`
 	RoutedDay          string `json:"routed_day,omitempty"`
+	RoutedUseBound     bool   `json:"routed_use_bound,omitempty"`
+	RoutedSettleReason string `json:"routed_settle_reason,omitempty"`
 
 	// Seal payload (kind == KindSeal): SealSettled or SealUsageEvent.
 	Result string `json:"result,omitempty"`

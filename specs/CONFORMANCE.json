@@ -15452,6 +15452,40 @@
       }
     },
     {
+      "requirement_id": "SPEC-006-R030",
+      "spec_id": "SPEC-006",
+      "state": "pending",
+      "implementation": [
+        "phase5-gateway/internal/router/router_backend.go:func (s *Server) handleRoutedChat",
+        "phase5-gateway/internal/router/router_backend.go:func (s *Server) mergeRouterBackendModels",
+        "phase5-gateway/internal/router/router_backend.go:func buildRoutedRequestPayload",
+        "phase5-gateway/internal/router/settlement_journal_recovery.go:func (s *Server) redriveRoutedDispatchEffect",
+        "phase4-coordinator/internal/billing/routed_billing.go:func (s *Store) AdmitRoutedHold",
+        "phase4-coordinator/internal/billing/routed_billing.go:func (s *Store) CloseRoutedHold",
+        "phase4-coordinator/internal/routedbilling/service.go:func (s *Service) handleAdmit",
+        "phase4-coordinator/internal/routedbilling/service.go:func (s *Service) handleClose"
+      ],
+      "tests": [
+        "phase5-gateway/internal/router/router_backend_test.go:func TestRouterBackendModelsMergeAndStatusCoordinatorOnly",
+        "phase5-gateway/internal/router/router_backend_test.go:func TestRouterBackendRefusalsAndFailClosedBilling",
+        "phase5-gateway/internal/router/router_backend_test.go:func TestRouterBackendNonStreamingAllowlistScrubbingAndCacheKeyIsolation",
+        "phase5-gateway/internal/router/router_backend_test.go:func TestRouterBackendStreamingSSEZeroRetriesNoRedirectAndCrashRecovery",
+        "phase5-gateway/internal/router/router_backend_test.go:func TestRouterBackendAuditRemediationSuite",
+        "phase4-coordinator/internal/billing/routed_billing_test.go:func TestRoutedBillingJointPrepaidBalanceAndCompatFloor",
+        "phase4-coordinator/internal/billing/routed_billing_test.go:func TestRoutedBillingJointAllowanceBalance",
+        "phase4-coordinator/internal/billing/routed_billing_test.go:func TestRoutedBillingOverageOptOutDonationZeroBalanceAndReaper",
+        "phase4-coordinator/internal/routedbilling/service_test.go:func TestRoutedBillingServiceAuthPricingAdmitAndClose"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "UNKNOWN",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2688",
+        "rationale": "Router Backend Phase A (POST /v1/chat/completions, GET /v1/models merge, isolated routed billing, write-ahead journal, stats mirror) is implemented with coordinator, gateway, and ops tests; pending until deployed live to Pearl and exercised end-to-end."
+      }
+    },
+    {
       "requirement_id": "SPEC-051-R001",
       "spec_id": "SPEC-051",
       "state": "pending",

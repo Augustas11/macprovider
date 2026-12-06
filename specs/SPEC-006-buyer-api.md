@@ -656,6 +656,9 @@ changing them:
 
 - `SPEC-006-R029` — Hosted swarm token and dollar caps, and per-seat latency in
   the swarm usage read (v0.9.93).
+- `SPEC-006-R030` — Router Backend Phase A: router-only chat completions,
+  isolated routed billing, and privacy-preserving passthrough (v0.9.100,
+  `Related: #2688`).
 
 `requirement_id_migration` is `complete`. R004–R022 are not promoted from
 this close. Signed journey-result evidence is still required before any of
@@ -5838,7 +5841,7 @@ or routed `/v1/messages` and `/v1/responses` (deferred to later phases).
 2. **Account eligibility & Phase A request gates (fail closed).** On
    `POST /v1/chat/completions` for a configured router-only model, the gateway
    MUST enforce fail-closed gates before any outbound router call:
-   - Unauthenticated / demo callers -> HTTP 403 `routed_model_demo_forbidden`
+   - Demo callers -> HTTP 403 `routed_model_demo_forbidden` (unauthenticated callers return HTTP 401)
    - `WalletSession` (`mps_`) callers -> HTTP 403 `routed_model_wallet_session_forbidden`
    - `/v1/messages`, `/v1/responses`, `/v1/swarm/*`, or hosted swarm seats -> HTTP 400 `routed_model_endpoint_unsupported`
    - `relay_blind` / SPEC-049 privacy-class callers -> HTTP 400 `privacy_mode_unsatisfied`
@@ -5884,6 +5887,6 @@ or routed `/v1/messages` and `/v1/responses` (deferred to later phases).
    dedicated global semaphore, per-model semaphore, and circuit breaker isolated
    from coordinator pools.
 6. **Private demand telemetry & stats.** Completed and failed routed requests
-   record gateway `demand_requests` with `served_path = "routed"` for the caller's
+   record gateway `demand_events` with `served_path = "routed"` for the caller's
    `/v1/usage` breakdown, without storing raw prompts, outputs, or upstream host
    metadata.

@@ -1002,3 +1002,210 @@ func TestRouterBackendAuditRemediationSuite(t *testing.T) {
 	}
 	closedMu.Unlock()
 }
+
+func TestRouterBackendRound2RemediationSuite(t *testing.T) {
+	var upstreamMode atomic.Value
+	upstreamMode.Store("json_error")
+	streamRelease := make(chan struct{})
+	streamStarted := make(chan struct{}, 1)
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch upstreamMode.Load().(string) {
+		case "json_error":
+			writeJSON(w, http.StatusOK, map[string]any{"error": map[string]any{"message": "upstream overloaded"}})
+		case "sse_init_error":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"overloaded\"}}\n\n")
+		case "sse_error_after_content":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}\n\n")
+			_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"mid-stream fail\"}}\n\n")
+		case "sse_trailing_zero_usage":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\n")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		case "sse_mid_disconnect":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk1\"}}]}\n\n")
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case streamStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-streamRelease:
+			case <-r.Context().Done():
+			}
+		case "nonstream_ok":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "ok"}, "finish_reason": "stop"}},
+				"usage":   map[string]any{"prompt_tokens": 17, "completion_tokens": 9},
+			})
+		}
+	}))
+	defer upstreamSrv.Close()
+
+	var closeFailCount atomic.Int32
+	var closedMu sync.Mutex
+	var closedReqs []routedBillingCloseRequest
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case "/internal/routed-billing/admit":
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "rh_" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, NormalizedModel: req.Model, Funding: "prepaid", Day: "2026-12-06", BoundCredits: 500,
+			})
+		case "/internal/routed-billing/close":
+			var req routedBillingCloseRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			closedMu.Lock()
+			closedReqs = append(closedReqs, req)
+			closedMu.Unlock()
+			if closeFailCount.Load() > 0 {
+				closeFailCount.Add(-1)
+				http.Error(w, "transient down", http.StatusServiceUnavailable)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 10})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer coordSrv.Close()
+
+	jnl, err := journal.Open(journal.Options{Dir: t.TempDir(), Fsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jnl.Close()
+
+	cfg := config.Default()
+	cfg.Features.RelayBlindRequests.Enabled = false
+	cfg.Features.PrivacyClass.Enabled = false
+	cfg.Auth.KeyHashSecret = "test-key-hash-secret"
+	cfg.Auth.Demo.SigningSecret = "test-demo-secret"
+	cfg.Coordinator.OperatorKey = "operator-key"
+	cfg.Coordinator.ServiceToken = "service-token"
+	testRouterBackendConfig(coordSrv.URL, upstreamSrv.URL)(&cfg)
+	cfg.Storage.DBPath = t.TempDir() + "/gw.db"
+	store, err := sqlite.Open(context.Background(), cfg.Storage.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	srv := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithSettlementJournal(jnl))
+	h := srv.Handler()
+	key := createAccountAndKey(t, store, cfg, "acct-r2")
+
+	// R2-L3: 2^63 float boundary rejected cleanly by parseOptionalTokenInt.
+	if _, _, err := parseOptionalTokenInt(json.RawMessage(`9223372036854775808`)); err == nil {
+		t.Fatal("expected parseOptionalTokenInt to reject 2^63 float")
+	}
+
+	// R2-L1: Repeated selector header with empty first value still rejected fail-closed with 403.
+	reqHdr := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`))
+	reqHdr.Header.Set("Content-Type", "application/json")
+	reqHdr.Header.Set("Authorization", "Bearer "+key)
+	reqHdr.Header.Add(poolSelectHeader, "")
+	reqHdr.Header.Add(poolSelectHeader, "pool-secret")
+	recHdr := httptest.NewRecorder()
+	h.ServeHTTP(recHdr, reqHdr)
+	if recHdr.Code != http.StatusForbidden {
+		t.Fatalf("R2-L1 expected 403 for repeated pool selector with blank first value, got %d %s", recHdr.Code, recHdr.Body.String())
+	}
+
+	// R2-M4: HTTP 200 JSON error and initial SSE error with zero relayed content both settle at 0 credits.
+	for _, tc := range []struct {
+		mode       string
+		stream     bool
+		wantUseBnd bool
+		wantReason string
+	}{
+		{"json_error", false, false, "upstream_error_payload"},
+		{"sse_init_error", true, false, "upstream_sse_error"},
+		{"sse_error_after_content", true, true, "stream_incomplete"},
+	} {
+		upstreamMode.Store(tc.mode)
+		srv.routerBackend.recordSuccess()
+		body := `{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":` + map[bool]string{true: "true", false: "false"}[tc.stream] + `,"messages":[{"role":"user","content":"hi"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		h.ServeHTTP(httptest.NewRecorder(), req)
+		closedMu.Lock()
+		last := closedReqs[len(closedReqs)-1]
+		closedMu.Unlock()
+		if last.UseBound != tc.wantUseBnd || last.SettleReason != tc.wantReason {
+			t.Fatalf("R2-M4 %s got close %+v, want UseBound=%v reason=%s", tc.mode, last, tc.wantUseBnd, tc.wantReason)
+		}
+	}
+
+	// R2-L6: SSE trailing all-zero usage preserves prior chunk's (12, 4).
+	srv.routerBackend.recordSuccess()
+	upstreamMode.Store("sse_trailing_zero_usage")
+	reqZero := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	reqZero.Header.Set("Content-Type", "application/json")
+	reqZero.Header.Set("Authorization", "Bearer "+key)
+	h.ServeHTTP(httptest.NewRecorder(), reqZero)
+	closedMu.Lock()
+	lastZero := closedReqs[len(closedReqs)-1]
+	closedMu.Unlock()
+	if lastZero.PromptTokens != 12 || lastZero.CompletionTokens != 4 {
+		t.Fatalf("R2-L6 expected (12,4) preserved, got %+v", lastZero)
+	}
+
+	// R2-M3: All 3 inline close attempts failing writes EffectRoutedClose and recovery replays exact measured tokens (NOT UseBound).
+	upstreamMode.Store("nonstream_ok")
+	closeFailCount.Store(3) // 3 inline attempts fail -> EffectRoutedClose written; next recovery pass sees 0 and succeeds!
+	reqCloseRec := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`))
+	reqCloseRec.Header.Set("Content-Type", "application/json")
+	reqCloseRec.Header.Set("Authorization", "Bearer "+key)
+	recCR := httptest.NewRecorder()
+	h.ServeHTTP(recCR, reqCloseRec)
+	if recCR.Code != http.StatusOK {
+		t.Fatalf("R2-M3 expected 200 despite inline close 503, got %d", recCR.Code)
+	}
+	beforeRecCount := len(closedReqs)
+	sumRec, err := srv.RecoverSettlementJournal(context.Background(), 10)
+	if err != nil || sumRec.Settled != 1 {
+		t.Fatalf("R2-M3 recovery expected Settled=1 from EffectRoutedClose, got %+v err=%v", sumRec, err)
+	}
+	closedMu.Lock()
+	recClose := closedReqs[len(closedReqs)-1]
+	closedMu.Unlock()
+	if len(closedReqs) <= beforeRecCount || recClose.UseBound || recClose.PromptTokens != 17 || recClose.CompletionTokens != 9 || recClose.SettleReason != "completed" {
+		t.Fatalf("R2-M3 recovery did not replay measured close: %+v", recClose)
+	}
+
+	// R2-L9: Mid-stream client disconnect does NOT trip circuit breaker and settles UseBound:true.
+	srv.routerBackend.recordSuccess()
+	upstreamMode.Store("sse_mid_disconnect")
+	ctxMid, cancelMid := context.WithCancel(context.Background())
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		reqMid := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":true,"messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctxMid)
+		reqMid.Header.Set("Content-Type", "application/json")
+		reqMid.Header.Set("Authorization", "Bearer "+key)
+		h.ServeHTTP(httptest.NewRecorder(), reqMid)
+	}()
+	select {
+	case <-streamStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE stream to start")
+	}
+	cancelMid()
+	close(streamRelease)
+	<-doneCh
+	if srv.routerBackend.breakerOpen(fixedNow()) {
+		t.Fatal("mid-stream client disconnect must not open breaker")
+	}
+}

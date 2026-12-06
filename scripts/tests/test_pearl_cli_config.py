@@ -959,6 +959,52 @@ class RouterBackendConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(pcc.Refused, "multiple"):
             pcc.rb_render_gateway_yaml(duplicate_keys, cfg)
 
+    def test_apply_router_backend_preinstall_check_failure_does_not_rollback_restart(self):
+        import types
+        from contextlib import nullcontext
+        from unittest import mock
+
+        cfg = pcc.rb_validate(self.SAMPLE)
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chmod(tmp, 0o700)
+            gw_cfg = os.path.join(tmp, "gateway.yaml")
+            staged = os.path.join(tmp, ".router-backend.staging")
+            gw_exe = os.path.join(tmp, "gateway-bin")
+            with open(gw_cfg, "wb") as f:
+                f.write(b"listen:\n  port: 8080\n")
+            with open(staged, "wb") as f:
+                f.write(pcc.rb_canonical(cfg))
+            os.chmod(staged, 0o600)
+            with open(gw_exe, "wb") as f:
+                f.write(b"#!/bin/sh\nexit 0\n")
+            os.chmod(gw_exe, 0o755)
+            args = types.SimpleNamespace(
+                rb_staged=staged,
+                rb_sha256=pcc.rb_digest(cfg),
+                gateway_config=gw_cfg,
+                backup_root=os.path.join(tmp, "backups"),
+                gateway_unit="macprovider-gateway.service",
+            )
+            fake_proc = (
+                gw_exe,
+                {"MALIBU_ROUTER_API_KEY": "k", "MALIBU_ROUTER_CACHE_SECRET": "s"},
+                os.geteuid(),
+                os.getegid(),
+            )
+            with mock.patch.object(pcc, "guard", return_value=nullcontext()), \
+                 mock.patch.object(pcc, "safe_parent"), \
+                 mock.patch.object(pcc, "sc_running_gateway", return_value="123"), \
+                 mock.patch.object(pcc, "_rb_gateway_proc_context", return_value=fake_proc), \
+                 mock.patch.object(pcc, "as_service", return_value=types.SimpleNamespace(returncode=1)), \
+                 mock.patch.object(pcc, "rb_rollback") as rollback_mock, \
+                 mock.patch.object(pcc, "sc_restart_gateway") as restart_mock:
+                with self.assertRaisesRegex(pcc.Refused, "-check"):
+                    pcc.apply_router_backend(args)
+                rollback_mock.assert_not_called()
+                restart_mock.assert_not_called()
+            with open(gw_cfg, "rb") as f:
+                self.assertEqual(f.read(), b"listen:\n  port: 8080\n")
+
 
 if __name__ == "__main__":
     unittest.main()

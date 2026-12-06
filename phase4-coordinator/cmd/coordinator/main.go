@@ -3310,7 +3310,7 @@ func startPoolSettlementExpirySweeper(ctx context.Context, sweeper poolSettlemen
 
 const (
 	routedHoldReaperInterval = 5 * time.Minute
-	routedHoldReaperAge      = 15 * time.Minute
+	routedHoldReaperAge      = 3 * time.Hour
 	routedHoldReaperLimit    = 100
 )
 

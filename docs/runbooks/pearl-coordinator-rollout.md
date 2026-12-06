@@ -378,14 +378,17 @@ FORCE_RESTART=1 CONFIG_MODE=preserve-live \
 Phase A router-only models (`SPEC-006-R030`, `Related: #2688`) deploy in this
 order through `scripts/ops/`:
 
-1. Roll coordinator first (`pearl-runtime.sh`), exposing
-   `/internal/routed-billing/admit` and `/internal/routed-billing/close`
-   with backward-compatible pre-035 stats queries.
-2. Run `PEARL_RUNTIME_TASK=stats-migrate scripts/ops/pearl-runtime.sh next --run`
-   to apply migration `035_routed_billing_charges`.
-3. Activate catalog & rate-card rows via `scripts/ops/catalog-activate.sh`.
-4. Deploy the updated gateway binary, then install the private `router_backend`
-   config block into `gateway.yaml` with
+1. Deploy the signed runtime release (coordinator and gateway binaries) via
+   `scripts/ops/pearl-runtime.sh status` and
+   `scripts/ops/pearl-runtime.sh next --run` (with `PEARL_RUNTIME_TASK` unset).
+   The coordinator stays backward-compatible with pre-035 PostgreSQL until
+   `pearl-runtime.sh`'s `health` step applies migration
+   `035_routed_billing_charges`. Note: once the first routed hold is inserted,
+   coordinator `billing_compat_contract` advances to `8`.
+2. Activate catalog and rate-card rows via `scripts/ops/catalog-activate.sh`
+   while `router_backend` remains inactive in `gateway.yaml`.
+3. Install the private `router_backend` config block into `gateway.yaml` and
+   restart the gateway with
    `PEARL_RUNTIME_TASK=router-backend scripts/ops/pearl-runtime.sh next --run`.
 
 ## After any Pearl change

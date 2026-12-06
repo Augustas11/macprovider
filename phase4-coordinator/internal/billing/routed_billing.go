@@ -249,7 +249,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 				return fmt.Errorf("routed billing: prepaid lookup: %w", err)
 			}
 			switch {
-			case granted > 0 && remainingAllowance(granted, spent, held) >= boundCredits:
+			case granted > 0 && remainingAllowance(granted, spent, held) > 0 && remainingAllowance(granted, spent, held) >= boundCredits:
 				chosenFunding = RoutedFundingAllowance
 			case granted > 0:
 				if !overage || prepaidKnown == 0 {
