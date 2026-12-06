@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class Build1PrivateAuthorityTests: XCTestCase {
     func testCommittedOrcaRouterAuthorityVerifiesAndRemainsPrivate() throws {

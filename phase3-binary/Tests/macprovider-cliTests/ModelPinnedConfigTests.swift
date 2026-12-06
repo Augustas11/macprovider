@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-023-R029 step 7: `model_pinned` is a strict YAML boolean, off by
 /// default, and a pinned config is kept by the model upgrade.

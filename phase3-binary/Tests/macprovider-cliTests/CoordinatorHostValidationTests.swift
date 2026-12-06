@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// F2 (#1366): the updater's trusted-root check on the installed watchdog
 /// coordinator host must accept an optional `:port` suffix so a provider

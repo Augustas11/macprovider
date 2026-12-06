@@ -4,7 +4,7 @@ import Darwin
 import MacProviderCore
 import Security
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class SelfUpdateTests: XCTestCase {
     func testDefaultReleaseRepositoryMatchesPublicInstaller() {

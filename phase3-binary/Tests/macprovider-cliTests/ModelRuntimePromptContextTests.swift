@@ -4,7 +4,7 @@ import MacProviderCore
 import MLXLMCommon
 import MLX
 import MLXVLM
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ModelRuntimePromptContextTests: XCTestCase {
     func testBonsaiThinkingRequiresModelOwnedCapabilityAndExplicitHighEffort() throws {

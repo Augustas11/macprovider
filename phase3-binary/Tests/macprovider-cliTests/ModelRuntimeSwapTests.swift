@@ -4,7 +4,7 @@ import MLXLMCommon
 import Tokenizers
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ModelRuntimeSwapTests: XCTestCase {
     func testNativeMTPAdmissionIgnoresRecordedBuildIdentityButPinsTargetArtifact() {

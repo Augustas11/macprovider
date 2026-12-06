@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import MacProviderCore
 
 /// Issue #1695: receipt eligibility is explicit. Non-native conformers declare

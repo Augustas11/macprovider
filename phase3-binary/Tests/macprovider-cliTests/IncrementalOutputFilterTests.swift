@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #2317: the incremental decode and output filter against the whole-text
 /// reference functions, one piece at a time, on seeded random streams.

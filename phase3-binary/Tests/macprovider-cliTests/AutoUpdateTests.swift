@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import XCTest
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class AutoUpdateTests: XCTestCase {
     private static func inactiveContinuousBatchingLocalStatus() -> [String: Any] {

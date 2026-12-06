@@ -2,7 +2,7 @@ import ArgumentParser
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-023-R029 / AC-52: stale-recommendation model upgrade.
 final class AutotuneModelUpgradeTests: XCTestCase {

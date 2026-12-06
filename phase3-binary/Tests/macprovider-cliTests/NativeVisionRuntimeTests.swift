@@ -5,7 +5,7 @@ import ImageIO
 import MacProviderCore
 import MLXLMCommon
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class NativeVisionRuntimeTests: XCTestCase {
     private var profile: NativeVisionProfile {

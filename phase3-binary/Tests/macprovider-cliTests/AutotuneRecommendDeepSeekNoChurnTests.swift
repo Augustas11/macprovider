@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #2111: promoting deepseek/deepseek-v4-flash to recommendable must not move a
 /// 256 GB Mac serving zai-org/glm-5.3-flash (the Studio) off GLM in a fresh

@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class QwenAutoToolArgumentTests: XCTestCase {
     private let model = "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit"

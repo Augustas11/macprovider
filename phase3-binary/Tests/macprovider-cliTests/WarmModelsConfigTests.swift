@@ -2,7 +2,7 @@ import ArgumentParser
 import Foundation
 @testable import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 // SPEC-001-R017 *Configuration*: `warm_models` resolves YAML < env < CLI
 // (SPEC-010 R-3.6.1), is trimmed and duplicate-free, never names the

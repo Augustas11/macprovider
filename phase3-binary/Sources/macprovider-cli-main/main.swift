@@ -1,3 +1,3 @@
-import macprovider_cli
+import MacProviderCLILib
 
 await MacProviderCLI.runCLI()

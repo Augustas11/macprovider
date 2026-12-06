@@ -1,6 +1,6 @@
 import Foundation
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Issue #2084 slice 5: a tail lost mid-decode is replaced by a spare rebuilt from

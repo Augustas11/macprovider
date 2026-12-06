@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #2029 Phase 1: data the Malibu dashboard needs to stay truthful.
 final class TruthfulDashboardDataTests: XCTestCase {

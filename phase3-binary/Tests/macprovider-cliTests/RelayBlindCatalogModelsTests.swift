@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class RelayBlindCatalogModelsTests: XCTestCase {
     private let catalogKey = "qwen/qwen3.6-35b-a3b"

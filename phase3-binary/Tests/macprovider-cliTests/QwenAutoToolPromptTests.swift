@@ -4,7 +4,7 @@ import Jinja
 import MacProviderCore
 import MLXLMCommon
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Tokenizer-only diagnostics: no weights, inference, artifact download or prompt logging.
 /// Artifact directories must contain the catalog-pinned tokenizer/template files.

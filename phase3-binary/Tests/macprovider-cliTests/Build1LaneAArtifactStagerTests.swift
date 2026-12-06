@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Stager-level coverage for the Build 1 Lane A stage → verify → adopt path.
 ///

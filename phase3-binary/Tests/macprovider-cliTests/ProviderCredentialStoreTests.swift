@@ -4,7 +4,7 @@ import LocalAuthentication
 import MacProviderCore
 import Security
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ProviderCredentialStoreTests: XCTestCase {
     func testProtectedFileCredentialSurvivesFreshStoreAndReportsProtectedSource() throws {

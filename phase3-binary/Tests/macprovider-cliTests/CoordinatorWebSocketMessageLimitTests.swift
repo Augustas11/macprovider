@@ -1,7 +1,7 @@
 import Foundation
 import Network
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 // SPEC-001-R012: the provider's coordinator WebSocket accepts messages up to
 // the limit it advertises. Foundation's 1 MiB default made a ~784 KB prompt's

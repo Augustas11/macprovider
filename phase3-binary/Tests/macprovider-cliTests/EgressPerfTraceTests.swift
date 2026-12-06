@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// T0-03: Unit tests for the egress-profiling instrumentation.
 ///

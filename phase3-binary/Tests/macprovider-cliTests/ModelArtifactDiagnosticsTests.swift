@@ -2,7 +2,7 @@ import ArgumentParser
 import Darwin
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ModelArtifactDiagnosticsTests: XCTestCase {
     private let revision = String(repeating: "a", count: 40)

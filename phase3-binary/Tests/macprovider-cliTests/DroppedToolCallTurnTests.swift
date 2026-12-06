@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #2675 (SPEC-018 v0.3.29): MiniMax M3 and Inkling 2 drop calls as GLM
 /// does, so an auto-mode turn whose every call was dropped and that wrote no

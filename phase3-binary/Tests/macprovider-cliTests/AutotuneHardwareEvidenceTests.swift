@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import MacProviderCore
 import Security
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 final class AutotuneHardwareEvidenceTests: XCTestCase {

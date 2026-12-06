@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #2467: Inkling 2 Mini output. Every message is a frame of special tokens
 /// (`<|message_model|>[NAME]<|content_…|>BODY<|end_message|>`), as the

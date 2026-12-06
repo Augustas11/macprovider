@@ -5,7 +5,7 @@ import NIOCore
 import NIOHTTP1
 import NIOPosix
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-001-R016 request routing through the warm-set table, over the relay
 /// and HTTP, with two fake runtimes: no model is loaded.

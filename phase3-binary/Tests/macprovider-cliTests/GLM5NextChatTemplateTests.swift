@@ -1,7 +1,7 @@
 import Foundation
 import Jinja
 import MLXLMCommon
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// GLM-5.3-Flash's chat template uses Jinja2 numeric attribute access

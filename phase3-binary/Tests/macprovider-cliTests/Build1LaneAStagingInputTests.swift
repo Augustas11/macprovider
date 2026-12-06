@@ -2,7 +2,7 @@ import ArgumentParser
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Build 1 Lane A milestone 3: the measured artifact-bound staging input.
 ///

@@ -3,7 +3,7 @@ import NIOCore
 import NIOPosix
 import NIOHTTP1
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-038 AC-25 (`:620-621`) — direct-HTTP client cancellation.
 ///

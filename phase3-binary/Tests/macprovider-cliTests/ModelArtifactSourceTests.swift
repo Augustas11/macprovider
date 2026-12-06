@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #1737: catalog bytes from hosts other than huggingface.co, verified only
 /// by the signed snapshot-manifest.v1 hash.

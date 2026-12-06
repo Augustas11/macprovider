@@ -2,7 +2,7 @@ import Foundation
 import NIO
 import NIOHTTP1
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ConsumeConformanceJourneyTests: XCTestCase {
     func testPhase4FakeGatewayHarnessServesOpenAIAndPricingFixtures() async throws {

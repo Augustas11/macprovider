@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-025 §5.4 / RFC-001 F5 — supervisor beacon reader/projector.
 final class SupervisorBeaconReaderTests: XCTestCase {

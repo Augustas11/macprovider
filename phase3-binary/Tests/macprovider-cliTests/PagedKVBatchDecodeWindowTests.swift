@@ -2,7 +2,7 @@ import Foundation
 import MLX
 import MLXLMCommon
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Decode windows over one shared batch layer cache, synced to the rows at

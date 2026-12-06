@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #2530 item 2.4 (Related: #2530): one noisy load-time self-check no longer
 /// turns native MTP off for the life of the process. A speed-only miss is

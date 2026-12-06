@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-001-R016 `warm_models` entries and the per-member request
 /// accounting that keeps the primary's top-level slots its own.

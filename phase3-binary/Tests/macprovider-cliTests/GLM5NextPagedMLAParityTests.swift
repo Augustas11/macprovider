@@ -29,7 +29,7 @@ import Tokenizers
 import XCTest
 
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class GLM5NextPagedMLAParityTests: XCTestCase {
     private static let blockSize = 256

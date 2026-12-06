@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class EndToEndAcceptanceTests: XCTestCase {
     func testAC_N_0_L1ByteIdenticalDefault_WireSurface() async throws {

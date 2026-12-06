@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-049 §4.13 and SPEC-049-R035 item 4, provider runtime side.
 final class PrivacyCodeBoundTests: XCTestCase {

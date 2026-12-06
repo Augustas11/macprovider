@@ -1,7 +1,7 @@
 import Foundation
 import MLXLMCommon
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// The DSpark measurement's frozen requests (`scripts/lab/dsv4/dsv4-dspark-requests.json`,

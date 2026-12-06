@@ -1,5 +1,5 @@
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Replay the production parsers and the row machine against their transition
 /// tables. Chunk splits of one token sequence must match a one-shot parse,

@@ -3,7 +3,7 @@ import MacProviderCore
 import NIO
 import NIOHTTP1
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class LocalImageCancellationHTTPTests: XCTestCase {
     func testDisconnectedCompletedRequestCannotCancelSuccessorOnAnotherConnection() async throws {

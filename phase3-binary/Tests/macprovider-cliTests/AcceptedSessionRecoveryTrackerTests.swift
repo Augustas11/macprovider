@@ -1,5 +1,5 @@
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-020-R005 accepted-but-stuck session recovery counter coverage,
 /// AC-V0.1-R005-1 through AC-V0.1-R005-4.

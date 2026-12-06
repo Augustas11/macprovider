@@ -1,6 +1,6 @@
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-038 AC-6c: given identical generated text, a batched row's finalize
 /// and stream produce exactly the serial path's `tool_calls`, SSE chunks and
@@ -323,7 +323,7 @@ final class ContinuousBatchToolStructuredRowTests: XCTestCase {
         }
     }
 
-    private func calls(_ toolCalls: [macprovider_cli.ToolCall]?) -> [String] {
+    private func calls(_ toolCalls: [MacProviderCLILib.ToolCall]?) -> [String] {
         (toolCalls ?? []).map { "\($0.functionName) \($0.arguments)" }
     }
 

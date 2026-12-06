@@ -4,7 +4,7 @@ import Darwin
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ModelsSubcommandTests: XCTestCase {
     /// SPEC-011 R-3.10.5: every warm-set member is listed with its state and

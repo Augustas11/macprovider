@@ -1,5 +1,5 @@
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #616 canonical hand-off: a newer running binary must not silently re-exec
 /// into an older canonical install.

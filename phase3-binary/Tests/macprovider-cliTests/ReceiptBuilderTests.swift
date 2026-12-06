@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ReceiptBuilderTests: XCTestCase {
     // SPEC-015 §M.0 — v0.3 receipt MUST contain exactly these nine keys.

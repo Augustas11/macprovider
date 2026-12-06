@@ -4,7 +4,7 @@ import MLX
 import MLXLMCommon
 import MLXNN
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class LabDecodeTopKTests: XCTestCase {
     override func invokeTest() {

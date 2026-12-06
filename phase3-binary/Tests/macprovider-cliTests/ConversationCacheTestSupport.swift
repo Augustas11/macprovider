@@ -1,4 +1,4 @@
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 // Cache behavior fixtures need stable headroom even on busy, low-memory CI
 // runners. Memory-pressure tests pass their own bounded or unavailable probe.

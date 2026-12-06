@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-015 §N.13 (SPEC-015-R007) parity vectors and SPEC-001-R005 metadata.
 /// The fixture's signatures are RFC 8032 (deterministic). CryptoKit Ed25519

@@ -3,7 +3,7 @@ import CryptoKit
 import Network
 import Security
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ConsumeTrustedMetadataTransportMatrixTests: XCTestCase {
     private let buyerCredential = "matrix-upstream-buyer-credential"

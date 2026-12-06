@@ -1,7 +1,7 @@
 import Foundation
 import MLXLMCommon
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 final class DeepseekV4ContinuousBatchTests: XCTestCase {

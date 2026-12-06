@@ -3,7 +3,7 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-036 FR-21: the teacher-forced scorer gives the generating model's own

@@ -1,7 +1,7 @@
 import Foundation
 import MLXLMCommon
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// A policy that always says wait: proves the single-participant fast path
 /// never consults the policy.

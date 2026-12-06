@@ -3,7 +3,7 @@ import MacProviderCore
 import NIO
 import NIOHTTP1
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Real loopback HTTP requests exercise the route guard and shared inference
 /// pipeline without loading weights or entering a hardware inference path.

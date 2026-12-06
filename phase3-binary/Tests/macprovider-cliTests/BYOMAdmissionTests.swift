@@ -3,7 +3,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class BYOMAdmissionTests: XCTestCase {
     override func tearDown() {

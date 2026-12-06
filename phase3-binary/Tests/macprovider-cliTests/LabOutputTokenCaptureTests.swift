@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class LabOutputTokenCaptureTests: XCTestCase {
     func testUnsetAndEmptyPathAreNoOp() throws {

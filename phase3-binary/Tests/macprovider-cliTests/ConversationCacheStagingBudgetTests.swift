@@ -1,5 +1,5 @@
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Arithmetic only: no model, tensor allocation or memory-pressure mutation.
 final class ConversationCacheStagingBudgetTests: XCTestCase {

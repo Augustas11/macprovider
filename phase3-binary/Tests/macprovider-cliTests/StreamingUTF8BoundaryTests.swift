@@ -1,5 +1,5 @@
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #1690 E2E-F13: a token boundary inside a multi-byte UTF-8 character must
 /// not put U+FFFD on the buyer's stream, and the streamed bytes must equal

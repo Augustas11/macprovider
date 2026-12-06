@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import MacProviderCore
 
 /// SPEC-010-R009 / SPEC-046 v0.3.0 (#1690 M8): `mlxlm:` serves through

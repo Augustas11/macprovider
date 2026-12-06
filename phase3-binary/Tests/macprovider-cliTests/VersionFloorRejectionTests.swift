@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Issue #767 — a build below the coordinator's `required_binary_version` is
 /// closed with 4004 `version_unsupported`. Before this, the close fell through

@@ -2,7 +2,7 @@
 import Foundation
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// `native-mtp-bench --validate-policy-only` is the pre-downtime check: every
 /// frozen field the bench compares before its first model load must refuse by

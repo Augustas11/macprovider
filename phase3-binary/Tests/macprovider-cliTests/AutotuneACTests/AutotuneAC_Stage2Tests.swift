@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class AutotuneACStage2Tests: XCTestCase {
     /// AC-4: Stage 2 records median-of-N and rejects any-error cells; SPEC-013 lines 1389-1395.

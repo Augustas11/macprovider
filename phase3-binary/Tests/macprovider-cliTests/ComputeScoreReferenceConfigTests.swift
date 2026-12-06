@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-036 FR-26: the scorer-only reference mode is a strict boolean from
 /// YAML `compute_score_reference` or `MACPROVIDER_COMPUTE_SCORE_REFERENCE`.

@@ -2,7 +2,7 @@ import ArgumentParser
 import Darwin
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class BYOMOfferDryRunTests: XCTestCase {
     func testOfferCommandRequiresDryRunJSONFlags() async throws {

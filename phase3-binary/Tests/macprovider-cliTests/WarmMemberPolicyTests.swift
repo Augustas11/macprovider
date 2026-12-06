@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import MacProviderCore
 
 /// SPEC-001-R019: each warm member's continuous-batching self-check and

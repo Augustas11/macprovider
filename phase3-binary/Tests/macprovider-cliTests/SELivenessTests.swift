@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 // MARK: - SE Liveness Tests (Phase 1, Track P1-C)
 //

@@ -4,7 +4,7 @@ import MLXLLM
 import MLXLMCommon
 import MLXNN
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-024-R005 on the production CB backend (`PagedKVSharedForwardBackend`)

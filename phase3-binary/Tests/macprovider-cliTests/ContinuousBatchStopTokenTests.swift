@@ -1,6 +1,6 @@
 import MLX
 import MLXLMCommon
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 final class ContinuousBatchStopTokenTests: XCTestCase {

@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 private final class FakeWarmRuntime: WarmModelRuntime, @unchecked Sendable {
     let memoryBudgetMemberID: Int

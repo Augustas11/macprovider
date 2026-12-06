@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-001 FR-12 / SPEC-020 R-4.14 — validated local stop intent.
 final class StopIntentMarkerTests: XCTestCase {

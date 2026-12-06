@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-023-R009 / SPEC-038-R011 automatic served slots.
 final class AutoServedSlotsTests: XCTestCase {

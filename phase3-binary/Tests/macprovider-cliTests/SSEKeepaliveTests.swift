@@ -1,5 +1,5 @@
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class SSEKeepaliveTests: XCTestCase {
     private final class Sink: @unchecked Sendable {

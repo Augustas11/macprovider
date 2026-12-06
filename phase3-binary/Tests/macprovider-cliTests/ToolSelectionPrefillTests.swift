@@ -2,7 +2,7 @@ import Foundation
 import MacProviderCore
 import MLXLMCommon
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #2014: guaranteed selection starts generation inside the call (SPEC-018
 /// §3.11 call prefill) instead of relying on an instruction alone.

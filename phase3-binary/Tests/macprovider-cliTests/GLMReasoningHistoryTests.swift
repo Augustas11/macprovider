@@ -2,7 +2,7 @@ import Foundation
 import Jinja
 import MacProviderCore
 import MLXLMCommon
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// GLM-5.3's template renders an assistant turn's `reasoning_content` back as

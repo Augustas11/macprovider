@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Issue #2084: cross-language golden vectors for the SPEC-051 group messages and

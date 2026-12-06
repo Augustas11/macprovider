@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-001-R015: a tool call held whole still shows decode progress, and the
 /// progress carries no bytes, so the buyer-visible stream is unchanged.

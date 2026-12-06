@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ControlMetricsBuilderTests: XCTestCase {
     private func makeCapacity() -> ProviderCapacity {

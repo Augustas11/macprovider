@@ -3,7 +3,7 @@ import MacProviderCore
 import MLX
 import MLXLMCommon
 import MLXNN
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-018 §3.12 (v0.3.30): the GLM reasoning loop guard.

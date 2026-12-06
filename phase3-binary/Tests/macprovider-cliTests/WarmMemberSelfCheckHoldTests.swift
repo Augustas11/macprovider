@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-001-R019: a further warm member's self-check holds that member
 /// alone. The primary's slots, admission and in-flight work are never

@@ -2,7 +2,7 @@ import MLX
 import MLXLMCommon
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ServeSamplingHistoryTests: XCTestCase {
     private func requireMetal() throws {

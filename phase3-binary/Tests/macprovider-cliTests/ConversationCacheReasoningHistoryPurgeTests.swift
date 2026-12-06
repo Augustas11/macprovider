@@ -1,6 +1,6 @@
 import Foundation
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-018-R011 (#2467): the conversation cache purges its runtime's

@@ -1,7 +1,7 @@
 #if DEBUG || MACPROVIDER_LAB_HARNESS
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class NativeMTPJourneyRequestInventoryTests: XCTestCase {
     private func body(_ text: String = "Hello", stream: Bool = false) throws -> Data {

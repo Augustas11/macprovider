@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 import LocalAuthentication
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class NativeMTPRevocationFeedTests: XCTestCase {
     func testAcceptsSignedFeedAndPersistsRecoverableAnchor() throws {

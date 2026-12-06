@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-001-R018 advertised capacity: each `warm_models` entry's
 /// `throughput_tps_estimate` is its member's rate under the measured GPU

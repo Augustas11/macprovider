@@ -4,7 +4,7 @@ import MacProviderCore
 import NIO
 import NIOHTTP1
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class InferenceRelayLocalUsageTests: XCTestCase {
     private let modelID = "mlx-community/Test-Relay-Usage-Model"

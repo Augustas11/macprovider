@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-023 §3.7 artifact feed consumption (BYOM v0.2 slice 2c). The decode
 /// and binding rules are pinned by the shared corpus that the Python

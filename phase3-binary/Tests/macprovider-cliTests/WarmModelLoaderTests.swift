@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 private final class LoaderLog: @unchecked Sendable {
     private let lock = NSLock()

@@ -30,7 +30,7 @@ import Tokenizers
 import XCTest
 
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class PagedKVParityTests: XCTestCase {
 

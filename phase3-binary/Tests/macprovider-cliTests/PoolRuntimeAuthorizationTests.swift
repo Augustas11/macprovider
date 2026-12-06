@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-015 §N.12 (v0.4.10, SPEC-015-R006, #1690 M5): tolerant parsing of the
 /// `pool_runtime_authorization` settlement-metadata member, the per-request

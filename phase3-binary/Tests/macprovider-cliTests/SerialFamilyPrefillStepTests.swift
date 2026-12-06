@@ -2,7 +2,7 @@ import Foundation
 import MLX
 import MLXLLM
 import MLXLMCommon
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// #2415: Llama 3.x and dense Qwen3 prefill serial prompts in 2048-token

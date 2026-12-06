@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Closes the wire-schema seam between the shell recovery code in
 /// `phase3-binary/dist/install.sh` and the Swift lifecycle stores. Three R2

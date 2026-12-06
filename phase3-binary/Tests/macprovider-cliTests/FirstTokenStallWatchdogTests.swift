@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Issue #2364: first-token stall watchdog trip, recovery and backoff.
 final class FirstTokenStallWatchdogTests: XCTestCase {

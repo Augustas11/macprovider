@@ -1,6 +1,6 @@
 import ArgumentParser
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class AutotuneCommandTests: XCTestCase {
     /// #742 AC-3: paid --recommend never inherits a 60 s TTFT default;

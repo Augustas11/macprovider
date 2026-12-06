@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class CompatibilitySetManifestTests: XCTestCase {
     func testDistributedRollbackPlanMatchesSupportedExecutionContract() throws {

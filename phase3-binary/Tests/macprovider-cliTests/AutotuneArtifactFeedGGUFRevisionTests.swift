@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-023 v0.16.0 (#1690 M1, B3a): a `gguf` artifact sourced by
 /// `huggingface_revision` with a REQUIRED `file_path`. The CLI must accept the

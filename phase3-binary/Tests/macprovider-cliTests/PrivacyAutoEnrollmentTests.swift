@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-049-R024 provider automatic mode and eligibility fallbacks.
 final class PrivacyAutoEnrollmentTests: XCTestCase {

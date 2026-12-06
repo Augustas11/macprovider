@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #2036: every release file streams under a hard byte cap. An oversized body
 /// is cancelled while it streams and leaves no file behind.

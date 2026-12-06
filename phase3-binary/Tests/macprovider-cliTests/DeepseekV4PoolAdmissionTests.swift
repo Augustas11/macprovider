@@ -1,6 +1,6 @@
 import Foundation
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 final class DeepseekV4PoolAdmissionTests: XCTestCase {

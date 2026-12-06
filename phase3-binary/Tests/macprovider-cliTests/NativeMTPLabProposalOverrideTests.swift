@@ -1,6 +1,6 @@
 #if DEBUG || MACPROVIDER_LAB_HARNESS
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// JOURNEY-NATIVE-MTP-SERVING step-05 lab fault injection: the override only
 /// touches matching rows, rewrites every proposal to a different in-range

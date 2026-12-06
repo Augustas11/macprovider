@@ -1,7 +1,7 @@
 import MLX
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// oMLX equal-depth cohorts and DeepInfer batch-invariant target sampling.
 final class NativeMTPPackedVerificationSchedulingTests: XCTestCase {

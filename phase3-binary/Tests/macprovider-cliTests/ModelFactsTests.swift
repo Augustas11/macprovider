@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-044-R015: model facts on catalog-economics rows.
 final class ModelFactsTests: XCTestCase {

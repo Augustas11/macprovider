@@ -1,6 +1,6 @@
 import Foundation
 import MLX
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-038 FR-CB9 (v0.3.61/v0.3.62, Related: #2462): the task-local request
@@ -22,7 +22,7 @@ final class SmallMRouteScopeTests: XCTestCase {
     func testBuildSetsTheMLXThreadRouteFromTheTaskRouteAndRestoresIt() async throws {
         let outside = currentSmallMRoute()
         XCTAssertEqual(outside, processSmallMRoute())
-        for route in [macprovider_cli.SmallMRoute.rowInvariant, .stockOrder] {
+        for route in [MacProviderCLILib.SmallMRoute.rowInvariant, .stockOrder] {
             let seen = try await SmallMRouteScope.run(route) {
                 await Task.yield()
                 let inBuild = try SmallMRouteScope.build { currentSmallMRoute() }
@@ -112,7 +112,7 @@ final class SmallMRouteScopeTests: XCTestCase {
         ]
         for (architecture, os, expected) in cases {
             XCTAssertEqual(
-                macprovider_cli.SmallMRoute.naxAvailable(architecture: architecture, osSupportsNAX: os),
+                MacProviderCLILib.SmallMRoute.naxAvailable(architecture: architecture, osSupportsNAX: os),
                 expected, "\(architecture) os=\(os)"
             )
         }

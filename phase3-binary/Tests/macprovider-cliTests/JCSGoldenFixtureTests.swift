@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-015 v0.3 §M.0 / §M.1.5 — golden fixtures locking the
 /// byte-exact JCS canonical encoding of the 9-field tuple so the

@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 private final class BootLog: @unchecked Sendable {
     private let lock = NSLock()

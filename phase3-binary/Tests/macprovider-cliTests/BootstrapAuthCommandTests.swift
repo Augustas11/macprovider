@@ -1,6 +1,6 @@
 import XCTest
 import Darwin
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class BootstrapAuthCommandTests: XCTestCase {
     func testCredentialBootstrapPrincipalRequiresExactLowercase128BitSuffix() {

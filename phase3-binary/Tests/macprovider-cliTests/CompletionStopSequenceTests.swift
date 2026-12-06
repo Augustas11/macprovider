@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class CompletionStopSequenceTests: XCTestCase {
     private func request(model: String = "mlx-community/Qwen3-8B-4bit") throws -> ChatCompletionRequest {

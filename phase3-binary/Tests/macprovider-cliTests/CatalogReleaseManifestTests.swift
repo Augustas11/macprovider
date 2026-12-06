@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-023 §3.8 (SPEC-023-R028): the signed release manifest. Every key here
 /// is a throwaway test key generated per test.

@@ -2,7 +2,7 @@ import Foundation
 import MLXLMCommon
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class HTTPServerSwapTests: XCTestCase {
     func testInferenceProceedsWhenReady() async throws {

@@ -1,6 +1,6 @@
 import Foundation
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// #2259: GLM-5.3-Flash sometimes writes one malformed call in a multi-call
@@ -49,7 +49,7 @@ final class GLMPartialToolCallTests: XCTestCase {
 
     private struct Streamed {
         var content = ""
-        var calls: [macprovider_cli.ToolCall] = []
+        var calls: [MacProviderCLILib.ToolCall] = []
     }
 
     /// Feeds the output one character at a time, then finishes.

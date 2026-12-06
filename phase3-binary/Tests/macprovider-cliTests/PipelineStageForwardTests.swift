@@ -4,7 +4,7 @@ import MLXLLM
 import MLXLMCommon
 import MLXNN
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Issue #2084: a model split into pipeline stages must produce the same logits as

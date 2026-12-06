@@ -1,6 +1,6 @@
 import Foundation
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// #2189: the abliterated GLM-5.3-Flash build sometimes writes a `<tool_call>`
@@ -66,7 +66,7 @@ final class GLMStrayMarkupOutputTests: XCTestCase {
         var reasoning = ""
         var content = ""
         var midStreamToolDeltas = 0
-        var calls: [macprovider_cli.ToolCall] = []
+        var calls: [MacProviderCLILib.ToolCall] = []
     }
 
     /// Feeds the output as growing prefixes cut at `ends`, then finishes.

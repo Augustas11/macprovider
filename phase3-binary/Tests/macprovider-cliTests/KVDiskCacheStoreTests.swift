@@ -4,7 +4,7 @@ import MacProviderCore
 import MLX
 import MLXLMCommon
 import Security
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-037 store-core conformance: write→read round trip on synthetic layer state,

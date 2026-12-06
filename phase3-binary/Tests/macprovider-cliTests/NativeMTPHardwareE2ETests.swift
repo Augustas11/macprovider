@@ -7,7 +7,7 @@ import Tokenizers
 import XCTest
 
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Opt-in real-model coverage for the native Qwen3.5 MTP serving path.
 ///

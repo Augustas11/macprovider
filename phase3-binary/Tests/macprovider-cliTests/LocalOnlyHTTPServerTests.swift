@@ -1,7 +1,7 @@
 import Foundation
 import NIOHTTP1
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class LocalOnlyHTTPServerTests: XCTestCase {
     private let validKey = "mlbu_local_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

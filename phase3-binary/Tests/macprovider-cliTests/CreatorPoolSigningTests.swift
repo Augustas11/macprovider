@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Golden vectors produced by the coordinator's Go encoders
 /// (phase4-coordinator/internal/poolmanifest and internal/trustpool) for the

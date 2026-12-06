@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class AcceptanceCandidateMetadataTests: XCTestCase {
     private let commit = String(repeating: "a", count: 40)

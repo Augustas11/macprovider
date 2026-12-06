@@ -1,5 +1,5 @@
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Pure-logic coverage for the #1690 `msb-loopback` harness. The live
 /// llama-server run is lab evidence, not a unit test.

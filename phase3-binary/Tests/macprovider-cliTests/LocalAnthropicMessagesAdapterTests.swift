@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class LocalAnthropicMessagesAdapterTests: XCTestCase {
     private func data(_ value: Any) throws -> Data { try JSONSerialization.data(withJSONObject: value) }

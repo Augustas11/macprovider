@@ -2,7 +2,7 @@ import Foundation
 import Jinja
 import MLXLMCommon
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 final class ReasoningEffortTests: XCTestCase {

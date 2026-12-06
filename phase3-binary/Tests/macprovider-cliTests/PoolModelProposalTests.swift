@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// #1816 `models propose`: the closed `pool_model_proposal.v1` bundle.
 final class PoolModelProposalTests: XCTestCase {

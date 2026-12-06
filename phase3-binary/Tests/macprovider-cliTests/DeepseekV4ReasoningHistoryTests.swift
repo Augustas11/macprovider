@@ -1,7 +1,7 @@
 import Foundation
 import MacProviderCore
 import MLXLMCommon
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 final class DeepseekV4ReasoningHistoryTests: XCTestCase {

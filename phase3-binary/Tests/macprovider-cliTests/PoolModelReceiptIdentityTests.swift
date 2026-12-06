@@ -1,5 +1,5 @@
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-022-R013.3 (#1816 freeze R1 SECURITY M3): a pool_manifest attempt's
 /// receipt identity is the pool-scoped `pool_model_id`, while the relayed

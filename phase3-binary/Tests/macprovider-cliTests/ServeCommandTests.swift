@@ -4,7 +4,7 @@ import Foundation
 import MacProviderCore
 import MalibuEngineProtocol
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class ServeCommandTests: XCTestCase {
     func testV1853FirstHopFencesRecurringReloadHelperBeforeStartupWork() throws {

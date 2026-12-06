@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Start-up hashes every weight file once: the preflight records each file's
 /// hash and identity, and the post-load check and weights manifest reuse it

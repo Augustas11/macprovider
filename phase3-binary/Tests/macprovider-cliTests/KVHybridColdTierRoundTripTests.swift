@@ -2,7 +2,7 @@ import Foundation
 import MLX
 import MLXLMCommon
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// #2015 — SPEC-037 R015 codec-v2 capture on hybrid (recurrent + attention)

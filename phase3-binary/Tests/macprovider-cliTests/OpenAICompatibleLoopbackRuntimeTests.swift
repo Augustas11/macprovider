@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import MacProviderCore
 
 /// Issue #1569 CLI side: `macprovider-cli serve` can run an `ollama_loopback`

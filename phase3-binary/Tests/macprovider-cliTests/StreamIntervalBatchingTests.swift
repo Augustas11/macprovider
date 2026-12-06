@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 // T3-01 token/chunk batching: verify streamInterval reduces WS sendChunk calls
 // without losing content. Tests count inference_response_chunk frames to confirm

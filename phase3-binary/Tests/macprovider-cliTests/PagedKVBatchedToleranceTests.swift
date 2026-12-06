@@ -1,6 +1,6 @@
 import XCTest
 
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// SPEC-038 FR-CB6 batched-vs-serial "accepted numerical tolerance" unit tests.
 ///

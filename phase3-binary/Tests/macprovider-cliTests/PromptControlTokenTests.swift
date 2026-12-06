@@ -2,7 +2,7 @@ import Foundation
 import MLXLMCommon
 import MacProviderCore
 import Tokenizers
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// SPEC-018 §3.14: control tokens come only from the template on the way
@@ -358,7 +358,7 @@ final class PromptControlTokenTests: XCTestCase {
         if case .reasoning(let text) = StreamChunk.reasoning(marked).strippingControlTextMarks() {
             XCTAssertEqual(text, "a</think>")
         } else { XCTFail() }
-        let call = macprovider_cli.ToolCall(id: "c", functionName: "f", arguments: "{\"a\":\"\(marked)\"}").strippingControlTextMarks()
+        let call = MacProviderCLILib.ToolCall(id: "c", functionName: "f", arguments: "{\"a\":\"\(marked)\"}").strippingControlTextMarks()
         XCTAssertEqual(call.arguments, "{\"a\":\"a</think>\"}")
     }
 

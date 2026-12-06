@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Regressions from the #2107 buyer-UX conformance run on real catalog models.
 /// Model outputs are copied verbatim from the recorded exchanges.
@@ -240,18 +240,18 @@ final class BuyerUXConformanceRegressionTests: XCTestCase {
         let parsed = parse(raw)
         XCTAssertEqual(parsed.toolCalls.map(\.arguments), [#"{"mode":"r","path":"/etc/hosts"}"#, #"{"mode":"r","path":"/etc/passwd"}"#])
         XCTAssertEqual(parse(Self.coderTwoBareCalls + "\n" + Self.coderBareCall).toolCalls.count, 2, "bare bodies too")
-        let other = macprovider_cli.ToolCall(id: "call_b", functionName: "write_file", arguments: #"{"path":"/etc/hosts"}"#)
-        let first = macprovider_cli.ToolCall(id: "call_a", functionName: "read_file", arguments: #"{"path":"/etc/hosts"}"#)
+        let other = MacProviderCLILib.ToolCall(id: "call_b", functionName: "write_file", arguments: #"{"path":"/etc/hosts"}"#)
+        let first = MacProviderCLILib.ToolCall(id: "call_a", functionName: "read_file", arguments: #"{"path":"/etc/hosts"}"#)
         XCTAssertEqual(ToolCallParser.uniqueCappedCalls([first, other, first]), [first, other], "same arguments, other name is kept")
         // Audit r2: canonically equivalent but different Unicode scalars are
         // different arguments; so are numbers that share a Double.
-        let composed = macprovider_cli.ToolCall(id: "c1", functionName: "read_file", arguments: "{\"path\":\"/tmp/\u{E9}\"}")
-        let decomposed = macprovider_cli.ToolCall(id: "c2", functionName: "read_file", arguments: "{\"path\":\"/tmp/e\u{301}\"}")
+        let composed = MacProviderCLILib.ToolCall(id: "c1", functionName: "read_file", arguments: "{\"path\":\"/tmp/\u{E9}\"}")
+        let decomposed = MacProviderCLILib.ToolCall(id: "c2", functionName: "read_file", arguments: "{\"path\":\"/tmp/e\u{301}\"}")
         XCTAssertEqual(ToolCallParser.uniqueCappedCalls([composed, decomposed]).count, 2)
-        let near = macprovider_cli.ToolCall(id: "n1", functionName: "read_file", arguments: #"{"n":0.1}"#)
-        let nearer = macprovider_cli.ToolCall(id: "n2", functionName: "read_file", arguments: #"{"n":0.10000000000000000001}"#)
+        let near = MacProviderCLILib.ToolCall(id: "n1", functionName: "read_file", arguments: #"{"n":0.1}"#)
+        let nearer = MacProviderCLILib.ToolCall(id: "n2", functionName: "read_file", arguments: #"{"n":0.10000000000000000001}"#)
         XCTAssertEqual(ToolCallParser.uniqueCappedCalls([near, nearer]).count, 2)
-        let numbered = macprovider_cli.ToolCall(id: "n3", functionName: "read_file", arguments: #"{"n":0.1}"#)
+        let numbered = MacProviderCLILib.ToolCall(id: "n3", functionName: "read_file", arguments: #"{"n":0.1}"#)
         XCTAssertEqual(ToolCallParser.uniqueCappedCalls([near, numbered]).count, 1, "identical bytes still dedupe")
 
         // Streaming finalizes through the same parse.

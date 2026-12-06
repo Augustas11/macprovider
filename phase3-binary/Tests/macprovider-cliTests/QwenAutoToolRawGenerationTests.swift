@@ -6,7 +6,7 @@ import MLXLLM
 import MLXLMCommon
 import MacProviderCore
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 /// Offline diagnostic, NOT tool-calling acceptance. Run this test alone on the
 /// designated Studio: its hard 180-second watchdog exits the test process (124).

@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 private final class RecordingCreatorTransport: CreatorTransport, @unchecked Sendable {
     private let lock = NSLock()

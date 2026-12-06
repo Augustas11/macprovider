@@ -2,7 +2,7 @@ import Foundation
 import MLXLMCommon
 import MacProviderCore
 import Tokenizers
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// DeepSeek-V4 prompt encoding and DSML output parsing against the model's own
@@ -145,7 +145,7 @@ final class DeepseekV4EncodingTests: XCTestCase {
         }
     }
 
-    private func parse(_ raw: String, schemas: [String: MacProviderCore.JSONValue]? = nil) -> [macprovider_cli.ToolCall] {
+    private func parse(_ raw: String, schemas: [String: MacProviderCore.JSONValue]? = nil) -> [MacProviderCLILib.ToolCall] {
         ToolCallParser.parseToolCalls(
             rawOutput: raw, grammar: .dsml, modelID: Self.model,
             allowedFunctionNames: ["read_file", "search", "no_description"], schemas: schemas

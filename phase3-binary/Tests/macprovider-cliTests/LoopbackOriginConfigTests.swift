@@ -1,6 +1,6 @@
 import XCTest
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 // #1690 freeze audit R1 ARCH-3: the generic loopback origin loads from yaml
 // `loopback_origin` and env `MACPROVIDER_LOOPBACK_ORIGIN` (env wins), and the

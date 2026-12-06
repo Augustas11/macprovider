@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 
 final class NativeVisionAdvertisementTests: XCTestCase {
     private let artifactHash = String(repeating: "a", count: 64)

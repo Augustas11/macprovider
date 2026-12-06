@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 @testable import MacProviderCore
-@testable import macprovider_cli
+@testable import MacProviderCLILib
 import XCTest
 
 /// Issue #2084 freeze audit round 1: the head engine, member stage and member
