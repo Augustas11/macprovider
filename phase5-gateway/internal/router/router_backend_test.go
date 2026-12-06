@@ -1335,7 +1335,7 @@ func TestRouterBackendRound3TimeoutAndStreamCapSuite(t *testing.T) {
 	cfg.Coordinator.ServiceToken = "service-token"
 	testRouterBackendConfig(coordSrv.URL, upstreamSrv.URL)(&cfg)
 	cfg.RouterBackend.TimeoutSeconds = 1
-	cfg.Timeouts.NonStreamRequestSeconds = 3
+	cfg.Timeouts.NonStreamRequestSeconds = 2
 	cfg.Timeouts.CoordinatorConnectSeconds = 1
 	cfg.RouterBackend.BreakerFailureThreshold = 2
 	cfg.RouterBackend.Models[0].MaxOutputTokens = 16384
@@ -1413,31 +1413,46 @@ func TestRouterBackendRound3TimeoutAndStreamCapSuite(t *testing.T) {
 		t.Fatal("post-dispatch client disconnects must not open breaker")
 	}
 
-	// R3-M1 (upstream header timeout): both stream=true (ResponseHeaderTimeout=1s) and stream=false (upCtx=3s) return 504, settle 0 credits, and open breaker after 2 timeouts.
-	for _, tc := range []struct {
-		name   string
-		stream string
-	}{
-		{"stream_header_timeout", "true"},
-		{"nonstream_header_timeout", "false"},
-	} {
-		reqTO := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":`+tc.stream+`,"messages":[{"role":"user","content":"hi"}]}`))
+	// R4-M1 (non-stream post-dispatch generation deadline): 2 consecutive slow non-stream timeouts return 504, settle 0 credits, and do NOT strike global breaker.
+	for attempt := 0; attempt < 2; attempt++ {
+		reqNS := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":false,"messages":[{"role":"user","content":"hi"}]}`))
+		reqNS.Header.Set("Content-Type", "application/json")
+		reqNS.Header.Set("Authorization", "Bearer "+key)
+		recNS := httptest.NewRecorder()
+		h.ServeHTTP(recNS, reqNS)
+		if recNS.Code != http.StatusGatewayTimeout {
+			t.Fatalf("R4-M1 attempt %d expected 504, got %d %s", attempt, recNS.Code, recNS.Body.String())
+		}
+		closedMu.Lock()
+		nsClose := closedReqs[len(closedReqs)-1]
+		closedMu.Unlock()
+		if nsClose.UseBound || nsClose.PromptTokens != 0 || nsClose.CompletionTokens != 0 || nsClose.SettleReason != "upstream_header_timeout" {
+			t.Fatalf("R4-M1 attempt %d expected 0-credit upstream_header_timeout, got %+v", attempt, nsClose)
+		}
+	}
+	if srv.routerBackend.breakerOpen(fixedNow()) {
+		t.Fatal("R4-M1 non-stream post-dispatch deadline must not open global breaker")
+	}
+
+	// R3-M1 (stream upstream header timeout): 2 consecutive stream=true ResponseHeaderTimeouts return 504, settle 0 credits, and trip global breaker at threshold=2.
+	for attempt := 0; attempt < 2; attempt++ {
+		reqTO := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
 		reqTO.Header.Set("Content-Type", "application/json")
 		reqTO.Header.Set("Authorization", "Bearer "+key)
 		recTO := httptest.NewRecorder()
 		h.ServeHTTP(recTO, reqTO)
 		if recTO.Code != http.StatusGatewayTimeout {
-			t.Fatalf("R3-M1 %s expected 504, got %d %s", tc.name, recTO.Code, recTO.Body.String())
+			t.Fatalf("R3-M1 attempt %d expected 504, got %d %s", attempt, recTO.Code, recTO.Body.String())
 		}
 		closedMu.Lock()
 		toClose := closedReqs[len(closedReqs)-1]
 		closedMu.Unlock()
 		if toClose.UseBound || toClose.PromptTokens != 0 || toClose.CompletionTokens != 0 || toClose.SettleReason != "upstream_header_timeout" {
-			t.Fatalf("R3-M1 %s expected 0-credit upstream_header_timeout, got %+v", tc.name, toClose)
+			t.Fatalf("R3-M1 attempt %d expected 0-credit upstream_header_timeout, got %+v", attempt, toClose)
 		}
 	}
 	if !srv.routerBackend.breakerOpen(fixedNow()) {
-		t.Fatal("R3-M1 expected upstream header timeouts to trip global breaker at threshold=2")
+		t.Fatal("R3-M1 expected stream upstream header timeouts to trip global breaker at threshold=2")
 	}
 }
 

@@ -992,7 +992,13 @@ func (s *Server) handleRoutedChat(
 			return
 		}
 		if errors.Is(upCtx.Err(), context.DeadlineExceeded) || isTimeoutError(err) {
-			s.routerBackend.recordFailure(s.now().UTC())
+			// Do not strike the global circuit breaker on post-dispatch non-streaming
+			// generation deadlines (a slow/large max_tokens generation is buyer-shaped
+			// and must not let one account trip the breaker for all buyers at 0 cost).
+			// Stream header timeouts, dial/TLS timeouts (!reqSent), and 5xx still strike.
+			if chat.Stream || !reqSent || !errors.Is(upCtx.Err(), context.DeadlineExceeded) {
+				s.routerBackend.recordFailure(s.now().UTC())
+			}
 			closeHold(0, 0, false, "upstream_header_timeout")
 			demand.markGatewayFailure(http.StatusGatewayTimeout, "routed_backend_unavailable")
 			writeError(w, http.StatusGatewayTimeout, "api_error", "routed_backend_unavailable", "Routed backend request timed out")
