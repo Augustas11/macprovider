@@ -1543,11 +1543,27 @@ struct SelfUpdate {
             }
             throw error
         }
+        var preparedHandoffInputs: (providerID: String, targetSHA256: String)?
+        if maintenanceLease != nil, let current {
+            do {
+                guard let providerID = providerID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !providerID.isEmpty else {
+                    throw ProviderLifecycleLeaseError.invalidHandoffField("provider_id")
+                }
+                preparedHandoffInputs = (
+                    providerID: providerID,
+                    targetSHA256: try AutoUpdateMarkerStore.sha256(file: current)
+                )
+            } catch {
+                try restoreAppliedUpdate(pendingMarker)
+                throw error
+            }
+        }
         let preReloadedEngineForRestart = restartLaunchd == nil
             && replaceBinary == nil
-            && hasInstalledProviderLaunchdPlist()
+            && Self.hasInstalledProviderLaunchdPlist()
         if preReloadedEngineForRestart {
-            let leaseDuration = TimeInterval(compatibilityManifest?.maintenanceLeaseSeconds ?? 10 * 60)
+            let leaseDuration = TimeInterval(max(60, compatibilityManifest?.maintenanceLeaseSeconds ?? 10 * 60))
             let lease = maintenanceLease
             let renewalTask: Task<Void, Never>? = lease.map { activeLease in
                 let store = lifecycleLeaseStore
@@ -1595,25 +1611,21 @@ struct SelfUpdate {
                 )
             }
         }
-        if let lease = maintenanceLease, let current {
+        if let lease = maintenanceLease, let current, let preparedHandoffInputs {
             do {
-                guard let providerID = providerID?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !providerID.isEmpty else {
-                    throw ProviderLifecycleLeaseError.invalidHandoffField("provider_id")
-                }
                 _ = try lifecycleLeaseStore.prepareStartupHandoff(
                     maintenanceLeaseID: lease.leaseID,
                     operationID: lifecycleOperationID,
-                    providerID: providerID,
+                    providerID: preparedHandoffInputs.providerID,
                     serviceIdentity: Self.launchdLabel,
                     targetExecutablePath: current.path,
-                    targetExecutableSHA256: try AutoUpdateMarkerStore.sha256(file: current),
+                    targetExecutableSHA256: preparedHandoffInputs.targetSHA256,
                     handoffDuration: 60,
                     startupLeaseDuration: TimeInterval(compatibilityManifest?.readinessTimeoutSeconds ?? 300)
                 )
                 startupHandoffPrepared = true
             } catch {
-                try restoreAppliedUpdate(pendingMarker)
+                try restoreAppliedUpdate(pendingMarker, reloadLaunchdJobs: preReloadedEngineForRestart)
                 throw error
             }
         }
@@ -2132,7 +2144,7 @@ struct SelfUpdate {
         return false
     }
 
-    private func hasInstalledProviderLaunchdPlist(
+    static func hasInstalledProviderLaunchdPlist(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> Bool {
         let launchAgents = homeDirectory.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
@@ -2148,7 +2160,7 @@ struct SelfUpdate {
 
     private func restartLaunchdIfInstalled(reloadEngine: Bool = true) throws {
         let homeDirectory = FileManager.default.homeDirectoryForCurrentUser
-        guard hasInstalledProviderLaunchdPlist(homeDirectory: homeDirectory) else {
+        guard Self.hasInstalledProviderLaunchdPlist(homeDirectory: homeDirectory) else {
             return
         }
         do {
@@ -2294,16 +2306,15 @@ struct SelfUpdate {
         return rc == 0
     }
 
-    static func reloadRestoredEngineLaunchdIfNeeded(
+    static func bootstrapEngineLaunchdIfNeeded(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         uid: uid_t = getuid(),
         serviceLoaded: (String) throws -> Bool = { try SelfUpdate.launchctlServiceLoadedOrThrow(label: $0) },
         servicePresent: (String) throws -> Bool = SelfUpdate.launchctlServicePresent,
         runLaunchctl: ([String], Bool) throws -> Void = { arguments, allowFailure in
             _ = try SelfUpdate.runLaunchctlCommand(arguments: arguments, allowFailure: allowFailure)
-        },
-        waitForEngineSocket: ((URL, uid_t) throws -> Void)? = nil
-    ) throws {
+        }
+    ) throws -> Bool {
         let enginePlist = homeDirectory
             .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
             .appendingPathComponent("\(engineLaunchdLabel).plist")
@@ -2320,11 +2331,7 @@ struct SelfUpdate {
                 try runLaunchctl(["bootout", "\(domain)/\(engineLaunchdLabel)"], true)
             }
             try runLaunchctl(["bootstrap", domain, enginePlist.path], false)
-            if let waitForEngineSocket {
-                try waitForEngineSocket(homeDirectory, uid)
-            } else {
-                try defaultWaitForEngineSocket(homeDirectory: homeDirectory, uid: uid, serviceLoaded: serviceLoaded)
-            }
+            return true
         } else if (try? servicePresent(engineLaunchdLabel)) == true {
             try fenceLaunchdServiceIfPresent(
                 label: engineLaunchdLabel,
@@ -2334,6 +2341,46 @@ struct SelfUpdate {
             )
         } else if (try? serviceLoaded(engineLaunchdLabel)) == true {
             try runLaunchctl(["bootout", "\(domain)/\(engineLaunchdLabel)"], true)
+        }
+        return false
+    }
+
+    static func waitForBootstrappedEngineSocket(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        uid: uid_t = getuid(),
+        serviceLoaded: (String) throws -> Bool = { try SelfUpdate.launchctlServiceLoadedOrThrow(label: $0) },
+        waitForEngineSocket: ((URL, uid_t) throws -> Void)? = nil
+    ) throws {
+        if let waitForEngineSocket {
+            try waitForEngineSocket(homeDirectory, uid)
+        } else {
+            try defaultWaitForEngineSocket(homeDirectory: homeDirectory, uid: uid, serviceLoaded: serviceLoaded)
+        }
+    }
+
+    static func reloadRestoredEngineLaunchdIfNeeded(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        uid: uid_t = getuid(),
+        serviceLoaded: (String) throws -> Bool = { try SelfUpdate.launchctlServiceLoadedOrThrow(label: $0) },
+        servicePresent: (String) throws -> Bool = SelfUpdate.launchctlServicePresent,
+        runLaunchctl: ([String], Bool) throws -> Void = { arguments, allowFailure in
+            _ = try SelfUpdate.runLaunchctlCommand(arguments: arguments, allowFailure: allowFailure)
+        },
+        waitForEngineSocket: ((URL, uid_t) throws -> Void)? = nil
+    ) throws {
+        if try bootstrapEngineLaunchdIfNeeded(
+            homeDirectory: homeDirectory,
+            uid: uid,
+            serviceLoaded: serviceLoaded,
+            servicePresent: servicePresent,
+            runLaunchctl: runLaunchctl
+        ) {
+            try waitForBootstrappedEngineSocket(
+                homeDirectory: homeDirectory,
+                uid: uid,
+                serviceLoaded: serviceLoaded,
+                waitForEngineSocket: waitForEngineSocket
+            )
         }
     }
 

@@ -735,6 +735,7 @@ actor ProviderStatus {
     /// native-MTP admission. No path may publish `ready` or `busy` or reopen
     /// local admission under it.
     private var restartDrainFence = false
+    private var awaitingRemoteEngineLoad: Bool
     private var localCapacityWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 
     init(
@@ -757,6 +758,7 @@ actor ProviderStatus {
         self.modelHashAlgorithm = modelHashAlgorithm
         self.weightsManifestSHA256 = weightsManifestSHA256
         self.modelLoaded = modelLoaded
+        self.awaitingRemoteEngineLoad = !modelLoaded
         self.capacity = capacity
         self.status = modelLoaded ? .ready : .unavailable
         self.preflightCell = ProviderPreflightCell(ProviderPreflightView(
@@ -932,7 +934,6 @@ actor ProviderStatus {
     private var cbAdmissionHoldObserver: (@Sendable () async -> Void)?
     private var servedSlotsObserver: (@Sendable (Int) async -> Void)?
     private var pendingRemoteCBHold: (active: Bool, expectedEndAt: Date?)?
-    private var remoteCBHoldEpoch: UInt64 = 0
 
     func setCBAdmissionHoldObserver(_ observer: (@Sendable () async -> Void)?) {
         cbAdmissionHoldObserver = observer
@@ -1294,27 +1295,23 @@ actor ProviderStatus {
         transition(to: newState, reason: reason)
     }
 
-    private static func shouldPromoteUnavailableToReadyOnRemoteLoad(reason: String) -> Bool {
-        switch reason {
-        case "engine_ipc_disconnected", "remote_model_unloaded", "model_not_loaded":
-            return true
-        default:
-            return false
-        }
-    }
-
     func markRemoteEngineDisconnected(reason: String = "engine_ipc_disconnected") {
         modelLoaded = false
         if status != .draining {
             transition(to: .unavailable, reason: reason)
+            if !operatorPauseFence && !localCreativeHold && !restartDrainFence {
+                awaitingRemoteEngineLoad = true
+            }
+        } else {
+            awaitingRemoteEngineLoad = false
         }
         publishPreflightView()
     }
 
     func markRemoteEngineReconnected(reason: String = "engine_ipc_reconnected") {
         guard modelLoaded,
-              status == .unavailable,
-              Self.shouldPromoteUnavailableToReadyOnRemoteLoad(reason: transitionReason) else {
+              awaitingRemoteEngineLoad,
+              status == .unavailable else {
             return
         }
         transition(to: .ready, reason: reason)
@@ -1816,7 +1813,6 @@ actor ProviderStatus {
         cbSelfCheckAdmissionHoldExpectedEndAt: Date? = nil
     ) async {
         if let cbSelfCheckAdmissionHoldActive {
-            remoteCBHoldEpoch &+= 1
             if cbSelfCheckAdmissionHoldActive {
                 if cbAdmissionHold.active {
                     if cbAdmissionHold.expectedEndAt != cbSelfCheckAdmissionHoldExpectedEndAt {
@@ -1853,9 +1849,13 @@ actor ProviderStatus {
             if !modelLoaded {
                 if status != .draining {
                     transition(to: .unavailable, reason: "remote_model_unloaded")
+                    if !operatorPauseFence && !localCreativeHold && !restartDrainFence {
+                        awaitingRemoteEngineLoad = true
+                    }
+                } else {
+                    awaitingRemoteEngineLoad = false
                 }
-            } else if status == .unavailable,
-                      Self.shouldPromoteUnavailableToReadyOnRemoteLoad(reason: transitionReason) {
+            } else if status == .unavailable, awaitingRemoteEngineLoad {
                 transition(to: .ready, reason: "remote_model_loaded")
             }
             publishPreflightView()
@@ -1987,6 +1987,8 @@ actor ProviderStatus {
         } else {
             if modelLoaded && !operatorPauseFence && status == .unavailable {
                 transition(to: .ready, reason: "local_creative_hold_ended")
+            } else if !modelLoaded && !operatorPauseFence && !restartDrainFence && status == .unavailable {
+                awaitingRemoteEngineLoad = true
             }
             reopenLocalAdmission()
             wakeLocalCapacityWaiters()
@@ -2043,6 +2045,17 @@ actor ProviderStatus {
         var newState = requestedState
         var reason = requestedReason
         var activatedPendingCBHold = false
+        if requestedState == .ready || requestedState == .busy {
+            if operatorPauseFence || localCreativeHold || restartDrainFence {
+                awaitingRemoteEngineLoad = false
+            } else if !modelLoaded {
+                awaitingRemoteEngineLoad = true
+            } else {
+                awaitingRemoteEngineLoad = false
+            }
+        } else {
+            awaitingRemoteEngineLoad = false
+        }
         if (operatorPauseFence || localCreativeHold), newState == .ready || newState == .busy {
             newState = .unavailable
             reason = operatorPauseFence ? "operator_paused" : "local_creative_hold"

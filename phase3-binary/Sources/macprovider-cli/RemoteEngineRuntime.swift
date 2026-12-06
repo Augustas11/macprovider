@@ -33,15 +33,30 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     private var expectedModelValidator: (@Sendable (EngineRuntimeSnapshot?) throws -> Void)?
     private var isHandlingDisconnect = false
     private var isDetached = false
-    private var updaterEngineReloadInProgress = false
+    private let maintenanceLeaseActive: @Sendable () -> Bool
+    private var updaterEngineReloadSuppressUntil: Date?
 
-    func setUpdaterEngineReloadInProgress(_ inProgress: Bool) {
-        updaterEngineReloadInProgress = inProgress
-        if !inProgress, !isDetached, !client.isConnected, !isHandlingDisconnect {
-            Task { [weak self] in
-                await self?.handleChannelDisconnected()
+    func setUpdaterEngineReloadInProgress(_ inProgress: Bool, maxDurationSeconds: TimeInterval = 1_020) {
+        if inProgress {
+            updaterEngineReloadSuppressUntil = Date().addingTimeInterval(max(1, maxDurationSeconds))
+        } else {
+            updaterEngineReloadSuppressUntil = nil
+            if !isDetached, !client.isConnected, !isHandlingDisconnect {
+                Task { [weak self] in
+                    await self?.handleChannelDisconnected()
+                }
             }
         }
+    }
+
+    private func isDisconnectTerminationSuppressed(now: Date = Date()) -> Bool {
+        if let until = updaterEngineReloadSuppressUntil {
+            if now < until {
+                return true
+            }
+            updaterEngineReloadSuppressUntil = nil
+        }
+        return maintenanceLeaseActive()
     }
 
     init(
@@ -49,7 +64,8 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         cliVersion: String,
         initialSnapshot: EngineRuntimeSnapshot?,
         client: EngineIPCClient,
-        attachTimeoutSeconds: Double = 120
+        attachTimeoutSeconds: Double = 120,
+        maintenanceLeaseActive: @escaping @Sendable () -> Bool = { false }
     ) {
         self.socketURL = socketURL
         self.cliVersion = cliVersion
@@ -58,6 +74,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         self.lastAppliedInstanceID = initialSnapshot?.instanceID
         self.lastAppliedSnapshotSequence = initialSnapshot?.snapshotSequence ?? 0
         self.client = client
+        self.maintenanceLeaseActive = maintenanceLeaseActive
     }
 
     func setConnectionLostHandler(_ handler: (@Sendable () -> Void)?) {
@@ -202,9 +219,9 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
 
         var reconnectDeadline = Date().addingTimeInterval(min(attachTimeoutSeconds, 60))
         var attempt = 0
-        while Date() < reconnectDeadline || updaterEngineReloadInProgress {
+        while Date() < reconnectDeadline || isDisconnectTerminationSuppressed() {
             if isDetached { return }
-            if updaterEngineReloadInProgress {
+            if isDisconnectTerminationSuppressed() {
                 reconnectDeadline = Date().addingTimeInterval(min(attachTimeoutSeconds, 60))
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 continue

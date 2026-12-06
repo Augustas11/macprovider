@@ -5798,6 +5798,95 @@ final class AutoUpdateTests: XCTestCase {
         XCTAssertEqual(adopted.kind, .startup)
         XCTAssertEqual(adopted.startupHandoff?.state, .adopted)
     }
+
+    func testDowngradeCriticalSectionRefusalSkipsEngineBootstrapAndReload() async throws {
+        let fixture = try TempHome()
+        let store = AutoUpdateMarkerStore(homeDirectory: fixture.url)
+        let binDir = fixture.url.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let binary = binDir.appendingPathComponent("macprovider-cli")
+        try Data("current-binary".utf8).write(to: binary)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+
+        let leaseStore = ProviderLifecycleLeaseStore(
+            url: ProviderLifecycleLeaseStore.candidateURL(rootDirectory: fixture.url)
+        )
+        let operationID = "autoupdate:cccccccc-dddd-4eee-8fff-111111111111"
+        let lease = try leaseStore.acquire(kind: .maintenance, operationID: operationID, duration: 600)
+        var config = AppConfig.defaults(configPath: fixture.url.appendingPathComponent("config.yaml").path)
+        config.providerID = "provider-downgrade"
+
+        let events = LockedStringRecorder()
+        let updater = AutoUpdater(
+            config: config,
+            currentVersion: "1.8.110",
+            providerStatus: ProviderStatus(
+                modelID: "mlx-community/Test-Model",
+                modelLoaded: true,
+                capacity: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: nil)
+            ),
+            markerStore: store,
+            trustProvider: {
+                AutoUpdateTrustState(
+                    v2Accepted: true,
+                    tier: "pinned",
+                    encryptedLegValid: true,
+                    attestationRequired: false,
+                    attestationSatisfied: true,
+                    tokenConfigured: true,
+                    tokenValidated: true,
+                    bearerlessDuplicate: false,
+                    connected: true
+                )
+            },
+            drain: { _ in true },
+            sendReady: {},
+            restartLaunchd: { events.append("restart") },
+            fenceReloadJobs: {},
+            currentBinaryURL: { binary },
+            rollbackObserverAvailable: { true },
+            launchdProviderAvailable: { true },
+            lifecycleLeaseStore: leaseStore,
+            evictStaleLocalStatusOwner: { _, _ in events.append("evict") },
+            bootstrapEngineBeforeHandoff: { _ in
+                events.append("bootstrap_engine")
+                return true
+            },
+            reloadEngineBeforeHandoff: { _ in
+                events.append("wait_engine_socket")
+            },
+            setUpdaterEngineReloadInProgress: { inProgress in
+                events.append("reload_guard:\(inProgress)")
+            }
+        )
+
+        do {
+            try await updater.prepareStartupHandoffEvictAndRestartForTest(
+                maintenanceLease: lease,
+                operationID: operationID,
+                targetVersion: "1.8.109",
+                readinessTimeoutSeconds: 300,
+                maintenanceLeaseDurationSeconds: 600,
+                restartCriticalSection: { _ in
+                    events.append("critical_section_refused")
+                    throw AutoUpdateError.trustStateLost("downgrade_authorization_changed")
+                }
+            )
+            XCTFail("expected downgrade_authorization_changed")
+        } catch AutoUpdateError.trustStateLost(let reason) {
+            XCTAssertEqual(reason, "downgrade_authorization_changed")
+        }
+
+        XCTAssertEqual(
+            events.snapshot(),
+            ["reload_guard:true", "critical_section_refused", "reload_guard:false"]
+        )
+        guard case let .valid(record) = leaseStore.inspect() else {
+            XCTFail("expected original maintenance lease untouched")
+            return
+        }
+        XCTAssertNil(record.startupHandoff)
+    }
 }
 
 private extension ISO8601DateFormatter {

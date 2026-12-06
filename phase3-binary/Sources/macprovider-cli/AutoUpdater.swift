@@ -82,6 +82,7 @@ struct AutoUpdater: Sendable {
     typealias EvictStaleLocalStatusOwner = @Sendable (_ targetVersion: String, _ expectedExecutablePath: String) async -> Void
     typealias LocalStatusProbe = @Sendable (_ port: Int) async throws -> [String: Any]
     typealias ReloadRestoredEngine = @Sendable (URL) throws -> Void
+    typealias BootstrapEngineBeforeHandoff = @Sendable (URL) throws -> Bool
     typealias ReloadEngineBeforeHandoff = @Sendable (URL) async throws -> Void
     typealias SetUpdaterEngineReloadInProgress = @Sendable (Bool) async -> Void
     /// Runs `body` on the coordinator session's actor with its live snapshot,
@@ -129,6 +130,7 @@ struct AutoUpdater: Sendable {
     let evictStaleLocalStatusOwner: EvictStaleLocalStatusOwner
     let localStatusProbe: LocalStatusProbe
     let reloadRestoredEngine: ReloadRestoredEngine
+    let bootstrapEngineBeforeHandoff: BootstrapEngineBeforeHandoff
     let reloadEngineBeforeHandoff: ReloadEngineBeforeHandoff
     let setUpdaterEngineReloadInProgress: SetUpdaterEngineReloadInProgress
 
@@ -167,6 +169,7 @@ struct AutoUpdater: Sendable {
             )
         },
         reloadRestoredEngine: ReloadRestoredEngine? = nil,
+        bootstrapEngineBeforeHandoff: BootstrapEngineBeforeHandoff? = nil,
         reloadEngineBeforeHandoff: ReloadEngineBeforeHandoff? = nil,
         setUpdaterEngineReloadInProgress: @escaping SetUpdaterEngineReloadInProgress = { _ in }
     ) {
@@ -186,15 +189,28 @@ struct AutoUpdater: Sendable {
         if let restartLaunchd {
             self.restartLaunchd = restartLaunchd
             self.reloadRestoredEngine = reloadRestoredEngine ?? { _ in }
+            if let bootstrapEngineBeforeHandoff {
+                self.bootstrapEngineBeforeHandoff = bootstrapEngineBeforeHandoff
+            } else if reloadEngineBeforeHandoff != nil {
+                self.bootstrapEngineBeforeHandoff = { _ in true }
+            } else {
+                self.bootstrapEngineBeforeHandoff = { _ in false }
+            }
             self.reloadEngineBeforeHandoff = reloadEngineBeforeHandoff ?? { _ in }
         } else {
             self.restartLaunchd = { try AutoUpdater.restartLaunchdIfInstalled(reloadEngine: false) }
             self.reloadRestoredEngine = reloadRestoredEngine ?? { home in
                 try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
             }
+            self.bootstrapEngineBeforeHandoff = bootstrapEngineBeforeHandoff ?? { home in
+                guard SelfUpdate.hasInstalledProviderLaunchdPlist(homeDirectory: home) else {
+                    throw AutoUpdateError.other("unsupported_install_topology")
+                }
+                return try SelfUpdate.bootstrapEngineLaunchdIfNeeded(homeDirectory: home)
+            }
             self.reloadEngineBeforeHandoff = reloadEngineBeforeHandoff ?? { home in
                 try await Task.detached(priority: .userInitiated) {
-                    try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
+                    try SelfUpdate.waitForBootstrappedEngineSocket(homeDirectory: home)
                 }.value
             }
         }
@@ -928,25 +944,42 @@ struct AutoUpdater: Sendable {
         else {
             throw ProviderLifecycleLeaseError.invalidHandoffField("provider_id")
         }
+        let targetExecutableSHA256 = try AutoUpdateMarkerStore.sha256(file: current)
         await setUpdaterEngineReloadInProgress(true)
+
+        let home = markerStore.homeDirectory
+        let bootstrap = bootstrapEngineBeforeHandoff
+        let shouldWaitResult = EngineBootstrapResultBox()
+        if let restartCriticalSection {
+            // SPEC-020-R007: restart into the older engine must run inside the live
+            // session critical section; the socket wait stays outside the actor.
+            try await restartCriticalSection {
+                shouldWaitResult.set(try bootstrap(home))
+            }
+        } else {
+            shouldWaitResult.set(try bootstrap(home))
+        }
+
         let leaseStore = lifecycleLeaseStore
         let leaseID = lease.leaseID
         let leaseRenewalDuration = TimeInterval(max(60, maintenanceLeaseDurationSeconds))
-        let renewalTask = Task {
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
-                if Task.isCancelled { break }
-                _ = try? leaseStore.renew(leaseID: leaseID, duration: leaseRenewalDuration)
+        if shouldWaitResult.get() {
+            let renewalTask = Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 30_000_000_000)
+                    if Task.isCancelled { break }
+                    _ = try? leaseStore.renew(leaseID: leaseID, duration: leaseRenewalDuration)
+                }
             }
-        }
-        do {
-            try await reloadEngineBeforeHandoff(markerStore.homeDirectory)
-        } catch {
+            do {
+                try await reloadEngineBeforeHandoff(home)
+            } catch {
+                renewalTask.cancel()
+                throw error
+            }
             renewalTask.cancel()
-            throw error
+            _ = try? leaseStore.renew(leaseID: leaseID, duration: leaseRenewalDuration)
         }
-        renewalTask.cancel()
-        _ = try? leaseStore.renew(leaseID: leaseID, duration: leaseRenewalDuration)
 
         _ = try lifecycleLeaseStore.prepareStartupHandoff(
             maintenanceLeaseID: lease.leaseID,
@@ -954,7 +987,7 @@ struct AutoUpdater: Sendable {
             providerID: providerID,
             serviceIdentity: SelfUpdate.launchdLabel,
             targetExecutablePath: current.path,
-            targetExecutableSHA256: try AutoUpdateMarkerStore.sha256(file: current),
+            targetExecutableSHA256: targetExecutableSHA256,
             handoffDuration: 60,
             startupLeaseDuration: TimeInterval(readinessTimeoutSeconds)
         )
@@ -1058,7 +1091,8 @@ struct AutoUpdater: Sendable {
         operationID: String,
         targetVersion: String,
         readinessTimeoutSeconds: Int,
-        maintenanceLeaseDurationSeconds: Int = 600
+        maintenanceLeaseDurationSeconds: Int = 600,
+        restartCriticalSection: CriticalSection? = nil
     ) async throws {
         do {
             try await prepareStartupHandoffEvictAndRestart(
@@ -1066,7 +1100,8 @@ struct AutoUpdater: Sendable {
                 operationID: operationID,
                 targetVersion: targetVersion,
                 readinessTimeoutSeconds: readinessTimeoutSeconds,
-                maintenanceLeaseDurationSeconds: maintenanceLeaseDurationSeconds
+                maintenanceLeaseDurationSeconds: maintenanceLeaseDurationSeconds,
+                restartCriticalSection: restartCriticalSection
             )
         } catch {
             await setUpdaterEngineReloadInProgress(false)
@@ -1637,5 +1672,22 @@ private extension ISO8601DateFormatter {
         formatter.formatOptions = [.withInternetDateTime]
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         return formatter
+    }
+}
+
+private final class EngineBootstrapResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    func set(_ newValue: Bool) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    func get() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }

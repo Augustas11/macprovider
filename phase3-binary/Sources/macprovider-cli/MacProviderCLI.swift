@@ -4377,7 +4377,14 @@ struct ServeCommand: AsyncParsableCommand {
                     cliVersion: CoordinatorClient.binaryVersion,
                     initialSnapshot: ack.snapshot,
                     client: client,
-                    attachTimeoutSeconds: engineAttachTimeout
+                    attachTimeoutSeconds: engineAttachTimeout,
+                    maintenanceLeaseActive: {
+                        if case .valid(let record) = lifecycleLeaseStore.inspect(),
+                           record.kind == .maintenance {
+                            return true
+                        }
+                        return false
+                    }
                 )
                 await remote.setExpectedModelValidator(validateSnapshot)
                 await remote.setConnectionLostHandler {

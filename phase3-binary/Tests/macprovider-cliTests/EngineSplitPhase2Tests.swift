@@ -1933,6 +1933,270 @@ final class EngineSplitPhase2Tests: XCTestCase {
         XCTAssertEqual(recovered.slotsFree, 2)
         XCTAssertFalse(holdAfter.active)
     }
+
+    func testOperatorPauseDisconnectResumeReconnectRestoresReady() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+
+        let delegate1 = MockSplitPhase2IPCDelegate()
+        let server1 = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate1
+        )
+        try server1.start()
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack1 = try await client.connect()
+        let remote = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack1.snapshot,
+            client: client,
+            attachTimeoutSeconds: 3.0
+        )
+        let status = ProviderStatus(
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 8192, maxConcurrencyOverride: 2)
+        )
+        await remote.setProviderStatus(status)
+        await remote.attachEventObserver()
+
+        // R3-M-1 Trace A: operator pause -> engine disconnect -> operator resume -> reconnect.
+        await status.setOperatorPauseFence(true)
+        let pausedSnap = await status.snapshot()
+        XCTAssertEqual(pausedSnap.status, .unavailable)
+        XCTAssertEqual(pausedSnap.transitionReason, "operator_paused")
+
+        server1.stop()
+        for _ in 0..<40 {
+            let s = await status.snapshot()
+            if !s.modelLoaded { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let disconnectedSnap = await status.snapshot()
+        XCTAssertFalse(disconnectedSnap.modelLoaded)
+        XCTAssertEqual(disconnectedSnap.status, .unavailable)
+        XCTAssertEqual(disconnectedSnap.transitionReason, "operator_paused")
+
+        await status.setOperatorPauseFence(false)
+        await status.setState(.ready, reason: "operator_resumed")
+        let resumedWhileDisconnected = await status.snapshot()
+        XCTAssertEqual(resumedWhileDisconnected.status, .unavailable)
+
+        let delegate2 = MockSplitPhase2IPCDelegate()
+        let server2 = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate2
+        )
+        try server2.start()
+        defer {
+            server2.stop()
+            withExtendedLifetime(delegate2) {}
+        }
+
+        for _ in 0..<80 {
+            let s = await status.snapshot()
+            if s.modelLoaded { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let reconnectedSnap = await status.snapshot()
+        XCTAssertTrue(reconnectedSnap.modelLoaded)
+        XCTAssertEqual(reconnectedSnap.status, .ready)
+    }
+
+    func testThermalReasonChangeDuringDisconnectStillRestoresReadyOnReconnect() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+
+        let delegate1 = MockSplitPhase2IPCDelegate()
+        let server1 = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate1
+        )
+        try server1.start()
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack1 = try await client.connect()
+        let remote = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack1.snapshot,
+            client: client,
+            attachTimeoutSeconds: 3.0
+        )
+        let thermalGate = ThermalGate(stateProvider: SplitPhase2NominalThermalProvider())
+        let status = ProviderStatus(
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 8192, maxConcurrencyOverride: 2),
+            thermalGate: thermalGate
+        )
+        await thermalGate.inject(state: .serious)
+        _ = await status.snapshot()
+
+        await remote.setProviderStatus(status)
+        await remote.attachEventObserver()
+
+        server1.stop()
+        for _ in 0..<40 {
+            let s = await status.snapshot()
+            if !s.modelLoaded { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        // R3-M-1 Trace B: thermal transition during disconnect overwrites transitionReason without changing state.
+        await thermalGate.inject(state: .nominal)
+        let midSnap = await status.snapshot()
+        XCTAssertEqual(midSnap.status, .unavailable)
+        XCTAssertEqual(midSnap.transitionReason, "thermal_recovered")
+
+        let delegate2 = MockSplitPhase2IPCDelegate()
+        let server2 = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate2
+        )
+        try server2.start()
+        defer {
+            server2.stop()
+            withExtendedLifetime(delegate2) {}
+        }
+
+        for _ in 0..<80 {
+            let s = await status.snapshot()
+            if s.modelLoaded { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let reconnectedSnap = await status.snapshot()
+        XCTAssertTrue(reconnectedSnap.modelLoaded)
+        XCTAssertEqual(reconnectedSnap.status, .ready)
+    }
+
+    func testMaintenanceLeaseAndBoundedSuppressionDeadlineGovernCLISelfSIGTERM() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+        let leaseURL = dir.appendingPathComponent("lifecycle/lease.json")
+        let leaseStore = ProviderLifecycleLeaseStore(url: leaseURL)
+        let lease = try leaseStore.acquire(kind: .maintenance, operationID: "manual-update-r3-l1", duration: 120)
+
+        let delegate1 = MockSplitPhase2IPCDelegate()
+        let server1 = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate1
+        )
+        try server1.start()
+
+        let client1 = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack1 = try await client1.connect()
+        let remote1 = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack1.snapshot,
+            client: client1,
+            attachTimeoutSeconds: 0.3,
+            maintenanceLeaseActive: {
+                if case .valid(let record) = leaseStore.inspect(),
+                   record.kind == .maintenance {
+                    return true
+                }
+                return false
+            }
+        )
+        let lost1 = SplitPhase2LockedFlag()
+        await remote1.setConnectionLostHandler {
+            lost1.set()
+        }
+        await remote1.attachEventObserver()
+
+        server1.stop()
+        try await Task.sleep(nanoseconds: 550_000_000)
+        XCTAssertFalse(lost1.value)
+
+        _ = try leaseStore.clear(ifLeaseID: lease.leaseID)
+        for _ in 0..<80 {
+            if lost1.value { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(lost1.value)
+
+        // R3-L-2: explicit suppression deadline expires on its own without a false toggle.
+        let delegate2 = MockSplitPhase2IPCDelegate()
+        let server2 = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate2
+        )
+        try server2.start()
+        let client2 = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack2 = try await client2.connect()
+        let remote2 = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack2.snapshot,
+            client: client2,
+            attachTimeoutSeconds: 0.25
+        )
+        let lost2 = SplitPhase2LockedFlag()
+        await remote2.setConnectionLostHandler {
+            lost2.set()
+        }
+        await remote2.attachEventObserver()
+        await remote2.setUpdaterEngineReloadInProgress(true, maxDurationSeconds: 0.25)
+
+        server2.stop()
+        for _ in 0..<80 {
+            if lost2.value { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(lost2.value)
+    }
+}
+
+private struct SplitPhase2NominalThermalProvider: ThermalStateProviding {
+    func currentThermalState() -> ProcessInfo.ThermalState { .nominal }
 }
 
 private final class SequenceSplitPhase2IPCDelegate: EngineIPCServerDelegate, @unchecked Sendable {
