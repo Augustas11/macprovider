@@ -104,19 +104,28 @@ final class NavigationEarnTests: XCTestCase {
             // Click inside that glyph, rather than left of the detected run.
             let point = NSPoint(x: disclosure.bounds.minX * window.frame.width + 4,
                                 y: disclosure.bounds.midY * window.frame.height)
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
-                window.sendEvent(event)
+            func clickDisclosure() throws {
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                    let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+                    window.sendEvent(event)
+                }
             }
+            try clickDisclosure()
             // Vision text recognition can miss a line on one pass (seen in CI on
             // "Logs and events are in Diagnostics"); render again before judging.
+            // A click can also land before the view is ready (seen in CI: no
+            // detail rendered at all), so a still-collapsed panel is clicked again.
             var expanded = ""
-            for _ in 0..<5 {
+            for attempt in 0..<8 {
                 settle(window)
                 expanded = try renderedTextAcrossScroll(window)
                 if detailLandmarks.allSatisfy({ normalized(expanded).contains(normalized($0)) }) { break }
+                if attempt % 3 == 2,
+                   !detailLandmarks.contains(where: { normalized(expanded).contains(normalized($0)) }) {
+                    try clickDisclosure()
+                }
             }
             for expected in detailLandmarks {
                 XCTAssertTrue(normalized(expanded).contains(normalized(expected)),

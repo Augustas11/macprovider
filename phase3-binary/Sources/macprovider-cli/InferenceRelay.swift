@@ -2470,6 +2470,11 @@ actor InferenceRelay {
             "macprovider_first_answer_ms": timeline?.firstAnswerMs ?? NSNull(),
             "macprovider_decode_ms": timeline?.decodeMs ?? NSNull(),
         ]
+        // SPEC-018 §3.12 (v0.3.30): display-only, present only when the
+        // reasoning loop guard closed the think block.
+        if let cut = completion.timeline?.reasoningLoopCutPosition {
+            usage["macprovider_reasoning_loop_cut"] = cut
+        }
         guard completion.settlementDisposition != .usageUnattested else {
             return usage
         }

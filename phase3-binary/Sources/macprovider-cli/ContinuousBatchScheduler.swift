@@ -738,6 +738,10 @@ struct ContinuousBatchSchedulerRequest: Sendable, Equatable, Encodable {
     /// row waits while a buyer runs native MTP. Runtime-only; excluded from
     /// the idempotency fingerprint.
     let localLease: LocalPreemptionLease?
+    /// SPEC-018 §3.12 (v0.3.30): the GLM reasoning loop guard, nil when the
+    /// request has no open think block. Every committed token passes through
+    /// the row's copy. Runtime-only; excluded from the idempotency fingerprint.
+    let reasoningLoopGuard: ReasoningLoopGuard?
 
     init(
         id: String,
@@ -778,7 +782,8 @@ struct ContinuousBatchSchedulerRequest: Sendable, Equatable, Encodable {
         selfCheckCohort: ContinuousBatchSelfCheckCohort? = nil,
         ingestProvenance: KVIngestProvenance = .unknown,
         smallMRoute: SmallMRoute? = nil,
-        localLease: LocalPreemptionLease? = nil
+        localLease: LocalPreemptionLease? = nil,
+        reasoningLoopGuard: ReasoningLoopGuard? = nil
     ) {
         self.id = id
         self.conversationKey = conversationKey
@@ -824,6 +829,7 @@ struct ContinuousBatchSchedulerRequest: Sendable, Equatable, Encodable {
         self.ingestProvenance = ingestProvenance
         self.smallMRoute = smallMRoute ?? SmallMRoute.requestRoute(nativeAdmitted: self.decodePath == .nativeMTP)
         self.localLease = localLease
+        self.reasoningLoopGuard = reasoningLoopGuard
     }
 
     /// The caller releases the retained blocks; the request then runs cold.
@@ -1043,6 +1049,10 @@ struct ContinuousBatchSchedulerResult: Sendable, Equatable {
     /// tuple disable moved to ordinary mid-request reports `.ordinary`.
     /// Not compared by `==`.
     var finalDecodePath: DecodePath? = nil
+    /// SPEC-018 §3.12 (v0.3.30): the output position where the reasoning
+    /// loop guard replaced a sampled token with `</think>`; nil when it did
+    /// not. Display-only (usage), not compared by `==`.
+    var reasoningLoopCutPosition: Int? = nil
 
     func withSettlementDisposition(
         _ disposition: ContinuousBatchSettlementDisposition
@@ -1068,7 +1078,8 @@ struct ContinuousBatchSchedulerResult: Sendable, Equatable {
             selfCheckCohortDecodeTokens: selfCheckCohortDecodeTokens,
             selfCheckCohortDecodeSeconds: selfCheckCohortDecodeSeconds,
             servedPath: servedPath,
-            finalDecodePath: finalDecodePath
+            finalDecodePath: finalDecodePath,
+            reasoningLoopCutPosition: reasoningLoopCutPosition
         )
     }
 
@@ -1094,7 +1105,8 @@ struct ContinuousBatchSchedulerResult: Sendable, Equatable {
             selfCheckCohortDecodeTokens: selfCheckCohortDecodeTokens,
             selfCheckCohortDecodeSeconds: selfCheckCohortDecodeSeconds,
             servedPath: servedPath,
-            finalDecodePath: finalDecodePath
+            finalDecodePath: finalDecodePath,
+            reasoningLoopCutPosition: reasoningLoopCutPosition
         )
     }
 
@@ -1911,6 +1923,14 @@ protocol ContinuousBatchSchedulerBackend: Sendable {
     /// result for the request. Implementations that keep no row-local state can
     /// rely on the default no-op.
     func finish(requestID: String)
+    /// SPEC-018 §3.12 (v0.3.30): the scheduler committed `token` (the
+    /// reasoning loop guard's `</think>`) at output `position` of a native
+    /// row riding an ordinary decode step, in place of the token the step
+    /// sampled. The drafter column buffered for that position MUST carry
+    /// `token`, so the next catch-up advances the drafter on the committed
+    /// prefix. Called on the scheduler actor, possibly before the window that
+    /// sampled `position` has stored its columns. The default does nothing.
+    func replaceNativeMTPDrafterColumnToken(requestID: String, position: Int, token: Int)
     /// Returns only after in-flight calls have stopped accessing row bindings.
     func cancelInFlight() async
     /// Arm ordinary rows that may take one decode step at a prefill-tile
@@ -1951,6 +1971,8 @@ extension ContinuousBatchSchedulerBackend {
     var prefillForwardTokenCap: Int? { nil }
     var nativeMTPExactVerifyPositionLimit: Int? { nil }
     var gpuTurnParticipant: GPUTurnParticipant? { nil }
+
+    func replaceNativeMTPDrafterColumnToken(requestID: String, position: Int, token: Int) {}
 
     func proposeNativeMTPPackedRound(
         rows: [ContinuousBatchNativeMTPProposalInput]
@@ -2854,6 +2876,18 @@ actor ContinuousBatchScheduler {
         /// before returning to decode without emitting duplicate tokens.
         var recomputePrefixTokens: [Int]? = nil
         var preemptionCount = 0
+        /// The request's loop guard after the row's committed tokens; nil
+        /// until the first one (`reasoningLoopGuard`).
+        var reasoningLoopGuardState: ReasoningLoopGuard? = nil
+        /// The output position where the guard replaced a sampled token
+        /// (`ContinuousBatchSchedulerResult.reasoningLoopCutPosition`).
+        var reasoningLoopCut: Int? = nil
+
+        /// SPEC-018 §3.12 (v0.3.30): the guard every committed token of this
+        /// row passes through.
+        var reasoningLoopGuard: ReasoningLoopGuard? {
+            reasoningLoopGuardState ?? request.reasoningLoopGuard
+        }
 
         var isRecomputingDecodePrefix: Bool {
             recomputePrefixTokens != nil
@@ -4450,6 +4484,11 @@ actor ContinuousBatchScheduler {
             let remaining = remainingDecodeOutputTokens(for: row)
             guard remaining > 0 else { continue }
             window = min(window, remaining)
+            // SPEC-018 §3.12 (v0.3.30): a forced `</think>` lands on the
+            // window's last step, which no later step reads.
+            if let run = row.reasoningLoopGuard?.maximumSampledRun {
+                window = min(window, run)
+            }
             if row.nativeMTPFusedOrdinaryDecode, let adaptation = row.nativeMTPAdaptation,
                adaptation.currentDepth == 0 {
                 window = min(window, Int(NativeMTPAdaptationConfig.epochCommittedTokens - adaptation.committedTokens))
@@ -4733,17 +4772,34 @@ actor ContinuousBatchScheduler {
         nativeMTPReservedRoundBytes
     }
 
+    /// The candidates the row commits from this round, and the output
+    /// position where the loop guard replaced one, if it did.
     private func nativeMTPCandidatesToApply(
         acceptedRow: NativeMTPAcceptedRow,
         row: Row
-    ) -> [NativeMTPTokenCandidate] {
+    ) -> (candidates: [NativeMTPTokenCandidate], loopCut: Int?) {
         var generated = row.generatedTokens
         var selected: [NativeMTPTokenCandidate] = []
+        var loopCut: Int?
+        // SPEC-018 §3.12 (v0.3.30): the row's loop guard, advanced over this
+        // round as `advanceDecodeRow` will advance it. A forced `</think>`
+        // replaces its candidate and ends the round.
+        var loopGuard = row.reasoningLoopGuard
         for candidate in acceptedRow.tokenCandidates {
             let generatedLimit = row.generatedTokens.count + remainingDecodeOutputTokens(for: row)
             guard generated.count < generatedLimit else { break }
-            generated.append(candidate.tokenID)
-            selected.append(candidate)
+            var applied = candidate
+            var forcedEnd = false
+            if var current = loopGuard {
+                let step = current.committing(candidate, roundIndex: selected.count)
+                applied = step.candidate
+                forcedEnd = step.endsRound
+                loopGuard = current
+            }
+            if forcedEnd { loopCut = generated.count }
+            generated.append(applied.tokenID)
+            selected.append(applied)
+            if forcedEnd { break }
             if matchingStopLength(
                 generated,
                 stopSequences: row.request.stopTokenSequences
@@ -4751,7 +4807,7 @@ actor ContinuousBatchScheduler {
                 break
             }
         }
-        return selected
+        return (selected, loopCut)
     }
 
     private func abortNativeMTPRound(_ prepared: [PreparedNativeMTPRow]) async throws {
@@ -5505,6 +5561,7 @@ actor ContinuousBatchScheduler {
             acceptedByID[accepted.schedulerRowID] = accepted
         }
         var candidatesByID: [String: [NativeMTPTokenCandidate]] = [:]
+        var loopCutByID: [String: Int] = [:]
         var proposalCountByID: [String: Int] = [:]
         var committedProposalCountByID: [String: Int] = [:]
         var invalidCandidateIDs: Set<String> = []
@@ -5512,8 +5569,9 @@ actor ContinuousBatchScheduler {
         finalizeRows.reserveCapacity(prepared.count)
         for item in prepared {
             guard let accepted = acceptedByID[item.row.request.id] else { continue }
-            let selected = nativeMTPCandidatesToApply(acceptedRow: accepted, row: item.row)
+            let (selected, loopCut) = nativeMTPCandidatesToApply(acceptedRow: accepted, row: item.row)
             candidatesByID[item.row.request.id] = selected
+            loopCutByID[item.row.request.id] = loopCut
             if selected.contains(where: { !(0..<configuration.vocabularySize).contains($0.tokenID) }) {
                 invalidCandidateIDs.insert(item.row.request.id)
             }
@@ -5773,6 +5831,11 @@ actor ContinuousBatchScheduler {
                 activeDecode[item.row.request.id] = active
             }
             labNativeMTPLoadGateRecorder?.recordNativeRound(requestID: item.row.request.id)
+            // SPEC-018 §3.12: the forced `</think>` arrives here already in
+            // place of its candidate, so `advanceDecodeRow` cannot see the cut.
+            if let loopCut = loopCutByID[item.row.request.id] {
+                activeDecode[item.row.request.id]?.reasoningLoopCut = loopCut
+            }
             for candidate in candidatesByID[item.row.request.id] ?? [] {
                 guard activeDecode[item.row.request.id] != nil else { break }
                 await applyToken(candidate.tokenID, to: item.row)
@@ -6560,7 +6623,13 @@ actor ContinuousBatchScheduler {
                 // pause-time `extend` runs after the GPU step, so it must never
                 // need a fresh block from a full pool.
                 let reservedTokens = binding.currentTable.physicalBlocks.count * binding.currentTable.blockSizeTokens
-                let pauseSteps = min(remainingDecodeOutputTokens(for: row), max(0, reservedTokens - committed))
+                // The backend feeds each pause token to the next pause itself, so
+                // a forced `</think>` may only fall on the last (SPEC-018 §3.12).
+                let pauseSteps = min(
+                    remainingDecodeOutputTokens(for: row),
+                    max(0, reservedTokens - committed),
+                    row.reasoningLoopGuard?.maximumSampledRun ?? Int.max
+                )
                 guard pauseSteps > 0 else { continue }
                 armed.append(ContinuousBatchPrefillPauseRow(
                     input: ContinuousBatchDecodeInput(
@@ -6788,9 +6857,33 @@ actor ContinuousBatchScheduler {
             row.nativeMTPCounters = Self.addNativeMTPCounters(row.nativeMTPCounters,
                 NativeMTPSelfTestCounters(acceptedTokens: 0, rejectedTokens: 0, bonusTokens: 1, committedTokens: 1))
         }
-        row.generatedTokens.append(token)
-        row.currentToken = token
-        row.pendingOutputTokens.append(token)
+        // SPEC-018 §3.12 (v0.3.30): at its forced position the loop guard
+        // replaces the sampled token with `</think>`. Windows and pauses stop
+        // at `maximumSampledRun`, so no later step has read the sampled one.
+        var committed = token
+        if var loopGuard = row.reasoningLoopGuard {
+            committed = loopGuard.commit(token)
+            row.reasoningLoopGuardState = loopGuard
+            if committed != token {
+                // The backend advanced the row's grammar on the sampled token,
+                // which inside reasoning only waits for `</think>`; the forced
+                // close ends its reasoning as the serial processor chain does.
+                row.request.grammarConstraint?.didSample(token: committed)
+                row.reasoningLoopCut = row.generatedTokens.count
+                // A native row on an ordinary step buffered a drafter column
+                // with the sampled token; the drafter must see `</think>`.
+                if row.usesNativeMTP {
+                    backend.replaceNativeMTPDrafterColumnToken(
+                        requestID: row.request.id,
+                        position: row.generatedTokens.count,
+                        token: committed
+                    )
+                }
+            }
+        }
+        row.generatedTokens.append(committed)
+        row.currentToken = committed
+        row.pendingOutputTokens.append(committed)
 
         let terminalStatus: ContinuousBatchSchedulerTerminalStatus?
         if let stopLength = matchingStopLength(
@@ -6802,7 +6895,7 @@ actor ContinuousBatchScheduler {
                 return .failed(errorCode: "continuous_batching_stop_filter_state_invalid")
             }
             row.pendingOutputTokens.removeLast(stopLength)
-            row.stopCause = stopLength == 1 && row.request.modelStopTokenIDs.contains(token)
+            row.stopCause = stopLength == 1 && row.request.modelStopTokenIDs.contains(committed)
                 ? .modelStop
                 : .requestStop
             terminalStatus = .stop
@@ -8737,7 +8830,8 @@ actor ContinuousBatchScheduler {
             selfCheckCohortDecodeTokens: Self.selfCheckCohortDecodeTokens(of: row),
             selfCheckCohortDecodeSeconds: Self.selfCheckCohortDecodeSeconds(of: row),
             servedPath: servedPath(of: row),
-            finalDecodePath: row.decodePath
+            finalDecodePath: row.decodePath,
+            reasoningLoopCutPosition: isSuccessful ? row.reasoningLoopCut : nil
         )
         complete(requestID: row.request.id, result: result)
     }
@@ -8775,7 +8869,8 @@ actor ContinuousBatchScheduler {
             selfCheckCohortDecodeTokens: Self.selfCheckCohortDecodeTokens(of: row),
             selfCheckCohortDecodeSeconds: Self.selfCheckCohortDecodeSeconds(of: row),
             servedPath: servedPath(of: row),
-            finalDecodePath: row.decodePath
+            finalDecodePath: row.decodePath,
+            reasoningLoopCutPosition: isSuccessful ? row.reasoningLoopCut : nil
         )
         complete(requestID: row.request.id, result: result)
     }

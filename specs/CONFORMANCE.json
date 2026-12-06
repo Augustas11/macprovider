@@ -2657,6 +2657,29 @@
       }
     },
     {
+      "requirement_id": "SPEC-018-R013",
+      "spec_id": "SPEC-018",
+      "state": "pending",
+      "implementation": [
+        "phase3-binary/Sources/macprovider-cli/ReasoningLoopGuard.swift:static func forRequest",
+        "phase3-binary/Sources/macprovider-cli/ReasoningLoopGuard.swift:struct ReasoningLoopGuardLogitProcessor",
+        "phase3-binary/Sources/macprovider-cli/PagedKVRuntimeBridge.swift:replaceNativeMTPDrafterColumnToken"
+      ],
+      "tests": [
+        "phase3-binary/Tests/macprovider-cliTests/ReasoningLoopGuardTests.swift:final class ReasoningLoopGuardTests",
+        "phase3-binary/Tests/macprovider-cliTests/ContinuousBatchSchedulerTests.swift:testReasoningLoopGuardOnAHeldNativeRowRewritesItsDrafterColumn",
+        "phase3-binary/Tests/macprovider-cliTests/ContinuousBatchSchedulerTests.swift:testReasoningLoopGuardMidRoundNativeMTPCutFinalizesAsACorrection"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "UNKNOWN",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2677",
+        "rationale": "SPEC-018 v0.3.30 §3.12: GLM reasoning that collapses into a short repeated cycle is closed with </think> by the reasoning loop guard on every path a guarded request takes (serial TokenIterator, continuous batching and its native-MTP rounds, a held native row's drafter columns included); the serial native-MTP and draft-model iterators never serve one. Unit coverage lands here; production remains pending the next signed CLI release."
+      }
+    },
+    {
       "requirement_id": "SPEC-020-R001",
       "spec_id": "SPEC-020",
       "state": "pending",

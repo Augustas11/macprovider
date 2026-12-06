@@ -402,6 +402,9 @@ struct ContinuousBatchPreparedRequest: Sendable {
     /// prefill of this prompt ends a chunk at
     /// (`ModelRuntime.continuousBatchPromptResumeBoundaries`).
     var promptResumeBoundaries: [Int] = []
+    /// SPEC-018 §3.12 (v0.3.30): the GLM reasoning loop guard, resolved
+    /// after the prompt is rendered.
+    var reasoningLoopGuard: ReasoningLoopGuard? = nil
 }
 
 /// Serializes text prompt preparation for one admitted Qwen target snapshot.
@@ -491,7 +494,8 @@ actor ContinuousBatchTextPreparationLane {
                     ),
                     modelHasRecurrentLayers: hybrid,
                     toolCallPrefill: toolCallPrefill,
-                    grammarConstraint: try GrammarConstraintState.prepare(request: request, tokenizer: tokenizer, configuration: configuration, eosTokenIDs: modelStopTokenIDs, guardsDeclaredFunctions: isPrismBonsai)
+                    grammarConstraint: try GrammarConstraintState.prepare(request: request, tokenizer: tokenizer, configuration: configuration, eosTokenIDs: modelStopTokenIDs, guardsDeclaredFunctions: isPrismBonsai),
+                    reasoningLoopGuard: ReasoningLoopGuard.forRequest(request, tokenizer: tokenizer)
                 ),
                 ModelRuntime.StreamingDetokenizer(tokenizer: tokenizer)
             )
@@ -9914,7 +9918,8 @@ maxTokens: 1,
                     promptResumeBoundaries: Self.nonEmpty(request.conversationKey) == nil ? []
                         : Self.continuousBatchPromptResumeBoundaries(
                             promptTokenIds: promptTokens.map(Int32.init),
-                            policy: snapshotPolicy)
+                            policy: snapshotPolicy),
+                    reasoningLoopGuard: ReasoningLoopGuard.forRequest(request, tokenizer: tokenizer)
                 ),
                 StreamingDetokenizer(tokenizer: tokenizer)
             )
@@ -11276,7 +11281,8 @@ maxTokens: 1,
             serialToolStopObserver: serialToolStop,
             grammarConstraint: prepared.grammarConstraint,
             nativeMTPAdmission: nativeMTPAdmission,
-            smallMRoute: requestSmallMRoute
+            smallMRoute: requestSmallMRoute,
+            reasoningLoopGuard: prepared.reasoningLoopGuard
         )
         let result: ContinuousBatchSchedulerResult
         do {
@@ -11319,6 +11325,7 @@ maxTokens: 1,
         CBTrace.log(schedulerRequestID, "rt_cb_returned status=\(result.terminalStatus)")
         smallMRouteTicket.end()
         Self.noteContinuousBatchRowReturned(result, on: timeline)
+        Self.noteReasoningLoopCut(at: result.reasoningLoopCutPosition, path: "continuous_batching", on: timeline)
         do {
             try drainCancelled.check()
             try Task.checkCancellation()
@@ -11941,7 +11948,8 @@ maxTokens: 1,
             serialToolStopObserver: serialToolStop,
             grammarConstraint: prepared.grammarConstraint,
             nativeMTPAdmission: nativeMTPAdmission,
-            smallMRoute: requestSmallMRoute
+            smallMRoute: requestSmallMRoute,
+            reasoningLoopGuard: prepared.reasoningLoopGuard
         )
         let result: ContinuousBatchSchedulerResult
         let timeline = RequestTimeline.current ?? RequestTimeline()
@@ -12002,6 +12010,7 @@ maxTokens: 1,
         }
         smallMRouteTicket.end()
         Self.noteContinuousBatchRowReturned(result, on: timeline)
+        Self.noteReasoningLoopCut(at: result.reasoningLoopCutPosition, path: "continuous_batching", on: timeline)
         do {
             if let error = streamState.error() {
                 throw error
@@ -12593,6 +12602,9 @@ maxTokens: boundedMaxTokens,
                         request: request, tokenizer: context.tokenizer, configuration: context.configuration,
                         eosTokenIDs: Self.generationStopTokenIDs(for: context),
                         guardsDeclaredFunctions: Self.isPrismBonsai(context.model))
+                    // SPEC-018 §3.12 (v0.3.30): resolved after the prompt is rendered.
+                    let reasoningLoopReport = ReasoningLoopGuard.forRequest(request, tokenizer: context.tokenizer)
+                        .map(ReasoningLoopSerialReport.init)
                     // Cancelled during preparation (client gone, or local
                     // work preempted under SPEC-001-R011): release the gate.
                     try Task.checkCancellation()
@@ -12881,9 +12893,9 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                             } else {
                                 iterator = .ordinary(try TokenIterator(
                                     input: iteratorInput, model: generationContext.model, cache: kvCache, state: iteratorState,
-                                    parameters: generation.parameters, components: grammarConstraint.map { constraint in
+                                    parameters: generation.parameters, components: (grammarConstraint.map { constraint in
                                         generation.components.appendingLogitProcessor { GrammarLogitProcessor(constraint: constraint) }
-                                    } ?? generation.components))
+                                    } ?? generation.components).appendingReasoningLoopGuard(reasoningLoopReport)))
                             }
                             gpuTurn.end()
                             Self.clearMLXBufferCacheAfterPrefill()
@@ -13032,6 +13044,8 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                             }
                             try grammarConstraint?.validate()
                             let resultTokenIDs = result.tokenIds
+                            Self.noteReasoningLoopCut(
+                                at: reasoningLoopReport?.cutPosition(generatedTokens: resultTokenIDs), path: "serial", on: timeline)
                             let decodeUnreturnedTokenCount = Self.serialDecodeUnreturnedTokenCount(
                                 stoppedByCallback: stoppedByDecodeCallback,
                                 generatedTokenCount: resultTokenIDs.count,
@@ -13759,6 +13773,9 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                         request: request, tokenizer: context.tokenizer, configuration: context.configuration,
                         eosTokenIDs: Self.generationStopTokenIDs(for: context),
                         guardsDeclaredFunctions: Self.isPrismBonsai(context.model))
+                    // SPEC-018 §3.12 (v0.3.30): resolved after the prompt is rendered.
+                    let reasoningLoopReport = ReasoningLoopGuard.forRequest(request, tokenizer: context.tokenizer)
+                        .map(ReasoningLoopSerialReport.init)
                     // Cancelled during preparation (client gone, or local
                     // work preempted under SPEC-001-R011): release the gate.
                     try Task.checkCancellation()
@@ -14157,9 +14174,9 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                         } else {
                             iterator = .ordinary(try TokenIterator(
                                 input: iteratorInput, model: generationContext.model, cache: kvCache, state: iteratorState,
-                                parameters: generation.parameters, components: grammarConstraint.map { constraint in
+                                parameters: generation.parameters, components: (grammarConstraint.map { constraint in
                                     generation.components.appendingLogitProcessor { GrammarLogitProcessor(constraint: constraint) }
-                                } ?? generation.components))
+                                } ?? generation.components).appendingReasoningLoopGuard(reasoningLoopReport)))
                         }
                         gpuTurn.end()
                         Self.clearMLXBufferCacheAfterPrefill()
@@ -14318,6 +14335,8 @@ maxTokens: Self.labSerialEffectiveMaxTokens(
                         }
                         try grammarConstraint?.validate()
                         let resultTokenIDs = result.tokenIds
+                        Self.noteReasoningLoopCut(
+                            at: reasoningLoopReport?.cutPosition(generatedTokens: resultTokenIDs), path: "serial", on: timeline)
                         let decodeUnreturnedTokenCount = Self.serialDecodeUnreturnedTokenCount(
                             stoppedByCallback: stoppedByDecodeCallback,
                             generatedTokenCount: resultTokenIDs.count,

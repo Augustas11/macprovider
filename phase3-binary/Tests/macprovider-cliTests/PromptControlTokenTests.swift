@@ -103,6 +103,34 @@ final class PromptControlTokenTests: XCTestCase {
         }
     }
 
+    /// SPEC-018 §3.12 (v0.3.30), audit ADV-10: the reasoning loop guard
+    /// attaches to a GLM request whose prompt leaves `<think>` open, with
+    /// `</think>` taken from the tokenizer's control table, and to nothing
+    /// else; the kill switch removes it.
+    func testReasoningLoopGuardAttachesOnlyToOpenGLMReasoning() async throws {
+        let (tokenizer, _, directory) = try await load()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func request(_ traits: RequestOutputTraits) throws -> ChatCompletionRequest {
+            let request = try ChatCompletionRequest.parse(data: JSONSerialization.data(withJSONObject: [
+                "model": "Jundot/GLM-5.3-Flash-oQ4e-mtp",
+                "messages": [["role": "user", "content": "go"]],
+            ]))
+            request.outputState.resolve(traits)
+            return request
+        }
+        let openReasoning = try request(RequestOutputTraits(toolGrammar: .glm, reasoningOpen: true))
+        XCTAssertEqual(
+            ReasoningLoopGuard.forRequest(openReasoning, tokenizer: tokenizer, disabled: false),
+            ReasoningLoopGuard(closeTokenID: 1005))
+        XCTAssertNil(ReasoningLoopGuard.forRequest(openReasoning, tokenizer: tokenizer, disabled: true))
+        XCTAssertNil(ReasoningLoopGuard.forRequest(
+            try request(RequestOutputTraits(toolGrammar: .glm, reasoningOpen: false)), tokenizer: tokenizer, disabled: false))
+        XCTAssertNil(ReasoningLoopGuard.forRequest(
+            try request(RequestOutputTraits(toolGrammar: .qwen, reasoningOpen: true)), tokenizer: tokenizer, disabled: false))
+        XCTAssertNil(ReasoningLoopGuard.forRequest(
+            try request(RequestOutputTraits(toolGrammar: .minimax, reasoningOpen: true)), tokenizer: tokenizer, disabled: false))
+    }
+
     /// The segment encoder alone, on benign rendered prompts, equals the
     /// whole-string encode: the split and the anchor reproduce the
     /// non-first-section pre-tokenization.

@@ -808,7 +808,8 @@ extension ModelRuntime {
         serialToolStopObserver: ContinuousBatchCanonicalStopObserver? = nil,
         grammarConstraint: GrammarConstraintState? = nil,
         nativeMTPAdmission: NativeMTPRuntimeAdmission? = nil,
-        smallMRoute: SmallMRoute? = nil
+        smallMRoute: SmallMRoute? = nil,
+        reasoningLoopGuard: ReasoningLoopGuard? = nil
     ) throws -> ContinuousBatchSubmission {
         guard let requestID = schedulerRequestID(for: request) else {
             throw attachedPagedKVUnavailableError(
@@ -853,7 +854,8 @@ extension ModelRuntime {
                 nativeMTPAdaptationConfig: schedulerAdmission?.adaptationConfig,
                 ingestProvenance: request.ingestProvenance,
                 smallMRoute: schedulerSmallMRoute,
-                localLease: LocalPreemptionLease.current
+                localLease: LocalPreemptionLease.current,
+                reasoningLoopGuard: reasoningLoopGuard
             )
         )
     }
