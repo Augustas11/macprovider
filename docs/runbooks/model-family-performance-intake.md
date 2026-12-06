@@ -156,7 +156,7 @@ Each cell links the thread that holds the measurement. Numbers are not copied he
 
 | Family | 1-row decode vs reference | Multi-row aggregate | TTFT | Long-prompt prefill | Parity vs reference | Native MTP | Peak memory | Open issue |
 |---|---|---|---|---|---|---|---|---|
-| GLM-5.3-Flash | not measured (build vs build: #2221) | measured: #2265, #2261 | measured: #2261, #2265 | previous build only: #2221 | not measured (batched vs serial: #2265) | measured: #2265, #2225 | not measured | #2331 |
+| GLM-5.3-Flash | not measured (build vs build: #2221) | measured: #2265, #2261 | measured: #2261, #2265 | previous build only: #2221 | measured to 64K: #2047, #2244 (batched vs serial: #2265) | measured: #2265, #2225 | not measured | #2331 |
 | DeepSeek V4-Flash | native only: #2151, #2111 | measured: #2151 | measured: #2111 | TTFT only: #2111 | measured: #2151 | one cell: #2151 | measured: #2111 | #2323 |
 | gpt-oss-20b | measured: #2201, #2300 | measured: #2300, #2310 | measured: #2201 | measured to 8K: #2201 | measured: #2300 | not measured | measured: #2201 | #2324 |
 | gpt-oss-120b | measured: #2201, #2300 | measured: #2201, #2300 | measured: #2201 | measured to 8K: #2201 | measured: #2300 | not measured | measured: #2201 | #2324 |
@@ -260,4 +260,4 @@ Specs and docs:
 - `specs/SPEC-048-native-mtp-serving.md`: MTP-15 (SPEC-048-R015). `specs/SPEC-023-installer-autotune-recommend.md`: §3.2 (`bench_gate`).
 - `docs/research/RESEARCH_232_MULTISTREAM_BATCHING_MEMO.md` §3.1, `docs/runbooks/continuous-batching-enable-gate.md`, `docs/runbooks/studio-lab-window.md`, `AGENTS.md` hard rule 2.
 
-Issues and PRs: #2111, #2151, #2163, #2189, #2199, #2200, #2201, #2202, #2207, #2221, #2222, #2224, #2225, #2234, #2236, #2242, #2253, #2255, #2256, #2261, #2265, #2279, #2290, #2300, #2303, #2306, #2310, #2313, #2317, #2318, #2322, #2323, #2324, #2325, #2326, #2327, #2328, #2329, #2330, #2331, #2335.
+Issues and PRs: #2047, #2111, #2151, #2163, #2189, #2199, #2200, #2201, #2202, #2207, #2221, #2222, #2224, #2225, #2234, #2236, #2242, #2244, #2253, #2255, #2256, #2261, #2265, #2279, #2290, #2300, #2303, #2306, #2310, #2313, #2317, #2318, #2322, #2323, #2324, #2325, #2326, #2327, #2328, #2329, #2330, #2331, #2335.
