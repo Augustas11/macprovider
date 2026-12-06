@@ -26,7 +26,7 @@
       "prompt_rate_per_mtok": 13500
     }
   },
-  "generated_at": "2026-12-05T02:59:00Z",
+  "generated_at": "2026-12-06T08:00:00Z",
   "global_multiplier_ppm": 1000000,
   "policy_version": "autotune-policy-v1",
   "provider_share_bps": 9000,
@@ -44,6 +44,11 @@
     "deepseek/deepseek-v4-flash-abliterated": {
       "completion_rate_per_mtok": 480000,
       "prompt_cache_hit_rate_per_mtok": 24000,
+      "prompt_rate_per_mtok": 120000
+    },
+    "deepseek/deepseek-v4.1-flash-uncensored": {
+      "completion_rate_per_mtok": 480000,
+      "prompt_cache_hit_rate_per_mtok": 30000,
       "prompt_rate_per_mtok": 120000
     },
     "default": {
@@ -81,6 +86,11 @@
       "prompt_cache_hit_rate_per_mtok": 20000,
       "prompt_rate_per_mtok": 100000
     },
+    "moonshotai/kimi-k3.1-pro-uncensored": {
+      "completion_rate_per_mtok": 1600000,
+      "prompt_cache_hit_rate_per_mtok": 100000,
+      "prompt_rate_per_mtok": 400000
+    },
     "nemotron-3-nano-30b-a3b": {
       "completion_rate_per_mtok": 160000,
       "prompt_cache_hit_rate_per_mtok": 20000,
@@ -105,6 +115,11 @@
       "completion_rate_per_mtok": 420000,
       "prompt_cache_hit_rate_per_mtok": 15000,
       "prompt_rate_per_mtok": 90000
+    },
+    "qwen-4-35b-a3b-uncensored": {
+      "completion_rate_per_mtok": 720000,
+      "prompt_cache_hit_rate_per_mtok": 30000,
+      "prompt_rate_per_mtok": 120000
     },
     "qwen2-vl-2b-instruct": {
       "completion_rate_per_mtok": 27000,
@@ -190,6 +205,11 @@
       "completion_rate_per_mtok": 320000,
       "prompt_cache_hit_rate_per_mtok": 24000,
       "prompt_rate_per_mtok": 96000
+    },
+    "zai-org/glm-5.3-uncensored": {
+      "completion_rate_per_mtok": 1600000,
+      "prompt_cache_hit_rate_per_mtok": 100000,
+      "prompt_rate_per_mtok": 400000
     }
   },
   "schema_version": "macprovider.rate-card-source.v1",

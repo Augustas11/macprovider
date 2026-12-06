@@ -181,6 +181,31 @@
       "model": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
       "from_row": "default",
       "to_row": "cognitivecomputations/dolphin-mistral-24b-venice-edition"
+    },
+    {
+      "model": "deepseek/deepseek-v4.1-flash-uncensored",
+      "from_row": "default",
+      "to_row": "deepseek/deepseek-v4.1-flash-uncensored"
+    },
+    {
+      "model": "moonshotai/kimi-k3.1-pro-uncensored",
+      "from_row": "default",
+      "to_row": "moonshotai/kimi-k3.1-pro-uncensored"
+    },
+    {
+      "model": "qwen-4-35b-a3b-uncensored",
+      "from_row": "default",
+      "to_row": "qwen-4-35b-a3b-uncensored"
+    },
+    {
+      "model": "qwen/qwen-4-35b-a3b-uncensored",
+      "from_row": "default",
+      "to_row": "qwen-4-35b-a3b-uncensored"
+    },
+    {
+      "model": "zai-org/glm-5.3-uncensored",
+      "from_row": "default",
+      "to_row": "zai-org/glm-5.3-uncensored"
     }
   ]
 }
