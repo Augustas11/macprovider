@@ -384,7 +384,9 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	defer deadlines.Stop()
 	bound := s.cfg.NonStreamRequestTimeout()
 	if env.Stream {
-		bound = s.effectiveStreamCeiling(env.MaxOutputTokens, false)
+		// The sealed prompt is not visible here, so the ceiling has no
+		// prefill term (SPEC-006 §17.5.1).
+		bound = s.effectiveStreamCeiling(env.MaxOutputTokens, 0, false)
 		deadlines.armCeiling(bound)
 	} else {
 		deadlines.armPhaseFromStart(deadlinePhaseNonStreamWall, bound)

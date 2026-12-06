@@ -266,28 +266,35 @@ func phaseDeadlineExceeded(ctx context.Context) (string, bool) {
 	return "", false
 }
 
-// streamCeiling derives the hard streaming bound from the request's max_tokens:
+// streamCeiling derives the hard streaming bound from the request's max_tokens
+// and its estimated prompt size (SPEC-006 §17.5.1):
 //
-//	clamp(floor + max_tokens*per_token, >= coordinator_request_seconds, <= max)
+//	prefill = ceil(prompt_tokens / first_token_prefill_tokens_per_second)
+//	clamp(floor + max_tokens*per_token + prefill,
+//	      >= coordinator_request_seconds + prefill, <= max)
 //
 // max_tokens is never absent here — handleChatCompletions substitutes the
 // configured per-request cap and rejects anything above it before this runs.
 //
 // The lower clamp is a monotonicity invariant: the ceiling must never be
 // SHORTER than the flat wall it replaces, so decomposing the wall can only
-// ever let a request live longer, never cut one that survives today.
+// ever let a request live longer, never cut one that survives today. The
+// prefill term grants a long prompt the same prefill time the first-token
+// phase grants it (SPEC-006-R026); without it a 120K-token prompt with a small
+// max_tokens hit the 300 s floor while its first-token budget still had
+// twenty minutes left. A zero prompt estimate leaves the bound unchanged.
 // effectiveStreamCeiling is streamCeiling plus the SPEC-019 sub-ceiling that
 // still binds structured-output streams. See spec019StructuredStreamingCeiling
 // for why the pinned 300s is not raised in this change.
-func (s *Server) effectiveStreamCeiling(maxTokens int64, structuredStreaming bool) time.Duration {
-	ceiling := streamCeiling(maxTokens, s.cfg)
+func (s *Server) effectiveStreamCeiling(maxTokens, promptTokens int64, structuredStreaming bool) time.Duration {
+	ceiling := streamCeiling(maxTokens, promptTokens, s.cfg)
 	if structuredStreaming && ceiling > spec019StructuredStreamingCeiling {
 		return spec019StructuredStreamingCeiling
 	}
 	return ceiling
 }
 
-func streamCeiling(maxTokens int64, cfg config.Config) time.Duration {
+func streamCeiling(maxTokens, promptTokens int64, cfg config.Config) time.Duration {
 	totalMS := int64(cfg.Timeouts.StreamCeilingFloorSeconds) * 1000
 	perTokenMS := int64(cfg.Timeouts.StreamCeilingPerTokenMS)
 	maxMS := int64(cfg.Timeouts.StreamCeilingMaxSeconds) * 1000
@@ -301,10 +308,27 @@ func streamCeiling(maxTokens int64, cfg config.Config) time.Duration {
 			totalMS += maxTokens * perTokenMS
 		}
 	}
+	minMS := int64(cfg.Timeouts.CoordinatorRequestSeconds) * 1000
+	if totalMS < minMS {
+		totalMS = minMS
+	}
+	prefillSeconds := cfg.PrefillAllowanceSeconds(promptTokens)
+	if prefillSeconds > maxMS/1000 {
+		prefillSeconds = maxMS / 1000
+	}
+	if prefillMS := prefillSeconds * 1000; prefillMS > 0 {
+		if totalMS > math.MaxInt64-prefillMS {
+			totalMS = math.MaxInt64
+		} else {
+			totalMS += prefillMS
+		}
+	}
 	if totalMS > maxMS {
 		totalMS = maxMS
 	}
-	if minMS := int64(cfg.Timeouts.CoordinatorRequestSeconds) * 1000; totalMS < minMS {
+	// A legacy wall configured above stream_ceiling_max_seconds still floors
+	// the result, exactly as before.
+	if totalMS < minMS {
 		totalMS = minMS
 	}
 	return time.Duration(totalMS) * time.Millisecond

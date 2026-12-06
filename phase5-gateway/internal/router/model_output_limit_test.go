@@ -157,16 +157,16 @@ func TestPerModelOutputLimitAdmitsAboveGatewayCap(t *testing.T) {
 // configured stream_ceiling_max_seconds clamps both.
 func TestStreamCeilingScalesWithPerModelOutputLimit(t *testing.T) {
 	cfg := config.Default()
-	if got, want := streamCeiling(65536, cfg), time.Duration(cfg.Timeouts.StreamCeilingMaxSeconds)*time.Second; got != want {
+	if got, want := streamCeiling(65536, 0, cfg), time.Duration(cfg.Timeouts.StreamCeilingMaxSeconds)*time.Second; got != want {
 		t.Fatalf("default streamCeiling(65536)=%s want the configured maximum %s", got, want)
 	}
 	cfg.Timeouts.StreamCeilingMaxSeconds = 100000
-	got := streamCeiling(65536, cfg)
+	got := streamCeiling(65536, 0, cfg)
 	want := time.Duration(cfg.Timeouts.StreamCeilingFloorSeconds)*time.Second + 65536*time.Duration(cfg.Timeouts.StreamCeilingPerTokenMS)*time.Millisecond
 	if got != want {
 		t.Fatalf("streamCeiling(65536)=%s want floor + 65536*per_token = %s", got, want)
 	}
-	if shorter := streamCeiling(32768, cfg); shorter >= got {
+	if shorter := streamCeiling(32768, 0, cfg); shorter >= got {
 		t.Fatalf("streamCeiling(32768)=%s not below streamCeiling(65536)=%s", shorter, got)
 	}
 }

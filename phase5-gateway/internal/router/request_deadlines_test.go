@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -28,7 +29,7 @@ func TestStreamCeilingNeverBelowLegacyWall(t *testing.T) {
 
 	var previous time.Duration
 	for _, maxTokens := range []int64{1, 16, 128, 512, 1024, 4096, 65536, 1 << 40, 1<<63 - 1} {
-		got := streamCeiling(maxTokens, cfg)
+		got := streamCeiling(maxTokens, 0, cfg)
 		if got < legacy {
 			t.Fatalf("streamCeiling(max_tokens=%d)=%s is BELOW the legacy wall %s", maxTokens, got, legacy)
 		}
@@ -44,18 +45,18 @@ func TestStreamCeilingNeverBelowLegacyWall(t *testing.T) {
 	// The formula itself, on a value that lands strictly between the clamps:
 	// floor 60s + 2000 * 250ms = 560s (below the 900s max, above the 300s
 	// legacy floor).
-	if got, want := streamCeiling(2000, cfg), 560*time.Second; got != want {
+	if got, want := streamCeiling(2000, 0, cfg), 560*time.Second; got != want {
 		t.Fatalf("streamCeiling(2000)=%s want %s (floor + max_tokens*per_token)", got, want)
 	}
 	// Below the crossover the legacy floor dominates — that IS the
 	// monotonicity guarantee, not a bug.
-	if got, want := streamCeiling(512, cfg), legacy; got != want {
+	if got, want := streamCeiling(512, 0, cfg), legacy; got != want {
 		t.Fatalf("streamCeiling(512)=%s want the legacy floor %s", got, want)
 	}
 	// A legacy wall raised above the derived value floors the result.
 	raised := cfg
 	raised.Timeouts.CoordinatorRequestSeconds = 600
-	if got, want := streamCeiling(1, raised), 600*time.Second; got != want {
+	if got, want := streamCeiling(1, 0, raised), 600*time.Second; got != want {
 		t.Fatalf("streamCeiling with coordinator_request_seconds=600 returned %s want %s", got, want)
 	}
 }
@@ -219,14 +220,85 @@ func TestSharedPrefillIdleAllowanceWithoutStatusMetadata(t *testing.T) {
 // conservative choice in #760: SPEC-019 v0.2.4 §AC-V2-9 normatively fixes the
 // structured-output streaming budget at 300s, so structured streams keep that
 // sub-ceiling until the spec is amended (contract_change stays "none").
+// TestStreamCeilingGrantsPromptPrefillTime pins the SPEC-006 §17.5.1 prefill
+// term. A 122K-token cold prompt with max_tokens 8 used to get the 300 s floor
+// while its first-token phase allowed 300 + 1220 s, so the ceiling cut the
+// stream mid-prefill. The ceiling now adds the same prefill allowance.
+func TestStreamCeilingGrantsPromptPrefillTime(t *testing.T) {
+	cfg := config.Default()
+	cfg.Timeouts.CoordinatorRequestSeconds = 300
+	cfg.Timeouts.FirstTokenSeconds = 300
+	cfg.Timeouts.FirstTokenPrefillTokensPerSecond = 100
+	cfg.Timeouts.StreamCeilingMaxSeconds = 3600
+
+	// No prompt estimate: the bound is exactly the max_tokens formula.
+	if got, want := streamCeiling(8, 0, cfg), 300*time.Second; got != want {
+		t.Fatalf("streamCeiling(8, 0)=%s want %s", got, want)
+	}
+	// 122,000 tokens at 100 tok/s = 1220 s on top of the 300 s floor.
+	const prompt = 122_000
+	got := streamCeiling(8, prompt, cfg)
+	if want := 1520 * time.Second; got != want {
+		t.Fatalf("streamCeiling(8, %d)=%s want %s", prompt, got, want)
+	}
+	if first := cfg.FirstTokenTimeoutForPrompt(prompt); got < first {
+		t.Fatalf("ceiling %s is shorter than the first-token budget %s for the same prompt", got, first)
+	}
+	// Rounded up per started second: 101 tokens at 100 tok/s is 2 s.
+	if got, want := streamCeiling(8, 101, cfg), 302*time.Second; got != want {
+		t.Fatalf("streamCeiling(8, 101)=%s want %s", got, want)
+	}
+	// Above the floor the prefill term adds to the max_tokens term:
+	// 60 s + 2000*250 ms = 560 s, plus 100 s of prefill.
+	if got, want := streamCeiling(2000, 10_000, cfg), 660*time.Second; got != want {
+		t.Fatalf("streamCeiling(2000, 10000)=%s want %s", got, want)
+	}
+	// The maximum still binds, including for absurd estimates.
+	max := time.Duration(cfg.Timeouts.StreamCeilingMaxSeconds) * time.Second
+	for _, p := range []int64{1_000_000, 1 << 40, 1<<63 - 1} {
+		if got := streamCeiling(8, p, cfg); got != max {
+			t.Fatalf("streamCeiling(8, %d)=%s want the maximum %s", p, got, max)
+		}
+		if got := streamCeiling(1<<63-1, p, cfg); got != max {
+			t.Fatalf("streamCeiling(max, %d)=%s want the maximum %s", p, got, max)
+		}
+	}
+	// Monotonic in the prompt.
+	var previous time.Duration
+	for _, p := range []int64{0, 1, 100, 10_000, 100_000, 300_000, 1_000_000} {
+		got := streamCeiling(512, p, cfg)
+		if got < previous {
+			t.Fatalf("streamCeiling not monotonic in prompt: %d -> %s after %s", p, got, previous)
+		}
+		previous = got
+	}
+	// Scaling disabled: the prompt has no effect.
+	off := cfg
+	off.Timeouts.FirstTokenPrefillTokensPerSecond = 0
+	if got, want := streamCeiling(8, prompt, off), 300*time.Second; got != want {
+		t.Fatalf("streamCeiling with scaling off=%s want %s", got, want)
+	}
+	// A legacy wall above the maximum still floors the result.
+	raised := cfg
+	raised.Timeouts.CoordinatorRequestSeconds = 4000
+	if got, want := streamCeiling(8, prompt, raised), 4000*time.Second; got != want {
+		t.Fatalf("streamCeiling with coordinator_request_seconds above max=%s want %s", got, want)
+	}
+	// Structured streams keep the SPEC-019 300 s bound whatever the prompt.
+	s := &Server{cfg: cfg}
+	if got := s.effectiveStreamCeiling(8, prompt, true); got != spec019StructuredStreamingCeiling {
+		t.Fatalf("structured ceiling with a long prompt=%s want %s", got, spec019StructuredStreamingCeiling)
+	}
+}
+
 func TestEffectiveStreamCeilingClampsStructuredOutput(t *testing.T) {
 	s := &Server{cfg: config.Default()}
-	plain := s.effectiveStreamCeiling(4096, false)
+	plain := s.effectiveStreamCeiling(4096, 0, false)
 	if plain <= spec019StructuredStreamingCeiling {
 		t.Fatalf("precondition: plain ceiling %s must exceed the SPEC-019 bound %s for this test to mean anything",
 			plain, spec019StructuredStreamingCeiling)
 	}
-	if got := s.effectiveStreamCeiling(4096, true); got != spec019StructuredStreamingCeiling {
+	if got := s.effectiveStreamCeiling(4096, 0, true); got != spec019StructuredStreamingCeiling {
 		t.Fatalf("structured streaming ceiling=%s want the SPEC-019 pinned %s", got, spec019StructuredStreamingCeiling)
 	}
 	// The sub-ceiling only ever shortens: a small request stays on its own
@@ -236,7 +308,7 @@ func TestEffectiveStreamCeilingClampsStructuredOutput(t *testing.T) {
 	short.Timeouts.StreamCeilingPerTokenMS = 1
 	short.Timeouts.CoordinatorRequestSeconds = 10
 	shortServer := &Server{cfg: short}
-	if got, want := shortServer.effectiveStreamCeiling(16, true), 10016*time.Millisecond; got != want {
+	if got, want := shortServer.effectiveStreamCeiling(16, 0, true), 10016*time.Millisecond; got != want {
 		t.Fatalf("structured ceiling=%s want %s (derived value already below the SPEC-019 bound)", got, want)
 	}
 }
@@ -389,6 +461,55 @@ func TestStreamCeilingFiresOnEndlessStream(t *testing.T) {
 	}
 	if got := time.UnixMilli(deadlineMS); got.Before(start.Add(900*time.Millisecond)) || got.After(start.Add(1100*time.Millisecond)) {
 		t.Fatalf("upstream stream deadline=%s want start+1s (start=%s)", got, start)
+	}
+}
+
+// TestStreamCeilingArmedWithPromptPrefillTime drives the handler end to end:
+// the armed ceiling, the coordinator deadline header and the buyer-visible
+// limit all include the prompt's prefill allowance (SPEC-006 §17.5.1).
+func TestStreamCeilingArmedWithPromptPrefillTime(t *testing.T) {
+	var upstreamDeadline string
+	stream := seamStreamingUpstreamCtx(endlessContentStream(50 * time.Millisecond))
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		upstreamDeadline = r.Header.Get(gatewayStreamDeadlineHeader)
+		return stream.Transport.RoundTrip(r)
+	})}
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+		// Without the prompt: clamp(1s + 20*1ms, >=1s) = 1.02s. The prompt
+		// below estimates to about 2,000 tokens; at 1,000 tok/s that adds 2 s
+		// or 3 s (rounded up per started second), so the ceiling is 3-4 s.
+		cfg.Timeouts.CoordinatorRequestSeconds = 1
+		cfg.Timeouts.StreamCeilingFloorSeconds = 1
+		cfg.Timeouts.StreamCeilingPerTokenMS = 1
+		cfg.Timeouts.StreamCeilingMaxSeconds = 60
+		cfg.Timeouts.FirstTokenPrefillTokensPerSecond = 1000
+		cfg.Timeouts.StreamingIdleMS = 30000
+		cfg.Timeouts.FirstTokenSeconds = 300
+	}, WithHTTPClient(client))
+	key := createAccountAndKey(t, store, cfg, "acct_ceiling_prompt")
+
+	body := `{"model":"llama","stream":true,"max_tokens":20,"messages":[{"role":"user","content":"` + strings.Repeat("a", 8000) + `"}]}`
+	want := streamCeiling(20, estimatePromptTokens([]byte(body)), cfg)
+	if want < 3*time.Second || want > 4100*time.Millisecond {
+		t.Fatalf("precondition: ceiling for the test prompt=%s want 3-4.1 s", want)
+	}
+	start := time.Now()
+	resp := postChat(t, h, key, body, nil)
+	elapsed := time.Since(start)
+	if elapsed < want-200*time.Millisecond || elapsed > want+3*time.Second {
+		t.Fatalf("stream ran %s; want it cut at the prompt-sized ceiling %s", elapsed, want)
+	}
+	deadlineMS, err := strconv.ParseInt(upstreamDeadline, 10, 64)
+	if err != nil {
+		t.Fatalf("upstream %s=%q want Unix ms", gatewayStreamDeadlineHeader, upstreamDeadline)
+	}
+	if got := time.UnixMilli(deadlineMS); got.Before(start.Add(want-100*time.Millisecond)) || got.After(start.Add(want+100*time.Millisecond)) {
+		t.Fatalf("upstream stream deadline=%s want start+%s (start=%s)", got, want, start)
+	}
+	terminal := lastSSEDataFrameBeforeDone(t, resp.Body.String())
+	if !strings.Contains(terminal, requestTimeoutCode) || !strings.Contains(terminal, fmt.Sprintf("streaming time limit of %d s", int64(want/time.Second))) {
+		t.Fatalf("terminal frame=%q want request_timeout naming the %s limit", terminal, want)
 	}
 }
 
