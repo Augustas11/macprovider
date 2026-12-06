@@ -242,12 +242,15 @@ final class WedgedUpdateRecoveryTests: XCTestCase {
         )
         try store.writePending(marker)
 
+        var shouldFailEngineReload = true
         let recovery = WedgedUpdateRecovery(
             markerStore: store,
             lifecycleStore: lifecycleStore,
             fenceReloadJobs: {},
             reloadRestoredEngine: { _ in
-                throw NSError(domain: "WedgedUpdateRecoveryTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "simulated_engine_reload_failure"])
+                if shouldFailEngineReload {
+                    throw NSError(domain: "WedgedUpdateRecoveryTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "simulated_engine_reload_failure"])
+                }
             }
         )
         guard case .recoveryRefused(let reason) = recovery.recover() else {
@@ -255,9 +258,23 @@ final class WedgedUpdateRecoveryTests: XCTestCase {
         }
         XCTAssertTrue(reason.contains("restored engine launchd reload failed"), reason)
 
-        // Lifecycle remains updater-owned rollback so serve stays fenced until recovery succeeds.
+        // Pending marker, backup, and updater-owned rollback fence stay intact so the next retry still reloads the engine.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.pendingURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backup.path))
         let current = try XCTUnwrap(try lifecycleStore.current())
         XCTAssertEqual(current.writer, .updater)
         XCTAssertEqual(current.state, .rollbackInProgress)
+
+        // Second attempt while reload still fails must also refuse rather than unfencing serve.
+        guard case .recoveryRefused = recovery.recover() else {
+            return XCTFail("expected second attempt to keep refusing while engine reload fails")
+        }
+
+        // Third attempt once engine reload succeeds completes recovery and clears pending state.
+        shouldFailEngineReload = false
+        XCTAssertEqual(recovery.recover(), .recovered(markerOutcome: .restored(marker), lifecycleUnfenced: true))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.pendingURL.path))
+        let unfenced = try XCTUnwrap(try lifecycleStore.current())
+        XCTAssertEqual(unfenced.writer, .installer)
     }
 }

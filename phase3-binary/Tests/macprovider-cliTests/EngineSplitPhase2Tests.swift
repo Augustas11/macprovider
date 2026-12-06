@@ -1220,6 +1220,143 @@ final class EngineSplitPhase2Tests: XCTestCase {
             XCTAssertTrue(code == "swap_failed" || code == "swap_stream_ended", "unexpected code: \(code ?? "nil")")
         }
     }
+
+    func testProviderStatusUnloadedModelCannotTransitionToReadyOrBusy() async throws {
+        let status = ProviderStatus(
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: false,
+            capacity: ProviderCapacity(maxContextOverride: 8192, maxConcurrencyOverride: 2)
+        )
+        await status.setState(.ready, reason: "spurious_ready")
+        let initial = await status.snapshot()
+        XCTAssertEqual(initial.status, .unavailable)
+        XCTAssertEqual(initial.transitionReason, "model_not_loaded")
+
+        await status.syncRemoteRuntimeMetadata(
+            modelID: "mlx-community/Test-Model",
+            modelHash: nil,
+            modelHashAlgorithm: nil,
+            weightsManifestSHA256: nil,
+            maxContextTokens: 8192,
+            maxContextSource: .operatorConfig,
+            slotsTotal: 2,
+            specDecodeDraftModelID: "mlx-community/Draft-A",
+            specDecodeNumDraftTokens: 4,
+            specDecodeGeneration: 1,
+            modelLoaded: true
+        )
+        let loadedSnap = await status.snapshot()
+        XCTAssertEqual(loadedSnap.status, .ready)
+
+        await status.syncRemoteRuntimeMetadata(
+            modelID: "mlx-community/Test-Model",
+            modelHash: nil,
+            modelHashAlgorithm: nil,
+            weightsManifestSHA256: nil,
+            maxContextTokens: 8192,
+            maxContextSource: .operatorConfig,
+            slotsTotal: 2,
+            specDecodeDraftModelID: "mlx-community/Draft-A",
+            specDecodeNumDraftTokens: 4,
+            specDecodeGeneration: 1,
+            modelLoaded: false
+        )
+        await status.setState(.ready, reason: "operator_resumed")
+        let unloadedSnap = await status.snapshot()
+        XCTAssertEqual(unloadedSnap.status, .unavailable)
+        XCTAssertNil(unloadedSnap.specDecodeDraftModelID)
+    }
+
+    func testRemoteEngineRuntimeReconnectAppliesCBHoldBeforeExposingReady() async throws {
+        let dir = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockURL = dir.appendingPathComponent("engine.sock")
+        let nonceURL = dir.appendingPathComponent("engine.nonce")
+
+        let delegate1 = MockSplitPhase2IPCDelegate()
+        let server1 = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate1
+        )
+        try server1.start()
+
+        let client = EngineIPCClient(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            cliVersion: "1.8.320",
+            localTeamIDOverride: .some(nil)
+        )
+        let ack1 = try await client.connect()
+        let remote = RemoteEngineRuntime(
+            socketURL: sockURL,
+            cliVersion: "1.8.320",
+            initialSnapshot: ack1.snapshot,
+            client: client,
+            attachTimeoutSeconds: 3.0
+        )
+        let status = ProviderStatus(
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 8192, maxConcurrencyOverride: 2)
+        )
+        let capacityEvents = Phase2LockedCapacityEvents()
+        await status.setRequestCapacityChangeHandler { snap in
+            capacityEvents.append(snap)
+        }
+        await remote.setProviderStatus(status)
+        await remote.attachEventObserver()
+
+        // Restart engine server on same socket with an active CB admission hold in its hello snapshot.
+        server1.stop()
+        for _ in 0..<40 {
+            if await status.snapshot().status == .unavailable { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let heldSnap = EngineRuntimeSnapshot(
+            instanceID: "eng-p2-hold",
+            snapshotSequence: 1,
+            pid: Int(getpid()),
+            binaryVersion: "1.8.320",
+            startedAt: Date(),
+            uptimeSeconds: 1,
+            state: "warm",
+            modelID: "mlx-community/Test-Model",
+            modelLoaded: true,
+            privacyEligible: true,
+            maxContextTokens: 8192,
+            slotsTotal: 2,
+            slotsFree: 2,
+            cbSelfCheckAdmissionHoldActive: true,
+            cbSelfCheckAdmissionHoldExpectedEndAt: Date().addingTimeInterval(20).timeIntervalSince1970
+        )
+        let delegate2 = MockSplitPhase2IPCDelegate(customSnapshot: heldSnap)
+        let server2 = EngineIPCServer(
+            socketURL: sockURL,
+            nonceURL: nonceURL,
+            expectedClientIdentifier: EnginePeerSigningIdentifiers.cli,
+            localTeamIDOverride: .some(nil),
+            delegate: delegate2
+        )
+        try server2.start()
+        defer { server2.stop() }
+
+        for _ in 0..<80 {
+            if await status.snapshot().status == .busy,
+               await status.selfCheckAdmissionHoldStatus().active {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let reconnected = await status.snapshot()
+        let holdState = await status.selfCheckAdmissionHoldStatus()
+        XCTAssertEqual(reconnected.status, .busy)
+        XCTAssertEqual(reconnected.slotsFree, 0)
+        XCTAssertTrue(holdState.active)
+        XCTAssertFalse(capacityEvents.items.contains { $0.state == .ready })
+    }
 }
 
 private final class Phase2LockedCapacityEvents: @unchecked Sendable {

@@ -140,7 +140,7 @@ ENGINE_PLIST_PATH="$LAUNCHD_MANAGED_DIR/live.malibu.engine.plist"
 ENGINE_PLIST_BOOTSTRAP_PATH="$LAUNCHD_BOOTSTRAP_DIR/live.malibu.engine.plist"
 SPLIT_ENGINE="${MACPROVIDER_SPLIT_ENGINE:-0}"
 SPLIT_ENGINE_EXPLICIT=0
-[ -n "${MACPROVIDER_SPLIT_ENGINE+x}" ] && SPLIT_ENGINE_EXPLICIT=1
+[ -n "${MACPROVIDER_SPLIT_ENGINE:-}" ] && SPLIT_ENGINE_EXPLICIT=1
 LEGACY_PLIST_PATH="$LAUNCHD_MANAGED_DIR/live.streamvc.macprovider.plist"
 LEGACY_PLIST_BOOTSTRAP_PATH="$LAUNCHD_BOOTSTRAP_DIR/live.streamvc.macprovider.plist"
 LOG_DIR="$HOME/Library/Logs/macprovider"
@@ -10575,6 +10575,7 @@ stage_bundled_repair_payload() {
     cp -p "$resources_dir/THIRD-PARTY-NOTICES.txt" "$staging_dir/THIRD-PARTY-NOTICES.txt" \
       || die 5 "failed to stage THIRD-PARTY-NOTICES.txt from Malibu.app"
   fi
+  validate_staged_engine_manifest_parity "$staging_dir"
   staged_version="$("$staging_dir/macprovider-cli" --version 2>/dev/null | tr -d '\r\n')" \
     || die 5 "bundled provider CLI did not report a version"
   case "$staged_version" in

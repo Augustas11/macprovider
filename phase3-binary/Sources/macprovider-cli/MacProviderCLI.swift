@@ -238,6 +238,8 @@ struct RecoverUpdateCommand: ParsableCommand {
             return "restored_previous"
         case .restoredAwaitingReadiness:
             return "restored_previous_awaiting_readiness"
+        case .engineReloadFailed:
+            return "engine_reload_failed"
         case .markerInvalid:
             return "marker_invalid_quarantined"
         case .backupCorrupt:
@@ -4812,10 +4814,6 @@ struct ServeCommand: AsyncParsableCommand {
             await providerStatus.setState(.unavailable, reason: "operator_pause_restored")
         }
         await modelRuntime.setProviderStatus(providerStatus)
-        if let remoteEngineRuntime,
-           let extSlots = await remoteEngineRuntime.cachedEngineSnapshot()?.externalSlotsOccupied {
-            await providerStatus.setExternalSlotsOccupied(extSlots)
-        }
         if let mlxRuntime = modelRuntime as? ModelRuntime {
             // #2530: a target verified after startup resolves on demand.
             let lateSupportedModels = resolved.supportedModels

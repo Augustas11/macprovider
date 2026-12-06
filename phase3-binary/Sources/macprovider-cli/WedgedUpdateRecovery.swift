@@ -161,17 +161,17 @@ struct WedgedUpdateRecovery {
             }
             do { try fenceReloadJobs() }
             catch { return .recoveryRefused("reload helpers could not be fenced") }
-            markerOutcome = markerStore.recoverOrphanedMarker(marker)
+            let reload = reloadRestoredEngine ?? { home in
+                try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
+            }
+            markerOutcome = markerStore.recoverOrphanedMarker(marker) {
+                try reload(markerStore.homeDirectory)
+            }
             switch markerOutcome {
             case .restored, .restoredAwaitingReadiness:
-                let reload = reloadRestoredEngine ?? { home in
-                    try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
-                }
-                do {
-                    try reload(markerStore.homeDirectory)
-                } catch {
-                    return .recoveryRefused("restored engine launchd reload failed: \(error)")
-                }
+                break
+            case .engineReloadFailed(_, let detail):
+                return .recoveryRefused("restored engine launchd reload failed: \(detail)")
             default: return .recoveryRefused("rollback could not safely restore the previous release")
             }
         }
@@ -274,21 +274,25 @@ struct WedgedUpdateRecovery {
                 return .recoveryRefused("installed executable does not match the abandoned transaction")
             }
             var outcome: AutoUpdateOrphanRecoveryOutcome?
+            let reload = reloadRestoredEngine ?? { home in
+                try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
+            }
             try lifecycleLeaseStore.retireExpiredPreparedStartupHandoff(matching: record) {
                 try fenceReloadJobs()
                 // Retain the marker and backup on any restoration refusal. In
                 // particular, a signed-policy denial must never un-fence serve.
-                let recovered = try markerStore.restoreBackupAwaitingPreviousReadiness(marker)
+                let recovered = try markerStore.restoreBackupAwaitingPreviousReadiness(
+                    marker,
+                    beforeMarkAwaitingReadiness: {
+                        try reload(markerStore.homeDirectory)
+                    }
+                )
                 if recovered.transactionState == .awaitingPreviousReadiness {
                     outcome = .restoredAwaitingReadiness(recovered)
                 } else {
                     outcome = .restored(marker)
                 }
             }
-            let reload = reloadRestoredEngine ?? { home in
-                try SelfUpdate.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: home)
-            }
-            try reload(markerStore.homeDirectory)
             // Retire first: a crash here leaves the existing generic rollback
             // recovery able to translate the lifecycle on the next startup.
             _ = try lifecycleStore.transition(

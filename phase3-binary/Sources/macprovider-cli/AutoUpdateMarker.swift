@@ -358,6 +358,7 @@ final class SessionAutoupdateGate: @unchecked Sendable {
 enum AutoUpdateOrphanRecoveryOutcome: Equatable {
     case restored(AutoUpdatePendingMarker)
     case restoredAwaitingReadiness(AutoUpdatePendingMarker)
+    case engineReloadFailed(AutoUpdatePendingMarker, String)
     case markerInvalid
     case backupCorrupt(AutoUpdatePendingMarker, String)
     case rollbackTargetDisallowed(AutoUpdatePendingMarker)
@@ -1202,16 +1203,22 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         try convergePathEntrypoint(to: targetURL)
     }
 
+    private struct BeforeFinalizeError: Error {
+        let underlying: Error
+    }
+
     /// Moves an exact compatibility-set rollback through durable phases. The
     /// pending marker and both snapshots remain until the restored provider
     /// proves exact coordinator admission and buyer-serving readiness.
     @discardableResult
     func restoreBackupAwaitingPreviousReadiness(
         _ marker: AutoUpdatePendingMarker,
-        readinessTimeoutSeconds: Int = 300
+        readinessTimeoutSeconds: Int = 300,
+        beforeMarkAwaitingReadiness: (() throws -> Void)? = nil
     ) throws -> AutoUpdatePendingMarker {
         guard marker.transactionState != nil else {
             try restoreBackup(marker)
+            try beforeMarkAwaitingReadiness?()
             return marker
         }
         guard (60...1_200).contains(readinessTimeoutSeconds) else {
@@ -1220,6 +1227,7 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         let restoring = marker.withTransactionState(.restoringPrevious)
         try writePending(restoring)
         try restoreBackup(restoring)
+        try beforeMarkAwaitingReadiness?()
         return try markPreviousRestoredAwaitingReadiness(
             restoring,
             readinessTimeoutSeconds: readinessTimeoutSeconds
@@ -1623,7 +1631,10 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         }
     }
 
-    func recoverOrphanedMarker(_ marker: AutoUpdatePendingMarker) -> AutoUpdateOrphanRecoveryOutcome {
+    func recoverOrphanedMarker(
+        _ marker: AutoUpdatePendingMarker,
+        beforeFinalize: (() throws -> Void)? = nil
+    ) -> AutoUpdateOrphanRecoveryOutcome {
         do {
             try validateMarker(marker)
         } catch {
@@ -1638,7 +1649,16 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
             return .backupCorrupt(marker, "backup_missing_or_hash_mismatch")
         }
         do {
-            let restored = try restoreBackupAwaitingPreviousReadiness(marker)
+            let restored = try restoreBackupAwaitingPreviousReadiness(
+                marker,
+                beforeMarkAwaitingReadiness: {
+                    do {
+                        try beforeFinalize?()
+                    } catch {
+                        throw BeforeFinalizeError(underlying: error)
+                    }
+                }
+            )
             if restored.transactionState == .awaitingPreviousReadiness {
                 recordCooldown(target: marker.targetVersion, failureClass: .orphanedPendingMarker)
                 return .restoredAwaitingReadiness(restored)
@@ -1647,6 +1667,8 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
             removeRollbackBackups(marker)
             recordCooldown(target: marker.targetVersion, failureClass: .orphanedPendingMarker)
             return .restored(marker)
+        } catch let finalizeError as BeforeFinalizeError {
+            return .engineReloadFailed(marker, String(describing: finalizeError.underlying))
         } catch AutoUpdateMarkerError.rollbackTargetDisallowed {
             recordCooldown(target: marker.targetVersion, failureClass: .rollbackTargetDisallowed)
             return .rollbackTargetDisallowed(marker)

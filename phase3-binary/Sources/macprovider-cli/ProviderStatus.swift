@@ -1852,7 +1852,7 @@ actor ProviderStatus {
             )
             changed = true
         }
-        let normalizedDraft = Self.publicSpecDecodeDraftModelID(specDecodeDraftModelID)
+        let normalizedDraft = modelLoaded ? Self.publicSpecDecodeDraftModelID(specDecodeDraftModelID) : nil
         let normalizedDraftTokens = (modelLoaded && normalizedDraft != nil) ? specDecodeNumDraftTokens : nil
         if self.specDecodeDraftModelID != normalizedDraft || self.specDecodeNumDraftTokens != normalizedDraftTokens {
             setSpecDecodeConfig(draftModelID: specDecodeDraftModelID, numDraftTokens: specDecodeNumDraftTokens)
@@ -2026,6 +2026,10 @@ actor ProviderStatus {
         if (operatorPauseFence || localCreativeHold), newState == .ready || newState == .busy {
             newState = .unavailable
             reason = operatorPauseFence ? "operator_paused" : "local_creative_hold"
+        }
+        if !modelLoaded, newState == .ready || newState == .busy {
+            newState = .unavailable
+            reason = "model_not_loaded"
         }
         if restartDrainFence, newState == .ready || newState == .busy || newState == .degraded {
             newState = .draining

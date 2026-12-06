@@ -335,4 +335,21 @@ grep -F "incumbent-cli" "$INSTALL_DIR/macprovider-cli" >/dev/null || {
   exit 1
 }
 
+# Empty MACPROVIDER_SPLIT_ENGINE="" must NOT count as explicit opt-out and must still refuse Stage B -> Stage A downgrade.
+set +e
+(
+  MACPROVIDER_SPLIT_ENGINE=""
+  SPLIT_ENGINE="${MACPROVIDER_SPLIT_ENGINE:-0}"
+  SPLIT_ENGINE_EXPLICIT=0
+  [ -n "${MACPROVIDER_SPLIT_ENGINE:-}" ] && SPLIT_ENGINE_EXPLICIT=1
+  DRY_RUN=0
+  EMERGENCY_ROLLBACK=0
+  NO_LAUNCHD=1
+  staging_dir="$stage_a_payload"
+  install_binary
+) >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 5 ] || { echo "expected exit 5 when MACPROVIDER_SPLIT_ENGINE='' on Stage B -> Stage A downgrade, got $rc" >&2; exit 1; }
+
 echo "install_split_engine.test.sh PASS"

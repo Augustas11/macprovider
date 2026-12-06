@@ -18,6 +18,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     private var lastAppliedInstanceID: String?
     private var lastAppliedSnapshotSequence: UInt64 = 0
     private var externalSlotsSyncGeneration: UInt64 = 0
+    private var connectionEpoch: UInt64 = 0
     private var snapshotSyncTask: Task<Void, Never>?
     private var providerStatus: ProviderStatus?
     private var nextHandleID: Int = 1
@@ -113,24 +114,35 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     ) async {
         externalSlotsSyncGeneration &+= 1
         let slotsGeneration = externalSlotsSyncGeneration
+        let expectedEpoch = connectionEpoch
         let previousSync = snapshotSyncTask
         let nextSync = Task {
             _ = await previousSync?.value
             await self.syncProviderStatus(
                 providerStatus,
                 from: snap,
-                externalSlotsGeneration: slotsGeneration
+                externalSlotsGeneration: slotsGeneration,
+                expectedConnectionEpoch: expectedEpoch
             )
         }
         snapshotSyncTask = nextSync
         await nextSync.value
     }
 
+    private func canSyncProviderStatus(expectedEpoch: UInt64) -> Bool {
+        !isDetached
+            && client.isConnected
+            && connectionEpoch == expectedEpoch
+            && latestEngineSnapshot?.state != "disconnected"
+    }
+
     private func syncProviderStatus(
         _ providerStatus: ProviderStatus,
         from snap: EngineRuntimeSnapshot,
-        externalSlotsGeneration: UInt64
+        externalSlotsGeneration: UInt64,
+        expectedConnectionEpoch: UInt64
     ) async {
+        guard canSyncProviderStatus(expectedEpoch: expectedConnectionEpoch) else { return }
         await providerStatus.syncRemoteRuntimeMetadata(
             modelID: snap.modelID,
             modelHash: snap.modelHash,
@@ -144,10 +156,12 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             specDecodeGeneration: snap.specDecodeGeneration,
             modelLoaded: snap.modelLoaded
         )
+        guard canSyncProviderStatus(expectedEpoch: expectedConnectionEpoch) else { return }
         await providerStatus.setExternalSlotsOccupied(
             snap.externalSlotsOccupied,
             generation: externalSlotsGeneration
         )
+        guard canSyncProviderStatus(expectedEpoch: expectedConnectionEpoch) else { return }
         if let holdActive = snap.cbSelfCheckAdmissionHoldActive {
             let expectedEnd = snap.cbSelfCheckAdmissionHoldExpectedEndAt.map { Date(timeIntervalSince1970: $0) }
             await providerStatus.syncRemoteCBAdmissionHold(active: holdActive, expectedEndAt: expectedEnd)
@@ -159,11 +173,13 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         isHandlingDisconnect = true
         defer { isHandlingDisconnect = false }
 
+        connectionEpoch &+= 1
         if var snap = latestEngineSnapshot {
             snap.modelLoaded = false
             snap.state = "disconnected"
             latestEngineSnapshot = snap
         }
+        _ = await snapshotSyncTask?.value
         await providerStatus?.setState(.unavailable, reason: "engine_ipc_disconnected")
         if let activeTarget = activeSwapTargetID {
             activeSwapTargetID = nil
@@ -206,20 +222,28 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 guard client.isConnected else {
                     continue
                 }
+                connectionEpoch &+= 1
                 if let snap = ack.snapshot {
                     if snap.instanceID != lastAppliedInstanceID {
                         lastAppliedSnapshotSequence = 0
                     }
-                    await providerStatus?.setState(.ready, reason: "engine_ipc_reconnected")
-                    _ = await applySnapshotIfNewer(snap)
+                    let applied = await applySnapshotIfNewer(snap)
+                    if applied,
+                       latestEngineSnapshot?.modelLoaded == true,
+                       client.isConnected,
+                       !isDetached {
+                        await providerStatus?.setState(.ready, reason: "engine_ipc_reconnected")
+                    }
                 }
                 if isDetached { return }
                 guard client.isConnected else {
+                    connectionEpoch &+= 1
                     if var snap = latestEngineSnapshot {
                         snap.modelLoaded = false
                         snap.state = "disconnected"
                         latestEngineSnapshot = snap
                     }
+                    _ = await snapshotSyncTask?.value
                     await providerStatus?.setState(.unavailable, reason: "engine_ipc_disconnected")
                     continue
                 }
