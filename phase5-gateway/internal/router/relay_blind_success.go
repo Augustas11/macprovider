@@ -384,9 +384,7 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	defer deadlines.Stop()
 	bound := s.cfg.NonStreamRequestTimeout()
 	if env.Stream {
-		// The sealed prompt is not visible here, so the ceiling has no
-		// prefill term (SPEC-006 §17.5.1).
-		bound = s.effectiveStreamCeiling(env.MaxOutputTokens, 0, false)
+		bound = s.relayBlindStreamCeiling(env)
 		deadlines.armCeiling(bound)
 	} else {
 		deadlines.armPhaseFromStart(deadlinePhaseNonStreamWall, bound)
@@ -907,4 +905,12 @@ func relayBlindDecodedCiphertextBytes(ciphertext string) int64 {
 		return 1 << 62
 	}
 	return int64(len(b))
+}
+
+// relayBlindStreamCeiling is the stream ceiling of a relay-blind envelope. The
+// sealed prompt is not visible to the gateway, so the envelope's validated
+// input_token_upper_bound, which the quota reservation already charges, sizes
+// the prefill term (SPEC-006 §17.5.1).
+func (s *Server) relayBlindStreamCeiling(env relayblind.Envelope) time.Duration {
+	return s.effectiveStreamCeiling(env.MaxOutputTokens, env.InputTokenUpperBound, false)
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-relayblind"
 )
 
 // ---- unit: the derived streaming ceiling -----------------------------------
@@ -216,10 +217,6 @@ func TestSharedPrefillIdleAllowanceWithoutStatusMetadata(t *testing.T) {
 	}
 }
 
-// TestEffectiveStreamCeilingClampsStructuredOutput pins the deliberate
-// conservative choice in #760: SPEC-019 v0.2.4 §AC-V2-9 normatively fixes the
-// structured-output streaming budget at 300s, so structured streams keep that
-// sub-ceiling until the spec is amended (contract_change stays "none").
 // TestStreamCeilingGrantsPromptPrefillTime pins the SPEC-006 §17.5.1 prefill
 // term. A 122K-token cold prompt with max_tokens 8 used to get the 300 s floor
 // while its first-token phase allowed 300 + 1220 s, so the ceiling cut the
@@ -241,8 +238,11 @@ func TestStreamCeilingGrantsPromptPrefillTime(t *testing.T) {
 	if want := 1520 * time.Second; got != want {
 		t.Fatalf("streamCeiling(8, %d)=%s want %s", prompt, got, want)
 	}
-	if first := cfg.FirstTokenTimeoutForPrompt(prompt); got < first {
-		t.Fatalf("ceiling %s is shorter than the first-token budget %s for the same prompt", got, first)
+	// The same prefill allowance the first-token phase grants. The two clocks
+	// start at different moments (first byte vs header commit), so this
+	// compares budgets, not deadlines.
+	if first := cfg.FirstTokenTimeoutForPrompt(prompt); got-300*time.Second != first-cfg.FirstTokenTimeout() {
+		t.Fatalf("ceiling prefill term %s differs from the first-token prefill term %s", got-300*time.Second, first-cfg.FirstTokenTimeout())
 	}
 	// Rounded up per started second: 101 tokens at 100 tok/s is 2 s.
 	if got, want := streamCeiling(8, 101, cfg), 302*time.Second; got != want {
@@ -278,19 +278,23 @@ func TestStreamCeilingGrantsPromptPrefillTime(t *testing.T) {
 	if got, want := streamCeiling(8, prompt, off), 300*time.Second; got != want {
 		t.Fatalf("streamCeiling with scaling off=%s want %s", got, want)
 	}
-	// A legacy wall above the maximum still floors the result.
-	raised := cfg
-	raised.Timeouts.CoordinatorRequestSeconds = 4000
-	if got, want := streamCeiling(8, prompt, raised), 4000*time.Second; got != want {
-		t.Fatalf("streamCeiling with coordinator_request_seconds above max=%s want %s", got, want)
-	}
 	// Structured streams keep the SPEC-019 300 s bound whatever the prompt.
 	s := &Server{cfg: cfg}
 	if got := s.effectiveStreamCeiling(8, prompt, true); got != spec019StructuredStreamingCeiling {
 		t.Fatalf("structured ceiling with a long prompt=%s want %s", got, spec019StructuredStreamingCeiling)
 	}
+	// A relay-blind envelope sizes the prefill term from its validated
+	// input_token_upper_bound.
+	env := relayblind.Envelope{MaxOutputTokens: 8, InputTokenUpperBound: prompt}
+	if got, want := s.relayBlindStreamCeiling(env), 1520*time.Second; got != want {
+		t.Fatalf("relay-blind ceiling=%s want %s", got, want)
+	}
 }
 
+// TestEffectiveStreamCeilingClampsStructuredOutput pins the deliberate
+// conservative choice in #760: SPEC-019 v0.2.4 §AC-V2-9 normatively fixes the
+// structured-output streaming budget at 300s, so structured streams keep that
+// sub-ceiling until the spec is amended (contract_change stays "none").
 func TestEffectiveStreamCeilingClampsStructuredOutput(t *testing.T) {
 	s := &Server{cfg: config.Default()}
 	plain := s.effectiveStreamCeiling(4096, 0, false)

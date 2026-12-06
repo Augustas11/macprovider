@@ -2388,10 +2388,7 @@ func adaptiveDecodeIdleTimeout(model string, cfg config.Config, contextTokens in
 		prefill := sharedMax
 		if contextTokens > 0 {
 			maxSeconds := int64(sharedMax / time.Second)
-			seconds := contextTokens / rate
-			if contextTokens%rate != 0 {
-				seconds++
-			}
+			seconds := cfg.PrefillAllowanceSeconds(contextTokens)
 			if seconds < maxSeconds {
 				prefill = time.Duration(seconds) * time.Second
 			}

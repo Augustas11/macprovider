@@ -227,7 +227,8 @@ type TimeoutsConfig struct {
 	FirstTokenSeconds int `yaml:"first_token_seconds"`
 	// FirstTokenPrefillTokensPerSecond scales the first-token budget with
 	// the prompt (SPEC-006-R026): first_token + estimated prompt tokens /
-	// this rate, capped by stream_ceiling_max_seconds. 0 disables scaling.
+	// this rate, capped by stream_ceiling_max_seconds. The same prefill
+	// allowance raises the stream ceiling (§17.5.1). 0 disables scaling.
 	FirstTokenPrefillTokensPerSecond int `yaml:"first_token_prefill_tokens_per_second"`
 	// StreamCeiling* derive the hard streaming safety bound from the
 	// request's max_tokens: clamp(floor + max_tokens*per_token,
