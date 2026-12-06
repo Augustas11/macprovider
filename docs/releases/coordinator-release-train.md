@@ -2,6 +2,7 @@
 
 ## Merged, waiting for the next Pearl runtime
 
+- [PR 2674](https://github.com/Augustas11/macprovider/pull/2674), merged 2026-12-06 as `5a2ca973e`: the gateway stream ceiling adds the prompt's prefill allowance (SPEC-006 v0.9.98), so a cold ~100K+ token prompt with a small `max_tokens` is no longer cut with `request_timeout` at 300 s mid-prefill; relay-blind envelopes use their declared input bound. Gateway only. Held for the next runtime by operator decision (rare case: only prompts of 100K+ tokens with `max_tokens` under about 960). Ships with `scripts/ops/pearl-runtime.sh` (about 1-2 min coordinator/gateway restart). Live check: a cold 122K-token GLM stream with `max_tokens` 8 gets its first token instead of `request_timeout` at 300 s.
 - **Open (epic #2617):** turn payouts on. SPEC-016 §9 first: a funded payout wallet with a tested backup, two independent RPC providers, payout limits and alerts. Done when `payout.enabled` is true and a provider has received a USDC payout confirmed on Base.
 
 ## Pearl runtime `v1.8.321` — LIVE (2026-12-05)
