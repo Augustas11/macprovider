@@ -25,9 +25,33 @@ file and output sizes. Symlinks and paths outside the chosen folder are refused.
 
 ## Connect a coding agent
 
-Connected apps uses the Malibu buyer gateway. **It is not private:** the gateway
-and serving provider can read prompts and responses. Usage is billed to the
-buyer account. This is separate from local Chat and provider earnings credentials.
+Connected apps sends every request through Malibu's private local endpoint,
+`http://127.0.0.1:11435/v1`. This is a `macprovider-cli consume --privacy-class`
+process that Malibu.app starts and manages (`ManagedPrivacyConsumer.swift`). Every
+client config Malibu writes points at that endpoint, and launch refuses a config that
+does not (`ConnectedAppsScreen.swift`). If the endpoint cannot start, requests fail;
+they are never sent in ordinary mode.
+
+The endpoint encrypts each request on the buyer's Mac under the SPEC-049 privacy
+class, so the gateway and coordinator cannot read prompts or responses. They still
+see request metadata: account, model, sizes, timing, token counts and status. The
+serving provider's runtime reads the plaintext to run inference; SPEC-049 limits how
+that Mac's operator can reach it but does not hide it from the runtime. Describe the
+privacy class only in the SPEC-049-R020 wording.
+
+Two consequences for client behaviour:
+
+- Request fields the gateway acts on, such as `prompt_cache_key`, never reach it,
+  because the gateway sees only the encrypted body. Gateway-side behaviour keyed on
+  them does not apply to Connected apps traffic.
+- The provider gives privacy-class requests no conversation key
+  (`RelayBlindProvider.swift`), never shares their prefix cache with other buyers
+  (`PrefixCacheSharePolicy.swift`), and keeps them off the KV disk tier
+  (SPEC-049-R010). Expect less cross-turn cache reuse than on the plain gateway
+  path.
+
+Usage is billed to the buyer account. This is separate from local Chat and provider
+earnings credentials.
 
 1. Open **Connected apps** and save a buyer API key in Keychain.
 2. Load gateway models, choose a client and model, and select its installed CLI.
