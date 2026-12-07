@@ -477,6 +477,14 @@ python3 "$tool" generate \
   --local-artifacts-directory "$stage_b_local" \
   --output "$stage_b_payload/compatibility-set.json"
 python3 "$tool" validate --input "$stage_b_payload/compatibility-set.json" --payload-directory "$stage_b_payload"
+# Stage B payload with a real-sized >1 MiB malibu-engine binary must pass validation.
+python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_bytes(b"\x00" * (1024 * 1024 + 4096))' "$stage_b_payload/malibu-engine"
+python3 "$tool" validate --input "$stage_b_payload/compatibility-set.json" --payload-directory "$stage_b_payload"
+# Stage B with empty malibu-engine binary must fail loudly.
+: > "$stage_b_payload/malibu-engine"
+if python3 "$tool" validate --input "$stage_b_payload/compatibility-set.json" --payload-directory "$stage_b_payload" >/dev/null 2>&1; then
+  fail "Stage B validation accepted empty malibu-engine"
+fi
 # Stage B without malibu-engine binary must fail loudly.
 rm "$stage_b_payload/malibu-engine"
 if python3 "$tool" validate --input "$stage_b_payload/compatibility-set.json" --payload-directory "$stage_b_payload" >/dev/null 2>&1; then
