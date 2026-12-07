@@ -1,24 +1,27 @@
 {
   "id": "inference-loop",
   "name": "Core Inference Dispatch, Slot Lease & Single-Terminal Settlement",
-  "spec_version": "1.0.0",
-  "description": "Models buyer chat completion dispatch, provider slot booking/release, SSE stream ordering (open -> holding_finish -> done), and once-only terminal settlement (settled or refunded).",
+  "spec_version": "1.1.0",
+  "description": "Models buyer chat completion dispatch, provider slot booking/release, SSE stream ordering (open -> holding_finish -> done), routed spillover refund/slot release, and once-only terminal settlement (settled or refunded).",
   "db_state_mapping": {
     "slot_held": "coordinator:pool slot booked (bool)",
     "stream_state": "gateway:streamOrdering FSM (open | holding_finish | done)",
     "settlement_state": "gateway:SettlementEffectMachine (open | held | settled | refunded)",
+    "served_path": "gateway:demand_events.served_path (none | local | routed)",
     "terminal_writes": "count of terminal settlement journal writes"
   },
   "variables": {
     "slot_held": [false, true],
     "stream_state": ["open", "holding_finish", "done"],
     "settlement_state": ["open", "held", "settled", "refunded"],
+    "served_path": ["none", "local", "routed"],
     "terminal_writes": [0, 1, 2]
   },
   "initial": {
     "slot_held": false,
     "stream_state": "open",
     "settlement_state": "open",
+    "served_path": "none",
     "terminal_writes": 0
   },
   "actions": [
@@ -44,6 +47,7 @@
         "slot_held": "False",
         "stream_state": "'done'",
         "settlement_state": "'settled'",
+        "served_path": "'local'",
         "terminal_writes": "terminal_writes + 1"
       }
     },
@@ -54,6 +58,17 @@
         "slot_held": "False",
         "stream_state": "'done'",
         "settlement_state": "'refunded'",
+        "terminal_writes": "terminal_writes + 1"
+      }
+    },
+    {
+      "name": "SpillOverToRouted",
+      "guard": "slot_held and stream_state == 'open' and settlement_state == 'held' and served_path == 'none'",
+      "updates": {
+        "slot_held": "False",
+        "stream_state": "'done'",
+        "settlement_state": "'refunded'",
+        "served_path": "'routed'",
         "terminal_writes": "terminal_writes + 1"
       }
     }
@@ -73,6 +88,11 @@
       "name": "TerminalStateMatchesWriteCount",
       "expr": "(settlement_state in ['settled', 'refunded']) == (terminal_writes == 1)",
       "description": "Terminal settlement state matches exactly one terminal write."
+    },
+    {
+      "name": "RoutedSpilloverReleasesLocalSlot",
+      "expr": "served_path != 'routed' or (not slot_held and settlement_state == 'refunded')",
+      "description": "Spilling over from Apple Silicon to routed backend releases the local slot and refunds the local reservation."
     }
   ],
   "terminal_states": [

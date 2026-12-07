@@ -1,8 +1,8 @@
 {
   "id": "buyer-auth",
   "name": "Buyer Signup, Handoff, and API Key Lifecycle",
-  "spec_version": "1.0.0",
-  "description": "Models single-use OAuth state/handoff consumption, active/blocked account status, and API key mint/rotate/revoke monotonicity.",
+  "spec_version": "1.1.0",
+  "description": "Models single-use OAuth state/handoff consumption, active/blocked account status, and API key mint/rotate/revoke monotonicity; Phase B stateless HMAC mp_demo_session cookie binding fails closed without mutating OAuth/API-key SQLite state.",
   "db_state_mapping": {
     "account_status": "gateway.sqlite:accounts.status",
     "handoff_status": "gateway.sqlite:oauth_handoffs (none | pending | consumed | expired)",
