@@ -35,19 +35,35 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     private var isDetached = false
     private let maintenanceLeaseActive: @Sendable () -> Bool
     private var updaterEngineReloadSuppressUntil: Date?
-    private let privacyEligibleLock = NSLock()
-    private var cachedPrivacyEligible: Bool
+    private final class PrivacyEligibleBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Bool
+
+        init(_ initial: Bool) {
+            self.value = initial
+        }
+
+        func get() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+
+        func set(_ newValue: Bool) {
+            lock.lock()
+            value = newValue
+            lock.unlock()
+        }
+    }
+
+    private let privacyEligibleBox: PrivacyEligibleBox
 
     private nonisolated func updateCachedPrivacyEligible(_ eligible: Bool) {
-        privacyEligibleLock.lock()
-        cachedPrivacyEligible = eligible
-        privacyEligibleLock.unlock()
+        privacyEligibleBox.set(eligible)
     }
 
     nonisolated var isAttachedEnginePrivacyEligible: Bool {
-        privacyEligibleLock.lock()
-        defer { privacyEligibleLock.unlock() }
-        return cachedPrivacyEligible
+        privacyEligibleBox.get()
     }
 
     func setUpdaterEngineReloadInProgress(_ inProgress: Bool, maxDurationSeconds: TimeInterval = 1_020) {
@@ -85,7 +101,9 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         self.cliVersion = cliVersion
         self.attachTimeoutSeconds = max(1, attachTimeoutSeconds)
         self.latestEngineSnapshot = initialSnapshot
-        self.cachedPrivacyEligible = (initialSnapshot?.privacyEligible == true) && (initialSnapshot?.state != "disconnected")
+        self.privacyEligibleBox = PrivacyEligibleBox(
+            (initialSnapshot?.privacyEligible == true) && (initialSnapshot?.state != "disconnected")
+        )
         self.lastAppliedInstanceID = initialSnapshot?.instanceID
         self.lastAppliedSnapshotSequence = initialSnapshot?.snapshotSequence ?? 0
         self.client = client
@@ -147,7 +165,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             lastAppliedSnapshotSequence = snap.snapshotSequence
         }
         latestEngineSnapshot = snap
-        updateCachedPrivacyEligible(snap.privacyEligible && snap.state != "disconnected")
+        updateCachedPrivacyEligible((snap.privacyEligible == true) && snap.state != "disconnected")
         if let providerStatus {
             await enqueueProviderStatusSync(providerStatus, from: snap)
         }
