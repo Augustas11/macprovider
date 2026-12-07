@@ -91,4 +91,49 @@ final class LocalUsageStoreTests: XCTestCase {
         let afterUntimed = reopened.snapshot(days: 7, now: now)
         XCTAssertEqual(afterUntimed.allTime.avgDecodeTokPerSec ?? 0, 75.0, accuracy: 0.1)
     }
+
+    func testDefaultNoArgInitializerResolvesToThrowingReadWriteStore() throws {
+        // Regression for #2703: LocalUsageStore() with no arguments must resolve
+        // unambiguously to the throwing read-write init(path:calendar:), never
+        // the non-throwing init?(readOnlyPath:calendar:).
+        let readWriteFactory: () throws -> LocalUsageStore = { try LocalUsageStore() }
+        let cliCallSiteFactory: () -> LocalUsageStore? = { try? LocalUsageStore() }
+        let readOnlyFactory: (String?) -> LocalUsageStore? = { LocalUsageStore(readOnlyPath: $0) }
+        XCTAssertNotNil(readWriteFactory)
+        XCTAssertNotNil(cliCallSiteFactory)
+        XCTAssertNotNil(readOnlyFactory)
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("malibu-usage-rw-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("usage.sqlite")
+
+        let store = try LocalUsageStore(path: dbURL.path)
+        store.record(
+            model: "mlx-community/Qwen3-8B-4bit",
+            scope: .local,
+            promptTokens: 64,
+            cachedTokens: 0,
+            outputTokens: 32,
+            prefillMS: 40,
+            decodeMS: 400
+        )
+        let snap = store.snapshot(days: 7)
+        XCTAssertEqual(snap.session.requests, 1)
+        XCTAssertEqual(snap.allTime.requests, 1)
+
+        let readOnly = try XCTUnwrap(readOnlyFactory(dbURL.path))
+        readOnly.record(
+            model: "mlx-community/Qwen3-8B-4bit",
+            scope: .local,
+            promptTokens: 64,
+            cachedTokens: 0,
+            outputTokens: 32,
+            prefillMS: 40,
+            decodeMS: 400
+        )
+        let afterReadOnly = readOnly.snapshot(days: 7)
+        XCTAssertEqual(afterReadOnly.session.requests, 0)
+        XCTAssertEqual(afterReadOnly.allTime.requests, 1)
+    }
 }
