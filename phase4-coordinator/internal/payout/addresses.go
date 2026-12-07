@@ -15,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/zerolog"
 
+	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
@@ -272,7 +273,7 @@ func (s *AddressesService) ServePayoutAddress(w http.ResponseWriter, r *http.Req
 	}
 
 	// 2. Authentication.
-	rawBearer := bearerFromHeader(r.Header.Get("Authorization"))
+	rawBearer := auth.ExtractBearerToken(r.Header.Get("Authorization"))
 	if rawBearer == "" {
 		s.emitFailure(r, providerID, "missing_token", "")
 		writeError(w, http.StatusUnauthorized, "unauthorized")
@@ -704,15 +705,6 @@ func addressFingerprint(submitted string) string {
 	return fmt.Sprintf("0x%s...%s len=%d", stripped[:prefixLen], stripped[totalHex-suffixLen:], len(submitted))
 }
 
-func bearerFromHeader(h string) string {
-	const prefix = "Bearer "
-	trimmed := strings.TrimSpace(h)
-	if !strings.HasPrefix(trimmed, prefix) {
-		return ""
-	}
-	return strings.TrimSpace(trimmed[len(prefix):])
-}
-
 func clientIP(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -834,7 +826,7 @@ func (s *AddressesService) ServePayoutChallenge(w http.ResponseWriter, r *http.R
 	}
 
 	// 2. Provider-token auth (operator key is NOT accepted).
-	rawBearer := bearerFromHeader(r.Header.Get("Authorization"))
+	rawBearer := auth.ExtractBearerToken(r.Header.Get("Authorization"))
 	if rawBearer == "" {
 		s.emitChallengeFailure(r, providerID, "missing_token")
 		writeError(w, http.StatusUnauthorized, "unauthorized")

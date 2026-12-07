@@ -80,7 +80,7 @@ func (s *Server) handleGitHubStart(w http.ResponseWriter, r *http.Request) {
 		Name: "mp_oauth_session", Value: sessionID, Path: "/auth/github", HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, Secure: s.secureCookies(), MaxAge: 600,
 	})
-	http.Redirect(w, r, s.githubAuthURL(redirectURI, state), http.StatusFound)
+	http.Redirect(w, r, auth.NewGitHubProvider(s.cfg.Auth.OAuth.GitHub, nil).AuthURL(redirectURI, state), http.StatusFound)
 }
 
 func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
@@ -462,13 +462,4 @@ func hasDotSegment(p string) bool {
 		}
 	}
 	return false
-}
-
-func (s *Server) githubAuthURL(redirectURI, state string) string {
-	values := url.Values{}
-	values.Set("client_id", s.cfg.Auth.OAuth.GitHub.ClientID)
-	values.Set("redirect_uri", redirectURI)
-	values.Set("state", state)
-	values.Set("scope", "read:user")
-	return s.cfg.Auth.OAuth.GitHub.AuthorizeURL + "?" + values.Encode()
 }

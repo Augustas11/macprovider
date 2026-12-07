@@ -71,7 +71,7 @@ func NewPortalSessionMeHandler(store *Store) http.Handler {
 			writePortalSessionJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "unavailable"})
 			return
 		}
-		raw := bearerFromAuthorization(r.Header.Get("Authorization"))
+		raw := ExtractBearerToken(r.Header.Get("Authorization"))
 		session, ok, err := store.LookupPortalReadSession(r.Context(), raw, time.Now().UTC())
 		if err != nil {
 			writePortalSessionJSON(w, http.StatusInternalServerError, map[string]any{"error": "internal_error"})
@@ -87,14 +87,6 @@ func NewPortalSessionMeHandler(store *Store) http.Handler {
 			"scope":       "portal_read",
 		})
 	})
-}
-
-func bearerFromAuthorization(header string) string {
-	const prefix = "Bearer "
-	if !strings.HasPrefix(header, prefix) {
-		return ""
-	}
-	return strings.TrimSpace(strings.TrimPrefix(header, prefix))
 }
 
 func writePortalSessionJSON(w http.ResponseWriter, status int, payload any) {

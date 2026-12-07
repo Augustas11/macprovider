@@ -964,6 +964,59 @@ jobs:
         if: ${{ needs.changes.outputs.dist == 'false' || needs.changes.outputs.version_only == 'true' }}
         run: python3 -m unittest -v scripts.tests.test_spec_governance scripts.tests.test_spec_pr_declaration scripts.tests.test_byom_contract_lock scripts.tests.test_buyer_paid_path_journey_result scripts.tests.test_trusted_pool_external_runtime_journey_result scripts.tests.test_trusted_pool_model_journey_result scripts.tests.test_local_consumer_endpoint_evidence_capture scripts.tests.test_local_consumer_endpoint_journey_result
 
+  golden-paths:
+    name: golden-paths (ADR lint + formal specs + drift lock + selective E2E/fuzz)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: changes
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: phase4-coordinator/go.mod
+          cache-dependency-path: |
+            phase4-coordinator/go.sum
+            phase5-gateway/go.sum
+            phase7-verify/go.sum
+            test/integration/go.sum
+
+      - name: Unbypassable ADR lint & guard self-tests (ADR-001..004)
+        run: |
+          python3 scripts/golden/lint_guards.py
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v scripts.tests.test_golden_guards
+
+      - name: Exhaustive formal spec verification & broken-config proofs (ADR-003)
+        run: python3 scripts/golden/verify_specs.py
+
+      - name: Drift lock & selective golden-path E2E/fuzz/DB-trace proofs (ADR-003)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          base=""
+          head=""
+          case "$EVENT_NAME" in
+            pull_request) base="$PR_BASE_SHA"; head="$PR_HEAD_SHA" ;;
+            push) base="$PUSH_BEFORE"; head="$PUSH_AFTER" ;;
+          esac
+          if [ -n "$base" ] && [ -n "$head" ] && [ "$base" != "0000000000000000000000000000000000000000" ]; then
+            python3 scripts/golden/check_drift_lock.py --base "$base" --head "$head"
+            python3 scripts/golden/run_affected.py --base "$base" --head "$head"
+          else
+            python3 scripts/golden/check_drift_lock.py --sync-only
+            python3 scripts/golden/run_affected.py --all
+          fi
+
   ci-required:
     name: ci-required
     runs-on: ubuntu-latest
@@ -983,6 +1036,7 @@ jobs:
       - swift-package-lock
       - spec-015-acceptance
       - spec-index
+      - golden-paths
     if: always()
     steps:
       - name: Require all CI jobs
@@ -1008,6 +1062,7 @@ jobs:
           SWIFT_PACKAGE_LOCK_RESULT: ${{ needs.swift-package-lock.result }}
           SPEC_015_RESULT: ${{ needs.spec-015-acceptance.result }}
           SPEC_INDEX_RESULT: ${{ needs.spec-index.result }}
+          GOLDEN_PATHS_RESULT: ${{ needs.golden-paths.result }}
         run: |
           set -euo pipefail
 
@@ -1100,6 +1155,7 @@ jobs:
           # and then reports success, so the matrix must always succeed.
           require_success "deploy tooling (check-deploy-config gate), all shards" "$DIST_TOOLING_RESULT"
           require_success "spec-index" "$SPEC_INDEX_RESULT"
+          require_success "golden-paths" "$GOLDEN_PATHS_RESULT"
           allow_skip "phase3-binary (swift test)" "$SWIFT_TESTS_RESULT" "$SWIFT_FULL_GATE"
           allow_skip "phase3-binary (locked SwiftPM resolve)" "$SWIFT_PACKAGE_LOCK_RESULT" "$SWIFT_GATE"
           allow_skip "phase3-binary (BYOM journeys, Sparkle, settlement)" "$SWIFT_JOURNEYS_RESULT" "$JOURNEYS_GATE"

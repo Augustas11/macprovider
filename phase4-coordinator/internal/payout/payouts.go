@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/zerolog"
 )
@@ -111,7 +112,7 @@ func (h *PayoutsHandler) ServePayouts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing_provider_id")
 		return
 	}
-	bearer := bearerFromHeader(r.Header.Get("Authorization"))
+	bearer := auth.ExtractBearerToken(r.Header.Get("Authorization"))
 	if bearer == "" {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return

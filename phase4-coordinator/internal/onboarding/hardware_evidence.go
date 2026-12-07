@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/stats/hardwareverify"
 )
@@ -299,7 +300,7 @@ func (h *Handler) HandleHardwareEvidence(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "onboarding dependencies unavailable")
 		return
 	}
-	token := bearerToken(r.Header)
+	token := auth.ExtractBearerToken(r.Header.Get("Authorization"))
 	providerID, ok, err := h.AuthTokenStore.ValidateToken(r.Context(), token)
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "token validation unavailable")
@@ -661,13 +662,4 @@ func maxBenchmarkTPS(benchmarks []HardwareEvidenceBenchmark) float64 {
 		}
 	}
 	return max
-}
-
-func bearerToken(headers http.Header) string {
-	auth := strings.TrimSpace(headers.Get("Authorization"))
-	token, ok := strings.CutPrefix(auth, "Bearer ")
-	if !ok {
-		return ""
-	}
-	return strings.TrimSpace(token)
 }

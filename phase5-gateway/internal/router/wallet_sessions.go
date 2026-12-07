@@ -29,38 +29,6 @@ type walletSessionAuth struct {
 	Bearer  string
 }
 
-func (s *Server) withWalletSessionCORS(methods []string, next http.Handler) http.Handler {
-	allowedMethods := map[string]struct{}{}
-	for _, method := range methods {
-		allowedMethods[method] = struct{}{}
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
-		allowed := s.corsOriginAllowed(origin)
-		if r.Method == http.MethodOptions {
-			if !allowed {
-				w.WriteHeader(http.StatusNoContent)
-				return
-			}
-			requested := r.Header.Get("Access-Control-Request-Method")
-			if _, ok := allowedMethods[requested]; !ok {
-				w.WriteHeader(http.StatusNoContent)
-				return
-			}
-			setCORSHeaders(w.Header(), origin)
-			w.Header().Set("Access-Control-Allow-Methods", strings.Join(methods, ", "))
-			w.Header().Set("Access-Control-Allow-Headers", corsAllowedHeaders)
-			w.Header().Set("Access-Control-Max-Age", corsMaxAge)
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if allowed {
-			setCORSHeaders(w.Header(), origin)
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
 func (s *Server) handleWalletSessions(w http.ResponseWriter, r *http.Request) {
 	s.setWalletSessionHeaders(w.Header())
 	switch r.Method {

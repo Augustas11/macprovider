@@ -39,17 +39,26 @@ func (s *Server) shouldPersistInternalHeaderAudit(r *http.Request) bool {
 	return err == nil
 }
 
+// extractBearerToken is the single canonical gateway parser for
+// `Authorization: Bearer <token>` headers (ADR-002).
+func extractBearerToken(header string) (string, bool) {
+	trimmed := strings.TrimSpace(header)
+	token, ok := strings.CutPrefix(trimmed, "Bearer ")
+	if !ok {
+		return "", false
+	}
+	return strings.TrimSpace(token), true
+}
+
 func operatorBearerAuthorized(headers http.Header, expected string) bool {
 	expected = strings.TrimSpace(expected)
 	if expected == "" {
 		return false
 	}
-	authHeader := strings.TrimSpace(headers.Get("Authorization"))
-	token, ok := strings.CutPrefix(authHeader, "Bearer ")
+	token, ok := extractBearerToken(headers.Get("Authorization"))
 	if !ok {
 		return false
 	}
-	token = strings.TrimSpace(token)
 	tokenHash := sha256.Sum256([]byte(token))
 	expectedHash := sha256.Sum256([]byte(expected))
 	return hmac.Equal(tokenHash[:], expectedHash[:])

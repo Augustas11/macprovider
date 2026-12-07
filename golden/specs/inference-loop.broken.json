@@ -1,0 +1,16 @@
+{
+  "base_spec": "golden/specs/inference-loop.spec.json",
+  "bug_description": "Planted defect: AbortAndRefund forgets to release slot_held when aborting a streaming request.",
+  "expected_violation": "SlotReleasedOnDone",
+  "override_actions": [
+    {
+      "name": "AbortAndRefund",
+      "guard": "slot_held and stream_state in ['open', 'holding_finish'] and settlement_state == 'held'",
+      "updates": {
+        "stream_state": "'done'",
+        "settlement_state": "'refunded'",
+        "terminal_writes": "terminal_writes + 1"
+      }
+    }
+  ]
+}

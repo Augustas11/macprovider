@@ -1,0 +1,90 @@
+{
+  "id": "provider-payouts",
+  "name": "Provider Payout Attempt & Ledger Claim Lifecycle",
+  "spec_version": "1.0.0",
+  "description": "Models payout attempt progression (reserved -> signed -> broadcast -> confirmed | abandoned) and atomic ledger_payout_ready consumption on confirmation.",
+  "db_state_mapping": {
+    "attempt_state": "billing.sqlite:payout_attempts derived state (none | reserved | signed | broadcast | confirmed | abandoned)",
+    "ledger_status": "billing.sqlite:ledger_payout_ready.status (ready | consumed | voided)",
+    "active_attempts": "COUNT(*) of live non-cancel attempts for payout_ready row"
+  },
+  "variables": {
+    "attempt_state": ["none", "reserved", "signed", "broadcast", "confirmed", "abandoned"],
+    "ledger_status": ["ready", "consumed", "voided"],
+    "active_attempts": [0, 1, 2]
+  },
+  "initial": {
+    "attempt_state": "none",
+    "ledger_status": "ready",
+    "active_attempts": 0
+  },
+  "actions": [
+    {
+      "name": "ReserveAttempt",
+      "guard": "ledger_status == 'ready' and attempt_state in ['none', 'abandoned'] and active_attempts == 0",
+      "updates": {
+        "attempt_state": "'reserved'",
+        "active_attempts": "1"
+      }
+    },
+    {
+      "name": "SignAttempt",
+      "guard": "attempt_state == 'reserved' and active_attempts == 1",
+      "updates": {
+        "attempt_state": "'signed'"
+      }
+    },
+    {
+      "name": "BroadcastAttempt",
+      "guard": "attempt_state == 'signed' and active_attempts == 1",
+      "updates": {
+        "attempt_state": "'broadcast'"
+      }
+    },
+    {
+      "name": "ConfirmAndClaimPayout",
+      "guard": "attempt_state == 'broadcast' and ledger_status == 'ready' and active_attempts == 1",
+      "updates": {
+        "attempt_state": "'confirmed'",
+        "ledger_status": "'consumed'",
+        "active_attempts": "0"
+      }
+    },
+    {
+      "name": "AbandonAttempt",
+      "guard": "attempt_state in ['reserved', 'signed', 'broadcast'] and active_attempts == 1",
+      "updates": {
+        "attempt_state": "'abandoned'",
+        "active_attempts": "0"
+      }
+    },
+    {
+      "name": "VoidPayoutReady",
+      "guard": "ledger_status == 'ready' and active_attempts == 0",
+      "updates": {
+        "ledger_status": "'voided'"
+      }
+    }
+  ],
+  "invariants": [
+    {
+      "name": "AtMostOneLiveAttempt",
+      "expr": "active_attempts <= 1",
+      "description": "At most one live non-cancel attempt exists per ledger_payout_ready row."
+    },
+    {
+      "name": "ConfirmedRequiresConsumedLedger",
+      "expr": "(attempt_state == 'confirmed') == (ledger_status == 'consumed')",
+      "description": "A payout ledger row is consumed if and only if an attempt reached confirmed."
+    },
+    {
+      "name": "NoActiveAttemptWhenTerminalLedger",
+      "expr": "ledger_status == 'ready' or active_attempts == 0",
+      "description": "Consumed or voided payout rows never retain active attempts."
+    }
+  ],
+  "terminal_states": [
+    "ledger_status == 'consumed' and attempt_state == 'confirmed' and active_attempts == 0",
+    "ledger_status == 'voided' and active_attempts == 0"
+  ]
+}

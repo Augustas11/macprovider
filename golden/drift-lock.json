@@ -1,0 +1,124 @@
+{
+  "version": "1.0.0",
+  "paths": {
+    "buyer-auth": {
+      "spec_file": "golden/specs/buyer-auth.spec.json",
+      "spec_sha256": "77e4f53590d6f96cb6878370b46eb5f2f3783015ab0f384916760d2f771281ff",
+      "broken_config": "golden/specs/buyer-auth.broken.json",
+      "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
+      "modeled_files": [
+        "phase5-gateway/internal/auth/demo.go",
+        "phase5-gateway/internal/auth/keys.go",
+        "phase5-gateway/internal/auth/oauth.go",
+        "phase5-gateway/internal/auth/wallet.go",
+        "phase5-gateway/internal/router/oauth.go",
+        "phase5-gateway/internal/router/auth_helpers.go",
+        "phase5-gateway/internal/router/wallet_sessions.go",
+        "phase5-gateway/internal/router/cors.go"
+      ]
+    },
+    "provider-onboarding": {
+      "spec_file": "golden/specs/provider-onboarding.spec.json",
+      "spec_sha256": "c2aa5996222f32a2b1c1a1ca4dedd872a93bee68775215712b25335960db1ff6",
+      "broken_config": "golden/specs/provider-onboarding.broken.json",
+      "broken_sha256": "f23e81bbe31f4caef3ced148893031b6dd5a243e76212ed107998626552f12dd",
+      "modeled_files": [
+        "phase4-coordinator/internal/onboarding/apptrack.go",
+        "phase4-coordinator/internal/onboarding/appattest_submit.go",
+        "phase4-coordinator/internal/onboarding/enroll_handler.go",
+        "phase4-coordinator/internal/onboarding/hardware_evidence.go",
+        "phase4-coordinator/internal/auth/tokens.go",
+        "phase4-coordinator/internal/auth/apptrack_referral_mints.go",
+        "phase4-coordinator/internal/auth/onboarding_funnel.go",
+        "phase4-coordinator/internal/providerid/providerid.go",
+        "phase4-coordinator/internal/pool/provider.go"
+      ]
+    },
+    "inference-loop": {
+      "spec_file": "golden/specs/inference-loop.spec.json",
+      "spec_sha256": "3f22b951b2c03f39c0fb9014b8c439f1c3b3bc4896482d7ef1f21ad251723acd",
+      "broken_config": "golden/specs/inference-loop.broken.json",
+      "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
+      "modeled_files": [
+        "phase5-gateway/internal/router/server.go",
+        "phase5-gateway/internal/router/chat_proxy.go",
+        "phase5-gateway/internal/router/request_field_validation.go",
+        "phase5-gateway/internal/router/stream_ordering.go",
+        "phase5-gateway/internal/router/stream_fsm.go",
+        "phase4-coordinator/internal/buyer/server.go",
+        "phase4-coordinator/internal/buyer/forward_with_failover.go",
+        "phase4-coordinator/internal/buyer/slot_queue.go",
+        "phase4-coordinator/internal/routing/dispatch.go",
+        "phase4-coordinator/internal/ws/relay.go"
+      ]
+    },
+    "billing-settlement": {
+      "spec_file": "golden/specs/billing-settlement.spec.json",
+      "spec_sha256": "2d05b4e81af19fffea7cbe7578a10577285cc6bdc3e749f851c95526cc37e409",
+      "broken_config": "golden/specs/billing-settlement.broken.json",
+      "broken_sha256": "bc0cb0d8f89291900c2dbb3fa06122f87fdc95e043893127eca77ffcb9706245",
+      "modeled_files": [
+        "phase4-coordinator/internal/billing/formula.go",
+        "phase4-coordinator/internal/billing/hotpath.go",
+        "phase4-coordinator/internal/billing/prepaid.go",
+        "phase4-coordinator/internal/billing/routed_billing.go",
+        "phase4-coordinator/internal/billing/settlement.go",
+        "phase4-coordinator/internal/billing/settlement_finality.go",
+        "phase4-coordinator/internal/prepaid/service.go",
+        "phase4-coordinator/internal/routedbilling/service.go",
+        "phase5-gateway/internal/settlement/journal/journal.go"
+      ]
+    },
+    "provider-payouts": {
+      "spec_file": "golden/specs/provider-payouts.spec.json",
+      "spec_sha256": "6560bee7cfbab1fd06231d35834d965b235859247f9a289b992cf07b48928788",
+      "broken_config": "golden/specs/provider-payouts.broken.json",
+      "broken_sha256": "f76f275358d5d95f0430dd7ce9f3970d8a48a431434918e3d7e33d93350d9532",
+      "modeled_files": [
+        "phase4-coordinator/internal/payout/addresses.go",
+        "phase4-coordinator/internal/payout/attempts.go",
+        "phase4-coordinator/internal/payout/eip55.go",
+        "phase4-coordinator/internal/payout/mux.go",
+        "phase4-coordinator/internal/payout/payouts.go",
+        "phase4-coordinator/internal/payout/runner.go",
+        "phase4-coordinator/internal/payout/abandon.go",
+        "phase4-coordinator/internal/billing/payout.go",
+        "phase4-coordinator/internal/rewards/endpoints.go",
+        "phase4-coordinator/internal/rewards/wallet_status.go"
+      ]
+    },
+    "receipt-verification": {
+      "spec_file": "golden/specs/receipt-verification.spec.json",
+      "spec_sha256": "49d36a3fb9780073ae0d7da1c618a328c7ec536d5722af47165e9dec7cb64c7f",
+      "broken_config": "golden/specs/receipt-verification.broken.json",
+      "broken_sha256": "bd2ad03eb805221e714f30666790c2263f09973bb86b9376736f63a68f774916",
+      "modeled_files": [
+        "phase7-verify/internal/receipt/receipt.go",
+        "phase7-verify/internal/verify/verify.go",
+        "phase7-verify/internal/jcs/jcs.go",
+        "phase7-verify/internal/cli/cli.go",
+        "phase4-coordinator/internal/jcs/jcs.go",
+        "phase4-coordinator/internal/billing/settlement_verifier.go",
+        "phase4-coordinator/internal/billing/settlement_receipts.go",
+        "phase5-gateway/internal/router/receipts.go"
+      ]
+    },
+    "trust-pools": {
+      "spec_file": "golden/specs/trust-pools.spec.json",
+      "spec_sha256": "0f420bca659034066e77a3e0ed091e97313afd803fc49085bba7126230a20da5",
+      "broken_config": "golden/specs/trust-pools.broken.json",
+      "broken_sha256": "353afedf74c8b934c1204b6b897423ce4593e4c8d160a6c62f534dc1d891b654",
+      "modeled_files": [
+        "phase4-coordinator/internal/trustpool/durable_store.go",
+        "phase4-coordinator/internal/trustpool/admin_handler.go",
+        "phase4-coordinator/internal/trustpool/creator_selfserve.go",
+        "phase4-coordinator/internal/poolmanifest/manifest.go",
+        "phase4-coordinator/internal/poolmanifest/shard_groups.go",
+        "phase4-coordinator/internal/relayblind/store.go",
+        "phase5-gateway/internal/router/creator_proxy.go",
+        "phase5-gateway/internal/router/privacy_directory.go",
+        "phase5-gateway/internal/router/pool_selection.go"
+      ]
+    }
+  }
+}

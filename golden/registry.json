@@ -1,0 +1,418 @@
+{
+  "version": "1.0.0",
+  "core_files": [
+    "golden/**",
+    "scripts/golden/**",
+    "scripts/tests/test_golden_guards.py",
+    "docs/adrs/**",
+    "Makefile",
+    ".github/workflows/ci.yml",
+    "phase4-coordinator/.golangci.yml",
+    "phase4-coordinator/internal/config/**",
+    "phase4-coordinator/internal/sqliteutil/**",
+    "phase5-gateway/internal/config/**",
+    "phase5-gateway/internal/storage/**"
+  ],
+  "protected_guard_files": [
+    "golden/registry.json",
+    "golden/drift-lock.json",
+    "scripts/golden/verify_specs.py",
+    "scripts/golden/check_drift_lock.py",
+    "scripts/golden/lint_guards.py",
+    "scripts/golden/run_affected.py",
+    "scripts/tests/test_golden_guards.py",
+    "docs/adrs/ADR-001-one-canonical-path.md",
+    "docs/adrs/ADR-002-one-owner-per-concept.md",
+    "docs/adrs/ADR-003-golden-paths-require-proof.md",
+    "docs/adrs/ADR-004-unbypassable-guards.md",
+    "phase4-coordinator/.golangci.yml",
+    ".github/workflows/ci.yml"
+  ],
+  "paths": [
+    {
+      "id": "buyer-auth",
+      "name": "Buyer Signup & Auth",
+      "description": "Buyer OAuth/handoff signup, demo sessions, API key lifecycle (mint/rotate/revoke), and wallet session challenge/registration/revocation.",
+      "entry_points": [
+        "GET /auth/github/start",
+        "GET /auth/github/callback",
+        "POST /auth/handoff/exchange",
+        "POST /auth/demo-session",
+        "POST /auth/api-keys",
+        "POST /auth/api-keys/{key_id}/revoke",
+        "POST /auth/wallet-sessions/challenges",
+        "POST /auth/wallet-sessions",
+        "DELETE /auth/wallet-sessions/{session_id}"
+      ],
+      "state_mutated": [
+        "gateway.sqlite:oauth_states",
+        "gateway.sqlite:oauth_handoffs",
+        "gateway.sqlite:accounts",
+        "gateway.sqlite:api_keys",
+        "gateway.sqlite:api_key_events",
+        "gateway.sqlite:wallet_session_challenges",
+        "gateway.sqlite:wallet_sessions"
+      ],
+      "owner_files": [
+        "phase5-gateway/internal/auth/demo.go",
+        "phase5-gateway/internal/auth/keys.go",
+        "phase5-gateway/internal/auth/oauth.go",
+        "phase5-gateway/internal/auth/wallet.go",
+        "phase5-gateway/internal/router/oauth.go",
+        "phase5-gateway/internal/router/auth_helpers.go",
+        "phase5-gateway/internal/router/wallet_sessions.go",
+        "phase5-gateway/internal/router/cors.go"
+      ],
+      "formal_spec": "golden/specs/buyer-auth.spec.json",
+      "broken_config": "golden/specs/buyer-auth.broken.json",
+      "e2e_test": {
+        "dir": "test/integration",
+        "pkg": ".",
+        "run": "^TestGoldenPath_BuyerAuth_SeededDB$"
+      },
+      "db_trace_test": {
+        "dir": "phase5-gateway",
+        "pkg": "./internal/storage/sqlite",
+        "run": "^TestGoldenDBTrace_BuyerAuth$"
+      },
+      "fuzz_tests": [
+        {
+          "dir": "phase5-gateway",
+          "pkg": "./internal/auth",
+          "run": "^FuzzGoldenBuyerAuth"
+        }
+      ],
+      "test_files": [
+        "test/integration/golden_paths_e2e_test.go",
+        "phase5-gateway/internal/storage/sqlite/golden_db_trace_test.go",
+        "phase5-gateway/internal/auth/golden_fuzz_test.go"
+      ],
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+    },
+    {
+      "id": "provider-onboarding",
+      "name": "Provider Onboarding & Registration",
+      "description": "Provider registration, token minting/revocation, App Attest challenge/submit, MDM enrollment, and WebSocket admission into the provider pool.",
+      "entry_points": [
+        "POST /v1/providers/register",
+        "POST /v1/providers/hardware-evidence",
+        "POST /v1/providers/app-attest/challenge",
+        "POST /v1/providers/app-attest",
+        "POST /v1/enroll",
+        "GET /ws/provider"
+      ],
+      "state_mutated": [
+        "auth.sqlite:provider_tokens",
+        "auth.sqlite:provider_bootstrap_identities",
+        "auth.sqlite:apptrack_pending_referral_mints",
+        "pool.Registry:in-memory provider state & trust tier"
+      ],
+      "owner_files": [
+        "phase4-coordinator/internal/onboarding/apptrack.go",
+        "phase4-coordinator/internal/onboarding/appattest_submit.go",
+        "phase4-coordinator/internal/onboarding/enroll_handler.go",
+        "phase4-coordinator/internal/onboarding/hardware_evidence.go",
+        "phase4-coordinator/internal/auth/tokens.go",
+        "phase4-coordinator/internal/auth/apptrack_referral_mints.go",
+        "phase4-coordinator/internal/auth/onboarding_funnel.go",
+        "phase4-coordinator/internal/providerid/providerid.go",
+        "phase4-coordinator/internal/pool/provider.go"
+      ],
+      "formal_spec": "golden/specs/provider-onboarding.spec.json",
+      "broken_config": "golden/specs/provider-onboarding.broken.json",
+      "e2e_test": {
+        "dir": "test/integration",
+        "pkg": ".",
+        "run": "^TestGoldenPath_ProviderOnboarding_SeededDB$"
+      },
+      "db_trace_test": {
+        "dir": "phase4-coordinator",
+        "pkg": "./internal/auth",
+        "run": "^TestGoldenDBTrace_ProviderOnboarding$"
+      },
+      "fuzz_tests": [
+        {
+          "dir": "phase4-coordinator",
+          "pkg": "./internal/onboarding",
+          "run": "^FuzzGoldenProviderOnboarding"
+        }
+      ],
+      "test_files": [
+        "test/integration/golden_paths_e2e_test.go",
+        "phase4-coordinator/internal/auth/golden_db_trace_test.go",
+        "phase4-coordinator/internal/onboarding/golden_fuzz_test.go"
+      ],
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+    },
+    {
+      "id": "inference-loop",
+      "name": "Core Inference Loop",
+      "description": "Buyer /v1/models and /v1/chat/completions dispatch through gateway -> coordinator routing/failover -> provider WS -> SSE/JSON response and single-terminal settlement.",
+      "entry_points": [
+        "GET /v1/models",
+        "POST /v1/chat/completions",
+        "WS dispatchInference"
+      ],
+      "state_mutated": [
+        "gateway.sqlite:quota_reservations",
+        "gateway.sqlite:usage_events",
+        "gateway:settlement_journal",
+        "coordinator:slotQueue & pool capacity",
+        "coordinator.sqlite:request_log"
+      ],
+      "owner_files": [
+        "phase5-gateway/internal/router/server.go",
+        "phase5-gateway/internal/router/chat_proxy.go",
+        "phase5-gateway/internal/router/request_field_validation.go",
+        "phase5-gateway/internal/router/stream_ordering.go",
+        "phase5-gateway/internal/router/stream_fsm.go",
+        "phase4-coordinator/internal/buyer/server.go",
+        "phase4-coordinator/internal/buyer/forward_with_failover.go",
+        "phase4-coordinator/internal/buyer/slot_queue.go",
+        "phase4-coordinator/internal/routing/dispatch.go",
+        "phase4-coordinator/internal/ws/relay.go"
+      ],
+      "formal_spec": "golden/specs/inference-loop.spec.json",
+      "broken_config": "golden/specs/inference-loop.broken.json",
+      "e2e_test": {
+        "dir": "test/integration",
+        "pkg": ".",
+        "run": "^TestGoldenPath_InferenceLoop_SeededDB$"
+      },
+      "db_trace_test": null,
+      "fuzz_tests": [
+        {
+          "dir": "phase5-gateway",
+          "pkg": "./internal/router",
+          "run": "^FuzzGoldenInferenceLoop"
+        }
+      ],
+      "test_files": [
+        "test/integration/golden_paths_e2e_test.go",
+        "phase5-gateway/internal/router/golden_fuzz_test.go"
+      ],
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+    },
+    {
+      "id": "billing-settlement",
+      "name": "Billing, Prepaid Balance & Settlement",
+      "description": "Prepaid top-up/hold/charge, routed billing admit/close, stake allowance reservations, credit formula, and weekly settlement ledger finality.",
+      "entry_points": [
+        "GET /v1/balance",
+        "POST /v1/balance/topup",
+        "GET /internal/prepaid/balance",
+        "POST /internal/prepaid/topup",
+        "POST /internal/routed-billing/admit",
+        "POST /internal/routed-billing/close",
+        "POST /admin/ledger/reconcile"
+      ],
+      "state_mutated": [
+        "billing.sqlite:prepaid_payments",
+        "billing.sqlite:prepaid_balances",
+        "billing.sqlite:prepaid_holds",
+        "billing.sqlite:routed_holds",
+        "billing.sqlite:routed_billing_charges",
+        "billing.sqlite:ledger_request_credits",
+        "billing.sqlite:ledger_operator_credits"
+      ],
+      "owner_files": [
+        "phase4-coordinator/internal/billing/formula.go",
+        "phase4-coordinator/internal/billing/hotpath.go",
+        "phase4-coordinator/internal/billing/prepaid.go",
+        "phase4-coordinator/internal/billing/routed_billing.go",
+        "phase4-coordinator/internal/billing/settlement.go",
+        "phase4-coordinator/internal/billing/settlement_finality.go",
+        "phase4-coordinator/internal/prepaid/service.go",
+        "phase4-coordinator/internal/routedbilling/service.go",
+        "phase5-gateway/internal/settlement/journal/journal.go"
+      ],
+      "formal_spec": "golden/specs/billing-settlement.spec.json",
+      "broken_config": "golden/specs/billing-settlement.broken.json",
+      "e2e_test": {
+        "dir": "test/integration",
+        "pkg": ".",
+        "run": "^TestGoldenPath_BillingSettlement_SeededDB$"
+      },
+      "db_trace_test": {
+        "dir": "phase4-coordinator",
+        "pkg": "./internal/billing",
+        "run": "^TestGoldenDBTrace_BillingSettlement$"
+      },
+      "fuzz_tests": [
+        {
+          "dir": "phase4-coordinator",
+          "pkg": "./internal/billing",
+          "run": "^FuzzGoldenBillingSettlement"
+        }
+      ],
+      "test_files": [
+        "test/integration/golden_paths_e2e_test.go",
+        "phase4-coordinator/internal/billing/golden_db_trace_test.go",
+        "phase4-coordinator/internal/billing/golden_fuzz_test.go"
+      ],
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+    },
+    {
+      "id": "provider-payouts",
+      "name": "Provider Payouts & Rewards",
+      "description": "EIP-712 payout address registration, payout attempt lifecycle (reserve -> sign -> broadcast -> confirm/abandon), ledger payout-ready claim, and MALIBU reward accrual.",
+      "entry_points": [
+        "GET /providers/{provider_id}/payout-address/challenge",
+        "POST /providers/{provider_id}/payout-address",
+        "GET /providers/{provider_id}/payouts",
+        "POST /admin/payout/run-now",
+        "POST /admin/payout/abandon-attempt",
+        "GET /v1/provider/malibu-accrual"
+      ],
+      "state_mutated": [
+        "billing.sqlite:provider_payout_addresses",
+        "billing.sqlite:payout_attempts",
+        "billing.sqlite:ledger_payout_ready",
+        "billing.sqlite:payout_reorg_orphans"
+      ],
+      "owner_files": [
+        "phase4-coordinator/internal/payout/addresses.go",
+        "phase4-coordinator/internal/payout/attempts.go",
+        "phase4-coordinator/internal/payout/eip55.go",
+        "phase4-coordinator/internal/payout/mux.go",
+        "phase4-coordinator/internal/payout/payouts.go",
+        "phase4-coordinator/internal/payout/runner.go",
+        "phase4-coordinator/internal/payout/abandon.go",
+        "phase4-coordinator/internal/billing/payout.go",
+        "phase4-coordinator/internal/rewards/endpoints.go",
+        "phase4-coordinator/internal/rewards/wallet_status.go"
+      ],
+      "formal_spec": "golden/specs/provider-payouts.spec.json",
+      "broken_config": "golden/specs/provider-payouts.broken.json",
+      "e2e_test": {
+        "dir": "test/integration",
+        "pkg": ".",
+        "run": "^TestGoldenPath_ProviderPayouts_SeededDB$"
+      },
+      "db_trace_test": {
+        "dir": "phase4-coordinator",
+        "pkg": "./internal/payout",
+        "run": "^TestGoldenDBTrace_ProviderPayouts$"
+      },
+      "fuzz_tests": [
+        {
+          "dir": "phase4-coordinator",
+          "pkg": "./internal/payout",
+          "run": "^FuzzGoldenProviderPayouts"
+        }
+      ],
+      "test_files": [
+        "test/integration/golden_paths_e2e_test.go",
+        "phase4-coordinator/internal/payout/golden_db_trace_test.go",
+        "phase4-coordinator/internal/payout/golden_fuzz_test.go"
+      ],
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+    },
+    {
+      "id": "receipt-verification",
+      "name": "Receipt Verification",
+      "description": "Cryptographic receipt parsing, JCS canonicalization, Ed25519 signature verification, trust-root key resolution, and coordinator settlement verdict ingestion.",
+      "entry_points": [
+        "CLI macprovider-verify",
+        "GET /v1/receipts/{request_id}",
+        "GET /v1/receipt-keys/{provider_id}",
+        "billing.VerifySettlementReceipt"
+      ],
+      "state_mutated": [
+        "billing.sqlite:settlement_receipt_verdicts",
+        "billing.sqlite:settlement_receipt_audit_outbox",
+        "local:verify-cache.jsonl"
+      ],
+      "owner_files": [
+        "phase7-verify/internal/receipt/receipt.go",
+        "phase7-verify/internal/verify/verify.go",
+        "phase7-verify/internal/jcs/jcs.go",
+        "phase7-verify/internal/cli/cli.go",
+        "phase4-coordinator/internal/jcs/jcs.go",
+        "phase4-coordinator/internal/billing/settlement_verifier.go",
+        "phase4-coordinator/internal/billing/settlement_receipts.go",
+        "phase5-gateway/internal/router/receipts.go"
+      ],
+      "formal_spec": "golden/specs/receipt-verification.spec.json",
+      "broken_config": "golden/specs/receipt-verification.broken.json",
+      "e2e_test": {
+        "dir": "test/integration",
+        "pkg": ".",
+        "run": "^TestGoldenPath_ReceiptVerification_SeededDB$"
+      },
+      "db_trace_test": {
+        "dir": "phase4-coordinator",
+        "pkg": "./internal/billing",
+        "run": "^TestGoldenDBTrace_ReceiptVerification$"
+      },
+      "fuzz_tests": [
+        {
+          "dir": "phase7-verify",
+          "pkg": "./internal/receipt",
+          "run": "^FuzzGoldenReceiptVerification"
+        }
+      ],
+      "test_files": [
+        "test/integration/golden_paths_e2e_test.go",
+        "phase4-coordinator/internal/billing/golden_db_trace_test.go",
+        "phase7-verify/internal/receipt/golden_fuzz_test.go"
+      ],
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+    },
+    {
+      "id": "trust-pools",
+      "name": "Trust Pools & Privacy Routing",
+      "description": "Trust pool lifecycle (created -> active -> paused/draining -> retired), manifest acceptance, creator proxy, and relay-blind reservation state machine.",
+      "entry_points": [
+        "POST /admin/trust-pools/events",
+        "POST /admin/trust-pools/pools/{id}/promote",
+        "GET|POST /v1/creator/*",
+        "POST /v1/relay-blind/route-reservations",
+        "GET /v1/privacy-class/directory",
+        "GET /v1/privacy-class/directory/log"
+      ],
+      "state_mutated": [
+        "trustpool.sqlite:trustpool_events",
+        "trustpool.sqlite:trustpool_manifest_acceptances",
+        "relayblind.sqlite:relay_blind_reservations",
+        "relayblind.sqlite:privacy_directory_log"
+      ],
+      "owner_files": [
+        "phase4-coordinator/internal/trustpool/durable_store.go",
+        "phase4-coordinator/internal/trustpool/admin_handler.go",
+        "phase4-coordinator/internal/trustpool/creator_selfserve.go",
+        "phase4-coordinator/internal/poolmanifest/manifest.go",
+        "phase4-coordinator/internal/poolmanifest/shard_groups.go",
+        "phase4-coordinator/internal/relayblind/store.go",
+        "phase5-gateway/internal/router/creator_proxy.go",
+        "phase5-gateway/internal/router/privacy_directory.go",
+        "phase5-gateway/internal/router/pool_selection.go"
+      ],
+      "formal_spec": "golden/specs/trust-pools.spec.json",
+      "broken_config": "golden/specs/trust-pools.broken.json",
+      "e2e_test": {
+        "dir": "test/integration",
+        "pkg": ".",
+        "run": "^TestGoldenPath_TrustPools_SeededDB$"
+      },
+      "db_trace_test": {
+        "dir": "phase4-coordinator",
+        "pkg": "./internal/trustpool",
+        "run": "^TestGoldenDBTrace_TrustPools$"
+      },
+      "fuzz_tests": [
+        {
+          "dir": "phase4-coordinator",
+          "pkg": "./internal/trustpool",
+          "run": "^FuzzGoldenTrustPools"
+        }
+      ],
+      "test_files": [
+        "test/integration/golden_paths_e2e_test.go",
+        "phase4-coordinator/internal/trustpool/golden_db_trace_test.go",
+        "phase4-coordinator/internal/trustpool/golden_fuzz_test.go"
+      ],
+      "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
+    }
+  ]
+}
