@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -241,12 +242,16 @@ func transcriptSHA256(frame []byte) (string, error) {
 // heartbeats share.
 func (s *session) metrics() map[string]any {
 	limits := s.rt.capacity()
-	return map[string]any{
+	m := map[string]any{
 		"model_id": s.o.model, "model_hash": s.rt.hash, "model_hash_algorithm": s.rt.hashAlgorithm,
 		"model_params_b": s.rt.paramsB, "ram_gb": ramGB(),
 		"max_context_tokens": limits.contextTokens, "max_concurrency": limits.slots,
 		"throughput_tps_estimate": limits.tps,
 	}
+	if chip := nvidiaGPUChip(); chip != "" {
+		m["hardware_summary"] = map[string]any{"chip": chip}
+	}
+	return m
 }
 
 // capacity adds the live slot counts and the work done since the last report.
@@ -660,4 +665,64 @@ func ramGB() int {
 	var kb int
 	_, _ = fmt.Sscanf(string(raw), "MemTotal: %d kB", &kb)
 	return kb >> 20
+}
+
+var (
+	cachedNvidiaChipOnce sync.Once
+	cachedNvidiaChip     string
+)
+
+func nvidiaGPUChip() string {
+	cachedNvidiaChipOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits").Output()
+		if err != nil {
+			return
+		}
+		cachedNvidiaChip = parseNvidiaSMIOutput(string(out))
+	})
+	return cachedNvidiaChip
+}
+
+// parseNvidiaSMIOutput formats nvidia-smi CSV lines into a bounded public-safe GPU summary string.
+func parseNvidiaSMIOutput(raw string) string {
+	var firstName string
+	var count int
+	var totalMiB int
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, ",")
+		if len(parts) < 2 {
+			continue
+		}
+		name := strings.TrimSpace(parts[0])
+		mib, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if name == "" || err != nil || mib <= 0 {
+			continue
+		}
+		if firstName == "" {
+			firstName = name
+		}
+		count++
+		totalMiB += mib
+	}
+	if count == 0 {
+		return ""
+	}
+	vramGB := int(math.Round(float64(totalMiB) / 1024.0))
+	label := firstName
+	if count > 1 {
+		label = fmt.Sprintf("%dx %s", count, firstName)
+	}
+	if vramGB > 0 {
+		label = fmt.Sprintf("%s %dGB", label, vramGB)
+	}
+	if len(label) > 120 {
+		label = label[:120]
+	}
+	return label
 }

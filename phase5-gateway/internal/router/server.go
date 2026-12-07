@@ -307,6 +307,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/stats/routability", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsRoutability)))
 	mux.Handle("/v1/stats/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsModels)))
 	mux.Handle("/v1/stats/providers", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsProviders)))
+	mux.Handle("/v1/stats/genesis-leaderboard", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsGenesisLeaderboard)))
 	mux.Handle("/v1/network-stats", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsOverview)))
 	mux.Handle("/v1/feedback", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleFeedback)))
 	mux.HandleFunc("/healthz", s.handleHealthz)

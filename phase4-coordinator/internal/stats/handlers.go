@@ -30,6 +30,10 @@ type Handler struct {
 	IntakeEnabled      bool
 	IntakeReaderKeyIDs map[int64]struct{}
 
+	// GenesisLeaderboard serves GET /v1/stats/genesis-leaderboard (SPEC-017 v0.2.5 §11a)
+	// when wired by the coordinator. Nil means the endpoint is disabled (404).
+	GenesisLeaderboard GenesisLeaderboardFunc
+
 	idlePrewarmRead func(context.Context, string) (store.ProviderIdlePrewarmSummary, error)
 }
 
@@ -1100,7 +1104,29 @@ func writeJSON(w http.ResponseWriter, r *http.Request, status int, body any, gen
 	_, _ = w.Write(buf)
 }
 
-func varyForPublic() string  { return "Accept-Encoding, Origin" }
+func varyForPublic() string { return "Accept-Encoding, Origin" }
+
+// handleGenesisLeaderboard serves the canonical public Season 1 Genesis Nodes
+// leaderboard (SPEC-017 v0.2.5 §11a). Query parameters are ignored so edge and
+// gateway caches always hold the exact canonical response.
+func (h *Handler) handleGenesisLeaderboard(w http.ResponseWriter, r *http.Request, ar authResult) {
+	now := h.nowFn()
+	if h.GenesisLeaderboard == nil {
+		writeError(w, r, http.StatusNotFound, codeBadRequest, "unknown endpoint", now, nil)
+		return
+	}
+	payload, genAt, err := h.GenesisLeaderboard(r.Context())
+	if err != nil {
+		retry := 15
+		writeError(w, r, http.StatusServiceUnavailable, codeStatsStale, "genesis leaderboard unavailable", now, &retry)
+		return
+	}
+	if genAt.IsZero() {
+		genAt = now
+	}
+	writeJSON(w, r, http.StatusOK, payload, genAt, "public, max-age=20, s-maxage=20, stale-while-revalidate=40", varyForPublic(), ar)
+}
+
 func varyForPartner() string { return "Accept-Encoding, Origin, Authorization" }
 
 // Ensure context import isn't elided in builds where the
@@ -1123,7 +1149,7 @@ func trimEndpointFromPath(p string) string {
 	}
 	rest := p[len(prefix):]
 	switch rest {
-	case "overview", "leaderboard", "health", "routability", "models", "providers", "intake":
+	case "overview", "leaderboard", "health", "routability", "models", "providers", "intake", "genesis-leaderboard":
 		return rest
 	}
 	if providerIDFromPath(p) != "" {

@@ -1,8 +1,8 @@
 {
   "id": "inference-loop",
   "name": "Core Inference Dispatch, Slot Lease & Single-Terminal Settlement",
-  "spec_version": "1.1.0",
-  "description": "Models buyer chat completion dispatch, provider slot booking/release, SSE stream ordering (open -> holding_finish -> done), routed spillover refund/slot release, and once-only terminal settlement (settled or refunded).",
+  "spec_version": "1.1.2",
+  "description": "Models buyer chat completion dispatch, provider slot booking/release, SSE stream ordering (open -> holding_finish -> done), routed spillover refund/slot release, and once-only terminal settlement (settled or refunded). Read-only public stats feed routes on the gateway mux (including /v1/stats/genesis-leaderboard) do not touch slot leases or settlement state.",
   "db_state_mapping": {
     "slot_held": "coordinator:pool slot booked (bool)",
     "stream_state": "gateway:streamOrdering FSM (open | holding_finish | done)",

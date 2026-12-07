@@ -260,3 +260,15 @@ func TestReceiptNeedsThisRequestsAuthorization(t *testing.T) {
 		}
 	}
 }
+
+func TestParseNvidiaSMIOutput(t *testing.T) {
+	if got := parseNvidiaSMIOutput("NVIDIA GeForce RTX 4090, 24564\n"); got != "NVIDIA GeForce RTX 4090 24GB" {
+		t.Fatalf("single GPU = %q", got)
+	}
+	if got := parseNvidiaSMIOutput("NVIDIA H100 PCIe, 81559\nNVIDIA H100 PCIe, 81559\n"); got != "2x NVIDIA H100 PCIe 159GB" {
+		t.Fatalf("multi GPU = %q", got)
+	}
+	if got := parseNvidiaSMIOutput(""); got != "" {
+		t.Fatalf("empty = %q, want empty", got)
+	}
+}

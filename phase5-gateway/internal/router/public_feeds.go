@@ -31,12 +31,13 @@ const (
 )
 
 const (
-	publicRateCardPath         = "/v1/rate-card"
-	publicRateCardSigPath      = "/v1/rate-card.sig"
-	publicStatsPath            = "/v1/stats/overview"
-	publicStatsRoutabilityPath = "/v1/stats/routability"
-	publicStatsModelsPath      = "/v1/stats/models"
-	publicStatsProvidersPath   = "/v1/stats/providers"
+	publicRateCardPath                = "/v1/rate-card"
+	publicRateCardSigPath             = "/v1/rate-card.sig"
+	publicStatsPath                   = "/v1/stats/overview"
+	publicStatsRoutabilityPath        = "/v1/stats/routability"
+	publicStatsModelsPath             = "/v1/stats/models"
+	publicStatsProvidersPath          = "/v1/stats/providers"
+	publicStatsGenesisLeaderboardPath = "/v1/stats/genesis-leaderboard"
 )
 
 var errInvalidPublicUpstream = errors.New("invalid public upstream")
@@ -78,7 +79,7 @@ type publicFeedFetch struct {
 
 func isPublicStatsPath(path string) bool {
 	switch path {
-	case publicStatsPath, publicStatsRoutabilityPath, publicStatsModelsPath, publicStatsProvidersPath, "/v1/network-stats":
+	case publicStatsPath, publicStatsRoutabilityPath, publicStatsModelsPath, publicStatsProvidersPath, publicStatsGenesisLeaderboardPath, "/v1/network-stats":
 		return true
 	default:
 		return false
@@ -129,6 +130,10 @@ func (s *Server) handlePublicStatsModels(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handlePublicStatsProviders(w http.ResponseWriter, r *http.Request) {
 	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsProvidersPath, "coordinator_stats_error", "Coordinator stats error")
+}
+
+func (s *Server) handlePublicStatsGenesisLeaderboard(w http.ResponseWriter, r *http.Request) {
+	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsGenesisLeaderboardPath, "coordinator_stats_error", "Coordinator stats error")
 }
 
 func (s *Server) proxyPublicUpstream(w http.ResponseWriter, r *http.Request, baseURL, upstreamPath, errorCode, errorMessage string) {

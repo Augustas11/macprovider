@@ -16,12 +16,13 @@ import (
 )
 
 const (
-	testRateCardBody         = `{"version":"abc123","policy_version":"autotune-policy-v1","rows":{}}` + "\n"
-	testRateCardSig          = `{"key_id":"test","signature":"deadbeef"}` + "\n"
-	testStatsBody            = `{"generated_at":"2026-08-16T00:00:00Z","network":{"tokens_served_total":1}}` + "\n"
-	testStatsRoutabilityBody = `{"generated_at":"2026-08-16T00:00:00Z","summary":{"state":"operational"}}` + "\n"
-	testStatsModelsBody      = `{"generated_at":"2026-08-16T00:00:00Z","models":[]}` + "\n"
-	testStatsProvidersBody   = `{"generated_at":"2026-08-16T00:00:00Z","providers":[]}` + "\n"
+	testRateCardBody                = `{"version":"abc123","policy_version":"autotune-policy-v1","rows":{}}` + "\n"
+	testRateCardSig                 = `{"key_id":"test","signature":"deadbeef"}` + "\n"
+	testStatsBody                   = `{"generated_at":"2026-08-16T00:00:00Z","network":{"tokens_served_total":1}}` + "\n"
+	testStatsRoutabilityBody        = `{"generated_at":"2026-08-16T00:00:00Z","summary":{"state":"operational"}}` + "\n"
+	testStatsModelsBody             = `{"generated_at":"2026-08-16T00:00:00Z","models":[]}` + "\n"
+	testStatsProvidersBody          = `{"generated_at":"2026-08-16T00:00:00Z","providers":[]}` + "\n"
+	testStatsGenesisLeaderboardBody = `{"season":1,"generated_at":"2026-08-16T00:00:00Z","summary":{"genesis_slots_total":100,"genesis_slots_claimed":0},"nodes":[]}` + "\n"
 )
 
 func TestPublicFeedsUnauthenticatedExactBytes(t *testing.T) {
@@ -56,6 +57,8 @@ func TestPublicFeedsUnauthenticatedExactBytes(t *testing.T) {
 			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, testStatsModelsBody), nil
 		case r.URL.Host == "operator.test" && r.URL.Path == "/v1/stats/providers":
 			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, testStatsProvidersBody), nil
+		case r.URL.Host == "operator.test" && r.URL.Path == "/v1/stats/genesis-leaderboard":
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, testStatsGenesisLeaderboardBody), nil
 		default:
 			t.Errorf("unexpected upstream %s %s", r.Method, r.URL.String())
 			return responseWithBody(http.StatusNotFound, nil, `{"error":"unexpected"}`), nil
@@ -114,6 +117,10 @@ func TestPublicFeedsUnauthenticatedExactBytes(t *testing.T) {
 	providers := assertStatus(t, h, http.MethodGet, "/v1/stats/providers", "", "", "192.0.2.10", http.StatusOK)
 	if got := providers.Body.String(); got != testStatsProvidersBody {
 		t.Fatalf("stats providers body=%q want exact upstream bytes", got)
+	}
+	genesisLB := assertStatus(t, h, http.MethodGet, "/v1/stats/genesis-leaderboard", "sk-should-not-forward", "", "192.0.2.10", http.StatusOK)
+	if got := genesisLB.Body.String(); got != testStatsGenesisLeaderboardBody {
+		t.Fatalf("stats genesis-leaderboard body=%q want exact upstream bytes", got)
 	}
 	if sawAuth.Load() {
 		t.Fatal("public feed proxy forwarded buyer credentials upstream")
@@ -647,6 +654,7 @@ func TestAPINginxKeepsPublicFeedsOnGatewayMux(t *testing.T) {
 		"location = /v1/stats/routability",
 		"location = /v1/stats/models",
 		"location = /v1/stats/providers",
+		"location = /v1/stats/genesis-leaderboard",
 		"location = /v1/network-stats",
 		"location = /v1/stats/leaderboard",
 	} {

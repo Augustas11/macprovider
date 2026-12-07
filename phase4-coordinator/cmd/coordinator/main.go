@@ -32,6 +32,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/explorer"
 	"github.com/augstar/macprovider-coordinator/internal/fleetcache"
+	"github.com/augstar/macprovider-coordinator/internal/genesis"
 	"github.com/augstar/macprovider-coordinator/internal/intake"
 	"github.com/augstar/macprovider-coordinator/internal/mdm"
 	"github.com/augstar/macprovider-coordinator/internal/onboarding"
@@ -1537,6 +1538,22 @@ func runCoordinator() (exitCode int) {
 	// stats.malibu.tech/v1/stats/*; nginx vhost config
 	// (Step 4.B) routes both to this provider port.
 	if statsPools != nil {
+		// SPEC-017 v0.2.5 Season 1 Genesis Nodes public anonymized leaderboard.
+		if err := genesis.InitSlotsTable(context.Background(), reqLogStore.DB()); err != nil {
+			logger.Warn().Err(err).Msg("genesis_season1_slots table init failed")
+		}
+		genesisService := genesis.NewService(genesis.Config{
+			ReadDB:      billingReadDB,
+			SlotWriteDB: reqLogStore.DB(),
+			HardwarePG:  statsPools.Rollup,
+			LivePool:    registry,
+			SeasonStart: genesis.DefaultSeason1StartUTC,
+			OnWarning: func(msg string, err error) {
+				logger.Warn().Err(err).Msg(msg)
+			},
+		})
+		genesisService.Start(shutdownCtx)
+
 		// SPEC-017 v0.1.8 Step 4.C — Prometheus metrics. The
 		// coordinator owns its own registry (not the global
 		// DefaultRegisterer) so concurrent test runs don't
@@ -1558,7 +1575,8 @@ func runCoordinator() (exitCode int) {
 				IdleTTL:      time.Duration(cfg.Stats.RateLimit.IdleTTLSeconds) * time.Second,
 				PreflightRPM: cfg.Stats.RateLimit.PreflightRPM,
 			},
-		).WithIntake(cfg.Stats.Intake.IsEnabled(), cfg.Stats.Intake.ReaderPartnerKeyIDs).Handler()
+		).WithIntake(cfg.Stats.Intake.IsEnabled(), cfg.Stats.Intake.ReaderPartnerKeyIDs).
+			WithGenesisLeaderboard(genesisService.SnapshotForStats).Handler()
 		providerMux.Handle("/v1/stats/", statsHandler)
 		providerMux.Handle("/metrics", promhttp.HandlerFor(metricsRegistry, promhttp.HandlerOpts{}))
 		logger.Info().Msg("SPEC-017 stats handlers + /metrics mounted on provider port")

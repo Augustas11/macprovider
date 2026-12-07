@@ -1,6 +1,7 @@
 package stats
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
@@ -109,6 +110,18 @@ func (m *Mux) WithIntake(enabled bool, readerKeyIDs []int64) *Mux {
 	return m
 }
 
+// GenesisLeaderboardFunc returns the canonical Season 1 Genesis leaderboard
+// payload and its generation timestamp (SPEC-017 v0.2.5 §11a).
+type GenesisLeaderboardFunc func(ctx context.Context) (any, time.Time, error)
+
+// WithGenesisLeaderboard mounts GET /v1/stats/genesis-leaderboard inside the
+// SPEC-017 stats mux (inheriting recover, CORS, trusted-proxy client IP,
+// per-endpoint rate limiting, ETag, and no-store error handling).
+func (m *Mux) WithGenesisLeaderboard(fn GenesisLeaderboardFunc) *Mux {
+	m.h.GenesisLeaderboard = fn
+	return m
+}
+
 func (m *Mux) Handler() http.Handler {
 	inner := http.HandlerFunc(m.dispatch)
 	with := http.Handler(inner)
@@ -132,6 +145,10 @@ func (m *Mux) dispatch(w http.ResponseWriter, r *http.Request) {
 	// method — OPTIONS included — so the check precedes the preflight
 	// branch and no CORS decision is ever made for it.
 	if !m.h.IntakeEnabled && trimEndpointFromPath(r.URL.Path) == "intake" {
+		writeError(w, r, http.StatusNotFound, codeBadRequest, "unknown endpoint", now, nil)
+		return
+	}
+	if m.h.GenesisLeaderboard == nil && trimEndpointFromPath(r.URL.Path) == "genesis-leaderboard" {
 		writeError(w, r, http.StatusNotFound, codeBadRequest, "unknown endpoint", now, nil)
 		return
 	}
@@ -413,6 +430,8 @@ func (m *Mux) dispatch(w http.ResponseWriter, r *http.Request) {
 		m.h.handleProviders(rec, r, ar)
 	case "intake":
 		m.h.handleIntake(rec, r, ar)
+	case "genesis-leaderboard":
+		m.h.handleGenesisLeaderboard(rec, r, ar)
 	}
 }
 
