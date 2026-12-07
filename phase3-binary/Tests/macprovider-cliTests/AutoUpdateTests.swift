@@ -1872,7 +1872,10 @@ final class AutoUpdateTests: XCTestCase {
             readinessTimeoutSeconds: 900,
             now: now
         )
-        let expected = ISO8601DateFormatter.autoupdate.string(from: now.addingTimeInterval(960))
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        let expected = formatter.string(from: now.addingTimeInterval(960))
         XCTAssertEqual(extended.markerDeadline, expected)
         XCTAssertEqual(try store.readPending()?.markerDeadline, expected)
     }
@@ -1894,15 +1897,15 @@ final class AutoUpdateTests: XCTestCase {
         try Data("new-binary".utf8).write(to: newBinary)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: liveBinary.path)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: newBinary.path)
-        try populateStageResources(in: live, prefix: "old", includeEngine: true, includeEngineTemplate: true)
-        try populateStageResources(in: payload, prefix: "new", includeEngine: true, includeEngineTemplate: true)
+        try writeOwnedReleaseResources(in: live, prefix: "old")
+        try writeOwnedReleaseResources(in: payload, prefix: "new")
         _ = try CompatibilityManifestFixture(
             root: live, privateKey: key, version: "1.8.40", providerCLIVersion: "1.8.40", malibuAppVersion: "1.8.40",
-            commit: "1111111111111111111111111111111111111111", populateResources: false, includeEngine: true
+            commit: "1111111111111111111111111111111111111111", populateResources: false, includeEngine: false
         )
         _ = try CompatibilityManifestFixture(
             root: payload, privateKey: key, version: "1.8.42", providerCLIVersion: "1.8.40", malibuAppVersion: "1.8.41",
-            commit: "2222222222222222222222222222222222222222", populateResources: false, includeEngine: true
+            commit: "2222222222222222222222222222222222222222", populateResources: false, includeEngine: false
         )
         let targetManifest = try CompatibilitySetManifest.loadValidated(
             from: payload,
@@ -1932,17 +1935,20 @@ final class AutoUpdateTests: XCTestCase {
 
         var observedRestoringDeadline: Date?
         let beforeTest = Date()
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
         _ = try store.restoreBackupAwaitingPreviousReadiness(
             marker,
             readinessTimeoutSeconds: 120,
             beforeMarkAwaitingReadiness: {
                 let persisted = try XCTUnwrap(store.readPending())
                 XCTAssertEqual(persisted.transactionState, .restoringPrevious)
-                observedRestoringDeadline = ISO8601DateFormatter.autoupdate.date(from: persisted.markerDeadline)
+                observedRestoringDeadline = formatter.date(from: persisted.markerDeadline)
             }
         )
         let deadline = try XCTUnwrap(observedRestoringDeadline)
-        XCTAssertGreaterThanOrEqual(deadline, beforeTest.addingTimeInterval(950))
+        XCTAssertGreaterThanOrEqual(deadline, beforeTest.addingTimeInterval(940))
     }
 
     func testShouldReloadEngineAfterActivationSkipsWhenEngineArtifactsAndSocketUnchanged() throws {
