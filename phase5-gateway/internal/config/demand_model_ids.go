@@ -110,6 +110,20 @@ var knownDemandModelSpellings = []string{
 	"moonshotai/kimi-k3.1-pro-uncensored",
 	"zai-org/glm-5.3-uncensored",
 	"qwen/qwen-4-35b-a3b-uncensored",
+	"anthropic/claude-fable-5.2",
+	"anthropic/claude-opus-5.5",
+	"anthropic/claude-sonnet-5.5",
+	"deepseek/deepseek-v4-pro-0813",
+	"deepseek/deepseek-v4.1-flash",
+	"deepseek/deepseek-v4.1-flash-uncensored-tee",
+	"google/gemini-4-neon",
+	"gemini-4-neon",
+	"moonshotai/kimi-k3",
+	"moonshotai/kimi-k3.1-pro",
+	"openai/gpt-6.2-astra",
+	"gpt-6.2-astra",
+	"z-ai/glm-5.2",
+	"z-ai/glm-5.3",
 }
 
 var knownDemandModelKeys = func() map[string]struct{} {

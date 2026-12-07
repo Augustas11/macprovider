@@ -55,6 +55,9 @@ type RouterBackendModelConfig struct {
 	ID              string `yaml:"id"`
 	UpstreamID      string `yaml:"upstream_id"`
 	OwnedBy         string `yaml:"owned_by"`
+	BaseURL         string `yaml:"base_url,omitempty"`
+	APIKey          string `yaml:"api_key,omitempty"`
+	AllowSpillover  bool   `yaml:"allow_spillover,omitempty"`
 	MaxOutputTokens int64  `yaml:"max_output_tokens"`
 	ContextWindow   int    `yaml:"context_window"`
 	Reasoning       bool   `yaml:"reasoning"`
@@ -692,6 +695,16 @@ func (c *Config) resolveEnv() error {
 		}
 		c.Auth.WalletSessions.BearerHashKeys[keyID] = resolved
 	}
+	for i := range c.RouterBackend.Models {
+		if strings.TrimSpace(c.RouterBackend.Models[i].APIKey) == "" {
+			continue
+		}
+		resolved, err := resolveEnvValue(fmt.Sprintf("router_backend.models[%d].api_key", i), c.RouterBackend.Models[i].APIKey)
+		if err != nil {
+			return err
+		}
+		c.RouterBackend.Models[i].APIKey = resolved
+	}
 	return nil
 }
 
@@ -1070,22 +1083,30 @@ func (c Config) Validate() error {
 	return nil
 }
 
-func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) error {
-	if !rb.Enabled {
-		return nil
-	}
-	u, err := url.Parse(strings.TrimSpace(rb.BaseURL))
+func validateRouterBackendURL(rawURL, field string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	u, err := url.Parse(trimmed)
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return fmt.Errorf("router_backend.base_url must be an absolute URL")
+		return fmt.Errorf("%s must be an absolute URL", field)
 	}
-	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("router_backend.base_url must not contain userinfo, query, or fragment")
+	if u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(trimmed, "?#") {
+		return fmt.Errorf("%s must not contain userinfo, query, or fragment", field)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	host := strings.ToLower(u.Hostname())
 	isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
 	if scheme != "https" && !(scheme == "http" && isLoopback) {
-		return fmt.Errorf("router_backend.base_url must use https:// for non-loopback hosts")
+		return fmt.Errorf("%s must use https:// for non-loopback hosts", field)
+	}
+	return nil
+}
+
+func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) error {
+	if !rb.Enabled {
+		return nil
+	}
+	if err := validateRouterBackendURL(rb.BaseURL, "router_backend.base_url"); err != nil {
+		return err
 	}
 	if strings.TrimSpace(rb.APIKey) == "" {
 		return fmt.Errorf("router_backend.api_key must be set when router_backend.enabled is true")
@@ -1123,6 +1144,11 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 		seenNorm[norm] = id
 		if strings.TrimSpace(m.UpstreamID) == "" {
 			return fmt.Errorf("router_backend.models[%d].upstream_id must be non-empty", i)
+		}
+		if strings.TrimSpace(m.BaseURL) != "" {
+			if err := validateRouterBackendURL(m.BaseURL, fmt.Sprintf("router_backend.models[%d].base_url", i)); err != nil {
+				return err
+			}
 		}
 		if m.MaxOutputTokens <= 0 || m.MaxOutputTokens > ModelMaxOutputTokensCeiling {
 			return fmt.Errorf("router_backend.models[%d].max_output_tokens must be in 1..%d", i, ModelMaxOutputTokensCeiling)

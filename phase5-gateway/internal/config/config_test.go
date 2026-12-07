@@ -1004,4 +1004,56 @@ router_backend:
 	if _, err := Load(writeTempConfig(t, tooLongRaw)); err == nil || !strings.Contains(err.Error(), "coordinator routed hold reaper age") {
 		t.Fatalf("expected 3h coordinator routed hold reaper age rejection, got %v", err)
 	}
+
+	// Phase B per-model base_url, env: api_key, and allow_spillover support.
+	t.Setenv("TEST_PHASE_B_MODEL_KEY", "per-model-secret")
+	perModelOK := baseYAML + `
+router_backend:
+  enabled: true
+  base_url: "http://127.0.0.1:8080"
+  api_key: "secret"
+  cache_key_secret: "cache-secret"
+  models:
+    - id: "anthropic/claude-opus-5.5"
+      upstream_id: "claude-opus-5-5"
+      base_url: "http://127.0.0.1:18080/_relay/claude"
+      api_key: "env:TEST_PHASE_B_MODEL_KEY"
+      max_output_tokens: 16384
+      context_window: 200000
+      tools: true
+    - id: "zai-org/glm-5.3-flash-uncensored"
+      upstream_id: "glm-5.3-flash-abliterated"
+      base_url: "http://127.0.0.1:18080/_relay/text"
+      api_key: "env:TEST_PHASE_B_MODEL_KEY"
+      allow_spillover: true
+      max_output_tokens: 16384
+      context_window: 131072
+`
+	loaded, err := Load(writeTempConfig(t, perModelOK))
+	if err != nil {
+		t.Fatalf("expected per-model router_backend config to load, got %v", err)
+	}
+	if loaded.RouterBackend.Models[0].APIKey != "per-model-secret" {
+		t.Fatalf("expected resolved model api_key, got %q", loaded.RouterBackend.Models[0].APIKey)
+	}
+	if !loaded.RouterBackend.Models[1].AllowSpillover || loaded.RouterBackend.Models[1].BaseURL != "http://127.0.0.1:18080/_relay/text" {
+		t.Fatalf("expected allow_spillover & base_url on model[1], got %+v", loaded.RouterBackend.Models[1])
+	}
+
+	perModelBadURL := baseYAML + `
+router_backend:
+  enabled: true
+  base_url: "http://127.0.0.1:8080"
+  api_key: "secret"
+  cache_key_secret: "cache-secret"
+  models:
+    - id: "anthropic/claude-opus-5.5"
+      upstream_id: "claude-opus-5-5"
+      base_url: "http://non-loopback.example.invalid/_relay/claude"
+      max_output_tokens: 16384
+      context_window: 200000
+`
+	if _, err := Load(writeTempConfig(t, perModelBadURL)); err == nil || !strings.Contains(err.Error(), "models[0].base_url must use https://") {
+		t.Fatalf("expected per-model https:// rejection, got %v", err)
+	}
 }

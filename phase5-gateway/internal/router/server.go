@@ -260,7 +260,7 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("/auth/github/callback", s.handleGitHubCallback)
 	}
 	mux.Handle("/auth/handoff/exchange", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleHandoffExchange)))
-	mux.Handle("/auth/demo-session", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDemoSession)))
+	mux.Handle("/auth/demo-session", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleDemoSession)))
 	mux.HandleFunc("/auth/api-keys", s.handleAPIKeys)
 	mux.HandleFunc("/auth/api-keys/", s.handleAPIKeyAction)
 	if s.cfg.Auth.WalletSessions.Enabled {
@@ -270,14 +270,14 @@ func (s *Server) Handler() http.Handler {
 	}
 	mux.HandleFunc("/docs", s.handleDocs)
 	mux.HandleFunc("/privacy", s.handlePrivacy)
-	mux.Handle("/v1/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleModels)))
+	mux.Handle("/v1/models", s.withCORSWithCredentials(http.MethodGet, http.HandlerFunc(s.handleModels)))
 	mux.Handle("/v1/openrouter/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleOpenRouterModels)))
 	mux.HandleFunc("/v1/usage", s.handleUsage)
 	mux.Handle("/v1/swarms/available", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSwarmsAvailable)))
 	mux.Handle("/v1/swarm/completions", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleSwarmCompletions)))
 	mux.Handle("/v1/swarm/batch/completions", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleSwarmBatchCompletions)))
 	mux.Handle("/v1/swarms/", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleSwarmUsage)))
-	mux.Handle("/v1/chat/completions", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleChatCompletions)))
+	mux.Handle("/v1/chat/completions", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleChatCompletions)))
 	mux.Handle("/v1/receipts/", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleBuyerReceipt)))
 	mux.HandleFunc("/v1/creator/", s.handleCreatorProxy)
 	// SPEC-050-R011 MALIBU stake allowance account surface.
@@ -308,7 +308,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/stats/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsModels)))
 	mux.Handle("/v1/stats/providers", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsProviders)))
 	mux.Handle("/v1/network-stats", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsOverview)))
-	mux.HandleFunc("/v1/feedback", s.handleFeedback)
+	mux.Handle("/v1/feedback", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleFeedback)))
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/admin/feedback-summary", s.handleFeedbackSummary)
@@ -1281,12 +1281,14 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		token := r.Header.Get("X-Demo-Token")
-		payload, err := s.demoMgr.Validate(token, s.clientIP(r), s.now())
+		cookieVal, cookiePresent := demoCookieValue(r)
+		payload, err := s.demoMgr.ValidateWithCookie(token, cookieVal, cookiePresent, s.clientIP(r), s.now())
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_demo_token", "Invalid demo token")
 			return
 		}
 		accountID = "demo:" + payload.IP
+		ip = payload.IP
 	} else {
 		validation, ok := s.requireBearer(w, r)
 		if !ok {

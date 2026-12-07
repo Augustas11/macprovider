@@ -2399,22 +2399,69 @@ RB_ENV_REF = re.compile(r"^env:[A-Z][A-Z0-9_]*$")
 RB_INT_FIELDS = ("timeout_s", "max_concurrency", "per_model_concurrency",
                  "breaker_failure_threshold", "breaker_cooldown_s")
 RB_TOP_FIELDS = frozenset(("enabled", "base_url", "api_key", "cache_key_secret", "models") + RB_INT_FIELDS)
-RB_MODEL_BOOL_FIELDS = ("reasoning", "tools", "response_format")
-RB_MODEL_FIELDS = frozenset(("id", "upstream_id", "owned_by", "max_output_tokens", "context_window") + RB_MODEL_BOOL_FIELDS)
+RB_MODEL_BOOL_FIELDS = ("reasoning", "tools", "response_format", "allow_spillover")
+RB_MODEL_FIELDS = frozenset(("id", "upstream_id", "owned_by", "base_url", "api_key", "max_output_tokens", "context_window") + RB_MODEL_BOOL_FIELDS)
 RB_STRIP_NAMESPACES = frozenset(("mlx-community", "openai", "google", "meta-llama", "nvidia", "qwen"))
 RB_STRIP_SUFFIXES = ("-free", "-mxfp4-q8", "-4bit", "-8bit")
+RB_EXACT_MODEL_ALIASES = {
+    "z-ai/glm-5.3-flash": "zai-org/glm-5.3-flash",
+    "jundot/glm-5.3-flash-oq4e-mtp": "zai-org/glm-5.3-flash",
+    "z-ai/glm-5.3-flash-abliterated": "zai-org/glm-5.3-flash-abliterated",
+    "grant-ai/glm-5.3-flash-abliterated-mlx": "zai-org/glm-5.3-flash-abliterated",
+    "z-ai/glm-5.3-flash-uncensored": "zai-org/glm-5.3-flash-uncensored",
+    "solstice-ai/glm-5.3-flash-uncensored-mlx-oq4e-dflash2": "zai-org/glm-5.3-flash-uncensored",
+    "frogggias/ripple-65b-preview-mlx": "ricursiveai/ripple-65b-preview",
+    "liquidai/lfm3-1.7b-mlx": "liquidai/lfm3-1.7b",
+    "rapid-mlx/nvidia-nemotron-3.5-bolt-74b-a9b-mlx": "nemotron-3.5-bolt-74b-a9b",
+    "minimax-m3.1-flash-oq3e-mtp": "minimaxai/minimax-m3.1-flash",
+    "minimax/minimax-m3.1-flash": "minimaxai/minimax-m3.1-flash",
+    "aug11/minimax-m3.1-flash-oq3e-mtp-abliterated": "minimaxai/minimax-m3.1-flash-abliterated",
+    "minimax/minimax-m3.1-flash-abliterated": "minimaxai/minimax-m3.1-flash-abliterated",
+    "tensorfold/deepseek-v4-flash-0731-mxfp4-mlx": "deepseek/deepseek-v4-flash",
+    "deepseek-ai/deepseek-v4-flash-0731": "deepseek/deepseek-v4-flash",
+    "aug11/deepseek-v4-flash-0731-mxfp4-mlx-abliterated": "deepseek/deepseek-v4-flash-abliterated",
+    "latent-variable/qwen3.8-flash-next-heretic-2-oq4e-mtp": "qwen3.8-flash-next-abliterated",
+    "inkling-2-mini-oq4e-mtp": "thinkingmachines/inkling-2-mini",
+    "inkling-2-mini": "thinkingmachines/inkling-2-mini",
+    "aug11/inkling-2-mini-oq4e-mtp-uncensored": "openuncensored/inkling-2-mini-uncensored",
+    "inkling-2-mini-uncensored": "openuncensored/inkling-2-mini-uncensored",
+    "autisticaf/huihui-qwen3.8-27b-abliterated-mlx": "qwen3.8-27b-uncensored",
+    "dolphin-mistral-24b-venice-edition": "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+    "daisyrose-27b": "radixark/daisyrose-27b",
+    "sage-s2.1-flash-oq4e-mtp": "hygaard/sage-s2.1-flash-oq4e-mtp",
+    "gemma-4-26b-a4b-it": "google-gemma-4-26b-a4b-it",
+}
+
+
+def _rb_normalize_served_alias(namespace, key):
+    def served(vendor):
+        return namespace == "" or namespace == "mlx-community" or namespace == vendor
+
+    if served("meta-llama") and key.startswith("llama-"):
+        return "meta-llama/" + key
+    if served("meta-llama") and key.startswith("meta-llama-"):
+        return "meta-llama/" + key[len("meta-"):]
+    if served("nvidia") and key.startswith("nvidia-nemotron-"):
+        return key[len("nvidia-"):]
+    if served("openai") and key.startswith("gpt-oss-"):
+        return "openai/" + key
+    if served("z-ai") and key.startswith("glm-"):
+        return "z-ai/" + key
+    return key
 
 
 def _rb_normalize_model_key(mid):
     key = mid.strip().lower()
+    namespace = ""
     if "/" in key:
-        ns, rest = key.split("/", 1)
-        if ns in RB_STRIP_NAMESPACES:
+        namespace, rest = key.split("/", 1)
+        if namespace in RB_STRIP_NAMESPACES:
             key = rest
     for suffix in RB_STRIP_SUFFIXES:
         if key.endswith(suffix):
             key = key[:-len(suffix)]
-    return key
+    normalized = _rb_normalize_served_alias(namespace, key)
+    return RB_EXACT_MODEL_ALIASES.get(normalized, normalized)
 
 
 def _rb_validate_url(raw_url):
@@ -2426,7 +2473,7 @@ def _rb_validate_url(raw_url):
     host = (parsed.hostname or "").lower()
     if not host:
         raise Refused("router_backend.base_url must include a host")
-    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment or "?" in raw_url or "#" in raw_url:
         raise Refused("router_backend.base_url must not contain userinfo, query, or fragment")
     if parsed.scheme == "https":
         return raw_url
@@ -2526,6 +2573,16 @@ def _rb_validate_models(models, require_non_empty):
             if not isinstance(ob, str) or not ob.strip() or ob != ob.strip() or not PRINTABLE.match(ob):
                 raise Refused("router_backend.models[%d].owned_by must be a trimmed printable string" % idx)
             entry["owned_by"] = ob
+        if "base_url" in item and item["base_url"] not in (None, ""):
+            try:
+                entry["base_url"] = _rb_validate_url(item["base_url"])
+            except Refused:
+                raise Refused("router_backend.models[%d].base_url must use https:// (or loopback http://)" % idx)
+        if "api_key" in item and item["api_key"] not in (None, ""):
+            mak = item["api_key"]
+            if not isinstance(mak, str) or not RB_ENV_REF.match(mak):
+                raise Refused("router_backend.models[%d].api_key must be an env:VAR_NAME reference (never a raw secret)" % idx)
+            entry["api_key"] = mak
         for bfield in RB_MODEL_BOOL_FIELDS:
             if bfield in item and item[bfield] is not None:
                 if type(item[bfield]) is not bool:
@@ -2746,6 +2803,12 @@ def apply_router_backend(args):
                     var = ref[4:]
                     if not gw_env.get(var, "").strip():
                         raise Refused("gateway process environment is missing non-empty %s for router_backend.%s" % (var, field))
+            for idx, entry in enumerate(cfg.get("models") or []):
+                ref = entry.get("api_key") or ""
+                if ref.startswith("env:"):
+                    var = ref[4:]
+                    if not gw_env.get(var, "").strip():
+                        raise Refused("gateway process environment is missing non-empty %s for router_backend.models[%d].api_key" % (var, idx))
             gateway_raw, _ = sc_load(args.gateway_config, "gateway.yaml")
             new_gateway = rb_render_gateway_yaml(gateway_raw, cfg)
             result = {

@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "8a742939582eff54c7f0c391a1a27d8bcce182f8b745af264648045481395cef",
-  "generated_at": "2026-12-06T08:00:00Z",
+  "autotune_candidates_sha256": "fd55d290b9c7176fbdcd0e4ed20dd176e69d1dcdd3c73bbece371b606060a4fd",
+  "generated_at": "2026-12-07T00:00:00Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -249,6 +249,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-06-router-backend-phase-a-v308",
+  "release_id": "published-2026-12-07-router-backend-phase-b-v309",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }

@@ -1287,7 +1287,46 @@ func TestDemoTokenValidation(t *testing.T) {
 	}
 
 	assertStatus(t, h, http.MethodGet, "/v1/models", "", body.DemoToken, "1.2.3.4", http.StatusOK)
-	forged := body.DemoToken[:len(body.DemoToken)-1] + "x"
+	// Same /24 IPv4 subnet without cookie succeeds; different /24 without cookie fails.
+	assertStatus(t, h, http.MethodGet, "/v1/models", "", body.DemoToken, "1.2.3.200", http.StatusOK)
+
+	var demoCookie *http.Cookie
+	for _, c := range resp.Result().Cookies() {
+		if c.Name == auth.DemoCookieName {
+			demoCookie = c
+			break
+		}
+	}
+	if demoCookie == nil || !demoCookie.HttpOnly || demoCookie.SameSite != http.SameSiteLaxMode || demoCookie.Path != "/" {
+		t.Fatalf("expected HttpOnly SameSite=Lax mp_demo_session cookie, got %+v", demoCookie)
+	}
+	// With matching signed cookie, cross-subnet IPv6 request succeeds.
+	reqCross := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	reqCross.Header.Set("X-Demo-Token", body.DemoToken)
+	reqCross.Header.Set("X-Real-IP", "2001:db8:feed::1")
+	reqCross.AddCookie(demoCookie)
+	recCross := httptest.NewRecorder()
+	h.ServeHTTP(recCross, reqCross)
+	if recCross.Code != http.StatusOK {
+		t.Fatalf("cross-IP with matching cookie expected 200, got %d %s", recCross.Code, recCross.Body.String())
+	}
+	// Mismatched/forged cookie from original IP fails closed.
+	reqBadCookie := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	reqBadCookie.Header.Set("X-Demo-Token", body.DemoToken)
+	reqBadCookie.Header.Set("X-Real-IP", "1.2.3.4")
+	reqBadCookie.AddCookie(&http.Cookie{Name: auth.DemoCookieName, Value: "bad.cookie"})
+	recBadCookie := httptest.NewRecorder()
+	h.ServeHTTP(recBadCookie, reqBadCookie)
+	if recBadCookie.Code != http.StatusUnauthorized {
+		t.Fatalf("forged cookie expected 401, got %d %s", recBadCookie.Code, recBadCookie.Body.String())
+	}
+	assertErrorCode(t, recBadCookie.Body.String(), "invalid_demo_token")
+
+	last := "x"
+	if strings.HasSuffix(body.DemoToken, "x") {
+		last = "y"
+	}
+	forged := body.DemoToken[:len(body.DemoToken)-1] + last
 	resp = assertStatus(t, h, http.MethodGet, "/v1/models", "", forged, "1.2.3.4", http.StatusUnauthorized)
 	assertErrorCode(t, resp.Body.String(), "invalid_demo_token")
 	resp = assertStatus(t, h, http.MethodGet, "/v1/models", "", body.DemoToken, "5.6.7.8", http.StatusUnauthorized)
@@ -2304,6 +2343,46 @@ func TestFeedbackRateLimitPerIP(t *testing.T) {
 	// it sits outside the 30-RPS account clamp, so retryable:true would
 	// invite SDK auto-retry hot-looping against an unthrottled endpoint.
 	assertBodyRetryable(t, resp.Body.String(), false)
+}
+
+func TestPlaygroundFeedbackRateLimitKeysOnTokenIPAndRejectsEmptyCookie(t *testing.T) {
+	h, _, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Limits.FeedbackRequestsPerIPPerHour = 2
+	})
+	mgr := auth.NewDemoManager(cfg.Auth.Demo.SigningSecret)
+	tok, cookieVal, _, err := mgr.IssueWithCookie("198.51.100.10", fixedNow(), time.Hour)
+	if err != nil {
+		t.Fatalf("IssueWithCookie: %v", err)
+	}
+
+	send := func(remoteIP, cookie string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/feedback", strings.NewReader(`{"rating":4,"comment":"edge","scope":"playground"}`))
+		req.RemoteAddr = remoteIP + ":5555"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Feedback-Source", "playground")
+		req.Header.Set("X-Demo-Token", tok)
+		if cookie != "__absent__" {
+			req.Header.Set("Cookie", auth.DemoCookieName+"="+cookie)
+		}
+		resp := httptest.NewRecorder()
+		h.ServeHTTP(resp, req)
+		return resp
+	}
+
+	if resp := send("198.51.100.10", ""); resp.Code != http.StatusUnauthorized {
+		t.Fatalf("empty demo cookie expected 401, got %d %s", resp.Code, resp.Body.String())
+	}
+	if resp := send("203.0.113.1", cookieVal); resp.Code != http.StatusOK {
+		t.Fatalf("first playground feedback expected 200, got %d %s", resp.Code, resp.Body.String())
+	}
+	if resp := send("203.0.113.2", cookieVal); resp.Code != http.StatusOK {
+		t.Fatalf("second playground feedback expected 200, got %d %s", resp.Code, resp.Body.String())
+	}
+	if resp := send("203.0.113.3", cookieVal); resp.Code != http.StatusTooManyRequests {
+		t.Fatalf("third playground feedback across rotating IPs expected 429, got %d %s", resp.Code, resp.Body.String())
+	} else {
+		assertErrorCode(t, resp.Body.String(), "feedback_rate_limited")
+	}
 }
 
 func TestFeedbackSummaryLimitsRawScan(t *testing.T) {
