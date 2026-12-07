@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"regexp"
 	"strings"
 	"time"
@@ -65,7 +66,7 @@ CREATE TABLE IF NOT EXISTS affiliate_ledger (
     commission_credits INTEGER NOT NULL CHECK(commission_credits >= 0),
     settled_credits INTEGER NOT NULL DEFAULT 0 CHECK(settled_credits >= 0 AND settled_credits <= commission_credits),
     tier_at_accrual TEXT NOT NULL CHECK(tier_at_accrual IN ('starter','partner')),
-    status TEXT NOT NULL CHECK(status IN ('pending','available','converted','withdrawn','void')),
+    status TEXT NOT NULL CHECK(status IN ('pending','available','reserved','converted','withdrawn','void')),
     accrued_at_utc TEXT NOT NULL,
     mature_at_utc TEXT NOT NULL,
     settled_at_utc TEXT NULL,
@@ -124,6 +125,29 @@ CREATE TABLE IF NOT EXISTS usdc_withdrawal_requests (
     CHECK(node_credits + affiliate_credits = total_credits)
 );
 CREATE INDEX IF NOT EXISTS idx_uwr_account ON usdc_withdrawal_requests(account_id, created_at_utc);
+
+CREATE TABLE IF NOT EXISTS withdrawal_payout_claims (
+    withdrawal_id TEXT NOT NULL,
+    payout_ready_id INTEGER NOT NULL,
+    amount_credits INTEGER NOT NULL CHECK(amount_credits > 0),
+    created_at_utc TEXT NOT NULL,
+    PRIMARY KEY(withdrawal_id, payout_ready_id)
+);
+CREATE INDEX IF NOT EXISTS idx_wpc_ready ON withdrawal_payout_claims(payout_ready_id);
+
+CREATE TABLE IF NOT EXISTS withdrawal_affiliate_allocations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    withdrawal_id TEXT NOT NULL,
+    ledger_id INTEGER NOT NULL,
+    amount_credits INTEGER NOT NULL CHECK(amount_credits > 0)
+);
+CREATE INDEX IF NOT EXISTS idx_waa_withdrawal ON withdrawal_affiliate_allocations(withdrawal_id);
+
+CREATE TABLE IF NOT EXISTS provider_verified_hardware (
+    provider_id TEXT PRIMARY KEY,
+    hardware_class TEXT NOT NULL CHECK(hardware_class IN ('apple_silicon','nvidia','other')),
+    updated_at_utc TEXT NOT NULL
+);
 `
 
 const (
@@ -141,6 +165,7 @@ var (
 	ErrAffiliateCodeTaken         = errors.New("affiliate: referral code is already claimed")
 	ErrAffiliatePartnerRequired   = errors.New("affiliate: partner tier required to claim a custom vanity slug")
 	ErrAffiliateSelfReferral      = errors.New("affiliate: self-referrals are not permitted")
+	ErrAffiliateAlreadyActive     = errors.New("affiliate: existing funded accounts cannot be retroactively attributed")
 	ErrAffiliateNotFound          = errors.New("affiliate: referral code not found")
 	ErrAffiliateInsufficientFunds = errors.New("affiliate: insufficient balance")
 	ErrAffiliateBelowMinimum      = errors.New("affiliate: withdrawal amount is below minimum")
@@ -148,6 +173,8 @@ var (
 	ErrWithdrawalNotEligible      = errors.New("payout: withdrawals require Apple Silicon/NVIDIA node earnings or matured affiliate USDC")
 	ErrWithdrawalChallengeInvalid = errors.New("payout: wallet challenge is invalid or expired")
 	ErrWithdrawalInvalid          = errors.New("payout: invalid withdrawal request")
+	ErrWithdrawalNotFound         = errors.New("payout: withdrawal request not found")
+	ErrWithdrawalStateInvalid     = errors.New("payout: withdrawal request is not in a transitionable state")
 )
 
 var referralCodePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,30}[a-z0-9]$`)
@@ -633,6 +660,28 @@ SELECT referred_account_id, referrer_account_id, referral_code, source,
 			return fmt.Errorf("affiliate: lookup code owner: %w", err)
 		}
 
+		// Block retroactive attribution of already-funded buyer accounts (M4).
+		var alreadyFunded int
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ? AND paid_credits > 0)`, referredAccountID).Scan(&alreadyFunded); err != nil {
+			return fmt.Errorf("affiliate: check prior funding: %w", err)
+		}
+		if alreadyFunded == 1 {
+			return ErrAffiliateAlreadyActive
+		}
+
+		// Block circular referral rings (A -> B -> A, M4).
+		var circular int
+		if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(
+    SELECT 1 FROM affiliate_attributions
+     WHERE referred_account_id = ? AND referrer_account_id = ?
+)`, referrerAccountID, referredAccountID).Scan(&circular); err != nil {
+			return fmt.Errorf("affiliate: check circular referral: %w", err)
+		}
+		if circular == 1 {
+			return ErrAffiliateSelfReferral
+		}
+
 		reason, err := checkSelfReferralTx(ctx, conn, referrerAccountID, referredAccountID)
 		if err != nil {
 			return err
@@ -670,7 +719,11 @@ INSERT INTO affiliate_attributions (
 	return out, newlyAttributed, err
 }
 
-func activePayingReferralsTx(ctx context.Context, q allowanceDB, referrerAccountID string) (int, error) {
+func activePayingReferralsTx(ctx context.Context, q allowanceDB, cfg config.AffiliateConfig, referrerAccountID string) (int, error) {
+	minSpend := cfg.PartnerMinReferralSpendCredits
+	if minSpend <= 0 {
+		minSpend = 10_000_000
+	}
 	var count int
 	err := q.QueryRowContext(ctx, `
 SELECT COUNT(*)
@@ -678,9 +731,9 @@ SELECT COUNT(*)
  WHERE aa.referrer_account_id = ?1
    AND aa.blocked_reason = ''
    AND (
-       EXISTS(SELECT 1 FROM prepaid_balances pb WHERE pb.account_id = aa.referred_account_id AND pb.paid_credits > 0)
-    OR EXISTS(SELECT 1 FROM promo_credit_charges pcc WHERE pcc.account_id = aa.referred_account_id AND pcc.usdc_credits > 0)
-   )`, referrerAccountID).Scan(&count)
+       COALESCE((SELECT paid_credits FROM prepaid_balances pb WHERE pb.account_id = aa.referred_account_id), 0) >= ?2
+    OR COALESCE((SELECT SUM(usdc_credits) FROM promo_credit_charges pcc WHERE pcc.account_id = aa.referred_account_id), 0) >= ?2
+   )`, referrerAccountID, minSpend).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("affiliate: paying referrals count: %w", err)
 	}
@@ -722,7 +775,7 @@ func (s *Store) ClaimVanityCode(ctx context.Context, accountID string, githubUse
 		if err != nil {
 			return err
 		}
-		paying, err := activePayingReferralsTx(ctx, conn, accountID)
+		paying, err := activePayingReferralsTx(ctx, conn, cfg, accountID)
 		if err != nil {
 			return err
 		}
@@ -902,7 +955,7 @@ SELECT referrer_account_id, blocked_reason
 		return blockAttributionTx(ctx, conn, accountID, reason)
 	}
 
-	payingCount, err := activePayingReferralsTx(ctx, conn, referrerID)
+	payingCount, err := activePayingReferralsTx(ctx, conn, cfg, referrerID)
 	if err != nil {
 		return err
 	}
@@ -914,7 +967,7 @@ SELECT referrer_account_id, blocked_reason
 		rateBps = fleetBps
 		if totalGrossCredits > 0 {
 			operatorCredits := max(totalGrossCredits-providerCredits, 0)
-			netMarginCredits = (usdcSpendCredits * operatorCredits) / totalGrossCredits
+			netMarginCredits = mulDivInt64(usdcSpendCredits, operatorCredits, totalGrossCredits)
 		}
 	} else {
 		rateBps = routedBps
@@ -924,11 +977,11 @@ SELECT referrer_account_id, blocked_reason
 		} else if mb, ok := cfg.RoutedMarginBpsByModel[model]; ok && mb >= 0 {
 			marginBps = mb
 		}
-		netMarginCredits = (usdcSpendCredits * marginBps) / 10_000
+		netMarginCredits = mulDivInt64(usdcSpendCredits, marginBps, 10_000)
 	}
 
-	rawCommission := (usdcSpendCredits * rateBps) / 10_000
-	capCommission := (netMarginCredits * cfg.MaxNetMarginShareBps) / 10_000
+	rawCommission := mulDivInt64(usdcSpendCredits, rateBps, 10_000)
+	capCommission := mulDivInt64(netMarginCredits, cfg.MaxNetMarginShareBps, 10_000)
 	commission := min(rawCommission, capCommission)
 	if commission <= 0 {
 		return nil
@@ -988,7 +1041,63 @@ UPDATE affiliate_ledger
 	return matured, err
 }
 
-func consumeAvailableCommissionsTx(ctx context.Context, conn *sql.Conn, accountID string, amountCredits int64, targetStatus, settlementRef string, now time.Time) (int64, error) {
+type affiliateLedgerAlloc struct {
+	ledgerID int64
+	amount   int64
+}
+
+func mulDivInt64(a, b, denom int64) int64 {
+	if a <= 0 || b <= 0 || denom <= 0 {
+		return 0
+	}
+	res := new(big.Int).Mul(big.NewInt(a), big.NewInt(b))
+	res.Quo(res, big.NewInt(denom))
+	if !res.IsInt64() {
+		return 0
+	}
+	return res.Int64()
+}
+
+// PayoutsEnabled reports whether the coordinator's Base USDC payout rail is enabled.
+func (s *Store) PayoutsEnabled() bool {
+	return s.payoutsEnabled.Load()
+}
+
+// RecordProviderHardwareClass persists a verified provider hardware class
+// ("apple_silicon", "nvidia", or "other") so offline node eligibility checks
+// never guess or default unknown hardware to Apple Silicon (M2).
+func (s *Store) RecordProviderHardwareClass(ctx context.Context, providerID, hardwareClass string, now time.Time) error {
+	providerID = strings.TrimSpace(providerID)
+	if providerID == "" || (hardwareClass != "apple_silicon" && hardwareClass != "nvidia" && hardwareClass != "other") {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO provider_verified_hardware (provider_id, hardware_class, updated_at_utc)
+VALUES (?, ?, ?)
+ON CONFLICT(provider_id) DO UPDATE SET
+    hardware_class = excluded.hardware_class,
+    updated_at_utc = excluded.updated_at_utc`,
+		providerID, hardwareClass, now.UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// LookupProviderHardwareClass returns a previously recorded verified hardware class.
+func (s *Store) LookupProviderHardwareClass(ctx context.Context, providerID string) (string, bool, error) {
+	var cls string
+	err := s.db.QueryRowContext(ctx, `SELECT hardware_class FROM provider_verified_hardware WHERE provider_id = ?`, strings.TrimSpace(providerID)).Scan(&cls)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return cls, true, nil
+}
+
+func consumeAvailableCommissionsTx(ctx context.Context, conn *sql.Conn, accountID string, amountCredits int64, targetStatus, settlementRef string, now time.Time) (int64, []affiliateLedgerAlloc, error) {
 	rows, err := conn.QueryContext(ctx, `
 SELECT id, commission_credits, settled_credits
   FROM affiliate_ledger
@@ -997,7 +1106,7 @@ SELECT id, commission_credits, settled_credits
    AND settled_credits < commission_credits
  ORDER BY id ASC`, accountID)
 	if err != nil {
-		return 0, fmt.Errorf("affiliate: select available rows: %w", err)
+		return 0, nil, fmt.Errorf("affiliate: select available rows: %w", err)
 	}
 	type availRow struct {
 		id         int64
@@ -1010,14 +1119,14 @@ SELECT id, commission_credits, settled_credits
 		var r availRow
 		if err := rows.Scan(&r.id, &r.commission, &r.settled); err != nil {
 			_ = rows.Close()
-			return 0, err
+			return 0, nil, err
 		}
 		avail = append(avail, r)
 		totalAvail += r.commission - r.settled
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return 0, err
+		return 0, nil, err
 	}
 	_ = rows.Close()
 
@@ -1025,11 +1134,12 @@ SELECT id, commission_credits, settled_credits
 		amountCredits = totalAvail
 	}
 	if amountCredits <= 0 || totalAvail < amountCredits {
-		return 0, ErrAffiliateInsufficientFunds
+		return 0, nil, ErrAffiliateInsufficientFunds
 	}
 
 	remaining := amountCredits
 	stamp := now.UTC().Format(time.RFC3339Nano)
+	allocs := make([]affiliateLedgerAlloc, 0, len(avail))
 	for _, r := range avail {
 		if remaining <= 0 {
 			break
@@ -1050,11 +1160,12 @@ UPDATE affiliate_ledger
        settled_at_utc = COALESCE(settled_at_utc, ?),
        settlement_ref = CASE WHEN ? <> '' THEN ? ELSE settlement_ref END
  WHERE id = ?`, newSettled, newStatus, settledAt, settlementRef, settlementRef, r.id); err != nil {
-			return 0, fmt.Errorf("affiliate: settle ledger row: %w", err)
+			return 0, nil, fmt.Errorf("affiliate: settle ledger row: %w", err)
 		}
+		allocs = append(allocs, affiliateLedgerAlloc{ledgerID: r.id, amount: take})
 		remaining -= take
 	}
-	return amountCredits, nil
+	return amountCredits, allocs, nil
 }
 
 // ConvertAffiliateToCredit converts matured affiliate USDC commission into
@@ -1078,7 +1189,7 @@ func (s *Store) ConvertAffiliateToCredit(ctx context.Context, accountID string, 
 		if err != nil {
 			return fmt.Errorf("affiliate: conversion id: %w", err)
 		}
-		used, err := consumeAvailableCommissionsTx(ctx, conn, accountID, amountCredits, "converted", convID, now)
+		used, _, err := consumeAvailableCommissionsTx(ctx, conn, accountID, amountCredits, "converted", convID, now)
 		if err != nil {
 			return err
 		}
@@ -1134,7 +1245,7 @@ func (s *Store) GetAffiliateDashboard(ctx context.Context, accountID string, git
 		if err != nil {
 			return err
 		}
-		paying, err := activePayingReferralsTx(ctx, conn, accountID)
+		paying, err := activePayingReferralsTx(ctx, conn, cfg, accountID)
 		if err != nil {
 			return err
 		}
@@ -1152,9 +1263,7 @@ func (s *Store) GetAffiliateDashboard(ctx context.Context, accountID string, git
 		if err := conn.QueryRowContext(ctx, `
 SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN commission_credits ELSE 0 END), 0),
        COALESCE(SUM(CASE WHEN status = 'available' THEN commission_credits - settled_credits ELSE 0 END), 0),
-       COALESCE(SUM(CASE WHEN status = 'converted' THEN commission_credits ELSE 0 END), 0)
-     + COALESCE((SELECT SUM(commission_credits) FROM affiliate_credit_conversions WHERE account_id = ?1), 0)
-     - COALESCE(SUM(CASE WHEN status = 'converted' THEN commission_credits ELSE 0 END), 0),
+       COALESCE((SELECT SUM(commission_credits) FROM affiliate_credit_conversions WHERE account_id = ?1), 0),
        COALESCE((SELECT SUM(affiliate_credits) FROM usdc_withdrawal_requests WHERE account_id = ?1 AND status IN ('queued','processing','completed')), 0),
        COALESCE(SUM(CASE WHEN status <> 'void' THEN commission_credits ELSE 0 END), 0)
   FROM affiliate_ledger
@@ -1389,38 +1498,70 @@ SELECT account_id, wallet_address, chain, bound_at_utc
 	return &w, nil
 }
 
-func nodeEarningsForProvidersTx(ctx context.Context, q allowanceDB, accountID string, providerIDs []string) (readyCredits int64, pendingCredits int64, err error) {
+type readyPayoutSlice struct {
+	id        int64
+	remaining int64
+}
+
+func unclaimedReadyPayoutSlicesTx(ctx context.Context, q allowanceDB, providerIDs []string) ([]readyPayoutSlice, int64, error) {
 	if len(providerIDs) == 0 {
-		return 0, 0, nil
+		return nil, 0, nil
+	}
+	hasReady, err := tableExistsTx(ctx, q, "ledger_payout_ready")
+	if err != nil || !hasReady {
+		return nil, 0, err
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(providerIDs)), ",")
 	args := make([]any, 0, len(providerIDs))
 	for _, id := range providerIDs {
 		args = append(args, id)
 	}
+	rows, err := q.QueryContext(ctx, `
+SELECT lpr.id,
+       MAX(lpr.provider_credits - COALESCE((
+           SELECT SUM(wpc.amount_credits)
+             FROM withdrawal_payout_claims wpc
+             JOIN usdc_withdrawal_requests uwr ON uwr.id = wpc.withdrawal_id
+            WHERE wpc.payout_ready_id = lpr.id
+              AND uwr.status IN ('queued','processing','completed')
+       ), 0), 0) AS rem
+  FROM ledger_payout_ready lpr
+ WHERE lpr.status = 'ready'
+   AND lpr.provider_id IN (`+placeholders+`)
+ ORDER BY lpr.id ASC`, args...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("payout: ready node slices: %w", err)
+	}
+	defer rows.Close()
+	var slices []readyPayoutSlice
+	var total int64
+	for rows.Next() {
+		var s readyPayoutSlice
+		if err := rows.Scan(&s.id, &s.remaining); err != nil {
+			return nil, 0, err
+		}
+		if s.remaining > 0 {
+			slices = append(slices, s)
+			total += s.remaining
+		}
+	}
+	return slices, total, rows.Err()
+}
 
-	hasReady, err := tableExistsTx(ctx, q, "ledger_payout_ready")
+func nodeEarningsForProvidersTx(ctx context.Context, q allowanceDB, _ string, providerIDs []string) (readyCredits int64, pendingCredits int64, err error) {
+	if len(providerIDs) == 0 {
+		return 0, 0, nil
+	}
+	_, readyCredits, err = unclaimedReadyPayoutSlicesTx(ctx, q, providerIDs)
 	if err != nil {
 		return 0, 0, err
 	}
-	if hasReady {
-		var grossReady int64
-		if err := q.QueryRowContext(ctx, `
-SELECT COALESCE(SUM(provider_credits), 0)
-  FROM ledger_payout_ready
- WHERE status = 'ready' AND provider_id IN (`+placeholders+`)`, args...).Scan(&grossReady); err != nil {
-			return 0, 0, fmt.Errorf("payout: ready node credits: %w", err)
-		}
-		var reserved int64
-		if err := q.QueryRowContext(ctx, `
-SELECT COALESCE(SUM(node_credits), 0)
-  FROM usdc_withdrawal_requests
- WHERE account_id = ? AND status IN ('queued','processing')`, accountID).Scan(&reserved); err != nil {
-			return 0, 0, fmt.Errorf("payout: reserved node credits: %w", err)
-		}
-		readyCredits = max(grossReady-reserved, 0)
-	}
 
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(providerIDs)), ",")
+	args := make([]any, 0, len(providerIDs))
+	for _, id := range providerIDs {
+		args = append(args, id)
+	}
 	hasReqCredits, err := tableExistsTx(ctx, q, "ledger_request_credits")
 	if err != nil {
 		return 0, 0, err
@@ -1430,7 +1571,8 @@ SELECT COALESCE(SUM(node_credits), 0)
 SELECT COALESCE(SUM(provider_credits), 0)
   FROM ledger_request_credits
  WHERE provider_id IN (`+placeholders+`)
-   AND settlement_id IS NULL`, args...).Scan(&pendingCredits); err != nil {
+   AND settlement_id IS NULL
+   AND quarantined = 0`, args...).Scan(&pendingCredits); err != nil {
 			return 0, 0, fmt.Errorf("payout: pending node credits: %w", err)
 		}
 	}
@@ -1558,7 +1700,7 @@ func (s *Store) RequestUSDCWithdrawal(ctx context.Context, accountID string, git
 			return ErrPayoutWalletNotBound
 		}
 
-		nodeReady, _, err := nodeEarningsForProvidersTx(ctx, conn, accountID, eligibleProviderIDs)
+		nodeSlices, nodeReady, err := unclaimedReadyPayoutSlicesTx(ctx, conn, eligibleProviderIDs)
 		if err != nil {
 			return err
 		}
@@ -1580,10 +1722,10 @@ SELECT COALESCE(SUM(commission_credits - settled_credits), 0)
 			return ErrAffiliateInsufficientFunds
 		}
 
+		nodeTake := min(amountCredits, nodeReady)
+		affTake := amountCredits - nodeTake
 		minReq := cfg.MinWithdrawalCredits
-		if len(eligibleProviderIDs) > 0 && nodeReady >= amountCredits {
-			minReq = NodeMinWithdrawalCredits
-		} else if len(eligibleProviderIDs) > 0 && nodeReady > 0 {
+		if affTake == 0 && len(eligibleProviderIDs) > 0 && nodeReady > 0 {
 			minReq = NodeMinWithdrawalCredits
 		}
 		if amountCredits < minReq {
@@ -1594,14 +1736,6 @@ SELECT COALESCE(SUM(commission_credits - settled_credits), 0)
 		if err != nil {
 			return fmt.Errorf("payout: generate withdrawal id: %w", err)
 		}
-		nodeTake := min(amountCredits, nodeReady)
-		affTake := amountCredits - nodeTake
-		if affTake > 0 {
-			if _, err := consumeAvailableCommissionsTx(ctx, conn, accountID, affTake, "withdrawn", wdID, now); err != nil {
-				return err
-			}
-		}
-
 		stamp := now.UTC().Format(time.RFC3339Nano)
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO usdc_withdrawal_requests (
@@ -1610,6 +1744,36 @@ INSERT INTO usdc_withdrawal_requests (
 ) VALUES (?, ?, ?, 'base-mainnet', ?, ?, ?, 'queued', ?, ?)`,
 			wdID, accountID, wallet.WalletAddress, amountCredits, nodeTake, affTake, stamp, stamp); err != nil {
 			return fmt.Errorf("payout: insert withdrawal request: %w", err)
+		}
+
+		if nodeTake > 0 {
+			remNode := nodeTake
+			for _, sl := range nodeSlices {
+				if remNode <= 0 {
+					break
+				}
+				take := min(remNode, sl.remaining)
+				if _, err := conn.ExecContext(ctx, `
+INSERT INTO withdrawal_payout_claims (withdrawal_id, payout_ready_id, amount_credits, created_at_utc)
+VALUES (?, ?, ?, ?)`, wdID, sl.id, take, stamp); err != nil {
+					return fmt.Errorf("payout: claim ready slice: %w", err)
+				}
+				remNode -= take
+			}
+		}
+
+		if affTake > 0 {
+			_, allocs, err := consumeAvailableCommissionsTx(ctx, conn, accountID, affTake, "reserved", wdID, now)
+			if err != nil {
+				return err
+			}
+			for _, a := range allocs {
+				if _, err := conn.ExecContext(ctx, `
+INSERT INTO withdrawal_affiliate_allocations (withdrawal_id, ledger_id, amount_credits)
+VALUES (?, ?, ?)`, wdID, a.ledgerID, a.amount); err != nil {
+					return fmt.Errorf("payout: record affiliate allocation: %w", err)
+				}
+			}
 		}
 
 		out = USDCWithdrawalRequest{
@@ -1627,4 +1791,136 @@ INSERT INTO usdc_withdrawal_requests (
 		return nil
 	})
 	return out, err
+}
+
+// CompleteUSDCWithdrawal transitions a queued/processing withdrawal to completed
+// after on-chain confirmation, marks reserved affiliate rows withdrawn, and
+// consumes any fully-claimed ledger_payout_ready rows (H3, H4).
+func (s *Store) CompleteUSDCWithdrawal(ctx context.Context, withdrawalID, txHash string, now time.Time) error {
+	withdrawalID = strings.TrimSpace(withdrawalID)
+	txHash = strings.ToLower(strings.TrimSpace(txHash))
+	if withdrawalID == "" || txHash == "" {
+		return ErrWithdrawalInvalid
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var status string
+		err := conn.QueryRowContext(ctx, `SELECT status FROM usdc_withdrawal_requests WHERE id = ?`, withdrawalID).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrWithdrawalNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if status != "queued" && status != "processing" {
+			return ErrWithdrawalStateInvalid
+		}
+		if _, err := conn.ExecContext(ctx, `
+UPDATE usdc_withdrawal_requests
+   SET status = 'completed', tx_hash = ?, updated_at_utc = ?
+ WHERE id = ?`, txHash, stamp, withdrawalID); err != nil {
+			return fmt.Errorf("payout: complete withdrawal: %w", err)
+		}
+		// Promote any fully-settled reserved affiliate ledger rows to withdrawn.
+		if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_ledger
+   SET status = 'withdrawn',
+       settled_at_utc = COALESCE(settled_at_utc, ?)
+ WHERE status = 'reserved'
+   AND id IN (SELECT ledger_id FROM withdrawal_affiliate_allocations WHERE withdrawal_id = ?)`, stamp, withdrawalID); err != nil {
+			return fmt.Errorf("payout: finalize affiliate ledger: %w", err)
+		}
+		// Mark fully-claimed ledger_payout_ready rows consumed so SPEC-016 runner never pays them again.
+		hasReady, err := tableExistsTx(ctx, conn, "ledger_payout_ready")
+		if err != nil {
+			return err
+		}
+		if hasReady {
+			if _, err := conn.ExecContext(ctx, `
+UPDATE ledger_payout_ready
+   SET status = 'consumed',
+       payout_currency = 'USDC',
+       payout_external_id = ?
+ WHERE status = 'ready'
+   AND id IN (SELECT payout_ready_id FROM withdrawal_payout_claims WHERE withdrawal_id = ?)
+   AND provider_credits <= COALESCE((
+       SELECT SUM(wpc.amount_credits)
+         FROM withdrawal_payout_claims wpc
+         JOIN usdc_withdrawal_requests uwr ON uwr.id = wpc.withdrawal_id
+        WHERE wpc.payout_ready_id = ledger_payout_ready.id
+          AND uwr.status = 'completed'
+   ), 0)`, txHash, withdrawalID); err != nil {
+				return fmt.Errorf("payout: consume ledger_payout_ready: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+// FailOrCancelUSDCWithdrawal transitions a queued/processing withdrawal to
+// failed or cancelled and atomically restores both node claims and affiliate
+// commission balances (M7).
+func (s *Store) FailOrCancelUSDCWithdrawal(ctx context.Context, withdrawalID, finalStatus, reason string, now time.Time) error {
+	withdrawalID = strings.TrimSpace(withdrawalID)
+	if withdrawalID == "" || (finalStatus != "failed" && finalStatus != "cancelled") {
+		return ErrWithdrawalInvalid
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var status string
+		err := conn.QueryRowContext(ctx, `SELECT status FROM usdc_withdrawal_requests WHERE id = ?`, withdrawalID).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrWithdrawalNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if status != "queued" && status != "processing" {
+			return ErrWithdrawalStateInvalid
+		}
+		if _, err := conn.ExecContext(ctx, `
+UPDATE usdc_withdrawal_requests
+   SET status = ?, failure_reason = ?, updated_at_utc = ?
+ WHERE id = ?`, finalStatus, strings.TrimSpace(reason), stamp, withdrawalID); err != nil {
+			return fmt.Errorf("payout: fail/cancel withdrawal: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM withdrawal_payout_claims WHERE withdrawal_id = ?`, withdrawalID); err != nil {
+			return fmt.Errorf("payout: release node claims: %w", err)
+		}
+		rows, err := conn.QueryContext(ctx, `SELECT ledger_id, amount_credits FROM withdrawal_affiliate_allocations WHERE withdrawal_id = ?`, withdrawalID)
+		if err != nil {
+			return fmt.Errorf("payout: list affiliate allocations: %w", err)
+		}
+		var allocs []affiliateLedgerAlloc
+		for rows.Next() {
+			var a affiliateLedgerAlloc
+			if err := rows.Scan(&a.ledgerID, &a.amount); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			allocs = append(allocs, a)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+		for _, a := range allocs {
+			if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_ledger
+   SET settled_credits = MAX(settled_credits - ?, 0),
+       status = 'available',
+       settled_at_utc = NULL
+ WHERE id = ?`, a.amount, a.ledgerID); err != nil {
+				return fmt.Errorf("payout: restore affiliate ledger row: %w", err)
+			}
+		}
+		return nil
+	})
 }

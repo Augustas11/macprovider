@@ -109,9 +109,43 @@ type ReadyRow struct {
 	EffectiveAddress sql.NullString
 }
 
-// SelectReadyPayouts runs the §4.3 step 1 SELECT.
+const selectReadyPayoutsUnclaimedSQL = `
+SELECT lpr.id, lpr.provider_id, lpr.gross_credits,
+       lpr.provider_credits, lpr.window_start_utc, lpr.window_end_utc,
+       CASE WHEN ppa.pending_until_utc IS NOT NULL
+              AND ppa.pending_until_utc > ?
+             THEN ppa.rotated_from
+             ELSE ppa.address END AS effective_address
+  FROM ledger_payout_ready lpr
+  INNER JOIN provider_payout_addresses ppa
+    ON ppa.provider_id = lpr.provider_id
+   AND ppa.chain = 'base-mainnet'
+   AND ppa.payout_allowed = 1
+   AND ppa.registered_against_hot_wallet = ?
+ WHERE lpr.status = 'ready'
+   AND NOT EXISTS (
+       SELECT 1
+         FROM withdrawal_payout_claims wpc
+         JOIN usdc_withdrawal_requests uwr ON uwr.id = wpc.withdrawal_id
+        WHERE wpc.payout_ready_id = lpr.id
+          AND uwr.status IN ('queued','processing','completed')
+   )
+   AND (ppa.pending_until_utc IS NULL
+        OR ppa.pending_until_utc <= ?
+        OR ppa.rotated_from IS NOT NULL)
+ ORDER BY lpr.id ASC
+ LIMIT ?
+`
+
+// SelectReadyPayouts runs the §4.3 step 1 SELECT, excluding rows claimed by an
+// active or completed console withdrawal request (SPEC-053).
 func SelectReadyPayouts(ctx context.Context, db *sql.DB, hotWallet, nowUTC string, limit int) ([]ReadyRow, error) {
-	rows, err := db.QueryContext(ctx, selectReadyPayoutsSQL, nowUTC, hotWallet, nowUTC, limit)
+	query := selectReadyPayoutsSQL
+	var hasClaims int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'withdrawal_payout_claims'`).Scan(&hasClaims); err == nil && hasClaims > 0 {
+		query = selectReadyPayoutsUnclaimedSQL
+	}
+	rows, err := db.QueryContext(ctx, query, nowUTC, hotWallet, nowUTC, limit)
 	if err != nil {
 		return nil, err
 	}

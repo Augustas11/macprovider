@@ -1,28 +1,37 @@
 {
   "id": "billing-settlement",
-  "name": "Prepaid Balance, Hold & Routed Billing Conservation",
-  "spec_version": "1.1.0",
-  "description": "Models prepaid Base USDC payment confirmation (x402 EIP-3009 and direct ERC-20 deposit intents keyed by unique tx_hash), hold admission bounded by ceiling-rounded available balance, promo-credit-first consumption isolated in promo_credit_* tables, hold close/charge settlement, and strict Base USDC balance conservation (spent + held <= paid).",
+  "name": "Prepaid Balance, Promo Credit, Hold & Routed Billing Conservation",
+  "spec_version": "1.2.0",
+  "description": "Models prepaid Base USDC payment confirmation (x402 EIP-3009 and direct ERC-20 deposit intents keyed by unique tx_hash), isolated promo credit grant/hold/charge strictly spent before paid Base USDC, hold close/charge settlement, and strict balance conservation for both paid USDC and promo credits.",
   "db_state_mapping": {
     "payment_status": "billing.sqlite:prepaid_payments.status (none | pending | credited | expired; unique non-empty tx_hash)",
-    "hold_status": "billing.sqlite:prepaid_holds.status (none | active | closed | charged; promo holds isolated in promo_credit_holds)",
+    "hold_status": "billing.sqlite:prepaid_holds.status / promo_credit_holds.status (none | active | closed | charged)",
     "paid_units": "billing.sqlite:prepaid_balances.paid_credits (normalized Base USDC units)",
-    "held_units": "SUM(bound_credits) of uncharged Base USDC holds (routed holds net of promo_credit_holds)",
-    "spent_units": "billing.sqlite:prepaid_balances.spent_credits plus routed Base USDC charges (excluding promo_credits)"
+    "held_units": "SUM(bound_credits) of uncharged Base USDC holds",
+    "spent_units": "billing.sqlite:prepaid_balances.spent_credits (paid Base USDC spend only)",
+    "promo_granted": "billing.sqlite:promo_credit_balances.granted_credits (normalized promo units)",
+    "promo_held": "billing.sqlite:promo_credit_holds active/closed held units",
+    "promo_spent": "billing.sqlite:promo_credit_balances.spent_credits (normalized promo units)"
   },
   "variables": {
     "payment_status": ["none", "pending", "credited", "expired"],
     "hold_status": ["none", "active", "closed", "charged"],
     "paid_units": [0, 2],
     "held_units": [0, 1, 2],
-    "spent_units": [0, 1, 2, 3]
+    "spent_units": [0, 1, 2, 3],
+    "promo_granted": [0, 1],
+    "promo_held": [0, 1],
+    "promo_spent": [0, 1]
   },
   "initial": {
     "payment_status": "none",
     "hold_status": "none",
     "paid_units": 0,
     "held_units": 0,
-    "spent_units": 0
+    "spent_units": 0,
+    "promo_granted": 0,
+    "promo_held": 0,
+    "promo_spent": 0
   },
   "actions": [
     {
@@ -48,8 +57,23 @@
       }
     },
     {
+      "name": "GrantPromoCredit",
+      "guard": "promo_granted == 0",
+      "updates": {
+        "promo_granted": "1"
+      }
+    },
+    {
+      "name": "AdmitPromoHold",
+      "guard": "hold_status in ['none', 'charged'] and (promo_granted - promo_spent - promo_held) >= 1",
+      "updates": {
+        "hold_status": "'active'",
+        "promo_held": "promo_held + 1"
+      }
+    },
+    {
       "name": "AdmitPrepaidHold",
-      "guard": "hold_status in ['none', 'charged'] and (paid_units - spent_units - held_units) >= 1",
+      "guard": "hold_status in ['none', 'charged'] and (promo_granted - promo_spent - promo_held) == 0 and (paid_units - spent_units - held_units) >= 1",
       "updates": {
         "hold_status": "'active'",
         "held_units": "held_units + 1"
@@ -60,6 +84,23 @@
       "guard": "hold_status == 'active'",
       "updates": {
         "hold_status": "'closed'"
+      }
+    },
+    {
+      "name": "ChargePromoHold",
+      "guard": "hold_status == 'closed' and promo_held >= 1",
+      "updates": {
+        "hold_status": "'charged'",
+        "promo_held": "promo_held - 1",
+        "promo_spent": "promo_spent + 1"
+      }
+    },
+    {
+      "name": "ZeroChargePromoHold",
+      "guard": "hold_status == 'closed' and promo_held >= 1",
+      "updates": {
+        "hold_status": "'charged'",
+        "promo_held": "promo_held - 1"
       }
     },
     {
@@ -84,12 +125,22 @@
     {
       "name": "BalanceConservation",
       "expr": "spent_units + held_units <= paid_units",
-      "description": "Spent plus active held credits never exceed paid credits."
+      "description": "Spent plus active held Base USDC credits never exceed paid credits."
+    },
+    {
+      "name": "PromoConservation",
+      "expr": "promo_spent + promo_held <= promo_granted",
+      "description": "Spent plus active held promo credits never exceed granted promo credits."
+    },
+    {
+      "name": "NoSimultaneousPromoAndUSDCHold",
+      "expr": "not (held_units > 0 and promo_held > 0)",
+      "description": "A single normalized request hold never simultaneously holds both promo and paid Base USDC units."
     },
     {
       "name": "NoHoldWithoutActiveOrClosedStatus",
-      "expr": "(held_units > 0) == (hold_status in ['active', 'closed'])",
-      "description": "Held units are non-zero if and only if a hold is active or closed awaiting charge."
+      "expr": "(held_units + promo_held > 0) == (hold_status in ['active', 'closed'])",
+      "description": "Held units (USDC or promo) are non-zero if and only if a hold is active or closed awaiting charge."
     },
     {
       "name": "PaidUnitsRequireCreditedPayment",
@@ -99,6 +150,6 @@
   ],
   "terminal_states": [
     "payment_status == 'expired'",
-    "payment_status == 'credited' and hold_status == 'charged' and spent_units == paid_units and held_units == 0"
+    "payment_status == 'credited' and hold_status == 'charged' and spent_units == paid_units and held_units == 0 and promo_held == 0"
   ]
 }

@@ -9,67 +9,55 @@ import (
 // AffiliateConfig governs the lifetime Base USDC referral & affiliate program
 // (#2710). All credit amounts are in micro-USD (1 USDC = 1_000_000 credits).
 type AffiliateConfig struct {
-	Enabled                   bool             `yaml:"enabled"`
-	PublicBaseURL             string           `yaml:"public_base_url"`
-	StarterFleetBps           int64            `yaml:"starter_fleet_bps"`
-	StarterRoutedBps          int64            `yaml:"starter_routed_bps"`
-	PartnerFleetBps           int64            `yaml:"partner_fleet_bps"`
-	PartnerRoutedBps          int64            `yaml:"partner_routed_bps"`
-	MaxNetMarginShareBps      int64            `yaml:"max_net_margin_share_bps"`
-	DefaultRoutedMarginBps    int64            `yaml:"default_routed_margin_bps"`
-	RoutedMarginBpsByModel    map[string]int64 `yaml:"routed_margin_bps_by_model"`
-	SettlementHoldDays        int              `yaml:"settlement_hold_days"`
-	PartnerMinPayingReferrals int              `yaml:"partner_min_paying_referrals"`
-	MinWithdrawalCredits      int64            `yaml:"min_withdrawal_credits"`
-	FirstDepositBonusBps      int64            `yaml:"first_deposit_bonus_bps"`
-	FirstDepositBonusCap      int64            `yaml:"first_deposit_bonus_cap_credits"`
-	CreditConversionBonusBps  int64            `yaml:"credit_conversion_bonus_bps"`
+	Enabled                        bool             `yaml:"enabled"`
+	PublicBaseURL                  string           `yaml:"public_base_url"`
+	StarterFleetBps                int64            `yaml:"starter_fleet_bps"`
+	StarterRoutedBps               int64            `yaml:"starter_routed_bps"`
+	PartnerFleetBps                int64            `yaml:"partner_fleet_bps"`
+	PartnerRoutedBps               int64            `yaml:"partner_routed_bps"`
+	MaxNetMarginShareBps           int64            `yaml:"max_net_margin_share_bps"`
+	DefaultRoutedMarginBps         int64            `yaml:"default_routed_margin_bps"`
+	RoutedMarginBpsByModel         map[string]int64 `yaml:"routed_margin_bps_by_model"`
+	SettlementHoldDays             int              `yaml:"settlement_hold_days"`
+	PartnerMinPayingReferrals      int              `yaml:"partner_min_paying_referrals"`
+	PartnerMinReferralSpendCredits int64            `yaml:"partner_min_referral_spend_credits"`
+	MinWithdrawalCredits           int64            `yaml:"min_withdrawal_credits"`
+	FirstDepositBonusBps           int64            `yaml:"first_deposit_bonus_bps"`
+	FirstDepositBonusCap           int64            `yaml:"first_deposit_bonus_cap_credits"`
+	CreditConversionBonusBps       int64            `yaml:"credit_conversion_bonus_bps"`
 }
 
-// DefaultAffiliateConfig returns the margin-safe defaults for #2710.
+// DefaultAffiliateConfig returns the margin-safe defaults for SPEC-053.
 func DefaultAffiliateConfig() AffiliateConfig {
 	return AffiliateConfig{
-		Enabled:                   true,
-		PublicBaseURL:             "https://malibu.tech",
-		StarterFleetBps:           1000, // 10%
-		StarterRoutedBps:          500,  // 5%
-		PartnerFleetBps:           2000, // 20%
-		PartnerRoutedBps:          1000, // 10%
-		MaxNetMarginShareBps:      5000, // capped <= 50% of net operator margin
-		DefaultRoutedMarginBps:    2000, // conservative default margin estimate for routed models
-		RoutedMarginBpsByModel:    map[string]int64{},
-		SettlementHoldDays:        7,
-		PartnerMinPayingReferrals: 5,
-		MinWithdrawalCredits:      10_000_000, // $10.00 Base USDC
-		FirstDepositBonusBps:      1000,       // +10%
-		FirstDepositBonusCap:      20_000_000, // $20.00 max bonus
-		CreditConversionBonusBps:  1000,       // +10% bonus when converting to Malibu credit
+		Enabled:                        true,
+		PublicBaseURL:                  "https://malibu.tech",
+		StarterFleetBps:                1000, // 10%
+		StarterRoutedBps:               500,  // 5%
+		PartnerFleetBps:                2000, // 20%
+		PartnerRoutedBps:               1000, // 10%
+		MaxNetMarginShareBps:           5000, // capped <= 50% of net operator margin
+		DefaultRoutedMarginBps:         2000, // conservative default margin estimate for routed models
+		RoutedMarginBpsByModel:         map[string]int64{},
+		SettlementHoldDays:             7,
+		PartnerMinPayingReferrals:      5,
+		PartnerMinReferralSpendCredits: 10_000_000, // $10.00 paid USDC per qualifying referral
+		MinWithdrawalCredits:           10_000_000, // $10.00 Base USDC
+		FirstDepositBonusBps:           1000,       // +10%
+		FirstDepositBonusCap:           20_000_000, // $20.00 max bonus
+		CreditConversionBonusBps:       1000,       // +10% bonus when converting to Malibu credit
 	}
 }
 
-// WithDefaults fills omitted non-boolean fields on zero-initialized configs.
+// WithDefaults fills omitted structural fields while preserving explicit zero
+// rates, margins, and bonus caps configured by the operator.
 func (a AffiliateConfig) WithDefaults() AffiliateConfig {
 	def := DefaultAffiliateConfig()
 	if strings.TrimSpace(a.PublicBaseURL) == "" {
 		a.PublicBaseURL = def.PublicBaseURL
 	}
-	if a.StarterFleetBps == 0 {
-		a.StarterFleetBps = def.StarterFleetBps
-	}
-	if a.StarterRoutedBps == 0 {
-		a.StarterRoutedBps = def.StarterRoutedBps
-	}
-	if a.PartnerFleetBps == 0 {
-		a.PartnerFleetBps = def.PartnerFleetBps
-	}
-	if a.PartnerRoutedBps == 0 {
-		a.PartnerRoutedBps = def.PartnerRoutedBps
-	}
 	if a.MaxNetMarginShareBps == 0 {
 		a.MaxNetMarginShareBps = def.MaxNetMarginShareBps
-	}
-	if a.DefaultRoutedMarginBps == 0 {
-		a.DefaultRoutedMarginBps = def.DefaultRoutedMarginBps
 	}
 	if a.RoutedMarginBpsByModel == nil {
 		a.RoutedMarginBpsByModel = map[string]int64{}
@@ -80,17 +68,11 @@ func (a AffiliateConfig) WithDefaults() AffiliateConfig {
 	if a.PartnerMinPayingReferrals == 0 {
 		a.PartnerMinPayingReferrals = def.PartnerMinPayingReferrals
 	}
+	if a.PartnerMinReferralSpendCredits == 0 {
+		a.PartnerMinReferralSpendCredits = def.PartnerMinReferralSpendCredits
+	}
 	if a.MinWithdrawalCredits == 0 {
 		a.MinWithdrawalCredits = def.MinWithdrawalCredits
-	}
-	if a.FirstDepositBonusBps == 0 {
-		a.FirstDepositBonusBps = def.FirstDepositBonusBps
-	}
-	if a.FirstDepositBonusCap == 0 {
-		a.FirstDepositBonusCap = def.FirstDepositBonusCap
-	}
-	if a.CreditConversionBonusBps == 0 {
-		a.CreditConversionBonusBps = def.CreditConversionBonusBps
 	}
 	return a
 }

@@ -32,7 +32,6 @@ CREATE TABLE IF NOT EXISTS prepaid_payments (
 );
 CREATE INDEX IF NOT EXISTS idx_prepaid_payments_pending ON prepaid_payments(checked_at_utc) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_prepaid_payments_account ON prepaid_payments(account_id, created_at_utc);
-DROP INDEX IF EXISTS idx_prepaid_payments_tx_hash;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_prepaid_payments_direct_tx_hash ON prepaid_payments(tx_hash) WHERE tx_hash <> '' AND nonce LIKE 'tx:%';
 CREATE TRIGGER IF NOT EXISTS prepaid_payments_final_update
 BEFORE UPDATE ON prepaid_payments WHEN OLD.status <> 'pending' BEGIN SELECT RAISE(ABORT, 'a closed prepaid payment is immutable'); END;
@@ -47,12 +46,14 @@ CREATE TABLE IF NOT EXISTS prepaid_deposit_intents (
     expected_credits INTEGER NOT NULL CHECK(expected_credits > 0),
     unique_credits INTEGER NOT NULL CHECK(unique_credits > 0),
     from_block INTEGER NOT NULL,
+    last_checked_block INTEGER NOT NULL DEFAULT 0,
+    checked_at_utc TEXT NOT NULL DEFAULT '',
     expires_at_utc TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('open','claimed','expired')),
     tx_hash TEXT NOT NULL DEFAULT '',
     created_at_utc TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_pdi_open ON prepaid_deposit_intents(status, expires_at_utc) WHERE status = 'open';
+CREATE INDEX IF NOT EXISTS idx_pdi_open ON prepaid_deposit_intents(status, checked_at_utc, created_at_utc) WHERE status = 'open';
 CREATE INDEX IF NOT EXISTS idx_pdi_account ON prepaid_deposit_intents(account_id, created_at_utc);
 CREATE TABLE IF NOT EXISTS prepaid_balances (
     account_id TEXT PRIMARY KEY,

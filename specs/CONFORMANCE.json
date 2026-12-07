@@ -1616,6 +1616,35 @@
         "issue": "https://github.com/Augustas11/macprovider/issues/2644",
         "rationale": "SPEC-052 v0.1.0 lets a buyer pay as they go from a crypto wallet. Every requirement stays pending until a wallet tops up and a paid request is served through the live gateway."
       }
+    },
+    {
+      "spec_id": "SPEC-053",
+      "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Withdrawals",
+      "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
+      "status": "draft",
+      "owner": "@Augustas11",
+      "authority_domains": [
+        "base-usdc-affiliate-and-withdrawals"
+      ],
+      "supersedes": [],
+      "depends_on": [
+        "SPEC-005",
+        "SPEC-006",
+        "SPEC-015",
+        "SPEC-052"
+      ],
+      "implementation_status": "pending-reconciliation",
+      "production_status": "not-deployed",
+      "last_reconciled_commit": null,
+      "last_reconciled_at": null,
+      "evidence": [],
+      "requirement_id_migration": "complete",
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2710",
+        "rationale": "SPEC-053 v0.1.0 defines direct Base USDC deposits, isolated promo credits, lifetime Base USDC affiliate commissions, and account payout wallet binding/withdrawal reservations. Requirements remain pending until automated withdrawal execution is live."
+      }
     }
   ],
   "requirements": [
@@ -16710,6 +16739,119 @@
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2644",
         "rationale": "SPEC-052 v0.1.0 lets a buyer pay as they go from a crypto wallet. Every requirement stays pending until a wallet tops up and a paid request is served through the live gateway."
+      }
+    },
+    {
+      "requirement_id": "SPEC-053-R001",
+      "spec_id": "SPEC-053",
+      "state": "pending",
+      "implementation": [
+        "phase4-coordinator/internal/prepaid/service.go:createDepositIntent",
+        "phase4-coordinator/internal/prepaid/service.go:submitDepositTx",
+        "phase4-coordinator/internal/billing/prepaid_direct.go:CreditDirectDeposit",
+        "phase4-coordinator/internal/payout/eip712.go:VerifyWalletDepositIntentEIP712",
+        "phase4-coordinator/internal/payout/eip712.go:VerifyDirectDepositClaimEIP712"
+      ],
+      "tests": [
+        "phase4-coordinator/internal/prepaid/service_direct_test.go:TestDirectBaseUSDCDepositIntentAndTx"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2709",
+        "rationale": "Pending live Base mainnet verification after PR merge."
+      }
+    },
+    {
+      "requirement_id": "SPEC-053-R002",
+      "spec_id": "SPEC-053",
+      "state": "pending",
+      "implementation": [
+        "phase4-coordinator/internal/billing/promo_credits.go:grantPromoCreditsTx",
+        "phase4-coordinator/internal/billing/promo_credits.go:upsertPromoHoldTx",
+        "phase4-coordinator/internal/billing/promo_credits.go:settlePromoHoldTx"
+      ],
+      "tests": [
+        "phase4-coordinator/internal/billing/affiliate_test.go:TestAffiliate_PromoSpendOrderMarginCapAndMaturation",
+        "phase4-coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_BillingSettlement"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2710",
+        "rationale": "Pending live production rollout."
+      }
+    },
+    {
+      "requirement_id": "SPEC-053-R003",
+      "spec_id": "SPEC-053",
+      "state": "pending",
+      "implementation": [
+        "phase4-coordinator/internal/billing/affiliate.go:AttributeReferral",
+        "phase4-coordinator/internal/billing/affiliate.go:accrueAffiliateCommissionTx",
+        "phase4-coordinator/internal/billing/affiliate.go:MatureAffiliateCommissions",
+        "phase5-gateway/internal/router/affiliate.go:handlePublicAffiliateClick"
+      ],
+      "tests": [
+        "phase4-coordinator/internal/billing/affiliate_test.go:TestAffiliate_SelfReferralBlockedAndVoided",
+        "phase5-gateway/internal/router/affiliate_test.go:TestGatewayAffiliateAndPayoutProxy"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2710",
+        "rationale": "Pending live production rollout."
+      }
+    },
+    {
+      "requirement_id": "SPEC-053-R004",
+      "spec_id": "SPEC-053",
+      "state": "pending",
+      "implementation": [
+        "phase4-coordinator/internal/affiliateapi/handler.go:handleWalletChallenge",
+        "phase4-coordinator/internal/affiliateapi/handler.go:handleBindWallet",
+        "phase4-coordinator/internal/payout/eip712.go:VerifyAccountWalletEIP712"
+      ],
+      "tests": [
+        "phase4-coordinator/internal/affiliateapi/handler_test.go:TestHandler_AffiliateAndPayoutEIP712Flow"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2709",
+        "rationale": "Pending live production rollout."
+      }
+    },
+    {
+      "requirement_id": "SPEC-053-R005",
+      "spec_id": "SPEC-053",
+      "state": "pending",
+      "implementation": [
+        "phase4-coordinator/internal/affiliateapi/handler.go:handleWithdraw",
+        "phase4-coordinator/internal/billing/affiliate.go:RequestUSDCWithdrawal",
+        "phase4-coordinator/internal/billing/affiliate.go:CompleteUSDCWithdrawal",
+        "phase4-coordinator/internal/billing/affiliate.go:FailOrCancelUSDCWithdrawal",
+        "phase4-coordinator/internal/payout/attempts.go:SelectReadyPayouts"
+      ],
+      "tests": [
+        "phase4-coordinator/internal/billing/affiliate_test.go:TestAffiliate_WithdrawalCompleteAndCancelRollback",
+        "phase4-coordinator/internal/affiliateapi/handler_test.go:TestHandler_AffiliateAndPayoutEIP712Flow"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2709",
+        "rationale": "Automated account withdrawal settlement runner is gated off (503 payouts_disabled) until a dedicated follow-up wires on-chain execution."
       }
     }
   ]

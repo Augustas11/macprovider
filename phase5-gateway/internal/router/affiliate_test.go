@@ -145,14 +145,30 @@ func TestGatewayAffiliateAndPayoutProxy(t *testing.T) {
 	}
 
 	mu.Lock()
-	defer mu.Unlock()
 	sawHandoffAttr := false
 	for _, r := range recorded {
 		if r.path == "/internal/affiliate/attribute" && r.acct == "acct_gw_aff" && strings.Contains(r.body, `"code":"drj"`) {
 			sawHandoffAttr = true
 		}
 	}
+	mu.Unlock()
 	if !sawHandoffAttr {
 		t.Fatalf("expected handoff exchange to forward attribution to coordinator, recorded=%+v", recorded)
+	}
+
+	// 5. Public click endpoint enforces per-IP rate limiting (M5).
+	hit429 := false
+	for i := 0; i < publicStatsRPM+5; i++ {
+		r := httptest.NewRequest(http.MethodPost, "/v1/affiliate/click", strings.NewReader(`{"code":"drj"}`))
+		r.RemoteAddr = "198.51.100.42:12345"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code == http.StatusTooManyRequests {
+			hit429 = true
+			break
+		}
+	}
+	if !hit429 {
+		t.Fatalf("expected /v1/affiliate/click to enforce per-IP rate limit with 429")
 	}
 }

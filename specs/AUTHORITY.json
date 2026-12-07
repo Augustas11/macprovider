@@ -866,12 +866,27 @@
       "owner_spec": "SPEC-052",
       "consumers": [
         "SPEC-005",
-        "SPEC-006"
+        "SPEC-006",
+        "SPEC-053"
       ],
       "status": "declared",
       "requires_signed_journey_result": true,
       "owner": "@Augustas11",
       "issue": "https://github.com/Augustas11/macprovider/issues/2644"
+    },
+    {
+      "id": "base-usdc-affiliate-and-withdrawals",
+      "owner_spec": "SPEC-053",
+      "consumers": [
+        "SPEC-005",
+        "SPEC-006",
+        "SPEC-015",
+        "SPEC-052"
+      ],
+      "status": "declared",
+      "requires_signed_journey_result": true,
+      "owner": "@Augustas11",
+      "issue": "https://github.com/Augustas11/macprovider/issues/2710"
     }
   ]
 }

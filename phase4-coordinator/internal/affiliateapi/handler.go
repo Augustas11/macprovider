@@ -30,8 +30,13 @@ const (
 	GitHubUserIDHeader = "X-MacProvider-GitHub-User-ID"
 )
 
-var accountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
-var usdcAmountPattern = regexp.MustCompile(`^(\d+)(?:\.(\d{1,6}))?$`)
+var (
+	accountIDPattern  = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+	usdcAmountPattern = regexp.MustCompile(`^(\d+)(?:\.(\d{1,6}))?$`)
+	appleChipPattern  = regexp.MustCompile(`^(?:apple\s+m[1-9](?:\s+(?:pro|max|ultra))?|apple\s+silicon|m[1-9](?:\s+(?:pro|max|ultra))?)$`)
+	nvidiaChipPattern = regexp.MustCompile(`^(?:(?:nvidia|geforce|tesla|quadro)\b|rtx\s+\d{3,4}\b|(?:h100|h200|b100|b200|a100|a10g|l40s?|v100)\b)`)
+	otherVendorRe     = regexp.MustCompile(`\b(?:amd|ryzen|epyc|intel|xeon|core|raspberry|celeron|pentium)\b`)
+)
 
 // ProviderHardwareInfo summarizes a node's hardware classification.
 type ProviderHardwareInfo struct {
@@ -61,33 +66,31 @@ func NewHandler(deps Deps) *Handler {
 	if deps.Now == nil {
 		deps.Now = time.Now
 	}
-	vc := strings.TrimSpace(deps.VerifyingContract)
-	if canon, err := payout.ParseAndCanonicalizeEIP55(vc); err == nil {
-		vc = canon
-	} else {
-		// Deterministic Base USDC contract address fallback when hot wallet is unset.
-		canonUSDC, _ := payout.ParseAndCanonicalizeEIP55(payout.USDCContractAddressBase)
-		vc = canonUSDC
+	vc := ""
+	if raw := strings.TrimSpace(deps.VerifyingContract); raw != "" {
+		if canon, err := payout.ParseAndCanonicalizeEIP55(raw); err == nil {
+			vc = canon
+		}
 	}
 	return &Handler{deps: deps, verifyingContract: vc}
 }
 
-// ClassifyChipHardware normalizes a reported chip/GPU identifier to
-// "apple_silicon", "nvidia", or "other".
+// ClassifyChipHardware strictly classifies an attested chip/GPU identifier to
+// "apple_silicon", "nvidia", or "other" using anchored patterns so arbitrary
+// self-reported substrings cannot spoof node hardware eligibility (M2).
 func ClassifyChipHardware(chip string) string {
-	s := strings.ToLower(strings.TrimSpace(chip))
+	s := strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(chip))), " ")
 	if s == "" {
 		return ""
 	}
-	for _, tok := range []string{"nvidia", "cuda", "geforce", "rtx", "gtx", "h100", "h200", "b200", "b100", "a100", "a10", "l40", "l4", "v100", "quadro", "tesla"} {
-		if strings.Contains(s, tok) {
-			return "nvidia"
-		}
+	if otherVendorRe.MatchString(s) {
+		return "other"
 	}
-	for _, tok := range []string{"apple", "silicon", "darwin", "m1", "m2", "m3", "m4", "m5"} {
-		if strings.Contains(s, tok) {
-			return "apple_silicon"
-		}
+	if nvidiaChipPattern.MatchString(s) {
+		return "nvidia"
+	}
+	if appleChipPattern.MatchString(s) {
+		return "apple_silicon"
 	}
 	return "other"
 }
@@ -213,6 +216,8 @@ func (h *Handler) handleAttribute(w http.ResponseWriter, r *http.Request, accoun
 		writeError(w, http.StatusNotFound, "invalid_request_error", "referral_code_not_found", "Referral code not found")
 	case errors.Is(err, billing.ErrAffiliateSelfReferral):
 		writeError(w, http.StatusForbidden, "invalid_request_error", "self_referral_blocked", "Self-referrals are not permitted")
+	case errors.Is(err, billing.ErrAffiliateAlreadyActive):
+		writeError(w, http.StatusConflict, "invalid_request_error", "already_funded_account", "Existing funded accounts cannot be retroactively attributed")
 	case err != nil:
 		h.deps.Logger.Warn().Err(err).Msg("affiliate attribution failed")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "attribution_failed", "Could not attribute referral")
@@ -352,14 +357,17 @@ func (h *Handler) resolveEligibleProviders(ctx context.Context, githubUserID int
 		if h.deps.ProviderHardware != nil {
 			if cls, known := h.deps.ProviderHardware(pid); known {
 				hw = cls
+				_ = h.deps.Store.RecordProviderHardwareClass(ctx, pid, cls, h.deps.Now())
 			}
 		}
-		if hw == "other" {
-			continue
-		}
 		if hw == "" {
-			// Providers registered under GitHub ownership default to node hardware when offline.
-			hw = "apple_silicon"
+			if persisted, found, lErr := h.deps.Store.LookupProviderHardwareClass(ctx, pid); lErr == nil && found {
+				hw = persisted
+			}
+		}
+		// Never default unknown/offline hardware to apple_silicon (M2).
+		if hw != "apple_silicon" && hw != "nvidia" {
+			continue
 		}
 		providerIDs = append(providerIDs, pid)
 		if !seenHW[hw] {
@@ -386,6 +394,7 @@ func (h *Handler) handlePayoutSummary(w http.ResponseWriter, r *http.Request, ac
 	b, _ := h.deps.Store.PrepaidBalanceFor(r.Context(), accountID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"eligible":                    sum.Eligible,
+		"payouts_enabled":             h.deps.Store.PayoutsEnabled(),
 		"node_provider_eligible":      sum.NodeProviderEligible,
 		"affiliate_eligible":          sum.AffiliateEligible,
 		"hardware_classes":            sum.HardwareClasses,
@@ -423,6 +432,10 @@ func validateBindableBaseAddress(raw string) (string, error) {
 }
 
 func (h *Handler) handleWalletChallenge(w http.ResponseWriter, r *http.Request, accountID string) {
+	if h.verifyingContract == "" {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "verifying_contract_unset", "Payout wallet binding is not configured on this coordinator")
+		return
+	}
 	var req struct {
 		Wallet string `json:"wallet"`
 	}
@@ -482,6 +495,10 @@ func (h *Handler) handleWalletChallenge(w http.ResponseWriter, r *http.Request, 
 }
 
 func (h *Handler) handleBindWallet(w http.ResponseWriter, r *http.Request, accountID string, ghID int64) {
+	if h.verifyingContract == "" {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "verifying_contract_unset", "Payout wallet binding is not configured on this coordinator")
+		return
+	}
 	var req struct {
 		Wallet    string `json:"wallet"`
 		Chain     string `json:"chain"`
@@ -543,6 +560,10 @@ func (h *Handler) handleBindWallet(w http.ResponseWriter, r *http.Request, accou
 }
 
 func (h *Handler) handleWithdraw(w http.ResponseWriter, r *http.Request, accountID string, ghID int64) {
+	if !h.deps.Store.PayoutsEnabled() {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "payouts_disabled", "Base USDC withdrawal payouts are temporarily paused while automated settlement is disabled")
+		return
+	}
 	var req struct {
 		AmountCredits int64  `json:"amount_credits"`
 		AmountUSDC    string `json:"amount_usdc"`
@@ -582,7 +603,7 @@ func (h *Handler) handleWithdraw(w http.ResponseWriter, r *http.Request, account
 			"node_usdc":      formatUSDC(wd.NodeCredits),
 			"affiliate_usdc": formatUSDC(wd.AffiliateCredits),
 			"fee_usdc":       "0.000000",
-			"arrival_notice": "Base transactions typically arrive in ~5 seconds",
+			"arrival_notice": "Queued for Base USDC payout processing",
 		})
 	}
 }

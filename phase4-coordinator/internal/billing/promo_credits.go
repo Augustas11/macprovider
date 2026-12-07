@@ -40,18 +40,19 @@ CREATE TABLE IF NOT EXISTS promo_credit_holds (
     charged_credits INTEGER NOT NULL DEFAULT 0 CHECK(charged_credits >= 0),
     created_at_utc TEXT NOT NULL,
     closed_at_utc TEXT NULL,
-    PRIMARY KEY(account_id, request_id)
+    PRIMARY KEY(account_id, request_id, source_type)
 );
 CREATE INDEX IF NOT EXISTS idx_pch_active ON promo_credit_holds(account_id, source_type, status) WHERE status <> 'charged';
 CREATE TABLE IF NOT EXISTS promo_credit_charges (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL,
-    request_id TEXT NOT NULL UNIQUE,
+    request_id TEXT NOT NULL,
     source_type TEXT NOT NULL CHECK(source_type IN ('fleet','routed')),
     gross_credits INTEGER NOT NULL CHECK(gross_credits >= 0),
     promo_credits INTEGER NOT NULL CHECK(promo_credits >= 0),
     usdc_credits INTEGER NOT NULL CHECK(usdc_credits >= 0),
     created_at_utc TEXT NOT NULL,
+    UNIQUE(account_id, request_id, source_type),
     CHECK(promo_credits + usdc_credits = gross_credits)
 );
 CREATE INDEX IF NOT EXISTS idx_pcc_account ON promo_credit_charges(account_id, source_type);
@@ -135,7 +136,7 @@ func upsertPromoHoldTx(ctx context.Context, conn *sql.Conn, accountID, requestID
 	_, err := conn.ExecContext(ctx, `
 INSERT INTO promo_credit_holds (account_id, request_id, source_type, bound_credits, status, charged_credits, created_at_utc)
 VALUES (?, ?, ?, ?, 'active', 0, ?)
-ON CONFLICT(account_id, request_id) DO UPDATE SET
+ON CONFLICT(account_id, request_id, source_type) DO UPDATE SET
     bound_credits = CASE WHEN promo_credit_holds.status = 'charged' OR ? THEN excluded.bound_credits ELSE promo_credit_holds.bound_credits + excluded.bound_credits END,
     status = 'active',
     closed_at_utc = NULL`,
@@ -210,7 +211,7 @@ UPDATE promo_credit_balances
 	if _, err := conn.ExecContext(ctx, `
 INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
 VALUES (?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(request_id) DO UPDATE SET
+ON CONFLICT(account_id, request_id, source_type) DO UPDATE SET
     gross_credits = promo_credit_charges.gross_credits + excluded.gross_credits,
     promo_credits = promo_credit_charges.promo_credits + excluded.promo_credits,
     usdc_credits = promo_credit_charges.usdc_credits + excluded.usdc_credits`,

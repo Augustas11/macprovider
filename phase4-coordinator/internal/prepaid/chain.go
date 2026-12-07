@@ -241,11 +241,11 @@ func verifyDirectTransferTx(ctx context.Context, rpcs []chain, txHash, payTo str
 	return fromLower, amountCredits, blockNumber, true, nil
 }
 
-// findDirectIntentTransfer scans confirmed Base USDC Transfer logs after
-// d.FromBlock matching an open direct-deposit intent.
-func findDirectIntentTransfer(ctx context.Context, rpcs []chain, d billing.DepositIntent) (txHash, fromLower string, amountCredits int64, blockNumber uint64, err error) {
+// findDirectIntentTransfer scans up to 2,000 confirmed Base USDC Transfer logs
+// after the intent's watermark matching an open direct-deposit intent.
+func findDirectIntentTransfer(ctx context.Context, rpcs []chain, d billing.DepositIntent) (txHash, fromLower string, amountCredits int64, blockNumber, scannedTo uint64, err error) {
 	if len(rpcs) == 0 {
-		return "", "", 0, 0, errors.New("no Base RPC endpoint configured")
+		return "", "", 0, 0, 0, errors.New("no Base RPC endpoint configured")
 	}
 	topics := []string{transferTopic, "", addressTopic(d.PayTo)}
 	if d.Mode == "wallet" && d.SenderAddress != "" {
@@ -253,32 +253,33 @@ func findDirectIntentTransfer(ctx context.Context, rpcs []chain, d billing.Depos
 	}
 	rpc := rpcs[0]
 	head, err := rpc.BlockNumber(ctx)
-	if err != nil || head < confirmations+d.FromBlock+1 {
-		return "", "", 0, 0, err
+	startFrom := max(d.FromBlock, d.LastCheckedBlock)
+	if err != nil || head < confirmations+startFrom+1 {
+		return "", "", 0, 0, startFrom, err
 	}
-	from := d.FromBlock + 1
-	to := min(head-confirmations, d.FromBlock+20_000)
+	from := startFrom + 1
+	to := min(head-confirmations, from+2_000-1)
 	hashes, err := rpc.LogTransactions(ctx, payout.USDCContractAddressBase, topics, from, to)
 	if err != nil {
-		return "", "", 0, 0, err
+		return "", "", 0, 0, startFrom, err
 	}
 	for _, h := range hashes {
 		sender, amt, blk, ok, vErr := verifyDirectTransferTx(ctx, rpcs, h, d.PayTo)
 		if vErr != nil || !ok {
 			continue
 		}
-		if blk < from {
+		if blk < d.FromBlock+1 {
 			continue
 		}
 		if d.Mode == "wallet" && d.SenderAddress != "" {
 			if strings.EqualFold(sender, d.SenderAddress) {
-				return h, sender, amt, blk, nil
+				return h, sender, amt, blk, to, nil
 			}
 			continue
 		}
 		if d.Mode == "address" && amt == d.UniqueCredits {
-			return h, sender, amt, blk, nil
+			return h, sender, amt, blk, to, nil
 		}
 	}
-	return "", "", 0, 0, nil
+	return "", "", 0, 0, to, nil
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -29,7 +30,7 @@ func (s *Server) rejectEphemeralTokensForBilling(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusForbidden, "permission_error", "demo_forbidden", "Demo tokens cannot access billing or affiliate payouts")
 		return storage.KeyValidation{}, false
 	}
-	if bearer := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")); strings.HasPrefix(bearer, walletSessionBearerPrefix) {
+	if bearer, ok := extractBearerToken(r.Header.Get("Authorization")); ok && strings.HasPrefix(bearer, walletSessionBearerPrefix) {
 		writeError(w, http.StatusForbidden, "permission_error", "wallet_session_forbidden", "Sign in with an API key to manage affiliates or payouts")
 		return storage.KeyValidation{}, false
 	}
@@ -89,6 +90,19 @@ func (s *Server) handlePublicAffiliateClick(w http.ResponseWriter, r *http.Reque
 		w.Header().Set("Allow", http.MethodPost)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
+	}
+	if s.publicStatsLimits != nil {
+		ip := s.clientIP(r)
+		if ip == "" {
+			ip = "unknown"
+		}
+		decision := s.publicStatsLimits.allow(ip+"|/v1/affiliate/click", s.now())
+		if !decision.Admitted {
+			w.Header().Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+			setNoStoreHeaders(w.Header())
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many referral click requests")
+			return
+		}
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
 	if err != nil {

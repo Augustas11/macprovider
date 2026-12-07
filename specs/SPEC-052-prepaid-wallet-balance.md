@@ -37,7 +37,9 @@ A buyer adds USDC from a wallet to a balance and pays per request from it, with
 or without a Malibu sign-in. Free daily tokens stay free and are used first.
 
 Out of scope: cards and fiat, automatic top-ups, refunds to a wallet, other
-tokens and chains, SPEC-040 wallet sessions and demo traffic.
+tokens and chains, SPEC-040 wallet sessions and demo traffic. Direct ERC-20
+Base USDC deposits, isolated promotional credits, affiliate revshare, and
+account USDC withdrawals are specified in **SPEC-053**.
 
 ## 2. Dependencies and authority
 

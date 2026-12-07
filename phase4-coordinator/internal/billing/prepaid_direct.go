@@ -13,29 +13,32 @@ const (
 	// DepositIntentTTL bounds how long an unfunded direct-transfer intent remains open.
 	DepositIntentTTL = 2 * time.Hour
 	// MaxOpenDepositIntentsPerAccount caps concurrent open intents per buyer.
-	MaxOpenDepositIntentsPerAccount = 5
+	MaxOpenDepositIntentsPerAccount = 2
 )
 
 var (
 	ErrDepositIntentNotFound = errors.New("prepaid: deposit intent not found")
+	ErrDepositIntentExpired  = errors.New("prepaid: deposit intent has expired")
 	ErrDepositTxAlreadyUsed  = errors.New("prepaid: deposit transaction already credited")
 	ErrDepositSenderMismatch = errors.New("prepaid: deposit sender does not match wallet intent")
 )
 
-// DepositIntent tracks an expected direct Base USDC ERC-20 transfer (#2709).
+// DepositIntent tracks an expected direct Base USDC ERC-20 transfer (SPEC-053).
 type DepositIntent struct {
-	ID              string `json:"id"`
-	AccountID       string `json:"account_id"`
-	PayTo           string `json:"pay_to"`
-	Mode            string `json:"mode"` // "wallet" or "address"
-	SenderAddress   string `json:"sender_address,omitempty"`
-	ExpectedCredits int64  `json:"expected_credits"`
-	UniqueCredits   int64  `json:"unique_credits"`
-	FromBlock       uint64 `json:"from_block"`
-	ExpiresAtUTC    string `json:"expires_at_utc"`
-	Status          string `json:"status"`
-	TxHash          string `json:"tx_hash,omitempty"`
-	CreatedAtUTC    string `json:"created_at_utc"`
+	ID               string `json:"id"`
+	AccountID        string `json:"account_id"`
+	PayTo            string `json:"pay_to"`
+	Mode             string `json:"mode"` // "wallet" or "address"
+	SenderAddress    string `json:"sender_address,omitempty"`
+	ExpectedCredits  int64  `json:"expected_credits"`
+	UniqueCredits    int64  `json:"unique_credits"`
+	FromBlock        uint64 `json:"from_block"`
+	LastCheckedBlock uint64 `json:"last_checked_block,omitempty"`
+	CheckedAtUTC     string `json:"checked_at_utc,omitempty"`
+	ExpiresAtUTC     string `json:"expires_at_utc"`
+	Status           string `json:"status"`
+	TxHash           string `json:"tx_hash,omitempty"`
+	CreatedAtUTC     string `json:"created_at_utc"`
 }
 
 // CreateDepositIntent opens a direct Base USDC deposit intent anchored at fromBlock.
@@ -83,18 +86,24 @@ SELECT COUNT(*) FROM prepaid_deposit_intents
 
 		uniqueCredits := expectedCredits
 		if mode == "address" {
-			// Ensure unique micro-USDC tag across concurrent open address intents for safe matching.
+			// Assign a collision-free micro-USDC tag across all active open address intents;
+			// fail closed if all 999 tags are occupied instead of falling back to plain amount.
+			foundTag := false
 			for offset := int64(1); offset <= 999; offset++ {
 				cand := expectedCredits + offset
 				var collision int
 				if err := conn.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM prepaid_deposit_intents WHERE status = 'open' AND unique_credits = ?)`, cand).Scan(&collision); err != nil {
+SELECT EXISTS(SELECT 1 FROM prepaid_deposit_intents WHERE status = 'open' AND expires_at_utc > ? AND unique_credits = ?)`, nowStamp, cand).Scan(&collision); err != nil {
 					return err
 				}
 				if collision == 0 {
 					uniqueCredits = cand
+					foundTag = true
 					break
 				}
+			}
+			if !foundTag {
+				return ErrPrepaidTooManyPending
 			}
 		}
 
@@ -106,26 +115,27 @@ SELECT EXISTS(SELECT 1 FROM prepaid_deposit_intents WHERE status = 'open' AND un
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_deposit_intents (
     id, account_id, pay_to, mode, sender_address,
-    expected_credits, unique_credits, from_block, expires_at_utc,
-    status, tx_hash, created_at_utc
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', ?)`,
+    expected_credits, unique_credits, from_block, last_checked_block,
+    checked_at_utc, expires_at_utc, status, tx_hash, created_at_utc
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 'open', '', ?)`,
 			id, accountID, payTo, mode, senderLower,
-			expectedCredits, uniqueCredits, int64(fromBlock), expAt, nowStamp); err != nil {
+			expectedCredits, uniqueCredits, int64(fromBlock), int64(fromBlock), expAt, nowStamp); err != nil {
 			return fmt.Errorf("prepaid: insert deposit intent: %w", err)
 		}
 
 		out = DepositIntent{
-			ID:              id,
-			AccountID:       accountID,
-			PayTo:           payTo,
-			Mode:            mode,
-			SenderAddress:   senderLower,
-			ExpectedCredits: expectedCredits,
-			UniqueCredits:   uniqueCredits,
-			FromBlock:       fromBlock,
-			ExpiresAtUTC:    expAt,
-			Status:          "open",
-			CreatedAtUTC:    nowStamp,
+			ID:               id,
+			AccountID:        accountID,
+			PayTo:            payTo,
+			Mode:             mode,
+			SenderAddress:    senderLower,
+			ExpectedCredits:  expectedCredits,
+			UniqueCredits:    uniqueCredits,
+			FromBlock:        fromBlock,
+			LastCheckedBlock: fromBlock,
+			ExpiresAtUTC:     expAt,
+			Status:           "open",
+			CreatedAtUTC:     nowStamp,
 		}
 		return nil
 	})
@@ -135,15 +145,15 @@ INSERT INTO prepaid_deposit_intents (
 // GetDepositIntent loads an intent owned by accountID.
 func (s *Store) GetDepositIntent(ctx context.Context, accountID, intentID string) (DepositIntent, error) {
 	var d DepositIntent
-	var fb int64
+	var fb, lcb int64
 	err := s.db.QueryRowContext(ctx, `
 SELECT id, account_id, pay_to, mode, sender_address, expected_credits, unique_credits,
-       from_block, expires_at_utc, status, tx_hash, created_at_utc
+       from_block, last_checked_block, checked_at_utc, expires_at_utc, status, tx_hash, created_at_utc
   FROM prepaid_deposit_intents
  WHERE id = ? AND account_id = ?`, intentID, accountID).Scan(
 		&d.ID, &d.AccountID, &d.PayTo, &d.Mode, &d.SenderAddress,
-		&d.ExpectedCredits, &d.UniqueCredits, &fb, &d.ExpiresAtUTC,
-		&d.Status, &d.TxHash, &d.CreatedAtUTC,
+		&d.ExpectedCredits, &d.UniqueCredits, &fb, &lcb, &d.CheckedAtUTC,
+		&d.ExpiresAtUTC, &d.Status, &d.TxHash, &d.CreatedAtUTC,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DepositIntent{}, ErrDepositIntentNotFound
@@ -152,10 +162,12 @@ SELECT id, account_id, pay_to, mode, sender_address, expected_credits, unique_cr
 		return DepositIntent{}, fmt.Errorf("prepaid: get deposit intent: %w", err)
 	}
 	d.FromBlock = uint64(max(fb, 0))
+	d.LastCheckedBlock = uint64(max(lcb, 0))
 	return d, nil
 }
 
-// OpenDepositIntents returns up to limit open, unexpired deposit intents.
+// OpenDepositIntents returns up to limit open, unexpired deposit intents in
+// least-recently-checked order so a few accounts cannot starve others.
 func (s *Store) OpenDepositIntents(ctx context.Context, now time.Time, limit int) ([]DepositIntent, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -169,11 +181,11 @@ UPDATE prepaid_deposit_intents SET status = 'expired' WHERE status = 'open' AND 
 
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, account_id, pay_to, mode, sender_address, expected_credits, unique_credits,
-       from_block, expires_at_utc, status, tx_hash, created_at_utc
+       from_block, last_checked_block, checked_at_utc, expires_at_utc, status, tx_hash, created_at_utc
   FROM prepaid_deposit_intents
- WHERE status = 'open'
- ORDER BY created_at_utc ASC
- LIMIT ?`, limit)
+ WHERE status = 'open' AND expires_at_utc > ?
+ ORDER BY checked_at_utc ASC, created_at_utc ASC
+ LIMIT ?`, stamp, limit)
 	if err != nil {
 		return nil, fmt.Errorf("prepaid: list open deposit intents: %w", err)
 	}
@@ -181,18 +193,34 @@ SELECT id, account_id, pay_to, mode, sender_address, expected_credits, unique_cr
 	var out []DepositIntent
 	for rows.Next() {
 		var d DepositIntent
-		var fb int64
+		var fb, lcb int64
 		if err := rows.Scan(
 			&d.ID, &d.AccountID, &d.PayTo, &d.Mode, &d.SenderAddress,
-			&d.ExpectedCredits, &d.UniqueCredits, &fb, &d.ExpiresAtUTC,
-			&d.Status, &d.TxHash, &d.CreatedAtUTC,
+			&d.ExpectedCredits, &d.UniqueCredits, &fb, &lcb, &d.CheckedAtUTC,
+			&d.ExpiresAtUTC, &d.Status, &d.TxHash, &d.CreatedAtUTC,
 		); err != nil {
 			return nil, err
 		}
 		d.FromBlock = uint64(max(fb, 0))
+		d.LastCheckedBlock = uint64(max(lcb, 0))
 		out = append(out, d)
 	}
 	return out, rows.Err()
+}
+
+// TouchDepositIntentCheck advances an open intent's fair-scheduling timestamp
+// and scanned block watermark.
+func (s *Store) TouchDepositIntentCheck(ctx context.Context, intentID string, scannedToBlock uint64, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE prepaid_deposit_intents
+   SET checked_at_utc = ?,
+       last_checked_block = MAX(last_checked_block, ?)
+ WHERE id = ? AND status = 'open'`,
+		now.UTC().Format(time.RFC3339Nano), int64(scannedToBlock), intentID)
+	return err
 }
 
 // IsDirectDepositCreditedToAccount reports whether txHash has already been
@@ -208,7 +236,7 @@ SELECT EXISTS(SELECT 1 FROM prepaid_payments WHERE account_id = ? AND tx_hash = 
 	return exists == 1, nil
 }
 
-// CreditDirectDeposit atomically verifies intent / uniqueness constraints,
+// CreditDirectDeposit atomically verifies intent status/expiry and uniqueness,
 // records a credited prepaid_payments row ("tx:<txHash>"), credits prepaid_balances,
 // and applies referral first-deposit bonus + self-referral reconciliation.
 func (s *Store) CreditDirectDeposit(ctx context.Context, accountID, intentID, payerLower, payToLower, txHashLower string, amountCredits int64, blockNumber uint64, now time.Time) (int64, error) {
@@ -234,12 +262,13 @@ func (s *Store) CreditDirectDeposit(ctx context.Context, accountID, intentID, pa
 			return fmt.Errorf("prepaid: check tx_hash: %w", err)
 		}
 
+		nowStamp := now.UTC().Format(time.RFC3339Nano)
 		if intentID != "" {
-			var intentAcct, mode, expectedSender, intentPayTo, status string
+			var intentAcct, mode, expectedSender, intentPayTo, status, expStr string
 			err := conn.QueryRowContext(ctx, `
-SELECT account_id, mode, sender_address, pay_to, status
+SELECT account_id, mode, sender_address, pay_to, status, expires_at_utc
   FROM prepaid_deposit_intents
- WHERE id = ?`, intentID).Scan(&intentAcct, &mode, &expectedSender, &intentPayTo, &status)
+ WHERE id = ?`, intentID).Scan(&intentAcct, &mode, &expectedSender, &intentPayTo, &status, &expStr)
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrDepositIntentNotFound
 			}
@@ -252,18 +281,29 @@ SELECT account_id, mode, sender_address, pay_to, status
 			if status == "claimed" {
 				return ErrDepositTxAlreadyUsed
 			}
+			if status != "open" {
+				return ErrDepositIntentExpired
+			}
+			expAt, pErr := time.Parse(time.RFC3339Nano, expStr)
+			if pErr != nil || !now.UTC().Before(expAt) {
+				_, _ = conn.ExecContext(ctx, `UPDATE prepaid_deposit_intents SET status = 'expired' WHERE id = ? AND status = 'open'`, intentID)
+				return ErrDepositIntentExpired
+			}
 			if mode == "wallet" && expectedSender != "" && !strings.EqualFold(expectedSender, payerLower) {
 				return ErrDepositSenderMismatch
 			}
-			if _, err := conn.ExecContext(ctx, `
+			res, err := conn.ExecContext(ctx, `
 UPDATE prepaid_deposit_intents
    SET status = 'claimed', tx_hash = ?
- WHERE id = ? AND status = 'open'`, txHashLower, intentID); err != nil {
+ WHERE id = ? AND status = 'open' AND expires_at_utc > ?`, txHashLower, intentID, nowStamp)
+			if err != nil {
 				return fmt.Errorf("prepaid: claim intent: %w", err)
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return ErrDepositIntentExpired
 			}
 		}
 
-		stamp := now.UTC().Format(time.RFC3339Nano)
 		nonce := "tx:" + txHashLower
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_payments (
@@ -271,7 +311,7 @@ INSERT INTO prepaid_payments (
     status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc
 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'credited', ?, ?, ?, ?)`,
 			payerLower, nonce, accountID, payToLower, amountCredits, int64(blockNumber), now.UTC().Unix(),
-			txHashLower, stamp, stamp, stamp); err != nil {
+			txHashLower, nowStamp, nowStamp, nowStamp); err != nil {
 			if strings.Contains(err.Error(), "UNIQUE constraint") {
 				return ErrDepositTxAlreadyUsed
 			}

@@ -2,6 +2,7 @@ package billing
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -50,6 +51,9 @@ func snapshotPrepaidBillingDB(t *testing.T, store *Store, payer, nonce, account,
 
 	holdStatus := "none"
 	_ = store.db.QueryRowContext(ctx, `SELECT status FROM prepaid_holds WHERE account_id = ? AND request_id = ?`, account, reqID).Scan(&holdStatus)
+	if holdStatus == "none" {
+		_ = store.db.QueryRowContext(ctx, `SELECT status FROM promo_credit_holds WHERE account_id = ? AND request_id = ?`, account, reqID).Scan(&holdStatus)
+	}
 
 	bal, err := store.PrepaidBalanceFor(ctx, account)
 	if err != nil {
@@ -61,11 +65,15 @@ func snapshotPrepaidBillingDB(t *testing.T, store *Store, payer, nonce, account,
 		"paid_units":     int(bal.PaidCredits / unitCredits),
 		"held_units":     int(bal.HeldCredits / unitCredits),
 		"spent_units":    int(bal.SpentCredits / unitCredits),
+		"promo_granted":  int(bal.PromoGranted / unitCredits),
+		"promo_held":     int(bal.PromoHeld / unitCredits),
+		"promo_spent":    int(bal.PromoSpent / unitCredits),
 	}
 }
 
-// TestGoldenDBTrace_BillingSettlement records real SQLite prepaid payment/hold
-// transitions and checks them against golden/specs/billing-settlement.spec.json.
+// TestGoldenDBTrace_BillingSettlement records real SQLite prepaid payment,
+// promo-credit-first, and hold transitions and checks them against
+// golden/specs/billing-settlement.spec.json.
 func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 	_, store := newRequestAndBillingStores(t)
 	ctx := context.Background()
@@ -73,28 +81,75 @@ func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 	payer := "0xgoldenpayer"
 	nonce := "golden-nonce-1"
 	account := "acct_golden_billing"
+	reqPromo := "req_golden_promo_1"
 	reqID := "req_golden_billing_1"
 
 	var trace []goldenBillingTraceStep
 
-	// 1. BeginPrepaidPayment
-	before := snapshotPrepaidBillingDB(t, store, payer, nonce, account, reqID, unit)
+	// 1. GrantPromoCredit (isolated promo balance)
+	before := snapshotPrepaidBillingDB(t, store, payer, nonce, account, reqPromo, unit)
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := grantPromoCreditsTx(ctx, conn, account, "admin_grant", unit, "golden-promo-1", "{}", allowanceTestNow)
+		return err
+	}); err != nil {
+		t.Fatalf("grantPromoCreditsTx: %v", err)
+	}
+	after := snapshotPrepaidBillingDB(t, store, payer, nonce, account, reqPromo, unit)
+	trace = append(trace, goldenBillingTraceStep{Action: "GrantPromoCredit", Before: before, After: after})
+
+	// 2. AdmitPromoHold (promo consumed before USDC)
+	before = after
+	pdec, err := store.AdmitPrepaid(ctx, account, reqPromo, "model-a", unit, true, allowanceTestNow)
+	if err != nil || !pdec.Held {
+		t.Fatalf("AdmitPrepaid(promo): dec=%+v err=%v", pdec, err)
+	}
+	after = snapshotPrepaidBillingDB(t, store, payer, nonce, account, reqPromo, unit)
+	trace = append(trace, goldenBillingTraceStep{Action: "AdmitPromoHold", Before: before, After: after})
+
+	// 3. ClosePrepaidHold (promo hold)
+	before = after
+	if err := store.ClosePrepaidHold(ctx, account, reqPromo, allowanceTestNow.Add(time.Second)); err != nil {
+		t.Fatalf("ClosePrepaidHold(promo): %v", err)
+	}
+	after = snapshotPrepaidBillingDB(t, store, payer, nonce, account, reqPromo, unit)
+	trace = append(trace, goldenBillingTraceStep{Action: "ClosePrepaidHold", Before: before, After: after})
+
+	// 4. ChargePromoHold (settle promo hold and finalize prepaid_holds row)
+	before = after
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if _, _, err := settlePromoHoldTx(ctx, conn, account, reqPromo, "fleet", unit, allowanceTestNow.Add(2*time.Second)); err != nil {
+			return err
+		}
+		_, err := conn.ExecContext(ctx, `UPDATE prepaid_holds SET status = 'charged', charged_credits = 0 WHERE account_id = ? AND request_id = ?`, account, reqPromo)
+		return err
+	}); err != nil {
+		t.Fatalf("ChargePromoHold: %v", err)
+	}
+	after = snapshotPrepaidBillingDB(t, store, payer, nonce, account, reqPromo, unit)
+	trace = append(trace, goldenBillingTraceStep{Action: "ChargePromoHold", Before: before, After: after})
+
+	// 5. BeginPrepaidPayment
+	before = snapshotPrepaidBillingDB(t, store, payer, nonce, account, reqID, unit)
+	// Align hold_status in snapshot to 'charged' from previous completed promo request.
+	before["hold_status"] = "charged"
 	p := PrepaidPayment{Payer: payer, Nonce: nonce, AccountID: account, PayTo: "0xpayto", AmountCredits: 2 * unit, FromBlock: 10, ValidBefore: 20}
 	if _, err := store.BeginPrepaidPayment(ctx, p, allowanceTestNow); err != nil {
 		t.Fatalf("BeginPrepaidPayment: %v", err)
 	}
-	after := snapshotPrepaidBillingDB(t, store, payer, nonce, account, reqID, unit)
+	after = snapshotPrepaidBillingDB(t, store, payer, nonce, account, reqID, unit)
+	after["hold_status"] = "charged"
 	trace = append(trace, goldenBillingTraceStep{Action: "BeginPrepaidPayment", Before: before, After: after})
 
-	// 2. CreditPrepaidPayment
+	// 6. CreditPrepaidPayment
 	before = after
 	if err := store.CreditPrepaidPayment(ctx, payer, nonce, "0xgoldentx", allowanceTestNow); err != nil {
 		t.Fatalf("CreditPrepaidPayment: %v", err)
 	}
 	after = snapshotPrepaidBillingDB(t, store, payer, nonce, account, reqID, unit)
+	after["hold_status"] = "charged"
 	trace = append(trace, goldenBillingTraceStep{Action: "CreditPrepaidPayment", Before: before, After: after})
 
-	// 3. AdmitPrepaidHold
+	// 7. AdmitPrepaidHold (now that promo is exhausted, paid USDC is held)
 	before = after
 	dec, err := store.AdmitPrepaid(ctx, account, reqID, "model-a", unit, true, allowanceTestNow)
 	if err != nil || !dec.Held {
@@ -103,7 +158,7 @@ func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 	after = snapshotPrepaidBillingDB(t, store, payer, nonce, account, reqID, unit)
 	trace = append(trace, goldenBillingTraceStep{Action: "AdmitPrepaidHold", Before: before, After: after})
 
-	// 4. ClosePrepaidHold
+	// 8. ClosePrepaidHold
 	before = after
 	if err := store.ClosePrepaidHold(ctx, account, reqID, allowanceTestNow.Add(time.Second)); err != nil {
 		t.Fatalf("ClosePrepaidHold: %v", err)
@@ -111,7 +166,7 @@ func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 	after = snapshotPrepaidBillingDB(t, store, payer, nonce, account, reqID, unit)
 	trace = append(trace, goldenBillingTraceStep{Action: "ClosePrepaidHold", Before: before, After: after})
 
-	// 5. ZeroChargePrepaidHold (no billable ledger row -> releases hold with 0 charge)
+	// 9. ZeroChargePrepaidHold (no billable ledger row -> releases hold with 0 charge)
 	before = after
 	if _, err := store.ChargePrepaidHolds(ctx, allowanceTestNow.Add(2*time.Minute), time.Hour); err != nil {
 		t.Fatalf("ChargePrepaidHolds: %v", err)

@@ -20,6 +20,7 @@ func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, sto
 	service := prepaid.New(prepaid.Config{
 		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
 		PayTo:               cfg.Prepaid.PayTo,
+		VerifyingContract:   cfg.Payout.Security.HotWalletAddress,
 		FacilitatorURL:      cfg.Prepaid.FacilitatorURL,
 		RPCURLs:             cfg.Prepaid.RPCURLs,
 		// The allowance refresher renews the process lease at this interval.

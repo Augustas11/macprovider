@@ -220,4 +220,17 @@ func TestHandler_AffiliateAndPayoutEIP712Flow(t *testing.T) {
 	if bindRec.Code != http.StatusOK {
 		t.Fatalf("bind status=%d body=%s", bindRec.Code, bindRec.Body.String())
 	}
+
+	// H4: Withdrawals fail closed (503) while automated settlement is disabled.
+	wdDisabled := doReq(http.MethodPost, "/internal/payout-account/withdraw", "acct_node", "777", map[string]any{"amount_usdc": "10.00"})
+	if wdDisabled.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when payouts disabled, got %d body=%s", wdDisabled.Code, wdDisabled.Body.String())
+	}
+
+	// M2: Hardware classification rejects spoofed/non-Apple/non-NVIDIA strings.
+	for _, spoof := range []string{"AMD EPYC 7413 (m1 compatible)", "Raspberry Pi 4 (silicon)", "Intel Core i9 mm2", "Ryzen 9 7950X3D a10-class"} {
+		if got := ClassifyChipHardware(spoof); got != "other" {
+			t.Fatalf("ClassifyChipHardware(%q) = %q, want other", spoof, got)
+		}
+	}
 }
