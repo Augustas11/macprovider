@@ -278,7 +278,7 @@ public final class LocalUsageStore: @unchecked Sendable {
     /// Read-only opener for Malibu.app (#2669) when the local inference HTTP
     /// server is not running yet. Verifies an owner-only regular file without
     /// following symlinks and never creates, migrates, or prunes the database.
-    public init?(readOnlyPath: String? = nil, calendar: Calendar = .current) {
+    public init?(readOnlyPath: String?, calendar: Calendar = .current) {
         self.calendar = calendar
         self.isReadOnly = true
         let url = Self.resolvedURL(path: readOnlyPath)
