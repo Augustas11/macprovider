@@ -82,7 +82,13 @@ func (s *Server) acquireModelSlot(ctx context.Context, model, accountID string, 
 		select {
 		case slots.places <- struct{}{}:
 			timer.Stop()
-			return func() { <-slots.places; slots.leave(accountID) }, nil
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					<-slots.places
+					slots.leave(accountID)
+				})
+			}, nil
 		case <-timer.C:
 			if isHostedSwarmSeat(ctx) {
 				continue

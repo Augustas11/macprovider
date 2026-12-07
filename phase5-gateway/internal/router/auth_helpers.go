@@ -27,7 +27,8 @@ func (s *Server) shouldPersistInternalHeaderAudit(r *http.Request) bool {
 		return operatorBearerAuthorized(r.Header, s.cfg.Coordinator.OperatorKey)
 	}
 	if token := r.Header.Get("X-Demo-Token"); token != "" {
-		_, err := s.demoMgr.Validate(token, s.clientIP(r), s.now())
+		cookieVal, cookiePresent := demoCookieValue(r)
+		_, err := s.demoMgr.ValidateWithCookie(token, cookieVal, cookiePresent, s.clientIP(r), s.now())
 		return err == nil
 	}
 	header := r.Header.Get("Authorization")
@@ -156,7 +157,8 @@ func (s *Server) authenticateAny(w http.ResponseWriter, r *http.Request) (authRe
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "demo_paused", "Demo access is paused while capacity catches up. API keys continue to work.")
 			return authResult{}, false
 		}
-		payload, err := s.demoMgr.Validate(token, s.clientIP(r), s.now())
+		cookieVal, cookiePresent := demoCookieValue(r)
+		payload, err := s.demoMgr.ValidateWithCookie(token, cookieVal, cookiePresent, s.clientIP(r), s.now())
 		if err != nil {
 			writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_demo_token", "Invalid demo token")
 			return authResult{}, false
@@ -175,6 +177,14 @@ func (s *Server) authenticateAny(w http.ResponseWriter, r *http.Request) (authRe
 		return authResult{}, false
 	}
 	return authResult{Bearer: &validation}, true
+}
+
+func demoCookieValue(r *http.Request) (string, bool) {
+	cookie, err := r.Cookie(auth.DemoCookieName)
+	if err != nil {
+		return "", false
+	}
+	return cookie.Value, true
 }
 
 func (s *Server) requireBearer(w http.ResponseWriter, r *http.Request) (storage.KeyValidation, bool) {

@@ -206,6 +206,76 @@
       "model": "zai-org/glm-5.3-uncensored",
       "from_row": "default",
       "to_row": "zai-org/glm-5.3-uncensored"
+    },
+    {
+      "model": "anthropic/claude-fable-5.2",
+      "from_row": "default",
+      "to_row": "anthropic/claude-fable-5.2"
+    },
+    {
+      "model": "anthropic/claude-opus-5.5",
+      "from_row": "default",
+      "to_row": "anthropic/claude-opus-5.5"
+    },
+    {
+      "model": "anthropic/claude-sonnet-5.5",
+      "from_row": "default",
+      "to_row": "anthropic/claude-sonnet-5.5"
+    },
+    {
+      "model": "deepseek/deepseek-v4-pro-0813",
+      "from_row": "default",
+      "to_row": "deepseek/deepseek-v4-pro-0813"
+    },
+    {
+      "model": "deepseek/deepseek-v4.1-flash",
+      "from_row": "default",
+      "to_row": "deepseek/deepseek-v4.1-flash"
+    },
+    {
+      "model": "deepseek/deepseek-v4.1-flash-uncensored-tee",
+      "from_row": "default",
+      "to_row": "deepseek/deepseek-v4.1-flash-uncensored-tee"
+    },
+    {
+      "model": "gemini-4-neon",
+      "from_row": "default",
+      "to_row": "gemini-4-neon"
+    },
+    {
+      "model": "google/gemini-4-neon",
+      "from_row": "default",
+      "to_row": "gemini-4-neon"
+    },
+    {
+      "model": "moonshotai/kimi-k3",
+      "from_row": "default",
+      "to_row": "moonshotai/kimi-k3"
+    },
+    {
+      "model": "moonshotai/kimi-k3.1-pro",
+      "from_row": "default",
+      "to_row": "moonshotai/kimi-k3.1-pro"
+    },
+    {
+      "model": "gpt-6.2-astra",
+      "from_row": "default",
+      "to_row": "gpt-6.2-astra"
+    },
+    {
+      "model": "openai/gpt-6.2-astra",
+      "from_row": "default",
+      "to_row": "gpt-6.2-astra"
+    },
+    {
+      "model": "z-ai/glm-5.2",
+      "from_row": "default",
+      "to_row": "z-ai/glm-5.2"
+    },
+    {
+      "model": "z-ai/glm-5.3",
+      "from_row": "default",
+      "to_row": "z-ai/glm-5.3"
     }
   ]
 }

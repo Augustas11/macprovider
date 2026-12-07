@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.100 (2026-12-06, Router Backend Phase A: router-only chat completions, §1.6 disclosure, and gateway-metered receipts)
+**Version:** 0.9.101 (2026-12-07, Router Backend Phase B: per-model overrides, Apple Silicon spillover, and demo-session cookie binding)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.101 (2026-12-07, Related: #2688, Related: #2682):** Amend `SPEC-006-R030` and `§6.8` for Router Backend Phase B and edge-resilient demo sessions. Adds optional per-model `router_backend.models[].{base_url, api_key, allow_spillover}` overrides, per-upstream circuit breakers isolated by endpoint URL, and opt-in Apple Silicon-first → routed spillover (`allow_spillover: true`) on gateway model-slot saturation or coordinator `503`/`429` saturation when BOTH `!priorProviderDispatch` and `X-MacProvider-Settlement-No-Prior-Dispatch == "1"` hold (refunding local reservations before routed dispatch and falling back to the original saturation response if routed billing declines). Updates `POST /auth/demo-session` to also issue a signed `HttpOnly` `mp_demo_session` session-binding cookie (`v: 2`, domain-separated HMAC, failing closed if invalid/mismatched; `/24` IPv4 and `/64` IPv6 subnet fallback without a cookie) with `Access-Control-Allow-Credentials: true` on demo-capable allowlisted origins.
 
 **Change log v0.9.100 (2026-12-06, Related: #2688):** Add `SPEC-006-R030` (Router Backend Phase A) and amend §1.6 and §5.5.1. Configures router-only catalog models served via the gateway's outbound router adapter on `POST /v1/chat/completions` and discovered in `GET /v1/models` for authenticated prepaid (`SPEC-052`) and stake-allowance (`SPEC-050`) accounts. Requests to router-only models refuse demo, free donation, `WalletSession` (`mps_`), Trusted Pool, `relay_blind`/privacy-class, and wholesale postpaid callers fail-closed; accept and clamp `max_completion_tokens`; strip caller identifiers (`user`); force `store: false`; isolate prefix cache keys with a rotating HMAC key; zero client-visible `usage.prompt_tokens_details.cached_tokens`; journal holds write-ahead before dispatch (`0` retries); and surface `GET /v1/receipts/{request_id}` with `receipt: "none"` and `settlement_outcome: "gateway_metered"`. §1.6 property 13 discloses that router-only requests traverse the external router backend in plaintext with no hardware attestation, no signed provider receipt, and gateway-metered settlement.
 
@@ -3262,10 +3264,10 @@ Token format:
 Payload JSON MUST include:
 
 ```json
-{"v":1,"ip":"1.2.3.4","iat":1710000000,"exp":1710086400}
+{"v":2,"sid":"<128-bit hex>","ip":"1.2.3.4","iat":1710000000,"exp":1710086400}
 ```
 
-For IPv6 clients, the `ip` value MAY be the /64 prefix instead of the full address.
+(`v: 1` tokens without `sid` remain accepted until expiry.) For IPv6 clients, the `ip` value MAY be the `/64` prefix instead of the full address.
 
 The HMAC MUST be computed over the payload bytes using `auth.demo.signing_secret`.
 
@@ -3275,15 +3277,19 @@ The gateway MUST issue tokens from:
 POST /auth/demo-session
 ```
 
+`POST /auth/demo-session` MUST also set a `HttpOnly`, `SameSite=Lax`, `Path=/` (and `Secure` on HTTPS public URLs) binding cookie `mp_demo_session` whose HMAC is domain-separated (`demo-cookie-v1:`) and binds the same `sid` and `exp`. Demo-capable endpoints (`/auth/demo-session`, `/v1/chat/completions`, `/v1/models`, `/v1/feedback`) MUST emit `Access-Control-Allow-Credentials: true` for allowlisted origins while `/v1/status` keeps `Access-Control-Allow-Credentials: false`.
+
 `POST /auth/demo-session` MUST be rate-limited per IP, default 10 requests per IP per hour.
 
 The token maximum TTL is 24 hours.
 
-Validation MUST check signature, expiry, and client IP or IPv6 /64 prefix match.
+Validation MUST check signature and expiry, and MUST either:
+1. Verify a supplied `mp_demo_session` cookie (failing closed with `401 invalid_demo_token` without IP fallback if invalid, expired, or mismatched), accepting across client IP/subnet changes when both token and cookie share the verified `sid`; or
+2. When no `mp_demo_session` cookie is present, enforce a `/24` IPv4 or `/64` IPv6 subnet match between the token `ip` and request client IP.
 
-The operator MAY rotate `auth.demo.signing_secret`; existing demo tokens invalidate immediately.
+The operator MAY rotate `auth.demo.signing_secret`; existing demo tokens and binding cookies invalidate immediately.
 
-The gateway MUST combine demo token identity with client IP for quota enforcement.
+The gateway MUST combine demo token identity with the bound session/IP for quota enforcement.
 
 ---
 
@@ -5819,12 +5825,15 @@ read returns only the authenticated account's rows; another account's swarm with
 the same `swarm_id` MUST NOT affect it, and a `swarm_id` the account has not used
 is `404` `swarm_not_found`.
 
-## SPEC-006-R030 — Router Backend Phase A: router-only chat completions, isolated routed billing, and privacy-preserving passthrough
+## SPEC-006-R030 — Router Backend: router-only chat completions, dual-tier spillover, isolated routed billing, and privacy-preserving passthrough
 
-When `router_backend.enabled: true`, the gateway exposes configured router-only
+When `router_backend.enabled: true`, the gateway exposes configured routed
 catalog models for `POST /v1/chat/completions` and merges them into
-`GET /v1/models` without enabling dual-tier Apple Silicon spillover, TEE pinning,
-or routed `/v1/messages` and `/v1/responses` (deferred to later phases).
+`GET /v1/models`. Models configured with `allow_spillover: true` route to
+Apple Silicon first when capacity is available and spill over to the routed
+backend only on local capacity saturation with zero prior provider dispatch;
+TEE pinning and routed `/v1/messages` / `/v1/responses` remain deferred to
+later phases.
 
 1. **Discovery (`GET /v1/models`) and status (`GET /v1/status`, `/healthz`).**
    Enabled router-only model entries are appended additively to `GET /v1/models`
@@ -5879,9 +5888,19 @@ or routed `/v1/messages` and `/v1/responses` (deferred to later phases).
      `usage.prompt_tokens_details.cached_tokens` or `cached_prompt_tokens` MUST
      be overwritten to `0` on the buyer response and SSE usage chunk.
 5. **Concurrency and breaker isolation.** Outbound router calls pass through a
-   dedicated global semaphore, per-model semaphore, and circuit breaker isolated
-   from coordinator pools.
-6. **Private demand telemetry & stats.** Completed and failed routed requests
+   dedicated global semaphore, per-model semaphore, and per-upstream circuit
+   breaker keyed by resolved endpoint `base_url` (`router_backend.models[].base_url`
+   and optional `router_backend.models[].api_key` `env:` override, defaulting to
+   `router_backend.base_url` and `router_backend.api_key`), isolated from coordinator
+   pools and from failures on unrelated upstream endpoints.
+6. **Apple Silicon-first → routed spillover (`allow_spillover: true`).**
+   When a model is served by Apple Silicon providers (`coordinatorServesModel == true`)
+   and is configured with `router_backend.models[].allow_spillover: true`, requests
+   MUST dispatch to the Apple Silicon coordinator path first. Only when:
+   - Gateway model-shared concurrency (`acquireModelSlot`) saturates with `errModelAtCapacity` (not `account_concurrency_exceeded`), OR
+   - The coordinator returns HTTP `503` or `429` AND BOTH `!priorProviderDispatch` (no earlier retry attempt dispatched to a provider) AND `X-MacProvider-Settlement-No-Prior-Dispatch == "1"` hold,
+   and the caller is eligible (authenticated non-wholesale API key on `/v1/chat/completions`, default `pool` privacy mode, no Trusted Pool/engine selector, no swarm affinity), the gateway MAY attempt `tryRoutedSpilloverChat`. If routed admission or availability declines, spillover MUST fail back cleanly without mutating the HTTP response so the caller receives the original saturation response; once routed admission succeeds, the gateway MUST refund any local quota reservation and release any held local model slot before journaling `EffectRoutedDispatch` and dispatching upstream.
+7. **Private demand telemetry & stats.** Completed and failed routed requests
    record gateway `demand_events` with `served_path = "routed"` for the caller's
    `/v1/usage` breakdown, without storing raw prompts, outputs, or upstream host
    metadata.

@@ -2149,6 +2149,24 @@ func (s *Store) refundReservation(ctx context.Context, reservation storage.Activ
 	return tx.Commit()
 }
 
+// DeleteUncommittedSpilloverClaim removes a zero-token active claim inserted
+// before routed admission when admission is refused before dispatch, so a
+// buyer retry after transient admission rejection is not poisoned with 409.
+func (s *Store) DeleteUncommittedSpilloverClaim(ctx context.Context, accountID, requestID string, createdAt time.Time) error {
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM quota_reservations
+		WHERE account_id = ? AND request_id = ? AND created_at = ? AND status = 'active' AND reserved_tokens = 0`,
+		accountID, requestID, encodeTime(createdAt.UTC())); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // RefundDemoReservation is the demo-specific quota release path. Keeping it
 // distinct prevents an operator drain from accidentally treating a wallet or
 // ordinary account reservation as a demo reservation based only on caller

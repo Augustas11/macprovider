@@ -413,7 +413,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.routerBackend != nil {
-		if _, isRouted := s.routerBackend.matchModel(chat.Model); isRouted {
+		if modelCfg, isRouted := s.routerBackend.matchModel(chat.Model); isRouted &&
+			!(modelCfg.AllowSpillover && hasNonEmptyHeaderValue(r.Header, poolSelectHeader)) {
 			coordServes, poolErr := s.coordinatorServesModel(r.Context(), chat.Model)
 			if poolErr != nil {
 				demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
@@ -648,6 +649,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			demand.markGatewayFailure(http.StatusTooManyRequests, concurrencyErrCode)
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", concurrencyErrCode, concurrencyErrMsg)
 			return
+		}
+		if r.Context().Err() == nil {
+			if modelCfg, eligible := s.isRoutedSpilloverEligible(r, authn, subject, requestedPrivacy, poolID, engineClass, chat); eligible {
+				if s.tryRoutedSpilloverChat(w, r, modelCfg, subject, body, chat, demand, true, func() {
+					clearSpilloverHeaders(w.Header())
+				}) {
+					return
+				}
+			}
 		}
 		demand.markGatewayFailure(http.StatusTooManyRequests, "no_provider_available")
 		writeModelAtCapacity(w, model)
@@ -988,6 +998,42 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// the closure reads the field after that on every path that reads it
 	// (SPEC-006-R028 served path).
 	defer func() { timing.observeCoordinatorTrailers(resp.Trailer) }()
+	if (resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests) &&
+		!priorProviderDispatch &&
+		strings.TrimSpace(resp.Header.Get(settlementNoPriorDispatchHeader)) == "1" {
+		if modelCfg, eligible := s.isRoutedSpilloverEligible(r, authn, subject, requestedPrivacy, poolID, engineClass, chat); eligible {
+			peekBody, peekErr := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
+			if peekErr == nil {
+				code := openAIErrorCode(peekBody)
+				if code == "no_provider_available" || code == "rate_limited" {
+					if s.tryRoutedSpilloverChat(w, r, modelCfg, subject, body, chat, demand, false, func() {
+						_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+						_ = resp.Body.Close()
+						refundErr := s.refundWalletAwareReservation(subject, requestID(r))
+						if refundErr != nil {
+							refundErr = s.refundWalletAwareReservation(subject, requestID(r))
+						}
+						if refundErr != nil {
+							slog.Warn("failed to refund local reservation during Point B spillover commit",
+								"account_id", subject.AccountID, "request_id", requestID(r), "error", refundErr)
+						}
+						releaseModelSlot()
+						clearSpilloverHeaders(w.Header())
+					}) {
+						return
+					}
+				}
+			}
+			origBody := resp.Body
+			resp.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: io.MultiReader(bytes.NewReader(peekBody), origBody),
+				Closer: origBody,
+			}
+		}
+	}
 	s.noteAllowanceResponse(r, &subject, resp)
 	if priorProviderDispatch {
 		if resp.Header == nil {

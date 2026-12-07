@@ -828,7 +828,7 @@ func TestRouterBackendAuditRemediationSuite(t *testing.T) {
 	if rec := postChat(key, "", nil, `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`); rec.Code != http.StatusBadGateway {
 		t.Fatalf("empty_choices expected 502, got %d", rec.Code)
 	}
-	srv.routerBackend.recordSuccess()
+	srv.routerBackend.recordSuccess(strings.TrimRight(upstreamSrv.URL, "/"))
 
 	// C2 + H2 + H3: Multi-line SSE data + trailing empty usage preserves (14,6), and SQLite demand_events records success.
 	upstreamMode.Store("sse_trailing_empty_and_multiline")
@@ -849,7 +849,7 @@ func TestRouterBackendAuditRemediationSuite(t *testing.T) {
 	if recSSEFail.Code != http.StatusOK {
 		t.Fatalf("SSE fail header expected 200, got %d", recSSEFail.Code)
 	}
-	srv.routerBackend.recordSuccess()
+	srv.routerBackend.recordSuccess(strings.TrimRight(upstreamSrv.URL, "/"))
 	sqlDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -874,7 +874,7 @@ func TestRouterBackendAuditRemediationSuite(t *testing.T) {
 	if rec402.Code != http.StatusBadGateway || strings.Contains(rec402.Body.String(), "secret-details") {
 		t.Fatalf("upstream 402 expected scrubbed 502, got %d %s", rec402.Code, rec402.Body.String())
 	}
-	srv.routerBackend.recordSuccess()
+	srv.routerBackend.recordSuccess(strings.TrimRight(upstreamSrv.URL, "/"))
 
 	// M2 + M4: Swarm header, Engine-Select header, max_tokens:0, and image_url rejected cleanly before admit/upstream.
 	hitsBeforeGates := upstreamHits.Load()
@@ -968,14 +968,14 @@ func TestRouterBackendAuditRemediationSuite(t *testing.T) {
 	closeStatus.Store(http.StatusOK)
 
 	// H3: Client disconnect does NOT trip circuit breaker, and pre-response transport failure settles UseBound:false.
-	srv.routerBackend.recordSuccess()
+	srv.routerBackend.recordSuccess(strings.TrimRight(upstreamSrv.URL, "/"))
 	ctxDisc, cancelDisc := context.WithCancel(context.Background())
 	cancelDisc()
 	reqDisc := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctxDisc)
 	reqDisc.Header.Set("Content-Type", "application/json")
 	reqDisc.Header.Set("Authorization", "Bearer "+key)
 	h.ServeHTTP(httptest.NewRecorder(), reqDisc)
-	if srv.routerBackend.breakerOpen(fixedNow()) {
+	if srv.routerBackend.breakerOpen(strings.TrimRight(upstreamSrv.URL, "/"), fixedNow()) {
 		t.Fatal("H3 client disconnect must not open breaker")
 	}
 
@@ -1141,7 +1141,7 @@ func TestRouterBackendRound2RemediationSuite(t *testing.T) {
 		{"sse_error_after_content", true, true, "stream_incomplete"},
 	} {
 		upstreamMode.Store(tc.mode)
-		srv.routerBackend.recordSuccess()
+		srv.routerBackend.recordSuccess(strings.TrimRight(upstreamSrv.URL, "/"))
 		body := `{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":` + map[bool]string{true: "true", false: "false"}[tc.stream] + `,"messages":[{"role":"user","content":"hi"}]}`
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -1156,7 +1156,7 @@ func TestRouterBackendRound2RemediationSuite(t *testing.T) {
 	}
 
 	// R2-L6: SSE trailing all-zero usage preserves prior chunk's (12, 4).
-	srv.routerBackend.recordSuccess()
+	srv.routerBackend.recordSuccess(strings.TrimRight(upstreamSrv.URL, "/"))
 	upstreamMode.Store("sse_trailing_zero_usage")
 	reqZero := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
 	reqZero.Header.Set("Content-Type", "application/json")
@@ -1193,7 +1193,7 @@ func TestRouterBackendRound2RemediationSuite(t *testing.T) {
 	}
 
 	// R3-L2: Leading (0,0) SSE usage chunk before content must NOT latch sawUsage=true; mid-stream error settles at UseBound:true.
-	srv.routerBackend.recordSuccess()
+	srv.routerBackend.recordSuccess(strings.TrimRight(upstreamSrv.URL, "/"))
 	upstreamMode.Store("sse_leading_zero_usage_then_error")
 	reqLeadZero := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
 	reqLeadZero.Header.Set("Content-Type", "application/json")
@@ -1207,7 +1207,7 @@ func TestRouterBackendRound2RemediationSuite(t *testing.T) {
 	}
 
 	// R2-L9: Two mid-stream client disconnects (matching BreakerFailureThreshold=2) must NOT trip breaker and must both settle UseBound:true.
-	srv.routerBackend.recordSuccess()
+	srv.routerBackend.recordSuccess(strings.TrimRight(upstreamSrv.URL, "/"))
 	upstreamMode.Store("sse_mid_disconnect")
 	for attempt := 0; attempt < 2; attempt++ {
 		beforeMid := len(closedReqs)
@@ -1249,7 +1249,7 @@ func TestRouterBackendRound2RemediationSuite(t *testing.T) {
 			t.Fatalf("attempt %d: expected UseBound:true client_disconnect_without_usage, got %+v", attempt, lastMid)
 		}
 	}
-	if srv.routerBackend.breakerOpen(fixedNow()) {
+	if srv.routerBackend.breakerOpen(strings.TrimRight(upstreamSrv.URL, "/"), fixedNow()) {
 		t.Fatal("mid-stream client disconnects must not open breaker")
 	}
 }
@@ -1409,7 +1409,7 @@ func TestRouterBackendRound3TimeoutAndStreamCapSuite(t *testing.T) {
 			t.Fatalf("R3-M1 expected UseBound:true client_disconnect_after_dispatch, got %+v", discClose)
 		}
 	}
-	if srv.routerBackend.breakerOpen(fixedNow()) {
+	if srv.routerBackend.breakerOpen(strings.TrimRight(upstreamSrv.URL, "/"), fixedNow()) {
 		t.Fatal("post-dispatch client disconnects must not open breaker")
 	}
 
@@ -1430,7 +1430,7 @@ func TestRouterBackendRound3TimeoutAndStreamCapSuite(t *testing.T) {
 			t.Fatalf("R4-M1 attempt %d expected 0-credit upstream_header_timeout, got %+v", attempt, nsClose)
 		}
 	}
-	if srv.routerBackend.breakerOpen(fixedNow()) {
+	if srv.routerBackend.breakerOpen(strings.TrimRight(upstreamSrv.URL, "/"), fixedNow()) {
 		t.Fatal("R4-M1 non-stream post-dispatch deadline must not open global breaker")
 	}
 
@@ -1451,7 +1451,7 @@ func TestRouterBackendRound3TimeoutAndStreamCapSuite(t *testing.T) {
 			t.Fatalf("R3-M1 attempt %d expected 0-credit upstream_header_timeout, got %+v", attempt, toClose)
 		}
 	}
-	if !srv.routerBackend.breakerOpen(fixedNow()) {
+	if !srv.routerBackend.breakerOpen(strings.TrimRight(upstreamSrv.URL, "/"), fixedNow()) {
 		t.Fatal("R3-M1 expected stream upstream header timeouts to trip global breaker at threshold=2")
 	}
 }
@@ -1471,5 +1471,435 @@ func (n *sseChunkNotifier) Write(p []byte) (int, error) {
 func (n *sseChunkNotifier) Flush() {
 	if f, ok := n.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
+	}
+}
+
+func TestRouterBackendPhaseBPerModelAndSpillover(t *testing.T) {
+	var hitsA, hitsB atomic.Int32
+	var authA, authB atomic.Value
+	var modeA atomic.Value
+	modeA.Store("ok")
+
+	upstreamA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitsA.Add(1)
+		authA.Store(r.Header.Get("Authorization"))
+		if modeA.Load().(string) == "500" {
+			http.Error(w, "upstream A down", http.StatusInternalServerError)
+			return
+		}
+		var req map[string]any
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &req)
+		if stream, _ := req["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"spilled-sse\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":      "cmpl-a",
+			"object":  "chat.completion",
+			"model":   req["model"],
+			"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "from-A"}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14},
+		})
+	}))
+	defer upstreamA.Close()
+
+	upstreamB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitsB.Add(1)
+		authB.Store(r.Header.Get("Authorization"))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":      "cmpl-b",
+			"object":  "chat.completion",
+			"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "from-B"}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11},
+		})
+	}))
+	defer upstreamB.Close()
+
+	var coordChatMode atomic.Value
+	coordChatMode.Store("ok")
+	var coordAttempt atomic.Int32
+	var admitMode atomic.Value
+	admitMode.Store("ok")
+	var closedMu sync.Mutex
+	var closed []routedBillingCloseRequest
+	slotHoldCh := make(chan struct{})
+	slotEnteredCh := make(chan struct{}, 2)
+
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"object": "list",
+				"data": []any{
+					map[string]any{"id": "zai-org/glm-5.3-flash-uncensored", "object": "model"},
+				},
+			})
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"pool": []any{
+					map[string]any{
+						"provider_id":      "p-apple-1",
+						"model_id":         "zai-org/glm-5.3-flash-uncensored",
+						"state":            "ready",
+						"routing_eligible": true,
+						"slots_free":       1,
+						"slots_total":      1,
+					},
+				},
+			})
+		case "/internal/routing":
+			writeJSON(w, http.StatusOK, map[string]any{"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800}})
+		case "/internal/routed-billing/admit":
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if admitMode.Load().(string) == "unsupported" {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": map[string]string{"type": "permission_error", "code": "routed_model_billing_unsupported", "message": "unsupported"}})
+				return
+			}
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "rh_" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, NormalizedModel: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 500,
+			})
+		case "/internal/routed-billing/close":
+			var req routedBillingCloseRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			closedMu.Lock()
+			closed = append(closed, req)
+			closedMu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		case "/v1/chat/completions":
+			mode := coordChatMode.Load().(string)
+			switch mode {
+			case "ok":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id":      "cmpl-apple",
+					"object":  "chat.completion",
+					"model":   "zai-org/glm-5.3-flash-uncensored",
+					"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "from-apple"}, "finish_reason": "stop"}},
+					"usage":   map[string]any{"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+				})
+			case "block_slot":
+				slotEnteredCh <- struct{}{}
+				<-slotHoldCh
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id":      "cmpl-apple-slot",
+					"object":  "chat.completion",
+					"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": "from-apple"}, "finish_reason": "stop"}},
+					"usage":   map[string]any{"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+				})
+			case "503_no_prior":
+				w.Header().Set(settlementNoPriorDispatchHeader, "1")
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"type": "service_unavailable", "code": "no_provider_available", "message": "full"}})
+			case "429_no_prior":
+				w.Header().Set(settlementNoPriorDispatchHeader, "1")
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{"type": "rate_limit_exceeded", "code": "no_provider_available", "message": "full"}})
+			case "503_missing_marker":
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"type": "service_unavailable", "code": "no_provider_available", "message": "maybe dispatched"}})
+			case "503_tier2_mismatch":
+				w.Header().Set(settlementNoPriorDispatchHeader, "1")
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"type": "service_unavailable", "code": "tier2_hash_mismatch", "message": "tier2 mismatch"}})
+			case "retry_502_then_503":
+				if coordAttempt.Add(1) == 1 {
+					// First attempt had provider dispatch (no no-prior marker) -> sets priorProviderDispatch=true.
+					writeJSON(w, http.StatusBadGateway, map[string]any{"error": map[string]any{"type": "upstream_error", "code": "provider_error", "message": "failed"}})
+					return
+				}
+				// Even if second attempt stamps no-prior marker, priorProviderDispatch=true MUST block spillover.
+				w.Header().Set(settlementNoPriorDispatchHeader, "1")
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"type": "service_unavailable", "code": "no_provider_available", "message": "full"}})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer coordSrv.Close()
+
+	jnl, err := journal.Open(journal.Options{Dir: t.TempDir(), Fsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jnl.Close()
+
+	cfg := config.Default()
+	cfg.Features.RelayBlindRequests.Enabled = false
+	cfg.Features.PrivacyClass.Enabled = false
+	cfg.Auth.KeyHashSecret = "test-key-hash-secret"
+	cfg.Auth.Demo.SigningSecret = "test-demo-secret"
+	cfg.Coordinator.OperatorKey = "operator-key"
+	cfg.Coordinator.ServiceToken = "service-token"
+	cfg.Auth.WholesaleAccountIDs = []string{"acct-wholesale-b"}
+	cfg.Retry503.Enabled = true
+	cfg.Retry503.MaxAttempts = 2
+	cfg.Retry503.BackoffBaseMs = 1
+	cfg.Retry503.BackoffMaxMs = 2
+	cfg.Limits.ModelSharedConcurrency = map[string]config.ModelSharedConcurrency{
+		"zai-org/glm-5.3-flash-uncensored": {MaxInFlight: 1},
+	}
+	testRouterBackendConfig(coordSrv.URL, upstreamA.URL)(&cfg)
+	cfg.RouterBackend.Models = []config.RouterBackendModelConfig{
+		{
+			ID: "routed/model-a", UpstreamID: "up-a", BaseURL: upstreamA.URL, APIKey: "key-a",
+			MaxOutputTokens: 2048, ContextWindow: 131072,
+		},
+		{
+			ID: "routed/model-b", UpstreamID: "up-b", BaseURL: upstreamB.URL, APIKey: "key-b",
+			MaxOutputTokens: 2048, ContextWindow: 131072,
+		},
+		{
+			ID: "zai-org/glm-5.3-flash-uncensored", UpstreamID: "glm-5.3-flash-abliterated",
+			BaseURL: upstreamA.URL, APIKey: "key-a", AllowSpillover: true,
+			MaxOutputTokens: 2048, ContextWindow: 131072,
+		},
+	}
+	dbPath := t.TempDir() + "/gw.db"
+	cfg.Storage.DBPath = dbPath
+	store, err := sqlite.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	srv := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithSettlementJournal(jnl))
+	srv.modelSlotWait = 20 * time.Millisecond
+	srv.routerBackend.client = upstreamA.Client()
+	h := srv.Handler()
+
+	key := createAccountAndKey(t, store, cfg, "acct-spill")
+	key2 := createAccountAndKey(t, store, cfg, "acct-spill-2")
+	wsKey := createAccountAndKey(t, store, cfg, "acct-wholesale-b")
+	demoMgr := auth.NewDemoManager(cfg.Auth.Demo.SigningSecret)
+	demoTok, _, err := demoMgr.Issue("192.0.2.20", fixedNow(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var msgSeq atomic.Int32
+	post := func(bearer, demo, model string, stream bool, hdrs map[string]string) *httptest.ResponseRecorder {
+		seq := msgSeq.Add(1)
+		body := `{"model":"` + model + `","stream":` + map[bool]string{true: "true", false: "false"}[stream] + `,"messages":[{"role":"user","content":"hi-` + string(rune('a'+seq)) + `"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		if demo != "" {
+			req.Header.Set("X-Demo-Token", demo)
+			req.RemoteAddr = "192.0.2.20:4321"
+		}
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Per-model endpoint + auth routing and per-upstream breaker isolation.
+	if rec := post(key, "", "routed/model-a", false, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from-A") {
+		t.Fatalf("model-a status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := authA.Load().(string); got != "Bearer key-a" {
+		t.Fatalf("upstreamA auth=%q, want Bearer key-a", got)
+	}
+	modeA.Store("500")
+	for i := 0; i < 2; i++ {
+		if rec := post(key, "", "routed/model-a", false, nil); rec.Code != http.StatusBadGateway {
+			t.Fatalf("model-a fail %d status=%d", i, rec.Code)
+		}
+	}
+	if !srv.routerBackend.breakerOpen(upstreamA.URL, fixedNow()) {
+		t.Fatal("expected upstreamA breaker open")
+	}
+	if rec := post(key, "", "routed/model-b", false, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from-B") {
+		t.Fatalf("model-b must stay isolated when upstreamA breaker is open, got %d %s", rec.Code, rec.Body.String())
+	}
+	if got := authB.Load().(string); got != "Bearer key-b" {
+		t.Fatalf("upstreamB auth=%q, want Bearer key-b", got)
+	}
+	modeA.Store("ok")
+	srv.routerBackend.recordSuccess(upstreamA.URL)
+
+	// 2. Apple Silicon healthy -> stays on coordinator, zero routed calls.
+	beforeA := hitsA.Load()
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from-apple") {
+		t.Fatalf("healthy apple expected 200 from-apple, got %d %s", rec.Code, rec.Body.String())
+	}
+	if hitsA.Load() != beforeA {
+		t.Fatalf("healthy apple hit routed upstream: %d -> %d", beforeA, hitsA.Load())
+	}
+
+	// 3. Coordinator 503 and 429 with X-MacProvider-Settlement-No-Prior-Dispatch: 1 -> spills over cleanly (non-stream & stream) & refunds local quota.
+	coordChatMode.Store("503_no_prior")
+	closedMu.Lock()
+	closedBefore := len(closed)
+	closedMu.Unlock()
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from-A") {
+		t.Fatalf("503 spillover expected 200 from-A, got %d %s", rec.Code, rec.Body.String())
+	}
+	coordChatMode.Store("429_no_prior")
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", true, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "spilled-sse") || !strings.Contains(rec.Body.String(), "[DONE]") {
+		t.Fatalf("429 stream spillover expected 200 spilled-sse, got %d %s", rec.Code, rec.Body.String())
+	}
+	closedMu.Lock()
+	if len(closed) != closedBefore+2 {
+		closedMu.Unlock()
+		t.Fatalf("expected 2 routed closes after spillover, got %d", len(closed)-closedBefore)
+	}
+	closedMu.Unlock()
+	usedTok, reservedTok, err := store.DailyUsage(context.Background(), "acct-spill", fixedNow().UTC().Format("2006-01-02"))
+	if err != nil || usedTok != 7 || reservedTok != 0 {
+		t.Fatalf("expected used=7 reserved=0 after spillover refund, got used=%d reserved=%d err=%v", usedTok, reservedTok, err)
+	}
+
+	// 4. Double proof: missing no-prior-dispatch header OR priorProviderDispatch=true blocks spillover.
+	beforeBlocked := hitsA.Load()
+	coordChatMode.Store("503_missing_marker")
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, nil); rec.Code != http.StatusBadGateway {
+		t.Fatalf("missing no-prior marker expected 502 (no spillover), got %d %s", rec.Code, rec.Body.String())
+	}
+	coordAttempt.Store(0)
+	coordChatMode.Store("retry_502_then_503")
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, nil); rec.Code != http.StatusServiceUnavailable && rec.Code != http.StatusBadGateway {
+		t.Fatalf("priorProviderDispatch=true expected 502/503 (no spillover), got %d %s", rec.Code, rec.Body.String())
+	}
+	if hitsA.Load() != beforeBlocked {
+		t.Fatalf("double-proof guard leaked %d routed calls", hitsA.Load()-beforeBlocked)
+	}
+
+	// 5. Free/unfunded user (admit returns routed_model_billing_unsupported) + demo + wholesale preserve original 503 (never 403).
+	coordChatMode.Store("503_no_prior")
+	admitMode.Store("unsupported")
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, nil); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unfunded spillover bailout expected original 503, got %d %s", rec.Code, rec.Body.String())
+	}
+	admitMode.Store("ok")
+	if rec := post("", demoTok, "zai-org/glm-5.3-flash-uncensored", false, nil); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("demo expected original 503, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post(wsKey, "", "zai-org/glm-5.3-flash-uncensored", false, nil); rec.Code != http.StatusServiceUnavailable && rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("wholesale expected original 503/429, got %d %s", rec.Code, rec.Body.String())
+	}
+	if hitsA.Load() != beforeBlocked {
+		t.Fatalf("ineligible callers hit routed upstream: %d -> %d", beforeBlocked, hitsA.Load())
+	}
+
+	// 6. Gateway acquireModelSlot capacity saturation spills over cleanly without touching coordinator.
+	coordChatMode.Store("block_slot")
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		_ = post(key, "", "zai-org/glm-5.3-flash-uncensored", false, nil)
+	}()
+	<-slotEnteredCh
+	if rec := post(key2, "", "zai-org/glm-5.3-flash-uncensored", false, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from-A") {
+		close(slotHoldCh)
+		<-holderDone
+		t.Fatalf("model slot saturation expected spillover 200 from-A, got %d %s", rec.Code, rec.Body.String())
+	} else {
+		// Demand telemetry must preserve served_path = 'routed' and recognized model id.
+		spillReqID := rec.Header().Get("X-Request-ID")
+		var gotModel, gotServedPath string
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			close(slotHoldCh)
+			<-holderDone
+			t.Fatalf("open sqlite: %v", err)
+		}
+		err = rawDB.QueryRow(`SELECT requested_model, served_path FROM demand_events WHERE request_id = ?`, spillReqID).Scan(&gotModel, &gotServedPath)
+		_ = rawDB.Close()
+		if err != nil || gotModel != "zai-org/glm-5.3-flash-uncensored" || gotServedPath != "routed" {
+			close(slotHoldCh)
+			<-holderDone
+			t.Fatalf("Point A demand_events=(%q, %q, err=%v), want (zai-org/glm-5.3-flash-uncensored, routed)", gotModel, gotServedPath, err)
+		}
+		// 7. Cross-path X-Request-ID double-bill protection: Point A commit blocks Apple Silicon replay (409).
+		close(slotHoldCh)
+		<-holderDone
+		coordChatMode.Store("ok")
+		if replay := post(key2, "", "zai-org/glm-5.3-flash-uncensored", false, map[string]string{"X-Request-ID": spillReqID}); replay.Code != http.StatusConflict {
+			t.Fatalf("Point A -> Apple Silicon replay with same X-Request-ID expected 409, got %d %s", replay.Code, replay.Body.String())
+		}
+	}
+
+	// Verify Point B spillover also preserves served_path = 'routed' and scrubs coordinator failure fields.
+	coordChatMode.Store("503_no_prior")
+	pointBRec := post(key2, "", "zai-org/glm-5.3-flash-uncensored", false, nil)
+	if pointBRec.Code != http.StatusOK {
+		t.Fatalf("Point B spillover expected 200, got %d %s", pointBRec.Code, pointBRec.Body.String())
+	}
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	var pbModel, pbPath, pbFailure string
+	err = rawDB.QueryRow(`SELECT requested_model, served_path, failure_reason FROM demand_events WHERE request_id = ?`, pointBRec.Header().Get("X-Request-ID")).Scan(&pbModel, &pbPath, &pbFailure)
+	_ = rawDB.Close()
+	if err != nil || pbModel != "zai-org/glm-5.3-flash-uncensored" || pbPath != "routed" || pbFailure != "" {
+		t.Fatalf("Point B demand_events=(%q, %q, %q, err=%v), want (zai-org/glm-5.3-flash-uncensored, routed, empty failure)", pbModel, pbPath, pbFailure, err)
+	}
+
+	// 8. Point B refuses non-capacity error codes (e.g. tier2_hash_mismatch) even with 503 + no-prior marker.
+	beforeTier2 := hitsA.Load()
+	coordChatMode.Store("503_tier2_mismatch")
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, nil); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "tier2_hash_mismatch") {
+		t.Fatalf("503_tier2_mismatch must return original 503 without spillover, got %d %s", rec.Code, rec.Body.String())
+	}
+	if hitsA.Load() != beforeTier2 {
+		t.Fatalf("503_tier2_mismatch spilled to routed upstream (%d -> %d)", beforeTier2, hitsA.Load())
+	}
+
+	// 9. Idempotency-Key blocks spillover on Point B and dedupes deterministically on router-only models.
+	coordChatMode.Store("503_no_prior")
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, map[string]string{"Idempotency-Key": "idem-no-spill"}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("Idempotency-Key on Point B expected 503 no spillover, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post(key, "", "routed/model-a", false, map[string]string{"Idempotency-Key": "idem-router-only"}); rec.Code != http.StatusOK {
+		t.Fatalf("first router-only Idempotency-Key expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post(key, "", "routed/model-a", false, map[string]string{"Idempotency-Key": "idem-router-only"}); rec.Code != http.StatusConflict {
+		t.Fatalf("second router-only Idempotency-Key expected 409, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 10. Apple Silicon -> Point A replay with same X-Request-ID returns 409 (never double-bills);
+	//     uncommitted Point A admission refusal cleans up claim so subsequent retry succeeds.
+	coordChatMode.Store("ok")
+	const crossAppleID = "11111111-1111-4111-8111-111111111111"
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, map[string]string{"X-Request-ID": crossAppleID}); rec.Code != http.StatusOK {
+		t.Fatalf("Apple Silicon request expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	coordChatMode.Store("block_slot")
+	slotHoldCh2 := make(chan struct{})
+	slotEnteredCh2 := make(chan struct{})
+	slotEnteredCh = slotEnteredCh2
+	slotHoldCh = slotHoldCh2
+	holderDone2 := make(chan struct{})
+	go func() {
+		defer close(holderDone2)
+		_ = post(key2, "", "zai-org/glm-5.3-flash-uncensored", false, nil)
+	}()
+	<-slotEnteredCh2
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, map[string]string{"X-Request-ID": crossAppleID}); rec.Code != http.StatusConflict {
+		close(slotHoldCh2)
+		<-holderDone2
+		t.Fatalf("Apple Silicon -> Point A replay with same X-Request-ID expected 409, got %d %s", rec.Code, rec.Body.String())
+	}
+	admitMode.Store("unsupported")
+	const uncommitID = "22222222-2222-4222-8222-222222222222"
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, map[string]string{"X-Request-ID": uncommitID}); rec.Code != http.StatusTooManyRequests {
+		close(slotHoldCh2)
+		<-holderDone2
+		t.Fatalf("Point A uncommitted admit failure expected 429 no_provider_available, got %d %s", rec.Code, rec.Body.String())
+	}
+	admitMode.Store("ok")
+	close(slotHoldCh2)
+	<-holderDone2
+	coordChatMode.Store("ok")
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, map[string]string{"X-Request-ID": uncommitID}); rec.Code != http.StatusOK {
+		t.Fatalf("retry after uncommitted Point A failure expected 200, got %d %s", rec.Code, rec.Body.String())
 	}
 }

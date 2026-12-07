@@ -16,6 +16,10 @@ func TestKnownDemandModelIDMatchesCatalogSpellings(t *testing.T) {
 		"qwen3.6-27b", "qwen/qwen3.6-27b", "QWEN/Qwen3.6-27B", "mlx-community/Qwen3.6-27B-4bit",
 		"Hygaard/Sage-S2.1-Flash-oQ4e-mtp", "hygaard/sage-s2.1-flash-oq4e-mtp", "sage-s2.1-flash-oq4e-mtp",
 		"glm-5.3-flash", "ZAI-ORG/GLM-5.3-Flash", "google/gemma-4-26b-a4b-it", "google-gemma-4-26b-a4b-it",
+		"openai/gpt-6.2-astra", "gpt-6.2-astra", "anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5",
+		"anthropic/claude-fable-5.2", "google/gemini-4-neon", "gemini-4-neon", "z-ai/glm-5.3", "z-ai/glm-5.2",
+		"moonshotai/kimi-k3", "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4-pro-0813",
+		"moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4.1-flash-uncensored-tee",
 		"llama", "test-model",
 	} {
 		if !KnownDemandModelID(model) {

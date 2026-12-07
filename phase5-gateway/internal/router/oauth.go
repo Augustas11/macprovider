@@ -274,7 +274,7 @@ func (s *Server) handleDemoSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "server_error", "demo_session_check_failed", "Could not check demo session limit")
 		return
 	}
-	token, expires, err := s.demoMgr.Issue(ip, now, 24*time.Hour)
+	token, cookieVal, expires, err := s.demoMgr.IssueWithCookie(ip, now, 24*time.Hour)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "demo_token_issuance_failed", "Could not issue demo token")
 		return
@@ -283,6 +283,15 @@ func (s *Server) handleDemoSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "server_error", "demo_session_record_failed", "Could not record demo session")
 		return
 	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     auth.DemoCookieName,
+		Value:    cookieVal,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   s.secureCookies(),
+		MaxAge:   int((24 * time.Hour).Seconds()),
+	})
 	setNoStoreHeaders(w.Header())
 	writeJSON(w, http.StatusCreated, map[string]any{"demo_token": token, "expires_at": expires.Format(time.RFC3339)})
 }

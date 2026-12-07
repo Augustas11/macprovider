@@ -916,6 +916,23 @@ class RouterBackendConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(pcc.Refused, "positive integer"):
             bad = dict(self.SAMPLE, models=[dict(self.SAMPLE["models"][0], context_window=-1)])
             pcc.rb_validate(bad)
+        with self.assertRaisesRegex(pcc.Refused, r"models\[0\]\.base_url"):
+            bad = dict(self.SAMPLE, models=[dict(self.SAMPLE["models"][0], base_url="http://remote.example.invalid/v1")])
+            pcc.rb_validate(bad)
+        with self.assertRaisesRegex(pcc.Refused, r"models\[0\]\.api_key"):
+            bad = dict(self.SAMPLE, models=[dict(self.SAMPLE["models"][0], api_key="sk-literal-secret")])
+            pcc.rb_validate(bad)
+
+        ok = dict(self.SAMPLE, models=[dict(
+            self.SAMPLE["models"][0],
+            base_url="http://127.0.0.1:18080/_relay/text",
+            api_key="env:MALIBU_RELAY_API_KEY",
+            allow_spillover=True,
+        )])
+        parsed = pcc.rb_validate(ok)
+        self.assertEqual(parsed["models"][0]["base_url"], "http://127.0.0.1:18080/_relay/text")
+        self.assertEqual(parsed["models"][0]["api_key"], "env:MALIBU_RELAY_API_KEY")
+        self.assertIs(parsed["models"][0]["allow_spillover"], True)
 
     def test_render_gateway_yaml_insert_replace_and_idempotent(self):
         import yaml
@@ -1004,6 +1021,65 @@ class RouterBackendConfigTest(unittest.TestCase):
                 restart_mock.assert_not_called()
             with open(gw_cfg, "rb") as f:
                 self.assertEqual(f.read(), b"listen:\n  port: 8080\n")
+
+    def test_router_backend_alias_normalization_url_fragment_and_per_model_env_preflight(self):
+        import types
+        from contextlib import nullcontext
+        from unittest import mock
+
+        self.assertEqual(pcc._rb_normalize_model_key("z-ai/glm-5.3-flash"), "zai-org/glm-5.3-flash")
+        self.assertEqual(pcc._rb_normalize_model_key("google/gemini-4-neon"), "gemini-4-neon")
+        with self.assertRaisesRegex(pcc.Refused, "query, or fragment"):
+            pcc._rb_validate_url("https://api.example.com/v1?")
+        with self.assertRaisesRegex(pcc.Refused, "query, or fragment"):
+            pcc._rb_validate_url("https://api.example.com/v1#frag")
+
+        cfg = pcc.rb_validate({
+            **self.SAMPLE,
+            "models": [
+                {
+                    "id": "openai/gpt-6.2-astra",
+                    "upstream_id": "gpt-6.2-astra",
+                    "owned_by": "openai",
+                    "base_url": "http://127.0.0.1:18080/_relay/gpt",
+                    "api_key": "env:MALIBU_RELAY_API_KEY",
+                    "max_output_tokens": 4096,
+                    "context_window": 131072,
+                }
+            ],
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chmod(tmp, 0o700)
+            gw_cfg = os.path.join(tmp, "gateway.yaml")
+            staged = os.path.join(tmp, ".router-backend.staging")
+            gw_exe = os.path.join(tmp, "gateway-bin")
+            with open(gw_cfg, "wb") as f:
+                f.write(b"listen:\n  port: 8080\n")
+            with open(staged, "wb") as f:
+                f.write(pcc.rb_canonical(cfg))
+            os.chmod(staged, 0o600)
+            with open(gw_exe, "wb") as f:
+                f.write(b"#!/bin/sh\nexit 0\n")
+            os.chmod(gw_exe, 0o755)
+            args = types.SimpleNamespace(
+                rb_staged=staged,
+                rb_sha256=pcc.rb_digest(cfg),
+                gateway_config=gw_cfg,
+                backup_root=os.path.join(tmp, "backups"),
+                gateway_unit="macprovider-gateway.service",
+            )
+            fake_proc = (
+                gw_exe,
+                {"MALIBU_ROUTER_API_KEY": "k", "MALIBU_ROUTER_CACHE_SECRET": "s"},
+                os.geteuid(),
+                os.getegid(),
+            )
+            with mock.patch.object(pcc, "guard", return_value=nullcontext()), \
+                 mock.patch.object(pcc, "safe_parent"), \
+                 mock.patch.object(pcc, "sc_running_gateway", return_value="123"), \
+                 mock.patch.object(pcc, "_rb_gateway_proc_context", return_value=fake_proc):
+                with self.assertRaisesRegex(pcc.Refused, "MALIBU_RELAY_API_KEY"):
+                    pcc.apply_router_backend(args)
 
 
 if __name__ == "__main__":

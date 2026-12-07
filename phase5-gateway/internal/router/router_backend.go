@@ -25,6 +25,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 const (
@@ -58,9 +59,13 @@ type routerBackendManager struct {
 	acctInFlight    map[string]int
 	cacheSecret     []byte
 
-	breakerMu        sync.Mutex
-	breakerFailures  int
-	breakerOpenUntil time.Time
+	breakerMu sync.Mutex
+	breakers  map[string]*routerBreakerState
+}
+
+type routerBreakerState struct {
+	failures  int
+	openUntil time.Time
 }
 
 func cloneTransportWithHeaderTimeout(d time.Duration) *http.Transport {
@@ -113,6 +118,7 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 		modelSem:        modelSem,
 		acctInFlight:    make(map[string]int),
 		cacheSecret:     []byte(secret),
+		breakers:        make(map[string]*routerBreakerState),
 	}
 }
 
@@ -159,26 +165,54 @@ func (m *routerBackendManager) matchModel(model string) (config.RouterBackendMod
 	return config.RouterBackendModelConfig{}, false
 }
 
-func (m *routerBackendManager) breakerOpen(now time.Time) bool {
-	m.breakerMu.Lock()
-	defer m.breakerMu.Unlock()
-	return !m.breakerOpenUntil.IsZero() && now.Before(m.breakerOpenUntil)
+func (m *routerBackendManager) endpointFor(modelCfg config.RouterBackendModelConfig) (baseURL, apiKey string) {
+	baseURL = strings.TrimSpace(modelCfg.BaseURL)
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(m.cfg.BaseURL)
+	}
+	apiKey = strings.TrimSpace(modelCfg.APIKey)
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(m.cfg.APIKey)
+	}
+	return strings.TrimRight(baseURL, "/"), apiKey
 }
 
-func (m *routerBackendManager) recordSuccess() {
+func (m *routerBackendManager) breakerState(endpoint string) *routerBreakerState {
+	if m.breakers == nil {
+		m.breakers = make(map[string]*routerBreakerState)
+	}
+	st, ok := m.breakers[endpoint]
+	if !ok {
+		st = &routerBreakerState{}
+		m.breakers[endpoint] = st
+	}
+	return st
+}
+
+func (m *routerBackendManager) breakerOpen(endpoint string, now time.Time) bool {
 	m.breakerMu.Lock()
-	m.breakerFailures = 0
-	m.breakerOpenUntil = time.Time{}
+	defer m.breakerMu.Unlock()
+	st := m.breakers[endpoint]
+	return st != nil && !st.openUntil.IsZero() && now.Before(st.openUntil)
+}
+
+func (m *routerBackendManager) recordSuccess(endpoint string) {
+	m.breakerMu.Lock()
+	if st := m.breakers[endpoint]; st != nil {
+		st.failures = 0
+		st.openUntil = time.Time{}
+	}
 	m.breakerMu.Unlock()
 }
 
-func (m *routerBackendManager) recordFailure(now time.Time) {
+func (m *routerBackendManager) recordFailure(endpoint string, now time.Time) {
 	threshold := max(m.cfg.BreakerFailureThreshold, 1)
 	cooldown := time.Duration(max(m.cfg.BreakerCooldownSeconds, 1)) * time.Second
 	m.breakerMu.Lock()
-	m.breakerFailures++
-	if m.breakerFailures >= threshold {
-		m.breakerOpenUntil = now.Add(cooldown)
+	st := m.breakerState(endpoint)
+	st.failures++
+	if st.failures >= threshold {
+		st.openUntil = now.Add(cooldown)
 	}
 	m.breakerMu.Unlock()
 }
@@ -710,6 +744,79 @@ func rebuildAllowlistedToolCalls(raw json.RawMessage) ([]map[string]any, error) 
 	return out, nil
 }
 
+type uncommittedSpilloverClaimDeleter interface {
+	DeleteUncommittedSpilloverClaim(ctx context.Context, accountID, requestID string, createdAt time.Time) error
+}
+
+func deterministicRoutedIdempotencyRequestID(accountID, idempotencyKey string) string {
+	sum := sha256.Sum256([]byte("routed-idem-v1:" + accountID + "\x00" + idempotencyKey))
+	sum[6] = (sum[6] & 0x0f) | 0x50
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}
+
+func (s *Server) isRoutedSpilloverEligible(
+	r *http.Request,
+	authn authResult,
+	subject usageSubject,
+	requestedPrivacy, poolID, engineClass string,
+	chat chatRequest,
+) (config.RouterBackendModelConfig, bool) {
+	if s.routerBackend == nil || r.Context().Err() != nil {
+		return config.RouterBackendModelConfig{}, false
+	}
+	modelCfg, ok := s.routerBackend.matchModel(chat.Model)
+	if !ok || !modelCfg.AllowSpillover {
+		return config.RouterBackendModelConfig{}, false
+	}
+	if authn.Demo || authn.WalletSession != nil || s.isWholesaleAccount(subject.AccountID) {
+		return config.RouterBackendModelConfig{}, false
+	}
+	if requestedPrivacy != privacyModePool || poolID != "" || engineClass != "" {
+		return config.RouterBackendModelConfig{}, false
+	}
+	if strings.TrimSpace(r.Header.Get("Idempotency-Key")) != "" {
+		return config.RouterBackendModelConfig{}, false
+	}
+	if responsesAdapterFromContext(r.Context()) != nil ||
+		anthropicMessagesAdapterFromContext(r.Context()) != nil ||
+		strings.TrimSpace(r.Header.Get(swarmIDHeader)) != "" ||
+		isHostedSwarmSeat(r.Context()) {
+		return config.RouterBackendModelConfig{}, false
+	}
+	if hasNonEmptyHeaderValue(r.Header, poolSelectHeader) ||
+		hasNonEmptyHeaderValue(r.Header, engineSelectHeader) ||
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Engine") {
+		return config.RouterBackendModelConfig{}, false
+	}
+	return modelCfg, true
+}
+
+func clearSpilloverHeaders(h http.Header) {
+	h.Del("X-RateLimit-Limit")
+	h.Del("X-RateLimit-Remaining")
+	h.Del("X-RateLimit-Reset")
+	h.Del(privacyModeHeader)
+	h.Del(privacyModeDisclosureHeader)
+}
+
+func (s *Server) tryRoutedSpilloverChat(
+	w http.ResponseWriter,
+	r *http.Request,
+	modelCfg config.RouterBackendModelConfig,
+	subject usageSubject,
+	rawBody []byte,
+	chat chatRequest,
+	demand *demandTelemetryState,
+	claimLocalReservation bool,
+	onCommit func(),
+) bool {
+	if !modelCfg.AllowSpillover {
+		return false
+	}
+	return s.dispatchRoutedChat(w, r, modelCfg, subject, rawBody, chat, demand, true, claimLocalReservation, onCommit)
+}
+
 func (s *Server) handleRoutedChat(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -720,12 +827,10 @@ func (s *Server) handleRoutedChat(
 	chat chatRequest,
 	demand *demandTelemetryState,
 ) {
-	reqID := requestID(r)
-	gatewayRespID := "chatcmpl-" + reqID
 	modelCfg, _ := s.routerBackend.matchModel(chat.Model)
 	demand.setRoutedPath("routed")
 
-	// Phase A fail-closed account and surface gates.
+	// Fail-closed account and surface gates for router-only requests.
 	if authn.Demo {
 		demand.markGatewayFailure(http.StatusForbidden, "routed_model_demo_forbidden")
 		writeError(w, http.StatusForbidden, "permission_error", "routed_model_demo_forbidden", "Demo callers cannot access routed models")
@@ -761,70 +866,158 @@ func (s *Server) handleRoutedChat(
 		writeError(w, http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Wholesale accounts are unsupported on routed models in Phase A")
 		return
 	}
+	if idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key")); idemKey != "" &&
+		requestIDClass(r) == retry503RequestIDClassGatewayGenerated {
+		routedReqID := deterministicRoutedIdempotencyRequestID(subject.AccountID, idemKey)
+		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, routedReqID))
+		w.Header().Set("X-Request-ID", routedReqID)
+	}
+
+	s.dispatchRoutedChat(w, r, modelCfg, subject, rawBody, chat, demand, false, true, nil)
+}
+
+func (s *Server) dispatchRoutedChat(
+	w http.ResponseWriter,
+	r *http.Request,
+	modelCfg config.RouterBackendModelConfig,
+	subject usageSubject,
+	rawBody []byte,
+	chat chatRequest,
+	demand *demandTelemetryState,
+	spillover bool,
+	claimLocalReservation bool,
+	onCommit func(),
+) bool {
+	reqID := requestID(r)
+	gatewayRespID := "chatcmpl-" + reqID
 
 	if chat.MaxTokens != nil && *chat.MaxTokens <= 0 {
+		if spillover {
+			return false
+		}
 		demand.markGatewayFailure(http.StatusBadRequest, "max_tokens_exceeded")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens_exceeded", "max_tokens must be at least 1")
-		return
+		return true
 	}
 	effectiveMaxTokens := s.effectiveRouterMaxOutputTokens(modelCfg, false)
 	if chat.MaxTokens != nil && *chat.MaxTokens < effectiveMaxTokens {
 		effectiveMaxTokens = *chat.MaxTokens
 	}
 	if mct, present, err := parseOptionalTokenInt(chat.MaxCompletionTokens); err != nil {
+		if spillover {
+			return false
+		}
 		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "max_completion_tokens must be an integer")
-		return
+		return true
 	} else if present {
 		if mct <= 0 {
+			if spillover {
+				return false
+			}
 			demand.markGatewayFailure(http.StatusBadRequest, "max_tokens_exceeded")
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens_exceeded", "max_completion_tokens must be at least 1")
-			return
+			return true
 		}
 		if mct < effectiveMaxTokens {
 			effectiveMaxTokens = mct
 		}
 	}
-	demand.setRequest(chat, "", "", effectiveMaxTokens)
-
 	promptBound := max(promptCapTokens(rawBody), estimatePromptTokens(rawBody))
-	demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
+	if !spillover {
+		demand.setRequest(chat, "", "", effectiveMaxTokens)
+		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
+	}
 
 	now := s.now().UTC()
 	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, modelCfg.UpstreamID, now)
 	upstreamBody, err := buildRoutedRequestPayload(rawBody, chat, modelCfg, effectiveMaxTokens, cacheKey)
 	if err != nil {
+		if spillover {
+			return false
+		}
 		if errors.Is(err, errRoutedUnsupportedMedia) {
 			demand.markGatewayFailure(http.StatusBadRequest, "unsupported_media")
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "unsupported_media", err.Error())
-			return
+			return true
 		}
 		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
-		return
+		return true
 	}
 
-	if s.routerBackend.breakerOpen(now) {
+	endpoint, apiKey := s.routerBackend.endpointFor(modelCfg)
+	if s.routerBackend.breakerOpen(endpoint, now) {
+		if spillover {
+			return false
+		}
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
-		return
+		return true
 	}
 
 	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForAccount(subject.AccountID))
 	if !acquired {
+		if spillover {
+			return false
+		}
 		msg := "Routed backend concurrency limit reached"
 		if slotCode == "account_concurrency_exceeded" {
 			msg = "Account concurrency limit exceeded"
 		}
 		demand.markGatewayFailure(http.StatusTooManyRequests, slotCode)
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", slotCode, msg)
-		return
+		return true
 	}
 	defer release()
 
 	if r.Context().Err() != nil {
+		if spillover {
+			return false
+		}
 		demand.markTerminalOutcome(0, 0, "client_disconnect", true)
-		return
+		return true
+	}
+
+	var claimAt time.Time
+	releaseUncommittedClaim := func() {
+		if !claimLocalReservation {
+			return
+		}
+		if deleter, ok := s.store.(uncommittedSpilloverClaimDeleter); ok {
+			if err := deleter.DeleteUncommittedSpilloverClaim(context.Background(), subject.AccountID, reqID, claimAt); err != nil {
+				slog.Warn("failed to delete uncommitted spillover claim",
+					"account_id", subject.AccountID, "request_id", reqID, "error", err)
+			}
+			return
+		}
+		_ = s.store.RefundReservation(context.Background(), subject.AccountID, reqID, s.now().Unix())
+	}
+	if claimLocalReservation {
+		claimAt = now
+		maxAge := time.Duration(max(s.cfg.Quotas.ReservationMaxAgeHours, 1)) * time.Hour
+		_, claimErr := s.store.ReserveQuota(r.Context(), storage.ReservationRequest{
+			AccountID:       subject.AccountID,
+			RequestID:       reqID,
+			WindowDate:      now.Format("2006-01-02"),
+			RequestedTokens: 0,
+			AllowanceOnly:   true,
+			CreatedAt:       claimAt,
+			ExpiresAt:       claimAt.Add(maxAge),
+		})
+		if errors.Is(claimErr, storage.ErrReservationExists) {
+			demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+			writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID already has an active quota reservation")
+			return true
+		}
+		if claimErr != nil {
+			if spillover {
+				return false
+			}
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "quota_reservation_failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "quota_reservation_failed", "Could not reserve request identity")
+			return true
+		}
 	}
 
 	admitCtx, admitCancel := context.WithTimeout(context.Background(), routedBillingTimeout)
@@ -839,9 +1032,41 @@ func (s *Server) handleRoutedChat(
 	})
 	admitCancel()
 	if admitErr != nil {
+		if admitErr.Status == http.StatusConflict {
+			if claimLocalReservation {
+				if err := s.store.RefundReservation(context.Background(), subject.AccountID, reqID, s.now().Unix()); err != nil {
+					slog.Warn("failed to finalize local conflict claim after routed_hold_conflict",
+						"account_id", subject.AccountID, "request_id", reqID, "error", err)
+				}
+			}
+			if onCommit != nil {
+				onCommit()
+			}
+			demand.markGatewayFailure(admitErr.Status, admitErr.Code)
+			writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
+			return true
+		}
+		releaseUncommittedClaim()
+		if spillover {
+			return false
+		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
-		return
+		return true
+	}
+	if claimLocalReservation {
+		if err := s.store.RefundReservation(context.Background(), subject.AccountID, reqID, s.now().Unix()); err != nil {
+			slog.Warn("failed to close local request-id dedupe claim on routed commit",
+				"account_id", subject.AccountID, "request_id", reqID, "error", err)
+		}
+	}
+	if onCommit != nil {
+		onCommit()
+	}
+	if spillover {
+		demand.resetForRoutedSpillover()
+		demand.setRequest(chat, "", "", effectiveMaxTokens)
+		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
 	}
 	untrack := s.trackRoutedHold(admitResp.HoldID)
 	defer untrack()
@@ -905,7 +1130,7 @@ func (s *Server) handleRoutedChat(
 	if r.Context().Err() != nil {
 		closeHold(0, 0, false, "client_disconnect_pre_dispatch")
 		demand.markTerminalOutcome(0, 0, "client_disconnect", true)
-		return
+		return true
 	}
 
 	journalRec := journal.Record{
@@ -934,7 +1159,7 @@ func (s *Server) handleRoutedChat(
 		}
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Settlement journal unavailable")
-		return
+		return true
 	}
 
 	timeout := time.Duration(max(s.routerBackend.cfg.TimeoutSeconds, 1)) * time.Second
@@ -962,16 +1187,16 @@ func (s *Server) handleRoutedChat(
 			}
 		},
 	}
-	upURL := strings.TrimRight(s.routerBackend.cfg.BaseURL, "/") + "/v1/chat/completions"
+	upURL := endpoint + "/v1/chat/completions"
 	upReq, err := http.NewRequestWithContext(httptrace.WithClientTrace(upCtx, trace), http.MethodPost, upURL, bytes.NewReader(upstreamBody))
 	if err != nil {
 		closeHold(0, 0, false, "request_build_failed")
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend unavailable")
-		return
+		return true
 	}
 	// Only send Authorization, Content-Type, Accept upstream.
-	upReq.Header.Set("Authorization", "Bearer "+s.routerBackend.cfg.APIKey)
+	upReq.Header.Set("Authorization", "Bearer "+apiKey)
 	upReq.Header.Set("Content-Type", "application/json")
 	if chat.Stream {
 		upReq.Header.Set("Accept", "text/event-stream")
@@ -989,26 +1214,26 @@ func (s *Server) handleRoutedChat(
 				closeHold(0, 0, false, "client_disconnect_pre_response")
 			}
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
-			return
+			return true
 		}
 		if errors.Is(upCtx.Err(), context.DeadlineExceeded) || isTimeoutError(err) {
-			// Do not strike the global circuit breaker on post-dispatch non-streaming
+			// Do not strike the upstream circuit breaker on post-dispatch non-streaming
 			// generation deadlines (a slow/large max_tokens generation is buyer-shaped
 			// and must not let one account trip the breaker for all buyers at 0 cost).
 			// Stream header timeouts, dial/TLS timeouts (!reqSent), and 5xx still strike.
 			if chat.Stream || !reqSent || !errors.Is(upCtx.Err(), context.DeadlineExceeded) {
-				s.routerBackend.recordFailure(s.now().UTC())
+				s.routerBackend.recordFailure(endpoint, s.now().UTC())
 			}
 			closeHold(0, 0, false, "upstream_header_timeout")
 			demand.markGatewayFailure(http.StatusGatewayTimeout, "routed_backend_unavailable")
 			writeError(w, http.StatusGatewayTimeout, "api_error", "routed_backend_unavailable", "Routed backend request timed out")
-			return
+			return true
 		}
-		s.routerBackend.recordFailure(s.now().UTC())
+		s.routerBackend.recordFailure(endpoint, s.now().UTC())
 		closeHold(0, 0, false, "upstream_transport_error")
 		demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 		writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend request failed")
-		return
+		return true
 	}
 	defer resp.Body.Close()
 
@@ -1019,11 +1244,11 @@ func (s *Server) handleRoutedChat(
 		resp.StatusCode == http.StatusForbidden ||
 		(resp.StatusCode >= 300 && resp.StatusCode < 400) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		s.routerBackend.recordFailure(s.now().UTC())
+		s.routerBackend.recordFailure(endpoint, s.now().UTC())
 		closeHold(0, 0, false, "upstream_error")
 		demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 		writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend temporarily unavailable")
-		return
+		return true
 	}
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
@@ -1031,7 +1256,7 @@ func (s *Server) handleRoutedChat(
 		status, errType, errCode, msg := scrubRoutedUpstreamError(resp.StatusCode)
 		demand.markGatewayFailure(status, errCode)
 		writeError(w, status, errType, errCode, msg)
-		return
+		return true
 	}
 
 	if !chat.Stream {
@@ -1040,17 +1265,17 @@ func (s *Server) handleRoutedChat(
 			if r.Context().Err() != nil {
 				closeHold(0, 0, true, "client_disconnect_without_usage")
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
-				return
+				return true
 			}
-			s.routerBackend.recordFailure(s.now().UTC())
+			s.routerBackend.recordFailure(endpoint, s.now().UTC())
 			closeHold(0, 0, true, "upstream_read_failed")
 			demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
-			return
+			return true
 		}
 		cleanBytes, pTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSON(respBytes, chat.Model, gatewayRespID)
 		if err != nil {
-			s.routerBackend.recordFailure(s.now().UTC())
+			s.routerBackend.recordFailure(endpoint, s.now().UTC())
 			if errors.Is(err, errRoutedUpstreamErrorPayload) {
 				closeHold(0, 0, false, "upstream_error_payload")
 			} else {
@@ -1058,9 +1283,9 @@ func (s *Server) handleRoutedChat(
 			}
 			demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
-			return
+			return true
 		}
-		s.routerBackend.recordSuccess()
+		s.routerBackend.recordSuccess(endpoint)
 		if hasUsage && !(pTok == 0 && cTok == 0 && hasContent) {
 			if cTok > effectiveMaxTokens {
 				cTok = effectiveMaxTokens
@@ -1075,7 +1300,7 @@ func (s *Server) handleRoutedChat(
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(cleanBytes)
-		return
+		return true
 	}
 
 	// Streaming SSE response: copy zero upstream headers, rebuild every chunk.
@@ -1101,10 +1326,10 @@ func (s *Server) handleRoutedChat(
 				closeHold(0, 0, true, "client_disconnect_without_usage")
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			}
-			return
+			return true
 		}
 		if !errors.Is(sseErr, errRoutedStreamByteCap) {
-			s.routerBackend.recordFailure(s.now().UTC())
+			s.routerBackend.recordFailure(endpoint, s.now().UTC())
 		}
 		if sawUsage {
 			closeHold(pTok, cTok, false, "stream_error_with_usage")
@@ -1118,10 +1343,10 @@ func (s *Server) handleRoutedChat(
 		if flusher != nil {
 			flusher.Flush()
 		}
-		return
+		return true
 	}
 	if !cleanEOF {
-		s.routerBackend.recordFailure(s.now().UTC())
+		s.routerBackend.recordFailure(endpoint, s.now().UTC())
 		if sawUsage {
 			closeHold(pTok, cTok, false, "stream_truncated_with_usage")
 		} else {
@@ -1132,9 +1357,9 @@ func (s *Server) handleRoutedChat(
 		if flusher != nil {
 			flusher.Flush()
 		}
-		return
+		return true
 	}
-	s.routerBackend.recordSuccess()
+	s.routerBackend.recordSuccess(endpoint)
 	if sawUsage {
 		closeHold(pTok, cTok, false, "completed")
 		demand.markTerminalOutcome(pTok, cTok, "ok", true)
@@ -1146,6 +1371,7 @@ func (s *Server) handleRoutedChat(
 	if flusher != nil {
 		flusher.Flush()
 	}
+	return true
 }
 
 func scrubRoutedUpstreamError(statusCode int) (int, string, string, string) {

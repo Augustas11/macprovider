@@ -196,6 +196,12 @@ func (d *demandTelemetryState) setTiming(timing *gatewayPhaseTiming, now time.Ti
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.totalLatencyMs = maxInt64(now.Sub(d.startedAt).Milliseconds(), 0)
+	if d.serving.servedPath == "routed" {
+		// Routed completions (including Point B spillover) must not let an
+		// earlier aborted coordinator timing snapshot overwrite served_path or
+		// inject Apple Silicon timing metrics.
+		return
+	}
 	snapshot := timing.demandSnapshot(d.completionTokens)
 	d.queueLatencyMs = snapshot.queueLatencyMS
 	d.timeToFirstTokenMs = snapshot.timeToFirstTokenMS
@@ -277,6 +283,24 @@ func (d *demandTelemetryState) setRoutedPath(path string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.serving.servedPath = path
+}
+
+func (d *demandTelemetryState) resetForRoutedSpillover() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.providerID = ""
+	d.routedModel = ""
+	d.substituted = false
+	d.eligibleProviderExists = false
+	d.terminalResult = ""
+	d.failureReason = ""
+	d.providerTiming = providerTimingLabels{}
+	d.queueLatencyMs = 0
+	d.timeToFirstTokenMs = 0
+	d.providerPrefillMs = 0
+	d.providerDecodeMs = 0
+	d.outputTPSMilliTokens = 0
+	d.serving = servingTelemetrySnapshot{servedPath: "routed"}
 }
 
 func (d *demandTelemetryState) markRoutedStreamError(prompt, completion int64, code string) {

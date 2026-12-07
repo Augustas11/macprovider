@@ -538,6 +538,55 @@ rewards:
       prompt_credits_per_mtok: 400000        # $0.40/M
       prompt_cache_hit_credits_per_mtok: 100000 # $0.10/M prefix-cache hit
       completion_credits_per_mtok: 1600000   # $1.60/M
+    # #2688 router backend Phase B rows
+    anthropic/claude-fable-5.2:            # #2688 router backend Phase B row
+      prompt_credits_per_mtok: 4250000       # $4.25/M
+      prompt_cache_hit_credits_per_mtok: 110000 # $0.11/M prefix-cache hit
+      completion_credits_per_mtok: 21250000  # $21.25/M
+    anthropic/claude-opus-5.5:             # #2688 router backend Phase B row
+      prompt_credits_per_mtok: 2100000       # $2.10/M
+      prompt_cache_hit_credits_per_mtok: 100000 # $0.10/M prefix-cache hit
+      completion_credits_per_mtok: 10500000  # $10.50/M
+    anthropic/claude-sonnet-5.5:           # #2688 router backend Phase B row
+      prompt_credits_per_mtok: 1200000       # $1.20/M
+      prompt_cache_hit_credits_per_mtok: 70000  # $0.07/M prefix-cache hit
+      completion_credits_per_mtok: 6000000   # $6.00/M
+    deepseek/deepseek-v4-pro-0813:         # #2688 router backend Phase B row
+      prompt_credits_per_mtok: 290000        # $0.29/M
+      prompt_cache_hit_credits_per_mtok: 10000  # $0.01/M prefix-cache hit
+      completion_credits_per_mtok: 850000    # $0.85/M
+    deepseek/deepseek-v4.1-flash:          # #2688 router backend Phase B row
+      prompt_credits_per_mtok: 20000         # $0.02/M
+      prompt_cache_hit_credits_per_mtok: 4000   # $0.004/M prefix-cache hit
+      completion_credits_per_mtok: 120000    # $0.12/M
+    deepseek/deepseek-v4.1-flash-uncensored-tee: # #2688 router backend Phase B row
+      prompt_credits_per_mtok: 290000        # $0.29/M
+      prompt_cache_hit_credits_per_mtok: 29000  # $0.029/M prefix-cache hit
+      completion_credits_per_mtok: 1190000   # $1.19/M
+    gemini-4-neon:                         # #2688 router backend Phase B row (normalized from google/gemini-4-neon)
+      prompt_credits_per_mtok: 1850000       # $1.85/M
+      prompt_cache_hit_credits_per_mtok: 120000 # $0.12/M prefix-cache hit
+      completion_credits_per_mtok: 9250000   # $9.25/M
+    moonshotai/kimi-k3:                    # #2688 router backend Phase B row
+      prompt_credits_per_mtok: 550000        # $0.55/M
+      prompt_cache_hit_credits_per_mtok: 180000 # $0.18/M prefix-cache hit
+      completion_credits_per_mtok: 11990000  # $11.99/M
+    moonshotai/kimi-k3.1-pro:              # #2688 router backend Phase B row
+      prompt_credits_per_mtok: 450000        # $0.45/M
+      prompt_cache_hit_credits_per_mtok: 170000 # $0.17/M prefix-cache hit
+      completion_credits_per_mtok: 2950000   # $2.95/M
+    gpt-6.2-astra:                         # #2688 router backend Phase B row (normalized from openai/gpt-6.2-astra)
+      prompt_credits_per_mtok: 3990000       # $3.99/M
+      prompt_cache_hit_credits_per_mtok: 290000 # $0.29/M prefix-cache hit
+      completion_credits_per_mtok: 19990000  # $19.99/M
+    z-ai/glm-5.2:                          # #2688 router backend Phase B row
+      prompt_credits_per_mtok: 390000        # $0.39/M
+      prompt_cache_hit_credits_per_mtok: 60000  # $0.06/M prefix-cache hit
+      completion_credits_per_mtok: 1090000   # $1.09/M
+    z-ai/glm-5.3:                          # #2688 router backend Phase B row
+      prompt_credits_per_mtok: 600000        # $0.60/M
+      prompt_cache_hit_credits_per_mtok: 90000  # $0.09/M prefix-cache hit
+      completion_credits_per_mtok: 2250000   # $2.25/M
 
 # SPEC-015 / SPEC-022 settlement policy.
 #

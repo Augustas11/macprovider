@@ -112,6 +112,31 @@ func TestCORSOriginCaseSensitive(t *testing.T) {
 	}
 }
 
+func TestCORSCredentialsOnDemoEndpointsOnly(t *testing.T) {
+	h, _, _, _ := newTestHarness(t, fakeOAuth{}, WithHTTPClient(modelsOKClient()))
+	for _, path := range []string{"/auth/demo-session", "/v1/chat/completions", "/v1/models", "/v1/feedback"} {
+		req := httptest.NewRequest(http.MethodOptions, path, nil)
+		req.Header.Set("Origin", "https://malibu.tech")
+		method := http.MethodPost
+		if path == "/v1/models" {
+			method = http.MethodGet
+		}
+		req.Header.Set("Access-Control-Request-Method", method)
+		resp := httptest.NewRecorder()
+		h.ServeHTTP(resp, req)
+		if got := resp.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
+			t.Fatalf("%s allow-credentials=%q, want true", path, got)
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/status", nil)
+	req.Header.Set("Origin", "https://malibu.tech")
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	if got := resp.Header().Get("Access-Control-Allow-Credentials"); got != "false" {
+		t.Fatalf("/v1/status allow-credentials=%q, want false", got)
+	}
+}
+
 func TestCORSNotAppliedToNonDemoEndpoints(t *testing.T) {
 	h, _, _, _ := newTestHarness(t, fakeOAuth{}, WithHTTPClient(modelsOKClient()))
 	for _, path := range []string{"/docs", "/auth/github/callback", "/admin/feedback-summary"} {
