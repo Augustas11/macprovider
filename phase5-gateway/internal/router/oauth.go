@@ -227,6 +227,10 @@ func (s *Server) admitSignup(w http.ResponseWriter, ctx context.Context, ip stri
 	return nil
 }
 
+type atomicSignupStore interface {
+	CreateSignupAccount(ctx context.Context, account storage.Account, identity storage.AccountIdentity, event storage.SignupEvent) error
+}
+
 func (s *Server) createSignupAccount(w http.ResponseWriter, ctx context.Context, r *http.Request, identity auth.OAuthIdentity) (storage.Account, error) {
 	ip, now := s.clientIP(r), s.now()
 	if err := s.admitSignup(w, ctx, ip, now); err != nil {
@@ -234,19 +238,28 @@ func (s *Server) createSignupAccount(w http.ResponseWriter, ctx context.Context,
 	}
 	accountID := mustID("acct")
 	account := storage.Account{AccountID: accountID, Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now}
+	acctIdentity := storage.AccountIdentity{
+		AccountID: accountID, Provider: "github", ProviderUserID: identity.ProviderUserID, Email: identity.Email, CreatedAt: now,
+	}
+	signupEvent := storage.SignupEvent{
+		EventID: mustID("signup"), AccountID: accountID, ClientIP: ip, Provider: "github", CreatedAt: now,
+	}
+	if atomicStore, ok := s.store.(atomicSignupStore); ok {
+		if err := atomicStore.CreateSignupAccount(ctx, account, acctIdentity, signupEvent); err != nil {
+			writeError(w, http.StatusInternalServerError, "server_error", "account_create_failed", "Could not create account")
+			return storage.Account{}, err
+		}
+		return account, nil
+	}
 	if err := s.store.CreateAccount(ctx, account); err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "account_create_failed", "Could not create account")
 		return storage.Account{}, err
 	}
-	if err := s.store.AddAccountIdentity(ctx, storage.AccountIdentity{
-		AccountID: accountID, Provider: "github", ProviderUserID: identity.ProviderUserID, Email: identity.Email, CreatedAt: now,
-	}); err != nil {
+	if err := s.store.AddAccountIdentity(ctx, acctIdentity); err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "identity_create_failed", "Could not create identity")
 		return storage.Account{}, err
 	}
-	if err := s.store.RecordSignupEvent(ctx, storage.SignupEvent{
-		EventID: mustID("signup"), AccountID: accountID, ClientIP: ip, Provider: "github", CreatedAt: now,
-	}); err != nil {
+	if err := s.store.RecordSignupEvent(ctx, signupEvent); err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "signup_event_failed", "Could not record signup")
 		return storage.Account{}, err
 	}

@@ -1,8 +1,8 @@
 {
   "id": "billing-settlement",
   "name": "Prepaid Balance, Hold & Routed Billing Conservation",
-  "spec_version": "1.0.0",
-  "description": "Models prepaid payment confirmation, hold admission bounded by available balance, hold close/charge settlement, and balance conservation (spent + held <= paid).",
+  "spec_version": "1.0.1",
+  "description": "Models prepaid payment confirmation, hold admission bounded by ceiling-rounded available balance, hold close/charge settlement, and balance conservation (spent + held <= paid).",
   "db_state_mapping": {
     "payment_status": "billing.sqlite:prepaid_payments.status (none | pending | credited | expired)",
     "hold_status": "billing.sqlite:prepaid_holds.status (none | active | closed | charged)",

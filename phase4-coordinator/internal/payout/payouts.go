@@ -117,7 +117,19 @@ func (h *PayoutsHandler) ServePayouts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	tokenProvider, ok, err := h.tokens.ValidateToken(r.Context(), bearer)
+	var tokenProvider string
+	var ok bool
+	var err error
+	if scoped, hasScope := h.tokens.(scopedProviderTokenValidator); hasScope {
+		var scope string
+		tokenProvider, scope, ok, err = scoped.ValidateTokenWithScope(r.Context(), bearer)
+		if err == nil && ok && scope != payoutRequiredTokenScope {
+			writeError(w, http.StatusForbidden, "token_scope_insufficient")
+			return
+		}
+	} else {
+		tokenProvider, ok, err = h.tokens.ValidateToken(r.Context(), bearer)
+	}
 	if err != nil {
 		h.log.Warn().Err(err).Str("path", r.URL.Path).
 			Str("event", "payouts_token_lookup_error").Send()

@@ -1,8 +1,8 @@
 {
   "id": "receipt-verification",
   "name": "Receipt Verification & Settlement Verdict Finality",
-  "spec_version": "1.0.0",
-  "description": "Models cryptographic signature verification and monotonic terminal finality of settlement_receipt_verdicts (none -> pending -> verified | zero_settled | quarantined).",
+  "spec_version": "1.0.1",
+  "description": "Models strict whitespace-free base64 receipt parsing, cryptographic signature verification, and monotonic terminal finality of settlement_receipt_verdicts (none -> pending -> verified | zero_settled | quarantined).",
   "db_state_mapping": {
     "sig_valid": "Ed25519 signature + JCS canonical hash check (unknown | valid | invalid)",
     "verdict": "billing.sqlite:settlement_receipt_verdicts.verdict (none | pending | verified | zero_settled | quarantined)",

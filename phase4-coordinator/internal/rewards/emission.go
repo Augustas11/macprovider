@@ -127,14 +127,21 @@ func (r *Runner) accrueProviderReward(ctx context.Context, providerID string, am
 		if !st.EmissionDay.Valid || !sameUTCDay(st.EmissionDay.Time, today) {
 			st.ProviderDayMALIBU = 0
 		}
-		remaining := r.cfg.ProviderDailyCapMALIBU - st.ProviderDayMALIBU
-		if remaining <= 0 {
+		capUnits := malibuToUnits(r.cfg.ProviderDailyCapMALIBU)
+		dayUnits := malibuToUnits(st.ProviderDayMALIBU)
+		remainingUnits := capUnits - dayUnits
+		if remainingUnits <= 0 {
 			return r.recordFullyCappedAccrual(ctx, tx, providerID, "", st.TrustTier, reason, externalRef)
 		}
-		accrue := math.Min(amount, remaining)
-		if accrue <= 0 {
+		amountUnits := malibuToUnits(amount)
+		accrueUnits := amountUnits
+		if remainingUnits < accrueUnits {
+			accrueUnits = remainingUnits
+		}
+		if accrueUnits <= 0 {
 			return nil
 		}
+		accrue := unitsToMALIBU(accrueUnits)
 
 		hold := holdReasonForState(st)
 		walletCapApplied := false
@@ -189,7 +196,7 @@ func (r *Runner) accrueProviderReward(ctx context.Context, providerID string, am
 			}
 		}
 
-		newDayTotal := st.ProviderDayMALIBU + accrue
+		newDayTotal := unitsToMALIBU(dayUnits + malibuToUnits(accrue))
 		if _, err := tx.ExecContext(ctx, `
             INSERT INTO provider_emission_state
                 (provider_id, trust_tier, bound_wallet, provider_day_malibu, emission_day, updated_at)
@@ -280,15 +287,16 @@ func applyWalletCap(ctx context.Context, tx *sql.Tx, wallet string, day time.Tim
 	if err != nil {
 		return false, 0, err
 	}
-	remaining := cap - sum
-	if remaining <= 0 {
+	remainingUnits := malibuToUnits(cap) - malibuToUnits(sum)
+	if remainingUnits <= 0 {
 		return true, 0, nil
 	}
-	if want > remaining {
-		return true, remaining, nil
+	wantUnits := malibuToUnits(want)
+	if wantUnits > remainingUnits {
+		return true, unitsToMALIBU(remainingUnits), nil
 	}
 	_ = tier
-	return false, want, nil
+	return false, unitsToMALIBU(wantUnits), nil
 }
 
 func walletDaySum(ctx context.Context, tx *sql.Tx, wallet string, day time.Time) (float64, error) {
@@ -460,6 +468,21 @@ func utcDay(t time.Time) time.Time {
 
 func sameUTCDay(a, b time.Time) bool {
 	return utcDay(a).Equal(utcDay(b))
+}
+
+func malibuToUnits(v float64) int64 {
+	if math.IsNaN(v) || v <= 0 {
+		return 0
+	}
+	maxVal := float64(math.MaxInt64) / float64(MALIBUUnitsPerToken)
+	if math.IsInf(v, 1) || v >= maxVal {
+		return math.MaxInt64
+	}
+	return int64(math.Round(v * float64(MALIBUUnitsPerToken)))
+}
+
+func unitsToMALIBU(u int64) float64 {
+	return float64(u) / float64(MALIBUUnitsPerToken)
 }
 
 func formatMALIBU(v float64) string {

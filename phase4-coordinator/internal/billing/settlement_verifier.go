@@ -462,13 +462,17 @@ func splitSettlementReceiptEnvelope(header string) ([]byte, []byte, error) {
 	if dot <= 0 || dot == len(header)-1 || strings.IndexByte(header[dot+1:], '.') >= 0 {
 		return nil, nil, errors.New("bad receipt envelope")
 	}
-	tupleRaw, err := base64.StdEncoding.DecodeString(header[:dot])
-	if err != nil {
-		return nil, nil, err
+	tupleB64, sigB64 := header[:dot], header[dot+1:]
+	if strings.ContainsAny(tupleB64, "\r\n \t") || strings.ContainsAny(sigB64, "\r\n \t") {
+		return nil, nil, errors.New("bad receipt envelope whitespace")
 	}
-	signature, err := base64.StdEncoding.DecodeString(header[dot+1:])
-	if err != nil {
-		return nil, nil, err
+	tupleRaw, err := base64.StdEncoding.Strict().DecodeString(tupleB64)
+	if err != nil || base64.StdEncoding.EncodeToString(tupleRaw) != tupleB64 {
+		return nil, nil, errors.New("bad receipt tuple base64")
+	}
+	signature, err := base64.StdEncoding.Strict().DecodeString(sigB64)
+	if err != nil || base64.StdEncoding.EncodeToString(signature) != sigB64 {
+		return nil, nil, errors.New("bad receipt signature base64")
 	}
 	if len(signature) != ed25519.SignatureSize {
 		return nil, nil, errors.New("bad signature length")

@@ -1,8 +1,8 @@
 {
   "id": "provider-payouts",
   "name": "Provider Payout Attempt & Ledger Claim Lifecycle",
-  "spec_version": "1.0.0",
-  "description": "Models payout attempt progression (reserved -> signed -> broadcast -> confirmed | abandoned) and atomic ledger_payout_ready consumption on confirmation.",
+  "spec_version": "1.0.1",
+  "description": "Models full-scope payout access, payout attempt progression (reserved -> signed -> broadcast -> confirmed | abandoned), and atomic ledger_payout_ready consumption on confirmation.",
   "db_state_mapping": {
     "attempt_state": "billing.sqlite:payout_attempts derived state (none | reserved | signed | broadcast | confirmed | abandoned)",
     "ledger_status": "billing.sqlite:ledger_payout_ready.status (ready | consumed | voided)",

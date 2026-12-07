@@ -1,26 +1,32 @@
 package computeintegrity
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
 
-// Issue #2312: same int64 boundary as internal/jcs.
+// Issue #2312: verify computeintegrity delegates int64 boundary canonicalization
+// to the single canonical internal/jcs owner (ADR-002).
 func TestCanonicalJSONNumberInt64Boundary(t *testing.T) {
-	cases := []struct{ in, want string }{
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"9007199254740991", "9007199254740991"},
+		{"-9007199254740991", "-9007199254740991"},
+		{"9007199254740992", "9007199254740992"},
+		{"-9007199254740992", "-9007199254740992"},
 		{"9223372036854775807", "9223372036854775807"},
-		{"9223372036854775808", "9223372036854776000"},
-		{"9.223372036854775808e18", "9223372036854776000"},
-		{"9223372036854777856", "9223372036854778000"},
 		{"-9223372036854775808", "-9223372036854775808"},
-		{"-9223372036854775809", "-9223372036854775808"},
-		{"9007199254740993", "9007199254740993"},
-		{"1.5", "1.5"},
+		{"9223372036854775808", "9223372036854776000"},
 	}
 	for _, tc := range cases {
-		got, err := canonicalJSONNumber(tc.in)
+		got, err := jcsCanonical(json.Number(tc.in))
 		if err != nil {
-			t.Fatalf("canonicalJSONNumber(%s): %v", tc.in, err)
+			t.Fatalf("jcsCanonical(%s): %v", tc.in, err)
 		}
-		if got != tc.want {
-			t.Errorf("canonicalJSONNumber(%s) = %s, want %s", tc.in, got, tc.want)
+		if string(got) != tc.want {
+			t.Errorf("jcsCanonical(%s) = %s, want %s", tc.in, string(got), tc.want)
 		}
 	}
 }
