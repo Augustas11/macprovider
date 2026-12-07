@@ -62,6 +62,29 @@ INSERT INTO ledger_reconciliation_runs (
 			return err
 		}
 		if payoutStatus == "ready" {
+			hasClaims, err := tableExistsTx(ctx, conn, "withdrawal_payout_claims")
+			if err != nil {
+				return err
+			}
+			if hasClaims {
+				var claimedByConsole int
+				if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(
+    SELECT 1
+      FROM withdrawal_payout_claims wpc
+      JOIN usdc_withdrawal_requests uwr ON uwr.id = wpc.withdrawal_id
+     WHERE wpc.payout_ready_id = ?
+       AND uwr.status IN ('queued','processing','completed')
+)`, payoutID).Scan(&claimedByConsole); err != nil {
+					return err
+				}
+				if claimedByConsole > 0 {
+					if err := recordClaimAudit("failed", fmt.Sprintf("payout %d is claimed by an active or completed console withdrawal", payoutID)); err != nil {
+						return err
+					}
+					return nil
+				}
+			}
 			var sourceCount int64
 			if err := conn.QueryRowContext(ctx, `
 SELECT COUNT(*)
@@ -204,4 +227,64 @@ UPDATE ledger_payout_ready
 		return false, err
 	}
 	return claimed, nil
+}
+
+// validatePayoutReadySpec022Tx verifies that a ledger_payout_ready row backed
+// by ledger_request_credits still passes SPEC-022 payable revalidation.
+func validatePayoutReadySpec022Tx(ctx context.Context, q allowanceDB, payoutID int64) (bool, error) {
+	var hasView int
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'view' AND name = 'spec022_payable_request_credits'`).Scan(&hasView); err != nil {
+		return false, err
+	}
+	if hasView == 0 {
+		return true, nil
+	}
+	var providerID, windowEnd, status string
+	var providerCredits int64
+	if err := q.QueryRowContext(ctx, `
+SELECT provider_id, window_end_utc, provider_credits, status
+  FROM ledger_payout_ready
+ WHERE id = ?`, payoutID).Scan(&providerID, &windowEnd, &providerCredits, &status); err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	if status != "ready" {
+		return false, nil
+	}
+	var sourceCount int64
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM ledger_request_credits WHERE settlement_id = ?`, payoutID).Scan(&sourceCount); err != nil {
+		return false, err
+	}
+	var rolledCount, rolledProvider int64
+	hasRollups, err := tableExistsTx(ctx, q, "ledger_settled_rollups")
+	if err != nil {
+		return false, err
+	}
+	if hasRollups {
+		if err := q.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(credit_count), 0), COALESCE(SUM(provider_credits), 0)
+  FROM ledger_settled_rollups
+ WHERE settlement_id = ? AND provider_id = ?`, payoutID, providerID).Scan(&rolledCount, &rolledProvider); err != nil {
+			return false, err
+		}
+	}
+	totalSource := sourceCount + rolledCount
+	if totalSource == 0 {
+		// No source rows attached (synthetic fixture row).
+		return true, nil
+	}
+	var payableCount, payableProvider int64
+	if err := q.QueryRowContext(ctx, `
+SELECT COUNT(*), COALESCE(SUM(lrc.provider_credits), 0)
+  FROM ledger_request_credits lrc
+  JOIN spec022_payable_request_credits payable ON payable.id = lrc.id
+ WHERE lrc.settlement_id = ?
+   AND lrc.settled = 1
+   AND lrc.provider_id = ?
+   AND lrc.ts_utc < ?`, payoutID, providerID, windowEnd).Scan(&payableCount, &payableProvider); err != nil {
+		return false, err
+	}
+	return (payableCount+rolledCount) == totalSource && (payableProvider+rolledProvider) == providerCredits, nil
 }

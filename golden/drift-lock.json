@@ -54,9 +54,9 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "3b713fbf866cfc1a44c909fc0b8ae0197cd86a949935429089635a0ed9ed700b",
+      "spec_sha256": "70d09a302d242b951a7a1de4a63cca73584a284cb641eecd84e318ce7dc6c4b5",
       "broken_config": "golden/specs/billing-settlement.broken.json",
-      "broken_sha256": "bc0cb0d8f89291900c2dbb3fa06122f87fdc95e043893127eca77ffcb9706245",
+      "broken_sha256": "5bb20981ff701fbd7fbecc15b7dd4f0c843509b5f64da394fba911b8613f30ea",
       "modeled_files": [
         "phase4-coordinator/internal/billing/formula.go",
         "phase4-coordinator/internal/billing/hotpath.go",
@@ -66,14 +66,17 @@
         "phase4-coordinator/internal/billing/routed_billing.go",
         "phase4-coordinator/internal/billing/settlement.go",
         "phase4-coordinator/internal/billing/settlement_finality.go",
+        "phase4-coordinator/internal/billing/usdc.go",
+        "phase4-coordinator/internal/prepaid/chain.go",
         "phase4-coordinator/internal/prepaid/service.go",
         "phase4-coordinator/internal/routedbilling/service.go",
+        "phase5-gateway/internal/router/affiliate.go",
         "phase5-gateway/internal/settlement/journal/journal.go"
       ]
     },
     "provider-payouts": {
       "spec_file": "golden/specs/provider-payouts.spec.json",
-      "spec_sha256": "23e1bf80ebbd71905679c034fde470b71d9b1f0ce0846c858d96acc60fec2908",
+      "spec_sha256": "4993c0f924097c5a7b89b652d15537110b17c26b586911cf4989f9ed5afa9727",
       "broken_config": "golden/specs/provider-payouts.broken.json",
       "broken_sha256": "f76f275358d5d95f0430dd7ce9f3970d8a48a431434918e3d7e33d93350d9532",
       "modeled_files": [
@@ -81,10 +84,12 @@
         "phase4-coordinator/internal/payout/attempts.go",
         "phase4-coordinator/internal/payout/eip55.go",
         "phase4-coordinator/internal/payout/eip712.go",
+        "phase4-coordinator/internal/payout/evm.go",
         "phase4-coordinator/internal/payout/mux.go",
         "phase4-coordinator/internal/payout/payouts.go",
         "phase4-coordinator/internal/payout/runner.go",
         "phase4-coordinator/internal/payout/abandon.go",
+        "phase4-coordinator/internal/payout/withdrawal_executor.go",
         "phase4-coordinator/internal/billing/payout.go",
         "phase4-coordinator/internal/billing/affiliate.go",
         "phase4-coordinator/internal/affiliateapi/handler.go",

@@ -10,6 +10,7 @@ import (
 // (#2710). All credit amounts are in micro-USD (1 USDC = 1_000_000 credits).
 type AffiliateConfig struct {
 	Enabled                        bool             `yaml:"enabled"`
+	WithdrawalsEnabled             bool             `yaml:"withdrawals_enabled"`
 	PublicBaseURL                  string           `yaml:"public_base_url"`
 	StarterFleetBps                int64            `yaml:"starter_fleet_bps"`
 	StarterRoutedBps               int64            `yaml:"starter_routed_bps"`
@@ -56,9 +57,6 @@ func (a AffiliateConfig) WithDefaults() AffiliateConfig {
 	if strings.TrimSpace(a.PublicBaseURL) == "" {
 		a.PublicBaseURL = def.PublicBaseURL
 	}
-	if a.MaxNetMarginShareBps == 0 {
-		a.MaxNetMarginShareBps = def.MaxNetMarginShareBps
-	}
 	if a.RoutedMarginBpsByModel == nil {
 		a.RoutedMarginBpsByModel = map[string]int64{}
 	}
@@ -98,8 +96,8 @@ func (c Config) validateAffiliate() error {
 			return fmt.Errorf("affiliate.%s must be in [0, 10000]", name)
 		}
 	}
-	if a.MaxNetMarginShareBps <= 0 || a.MaxNetMarginShareBps > 5000 {
-		return fmt.Errorf("affiliate.max_net_margin_share_bps must be in [1, 5000]")
+	if a.MaxNetMarginShareBps < 0 || a.MaxNetMarginShareBps > 5000 {
+		return fmt.Errorf("affiliate.max_net_margin_share_bps must be in [0, 5000]")
 	}
 	for model, bps := range a.RoutedMarginBpsByModel {
 		if strings.TrimSpace(model) == "" || bps < 0 || bps > 10000 {

@@ -123,12 +123,20 @@ SELECT lpr.id, lpr.provider_id, lpr.gross_credits,
    AND ppa.payout_allowed = 1
    AND ppa.registered_against_hot_wallet = ?
  WHERE lpr.status = 'ready'
-   AND NOT EXISTS (
-       SELECT 1
-         FROM withdrawal_payout_claims wpc
-         JOIN usdc_withdrawal_requests uwr ON uwr.id = wpc.withdrawal_id
-        WHERE wpc.payout_ready_id = lpr.id
-          AND uwr.status IN ('queued','processing','completed')
+   AND (
+       EXISTS (
+           SELECT 1 FROM payout_attempts pa
+            WHERE pa.payout_id = lpr.id
+              AND pa.confirmed_at_utc IS NULL
+              AND pa.abandoned_at_utc IS NULL
+       )
+       OR NOT EXISTS (
+           SELECT 1
+             FROM withdrawal_payout_claims wpc
+             JOIN usdc_withdrawal_requests uwr ON uwr.id = wpc.withdrawal_id
+            WHERE wpc.payout_ready_id = lpr.id
+              AND uwr.status IN ('queued','processing','completed')
+       )
    )
    AND (ppa.pending_until_utc IS NULL
         OR ppa.pending_until_utc <= ?
@@ -137,12 +145,16 @@ SELECT lpr.id, lpr.provider_id, lpr.gross_credits,
  LIMIT ?
 `
 
-// SelectReadyPayouts runs the §4.3 step 1 SELECT, excluding rows claimed by an
-// active or completed console withdrawal request (SPEC-053).
+// SelectReadyPayouts runs the SPEC-016 §4.3 step 1 SELECT, excluding rows
+// claimed by an active or completed console withdrawal request (SPEC-053)
+// unless the SPEC-016 runner already has an in-flight unconfirmed attempt.
 func SelectReadyPayouts(ctx context.Context, db *sql.DB, hotWallet, nowUTC string, limit int) ([]ReadyRow, error) {
 	query := selectReadyPayoutsSQL
 	var hasClaims int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'withdrawal_payout_claims'`).Scan(&hasClaims); err == nil && hasClaims > 0 {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'withdrawal_payout_claims'`).Scan(&hasClaims); err != nil {
+		return nil, fmt.Errorf("payout: probe withdrawal_payout_claims: %w", err)
+	}
+	if hasClaims > 0 {
 		query = selectReadyPayoutsUnclaimedSQL
 	}
 	rows, err := db.QueryContext(ctx, query, nowUTC, hotWallet, nowUTC, limit)

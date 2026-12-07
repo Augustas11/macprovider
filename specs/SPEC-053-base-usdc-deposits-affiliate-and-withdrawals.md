@@ -15,7 +15,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
   "owner": "@Augustas11",
   "authority_domains": ["base-usdc-affiliate-and-withdrawals"],
   "supersedes": [],
-  "depends_on": ["SPEC-005", "SPEC-006", "SPEC-015", "SPEC-052"],
+  "depends_on": ["SPEC-005", "SPEC-006", "SPEC-016", "SPEC-022", "SPEC-034", "SPEC-052"],
   "implementation_status": "pending-reconciliation",
   "production_status": "not-deployed",
   "last_reconciled_commit": null,
@@ -56,9 +56,16 @@ SPEC-053 owns `base-usdc-affiliate-and-withdrawals`.
   unit) and provider/operator fee splits.
 - **SPEC-006** owns gateway authentication, bearer parsing, rate limiting, and
   error envelopes.
-- **SPEC-015** owns EIP-712 payout domain conventions (`malibu-payout`, version
-  `1`, `chainId = 8453`, `verifyingContract` pinned to the configured payout hot
-  wallet address) and `ledger_payout_ready` settlement.
+- **SPEC-016** owns the `malibu-payout` EIP-712 domain (`version = "1"`,
+  `chainId = 8453`, `verifyingContract` pinned to the configured payout hot
+  wallet address), `ledger_payout_ready` settlement consumption, and the Base
+  USDC hot-wallet EIP-1559 transfer engine (`WithdrawalExecutor` shares this
+  rail and coordinates mutual exclusion with `payout_attempts`).
+- **SPEC-022** owns `spec022_payable_request_credits` revalidation before any
+  `ledger_payout_ready` row may be withdrawn or consumed.
+- **SPEC-034** owns provider referral/invite policy; SPEC-053's buyer affiliate
+  program is strictly separate from SPEC-034 provider invites and does not
+  modify SPEC-034 invite validation.
 - **SPEC-052** owns x402 EIP-3009 prepaid deposits and prepaid balance holds.
 
 ## 3. Requirements

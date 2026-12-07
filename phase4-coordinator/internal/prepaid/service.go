@@ -55,6 +55,7 @@ type Store interface {
 type DirectDepositStore interface {
 	CreateDepositIntent(ctx context.Context, accountID, payTo, mode, senderLower string, expectedCredits int64, fromBlock uint64, now time.Time) (billing.DepositIntent, error)
 	GetDepositIntent(ctx context.Context, accountID, intentID string) (billing.DepositIntent, error)
+	FindOpenWalletIntent(ctx context.Context, accountID, senderLower string, blockNumber uint64, now time.Time) (billing.DepositIntent, error)
 	OpenDepositIntents(ctx context.Context, now time.Time, limit int) ([]billing.DepositIntent, error)
 	TouchDepositIntentCheck(ctx context.Context, intentID string, scannedToBlock uint64, now time.Time) error
 	IsDirectDepositCreditedToAccount(ctx context.Context, accountID, txHashLower string) (bool, error)
@@ -127,17 +128,13 @@ func (s *Service) tick(ctx context.Context) {
 		}
 	}
 	if ds, ok := s.store.(DirectDepositStore); ok && s.directOpen() {
-		intents, err := ds.OpenDepositIntents(ctx, s.now().UTC(), pendingPerTick)
+		intents, err := ds.OpenDepositIntents(ctx, s.now().UTC(), 100)
 		if err != nil {
 			if ctx.Err() == nil {
 				s.cfg.Logger.Warn().Err(err).Msg("direct deposit intents lookup failed")
 			}
-		} else {
-			for _, intent := range intents {
-				if err := s.reconcileDirectIntent(ctx, ds, intent); err != nil && ctx.Err() == nil {
-					s.cfg.Logger.Warn().Err(err).Str("intent_id", intent.ID).Msg("direct deposit check failed; retrying")
-				}
-			}
+		} else if len(intents) > 0 {
+			s.reconcileDirectIntentBatch(ctx, ds, intents)
 		}
 	}
 	pending, err := s.store.PendingPrepaidPayments(ctx, pendingPerTick, s.now())
@@ -154,25 +151,34 @@ func (s *Service) tick(ctx context.Context) {
 	}
 }
 
-func (s *Service) reconcileDirectIntent(ctx context.Context, ds DirectDepositStore, d billing.DepositIntent) error {
-	hash, sender, amt, blk, scannedTo, err := findDirectIntentTransfer(ctx, s.rpcs, d)
-	if scannedTo > 0 {
-		_ = ds.TouchDepositIntentCheck(ctx, d.ID, scannedTo, s.now())
-	} else {
-		_ = ds.TouchDepositIntentCheck(ctx, d.ID, d.LastCheckedBlock, s.now())
+func (s *Service) reconcileDirectIntentBatch(ctx context.Context, ds DirectDepositStore, intents []billing.DepositIntent) {
+	matches, scannedTo, err := findDirectIntentTransfersBatch(ctx, s.rpcs, s.cfg.PayTo, intents)
+	now := s.now()
+	if err != nil && ctx.Err() == nil {
+		s.cfg.Logger.Warn().Err(err).Msg("direct deposit batch scan failed; retrying")
 	}
-	if err != nil || hash == "" {
-		return err
-	}
-	bonus, err := ds.CreditDirectDeposit(ctx, d.AccountID, d.ID, sender, d.PayTo, hash, amt, blk, s.now())
-	if err != nil {
-		if errors.Is(err, billing.ErrDepositTxAlreadyUsed) || errors.Is(err, billing.ErrDepositIntentExpired) {
-			return nil
+	matchedIDs := make(map[string]bool, len(matches))
+	for _, m := range matches {
+		bonus, cErr := ds.CreditDirectDeposit(ctx, m.Intent.AccountID, m.Intent.ID, m.FromLower, m.Intent.PayTo, m.TxHash, m.AmountCredits, m.BlockNumber, now)
+		if cErr != nil {
+			if !errors.Is(cErr, billing.ErrDepositTxAlreadyUsed) && !errors.Is(cErr, billing.ErrDepositIntentExpired) && ctx.Err() == nil {
+				s.cfg.Logger.Warn().Err(cErr).Str("intent_id", m.Intent.ID).Msg("direct deposit credit failed; retrying")
+			}
+			continue
 		}
-		return err
+		matchedIDs[m.Intent.ID] = true
+		s.cfg.Logger.Info().Str("account_id", m.Intent.AccountID).Int64("credits", m.AmountCredits).Int64("bonus", bonus).Str("tx", m.TxHash).Msg("direct Base USDC deposit credited")
 	}
-	s.cfg.Logger.Info().Str("account_id", d.AccountID).Int64("credits", amt).Int64("bonus", bonus).Str("tx", hash).Msg("direct Base USDC deposit credited")
-	return nil
+	for _, d := range intents {
+		if matchedIDs[d.ID] {
+			continue
+		}
+		target := d.LastCheckedBlock
+		if scannedTo > target {
+			target = scannedTo
+		}
+		_ = ds.TouchDepositIntentCheck(ctx, d.ID, target, now)
+	}
 }
 
 // reconcile closes a payment from chain state alone.
@@ -358,7 +364,7 @@ func (s *Service) createDepositIntent(w http.ResponseWriter, r *http.Request, ac
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "too_many_pending_intents", "Too many open deposit intents")
 		return
 	}
-	if errors.Is(err, billing.ErrPrepaidInvalid) {
+	if errors.Is(err, billing.ErrPrepaidInvalid) || errors.Is(err, billing.ErrDepositAmountNotWholeCents) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_intent", err.Error())
 		return
 	}
@@ -463,7 +469,7 @@ func (s *Service) submitDepositTx(w http.ResponseWriter, r *http.Request, accoun
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "tx_predates_intent", "Transaction was mined before this deposit intent was created")
 			return
 		}
-		if intent.Mode == "address" && amtCredits != intent.UniqueCredits {
+		if intent.Mode == "address" && (amtCredits != intent.UniqueCredits || amtCredits%10_000 == 0 || intent.UniqueCredits%10_000 == 0) {
 			if !verifyClaimSig(sigHex, req.TsUtc) {
 				writeError(w, http.StatusForbidden, "invalid_request_error", "amount_mismatch", "Exchange/address deposit amount does not match unique quote and lacks a valid EIP-712 sender claim signature")
 				return
@@ -471,17 +477,10 @@ func (s *Service) submitDepositTx(w http.ResponseWriter, r *http.Request, accoun
 		}
 	} else {
 		// Without an explicit intent ID, match an open, unexpired, EIP-712-verified wallet intent
-		// or require an EIP-712 DirectDepositClaim signature from Transfer.From.
-		intents, _ := ds.OpenDepositIntents(r.Context(), nowUTC, pendingPerTick)
-		matchedIntent := ""
-		for _, cand := range intents {
-			if cand.AccountID == accountID && cand.Mode == "wallet" && strings.EqualFold(cand.SenderAddress, fromLower) && blockNum > cand.FromBlock {
-				matchedIntent = cand.ID
-				break
-			}
-		}
-		if matchedIntent != "" {
-			intentID = matchedIntent
+		// directly in SQLite (not limited to global top-20) or require an EIP-712 DirectDepositClaim
+		// signature from Transfer.From.
+		if matched, fErr := ds.FindOpenWalletIntent(r.Context(), accountID, fromLower, blockNum, nowUTC); fErr == nil && matched.ID != "" {
+			intentID = matched.ID
 		} else if !verifyClaimSig(sigHex, req.TsUtc) {
 			writeError(w, http.StatusForbidden, "invalid_request_error", "sender_proof_required", "Provide an open deposit intent or valid EIP-712 proof from the sending Base wallet")
 			return

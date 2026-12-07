@@ -1,27 +1,30 @@
 {
   "id": "provider-payouts",
-  "name": "Provider Payout Attempt & Ledger Claim Lifecycle",
-  "spec_version": "1.0.1",
-  "description": "Models full-scope payout access, payout attempt progression (reserved -> signed -> broadcast -> confirmed | abandoned), and atomic ledger_payout_ready consumption on confirmation.",
+  "name": "Provider Payout Attempt, Console Withdrawal Claim & Ledger Consumption Lifecycle",
+  "spec_version": "1.1.0",
+  "description": "Models SPEC-016 payout attempt progression (reserved -> signed -> broadcast -> confirmed | abandoned), SPEC-053 console Base USDC withdrawal claims (none -> claimed -> completed | cancelled), mutual exclusion between SPEC-016 runner attempts and console withdrawal claims, and atomic ledger_payout_ready consumption.",
   "db_state_mapping": {
     "attempt_state": "billing.sqlite:payout_attempts derived state (none | reserved | signed | broadcast | confirmed | abandoned)",
     "ledger_status": "billing.sqlite:ledger_payout_ready.status (ready | consumed | voided)",
-    "active_attempts": "COUNT(*) of live non-cancel attempts for payout_ready row"
+    "active_attempts": "COUNT(*) of live non-cancel attempts for payout_ready row",
+    "withdrawal_claim": "billing.sqlite:withdrawal_payout_claims + usdc_withdrawal_requests derived state (none | claimed | completed)"
   },
   "variables": {
     "attempt_state": ["none", "reserved", "signed", "broadcast", "confirmed", "abandoned"],
     "ledger_status": ["ready", "consumed", "voided"],
-    "active_attempts": [0, 1, 2]
+    "active_attempts": [0, 1, 2],
+    "withdrawal_claim": ["none", "claimed", "completed"]
   },
   "initial": {
     "attempt_state": "none",
     "ledger_status": "ready",
-    "active_attempts": 0
+    "active_attempts": 0,
+    "withdrawal_claim": "none"
   },
   "actions": [
     {
       "name": "ReserveAttempt",
-      "guard": "ledger_status == 'ready' and attempt_state in ['none', 'abandoned'] and active_attempts == 0",
+      "guard": "ledger_status == 'ready' and attempt_state in ['none', 'abandoned'] and active_attempts == 0 and withdrawal_claim == 'none'",
       "updates": {
         "attempt_state": "'reserved'",
         "active_attempts": "1"
@@ -43,7 +46,7 @@
     },
     {
       "name": "ConfirmAndClaimPayout",
-      "guard": "attempt_state == 'broadcast' and ledger_status == 'ready' and active_attempts == 1",
+      "guard": "attempt_state == 'broadcast' and ledger_status == 'ready' and active_attempts == 1 and withdrawal_claim == 'none'",
       "updates": {
         "attempt_state": "'confirmed'",
         "ledger_status": "'consumed'",
@@ -59,8 +62,30 @@
       }
     },
     {
+      "name": "ClaimForWithdrawal",
+      "guard": "ledger_status == 'ready' and active_attempts == 0 and withdrawal_claim == 'none'",
+      "updates": {
+        "withdrawal_claim": "'claimed'"
+      }
+    },
+    {
+      "name": "CompleteWithdrawalClaim",
+      "guard": "ledger_status == 'ready' and active_attempts == 0 and withdrawal_claim == 'claimed'",
+      "updates": {
+        "withdrawal_claim": "'completed'",
+        "ledger_status": "'consumed'"
+      }
+    },
+    {
+      "name": "CancelWithdrawalClaim",
+      "guard": "ledger_status == 'ready' and withdrawal_claim == 'claimed'",
+      "updates": {
+        "withdrawal_claim": "'none'"
+      }
+    },
+    {
       "name": "VoidPayoutReady",
-      "guard": "ledger_status == 'ready' and active_attempts == 0",
+      "guard": "ledger_status == 'ready' and active_attempts == 0 and withdrawal_claim == 'none'",
       "updates": {
         "ledger_status": "'voided'"
       }
@@ -73,9 +98,14 @@
       "description": "At most one live non-cancel attempt exists per ledger_payout_ready row."
     },
     {
-      "name": "ConfirmedRequiresConsumedLedger",
-      "expr": "(attempt_state == 'confirmed') == (ledger_status == 'consumed')",
-      "description": "A payout ledger row is consumed if and only if an attempt reached confirmed."
+      "name": "NoDoubleClaimWithRunner",
+      "expr": "not (withdrawal_claim != 'none' and active_attempts > 0)",
+      "description": "A ledger_payout_ready row cannot simultaneously have a live SPEC-016 runner attempt and an active/completed console withdrawal claim."
+    },
+    {
+      "name": "ConfirmedOrWithdrawalConsumesLedger",
+      "expr": "(attempt_state == 'confirmed' or withdrawal_claim == 'completed') == (ledger_status == 'consumed')",
+      "description": "A payout ledger row is consumed if and only if either a SPEC-016 runner attempt confirmed or a console withdrawal claim completed."
     },
     {
       "name": "NoActiveAttemptWhenTerminalLedger",
@@ -84,7 +114,8 @@
     }
   ],
   "terminal_states": [
-    "ledger_status == 'consumed' and attempt_state == 'confirmed' and active_attempts == 0",
-    "ledger_status == 'voided' and active_attempts == 0"
+    "ledger_status == 'consumed' and attempt_state == 'confirmed' and active_attempts == 0 and withdrawal_claim == 'none'",
+    "ledger_status == 'consumed' and withdrawal_claim == 'completed' and active_attempts == 0",
+    "ledger_status == 'voided' and active_attempts == 0 and withdrawal_claim == 'none'"
   ]
 }

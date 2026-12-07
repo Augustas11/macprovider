@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -32,7 +31,6 @@ const (
 
 var (
 	accountIDPattern  = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
-	usdcAmountPattern = regexp.MustCompile(`^(\d+)(?:\.(\d{1,6}))?$`)
 	appleChipPattern  = regexp.MustCompile(`^(?:apple\s+m[1-9](?:\s+(?:pro|max|ultra))?|apple\s+silicon|m[1-9](?:\s+(?:pro|max|ultra))?)$`)
 	nvidiaChipPattern = regexp.MustCompile(`^(?:(?:nvidia|geforce|tesla|quadro)\b|rtx\s+\d{3,4}\b|(?:h100|h200|b100|b200|a100|a10g|l40s?|v100)\b)`)
 	otherVendorRe     = regexp.MustCompile(`\b(?:amd|ryzen|epyc|intel|xeon|core|raspberry|celeron|pentium)\b`)
@@ -619,15 +617,7 @@ func parseRequestedCredits(direct int64, usdcAlt, rawUSDC string) (int64, error)
 	if val == "" {
 		return 0, nil // 0 means consume/withdraw full available balance
 	}
-	m := usdcAmountPattern.FindStringSubmatch(val)
-	if m == nil {
-		return 0, errors.New("amount must be a non-negative USDC decimal")
-	}
-	units, err := strconv.ParseInt(m[1]+(m[2] + "000000")[:6], 10, 64)
-	if err != nil || units <= 0 {
-		return 0, errors.New("amount must be positive")
-	}
-	return units, nil
+	return billing.ParseUSDC(val)
 }
 
 func decodeJSON(body io.Reader, dst any) error {
@@ -650,7 +640,7 @@ func decodeJSONOptional(body io.Reader, dst any) error {
 }
 
 func formatUSDC(units int64) string {
-	return new(big.Rat).SetFrac64(units, 1_000_000).FloatString(6)
+	return billing.FormatUSDC(units)
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

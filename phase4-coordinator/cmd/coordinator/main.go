@@ -442,7 +442,7 @@ func runCoordinator() (exitCode int) {
 	}
 	defer closePayoutReadDB()
 	billingStore.SetSQLiteMetrics(metricsHandle)
-	billingStore.SetPayoutsEnabled(cfg.Payout.Enabled)
+	billingStore.SetPayoutsEnabled(cfg.Affiliate.WithdrawalsEnabled && cfg.Payout.Enabled && cfg.Payout.Security.HotWalletAddress != "")
 	billingStore.SetRouteSnapshotDB(routeSnapshotDB)
 	billingStore.SetRouteSnapshotJournalDB(routeSnapshotJournalDB)
 	billingStore.SetRouteSnapshotBusyTimeout(routeSnapshotSQLiteBusyTimeout)
@@ -1498,6 +1498,9 @@ func runCoordinator() (exitCode int) {
 	// Start the runner lifecycle if Step 2 is wired.
 	if payoutS2 != nil {
 		payoutS2.runner.Start(shutdownCtx)
+		if payoutS2.withdrawalExec != nil {
+			go payoutS2.withdrawalExec.Run(shutdownCtx)
+		}
 		// Codex Step 3 r1 [arch:3.1] MAJOR closure: the poller
 		// owns its own lifecycle via Start/Stop; shutdownCtx is
 		// threaded into every poll cycle so a graceful shutdown
@@ -3645,15 +3648,16 @@ func startAuditLogRotation(ctx context.Context, store *audit.Store, opts audit.R
 // Step 3 extends it with the §4.8a + §4.7 reaper. Step 4 adds the
 // §7.4 chain-balance worker + §6.5 tuning provider for SIGHUP.
 type payoutStep2 struct {
-	runner      *payout.Runner
-	reorg       *payout.ReorgPoller
-	state       payout.LeaseState
-	reaper      *payout.Reaper               // Step 3 §4.8a + §4.8c outbox reaper
-	chainWorker *payout.ChainBalanceWorker   // Step 4 §7.4
-	tuning      *payout.TuningProvider       // Step 4 §6.5 SIGHUP-reloadable
-	rpcs        payout.TwoRPCs               // Step 4 r3 [sec:r3-1] SPKI pin rotation: CloseIdleConnections on SIGHUP
-	chronic     *payout.ChronicOutageTracker // #165 A2 — per-RPC sliding-window error tracker; Run() goroutine drives Evaluate
-	stop        func(context.Context)        // calls Stop on every component then Release
+	runner         *payout.Runner
+	withdrawalExec *payout.WithdrawalExecutor
+	reorg          *payout.ReorgPoller
+	state          payout.LeaseState
+	reaper         *payout.Reaper               // Step 3 §4.8a + §4.8c outbox reaper
+	chainWorker    *payout.ChainBalanceWorker   // Step 4 §7.4
+	tuning         *payout.TuningProvider       // Step 4 §6.5 SIGHUP-reloadable
+	rpcs           payout.TwoRPCs               // Step 4 r3 [sec:r3-1] SPKI pin rotation: CloseIdleConnections on SIGHUP
+	chronic        *payout.ChronicOutageTracker // #165 A2 — per-RPC sliding-window error tracker; Run() goroutine drives Evaluate
+	stop           func(context.Context)        // calls Stop on every component then Release
 }
 
 func setupPayout(ctx context.Context, db *sql.DB, cfg config.Config, tokenStore *auth.Store, claimer payout.PayoutClaimer, billingFallback http.Handler, logger zerolog.Logger) (*payout.AddressesService, http.Handler, *payoutStep2, error) {
@@ -4054,15 +4058,43 @@ func setupPayout(ctx context.Context, db *sql.DB, cfg config.Config, tokenStore 
 		Uint64("nonce_cursor", chosen).
 		Msg("payout pipeline enabled (Step 3: §3.3 handler + §4.3 runner + §4.6 abandon + §4.7 reorg/record-orphan + §4.9 record-funding + §6.4.1 pause/resume + §4.8a reaper)")
 
+	var withdrawalExec *payout.WithdrawalExecutor
+	if cfg.Affiliate.WithdrawalsEnabled {
+		if ws, ok := claimer.(payout.WithdrawalStore); ok {
+			var rpcList []payout.RPCClient
+			if rpcs.Primary != nil {
+				rpcList = append(rpcList, rpcs.Primary)
+			}
+			if rpcs.Secondary != nil {
+				rpcList = append(rpcList, rpcs.Secondary)
+			}
+			we, wErr := payout.NewWithdrawalExecutor(payout.WithdrawalExecutorOptions{
+				Store:                 ws,
+				RPCs:                  rpcList,
+				Signer:                signer,
+				HotWallet:             sec.HotWalletAddress,
+				ConfirmationBlocks:    uint64(max(cfg.Payout.Tuning.ConfirmationBlocks, 2)),
+				PerPayoutCapBaseUnits: cfg.Payout.Security.PerPayoutCapUSDCBaseUnits,
+				Logger:                logger.With().Str("subsystem", "withdrawal_executor").Logger(),
+			})
+			if wErr != nil {
+				_ = payout.Release(context.Background(), db, state, logger)
+				return nil, nil, nil, fmt.Errorf("NewWithdrawalExecutor: %w", wErr)
+			}
+			withdrawalExec = we
+		}
+	}
+
 	step2 := &payoutStep2{
-		runner:      runner,
-		reorg:       reorgPoller,
-		state:       state,
-		reaper:      reaper,
-		chainWorker: chainWorker,
-		tuning:      tuningProvider,
-		rpcs:        rpcs,
-		chronic:     chronicTracker,
+		runner:         runner,
+		withdrawalExec: withdrawalExec,
+		reorg:          reorgPoller,
+		state:          state,
+		reaper:         reaper,
+		chainWorker:    chainWorker,
+		tuning:         tuningProvider,
+		rpcs:           rpcs,
+		chronic:        chronicTracker,
 		stop: func(stopCtx context.Context) {
 			// Codex Step 3 r1 [arch:3.1] MAJOR closure: shutdown
 			// ordering is runner → poller → reaper → Release.

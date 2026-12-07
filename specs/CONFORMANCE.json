@@ -1630,7 +1630,9 @@
       "depends_on": [
         "SPEC-005",
         "SPEC-006",
-        "SPEC-015",
+        "SPEC-016",
+        "SPEC-022",
+        "SPEC-034",
         "SPEC-052"
       ],
       "implementation_status": "pending-reconciliation",

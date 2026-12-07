@@ -12,15 +12,19 @@ import (
 const (
 	// DepositIntentTTL bounds how long an unfunded direct-transfer intent remains open.
 	DepositIntentTTL = 2 * time.Hour
+	// AddressTagQuarantineTTL prevents reusing an expired or credited address-mode
+	// micro-USDC tag so late exchange transfers cannot be hijacked by a new holder.
+	AddressTagQuarantineTTL = 7 * 24 * time.Hour
 	// MaxOpenDepositIntentsPerAccount caps concurrent open intents per buyer.
 	MaxOpenDepositIntentsPerAccount = 2
 )
 
 var (
-	ErrDepositIntentNotFound = errors.New("prepaid: deposit intent not found")
-	ErrDepositIntentExpired  = errors.New("prepaid: deposit intent has expired")
-	ErrDepositTxAlreadyUsed  = errors.New("prepaid: deposit transaction already credited")
-	ErrDepositSenderMismatch = errors.New("prepaid: deposit sender does not match wallet intent")
+	ErrDepositIntentNotFound      = errors.New("prepaid: deposit intent not found")
+	ErrDepositIntentExpired       = errors.New("prepaid: deposit intent has expired")
+	ErrDepositTxAlreadyUsed       = errors.New("prepaid: deposit transaction already credited")
+	ErrDepositSenderMismatch      = errors.New("prepaid: deposit sender does not match wallet intent")
+	ErrDepositAmountNotWholeCents = errors.New("prepaid: address deposit amount must be whole cents (at most 2 decimal places)")
 )
 
 // DepositIntent tracks an expected direct Base USDC ERC-20 transfer (SPEC-053).
@@ -86,14 +90,24 @@ SELECT COUNT(*) FROM prepaid_deposit_intents
 
 		uniqueCredits := expectedCredits
 		if mode == "address" {
-			// Assign a collision-free micro-USDC tag across all active open address intents;
-			// fail closed if all 999 tags are occupied instead of falling back to plain amount.
+			// Address-mode deposits MUST be requested in whole cents (multiple of 10,000 micro-USDC)
+			// so adding a +1..+999 micro-USDC tag NEVER collides with any whole-cent or round amount.
+			if expectedCredits%10_000 != 0 {
+				return ErrDepositAmountNotWholeCents
+			}
+			// Quarantine expired/credited address tags for 7 days so late sends cannot be hijacked.
+			quarantineCutoff := now.UTC().Add(-AddressTagQuarantineTTL).Format(time.RFC3339Nano)
 			foundTag := false
 			for offset := int64(1); offset <= 999; offset++ {
 				cand := expectedCredits + offset
 				var collision int
 				if err := conn.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM prepaid_deposit_intents WHERE status = 'open' AND expires_at_utc > ? AND unique_credits = ?)`, nowStamp, cand).Scan(&collision); err != nil {
+SELECT EXISTS(
+    SELECT 1 FROM prepaid_deposit_intents
+     WHERE mode = 'address'
+       AND unique_credits = ?
+       AND (status = 'open' OR expires_at_utc > ?)
+)`, cand, quarantineCutoff).Scan(&collision); err != nil {
 					return err
 				}
 				if collision == 0 {
@@ -160,6 +174,41 @@ SELECT id, account_id, pay_to, mode, sender_address, expected_credits, unique_cr
 	}
 	if err != nil {
 		return DepositIntent{}, fmt.Errorf("prepaid: get deposit intent: %w", err)
+	}
+	d.FromBlock = uint64(max(fb, 0))
+	d.LastCheckedBlock = uint64(max(lcb, 0))
+	return d, nil
+}
+
+// FindOpenWalletIntent looks up an open, unexpired wallet-mode deposit intent
+// for accountID and senderLower anchored strictly before blockNumber.
+func (s *Store) FindOpenWalletIntent(ctx context.Context, accountID, senderLower string, blockNumber uint64, now time.Time) (DepositIntent, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var d DepositIntent
+	var fb, lcb int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT id, account_id, pay_to, mode, sender_address, expected_credits, unique_credits,
+       from_block, last_checked_block, checked_at_utc, expires_at_utc, status, tx_hash, created_at_utc
+  FROM prepaid_deposit_intents
+ WHERE account_id = ?
+   AND mode = 'wallet'
+   AND status = 'open'
+   AND expires_at_utc > ?
+   AND LOWER(sender_address) = LOWER(?)
+   AND from_block < ?
+ ORDER BY created_at_utc ASC
+ LIMIT 1`, accountID, now.UTC().Format(time.RFC3339Nano), strings.TrimSpace(senderLower), int64(blockNumber)).Scan(
+		&d.ID, &d.AccountID, &d.PayTo, &d.Mode, &d.SenderAddress,
+		&d.ExpectedCredits, &d.UniqueCredits, &fb, &lcb, &d.CheckedAtUTC,
+		&d.ExpiresAtUTC, &d.Status, &d.TxHash, &d.CreatedAtUTC,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DepositIntent{}, ErrDepositIntentNotFound
+	}
+	if err != nil {
+		return DepositIntent{}, fmt.Errorf("prepaid: find open wallet intent: %w", err)
 	}
 	d.FromBlock = uint64(max(fb, 0))
 	d.LastCheckedBlock = uint64(max(lcb, 0))

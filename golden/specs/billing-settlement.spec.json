@@ -1,8 +1,8 @@
 {
   "id": "billing-settlement",
-  "name": "Prepaid Balance, Promo Credit, Hold & Routed Billing Conservation",
-  "spec_version": "1.2.0",
-  "description": "Models prepaid Base USDC payment confirmation (x402 EIP-3009 and direct ERC-20 deposit intents keyed by unique tx_hash), isolated promo credit grant/hold/charge strictly spent before paid Base USDC, hold close/charge settlement, and strict balance conservation for both paid USDC and promo credits.",
+  "name": "Prepaid Balance, Split Promo/USDC Hold & Routed Billing Conservation",
+  "spec_version": "1.3.0",
+  "description": "Models prepaid Base USDC confirmation (x402 EIP-3009 and direct ERC-20 deposit intents keyed by unique tx_hash), isolated promo credits spent strictly before paid Base USDC including simultaneous split promo+USDC holds on a single request, hold close/charge settlement, and strict balance conservation for both paid USDC and promo credits.",
   "db_state_mapping": {
     "payment_status": "billing.sqlite:prepaid_payments.status (none | pending | credited | expired; unique non-empty tx_hash)",
     "hold_status": "billing.sqlite:prepaid_holds.status / promo_credit_holds.status (none | active | closed | charged)",
@@ -21,7 +21,7 @@
     "spent_units": [0, 1, 2, 3],
     "promo_granted": [0, 1],
     "promo_held": [0, 1],
-    "promo_spent": [0, 1]
+    "promo_spent": [0, 1, 2]
   },
   "initial": {
     "payment_status": "none",
@@ -72,6 +72,15 @@
       }
     },
     {
+      "name": "AdmitSplitHold",
+      "guard": "hold_status in ['none', 'charged'] and (promo_granted - promo_spent - promo_held) >= 1 and (paid_units - spent_units - held_units) >= 1",
+      "updates": {
+        "hold_status": "'active'",
+        "promo_held": "promo_held + 1",
+        "held_units": "held_units + 1"
+      }
+    },
+    {
       "name": "AdmitPrepaidHold",
       "guard": "hold_status in ['none', 'charged'] and (promo_granted - promo_spent - promo_held) == 0 and (paid_units - spent_units - held_units) >= 1",
       "updates": {
@@ -88,7 +97,7 @@
     },
     {
       "name": "ChargePromoHold",
-      "guard": "hold_status == 'closed' and promo_held >= 1",
+      "guard": "hold_status == 'closed' and promo_held >= 1 and held_units == 0",
       "updates": {
         "hold_status": "'charged'",
         "promo_held": "promo_held - 1",
@@ -97,15 +106,35 @@
     },
     {
       "name": "ZeroChargePromoHold",
-      "guard": "hold_status == 'closed' and promo_held >= 1",
+      "guard": "hold_status == 'closed' and promo_held >= 1 and held_units == 0",
       "updates": {
         "hold_status": "'charged'",
         "promo_held": "promo_held - 1"
       }
     },
     {
+      "name": "ChargeSplitHold",
+      "guard": "hold_status == 'closed' and promo_held >= 1 and held_units >= 1",
+      "updates": {
+        "hold_status": "'charged'",
+        "promo_held": "promo_held - 1",
+        "promo_spent": "promo_spent + 1",
+        "held_units": "held_units - 1",
+        "spent_units": "spent_units + 1"
+      }
+    },
+    {
+      "name": "ZeroChargeSplitHold",
+      "guard": "hold_status == 'closed' and promo_held >= 1 and held_units >= 1",
+      "updates": {
+        "hold_status": "'charged'",
+        "promo_held": "promo_held - 1",
+        "held_units": "held_units - 1"
+      }
+    },
+    {
       "name": "ChargePrepaidHold",
-      "guard": "hold_status == 'closed' and held_units >= 1",
+      "guard": "hold_status == 'closed' and held_units >= 1 and promo_held == 0",
       "updates": {
         "hold_status": "'charged'",
         "held_units": "held_units - 1",
@@ -114,7 +143,7 @@
     },
     {
       "name": "ZeroChargePrepaidHold",
-      "guard": "hold_status == 'closed' and held_units >= 1",
+      "guard": "hold_status == 'closed' and held_units >= 1 and promo_held == 0",
       "updates": {
         "hold_status": "'charged'",
         "held_units": "held_units - 1"
@@ -133,14 +162,9 @@
       "description": "Spent plus active held promo credits never exceed granted promo credits."
     },
     {
-      "name": "NoSimultaneousPromoAndUSDCHold",
-      "expr": "not (held_units > 0 and promo_held > 0)",
-      "description": "A single normalized request hold never simultaneously holds both promo and paid Base USDC units."
-    },
-    {
       "name": "NoHoldWithoutActiveOrClosedStatus",
       "expr": "(held_units + promo_held > 0) == (hold_status in ['active', 'closed'])",
-      "description": "Held units (USDC or promo) are non-zero if and only if a hold is active or closed awaiting charge."
+      "description": "Held units (USDC, promo, or split) are non-zero if and only if a hold is active or closed awaiting charge."
     },
     {
       "name": "PaidUnitsRequireCreditedPayment",

@@ -9,12 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/payout"
 )
 
@@ -85,17 +85,16 @@ var (
 	usdcPattern    = regexp.MustCompile(`^([0-9]{1,6})(?:\.([0-9]{1,6}))?$`)
 )
 
-// parseUSDC reads a decimal USDC amount as base units.
+// parseUSDC reads a decimal USDC amount as base units using billing.ParseUSDC (ADR-002).
 func parseUSDC(raw string) (int64, error) {
 	if raw == "" {
 		return defaultTopUp, nil
 	}
-	m := usdcPattern.FindStringSubmatch(raw)
-	if m == nil {
+	units, err := billing.ParseUSDC(raw)
+	if err != nil {
 		return 0, errors.New("amount must be a decimal USDC amount")
 	}
-	units, err := strconv.ParseInt(m[1]+(m[2] + "000000")[:6], 10, 64)
-	if err != nil || units < minTopUp || units > maxTopUp {
+	if units < minTopUp || units > maxTopUp {
 		return 0, fmt.Errorf("amount must be between %s and %s USDC", formatUSDC(minTopUp), formatUSDC(maxTopUp))
 	}
 	return units, nil
@@ -103,7 +102,7 @@ func parseUSDC(raw string) (int64, error) {
 
 // formatUSDC is the decimal USDC amount of credits (1 credit = 1 base unit).
 func formatUSDC(units int64) string {
-	return new(big.Rat).SetFrac64(units, 1_000_000).FloatString(6)
+	return billing.FormatUSDC(units)
 }
 
 type parsedPayment struct {

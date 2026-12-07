@@ -50,10 +50,28 @@ SELECT raw_signed_tx, broadcast_at_utc, confirmed_at_utc, abandoned_at_utc
 		}
 	}
 
+	withdrawalClaim := "none"
+	var wStatus string
+	if wErr := db.QueryRowContext(ctx, `
+SELECT uwr.status
+  FROM withdrawal_payout_claims wpc
+  JOIN usdc_withdrawal_requests uwr ON uwr.id = wpc.withdrawal_id
+ WHERE wpc.payout_ready_id = ?
+   AND uwr.status IN ('queued','processing','completed')
+ ORDER BY uwr.updated_at_utc DESC
+ LIMIT 1`, payoutID).Scan(&wStatus); wErr == nil {
+		if wStatus == "completed" {
+			withdrawalClaim = "completed"
+		} else {
+			withdrawalClaim = "claimed"
+		}
+	}
+
 	return map[string]any{
-		"attempt_state":   attemptState,
-		"ledger_status":   ledgerStatus,
-		"active_attempts": activeAttempts,
+		"attempt_state":    attemptState,
+		"ledger_status":    ledgerStatus,
+		"active_attempts":  activeAttempts,
+		"withdrawal_claim": withdrawalClaim,
 	}
 }
 

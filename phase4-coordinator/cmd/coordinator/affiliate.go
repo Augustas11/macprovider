@@ -28,8 +28,8 @@ func withAffiliateAndPayoutAccount(base http.Handler, cfg *config.Config, coordi
 				return "", false
 			}
 			chip := p.AdmittedChipNormalized
-			if chip == "" && p.HardwareCapacity != nil {
-				chip = p.HardwareCapacity.Chip
+			if chip == "" {
+				return "", false
 			}
 			cls := affiliateapi.ClassifyChipHardware(chip)
 			return cls, cls != ""

@@ -185,6 +185,9 @@ func TestAffiliate_FleetMarginCapPartnerAndWithdrawals(t *testing.T) {
 		if err := store.CreditPrepaidPayment(ctx, payer, "pn", "0xhash"+string(rune('a'+i)), now); err != nil {
 			t.Fatalf("credit %s: %v", buyer, err)
 		}
+		if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 10000000 WHERE account_id = ?`, buyer); err != nil {
+			t.Fatalf("record spend %s: %v", buyer, err)
+		}
 	}
 
 	// Reserved slug must fail; custom vanity slug "drj" must succeed!

@@ -669,6 +669,23 @@ SELECT referred_account_id, referrer_account_id, referral_code, source,
 			return ErrAffiliateAlreadyActive
 		}
 
+		// Block multi-hop circular referral rings (A -> B -> ... -> A) up to 16 hops.
+		cur := referrerAccountID
+		for hop := 0; hop < 16 && cur != ""; hop++ {
+			if cur == referredAccountID {
+				return ErrAffiliateSelfReferral
+			}
+			var parent string
+			pErr := conn.QueryRowContext(ctx, `SELECT referrer_account_id FROM affiliate_attributions WHERE referred_account_id = ? AND blocked_reason = ''`, cur).Scan(&parent)
+			if errors.Is(pErr, sql.ErrNoRows) {
+				break
+			}
+			if pErr != nil {
+				return fmt.Errorf("affiliate: cycle check: %w", pErr)
+			}
+			cur = parent
+		}
+
 		// Block circular referral rings (A -> B -> A, M4).
 		var circular int
 		if err := conn.QueryRowContext(ctx, `
@@ -731,8 +748,9 @@ SELECT COUNT(*)
  WHERE aa.referrer_account_id = ?1
    AND aa.blocked_reason = ''
    AND (
-       COALESCE((SELECT paid_credits FROM prepaid_balances pb WHERE pb.account_id = aa.referred_account_id), 0) >= ?2
+       COALESCE((SELECT spent_credits FROM prepaid_balances pb WHERE pb.account_id = aa.referred_account_id), 0) >= ?2
     OR COALESCE((SELECT SUM(usdc_credits) FROM promo_credit_charges pcc WHERE pcc.account_id = aa.referred_account_id), 0) >= ?2
+    OR COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger al WHERE al.referred_account_id = aa.referred_account_id AND al.status != 'voided'), 0) >= ?2
    )`, referrerAccountID, minSpend).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("affiliate: paying referrals count: %w", err)
@@ -1516,6 +1534,20 @@ func unclaimedReadyPayoutSlicesTx(ctx context.Context, q allowanceDB, providerID
 	for _, id := range providerIDs {
 		args = append(args, id)
 	}
+	hasAttempts, err := tableExistsTx(ctx, q, "payout_attempts")
+	if err != nil {
+		return nil, 0, err
+	}
+	attemptGuard := ""
+	if hasAttempts {
+		attemptGuard = `
+   AND NOT EXISTS (
+       SELECT 1 FROM payout_attempts pa
+        WHERE pa.payout_id = lpr.id
+          AND pa.abandoned_at_utc IS NULL
+          AND pa.is_cancel_self_transfer = 0
+   )`
+	}
 	rows, err := q.QueryContext(ctx, `
 SELECT lpr.id,
        MAX(lpr.provider_credits - COALESCE((
@@ -1527,25 +1559,43 @@ SELECT lpr.id,
        ), 0), 0) AS rem
   FROM ledger_payout_ready lpr
  WHERE lpr.status = 'ready'
-   AND lpr.provider_id IN (`+placeholders+`)
+   AND lpr.provider_id IN (`+placeholders+`)`+attemptGuard+`
  ORDER BY lpr.id ASC`, args...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("payout: ready node slices: %w", err)
 	}
-	defer rows.Close()
-	var slices []readyPayoutSlice
-	var total int64
+	var candidates []readyPayoutSlice
 	for rows.Next() {
 		var s readyPayoutSlice
 		if err := rows.Scan(&s.id, &s.remaining); err != nil {
+			_ = rows.Close()
 			return nil, 0, err
 		}
 		if s.remaining > 0 {
-			slices = append(slices, s)
-			total += s.remaining
+			candidates = append(candidates, s)
 		}
 	}
-	return slices, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, 0, err
+	}
+	_ = rows.Close()
+
+	// SPEC-022 revalidation: exclude any row whose source credits were quarantined/invalidated.
+	var slices []readyPayoutSlice
+	var total int64
+	for _, s := range candidates {
+		ok, vErr := validatePayoutReadySpec022Tx(ctx, q, s.id)
+		if vErr != nil {
+			return nil, 0, vErr
+		}
+		if !ok {
+			continue
+		}
+		slices = append(slices, s)
+		total += s.remaining
+	}
+	return slices, total, nil
 }
 
 func nodeEarningsForProvidersTx(ctx context.Context, q allowanceDB, _ string, providerIDs []string) (readyCredits int64, pendingCredits int64, err error) {
@@ -1818,6 +1868,62 @@ func (s *Store) CompleteUSDCWithdrawal(ctx context.Context, withdrawalID, txHash
 		if status != "queued" && status != "processing" {
 			return ErrWithdrawalStateInvalid
 		}
+		hasReady, err := tableExistsTx(ctx, conn, "ledger_payout_ready")
+		if err != nil {
+			return err
+		}
+		if hasReady {
+			hasAttempts, err := tableExistsTx(ctx, conn, "payout_attempts")
+			if err != nil {
+				return err
+			}
+			cRows, err := conn.QueryContext(ctx, `SELECT payout_ready_id FROM withdrawal_payout_claims WHERE withdrawal_id = ?`, withdrawalID)
+			if err != nil {
+				return err
+			}
+			var claimedIDs []int64
+			for cRows.Next() {
+				var pid int64
+				if err := cRows.Scan(&pid); err != nil {
+					_ = cRows.Close()
+					return err
+				}
+				claimedIDs = append(claimedIDs, pid)
+			}
+			if err := cRows.Err(); err != nil {
+				_ = cRows.Close()
+				return err
+			}
+			_ = cRows.Close()
+			for _, pid := range claimedIDs {
+				var lprStatus string
+				if err := conn.QueryRowContext(ctx, `SELECT status FROM ledger_payout_ready WHERE id = ?`, pid).Scan(&lprStatus); err != nil || lprStatus != "ready" {
+					return ErrWithdrawalStateInvalid
+				}
+				if hasAttempts {
+					var liveAttempt int
+					if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(
+    SELECT 1 FROM payout_attempts
+     WHERE payout_id = ?
+       AND abandoned_at_utc IS NULL
+       AND is_cancel_self_transfer = 0
+)`, pid).Scan(&liveAttempt); err != nil {
+						return err
+					}
+					if liveAttempt > 0 {
+						return ErrWithdrawalStateInvalid
+					}
+				}
+				specOK, vErr := validatePayoutReadySpec022Tx(ctx, conn, pid)
+				if vErr != nil {
+					return vErr
+				}
+				if !specOK {
+					return ErrWithdrawalStateInvalid
+				}
+			}
+		}
 		if _, err := conn.ExecContext(ctx, `
 UPDATE usdc_withdrawal_requests
    SET status = 'completed', tx_hash = ?, updated_at_utc = ?
@@ -1834,10 +1940,6 @@ UPDATE affiliate_ledger
 			return fmt.Errorf("payout: finalize affiliate ledger: %w", err)
 		}
 		// Mark fully-claimed ledger_payout_ready rows consumed so SPEC-016 runner never pays them again.
-		hasReady, err := tableExistsTx(ctx, conn, "ledger_payout_ready")
-		if err != nil {
-			return err
-		}
 		if hasReady {
 			if _, err := conn.ExecContext(ctx, `
 UPDATE ledger_payout_ready
@@ -1858,6 +1960,48 @@ UPDATE ledger_payout_ready
 		}
 		return nil
 	})
+}
+
+// ClaimNextQueuedWithdrawal atomically transitions the oldest queued
+// usdc_withdrawal_requests row to 'processing' for execution by the payout
+// withdrawal executor (SPEC-053). Returns (nil, nil) when none is queued.
+func (s *Store) ClaimNextQueuedWithdrawal(ctx context.Context, now time.Time) (*USDCWithdrawalRequest, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	var out *USDCWithdrawalRequest
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var w USDCWithdrawalRequest
+		err := conn.QueryRowContext(ctx, `
+SELECT id, account_id, destination_wallet, chain, total_credits, node_credits, affiliate_credits,
+       status, tx_hash, failure_reason, created_at_utc, updated_at_utc
+  FROM usdc_withdrawal_requests
+ WHERE status = 'queued'
+ ORDER BY created_at_utc ASC
+ LIMIT 1`).Scan(
+			&w.ID, &w.AccountID, &w.DestinationWallet, &w.Chain, &w.TotalCredits,
+			&w.NodeCredits, &w.AffiliateCredits, &w.Status, &w.TxHash, &w.FailureReason,
+			&w.CreatedAtUTC, &w.UpdatedAtUTC,
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("payout: claim queued withdrawal: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `
+UPDATE usdc_withdrawal_requests
+   SET status = 'processing', updated_at_utc = ?
+ WHERE id = ? AND status = 'queued'`, stamp, w.ID); err != nil {
+			return fmt.Errorf("payout: mark withdrawal processing: %w", err)
+		}
+		w.Status = "processing"
+		w.UpdatedAtUTC = stamp
+		out = &w
+		return nil
+	})
+	return out, err
 }
 
 // FailOrCancelUSDCWithdrawal transitions a queued/processing withdrawal to
