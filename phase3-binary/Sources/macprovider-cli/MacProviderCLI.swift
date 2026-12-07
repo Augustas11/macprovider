@@ -2973,12 +2973,13 @@ struct ServeCommand: AsyncParsableCommand {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Both `macprovider-cli` (`PrivacyRuntimeHardening.apply`) and `malibu-engine`
+    /// (`enginePrivacyEligible`) enforce hardened runtime posture independently,
+    /// while `validateAttachedEngineSnapshot` / `PrivacyPostureResponder` gate on
+    /// `malibu-engine`'s `privacy_eligible` IPC attestation.
     static func validateSplitEnginePrivacySupport(attachEngine: Bool, config: AppConfig) throws {
-        if attachEngine && (config.privacyClassBeta || config.relayBlindEnabled) {
-            throw ValidationError(
-                "split-engine (--attach-engine) is not supported with privacy_class_beta or relay_blind_enabled until SPEC-049 defines dual-binary attestation"
-            )
-        }
+        _ = attachEngine
+        _ = config
     }
 
     static func resolveAndValidateServeConfig(
@@ -3187,6 +3188,10 @@ struct ServeCommand: AsyncParsableCommand {
         } else {
             labConfigChangeCheckpoint = nil
         }
+        let initialPrivacyAutoEnrollmentMode: PrivacyClassMode? = (try? ConfigLoader.load(
+            cli: cliOverrides,
+            resolveCredentials: false
+        )).map { PrivacyAutoEnrollment.mode($0) }
         var resolved = try Self.resolveAndValidateServeConfig(
             attachEngine: attachEngine,
             load: { resolveCredentials in
@@ -3232,9 +3237,9 @@ struct ServeCommand: AsyncParsableCommand {
                 }
             },
             // SPEC-049-R024: automatic mode only for a serving provider that
-            // joins the coordinator; autotune candidates, --no-join, --local-only,
-            // and split-engine --attach-engine stay off.
-            automatic: autotuneCandidate || noJoin || localOnly || attachEngine ? nil : PrivacyAutoEnrollment.liveHooks(
+            // joins the coordinator; autotune candidates, --no-join, and --local-only
+            // stay off.
+            automatic: autotuneCandidate || noJoin || localOnly ? nil : PrivacyAutoEnrollment.liveHooks(
                 labIdentityScope: { config in
                     try PrivacyLabIdentityScope.validatedIfRequested(
                         config: config,
@@ -3263,6 +3268,10 @@ struct ServeCommand: AsyncParsableCommand {
         )
 
         let effectiveLocalOnly = localOnly || resolved.localOnly
+        let privacyWasAutoEnrolled = (initialPrivacyAutoEnrollmentMode == .automatic)
+            && (resolved.privacyClassBeta || resolved.relayBlindEnabled)
+        let forcedPrivacyRequired = !privacyWasAutoEnrolled
+            && (resolved.privacyClassBeta || resolved.relayBlindEnabled)
         let effectiveNoJoin = noJoin || effectiveLocalOnly
         if effectiveLocalOnly {
             resolved.localOnly = true
@@ -3654,7 +3663,7 @@ struct ServeCommand: AsyncParsableCommand {
                     configuredArtifactSHA256 = resolved.modelArtifactSHA256,
                     supportedModels = resolved.supportedModels,
                     joiningCoordinator = !effectiveNoJoin,
-                    privacyRequired = resolved.privacyClassBeta || resolved.relayBlindEnabled
+                    privacyRequired = forcedPrivacyRequired
                 ] in
                     let socketURL: URL
                     if let rawSocket = engineSocket?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSocket.isEmpty {
@@ -4345,7 +4354,7 @@ struct ServeCommand: AsyncParsableCommand {
                 let attachExpectedSHA256 = startupPreflight.runtimeBinding?.loadSHA256 ?? resolved.modelArtifactSHA256
                 let attachSupportedModels = resolved.supportedModels
                 let attachJoiningCoordinator = !effectiveNoJoin
-                let attachPrivacyRequired = resolved.privacyClassBeta || resolved.relayBlindEnabled
+                let attachPrivacyRequired = forcedPrivacyRequired
                 let attachTargetResolver = targetResolver
                 let validateSnapshot: @Sendable (EngineRuntimeSnapshot?) async throws -> Void = { snap in
                     try await Self.validateAttachedEngineSnapshot(
@@ -4372,6 +4381,13 @@ struct ServeCommand: AsyncParsableCommand {
                 } catch {
                     await client.detach(keepWarm: true)
                     throw error
+                }
+                if privacyWasAutoEnrolled && (ack.snapshot?.privacyEligible != true) {
+                    resolved.privacyClassBeta = false
+                    resolved.relayBlindEnabled = false
+                    FileHandle.standardError.write(Data(
+                        "INFO privacy_class_auto_enrollment skipped reason=attached_engine_not_privacy_eligible\n".utf8
+                    ))
                 }
                 let remote = RemoteEngineRuntime(
                     socketURL: socketURL,
@@ -5359,6 +5375,9 @@ struct ServeCommand: AsyncParsableCommand {
                     #endif
                 }(),
                 seLivenessSignerOverride: labScopedSELivenessSigner,
+                privacyAdditionalEligibilityCheck: remoteEngineRuntime.map { runtime in
+                    { runtime.isAttachedEnginePrivacyEligible }
+                },
                 privacySESignerOverride: labScopedPrivacySESigner,
                 providerReceiptPublicKey: providerReceiptPublicKey,
                 providerAdmissionPublicKey: providerAdmissionPublicKey,

@@ -42,7 +42,9 @@ source = pathlib.Path(sys.argv[1]).read_text()
 
 for needle in [
     'ENGINE_LABEL="live.malibu.engine"',
-    'SPLIT_ENGINE="${MACPROVIDER_SPLIT_ENGINE:-0}"',
+    'SPLIT_ENGINE="$MACPROVIDER_SPLIT_ENGINE"',
+    'elif [ "${HEADLESS:-0}" = "1" ]; then',
+    'SPLIT_ENGINE=1',
     'INSTALL_TX_HAD_ENGINE_PLIST',
     'INSTALL_TX_ENGINE_WAS_ACTIVE',
     'INSTALL_TX_ENGINE_WAS_DISABLED',
@@ -346,9 +348,13 @@ grep -F "incumbent-cli" "$INSTALL_DIR/macprovider-cli" >/dev/null || {
 set +e
 (
   MACPROVIDER_SPLIT_ENGINE=""
-  SPLIT_ENGINE="${MACPROVIDER_SPLIT_ENGINE:-0}"
   SPLIT_ENGINE_EXPLICIT=0
-  [ -n "${MACPROVIDER_SPLIT_ENGINE:-}" ] && SPLIT_ENGINE_EXPLICIT=1
+  if [ -n "${MACPROVIDER_SPLIT_ENGINE:-}" ]; then
+    SPLIT_ENGINE="$MACPROVIDER_SPLIT_ENGINE"
+    SPLIT_ENGINE_EXPLICIT=1
+  else
+    SPLIT_ENGINE=1
+  fi
   DRY_RUN=0
   EMERGENCY_ROLLBACK=0
   NO_LAUNCHD=1
@@ -358,6 +364,53 @@ set +e
 rc=$?
 set -e
 [ "$rc" -eq 5 ] || { echo "expected exit 5 when MACPROVIDER_SPLIT_ENGINE='' on Stage B -> Stage A downgrade, got $rc" >&2; exit 1; }
+
+# Fresh Stage A payload (no incumbent split-engine install) with default unset falls back to SPLIT_ENGINE=0 cleanly.
+rm -f "$ENGINE_PLIST_PATH"
+ALIAS_BINARY_PATH="${ALIAS_BINARY_PATH:-$BIN_DIR/malibu-cli}"
+mkdir -p "$stage_a_payload/catalog-release" "$(dirname "$BINARY_PATH")"
+record_lifecycle_state() { return 0; }
+(
+  DRY_RUN=0
+  SPLIT_ENGINE_EXPLICIT=0
+  SPLIT_ENGINE=1
+  HEADLESS=0
+  EMERGENCY_ROLLBACK=0
+  NO_LAUNCHD=1
+  staging_dir="$stage_a_payload"
+  install_binary
+  [ "$SPLIT_ENGINE" = "0" ] || { echo "expected fresh Stage A fallback SPLIT_ENGINE=0, got $SPLIT_ENGINE" >&2; exit 1; }
+) >/dev/null
+
+# Headless default (SPLIT_ENGINE_EXPLICIT=0, HEADLESS=1) resolves to SPLIT_ENGINE=0 even when malibu-engine is present.
+stage_b_payload="$TMP/stage-b-default"
+mkdir -p "$stage_b_payload/compatibility-set-local" "$stage_b_payload/catalog-release"
+printf '#!/bin/sh\necho cli-b\n' > "$stage_b_payload/macprovider-cli"
+printf '#!/bin/sh\necho eng-b\n' > "$stage_b_payload/malibu-engine"
+chmod 755 "$stage_b_payload/macprovider-cli" "$stage_b_payload/malibu-engine"
+printf 'new-mlx\n' > "$stage_b_payload/mlx.metallib"
+printf '{"signed":{"components":{"provider_cli":{"version":"1.8.327"},"malibu_engine":{"version":"1.8.327"}}}}\n' > "$stage_b_payload/compatibility-set.json"
+printf '<plist/>' > "$stage_b_payload/compatibility-set-local/engine-launch-agent.plist.template"
+(
+  DRY_RUN=0
+  SPLIT_ENGINE_EXPLICIT=0
+  SPLIT_ENGINE=0
+  HEADLESS=1
+  NO_LAUNCHD=1
+  staging_dir="$stage_b_payload"
+  install_binary
+  [ "$SPLIT_ENGINE" = "0" ] || { echo "expected HEADLESS=1 default SPLIT_ENGINE=0, got $SPLIT_ENGINE" >&2; exit 1; }
+) >/dev/null
+(
+  DRY_RUN=0
+  SPLIT_ENGINE_EXPLICIT=0
+  SPLIT_ENGINE=1
+  HEADLESS=0
+  NO_LAUNCHD=1
+  staging_dir="$stage_b_payload"
+  install_binary
+  [ "$SPLIT_ENGINE" = "1" ] || { echo "expected non-headless Stage B default SPLIT_ENGINE=1, got $SPLIT_ENGINE" >&2; exit 1; }
+) >/dev/null
 
 # H-1: Stage A "no start" install (LAUNCHD_INSTALLED=0, WATCHDOG_INSTALLED=0) keeps launchd_plists populated for #1289 repair.
 (

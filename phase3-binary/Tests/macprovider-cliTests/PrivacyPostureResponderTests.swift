@@ -473,6 +473,44 @@ final class PrivacyPostureResponderTests: XCTestCase {
         XCTAssertEqual(directoryMode & 0o777, 0o700)
     }
 
+    func testAdditionalEligibilityCheckFailureLatchesWithdrawal() throws {
+        final class EligibilityFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = true
+
+            var isEligible: Bool {
+                get { lock.lock(); defer { lock.unlock() }; return value }
+                set { lock.lock(); value = newValue; lock.unlock() }
+            }
+        }
+        let root = try makeStateRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = try makeRuntime(directory: root, models: ["model-a"])
+        let signer = try SELivenessTestSigning.generate()
+        let flag = EligibilityFlag()
+        let responder = PrivacyPostureResponder(
+            probe: MutablePrivacyPostureProbe(greenPrivacyObservation()),
+            seSigner: signer,
+            seKeyBackend: PrivacyClassConstants.seBackendFile,
+            relayBlindRuntime: runtime,
+            providerID: "provider-test",
+            binaryVersion: CoordinatorClient.binaryVersion,
+            additionalEligibilityCheck: { flag.isEligible }
+        )
+
+        let initialRecords = try XCTUnwrap(responder.privacyKeyRecords())
+        XCTAssertFalse(initialRecords.isEmpty)
+
+        flag.isEligible = false
+
+        let withdrawal = try XCTUnwrap(responder.privacyKeyRecords())
+        XCTAssertTrue(withdrawal.isEmpty)
+        XCTAssertTrue(responder.isAdvertisingDisabled)
+
+        flag.isEligible = true
+        XCTAssertEqual(responder.privacyKeyRecords()?.isEmpty, true)
+    }
+
     private func makeResponder(
         runtime: RelayBlindProviderRuntime,
         signer: SELivenessTestSigning,

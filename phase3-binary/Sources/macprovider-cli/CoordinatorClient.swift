@@ -713,6 +713,7 @@ actor CoordinatorClient {
     private let relayBlindRuntime: RelayBlindProviderRuntime?
     private let privacyPostureProbe: (any PrivacyPostureProbe)?
     private let privacyPostureResponder: PrivacyPostureResponder?
+    private let privacyAdditionalEligibilityCheck: (@Sendable () -> Bool)?
     /// SPEC-049-R035: Malibu.app's local attestor for code-bound postures.
     private let privacyCodeBoundAttestors: [any PrivacyCodeBoundAttesting]
     private var tier2Session: Tier2ProviderSession?
@@ -997,6 +998,7 @@ actor CoordinatorClient {
         attestationGenerator: Tier2AttestationTokenGenerating? = nil,
         seLivenessSignerOverride: (any SELivenessSigning)? = nil,
         privacyPostureProbeOverride: (any PrivacyPostureProbe)? = nil,
+        privacyAdditionalEligibilityCheck: (@Sendable () -> Bool)? = nil,
         privacySESignerOverride: (any SEBlobSigner)? = nil,
         privacyCodeBoundAttestorsOverride: [any PrivacyCodeBoundAttesting]? = nil,
         webSocketFactory: @escaping @Sendable (URLRequest) -> ProviderWebSocketTask = { makeCoordinatorWebSocketTask($0) },
@@ -1066,6 +1068,7 @@ actor CoordinatorClient {
             Darwin.exit(1)
         }
     ) {
+        self.privacyAdditionalEligibilityCheck = privacyAdditionalEligibilityCheck
         self.privacyCodeBoundAttestors = privacyCodeBoundAttestorsOverride
             ?? [PrivacyCodeBoundSocketAttestor(), PrivacyCodeBoundMachAttestor()]
         guard let rawURL = config.coordinatorURL, let url = URL(string: rawURL) else {
@@ -1189,7 +1192,8 @@ actor CoordinatorClient {
                     seKeyBackend: backend,
                     relayBlindRuntime: runtime,
                     providerID: self.providerID,
-                    binaryVersion: Self.binaryVersion
+                    binaryVersion: Self.binaryVersion,
+                    additionalEligibilityCheck: privacyAdditionalEligibilityCheck
                 )
             } else {
                 self.privacyPostureProbe = nil
@@ -2234,6 +2238,7 @@ actor CoordinatorClient {
             attestationGenerator: attestationGenerator,
             seLivenessSignerOverride: seLivenessSigner,
             privacyPostureProbeOverride: privacyPostureProbe,
+            privacyAdditionalEligibilityCheck: privacyAdditionalEligibilityCheck,
             privacySESignerOverride: privacySESigner,
             webSocketFactory: webSocketFactory,
             sleepAssertionFactory: { nil },

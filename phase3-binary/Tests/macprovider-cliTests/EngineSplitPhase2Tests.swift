@@ -1371,12 +1371,12 @@ final class EngineSplitPhase2Tests: XCTestCase {
         XCTAssertFalse(capacityEvents.items.contains { $0.state == .ready })
     }
 
-    func testAttachEngineRejectsRelayBlindWithoutPrivacyClassBeta() throws {
+    func testAttachEngineAllowsPrivacyAndRunsReexecAndHardening() throws {
         let stateDir = "/tmp/mp-rb-test"
         var reexecCalls = 0
         var hardenCalls = 0
 
-        XCTAssertThrowsError(try ServeCommand.resolveAndValidateServeConfig(
+        let resolved1 = try ServeCommand.resolveAndValidateServeConfig(
             attachEngine: true,
             load: { _ in
                 var cfg = AppConfig.defaults(configPath: "/tmp/provider.yaml")
@@ -1387,50 +1387,26 @@ final class EngineSplitPhase2Tests: XCTestCase {
             },
             canonicalReexec: { _ in reexecCalls += 1 },
             harden: { _ in hardenCalls += 1 }
-        ))
-        XCTAssertEqual(reexecCalls, 0)
+        )
+        XCTAssertTrue(resolved1.relayBlindEnabled)
+        XCTAssertEqual(reexecCalls, 1)
         XCTAssertEqual(hardenCalls, 0)
 
-        XCTAssertThrowsError(try ServeCommand.resolveAndValidateServeConfig(
+        let resolved2 = try ServeCommand.resolveAndValidateServeConfig(
             attachEngine: true,
             load: { _ in
                 var cfg = AppConfig.defaults(configPath: "/tmp/provider.yaml")
-                cfg.relayBlindEnabled = false
+                cfg.relayBlindEnabled = true
                 cfg.privacyClassBeta = true
                 cfg.relayBlindStateDirectory = stateDir
                 return cfg
             },
             canonicalReexec: { _ in reexecCalls += 1 },
             harden: { _ in hardenCalls += 1 }
-        ))
-        XCTAssertEqual(reexecCalls, 0)
-        XCTAssertEqual(hardenCalls, 0)
-
-        XCTAssertThrowsError(try ServeCommand.resolveAndValidateServeConfig(
-            attachEngine: true,
-            load: { resolveCredentials in
-                var cfg = AppConfig.defaults(configPath: "/tmp/provider.yaml")
-                cfg.privacyClassBeta = false
-                cfg.relayBlindEnabled = resolveCredentials
-                cfg.relayBlindStateDirectory = resolveCredentials ? stateDir : nil
-                return cfg
-            },
-            canonicalReexec: { _ in },
-            harden: { _ in }
-        ))
-
-        XCTAssertNoThrow(try ServeCommand.resolveAndValidateServeConfig(
-            attachEngine: false,
-            load: { _ in
-                var cfg = AppConfig.defaults(configPath: "/tmp/provider.yaml")
-                cfg.relayBlindEnabled = true
-                cfg.privacyClassBeta = false
-                cfg.relayBlindStateDirectory = stateDir
-                return cfg
-            },
-            canonicalReexec: { _ in },
-            harden: { _ in }
-        ))
+        )
+        XCTAssertTrue(resolved2.privacyClassBeta)
+        XCTAssertEqual(reexecCalls, 2)
+        XCTAssertEqual(hardenCalls, 1)
 
         XCTAssertNoThrow(try ServeCommand.resolveAndValidateServeConfig(
             attachEngine: true,

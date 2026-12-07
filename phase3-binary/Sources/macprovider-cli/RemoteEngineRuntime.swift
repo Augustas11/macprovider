@@ -35,6 +35,20 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     private var isDetached = false
     private let maintenanceLeaseActive: @Sendable () -> Bool
     private var updaterEngineReloadSuppressUntil: Date?
+    private let privacyEligibleLock = NSLock()
+    private var cachedPrivacyEligible: Bool
+
+    private nonisolated func updateCachedPrivacyEligible(_ eligible: Bool) {
+        privacyEligibleLock.lock()
+        cachedPrivacyEligible = eligible
+        privacyEligibleLock.unlock()
+    }
+
+    nonisolated var isAttachedEnginePrivacyEligible: Bool {
+        privacyEligibleLock.lock()
+        defer { privacyEligibleLock.unlock() }
+        return cachedPrivacyEligible
+    }
 
     func setUpdaterEngineReloadInProgress(_ inProgress: Bool, maxDurationSeconds: TimeInterval = 1_020) {
         if inProgress {
@@ -71,6 +85,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         self.cliVersion = cliVersion
         self.attachTimeoutSeconds = max(1, attachTimeoutSeconds)
         self.latestEngineSnapshot = initialSnapshot
+        self.cachedPrivacyEligible = (initialSnapshot?.privacyEligible == true) && (initialSnapshot?.state != "disconnected")
         self.lastAppliedInstanceID = initialSnapshot?.instanceID
         self.lastAppliedSnapshotSequence = initialSnapshot?.snapshotSequence ?? 0
         self.client = client
@@ -132,6 +147,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
             lastAppliedSnapshotSequence = snap.snapshotSequence
         }
         latestEngineSnapshot = snap
+        updateCachedPrivacyEligible(snap.privacyEligible && snap.state != "disconnected")
         if let providerStatus {
             await enqueueProviderStatusSync(providerStatus, from: snap)
         }
@@ -202,6 +218,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         defer { isHandlingDisconnect = false }
 
         connectionEpoch &+= 1
+        updateCachedPrivacyEligible(false)
         if var snap = latestEngineSnapshot {
             snap.modelLoaded = false
             snap.state = "disconnected"
@@ -273,6 +290,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                 if isDetached { return }
                 guard client.isConnected else {
                     connectionEpoch &+= 1
+                    updateCachedPrivacyEligible(false)
                     if var snap = latestEngineSnapshot {
                         snap.modelLoaded = false
                         snap.state = "disconnected"
@@ -1098,6 +1116,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     // MARK: - Helpers
 
     private func markLatestSnapshotDisconnected() {
+        updateCachedPrivacyEligible(false)
         if var existing = latestEngineSnapshot ?? client.latestSnapshot() {
             existing.modelLoaded = false
             existing.state = "disconnected"

@@ -244,6 +244,17 @@ struct AutoUpdatePendingMarker: Codable, Equatable {
         _ state: CompatibilitySetTransactionState,
         markerDeadline: String? = nil
     ) -> AutoUpdatePendingMarker {
+        withMarker(transactionState: state, markerDeadline: markerDeadline)
+    }
+
+    func withMarkerDeadline(_ markerDeadline: String) -> AutoUpdatePendingMarker {
+        withMarker(transactionState: transactionState, markerDeadline: markerDeadline)
+    }
+
+    private func withMarker(
+        transactionState: CompatibilitySetTransactionState?,
+        markerDeadline: String?
+    ) -> AutoUpdatePendingMarker {
         AutoUpdatePendingMarker(
             updateID: updateID,
             targetVersion: targetVersion,
@@ -264,7 +275,7 @@ struct AutoUpdatePendingMarker: Codable, Equatable {
             discoveryHeadSequence: discoveryHeadSequence,
             discoveryHeadSHA256: discoveryHeadSHA256,
             updateAuthorityMode: updateAuthorityMode,
-            transactionState: state,
+            transactionState: transactionState,
             previousContinuousBatching: previousContinuousBatching
         )
     }
@@ -1211,6 +1222,23 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
     /// pending marker and both snapshots remain until the restored provider
     /// proves exact coordinator admission and buyer-serving readiness.
     @discardableResult
+    func extendPendingDeadline(
+        _ marker: AutoUpdatePendingMarker,
+        readinessTimeoutSeconds: Int = 300,
+        now: Date = Date()
+    ) throws -> AutoUpdatePendingMarker {
+        guard (60...1_200).contains(readinessTimeoutSeconds) else {
+            throw AutoUpdateMarkerError.invalidMarker
+        }
+        let deadline = ISO8601DateFormatter.autoupdate.string(
+            from: now.addingTimeInterval(60 + TimeInterval(readinessTimeoutSeconds))
+        )
+        let extended = marker.withMarkerDeadline(deadline)
+        try writePending(extended)
+        return extended
+    }
+
+    @discardableResult
     func restoreBackupAwaitingPreviousReadiness(
         _ marker: AutoUpdatePendingMarker,
         readinessTimeoutSeconds: Int = 300,
@@ -1224,7 +1252,10 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         guard (60...1_200).contains(readinessTimeoutSeconds) else {
             throw AutoUpdateMarkerError.invalidMarker
         }
-        let restoring = marker.withTransactionState(.restoringPrevious)
+        let restoringDeadline = ISO8601DateFormatter.autoupdate.string(
+            from: Date().addingTimeInterval(60 + TimeInterval(max(readinessTimeoutSeconds, 900)))
+        )
+        let restoring = marker.withTransactionState(.restoringPrevious, markerDeadline: restoringDeadline)
         try writePending(restoring)
         try restoreBackup(restoring)
         try beforeMarkAwaitingReadiness?()
@@ -2802,7 +2833,7 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         }
     }
 
-    private func releaseTreeSHA256(_ rootURL: URL) throws -> String {
+    func releaseTreeSHA256(_ rootURL: URL) throws -> String {
         try validateReleaseTree(rootURL)
         guard let enumerator = fileManager.enumerator(
             at: rootURL,
