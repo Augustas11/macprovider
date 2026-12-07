@@ -3150,6 +3150,18 @@ struct SelfUpdate {
         guard try sha256(file: embeddedCLI) == sha256(file: newBinary) else {
             throw UpdateError.malibuBundleInvalid("embedded_cli_mismatch")
         }
+        let embeddedEngine = app.appendingPathComponent("Contents/MacOS/malibu-engine")
+        if compatibilityManifest.includesMalibuEngine {
+            let stagedEngine = newBinary.deletingLastPathComponent().appendingPathComponent("malibu-engine")
+            guard FileManager.default.fileExists(atPath: embeddedEngine.path),
+                  FileManager.default.fileExists(atPath: stagedEngine.path),
+                  try sha256(file: embeddedEngine) == sha256(file: stagedEngine)
+            else {
+                throw UpdateError.malibuBundleInvalid("embedded_engine_mismatch")
+            }
+        } else if FileManager.default.fileExists(atPath: embeddedEngine.path) {
+            throw UpdateError.malibuBundleInvalid("embedded_engine_unexpected")
+        }
     }
 
     private func validateDownloadURL(_ url: URL) throws {

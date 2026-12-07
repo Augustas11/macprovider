@@ -107,6 +107,30 @@ verify_embedded_cli_identity() {
     bash "$repo_root/scripts/require-cli-se-entitlements.sh" "$extract_dir/macprovider-cli"
     bash "$repo_root/scripts/check-hardened-runtime.sh" "$extract_dir/macprovider-cli"
     expected_sha="$(sha256_file "$extract_dir/macprovider-cli")"
+    if tar -tzf "$provider_tarball" | grep -qx 'malibu-engine' || [ -e "$app_path/Contents/MacOS/malibu-engine" ]; then
+      tar -xzf "$provider_tarball" -C "$extract_dir" malibu-engine || {
+        rm -rf "$extract_dir"
+        die "Malibu.app carries malibu-engine but provider tarball lacks malibu-engine"
+      }
+      [ -x "$extract_dir/malibu-engine" ] || {
+        rm -rf "$extract_dir"
+        die "provider tarball malibu-engine is not executable"
+      }
+      [ -x "$app_path/Contents/MacOS/malibu-engine" ] || {
+        rm -rf "$extract_dir"
+        die "Malibu.app lacks executable bundled malibu-engine"
+      }
+      bash "$repo_root/scripts/check-hardened-runtime.sh" "$app_path/Contents/MacOS/malibu-engine"
+      bash "$repo_root/scripts/check-hardened-runtime.sh" "$extract_dir/malibu-engine"
+      local embedded_engine_sha
+      local expected_engine_sha
+      embedded_engine_sha="$(sha256_file "$app_path/Contents/MacOS/malibu-engine")"
+      expected_engine_sha="$(sha256_file "$extract_dir/malibu-engine")"
+      [ "$embedded_engine_sha" = "$expected_engine_sha" ] || {
+        rm -rf "$extract_dir"
+        die "Malibu embedded engine sha256 differs from tarball engine: embedded=$embedded_engine_sha expected=$expected_engine_sha"
+      }
+    fi
     rm -rf "$extract_dir"
   fi
 

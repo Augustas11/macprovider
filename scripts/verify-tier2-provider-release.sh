@@ -628,6 +628,19 @@ print(version + " " + build)
   [ "$app_binary_sha" = "$app_tar_binary_sha" ] ||
     die "Malibu.app bundled binary sha256 differs from tarball binary"
   log "Malibu.app bundled binary matches tarball binary: $app_binary_sha"
+  if tar -tzf "$tarball_path" | grep -qx 'malibu-engine' || [ -e "$app_path/Contents/MacOS/malibu-engine" ]; then
+    tar -xzf "$tarball_path" -C "$app_tar_payload_dir" malibu-engine ||
+      die "provider tarball lacks malibu-engine"
+    [ -x "$app_tar_payload_dir/malibu-engine" ] ||
+      die "provider tarball malibu-engine is not executable"
+    [ -x "$app_path/Contents/MacOS/malibu-engine" ] ||
+      die "Malibu.app lacks executable bundled malibu-engine"
+    app_tar_engine_sha="$(sha256_file "$app_tar_payload_dir/malibu-engine")"
+    app_engine_sha="$(sha256_file "$app_path/Contents/MacOS/malibu-engine")"
+    [ "$app_engine_sha" = "$app_tar_engine_sha" ] ||
+      die "Malibu.app bundled engine sha256 differs from tarball engine"
+    log "Malibu.app bundled engine matches tarball engine: $app_engine_sha"
+  fi
   if [ ! -f "$app_path/Contents/MacOS/mlx.metallib" ] && \
      [ ! -f "$app_path/Contents/MacOS/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib" ]; then
     die "Malibu.app lacks adjacent MLX Metal resources for bundled macprovider-cli"

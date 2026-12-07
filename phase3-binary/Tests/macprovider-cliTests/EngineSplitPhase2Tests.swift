@@ -2193,6 +2193,101 @@ final class EngineSplitPhase2Tests: XCTestCase {
         }
         XCTAssertTrue(lost2.value)
     }
+
+    func testValidateStagedMalibuBundleVerifiesEmbeddedEngineParity() throws {
+        let tempRoot = try makeShortTempDir()
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        func buildAppBundle(
+            at appURL: URL,
+            fixture: CompatibilityManifestFixture,
+            cliBytes: Data,
+            engineBytes: Data?
+        ) throws {
+            let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
+            let macOSURL = contentsURL.appendingPathComponent("MacOS", isDirectory: true)
+            let resourcesURL = contentsURL.appendingPathComponent("Resources", isDirectory: true)
+            try FileManager.default.createDirectory(at: macOSURL, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: resourcesURL, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "CFBundleIdentifier": "tech.malibu.app",
+                "CFBundleShortVersionString": fixture.malibuAppVersion,
+            ]
+            let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try plistData.write(to: contentsURL.appendingPathComponent("Info.plist"))
+            let manifestData = try Data(
+                contentsOf: fixture.root.appendingPathComponent(CompatibilitySetManifest.fileName)
+            )
+            try manifestData.write(to: resourcesURL.appendingPathComponent(CompatibilitySetManifest.fileName))
+            try cliBytes.write(to: macOSURL.appendingPathComponent("macprovider-cli"))
+            if let engineBytes {
+                try engineBytes.write(to: macOSURL.appendingPathComponent("malibu-engine"))
+            }
+        }
+
+        // Stage B bundle with matching Contents/MacOS/malibu-engine passes.
+        let stageBDir = tempRoot.appendingPathComponent("stage-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: stageBDir, withIntermediateDirectories: true)
+        let stageBFixture = try CompatibilityManifestFixture(
+            root: stageBDir,
+            populateResources: true,
+            includeEngine: true
+        )
+        let stageBManifest = try CompatibilitySetManifest.loadValidated(
+            from: stageBDir,
+            expectedProviderVersion: stageBFixture.providerCLIVersion,
+            publicKeyPEM: stageBFixture.privateKey.publicKey.pemRepresentation
+        )
+        let cliBytes = Data("cli-binary-bytes".utf8)
+        let stageBCLI = stageBDir.appendingPathComponent("macprovider-cli")
+        try cliBytes.write(to: stageBCLI)
+        let engineBytes = try Data(contentsOf: stageBDir.appendingPathComponent("malibu-engine"))
+        let stageBApp = tempRoot.appendingPathComponent("MalibuStageB.app", isDirectory: true)
+        try buildAppBundle(at: stageBApp, fixture: stageBFixture, cliBytes: cliBytes, engineBytes: engineBytes)
+        XCTAssertNoThrow(try SelfUpdate.validateStagedMalibuBundleForTest(
+            stageBApp,
+            compatibilityManifest: stageBManifest,
+            newBinary: stageBCLI
+        ))
+
+        // Stage B bundle with tampered or missing Contents/MacOS/malibu-engine fails.
+        let embeddedEngine = stageBApp.appendingPathComponent("Contents/MacOS/malibu-engine")
+        try Data("tampered-engine".utf8).write(to: embeddedEngine)
+        XCTAssertThrowsError(try SelfUpdate.validateStagedMalibuBundleForTest(
+            stageBApp,
+            compatibilityManifest: stageBManifest,
+            newBinary: stageBCLI
+        ))
+        try FileManager.default.removeItem(at: embeddedEngine)
+        XCTAssertThrowsError(try SelfUpdate.validateStagedMalibuBundleForTest(
+            stageBApp,
+            compatibilityManifest: stageBManifest,
+            newBinary: stageBCLI
+        ))
+
+        // Stage A bundle carrying an unexpected Contents/MacOS/malibu-engine fails.
+        let stageADir = tempRoot.appendingPathComponent("stage-a", isDirectory: true)
+        try FileManager.default.createDirectory(at: stageADir, withIntermediateDirectories: true)
+        let stageAFixture = try CompatibilityManifestFixture(
+            root: stageADir,
+            populateResources: true,
+            includeEngine: false
+        )
+        let stageAManifest = try CompatibilitySetManifest.loadValidated(
+            from: stageADir,
+            expectedProviderVersion: stageAFixture.providerCLIVersion,
+            publicKeyPEM: stageAFixture.privateKey.publicKey.pemRepresentation
+        )
+        let stageACLI = stageADir.appendingPathComponent("macprovider-cli")
+        try cliBytes.write(to: stageACLI)
+        let stageAApp = tempRoot.appendingPathComponent("MalibuStageA.app", isDirectory: true)
+        try buildAppBundle(at: stageAApp, fixture: stageAFixture, cliBytes: cliBytes, engineBytes: engineBytes)
+        XCTAssertThrowsError(try SelfUpdate.validateStagedMalibuBundleForTest(
+            stageAApp,
+            compatibilityManifest: stageAManifest,
+            newBinary: stageACLI
+        ))
+    }
 }
 
 private struct SplitPhase2NominalThermalProvider: ThermalStateProviding {
