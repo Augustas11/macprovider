@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -460,7 +461,7 @@ func operatorKeyMiddleware(operatorKey string) func(http.Handler) http.Handler {
 	expected := []byte(operatorKey)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			raw := bearerFromHeader(r.Header.Get("Authorization"))
+			raw := auth.ExtractBearerToken(r.Header.Get("Authorization"))
 			// Codex round-2 [sec:r2-2.2] LOW closure: bearer
 			// equality MUST be constant-time. subtle.ConstantTimeCompare
 			// also requires equal-length inputs; check up-front.

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/appattest"
+	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
 
@@ -174,7 +175,7 @@ func (h *Handler) appAttestDeps(w http.ResponseWriter, r *http.Request) (string,
 		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "onboarding dependencies unavailable")
 		return "", nil, false
 	}
-	providerID, ok, err := h.AuthTokenStore.ValidateToken(r.Context(), bearerToken(r.Header))
+	providerID, ok, err := h.AuthTokenStore.ValidateToken(r.Context(), auth.ExtractBearerToken(r.Header.Get("Authorization")))
 	if err != nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "token validation unavailable")
 		return "", nil, false

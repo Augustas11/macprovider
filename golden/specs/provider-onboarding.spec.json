@@ -1,0 +1,96 @@
+{
+  "id": "provider-onboarding",
+  "name": "Provider Registration, Token Lifecycle & Pool Admission",
+  "spec_version": "1.0.0",
+  "description": "Models provider token minting (at most one active token per provider_id), WS admission into pool, trust tier promotion/rejection, and custody sweep kick on revocation.",
+  "db_state_mapping": {
+    "token_state": "auth.sqlite:provider_tokens (none | active | revoked)",
+    "pool_state": "pool.Registry:in-memory state (offline | ready | draining)",
+    "trust_tier": "pool.Registry:tier (none | provisional | trusted | rejected)"
+  },
+  "variables": {
+    "token_state": ["none", "active", "revoked"],
+    "pool_state": ["offline", "ready", "draining"],
+    "trust_tier": ["none", "provisional", "trusted", "rejected"]
+  },
+  "initial": {
+    "token_state": "none",
+    "pool_state": "offline",
+    "trust_tier": "none"
+  },
+  "actions": [
+    {
+      "name": "MintProviderToken",
+      "guard": "token_state == 'none'",
+      "updates": {
+        "token_state": "'active'"
+      }
+    },
+    {
+      "name": "AdmitProviderWS",
+      "guard": "token_state == 'active' and pool_state == 'offline' and trust_tier != 'rejected'",
+      "updates": {
+        "pool_state": "'ready'",
+        "trust_tier": "'provisional'"
+      }
+    },
+    {
+      "name": "PromoteProvider",
+      "guard": "token_state == 'active' and pool_state == 'ready' and trust_tier == 'provisional'",
+      "updates": {
+        "trust_tier": "'trusted'"
+      }
+    },
+    {
+      "name": "DrainProvider",
+      "guard": "pool_state == 'ready'",
+      "updates": {
+        "pool_state": "'draining'"
+      }
+    },
+    {
+      "name": "DisconnectProvider",
+      "guard": "pool_state in ['ready', 'draining']",
+      "updates": {
+        "pool_state": "'offline'"
+      }
+    },
+    {
+      "name": "RevokeAndKickProvider",
+      "guard": "token_state == 'active'",
+      "updates": {
+        "token_state": "'revoked'",
+        "pool_state": "'offline'"
+      }
+    },
+    {
+      "name": "RejectProvider",
+      "guard": "token_state == 'active' and trust_tier in ['provisional', 'trusted']",
+      "updates": {
+        "token_state": "'revoked'",
+        "pool_state": "'offline'",
+        "trust_tier": "'rejected'"
+      }
+    }
+  ],
+  "invariants": [
+    {
+      "name": "NoOnlineProviderWithoutActiveToken",
+      "expr": "pool_state == 'offline' or token_state == 'active'",
+      "description": "A provider can only be ready or draining in the pool while its admission token is active."
+    },
+    {
+      "name": "RejectedProviderNeverOnline",
+      "expr": "trust_tier != 'rejected' or pool_state == 'offline'",
+      "description": "A rejected provider is never online in the pool."
+    },
+    {
+      "name": "TrustedRequiresIssuedOrRevokedToken",
+      "expr": "trust_tier != 'trusted' or token_state != 'none'",
+      "description": "A provider cannot reach trusted tier without ever having been minted a token."
+    }
+  ],
+  "terminal_states": [
+    "token_state == 'revoked' and pool_state == 'offline'"
+  ]
+}

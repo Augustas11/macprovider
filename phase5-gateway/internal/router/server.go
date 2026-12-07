@@ -264,9 +264,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/auth/api-keys", s.handleAPIKeys)
 	mux.HandleFunc("/auth/api-keys/", s.handleAPIKeyAction)
 	if s.cfg.Auth.WalletSessions.Enabled {
-		mux.Handle("/auth/wallet-sessions/challenges", s.withWalletSessionCORS([]string{http.MethodPost}, http.HandlerFunc(s.handleWalletSessionChallenges)))
-		mux.Handle("/auth/wallet-sessions", s.withWalletSessionCORS([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleWalletSessions)))
-		mux.Handle("/auth/wallet-sessions/", s.withWalletSessionCORS([]string{http.MethodGet, http.MethodDelete}, http.HandlerFunc(s.handleWalletSessionItem)))
+		mux.Handle("/auth/wallet-sessions/challenges", s.withCORSMethods([]string{http.MethodPost}, http.HandlerFunc(s.handleWalletSessionChallenges)))
+		mux.Handle("/auth/wallet-sessions", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleWalletSessions)))
+		mux.Handle("/auth/wallet-sessions/", s.withCORSMethods([]string{http.MethodGet, http.MethodDelete}, http.HandlerFunc(s.handleWalletSessionItem)))
 	}
 	mux.HandleFunc("/docs", s.handleDocs)
 	mux.HandleFunc("/privacy", s.handlePrivacy)

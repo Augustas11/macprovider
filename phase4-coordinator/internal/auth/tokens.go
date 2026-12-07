@@ -190,17 +190,26 @@ type PairOTRefreshResult struct {
 	RateLimited bool
 }
 
+// ExtractBearerToken is the single canonical coordinator parser for
+// `Authorization: Bearer <token>` headers (ADR-002).
+func ExtractBearerToken(header string) string {
+	trimmed := strings.TrimSpace(header)
+	token, ok := strings.CutPrefix(trimmed, "Bearer ")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(token)
+}
+
 func BearerTokenMatchesHeader(headers http.Header, expected string) bool {
 	expected = strings.TrimSpace(expected)
 	if expected == "" {
 		return false
 	}
-	auth := strings.TrimSpace(headers.Get("Authorization"))
-	token, ok := strings.CutPrefix(auth, "Bearer ")
-	if !ok {
+	token := ExtractBearerToken(headers.Get("Authorization"))
+	if token == "" {
 		return false
 	}
-	token = strings.TrimSpace(token)
 	tokenHash := sha256.Sum256([]byte(token))
 	expectedHash := sha256.Sum256([]byte(expected))
 	return hmac.Equal(tokenHash[:], expectedHash[:])
@@ -1229,7 +1238,7 @@ UPDATE provider_tokens
 		var newToken string
 		if !requiresProof && freshTokenCandidate != nil {
 			newToken = strings.TrimSpace(*freshTokenCandidate)
-			if len(newToken) != 64 || !isLowerHexToken(newToken) {
+			if !IsProviderTokenShape(newToken) {
 				return ErrReferralConflict
 			}
 		} else {

@@ -1,0 +1,104 @@
+{
+  "id": "billing-settlement",
+  "name": "Prepaid Balance, Hold & Routed Billing Conservation",
+  "spec_version": "1.0.0",
+  "description": "Models prepaid payment confirmation, hold admission bounded by available balance, hold close/charge settlement, and balance conservation (spent + held <= paid).",
+  "db_state_mapping": {
+    "payment_status": "billing.sqlite:prepaid_payments.status (none | pending | credited | expired)",
+    "hold_status": "billing.sqlite:prepaid_holds.status (none | active | closed | charged)",
+    "paid_units": "billing.sqlite:prepaid_balances.paid_credits (normalized units)",
+    "held_units": "SUM(bound_credits) of uncharged holds",
+    "spent_units": "billing.sqlite:prepaid_balances.spent_credits"
+  },
+  "variables": {
+    "payment_status": ["none", "pending", "credited", "expired"],
+    "hold_status": ["none", "active", "closed", "charged"],
+    "paid_units": [0, 2],
+    "held_units": [0, 1, 2],
+    "spent_units": [0, 1, 2, 3]
+  },
+  "initial": {
+    "payment_status": "none",
+    "hold_status": "none",
+    "paid_units": 0,
+    "held_units": 0,
+    "spent_units": 0
+  },
+  "actions": [
+    {
+      "name": "BeginPrepaidPayment",
+      "guard": "payment_status == 'none'",
+      "updates": {
+        "payment_status": "'pending'"
+      }
+    },
+    {
+      "name": "CreditPrepaidPayment",
+      "guard": "payment_status == 'pending'",
+      "updates": {
+        "payment_status": "'credited'",
+        "paid_units": "2"
+      }
+    },
+    {
+      "name": "ExpirePrepaidPayment",
+      "guard": "payment_status == 'pending'",
+      "updates": {
+        "payment_status": "'expired'"
+      }
+    },
+    {
+      "name": "AdmitPrepaidHold",
+      "guard": "hold_status in ['none', 'charged'] and (paid_units - spent_units - held_units) >= 1",
+      "updates": {
+        "hold_status": "'active'",
+        "held_units": "held_units + 1"
+      }
+    },
+    {
+      "name": "ClosePrepaidHold",
+      "guard": "hold_status == 'active'",
+      "updates": {
+        "hold_status": "'closed'"
+      }
+    },
+    {
+      "name": "ChargePrepaidHold",
+      "guard": "hold_status == 'closed' and held_units >= 1",
+      "updates": {
+        "hold_status": "'charged'",
+        "held_units": "held_units - 1",
+        "spent_units": "spent_units + 1"
+      }
+    },
+    {
+      "name": "ZeroChargePrepaidHold",
+      "guard": "hold_status == 'closed' and held_units >= 1",
+      "updates": {
+        "hold_status": "'charged'",
+        "held_units": "held_units - 1"
+      }
+    }
+  ],
+  "invariants": [
+    {
+      "name": "BalanceConservation",
+      "expr": "spent_units + held_units <= paid_units",
+      "description": "Spent plus active held credits never exceed paid credits."
+    },
+    {
+      "name": "NoHoldWithoutActiveOrClosedStatus",
+      "expr": "(held_units > 0) == (hold_status in ['active', 'closed'])",
+      "description": "Held units are non-zero if and only if a hold is active or closed awaiting charge."
+    },
+    {
+      "name": "PaidUnitsRequireCreditedPayment",
+      "expr": "paid_units == 0 or payment_status == 'credited'",
+      "description": "Paid balance is only non-zero after on-chain payment confirmation."
+    }
+  ],
+  "terminal_states": [
+    "payment_status == 'expired'",
+    "payment_status == 'credited' and hold_status == 'charged' and spent_units == paid_units and held_units == 0"
+  ]
+}

@@ -53,7 +53,7 @@ func (s *Server) handleCreatorProxy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "permission_error", "demo_creator_forbidden", "Demo tokens cannot administer pools")
 		return
 	}
-	if bearer := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")); strings.HasPrefix(bearer, walletSessionBearerPrefix) {
+	if bearer, ok := extractBearerToken(r.Header.Get("Authorization")); ok && strings.HasPrefix(bearer, walletSessionBearerPrefix) {
 		writeError(w, http.StatusForbidden, "permission_error", "wallet_session_creator_forbidden", "Wallet sessions cannot administer pools")
 		return
 	}

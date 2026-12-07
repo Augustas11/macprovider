@@ -11,6 +11,7 @@
         test-byom-e2e test-byom-discovery-journey test-openai-wire test-local-chat-app-core \
         vet vet-coordinator vet-gateway \
         lint-coordinator \
+        golden-lint golden-specs golden-drift golden-affected golden-check \
         build-linux check check-exceptions fmt fmt-check verify-autotune-catalog pr-fast
 
 test: test-coordinator test-coordinator-billing-race test-gateway test-integration test-dist
@@ -371,3 +372,21 @@ fmt-check:
 	if [ -n "$$unformatted" ]; then \
 		echo "gofmt would rewrite (run: make fmt):"; echo "$$unformatted"; exit 1; \
 	fi
+
+# Golden user-path locks (ADR-001..004): unbypassable lint, formal state-machine
+# verification + broken-config proofs, drift lock, and path-mapped E2E/fuzz suite.
+golden-lint:
+	python3 scripts/golden/lint_guards.py
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v scripts.tests.test_golden_guards
+
+golden-specs:
+	python3 scripts/golden/verify_specs.py
+
+golden-drift:
+	python3 scripts/golden/check_drift_lock.py
+
+golden-affected:
+	python3 scripts/golden/run_affected.py
+
+golden-check: golden-lint golden-specs golden-drift
+	python3 scripts/golden/run_affected.py --all

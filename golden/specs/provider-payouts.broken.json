@@ -1,0 +1,15 @@
+{
+  "base_spec": "golden/specs/provider-payouts.spec.json",
+  "bug_description": "Planted defect: ReserveAttempt skips the active_attempts == 0 guard, allowing two concurrent live attempts for the same payout row.",
+  "expected_violation": "AtMostOneLiveAttempt",
+  "override_actions": [
+    {
+      "name": "ReserveAttempt",
+      "guard": "ledger_status == 'ready' and active_attempts < 2",
+      "updates": {
+        "attempt_state": "'reserved'",
+        "active_attempts": "active_attempts + 1"
+      }
+    }
+  ]
+}

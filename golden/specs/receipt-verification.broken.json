@@ -1,0 +1,16 @@
+{
+  "base_spec": "golden/specs/receipt-verification.spec.json",
+  "bug_description": "Planted defect: RejectInvalidSignature still credits the provider despite an invalid signature.",
+  "expected_violation": "NeverCreditInvalidReceipt",
+  "override_actions": [
+    {
+      "name": "RejectInvalidSignature",
+      "guard": "verdict in ['none', 'pending'] and sig_valid == 'unknown'",
+      "updates": {
+        "sig_valid": "'invalid'",
+        "verdict": "'quarantined'",
+        "provider_credited": "True"
+      }
+    }
+  ]
+}

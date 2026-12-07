@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/autotune"
 	"github.com/rs/zerolog"
 )
@@ -121,7 +122,7 @@ func NewWalletStatusHandler(deps WalletHandlerDeps) http.Handler {
 			writeWalletJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "unavailable"})
 			return
 		}
-		raw := bearerToken(r.Header.Get("Authorization"))
+		raw := auth.ExtractBearerToken(r.Header.Get("Authorization"))
 		if raw == "" || deps.TokenStore == nil {
 			writeWalletJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return

@@ -66,7 +66,7 @@ shopt -s nocasematch
 # references and fails when one is missing here.
 docs_read() {
   case "$1" in
-    docs/agent-onboarding/*|docs/decision-log.md|docs/design/*|docs/evidence/*|\
+    docs/adrs/*|docs/agent-onboarding/*|docs/decision-log.md|docs/design/*|docs/evidence/*|\
     docs/legacy/*|docs/notes/*|docs/provider-economics.md|docs/releases/*|\
     docs/reports/*|docs/research/*|docs/runbooks/*|\
     docs/spec-governance-foundation.md|docs/spec-history/*|docs/testing/*|\
