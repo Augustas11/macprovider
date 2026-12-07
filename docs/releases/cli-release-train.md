@@ -163,6 +163,7 @@ The exploratory goal matrix does not constitute admission qualification.
 
 | PR | Change | Status |
 |---|---|---|
+| [#2714](https://github.com/Augustas11/macprovider/pull/2714) | `LocalUsageStore` overload fix: remove `= nil` default from `init?(readOnlyPath:calendar:)` so no-arg `LocalUsageStore()` in `macprovider-cli` resolves unambiguously to the throwing read-write initializer instead of freezing `Session` stats and `usage.sqlite` at `0` (Closes: #2703) | merged (`ee0c85bc2`); next CLI cut |
 
 ## CLI release 1.8.326 (2026-12-07)
 
