@@ -135,7 +135,7 @@ enum DoctorFloorStanding: String, Equatable, Sendable {
 /// the offline-first place to surface it: an operator recovering a box needs
 /// to answer "what is actually installed here" without SSH-ing anywhere.
 struct DoctorInstalledIdentity: Equatable, Sendable {
-    /// `Augustas11/macprovider:vX.Y.Z@<40hex>` — the signed release identity.
+    /// `MalibuAI/malibu-apple:vX.Y.Z@<40hex>` — the signed release identity.
     let compatibilitySetID: String
     /// SHA-256 of the signed envelope, for byte-level comparison against a release.
     let envelopeSHA256: String

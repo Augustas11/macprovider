@@ -57,7 +57,7 @@ COMPONENTS = frozenset(
     }
 )
 ISSUE_RE = re.compile(
-    r"^(#[0-9]+|https://github\.com/Augustas11/macprovider/issues/[0-9]+)$"
+    r"^(#[0-9]+|https://github\.com/(?:Augustas11/macprovider|MalibuAI/malibu-apple)/issues/[0-9]+)$"
 )
 ID_RE = re.compile(r"^exc-[a-z0-9]+(?:-[a-z0-9]+)*$")
 OQ_ID_RE = re.compile(r"^oq-[a-z0-9]+(?:-[a-z0-9]+)*$")

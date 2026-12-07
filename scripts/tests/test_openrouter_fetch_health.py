@@ -67,7 +67,7 @@ class ActionsProposalFreshnessTests(unittest.TestCase):
             return SimpleNamespace(stdout="")
 
         with patch.object(health.subprocess, "run", side_effect=gh):
-            return _run(["--key-status", "200", "--actions-repository", "Augustas11/macprovider", "--now", NOW])
+            return _run(["--key-status", "200", "--actions-repository", "MalibuAI/malibu-apple", "--now", NOW])
 
     def test_main_producer_retains_the_artifact_required_by_health(self):
         workflow = (REPO / ".github/workflows/openrouter-catalog-propose.yml").read_text()
@@ -123,7 +123,7 @@ class ActionsProposalFreshnessTests(unittest.TestCase):
     def test_download_error_does_not_echo_subprocess_output(self):
         error = health.subprocess.CalledProcessError(1, ["gh"], stderr="Bearer sk-or-secret")
         with patch.object(health.subprocess, "run", side_effect=error):
-            code, out, err = _run(["--key-status", "200", "--actions-repository", "Augustas11/macprovider"])
+            code, out, err = _run(["--key-status", "200", "--actions-repository", "MalibuAI/malibu-apple"])
         self.assertEqual(code, 1)
         self.assertNotIn("sk-or-secret", out + err)
 

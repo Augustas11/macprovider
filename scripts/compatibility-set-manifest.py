@@ -1131,7 +1131,7 @@ def parser() -> argparse.ArgumentParser:
     generate = subcommands.add_parser("generate", help="generate an unsigned deterministic envelope")
     generate.add_argument("--tag", required=True)
     generate.add_argument("--commit", required=True)
-    generate.add_argument("--repository", default="Augustas11/macprovider")
+    generate.add_argument("--repository", default="MalibuAI/malibu-apple")
     generate.add_argument("--malibu-app-version")
     generate.add_argument("--decouple-malibu-app", action="store_true")
     generate.add_argument("--provider-cli-version")

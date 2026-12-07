@@ -116,7 +116,7 @@ fi
 python3 "$REPO_ROOT/scripts/compatibility-set-manifest.py" generate \
   --tag "$MANIFEST_TAG" \
   --commit "$(git rev-parse HEAD)" \
-  --repository "Augustas11/macprovider" \
+  --repository "MalibuAI/malibu-apple" \
   --malibu-app-version "$MALIBU_APP_VERSION" \
   --provider-cli-version "$PROVIDER_CLI_VERSION" \
   --provider-admission-policy "$PROVIDER_ADMISSION_POLICY" \

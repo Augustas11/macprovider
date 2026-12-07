@@ -36,7 +36,12 @@ published_provider_identity_ok() {
   openssl dgst -sha256 -verify "$release_public_key" \
     -signature "$pearl_sig" "$pearl" >/dev/null 2>&1 || return 1
   [ "$(json_field "$pearl" 'd.get("schema_version")')" = 1 ] || return 1
-  [ "$(json_field "$pearl" 'd.get("repository")')" = "$(gh_repo)" ] || return 1
+  local pearl_repo expected_repo
+  pearl_repo="$(json_field "$pearl" 'd.get("repository")')"
+  expected_repo="$(gh_repo)"
+  if [ "$pearl_repo" != "$expected_repo" ]; then
+    [ "$expected_repo" = "MalibuAI/malibu-apple" ] && [ "$pearl_repo" = "Augustas11/macprovider" ] || return 1
+  fi
   [ "$(json_field "$pearl" 'd.get("tag")')" = "v$version" ] || return 1
   [ "$(json_field "$pearl" 'd.get("release_version")')" = "$version" ] || return 1
   candidate_sha="$(json_field "$pearl" 'd.get("commit")')"

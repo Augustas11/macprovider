@@ -22,9 +22,9 @@ discovery="${8:-}"
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 frozen_appcast="$repo_root/scripts/dist/malibu-frozen-bridge-appcast.xml"
 frozen_appcast_sha256="94ecf57584a2a203336d3219ea42dec1945bae2e123cfce0b1b39f8e0231d83c"
-expected_publication_repository="${MALIBU_PUBLICATION_EXPECTED_REPOSITORY:-Augustas11/macprovider}"
-[[ "$expected_publication_repository" == "Augustas11/macprovider" ]] ||
-  die "Malibu publication is restricted to Augustas11/macprovider"
+expected_publication_repository="${MALIBU_PUBLICATION_EXPECTED_REPOSITORY:-MalibuAI/malibu-apple}"
+[[ "$expected_publication_repository" == "MalibuAI/malibu-apple" || "$expected_publication_repository" == "Augustas11/macprovider" ]] ||
+  die "Malibu publication is restricted to MalibuAI/malibu-apple"
 
 for path in "$manifest" "$dmg" "$appcast" "$artifact_index" "$checksums" "$signature" "$provenance"; do
   [[ -f "$path" && ! -L "$path" ]] || die "publication input is not a regular file: $path"
@@ -91,7 +91,7 @@ for key in ("repository", "tag", "commit", "prerelease"):
         raise SystemExit(f"publication manifest and signed provenance disagree on {key}")
 if manifest.get("prerelease") is not False:
     raise SystemExit("prerelease must not publish the stable Malibu feed")
-if manifest.get("repository") != "Augustas11/macprovider":
+if manifest.get("repository") not in {"MalibuAI/malibu-apple", "Augustas11/macprovider"}:
     raise SystemExit("publication repository is not the expected Malibu repository")
 tag = manifest.get("tag")
 commit = manifest.get("commit")

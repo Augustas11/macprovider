@@ -171,6 +171,20 @@ class CompatVerdictTest(unittest.TestCase):
         # A trailing newline is not a valid identity (Go anchors the whole string).
         self.assertEqual(rr.compat_verdict(target, [], "test/repo:v1.8.240@%s\n" % ("ab" * 20)), "compatibility_set_invalid")
 
+    def test_equivalent_malibu_apple_repository_transfer_pair(self):
+        legacy_id = "Augustas11/macprovider:v1.8.327@%s" % ("ab" * 20)
+        transferred_id = "MalibuAI/malibu-apple:v1.8.328@%s" % ("cd" * 20)
+        self.assertEqual(rr.compat_verdict(transferred_id, [], legacy_id), "")
+        self.assertEqual(rr.compat_verdict(legacy_id, [], transferred_id), "")
+        self.assertEqual(
+            rr.compat_verdict(transferred_id, [legacy_id], legacy_id),
+            "provider_release_revoked",
+        )
+        self.assertEqual(
+            rr.compat_verdict(transferred_id, [], "attacker/macprovider:v1.8.328@%s" % ("ef" * 20)),
+            "compatibility_set_repository_mismatch",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -93,7 +93,7 @@ enum LatestReleaseClient {
     }
 
     static let coordinatorHealthzURL = URL(string: "https://coordinator.malibu.tech/healthz")!
-    static let gitHubLatestURL = URL(string: "https://api.github.com/repos/Augustas11/macprovider/releases/latest")!
+    static let gitHubLatestURL = URL(string: "https://api.github.com/repos/MalibuAI/malibu-apple/releases/latest")!
     /// Fallback deferral when a spent budget names no reset time.
     static let rateLimitDeferral: TimeInterval = 3600
     /// Retry spacing after any other failure, so a failing source is never

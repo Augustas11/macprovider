@@ -755,7 +755,7 @@ jobs:
           [[ "$ASSET_ID" =~ ^[1-9][0-9]*$ && "$RELEASE_ID" =~ ^[1-9][0-9]*$ && "$ASSET_SHA" =~ ^[0-9a-f]{64}$ ]]
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           git merge-base --is-ancestor "$SOURCE_SHA" "$GITHUB_SHA"
-          [[ "$GITHUB_REPOSITORY" == Augustas11/macprovider ]]
+          [[ "$GITHUB_REPOSITORY" == MalibuAI/malibu-apple || "$GITHUB_REPOSITORY" == Augustas11/macprovider ]]
           work="$RUNNER_TEMP/native-mtp-postcut"
           mkdir -m 700 "$work"
           gh api "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" > "$work/asset.json"

@@ -99,7 +99,7 @@ if [[ "$CHECK_ONLY" == 0 ]]; then
   # Pin the repo (never rely on ambient gh context). GitHub's releases/latest
   # endpoint returns the "Latest" release, which excludes prereleases/drafts; if
   # it equals $TAG we neither regress the channel nor ship a prerelease.
-  repo="${GITHUB_REPOSITORY:-Augustas11/macprovider}"
+  repo="${GITHUB_REPOSITORY:-MalibuAI/malibu-apple}"
   latest_tag="$(gh api "repos/$repo/releases/latest" -q .tag_name 2>/dev/null)" \
     || die "cannot determine the latest stable release for $repo"
   [[ "$latest_tag" == "$TAG" ]] \

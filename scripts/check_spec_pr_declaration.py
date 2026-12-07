@@ -236,7 +236,7 @@ def validate_body(
         not isinstance(declaration["issue"], str)
         or not ISSUE_RE.fullmatch(declaration["issue"])
     ):
-        errors.append("issue must be an Augustas11/macprovider issue URL")
+        errors.append("issue must be a MalibuAI/malibu-apple issue URL")
 
     specs = _string_array(declaration.get("specs"), "specs", errors, SPEC_ID_RE)
     requirements = _string_array(

@@ -1789,7 +1789,7 @@ jobs:
           metadata = {
               "schema_version": 1,
               "release_lane": "pearl_runtime_catalog",
-              "repository": "Augustas11/macprovider",
+              "repository": "MalibuAI/malibu-apple",
               "tag": tag,
               "release_version": tag.removeprefix("v"),
               "commit": os.environ["RELEASE_COMMIT"],

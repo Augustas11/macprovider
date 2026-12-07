@@ -24,7 +24,7 @@ final class AcceptanceCandidateMetadataTests: XCTestCase {
 
         XCTAssertEqual(
             parsed.compatibilitySetID,
-            "Augustas11/macprovider:v1.8.35@\(commit)"
+            "MalibuAI/malibu-apple:v1.8.35@\(commit)"
         )
     }
 
@@ -121,10 +121,10 @@ final class AcceptanceCandidateMetadataTests: XCTestCase {
             "candidate_commit": commit,
             "candidate_ref": "refs/heads/fix/585-provider-lifecycle-option2",
             "control_commit": controlCommit,
-            "compatibility_set_id": "Augustas11/macprovider:\(tag)@\(commit)",
+            "compatibility_set_id": "MalibuAI/malibu-apple:\(tag)@\(commit)",
             "expires_at": "2026-07-14T13:00:00Z",
             "issued_at": "2026-07-14T12:00:00Z",
-            "repository": "Augustas11/macprovider",
+            "repository": "MalibuAI/malibu-apple",
             "run_id": runID,
             "run_attempt": 2,
             "schema_version": "macprovider.acceptance-candidate.v1",

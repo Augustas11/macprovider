@@ -6,7 +6,7 @@ struct AcceptanceCandidateMetadata: Equatable, Sendable {
     static let signatureFileName = "acceptance-candidate.json.sig"
     static let schemaVersion = "macprovider.acceptance-candidate.v1"
     static let channel = "acceptance"
-    static let repository = "Augustas11/macprovider"
+    static let repository = "MalibuAI/malibu-apple"
     static let signatureDomain = Data("macprovider.acceptance-candidate.v1\n".utf8)
     // Synced byte-for-byte from security/acceptance-candidate-signing-public.pem.
     static let signingPublicKeyPEM = """

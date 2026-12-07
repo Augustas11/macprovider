@@ -13,7 +13,7 @@ usage() {
 usage: recover-malibu-publication.sh RELEASE_ID
 
 RELEASE_ID must identify an immutable, stable GitHub release from
-Augustas11/macprovider. The helper discovers the required numeric asset IDs from
+MalibuAI/malibu-apple. The helper discovers the required numeric asset IDs from
 that release and republishes only the already-signed Malibu bytes to Pearl.
 EOF
   exit 2
@@ -25,7 +25,7 @@ release_id="$1"
 [[ -n "${GH_TOKEN:-}" ]] || die "GH_TOKEN with contents:read is required"
 command -v gh >/dev/null 2>&1 || die "gh is required"
 
-repo="Augustas11/macprovider"
+repo="MalibuAI/malibu-apple"
 if [[ -n "${GITHUB_REPOSITORY:-}" && "$GITHUB_REPOSITORY" != "$repo" ]]; then
   die "recovery is restricted to $repo"
 fi

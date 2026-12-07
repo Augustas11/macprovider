@@ -116,9 +116,9 @@ done
 
 MACPROVIDER_MIN_SUPPORTED_VERSION="v1.7.11"
 MACPROVIDER_MIN_EMERGENCY_VERSION="v1.8.30"
-GITHUB_REPO="Augustas11/macprovider"
+GITHUB_REPO="MalibuAI/malibu-apple"
 RELEASE_MIRROR_BASE="https://download.malibu.tech/releases"
-RELEASE_MIRROR_REPO="Augustas11/macprovider"
+RELEASE_MIRROR_REPO="MalibuAI/malibu-apple"
 RELEASE_MIRROR_FIRST=0
 RELEASE_GITHUB_UNREACHABLE=0
 # The installer's caps, read from install.sh so the test tracks them.
@@ -335,7 +335,7 @@ reset_mocks() {
   MOCK_MIRROR_LATEST_JSON=""
   RELEASE_MIRROR_FIRST=0
   RELEASE_GITHUB_UNREACHABLE=0
-  GITHUB_REPO="Augustas11/macprovider"
+  GITHUB_REPO="MalibuAI/malibu-apple"
   coordinator_base=""
   : > "$LOG_FILE"
   # Clear any per-page release fixtures left by a previous case so pagination
@@ -369,7 +369,7 @@ reset_mocks
 MACPROVIDER_VERSION="v1.7.11"
 run_release_chain
 report "case1-pinned-url" \
-  "https://github.com/Augustas11/macprovider/releases/download/v1.7.11/macprovider-cli-v1.7.11-darwin-arm64.pkg" \
+  "https://github.com/MalibuAI/malibu-apple/releases/download/v1.7.11/macprovider-cli-v1.7.11-darwin-arm64.pkg" \
   "$(cat "$DOWNLOAD_LOG")"
 report "case1-validation-chain-called" 1 "$VALIDATE_CALLED"
 
@@ -425,7 +425,7 @@ rc=0
 ( run_release_chain ) >/dev/null 2>&1 || rc=$?
 report "case6-checksum-mismatch-fails" 4 "$rc"
 report "case6-pinned-only-download" \
-  "https://github.com/Augustas11/macprovider/releases/download/v1.7.11/macprovider-cli-v1.7.11-darwin-arm64.pkg" \
+  "https://github.com/MalibuAI/malibu-apple/releases/download/v1.7.11/macprovider-cli-v1.7.11-darwin-arm64.pkg" \
   "$(cat "$DOWNLOAD_LOG")"
 
 ################################################################
@@ -1286,7 +1286,7 @@ MOCK_MIRROR_DOWN=1
 MACPROVIDER_VERSION="v1.7.11"
 run_release_chain
 report "m5-mirror-down-falls-back-to-github" \
-  "https://github.com/Augustas11/macprovider/releases/download/v1.7.11/macprovider-cli-v1.7.11-darwin-arm64.pkg" \
+  "https://github.com/MalibuAI/malibu-apple/releases/download/v1.7.11/macprovider-cli-v1.7.11-darwin-arm64.pkg" \
   "$(cat "$DOWNLOAD_LOG")"
 
 # M6 — both hosts down fails with the download exit code.
@@ -1435,7 +1435,7 @@ MOCK_HEALTH_JSON='{"recommended_binary_version":"1.8.123"}'
 MOCK_CHECKSUMS="goodhash macprovider-cli-v1.8.123-darwin-arm64.pkg"
 run_release_chain
 report "r1-advertised-release-installed" \
-  "https://github.com/Augustas11/macprovider/releases/download/v1.8.123/macprovider-cli-v1.8.123-darwin-arm64.pkg" \
+  "https://github.com/MalibuAI/malibu-apple/releases/download/v1.8.123/macprovider-cli-v1.8.123-darwin-arm64.pkg" \
   "$(cat "$DOWNLOAD_LOG")"
 report "r1-no-github-api" 0 "$(grep -c 'api.github.com' "$FETCH_LOG" | tr -d ' ')"
 report "r1-signature-checked" 1 "$(grep -c 'signature checked' "$LOG_FILE" | tr -d ' ')"
@@ -1662,7 +1662,7 @@ GITHUB_REPO="someone/fork"
 got=0
 release_redirect_allowed https://github.com/someone/fork/a https://download.malibu.tech/releases/b && got=1
 report "s13-fork-no-mirror-redirect" 0 "$got"
-GITHUB_REPO="Augustas11/macprovider"
+GITHUB_REPO="MalibuAI/malibu-apple"
 
 if [ "$fail" -ne 0 ]; then
   printf '[install-version-pin-test] %d failed, %d passed\n' "$fail" "$pass" >&2

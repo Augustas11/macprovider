@@ -98,7 +98,7 @@ private enum ReleaseSignatureEncoding {
 }
 
 struct SelfUpdate {
-    static let defaultReleasesAPIURL = "https://api.github.com/repos/Augustas11/macprovider/releases/latest"
+    static let defaultReleasesAPIURL = "https://api.github.com/repos/MalibuAI/malibu-apple/releases/latest"
     /// Byte-identical copies of each GitHub release, for hosts that cannot
     /// reach GitHub (#1737). Only tag-addressed releases are read from here;
     /// the checksum signature, artifact index, code identity, and version
@@ -1053,7 +1053,7 @@ struct SelfUpdate {
         guard releaseMirrorEnabled else {
             throw UpdateError.untrustedReleaseAPIURL(releasesAPIURL)
         }
-        let gitHubDownload = "https://github.com/Augustas11/macprovider/releases/download/\(tag)/"
+        let gitHubDownload = "https://github.com/MalibuAI/malibu-apple/releases/download/\(tag)/"
         guard let gitHubChecksums = URL(string: gitHubDownload + "checksums.txt"),
               let gitHubSignature = URL(string: gitHubDownload + "checksums.txt.sig")
         else {

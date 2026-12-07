@@ -25,7 +25,7 @@ malformed, or contradicting block (scripts/check_spec_pr_declaration.py).
 - behavior_change "yes" needs specs, requirements, authority_domains, arbitration
   (CODE_BUG, SPEC_BUG, DECISION_REQUIRED, DUPLICATE_AUTHORITY, UNKNOWN), tests, and
   journeys (or ["not-required"]).
-- "issue" is optional: https://github.com/Augustas11/macprovider/issues/<N>
+- "issue" is optional: https://github.com/MalibuAI/malibu-apple/issues/<N>
 -->
 
 SPEC-GOVERNANCE-DECLARATION-BEGIN

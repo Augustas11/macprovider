@@ -20,7 +20,7 @@
       "properties": {
         "verdict": {"enum": ["CODE_BUG", "SPEC_BUG", "DECISION_REQUIRED", "DUPLICATE_AUTHORITY", "UNKNOWN"]},
         "owner": {"type": "string", "pattern": "^@[A-Za-z0-9-]+$"},
-        "issue": {"type": "string", "pattern": "^https://github\\.com/Augustas11/macprovider/issues/[0-9]+$"},
+        "issue": {"type": "string", "pattern": "^https://github\\.com/(?:Augustas11/macprovider|MalibuAI/malibu-apple)/issues/[0-9]+$"},
         "rationale": {"type": "string", "minLength": 1}
       }
     },

@@ -50,7 +50,7 @@ signed_assets = {
 }
 provenance = {
     "schema_version": 1,
-    "repository": "Augustas11/macprovider",
+    "repository": "MalibuAI/malibu-apple",
     "tag": tag,
     "commit": commit,
     "prerelease": False,
@@ -126,7 +126,7 @@ signed_assets = {
 }
 provenance = {
     "schema_version": 1,
-    "repository": "Augustas11/macprovider",
+    "repository": "MalibuAI/malibu-apple",
     "tag": tag,
     "commit": commit,
     "prerelease": False,
@@ -247,7 +247,7 @@ set -euo pipefail
 [[ "${1:-}" == api ]] || exit 90
 endpoint="${!#}"
 case "$endpoint" in
-  repos/Augustas11/macprovider/releases/701)
+  repos/MalibuAI/malibu-apple/releases/701)
     count=0
     [[ ! -f "$MOCK_RELEASE_CALL_COUNT" ]] || read -r count <"$MOCK_RELEASE_CALL_COUNT"
     count=$((count + 1))
@@ -258,7 +258,7 @@ case "$endpoint" in
     fi
     cat "$source"
     ;;
-  repos/Augustas11/macprovider/releases/assets/*)
+  repos/MalibuAI/malibu-apple/releases/assets/*)
     cat "$MOCK_ASSET_DIR/${endpoint##*/}"
     ;;
   *)
@@ -305,7 +305,7 @@ run_recovery() (
   second_release="${2:-}"
   selected_head="${3:-$commit}"
   dirty="${4:-0}"
-  selected_repo="${5:-Augustas11/macprovider}"
+  selected_repo="${5:-MalibuAI/malibu-apple}"
   selected_assets="${6:-$api_assets}"
   control_unreachable="${7:-0}"
   rm -f "$work/release-call-count" "$work/publish.marker" "$work/tag.marker"
@@ -350,7 +350,7 @@ grep -q 'immutable release 701 republished to Pearl' "$work/success.out" ||
 [[ -f "$work/publish.marker" && -f "$work/tag.marker" ]] ||
   fail "successful recovery skipped tag verification or publication"
 
-run_recovery "$current_release_json" "" "$commit" 0 Augustas11/macprovider \
+run_recovery "$current_release_json" "" "$commit" 0 MalibuAI/malibu-apple \
   "$current_api_assets" >"$work/current-success.out" 2>&1
 grep -q 'immutable release 701 republished to Pearl' "$work/current-success.out" ||
   { cat "$work/current-success.out" >&2; fail "current recovery did not report completion"; }
@@ -406,13 +406,13 @@ tampered_assets="$work/tampered-assets"
 cp -R "$api_assets" "$tampered_assets"
 printf 'tampered dmg bytes\n' >"$tampered_assets/801"
 expect_failure tampered-download 'GitHub digest differs from captured workflow asset' \
-  "$release_json" '' "$commit" 0 Augustas11/macprovider "$tampered_assets"
+  "$release_json" '' "$commit" 0 MalibuAI/malibu-apple "$tampered_assets"
 
 expect_failure unreachable-control 'control checkout is not reachable from fresh origin/main' \
-  "$release_json" '' "$commit" 0 Augustas11/macprovider "$api_assets" 1
+  "$release_json" '' "$commit" 0 MalibuAI/malibu-apple "$api_assets" 1
 expect_failure dirty-worktree 'tracked or staged changes' \
   "$release_json" '' "$commit" 1
-expect_failure wrong-repository 'restricted to Augustas11/macprovider' \
+expect_failure wrong-repository 'restricted to MalibuAI/malibu-apple' \
   "$release_json" '' "$commit" 0 attacker/example
 
 echo 'Malibu publication recovery regression checks passed'

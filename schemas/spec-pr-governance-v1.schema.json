@@ -19,7 +19,7 @@
     "schema_version": {"const": "spec-pr-governance-v1"},
     "behavior_change": {"enum": ["none", "yes"]},
     "contract_change": {"enum": ["none", "yes"]},
-    "issue": {"type": "string", "pattern": "^https://github\\.com/Augustas11/macprovider/issues/[0-9]+$"},
+    "issue": {"type": "string", "pattern": "^https://github\\.com/(?:Augustas11/macprovider|MalibuAI/malibu-apple)/issues/[0-9]+$"},
     "specs": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^SPEC-[0-9]{3}$"}},
     "requirements": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^SPEC-[0-9]{3}-R[0-9]{3}$"}},
     "authority_domains": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"}},

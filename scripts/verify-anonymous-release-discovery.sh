@@ -12,7 +12,7 @@ target_tag="$1"
 target_commit="$2"
 client_tag="$3"
 transport_tag="$4"
-repository="${GITHUB_REPOSITORY:-Augustas11/macprovider}"
+repository="${GITHUB_REPOSITORY:-MalibuAI/malibu-apple}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/anonymous-release-discovery.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
