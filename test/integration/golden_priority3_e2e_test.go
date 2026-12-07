@@ -53,8 +53,8 @@ func TestGoldenPriority3_RoutedBillingAdmitCloseAndBalanceDeduction(t *testing.T
 		"request_id": "00000000-0000-4000-8000-000000009301",
 		"model": %q,
 		"funding": "prepaid",
-		"max_prompt_tokens_bound": 1000,
-		"max_output_tokens_bound": 1000
+		"max_prompt_tokens_bound": 500000,
+		"max_output_tokens_bound": 500000
 	}`, created.AccountID, settlementFixtureModelID)
 	admitReq, err := http.NewRequest(http.MethodPost, s.coordProvURL+"/internal/routed-billing/admit", bytes.NewBufferString(admitBody))
 	if err != nil {
@@ -79,11 +79,20 @@ func TestGoldenPriority3_RoutedBillingAdmitCloseAndBalanceDeduction(t *testing.T
 		t.Fatalf("unexpected admit payload: err=%v body=%s", err, string(admitRaw))
 	}
 
+	// Verify gateway GET /v1/balance shows active hold before close
+	status, _, body = s.jsonRequest(http.MethodGet, "/v1/balance", map[string]string{
+		"Authorization": "Bearer " + created.APIKey,
+	}, "")
+	var balBefore map[string]any
+	if status != http.StatusOK || json.Unmarshal(body, &balBefore) != nil || balBefore["held"] == "0.000000" {
+		t.Fatalf("pre-close balance should show active hold: status=%d body=%s", status, string(body))
+	}
+
 	// 2. Close routed hold with actual usage
 	closeBody := fmt.Sprintf(`{
 		"hold_id": %q,
-		"prompt_tokens": 500,
-		"completion_tokens": 250,
+		"prompt_tokens": 250000,
+		"completion_tokens": 250000,
 		"use_bound": false,
 		"settle_reason": "completed"
 	}`, admitted.HoldID)
@@ -106,8 +115,8 @@ func TestGoldenPriority3_RoutedBillingAdmitCloseAndBalanceDeduction(t *testing.T
 		GrossCredits    int64 `json:"gross_credits"`
 		ProviderCredits int64 `json:"provider_credits"`
 	}
-	if err := json.Unmarshal(closeRaw, &closed); err != nil || closed.ProviderCredits != 0 {
-		t.Fatalf("unexpected close payload (provider_credits must be 0): err=%v body=%s", err, string(closeRaw))
+	if err := json.Unmarshal(closeRaw, &closed); err != nil || closed.ProviderCredits != 0 || closed.GrossCredits <= 0 {
+		t.Fatalf("unexpected close payload (want gross>0, provider=0): err=%v body=%s", err, string(closeRaw))
 	}
 
 	// 3. Verify coordinator SQLite state (routed_holds=closed, routed_billing_charges exists)
@@ -120,12 +129,13 @@ func TestGoldenPriority3_RoutedBillingAdmitCloseAndBalanceDeduction(t *testing.T
 		t.Fatalf("routed_billing_charges count=%d err=%v, want 1", chargeCount, err)
 	}
 
-	// 4. Verify gateway GET /v1/balance reflects the closed hold (held == 0)
+	// 4. Verify gateway GET /v1/balance reflects exact post-charge deduction
 	status, _, body = s.jsonRequest(http.MethodGet, "/v1/balance", map[string]string{
 		"Authorization": "Bearer " + created.APIKey,
 	}, "")
 	var bal map[string]any
-	if status != http.StatusOK || json.Unmarshal(body, &bal) != nil || bal["held"] != "0.000000" {
-		t.Fatalf("post-close balance status=%d body=%s", status, string(body))
+	wantAvail := fmt.Sprintf("%.6f", float64(5_000_000-closed.GrossCredits)/1_000_000)
+	if status != http.StatusOK || json.Unmarshal(body, &bal) != nil || bal["held"] != "0.000000" || bal["available"] != wantAvail {
+		t.Fatalf("post-close balance status=%d body=%s, want held=0.000000 available=%s", status, string(body), wantAvail)
 	}
 }

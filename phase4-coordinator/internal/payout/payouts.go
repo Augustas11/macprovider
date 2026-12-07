@@ -120,13 +120,11 @@ func (h *PayoutsHandler) ServePayouts(w http.ResponseWriter, r *http.Request) {
 	var tokenProvider string
 	var ok bool
 	var err error
-	if scoped, hasScope := h.tokens.(interface {
-		ValidateTokenWithScope(ctx context.Context, raw string) (string, string, bool, error)
-	}); hasScope {
+	if scoped, hasScope := h.tokens.(scopedProviderTokenValidator); hasScope {
 		var scope string
 		tokenProvider, scope, ok, err = scoped.ValidateTokenWithScope(r.Context(), bearer)
-		if err == nil && ok && scope != "" && scope != auth.TokenScopeProviderFull {
-			writeError(w, http.StatusForbidden, "insufficient_token_scope")
+		if err == nil && ok && scope != payoutRequiredTokenScope {
+			writeError(w, http.StatusForbidden, "token_scope_insufficient")
 			return
 		}
 	} else {

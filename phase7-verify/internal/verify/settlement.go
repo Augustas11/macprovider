@@ -624,13 +624,13 @@ func splitSettlementHeader(header string) ([]byte, []byte, error) {
 	if strings.ContainsAny(tupleB64, "\r\n \t") || strings.ContainsAny(sigB64, "\r\n \t") {
 		return nil, nil, errors.New("bad receipt envelope whitespace")
 	}
-	tupleRaw, err := base64.StdEncoding.DecodeString(tupleB64)
-	if err != nil {
-		return nil, nil, err
+	tupleRaw, err := base64.StdEncoding.Strict().DecodeString(tupleB64)
+	if err != nil || base64.StdEncoding.EncodeToString(tupleRaw) != tupleB64 {
+		return nil, nil, errors.New("bad receipt tuple base64")
 	}
-	signature, err := base64.StdEncoding.DecodeString(sigB64)
-	if err != nil {
-		return nil, nil, err
+	signature, err := base64.StdEncoding.Strict().DecodeString(sigB64)
+	if err != nil || base64.StdEncoding.EncodeToString(signature) != sigB64 {
+		return nil, nil, errors.New("bad receipt signature base64")
 	}
 	if len(signature) != ed25519.SignatureSize {
 		return nil, nil, errors.New("bad signature length")

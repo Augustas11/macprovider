@@ -85,6 +85,7 @@
       "test_files": [
         "test/integration/golden_paths_e2e_test.go",
         "phase5-gateway/internal/storage/sqlite/golden_db_trace_test.go",
+        "phase5-gateway/internal/storage/sqlite/golden_priority1_test.go",
         "phase5-gateway/internal/auth/golden_fuzz_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
@@ -247,8 +248,11 @@
       ],
       "test_files": [
         "test/integration/golden_paths_e2e_test.go",
+        "test/integration/golden_priority3_e2e_test.go",
         "phase4-coordinator/internal/billing/golden_db_trace_test.go",
-        "phase4-coordinator/internal/billing/golden_fuzz_test.go"
+        "phase4-coordinator/internal/billing/golden_fuzz_test.go",
+        "phase4-coordinator/internal/billing/golden_priority1_test.go",
+        "phase4-coordinator/internal/billing/golden_priority3_payout_claim_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
     },
@@ -279,7 +283,9 @@
         "phase4-coordinator/internal/payout/runner.go",
         "phase4-coordinator/internal/payout/abandon.go",
         "phase4-coordinator/internal/billing/payout.go",
+        "phase4-coordinator/internal/rewards/emission.go",
         "phase4-coordinator/internal/rewards/endpoints.go",
+        "phase4-coordinator/internal/rewards/wallet_mirror.go",
         "phase4-coordinator/internal/rewards/wallet_status.go"
       ],
       "formal_spec": "golden/specs/provider-payouts.spec.json",
@@ -304,7 +310,8 @@
       "test_files": [
         "test/integration/golden_paths_e2e_test.go",
         "phase4-coordinator/internal/payout/golden_db_trace_test.go",
-        "phase4-coordinator/internal/payout/golden_fuzz_test.go"
+        "phase4-coordinator/internal/payout/golden_fuzz_test.go",
+        "phase4-coordinator/internal/payout/golden_priority1_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
     },
@@ -326,6 +333,7 @@
       "owner_files": [
         "phase7-verify/internal/receipt/receipt.go",
         "phase7-verify/internal/verify/verify.go",
+        "phase7-verify/internal/verify/settlement.go",
         "phase7-verify/internal/jcs/jcs.go",
         "phase7-verify/internal/cli/cli.go",
         "phase4-coordinator/internal/jcs/jcs.go",
@@ -355,7 +363,8 @@
       "test_files": [
         "test/integration/golden_paths_e2e_test.go",
         "phase4-coordinator/internal/billing/golden_db_trace_test.go",
-        "phase7-verify/internal/receipt/golden_fuzz_test.go"
+        "phase7-verify/internal/receipt/golden_fuzz_test.go",
+        "phase7-verify/internal/verify/golden_priority1_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
     },
@@ -410,7 +419,8 @@
       "test_files": [
         "test/integration/golden_paths_e2e_test.go",
         "phase4-coordinator/internal/trustpool/golden_db_trace_test.go",
-        "phase4-coordinator/internal/trustpool/golden_fuzz_test.go"
+        "phase4-coordinator/internal/trustpool/golden_fuzz_test.go",
+        "phase4-coordinator/internal/trustpool/golden_priority3_snapshot_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
     }
