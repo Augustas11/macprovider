@@ -1487,22 +1487,68 @@ func (s *Store) ListAPIKeys(ctx context.Context, accountID string) ([]storage.AP
 	return keys, rows.Err()
 }
 
+// CreateSignupAccount atomically inserts the account, its OAuth identity, and
+// the signup event in a single SQLite transaction so concurrent callbacks
+// cannot leave orphaned accounts rows.
+func (s *Store) CreateSignupAccount(ctx context.Context, account storage.Account, identity storage.AccountIdentity, event storage.SignupEvent) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer rollback(tx)
+	created := encodeTime(account.CreatedAt)
+	privacyRequired := 0
+	if account.PrivacyRequired {
+		privacyRequired = 1
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO accounts(account_id, status, quota_class, concurrency_class, privacy_required, created_at)
+		VALUES(?, ?, ?, ?, ?, ?)`,
+		account.AccountID, account.Status, account.QuotaClass, account.ConcurrencyClass, privacyRequired, created); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO account_identities(provider, provider_user_id, account_id, email, created_at)
+		VALUES(?, ?, ?, ?, ?)`,
+		identity.Provider, identity.ProviderUserID, identity.AccountID, identity.Email, encodeTime(identity.CreatedAt)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO signup_events(event_id, account_id, client_ip, provider, created_at)
+		VALUES(?, ?, ?, ?, ?)`,
+		event.EventID, event.AccountID, event.ClientIP, event.Provider, encodeTime(event.CreatedAt)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) RevokeAPIKey(ctx context.Context, keyID, actor, requestID string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer rollback(tx)
-	var accountID string
-	if err := tx.QueryRowContext(ctx, `SELECT account_id FROM api_keys WHERE key_id = ?`, keyID).Scan(&accountID); err != nil {
+	var accountID, status string
+	if err := tx.QueryRowContext(ctx, `SELECT account_id, status FROM api_keys WHERE key_id = ?`, keyID).Scan(&accountID, &status); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.ErrNotFound
 		}
 		return err
 	}
+	if status != "active" {
+		return nil
+	}
 	now := encodeTime(time.Now().UTC())
-	if _, err := tx.ExecContext(ctx, `UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE key_id = ?`, now, keyID); err != nil {
+	res, err := tx.ExecContext(ctx, `UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE key_id = ? AND status = 'active'`, now, keyID)
+	if err != nil {
 		return err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO api_key_events(key_id, account_id, request_id, event_type, actor, created_at)
@@ -1518,8 +1564,18 @@ func (s *Store) RevokeAPIKeyForAccount(ctx context.Context, accountID, keyID, ac
 		return err
 	}
 	defer rollback(tx)
+	var status string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM api_keys WHERE key_id = ? AND account_id = ?`, keyID, accountID).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return storage.ErrNotFound
+		}
+		return err
+	}
+	if status != "active" {
+		return nil
+	}
 	now := encodeTime(time.Now().UTC())
-	res, err := tx.ExecContext(ctx, `UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE key_id = ? AND account_id = ?`, now, keyID, accountID)
+	res, err := tx.ExecContext(ctx, `UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE key_id = ? AND account_id = ? AND status = 'active'`, now, keyID, accountID)
 	if err != nil {
 		return err
 	}
@@ -1528,7 +1584,7 @@ func (s *Store) RevokeAPIKeyForAccount(ctx context.Context, accountID, keyID, ac
 		return err
 	}
 	if rows == 0 {
-		return storage.ErrNotFound
+		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO api_key_events(key_id, account_id, request_id, event_type, actor, created_at)

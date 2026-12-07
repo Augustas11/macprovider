@@ -517,7 +517,7 @@ func tupleUsageMatchesLedger(usage v04SettlementUsage, input SettlementVerifyInp
 	if !input.UsageCrossChecked {
 		return "usage_not_cross_checked"
 	}
-	if input.UsageSource != "coordinator_observed" {
+	if input.UsageSource != "coordinator_observed" && input.UsageSource != "pool_operator_attested" {
 		return "usage_source_not_settlement_capable"
 	}
 	checks.UsageCrossChecked = true
@@ -620,11 +620,15 @@ func splitSettlementHeader(header string) ([]byte, []byte, error) {
 	if dot <= 0 || dot == len(header)-1 || strings.IndexByte(header[dot+1:], '.') >= 0 {
 		return nil, nil, errors.New("bad receipt envelope")
 	}
-	tupleRaw, err := base64.StdEncoding.DecodeString(header[:dot])
+	tupleB64, sigB64 := header[:dot], header[dot+1:]
+	if strings.ContainsAny(tupleB64, "\r\n \t") || strings.ContainsAny(sigB64, "\r\n \t") {
+		return nil, nil, errors.New("bad receipt envelope whitespace")
+	}
+	tupleRaw, err := base64.StdEncoding.DecodeString(tupleB64)
 	if err != nil {
 		return nil, nil, err
 	}
-	signature, err := base64.StdEncoding.DecodeString(header[dot+1:])
+	signature, err := base64.StdEncoding.DecodeString(sigB64)
 	if err != nil {
 		return nil, nil, err
 	}

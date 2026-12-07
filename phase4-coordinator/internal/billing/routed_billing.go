@@ -152,7 +152,9 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 }
 
 // ComputeRoutedBoundCredits prices the upper-bound token budgets at list-price
-// rates with zero prompt-cache discount and zero provider share.
+// rates with zero prompt-cache discount and zero provider share, using ceiling
+// rounding (matching AllowanceCreditBound) so positive token bounds never round
+// down to zero credits.
 func ComputeRoutedBoundCredits(promptTokens, completionTokens int64, rate RateCardEntry, multiplierPPM int64) (int64, error) {
 	if promptTokens < 0 || promptTokens > maxBillableTokens || completionTokens < 0 || completionTokens > maxBillableTokens {
 		return 0, fmt.Errorf("%w: token bound out of range", ErrRoutedInvalid)
@@ -160,19 +162,16 @@ func ComputeRoutedBoundCredits(promptTokens, completionTokens int64, rate RateCa
 	if rate.PromptCreditsPerMtok <= 0 || rate.CompletionCreditsPerMtok <= 0 || multiplierPPM <= 0 {
 		return 0, fmt.Errorf("%w: non-positive rate or multiplier", ErrRoutedInvalid)
 	}
-	p := promptTokens
-	c := completionTokens
-	// Force effective prompt cache hit rate equal to full prompt rate (0 discount).
 	listRate := RateCardEntry{
 		PromptCreditsPerMtok:         rate.PromptCreditsPerMtok,
 		PromptCacheHitCreditsPerMtok: rate.PromptCreditsPerMtok,
 		CompletionCreditsPerMtok:     rate.CompletionCreditsPerMtok,
 	}
-	billed := ComputeCreditsWithCache(&p, nil, &c, nil, UsageProviderReported, FaultNone, listRate, multiplierPPM, 0)
-	if billed.FaultFlag != FaultNone {
-		return 0, fmt.Errorf("%w: credit calculation overflow", ErrRoutedInvalid)
+	bound := AllowanceCreditBound(listRate, multiplierPPM, promptTokens, completionTokens)
+	if (promptTokens > 0 || completionTokens > 0) && bound <= 0 {
+		return 0, fmt.Errorf("%w: computed credit bound must be positive", ErrRoutedInvalid)
 	}
-	return billed.GrossCredits, nil
+	return bound, nil
 }
 
 func newRoutedHoldID() (string, error) {
