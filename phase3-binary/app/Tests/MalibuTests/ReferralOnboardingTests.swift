@@ -100,6 +100,32 @@ final class ReferralOnboardingTests: XCTestCase {
         )
     }
 
+    func testInstallContractAcceptsStageBManifestAndRejectsUnknownComponent() throws {
+        let stageBFixture = try Fixture(script: Data("#!/bin/bash\nexit 0\n".utf8), includeEngine: true)
+        defer { stageBFixture.remove() }
+        XCTAssertNoThrow(
+            try BundledInstallContractVerifier.verify(
+                scriptURL: stageBFixture.script,
+                manifestURL: stageBFixture.manifest,
+                publicKeyPEM: stageBFixture.publicKeyPEM
+            )
+        )
+
+        let unknownFixture = try Fixture(
+            script: Data("#!/bin/bash\nexit 0\n".utf8),
+            includeEngine: true,
+            extraComponent: "unexpected_component"
+        )
+        defer { unknownFixture.remove() }
+        XCTAssertThrowsError(
+            try BundledInstallContractVerifier.verify(
+                scriptURL: unknownFixture.script,
+                manifestURL: unknownFixture.manifest,
+                publicKeyPEM: unknownFixture.publicKeyPEM
+            )
+        )
+    }
+
     func testReferralCodeFileIsOwnerOnlyRegularAndContainsOnlyCode() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("referral-code-test-\(UUID().uuidString)")
@@ -324,7 +350,7 @@ final class ReferralOnboardingTests: XCTestCase {
         let manifest: URL
         let publicKeyPEM: String
 
-        init(script data: Data) throws {
+        init(script data: Data, includeEngine: Bool = false, extraComponent: String? = nil) throws {
             root = FileManager.default.temporaryDirectory
                 .appendingPathComponent("install-contract-test-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -334,27 +360,34 @@ final class ReferralOnboardingTests: XCTestCase {
             let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             let signingKey = P256.Signing.PrivateKey()
             publicKeyPEM = signingKey.publicKey.pemRepresentation
+            var components: [String: Any] = [
+                "catalog": [:],
+                "coordinator_admission": [:],
+                "launchd": [
+                    "activation": "local",
+                    "contract": "macprovider.launch-agent.v1",
+                    "install_contract": [
+                        "path": "compatibility-set-local/install.sh",
+                        "sha256": digest,
+                    ],
+                    "label": "live.malibu.provider",
+                    "plist_template": [:],
+                ],
+                "malibu_app": [:],
+                "provider_cli": [:],
+                "updater_rollback": [:],
+                "watchdog": [:],
+            ]
+            if includeEngine {
+                components["malibu_engine"] = [:]
+            }
+            if let extraComponent {
+                components[extraComponent] = [:]
+            }
             let signed: [String: Any] = [
                 "artifact_binding": [:],
                 "compatibility_set_id": "Augustas11/macprovider:v1.8.41@" + String(repeating: "a", count: 40),
-                "components": [
-                    "catalog": [:],
-                    "coordinator_admission": [:],
-                    "launchd": [
-                        "activation": "local",
-                        "contract": "macprovider.launch-agent.v1",
-                        "install_contract": [
-                            "path": "compatibility-set-local/install.sh",
-                            "sha256": digest,
-                        ],
-                        "label": "live.malibu.provider",
-                        "plist_template": [:],
-                    ],
-                    "malibu_app": [:],
-                    "provider_cli": [:],
-                    "updater_rollback": [:],
-                    "watchdog": [:],
-                ],
+                "components": components,
                 "release": [:],
                 "schema_version": "macprovider.compatibility-set.v1",
                 "transaction": [:],

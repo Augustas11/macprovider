@@ -250,6 +250,7 @@ struct CompatibilitySetManifest: Equatable, Sendable {
     static let fileName = "compatibility-set.json"
     static let localArtifactDirectoryName = "compatibility-set-local"
     static let maximumBytes = 1_048_576
+    static let maximumBinaryBytes: Int64 = 256 * 1_024 * 1_024
     static let localActivationMembers = [
         "catalog", "launchd", "malibu_app", "provider_cli", "release_resources",
         "updater_rollback", "watchdog",
@@ -443,7 +444,7 @@ struct CompatibilitySetManifest: Equatable, Sendable {
         let malibuEngineVersion: String?
         if includeEngine {
             malibuEngineVersion = try validateEngine(components["malibu_engine"], payloadDirectory: payloadDirectory)
-            _ = try readTrustedRegularFile(payloadDirectory.appendingPathComponent("malibu-engine"))
+            try validateTrustedRegularBinary(payloadDirectory.appendingPathComponent("malibu-engine"))
         } else {
             malibuEngineVersion = nil
         }
@@ -829,6 +830,29 @@ struct CompatibilitySetManifest: Equatable, Sendable {
             data.append(buffer, count: count)
         }
         return data
+    }
+
+    fileprivate static func validateTrustedRegularBinary(_ url: URL) throws {
+        var info = stat()
+        guard lstat(url.path, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(),
+              info.st_nlink == 1,
+              (info.st_mode & (S_IWGRP | S_IWOTH)) == 0,
+              info.st_size > 0,
+              info.st_size <= maximumBinaryBytes
+        else { throw UpdateError.compatibilityManifestInvalid("unsafe_file") }
+        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else { throw UpdateError.compatibilityManifestInvalid("open_failed") }
+        defer { close(descriptor) }
+        var opened = stat()
+        guard fstat(descriptor, &opened) == 0,
+              opened.st_dev == info.st_dev,
+              opened.st_ino == info.st_ino,
+              (opened.st_mode & S_IFMT) == S_IFREG,
+              opened.st_size > 0,
+              opened.st_size <= maximumBinaryBytes
+        else { throw UpdateError.compatibilityManifestInvalid("file_changed") }
     }
 
     private static func requireExactKeys(_ object: [String: Any], _ keys: Set<String>, _ label: String) throws {

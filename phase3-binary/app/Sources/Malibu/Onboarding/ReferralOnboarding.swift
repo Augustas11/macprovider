@@ -88,6 +88,11 @@ enum BundledInstallContractVerifier {
             label: "compatibility-set.json",
             maximumBytes: maximumManifestBytes
         )
+        let stageAComponents: Set<String> = [
+            "catalog", "coordinator_admission", "launchd", "malibu_app",
+            "provider_cli", "updater_rollback", "watchdog",
+        ]
+        let stageBComponents = stageAComponents.union(["malibu_engine"])
         guard let object = try? JSONSerialization.jsonObject(with: manifestData),
               let envelope = object as? [String: Any],
               Set(envelope.keys) == ["schema_version", "signatures", "signed"],
@@ -109,10 +114,7 @@ enum BundledInstallContractVerifier {
               ],
               signed["schema_version"] as? String == "macprovider.compatibility-set.v1",
               let components = signed["components"] as? [String: Any],
-              Set(components.keys) == [
-                  "catalog", "coordinator_admission", "launchd", "malibu_app",
-                  "provider_cli", "updater_rollback", "watchdog",
-              ],
+              Set(components.keys) == stageAComponents || Set(components.keys) == stageBComponents,
               let launchd = components["launchd"] as? [String: Any],
               Set(launchd.keys) == ["activation", "contract", "install_contract", "label", "plist_template"],
               launchd["activation"] as? String == "local",

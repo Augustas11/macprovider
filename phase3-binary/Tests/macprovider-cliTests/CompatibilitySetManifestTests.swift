@@ -92,6 +92,38 @@ final class CompatibilitySetManifestTests: XCTestCase {
         ))
     }
 
+    func testValidSignedStageBManifestAcceptsLargeEngineBinaryOverOneMiB() throws {
+        let fixture = try CompatibilityManifestFixture(includeEngine: true)
+        let engineURL = fixture.root.appendingPathComponent("malibu-engine")
+        try Data(repeating: 0xCF, count: 1_500_000).write(to: engineURL)
+
+        let manifest = try CompatibilitySetManifest.loadValidated(
+            from: fixture.root,
+            expectedProviderVersion: fixture.providerCLIVersion,
+            publicKeyPEM: fixture.privateKey.publicKey.pemRepresentation
+        )
+        XCTAssertTrue(manifest.includesMalibuEngine)
+
+        // Empty malibu-engine must fail closed.
+        try Data().write(to: engineURL)
+        XCTAssertThrowsError(try CompatibilitySetManifest.loadValidated(
+            from: fixture.root,
+            expectedProviderVersion: fixture.providerCLIVersion,
+            publicKeyPEM: fixture.privateKey.publicKey.pemRepresentation
+        ))
+
+        // Symlink malibu-engine must fail closed.
+        try FileManager.default.removeItem(at: engineURL)
+        let targetURL = fixture.root.appendingPathComponent("malibu-engine-target")
+        try Data(repeating: 0xCF, count: 64).write(to: targetURL)
+        XCTAssertEqual(symlink(targetURL.path, engineURL.path), 0)
+        XCTAssertThrowsError(try CompatibilitySetManifest.loadValidated(
+            from: fixture.root,
+            expectedProviderVersion: fixture.providerCLIVersion,
+            publicKeyPEM: fixture.privateKey.publicKey.pemRepresentation
+        ))
+    }
+
     func testLegacyStreamVCServiceIdentifiersRemainReadableForRollbackMigration() throws {
         let fixture = try CompatibilityManifestFixture()
         let url = fixture.root.appendingPathComponent(CompatibilitySetManifest.fileName)

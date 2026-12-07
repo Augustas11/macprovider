@@ -227,6 +227,34 @@ def read_regular(path: pathlib.Path, label: str) -> bytes:
         fail(f"{label}: cannot read {path}: {exc}")
 
 
+def validate_regular_binary(path: pathlib.Path, label: str) -> None:
+    """Verify a payload binary by file-descriptor metadata without buffering its bytes."""
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        fail(f"{label}: cannot stat {path}: {exc}")
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        fail(f"{label}: must be a regular non-symlink file: {path}")
+    if info.st_size <= 0:
+        fail(f"{label}: must be non-empty: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        fail(f"{label}: cannot open {path}: {exc}")
+    try:
+        opened = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if (
+        opened.st_dev != info.st_dev
+        or opened.st_ino != info.st_ino
+        or not stat.S_ISREG(opened.st_mode)
+        or opened.st_size <= 0
+    ):
+        fail(f"{label}: changed or non-regular file during validation: {path}")
+
+
 def atomic_write(path: pathlib.Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and path.is_symlink():
@@ -562,7 +590,7 @@ def validate_payload_artifacts(payload: dict, payload_directory: pathlib.Path) -
     ]
     if include_engine:
         descriptors.append(components["malibu_engine"]["plist_template"])
-        read_regular(payload_directory / "malibu-engine", "payload malibu-engine")
+        validate_regular_binary(payload_directory / "malibu-engine", "payload malibu-engine")
     else:
         unexpected_engine = payload_directory / "malibu-engine"
         if unexpected_engine.exists() or unexpected_engine.is_symlink():
