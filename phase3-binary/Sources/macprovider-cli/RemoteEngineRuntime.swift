@@ -30,7 +30,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
     private var eventStreamContinuation: AsyncStream<EngineEventPush>.Continuation?
     private var eventConsumerTask: Task<Void, Never>?
     private var connectionLostHandler: (@Sendable () -> Void)?
-    private var expectedModelValidator: (@Sendable (EngineRuntimeSnapshot?) throws -> Void)?
+    private var expectedModelValidator: (@Sendable (EngineRuntimeSnapshot?) async throws -> Void)?
     private var isHandlingDisconnect = false
     private var isDetached = false
     private let maintenanceLeaseActive: @Sendable () -> Bool
@@ -85,7 +85,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
         latestEngineSnapshot
     }
 
-    func setExpectedModelValidator(_ validator: (@Sendable (EngineRuntimeSnapshot?) throws -> Void)?) {
+    func setExpectedModelValidator(_ validator: (@Sendable (EngineRuntimeSnapshot?) async throws -> Void)?) {
         expectedModelValidator = validator
     }
 
@@ -251,7 +251,7 @@ actor RemoteEngineRuntime: ModelRuntimeServing, EngineControlProviding {
                         message: "Engine reconnected with model_loaded=false"
                     )
                 }
-                try expectedModelValidator?(ack.snapshot)
+                try await expectedModelValidator?(ack.snapshot)
                 guard client.isConnected else {
                     continue
                 }

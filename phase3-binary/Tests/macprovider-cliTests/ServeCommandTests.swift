@@ -2678,6 +2678,192 @@ final class ServeCommandTests: XCTestCase {
         XCTAssertEqual(bridge.currentVerifiedArtifact().sha256, shaA)
         XCTAssertEqual(bridge.currentVerifiedArtifact().path, pathA)
     }
+
+    func testValidateAttachedEngineSnapshotSkipsFallbackForDirectMatchAndResolvesWarmSwapOnDemand() async throws {
+        let shaA = String(repeating: "a", count: 64)
+        let shaB = String(repeating: "b", count: 64)
+        let digest = DecodePathIdentity.digest
+        func snapshot(
+            modelID: String?,
+            sha: String? = shaA,
+            privacyEligible: Bool = false
+        ) -> EngineRuntimeSnapshot {
+            EngineRuntimeSnapshot(
+                instanceID: "engine-snap-test",
+                pid: Int(getpid()),
+                binaryVersion: "1.8.323",
+                startedAt: Date(),
+                uptimeSeconds: 1,
+                state: "warm",
+                modelID: modelID,
+                modelLoaded: true,
+                decodePathDigest: digest,
+                privacyEligible: privacyEligible,
+                verifiedArtifactSHA256: sha
+            )
+        }
+
+        // Direct configured/catalog match skips resolveSupportedTargetAuthority for both join modes.
+        for joiningCoordinator in [true, false] {
+            let calls = LoopbackFetchCounter()
+            try await ServeCommand.validateAttachedEngineSnapshot(
+                configuredModel: "model-a",
+                catalogModelID: "org/model-a",
+                poolModelID: nil,
+                configuredArtifactPath: "/durable/model-a",
+                configuredArtifactSHA256: shaA,
+                supportedModels: ["model-a", "org/model-a", "org/model-b"],
+                joiningCoordinator: joiningCoordinator,
+                privacyRequired: false,
+                engineSnapshot: snapshot(modelID: "org/model-a", sha: shaA),
+                resolveSupportedTargetAuthority: { _ in
+                    calls.increment()
+                    return nil
+                }
+            )
+            XCTAssertEqual(calls.value, 0)
+        }
+
+        // Warm-swapped supported target invokes resolveSupportedTargetAuthority once with switched model ID only.
+        let swapCalls = LoopbackFetchCounter()
+        let resolvedAuthority = ModelRuntimeTargetAuthority(
+            modelArgument: "/durable/model-b",
+            artifactSHA256: shaB,
+            catalogRevision: String(repeating: "2", count: 40)
+        )
+        try await ServeCommand.validateAttachedEngineSnapshot(
+            configuredModel: "org/model-a",
+            catalogModelID: nil,
+            poolModelID: nil,
+            configuredArtifactPath: "/durable/model-a",
+            configuredArtifactSHA256: shaA,
+            supportedModels: ["org/model-a", "org/model-b"],
+            joiningCoordinator: true,
+            privacyRequired: false,
+            engineSnapshot: snapshot(modelID: "org/model-b", sha: shaB),
+            resolveSupportedTargetAuthority: { targetID in
+                XCTAssertEqual(targetID, "org/model-b")
+                swapCalls.increment()
+                return resolvedAuthority
+            }
+        )
+        XCTAssertEqual(swapCalls.value, 1)
+
+        // SHA mismatch on warm-swapped supported target is rejected.
+        do {
+            try await ServeCommand.validateAttachedEngineSnapshot(
+                configuredModel: "org/model-a",
+                catalogModelID: nil,
+                poolModelID: nil,
+                configuredArtifactPath: "/durable/model-a",
+                configuredArtifactSHA256: shaA,
+                supportedModels: ["org/model-a", "org/model-b"],
+                joiningCoordinator: true,
+                privacyRequired: false,
+                engineSnapshot: snapshot(modelID: "org/model-b", sha: shaA),
+                resolveSupportedTargetAuthority: { _ in resolvedAuthority }
+            )
+            XCTFail("Expected SHA mismatch on warm-swapped target to throw")
+        } catch {}
+
+        // Unsupported model ID is rejected without calling resolveSupportedTargetAuthority.
+        let unsupportedCalls = LoopbackFetchCounter()
+        do {
+            try await ServeCommand.validateAttachedEngineSnapshot(
+                configuredModel: "org/model-a",
+                catalogModelID: nil,
+                poolModelID: nil,
+                configuredArtifactPath: "/durable/model-a",
+                configuredArtifactSHA256: shaA,
+                supportedModels: ["org/model-a", "org/model-b"],
+                joiningCoordinator: true,
+                privacyRequired: false,
+                engineSnapshot: snapshot(modelID: "org/model-c", sha: shaB),
+                resolveSupportedTargetAuthority: { _ in
+                    unsupportedCalls.increment()
+                    return resolvedAuthority
+                }
+            )
+            XCTFail("Expected unsupported model ID to throw")
+        } catch {}
+        XCTAssertEqual(unsupportedCalls.value, 0)
+
+        // privacyRequired enforces privacyEligible even when model and SHA match.
+        do {
+            try await ServeCommand.validateAttachedEngineSnapshot(
+                configuredModel: "org/model-a",
+                catalogModelID: nil,
+                poolModelID: nil,
+                configuredArtifactPath: "/durable/model-a",
+                configuredArtifactSHA256: shaA,
+                supportedModels: ["org/model-a"],
+                joiningCoordinator: true,
+                privacyRequired: true,
+                engineSnapshot: snapshot(modelID: "org/model-a", sha: shaA, privacyEligible: false),
+                resolveSupportedTargetAuthority: { _ in resolvedAuthority }
+            )
+            XCTFail("Expected privacyRequired to reject privacyEligible=false")
+        } catch {}
+    }
+
+    func testLocalRuntimeTargetAuthoritiesDeduplicatesCatalogRowAliases() throws {
+        let hub = try tempDir()
+        let resolver = CachedModelArtifactResolver(hubRoot: hub)
+        let key = "alias-model"
+        let modelID = "org/alias-model"
+        let revision = String(repeating: "3", count: 40)
+        let snapshot = resolver.snapshotURL(modelID: modelID, revision: revision)
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        try Data("weights".utf8).write(to: snapshot.appendingPathComponent("model.safetensors"))
+        try Data("{}".utf8).write(to: snapshot.appendingPathComponent("config.json"))
+        let artifactSHA = try ModelArtifactVerifier.canonicalArtifactHash(directory: snapshot)
+        let catalogJSON = """
+        {"version":"test-catalog","generated_at":"\(Self.currentStaticFixtureGeneratedAt)","source":"operator_curated_autotune_candidate_catalog","policy_version":"autotune-policy-v1","rows":{"\(key)":{"model_id":"\(modelID)","model_revision":"\(revision)","model_sha256":"\(artifactSHA)","min_ram_gb":1,"min_bandwidth_tier":"C","bench_gate":{"min_sustained_tps":1,"max_4k_ttft_ms":1000,"provenance":{"source":"legacy_unverified","notes":"test fixture"}},"runtime_status":"recommendable"}}}
+        """
+        let catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(catalogJSON.utf8))
+        let callbackCounter = LoopbackFetchCounter()
+        let authorities = ServeCommand.localRuntimeTargetAuthorities(
+            supportedModels: [key, modelID],
+            catalog: catalog,
+            artifactResolver: resolver,
+            onVerifiedTarget: { _, _, _ in callbackCounter.increment() }
+        )
+        XCTAssertEqual(callbackCounter.value, 1)
+        XCTAssertEqual(authorities[key]?.artifactSHA256, artifactSHA)
+        XCTAssertEqual(authorities[modelID]?.artifactSHA256, artifactSHA)
+    }
+
+    func testAttachEngineNoJoinPreflightReusesEngineHashAndSkipsCatalogFetches() async throws {
+        var fixture = try await makeCatalogBoundFixture()
+        let durableURL = URL(fileURLWithPath: fixture.durablePath, isDirectory: true)
+        try FileManager.default.createDirectory(at: durableURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: fixture.snapshot, to: durableURL)
+        fixture.config.modelArtifactPath = fixture.durablePath
+        fixture.config.nativeMTPMode = .auto
+
+        let fetchCounter = LoopbackFetchCounter()
+        let countingInputs = AutotuneStaticInputs(
+            fetch: { url in
+                fetchCounter.increment()
+                throw URLError(.notConnectedToInternet)
+            },
+            verifySignature: { _, _ in false }
+        )
+
+        var config = fixture.config
+        let outcome = try await ServeCommand.runModelArtifactPreflightOutcome(
+            &config,
+            joiningCoordinator: false,
+            staticInputs: countingInputs,
+            artifactResolver: fixture.resolver,
+            attachEngine: true,
+            engineVerifiedArtifactSHA256: fixture.config.modelArtifactSHA256,
+            engineVerifiedArtifactPath: fixture.durablePath
+        )
+        XCTAssertEqual(fetchCounter.value, 0)
+        XCTAssertEqual(outcome.runtimeBinding?.authoritySHA256, fixture.config.modelArtifactSHA256)
+        XCTAssertEqual(outcome.runtimeBinding?.loadPath, fixture.durablePath)
+    }
 }
 
 private final class SwitchTestEngineDelegate: EngineIPCServerDelegate, @unchecked Sendable {
