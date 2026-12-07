@@ -1252,10 +1252,7 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         guard (60...1_200).contains(readinessTimeoutSeconds) else {
             throw AutoUpdateMarkerError.invalidMarker
         }
-        let restoringDeadline = ISO8601DateFormatter.autoupdate.string(
-            from: Date().addingTimeInterval(60 + TimeInterval(max(readinessTimeoutSeconds, 900)))
-        )
-        let restoring = marker.withTransactionState(.restoringPrevious, markerDeadline: restoringDeadline)
+        let restoring = marker.withTransactionState(.restoringPrevious)
         try writePending(restoring)
         try restoreBackup(restoring)
         try beforeMarkAwaitingReadiness?()
