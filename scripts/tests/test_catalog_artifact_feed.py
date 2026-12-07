@@ -2667,12 +2667,24 @@ PRE_ACTIVATION_REWEIGHTED_DEMAND_ROWS = {
     "zai-org/glm-5.3-flash": {"demand_weight": 0.25, "rank": None},
     "zai-org/glm-5.3-flash-uncensored": {"demand_weight": 0.15, "rank": None},
 }
-# #2688 router-backend Phase A rate rows added in v308 without candidate rows.
+# #2688 router-backend Phase A/B rate rows added in v308/v309 without candidate rows.
 PRE_ACTIVATION_NON_CANDIDATE_RATE_ROWS = {
     "deepseek/deepseek-v4.1-flash-uncensored",
     "moonshotai/kimi-k3.1-pro-uncensored",
     "qwen-4-35b-a3b-uncensored",
     "zai-org/glm-5.3-uncensored",
+    "anthropic/claude-fable-5.2",
+    "anthropic/claude-opus-5.5",
+    "anthropic/claude-sonnet-5.5",
+    "deepseek/deepseek-v4-pro-0813",
+    "deepseek/deepseek-v4.1-flash",
+    "deepseek/deepseek-v4.1-flash-uncensored-tee",
+    "gemini-4-neon",
+    "gpt-6.2-astra",
+    "moonshotai/kimi-k3",
+    "moonshotai/kimi-k3.1-pro",
+    "z-ai/glm-5.2",
+    "z-ai/glm-5.3",
 }
 
 
