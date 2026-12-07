@@ -132,19 +132,15 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
 - Binding MUST fail closed with `503` if `verifyingContract` is unset, and MUST
   reject the zero address and the Base USDC contract address.
 
-### SPEC-053-R005 - Hardware-verified node & affiliate withdrawal lifecycle
+### SPEC-053-R005 - Hardware-verified payout summary and withdrawal gate
 
 - Node withdrawal eligibility requires verified Apple Silicon (`apple_silicon`)
-  or NVIDIA (`nvidia`) hardware. Offline providers with no persisted verified
-  hardware class MUST NOT default to eligible.
-- While automated withdrawal execution is disabled (`payouts_enabled = false`),
-  `POST /v1/payout/withdraw` MUST fail closed with `503 payouts_disabled`.
-- When enabled, withdrawal requests atomically claim specific
-  `ledger_payout_ready` slices in `withdrawal_payout_claims` (excluded from
-  `SelectReadyPayouts` to prevent double payout) and reserve specific
-  `affiliate_ledger` rows (`status = 'reserved'`) in
-  `withdrawal_affiliate_allocations`.
-- Completion promotes reserved affiliate rows to `'withdrawn'` and marks fully
-  claimed `ledger_payout_ready` rows `'consumed'`. Failure or cancellation
-  releases claims and restores `affiliate_ledger.settled_credits` and `'available'`
-  status atomically.
+  or NVIDIA (`nvidia`) hardware (`AdmittedChipNormalized` only; self-reported
+  heartbeat chips and offline providers with no persisted verified hardware
+  class MUST NOT default to eligible).
+- `GET /v1/payout/summary` exposes read-only node ready/pending earnings,
+  affiliate available/pending USDC, bound EIP-712 wallet, and
+  `payouts_enabled: false`.
+- `POST /v1/payout/withdraw` fails closed with `503 payouts_disabled` without
+  mutating `ledger_payout_ready` or `affiliate_ledger` until the follow-up
+  SPEC-016 payout runner integration lands.

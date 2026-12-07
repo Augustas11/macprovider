@@ -223,28 +223,19 @@ func TestAffiliate_FleetMarginCapPartnerAndWithdrawals(t *testing.T) {
 		t.Fatalf("seed ledger_payout_ready: %v", err)
 	}
 
-	// Withdrawal requires bound EIP-712 wallet first.
-	if _, err := store.RequestUSDCWithdrawal(ctx, "acct_partner", 500, []string{"node-m4-1"}, 12_000_000, now.Add(8*24*time.Hour)); err != ErrPayoutWalletNotBound {
-		t.Fatalf("expected ErrPayoutWalletNotBound, got %v", err)
-	}
+	// Bind EIP-712 payout wallet and verify read-only payout summary (#2709).
 	if _, err := store.BindAccountPayoutWallet(ctx, "acct_partner", 500, "0x742d35Cc6634C0532925a3b844Bc9e7595f2bD6e", "0x01", "0xsig", "0xdig", now.Add(8*24*time.Hour)); err != nil {
 		t.Fatalf("bind wallet: %v", err)
-	}
-
-	// Withdraw $12.00 ($7.00 from Apple/NVIDIA node + $5.00 from Affiliate USDC).
-	wd, err := store.RequestUSDCWithdrawal(ctx, "acct_partner", 500, []string{"node-m4-1"}, 12_000_000, now.Add(8*24*time.Hour))
-	if err != nil {
-		t.Fatalf("withdraw: %v", err)
-	}
-	if wd.NodeCredits != 7_000_000 || wd.AffiliateCredits != 5_000_000 || wd.TotalCredits != 12_000_000 {
-		t.Fatalf("unexpected withdrawal split: %+v", wd)
 	}
 	sum, err := store.GetAccountPayoutSummary(ctx, "acct_partner", 500, []string{"node-m4-1"}, []string{"apple_silicon"}, now.Add(8*24*time.Hour))
 	if err != nil {
 		t.Fatalf("summary: %v", err)
 	}
-	if sum.NodeWithdrawableCredits != 0 || sum.AffiliateAvailableCredits != 10_000_000 || sum.TotalWithdrawableCredits != 10_000_000 {
-		t.Fatalf("unexpected remaining balances after withdraw: %+v", sum)
+	if sum.NodeWithdrawableCredits != 7_000_000 || sum.AffiliateAvailableCredits != 15_000_000 || sum.TotalWithdrawableCredits != 22_000_000 {
+		t.Fatalf("unexpected payout summary balances: %+v", sum)
+	}
+	if sum.BoundWallet == nil || sum.BoundWallet.WalletAddress != "0x742d35Cc6634C0532925a3b844Bc9e7595f2bD6e" {
+		t.Fatalf("expected bound payout wallet, got %+v", sum.BoundWallet)
 	}
 }
 
@@ -300,62 +291,5 @@ func TestAffiliate_SelfReferralBlockedAndVoided(t *testing.T) {
 	dashAfter, _ := store.GetAffiliateDashboard(ctx, "acct_r1", 888, 20, now.Add(8*24*time.Hour))
 	if dashAfter.AvailableCredits != 0 || dashAfter.PendingCredits != 0 {
 		t.Fatalf("expected zero commissions after self-referral voiding, got %+v", dashAfter)
-	}
-}
-
-func TestAffiliate_WithdrawalCompleteAndCancelRollback(t *testing.T) {
-	ctx := context.Background()
-	store := openTestBillingStore(t)
-	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-
-	dash, _ := store.GetAffiliateDashboard(ctx, "acct_wd", 701, 20, now)
-	if _, _, err := store.AttributeReferral(ctx, "acct_buyer_wd", 702, dash.Code, now, "link", now); err != nil {
-		t.Fatalf("attribute: %v", err)
-	}
-	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		return store.accrueAffiliateCommissionTx(ctx, conn, "acct_buyer_wd", "fleet", "fleet:wd:1", "m", "m", 200_000_000, 200_000_000, 100_000_000, now)
-	}); err != nil {
-		t.Fatalf("accrue: %v", err)
-	}
-	if _, err := store.MatureAffiliateCommissions(ctx, now.Add(8*24*time.Hour)); err != nil {
-		t.Fatalf("mature: %v", err)
-	}
-	if _, err := store.db.Exec(`INSERT INTO ledger_payout_ready (provider_id, window_start_utc, window_end_utc, cadence_days, source_credit_count, gross_credits, provider_credits, operator_credits, min_payout_credits, status, idempotency_key, created_at_utc) VALUES ('node-wd-1', '2026-12-01T00:00:00Z', '2026-12-01T12:00:00Z', 7, 1, 10000000, 5000000, 5000000, 1000000, 'ready', 'lpr-wd-1', '2026-12-01T12:00:00Z')`); err != nil {
-		t.Fatalf("seed ledger_payout_ready: %v", err)
-	}
-	if _, err := store.BindAccountPayoutWallet(ctx, "acct_wd", 701, "0x742d35Cc6634C0532925a3b844Bc9e7595f2bD6e", "0x01", "0xsig", "0xdig", now.Add(8*24*time.Hour)); err != nil {
-		t.Fatalf("bind: %v", err)
-	}
-
-	// Queue withdrawal of $15.00 ($5 node + $10 affiliate), then fail/cancel -> full balance restored (M7).
-	wd1, err := store.RequestUSDCWithdrawal(ctx, "acct_wd", 701, []string{"node-wd-1"}, 15_000_000, now.Add(8*24*time.Hour))
-	if err != nil {
-		t.Fatalf("request wd1: %v", err)
-	}
-	if err := store.FailOrCancelUSDCWithdrawal(ctx, wd1.ID, "failed", "rpc_timeout", now.Add(8*24*time.Hour)); err != nil {
-		t.Fatalf("fail wd1: %v", err)
-	}
-	sumAfterFail, err := store.GetAccountPayoutSummary(ctx, "acct_wd", 701, []string{"node-wd-1"}, []string{"apple_silicon"}, now.Add(8*24*time.Hour))
-	if err != nil {
-		t.Fatalf("summary after fail: %v", err)
-	}
-	if sumAfterFail.NodeWithdrawableCredits != 5_000_000 || sumAfterFail.AffiliateAvailableCredits != 20_000_000 {
-		t.Fatalf("expected full restore after failed withdrawal, got node=%d aff=%d", sumAfterFail.NodeWithdrawableCredits, sumAfterFail.AffiliateAvailableCredits)
-	}
-
-	// Re-request $5 node-only withdrawal and complete it -> node balance must NOT reinflate (H3).
-	wd2, err := store.RequestUSDCWithdrawal(ctx, "acct_wd", 701, []string{"node-wd-1"}, 5_000_000, now.Add(8*24*time.Hour))
-	if err != nil {
-		t.Fatalf("request wd2: %v", err)
-	}
-	if err := store.CompleteUSDCWithdrawal(ctx, wd2.ID, "0xtxhash", now.Add(8*24*time.Hour)); err != nil {
-		t.Fatalf("complete wd2: %v", err)
-	}
-	sumAfterComplete, err := store.GetAccountPayoutSummary(ctx, "acct_wd", 701, []string{"node-wd-1"}, []string{"apple_silicon"}, now.Add(8*24*time.Hour))
-	if err != nil {
-		t.Fatalf("summary after complete: %v", err)
-	}
-	if sumAfterComplete.NodeWithdrawableCredits != 0 {
-		t.Fatalf("completed node withdrawal must stay 0, got %d", sumAfterComplete.NodeWithdrawableCredits)
 	}
 }

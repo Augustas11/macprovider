@@ -10,7 +10,6 @@ import (
 // (#2710). All credit amounts are in micro-USD (1 USDC = 1_000_000 credits).
 type AffiliateConfig struct {
 	Enabled                        bool             `yaml:"enabled"`
-	WithdrawalsEnabled             bool             `yaml:"withdrawals_enabled"`
 	PublicBaseURL                  string           `yaml:"public_base_url"`
 	StarterFleetBps                int64            `yaml:"starter_fleet_bps"`
 	StarterRoutedBps               int64            `yaml:"starter_routed_bps"`

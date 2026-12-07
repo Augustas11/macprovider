@@ -392,7 +392,7 @@ func (h *Handler) handlePayoutSummary(w http.ResponseWriter, r *http.Request, ac
 	b, _ := h.deps.Store.PrepaidBalanceFor(r.Context(), accountID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"eligible":                    sum.Eligible,
-		"payouts_enabled":             h.deps.Store.PayoutsEnabled(),
+		"payouts_enabled":             false,
 		"node_provider_eligible":      sum.NodeProviderEligible,
 		"affiliate_eligible":          sum.AffiliateEligible,
 		"hardware_classes":            sum.HardwareClasses,
@@ -557,53 +557,8 @@ func (h *Handler) handleBindWallet(w http.ResponseWriter, r *http.Request, accou
 	writeJSON(w, http.StatusOK, map[string]any{"bound_wallet": bound})
 }
 
-func (h *Handler) handleWithdraw(w http.ResponseWriter, r *http.Request, accountID string, ghID int64) {
-	if !h.deps.Store.PayoutsEnabled() {
-		writeError(w, http.StatusServiceUnavailable, "server_error", "payouts_disabled", "Base USDC withdrawal payouts are temporarily paused while automated settlement is disabled")
-		return
-	}
-	var req struct {
-		AmountCredits int64  `json:"amount_credits"`
-		AmountUSDC    string `json:"amount_usdc"`
-		Amount        string `json:"amount"`
-	}
-	if err := decodeJSONOptional(r.Body, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
-		return
-	}
-	credits, err := parseRequestedCredits(req.AmountCredits, req.AmountUSDC, req.Amount)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_amount", err.Error())
-		return
-	}
-	pids, _, err := h.resolveEligibleProviders(r.Context(), ghID)
-	if err != nil {
-		h.deps.Logger.Warn().Err(err).Msg("owned provider lookup failed on withdraw")
-		pids = nil
-	}
-	wd, err := h.deps.Store.RequestUSDCWithdrawal(r.Context(), accountID, ghID, pids, credits, h.deps.Now())
-	switch {
-	case errors.Is(err, billing.ErrPayoutWalletNotBound):
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "payout_wallet_required", "Bind a Base USDC wallet with EIP-712 before withdrawing")
-	case errors.Is(err, billing.ErrWithdrawalNotEligible):
-		writeError(w, http.StatusForbidden, "invalid_request_error", "withdrawal_not_eligible", "Withdrawals are enabled for Apple Silicon/NVIDIA node providers and Affiliate USDC earners")
-	case errors.Is(err, billing.ErrAffiliateInsufficientFunds):
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "insufficient_withdrawable_balance", "Requested amount exceeds withdrawable Base USDC")
-	case errors.Is(err, billing.ErrAffiliateBelowMinimum):
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "below_minimum_withdrawal", "Requested amount is below minimum Base USDC withdrawal")
-	case err != nil:
-		h.deps.Logger.Warn().Err(err).Msg("withdraw USDC failed")
-		writeError(w, http.StatusServiceUnavailable, "server_error", "withdrawal_failed", "Could not submit withdrawal request")
-	default:
-		writeJSON(w, http.StatusCreated, map[string]any{
-			"withdrawal":     wd,
-			"total_usdc":     formatUSDC(wd.TotalCredits),
-			"node_usdc":      formatUSDC(wd.NodeCredits),
-			"affiliate_usdc": formatUSDC(wd.AffiliateCredits),
-			"fee_usdc":       "0.000000",
-			"arrival_notice": "Queued for Base USDC payout processing",
-		})
-	}
+func (h *Handler) handleWithdraw(w http.ResponseWriter, _ *http.Request, _ string, _ int64) {
+	writeError(w, http.StatusServiceUnavailable, "server_error", "payouts_disabled", "Automated Base USDC withdrawals are scheduled for a dedicated payout runner release; you can bind your Base wallet and convert affiliate USDC to Malibu credits now")
 }
 
 func parseRequestedCredits(direct int64, usdcAlt, rawUSDC string) (int64, error) {

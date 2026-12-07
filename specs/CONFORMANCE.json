@@ -16837,14 +16837,12 @@
       "spec_id": "SPEC-053",
       "state": "pending",
       "implementation": [
+        "phase4-coordinator/internal/affiliateapi/handler.go:handlePayoutSummary",
         "phase4-coordinator/internal/affiliateapi/handler.go:handleWithdraw",
-        "phase4-coordinator/internal/billing/affiliate.go:RequestUSDCWithdrawal",
-        "phase4-coordinator/internal/billing/affiliate.go:CompleteUSDCWithdrawal",
-        "phase4-coordinator/internal/billing/affiliate.go:FailOrCancelUSDCWithdrawal",
-        "phase4-coordinator/internal/payout/attempts.go:SelectReadyPayouts"
+        "phase4-coordinator/internal/billing/affiliate.go:GetAccountPayoutSummary"
       ],
       "tests": [
-        "phase4-coordinator/internal/billing/affiliate_test.go:TestAffiliate_WithdrawalCompleteAndCancelRollback",
+        "phase4-coordinator/internal/billing/affiliate_test.go:TestAffiliate_FleetMarginCapPartnerAndWithdrawals",
         "phase4-coordinator/internal/affiliateapi/handler_test.go:TestHandler_AffiliateAndPayoutEIP712Flow"
       ],
       "journeys": [],
@@ -16853,7 +16851,7 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2709",
-        "rationale": "Automated account withdrawal settlement runner is gated off (503 payouts_disabled) until a dedicated follow-up wires on-chain execution."
+        "rationale": "Automated account withdrawal execution is split into a dedicated follow-up PR integrated with the SPEC-016 payout runner; POST /v1/payout/withdraw fails closed with 503 payouts_disabled."
       }
     }
   ]
