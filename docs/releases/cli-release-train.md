@@ -163,7 +163,7 @@ The exploratory goal matrix does not constitute admission qualification.
 
 | PR | Change | Status |
 |---|---|---|
-| [#2720](https://github.com/Augustas11/macprovider/pull/2720) | Split-engine `--attach-engine` privacy support, `markerDeadline` extension + Stage B->B unchanged-engine reload skip, and `MACPROVIDER_SPLIT_ENGINE=1` default flip with safe `MACPROVIDER_HEADLESS=1` and Stage A fallbacks (Related: #2610) | open (in CI) |
+| [#2720](https://github.com/Augustas11/macprovider/pull/2720) | Split-engine `--attach-engine` privacy support, `markerDeadline` extension + Stage B->B unchanged-engine reload skip, and `MACPROVIDER_SPLIT_ENGINE=1` default flip with safe `MACPROVIDER_HEADLESS=1` and Stage A fallbacks (Related: #2610) | merged (`e95daab49`); CI run [47855292308](https://github.com/Augustas11/macprovider/actions/runs/47855292308) passed; next CLI cut (v1.8.328) + Studio/canary split-engine rollout pending |
 
 ## CLI release 1.8.327 (2026-12-07)
 
