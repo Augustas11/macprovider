@@ -39,6 +39,9 @@ type Store struct {
 	routeSnapshotBusyTimeoutMS atomic.Int64
 	settlementMu               sync.RWMutex
 	settlement                 SettlementConfig
+	affiliateCfgMu             sync.RWMutex
+	affiliateCfg               config.AffiliateConfig
+	affiliateCfgSet            bool
 	// payoutsEnabled mirrors payout.enabled so the provider earnings read
 	// can say whether unpaid USDC has a payout path (SPEC-005 §11.4).
 	payoutsEnabled atomic.Bool

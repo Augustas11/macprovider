@@ -244,7 +244,9 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 				return err
 			}
 			var prepaidKnown int
-			if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?)`, in.AccountID).Scan(&prepaidKnown); err != nil {
+			if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM promo_credit_balances WHERE account_id = ?1)`, in.AccountID).Scan(&prepaidKnown); err != nil {
 				return fmt.Errorf("routed billing: prepaid lookup: %w", err)
 			}
 			switch {
@@ -266,7 +268,9 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		switch chosenFunding {
 		case RoutedFundingPrepaid:
 			var prepaidKnown int
-			if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?)`, in.AccountID).Scan(&prepaidKnown); err != nil {
+			if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM promo_credit_balances WHERE account_id = ?1)`, in.AccountID).Scan(&prepaidKnown); err != nil {
 				return fmt.Errorf("routed billing: prepaid lookup: %w", err)
 			}
 			if prepaidKnown == 0 {
@@ -278,6 +282,10 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			}
 			if bal.Available() <= 0 || boundCredits > bal.Available() {
 				return ErrRoutedInsufficientPrepaid
+			}
+			promoBound := min(boundCredits, bal.PromoAvailable())
+			if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
+				return err
 			}
 		case RoutedFundingAllowance:
 			granted, spent, held, err := allowanceBalance(ctx, conn, in.AccountID, day)
@@ -415,6 +423,18 @@ INSERT INTO routed_billing_charges (
 		}
 		if _, err := conn.ExecContext(ctx, `UPDATE routed_holds SET status = 'closed', closed_at = ? WHERE hold_id = ?`, chargedAt, hold.HoldID); err != nil {
 			return fmt.Errorf("routed billing: close hold: %w", err)
+		}
+		if hold.Funding == RoutedFundingPrepaid {
+			_, usdcCharge, err := settlePromoHoldTx(ctx, conn, hold.AccountID, hold.RequestID, "routed", grossCredits, in.Now)
+			if err != nil {
+				return err
+			}
+			if usdcCharge > 0 {
+				refID := fmt.Sprintf("routed:%d:%s", chargeID, hold.RequestID)
+				if err := s.accrueAffiliateCommissionTx(ctx, conn, hold.AccountID, "routed", refID, hold.Model, hold.NormalizedModel, usdcCharge, grossCredits, 0, in.Now); err != nil {
+					return err
+				}
+			}
 		}
 		out = RoutedCharge{
 			ChargeID:            chargeID,

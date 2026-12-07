@@ -1,0 +1,1630 @@
+package billing
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
+)
+
+const affiliateSchema = `
+CREATE TABLE IF NOT EXISTS affiliate_profiles (
+    account_id TEXT PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE,
+    is_vanity INTEGER NOT NULL DEFAULT 0 CHECK(is_vanity IN (0,1)),
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ap_code ON affiliate_profiles(code);
+
+CREATE TABLE IF NOT EXISTS account_github_links (
+    account_id TEXT PRIMARY KEY,
+    github_user_id INTEGER NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agl_github ON account_github_links(github_user_id);
+
+CREATE TABLE IF NOT EXISTS affiliate_click_counts (
+    code TEXT NOT NULL,
+    day TEXT NOT NULL,
+    clicks INTEGER NOT NULL DEFAULT 0 CHECK(clicks >= 0),
+    PRIMARY KEY(code, day)
+);
+
+CREATE TABLE IF NOT EXISTS affiliate_attributions (
+    referred_account_id TEXT PRIMARY KEY,
+    referrer_account_id TEXT NOT NULL,
+    referral_code TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'link',
+    attributed_at_utc TEXT NOT NULL,
+    expires_at_utc TEXT NOT NULL,
+    blocked_reason TEXT NOT NULL DEFAULT '',
+    first_deposit_bonus_granted INTEGER NOT NULL DEFAULT 0 CHECK(first_deposit_bonus_granted IN (0,1)),
+    CHECK(referred_account_id <> referrer_account_id)
+);
+CREATE INDEX IF NOT EXISTS idx_aa_referrer ON affiliate_attributions(referrer_account_id, blocked_reason);
+
+CREATE TABLE IF NOT EXISTS affiliate_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    referrer_account_id TEXT NOT NULL,
+    referred_account_id TEXT NOT NULL,
+    source_type TEXT NOT NULL CHECK(source_type IN ('fleet','routed')),
+    source_ref_id TEXT NOT NULL UNIQUE,
+    model TEXT NOT NULL DEFAULT '',
+    paid_spend_credits INTEGER NOT NULL CHECK(paid_spend_credits > 0),
+    net_margin_credits INTEGER NOT NULL CHECK(net_margin_credits >= 0),
+    rate_bps INTEGER NOT NULL CHECK(rate_bps >= 0),
+    commission_credits INTEGER NOT NULL CHECK(commission_credits >= 0),
+    settled_credits INTEGER NOT NULL DEFAULT 0 CHECK(settled_credits >= 0 AND settled_credits <= commission_credits),
+    tier_at_accrual TEXT NOT NULL CHECK(tier_at_accrual IN ('starter','partner')),
+    status TEXT NOT NULL CHECK(status IN ('pending','available','converted','withdrawn','void')),
+    accrued_at_utc TEXT NOT NULL,
+    mature_at_utc TEXT NOT NULL,
+    settled_at_utc TEXT NULL,
+    settlement_ref TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_al_referrer_status ON affiliate_ledger(referrer_account_id, status, id);
+CREATE INDEX IF NOT EXISTS idx_al_pending_mature ON affiliate_ledger(mature_at_utc) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_al_referred ON affiliate_ledger(referred_account_id, status);
+
+CREATE TABLE IF NOT EXISTS affiliate_credit_conversions (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    commission_credits INTEGER NOT NULL CHECK(commission_credits > 0),
+    promo_credits_granted INTEGER NOT NULL CHECK(promo_credits_granted >= commission_credits),
+    created_at_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_acc_account ON affiliate_credit_conversions(account_id, created_at_utc);
+CREATE TRIGGER IF NOT EXISTS affiliate_credit_conversions_no_update
+BEFORE UPDATE ON affiliate_credit_conversions BEGIN SELECT RAISE(ABORT, 'affiliate_credit_conversions is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS affiliate_credit_conversions_no_delete
+BEFORE DELETE ON affiliate_credit_conversions BEGIN SELECT RAISE(ABORT, 'affiliate_credit_conversions is append-only'); END;
+
+CREATE TABLE IF NOT EXISTS account_payout_wallets (
+    account_id TEXT PRIMARY KEY,
+    wallet_address TEXT NOT NULL,
+    chain TEXT NOT NULL DEFAULT 'base-mainnet',
+    nonce TEXT NOT NULL,
+    sig_hex TEXT NOT NULL,
+    digest_hex TEXT NOT NULL,
+    bound_at_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_apw_wallet ON account_payout_wallets(lower(wallet_address));
+
+CREATE TABLE IF NOT EXISTS account_payout_wallet_nonces (
+    nonce TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    wallet_address TEXT NOT NULL,
+    issued_at_utc TEXT NOT NULL,
+    expires_at_utc TEXT NOT NULL,
+    used_at_utc TEXT NULL
+);
+
+CREATE TABLE IF NOT EXISTS usdc_withdrawal_requests (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    destination_wallet TEXT NOT NULL,
+    chain TEXT NOT NULL DEFAULT 'base-mainnet',
+    total_credits INTEGER NOT NULL CHECK(total_credits > 0),
+    node_credits INTEGER NOT NULL DEFAULT 0 CHECK(node_credits >= 0),
+    affiliate_credits INTEGER NOT NULL DEFAULT 0 CHECK(affiliate_credits >= 0),
+    status TEXT NOT NULL CHECK(status IN ('queued','processing','completed','cancelled','failed')),
+    tx_hash TEXT NOT NULL DEFAULT '',
+    failure_reason TEXT NOT NULL DEFAULT '',
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL,
+    CHECK(node_credits + affiliate_credits = total_credits)
+);
+CREATE INDEX IF NOT EXISTS idx_uwr_account ON usdc_withdrawal_requests(account_id, created_at_utc);
+`
+
+const (
+	// AffiliateAttributionWindow is the 90-day first-touch click attribution window.
+	AffiliateAttributionWindow = 90 * 24 * time.Hour
+	// NodeMinWithdrawalCredits is $1.00 USDC in micro-USD.
+	NodeMinWithdrawalCredits int64 = 1_000_000
+	// PayoutChallengeTTL bounds EIP-712 bind-wallet challenge nonces.
+	PayoutChallengeTTL = 10 * time.Minute
+)
+
+var (
+	ErrAffiliateDisabled          = errors.New("affiliate: program is disabled")
+	ErrAffiliateInvalidCode       = errors.New("affiliate: referral code must be 3-32 lowercase letters, digits, hyphens, or underscores")
+	ErrAffiliateCodeTaken         = errors.New("affiliate: referral code is already claimed")
+	ErrAffiliatePartnerRequired   = errors.New("affiliate: partner tier required to claim a custom vanity slug")
+	ErrAffiliateSelfReferral      = errors.New("affiliate: self-referrals are not permitted")
+	ErrAffiliateNotFound          = errors.New("affiliate: referral code not found")
+	ErrAffiliateInsufficientFunds = errors.New("affiliate: insufficient balance")
+	ErrAffiliateBelowMinimum      = errors.New("affiliate: withdrawal amount is below minimum")
+	ErrPayoutWalletNotBound       = errors.New("payout: bind a Base USDC wallet before withdrawing")
+	ErrWithdrawalNotEligible      = errors.New("payout: withdrawals require Apple Silicon/NVIDIA node earnings or matured affiliate USDC")
+	ErrWithdrawalChallengeInvalid = errors.New("payout: wallet challenge is invalid or expired")
+	ErrWithdrawalInvalid          = errors.New("payout: invalid withdrawal request")
+)
+
+var referralCodePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,30}[a-z0-9]$`)
+
+var reservedReferralSlugs = map[string]bool{
+	"admin": true, "api": true, "app": true, "affiliate": true, "affiliates": true,
+	"auth": true, "balance": true, "billing": true, "blog": true, "cdn": true,
+	"console": true, "dashboard": true, "docs": true, "ehbp": true, "help": true,
+	"host": true, "keys": true, "login": true, "logout": true, "mail": true,
+	"malibu": true, "models": true, "network": true, "null": true, "oauth": true,
+	"pricing": true, "privacy": true, "root": true, "settings": true, "signup": true,
+	"status": true, "support": true, "team": true, "terms": true, "undefined": true,
+	"v1": true, "wallet": true, "www": true,
+}
+
+// AffiliateConfig is re-exported for callers coordinating billing + affiliate settings.
+type AffiliateConfig = config.AffiliateConfig
+
+// AffiliateProfile describes an account's referral code and share link.
+type AffiliateProfile struct {
+	AccountID    string
+	Code         string
+	IsVanity     bool
+	CreatedAtUTC string
+	UpdatedAtUTC string
+}
+
+// AffiliateAttribution links a referred account to its lifetime first-touch referrer.
+type AffiliateAttribution struct {
+	ReferredAccountID        string
+	ReferrerAccountID        string
+	ReferralCode             string
+	Source                   string
+	AttributedAtUTC          string
+	ExpiresAtUTC             string
+	BlockedReason            string
+	FirstDepositBonusGranted bool
+}
+
+// AffiliateLedgerEntry represents one accrual row in affiliate_ledger.
+type AffiliateLedgerEntry struct {
+	ID                int64  `json:"id"`
+	ReferrerAccountID string `json:"-"`
+	ReferredAccountID string `json:"referred_account_id"`
+	SourceType        string `json:"source_type"`
+	Model             string `json:"model"`
+	PaidSpendCredits  int64  `json:"paid_spend_credits"`
+	NetMarginCredits  int64  `json:"net_margin_credits"`
+	RateBps           int64  `json:"rate_bps"`
+	CommissionCredits int64  `json:"commission_credits"`
+	SettledCredits    int64  `json:"settled_credits"`
+	RemainingCredits  int64  `json:"remaining_credits"`
+	TierAtAccrual     string `json:"tier_at_accrual"`
+	Status            string `json:"status"`
+	AccruedAtUTC      string `json:"accrued_at_utc"`
+	MatureAtUTC       string `json:"mature_at_utc"`
+	SettledAtUTC      string `json:"settled_at_utc,omitempty"`
+}
+
+// AffiliateConversion records a +10% credit conversion from matured commission.
+type AffiliateConversion struct {
+	ID                  string `json:"id"`
+	CommissionCredits   int64  `json:"commission_credits"`
+	PromoCreditsGranted int64  `json:"promo_credits_granted"`
+	CreatedAtUTC        string `json:"created_at_utc"`
+}
+
+// AffiliateDashboard contains all metrics and controls for the Console Referrals tab.
+type AffiliateDashboard struct {
+	Enabled                  bool                   `json:"enabled"`
+	Code                     string                 `json:"code"`
+	IsVanity                 bool                   `json:"is_vanity"`
+	ShareURL                 string                 `json:"share_url"`
+	Tier                     string                 `json:"tier"`
+	FleetBps                 int64                  `json:"fleet_bps"`
+	RoutedBps                int64                  `json:"routed_bps"`
+	MaxNetMarginShareBps     int64                  `json:"max_net_margin_share_bps"`
+	FirstDepositBonusBps     int64                  `json:"first_deposit_bonus_bps"`
+	FirstDepositBonusCap     int64                  `json:"first_deposit_bonus_cap_credits"`
+	CreditConversionBonusBps int64                  `json:"credit_conversion_bonus_bps"`
+	MinWithdrawalCredits     int64                  `json:"min_withdrawal_credits"`
+	SettlementHoldDays       int                    `json:"settlement_hold_days"`
+	PartnerThreshold         int                    `json:"partner_threshold"`
+	CanClaimVanity           bool                   `json:"can_claim_vanity"`
+	Clicks                   int64                  `json:"clicks"`
+	Signups                  int64                  `json:"signups"`
+	ActivePayingReferrals    int                    `json:"active_paying_referrals"`
+	PendingCredits           int64                  `json:"pending_credits"`
+	AvailableCredits         int64                  `json:"available_credits"`
+	ConvertedCredits         int64                  `json:"converted_credits"`
+	WithdrawnCredits         int64                  `json:"withdrawn_credits"`
+	LifetimeEarnedCredits    int64                  `json:"lifetime_earned_credits"`
+	ConvertPreviewCredits    int64                  `json:"convert_preview_credits"`
+	AttributedByCode         string                 `json:"attributed_by_code,omitempty"`
+	Ledger                   []AffiliateLedgerEntry `json:"ledger"`
+	Conversions              []AffiliateConversion  `json:"conversions"`
+}
+
+// AccountPayoutWallet stores an account's verified EIP-712 Base USDC destination.
+type AccountPayoutWallet struct {
+	AccountID     string `json:"account_id"`
+	WalletAddress string `json:"wallet_address"`
+	Chain         string `json:"chain"`
+	BoundAtUTC    string `json:"bound_at_utc"`
+}
+
+// AccountPayoutWalletChallenge holds a single-use nonce for EIP-712 binding.
+type AccountPayoutWalletChallenge struct {
+	Nonce        string `json:"nonce"`
+	AccountID    string `json:"account_id"`
+	Wallet       string `json:"wallet"`
+	Chain        string `json:"chain"`
+	ExpiresAtUTC string `json:"expires_at_utc"`
+}
+
+// USDCWithdrawalRequest records a Base USDC withdrawal requested from Console.
+type USDCWithdrawalRequest struct {
+	ID                string `json:"id"`
+	AccountID         string `json:"-"`
+	DestinationWallet string `json:"destination_wallet"`
+	Chain             string `json:"chain"`
+	TotalCredits      int64  `json:"total_credits"`
+	NodeCredits       int64  `json:"node_credits"`
+	AffiliateCredits  int64  `json:"affiliate_credits"`
+	Status            string `json:"status"`
+	TxHash            string `json:"tx_hash,omitempty"`
+	FailureReason     string `json:"failure_reason,omitempty"`
+	CreatedAtUTC      string `json:"created_at_utc"`
+	UpdatedAtUTC      string `json:"updated_at_utc"`
+}
+
+// AccountPayoutSummary aggregates withdrawable USDC (Apple/NVIDIA nodes + Affiliate USDC).
+type AccountPayoutSummary struct {
+	Eligible                  bool                    `json:"eligible"`
+	NodeProviderEligible      bool                    `json:"node_provider_eligible"`
+	AffiliateEligible         bool                    `json:"affiliate_eligible"`
+	HardwareClasses           []string                `json:"hardware_classes"`
+	OwnedProviderIDs          []string                `json:"owned_provider_ids"`
+	NodeWithdrawableCredits   int64                   `json:"node_withdrawable_credits"`
+	NodePendingCredits        int64                   `json:"node_pending_credits"`
+	AffiliateAvailableCredits int64                   `json:"affiliate_available_credits"`
+	AffiliatePendingCredits   int64                   `json:"affiliate_pending_credits"`
+	TotalWithdrawableCredits  int64                   `json:"total_withdrawable_credits"`
+	MinWithdrawalCredits      int64                   `json:"min_withdrawal_credits"`
+	BoundWallet               *AccountPayoutWallet    `json:"bound_wallet,omitempty"`
+	RecentWithdrawals         []USDCWithdrawalRequest `json:"recent_withdrawals"`
+	SpendOrder                []string                `json:"spend_order"`
+}
+
+// SetAffiliateConfig sets the runtime affiliate configuration on the store.
+func (s *Store) SetAffiliateConfig(cfg config.AffiliateConfig) {
+	s.affiliateCfgMu.Lock()
+	s.affiliateCfg = cfg.WithDefaults()
+	s.affiliateCfgSet = true
+	s.affiliateCfgMu.Unlock()
+}
+
+// AffiliateConfig returns the active affiliate configuration.
+func (s *Store) AffiliateConfig() config.AffiliateConfig {
+	s.affiliateCfgMu.RLock()
+	cfg := s.affiliateCfg
+	set := s.affiliateCfgSet
+	s.affiliateCfgMu.RUnlock()
+	if !set {
+		return config.DefaultAffiliateConfig()
+	}
+	return cfg.WithDefaults()
+}
+
+func (s *Store) ensureAffiliateTables(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, affiliateSchema); err != nil {
+		return fmt.Errorf("affiliate schema: %w", err)
+	}
+	return nil
+}
+
+// NormalizeReferralCode canonicalizes and validates a referral code or vanity slug.
+func NormalizeReferralCode(raw string) (string, error) {
+	code := strings.ToLower(strings.TrimSpace(raw))
+	if !referralCodePattern.MatchString(code) {
+		return "", ErrAffiliateInvalidCode
+	}
+	if strings.Contains(code, "--") || strings.Contains(code, "__") {
+		return "", ErrAffiliateInvalidCode
+	}
+	if reservedReferralSlugs[code] {
+		return "", ErrAffiliateInvalidCode
+	}
+	return code, nil
+}
+
+func generateDefaultReferralCode() (string, error) {
+	var raw [4]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return "mb" + hex.EncodeToString(raw[:]), nil
+}
+
+func generateRandomID(prefix string) (string, error) {
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(raw[:]), nil
+}
+
+func generateNonce32Hex() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return "0x" + hex.EncodeToString(raw[:]), nil
+}
+
+func syncAccountGitHubTx(ctx context.Context, conn *sql.Conn, accountID string, githubUserID int64, now time.Time) error {
+	if accountID == "" || githubUserID <= 0 {
+		return nil
+	}
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	if _, err := conn.ExecContext(ctx, `
+INSERT INTO account_github_links (account_id, github_user_id, updated_at_utc)
+VALUES (?, ?, ?)
+ON CONFLICT(account_id) DO UPDATE SET
+    github_user_id = excluded.github_user_id,
+    updated_at_utc = excluded.updated_at_utc`,
+		accountID, githubUserID, stamp); err != nil {
+		return fmt.Errorf("affiliate: sync github link: %w", err)
+	}
+	return nil
+}
+
+// SyncAccountGitHub links a gateway buyer account to its verified GitHub user ID
+// so self-referral and node ownership checks stay consistent across requests.
+func (s *Store) SyncAccountGitHub(ctx context.Context, accountID string, githubUserID int64, now time.Time) error {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" || githubUserID <= 0 {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		return syncAccountGitHubTx(ctx, conn, accountID, githubUserID, now)
+	})
+}
+
+func ensureAffiliateProfileTx(ctx context.Context, conn *sql.Conn, accountID string, now time.Time) (AffiliateProfile, error) {
+	var prof AffiliateProfile
+	var isVanity int
+	err := conn.QueryRowContext(ctx, `
+SELECT account_id, code, is_vanity, created_at_utc, updated_at_utc
+  FROM affiliate_profiles
+ WHERE account_id = ?`, accountID).Scan(&prof.AccountID, &prof.Code, &isVanity, &prof.CreatedAtUTC, &prof.UpdatedAtUTC)
+	if err == nil {
+		prof.IsVanity = isVanity == 1
+		return prof, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return AffiliateProfile{}, fmt.Errorf("affiliate: profile lookup: %w", err)
+	}
+
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	for range 8 {
+		code, err := generateDefaultReferralCode()
+		if err != nil {
+			return AffiliateProfile{}, fmt.Errorf("affiliate: generate code: %w", err)
+		}
+		res, err := conn.ExecContext(ctx, `
+INSERT INTO affiliate_profiles (account_id, code, is_vanity, created_at_utc, updated_at_utc)
+VALUES (?, ?, 0, ?, ?)
+ON CONFLICT(code) DO NOTHING`,
+			accountID, code, stamp, stamp)
+		if err != nil {
+			return AffiliateProfile{}, fmt.Errorf("affiliate: insert profile: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			return AffiliateProfile{
+				AccountID:    accountID,
+				Code:         code,
+				IsVanity:     false,
+				CreatedAtUTC: stamp,
+				UpdatedAtUTC: stamp,
+			}, nil
+		}
+	}
+	return AffiliateProfile{}, fmt.Errorf("affiliate: could not allocate unique code")
+}
+
+// RecordAffiliateClick increments the daily click counter for an existing referral code.
+// Unknown codes are ignored cleanly without exposing oracle errors.
+func (s *Store) RecordAffiliateClick(ctx context.Context, rawCode string, now time.Time) (bool, error) {
+	if !s.AffiliateConfig().Enabled {
+		return false, ErrAffiliateDisabled
+	}
+	code, err := NormalizeReferralCode(rawCode)
+	if err != nil {
+		return false, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	day := now.UTC().Format("2006-01-02")
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM affiliate_profiles WHERE code = ?)`, code).Scan(&exists); err != nil {
+		return false, fmt.Errorf("affiliate: click code lookup: %w", err)
+	}
+	if exists == 0 {
+		return false, nil
+	}
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO affiliate_click_counts (code, day, clicks)
+VALUES (?, ?, 1)
+ON CONFLICT(code, day) DO UPDATE SET clicks = clicks + 1`,
+		code, day); err != nil {
+		return false, fmt.Errorf("affiliate: click insert: %w", err)
+	}
+	return true, nil
+}
+
+func tableExistsTx(ctx context.Context, q allowanceDB, name string) (bool, error) {
+	var n int
+	if err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, name).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+func accountWalletsTx(ctx context.Context, q allowanceDB, accountID string) (map[string]bool, error) {
+	wallets := map[string]bool{}
+	rows, err := q.QueryContext(ctx, `
+SELECT DISTINCT lower(payer) FROM prepaid_payments WHERE account_id = ?
+UNION
+SELECT DISTINCT lower(wallet_address) FROM account_payout_wallets WHERE account_id = ?`, accountID, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("affiliate: query account wallets: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var w string
+		if err := rows.Scan(&w); err != nil {
+			return nil, err
+		}
+		if w != "" {
+			wallets[w] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	var ghID sql.NullInt64
+	err = q.QueryRowContext(ctx, `SELECT github_user_id FROM account_github_links WHERE account_id = ?`, accountID).Scan(&ghID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if ghID.Valid && ghID.Int64 > 0 {
+		hasOwnership, err := tableExistsTx(ctx, q, "provider_ownership")
+		if err != nil {
+			return nil, err
+		}
+		hasPayoutAddrs, err := tableExistsTx(ctx, q, "provider_payout_addresses")
+		if err != nil {
+			return nil, err
+		}
+		if hasOwnership && hasPayoutAddrs {
+			prows, err := q.QueryContext(ctx, `
+SELECT DISTINCT lower(ppa.address)
+  FROM provider_payout_addresses ppa
+  JOIN provider_ownership po ON po.provider_id = ppa.provider_id
+ WHERE po.github_user_id = ?`, ghID.Int64)
+			if err != nil {
+				return nil, fmt.Errorf("affiliate: query provider wallets: %w", err)
+			}
+			defer prows.Close()
+			for prows.Next() {
+				var w string
+				if err := prows.Scan(&w); err != nil {
+					return nil, err
+				}
+				if w != "" {
+					wallets[w] = true
+				}
+			}
+			if err := prows.Err(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return wallets, nil
+}
+
+func checkSelfReferralTx(ctx context.Context, q allowanceDB, referrerAccountID, referredAccountID string) (string, error) {
+	if referrerAccountID == referredAccountID {
+		return "same_account", nil
+	}
+	var refGH, buyerGH sql.NullInt64
+	if err := q.QueryRowContext(ctx, `SELECT github_user_id FROM account_github_links WHERE account_id = ?`, referrerAccountID).Scan(&refGH); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if err := q.QueryRowContext(ctx, `SELECT github_user_id FROM account_github_links WHERE account_id = ?`, referredAccountID).Scan(&buyerGH); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if refGH.Valid && buyerGH.Valid && refGH.Int64 > 0 && refGH.Int64 == buyerGH.Int64 {
+		return "shared_github_identity", nil
+	}
+
+	refWallets, err := accountWalletsTx(ctx, q, referrerAccountID)
+	if err != nil {
+		return "", err
+	}
+	if len(refWallets) == 0 {
+		return "", nil
+	}
+	buyerWallets, err := accountWalletsTx(ctx, q, referredAccountID)
+	if err != nil {
+		return "", err
+	}
+	for w := range buyerWallets {
+		if refWallets[w] {
+			return "shared_wallet", nil
+		}
+	}
+	return "", nil
+}
+
+// AttributeReferral records a strict 90-day first-touch referral attribution.
+// Existing first-touch attributions are preserved idempotently. Self-referrals
+// return ErrAffiliateSelfReferral.
+func (s *Store) AttributeReferral(ctx context.Context, referredAccountID string, githubUserID int64, rawCode string, firstClickAt time.Time, source string, now time.Time) (AffiliateAttribution, bool, error) {
+	cfg := s.AffiliateConfig()
+	if !cfg.Enabled {
+		return AffiliateAttribution{}, false, ErrAffiliateDisabled
+	}
+	referredAccountID = strings.TrimSpace(referredAccountID)
+	if referredAccountID == "" {
+		return AffiliateAttribution{}, false, ErrPrepaidInvalid
+	}
+	code, err := NormalizeReferralCode(rawCode)
+	if err != nil {
+		return AffiliateAttribution{}, false, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if source == "" {
+		source = "link"
+	}
+	// Reject expired 90-day first-touch clicks silently without attributing.
+	if !firstClickAt.IsZero() && now.Sub(firstClickAt) > AffiliateAttributionWindow {
+		return AffiliateAttribution{}, false, nil
+	}
+
+	var out AffiliateAttribution
+	var newlyAttributed bool
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := syncAccountGitHubTx(ctx, conn, referredAccountID, githubUserID, now); err != nil {
+			return err
+		}
+		// Keep existing first-touch attribution immutable.
+		var bonusInt int
+		err := conn.QueryRowContext(ctx, `
+SELECT referred_account_id, referrer_account_id, referral_code, source,
+       attributed_at_utc, expires_at_utc, blocked_reason, first_deposit_bonus_granted
+  FROM affiliate_attributions
+ WHERE referred_account_id = ?`, referredAccountID).Scan(
+			&out.ReferredAccountID, &out.ReferrerAccountID, &out.ReferralCode, &out.Source,
+			&out.AttributedAtUTC, &out.ExpiresAtUTC, &out.BlockedReason, &bonusInt)
+		if err == nil {
+			out.FirstDepositBonusGranted = bonusInt == 1
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("affiliate: attribution lookup: %w", err)
+		}
+
+		var referrerAccountID string
+		err = conn.QueryRowContext(ctx, `SELECT account_id FROM affiliate_profiles WHERE code = ?`, code).Scan(&referrerAccountID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrAffiliateNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("affiliate: lookup code owner: %w", err)
+		}
+
+		reason, err := checkSelfReferralTx(ctx, conn, referrerAccountID, referredAccountID)
+		if err != nil {
+			return err
+		}
+		if reason != "" {
+			return ErrAffiliateSelfReferral
+		}
+
+		attrAt := now.UTC()
+		if !firstClickAt.IsZero() && firstClickAt.Before(attrAt) {
+			attrAt = firstClickAt.UTC()
+		}
+		attrStamp := now.UTC().Format(time.RFC3339Nano)
+		expStamp := attrAt.Add(AffiliateAttributionWindow).Format(time.RFC3339Nano)
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO affiliate_attributions (
+    referred_account_id, referrer_account_id, referral_code, source,
+    attributed_at_utc, expires_at_utc, blocked_reason, first_deposit_bonus_granted
+) VALUES (?, ?, ?, ?, ?, ?, '', 0)`,
+			referredAccountID, referrerAccountID, code, source, attrStamp, expStamp); err != nil {
+			return fmt.Errorf("affiliate: insert attribution: %w", err)
+		}
+		out = AffiliateAttribution{
+			ReferredAccountID:        referredAccountID,
+			ReferrerAccountID:        referrerAccountID,
+			ReferralCode:             code,
+			Source:                   source,
+			AttributedAtUTC:          attrStamp,
+			ExpiresAtUTC:             expStamp,
+			FirstDepositBonusGranted: false,
+		}
+		newlyAttributed = true
+		return nil
+	})
+	return out, newlyAttributed, err
+}
+
+func activePayingReferralsTx(ctx context.Context, q allowanceDB, referrerAccountID string) (int, error) {
+	var count int
+	err := q.QueryRowContext(ctx, `
+SELECT COUNT(*)
+  FROM affiliate_attributions aa
+ WHERE aa.referrer_account_id = ?1
+   AND aa.blocked_reason = ''
+   AND (
+       EXISTS(SELECT 1 FROM prepaid_balances pb WHERE pb.account_id = aa.referred_account_id AND pb.paid_credits > 0)
+    OR EXISTS(SELECT 1 FROM promo_credit_charges pcc WHERE pcc.account_id = aa.referred_account_id AND pcc.usdc_credits > 0)
+   )`, referrerAccountID).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("affiliate: paying referrals count: %w", err)
+	}
+	return count, nil
+}
+
+func tierRatesForCount(cfg config.AffiliateConfig, payingCount int) (tier string, fleetBps int64, routedBps int64) {
+	if payingCount >= cfg.PartnerMinPayingReferrals {
+		return "partner", cfg.PartnerFleetBps, cfg.PartnerRoutedBps
+	}
+	return "starter", cfg.StarterFleetBps, cfg.StarterRoutedBps
+}
+
+// ClaimVanityCode assigns a custom vanity referral slug (e.g. "drj" -> ?ref=drj)
+// to an affiliate account once it meets Partner qualification.
+func (s *Store) ClaimVanityCode(ctx context.Context, accountID string, githubUserID int64, rawSlug string, now time.Time) (AffiliateProfile, error) {
+	cfg := s.AffiliateConfig()
+	if !cfg.Enabled {
+		return AffiliateProfile{}, ErrAffiliateDisabled
+	}
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return AffiliateProfile{}, ErrPrepaidInvalid
+	}
+	slug, err := NormalizeReferralCode(rawSlug)
+	if err != nil {
+		return AffiliateProfile{}, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	var prof AffiliateProfile
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := syncAccountGitHubTx(ctx, conn, accountID, githubUserID, now); err != nil {
+			return err
+		}
+		cur, err := ensureAffiliateProfileTx(ctx, conn, accountID, now)
+		if err != nil {
+			return err
+		}
+		paying, err := activePayingReferralsTx(ctx, conn, accountID)
+		if err != nil {
+			return err
+		}
+		if paying < cfg.PartnerMinPayingReferrals {
+			return ErrAffiliatePartnerRequired
+		}
+		var owner string
+		err = conn.QueryRowContext(ctx, `SELECT account_id FROM affiliate_profiles WHERE code = ?`, slug).Scan(&owner)
+		if err == nil && owner != accountID {
+			return ErrAffiliateCodeTaken
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("affiliate: check code availability: %w", err)
+		}
+		stamp := now.UTC().Format(time.RFC3339Nano)
+		if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_profiles
+   SET code = ?, is_vanity = 1, updated_at_utc = ?
+ WHERE account_id = ?`, slug, stamp, accountID); err != nil {
+			return fmt.Errorf("affiliate: claim vanity code: %w", err)
+		}
+		prof = AffiliateProfile{
+			AccountID:    accountID,
+			Code:         slug,
+			IsVanity:     true,
+			CreatedAtUTC: cur.CreatedAtUTC,
+			UpdatedAtUTC: stamp,
+		}
+		return nil
+	})
+	return prof, err
+}
+
+func maybeGrantReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, accountID, payer string, depositCredits int64, now time.Time) (int64, error) {
+	if !cfg.Enabled || cfg.FirstDepositBonusBps <= 0 || cfg.FirstDepositBonusCap <= 0 || depositCredits <= 0 {
+		return 0, nil
+	}
+	var referrerID, code, blockedReason string
+	var granted int
+	err := conn.QueryRowContext(ctx, `
+SELECT referrer_account_id, referral_code, blocked_reason, first_deposit_bonus_granted
+  FROM affiliate_attributions
+ WHERE referred_account_id = ?`, accountID).Scan(&referrerID, &code, &blockedReason, &granted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("affiliate: deposit bonus lookup: %w", err)
+	}
+	if blockedReason != "" || granted == 1 {
+		return 0, nil
+	}
+
+	// Re-check self-referral now that the buyer has funded from a real Base wallet.
+	reason, err := checkSelfReferralTx(ctx, conn, referrerID, accountID)
+	if err != nil {
+		return 0, err
+	}
+	if reason == "" && payer != "" {
+		refWallets, err := accountWalletsTx(ctx, conn, referrerID)
+		if err != nil {
+			return 0, err
+		}
+		if refWallets[strings.ToLower(strings.TrimSpace(payer))] {
+			reason = "shared_deposit_wallet"
+		}
+	}
+	if reason != "" {
+		if err := blockAttributionTx(ctx, conn, accountID, reason); err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+
+	bonus := (depositCredits * cfg.FirstDepositBonusBps) / 10_000
+	if bonus > cfg.FirstDepositBonusCap {
+		bonus = cfg.FirstDepositBonusCap
+	}
+	if bonus <= 0 {
+		return 0, nil
+	}
+	metaBytes, _ := json.Marshal(map[string]any{
+		"referral_code":   code,
+		"deposit_credits": depositCredits,
+	})
+	added, err := grantPromoCreditsTx(ctx, conn, accountID, "referral_first_deposit", bonus, "ref_first_deposit:"+accountID, string(metaBytes), now)
+	if err != nil {
+		return 0, err
+	}
+	if added {
+		if _, err := conn.ExecContext(ctx, `UPDATE affiliate_attributions SET first_deposit_bonus_granted = 1 WHERE referred_account_id = ?`, accountID); err != nil {
+			return 0, fmt.Errorf("affiliate: mark deposit bonus granted: %w", err)
+		}
+		return bonus, nil
+	}
+	return 0, nil
+}
+
+func blockAttributionTx(ctx context.Context, conn *sql.Conn, referredAccountID, reason string) error {
+	if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_attributions
+   SET blocked_reason = ?
+ WHERE referred_account_id = ? AND blocked_reason = ''`, reason, referredAccountID); err != nil {
+		return fmt.Errorf("affiliate: block attribution: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_ledger
+   SET status = 'void',
+       settlement_ref = ?
+ WHERE referred_account_id = ? AND status = 'pending'`, reason, referredAccountID); err != nil {
+		return fmt.Errorf("affiliate: void pending ledger: %w", err)
+	}
+	return nil
+}
+
+func reconcileAccountSelfReferralsTx(ctx context.Context, conn *sql.Conn, accountID string) error {
+	rows, err := conn.QueryContext(ctx, `
+SELECT referrer_account_id, referred_account_id
+  FROM affiliate_attributions
+ WHERE (referrer_account_id = ?1 OR referred_account_id = ?1)
+   AND blocked_reason = ''`, accountID)
+	if err != nil {
+		return fmt.Errorf("affiliate: scan attributions for self-check: %w", err)
+	}
+	type pair struct{ ref, buyer string }
+	var pairs []pair
+	for rows.Next() {
+		var p pair
+		if err := rows.Scan(&p.ref, &p.buyer); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		pairs = append(pairs, p)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	for _, p := range pairs {
+		reason, err := checkSelfReferralTx(ctx, conn, p.ref, p.buyer)
+		if err != nil {
+			return err
+		}
+		if reason != "" {
+			if err := blockAttributionTx(ctx, conn, p.buyer, reason); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) accrueAffiliateCommissionTx(ctx context.Context, conn *sql.Conn, accountID, sourceType, sourceRefID, model, normalizedModel string, usdcSpendCredits, totalGrossCredits, providerCredits int64, now time.Time) error {
+	cfg := s.AffiliateConfig()
+	if !cfg.Enabled || usdcSpendCredits <= 0 {
+		return nil
+	}
+	var referrerID, blockedReason string
+	err := conn.QueryRowContext(ctx, `
+SELECT referrer_account_id, blocked_reason
+  FROM affiliate_attributions
+ WHERE referred_account_id = ?`, accountID).Scan(&referrerID, &blockedReason)
+	if errors.Is(err, sql.ErrNoRows) || blockedReason != "" {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("affiliate: lookup buyer attribution: %w", err)
+	}
+	if reason, err := checkSelfReferralTx(ctx, conn, referrerID, accountID); err != nil {
+		return err
+	} else if reason != "" {
+		return blockAttributionTx(ctx, conn, accountID, reason)
+	}
+
+	payingCount, err := activePayingReferralsTx(ctx, conn, referrerID)
+	if err != nil {
+		return err
+	}
+	tier, fleetBps, routedBps := tierRatesForCount(cfg, payingCount)
+
+	var rateBps int64
+	var netMarginCredits int64
+	if sourceType == "fleet" {
+		rateBps = fleetBps
+		if totalGrossCredits > 0 {
+			operatorCredits := max(totalGrossCredits-providerCredits, 0)
+			netMarginCredits = (usdcSpendCredits * operatorCredits) / totalGrossCredits
+		}
+	} else {
+		rateBps = routedBps
+		marginBps := cfg.DefaultRoutedMarginBps
+		if mb, ok := cfg.RoutedMarginBpsByModel[normalizedModel]; ok && mb >= 0 {
+			marginBps = mb
+		} else if mb, ok := cfg.RoutedMarginBpsByModel[model]; ok && mb >= 0 {
+			marginBps = mb
+		}
+		netMarginCredits = (usdcSpendCredits * marginBps) / 10_000
+	}
+
+	rawCommission := (usdcSpendCredits * rateBps) / 10_000
+	capCommission := (netMarginCredits * cfg.MaxNetMarginShareBps) / 10_000
+	commission := min(rawCommission, capCommission)
+	if commission <= 0 {
+		return nil
+	}
+
+	accruedAt := now.UTC()
+	matureAt := accruedAt.Add(time.Duration(cfg.SettlementHoldDays) * 24 * time.Hour)
+	_, err = conn.ExecContext(ctx, `
+INSERT INTO affiliate_ledger (
+    referrer_account_id, referred_account_id, source_type, source_ref_id, model,
+    paid_spend_credits, net_margin_credits, rate_bps, commission_credits, settled_credits,
+    tier_at_accrual, status, accrued_at_utc, mature_at_utc
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'pending', ?, ?)
+ON CONFLICT(source_ref_id) DO NOTHING`,
+		referrerID, accountID, sourceType, sourceRefID, model,
+		usdcSpendCredits, netMarginCredits, rateBps, commission, tier,
+		accruedAt.Format(time.RFC3339Nano), matureAt.Format(time.RFC3339Nano))
+	if err != nil {
+		return fmt.Errorf("affiliate: insert ledger commission: %w", err)
+	}
+	return nil
+}
+
+// MatureAffiliateCommissions promotes commissions whose settlement hold window has
+// elapsed from pending to available, voiding any rows tied to blocked self-referrals.
+func (s *Store) MatureAffiliateCommissions(ctx context.Context, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	var matured int64
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_ledger
+   SET status = 'void',
+       settlement_ref = 'blocked_attribution'
+ WHERE status = 'pending'
+   AND EXISTS(
+       SELECT 1 FROM affiliate_attributions aa
+        WHERE aa.referred_account_id = affiliate_ledger.referred_account_id
+          AND aa.blocked_reason <> ''
+   )`); err != nil {
+			return fmt.Errorf("affiliate: void blocked commissions: %w", err)
+		}
+		res, err := conn.ExecContext(ctx, `
+UPDATE affiliate_ledger
+   SET status = 'available'
+ WHERE status = 'pending'
+   AND mature_at_utc <= ?`, stamp)
+		if err != nil {
+			return fmt.Errorf("affiliate: mature commissions: %w", err)
+		}
+		n, _ := res.RowsAffected()
+		matured = n
+		return nil
+	})
+	return matured, err
+}
+
+func consumeAvailableCommissionsTx(ctx context.Context, conn *sql.Conn, accountID string, amountCredits int64, targetStatus, settlementRef string, now time.Time) (int64, error) {
+	rows, err := conn.QueryContext(ctx, `
+SELECT id, commission_credits, settled_credits
+  FROM affiliate_ledger
+ WHERE referrer_account_id = ?
+   AND status = 'available'
+   AND settled_credits < commission_credits
+ ORDER BY id ASC`, accountID)
+	if err != nil {
+		return 0, fmt.Errorf("affiliate: select available rows: %w", err)
+	}
+	type availRow struct {
+		id         int64
+		commission int64
+		settled    int64
+	}
+	var avail []availRow
+	var totalAvail int64
+	for rows.Next() {
+		var r availRow
+		if err := rows.Scan(&r.id, &r.commission, &r.settled); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		avail = append(avail, r)
+		totalAvail += r.commission - r.settled
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
+	_ = rows.Close()
+
+	if amountCredits <= 0 {
+		amountCredits = totalAvail
+	}
+	if amountCredits <= 0 || totalAvail < amountCredits {
+		return 0, ErrAffiliateInsufficientFunds
+	}
+
+	remaining := amountCredits
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	for _, r := range avail {
+		if remaining <= 0 {
+			break
+		}
+		rowRem := r.commission - r.settled
+		take := min(remaining, rowRem)
+		newSettled := r.settled + take
+		newStatus := "available"
+		var settledAt any
+		if newSettled == r.commission {
+			newStatus = targetStatus
+			settledAt = stamp
+		}
+		if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_ledger
+   SET settled_credits = ?,
+       status = ?,
+       settled_at_utc = COALESCE(settled_at_utc, ?),
+       settlement_ref = CASE WHEN ? <> '' THEN ? ELSE settlement_ref END
+ WHERE id = ?`, newSettled, newStatus, settledAt, settlementRef, settlementRef, r.id); err != nil {
+			return 0, fmt.Errorf("affiliate: settle ledger row: %w", err)
+		}
+		remaining -= take
+	}
+	return amountCredits, nil
+}
+
+// ConvertAffiliateToCredit converts matured affiliate USDC commission into
+// non-withdrawable Malibu inference credit with the configured +10% bonus.
+func (s *Store) ConvertAffiliateToCredit(ctx context.Context, accountID string, amountCredits int64, now time.Time) (AffiliateConversion, error) {
+	cfg := s.AffiliateConfig()
+	if !cfg.Enabled {
+		return AffiliateConversion{}, ErrAffiliateDisabled
+	}
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" || amountCredits < 0 {
+		return AffiliateConversion{}, ErrPrepaidInvalid
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	var out AffiliateConversion
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		convID, err := generateRandomID("conv_")
+		if err != nil {
+			return fmt.Errorf("affiliate: conversion id: %w", err)
+		}
+		used, err := consumeAvailableCommissionsTx(ctx, conn, accountID, amountCredits, "converted", convID, now)
+		if err != nil {
+			return err
+		}
+		bonus := (used * cfg.CreditConversionBonusBps) / 10_000
+		granted := used + bonus
+		stamp := now.UTC().Format(time.RFC3339Nano)
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO affiliate_credit_conversions (id, account_id, commission_credits, promo_credits_granted, created_at_utc)
+VALUES (?, ?, ?, ?, ?)`,
+			convID, accountID, used, granted, stamp); err != nil {
+			return fmt.Errorf("affiliate: insert conversion: %w", err)
+		}
+		metaBytes, _ := json.Marshal(map[string]any{
+			"conversion_id":      convID,
+			"commission_credits": used,
+			"bonus_bps":          cfg.CreditConversionBonusBps,
+		})
+		if _, err := grantPromoCreditsTx(ctx, conn, accountID, "affiliate_convert", granted, "aff_conv:"+convID, string(metaBytes), now); err != nil {
+			return err
+		}
+		out = AffiliateConversion{
+			ID:                  convID,
+			CommissionCredits:   used,
+			PromoCreditsGranted: granted,
+			CreatedAtUTC:        stamp,
+		}
+		return nil
+	})
+	return out, err
+}
+
+// GetAffiliateDashboard ensures the account has a referral code and returns full
+// analytics, tier progress, balances, and recent ledger/conversion rows.
+func (s *Store) GetAffiliateDashboard(ctx context.Context, accountID string, githubUserID int64, limit int, now time.Time) (AffiliateDashboard, error) {
+	cfg := s.AffiliateConfig()
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return AffiliateDashboard{}, ErrPrepaidInvalid
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	var out AffiliateDashboard
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := syncAccountGitHubTx(ctx, conn, accountID, githubUserID, now); err != nil {
+			return err
+		}
+		prof, err := ensureAffiliateProfileTx(ctx, conn, accountID, now)
+		if err != nil {
+			return err
+		}
+		paying, err := activePayingReferralsTx(ctx, conn, accountID)
+		if err != nil {
+			return err
+		}
+		tier, fleetBps, routedBps := tierRatesForCount(cfg, paying)
+
+		var clicks, signups int64
+		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(clicks), 0) FROM affiliate_click_counts WHERE code = ?`, prof.Code).Scan(&clicks); err != nil {
+			return fmt.Errorf("affiliate: clicks sum: %w", err)
+		}
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM affiliate_attributions WHERE referrer_account_id = ? AND blocked_reason = ''`, accountID).Scan(&signups); err != nil {
+			return fmt.Errorf("affiliate: signups count: %w", err)
+		}
+
+		var pending, available, converted, withdrawn, lifetime int64
+		if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN commission_credits ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status = 'available' THEN commission_credits - settled_credits ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status = 'converted' THEN commission_credits ELSE 0 END), 0)
+     + COALESCE((SELECT SUM(commission_credits) FROM affiliate_credit_conversions WHERE account_id = ?1), 0)
+     - COALESCE(SUM(CASE WHEN status = 'converted' THEN commission_credits ELSE 0 END), 0),
+       COALESCE((SELECT SUM(affiliate_credits) FROM usdc_withdrawal_requests WHERE account_id = ?1 AND status IN ('queued','processing','completed')), 0),
+       COALESCE(SUM(CASE WHEN status <> 'void' THEN commission_credits ELSE 0 END), 0)
+  FROM affiliate_ledger
+ WHERE referrer_account_id = ?1`, accountID).Scan(&pending, &available, &converted, &withdrawn, &lifetime); err != nil {
+			return fmt.Errorf("affiliate: commission summary: %w", err)
+		}
+
+		var attrCode string
+		_ = conn.QueryRowContext(ctx, `SELECT referral_code FROM affiliate_attributions WHERE referred_account_id = ? AND blocked_reason = ''`, accountID).Scan(&attrCode)
+
+		lrows, err := conn.QueryContext(ctx, `
+SELECT id, referred_account_id, source_type, model, paid_spend_credits, net_margin_credits,
+       rate_bps, commission_credits, settled_credits, tier_at_accrual, status,
+       accrued_at_utc, mature_at_utc, COALESCE(settled_at_utc, '')
+  FROM affiliate_ledger
+ WHERE referrer_account_id = ?
+ ORDER BY id DESC
+ LIMIT ?`, accountID, limit)
+		if err != nil {
+			return fmt.Errorf("affiliate: ledger rows: %w", err)
+		}
+		ledger := []AffiliateLedgerEntry{}
+		for lrows.Next() {
+			var e AffiliateLedgerEntry
+			if err := lrows.Scan(
+				&e.ID, &e.ReferredAccountID, &e.SourceType, &e.Model, &e.PaidSpendCredits,
+				&e.NetMarginCredits, &e.RateBps, &e.CommissionCredits, &e.SettledCredits,
+				&e.TierAtAccrual, &e.Status, &e.AccruedAtUTC, &e.MatureAtUTC, &e.SettledAtUTC,
+			); err != nil {
+				_ = lrows.Close()
+				return err
+			}
+			e.ReferrerAccountID = accountID
+			if e.Status == "available" {
+				e.RemainingCredits = max(e.CommissionCredits-e.SettledCredits, 0)
+			}
+			ledger = append(ledger, e)
+		}
+		if err := lrows.Err(); err != nil {
+			_ = lrows.Close()
+			return err
+		}
+		_ = lrows.Close()
+
+		crows, err := conn.QueryContext(ctx, `
+SELECT id, commission_credits, promo_credits_granted, created_at_utc
+  FROM affiliate_credit_conversions
+ WHERE account_id = ?
+ ORDER BY created_at_utc DESC
+ LIMIT 20`, accountID)
+		if err != nil {
+			return fmt.Errorf("affiliate: conversion rows: %w", err)
+		}
+		conversions := []AffiliateConversion{}
+		for crows.Next() {
+			var c AffiliateConversion
+			if err := crows.Scan(&c.ID, &c.CommissionCredits, &c.PromoCreditsGranted, &c.CreatedAtUTC); err != nil {
+				_ = crows.Close()
+				return err
+			}
+			conversions = append(conversions, c)
+		}
+		if err := crows.Err(); err != nil {
+			_ = crows.Close()
+			return err
+		}
+		_ = crows.Close()
+
+		shareBase := strings.TrimRight(cfg.PublicBaseURL, "/")
+		convertPreview := available + (available*cfg.CreditConversionBonusBps)/10_000
+		out = AffiliateDashboard{
+			Enabled:                  cfg.Enabled,
+			Code:                     prof.Code,
+			IsVanity:                 prof.IsVanity,
+			ShareURL:                 shareBase + "/?ref=" + prof.Code,
+			Tier:                     tier,
+			FleetBps:                 fleetBps,
+			RoutedBps:                routedBps,
+			MaxNetMarginShareBps:     cfg.MaxNetMarginShareBps,
+			FirstDepositBonusBps:     cfg.FirstDepositBonusBps,
+			FirstDepositBonusCap:     cfg.FirstDepositBonusCap,
+			CreditConversionBonusBps: cfg.CreditConversionBonusBps,
+			MinWithdrawalCredits:     cfg.MinWithdrawalCredits,
+			SettlementHoldDays:       cfg.SettlementHoldDays,
+			PartnerThreshold:         cfg.PartnerMinPayingReferrals,
+			CanClaimVanity:           paying >= cfg.PartnerMinPayingReferrals,
+			Clicks:                   clicks,
+			Signups:                  signups,
+			ActivePayingReferrals:    paying,
+			PendingCredits:           pending,
+			AvailableCredits:         available,
+			ConvertedCredits:         converted,
+			WithdrawnCredits:         withdrawn,
+			LifetimeEarnedCredits:    lifetime,
+			ConvertPreviewCredits:    convertPreview,
+			AttributedByCode:         attrCode,
+			Ledger:                   ledger,
+			Conversions:              conversions,
+		}
+		return nil
+	})
+	return out, err
+}
+
+// CreatePayoutWalletChallenge generates a single-use nonce for binding a Base
+// USDC withdrawal wallet via EIP-712 typed-data signature.
+func (s *Store) CreatePayoutWalletChallenge(ctx context.Context, accountID, canonicalWallet string, now time.Time) (AccountPayoutWalletChallenge, error) {
+	accountID = strings.TrimSpace(accountID)
+	canonicalWallet = strings.TrimSpace(canonicalWallet)
+	if accountID == "" || canonicalWallet == "" {
+		return AccountPayoutWalletChallenge{}, ErrPrepaidInvalid
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nonce, err := generateNonce32Hex()
+	if err != nil {
+		return AccountPayoutWalletChallenge{}, fmt.Errorf("payout: generate nonce: %w", err)
+	}
+	issuedAt := now.UTC()
+	expiresAt := issuedAt.Add(PayoutChallengeTTL)
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO account_payout_wallet_nonces (nonce, account_id, wallet_address, issued_at_utc, expires_at_utc)
+VALUES (?, ?, ?, ?, ?)`,
+		nonce, accountID, canonicalWallet, issuedAt.Format(time.RFC3339Nano), expiresAt.Format(time.RFC3339Nano)); err != nil {
+		return AccountPayoutWalletChallenge{}, fmt.Errorf("payout: save nonce: %w", err)
+	}
+	return AccountPayoutWalletChallenge{
+		Nonce:        nonce,
+		AccountID:    accountID,
+		Wallet:       canonicalWallet,
+		Chain:        "base-mainnet",
+		ExpiresAtUTC: expiresAt.Format(time.RFC3339Nano),
+	}, nil
+}
+
+// ConsumePayoutWalletChallenge validates and marks single-use an active bind challenge.
+func (s *Store) ConsumePayoutWalletChallenge(ctx context.Context, accountID, canonicalWallet, nonce string, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var dbAcct, dbWallet, expStr string
+		var used sql.NullString
+		err := conn.QueryRowContext(ctx, `
+SELECT account_id, wallet_address, expires_at_utc, used_at_utc
+  FROM account_payout_wallet_nonces
+ WHERE nonce = ?`, nonce).Scan(&dbAcct, &dbWallet, &expStr, &used)
+		if errors.Is(err, sql.ErrNoRows) || used.Valid {
+			return ErrWithdrawalChallengeInvalid
+		}
+		if err != nil {
+			return fmt.Errorf("payout: challenge lookup: %w", err)
+		}
+		if dbAcct != accountID || !strings.EqualFold(dbWallet, canonicalWallet) {
+			return ErrWithdrawalChallengeInvalid
+		}
+		expAt, err := time.Parse(time.RFC3339Nano, expStr)
+		if err != nil || now.UTC().After(expAt) {
+			return ErrWithdrawalChallengeInvalid
+		}
+		res, err := conn.ExecContext(ctx, `
+UPDATE account_payout_wallet_nonces
+   SET used_at_utc = ?
+ WHERE nonce = ? AND used_at_utc IS NULL`, now.UTC().Format(time.RFC3339Nano), nonce)
+		if err != nil {
+			return fmt.Errorf("payout: consume challenge: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrWithdrawalChallengeInvalid
+		}
+		return nil
+	})
+}
+
+// BindAccountPayoutWallet saves a verified EIP-712 Base USDC withdrawal wallet
+// and re-evaluates self-referral guards across any attributions sharing that address.
+func (s *Store) BindAccountPayoutWallet(ctx context.Context, accountID string, githubUserID int64, canonicalWallet, nonce, sigHex, digestHex string, now time.Time) (AccountPayoutWallet, error) {
+	accountID = strings.TrimSpace(accountID)
+	canonicalWallet = strings.TrimSpace(canonicalWallet)
+	if accountID == "" || canonicalWallet == "" || nonce == "" || sigHex == "" || digestHex == "" {
+		return AccountPayoutWallet{}, ErrPrepaidInvalid
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	var out AccountPayoutWallet
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := syncAccountGitHubTx(ctx, conn, accountID, githubUserID, now); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO account_payout_wallets (account_id, wallet_address, chain, nonce, sig_hex, digest_hex, bound_at_utc)
+VALUES (?, ?, 'base-mainnet', ?, ?, ?, ?)
+ON CONFLICT(account_id) DO UPDATE SET
+    wallet_address = excluded.wallet_address,
+    chain = excluded.chain,
+    nonce = excluded.nonce,
+    sig_hex = excluded.sig_hex,
+    digest_hex = excluded.digest_hex,
+    bound_at_utc = excluded.bound_at_utc`,
+			accountID, canonicalWallet, nonce, sigHex, digestHex, stamp); err != nil {
+			return fmt.Errorf("payout: bind account wallet: %w", err)
+		}
+		if err := reconcileAccountSelfReferralsTx(ctx, conn, accountID); err != nil {
+			return err
+		}
+		out = AccountPayoutWallet{
+			AccountID:     accountID,
+			WalletAddress: canonicalWallet,
+			Chain:         "base-mainnet",
+			BoundAtUTC:    stamp,
+		}
+		return nil
+	})
+	return out, err
+}
+
+func accountPayoutWalletTx(ctx context.Context, q allowanceDB, accountID string) (*AccountPayoutWallet, error) {
+	var w AccountPayoutWallet
+	err := q.QueryRowContext(ctx, `
+SELECT account_id, wallet_address, chain, bound_at_utc
+  FROM account_payout_wallets
+ WHERE account_id = ?`, accountID).Scan(&w.AccountID, &w.WalletAddress, &w.Chain, &w.BoundAtUTC)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("payout: wallet lookup: %w", err)
+	}
+	return &w, nil
+}
+
+func nodeEarningsForProvidersTx(ctx context.Context, q allowanceDB, accountID string, providerIDs []string) (readyCredits int64, pendingCredits int64, err error) {
+	if len(providerIDs) == 0 {
+		return 0, 0, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(providerIDs)), ",")
+	args := make([]any, 0, len(providerIDs))
+	for _, id := range providerIDs {
+		args = append(args, id)
+	}
+
+	hasReady, err := tableExistsTx(ctx, q, "ledger_payout_ready")
+	if err != nil {
+		return 0, 0, err
+	}
+	if hasReady {
+		var grossReady int64
+		if err := q.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(provider_credits), 0)
+  FROM ledger_payout_ready
+ WHERE status = 'ready' AND provider_id IN (`+placeholders+`)`, args...).Scan(&grossReady); err != nil {
+			return 0, 0, fmt.Errorf("payout: ready node credits: %w", err)
+		}
+		var reserved int64
+		if err := q.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(node_credits), 0)
+  FROM usdc_withdrawal_requests
+ WHERE account_id = ? AND status IN ('queued','processing')`, accountID).Scan(&reserved); err != nil {
+			return 0, 0, fmt.Errorf("payout: reserved node credits: %w", err)
+		}
+		readyCredits = max(grossReady-reserved, 0)
+	}
+
+	hasReqCredits, err := tableExistsTx(ctx, q, "ledger_request_credits")
+	if err != nil {
+		return 0, 0, err
+	}
+	if hasReqCredits {
+		if err := q.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(provider_credits), 0)
+  FROM ledger_request_credits
+ WHERE provider_id IN (`+placeholders+`)
+   AND settlement_id IS NULL`, args...).Scan(&pendingCredits); err != nil {
+			return 0, 0, fmt.Errorf("payout: pending node credits: %w", err)
+		}
+	}
+	return readyCredits, pendingCredits, nil
+}
+
+// GetAccountPayoutSummary returns withdrawable Base USDC balances across eligible
+// Apple Silicon / NVIDIA node earnings and matured Affiliate USDC commissions.
+func (s *Store) GetAccountPayoutSummary(ctx context.Context, accountID string, githubUserID int64, eligibleProviderIDs, hardwareClasses []string, now time.Time) (AccountPayoutSummary, error) {
+	cfg := s.AffiliateConfig()
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return AccountPayoutSummary{}, ErrPrepaidInvalid
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	var out AccountPayoutSummary
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := syncAccountGitHubTx(ctx, conn, accountID, githubUserID, now); err != nil {
+			return err
+		}
+		nodeReady, nodePending, err := nodeEarningsForProvidersTx(ctx, conn, accountID, eligibleProviderIDs)
+		if err != nil {
+			return err
+		}
+		var affAvail, affPending int64
+		if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(CASE WHEN status = 'available' THEN commission_credits - settled_credits ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status = 'pending' THEN commission_credits ELSE 0 END), 0)
+  FROM affiliate_ledger
+ WHERE referrer_account_id = ?`, accountID).Scan(&affAvail, &affPending); err != nil {
+			return fmt.Errorf("payout: affiliate balance: %w", err)
+		}
+		wallet, err := accountPayoutWalletTx(ctx, conn, accountID)
+		if err != nil {
+			return err
+		}
+		rows, err := conn.QueryContext(ctx, `
+SELECT id, destination_wallet, chain, total_credits, node_credits, affiliate_credits,
+       status, tx_hash, failure_reason, created_at_utc, updated_at_utc
+  FROM usdc_withdrawal_requests
+ WHERE account_id = ?
+ ORDER BY created_at_utc DESC
+ LIMIT 20`, accountID)
+		if err != nil {
+			return fmt.Errorf("payout: recent withdrawals: %w", err)
+		}
+		recent := []USDCWithdrawalRequest{}
+		for rows.Next() {
+			var r USDCWithdrawalRequest
+			if err := rows.Scan(
+				&r.ID, &r.DestinationWallet, &r.Chain, &r.TotalCredits, &r.NodeCredits,
+				&r.AffiliateCredits, &r.Status, &r.TxHash, &r.FailureReason,
+				&r.CreatedAtUTC, &r.UpdatedAtUTC,
+			); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			r.AccountID = accountID
+			recent = append(recent, r)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+
+		nodeEligible := len(eligibleProviderIDs) > 0
+		affEligible := affAvail > 0 || affPending > 0
+		minW := cfg.MinWithdrawalCredits
+		if nodeEligible && nodeReady > 0 {
+			minW = NodeMinWithdrawalCredits
+		}
+		if hardwareClasses == nil {
+			hardwareClasses = []string{}
+		}
+		if eligibleProviderIDs == nil {
+			eligibleProviderIDs = []string{}
+		}
+		out = AccountPayoutSummary{
+			Eligible:                  nodeEligible || affAvail > 0,
+			NodeProviderEligible:      nodeEligible,
+			AffiliateEligible:         affEligible,
+			HardwareClasses:           hardwareClasses,
+			OwnedProviderIDs:          eligibleProviderIDs,
+			NodeWithdrawableCredits:   nodeReady,
+			NodePendingCredits:        nodePending,
+			AffiliateAvailableCredits: affAvail,
+			AffiliatePendingCredits:   affPending,
+			TotalWithdrawableCredits:  nodeReady + affAvail,
+			MinWithdrawalCredits:      minW,
+			BoundWallet:               wallet,
+			RecentWithdrawals:         recent,
+			SpendOrder:                []string{"credit", "allowance", "usdc"},
+		}
+		return nil
+	})
+	return out, err
+}
+
+// RequestUSDCWithdrawal reserves withdrawable node earnings and/or matured
+// affiliate USDC commissions into an immutable Base USDC withdrawal request.
+func (s *Store) RequestUSDCWithdrawal(ctx context.Context, accountID string, githubUserID int64, eligibleProviderIDs []string, amountCredits int64, now time.Time) (USDCWithdrawalRequest, error) {
+	cfg := s.AffiliateConfig()
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" || amountCredits < 0 {
+		return USDCWithdrawalRequest{}, ErrWithdrawalInvalid
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	var out USDCWithdrawalRequest
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := syncAccountGitHubTx(ctx, conn, accountID, githubUserID, now); err != nil {
+			return err
+		}
+		wallet, err := accountPayoutWalletTx(ctx, conn, accountID)
+		if err != nil {
+			return err
+		}
+		if wallet == nil || wallet.WalletAddress == "" {
+			return ErrPayoutWalletNotBound
+		}
+
+		nodeReady, _, err := nodeEarningsForProvidersTx(ctx, conn, accountID, eligibleProviderIDs)
+		if err != nil {
+			return err
+		}
+		var affAvail int64
+		if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(commission_credits - settled_credits), 0)
+  FROM affiliate_ledger
+ WHERE referrer_account_id = ? AND status = 'available'`, accountID).Scan(&affAvail); err != nil {
+			return fmt.Errorf("payout: affiliate available: %w", err)
+		}
+		totalAvail := nodeReady + affAvail
+		if len(eligibleProviderIDs) == 0 && affAvail <= 0 {
+			return ErrWithdrawalNotEligible
+		}
+		if amountCredits == 0 {
+			amountCredits = totalAvail
+		}
+		if amountCredits <= 0 || amountCredits > totalAvail {
+			return ErrAffiliateInsufficientFunds
+		}
+
+		minReq := cfg.MinWithdrawalCredits
+		if len(eligibleProviderIDs) > 0 && nodeReady >= amountCredits {
+			minReq = NodeMinWithdrawalCredits
+		} else if len(eligibleProviderIDs) > 0 && nodeReady > 0 {
+			minReq = NodeMinWithdrawalCredits
+		}
+		if amountCredits < minReq {
+			return ErrAffiliateBelowMinimum
+		}
+
+		wdID, err := generateRandomID("wd_")
+		if err != nil {
+			return fmt.Errorf("payout: generate withdrawal id: %w", err)
+		}
+		nodeTake := min(amountCredits, nodeReady)
+		affTake := amountCredits - nodeTake
+		if affTake > 0 {
+			if _, err := consumeAvailableCommissionsTx(ctx, conn, accountID, affTake, "withdrawn", wdID, now); err != nil {
+				return err
+			}
+		}
+
+		stamp := now.UTC().Format(time.RFC3339Nano)
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO usdc_withdrawal_requests (
+    id, account_id, destination_wallet, chain, total_credits,
+    node_credits, affiliate_credits, status, created_at_utc, updated_at_utc
+) VALUES (?, ?, ?, 'base-mainnet', ?, ?, ?, 'queued', ?, ?)`,
+			wdID, accountID, wallet.WalletAddress, amountCredits, nodeTake, affTake, stamp, stamp); err != nil {
+			return fmt.Errorf("payout: insert withdrawal request: %w", err)
+		}
+
+		out = USDCWithdrawalRequest{
+			ID:                wdID,
+			AccountID:         accountID,
+			DestinationWallet: wallet.WalletAddress,
+			Chain:             "base-mainnet",
+			TotalCredits:      amountCredits,
+			NodeCredits:       nodeTake,
+			AffiliateCredits:  affTake,
+			Status:            "queued",
+			CreatedAtUTC:      stamp,
+			UpdatedAtUTC:      stamp,
+		}
+		return nil
+	})
+	return out, err
+}

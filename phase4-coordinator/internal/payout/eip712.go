@@ -42,8 +42,10 @@ var payoutAddressRegistrationTypeHash = keccak256OfString(
 // domainNameHash and domainVersionHash are constant per the
 // SPEC's pinned `name`/`version` values; precompute once.
 var (
-	domainNameHash    = keccak256OfString("macprovider-payout")
-	domainVersionHash = keccak256OfString("1")
+	domainNameHash        = keccak256OfString("macprovider-payout")
+	accountDomainNameHash = keccak256OfString("malibu-payout")
+	domainVersionHash     = keccak256OfString("1")
+	accountWalletBindType = keccak256OfString("AccountPayoutWalletBinding(string accountId,address address,string chain,bytes32 nonce,uint64 tsUtc)")
 )
 
 // PayoutChainID is the EIP-712 chainId field — pinned to Base
@@ -269,4 +271,89 @@ func DecodeNonce32(s string) ([32]byte, error) {
 	}
 	copy(out[:], raw)
 	return out, nil
+}
+
+// AccountWalletEIP712Inputs is the typed-data payload for binding a Base payout
+// wallet to a Malibu Console account (#2709 / #2710).
+type AccountWalletEIP712Inputs struct {
+	AccountID         string
+	CanonicalAddr     string
+	Chain             string // "base-mainnet"
+	Nonce32           [32]byte
+	TsUtc             uint64
+	VerifyingContract string
+}
+
+// VerifyAccountWalletEIP712 verifies an EIP-712 AccountPayoutWalletBinding
+// signature on Base (chainId 8453) and confirms recovered signer == CanonicalAddr.
+func VerifyAccountWalletEIP712(inputs AccountWalletEIP712Inputs, signatureHex string) ([32]byte, error) {
+	sig, err := decodeSignatureHex(signatureHex)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	verifyingBytes, err := AddressBytes(inputs.VerifyingContract)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("verifyingContract: %w", err)
+	}
+	chainIDBuf := uint256BE(PayoutChainID)
+	verifyingBuf := leftPadAddress(verifyingBytes)
+	domainSeparator := keccak256(
+		domainTypeHash[:],
+		accountDomainNameHash[:],
+		domainVersionHash[:],
+		chainIDBuf[:],
+		verifyingBuf[:],
+	)
+	accountHash := keccak256OfString(inputs.AccountID)
+	chainHash := keccak256OfString(inputs.Chain)
+	addrBytes, err := AddressBytes(inputs.CanonicalAddr)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("address: %w", err)
+	}
+	addrBuf := leftPadAddress(addrBytes)
+	tsBuf := uint256BE(inputs.TsUtc)
+	structHash := keccak256(
+		accountWalletBindType[:],
+		accountHash[:],
+		addrBuf[:],
+		chainHash[:],
+		inputs.Nonce32[:],
+		tsBuf[:],
+	)
+	digest := keccak256([]byte{0x19, 0x01}, domainSeparator[:], structHash[:])
+	recovered, err := ecrecover(digest[:], sig)
+	if err != nil {
+		return [32]byte{}, ErrSignatureMismatch
+	}
+	expectedLower, err := NormalizeAddress(inputs.CanonicalAddr)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	if !strings.EqualFold(recovered, expectedLower) {
+		return [32]byte{}, ErrSignatureMismatch
+	}
+	return digest, nil
+}
+
+// VerifyPersonalSign verifies an EIP-191 personal_sign signature against
+// expectedAddr (canonical or lowercase EVM address).
+func VerifyPersonalSign(expectedAddr, message, signatureHex string) error {
+	sig, err := decodeSignatureHex(signatureHex)
+	if err != nil {
+		return err
+	}
+	expectedLower, err := NormalizeAddress(expectedAddr)
+	if err != nil {
+		return err
+	}
+	prefix := fmt.Sprintf("\x19Ethereum Signed Message:\n%d", len(message))
+	digest := keccak256([]byte(prefix), []byte(message))
+	recovered, err := ecrecover(digest[:], sig)
+	if err != nil {
+		return ErrSignatureMismatch
+	}
+	if !strings.EqualFold(recovered, expectedLower) {
+		return ErrSignatureMismatch
+	}
+	return nil
 }

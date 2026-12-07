@@ -163,7 +163,9 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Handoff string `json:"handoff"`
+		Handoff      string `json:"handoff"`
+		Ref          string `json:"ref"`
+		FirstClickAt string `json:"first_click_at"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		drainIfMaxBytesExceeded(w, r, err, 1<<20+1)
@@ -187,6 +189,9 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 	}
 	if handoff.Action == "mint" {
 		s.recordOAuthKeyMint(r, handoff.AccountID, key)
+	}
+	if strings.TrimSpace(req.Ref) != "" {
+		s.attributeReferralBestEffort(r.Context(), handoff.AccountID, req.Ref, req.FirstClickAt, "oauth_handoff")
 	}
 	setNoStoreHeaders(w.Header())
 	writeJSON(w, http.StatusOK, map[string]any{"api_key": apiKey})

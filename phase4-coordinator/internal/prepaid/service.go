@@ -50,6 +50,22 @@ type Store interface {
 	ChargePrepaidHolds(ctx context.Context, now time.Time, leaseTTL time.Duration) (int, error)
 }
 
+// DirectDepositStore is optionally implemented by billing.Store to handle
+// direct Base USDC transfer intents (#2709).
+type DirectDepositStore interface {
+	CreateDepositIntent(ctx context.Context, accountID, payTo, mode, senderLower string, expectedCredits int64, fromBlock uint64, now time.Time) (billing.DepositIntent, error)
+	GetDepositIntent(ctx context.Context, accountID, intentID string) (billing.DepositIntent, error)
+	OpenDepositIntents(ctx context.Context, now time.Time, limit int) ([]billing.DepositIntent, error)
+	IsDirectDepositCreditedToAccount(ctx context.Context, accountID, txHashLower string) (bool, error)
+	CreditDirectDeposit(ctx context.Context, accountID, intentID, payerLower, payToLower, txHashLower string, amountCredits int64, blockNumber uint64, now time.Time) (int64, error)
+}
+
+// AffiliateMaturationStore is optionally implemented by billing.Store to mature
+// pending affiliate commissions after the settlement hold window (#2710).
+type AffiliateMaturationStore interface {
+	MatureAffiliateCommissions(ctx context.Context, now time.Time) (int64, error)
+}
+
 // Config wires the service. An empty PayTo takes no payments; balances already
 // paid in stay readable and spendable.
 type Config struct {
@@ -99,6 +115,25 @@ func (s *Service) tick(ctx context.Context) {
 	if _, err := s.store.ChargePrepaidHolds(ctx, s.now().UTC(), s.cfg.LeaseTTL); err != nil && ctx.Err() == nil {
 		s.cfg.Logger.Warn().Err(err).Msg("prepaid charge failed; retrying")
 	}
+	if ms, ok := s.store.(AffiliateMaturationStore); ok {
+		if _, err := ms.MatureAffiliateCommissions(ctx, s.now().UTC()); err != nil && ctx.Err() == nil {
+			s.cfg.Logger.Warn().Err(err).Msg("affiliate commission maturation failed; retrying")
+		}
+	}
+	if ds, ok := s.store.(DirectDepositStore); ok && s.directOpen() {
+		intents, err := ds.OpenDepositIntents(ctx, s.now().UTC(), pendingPerTick)
+		if err != nil {
+			if ctx.Err() == nil {
+				s.cfg.Logger.Warn().Err(err).Msg("direct deposit intents lookup failed")
+			}
+		} else {
+			for _, intent := range intents {
+				if err := s.reconcileDirectIntent(ctx, ds, intent); err != nil && ctx.Err() == nil {
+					s.cfg.Logger.Warn().Err(err).Str("intent_id", intent.ID).Msg("direct deposit check failed; retrying")
+				}
+			}
+		}
+	}
 	pending, err := s.store.PendingPrepaidPayments(ctx, pendingPerTick, s.now())
 	if err != nil {
 		if ctx.Err() == nil {
@@ -111,6 +146,22 @@ func (s *Service) tick(ctx context.Context) {
 			s.cfg.Logger.Warn().Err(err).Str("account_id", p.AccountID).Msg("prepaid payment check failed; retrying")
 		}
 	}
+}
+
+func (s *Service) reconcileDirectIntent(ctx context.Context, ds DirectDepositStore, d billing.DepositIntent) error {
+	hash, sender, amt, blk, err := findDirectIntentTransfer(ctx, s.rpcs, d)
+	if err != nil || hash == "" {
+		return err
+	}
+	bonus, err := ds.CreditDirectDeposit(ctx, d.AccountID, d.ID, sender, d.PayTo, hash, amt, blk, s.now())
+	if err != nil {
+		if errors.Is(err, billing.ErrDepositTxAlreadyUsed) {
+			return nil
+		}
+		return err
+	}
+	s.cfg.Logger.Info().Str("account_id", d.AccountID).Int64("credits", amt).Int64("bonus", bonus).Str("tx", hash).Msg("direct Base USDC deposit credited")
+	return nil
 }
 
 // reconcile closes a payment from chain state alone.
@@ -149,6 +200,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.writeBalance(w, r, account[0], http.StatusOK, "")
 	case route == "topup" && r.Method == http.MethodPost:
 		s.topUp(w, r, account[0])
+	case route == "deposit-intent" && r.Method == http.MethodPost:
+		s.createDepositIntent(w, r, account[0])
+	case route == "deposit-tx" && r.Method == http.MethodPost:
+		s.submitDepositTx(w, r, account[0])
 	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	}
@@ -161,10 +216,34 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 		writeError(w, http.StatusServiceUnavailable, "server_error", "balance_unavailable", "Balance is unavailable; retry shortly")
 		return
 	}
+	depositAddr := ""
+	if s.cfg.PayTo != "" {
+		if canon, cErr := payout.ParseAndCanonicalizeEIP55(s.cfg.PayTo); cErr == nil {
+			depositAddr = canon
+		} else {
+			depositAddr = s.cfg.PayTo
+		}
+	}
 	body := map[string]any{
-		"currency": "USDC", "paid": formatUSDC(b.PaidCredits), "spent": formatUSDC(b.SpentCredits),
-		"held": formatUSDC(b.HeldCredits), "available": formatUSDC(b.Available()),
-		"payments_open": s.open(),
+		"currency":             "USDC",
+		"paid":                 formatUSDC(b.PaidCredits),
+		"spent":                formatUSDC(b.SpentCredits),
+		"held":                 formatUSDC(b.HeldCredits),
+		"available":            formatUSDC(b.Available()),
+		"usdc_available":       formatUSDC(b.USDCAvailable()),
+		"credit_balance":       formatUSDC(b.PromoAvailable()),
+		"credit_granted":       formatUSDC(b.PromoGranted),
+		"credit_spent":         formatUSDC(b.PromoSpent),
+		"credit_held":          formatUSDC(b.PromoHeld),
+		"spend_order":          []string{"credit", "allowance", "usdc"},
+		"payments_open":        s.open(),
+		"direct_deposits_open": s.directOpen(),
+		"chain":                "base",
+		"chain_id":             payout.PayoutChainID,
+		"usdc_contract":        payout.USDCContractAddressBase,
+	}
+	if depositAddr != "" {
+		body["deposit_address"] = depositAddr
 	}
 	if payment != "" {
 		body["payment"] = payment
@@ -174,6 +253,188 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 
 func (s *Service) open() bool {
 	return s.cfg.PayTo != "" && s.cfg.FacilitatorURL != "" && len(s.rpcs) > 0
+}
+
+func (s *Service) directOpen() bool {
+	return s.cfg.PayTo != "" && len(s.rpcs) > 0
+}
+
+func (s *Service) createDepositIntent(w http.ResponseWriter, r *http.Request, accountID string) {
+	ds, ok := s.store.(DirectDepositStore)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "direct_deposits_unavailable", "Direct deposits are not enabled")
+		return
+	}
+	if s.cfg.PayTo == "" {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "deposits_closed", "Base USDC deposit address is not configured")
+		return
+	}
+	var req struct {
+		Mode          string `json:"mode"`
+		SenderAddress string `json:"sender_address"`
+		Amount        string `json:"amount"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
+		return
+	}
+	amtCredits, err := parseUSDC(strings.TrimSpace(req.Amount))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_amount", err.Error())
+		return
+	}
+	senderCanon := ""
+	if strings.TrimSpace(req.SenderAddress) != "" {
+		c, cErr := payout.ParseAndCanonicalizeEIP55(req.SenderAddress)
+		if cErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_sender_address", "Sender address must be a valid EVM address")
+			return
+		}
+		senderCanon = strings.ToLower(c)
+	}
+	var fromBlock uint64
+	if len(s.rpcs) > 0 {
+		blk, bErr := paymentStartBlock(r.Context(), s.rpcs)
+		if bErr != nil {
+			s.cfg.Logger.Warn().Err(bErr).Msg("deposit intent RPC unavailable")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "prepaid_unavailable", "Base RPC unavailable; retry shortly")
+			return
+		}
+		fromBlock = blk
+	}
+	intent, err := ds.CreateDepositIntent(r.Context(), accountID, s.cfg.PayTo, req.Mode, senderCanon, amtCredits, fromBlock, s.now())
+	if errors.Is(err, billing.ErrPrepaidTooManyPending) {
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "too_many_pending_intents", "Too many open deposit intents")
+		return
+	}
+	if errors.Is(err, billing.ErrPrepaidInvalid) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_intent", err.Error())
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Msg("create deposit intent failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "deposit_intent_failed", "Could not create deposit intent")
+		return
+	}
+	payToDisplay, cErr := payout.ParseAndCanonicalizeEIP55(intent.PayTo)
+	if cErr != nil {
+		payToDisplay = intent.PayTo
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id":             intent.ID,
+		"mode":           intent.Mode,
+		"pay_to":         payToDisplay,
+		"chain":          "base",
+		"chain_id":       payout.PayoutChainID,
+		"usdc_contract":  payout.USDCContractAddressBase,
+		"expected_usdc":  formatUSDC(intent.ExpectedCredits),
+		"unique_usdc":    formatUSDC(intent.UniqueCredits),
+		"unique_units":   fmt.Sprintf("%d", intent.UniqueCredits),
+		"expected_units": fmt.Sprintf("%d", intent.ExpectedCredits),
+		"from_block":     intent.FromBlock,
+		"expires_at_utc": intent.ExpiresAtUTC,
+		"status":         intent.Status,
+	})
+}
+
+func (s *Service) submitDepositTx(w http.ResponseWriter, r *http.Request, accountID string) {
+	ds, ok := s.store.(DirectDepositStore)
+	if !ok || !s.directOpen() {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "direct_deposits_unavailable", "Direct deposits are not open")
+		return
+	}
+	var req struct {
+		IntentID  string `json:"intent_id"`
+		TxHash    string `json:"tx_hash"`
+		Signature string `json:"signature"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
+		return
+	}
+	txHash := strings.ToLower(strings.TrimSpace(req.TxHash))
+	if _, err := payout.DecodeNonce32(txHash); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_tx_hash", "tx_hash must be a 0x-prefixed 32-byte transaction hash")
+		return
+	}
+	fromLower, amtCredits, blockNum, final, err := verifyDirectTransferTx(r.Context(), s.rpcs, txHash, s.cfg.PayTo)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_deposit_tx", err.Error())
+		return
+	}
+	if !final {
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"status":  "pending",
+			"tx_hash": txHash,
+			"message": "Transaction is confirming on Base; retry shortly.",
+		})
+		return
+	}
+
+	if alreadyOwn, aErr := ds.IsDirectDepositCreditedToAccount(r.Context(), accountID, txHash); aErr == nil && alreadyOwn {
+		writeError(w, http.StatusConflict, "invalid_request_error", "tx_already_credited", "This deposit transaction has already been credited")
+		return
+	}
+	intentID := strings.TrimSpace(req.IntentID)
+	sigHex := strings.TrimSpace(req.Signature)
+	if intentID != "" {
+		intent, gErr := ds.GetDepositIntent(r.Context(), accountID, intentID)
+		if gErr != nil {
+			writeError(w, http.StatusNotFound, "invalid_request_error", "intent_not_found", "Deposit intent not found")
+			return
+		}
+		if blockNum <= intent.FromBlock {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "tx_predates_intent", "Transaction was mined before this deposit intent was created")
+			return
+		}
+		if intent.Mode == "address" && amtCredits != intent.UniqueCredits && sigHex == "" {
+			writeError(w, http.StatusForbidden, "invalid_request_error", "amount_mismatch", "Exchange/address deposit amount does not match unique quote and lacks sender signature")
+			return
+		}
+	} else {
+		// Without an explicit intent ID, match an open wallet intent or require EIP-191 ownership proof.
+		intents, _ := ds.OpenDepositIntents(r.Context(), s.now().UTC(), pendingPerTick)
+		matchedIntent := ""
+		for _, cand := range intents {
+			if cand.AccountID == accountID && cand.Mode == "wallet" && strings.EqualFold(cand.SenderAddress, fromLower) && blockNum > cand.FromBlock {
+				matchedIntent = cand.ID
+				break
+			}
+		}
+		if matchedIntent != "" {
+			intentID = matchedIntent
+		} else {
+			if sigHex == "" || payout.VerifyPersonalSign(fromLower, "malibu-deposit:"+accountID+":"+txHash, sigHex) != nil {
+				writeError(w, http.StatusForbidden, "invalid_request_error", "sender_proof_required", "Provide an open deposit intent or signed proof from the sending Base wallet")
+				return
+			}
+		}
+	}
+
+	bonus, err := ds.CreditDirectDeposit(r.Context(), accountID, intentID, fromLower, s.cfg.PayTo, txHash, amtCredits, blockNum, s.now())
+	if errors.Is(err, billing.ErrDepositTxAlreadyUsed) {
+		writeError(w, http.StatusConflict, "invalid_request_error", "tx_already_credited", "This deposit transaction has already been credited")
+		return
+	}
+	if errors.Is(err, billing.ErrDepositSenderMismatch) {
+		writeError(w, http.StatusForbidden, "invalid_request_error", "sender_mismatch", "Transaction sender does not match wallet intent")
+		return
+	}
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Msg("credit direct deposit failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "deposit_credit_failed", "Could not credit deposit")
+		return
+	}
+	b, _ := s.store.PrepaidBalanceFor(r.Context(), accountID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":              "credited",
+		"tx_hash":             txHash,
+		"credited_usdc":       formatUSDC(amtCredits),
+		"referral_bonus_usdc": formatUSDC(bonus),
+		"available":           formatUSDC(b.Available()),
+		"usdc_available":      formatUSDC(b.USDCAvailable()),
+		"credit_balance":      formatUSDC(b.PromoAvailable()),
+	})
 }
 
 func (s *Service) topUp(w http.ResponseWriter, r *http.Request, accountID string) {

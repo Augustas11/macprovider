@@ -283,9 +283,12 @@ func (s *Server) Handler() http.Handler {
 	// SPEC-050-R011 MALIBU stake allowance account surface.
 	mux.HandleFunc("/v1/stake", s.handleStakeProxy)
 	mux.HandleFunc("/v1/stake/", s.handleStakeProxy)
-	// SPEC-052 prepaid wallet balance.
-	mux.HandleFunc("/v1/balance", s.handleBalance)
-	mux.HandleFunc("/v1/balance/", s.handleBalance)
+	// SPEC-052 prepaid wallet balance & direct Base USDC deposits (#2709).
+	mux.Handle("/v1/balance", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleBalance)))
+	mux.Handle("/v1/balance/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleBalance)))
+	// Base USDC Affiliate Program (#2710) & Node/Affiliate USDC Withdrawals (#2709).
+	mux.Handle("/v1/affiliate/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleAffiliateProxy)))
+	mux.Handle("/v1/payout/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handlePayoutAccountProxy)))
 	mux.Handle("/v1/relay-blind/route-reservations", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleRelayBlindRouteReservations)))
 	mux.Handle(privacyDirectoryRoute, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePrivacyDirectory)))
 	mux.Handle(privacyDirectoryLogRoute, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePrivacyDirectoryLog)))

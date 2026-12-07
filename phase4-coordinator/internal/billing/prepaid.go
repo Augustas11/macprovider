@@ -32,10 +32,28 @@ CREATE TABLE IF NOT EXISTS prepaid_payments (
 );
 CREATE INDEX IF NOT EXISTS idx_prepaid_payments_pending ON prepaid_payments(checked_at_utc) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_prepaid_payments_account ON prepaid_payments(account_id, created_at_utc);
+DROP INDEX IF EXISTS idx_prepaid_payments_tx_hash;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_prepaid_payments_direct_tx_hash ON prepaid_payments(tx_hash) WHERE tx_hash <> '' AND nonce LIKE 'tx:%';
 CREATE TRIGGER IF NOT EXISTS prepaid_payments_final_update
 BEFORE UPDATE ON prepaid_payments WHEN OLD.status <> 'pending' BEGIN SELECT RAISE(ABORT, 'a closed prepaid payment is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS prepaid_payments_no_delete
 BEFORE DELETE ON prepaid_payments BEGIN SELECT RAISE(ABORT, 'prepaid_payments is append-only'); END;
+CREATE TABLE IF NOT EXISTS prepaid_deposit_intents (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    pay_to TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('wallet','address')),
+    sender_address TEXT NOT NULL DEFAULT '',
+    expected_credits INTEGER NOT NULL CHECK(expected_credits > 0),
+    unique_credits INTEGER NOT NULL CHECK(unique_credits > 0),
+    from_block INTEGER NOT NULL,
+    expires_at_utc TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('open','claimed','expired')),
+    tx_hash TEXT NOT NULL DEFAULT '',
+    created_at_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pdi_open ON prepaid_deposit_intents(status, expires_at_utc) WHERE status = 'open';
+CREATE INDEX IF NOT EXISTS idx_pdi_account ON prepaid_deposit_intents(account_id, created_at_utc);
 CREATE TABLE IF NOT EXISTS prepaid_balances (
     account_id TEXT PRIMARY KEY,
     paid_credits INTEGER NOT NULL DEFAULT 0 CHECK(paid_credits >= 0),
@@ -91,14 +109,26 @@ type PrepaidPayment struct {
 	Status, TxHash string
 }
 
-// PrepaidBalance is an account's prepaid balance.
+// PrepaidBalance is an account's prepaid USDC balance plus non-withdrawable
+// promo/bonus credit balance (promo credits are always spent before USDC).
 type PrepaidBalance struct {
 	PaidCredits, SpentCredits, HeldCredits int64
+	PromoGranted, PromoSpent, PromoHeld    int64
 }
 
-// Available is what new requests may still hold.
-func (b PrepaidBalance) Available() int64 {
+// USDCAvailable returns spendable deposited Base USDC not yet spent or held.
+func (b PrepaidBalance) USDCAvailable() int64 {
 	return max(b.PaidCredits-b.SpentCredits-b.HeldCredits, 0)
+}
+
+// PromoAvailable returns spendable non-withdrawable promo credits not yet spent or held.
+func (b PrepaidBalance) PromoAvailable() int64 {
+	return max(b.PromoGranted-b.PromoSpent-b.PromoHeld, 0)
+}
+
+// Available is what new requests may still hold across promo credits and Base USDC.
+func (b PrepaidBalance) Available() int64 {
+	return b.USDCAvailable() + b.PromoAvailable()
 }
 
 func (s *Store) ensurePrepaidTables(ctx context.Context) error {
@@ -113,10 +143,29 @@ func prepaidBalance(ctx context.Context, q allowanceDB, accountID string) (Prepa
 	err := q.QueryRowContext(ctx, `
 SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1), 0),
        COALESCE((SELECT spent_credits FROM prepaid_balances WHERE account_id = ?1), 0)
-     + COALESCE((SELECT SUM(gross_credits) FROM routed_billing_charges WHERE account_id = ?1 AND funding = 'prepaid'), 0),
+     + MAX(
+           COALESCE((SELECT SUM(gross_credits) FROM routed_billing_charges WHERE account_id = ?1 AND funding = 'prepaid'), 0)
+         - COALESCE((SELECT SUM(promo_credits) FROM promo_credit_charges WHERE account_id = ?1 AND source_type = 'routed'), 0),
+           0
+       ),
        COALESCE((SELECT SUM(bound_credits) FROM prepaid_holds WHERE account_id = ?1 AND status <> 'charged'), 0)
-     + COALESCE((SELECT SUM(bound_credits) FROM routed_holds WHERE account_id = ?1 AND funding = 'prepaid' AND status = 'active'), 0)`,
-		accountID).Scan(&b.PaidCredits, &b.SpentCredits, &b.HeldCredits)
+     + COALESCE((
+           SELECT SUM(MAX(rh.bound_credits - COALESCE(pch.bound_credits, 0), 0))
+             FROM routed_holds rh
+             LEFT JOIN promo_credit_holds pch
+               ON pch.account_id = rh.account_id
+              AND pch.request_id = rh.request_id
+              AND pch.source_type = 'routed'
+              AND pch.status <> 'charged'
+            WHERE rh.account_id = ?1 AND rh.funding = 'prepaid' AND rh.status = 'active'
+       ), 0),
+       COALESCE((SELECT granted_credits FROM promo_credit_balances WHERE account_id = ?1), 0),
+       COALESCE((SELECT spent_credits FROM promo_credit_balances WHERE account_id = ?1), 0),
+       COALESCE((SELECT SUM(bound_credits) FROM promo_credit_holds WHERE account_id = ?1 AND status <> 'charged'), 0)`,
+		accountID).Scan(
+		&b.PaidCredits, &b.SpentCredits, &b.HeldCredits,
+		&b.PromoGranted, &b.PromoSpent, &b.PromoHeld,
+	)
 	if err != nil {
 		return PrepaidBalance{}, fmt.Errorf("prepaid: balance: %w", err)
 	}
@@ -214,14 +263,21 @@ UPDATE prepaid_payments SET status = 'credited', tx_hash = ?, closed_at_utc = ?
 		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return err
 		}
+		var accountID string
+		var amountCredits int64
+		if err := conn.QueryRowContext(ctx, `SELECT account_id, amount_credits FROM prepaid_payments WHERE payer = ? AND nonce = ?`, payer, nonce).Scan(&accountID, &amountCredits); err != nil {
+			return fmt.Errorf("prepaid: payment lookup: %w", err)
+		}
 		_, err = conn.ExecContext(ctx, `
-INSERT INTO prepaid_balances (account_id, paid_credits)
-SELECT account_id, amount_credits FROM prepaid_payments WHERE payer = ? AND nonce = ?
-ON CONFLICT(account_id) DO UPDATE SET paid_credits = paid_credits + excluded.paid_credits`, payer, nonce)
+INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, ?)
+ON CONFLICT(account_id) DO UPDATE SET paid_credits = paid_credits + excluded.paid_credits`, accountID, amountCredits)
 		if err != nil {
 			return fmt.Errorf("prepaid: balance credit: %w", err)
 		}
-		return nil
+		if _, err := maybeGrantReferralFirstDepositBonusTx(ctx, conn, s.AffiliateConfig(), accountID, payer, amountCredits, now); err != nil {
+			return err
+		}
+		return reconcileAccountSelfReferralsTx(ctx, conn, accountID)
 	})
 }
 
@@ -249,9 +305,11 @@ func (s *Store) AdmitPrepaid(ctx context.Context, accountID, requestID, model st
 	if accountID == "" || requestID == "" || len(requestID) > 256 || boundCredits < 0 {
 		return PrepaidDecision{}, ErrPrepaidInvalid
 	}
-	// Read-only fast path: an account that never paid in takes no write lock.
+	// Read-only fast path: an account with neither prepaid USDC nor promo credits takes no write lock.
 	var known int
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?)`, accountID).Scan(&known); err != nil {
+	if err := s.db.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM promo_credit_balances WHERE account_id = ?1)`, accountID).Scan(&known); err != nil {
 		return PrepaidDecision{}, fmt.Errorf("prepaid: lookup: %w", err)
 	}
 	if known == 0 {
@@ -269,15 +327,27 @@ func (s *Store) AdmitPrepaid(ctx context.Context, accountID, requestID, model st
 SELECT status, bound_credits, EXISTS(SELECT 1 FROM ledger_request_credits lrc WHERE`+prepaidRequestRowsSQL+`)
   FROM prepaid_holds WHERE account_id = ?1 AND request_id = ?2`, accountID, requestID).Scan(&status, &bound, &started)
 		known := err == nil
+		resetUnbilledClosed := known && status == "closed" && started == 0
+		var existingPromoBound int64
+		if known {
+			_ = conn.QueryRowContext(ctx, `
+SELECT bound_credits FROM promo_credit_holds
+ WHERE account_id = ? AND request_id = ? AND source_type = 'fleet' AND status <> 'charged'`,
+				accountID, requestID).Scan(&existingPromoBound)
+		}
 		switch {
 		case known && status == "charged":
 			bound = 0
-		case known && status == "closed" && started == 0:
+			existingPromoBound = 0
+		case resetUnbilledClosed:
 			// No attempt was billed, so this one takes over the hold.
 			balance.HeldCredits -= bound
+			balance.PromoHeld -= existingPromoBound
 			bound = 0
 		}
 		fits := boundCredits <= balance.Available() && balance.Available() > 0
+		promoBound := min(boundCredits, balance.PromoAvailable())
+		usdcBound := boundCredits - promoBound
 		switch {
 		case known && !fits:
 			d.Short = true
@@ -285,6 +355,9 @@ SELECT status, bound_credits, EXISTS(SELECT 1 FROM ledger_request_credits lrc WH
 		case known:
 			// A charge is never undone: a charged hold opens again for new
 			// ledger rows only and adds their charge to the earlier one.
+			if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", promoBound, resetUnbilledClosed, now); err != nil {
+				return err
+			}
 			d.Held = true
 			_, err := conn.ExecContext(ctx, `
 UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc = NULL,
@@ -292,7 +365,7 @@ UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc 
        open_attempts = CASE WHEN status = 'active' AND process_epoch = ?3 THEN open_attempts + 1 ELSE 1 END,
        status = 'active', process_epoch = ?3
  WHERE account_id = ?4 AND request_id = ?5`,
-				bound+boundCredits, now.UTC().Format(time.RFC3339Nano), s.allowanceProcess.epoch(), accountID, requestID)
+				bound+usdcBound, now.UTC().Format(time.RFC3339Nano), s.allowanceProcess.epoch(), accountID, requestID)
 			if err != nil {
 				return fmt.Errorf("prepaid: reopen hold: %w", err)
 			}
@@ -304,10 +377,13 @@ UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc 
 			d.Short = canStart
 			return nil
 		}
+		if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", promoBound, false, now); err != nil {
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status, created_at_utc, process_epoch)
 VALUES (?, ?, ?, ?, COALESCE((SELECT MAX(id) FROM ledger_request_credits), 0), 'active', ?, ?)`,
-			accountID, requestID, model, boundCredits, now.UTC().Format(time.RFC3339Nano), s.allowanceProcess.epoch()); err != nil {
+			accountID, requestID, model, usdcBound, now.UTC().Format(time.RFC3339Nano), s.allowanceProcess.epoch()); err != nil {
 			return fmt.Errorf("prepaid: insert hold: %w", err)
 		}
 		d.Held = true
@@ -322,13 +398,25 @@ VALUES (?, ?, ?, ?, COALESCE((SELECT MAX(id) FROM ledger_request_credits), 0), '
 // ClosePrepaidHold marks one attempt done. After the last one the hold keeps its
 // credits until ChargePrepaidHolds settles it.
 func (s *Store) ClosePrepaidHold(ctx context.Context, accountID, requestID string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx, `
 UPDATE prepaid_holds SET open_attempts = open_attempts - 1,
        closed_at_utc = CASE WHEN open_attempts <= 1 THEN ? END,
        status = CASE WHEN open_attempts <= 1 THEN 'closed' ELSE status END
  WHERE account_id = ? AND request_id = ? AND status = 'active' AND process_epoch = ?`,
-		now.UTC().Format(time.RFC3339Nano), accountID, requestID, s.allowanceProcess.epoch())
-	return err
+			now.UTC().Format(time.RFC3339Nano), accountID, requestID, s.allowanceProcess.epoch()); err != nil {
+			return err
+		}
+		var status string
+		err := conn.QueryRowContext(ctx, `SELECT status FROM prepaid_holds WHERE account_id = ? AND request_id = ?`, accountID, requestID).Scan(&status)
+		if err == nil && status == "closed" {
+			return closePromoHoldTx(ctx, conn, accountID, requestID, "fleet", now)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	})
 }
 
 // ChargePrepaidHolds closes holds whose process is gone and charges the closed
@@ -433,12 +521,15 @@ SELECT EXISTS(
 
 func (s *Store) chargePrepaidHold(ctx context.Context, accountID, requestID, closedAt string, now time.Time) error {
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		var credits int64
-		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(gross_credits), 0) FROM spec022_payable_request_credits lrc WHERE`+prepaidRequestRowsSQL,
-			accountID, requestID).Scan(&credits); err != nil {
+		var credits, providerCredits int64
+		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(gross_credits), 0), COALESCE(SUM(provider_credits), 0) FROM spec022_payable_request_credits lrc WHERE`+prepaidRequestRowsSQL,
+			accountID, requestID).Scan(&credits, &providerCredits); err != nil {
 			return fmt.Errorf("prepaid: charge amount: %w", err)
 		}
-		// A retry that reopened the hold meanwhile keeps it.
+		var model string
+		_ = conn.QueryRowContext(ctx, `SELECT model FROM prepaid_holds WHERE account_id = ? AND request_id = ?`, accountID, requestID).Scan(&model)
+
+		// Verify the hold is still closed at the same timestamp before mutating balances.
 		res, err := conn.ExecContext(ctx, `
 UPDATE prepaid_holds SET status = 'charged', charged_credits = charged_credits + ?
  WHERE account_id = ? AND request_id = ? AND status = 'closed' AND closed_at_utc = ?`, credits, accountID, requestID, closedAt)
@@ -448,8 +539,17 @@ UPDATE prepaid_holds SET status = 'charged', charged_credits = charged_credits +
 		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = spent_credits + ? WHERE account_id = ?`, credits, accountID); err != nil {
-			return fmt.Errorf("prepaid: charge balance: %w", err)
+		_, usdcCharge, err := settlePromoHoldTx(ctx, conn, accountID, requestID, "fleet", credits, now)
+		if err != nil {
+			return err
+		}
+		if usdcCharge > 0 {
+			if _, err := conn.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = spent_credits + ? WHERE account_id = ?`, usdcCharge, accountID); err != nil {
+				return fmt.Errorf("prepaid: charge balance: %w", err)
+			}
+			if err := s.accrueAffiliateCommissionTx(ctx, conn, accountID, "fleet", "fleet:"+accountID+":"+requestID, model, model, usdcCharge, credits, providerCredits, now); err != nil {
+				return err
+			}
 		}
 		return nil
 	})

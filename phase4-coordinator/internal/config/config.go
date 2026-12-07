@@ -133,6 +133,7 @@ type Config struct {
 	MalibuEmission               MalibuEmissionConfig         `yaml:"malibu_emission"`
 	StakeAllowance               StakeAllowanceConfig         `yaml:"stake_allowance"`
 	Prepaid                      PrepaidConfig                `yaml:"prepaid"`
+	Affiliate                    AffiliateConfig              `yaml:"affiliate"`
 	AutotuneFeeds                AutotuneFeedsConfig          `yaml:"autotune"`
 	ProofOfWeights               ProofOfWeightsConfig         `yaml:"proof_of_weights"`
 	AdmissionCanaryHarness       AdmissionCanaryHarnessConfig `yaml:"admission_canary_harness"`
@@ -2143,6 +2144,7 @@ func Default() Config {
 			},
 		},
 		StakeAllowance: DefaultStakeAllowanceConfig(),
+		Affiliate:      DefaultAffiliateConfig(),
 		Billing: BillingConfig{
 			Retention: BillingRetentionConfig{
 				Enabled:                     true,
@@ -3451,6 +3453,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateStakeAllowance(); err != nil {
+		return err
+	}
+	if err := c.validateAffiliate(); err != nil {
 		return err
 	}
 	if err := c.validateStats(); err != nil {

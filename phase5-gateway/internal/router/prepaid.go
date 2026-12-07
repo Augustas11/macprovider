@@ -36,14 +36,19 @@ func isPrepaidAccount(accountID string) bool {
 	return strings.HasPrefix(accountID, prepaidAccountPrefix+"_")
 }
 
-// handleBalance serves GET /v1/balance, POST /v1/balance/topup (x402) and
-// POST /v1/balance/account.
+// handleBalance serves GET /v1/balance, POST /v1/balance/topup (x402),
+// POST /v1/balance/deposit-intent, POST /v1/balance/deposit-tx, and POST /v1/balance/account.
 func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 	route, method := "balance", http.MethodGet
+	forwardBody := false
 	switch strings.TrimPrefix(r.URL.Path, "/v1/balance") {
 	case "":
 	case "/topup":
 		route, method = "topup", http.MethodPost
+	case "/deposit-intent":
+		route, method, forwardBody = "deposit-intent", http.MethodPost, true
+	case "/deposit-tx":
+		route, method, forwardBody = "deposit-tx", http.MethodPost, true
 	case "/account":
 		s.handlePrepaidAccount(w, r)
 		return
@@ -56,12 +61,28 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
-	validation, ok := s.requireBearer(w, r)
+	var validation storage.KeyValidation
+	var ok bool
+	if forwardBody {
+		validation, ok = s.rejectEphemeralTokensForBilling(w, r)
+	} else {
+		validation, ok = s.requireBearer(w, r)
+	}
 	if !ok {
 		return
 	}
 	unreachable := func() {
 		writeError(w, http.StatusBadGateway, "api_error", "balance_upstream_error", "Could not reach the balance service")
+	}
+	var reqBody []byte
+	if forwardBody {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, affiliateProxyMaxBody))
+		if err != nil {
+			drainIfMaxBytesExceeded(w, r, err, affiliateProxyMaxBody+1)
+			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+			return
+		}
+		reqBody = raw
 	}
 	timeout := s.cfg.CoordinatorTimeout()
 	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + prepaidUpstreamPrefix + route
@@ -79,7 +100,7 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
-	upReq, err := newInternalUpstreamRequest(ctx, method, target, prepaidUpstreamPrefix, nil)
+	upReq, err := newInternalUpstreamRequest(ctx, method, target, prepaidUpstreamPrefix, reqBody)
 	if err != nil {
 		unreachable()
 		return
@@ -87,6 +108,9 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 	upReq.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
 	upReq.Header.Set(prepaidAccountHeader, validation.AccountID)
 	upReq.Header.Set(prepaidResourceHeader, resourceURL)
+	if forwardBody {
+		upReq.Header.Set("Content-Type", "application/json")
+	}
 	upReq.Header.Set("X-Request-ID", requestID(r))
 	if payment := r.Header.Get("PAYMENT-SIGNATURE"); payment != "" && route == "topup" {
 		upReq.Header.Set("PAYMENT-SIGNATURE", payment)
@@ -105,9 +129,16 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var balance struct {
-		Paid string `json:"paid"`
+		Paid          string `json:"paid"`
+		Available     string `json:"available"`
+		CreditBalance string `json:"credit_balance"`
+		Status        string `json:"status"`
 	}
-	if json.Unmarshal(payload, &balance) == nil && strings.Trim(balance.Paid, "0.") != "" {
+	if json.Unmarshal(payload, &balance) == nil &&
+		(strings.Trim(balance.Paid, "0.") != "" ||
+			strings.Trim(balance.Available, "0.") != "" ||
+			strings.Trim(balance.CreditBalance, "0.") != "" ||
+			balance.Status == "credited") {
 		s.notePrepaid(r.Context(), validation.AccountID)
 	}
 	for _, name := range []string{"PAYMENT-REQUIRED", "PAYMENT-RESPONSE"} {
@@ -138,6 +169,16 @@ func (s *Server) handlePrepaidAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
+	var optRef struct {
+		Ref          string `json:"ref"`
+		FirstClickAt string `json:"first_click_at"`
+	}
+	if r.Body != nil {
+		raw, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<10))
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			_ = json.Unmarshal(raw, &optRef)
+		}
+	}
 	now := s.now()
 	if s.admitSignup(w, r.Context(), s.clientIP(r), now) != nil {
 		return
@@ -154,6 +195,9 @@ func (s *Server) handlePrepaidAccount(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "api_key_issuance_failed", "Could not issue API key")
 		return
+	}
+	if strings.TrimSpace(optRef.Ref) != "" {
+		s.attributeReferralBestEffort(r.Context(), account.AccountID, optRef.Ref, optRef.FirstClickAt, "prepaid_account")
 	}
 	setNoStoreHeaders(w.Header())
 	writeJSON(w, http.StatusCreated, map[string]any{"api_key": fullKey, "account_id": account.AccountID})

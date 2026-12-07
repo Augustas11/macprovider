@@ -153,3 +153,132 @@ func topicsEqual(got []string, want ...string) bool {
 	}
 	return true
 }
+
+func topicToAddress(topic string) (string, bool) {
+	t := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(topic)), "0x")
+	if len(t) != 64 {
+		return "", false
+	}
+	return "0x" + t[24:], true
+}
+
+func parseUSDCTransferReceipt(receipt *payout.Receipt, payTo string) (fromLower string, amountCredits int64, ok bool) {
+	if receipt == nil || receipt.Status != 1 {
+		return "", 0, false
+	}
+	usdc := strings.ToLower(payout.USDCContractAddressBase)
+	wantTo := addressTopic(payTo)
+	var total int64
+	for _, l := range receipt.Logs {
+		if !strings.EqualFold(l.Address, usdc) || len(l.Topics) == 0 {
+			continue
+		}
+		if strings.EqualFold(l.Topics[0], authorizationUsedTopic) {
+			// x402 EIP-3009 authorizations are settled via Begin/CreditPrepaidPayment, never direct-tx.
+			return "", 0, false
+		}
+	}
+	for _, l := range receipt.Logs {
+		if !strings.EqualFold(l.Address, usdc) || len(l.Topics) != 3 {
+			continue
+		}
+		if !strings.EqualFold(l.Topics[0], transferTopic) || !strings.EqualFold(l.Topics[2], wantTo) {
+			continue
+		}
+		sender, valid := topicToAddress(l.Topics[1])
+		if !valid || len(l.Data) != 32 {
+			continue
+		}
+		val := new(big.Int).SetBytes(l.Data)
+		if val.Sign() <= 0 || !val.IsInt64() {
+			continue
+		}
+		if fromLower == "" {
+			fromLower = sender
+		} else if fromLower != sender {
+			// Ambiguous multi-sender transfer in a single tx; fail closed.
+			return "", 0, false
+		}
+		amt := val.Int64()
+		if total > (1<<62)-amt {
+			return "", 0, false
+		}
+		total += amt
+	}
+	if total <= 0 || fromLower == "" {
+		return "", 0, false
+	}
+	return fromLower, total, true
+}
+
+// verifyDirectTransferTx checks all configured Base RPCs to confirm txHash has
+// at least `confirmations` confirmations and transfers USDC to payTo.
+func verifyDirectTransferTx(ctx context.Context, rpcs []chain, txHash, payTo string) (fromLower string, amountCredits int64, blockNumber uint64, final bool, err error) {
+	if len(rpcs) == 0 {
+		return "", 0, 0, false, errors.New("no Base RPC endpoint configured")
+	}
+	for i, rpc := range rpcs {
+		head, err := rpc.BlockNumber(ctx)
+		if err != nil {
+			return "", 0, 0, false, err
+		}
+		receipt, err := rpc.TransactionReceipt(ctx, txHash)
+		if err != nil {
+			return "", 0, 0, false, err
+		}
+		if receipt == nil || head < receipt.BlockNumber+confirmations {
+			return "", 0, 0, false, nil
+		}
+		sender, amt, ok := parseUSDCTransferReceipt(receipt, payTo)
+		if !ok {
+			return "", 0, receipt.BlockNumber, true, errors.New("transaction does not contain a confirmed Base USDC transfer to deposit address")
+		}
+		if i > 0 && (sender != fromLower || amt != amountCredits || receipt.BlockNumber != blockNumber) {
+			return "", 0, 0, false, errors.New("Base RPC endpoints disagree about transfer transaction")
+		}
+		fromLower, amountCredits, blockNumber = sender, amt, receipt.BlockNumber
+	}
+	return fromLower, amountCredits, blockNumber, true, nil
+}
+
+// findDirectIntentTransfer scans confirmed Base USDC Transfer logs after
+// d.FromBlock matching an open direct-deposit intent.
+func findDirectIntentTransfer(ctx context.Context, rpcs []chain, d billing.DepositIntent) (txHash, fromLower string, amountCredits int64, blockNumber uint64, err error) {
+	if len(rpcs) == 0 {
+		return "", "", 0, 0, errors.New("no Base RPC endpoint configured")
+	}
+	topics := []string{transferTopic, "", addressTopic(d.PayTo)}
+	if d.Mode == "wallet" && d.SenderAddress != "" {
+		topics[1] = addressTopic(d.SenderAddress)
+	}
+	rpc := rpcs[0]
+	head, err := rpc.BlockNumber(ctx)
+	if err != nil || head < confirmations+d.FromBlock+1 {
+		return "", "", 0, 0, err
+	}
+	from := d.FromBlock + 1
+	to := min(head-confirmations, d.FromBlock+20_000)
+	hashes, err := rpc.LogTransactions(ctx, payout.USDCContractAddressBase, topics, from, to)
+	if err != nil {
+		return "", "", 0, 0, err
+	}
+	for _, h := range hashes {
+		sender, amt, blk, ok, vErr := verifyDirectTransferTx(ctx, rpcs, h, d.PayTo)
+		if vErr != nil || !ok {
+			continue
+		}
+		if blk < from {
+			continue
+		}
+		if d.Mode == "wallet" && d.SenderAddress != "" {
+			if strings.EqualFold(sender, d.SenderAddress) {
+				return h, sender, amt, blk, nil
+			}
+			continue
+		}
+		if d.Mode == "address" && amt == d.UniqueCredits {
+			return h, sender, amt, blk, nil
+		}
+	}
+	return "", "", 0, 0, nil
+}

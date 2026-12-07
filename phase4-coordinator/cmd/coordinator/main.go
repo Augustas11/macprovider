@@ -1727,6 +1727,7 @@ func runCoordinator() (exitCode int) {
 	buyerHandler = withStakeAllowance(buyerHandler, setupStakeAllowance(shutdownCtx, &cfg, reqLogStore.DB(), rewardsDB, billingStore, logger))
 	buyerHandler = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, logger)
 	buyerHandler = withRoutedBilling(buyerHandler, routedBillingHandler)
+	buyerHandler = withAffiliateAndPayoutAccount(buyerHandler, &cfg, reqLogStore.DB(), billingStore, registry, logger)
 	buyerHandler = withMoneySQLiteActivity(buyerHandler, moneySQLiteActivity)
 
 	providerHTTP := newHTTPServer(providerAddr, providerMux)

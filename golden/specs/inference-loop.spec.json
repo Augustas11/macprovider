@@ -1,8 +1,8 @@
 {
   "id": "inference-loop",
   "name": "Core Inference Dispatch, Slot Lease & Single-Terminal Settlement",
-  "spec_version": "1.1.0",
-  "description": "Models buyer chat completion dispatch, provider slot booking/release, SSE stream ordering (open -> holding_finish -> done), routed spillover refund/slot release, and once-only terminal settlement (settled or refunded).",
+  "spec_version": "1.1.1",
+  "description": "Models buyer chat completion dispatch, provider slot booking/release, SSE stream ordering (open -> holding_finish -> done), routed spillover refund/slot release, and once-only terminal settlement (settled or refunded); router mounts for /v1/affiliate/*, /v1/payout/*, and /v1/balance/deposit-* remain isolated from slot leasing and terminal settlement state.",
   "db_state_mapping": {
     "slot_held": "coordinator:pool slot booked (bool)",
     "stream_state": "gateway:streamOrdering FSM (open | holding_finish | done)",

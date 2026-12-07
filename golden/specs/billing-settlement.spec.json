@@ -1,14 +1,14 @@
 {
   "id": "billing-settlement",
   "name": "Prepaid Balance, Hold & Routed Billing Conservation",
-  "spec_version": "1.0.1",
-  "description": "Models prepaid payment confirmation, hold admission bounded by ceiling-rounded available balance, hold close/charge settlement, and balance conservation (spent + held <= paid).",
+  "spec_version": "1.1.0",
+  "description": "Models prepaid Base USDC payment confirmation (x402 EIP-3009 and direct ERC-20 deposit intents keyed by unique tx_hash), hold admission bounded by ceiling-rounded available balance, promo-credit-first consumption isolated in promo_credit_* tables, hold close/charge settlement, and strict Base USDC balance conservation (spent + held <= paid).",
   "db_state_mapping": {
-    "payment_status": "billing.sqlite:prepaid_payments.status (none | pending | credited | expired)",
-    "hold_status": "billing.sqlite:prepaid_holds.status (none | active | closed | charged)",
-    "paid_units": "billing.sqlite:prepaid_balances.paid_credits (normalized units)",
-    "held_units": "SUM(bound_credits) of uncharged holds",
-    "spent_units": "billing.sqlite:prepaid_balances.spent_credits"
+    "payment_status": "billing.sqlite:prepaid_payments.status (none | pending | credited | expired; unique non-empty tx_hash)",
+    "hold_status": "billing.sqlite:prepaid_holds.status (none | active | closed | charged; promo holds isolated in promo_credit_holds)",
+    "paid_units": "billing.sqlite:prepaid_balances.paid_credits (normalized Base USDC units)",
+    "held_units": "SUM(bound_credits) of uncharged Base USDC holds (routed holds net of promo_credit_holds)",
+    "spent_units": "billing.sqlite:prepaid_balances.spent_credits plus routed Base USDC charges (excluding promo_credits)"
   },
   "variables": {
     "payment_status": ["none", "pending", "credited", "expired"],

@@ -430,8 +430,16 @@ func (c *HTTPRPCClient) LogTransactions(ctx context.Context, address string, top
 		TransactionHash string `json:"transactionHash"`
 		Removed         bool   `json:"removed"`
 	}
+	rawTopics := make([]any, len(topics))
+	for i, topic := range topics {
+		if topic == "" {
+			rawTopics[i] = nil
+		} else {
+			rawTopics[i] = topic
+		}
+	}
 	filter := map[string]interface{}{
-		"address": address, "topics": topics,
+		"address": address, "topics": rawTopics,
 		"fromBlock": "0x" + strconv.FormatUint(fromBlock, 16), "toBlock": "0x" + strconv.FormatUint(toBlock, 16),
 	}
 	if err := c.call(ctx, "eth_getLogs", []interface{}{filter}, &logs); err != nil {
