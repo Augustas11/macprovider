@@ -521,4 +521,136 @@ if python3 "$root/scripts/acceptance-candidate-metadata.py" \
 fi
 grep -F "malibu-engine" "$candidate_err" >/dev/null || fail "unexpected candidate rejection reason: $(cat "$candidate_err")"
 
+# Decoupled Malibu.app manifest (zero malibu_app component) + engine tag support.
+decoupled_local="$work/local-artifacts-decoupled"
+decoupled_payload="$work/payload-decoupled"
+cp -R "$local_artifacts" "$decoupled_local"
+python3 - "$decoupled_local/updater-rollback.json" <<'PY'
+import json, pathlib, sys
+plan = {
+    "activation_checkpoints": [
+        "owned_resources_removed",
+        "owned_resources_activated",
+        "watchdog_script_activated",
+        "provider_plist_activated",
+        "watchdog_plist_activated",
+        "binary_activated",
+    ],
+    "metadata_version": 1,
+    "protocol": "macprovider.compatibility-set-transaction.v1",
+    "rollback_order": [
+        "release_resources",
+        "catalog",
+        "updater_rollback",
+        "watchdog",
+        "launchd",
+        "provider_cli",
+    ],
+    "rollback_scope": "all_activated_local_members",
+    "schema_version": "macprovider.compatibility-set-rollback-plan.v1",
+}
+pathlib.Path(sys.argv[1]).write_text(json.dumps(plan, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+PY
+mkdir -p "$decoupled_payload"
+cp -R "$payload/catalog-release" "$decoupled_payload/catalog-release"
+cp -R "$decoupled_local" "$decoupled_payload/compatibility-set-local"
+python3 "$tool" generate \
+  --tag "$tag" \
+  --commit "$commit" \
+  --provider-cli-version "$provider_cli_version" \
+  --decouple-malibu-app \
+  --provider-admission-policy bridge_required \
+  --catalog-directory "$catalog" \
+  --catalog-feed-directory "$catalog_feeds" \
+  --local-artifacts-directory "$decoupled_local" \
+  --output "$decoupled_payload/compatibility-set.json"
+python3 "$tool" sign --input "$decoupled_payload/compatibility-set.json" --private-key "$work/private.pem"
+python3 "$tool" validate \
+  --input "$decoupled_payload/compatibility-set.json" \
+  --require-signature \
+  --public-key "$work/public.pem" \
+  --expected-tag "$tag" \
+  --expected-commit "$commit" \
+  --expected-provider-cli-version "$provider_cli_version" \
+  --decouple-malibu-app \
+  --payload-directory "$decoupled_payload"
+
+decoupled_engine_local="$work/local-artifacts-decoupled-engine"
+decoupled_engine_payload="$work/payload-decoupled-engine"
+cp -R "$decoupled_local" "$decoupled_engine_local"
+cp "$root/phase3-binary/dist/compatibility-set-assets/engine-launch-agent.plist.template" "$decoupled_engine_local/"
+python3 - "$decoupled_engine_local/updater-rollback.json" <<'PY'
+import json, pathlib, sys
+plan = {
+    "activation_checkpoints": [
+        "owned_resources_removed",
+        "owned_resources_activated",
+        "watchdog_script_activated",
+        "provider_plist_activated",
+        "engine_plist_activated",
+        "watchdog_plist_activated",
+        "engine_binary_activated",
+        "binary_activated",
+    ],
+    "metadata_version": 1,
+    "protocol": "macprovider.compatibility-set-transaction.v1",
+    "rollback_order": [
+        "release_resources",
+        "catalog",
+        "updater_rollback",
+        "watchdog",
+        "launchd",
+        "malibu_engine",
+        "provider_cli",
+    ],
+    "rollback_scope": "all_activated_local_members",
+    "schema_version": "macprovider.compatibility-set-rollback-plan.v1",
+}
+pathlib.Path(sys.argv[1]).write_text(json.dumps(plan, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+PY
+mkdir -p "$decoupled_engine_payload"
+cp -R "$payload/catalog-release" "$decoupled_engine_payload/catalog-release"
+cp -R "$decoupled_engine_local" "$decoupled_engine_payload/compatibility-set-local"
+printf '#!/bin/sh\n' > "$decoupled_engine_payload/malibu-engine"
+python3 "$tool" generate \
+  --tag "engine-$tag" \
+  --commit "$commit" \
+  --provider-cli-version "$provider_cli_version" \
+  --decouple-malibu-app \
+  --include-engine-component \
+  --malibu-engine-version "$provider_cli_version" \
+  --provider-admission-policy bridge_required \
+  --catalog-directory "$catalog" \
+  --catalog-feed-directory "$catalog_feeds" \
+  --local-artifacts-directory "$decoupled_engine_local" \
+  --output "$decoupled_engine_payload/compatibility-set.json"
+python3 "$tool" validate \
+  --input "$decoupled_engine_payload/compatibility-set.json" \
+  --expected-tag "engine-$tag" \
+  --decouple-malibu-app \
+  --payload-directory "$decoupled_engine_payload"
+
+if python3 "$tool" generate \
+  --tag "$tag" \
+  --commit "$commit" \
+  --malibu-app-version "$malibu_app_version" \
+  --decouple-malibu-app \
+  --provider-admission-policy bridge_required \
+  --catalog-directory "$catalog" \
+  --catalog-feed-directory "$catalog_feeds" \
+  --local-artifacts-directory "$decoupled_local" \
+  --output "$work/invalid-decoupled.json" >/dev/null 2>&1; then
+  fail "generator accepted --malibu-app-version combined with --decouple-malibu-app"
+fi
+if python3 "$tool" validate \
+  --input "$decoupled_payload/compatibility-set.json" \
+  --expected-malibu-app-version "$malibu_app_version" >/dev/null 2>&1; then
+  fail "validator accepted --expected-malibu-app-version on decoupled manifest"
+fi
+if python3 "$tool" validate \
+  --input "$manifest" \
+  --decouple-malibu-app >/dev/null 2>&1; then
+  fail "validator accepted --decouple-malibu-app on legacy coupled manifest"
+fi
+
 printf 'test-compatibility-set-manifest: ok\n'

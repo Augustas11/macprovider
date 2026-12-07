@@ -222,6 +222,7 @@ UNSIGNED_UPLOAD_STEP = (
 )
 MALIBU_CANDIDATE_PREFLIGHT = (
     '          python3 "$GITHUB_WORKSPACE/scripts/prepare-malibu-bootstrap-trust-anchor.py" preflight \\\n'
+    '            --allow-sparkle \\\n'
     '            "$tag" "$RUNNER_TEMP/Malibu.app" \\\n'
     '            "$GITHUB_WORKSPACE/scripts/dist/malibu-v1.8.32-sparkle-public-key"'
 )
@@ -265,6 +266,7 @@ MALIBU_CAPTURE_STEP = r'''        if: ${{ github.event.inputs.promote_run_id == 
           mkdir -p unsigned-release-inputs
           cp "phase3-binary/dist/phase3-binary-m4-${tag}.tar.gz" unsigned-release-inputs/
           python3 "$GITHUB_WORKSPACE/scripts/prepare-malibu-bootstrap-trust-anchor.py" preflight \
+            --allow-sparkle \
             "$tag" "$RUNNER_TEMP/Malibu.app" \
             "$GITHUB_WORKSPACE/scripts/dist/malibu-v1.8.32-sparkle-public-key"
           tar czf unsigned-release-inputs/Malibu.app.tar.gz -C "$RUNNER_TEMP" Malibu.app
@@ -759,10 +761,10 @@ if publish.find("Verify Malibu release cryptographic bindings") > publish.find("
     raise SystemExit("Apple verification must run before draft release creation")
 if "scripts/verify-malibu-release-artifacts.sh" not in publish:
     raise SystemExit("publish job must verify Apple signatures and notarization")
-for forbidden in ("Sparkle", "SUFeedURL", "SUPublicEDKey"):
-    if forbidden in current_app:
-        raise SystemExit(f"current Malibu app retains legacy update authority: {forbidden}")
-# The build-free package guard enforces the sole reviewed SwiftTerm exception.
+for required_sparkle in ("Sparkle", "SUFeedURL", "SUPublicEDKey"):
+    if required_sparkle not in current_app:
+        raise SystemExit(f"current Malibu app omits Sparkle posture: {required_sparkle}")
+# The build-free package guard enforces the reviewed SwiftTerm + Sparkle allowlist.
 import runpy
 package_guard = runpy.run_path(str(pathlib.Path(sys.argv[1]).parent.parent.parent / "scripts/verify-app-package-lock.py"))
 package_guard["verify"](pathlib.Path(sys.argv[1]).parent.parent.parent / "phase3-binary/app")
@@ -777,7 +779,8 @@ compatibility_copy = app_sign.find(
 )
 anchor_prepare = app_sign.find("prepare-malibu-bootstrap-trust-anchor.py prepare")
 anchor_verify = app_sign.find("prepare-malibu-bootstrap-trust-anchor.py verify")
-nested_payload_sign = app_sign.find("Sign nested copied payloads explicitly")
+sparkle_framework_sign = app_sign.find("scripts/sign-malibu-sparkle-framework.sh")
+nested_payload_sign = app_sign.find('--sign "$SIGNING_ID" \\\n            "$APP/Contents/MacOS/mlx.metallib"')
 app_attest_prepare = app_sign.find("prepare-malibu-app-attest-signing.py prepare")
 app_codesign = app_sign.find('--entitlements "$MALIBU_ENTITLEMENTS"')
 app_attest_verify = app_sign.find("prepare-malibu-app-attest-signing.py verify")
@@ -786,6 +789,7 @@ if min(
     compatibility_copy,
     anchor_prepare,
     anchor_verify,
+    sparkle_framework_sign,
     nested_payload_sign,
     app_codesign,
 ) < 0 or not (
@@ -793,12 +797,13 @@ if min(
     < first_bundle_write
     < compatibility_copy
     < anchor_verify
+    < sparkle_framework_sign
     < nested_payload_sign
     < app_codesign
 ):
     raise SystemExit(
         "Malibu app must be preflighted before bundle writes, reverified, "
-        "and explicitly sign nested payloads before outer codesign"
+        "and explicitly sign Sparkle.framework + nested payloads before outer codesign"
     )
 if "codesign --force --deep" in app_sign:
     raise SystemExit("Malibu app signing must not recursively re-sign the embedded provider CLI")
@@ -824,7 +829,7 @@ if app_sign.find("require-cli-se-entitlements.sh") < app_codesign:
 if "MALIBU_APP_ATTEST_PROFILE_BASE64" in build:
     raise SystemExit("the unprivileged build job must not see the App Attest profile")
 if app_sign.count("prepare-malibu-bootstrap-trust-anchor.py prepare") != 1:
-    raise SystemExit("Malibu signing must prepare the one-time trust anchor exactly once")
+    raise SystemExit("Malibu signing must prepare the Sparkle trust anchor exactly once")
 if app_sign.count("prepare-malibu-bootstrap-trust-anchor.py verify") != 1:
     raise SystemExit("Malibu signing must reverify the bundled trust posture exactly once")
 if 'mkdir -p "$APP/Contents/Resources"' in app_sign:
@@ -833,11 +838,11 @@ for requirement in (
     'tag="${{ needs.build.outputs.tag }}"',
     "scripts/dist/malibu-v1.8.32-sparkle-public-key",
     '/usr/bin/otool -L "$APP/Contents/MacOS/Malibu"',
-    "Malibu bridge must not link a Sparkle runtime",
+    "Sparkle-enabled Malibu must link Sparkle.framework",
     "source_cli_sha256",
     "bundled_cli_sha256",
     "Malibu embedded CLI sha256 differs from standalone CLI",
-    "Sign nested copied payloads explicitly",
+    "scripts/sign-malibu-sparkle-framework.sh",
     '"$APP/Contents/MacOS/mlx.metallib"',
     "nested_bundle",
 ):
@@ -845,9 +850,9 @@ for requirement in (
         raise SystemExit(f"Malibu signing omits trust-continuity guard: {requirement}")
 for requirement in (
     'EXPECTED_PUBLIC_KEY = "JkTDWnRJfOI3YIlpfJKvasWkxb0O1j/7ObGYiIA7big="',
-    'TAG_PATTERN = re.compile(r"^v[0-9]+\\.[0-9]+\\.[0-9]+$")',
+    'TAG_PATTERN = re.compile(r"^(?:app-)?v[0-9]+\\.[0-9]+\\.[0-9]+$")',
     "TAG_PATTERN.fullmatch(tag)",
-    "validate_identity(document, tag)",
+    "validate_identity(document, tag, allow_sparkle=sparkle_mode)",
     'subparsers.add_parser("preflight")',
     'key.startswith("SU")',
     'document["SUPublicEDKey"] = key',
@@ -864,7 +869,7 @@ for requirement in (
     "prepare-malibu-bootstrap-trust-anchor.py",
     "malibu-v1.8.32-sparkle-public-key",
     '/usr/bin/otool -L "$app_path/Contents/MacOS/Malibu"',
-    "Malibu must not link a Sparkle runtime",
+    "Sparkle-enabled Malibu must link Sparkle.framework",
     "verify_embedded_cli_identity",
     "choose exactly one CLI identity mode",
     "Malibu embedded CLI sha256 differs from expected CLI",
@@ -1979,7 +1984,7 @@ if xcodegen_digest not in xcodegen or xcodegen.find("shasum -a 256") > xcodegen.
 sparkle_digest = "50612a06038abc931f16011d7903b8326a362c1074dabccb718404ce8e585f0b"
 if sparkle_digest not in sparkle or sparkle.find("shasum -a 256") > sparkle.find("tar -xJf"):
     raise SystemExit("legacy Sparkle tools must be digest-pinned before extraction")
-if '"$tag" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$' not in sparkle or 'bridge_tag="v1.8.39"' in sparkle:
+if '"$tag" =~ ^(app-)?v[0-9]+\\.[0-9]+\\.[0-9]+$' not in sparkle or 'bridge_tag="v1.8.39"' in sparkle:
     raise SystemExit("Malibu appcast generator must support current semver tags")
 if "sparkle_version=\"2.6.4\"" not in sparkle or "50612a06038abc931f16011d7903b8326a362c1074dabccb718404ce8e585f0b" not in sparkle:
     raise SystemExit("Malibu appcast generator is not pinned to the reviewed Sparkle tool")
@@ -2292,10 +2297,11 @@ spec = pathlib.Path(sys.argv[6]).read_text(encoding="utf-8")
 required_workflow_markers = (
     "prepare-malibu-bootstrap-trust-anchor.py prepare",
     "prepare-malibu-bootstrap-trust-anchor.py verify",
+    "scripts/sign-malibu-sparkle-framework.sh",
     "Generate verified Malibu appcast",
     "SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}",
     "DMG=\"$dmg\" APPCAST_OUT=\"$candidate/appcast.xml\"",
-    "scripts/generate-malibu-appcast.sh \"v${APP_VERSION}\"",
+    "scripts/generate-malibu-appcast.sh \"$tag\"",
     "scripts/verify-malibu-sparkle-signature.py",
     '"appcast.xml"] | sort)',
     "cmp -s \"$candidate/appcast.xml\" \"$RUNNER_TEMP/draft-download/appcast.xml\"",

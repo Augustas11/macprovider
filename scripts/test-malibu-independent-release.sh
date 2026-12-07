@@ -18,15 +18,9 @@ required = (
     "operation:",
     "physical_acceptance_confirmed:",
     "environment: production-release",
-    "CLI_TAG: ${{ inputs.cli_tag }}",
-    "CLI_VERSION: ${{ inputs.cli_version }}",
-    "CLI_SHA256: ${{ inputs.cli_sha256 }}",
-    "CLI_ARCHIVE_SHA256: ${{ inputs.cli_archive_sha256 }}",
-    "scripts/validate-malibu-release-cli-inputs.sh",
-    '"cli_tag": os.environ["CLI_TAG"]',
-    '"cli_version": os.environ["CLI_VERSION"]',
-    '"cli_sha256": os.environ["CLI_SHA256"]',
-    '"cli_archive_sha256": os.environ["CLI_ARCHIVE_SHA256"]',
+    "app_tag=\"app-v${APP_VERSION}\"",
+    "scripts/malibu-app-version.sh",
+    "scripts/sign-malibu-sparkle-framework.sh",
     "codesign --verify --strict --verbose=2",
     "scripts/notarytool-submit-with-retry.sh",
     "xcrun stapler staple",
@@ -42,15 +36,10 @@ required = (
     "run-id: ${{ inputs.candidate_run_id }}",
     "test \"$PHYSICAL_ACCEPTANCE_CONFIRMED\" = true",
     "test \"$actual_sha\" = \"$EXPECTED_DMG_SHA256\"",
-    "-name '*.bundle'",
-    '"$app/Contents/MacOS/mlx.metallib"',
-    'cp -R "$payload_dir/compatibility-set-local"',
-    'cp -R "$payload_dir/catalog-release"',
+    '"sparkle_enabled": True',
     "Print :CFBundleIdentifier",
     "Print :CFBundleVersion",
-    "stat -f '%Lp'",
-    'identifier \\"tech.malibu.app\\"',
-    'identifier \\"live.malibu.provider.cli\\"',
+    "Print :SUFeedURL",
     'git merge-base --is-ancestor "$SOURCE_COMMIT" refs/remotes/origin/main',
     'final-draft-cli.json',
     'immutable-release-by-id.json',
@@ -65,17 +54,9 @@ for item in required:
         raise SystemExit(f"independent Malibu release workflow is missing: {item}")
 
 dispatch_inputs = text.split("\n    inputs:\n", 1)[1].split("\npermissions:\n", 1)[0]
-for input_name in ("cli_tag", "cli_version", "cli_sha256", "cli_archive_sha256"):
-    matches = re.findall(
-        rf"^      {re.escape(input_name)}:\n((?:        .*\n)+)",
-        dispatch_inputs,
-        flags=re.MULTILINE,
-    )
-    if len(matches) != 1:
-        raise SystemExit(f"release workflow must declare exactly one {input_name} input")
-    block = matches[0]
-    if "required: true" not in block:
-        raise SystemExit(f"release workflow input must fail closed when omitted: {input_name}")
+for forbidden_input in ("cli_tag", "cli_version", "cli_sha256", "cli_archive_sha256"):
+    if re.search(rf"^\s+{re.escape(forbidden_input)}:", dispatch_inputs, flags=re.MULTILINE):
+        raise SystemExit(f"standalone Malibu release workflow must not couple {forbidden_input}")
 
 build = text.split("\n  build_candidate:\n", 1)[1].split("\n  sign_candidate:\n", 1)[0]
 sign = text.split("\n  sign_candidate:\n", 1)[1].split("\n  publish:\n", 1)[0]
@@ -93,24 +74,29 @@ if (
     raise SystemExit("Malibu candidate build must run the pinned Swift 6.3 Xcode 26.6 toolchain")
 if "contents: write" not in publish:
     raise SystemExit("publication job lacks explicit release permission")
-for forbidden in ("swift build", "package.sh", "codesign --force --deep", "git push"):
+for forbidden in (
+    "swift build",
+    "package.sh",
+    "codesign --force --deep",
+    "git push",
+    "release-staged-version-policy.sh",
+    "validate-malibu-release-cli-inputs.sh",
+):
     if forbidden in text:
         raise SystemExit(f"independent Malibu workflow contains forbidden operation: {forbidden}")
 for forbidden in ("xcodebuild", "codesign --force", "notarytool-submit-with-retry"):
     if forbidden in publish:
         raise SystemExit(f"publication must reuse candidate bytes, not run: {forbidden}")
-if sign.count('test "$(shasum -a 256 "$embedded_cli"') != 2:
-    raise SystemExit("candidate signer must prove embedded CLI bytes before and after app signing")
 # Malibu.app embeds the App Attest profile and signs with the derived
-# entitlements; the embedded CLI stays entitlement-free.
+# entitlements after signing Sparkle.framework inside-out.
+sparkle_sign = sign.find("scripts/sign-malibu-sparkle-framework.sh")
 attest_prepare = sign.find("prepare-malibu-app-attest-signing.py prepare")
 attest_codesign = sign.find('--entitlements "$malibu_entitlements"')
 attest_verify = sign.find("prepare-malibu-app-attest-signing.py verify")
-cli_entitlements = sign.find('require-cli-se-entitlements.sh "$embedded_cli"')
-if min(attest_prepare, attest_codesign, attest_verify, cli_entitlements) < 0 or not (
-    attest_prepare < attest_codesign < attest_verify < cli_entitlements
+if min(sparkle_sign, attest_prepare, attest_codesign, attest_verify) < 0 or not (
+    sparkle_sign < attest_prepare < attest_codesign < attest_verify
 ):
-    raise SystemExit("candidate signer must embed and verify the App Attest profile around the outer codesign")
+    raise SystemExit("candidate signer must sign Sparkle inside-out and embed/verify the App Attest profile around outer codesign")
 if "MALIBU_APP_ATTEST_PROFILE_BASE64: ${{ secrets.MALIBU_APP_ATTEST_PROFILE_BASE64 }}" not in sign:
     raise SystemExit("candidate signer must receive the App Attest profile secret")
 if "--entitlements phase3-binary/app/Malibu.entitlements" in text:
@@ -133,17 +119,6 @@ if 'releases/tags/$tag' in make_public[:patch_position]:
     raise SystemExit("REST tag lookup cannot discover the Malibu draft release")
 if "actions/upload-artifact@v" in text or "actions/download-artifact@v" in text:
     raise SystemExit("artifact actions must remain commit-pinned")
-if "CLI_TAG: v1.8.40" in text or "CLI_VERSION: 1.8.40" in text:
-    raise SystemExit("independent Malibu release workflow must not pin an old CLI release")
-if '"cli_version": "1.8.40"' in text:
-    raise SystemExit("candidate publication must validate the dispatched CLI version")
-if text.count("scripts/validate-malibu-release-cli-inputs.sh") != 2:
-    raise SystemExit("candidate and publication paths must both validate exact CLI inputs")
-if text.count("scripts/release-staged-version-policy.sh") != 2:
-    raise SystemExit("candidate and publication paths must derive staged coordinator policy")
-for stale_literal in ("--allow-previous-stable=1.", "--staged-candidate=1."):
-    if stale_literal in text:
-        raise SystemExit(f"independent Malibu release workflow hardcodes stale policy literal: {stale_literal}")
 if "Malibu/CLI marketing-version equality is required" in text:
     raise SystemExit("Malibu release workflow must not couple app and CLI marketing versions")
 

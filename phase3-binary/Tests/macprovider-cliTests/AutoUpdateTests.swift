@@ -1960,6 +1960,28 @@ final class AutoUpdateTests: XCTestCase {
         )
     }
 
+    func testSparkleManagedMalibuBundleIsSkippedByCLIAutoUpdatePreflight() throws {
+        let fixture = try TempHome()
+        let key = P256.Signing.PrivateKey()
+        let apps = fixture.url.appendingPathComponent("Applications", isDirectory: true)
+        try FileManager.default.createDirectory(at: apps, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let app = apps.appendingPathComponent("Malibu.app", isDirectory: true)
+        let contents = app.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contents.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "tech.malibu.app",
+            "CFBundleShortVersionString": "1.9.0",
+            "CFBundleVersion": "1009000",
+            "SUFeedURL": "https://download.malibu.tech/appcast.xml",
+            "SUPublicEDKey": "JkTDWnRJfOI3YIlpfJKvasWkxb0O1j/7ObGYiIA7big=",
+        ]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+        let store = AutoUpdateMarkerStore(homeDirectory: fixture.url, compatibilityManifestPublicKeyPEM: key.publicKey.pemRepresentation)
+
+        XCTAssertNil(try store.preflightInstalledMalibuAppReplacement())
+    }
+
     func testLegacyBinaryOnlyPendingMarkerEncodingOmitsReleaseSnapshotFields() throws {
         let fixture = try TempHome()
         let store = AutoUpdateMarkerStore(homeDirectory: fixture.url)

@@ -11,7 +11,7 @@ tag="$1"
 dmg="$2"
 appcast="$3"
 checksum="$4"
-[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "tag must be vX.Y.Z"
+[[ "$tag" =~ ^(app-)?v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "tag must be app-vX.Y.Z or vX.Y.Z"
 for path in "$dmg" "$appcast" "$checksum"; do
   [[ -f "$path" && ! -L "$path" ]] || die "expected a regular publication input: $path"
 done
@@ -39,7 +39,7 @@ expected_checksum_bytes="${expected_dmg_sha}  Malibu-${tag}.dmg"
 [[ "$(cat "$checksum")" == "$expected_checksum_bytes" ]] ||
   die "versioned DMG checksum file is invalid"
 frozen_mode=false
-if [[ "$tag" != v1.8.39 ]]; then
+if [[ "$tag" != v1.8.39 && "$tag" != app-v* ]]; then
   frozen_mode=true
   [[ "$(sha256_file "$frozen_appcast")" == "$frozen_appcast_sha256" ]] ||
     die "committed frozen bridge appcast hash changed"

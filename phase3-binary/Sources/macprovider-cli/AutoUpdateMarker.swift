@@ -1031,7 +1031,8 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         discoveryHeadSHA256: String? = nil,
         updateAuthorityMode: String? = nil,
         readinessTimeoutSeconds: Int = 300,
-        previousContinuousBatching: AutoUpdateContinuousBatchingPreservationSnapshot? = nil
+        previousContinuousBatching: AutoUpdateContinuousBatchingPreservationSnapshot? = nil,
+        includeMalibuApp: Bool = true
     ) throws -> AutoUpdatePendingMarker {
         let installDirectory = binaryURL.deletingLastPathComponent()
         try validateTrustedBinaryDirectory(installDirectory)
@@ -1076,7 +1077,9 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
             try preserveExternalLocalMembers(
                 into: releaseBackup.appendingPathComponent(Self.externalBackupDirectoryName, isDirectory: true)
             )
-            try preserveInstalledMalibuApp(into: releaseBackup)
+            if includeMalibuApp {
+                try preserveInstalledMalibuApp(into: releaseBackup)
+            }
             try fsyncTree(releaseBackup)
             let releaseSHA = try releaseTreeSHA256(releaseBackup)
             guard (60...1_200).contains(readinessTimeoutSeconds) else {
@@ -1298,6 +1301,7 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         to currentBinary: URL,
         stagedMalibuApp: URL? = nil,
         rollbackMarker: AutoUpdatePendingMarker? = nil,
+        includeMalibuApp: Bool = true,
         cutoverCheckpoint: ((CompatibilitySetCutoverPhase) throws -> Void)? = nil
     ) throws {
         try validateReleasePayload(at: payloadDirectory, newBinary: newBinary)
@@ -1353,12 +1357,15 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         try atomicCopyNoFollow(from: newBinary, to: currentBinary, mode: 0o755)
         try cutoverCheckpoint?(.binaryActivated)
         try convergePathEntrypoint(to: currentBinary)
-        if try activateMalibuAppIfInstalled(
-            stagedMalibuApp,
-            from: liveDirectory,
-            rollbackMarker: rollbackMarker
-        ) {
+        if includeMalibuApp,
+           try activateMalibuAppIfInstalled(
+               stagedMalibuApp,
+               from: liveDirectory,
+               rollbackMarker: rollbackMarker
+           ) {
             try cutoverCheckpoint?(.malibuAppActivated)
+        } else if !includeMalibuApp, stagedMalibuApp != nil {
+            throw AutoUpdateMarkerError.trustedRootInvalid("malibu_app_not_in_compatibility_set")
         }
     }
 
@@ -1957,9 +1964,23 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
     @discardableResult
     func preflightInstalledMalibuAppReplacement() throws -> URL? {
         guard let app = try installedMalibuAppURL() else { return nil }
+        if isSparkleManagedMalibuBundle(app) {
+            return nil
+        }
         try validateMalibuInstallTarget(app, requireWritableParent: true)
         try validateMalibuBundle(app, requireCurrentOwner: false)
         return app
+    }
+
+    private func isSparkleManagedMalibuBundle(_ app: URL) -> Bool {
+        let infoURL = app.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? readRegularFileNoFollow(infoURL),
+              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let feedURL = info["SUFeedURL"] as? String
+        else {
+            return false
+        }
+        return !feedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func preserveInstalledMalibuApp(into releaseBackup: URL) throws {
@@ -2067,7 +2088,7 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
         }
         let releaseBackup = URL(fileURLWithPath: releaseBackupPath, isDirectory: true)
         guard let record = try validatedMalibuAppRollbackRecord(in: releaseBackup) else {
-            guard try installedMalibuAppURL() == nil else {
+            guard try preflightInstalledMalibuAppReplacement() == nil else {
                 throw AutoUpdateMarkerError.trustedRootInvalid("malibu_install_raced_snapshot")
             }
             return false
@@ -2083,6 +2104,9 @@ struct AutoUpdateMarkerStore: @unchecked Sendable {
             expectedProviderVersion: targetProviderVersion,
             publicKeyPEM: compatibilityManifestPublicKeyPEM
         )
+        guard targetManifest.malibuAppVersion != nil else {
+            return false
+        }
         let target = URL(fileURLWithPath: record.targetPath, isDirectory: true)
         guard try installedMalibuAppURL()?.standardizedFileURL == target.standardizedFileURL else {
             throw AutoUpdateMarkerError.trustedRootInvalid("malibu_install_changed_after_snapshot")

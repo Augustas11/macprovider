@@ -25,7 +25,7 @@ MAX_INPUT_BYTES = 1024 * 1024
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
-TAG = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+TAG = re.compile(r"^(?:engine-)?v[0-9]+\.[0-9]+\.[0-9]+$")
 REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 KEY_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
@@ -154,6 +154,44 @@ STAGE_B_ROLLBACK_ORDER = (
     "malibu_engine",
     "provider_cli",
 )
+
+
+def expected_rollback_members(*, include_engine: bool = False, include_malibu_app: bool = True) -> list[str]:
+    members = ["catalog", "launchd"]
+    if include_malibu_app:
+        members.append("malibu_app")
+    if include_engine:
+        members.append("malibu_engine")
+    members.extend(["provider_cli", "release_resources", "updater_rollback", "watchdog"])
+    return members
+
+
+def expected_activation_checkpoints(*, include_engine: bool = False, include_malibu_app: bool = True) -> list[str]:
+    checkpoints = [
+        "owned_resources_removed",
+        "owned_resources_activated",
+        "watchdog_script_activated",
+        "provider_plist_activated",
+    ]
+    if include_engine:
+        checkpoints.append("engine_plist_activated")
+    checkpoints.append("watchdog_plist_activated")
+    if include_engine:
+        checkpoints.append("engine_binary_activated")
+    checkpoints.append("binary_activated")
+    if include_malibu_app:
+        checkpoints.append("malibu_app_activated")
+    return checkpoints
+
+
+def expected_rollback_order(*, include_engine: bool = False, include_malibu_app: bool = True) -> list[str]:
+    order = ["release_resources", "catalog", "updater_rollback", "watchdog", "launchd"]
+    if include_malibu_app:
+        order.append("malibu_app")
+    if include_engine:
+        order.append("malibu_engine")
+    order.append("provider_cli")
+    return order
 
 
 class ManifestError(RuntimeError):
@@ -339,7 +377,9 @@ def validate_artifact(value: object, expected_path: str, label: str) -> dict:
     return value
 
 
-def validate_rollback_plan(data: bytes, *, include_engine: bool = False) -> dict:
+def validate_rollback_plan(
+    data: bytes, *, include_engine: bool = False, include_malibu_app: bool = True
+) -> dict:
     value = strict_json(data, "updater rollback plan")
     exact_keys(
         value,
@@ -353,13 +393,17 @@ def validate_rollback_plan(data: bytes, *, include_engine: bool = False) -> dict
         },
         "updater rollback plan",
     )
-    checkpoints = STAGE_B_ACTIVATION_CHECKPOINTS if include_engine else ACTIVATION_CHECKPOINTS
-    rollback_order = STAGE_B_ROLLBACK_ORDER if include_engine else ROLLBACK_ORDER
+    checkpoints = expected_activation_checkpoints(
+        include_engine=include_engine, include_malibu_app=include_malibu_app
+    )
+    rollback_order = expected_rollback_order(
+        include_engine=include_engine, include_malibu_app=include_malibu_app
+    )
     expected = {
-        "activation_checkpoints": list(checkpoints),
+        "activation_checkpoints": checkpoints,
         "metadata_version": 1,
         "protocol": "macprovider.compatibility-set-transaction.v1",
-        "rollback_order": list(rollback_order),
+        "rollback_order": rollback_order,
         "rollback_scope": "all_activated_local_members",
         "schema_version": ROLLBACK_PLAN_SCHEMA,
     }
@@ -387,8 +431,8 @@ def validate_payload(value: object) -> dict:
     tag = string(release["tag"], "signed.release.tag", TAG)
     version = string(release["version"], "signed.release.version", SEMVER)
     commit = string(release["commit"], "signed.release.commit", HEX40)
-    if version != tag.removeprefix("v"):
-        fail("signed.release.version: must equal the release tag without v")
+    if version != tag.removeprefix("engine-").removeprefix("v"):
+        fail("signed.release.version: must equal the release tag without v or engine-v prefix")
     if value["compatibility_set_id"] != f"{repository}:{tag}@{commit}":
         fail("signed.compatibility_set_id: does not match the release identity")
 
@@ -406,7 +450,10 @@ def validate_payload(value: object) -> dict:
     if not isinstance(components, dict):
         fail("signed.components: must be an object")
     include_engine = "malibu_engine" in components
-    expected_components = {"catalog", "coordinator_admission", "launchd", "malibu_app", "provider_cli", "updater_rollback", "watchdog"}
+    include_malibu_app = "malibu_app" in components
+    expected_components = {"catalog", "coordinator_admission", "launchd", "provider_cli", "updater_rollback", "watchdog"}
+    if include_malibu_app:
+        expected_components.add("malibu_app")
     if include_engine:
         expected_components.add("malibu_engine")
     exact_keys(
@@ -416,25 +463,26 @@ def validate_payload(value: object) -> dict:
     )
     validate_catalog(components["catalog"])
 
-    malibu = components["malibu_app"]
-    if not isinstance(malibu, dict):
-        fail("components.malibu_app: must be an object")
-    exact_keys(
-        malibu,
-        {"activation", "bundle_id", "compatibility_handoff", "minimum_status_reader", "version"},
-        "components.malibu_app",
-    )
-    if malibu["bundle_id"] != "tech.malibu.app":
-        fail("components.malibu_app.bundle_id: unsupported value")
-    if malibu["activation"] != "cli_owned_if_installed" or malibu["compatibility_handoff"] != {
-        "delivery": "signed_dmg_transaction_member",
-        "embedded_manifest_path": "Contents/Resources/compatibility-set.json",
-        "provider_mutation": "forbidden",
-        "reader_compatibility": "backward_compatible",
-    }:
-        fail("components.malibu_app: unsupported artifact handoff")
-    string(malibu["version"], "components.malibu_app.version", SEMVER)
-    integer(malibu["minimum_status_reader"], "components.malibu_app.minimum_status_reader", 1, 1)
+    if include_malibu_app:
+        malibu = components["malibu_app"]
+        if not isinstance(malibu, dict):
+            fail("components.malibu_app: must be an object")
+        exact_keys(
+            malibu,
+            {"activation", "bundle_id", "compatibility_handoff", "minimum_status_reader", "version"},
+            "components.malibu_app",
+        )
+        if malibu["bundle_id"] != "tech.malibu.app":
+            fail("components.malibu_app.bundle_id: unsupported value")
+        if malibu["activation"] != "cli_owned_if_installed" or malibu["compatibility_handoff"] != {
+            "delivery": "signed_dmg_transaction_member",
+            "embedded_manifest_path": "Contents/Resources/compatibility-set.json",
+            "provider_mutation": "forbidden",
+            "reader_compatibility": "backward_compatible",
+        }:
+            fail("components.malibu_app: unsupported artifact handoff")
+        string(malibu["version"], "components.malibu_app.version", SEMVER)
+        integer(malibu["minimum_status_reader"], "components.malibu_app.minimum_status_reader", 1, 1)
 
     cli = components["provider_cli"]
     if not isinstance(cli, dict):
@@ -445,6 +493,7 @@ def validate_payload(value: object) -> dict:
     string(cli["version"], "components.provider_cli.version", SEMVER)
 
     include_engine = "malibu_engine" in components
+    include_malibu_app = "malibu_app" in components
     if include_engine:
         engine = components["malibu_engine"]
         if not isinstance(engine, dict):
@@ -540,7 +589,9 @@ def validate_payload(value: object) -> dict:
     )
     if transaction["activation"] != "crash_recoverable_local_activation_group" or transaction["autoupdate_scope"] != "compatibility_cohort":
         fail("signed.transaction: unsupported activation or autoupdate scope")
-    expected_members = list(STAGE_B_ROLLBACK_MEMBERS if include_engine else ROLLBACK_MEMBERS)
+    expected_members = expected_rollback_members(
+        include_engine=include_engine, include_malibu_app=include_malibu_app
+    )
     membership = transaction["membership"]
     if not isinstance(membership, dict):
         fail("signed.transaction.membership: must be an object")
@@ -581,6 +632,7 @@ def validate_payload_artifacts(payload: dict, payload_directory: pathlib.Path) -
         fail(f"payload directory must be a non-symlink directory: {payload_directory}")
     components = payload["components"]
     include_engine = "malibu_engine" in components
+    include_malibu_app = "malibu_app" in components
     descriptors = [
         components["launchd"]["install_contract"],
         components["launchd"]["plist_template"],
@@ -610,7 +662,11 @@ def validate_payload_artifacts(payload: dict, payload_directory: pathlib.Path) -
         if actual != descriptor["sha256"]:
             fail(f"payload artifact digest mismatch: {descriptor['path']}")
         if descriptor["path"] == "compatibility-set-local/updater-rollback.json":
-            validate_rollback_plan(artifact_data, include_engine=include_engine)
+            validate_rollback_plan(
+                artifact_data,
+                include_engine=include_engine,
+                include_malibu_app=include_malibu_app,
+            )
     for name, expected in components["catalog"]["files"].items():
         actual = hashlib.sha256(read_regular(payload_directory / "catalog-release" / name, f"payload catalog {name}")).hexdigest()
         if actual != expected:
@@ -732,12 +788,22 @@ def rollout(policy: str) -> dict:
     fail(f"unsupported provider admission policy: {policy}")
 
 
-def local_artifact(local_directory: pathlib.Path, name: str, *, include_engine: bool = False) -> dict:
+def local_artifact(
+    local_directory: pathlib.Path,
+    name: str,
+    *,
+    include_engine: bool = False,
+    include_malibu_app: bool = True,
+) -> dict:
     table = STAGE_B_LOCAL_ARTIFACT_FILES if include_engine else LOCAL_ARTIFACT_FILES
     filename = table[name]
     data = read_regular(local_directory / filename, f"local compatibility artifact {filename}")
     if name == "updater_metadata":
-        validate_rollback_plan(data, include_engine=include_engine)
+        validate_rollback_plan(
+            data,
+            include_engine=include_engine,
+            include_malibu_app=include_malibu_app,
+        )
     return {
         "path": f"compatibility-set-local/{filename}",
         "sha256": hashlib.sha256(data).hexdigest(),
@@ -748,11 +814,18 @@ def build_manifest(args: argparse.Namespace) -> dict:
     tag = string(args.tag, "tag", TAG)
     commit = string(args.commit, "commit", HEX40)
     repository = string(args.repository, "repository", REPOSITORY)
-    version = tag.removeprefix("v")
-    malibu_app_version = string(
-        args.malibu_app_version or version,
-        "malibu app version",
-        SEMVER,
+    version = tag.removeprefix("engine-").removeprefix("v")
+    include_malibu_app = not bool(getattr(args, "decouple_malibu_app", False))
+    if not include_malibu_app and args.malibu_app_version:
+        fail("--malibu-app-version cannot be combined with --decouple-malibu-app")
+    malibu_app_version = (
+        string(
+            args.malibu_app_version or version,
+            "malibu app version",
+            SEMVER,
+        )
+        if include_malibu_app
+        else None
     )
     provider_cli_version = string(
         args.provider_cli_version or version,
@@ -766,7 +839,9 @@ def build_manifest(args: argparse.Namespace) -> dict:
         SEMVER,
     )
     local_directory = pathlib.Path(args.local_artifacts_directory)
-    rollback_members = list(STAGE_B_ROLLBACK_MEMBERS if include_engine else ROLLBACK_MEMBERS)
+    rollback_members = expected_rollback_members(
+        include_engine=include_engine, include_malibu_app=include_malibu_app
+    )
     components_map = {
         "catalog": catalog_component(
             pathlib.Path(args.catalog_directory),
@@ -783,21 +858,19 @@ def build_manifest(args: argparse.Namespace) -> dict:
         "launchd": {
             "activation": "local",
             "contract": "macprovider.launch-agent.v1",
-            "install_contract": local_artifact(local_directory, "install_contract", include_engine=include_engine),
+            "install_contract": local_artifact(
+                local_directory,
+                "install_contract",
+                include_engine=include_engine,
+                include_malibu_app=include_malibu_app,
+            ),
             "label": "live.malibu.provider",
-            "plist_template": local_artifact(local_directory, "provider_plist_template", include_engine=include_engine),
-        },
-        "malibu_app": {
-            "activation": "cli_owned_if_installed",
-            "bundle_id": "tech.malibu.app",
-            "compatibility_handoff": {
-                "delivery": "signed_dmg_transaction_member",
-                "embedded_manifest_path": "Contents/Resources/compatibility-set.json",
-                "provider_mutation": "forbidden",
-                "reader_compatibility": "backward_compatible",
-            },
-            "minimum_status_reader": 1,
-            "version": malibu_app_version,
+            "plist_template": local_artifact(
+                local_directory,
+                "provider_plist_template",
+                include_engine=include_engine,
+                include_malibu_app=include_malibu_app,
+            ),
         },
         "provider_cli": {
             "activation": "local",
@@ -808,7 +881,12 @@ def build_manifest(args: argparse.Namespace) -> dict:
         },
         "updater_rollback": {
             "activation": "local",
-            "metadata": local_artifact(local_directory, "updater_metadata", include_engine=include_engine),
+            "metadata": local_artifact(
+                local_directory,
+                "updater_metadata",
+                include_engine=include_engine,
+                include_malibu_app=include_malibu_app,
+            ),
             "metadata_version": 1,
             "protocol": "macprovider.compatibility-set-transaction.v1",
         },
@@ -816,11 +894,34 @@ def build_manifest(args: argparse.Namespace) -> dict:
             "activation": "local",
             "contract": "macprovider.exact-service-pid-watchdog.v1",
             "monitored_label": "live.malibu.provider",
-            "plist_template": local_artifact(local_directory, "watchdog_plist_template", include_engine=include_engine),
-            "script": local_artifact(local_directory, "watchdog_script", include_engine=include_engine),
+            "plist_template": local_artifact(
+                local_directory,
+                "watchdog_plist_template",
+                include_engine=include_engine,
+                include_malibu_app=include_malibu_app,
+            ),
+            "script": local_artifact(
+                local_directory,
+                "watchdog_script",
+                include_engine=include_engine,
+                include_malibu_app=include_malibu_app,
+            ),
             "service_label": "live.malibu.provider-watchdog",
         },
     }
+    if include_malibu_app:
+        components_map["malibu_app"] = {
+            "activation": "cli_owned_if_installed",
+            "bundle_id": "tech.malibu.app",
+            "compatibility_handoff": {
+                "delivery": "signed_dmg_transaction_member",
+                "embedded_manifest_path": "Contents/Resources/compatibility-set.json",
+                "provider_mutation": "forbidden",
+                "reader_compatibility": "backward_compatible",
+            },
+            "minimum_status_reader": 1,
+            "version": malibu_app_version,
+        }
     if include_engine:
         components_map["malibu_engine"] = {
             "activation": "local",
@@ -828,7 +929,12 @@ def build_manifest(args: argparse.Namespace) -> dict:
             "designated_identifier": "live.malibu.provider.engine",
             "label": "live.malibu.engine",
             "platform": "darwin-arm64",
-            "plist_template": local_artifact(local_directory, "engine_plist_template", include_engine=True),
+            "plist_template": local_artifact(
+                local_directory,
+                "engine_plist_template",
+                include_engine=True,
+                include_malibu_app=include_malibu_app,
+            ),
             "protocol_version": 2,
             "version": malibu_engine_version,
         }
@@ -951,22 +1057,30 @@ def command_sign(args: argparse.Namespace) -> None:
 def command_validate(args: argparse.Namespace) -> None:
     envelope = validate_envelope(read_regular(pathlib.Path(args.input), "manifest"), args.require_signature)
     release = envelope["signed"]["release"]
-    admission = envelope["signed"]["components"]["coordinator_admission"]["rollout"]
-    checks = (
+    components = envelope["signed"]["components"]
+    admission = components["coordinator_admission"]["rollout"]
+    checks = [
         (args.expected_tag, release["tag"], "release tag"),
         (args.expected_commit, release["commit"], "release commit"),
         (args.expected_provider_admission_policy, admission["mode"], "provider admission policy"),
         (
-            args.expected_malibu_app_version,
-            envelope["signed"]["components"]["malibu_app"]["version"],
-            "Malibu app version",
-        ),
-        (
             args.expected_provider_cli_version,
-            envelope["signed"]["components"]["provider_cli"]["version"],
+            components["provider_cli"]["version"],
             "provider CLI version",
         ),
-    )
+    ]
+    if args.expected_malibu_app_version is not None:
+        if "malibu_app" not in components:
+            fail("Malibu app version check requested, but manifest decouples malibu_app")
+        checks.append(
+            (
+                args.expected_malibu_app_version,
+                components["malibu_app"]["version"],
+                "Malibu app version",
+            )
+        )
+    if getattr(args, "decouple_malibu_app", False) and "malibu_app" in components:
+        fail("expected decoupled manifest without malibu_app component")
     for expected, actual, label in checks:
         if expected is not None and expected != actual:
             fail(f"{label} mismatch: got {actual!r}, expected {expected!r}")
@@ -1019,6 +1133,7 @@ def parser() -> argparse.ArgumentParser:
     generate.add_argument("--commit", required=True)
     generate.add_argument("--repository", default="Augustas11/macprovider")
     generate.add_argument("--malibu-app-version")
+    generate.add_argument("--decouple-malibu-app", action="store_true")
     generate.add_argument("--provider-cli-version")
     generate.add_argument("--include-engine-component", action="store_true")
     generate.add_argument("--malibu-engine-version")
@@ -1045,6 +1160,7 @@ def parser() -> argparse.ArgumentParser:
     validate.add_argument("--expected-tag")
     validate.add_argument("--expected-commit")
     validate.add_argument("--expected-malibu-app-version")
+    validate.add_argument("--decouple-malibu-app", action="store_true")
     validate.add_argument("--expected-provider-cli-version")
     validate.add_argument("--expected-provider-admission-policy", choices=("bridge_required", "strict_post_migration"))
     validate.add_argument("--payload-directory")

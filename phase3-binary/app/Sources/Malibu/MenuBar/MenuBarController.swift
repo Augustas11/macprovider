@@ -12,6 +12,7 @@ final class MenuBarController {
         case openOnboarding
         case pause
         case resume
+        case checkForAppUpdates
         case checkForUpdates
         case updateCLI
         case repairProviderSoftware
@@ -120,6 +121,12 @@ final class MenuBarController {
         cliVersionItem.isEnabled = false
         cliVersionItem.isHidden = true
         menu.addItem(cliVersionItem)
+
+        let appUpdateItem = action("Check for App Updates…", key: "") {
+            self.onAction(.checkForAppUpdates)
+        }
+        appUpdateItem.identifier = .appUpdateAction
+        menu.addItem(appUpdateItem)
 
         let updateItem = action("Check for Updates…", key: "") {
             if AgentSnapshotPresenter.canRepairProviderSoftware(self.latestSnapshot) {
@@ -311,6 +318,7 @@ private extension NSUserInterfaceItemIdentifier {
     static let statusRow = NSUserInterfaceItemIdentifier("malibu.menubar.status")
     static let earningsRow = NSUserInterfaceItemIdentifier("malibu.menubar.earnings")
     static let cliVersionRow = NSUserInterfaceItemIdentifier("malibu.menubar.cliVersion")
+    static let appUpdateAction = NSUserInterfaceItemIdentifier("malibu.menubar.appUpdate")
     static let updateAction = NSUserInterfaceItemIdentifier("malibu.menubar.update")
     static let backlogRow = NSUserInterfaceItemIdentifier("malibu.menubar.backlog")
     static let dismissBacklogBadge = NSUserInterfaceItemIdentifier("malibu.menubar.dismissBacklogBadge")

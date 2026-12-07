@@ -15,12 +15,14 @@ import tempfile
 
 
 EXPECTED_PUBLIC_KEY = "JkTDWnRJfOI3YIlpfJKvasWkxb0O1j/7ObGYiIA7big="
-TAG_PATTERN = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
+EXPECTED_FEED_URL = "https://download.malibu.tech/appcast.xml"
+TAG_PATTERN = re.compile(r"^(?:app-)?v[0-9]+\.[0-9]+\.[0-9]+$")
+SPARKLE_ALLOWED_KEYS = ["SUEnableAutomaticChecks", "SUFeedURL", "SUPublicEDKey"]
 
-# The frozen Sparkle trust anchor is confined to the one-time v1.8.39 bridge for
-# the stranded Malibu 1.8.32 cohort. Per DECISION_CRITERIA Entry 156/158 the
-# source app and every build after v1.8.39 ship key-free, so `prepare` only
-# injects the anchor for v1.8.39 and `verify` requires its absence otherwise.
+# Legacy CLI-owned releases (`vX.Y.Z` without Sparkle.framework) only inject
+# SUPublicEDKey for the one-time v1.8.39 bridge. Standalone `app-vX.Y.Z`
+# releases (and Sparkle-enabled bundles passed --allow-sparkle) embed Sparkle
+# 2.6.4 and verify its Info.plist feed URL, public key, and framework directly.
 BRIDGE_TAG = "v1.8.39"
 BRIDGE_VERSION = "1.8.39"
 
@@ -48,7 +50,7 @@ def require_directory(path: pathlib.Path, label: str) -> None:
         fail(f"{label} must be a non-symlink directory: {path}")
 
 
-def require_app(path: pathlib.Path) -> pathlib.Path:
+def require_app(path: pathlib.Path, *, allow_sparkle: bool = False) -> pathlib.Path:
     try:
         metadata = path.lstat()
     except FileNotFoundError:
@@ -68,12 +70,27 @@ def require_app(path: pathlib.Path) -> pathlib.Path:
             candidate = pathlib.Path(root, name)
             relative = str(candidate.relative_to(path))
             if candidate.is_symlink():
-                symlink_paths.append(relative)
+                # Sparkle.framework uses macOS versioned framework layout symlinks
+                # (Versions/Current -> B, Sparkle -> Versions/Current/Sparkle, etc.).
+                # Only internal framework symlinks resolving inside Sparkle.framework
+                # are allowed when allow_sparkle=True.
+                if allow_sparkle and relative.startswith("Contents/Frameworks/Sparkle.framework/"):
+                    target_resolved = candidate.resolve()
+                    sparkle_root = (contents / "Frameworks" / "Sparkle.framework").resolve()
+                    try:
+                        target_resolved.relative_to(sparkle_root)
+                    except ValueError:
+                        symlink_paths.append(relative)
+                else:
+                    symlink_paths.append(relative)
             if "sparkle" in name.casefold():
                 sparkle_paths.append(relative)
     if symlink_paths:
         fail("Malibu.app contains symlink paths: " + ", ".join(sorted(symlink_paths)))
-    if sparkle_paths:
+    if allow_sparkle:
+        sparkle_framework = contents / "Frameworks" / "Sparkle.framework"
+        require_directory(sparkle_framework, "Malibu.app Sparkle.framework")
+    elif sparkle_paths:
         fail("Malibu.app contains Sparkle runtime paths: " + ", ".join(sorted(sparkle_paths)))
 
     return contents
@@ -118,7 +135,24 @@ def load_plist(path: pathlib.Path) -> tuple[dict[str, object], plistlib.PlistFor
     return document, plist_format, stat.S_IMODE(metadata.st_mode)
 
 
-def validate_identity(document: dict[str, object], expected_tag: str | None) -> tuple[str, str]:
+def expected_build_number(version: str, *, sparkle_app_track: bool = False) -> str:
+    major, minor, patch = (int(part) for part in version.split("."))
+    if sparkle_app_track:
+        if minor >= 1000 or patch >= 1000:
+            fail(f"app-v{version} requires minor and patch < 1000")
+        build = major * 1_000_000 + minor * 1_000 + patch
+        if build <= 0:
+            fail(f"app-v{version} must produce a positive build number")
+        return str(build)
+    return str(patch)
+
+
+def validate_identity(
+    document: dict[str, object],
+    expected_tag: str | None,
+    *,
+    allow_sparkle: bool = False,
+) -> tuple[str, str]:
     identifier = document.get("CFBundleIdentifier")
     executable = document.get("CFBundleExecutable")
     version = document.get("CFBundleShortVersionString")
@@ -129,14 +163,32 @@ def validate_identity(document: dict[str, object], expected_tag: str | None) -> 
         fail("CFBundleShortVersionString is not a semantic version")
     if not isinstance(build, str) or not re.fullmatch(r"[1-9][0-9]*", build):
         fail("CFBundleVersion is not a positive decimal build")
-    if expected_tag is not None and expected_tag != f"v{version}":
-        fail(f"bundle version {version} does not match release tag {expected_tag}")
-    expected_build = str(int(version.rsplit(".", 1)[1]))
-    if build != expected_build:
-        fail(
-            f"release {version} requires bundle version/build "
-            f"{version}/{expected_build}, got {version}/{build}"
-        )
+    if expected_tag is not None:
+        if expected_tag.startswith("app-v"):
+            if expected_tag != f"app-v{version}":
+                fail(f"bundle version {version} does not match release tag {expected_tag}")
+            expected_build = expected_build_number(version, sparkle_app_track=True)
+        else:
+            if expected_tag != f"v{version}":
+                fail(f"bundle version {version} does not match release tag {expected_tag}")
+            expected_build = expected_build_number(version, sparkle_app_track=False)
+        if build != expected_build:
+            fail(
+                f"release {version} requires bundle version/build "
+                f"{version}/{expected_build}, got {version}/{build}"
+            )
+    else:
+        valid_builds = {expected_build_number(version, sparkle_app_track=False)}
+        if allow_sparkle:
+            major, minor, patch = (int(part) for part in version.split("."))
+            if minor < 1000 and patch < 1000:
+                valid_builds.add(expected_build_number(version, sparkle_app_track=True))
+        if build not in valid_builds:
+            expected_build = sorted(valid_builds)[-1]
+            fail(
+                f"release {version} requires bundle version/build "
+                f"{version}/{expected_build}, got {version}/{build}"
+            )
     return version, build
 
 
@@ -172,6 +224,8 @@ def preflight(
     tag: str,
     app: pathlib.Path,
     key_path: pathlib.Path,
+    *,
+    allow_sparkle: bool = False,
 ) -> tuple[
     pathlib.Path,
     str,
@@ -182,28 +236,62 @@ def preflight(
     str,
 ]:
     if TAG_PATTERN.fullmatch(tag) is None:
-        fail("release tag must be vX.Y.Z")
-    contents = require_app(app)
+        fail("release tag must be app-vX.Y.Z or vX.Y.Z")
+    sparkle_mode = allow_sparkle or tag.startswith("app-v")
+    contents = require_app(app, allow_sparkle=sparkle_mode)
     key = load_frozen_key(key_path)
     info = contents / "Info.plist"
     document, plist_format, mode = load_plist(info)
-    version, build = validate_identity(document, tag)
+    version, build = validate_identity(document, tag, allow_sparkle=sparkle_mode)
     found = legacy_update_keys(document)
-    if found:
-        fail("source Malibu app unexpectedly contains legacy update keys: " + ", ".join(found))
-    print(
-        f"preflighted Malibu {version}/{build} for {tag} without legacy "
-        "app-update authority"
-    )
+    if sparkle_mode:
+        validate_sparkle_plist(document, found, key)
+        print(f"preflighted Sparkle-enabled Malibu {version}/{build} for {tag}")
+    else:
+        if found:
+            fail("source Malibu app unexpectedly contains legacy update keys: " + ", ".join(found))
+        print(
+            f"preflighted Malibu {version}/{build} for {tag} without legacy "
+            "app-update authority"
+        )
     return contents, key, document, plist_format, mode, version, build
 
 
-def prepare(tag: str, app: pathlib.Path, key_path: pathlib.Path) -> None:
+def validate_sparkle_plist(
+    document: dict[str, object], found: list[str], key: str
+) -> None:
+    if found != SPARKLE_ALLOWED_KEYS:
+        fail(
+            "Sparkle Malibu.app must contain exact SU* keys "
+            f"{SPARKLE_ALLOWED_KEYS}, got {found}"
+        )
+    if document.get("SUEnableAutomaticChecks") is not True:
+        fail("Sparkle Malibu.app must set SUEnableAutomaticChecks = true")
+    if document.get("SUFeedURL") != EXPECTED_FEED_URL:
+        fail(f"Sparkle Malibu.app must set SUFeedURL = {EXPECTED_FEED_URL}")
+    if document.get("SUPublicEDKey") != key:
+        fail("Sparkle Malibu.app SUPublicEDKey differs from the expected Ed25519 key")
+
+
+def prepare(
+    tag: str,
+    app: pathlib.Path,
+    key_path: pathlib.Path,
+    *,
+    allow_sparkle: bool = False,
+) -> None:
+    sparkle_mode = allow_sparkle or tag.startswith("app-v")
     contents, key, document, plist_format, mode, _, _ = preflight(
         tag,
         app,
         key_path,
+        allow_sparkle=sparkle_mode,
     )
+
+    if sparkle_mode:
+        verify(app, key_path, allow_sparkle=True, expected_tag=tag)
+        print(f"verified standalone Sparkle posture for {tag}")
+        return
 
     if tag != BRIDGE_TAG:
         # Builds after the one-time v1.8.39 bridge ship key-free. Preflight has
@@ -219,12 +307,24 @@ def prepare(tag: str, app: pathlib.Path, key_path: pathlib.Path) -> None:
     print(f"injected frozen Malibu Sparkle trust anchor into {tag}")
 
 
-def verify(app: pathlib.Path, key_path: pathlib.Path) -> None:
-    contents = require_app(app)
+def verify(
+    app: pathlib.Path,
+    key_path: pathlib.Path,
+    *,
+    allow_sparkle: bool = False,
+    expected_tag: str | None = None,
+) -> None:
+    sparkle_mode = allow_sparkle or (expected_tag is not None and expected_tag.startswith("app-v"))
+    contents = require_app(app, allow_sparkle=sparkle_mode)
     key = load_frozen_key(key_path)
     document, _, _ = load_plist(contents / "Info.plist")
-    version, build = validate_identity(document, None)
+    version, _ = validate_identity(document, expected_tag, allow_sparkle=sparkle_mode)
     found = legacy_update_keys(document)
+
+    if sparkle_mode:
+        validate_sparkle_plist(document, found, key)
+        print(f"verified Sparkle Malibu {version} trust posture")
+        return
 
     if version == BRIDGE_VERSION:
         if found != ["SUPublicEDKey"] or document.get("SUPublicEDKey") != key:
@@ -251,26 +351,45 @@ def parse_args() -> argparse.Namespace:
     prepare_parser.add_argument("tag")
     prepare_parser.add_argument("app", type=pathlib.Path)
     prepare_parser.add_argument("public_key", type=pathlib.Path)
+    prepare_parser.add_argument("--allow-sparkle", action="store_true")
 
     preflight_parser = subparsers.add_parser("preflight")
     preflight_parser.add_argument("tag")
     preflight_parser.add_argument("app", type=pathlib.Path)
     preflight_parser.add_argument("public_key", type=pathlib.Path)
+    preflight_parser.add_argument("--allow-sparkle", action="store_true")
 
     verify_parser = subparsers.add_parser("verify")
     verify_parser.add_argument("app", type=pathlib.Path)
     verify_parser.add_argument("public_key", type=pathlib.Path)
+    verify_parser.add_argument("--allow-sparkle", action="store_true")
+    verify_parser.add_argument("--expected-tag")
     return parser.parse_args()
 
 
 def main() -> None:
     arguments = parse_args()
     if arguments.command == "prepare":
-        prepare(arguments.tag, arguments.app, arguments.public_key)
+        prepare(
+            arguments.tag,
+            arguments.app,
+            arguments.public_key,
+            allow_sparkle=arguments.allow_sparkle,
+        )
     elif arguments.command == "preflight":
-        preflight(arguments.tag, arguments.app, arguments.public_key)
+        preflight(
+            arguments.tag,
+            arguments.app,
+            arguments.public_key,
+            allow_sparkle=arguments.allow_sparkle,
+        )
     else:
-        verify(arguments.app, arguments.public_key)
+        verify(
+            arguments.app,
+            arguments.public_key,
+            allow_sparkle=arguments.allow_sparkle,
+            expected_tag=arguments.expected_tag,
+        )
 
 
 if __name__ == "__main__":

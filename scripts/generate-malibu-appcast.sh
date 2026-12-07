@@ -7,15 +7,14 @@
 #   - SPARKLE_EDDSA_PRIVATE_KEY (base64 Ed25519 seed) or SPARKLE_PRIVATE_KEY_FILE
 #   - curl + tar (reviewed Sparkle release tools downloaded on demand)
 #
-# Malibu remains free of Sparkle runtime and feed URLs. Release signing injects
-# only the frozen SUPublicEDKey so older Sparkle clients can validate the target
-# bundle after extraction and then land on the CLI-owned update path.
+# Malibu appcast publisher supports independent `app-vX.Y.Z` Sparkle releases
+# as well as legacy `vX.Y.Z` bridge tags.
 
 set -euo pipefail
 
 tag="${1:-}"
-[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-  echo "usage: $0 vX.Y.Z" >&2
+[[ "$tag" =~ ^(app-)?v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+  echo "usage: $0 [app-]vX.Y.Z" >&2
   exit 2
 }
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"

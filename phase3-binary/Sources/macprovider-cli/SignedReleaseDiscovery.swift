@@ -129,12 +129,13 @@ struct SignedReleaseDiscoveryHead: Equatable, Sendable {
 
     private static func targetVersion(fromCompatibilitySetID setID: String) throws -> String {
         guard let tagRange = setID.range(
-            of: #":v[0-9]+\.[0-9]+\.[0-9]+@"#,
+            of: #":(?:engine-)?v[0-9]+\.[0-9]+\.[0-9]+@"#,
             options: .regularExpression
         ) else {
             throw UpdateError.discoveryHeadInvalid("target_version")
         }
-        let raw = String(setID[tagRange].dropFirst(2).dropLast())
+        let rawTag = String(setID[tagRange].dropFirst().dropLast())
+        let raw = rawTag.hasPrefix("engine-v") ? String(rawTag.dropFirst("engine-v".count)) : String(rawTag.dropFirst())
         return try AutoUpdateRecommendation.validate(raw).normalized
     }
 

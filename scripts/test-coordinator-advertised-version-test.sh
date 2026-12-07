@@ -162,22 +162,31 @@ grep -q "Malibu is stamped $binary_version build " <<<"$stamp_output"
 stamp_helper="$repo_root/scripts/malibu-app-version.sh"
 [[ "$(bash "$stamp_helper" v1.8.251)" == "1.8.251 251" ]]
 [[ "$(bash "$stamp_helper" v2.10.7)" == "2.10.7 7" ]]
+[[ "$(bash "$stamp_helper" app-v1.9.0)" == "1.9.0 1009000" ]]
+[[ "$(bash "$stamp_helper" app-v2.10.7)" == "2.10.7 2010007" ]]
 read -r stamped_version stamped_build <<<"$(bash "$stamp_helper" "v$binary_version")"
-# The release trust-anchor preflight accepts exactly the helper's stamp.
+read -r app_track_version app_track_build <<<"$(bash "$stamp_helper" "app-v$binary_version")"
+# The release trust-anchor preflight accepts both legacy v* and Sparkle app-v* stamps.
 python3 -c '
 import importlib.util, sys
 path = sys.argv[1]
 spec = importlib.util.spec_from_file_location("trust_anchor", path)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-version, build = sys.argv[2], sys.argv[3]
+version, build, app_version, app_build = sys.argv[2:6]
 module.validate_identity(
     {"CFBundleIdentifier": "tech.malibu.app", "CFBundleExecutable": "Malibu",
      "CFBundleShortVersionString": version, "CFBundleVersion": build},
     "v" + version,
 )
-' "$repo_root/scripts/prepare-malibu-bootstrap-trust-anchor.py" "$stamped_version" "$stamped_build"
-for bad_tag in 1.8.251 v1.8 v1.8.251-rc1 v1.9.0 v0.0.0 v01.8.2 "v1.8.2;id" "v1.8.2 x" ""; do
+module.validate_identity(
+    {"CFBundleIdentifier": "tech.malibu.app", "CFBundleExecutable": "Malibu",
+     "CFBundleShortVersionString": app_version, "CFBundleVersion": app_build},
+    "app-v" + app_version,
+)
+' "$repo_root/scripts/prepare-malibu-bootstrap-trust-anchor.py" \
+  "$stamped_version" "$stamped_build" "$app_track_version" "$app_track_build"
+for bad_tag in 1.8.251 v1.8 v1.8.251-rc1 v1.9.0 v0.0.0 app-v0.0.0 app-v1.1000.0 app-v1.0.1000 v01.8.2 "v1.8.2;id" "v1.8.2 x" ""; do
   if bash "$stamp_helper" "$bad_tag" >/dev/null 2>&1; then
     echo "Malibu app stamp helper accepted invalid tag: $bad_tag" >&2
     exit 1

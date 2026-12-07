@@ -17,7 +17,7 @@ sha_source="$7"
 
 [[ "$webroot" == /* ]] || die "webroot must be an absolute path"
 [[ "$webroot" =~ ^/[A-Za-z0-9._/-]+$ && "$webroot" != *'/../'* && "$webroot" != */.. ]] || die "unsafe webroot"
-[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "tag must be vX.Y.Z"
+[[ "$tag" =~ ^(app-)?v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "tag must be app-vX.Y.Z or vX.Y.Z"
 [[ "$release_id" =~ ^[0-9a-f]{64}$ ]] || die "publication id must be a full content digest"
 
 testing="${MALIBU_PUBLICATION_TESTING:-0}"
@@ -39,7 +39,7 @@ import stat
 import sys
 
 FROZEN_BRIDGE_APPCAST_SHA256 = "94ecf57584a2a203336d3219ea42dec1945bae2e123cfce0b1b39f8e0231d83c"
-EXPECTED_REPOSITORY = "Augustas11/macprovider"
+ALLOWED_REPOSITORIES = {"Augustas11/macprovider", "MalibuAI/malibu-apple"}
 
 testing, trusted_uid, manifest_name, dmg_name, appcast_name, sha_name, tag, publication_id = sys.argv[1:]
 trusted_uid = int(trusted_uid)
@@ -56,7 +56,7 @@ for path in paths:
 manifest = json.loads(paths[0].read_text(encoding="utf-8"))
 if manifest.get("schema_version") != 1 or manifest.get("tag") != tag or manifest.get("publication_id") != publication_id:
     raise SystemExit("publication manifest identity mismatch")
-if manifest.get("repository") != EXPECTED_REPOSITORY:
+if manifest.get("repository") not in ALLOWED_REPOSITORIES:
     raise SystemExit("publication repository is not the expected Malibu repository")
 if manifest.get("prerelease") is not False:
     raise SystemExit("prerelease must not publish the stable Malibu feed")
@@ -67,7 +67,11 @@ appcast_digest = hashlib.sha256(paths[2].read_bytes()).hexdigest()
 dmg_row = assets.get(dmg_asset_name) if isinstance(assets, dict) else None
 if not isinstance(dmg_row, dict) or dmg_row.get("sha256") != dmg_digest or type(dmg_row.get("id")) is not int:
     raise SystemExit(f"publication manifest does not bind {dmg_asset_name}")
-if tag == "v1.8.39":
+if tag == "v1.8.39" or tag.startswith("app-v"):
+    if tag.startswith("app-v"):
+        major, minor, patch = (int(part) for part in tag[len("app-v"):].split("."))
+        if minor >= 1000 or patch >= 1000 or (major * 1_000_000 + minor * 1_000 + patch) <= 0:
+            raise SystemExit("independent Malibu app publication tag is invalid")
     appcast_row = assets.get("appcast.xml") if isinstance(assets, dict) else None
     if not isinstance(appcast_row, dict) or appcast_row.get("sha256") != appcast_digest or type(appcast_row.get("id")) is not int:
         raise SystemExit("publication manifest does not bind appcast.xml")
@@ -184,10 +188,13 @@ candidate = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 current = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
 def tag_version(row, label):
     tag = row.get("tag")
-    if not isinstance(tag, str) or not tag.startswith("v"):
+    if not isinstance(tag, str):
+        raise SystemExit(f"{label} publication tag is invalid")
+    raw = tag[len("app-v"):] if tag.startswith("app-v") else (tag[1:] if tag.startswith("v") else None)
+    if raw is None:
         raise SystemExit(f"{label} publication tag is invalid")
     try:
-        version = tuple(int(part) for part in tag[1:].split("."))
+        version = tuple(int(part) for part in raw.split("."))
     except ValueError:
         raise SystemExit(f"{label} publication tag is invalid")
     if len(version) != 3:
@@ -196,6 +203,17 @@ def tag_version(row, label):
 
 if candidate.get("publication_id") == current.get("publication_id"):
     raise SystemExit(0)
+candidate_tag = candidate.get("tag", "")
+current_tag = current.get("tag", "")
+if isinstance(candidate_tag, str) and candidate_tag.startswith("app-v"):
+    # Independent Sparkle app track (`app-vX.Y.Z`) supersedes legacy `v1.8.x`
+    # bridge builds cleanly and must strictly advance within `app-v*`.
+    if isinstance(current_tag, str) and current_tag.startswith("app-v"):
+        if tag_version(candidate, "candidate") <= tag_version(current, "current"):
+            raise SystemExit("publication version did not advance")
+    raise SystemExit(0)
+if isinstance(current_tag, str) and current_tag.startswith("app-v"):
+    raise SystemExit("legacy publication cannot supersede independent app-v release")
 candidate_sequence = candidate.get("release_sequence")
 current_sequence = current.get("release_sequence")
 if candidate_sequence is None and candidate.get("tag") == current.get("tag") == "v1.8.39":

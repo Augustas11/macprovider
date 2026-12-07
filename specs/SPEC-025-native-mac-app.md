@@ -1,6 +1,18 @@
 # SPEC-025 — Native Mac App (signed `.dmg`, native Mac app with menu-bar presence)
 
-Status: DRAFT v0.51.0 · Owner: @Augustas11 · Target: 2026 Q3
+Status: DRAFT v0.52.0 · Owner: @Augustas11 · Target: 2026 Q3
+
+**Change log v0.52.0 (2026-12-07, Related: #2717):**
+Decouples `Malibu.app` onto an independent Sparkle 2.6.4 auto-update track
+(`app-vX.Y.Z`, monotonic build `X * 1_000_000 + Y * 1_000 + Z`, feed
+`https://download.malibu.tech/appcast.xml`, pinned Ed25519 key
+`JkTDWnRJfOI3YIlpfJKvasWkxb0O1j/7ObGYiIA7big=`), removing coordinator
+compatibility pinning and bundled CLI / `compatibility-set.json` requirements
+from standalone `Malibu.app` releases (`malibu-release.yml`). `malibu-engine`
+adds an independent signed release train (`engine-vX.Y.Z`), and `macprovider-cli`
+updates preserve bundled `Malibu.app` when `SUFeedURL` is present and accept
+decoupled compatibility sets omitting `malibu_app`. Historical v0.13–v0.29
+entries below remain as the record of the earlier CLI-coupled bridge.
 
 **Change log v0.51.0 (2026-12-06, Related: #2672, #2669):**
 Consolidates the sidebar from 11 entries to 7 primary sections (`Chat`, `Apps`,

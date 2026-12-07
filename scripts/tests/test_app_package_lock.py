@@ -1,4 +1,4 @@
-"""Build-free regressions for the app's reviewed dependency exception."""
+"""Build-free regressions for the app's reviewed dependency allowlist."""
 import importlib.util
 import json
 import pathlib
@@ -29,21 +29,29 @@ class AppPackageLockTests(unittest.TestCase):
         edit(lock)
         path.write_text(json.dumps(lock))
 
-    def test_only_reviewed_package_passes(self):
+    def test_reviewed_packages_pass(self):
         guard.verify(self.app)
 
-    def test_second_package_is_rejected(self):
-        self.mutate_project("packages:\n", "packages:\n  Other:\n    url: https://example.invalid/Other\n    exactVersion: 1.0.0\n")
+    def test_extra_package_is_rejected(self):
+        self.mutate_project(
+            "packages:\n",
+            "packages:\n  Other:\n    url: https://example.invalid/Other\n    exactVersion: 1.0.0\n",
+        )
         with self.assertRaises(ValueError):
             guard.verify(self.app)
 
-    def test_other_version_is_rejected(self):
+    def test_other_swiftterm_version_is_rejected(self):
         self.mutate_project("exactVersion: 1.2.5", "exactVersion: 1.2.6")
         with self.assertRaises(ValueError):
             guard.verify(self.app)
 
-    def test_updater_is_rejected(self):
-        self.mutate_project("SwiftTerm", "Sparkle")
+    def test_other_sparkle_version_is_rejected(self):
+        self.mutate_project("exactVersion: 2.6.4", "exactVersion: 2.6.5")
+        with self.assertRaises(ValueError):
+            guard.verify(self.app)
+
+    def test_unreviewed_linked_package_is_rejected(self):
+        self.mutate_project("- package: Sparkle", "- package: Unreviewed")
         with self.assertRaises(ValueError):
             guard.verify(self.app)
 
@@ -63,7 +71,7 @@ class AppPackageLockTests(unittest.TestCase):
             guard.verify(self.app)
 
     def test_other_resolved_version_is_rejected(self):
-        self.mutate_lock(lambda lock: lock["pins"][0]["state"].update(version="1.2.6"))
+        self.mutate_lock(lambda lock: lock["pins"][0]["state"].update(version="9.9.9"))
         with self.assertRaises(ValueError):
             guard.verify(self.app)
 

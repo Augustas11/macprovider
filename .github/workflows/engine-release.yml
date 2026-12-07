@@ -1,0 +1,394 @@
+name: Release malibu-engine independently
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Create a private candidate or publish the exact accepted candidate"
+        required: true
+        type: choice
+        options:
+          - candidate
+          - publish
+      version:
+        description: "malibu-engine marketing version without engine-v prefix (X.Y.Z)"
+        required: true
+        type: string
+      source_commit:
+        description: "Exact reviewed origin/main commit"
+        required: true
+        type: string
+      candidate_run_id:
+        description: "Candidate workflow run ID; required only for publish"
+        required: false
+        type: string
+      expected_archive_sha256:
+        description: "Accepted malibu-engine tarball SHA-256; required only for publish"
+        required: false
+        type: string
+      physical_acceptance_confirmed:
+        description: "Confirm the exact candidate passed verification"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-release-engine-v${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  TEAM_ID: YF7XNRJUG4
+
+jobs:
+  build_candidate:
+    name: Build exact unsigned malibu-engine candidate
+    if: inputs.operation == 'candidate'
+    runs-on: macos-26
+    permissions:
+      contents: read
+    outputs:
+      artifact_name: ${{ steps.source.outputs.artifact_name }}
+    steps:
+      - name: Checkout reviewed main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source_commit }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify independent engine release source
+        id: source
+        shell: bash
+        env:
+          ENGINE_VERSION: ${{ inputs.version }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$ENGINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          engine_tag="engine-v${ENGINE_VERSION}"
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_SHA" = "$SOURCE_COMMIT"
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          git fetch --quiet --no-tags origin refs/heads/main:refs/remotes/origin/main
+          test "$(git rev-parse refs/remotes/origin/main)" = "$SOURCE_COMMIT"
+          if git ls-remote --exit-code --tags origin "refs/tags/${engine_tag}" >/dev/null 2>&1; then
+            echo "::error::release tag ${engine_tag} already exists" >&2
+            exit 1
+          fi
+          if gh release view "${engine_tag}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release ${engine_tag} already exists" >&2
+            exit 1
+          fi
+          echo "artifact_name=malibu-engine-${engine_tag}-${SOURCE_COMMIT}" >> "$GITHUB_OUTPUT"
+
+      - name: Select reviewed release toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+          bash scripts/verify-release-toolchain.sh "$RUNNER_TEMP/release-toolchain.json"
+          bash scripts/verify-app-build-inputs.sh "${{ inputs.source_commit }}"
+
+      - name: Build unsigned malibu-engine payload
+        shell: bash
+        env:
+          ENGINE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          engine_tag="engine-v${ENGINE_VERSION}"
+          MACPROVIDER_PACKAGE_BUILD_ARCH=arm64 \
+          MACPROVIDER_ENGINE_DERIVED_DATA="$RUNNER_TEMP/engine-derived" \
+          MACPROVIDER_ENGINE_OUT_DIR="$RUNNER_TEMP/engine-out" \
+            bash scripts/package-engine.sh "$engine_tag"
+          cp "$RUNNER_TEMP/engine-out/malibu-engine-${engine_tag}-darwin-arm64.tar.gz" \
+            "$RUNNER_TEMP/malibu-engine-unsigned.tar.gz"
+          rm -rf "$RUNNER_TEMP/engine-derived" "$RUNNER_TEMP/engine-out"
+
+      - name: Upload unsigned reviewed engine payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unsigned-${{ steps.source.outputs.artifact_name }}
+          path: ${{ runner.temp }}/malibu-engine-unsigned.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  sign_candidate:
+    name: Sign private malibu-engine candidate
+    if: inputs.operation == 'candidate'
+    needs: build_candidate
+    runs-on: macos-15
+    environment: production-release
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout reviewed main signer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source_commit }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download unsigned reviewed engine payload
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: unsigned-${{ needs.build_candidate.outputs.artifact_name }}
+          path: ${{ runner.temp }}/unsigned
+
+      - name: Reverify source and protected posture
+        shell: bash
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          GH_TOKEN: ${{ secrets.RELEASE_POSTURE_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_SHA" = "$SOURCE_COMMIT"
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          git fetch --quiet --no-tags origin refs/heads/main:refs/remotes/origin/main
+          test "$(git rev-parse refs/remotes/origin/main)" = "$SOURCE_COMMIT"
+          bash scripts/verify-github-release-posture.sh \
+            "$GITHUB_REPOSITORY" production-release 28995904
+
+      - name: Import Developer ID identity
+        shell: bash
+        env:
+          APPLE_DEVELOPER_ID_CERT_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$APPLE_DEVELOPER_ID_CERT_P12_BASE64"
+          test -n "$APPLE_DEVELOPER_ID_CERT_PASSWORD"
+          signing_tmp="$(mktemp -d)"
+          keychain_pass="$(openssl rand -hex 16)"
+          echo "SIGNING_TMP=$signing_tmp" >> "$GITHUB_ENV"
+          security create-keychain -p "$keychain_pass" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "$keychain_pass" build.keychain
+          security set-keychain-settings -lut 3600 build.keychain
+          printf '%s' "$APPLE_DEVELOPER_ID_CERT_P12_BASE64" | base64 -d > "$signing_tmp/cert.p12"
+          security import "$signing_tmp/cert.p12" \
+            -k build.keychain \
+            -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$keychain_pass" build.keychain
+
+      - name: Sign, notarize, and package malibu-engine
+        shell: bash
+        env:
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
+          MACPROVIDER_RELEASE_SIGNING_KEY_PEM: ${{ secrets.MACPROVIDER_RELEASE_SIGNING_KEY_PEM }}
+          ENGINE_VERSION: ${{ inputs.version }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          test "$APPLE_NOTARY_TEAM_ID" = "$TEAM_ID"
+          test -n "$APPLE_NOTARY_APPLE_ID"
+          test -n "$APPLE_NOTARY_PASSWORD"
+          test -n "$MACPROVIDER_RELEASE_SIGNING_KEY_PEM"
+          signing_id="$(security find-identity -v -p codesigning build.keychain | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
+          test -n "$signing_id"
+
+          stage="$RUNNER_TEMP/engine-stage"
+          dist="$RUNNER_TEMP/candidate"
+          mkdir -p "$stage" "$dist"
+          tar -xzf "$RUNNER_TEMP/unsigned/malibu-engine-unsigned.tar.gz" -C "$stage"
+          engine="$stage/malibu-engine"
+          test -f "$engine" -a -x "$engine"
+          test -s "$stage/THIRD-PARTY-NOTICES.txt"
+          test -f "$stage/mlx.metallib"
+
+          codesign --force \
+            --options runtime \
+            --timestamp \
+            --identifier live.malibu.provider.engine \
+            --sign "$signing_id" \
+            "$engine"
+          codesign --verify --strict --verbose=2 "$engine"
+          bash scripts/check-hardened-runtime.sh "$engine"
+          codesign --verify --strict --verbose=2 \
+            -R="identifier \"live.malibu.provider.engine\" and anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\"" \
+            "$engine"
+          codesign --force --timestamp --sign "$signing_id" "$stage/mlx.metallib"
+          while IFS= read -r -d '' nested_bundle; do
+            codesign --force --timestamp --sign "$signing_id" "$nested_bundle"
+          done < <(find "$stage" -mindepth 1 -maxdepth 1 -type d -name '*.bundle' -print0)
+
+          notary_zip="$RUNNER_TEMP/malibu-engine-notary.zip"
+          /usr/bin/ditto -c -k --keepParent "$engine" "$notary_zip"
+          scripts/notarytool-submit-with-retry.sh "$notary_zip" \
+            --apple-id "$APPLE_NOTARY_APPLE_ID" \
+            --password "$APPLE_NOTARY_PASSWORD" \
+            --team-id "$APPLE_NOTARY_TEAM_ID" \
+            --wait
+          rm -f "$notary_zip"
+
+          engine_tag="engine-v${ENGINE_VERSION}"
+          members=(malibu-engine mlx.metallib THIRD-PARTY-NOTICES.txt)
+          for bundle in mlx-swift_Cmlx.bundle swift-nio_NIOPosix.bundle; do
+            if [[ -d "$stage/$bundle" ]]; then
+              members+=("$bundle")
+            fi
+          done
+          archive_name="malibu-engine-${engine_tag}-darwin-arm64.tar.gz"
+          archive="$dist/$archive_name"
+          tar czf "$archive" -C "$stage" "${members[@]}"
+          archive_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
+          printf '%s  %s\n' "$archive_sha" "$archive_name" > "$archive.sha256"
+          reported_version="$("$engine" --version | tr -d '\r\n')"
+          ENGINE_TAG="$engine_tag" ENGINE_VERSION="$ENGINE_VERSION" \
+          ENGINE_REPORTED_VERSION="$reported_version" SOURCE_COMMIT="$SOURCE_COMMIT" \
+          TEAM_ID="$TEAM_ID" ARCHIVE_NAME="$archive_name" ARCHIVE_SHA256="$archive_sha" \
+          GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+          python3 - "$dist/candidate-manifest.json" <<'PY'
+          import json, os, sys
+          manifest = {
+              "schema_version": 1,
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "source_commit": os.environ["SOURCE_COMMIT"],
+              "tag": os.environ["ENGINE_TAG"],
+              "engine_version": os.environ["ENGINE_VERSION"],
+              "engine_reported_version": os.environ["ENGINE_REPORTED_VERSION"],
+              "designated_identifier": "live.malibu.provider.engine",
+              "team_id": os.environ["TEAM_ID"],
+              "archive_asset": os.environ["ARCHIVE_NAME"],
+              "archive_sha256": os.environ["ARCHIVE_SHA256"],
+              "candidate_run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "candidate_run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "notarization": "accepted",
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as output:
+              json.dump(manifest, output, sort_keys=True, indent=2)
+              output.write("\n")
+          PY
+          (
+            cd "$dist"
+            shasum -a 256 "$archive_name" candidate-manifest.json > checksums.txt
+          )
+          key_file="$SIGNING_TMP/release-signing.pem"
+          ( umask 077; printf '%s\n' "$MACPROVIDER_RELEASE_SIGNING_KEY_PEM" > "$key_file" )
+          openssl pkeyutl -sign -inkey "$key_file" -rawin -in "$dist/checksums.txt" -out "$dist/checksums.txt.sig"
+          rm -f "$key_file"
+          openssl pkeyutl -verify -pubin -inkey security/release-signing-public.pem -rawin -in "$dist/checksums.txt" -sigfile "$dist/checksums.txt.sig"
+
+      - name: Upload private signed engine candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ needs.build_candidate.outputs.artifact_name }}
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Clean signing material
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain build.keychain >/dev/null 2>&1 || true
+          rm -rf "${SIGNING_TMP:-}"
+
+  publish:
+    name: Publish accepted malibu-engine candidate
+    if: inputs.operation == 'publish'
+    runs-on: macos-15
+    environment: production-release
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Checkout exact release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate publication authority and source
+        shell: bash
+        env:
+          ENGINE_VERSION: ${{ inputs.version }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          EXPECTED_ARCHIVE_SHA256: ${{ inputs.expected_archive_sha256 }}
+          PHYSICAL_ACCEPTANCE_CONFIRMED: ${{ inputs.physical_acceptance_confirmed }}
+          GH_TOKEN: ${{ secrets.RELEASE_POSTURE_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$PHYSICAL_ACCEPTANCE_CONFIRMED" = true
+          [[ "$ENGINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CANDIDATE_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$EXPECTED_ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          tag="engine-v${ENGINE_VERSION}"
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          git fetch --quiet origin refs/heads/main:refs/remotes/origin/main "refs/tags/${tag}:refs/tags/${tag}"
+          test "$(git rev-list -n 1 "${tag}")" = "$SOURCE_COMMIT"
+          git merge-base --is-ancestor "$SOURCE_COMMIT" refs/remotes/origin/main
+          git merge-base --is-ancestor "$SOURCE_COMMIT" "$GITHUB_SHA"
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          bash scripts/verify-github-release-posture.sh \
+            "$GITHUB_REPOSITORY" production-release 28995904
+
+      - name: Download exact private engine candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: malibu-engine-engine-v${{ inputs.version }}-${{ inputs.source_commit }}
+          path: ${{ runner.temp }}/candidate
+          run-id: ${{ inputs.candidate_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Reverify candidate bytes and publish immutable release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENGINE_VERSION: ${{ inputs.version }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          EXPECTED_ARCHIVE_SHA256: ${{ inputs.expected_archive_sha256 }}
+        run: |
+          set -euo pipefail
+          tag="engine-v${ENGINE_VERSION}"
+          candidate="$RUNNER_TEMP/candidate"
+          archive_name="malibu-engine-${tag}-darwin-arm64.tar.gz"
+          archive="$candidate/$archive_name"
+          test -f "$archive"
+          test "$(shasum -a 256 "$archive" | awk '{print $1}')" = "$EXPECTED_ARCHIVE_SHA256"
+          grep -qx "$EXPECTED_ARCHIVE_SHA256  $archive_name" "$archive.sha256"
+          openssl pkeyutl -verify -pubin -inkey security/release-signing-public.pem -rawin -in "$candidate/checksums.txt" -sigfile "$candidate/checksums.txt.sig"
+          ( cd "$candidate" && shasum -a 256 -c checksums.txt )
+          stage="$RUNNER_TEMP/engine-verify"
+          mkdir -p "$stage"
+          tar -xzf "$archive" -C "$stage"
+          codesign --verify --strict --verbose=2 \
+            -R="identifier \"live.malibu.provider.engine\" and anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\"" \
+            "$stage/malibu-engine"
+          bash scripts/check-hardened-runtime.sh "$stage/malibu-engine"
+          rm -rf "$stage"
+          gh release create "$tag" \
+            "$archive" \
+            "$archive.sha256" \
+            "$candidate/candidate-manifest.json" \
+            "$candidate/checksums.txt" \
+            "$candidate/checksums.txt.sig" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "malibu-engine ${tag}" \
+            --notes "Standalone signed malibu-engine ${tag} from commit ${SOURCE_COMMIT}." \
+            --target "$SOURCE_COMMIT" \
+            --verify-tag \
+            --latest=false \
+            --draft
+          release_id="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)"
+          gh api --method PATCH -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/releases/$release_id" \
+            -F draft=false -F prerelease=false -f make_latest=false >/dev/null
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,isDraft,tagName,assets

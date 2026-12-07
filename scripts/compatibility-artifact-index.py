@@ -28,14 +28,15 @@ REQUIRED_ROLES = (
     "coordinator",
     "coordinator_cli",
     "gateway",
-    "malibu_app",
     "pearl_metadata",
     "pearl_metadata_signature",
     "provider_cli",
 )
+OPTIONAL_ROLES = ("malibu_app",)
+ALLOWED_ROLES = REQUIRED_ROLES + OPTIONAL_ROLES
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
-TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
+TAG = re.compile(r"(?:engine-)?v[0-9]+\.[0-9]+\.[0-9]+")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 ASSET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,255}")
 MAX_JSON_BYTES = 1_048_576
@@ -141,11 +142,11 @@ def parse_artifacts(values: list[str]) -> dict[str, pathlib.Path]:
     result: dict[str, pathlib.Path] = {}
     for value in values:
         role, separator, name = value.partition("=")
-        if not separator or role not in REQUIRED_ROLES or role in result or not name:
+        if not separator or role not in ALLOWED_ROLES or role in result or not name:
             fail(f"invalid or duplicate artifact mapping: {value!r}")
         result[role] = pathlib.Path(name)
-    if set(result) != set(REQUIRED_ROLES):
-        fail("artifact mappings do not contain the exact required roles")
+    if not set(REQUIRED_ROLES).issubset(result) or not set(result).issubset(ALLOWED_ROLES):
+        fail("artifact mappings do not contain the required roles")
     names = [path.name for path in result.values()]
     if len(names) != len(set(names)):
         fail("artifact mappings contain duplicate asset names")
@@ -196,10 +197,15 @@ def validate_index(
         fail("artifact index: compatibility manifest digest differs")
 
     rows = value.get("artifacts")
-    if not isinstance(rows, dict) or set(rows) != set(REQUIRED_ROLES):
+    if (
+        not isinstance(rows, dict)
+        or not set(REQUIRED_ROLES).issubset(rows)
+        or not set(rows).issubset(ALLOWED_ROLES)
+        or set(rows) != set(artifacts)
+    ):
         fail("artifact index: artifact roles differ from the supported contract")
     seen_names: set[str] = set()
-    for role in REQUIRED_ROLES:
+    for role in rows:
         row = rows.get(role)
         if not isinstance(row, dict):
             fail(f"artifact index: invalid {role} row")

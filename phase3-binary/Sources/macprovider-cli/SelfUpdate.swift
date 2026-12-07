@@ -536,13 +536,13 @@ struct SelfUpdate {
         let canonicalTarballName = "macprovider-cli-\(release.tagName)-darwin-arm64.tar.gz"
         let canonicalMalibuDMGName = "Malibu-\(release.tagName).dmg"
         guard let tarball = release.assets.first(where: { $0.name == canonicalTarballName }),
-              let malibuDMG = release.assets.first(where: { $0.name == canonicalMalibuDMGName }),
               let artifactIndex = release.assets.first(where: { $0.name == CompatibilityArtifactIndex.fileName }),
               let checksums = release.assets.first(where: { $0.name == "checksums.txt" }),
               let checksumsSignature = release.assets.first(where: { $0.name == "checksums.txt.sig" })
         else {
             throw UpdateError.missingAsset
         }
+        let malibuDMG = release.assets.first(where: { $0.name == canonicalMalibuDMGName })
 
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("macprovider-update-\(UUID().uuidString)", isDirectory: true)
@@ -550,13 +550,15 @@ struct SelfUpdate {
 
         do {
             try validateDownloadURL(tarball.browserDownloadURL)
-            try validateDownloadURL(malibuDMG.browserDownloadURL)
+            if let malibuDMG {
+                try validateDownloadURL(malibuDMG.browserDownloadURL)
+            }
             try validateDownloadURL(artifactIndex.browserDownloadURL)
             try validateDownloadURL(checksums.browserDownloadURL)
             try validateDownloadURL(checksumsSignature.browserDownloadURL)
 
             let tarballURL = tempDir.appendingPathComponent(tarball.name)
-            let malibuDMGURL = tempDir.appendingPathComponent(malibuDMG.name)
+            let malibuDMGURL = malibuDMG.map { tempDir.appendingPathComponent($0.name) }
             let artifactIndexURL = tempDir.appendingPathComponent(artifactIndex.name)
             let checksumsURL = tempDir.appendingPathComponent(checksums.name)
             let checksumsSignatureURL = tempDir.appendingPathComponent(checksumsSignature.name)
@@ -570,7 +572,7 @@ struct SelfUpdate {
             try verifyChecksumSignature(checksumsURL: checksumsURL, signatureURL: checksumsSignatureURL, tempDir: tempDir)
             let checksumsText = try String(contentsOf: checksumsURL, encoding: .utf8)
             let expectedSHA = try Self.expectedSHA256(for: tarball.name, in: checksumsText)
-            let expectedMalibuSHA = try Self.expectedSHA256(for: malibuDMG.name, in: checksumsText)
+            let expectedMalibuSHA = try malibuDMG.map { try Self.expectedSHA256(for: $0.name, in: checksumsText) }
             let expectedArtifactIndexSHA = try Self.expectedSHA256(for: artifactIndex.name, in: checksumsText)
             try await download(from: artifactIndex.browserDownloadURL, to: artifactIndexURL, maximumBytes: metadataCap)
             let actualArtifactIndexSHA = try Self.sha256(file: artifactIndexURL)
@@ -584,15 +586,18 @@ struct SelfUpdate {
                actualArtifactIndexSHA.lowercased() != expectedArtifactIndexSHA256.lowercased() {
                 throw UpdateError.compatibilityArtifactIndexInvalid("discovery_head_digest_mismatch")
             }
-            // Both assets may reach their cap before checksums.txt vouches for
-            // them, so the space for both is required up front (#2036).
+            // Required release assets may reach their cap before checksums.txt vouches
+            // for them, so reserve space for each downloaded large asset up front (#2036).
+            let largeAssetCount = Int64(malibuDMG == nil ? 1 : 2)
             try validateFreeSpace(
                 for: tempDir,
                 requiredForKnownTarballAt: nil,
-                minimum: 2 * Self.maxReleaseAssetBytes + 512 * 1_024 * 1_024
+                minimum: largeAssetCount * Self.maxReleaseAssetBytes + 512 * 1_024 * 1_024
             )
             try await download(from: tarball.browserDownloadURL, to: tarballURL, maximumBytes: Self.maxReleaseAssetBytes)
-            try await download(from: malibuDMG.browserDownloadURL, to: malibuDMGURL, maximumBytes: Self.maxReleaseAssetBytes)
+            if let malibuDMG, let malibuDMGURL {
+                try await download(from: malibuDMG.browserDownloadURL, to: malibuDMGURL, maximumBytes: Self.maxReleaseAssetBytes)
+            }
             return try prepareValidatedUpdateAssets(
                 assetNames: release.assets.map(\.name),
                 tempDir: tempDir,
@@ -626,7 +631,6 @@ struct SelfUpdate {
         let malibuDMGName = "Malibu-\(tag).dmg"
         let requiredNames = [
             tarballName,
-            malibuDMGName,
             CompatibilityArtifactIndex.fileName,
             "checksums.txt",
             AcceptanceCandidateMetadata.fileName,
@@ -637,12 +641,16 @@ struct SelfUpdate {
         else {
             throw UpdateError.missingAsset
         }
+        let hasMalibuDMG = assetNames.contains(malibuDMGName)
         let hasDiscoveryHead = assetNames.contains(SignedReleaseDiscoveryHead.assetName)
         let hasDiscoverySignature = assetNames.contains(SignedReleaseDiscoveryHead.signatureAssetName)
         guard hasDiscoveryHead == hasDiscoverySignature else {
             throw UpdateError.discoveryHeadInvalid("acceptance_asset_pair")
         }
         var copiedNames = requiredNames
+        if hasMalibuDMG {
+            copiedNames.append(malibuDMGName)
+        }
         if hasDiscoveryHead {
             copiedNames.append(SignedReleaseDiscoveryHead.assetName)
             copiedNames.append(SignedReleaseDiscoveryHead.signatureAssetName)
@@ -663,7 +671,7 @@ struct SelfUpdate {
                 )
             }
             let tarballURL = tempDir.appendingPathComponent(tarballName)
-            let malibuDMGURL = tempDir.appendingPathComponent(malibuDMGName)
+            let malibuDMGURL = hasMalibuDMG ? tempDir.appendingPathComponent(malibuDMGName) : nil
             let artifactIndexURL = tempDir.appendingPathComponent(CompatibilityArtifactIndex.fileName)
             let checksumsURL = tempDir.appendingPathComponent("checksums.txt")
             let metadataURL = tempDir.appendingPathComponent(AcceptanceCandidateMetadata.fileName)
@@ -706,7 +714,7 @@ struct SelfUpdate {
                 artifactIndexURL: artifactIndexURL,
                 checksumsText: checksumsText,
                 expectedTarballSHA: Self.expectedSHA256(for: tarballName, in: checksumsText),
-                expectedMalibuSHA: Self.expectedSHA256(for: malibuDMGName, in: checksumsText),
+                expectedMalibuSHA: hasMalibuDMG ? try Self.expectedSHA256(for: malibuDMGName, in: checksumsText) : nil,
                 signedPolicy: nil,
                 targetVersion: targetVersion,
                 actualArtifactIndexSHA256: actualArtifactIndexSHA,
@@ -749,11 +757,11 @@ struct SelfUpdate {
         assetNames: [String],
         tempDir: URL,
         tarballURL: URL,
-        malibuDMGURL: URL,
+        malibuDMGURL: URL?,
         artifactIndexURL: URL,
         checksumsText: String,
         expectedTarballSHA: String,
-        expectedMalibuSHA: String,
+        expectedMalibuSHA: String?,
         signedPolicy: GitHubSignedPolicy?,
         targetVersion: String,
         actualArtifactIndexSHA256: String,
@@ -765,9 +773,11 @@ struct SelfUpdate {
         guard actualSHA.lowercased() == expectedTarballSHA.lowercased() else {
             throw UpdateError.checksumMismatch(expected: expectedTarballSHA, actual: actualSHA)
         }
-        let actualMalibuSHA = try Self.sha256(file: malibuDMGURL)
-        guard actualMalibuSHA.lowercased() == expectedMalibuSHA.lowercased() else {
-            throw UpdateError.checksumMismatch(expected: expectedMalibuSHA, actual: actualMalibuSHA)
+        if let malibuDMGURL, let expectedMalibuSHA {
+            let actualMalibuSHA = try Self.sha256(file: malibuDMGURL)
+            guard actualMalibuSHA.lowercased() == expectedMalibuSHA.lowercased() else {
+                throw UpdateError.checksumMismatch(expected: expectedMalibuSHA, actual: actualMalibuSHA)
+            }
         }
 
         let extractDir = tempDir.appendingPathComponent("extract", isDirectory: true)
@@ -833,15 +843,19 @@ struct SelfUpdate {
                 try Self.requireStagedBinaryVersion(engineVersionOutput, targetVersion: expectedEngineVersion)
             }
         }
-        let stagedMalibuApp = if let malibuBundleStager {
-            try malibuBundleStager(malibuDMGURL, tempDir, compatibilityManifest, newBinary)
+        let stagedMalibuApp: URL? = if compatibilityManifest.malibuAppVersion != nil, let malibuDMGURL {
+            if let malibuBundleStager {
+                try malibuBundleStager(malibuDMGURL, tempDir, compatibilityManifest, newBinary)
+            } else {
+                try stageValidatedMalibuApp(
+                    from: malibuDMGURL,
+                    in: tempDir,
+                    compatibilityManifest: compatibilityManifest,
+                    newBinary: newBinary
+                )
+            }
         } else {
-            try stageValidatedMalibuApp(
-                from: malibuDMGURL,
-                in: tempDir,
-                compatibilityManifest: compatibilityManifest,
-                newBinary: newBinary
-            )
+            nil
         }
         return PreparedSelfUpdate(
             tempDir: tempDir,
@@ -1448,10 +1462,12 @@ struct SelfUpdate {
         var updateLock: AutoUpdateLock?
         var previousContinuousBatching: AutoUpdateContinuousBatchingPreservationSnapshot?
         defer { withExtendedLifetime(updateLock) {} }
+        let includeMalibuApp = compatibilityManifest?.malibuAppVersion != nil
         if replaceBinary == nil {
             updateLock = try markerStore.acquireLock()
             try fenceProviderReloadJobsIfLaunchdInstalled()
-            if try markerStore.preflightInstalledMalibuAppReplacement() != nil,
+            if includeMalibuApp,
+               try markerStore.preflightInstalledMalibuAppReplacement() != nil,
                stagedMalibuApp == nil {
                 throw UpdateError.missingReleaseResource("signed Malibu.app")
             }
@@ -1499,7 +1515,8 @@ struct SelfUpdate {
                 discoveryHeadSHA256: discoveryHead?.digest,
                 updateAuthorityMode: authorityMode,
                 readinessTimeoutSeconds: compatibilityManifest?.readinessTimeoutSeconds ?? 300,
-                previousContinuousBatching: previousContinuousBatching
+                previousContinuousBatching: previousContinuousBatching,
+                includeMalibuApp: includeMalibuApp
             )
             do {
                 try markerStore.writePending(marker)
@@ -1528,7 +1545,8 @@ struct SelfUpdate {
                     newBinary: newBinary,
                     to: current,
                     stagedMalibuApp: stagedMalibuApp,
-                    rollbackMarker: pendingMarker
+                    rollbackMarker: pendingMarker,
+                    includeMalibuApp: includeMalibuApp
                 )
             }
         } catch {
@@ -3269,7 +3287,8 @@ struct SelfUpdate {
             format: nil
         ) as? [String: Any],
               info["CFBundleIdentifier"] as? String == "tech.malibu.app",
-              info["CFBundleShortVersionString"] as? String == compatibilityManifest.malibuAppVersion
+              let expectedMalibuVersion = compatibilityManifest.malibuAppVersion,
+              info["CFBundleShortVersionString"] as? String == expectedMalibuVersion
         else {
             throw UpdateError.malibuBundleInvalid("bundle_identity_or_version_mismatch")
         }

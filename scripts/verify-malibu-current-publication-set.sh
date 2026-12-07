@@ -31,11 +31,11 @@ release = json.loads(release_path.read_text(encoding="utf-8"))
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 if manifest.get("schema_version") != 1:
     raise SystemExit("unsupported manifest schema")
-if manifest.get("repository") != "Augustas11/macprovider":
+if manifest.get("repository") not in {"Augustas11/macprovider", "MalibuAI/malibu-apple"}:
     raise SystemExit("publication manifest repository mismatch")
 tag = manifest.get("tag")
 commit = manifest.get("commit")
-if not isinstance(tag, str) or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+if not isinstance(tag, str) or not re.fullmatch(r"(?:app-)?v\d+\.\d+\.\d+", tag):
     raise SystemExit("invalid publication tag")
 if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
     raise SystemExit("invalid publication commit")
@@ -102,6 +102,9 @@ python3 "$repo_root/scripts/verify-malibu-sparkle-signature.py" \
 if [[ -n "${EXPECTED_CLI_SHA256:-}" ]]; then
   bash "$repo_root/scripts/verify-malibu-release-artifacts.sh" \
     "$dmg" --expected-cli-sha256 "$EXPECTED_CLI_SHA256"
+elif [[ "$tag" == app-v* ]]; then
+  bash "$repo_root/scripts/verify-malibu-release-artifacts.sh" \
+    "$dmg" --standalone-app
 fi
 
 printf '[verify-malibu-current-publication-set] ok: release %s (%s)\n' "$tag" "$commit"

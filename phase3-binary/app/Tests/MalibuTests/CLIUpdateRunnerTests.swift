@@ -277,6 +277,38 @@ final class CLIUpdateRunnerTests: XCTestCase {
         )
     }
 
+    func testDecoupledCLIUpdateSucceedsWithoutMalibuAppReplacementOrRelaunch() async throws {
+        let app = try makeTemporaryMalibuApp(version: "1.9.0", build: "1009000")
+        let running = CLIUpdateRunner.RunningAppSnapshot(
+            bundleURL: app,
+            version: "1.9.0",
+            build: "1009000"
+        )
+        let recorder = CLIUpdateRunRecorder()
+
+        try await CLIUpdateRunner.runForTest(
+            installedVersion: "1.8.327",
+            compatibilitySetID: "Augustas11/macprovider:v1.8.327@abc123",
+            bundledAppVersion: "1.9.0",
+            runningApp: running,
+            installedUpdate: { recorder.recordInstalledUpdate() },
+            readinessCheck: {
+                recorder.recordReadiness()
+                return true
+            },
+            expectedAppIdentityAfterUpdate: { _, _ in nil },
+            relaunchUpdatedApp: { _ in
+                XCTFail("Sparkle-decoupled CLI update must not relaunch Malibu.app")
+            },
+            onLogLine: { line in recorder.recordLog(line) }
+        )
+
+        let result = recorder.snapshot()
+        XCTAssertEqual(result.installedUpdates, 1)
+        XCTAssertEqual(result.readinessChecks, 1)
+        XCTAssertTrue(result.relaunchPlans.isEmpty)
+    }
+
     func testRunHandoffRejectsStalePostUpdateManifestInsteadOfSilentNoop() async throws {
         let app = try makeTemporaryMalibuApp(version: "1.8.92", build: "920")
         let running = CLIUpdateRunner.RunningAppSnapshot(
