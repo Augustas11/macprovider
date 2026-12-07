@@ -15,12 +15,13 @@ final class CompatibilityArtifactIndexTests: XCTestCase {
         )
 
         XCTAssertEqual(parsed.compatibilitySetID, fixture.manifest.compatibilitySetID)
-        XCTAssertEqual(parsed.artifacts["coordinator"]?.name, "coordinator-linux-amd64")
+        XCTAssertEqual(parsed.artifacts["provider_cli"]?.name, "macprovider-cli-v1.8.33-darwin-arm64.tar.gz")
+        XCTAssertNil(parsed.artifacts["coordinator"])
         XCTAssertNil(parsed.artifacts["malibu_app"])
     }
 
-    func testSignedReleaseSetWithOptionalMalibuAppIsAlsoAccepted() throws {
-        let fixture = try makeFixture(includeMalibuApp: true)
+    func testSignedReleaseSetWithOptionalMalibuAppAndLegacyPearlRolesIsAlsoAccepted() throws {
+        let fixture = try makeFixture(includeOptionalRoles: true)
         defer { try? FileManager.default.removeItem(at: fixture.root) }
 
         let parsed = try CompatibilityArtifactIndex.loadValidated(
@@ -30,11 +31,15 @@ final class CompatibilityArtifactIndexTests: XCTestCase {
             releaseAssetNames: fixture.releaseAssetNames
         )
 
+        XCTAssertEqual(parsed.artifacts["coordinator"]?.name, "coordinator-linux-amd64")
         XCTAssertEqual(parsed.artifacts["malibu_app"]?.name, "Malibu-v1.8.33.dmg")
     }
 
     func testCoordinatorDigestDriftIsRejectedEvenWhenLocalMembersMatch() throws {
-        let fixture = try makeFixture(overrides: ["coordinator": String(repeating: "f", count: 64)])
+        let fixture = try makeFixture(
+            overrides: ["coordinator": String(repeating: "f", count: 64)],
+            includeOptionalRoles: true
+        )
         defer { try? FileManager.default.removeItem(at: fixture.root) }
 
         XCTAssertThrowsError(
@@ -54,7 +59,7 @@ final class CompatibilityArtifactIndexTests: XCTestCase {
 
     private func makeFixture(
         overrides: [String: String] = [:],
-        includeMalibuApp: Bool = false
+        includeOptionalRoles: Bool = false
     ) throws -> (
         root: URL,
         index: URL,
@@ -100,8 +105,8 @@ final class CompatibilityArtifactIndexTests: XCTestCase {
         var artifacts: [String: Any] = [:]
         var checksums: [String] = []
         var roles = CompatibilityArtifactIndex.requiredRoles
-        if includeMalibuApp {
-            roles.append("malibu_app")
+        if includeOptionalRoles {
+            roles.append(contentsOf: CompatibilityArtifactIndex.optionalRoles)
         }
         var releaseFiles: [String] = []
         for role in roles {

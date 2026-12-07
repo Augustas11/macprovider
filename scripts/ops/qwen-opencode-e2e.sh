@@ -172,7 +172,7 @@ verify_published_release_identity() {
   [ -n "$published" ] || return 1
   gh release download "v$version" -R "$(gh_repo)" -p pearl-release.json -p pearl-release.json.sig \
     -D "$dir" >/dev/null 2>&1 || return 1
-  openssl dgst -sha256 -verify "$REPO_ROOT/ops/pearl-updater/release-signing-public.pem" \
+  openssl dgst -sha256 -verify "$REPO_ROOT/security/release-signing-public.pem" \
     -signature "$dir/pearl-release.json.sig" "$dir/pearl-release.json" >/dev/null 2>&1 || return 1
   python3 - "$dir/pearl-release.json" "$version" "$sha" "$cdhash" "$team" "$identifier" \
     "$RELEASE_TEAM_ID" "$RELEASE_SIGNING_IDENTIFIER" <<'PY'

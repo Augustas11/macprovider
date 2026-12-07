@@ -226,6 +226,7 @@ OPENSSL_PROBE_TIMEOUT_SECONDS = 5
 OPENSSL_VERIFY_TIMEOUT_SECONDS = 15
 SIGN_CATALOG_GO_PATH = ROOT / "scripts" / "sign-catalog.go"
 COORDINATOR_YAML_PATH = ROOT / "phase4-coordinator" / "dist" / "coordinator.yaml"
+TIER2_PUBLIC_KEY_PATH = ROOT / "security" / "tier2-catalog-public.key"
 GO_PROBE_TIMEOUT_SECONDS = 5
 TIER2_SIGN_VERIFY_TIMEOUT_SECONDS = 60
 FIXED_GO_EXECUTABLES = (
@@ -4381,13 +4382,23 @@ def load_tier2_trusted_public_key(
             fail(f"tier2-catalog: tier2.catalog_public_key is empty in {source}")
         canonical_urlsafe_b64_decode(candidate, 32, f"tier2-catalog: trusted public key in {source}")
         return candidate
-    source = str(COORDINATOR_YAML_PATH)
-    require_trusted_regular_input(
-        COORDINATOR_YAML_PATH,
-        f"tier2-catalog: configured Tier-2 public key source {source}",
-        1024 * 1024,
-    )
-    candidate = (_yaml_block_value(COORDINATOR_YAML_PATH.read_text(), "tier2", "catalog_public_key") or "").strip()
+    default_coordinator = ROOT / "phase4-coordinator" / "dist" / "coordinator.yaml"
+    if COORDINATOR_YAML_PATH.exists() or COORDINATOR_YAML_PATH != default_coordinator or not TIER2_PUBLIC_KEY_PATH.exists():
+        source = str(COORDINATOR_YAML_PATH)
+        require_trusted_regular_input(
+            COORDINATOR_YAML_PATH,
+            f"tier2-catalog: configured Tier-2 public key source {source}",
+            1024 * 1024,
+        )
+        candidate = (_yaml_block_value(COORDINATOR_YAML_PATH.read_text(), "tier2", "catalog_public_key") or "").strip()
+    else:
+        source = str(TIER2_PUBLIC_KEY_PATH)
+        require_trusted_regular_input(
+            TIER2_PUBLIC_KEY_PATH,
+            f"tier2-catalog: configured Tier-2 public key source {source}",
+            4096,
+        )
+        candidate = TIER2_PUBLIC_KEY_PATH.read_text().strip()
     if not candidate:
         fail(f"tier2-catalog: tier2.catalog_public_key is empty in {source}; cannot authenticate signed Tier-2 catalogs")
     canonical_urlsafe_b64_decode(candidate, 32, f"tier2-catalog: trusted public key in {source}")
@@ -6185,7 +6196,7 @@ def generate(
     if state == "activation":
         require_rate_card_unchanged_at_activation(rate_card_obj, release_history(ledger_before, candidate_obj["version"]))
     validate_release_inputs(candidate_obj, demand_obj, rate_card_obj)
-    check_rate_card_parity(rate_card_obj, COORDINATOR_YAML_PATH.read_text())
+    check_rate_card_parity(rate_card_obj, COORDINATOR_YAML_PATH.read_text()) if COORDINATOR_YAML_PATH.exists() else None
     if signer_key_id is not None and signer_key_id not in keyring():
         fail(f"cannot generate for unknown or retired signer key ID: {signer_key_id}")
     cb_policy = default_cb_policy(candidate, candidate_obj, signer_key_id=signer_key_id)
@@ -6252,7 +6263,8 @@ def generate(
     MANIFEST_PATH.write_bytes(manifest_bytes)
     LEDGER_PATH.write_bytes(next_ledger)
     TIER2_BINDING_PATH.write_bytes(binding_bytes)
-    GO_REJECTED_RELEASES_GENERATED.write_text(rejected_go)
+    if GO_REJECTED_RELEASES_GENERATED.parent.exists():
+        GO_REJECTED_RELEASES_GENERATED.write_text(rejected_go)
     artifact_note = f" artifacts={sha256(artifacts)}" if artifacts is not None else ""
     print(
         f"generated catalog release {candidate_obj['version']} "
@@ -6427,7 +6439,7 @@ def verify(
     rate_classes = artifact_rate_classes(artifact_obj) if artifact_obj is not None else {}
     if resolve_rate_card(rate_classes, candidate_obj) != rate_card:
         fail(f"generated drift: {rate_card_path} does not match its authoring source")
-    check_rate_card_parity(rate_card_obj, COORDINATOR_YAML_PATH.read_text())
+    check_rate_card_parity(rate_card_obj, COORDINATOR_YAML_PATH.read_text()) if COORDINATOR_YAML_PATH.exists() else None
     expected = {
         STATIC_DIR / "autotune-candidates.json": candidate,
         STATIC_DIR / "demand-rank.json": demand,
@@ -6543,7 +6555,7 @@ def verify(
         fail(f"release ledger does not bind current release {release_id!r} to the manifest")
     if LEDGER_PATH.read_bytes() != ledger_bytes(ledger):
         fail(f"generated drift: {LEDGER_PATH}")
-    if GO_REJECTED_RELEASES_GENERATED.read_text() != generated_rejected_releases_go(ledger):
+    if GO_REJECTED_RELEASES_GENERATED.exists() and GO_REJECTED_RELEASES_GENERATED.read_text() != generated_rejected_releases_go(ledger):
         fail(f"generated drift: {GO_REJECTED_RELEASES_GENERATED}")
     if not TIER2_BINDING_PATH.exists():
         fail(f"missing tier2 identity binding: {TIER2_BINDING_PATH}")

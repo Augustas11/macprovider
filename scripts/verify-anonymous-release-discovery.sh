@@ -232,7 +232,7 @@ python3 "$root/scripts/verify-release-discovery-transport.py" \
   --head "$work/macprovider-release-discovery.json" \
   --signature "$work/macprovider-release-discovery.json.sig" \
   --artifact-index "$work/compatibility-artifact-index.json" \
-  --public-key "$root/ops/pearl-updater/release-signing-public.pem" \
+  --public-key "$root/security/release-signing-public.pem" \
   --repository "$repository" \
   --transport-tag "$transport_tag" \
   --target-tag "$target_tag" \
@@ -245,7 +245,7 @@ for name in "$client_asset" checksums.txt checksums.txt.sig; do
   anonymous_download "$client_base/$name" "$work/$name"
 done
 openssl dgst -sha256 \
-  -verify "$root/ops/pearl-updater/release-signing-public.pem" \
+  -verify "$root/security/release-signing-public.pem" \
   -signature "$work/checksums.txt.sig" "$work/checksums.txt" >/dev/null ||
   die "client checksum signature is invalid"
 expected_client_sha="$(awk -v name="$client_asset" '$2 == name { print $1 }' "$work/checksums.txt")"

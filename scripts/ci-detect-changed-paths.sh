@@ -2,13 +2,15 @@
 #
 # CI path-gate detector.
 #
-# Emits five booleans that gate jobs and dist-tooling shards in
+# Emits seven booleans that gate jobs and dist-tooling shards in
 # .github/workflows/ci.yml:
-#   swift   -> phase3-binary (swift test) + locked SwiftPM resolve jobs
-#   code    -> spec-015-acceptance and the Swift settlement steps
-#   dist    -> dist-tooling python1/python2/release/deploy shards
-#   catalog -> dist-tooling catalog shard
-#   ops     -> dist-tooling ops shard (scripts/ops test suites)
+#   swift        -> phase3-binary (swift test) + locked SwiftPM resolve jobs
+#   code         -> spec-index and the Swift settlement steps
+#   dist         -> dist-tooling python1/python2/release/deploy shards
+#   catalog      -> dist-tooling catalog shard
+#   ops          -> dist-tooling ops shard (scripts/ops test suites)
+#   version_only -> fast-path for version-only staging PRs
+#   catalog_only -> fast-path for catalog-only release PRs
 #
 # Usage: ci-detect-changed-paths.sh <base_sha> <head_sha>
 # Prints "name=<bool>" lines to stdout, appends the same to $GITHUB_OUTPUT
@@ -38,7 +40,6 @@ head="${2:-}"
 
 swift=true
 code=true
-go=true
 dist=true
 catalog=true
 ops=true
@@ -47,7 +48,6 @@ catalog_only=false
 zero="0000000000000000000000000000000000000000"
 matched_swift=0
 matched_code=0
-matched_go=0
 matched_dist=0
 matched_catalog=0
 matched_ops=0
@@ -96,87 +96,24 @@ dist_exempt() {
   return 1
 }
 
-# Service-tree paths that the catalog or ops shard (or a script one runs)
-# reads. Everything else under the Go services, phase7-verify, the Go
-# integration harness and frontdoor is exempt from those two shards. The
-# detector self-test scans both shards' sources for paths in those trees and
-# fails when one read is exempt.
-service_read() {
-  case "$1" in
-    phase4-coordinator/dist/*|phase4-coordinator/go.mod|phase4-coordinator/go.sum|\
-    phase4-coordinator/*.example|phase4-coordinator/internal/autotune/*|\
-    phase4-coordinator/internal/billing/formula.go|\
-    phase4-coordinator/internal/buyer/autotune_feeds.go|\
-    phase4-coordinator/internal/buyer/native_mtp_feeds.go|\
-    phase4-coordinator/internal/computeintegrity/testdata/*|\
-    phase4-coordinator/internal/config/*|\
-    phase5-gateway/dist/*|phase5-gateway/go.mod|phase5-gateway/go.sum|\
-    phase5-gateway/*.example|phase5-gateway/internal/config/*|\
-    phase7-verify/go.mod|phase7-verify/go.sum) return 0 ;;
-  esac
-  return 1
-}
-
 # The catalog shard (decode-path digest, catalog/content release, static feed
 # sync, pricing preflight, autotune gate matrix, Swift fixture keys) reads the
-# catalog, Swift sources, scripts, ops keys, specs and the service paths above.
+# catalog, Swift sources, scripts, ops keys, specs and policy.
 # It does not read the Malibu app or the Swift tests, except the one test file
 # whose fixture keys check-catalog-swift-fixtures.py compares to the catalog.
 catalog_exempt() {
-  service_read "$1" && return 1
   case "$1" in
     phase3-binary/Tests/macprovider-cliTests/AutotuneRecommendTests.swift) return 1 ;;
-    phase4-coordinator/*|phase5-gateway/*|phase7-verify/*|test/integration/*|\
-    frontdoor/*|phase3-binary/app/*|phase3-binary/Tests/*) return 0 ;;
+    phase3-binary/app/*|phase3-binary/Tests/*) return 0 ;;
   esac
   dist_exempt "$1"
 }
 
 # The ops shard (scripts/ops/test-*) clones this repository and runs the ops
 # entry points against it, so it reads scripts/, ops/, all of phase3-binary/
-# (app included), specs, runbooks, the release train and the service paths
-# above.
+# (app included), specs, runbooks, and the release train.
 ops_exempt() {
-  service_read "$1" && return 1
-  case "$1" in
-    phase4-coordinator/*|phase5-gateway/*|phase7-verify/*|test/integration/*|\
-    frontdoor/*) return 0 ;;
-  esac
   dist_exempt "$1"
-}
-
-# Paths outside Go trees that Go tests directly read or hash (payout journey
-# evidence, relay-blind capability, gateway Qwen profile, SPEC-015 acceptance
-# manifest). Keep in sync with *_test.go reads.
-go_read() {
-  case "$1" in
-    docs/decision-log.md|docs/evidence/*|\
-    phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift|\
-    phase3-binary/Sources/macprovider-cli/RelayBlindProvider.swift|\
-    phase3-binary/Sources/macprovider-cli/PayoutAddressClient.swift|\
-    phase3-binary/Sources/macprovider-cli/ReceiptBuilder.swift|\
-    phase3-binary/Sources/macprovider-cli/ModelRuntime.swift|\
-    phase3-binary/Sources/macprovider-cli/HTTPServer.swift|\
-    phase3-binary/app/Sources/Malibu/Dashboard/PayoutWalletFlow.swift|\
-    phase3-binary/app/Sources/Malibu/Resources/payout-signer/signer.html|\
-    phase3-binary/app/Sources/Malibu/Resources/malibu-qwen-system.mjs) return 0 ;;
-  esac
-  return 1
-}
-
-# Paths that cannot affect Go services (phase4-coordinator, phase5-gateway,
-# phase7-verify, test/integration, frontdoor). Only docs, root Markdown, and
-# Swift CLI/app sources/tests NOT in go_read are exempt; everything else
-# (including catalog, dist, scripts, specs, schemas, ops, workflows) runs Go.
-go_exempt() {
-  go_read "$1" && return 1
-  case "$1" in
-    docs/*) return 0 ;;
-    phase3-binary/Sources/*|phase3-binary/Tests/*|phase3-binary/app/*) return 0 ;;
-    */*) return 1 ;;
-    *.md) return 0 ;;
-  esac
-  return 1
 }
 
 classify() {
@@ -185,7 +122,6 @@ classify() {
   local f status deleted
   swift=false
   code=false
-  go=false
   dist=false
   catalog=false
   ops=false
@@ -211,7 +147,7 @@ classify() {
       # Swift test reads a repo path this list does not cover.
       phase3-binary/*|Makefile|.gitattributes|.github/workflows/ci.yml|\
       test/e2e/byom/*|test/fixtures/*|\
-      phase7-verify/testdata/*|phase4-coordinator/test/jcs_fixtures/*|testdata/*|\
+      testdata/*|\
       docs/research/spec048-r015/policy-template.json|\
       docs/research/spec048-r015/glm53-flash-r015-v2/policy.json|\
       docs/evidence/glm53-flash-t4-2026-10-17/README.md|\
@@ -244,7 +180,6 @@ classify() {
       *.md) : ;;
       *) code=true; matched_code=$((matched_code + 1)) ;;
     esac
-    if [ "$deleted" = 1 ] || ! go_exempt "$f"; then go=true; matched_go=$((matched_go + 1)); fi
     if [ "$deleted" = 1 ] || ! dist_exempt "$f"; then dist=true; matched_dist=$((matched_dist + 1)); fi
     if [ "$deleted" = 1 ] || ! catalog_exempt "$f"; then catalog=true; matched_catalog=$((matched_catalog + 1)); fi
     if [ "$deleted" = 1 ] || ! ops_exempt "$f"; then ops=true; matched_ops=$((matched_ops + 1)); fi
@@ -267,9 +202,7 @@ check_version_only() {
     [ "$status" = "M" ] || return 1
     case "$f" in
       phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift|\
-      phase4-coordinator/dist/coordinator.yaml|\
-      phase4-coordinator/coordinator.yaml.example|\
-      phase4-coordinator/dist/coordinator.yaml.example|\
+      ops/coordinator-policy/latest-binary-version.txt|\
       phase3-binary/app/Sources/Malibu/Info.plist)
         files+=("$f") ;;
       *) return 1 ;;
@@ -280,10 +213,8 @@ check_version_only() {
     case "$f" in
       phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift)
         pat='^[+-][[:space:]]*static let binaryVersion[[:space:]]*=[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+"[[:space:]]*$' ;;
-      phase4-coordinator/dist/coordinator.yaml|\
-      phase4-coordinator/coordinator.yaml.example|\
-      phase4-coordinator/dist/coordinator.yaml.example)
-        pat='^[+-][[:space:]]*latest_binary_version:[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+"([[:space:]]*#.*)?$' ;;
+      ops/coordinator-policy/latest-binary-version.txt)
+        pat='^[+-][0-9]+\.[0-9]+\.[0-9]+[[:space:]]*$' ;;
       phase3-binary/app/Sources/Malibu/Info.plist)
         pat='^[+-][[:space:]]*<string>[0-9]+(\.[0-9]+)*</string>[[:space:]]*$' ;;
       *) return 1 ;;
@@ -323,7 +254,6 @@ check_catalog_only() {
       phase3-binary/catalog/autotune/*|phase3-binary/dist/static/*)
         saw_catalog=1 ;;
       phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift|\
-      phase4-coordinator/internal/autotune/rejected_release_ids.generated.go|\
       docs/releases/*|docs/evidence/*) ;;
       *) return 1 ;;
     esac
@@ -352,8 +282,8 @@ else
   resolved=no
 fi
 
-outputs="$(printf 'swift=%s\ncode=%s\ngo=%s\ndist=%s\ncatalog=%s\nops=%s\nversion_only=%s\ncatalog_only=%s' \
-  "$swift" "$code" "$go" "$dist" "$catalog" "$ops" "$version_only" "$catalog_only")"
+outputs="$(printf 'swift=%s\ncode=%s\ndist=%s\ncatalog=%s\nops=%s\nversion_only=%s\ncatalog_only=%s' \
+  "$swift" "$code" "$dist" "$catalog" "$ops" "$version_only" "$catalog_only")"
 printf '%s\n' "$outputs"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   printf '%s\n' "$outputs" >>"$GITHUB_OUTPUT"
@@ -367,9 +297,8 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "- changed files: ${total}"
     echo "- version-only staging fast-path: **${version_only}**"
     echo "- catalog-only release fast-path: **${catalog_only}**"
-    echo "- Go services / integration: **$(verdict "$go")** (matched ${matched_go})"
     echo "- swift-tests / locked SwiftPM resolve: **$(verdict "$swift")** (matched ${matched_swift})"
-    echo "- spec-015-acceptance / Swift settlement: **$(verdict "$code")** (matched ${matched_code})"
+    echo "- spec-index / Swift settlement: **$(verdict "$code")** (matched ${matched_code})"
     echo "- dist-tooling python, release, deploy: **$(verdict "$dist")** (matched ${matched_dist})"
     echo "- dist-tooling catalog: **$(verdict "$catalog")** (matched ${matched_catalog})"
     echo "- dist-tooling ops: **$(verdict "$ops")** (matched ${matched_ops})"

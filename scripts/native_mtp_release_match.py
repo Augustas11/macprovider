@@ -120,7 +120,7 @@ def release_directory(repo: pathlib.Path, state: pathlib.Path, explicit: pathlib
 
 
 def verify_release(repo: pathlib.Path, directory: pathlib.Path, commit: str, version: str) -> tuple[dict, dict, dict]:
-    key = repo / 'ops/pearl-updater/release-signing-public.pem'
+    key = repo / 'security/release-signing-public.pem'
     discovery = load_module(repo, 'verify-release-discovery-transport')
     head = load_json(directory / 'macprovider-release-discovery.json')
     args = argparse.Namespace(head=directory / 'macprovider-release-discovery.json',

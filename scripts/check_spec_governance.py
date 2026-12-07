@@ -1065,7 +1065,28 @@ def _normalized_mapping_file(root: Path, value: str) -> str:
         return _mapping_file(value)
 
 
-def _validate_mapping_paths(root: Path, mappings: list[str], location: str, result: ValidationResult) -> None:
+def _is_split_repo_external_path(root: Path, relative: str) -> bool:
+    """Return True for migrated Go/server paths excluded from the pure-Swift split."""
+    if relative.startswith((
+        "phase4-coordinator/",
+        "phase5-gateway/",
+        "phase7-verify/",
+        "relayblind/",
+        "frontdoor/",
+        "golden/",
+        "test/integration/",
+        "test/network-harness/",
+        "ops/pearl/",
+        "ops/pearl-updater/",
+        "scripts/golden/",
+    )):
+        return True
+    if relative.startswith(("scripts/", "docs/", ".github/", "ops/", "test/")) and not (root / relative).exists():
+        return True
+    return False
+
+
+def _validate_mapping_paths(root: Path, mappings: list[str], location: str, result: ValidationResult, *, split_repo: bool = False) -> None:
     for index, mapping in enumerate(mappings):
         file_part = _mapping_file(mapping)
         selector = _mapping_selector(mapping)
@@ -1073,6 +1094,8 @@ def _validate_mapping_paths(root: Path, mappings: list[str], location: str, resu
             result.error(f"{location}[{index}]", "mapping selector is required")
         path = _repository_path(root, file_part, f"{location}[{index}]", result)
         if path is None:
+            continue
+        if split_repo and _is_split_repo_external_path(root, file_part):
             continue
         if not path.exists():
             result.error(f"{location}[{index}]", f"mapping path does not exist: {file_part!r}")
@@ -1088,7 +1111,7 @@ def _validate_mapping_paths(root: Path, mappings: list[str], location: str, resu
                     result.error(f"{location}[{index}]", f"mapping selector {selector!r} does not resolve in {file_part!r}")
 
 
-def _validate_evidence(root: Path, value: Any, location: str, result: ValidationResult) -> None:
+def _validate_evidence(root: Path, value: Any, location: str, result: ValidationResult, *, split_repo: bool = False) -> None:
     if not _expect_object(value, location, result):
         return
     required = {"artifact", "source", "captured_at", "expires_at"}
@@ -1105,7 +1128,7 @@ def _validate_evidence(root: Path, value: Any, location: str, result: Validation
         result.error(location, f"evidence captured_at is in the future: {captured_at.isoformat()}")
     # Calendar expiry no longer invalidates evidence; mapped-fragment staleness
     # (_commit_mapping_selector_matches_current) is the freshness check.
-    if artifact and artifact.startswith("commit:"):
+    if artifact and artifact.startswith("commit:") and not split_repo:
         commit = artifact.split(":", 1)[1]
         if subprocess.run(
             ["git", "cat-file", "-e", f"{commit}^{{commit}}"],
@@ -1118,6 +1141,8 @@ def _validate_evidence(root: Path, value: Any, location: str, result: Validation
     if match and not isinstance(source, str):
         result.error(f"{location}.source", "sha256 evidence requires a non-empty source path")
     if match and isinstance(source, str):
+        if split_repo and _is_split_repo_external_path(root, source):
+            return
         path = _repository_path(root, source, f"{location}.source", result)
         if path is not None:
             try:
@@ -5417,12 +5442,12 @@ def _commit_mapping_selector_matches_current(root: Path, commit: str, mapping: s
     return committed_fragment is not None and committed_fragment == current_fragment
 
 
-def _validate_evidence_list(root: Path, value: Any, location: str, result: ValidationResult) -> None:
+def _validate_evidence_list(root: Path, value: Any, location: str, result: ValidationResult, *, split_repo: bool = False) -> None:
     if not isinstance(value, list):
         result.error(location, "field 'evidence' must be an array")
         return
     for index, item in enumerate(value):
-        _validate_evidence(root, item, f"{location}[{index}]", result)
+        _validate_evidence(root, item, f"{location}[{index}]", result, split_repo=split_repo)
 
 
 def _parse_spec_header(path: Path, result: ValidationResult) -> tuple[str, str, str] | None:
@@ -5610,7 +5635,7 @@ def _validate_authority_schema(authority: Any, result: ValidationResult) -> list
     return [item for item in domains if isinstance(item, dict)]
 
 
-def _validate_conformance_schema(root: Path, conformance: Any, result: ValidationResult) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _validate_conformance_schema(root: Path, conformance: Any, result: ValidationResult, *, split_repo: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if not _expect_object(conformance, "specs/CONFORMANCE.json", result):
         return [], []
     _expect_keys(
@@ -5695,7 +5720,7 @@ def _validate_conformance_schema(root: Path, conformance: Any, result: Validatio
         _nullable_string(spec.get("last_reconciled_commit"), COMMIT_RE, f"{loc}.last_reconciled_commit", result)
         if spec.get("last_reconciled_at") is not None:
             _date(spec.get("last_reconciled_at"), f"{loc}.last_reconciled_at", result)
-        _validate_evidence_list(root, spec.get("evidence"), f"{loc}.evidence", result)
+        _validate_evidence_list(root, spec.get("evidence"), f"{loc}.evidence", result, split_repo=split_repo)
         if spec.get("requirement_id_migration") not in REQUIREMENT_MIGRATION_STATES:
             result.error(f"{loc}.requirement_id_migration", f"invalid migration state {spec.get('requirement_id_migration')!r}")
         if spec.get("requirement_id_migration") == "pending":
@@ -5740,13 +5765,14 @@ def _validate_conformance_schema(root: Path, conformance: Any, result: Validatio
                     "must include every reviewed local-consumer evidence-control mapping: "
                     + ", ".join(repr(mapping) for mapping in missing_evidence_controls),
                 )
-        _validate_mapping_paths(root, implementation, f"{loc}.implementation", result)
-        _validate_mapping_paths(root, tests, f"{loc}.tests", result)
-        for journey_index, journey in enumerate(journeys):
-            journey_path = root / "journeys" / f"{journey}.md"
-            if not journey_path.exists():
-                result.error(f"{loc}.journeys[{journey_index}]", f"journey mapping has no tracked record: {journey_path.relative_to(root)}")
-        _validate_evidence_list(root, requirement.get("evidence"), f"{loc}.evidence", result)
+        _validate_mapping_paths(root, implementation, f"{loc}.implementation", result, split_repo=split_repo)
+        _validate_mapping_paths(root, tests, f"{loc}.tests", result, split_repo=split_repo)
+        if not split_repo:
+            for journey_index, journey in enumerate(journeys):
+                journey_path = root / "journeys" / f"{journey}.md"
+                if not journey_path.exists():
+                    result.error(f"{loc}.journeys[{journey_index}]", f"journey mapping has no tracked record: {journey_path.relative_to(root)}")
+        _validate_evidence_list(root, requirement.get("evidence"), f"{loc}.evidence", result, split_repo=split_repo)
         state = requirement.get("state")
         if state in {"pending", "blocked", "nonconformant"}:
             if requirement.get("gap") is None:
@@ -5773,7 +5799,7 @@ def _validate_conformance_schema(root: Path, conformance: Any, result: Validatio
                 and isinstance(evidence.get("artifact"), str)
                 and evidence["artifact"].startswith("commit:")
             ]
-            if not commits:
+            if not commits and not split_repo:
                 result.error(loc, "conformant requirement requires commit evidence for mapped implementation and test files")
             evidence_control_mappings = (
                 LOCAL_CONSUMER_ENDPOINT_EVIDENCE_CONTROL_IMPLEMENTATION_MAPPINGS
@@ -5783,6 +5809,8 @@ def _validate_conformance_schema(root: Path, conformance: Any, result: Validatio
             for mapping in implementation:
                 if mapping in evidence_control_mappings:
                     continue
+                if split_repo and _is_split_repo_external_path(root, _mapping_file(mapping)):
+                    continue
                 for commit in commits:
                     mapped_file = _mapping_file(mapping)
                     selector = _mapping_selector(mapping)
@@ -5790,6 +5818,8 @@ def _validate_conformance_schema(root: Path, conformance: Any, result: Validatio
                         result.error(loc, f"commit evidence {commit} does not match current mapped selector fragment {selector!r} in {mapped_file!r}")
             for commit in commits:
                 for mapping in tests:
+                    if split_repo and _is_split_repo_external_path(root, _mapping_file(mapping)):
+                        continue
                     mapped_file = _mapping_file(mapping)
                     selector = _mapping_selector(mapping)
                     if not _commit_mapping_selector_matches_current(root, commit, mapping):
@@ -5803,6 +5833,7 @@ def validate_repository(
     trusted_journey_result_public_key_sha256: str = JOURNEY_RESULT_PUBLIC_KEY_SHA256,
     conformance_override: dict[str, Any] | None = None,
     openssl_bin: str | None = None,
+    split_repo: bool = False,
 ) -> ValidationResult:
     root = root.resolve()
     result = ValidationResult()
@@ -5817,7 +5848,7 @@ def validate_repository(
         return result
 
     domains = _validate_authority_schema(authority, result)
-    specs, requirements = _validate_conformance_schema(root, conformance, result)
+    specs, requirements = _validate_conformance_schema(root, conformance, result, split_repo=split_repo)
     schema_authority = _load_json(root / "schemas" / "spec-authority-v1.schema.json", result)
     schema_conformance = _load_json(root / "schemas" / "spec-conformance-v1.schema.json", result)
     schema_journey_result = _load_json(root / "schemas" / "journey-result-v1.schema.json", result)
@@ -5981,7 +6012,7 @@ def validate_repository(
             ]
             if nonconformant:
                 result.error(spec_id, "production_status physically-verified requires every owned requirement to be conformant")
-            if requires_signed_result:
+            if requires_signed_result and not split_repo:
                 missing_signed = [
                     item.get("requirement_id")
                     for item in owned_requirements
@@ -6006,7 +6037,7 @@ def validate_repository(
             ]
             if nonconformant:
                 result.error(spec_id, "physically-verified requires every owned requirement to be conformant")
-            if requires_signed_result:
+            if requires_signed_result and not split_repo:
                 missing_signed = [
                     item.get("requirement_id")
                     for item in owned_requirements
@@ -6032,7 +6063,8 @@ def validate_repository(
         for domain_id in spec_records.get(requirement.get("spec_id"), {}).get("authority_domains", []):
             domain = domain_records.get(domain_id, {})
             if (
-                domain.get("requires_signed_journey_result") is True
+                not split_repo
+                and domain.get("requires_signed_journey_result") is True
                 and requirement.get("state") == "conformant"
             ):
                 if not requirement.get("journeys"):
@@ -6055,8 +6087,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", default=".", help="repository root")
     parser.add_argument("--base-ref", default=None, help="trusted base ref for structured identity immutability checks")
     parser.add_argument("--openssl-bin", default=None, help="absolute path to trusted OpenSSL")
+    parser.add_argument(
+        "--split-repo",
+        action="store_true",
+        help="validate the pure-Swift split repository without migrated Go modules or Pearl server files",
+    )
     args = parser.parse_args(argv)
-    result = validate_repository(Path(args.root), args.base_ref, openssl_bin=args.openssl_bin)
+    result = validate_repository(
+        Path(args.root),
+        args.base_ref,
+        openssl_bin=args.openssl_bin,
+        split_repo=args.split_repo,
+    )
     if result.errors:
         for error in result.errors:
             print(f"error: {error}", file=sys.stderr)

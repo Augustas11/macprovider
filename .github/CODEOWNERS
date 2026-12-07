@@ -1,10 +1,6 @@
-# Sensitive money/auth paths require repository-owner review.
-phase4-coordinator/internal/billing/** @Augustas11
-phase4-coordinator/internal/buyer/** @Augustas11
-phase4-coordinator/internal/auth/** @Augustas11
-phase4-coordinator/internal/requestlog/** @Augustas11
-phase5-gateway/internal/router/** @Augustas11
-phase5-gateway/internal/auth/** @Augustas11
+# Coordinator policy and security keys require repository-owner review.
+ops/coordinator-policy/** @Augustas11
+security/** @Augustas11
 
 # SPEC-038/039 continuous-batching and paged-KV activation and safety gates.
 # These files decide whether a tuple may batch at all (FR-CB8/FR-CB10/FR-PKV11);
@@ -25,7 +21,6 @@ phase3-binary/catalog/** @Augustas11
 phase3-binary/dist/static/** @Augustas11
 # #1693 pricing lane: the committed rate_card block is spliced into Pearl's live
 # MoneyTable-A, and the acknowledgement file authorizes served-model row moves.
-phase4-coordinator/dist/coordinator.yaml @Augustas11
 phase3-binary/catalog/autotune/acknowledged-pricing-moves.json @Augustas11
 
 # CI and agent-rule controls for the sensitive paths.

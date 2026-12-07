@@ -462,9 +462,9 @@ remote_now() { SSH 'date +%s'; }
 
 # ---------------------------------------------------------------------------
 # Canary (deploy-pearl-vps.sh custody checks, via the updater's standalone
-# copy ops/pearl-updater/catalog-canary-proof.py streamed over pinned SSH).
+# copy scripts/lib/catalog-canary-proof.py streamed over pinned SSH).
 # ---------------------------------------------------------------------------
-CANARY_PROOF_PY="$REPO_ROOT/ops/pearl-updater/catalog-canary-proof.py"
+CANARY_PROOF_PY="$REPO_ROOT/scripts/lib/catalog-canary-proof.py"
 CANARY_SSH=(ssh -i "$CATALOG_CANARY_SSH_KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
   -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "$CATALOG_CANARY_SSH_TARGET")
 
@@ -490,7 +490,7 @@ PY
 # ---------------------------------------------------------------------------
 # Preflight.
 # ---------------------------------------------------------------------------
-TOOLING_FILES="scripts/catalog-content-release.sh scripts/lib/autotune-activate.sh scripts/lib/catalog-canary-token.sh scripts/lib/coordinator-config-guard.sh scripts/pearl_autotune_deploy_lock.py scripts/catalog-verifier-bundle.txt ops/pearl-updater/catalog-canary-proof.py phase4-coordinator/dist/coordinator-pricing-recover"
+TOOLING_FILES="scripts/catalog-content-release.sh scripts/lib/autotune-activate.sh scripts/lib/catalog-canary-token.sh scripts/lib/coordinator-config-guard.sh scripts/pearl_autotune_deploy_lock.py scripts/catalog-verifier-bundle.txt scripts/lib/catalog-canary-proof.py"
 
 pf_commit() {
   case "$COMMIT" in

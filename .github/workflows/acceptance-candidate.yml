@@ -116,7 +116,7 @@ jobs:
       - name: Setup Go for Tier-2 verifier
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version-file: candidate/phase4-coordinator/go.mod
+          go-version: '1.26.11'
           cache: false
 
       - name: Seal the Tier-2 verifier toolchain
@@ -377,145 +377,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  build_pearl_linux:
-    name: Build candidate Pearl Linux binaries without protected secrets
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout main-owned workflow controls
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ github.sha }}
-          path: control
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Checkout candidate as untrusted build data
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.event.inputs.candidate_sha }}
-          path: candidate
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Verify exact candidate branch and main control commit
-        id: source
-        shell: bash
-        env:
-          CANDIDATE_REF_INPUT: ${{ github.event.inputs.candidate_ref }}
-          CANDIDATE_SHA_INPUT: ${{ github.event.inputs.candidate_sha }}
-          TAG_INPUT: ${{ github.event.inputs.tag }}
-          PROVIDER_ADMISSION_POLICY_INPUT: ${{ github.event.inputs.provider_admission_policy }}
-        run: |
-          set -euo pipefail
-          bash control/scripts/verify-acceptance-candidate-source.sh \
-            control candidate "https://github.com/$GITHUB_REPOSITORY" \
-            "$CANDIDATE_REF_INPUT" "$CANDIDATE_SHA_INPUT" "$TAG_INPUT"
-          case "$PROVIDER_ADMISSION_POLICY_INPUT" in
-            bridge_required|strict_post_migration) ;;
-            *) echo "::error::invalid provider admission policy" >&2; exit 1 ;;
-          esac
-          printf 'candidate_ref=%s\n' "$CANDIDATE_REF_INPUT" >> "$GITHUB_OUTPUT"
-          printf 'candidate_commit=%s\n' "$CANDIDATE_SHA_INPUT" >> "$GITHUB_OUTPUT"
-          printf 'control_commit=%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-          printf 'tag=%s\n' "$TAG_INPUT" >> "$GITHUB_OUTPUT"
-          printf 'provider_admission_policy=%s\n' "$PROVIDER_ADMISSION_POLICY_INPUT" >> "$GITHUB_OUTPUT"
-
-      - name: Verify candidate Pearl Go module parity
-        shell: bash
-        run: |
-          set -euo pipefail
-          coordinator_go="$(awk '$1 == "go" { print $2; exit }' candidate/phase4-coordinator/go.mod)"
-          gateway_go="$(awk '$1 == "go" { print $2; exit }' candidate/phase5-gateway/go.mod)"
-          if [ -z "$coordinator_go" ] || [ -z "$gateway_go" ]; then
-            echo "::error::candidate Pearl module is missing a Go directive" >&2
-            exit 1
-          fi
-          if [ "$coordinator_go" != "$gateway_go" ]; then
-            echo "::error::candidate Pearl Go module mismatch: coordinator=$coordinator_go gateway=$gateway_go" >&2
-            exit 1
-          fi
-
-      - name: Setup Go for candidate Pearl binaries
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: candidate/phase4-coordinator/go.mod
-          cache-dependency-path: |
-            candidate/phase4-coordinator/go.sum
-            candidate/phase5-gateway/go.sum
-
-      - name: Build candidate Pearl binaries
-        shell: bash
-        env:
-          TAG: ${{ steps.source.outputs.tag }}
-          CANDIDATE_REF: ${{ steps.source.outputs.candidate_ref }}
-          CANDIDATE_COMMIT: ${{ steps.source.outputs.candidate_commit }}
-          CONTROL_COMMIT: ${{ steps.source.outputs.control_commit }}
-          PROVIDER_ADMISSION_POLICY: ${{ steps.source.outputs.provider_admission_policy }}
-        run: |
-          set -euo pipefail
-          destination="$RUNNER_TEMP/unsigned-pearl-inputs"
-          mkdir -p "$destination"
-          (
-            cd candidate/phase4-coordinator
-            GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-              go build -mod=readonly -trimpath \
-              -ldflags "-s -w -X main.version=$TAG" \
-              -o "$RUNNER_TEMP/coordinator-linux-amd64" ./cmd/coordinator
-            GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-              go build -mod=readonly -trimpath \
-              -ldflags "-s -w" \
-              -o "$RUNNER_TEMP/coordinator-cli-linux-amd64" ./cmd/coordinator-cli
-          )
-          (
-            cd candidate/phase5-gateway
-            GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-              go build -mod=readonly -trimpath \
-              -ldflags "-s -w -X main.version=$TAG" \
-              -o "$RUNNER_TEMP/gateway-linux-amd64" ./cmd/gateway
-          )
-          file "$RUNNER_TEMP/coordinator-linux-amd64" \
-            "$RUNNER_TEMP/coordinator-cli-linux-amd64" \
-            "$RUNNER_TEMP/gateway-linux-amd64" > "$RUNNER_TEMP/pearl-file.txt"
-          grep -Eq "coordinator-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64" "$RUNNER_TEMP/pearl-file.txt"
-          grep -Eq "coordinator-cli-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64" "$RUNNER_TEMP/pearl-file.txt"
-          grep -Eq "gateway-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64" "$RUNNER_TEMP/pearl-file.txt"
-          strings "$RUNNER_TEMP/coordinator-linux-amd64" > "$RUNNER_TEMP/coordinator-strings.txt"
-          strings "$RUNNER_TEMP/gateway-linux-amd64" > "$RUNNER_TEMP/gateway-strings.txt"
-          grep -Fq "$TAG" "$RUNNER_TEMP/coordinator-strings.txt"
-          grep -Fq "$TAG" "$RUNNER_TEMP/gateway-strings.txt"
-          cp "$RUNNER_TEMP/coordinator-linux-amd64" \
-            "$RUNNER_TEMP/coordinator-cli-linux-amd64" \
-            "$RUNNER_TEMP/gateway-linux-amd64" \
-            "$destination/"
-          python3 control/scripts/acceptance-candidate-metadata.py build-unsigned \
-            --repository "$GITHUB_REPOSITORY" \
-            --tag "$TAG" \
-            --candidate-ref "$CANDIDATE_REF" \
-            --candidate-commit "$CANDIDATE_COMMIT" \
-            --control-commit "$CONTROL_COMMIT" \
-            --provider-admission-policy "$PROVIDER_ADMISSION_POLICY" \
-            --part pearl \
-            --asset "coordinator-linux-amd64=$destination/coordinator-linux-amd64" \
-            --asset "coordinator-cli-linux-amd64=$destination/coordinator-cli-linux-amd64" \
-            --asset "gateway-linux-amd64=$destination/gateway-linux-amd64" \
-            --output "$destination/unsigned-pearl-manifest.json"
-
-      - name: Upload unsigned Pearl Linux binaries
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: unsigned-pearl-${{ steps.source.outputs.candidate_commit }}
-          path: ${{ runner.temp }}/unsigned-pearl-inputs/
-          if-no-files-found: error
-          retention-days: 1
-
   sign_acceptance:
     name: Main-owned protected acceptance signer
     needs:
       - build_candidate
-      - build_pearl_linux
     # The signer re-derives the build toolchain record and cmp's it against the
     # captured one, so it runs the same pinned Xcode as build_candidate.
     runs-on: macos-26
@@ -534,8 +399,8 @@ jobs:
       - name: Setup Go for protected Tier-2 verifier
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version-file: phase4-coordinator/go.mod
-          cache-dependency-path: phase4-coordinator/go.sum
+          go-version: '1.26.11'
+          cache: false
 
       - name: Seal the protected Tier-2 verifier toolchain
         shell: bash
@@ -553,12 +418,6 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: unsigned-acceptance-${{ needs.build_candidate.outputs.candidate_commit }}
-          path: ${{ runner.temp }}/unsigned-acceptance-inputs
-
-      - name: Download unsigned Pearl Linux binaries
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: unsigned-pearl-${{ needs.build_candidate.outputs.candidate_commit }}
           path: ${{ runner.temp }}/unsigned-acceptance-inputs
 
       - name: Reverify main control and release toolchain
@@ -657,7 +516,7 @@ jobs:
           for f in "$src"/*; do
             [ -f "$f" ] || continue
             case "$(basename "$f")" in
-              *.tar.gz|*.dmg|coordinator-linux-amd64|coordinator-cli-linux-amd64|gateway-linux-amd64) continue ;;
+              *.tar.gz|*.dmg) continue ;;
             esac
             cp "$f" "$dst/"
           done

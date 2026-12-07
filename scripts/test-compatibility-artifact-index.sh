@@ -51,23 +51,25 @@ if python3 "$tool" validate \
 fi
 grep -q 'coordinator differs from supplied release asset' "$work/tamper.out"
 
-# Decoupled index without malibu_app also builds and validates cleanly.
-decoupled_args=()
+# Pure-Swift index without optional coordinator, coordinator_cli, gateway, or malibu_app also builds and validates cleanly.
+pure_swift_args=()
 for role in "${roles[@]}"; do
-  [[ "$role" == malibu_app ]] && continue
+  case "$role" in
+    coordinator|coordinator_cli|gateway|malibu_app) continue ;;
+  esac
   path="$work/${role}.asset"
   [[ "$role" == compatibility_manifest ]] && path="$work/compatibility-set.json"
-  decoupled_args+=(--artifact "$role=$path")
+  pure_swift_args+=(--artifact "$role=$path")
 done
 python3 "$tool" build \
   --output "$work/decoupled-index.json" \
   --compatibility-manifest "$work/compatibility-set.json" \
   --repository "$repository" --tag "$tag" --commit "$commit" \
-  "${decoupled_args[@]}"
+  "${pure_swift_args[@]}"
 python3 "$tool" validate \
   --input "$work/decoupled-index.json" \
   --compatibility-manifest "$work/compatibility-set.json" \
   --repository "$repository" --tag "$tag" --commit "$commit" \
-  "${decoupled_args[@]}"
+  "${pure_swift_args[@]}"
 
 printf '[test-compatibility-artifact-index] PASS\n'

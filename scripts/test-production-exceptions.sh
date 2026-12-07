@@ -233,30 +233,6 @@ for gate_args in "--mode=promote" "--mode=deploy --enforce" "--mode=deploy --no-
 done
 rm -rf "$past"
 
-# Deploy tooling must invoke the exception gate.
-grep -qF 'check-production-exceptions.py' \
-  phase4-coordinator/dist/check-deploy-config.sh \
-  || fail "check-deploy-config.sh does not reference the exception checker"
-grep -qE 'gate --mode=deploy' \
-  phase4-coordinator/dist/check-deploy-config.sh \
-  || fail "check-deploy-config.sh does not invoke the exception deploy gate"
-
-# Gateway deploy must invoke the exception gate before SKIP_C2_CHECK refusal,
-# and the production path must still run runtime credential proof/config gate.
-grep -qF 'check-production-exceptions.py' \
-  phase5-gateway/dist/deploy-pearl-vps.sh \
-  || fail "gateway deploy does not reference the exception checker"
-exc_line="$(grep -nF 'check-production-exceptions.py' phase5-gateway/dist/deploy-pearl-vps.sh | head -n1 | cut -d: -f1)"
-skip_line="$(grep -nF 'SKIP_C2_CHECK=1 is no longer supported' phase5-gateway/dist/deploy-pearl-vps.sh | head -n1 | cut -d: -f1)"
-proof_line="$(grep -nF '_c2c_proofs=' phase5-gateway/dist/deploy-pearl-vps.sh | head -n1 | cut -d: -f1)"
-check_line="$(grep -nF 'bash "$CHECK_SCRIPT" "${CHECK_ARGS[0]}" "$GATEWAY_REMOTE_CONFIG_TMP" "${CHECK_ARGS[@]:1}"' phase5-gateway/dist/deploy-pearl-vps.sh | head -n1 | cut -d: -f1)"
-[ -n "$exc_line" ] && [ -n "$skip_line" ] && [ -n "$proof_line" ] && [ -n "$check_line" ] &&
-  [ "$exc_line" -lt "$skip_line" ] && [ "$skip_line" -lt "$proof_line" ] && [ "$proof_line" -lt "$check_line" ] ||
-  fail "gateway exception/skip-refusal/proof/check ordering invalid (exc=$exc_line skip=$skip_line proof=$proof_line check=$check_line)"
-if grep -qF 'skipping timer/header assertions' phase5-gateway/dist/deploy-pearl-vps.sh; then
-  fail "gateway deploy still advertises a SKIP_C2_CHECK timer/header bypass"
-fi
-
 # Stable promotion workflow must invoke the reusable promote gate helper.
 grep -qF 'scripts/gate-production-exceptions-promote.sh' \
   .github/workflows/promote-acceptance-candidate.yml \
@@ -528,9 +504,6 @@ if python3 scripts/check-production-exceptions.py \
   fail "sync-check unexpectedly passed on resurrecting stale register"
 fi
 rm -rf "$work"
-
-bash phase5-gateway/dist/test/gateway_deploy_c2_precheck.test.sh \
-  || fail "gateway deploy C2/exception precheck failed"
 
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v scripts.tests.test_production_exceptions
 

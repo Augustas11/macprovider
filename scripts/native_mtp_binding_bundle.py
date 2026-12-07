@@ -520,7 +520,7 @@ def validate_serving_qualification(bundle: Path, *, repo: Path, source_commit: s
         env = _environment(repo, source_commit, bundle / "previous")
         env["GIT_WORK_TREE"] = str(stage)
         _run([sys.executable, stage / "scripts/catalog-release.py", "verify-directory",
-              "--directory", bundle / "release", "--tier2-coordinator-config", stage / "phase4-coordinator/dist/coordinator.yaml"],
+              "--directory", bundle / "release", *_tier2_trust_root_args(stage)],
              cwd=stage, env=env)
         import copy
         qualifying = copy.deepcopy(entry)
@@ -528,6 +528,14 @@ def validate_serving_qualification(bundle: Path, *, repo: Path, source_commit: s
         result = _qualification(stage, bundle, qualifying, recipe, repo=repo)
         require(all(entry[key] == value for key, value in result.items()), "sidecar qualification digests differ from actual evidence")
         return result
+
+
+def _tier2_trust_root_args(stage: Path) -> list:
+    """Return Tier-2 public-key trust-root flags for pre-split or split commits."""
+    coordinator_yaml = stage / "phase4-coordinator/dist/coordinator.yaml"
+    if coordinator_yaml.is_file():
+        return ["--tier2-coordinator-config", coordinator_yaml]
+    return ["--tier2-public-key-file", stage / "security/tier2-catalog-public.key"]
 
 
 def _flat(stage: Path, target: Path) -> None:
@@ -690,7 +698,7 @@ def _derive(bundle: Path, *, repo: Path, commit: str, recipe: dict, stage: Path,
         _run(tool + ["generate", "--signer-key-id", release["signer_key_id"], "--previous-release-dir", previous], cwd=stage, env=env)
     _run(tool + ["verify", "--previous-release-dir", previous], cwd=stage, env=env)
     require((cat / "tier2-catalog.json").read_bytes() == git(repo, "show", f"{commit}:{CATALOG}/tier2-catalog.json"), "recipe cannot change Tier2 payload")
-    _run(tool + ["verify-directory", "--directory", previous, "--tier2-coordinator-config", stage / "phase4-coordinator/dist/coordinator.yaml"], cwd=stage, env=env)
+    _run(tool + ["verify-directory", "--directory", previous, *_tier2_trust_root_args(stage)], cwd=stage, env=env)
 
 
 def validate_journey_waiver(bundle: Path, inputs: dict, sidecar: Path) -> str:

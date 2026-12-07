@@ -245,7 +245,7 @@ load_registrations() {
       if [ -n "$bytes" ]; then prj="${bytes%%$'\t'*}"; sig="${bytes#*$'\t'}"; fi
       if python3 "$OPS_LIB_DIR/release-registrations.py" evaluate "$OPS_TMP_DIR/reg-facts.json" "$V" \
         "${compat:-}" "${prj:-}" "${sig:-}" "$OPS_TMP_DIR/healthz.json" \
-        "${REG_SEED_FILE:-$REPO_ROOT/phase4-coordinator/dist/compatibility-revoked-ids.txt}" > "$OPS_TMP_DIR/reg-verdict.json" 2> "$OPS_TMP_DIR/reg-verdict.err"; then
+        "${REG_SEED_FILE:-$REPO_ROOT/ops/coordinator-policy/compatibility-revoked-ids.txt}" > "$OPS_TMP_DIR/reg-verdict.json" 2> "$OPS_TMP_DIR/reg-verdict.err"; then
         REG_DIR="$(json_field "$OPS_TMP_DIR/reg-facts.json" 'd["metadata_dir"]')"
         REG_STATE="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd["metadata_state"]')"
         REG_BY="$(json_field "$OPS_TMP_DIR/reg-verdict.json" 'd.get("approved_by")')"
@@ -272,7 +272,7 @@ load_registrations() {
 
 # revocation_seed_ids: the checked-in one-time revocation seed, one id per line.
 revocation_seed_ids() {
-  grep -v '^#' "$REPO_ROOT/phase4-coordinator/dist/compatibility-revoked-ids.txt" | sed '/^$/d'
+  grep -v '^#' "$REPO_ROOT/ops/coordinator-policy/compatibility-revoked-ids.txt" | sed '/^$/d'
 }
 
 # revocation_seed_missing [deferred]: seed ids the live /healthz policy does
@@ -306,18 +306,14 @@ revoke_seed() {
   pearl_config --revoke $ids
 }
 
-# checked_in_recommendation REV -> the one latest_binary_version shared by the
-# three coordinator configs at REV, or "MISMATCH"/"" (release-staged-version-policy.sh rules).
+# checked_in_recommendation REV -> the latest advertised binary version in
+# ops/coordinator-policy/latest-binary-version.txt at REV, or "MISMATCH"/"".
 checked_in_recommendation() {
-  local rev="$1" f row first=""
-  for f in phase4-coordinator/dist/coordinator.yaml phase4-coordinator/coordinator.yaml.example \
-    phase4-coordinator/dist/coordinator.yaml.example; do
-    row="$(git -C "$REPO_ROOT" show "$rev:$f" 2>/dev/null |
-      sed -nE 's/^[[:space:]]*latest_binary_version:[[:space:]]*"([^"]+)".*$/\1/p')"
-    [ "$(printf '%s\n' "$row" | awk 'NF{c++} END{print c+0}')" = "1" ] || { printf 'MISMATCH'; return; }
-    if [ -z "$first" ]; then first="$row"; elif [ "$row" != "$first" ]; then printf 'MISMATCH'; return; fi
-  done
-  printf '%s' "$first"
+  local rev="$1" lines
+  lines="$(git -C "$REPO_ROOT" show "$rev:ops/coordinator-policy/latest-binary-version.txt" 2>/dev/null |
+    grep -Ev '^[[:space:]]*(#|$)' || true)"
+  [ "$(printf '%s\n' "$lines" | awk 'NF{c++} END{print c+0}')" = "1" ] || { printf 'MISMATCH'; return; }
+  printf '%s' "$lines" | head -n 1 | tr -d '[:space:]'
 }
 
 gather() {
@@ -377,7 +373,7 @@ gather() {
     # Only query the remaining 3 production-release workflows; active runs for
     # acceptance-candidate, promote-acceptance-candidate, and verify-live are
     # derived below from wf_acceptance, wf_promote, and wf_verify (#2594).
-    ( production_release_active_runs release.yml pearl-runtime-release.yml \
+    ( production_release_active_runs release.yml \
         renew-release-discovery-head.yml > "$pdir/prod_active_other" ) &
     pids+=("$!")
     if [ -n "${PEARL_SSH:-}" ]; then
@@ -554,7 +550,7 @@ signed_release_compat_id() {
   dir="$(mktemp -d "$OPS_TMP_DIR/signed-release.XXXXXX")"
   gh release download "v$ver" -R "$(gh_repo)" -p pearl-release.json -p pearl-release.json.sig -D "$dir" \
     >/dev/null 2>&1 || return 1
-  openssl dgst -sha256 -verify "$REPO_ROOT/ops/pearl-updater/release-signing-public.pem" \
+  openssl dgst -sha256 -verify "$REPO_ROOT/security/release-signing-public.pem" \
     -signature "$dir/pearl-release.json.sig" "$dir/pearl-release.json" >/dev/null 2>&1 || return 1
   python3 - "$dir/pearl-release.json" "$ver" <<'PY'
 import json, re, sys
@@ -706,11 +702,9 @@ decide() {
     step version_alignment "done" "v$V published"
   elif [ "$A" = "MISMATCH" ] || [ "$A" != "$L" ]; then
     step version_alignment pending "checked-in $A != live $L"
-    set_next version_alignment manual "Align the three checked-in latest_binary_version rows to live stable $L" \
-"# PR on a fresh worktree: set latest_binary_version: \"$L\" in
-#   phase4-coordinator/dist/coordinator.yaml
-#   phase4-coordinator/coordinator.yaml.example
-#   phase4-coordinator/dist/coordinator.yaml.example
+    set_next version_alignment manual "Align checked-in latest-binary-version.txt to live stable $L" \
+"# PR on a fresh worktree: set $L in
+#   ops/coordinator-policy/latest-binary-version.txt
 bash scripts/release-staged-version-policy.sh v$V" \
       "release-staged-version-policy.sh derives the previous stable from these rows; they must name live stable $L"
   elif [ "$(semver_cmp "$V" "$L")" != "1" ]; then
@@ -817,7 +811,7 @@ bash scripts/release-staged-version-policy.sh v$V" \
     unconfigured)
       step privacy_release_setup pending "Pearl has no release_code_identities.metadata_dir"
       local key_sha setup_cmd setup_also=""
-      key_sha="$(shasum -a 256 "$REPO_ROOT/ops/pearl-updater/release-signing-public.pem" | awk '{print $1}')"
+      key_sha="$(shasum -a 256 "$REPO_ROOT/security/release-signing-public.pem" | awk '{print $1}')"
       setup_cmd="scripts/ops/cli-release.sh _pearl-config --privacy-setup $PRIVACY_METADATA_DIR $PRIVACY_PUBLIC_KEY_PATH $key_sha"
       [ -z "$(candidate_release_bytes "$V")" ] || setup_cmd="$setup_cmd
 scripts/ops/cli-release.sh _stage-privacy-identity $V"
@@ -1445,7 +1439,7 @@ verify_candidate() {
      [ -n "${STUDIO_SSH:-}" ] && [ "$STUDIO_SSH" != "local" ] &&
      studio_ssh "command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1" >/dev/null 2>&1; then
     log "verifying pearl-release.json signature from lightweight metadata"
-    openssl dgst -sha256 -verify "$REPO_ROOT/ops/pearl-updater/release-signing-public.pem" \
+    openssl dgst -sha256 -verify "$REPO_ROOT/security/release-signing-public.pem" \
       -signature "$prjsig" "$prj" >/dev/null || die "pearl-release.json signature does not verify"
 
     cs="$(shasum -a 256 "$checksums" | awk '{print $1}')"
@@ -1558,7 +1552,7 @@ PY
   ) || die "checksums.txt does not match the artifact bytes"
 
   log "verifying pearl-release.json signature"
-  openssl dgst -sha256 -verify "$REPO_ROOT/ops/pearl-updater/release-signing-public.pem" \
+  openssl dgst -sha256 -verify "$REPO_ROOT/security/release-signing-public.pem" \
     -signature "$prjsig" "$prj" >/dev/null || die "pearl-release.json signature does not verify"
 
   log "comparing the CLI code identity with provider_code_identity"
@@ -1784,7 +1778,7 @@ stage_privacy_identity() {
   bytes="$(candidate_release_bytes "$V")"
   [ -n "$bytes" ] || refuse "no verified candidate pearl-release.json for v$V; run the signed_byte_verification step"
   prj="${bytes%%$'\t'*}"; sig="${bytes#*$'\t'}"
-  openssl dgst -sha256 -verify "$REPO_ROOT/ops/pearl-updater/release-signing-public.pem" \
+  openssl dgst -sha256 -verify "$REPO_ROOT/security/release-signing-public.pem" \
     -signature "$sig" "$prj" >/dev/null || refuse "candidate pearl-release.json signature does not verify"
   [ "$(json_field "$prj" 'd["provider_code_identity"]["binary_version"]')" = "$V" ] ||
     refuse "candidate pearl-release.json provider_code_identity does not name $V"
@@ -1939,9 +1933,8 @@ def sub(rel, pattern, value):
         sys.exit("%s: expected exactly one match, found %d" % (rel, count))
     path.write_text(text)
 sub("phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift", r'^(\s*static let binaryVersion\s*=\s*")[^"]+(")', n)
-for rel in ("phase4-coordinator/dist/coordinator.yaml", "phase4-coordinator/coordinator.yaml.example",
-            "phase4-coordinator/dist/coordinator.yaml.example"):
-    sub(rel, r'^(\s*latest_binary_version:\s*")[^"]+(")', live)
+policy = root / "ops/coordinator-policy/latest-binary-version.txt"
+policy.write_text(live + "\n", encoding="utf-8")
 PY
   bash "$wt/scripts/release-staged-version-policy.sh" "v$N" >/dev/null ||
     refuse "the staged tree fails release-staged-version-policy.sh v$N ($wt)"
@@ -1949,15 +1942,15 @@ PY
 Stage provider CLI $N
 
 Version-only staging for the next provider CLI cut: binaryVersion $cur -> $N;
-the three checked-in latest_binary_version rows name live stable $L.
+ops/coordinator-policy/latest-binary-version.txt names live stable $L.
 EOF
   git -C "$wt" push -q origin "refs/heads/$branch" || refuse "pushing $branch failed"
   STAGE_BRANCH=""
   cat > "$OPS_TMP_DIR/stage-pr-body.md" <<EOF
 Version-only staging for the next provider CLI cut, prepared by scripts/ops/cli-release.sh (step version_staging).
 
-- binaryVersion: $cur -> $N (next unused tag above live stable $L and the highest origin v-tag ${max_tag:-none}; Pearl runtime tags share the namespace)
-- latest_binary_version rows in the three coordinator configs: live stable $L
+- binaryVersion: $cur -> $N (next unused tag above live stable $L and the highest origin v-tag ${max_tag:-none}; Station runtime tags in MalibuAI/malibu-core share the namespace)
+- ops/coordinator-policy/latest-binary-version.txt: live stable $L
 - bash scripts/release-staged-version-policy.sh v$N passes on this tree
 
 No catalog, CB or native-MTP state changes; merging deploys nothing. After the merge the train's next step is candidate_cut.

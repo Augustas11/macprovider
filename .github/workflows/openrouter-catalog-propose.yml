@@ -81,7 +81,7 @@ jobs:
             exit 1
           }
           paths="$(echo "$dirty" | awk '{print $NF}')"
-          money="$(echo "$paths" | grep -E '^(phase3-binary/catalog/|phase4-coordinator/internal/billing/)' || true)"
+          money="$(echo "$paths" | grep -E '^phase3-binary/catalog/' || true)"
           if [ -n "$money" ]; then
             echo "::error::propose dirty tree includes catalog/billing paths; aborting without PR" >&2
             exit 1

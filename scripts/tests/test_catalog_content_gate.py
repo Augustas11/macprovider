@@ -141,7 +141,12 @@ class ContentGateTests(unittest.TestCase):
         verdict = json.loads(proc.stdout)
         self.assertEqual(verdict["lane"], "invalid-release", verdict)
         self.assertIn("Tier-2 public key source", " ".join(verdict["reasons"]))
-        root = repo / "phase4-coordinator" / "dist" / "coordinator.yaml"
+        root = self.tmp / "explicit-coordinator.yaml"
+        root.write_text(
+            "tier2:\n  catalog_public_key: "
+            + (repo / "security" / "tier2-catalog-public.key").read_text().strip()
+            + "\n"
+        )
         proc = subprocess.run(base + ["--tier2-coordinator-config", str(root)], capture_output=True, text=True, check=False)
         self.assertEqual(json.loads(proc.stdout)["lane"], "freshness-or-noop", proc.stdout + proc.stderr)
 
@@ -150,8 +155,13 @@ class ContentGateTests(unittest.TestCase):
             result = self.gate(verify=True)
             self.assertLane(result, "invalid-release")
             self.assertIn("cannot be inspected", result["reasons"][0])
-            root = SCRIPT.parents[1] / "phase4-coordinator" / "dist" / "coordinator.yaml"
-            self.assertLane(self.gate(verify=True, tier2_coordinator_config=root), "freshness-or-noop")
+            root_yaml = self.tmp / "explicit-coordinator.yaml"
+            root_yaml.write_text(
+                "tier2:\n  catalog_public_key: "
+                + (SCRIPT.parents[1] / "security" / "tier2-catalog-public.key").read_text().strip()
+                + "\n"
+            )
+            self.assertLane(self.gate(verify=True, tier2_coordinator_config=root_yaml), "freshness-or-noop")
             # A trust root with a different key does not authenticate the committed catalog.
             other = self.tmp / "other.yaml"
             other.write_text("tier2:\n  catalog_public_key: " + "A" * 43 + "\n")

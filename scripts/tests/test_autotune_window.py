@@ -278,7 +278,7 @@ class FileTests(unittest.TestCase):
         self.assertEqual(json.loads(out)["window_after"], ["releases/o", "releases/p1"])
 
     def test_go_compat_fixture_matches_writer(self) -> None:
-        fixture = REPO / "phase4-coordinator/internal/buyer/testdata/autotune_window_previous_target.txt"
+        fixture = REPO / "scripts/tests/fixtures/autotune_window_previous_target.txt"
         self.pt.write_text("releases/v2-b\nreleases/v1_a\n")
         os.unlink(self.root / "current")
         os.symlink("releases/v3.c", self.root / "current")

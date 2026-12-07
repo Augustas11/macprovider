@@ -12,8 +12,6 @@ sparkle_generator="$root/scripts/generate-malibu-appcast.sh"
 legacy_sparkle_key="$root/scripts/dist/malibu-v1.8.32-sparkle-public-key"
 trust_anchor_helper="$root/scripts/prepare-malibu-bootstrap-trust-anchor.py"
 malibu_artifact_verifier="$root/scripts/verify-malibu-release-artifacts.sh"
-coordinator_go_mod="$root/phase4-coordinator/go.mod"
-pearl_go_verifier="$root/scripts/verify-pearl-go-binaries.py"
 sealed_openssl_installer="$root/scripts/install-sealed-release-openssl.sh"
 sealed_openssl_wrapper="$root/scripts/sealed-release-openssl-wrapper.sh"
 catalog_release="$root/scripts/catalog-release.py"
@@ -75,7 +73,7 @@ fi
 
 python3 - "$workflow" "$root/phase3-binary/app/project.yml" \
   "$root/phase3-binary/app/Sources/Malibu/Info.plist" \
-  "$trust_anchor_helper" "$malibu_artifact_verifier" "$coordinator_go_mod" \
+  "$trust_anchor_helper" "$malibu_artifact_verifier" \
   "$sealed_openssl_installer" "$sealed_openssl_wrapper" "$checksums_guard" \
   "$catalog_release" "$ci_workflow" "$package_script" <<'PY'
 import pathlib
@@ -88,18 +86,12 @@ current_app = "\n".join(
 )
 trust_anchor_helper = pathlib.Path(sys.argv[4]).read_text(encoding="utf-8")
 malibu_artifact_verifier = pathlib.Path(sys.argv[5]).read_text(encoding="utf-8")
-coordinator_go_mod = pathlib.Path(sys.argv[6]).read_text(encoding="utf-8")
-sealed_openssl_installer = pathlib.Path(sys.argv[7]).read_text(encoding="utf-8")
-sealed_openssl_wrapper = pathlib.Path(sys.argv[8]).read_text(encoding="utf-8")
-checksums_guard = pathlib.Path(sys.argv[9]).read_text(encoding="utf-8")
-catalog_release = pathlib.Path(sys.argv[10]).read_text(encoding="utf-8")
-ci_workflow = pathlib.Path(sys.argv[11]).read_text(encoding="utf-8")
-package_script = pathlib.Path(sys.argv[12]).read_text(encoding="utf-8")
-go_directive = re.search(
-    r"(?m)^go ([0-9]+\.[0-9]+(?:\.[0-9]+)?)$", coordinator_go_mod
-)
-if go_directive is None:
-    raise SystemExit("phase4-coordinator go.mod lacks a valid Go directive")
+sealed_openssl_installer = pathlib.Path(sys.argv[6]).read_text(encoding="utf-8")
+sealed_openssl_wrapper = pathlib.Path(sys.argv[7]).read_text(encoding="utf-8")
+checksums_guard = pathlib.Path(sys.argv[8]).read_text(encoding="utf-8")
+catalog_release = pathlib.Path(sys.argv[9]).read_text(encoding="utf-8")
+ci_workflow = pathlib.Path(sys.argv[10]).read_text(encoding="utf-8")
+package_script = pathlib.Path(sys.argv[11]).read_text(encoding="utf-8")
 if "\n  push:" in text or "refs/tags/" in text:
     raise SystemExit("release workflow must not execute from a tag-push ref")
 if "\n  workflow_dispatch:" not in text:
@@ -184,33 +176,10 @@ CI_GO_SEAL_STEP = PEARL_GO_SEAL_STEP.replace(
     "root:wheel", "root:root"
 )
 SEALED_GO_EXECUTABLE = "/private/var/macprovider-go-verifier/bin/go"
-PEARL_SETUP_SEAL_BUILD_SEQUENCE = (
-    "\n      - name: Setup Go for Pearl binaries\n"
-    "{setup_go}\n"
-    "\n      - name: Seal the Tier-2 verifier toolchain\n"
-    f"{PEARL_GO_SEAL_STEP}\n"
-    "\n      - name: Build Pearl linux-amd64 binaries\n"
-)
-SLOW_BUILD_SKIP_GUARD = "        if: ${{ github.event.inputs.promote_run_id == '' }}"
 PEARL_SEALED_GO_REQUIREMENT = (
     "          CATALOG_RELEASE_REQUIRE_SEALED_GO_VERIFIER=1 \\\n"
     '            MACPROVIDER_PROVIDER_ADMISSION_POLICY="$PROVIDER_ADMISSION_POLICY_INPUT" \\\n'
     '            ./package.sh "${{ steps.release_source.outputs.tag }}"'
-)
-PEARL_GO_VERIFY_STEP = (
-    "        env:\n"
-    '          EXPECTED_REVISION: ${{ steps.release_source.outputs.commit }}\n'
-    "        shell: bash\n"
-    "        run: |\n"
-    "          python3 scripts/verify-pearl-go-binaries.py \\\n"
-    "            unsigned-release-inputs/coordinator-linux-amd64 \\\n"
-    "            unsigned-release-inputs/coordinator-cli-linux-amd64 \\\n"
-    "            unsigned-release-inputs/gateway-linux-amd64"
-)
-PEARL_VERIFY_UPLOAD_SEQUENCE = (
-    "\n      - name: Verify staged Pearl Go binaries\n"
-    f"{PEARL_GO_VERIFY_STEP}\n"
-    "\n      - name: Upload unsigned build artifact\n"
 )
 UNSIGNED_UPLOAD_STEP = (
     "        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n"
@@ -271,16 +240,10 @@ MALIBU_CAPTURE_STEP = r'''        if: ${{ github.event.inputs.promote_run_id == 
             "$GITHUB_WORKSPACE/scripts/dist/malibu-v1.8.32-sparkle-public-key"
           tar czf unsigned-release-inputs/Malibu.app.tar.gz -C "$RUNNER_TEMP" Malibu.app
           cp "$RUNNER_TEMP/release-toolchain.json" unsigned-release-inputs/
-          cp "$RUNNER_TEMP/coordinator-linux-amd64" \
-            "$RUNNER_TEMP/coordinator-cli-linux-amd64" \
-            "$RUNNER_TEMP/gateway-linux-amd64" unsigned-release-inputs/
           unsigned_assets=(
             "unsigned-release-inputs/phase3-binary-m4-${tag}.tar.gz"
             unsigned-release-inputs/Malibu.app.tar.gz
             unsigned-release-inputs/release-toolchain.json
-            unsigned-release-inputs/coordinator-linux-amd64
-            unsigned-release-inputs/coordinator-cli-linux-amd64
-            unsigned-release-inputs/gateway-linux-amd64
           )
           # SPEC-023 §3.7.8 Stage A: an artifact-bound catalog release carries
           # the artifact feed and its sidecar as two more unsigned inputs (they
@@ -423,14 +386,14 @@ def validate_malibu_candidate_preflight(job):
     build_marker = "\n      - name: Build Malibu.app\n"
     capture_marker = "\n      - name: Capture unsigned build artifact\n"
     restore_marker = "\n      - name: Restore promoted unsigned candidate artifact\n"
-    verify_marker = "\n      - name: Verify staged Pearl Go binaries\n"
+    upload_marker = "\n      - name: Upload unsigned build artifact\n"
     if job.count(build_marker + build_app + capture_marker) != 1:
         raise SystemExit(
             "candidate Malibu build and fail-closed capture must remain adjacent"
         )
-    if job.count(capture_marker + capture + restore_marker + promoted_restore + verify_marker) != 1:
+    if job.count(capture_marker + capture + restore_marker + promoted_restore + upload_marker) != 1:
         raise SystemExit(
-            "candidate artifact capture/promotion and exact verifier must remain adjacent"
+            "candidate artifact capture/promotion and upload must remain adjacent"
         )
     for requirement in PROMOTED_CANDIDATE_RESTORE_REQUIREMENTS:
         if promoted_restore.count(requirement) != 1:
@@ -456,72 +419,44 @@ def validate_malibu_candidate_preflight(job):
     return build_app
 
 
-def validate_pearl_toolchain(job):
-    setup_go = unique_step(job, "Setup Go for Pearl binaries")
+def validate_tier2_verifier_toolchain(job):
+    setup_go = unique_step(job, "Setup Go for Tier-2 verifier")
     seal_go = unique_step(job, "Seal the Tier-2 verifier toolchain")
-    pearl_build = unique_step(job, "Build Pearl linux-amd64 binaries")
     package_build = unique_step(job, "Build package")
-    verifier_step = unique_step(job, "Verify staged Pearl Go binaries")
     upload_step = unique_step(job, "Upload unsigned build artifact")
     setup_go_uses = re.findall(
         r"(?m)^        uses: actions/setup-go@([0-9a-f]{40})$", job
     )
     if job.lower().count("actions/setup-go@") != 1 or setup_go_uses != [PEARL_SETUP_GO_SHA]:
         raise SystemExit("release build must contain exactly one pinned setup-go action")
-    go_version_files = re.findall(
-        r"(?m)^          go-version-file:\s*(\S+)\s*$", setup_go
-    )
-    if go_version_files != ["phase4-coordinator/go.mod"]:
-        raise SystemExit(
-            "Pearl Setup Go must use phase4-coordinator/go.mod as its sole version source"
-        )
-    if re.search(r"(?m)^          go-version:\s*", setup_go):
-        raise SystemExit("Pearl Setup Go must not carry a second hardcoded Go version")
+    if re.search(r"(?m)^          go-version:\s*'1\.26\.11'\s*$", setup_go) is None:
+        raise SystemExit("Tier-2 verifier Setup Go must pin go-version: '1.26.11'")
+    if re.search(r"(?m)^          go-version-file:\s*", setup_go):
+        raise SystemExit("Tier-2 verifier Setup Go must not reference removed Go module manifests")
     if seal_go.strip("\n") != PEARL_GO_SEAL_STEP:
         raise SystemExit("Tier-2 verifier toolchain seal must contain only the exact root-owned copy")
     sealed_go_path = str(pathlib.PurePosixPath(SEALED_GO_EXECUTABLE).parent.parent)
     if job.count(sealed_go_path) != PEARL_GO_SEAL_STEP.count(sealed_go_path):
         raise SystemExit("sealed Go verifier path must appear only in the exact seal step")
-    if SLOW_BUILD_SKIP_GUARD in setup_go:
+    if "        if: ${{ github.event.inputs.promote_run_id == '' }}" in setup_go:
         raise SystemExit(
-            "Setup Go for Pearl binaries must remain available when promoting a candidate artifact"
+            "Setup Go for Tier-2 verifier must remain available when promoting a candidate artifact"
         )
-    for name, step in (
-        ("Build Pearl linux-amd64 binaries", pearl_build),
-        ("Build package", package_build),
-    ):
-        if step.count(SLOW_BUILD_SKIP_GUARD) != 1:
-            raise SystemExit(f"{name} must be skipped when promoting a candidate artifact")
-    setup_position = job.find("- name: Setup Go for Pearl binaries")
+    if package_build.count("        if: ${{ github.event.inputs.promote_run_id == '' }}") != 1:
+        raise SystemExit("Build package must be skipped when promoting a candidate artifact")
+    setup_position = job.find("- name: Setup Go for Tier-2 verifier")
     seal_position = job.find("- name: Seal the Tier-2 verifier toolchain")
-    pearl_position = job.find("- name: Build Pearl linux-amd64 binaries")
     package_position = job.find("- name: Build package")
-    if min(setup_position, seal_position, pearl_position, package_position) < 0 or not (
-        setup_position < seal_position < pearl_position < package_position
+    if min(setup_position, seal_position, package_position) < 0 or not (
+        setup_position < seal_position < package_position
     ):
-        raise SystemExit("Pearl Setup Go, verifier seal, binary build, and package build must remain ordered")
+        raise SystemExit("Tier-2 Setup Go, verifier seal, and package build must remain ordered")
     if package_build.count(PEARL_SEALED_GO_REQUIREMENT) != 1:
         raise SystemExit("release package verification must require the sealed Go verifier")
     if job.count("CATALOG_RELEASE_REQUIRE_SEALED_GO_VERIFIER") != 1:
         raise SystemExit("release build must set the sealed Go verifier requirement exactly once")
-    if verifier_step.strip("\n") != PEARL_GO_VERIFY_STEP:
-        raise SystemExit("Pearl verifier step must contain only the exact binary verifier command")
-    if job.count("scripts/verify-pearl-go-binaries.py") != 1:
-        raise SystemExit("Pearl build must invoke the binary verifier exactly once")
-    if job.count(PEARL_VERIFY_UPLOAD_SEQUENCE) != 1:
-        raise SystemExit("staged Pearl binary verification must immediately precede upload")
     if upload_step.strip("\n") != UNSIGNED_UPLOAD_STEP:
         raise SystemExit("unsigned candidate upload must retain its exact pinned artifact step")
-    for build_target in (
-        '-o "$RUNNER_TEMP/coordinator-linux-amd64" ./cmd/coordinator',
-        '-o "$RUNNER_TEMP/coordinator-cli-linux-amd64" ./cmd/coordinator-cli',
-        '-o "$RUNNER_TEMP/gateway-linux-amd64" ./cmd/gateway',
-    ):
-        if len(re.findall(rf"(?m)^\s*{re.escape(build_target)}\s*$", pearl_build)) != 1:
-            raise SystemExit(f"Pearl build target is missing or duplicated: {build_target}")
-    if pearl_build.count("go build -mod=readonly -trimpath -buildvcs=true") != 3:
-        raise SystemExit("all Pearl binaries must use explicit reviewed VCS stamping")
-    return pearl_build
 
 
 if catalog_release.count(f'"{SEALED_GO_EXECUTABLE}"') != 2:
@@ -1090,7 +1025,7 @@ if "actions/upload-artifact@v" in text or "actions/download-artifact@v" in text:
     raise SystemExit("artifact actions must be pinned by commit")
 validate_candidate_openssl(openssl_preflight, build)
 validate_malibu_candidate_preflight(build)
-pearl_build = validate_pearl_toolchain(build)
+validate_tier2_verifier_toolchain(build)
 validate_protected_openssl(publish)
 
 
@@ -1158,23 +1093,13 @@ for description, mutation in (
     raise SystemExit(f"{description} mutation unexpectedly passed")
 if "./package.sh" not in build:
     raise SystemExit("release build must keep package.sh's early catalog verification")
-for requirement in (
-    "GOTOOLCHAIN=local",
-    "CGO_ENABLED=0 GOOS=linux GOARCH=amd64",
-    "go build -mod=readonly -trimpath",
-    "coordinator-linux-amd64",
-    "coordinator-cli-linux-amd64",
-    "gateway-linux-amd64",
-):
-    if requirement not in pearl_build:
-        raise SystemExit(f"reviewed Pearl build contract is missing: {requirement}")
 setup_override_mutation = build.replace(
-    "\n      - name: Build Pearl linux-amd64 binaries\n",
-    "\n      - name: Override Pearl Go version\n"
+    "\n      - name: Seal the Tier-2 verifier toolchain\n",
+    "\n      - name: Override Tier-2 Go version\n"
     f'        uses: "ACTIONS/setup-go@{PEARL_SETUP_GO_SHA}"\n'
     "        with:\n"
     '          go-version: "1.26.4"\n'
-    "\n      - name: Build Pearl linux-amd64 binaries\n",
+    "\n      - name: Seal the Tier-2 verifier toolchain\n",
     1,
 )
 seal_replacement_mutation = build.replace(PEARL_GO_SEAL_STEP, "        run: true", 1)
@@ -1197,41 +1122,6 @@ post_seal_override_mutation = build.replace(
 sealed_requirement_removal_mutation = build.replace(
     "          CATALOG_RELEASE_REQUIRE_SEALED_GO_VERIFIER=1 \\\n",
     "",
-    1,
-)
-verifier_replacement_mutation = build.replace(PEARL_GO_VERIFY_STEP, "        run: true", 1)
-verifier_suppression_mutation = build.replace(
-    PEARL_GO_VERIFY_STEP,
-    PEARL_GO_VERIFY_STEP.replace(
-        "        run: |\n",
-        "        run: |\n          set +e\n",
-        1,
-    ),
-    1,
-)
-compound_mutation = setup_override_mutation.replace(PEARL_GO_VERIFY_STEP, "        run: true", 1)
-post_verify_overwrite_mutation = build.replace(
-    PEARL_VERIFY_UPLOAD_SEQUENCE,
-    "\n      - name: Verify staged Pearl Go binaries\n"
-    f"{PEARL_GO_VERIFY_STEP}\n"
-    "\n      - name: Replace verified Pearl binary\n"
-    "        run: cp /bin/true unsigned-release-inputs/coordinator-linux-amd64\n"
-    "\n      - name: Upload unsigned build artifact\n",
-    1,
-)
-build_role_substitution_mutation = build.replace(
-    '-o "$RUNNER_TEMP/coordinator-cli-linux-amd64" ./cmd/coordinator-cli',
-    '-o "$RUNNER_TEMP/coordinator-cli-linux-amd64" ./cmd/coordinator',
-    1,
-)
-coordinator_role_substitution_mutation = build.replace(
-    '-o "$RUNNER_TEMP/coordinator-linux-amd64" ./cmd/coordinator',
-    '-o "$RUNNER_TEMP/coordinator-linux-amd64" ./cmd/coordinator-cli',
-    1,
-)
-gateway_role_substitution_mutation = build.replace(
-    '-o "$RUNNER_TEMP/gateway-linux-amd64" ./cmd/gateway',
-    '-o "$RUNNER_TEMP/gateway-linux-amd64" ./cmd/coordinator',
     1,
 )
 malibu_preflight_removal_mutation = build.replace(
@@ -1275,10 +1165,10 @@ malibu_in_capture_mutation = build.replace(
     1,
 )
 malibu_post_capture_mutation = build.replace(
-    "\n      - name: Verify staged Pearl Go binaries\n",
+    "\n      - name: Upload unsigned build artifact\n",
     "\n      - name: Mutate captured Malibu archive\n"
     '        run: printf tamper >> unsigned-release-inputs/Malibu.app.tar.gz\n'
-    "\n      - name: Verify staged Pearl Go binaries\n",
+    "\n      - name: Upload unsigned build artifact\n",
     1,
 )
 candidate_openssl_removal_mutation = openssl_preflight.replace(
@@ -1372,16 +1262,9 @@ for description, mutation in (
     ("toolchain seal failure suppression", seal_failure_suppression_mutation),
     ("post-seal toolchain override", post_seal_override_mutation),
     ("sealed verifier requirement removal", sealed_requirement_removal_mutation),
-    ("binary verifier replacement", verifier_replacement_mutation),
-    ("binary verifier failure suppression", verifier_suppression_mutation),
-    ("compound setup-go/verifier replacement", compound_mutation),
-    ("post-verification binary overwrite", post_verify_overwrite_mutation),
-    ("Pearl build role substitution", build_role_substitution_mutation),
-    ("coordinator build role substitution", coordinator_role_substitution_mutation),
-    ("gateway build role substitution", gateway_role_substitution_mutation),
 ):
     try:
-        validate_pearl_toolchain(mutation)
+        validate_tier2_verifier_toolchain(mutation)
     except SystemExit:
         continue
     raise SystemExit(f"{description} mutation unexpectedly passed")
@@ -1454,15 +1337,8 @@ for description, mutation in (
     except SystemExit:
         continue
     raise SystemExit(f"{description} mutation unexpectedly passed")
-for requirement in (
-    'grep -Eq "coordinator-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64"',
-    'grep -Eq "coordinator-cli-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64"',
-    'grep -Eq "gateway-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64"',
-):
-    if requirement not in build:
-        raise SystemExit(f"Pearl ELF verification is not alignment-safe: {requirement}")
 if "go build" in publish or publish.find("Setup Go for Pearl binaries") >= 0:
-    raise SystemExit("Pearl compilation must remain in the unprivileged build job")
+    raise SystemExit("Go compilation must remain absent from the protected signer")
 restore = publish.split("- name: Restore captured unsigned inputs", 1)[1].split("\n      - name:", 1)[0]
 source_gate_position = restore.find("scripts/verify-release-source.sh")
 restore_position = restore.find("cp \"$RUNNER_TEMP/unsigned-release-inputs/")
@@ -1477,9 +1353,6 @@ if (
     or restore_position < source_gate_position
 ):
     raise SystemExit("protected job must verify the exact tag and candidate manifest before restoring inputs")
-for asset in ("coordinator-linux-amd64", "coordinator-cli-linux-amd64", "gateway-linux-amd64"):
-    if asset not in restore:
-        raise SystemExit(f"Pearl artifact does not cross the reviewed build boundary: {asset}")
 prepare = publish.split("- name: Prepare release assets", 1)[1].split("\n      - name:", 1)[0]
 metadata_position = prepare.find('release_assets+=("$pearl_metadata" "$pearl_metadata_sig")')
 index_position = prepare.find("scripts/compatibility-artifact-index.py build")
@@ -1499,9 +1372,6 @@ if 'if [ "$tag" = v1.8.39 ]' not in prepare or 'legacy appcast must exist only f
 for requirement in (
     "provider_cli=$tar_asset",
     "malibu_app=$app_dmg_asset",
-    "coordinator=$coordinator_asset",
-    "coordinator_cli=$coordinator_cli_asset",
-    "gateway=$gateway_asset",
     "compatibility_manifest=$compatibility_manifest",
     "catalog_trusted_keys=trusted-keys.json",
     "catalog_tier2=tier2-catalog.json",
@@ -1512,7 +1382,7 @@ for requirement in (
 ):
     if requirement not in prepare:
         raise SystemExit(f"compatibility artifact index omits required role: {requirement}")
-if "ops/pearl-updater/release-signing-public.pem" not in prepare:
+if "security/release-signing-public.pem" not in prepare:
     raise SystemExit("Pearl metadata signature is not checked against the updater trust anchor")
 for asset in (
     "release.json",
@@ -1787,8 +1657,6 @@ for requirement in (
     if make_public.find(requirement, patch_position) < 0:
         raise SystemExit(f"post-publication release-state verification is missing: {requirement}")
 PY
-
-python3 "$pearl_go_verifier" --self-test
 
 for requirement in \
   '### 8.1 Frozen v1.8.39 pre-publication tag recovery' \

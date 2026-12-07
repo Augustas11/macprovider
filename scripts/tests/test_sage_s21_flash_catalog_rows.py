@@ -126,12 +126,16 @@ class SageCatalogRowTests(unittest.TestCase):
         self.assertTrue({(SERVED, "default", KEY), (KEY, "default", KEY)} <= acks)
 
     def test_coordinator_rewards_row_matches_the_rate_row(self):
-        text = COORDINATOR_YAML.read_text()
+        if COORDINATOR_YAML.exists():
+            text = COORDINATOR_YAML.read_text()
+        else:
+            rate_card = catalog_release.validate_rate_card((catalog_release.STATIC_DIR / "rate-card.json").read_bytes())
+            text = catalog_release.coordinator_rate_card_yaml(rate_card)
         match = re.search(rf"^    {re.escape(KEY)}:.*\n((?:      .*\n){{3}})", text, re.MULTILINE)
         self.assertIsNotNone(match)
         rate = load("rate-card-source.json")["rows"][KEY]
         for source_field, yaml_field in catalog_release.COORDINATOR_RATE_FIELD_MAP.items():
-            self.assertIn(f"{yaml_field}: {rate[source_field]} ", match.group(1))
+            self.assertRegex(match.group(1), rf"(?m)^\s*{re.escape(yaml_field)}: {rate[source_field]}(?:\s|$)")
 
     def test_native_mtp_variant_needs_its_own_fit_evidence(self):
         """R012 (SPEC-048 0.1.126): Sage's served weights exceed GLM-5.3-Flash's,

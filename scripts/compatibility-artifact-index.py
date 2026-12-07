@@ -25,14 +25,16 @@ REQUIRED_ROLES = (
     "catalog_tier2",
     "catalog_trusted_keys",
     "compatibility_manifest",
-    "coordinator",
-    "coordinator_cli",
-    "gateway",
     "pearl_metadata",
     "pearl_metadata_signature",
     "provider_cli",
 )
-OPTIONAL_ROLES = ("malibu_app",)
+OPTIONAL_ROLES = (
+    "coordinator",
+    "coordinator_cli",
+    "gateway",
+    "malibu_app",
+)
 ALLOWED_ROLES = REQUIRED_ROLES + OPTIONAL_ROLES
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")

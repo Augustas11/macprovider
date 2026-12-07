@@ -383,11 +383,36 @@ PY
     printf 'the release bills served names through billing aliases, and the running coordinator tag is unreadable from /healthz'
     return
   fi
-  commit="$(git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null)" ||
-    { git -C "$REPO_ROOT" fetch -q origin "refs/tags/$tag:refs/tags/$tag" 2>/dev/null &&
-      commit="$(git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null)"; } || commit=""
-  if ! formula="$(git -C "$REPO_ROOT" show "$commit:phase4-coordinator/internal/billing/formula.go" 2>/dev/null)" || [ -z "$commit" ]; then
-    printf 'cannot read phase4-coordinator/internal/billing/formula.go at the running coordinator tag %s' "$tag"
+  local core_repo="${MALIBU_CORE_REPO:-$(dirname "$REPO_ROOT")/malibu-core}"
+  local src_repo="" path=""
+  for path in phase4-coordinator/internal/billing/formula.go coordinator/internal/billing/formula.go; do
+    if commit="$(git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null)" &&
+       formula="$(git -C "$REPO_ROOT" show "$commit:$path" 2>/dev/null)"; then
+      src_repo="$REPO_ROOT"
+      break
+    fi
+  done
+  if [ -z "$src_repo" ] &&
+     commit="$(git -C "$REPO_ROOT" fetch -q origin "refs/tags/$tag:refs/tags/$tag" 2>/dev/null &&
+       git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null)"; then
+    for path in phase4-coordinator/internal/billing/formula.go coordinator/internal/billing/formula.go; do
+      if formula="$(git -C "$REPO_ROOT" show "$commit:$path" 2>/dev/null)"; then
+        src_repo="$REPO_ROOT"
+        break
+      fi
+    done
+  fi
+  if [ -z "$src_repo" ] && [ -n "$core_repo" ] && git -C "$core_repo" rev-parse --git-dir >/dev/null 2>&1; then
+    commit="$(git -C "$core_repo" rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null)" ||
+      { git -C "$core_repo" fetch -q origin "refs/tags/$tag:refs/tags/$tag" 2>/dev/null &&
+        commit="$(git -C "$core_repo" rev-parse -q --verify "refs/tags/$tag^{commit}" 2>/dev/null)"; } || commit=""
+    if [ -n "$commit" ] &&
+       formula="$(git -C "$core_repo" show "$commit:coordinator/internal/billing/formula.go" 2>/dev/null)"; then
+      src_repo="$core_repo"
+    fi
+  fi
+  if [ -z "$src_repo" ] || [ -z "$commit" ]; then
+    printf 'cannot read billing formula.go at the running coordinator tag %s' "$tag"
     return
   fi
   # Fail closed: only an explicit OK or GAP verdict lets the result through.

@@ -210,13 +210,10 @@ release_names=(
   "compatibility-set.json"
   "continuous-batching-policy.json"
   "continuous-batching-policy.json.sig"
-  "coordinator-cli-linux-amd64"
-  "coordinator-linux-amd64"
   "demand-rank.json"
   "demand-rank.json.sig"
   "rate-card.json"
   "rate-card.json.sig"
-  "gateway-linux-amd64"
   "macprovider-release-discovery.json"
   "macprovider-release-discovery.json.sig"
   "macprovider-cli-${tag}-darwin-arm64.tar.gz"
@@ -292,7 +289,7 @@ catalog_names = (
     "rate-card.json.sig",
 )
 value = {
-    "architecture": "linux-amd64",
+    "architecture": "darwin-arm64",
     "catalog": {
         "files": {name: digest(name) for name in catalog_names},
         "policy_version": "fixture-policy",
@@ -300,24 +297,8 @@ value = {
     },
     "channel": "production",
     "commit": "1" * 40,
-    "components": {
-        "coordinator": {
-            "asset": "coordinator-linux-amd64",
-            "embedded_version": "v1.8.48",
-            "sha256": digest("coordinator-linux-amd64"),
-        },
-        "gateway": {
-            "asset": "gateway-linux-amd64",
-            "embedded_version": "v1.8.48",
-            "sha256": digest("gateway-linux-amd64"),
-        },
-    },
-    "operator_artifacts": {
-        "coordinator_cli": {
-            "asset": "coordinator-cli-linux-amd64",
-            "sha256": digest("coordinator-cli-linux-amd64"),
-        }
-    },
+    "components": {},
+    "operator_artifacts": {},
     "provider_admission_rollout": {
         "bridge_duration_s": 0,
         "enforce_provider_admission": True,
@@ -463,15 +444,15 @@ printf 'unexpected\n' > "$accepted/unexpected"
 expect_reject extra-file "${directory_verify[@]}"
 rm "$accepted/unexpected"
 
-mv "$accepted/gateway-linux-amd64" "$work/gateway"
+mv "$accepted/tier2-catalog.json" "$work/tier2"
 expect_reject missing-file "${directory_verify[@]}"
-mv "$work/gateway" "$accepted/gateway-linux-amd64"
+mv "$work/tier2" "$accepted/tier2-catalog.json"
 
-ln -s gateway-linux-amd64 "$accepted/unexpected"
+ln -s tier2-catalog.json "$accepted/unexpected"
 expect_reject symlink "${directory_verify[@]}"
 rm "$accepted/unexpected"
 
-ln "$accepted/gateway-linux-amd64" "$accepted/unexpected"
+ln "$accepted/tier2-catalog.json" "$accepted/unexpected"
 expect_reject hardlink "${directory_verify[@]}"
 rm "$accepted/unexpected"
 
@@ -655,7 +636,7 @@ expect_reject wrong-checksums-digest \
   --expected-checksums-sha256 0000000000000000000000000000000000000000000000000000000000000000 \
   --release-public-key "$work/release-public.pem"
 
-printf '%s\n' "${release_names[@]}" "gateway-linux-amd64" | LC_ALL=C sort > "$accepted/release-assets.txt"
+printf '%s\n' "${release_names[@]}" "tier2-catalog.json" | LC_ALL=C sort > "$accepted/release-assets.txt"
 expect_reject duplicate-basename "${directory_verify[@]}"
 printf '%s\n' "${release_names[@]}" | LC_ALL=C sort > "$accepted/release-assets.txt"
 

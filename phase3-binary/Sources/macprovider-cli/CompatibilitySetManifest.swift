@@ -124,14 +124,16 @@ struct CompatibilityArtifactIndex: Equatable, Sendable {
         "catalog_tier2",
         "catalog_trusted_keys",
         "compatibility_manifest",
-        "coordinator",
-        "coordinator_cli",
-        "gateway",
         "pearl_metadata",
         "pearl_metadata_signature",
         "provider_cli",
     ]
-    static let optionalRoles = ["malibu_app"]
+    static let optionalRoles = [
+        "coordinator",
+        "coordinator_cli",
+        "gateway",
+        "malibu_app",
+    ]
 
     struct Artifact: Equatable, Sendable {
         let name: String

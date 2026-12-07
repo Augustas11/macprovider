@@ -24,8 +24,8 @@
       "required": [
         "catalog_candidates", "catalog_candidates_signature", "catalog_demand",
         "catalog_demand_signature", "catalog_manifest", "catalog_trusted_keys",
-        "compatibility_manifest", "coordinator", "coordinator_cli", "gateway",
-        "pearl_metadata", "pearl_metadata_signature", "provider_cli"
+        "compatibility_manifest", "pearl_metadata", "pearl_metadata_signature",
+        "provider_cli"
       ],
       "type": "object"
     },

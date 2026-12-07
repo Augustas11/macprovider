@@ -120,45 +120,38 @@ if [[ "$release_app_version" != "$binary_version" ]]; then
   exit 1
 fi
 
-config_files=(
-  "$repo_root/phase4-coordinator/dist/coordinator.yaml"
-  "$repo_root/phase4-coordinator/coordinator.yaml.example"
-  "$repo_root/phase4-coordinator/dist/coordinator.yaml.example"
-)
+policy_file="$repo_root/ops/coordinator-policy/latest-binary-version.txt"
+if [[ ! -f "$policy_file" ]]; then
+  echo "missing coordinator advertised version policy: $policy_file" >&2
+  exit 1
+fi
 
-for config_file in "${config_files[@]}"; do
-  if [[ ! -f "$config_file" ]]; then
-    echo "missing coordinator config: $config_file" >&2
+version_lines="$(grep -Ev '^[[:space:]]*(#|$)' "$policy_file" || true)"
+version_count="$(printf '%s\n' "$version_lines" | awk 'NF { count++ } END { print count + 0 }')"
+if [[ "$version_count" -ne 1 ]]; then
+  echo "$policy_file must contain exactly one advertised version (found $version_count)" >&2
+  exit 1
+fi
+
+advertised_version="$(printf '%s\n' "$version_lines" | head -n 1 | tr -d '[:space:]')"
+if [[ -z "$advertised_version" ]]; then
+  echo "missing coordinator advertised version in $policy_file" >&2
+  exit 1
+fi
+
+if [[ -n "$previous_stable_version" ]]; then
+  if [[ "$previous_stable_version" == "$binary_version" ]]; then
+    echo "previous stable coordinator recommendation must differ from candidate $binary_version" >&2
     exit 1
   fi
-
-  version_lines="$(grep -E '^[[:space:]]*latest_binary_version:' "$config_file" || true)"
-  version_count="$(printf '%s\n' "$version_lines" | awk 'NF { count++ } END { print count + 0 }')"
-  if [[ "$version_count" -ne 1 ]]; then
-    echo "$config_file must contain exactly one latest_binary_version (found $version_count)" >&2
+  if [[ "$advertised_version" != "$previous_stable_version" ]]; then
+    echo "$policy_file advertises $advertised_version; expected staged previous stable $previous_stable_version" >&2
     exit 1
   fi
-
-  advertised_version="$(printf '%s\n' "$version_lines" | sed -nE 's/^[[:space:]]*latest_binary_version: "([^"]+)".*$/\1/p')"
-  if [[ -z "$advertised_version" ]]; then
-    echo "missing coordinator advertised version in $config_file" >&2
-    exit 1
-  fi
-
-  if [[ -n "$previous_stable_version" ]]; then
-    if [[ "$previous_stable_version" == "$binary_version" ]]; then
-      echo "previous stable coordinator recommendation must differ from candidate $binary_version" >&2
-      exit 1
-    fi
-    if [[ "$advertised_version" != "$previous_stable_version" ]]; then
-      echo "$config_file advertises $advertised_version; expected staged previous stable $previous_stable_version" >&2
-      exit 1
-    fi
-  elif [[ "$advertised_version" != "$binary_version" ]]; then
-    echo "$config_file advertises $advertised_version; expected $binary_version" >&2
-    exit 1
-  fi
-done
+elif [[ "$advertised_version" != "$binary_version" ]]; then
+  echo "$policy_file advertises $advertised_version; expected $binary_version" >&2
+  exit 1
+fi
 
 if [[ -n "$previous_stable_version" ]]; then
   if [[ "$staged_candidate_version" != "$binary_version" ]]; then
