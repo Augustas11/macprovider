@@ -68,20 +68,12 @@ commit_all() { git add -A && git commit -q -m "$1"; }
 
 # --- scenarios -------------------------------------------------------------
 
-setup_go_only() {
-  mkdir -p phase4-coordinator phase5-gateway
-  echo x >phase4-coordinator/a.go; echo y >phase5-gateway/b.go
-  commit_all base >/dev/null; git rev-parse HEAD
-  echo x2 >phase4-coordinator/a.go; commit_all change >/dev/null
-}
-assert_detect "Go-only PR" setup_go_only false true "go=true"
-
 setup_swift_only() {
   mkdir -p phase3-binary/Sources; echo x >phase3-binary/Sources/a.swift
   commit_all base >/dev/null; git rev-parse HEAD
   echo y >phase3-binary/Sources/a.swift; commit_all change >/dev/null
 }
-assert_detect "Swift-only PR" setup_swift_only true true "go=false"
+assert_detect "Swift-only PR" setup_swift_only true true
 
 setup_docs_only() {
   mkdir -p docs; echo a >CHANGES.md; echo b >docs/guide.md
@@ -89,7 +81,7 @@ setup_docs_only() {
   echo a2 >CHANGES.md; echo b2 >docs/guide.md; commit_all change >/dev/null
 }
 assert_detect "docs-only PR (skip both)" setup_docs_only false false \
-  "go=false dist=false catalog=false ops=false"
+  "dist=false catalog=false ops=false"
 
 # HIGH: rename detection must not hide the Swift pre-image behind docs/.
 setup_rename_swift_to_docs() {
@@ -109,22 +101,6 @@ assert_detect "unicode phase3 swift (must run swift)" setup_unicode_swift true t
 
 # HIGH: shared cross-language fixtures the Swift suites read live outside
 # phase3-binary; changing them must run swift-tests.
-setup_external_fixture_p7() {
-  mkdir -p phase7-verify/testdata; echo '{}' >phase7-verify/testdata/jcs_parity.json
-  commit_all base >/dev/null; git rev-parse HEAD
-  echo '{"v":1}' >phase7-verify/testdata/jcs_parity.json; commit_all change >/dev/null
-}
-assert_detect "phase7-verify/testdata fixture" setup_external_fixture_p7 true true
-
-setup_external_fixture_p4() {
-  mkdir -p phase4-coordinator/test/jcs_fixtures/spec029
-  echo '[]' >phase4-coordinator/test/jcs_fixtures/spec029/losslessness_probe_v1.json
-  commit_all base >/dev/null; git rev-parse HEAD
-  echo '[1]' >phase4-coordinator/test/jcs_fixtures/spec029/losslessness_probe_v1.json
-  commit_all change >/dev/null
-}
-assert_detect "phase4 jcs_fixtures fixture" setup_external_fixture_p4 true true
-
 setup_external_fixture_testdata() {
   mkdir -p testdata/spec015; echo '{}' >testdata/spec015/v04_settlement_receipts.json
   commit_all base >/dev/null; git rev-parse HEAD
@@ -150,19 +126,11 @@ setup_swift_shard_runner() {
 }
 assert_detect "swift test-shard runner (run swift)" setup_swift_shard_runner true true
 
-# A normal coordinator .go change must NOT drag in swift (savings preserved).
-setup_coordinator_go() {
-  mkdir -p phase4-coordinator/internal; echo x >phase4-coordinator/internal/ws.go
-  commit_all base >/dev/null; git rev-parse HEAD
-  echo y >phase4-coordinator/internal/ws.go; commit_all change >/dev/null
-}
-assert_detect "coordinator .go (skip swift)" setup_coordinator_go false true
-
-# Nested markdown (possible fixture) is significant -> runs acceptance.
+# Nested markdown (possible fixture) is significant -> runs code gate.
 setup_nested_md() {
-  mkdir -p test/integration/spec015; echo a >test/integration/spec015/fixture.md
+  mkdir -p specs/nested; echo a >specs/nested/fixture.md
   commit_all base >/dev/null; git rev-parse HEAD
-  echo b >test/integration/spec015/fixture.md; commit_all change >/dev/null
+  echo b >specs/nested/fixture.md; commit_all change >/dev/null
 }
 assert_detect "nested markdown fixture" setup_nested_md false true
 
@@ -200,7 +168,7 @@ swift_read_paths() {
   local root
   root="$(cd "$SCRIPT_DIR/.." && pwd)"
   {
-    grep -rhoE 'appendingPathComponent\("(scripts|docs|test|testdata|phase4-coordinator|phase5-gateway|phase7-verify|ops|specs|schemas)/[^"\\]+"' \
+    grep -rhoE 'appendingPathComponent\("(scripts|docs|test|testdata|ops|specs|schemas)/[^"\\]+"' \
       "$root/phase3-binary/Tests" "$root/phase3-binary/app/Tests" 2>/dev/null |
       sed -E 's/^appendingPathComponent\("//; s/"$//'
     grep -rhoE '"\.\./\.\./\.\./[a-z][^"\\]*' "$root/phase3-binary/Tests" 2>/dev/null |
@@ -272,29 +240,10 @@ assert_one_path "release train (run dist shards)" docs/releases/cli-release-trai
   "dist=true catalog=true ops=true"
 assert_one_path "runbook (run dist shards)" docs/runbooks/x.md false false \
   "dist=true catalog=true ops=true"
-# Service Go code outside the read list skips catalog and ops but not dist.
-assert_one_path "coordinator Go (skip catalog, ops)" phase4-coordinator/internal/billing/ledger.go false true \
-  "dist=true catalog=false ops=false"
-assert_one_path "gateway Go (skip catalog, ops)" phase5-gateway/internal/router/router.go false true \
-  "dist=true catalog=false ops=false"
-assert_one_path "phase7-verify Go (skip catalog, ops)" phase7-verify/internal/jcs/jcs.go false true \
-  "dist=true catalog=false ops=false"
-assert_one_path "integration harness (skip catalog, ops)" test/integration/x_test.go false true \
-  "dist=true catalog=false ops=false"
-assert_one_path "frontdoor (skip catalog, ops)" frontdoor/provider-portal/index.html false true \
-  "dist=true catalog=false ops=false"
-# Deploy trees, ops, scripts, specs and new top-level paths run everything.
-assert_one_path "coordinator deploy script" phase4-coordinator/dist/deploy-pearl-vps.sh false true \
-  "dist=true catalog=true ops=true"
-assert_one_path "coordinator.yaml" phase4-coordinator/dist/coordinator.yaml false true \
-  "dist=true catalog=true ops=true"
-assert_one_path "gateway deploy script" phase5-gateway/dist/deploy-pearl-vps.sh false true \
-  "dist=true catalog=true ops=true"
-assert_one_path "generated autotune Go" phase4-coordinator/internal/autotune/rejected_release_ids.generated.go false true \
+# Policy, ops, scripts, specs and new top-level paths run everything.
+assert_one_path "coordinator policy latest version" ops/coordinator-policy/latest-binary-version.txt false true \
   "dist=true catalog=true ops=true"
 assert_one_path "runbook command lib" scripts/ops/lib/runbook-commands.sh false true \
-  "dist=true catalog=true ops=true"
-assert_one_path "ops tree" ops/pearl-updater/pearl-updater.py false true \
   "dist=true catalog=true ops=true"
 assert_one_path "catalog script" scripts/catalog-release.py false true \
   "dist=true catalog=true ops=true"
@@ -339,7 +288,7 @@ shard_sources() {
   case "$shard" in
     ops) seeds="$(cd "$root" && find scripts/ops -type f ! -name test-hotfix-push.sh \
            ! -name hotfix-push.sh ! -path '*/__pycache__/*')" ;;
-    catalog) seeds="$(sed -n '/^test-dist-catalog[12]:/,/^$/p' "$root/Makefile" |
+    catalog) seeds="$(sed -n '/^test-dist-catalog:/,/^$/p' "$root/Makefile" |
            grep -oE '[A-Za-z0-9_./-]+\.(sh|py)' | sort -u)" ;;
   esac
   {
@@ -348,13 +297,13 @@ shard_sources() {
   } | sort -u | while IFS= read -r p; do [ -f "$root/$p" ] && echo "$p"; done
 }
 
-# Paths in the exempt service trees (and, for catalog, the app and Swift tests)
+# Paths in the exempt Swift trees (app and Swift tests)
 # that a shard's non-comment source lines name.
 shard_read_paths() {
   local root
   root="$(cd "$SCRIPT_DIR/.." && pwd)"
   shard_sources "$1" | while IFS= read -r f; do grep -vE '^[[:space:]]*#' "$root/$f" || true; done |
-    grep -oE '(phase4-coordinator|phase5-gateway|phase7-verify|test/integration|frontdoor|phase3-binary/app|phase3-binary/Tests)/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*' |
+    grep -oE '(phase3-binary/app|phase3-binary/Tests)/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*' |
     sort -u | while IFS= read -r p; do
       if [ -d "$root/$p" ]; then echo "$p/fixture.json"; elif [ -f "$root/$p" ]; then echo "$p"; fi
     done
@@ -397,7 +346,7 @@ for shard in ops catalog; do
   while IFS= read -r read_path; do
     [ -n "$read_path" ] || continue
     case "$read_path" in
-      phase7-verify/testdata/*|phase4-coordinator/test/jcs_fixtures/*|phase3-binary/*) want_swift=true ;;
+      phase3-binary/*) want_swift=true ;;
       *) want_swift=false ;;
     esac
     assert_one_path "$shard read $read_path" "$read_path" "$want_swift" true "$shard=true"
@@ -408,18 +357,16 @@ rm -f "$scan_list"
 # --- version-only staging fast-path (#2594) ---------------------------------
 
 setup_version_only_staging() {
-  mkdir -p phase3-binary/Sources/macprovider-cli phase4-coordinator/dist
+  mkdir -p phase3-binary/Sources/macprovider-cli phase3-binary/app/Sources/Malibu ops/coordinator-policy
   printf 'enum CoordinatorClient {\n    static let binaryVersion = "1.8.307"\n}\n' \
     >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
-  printf 'latest_binary_version: "1.8.306"\n' >phase4-coordinator/dist/coordinator.yaml
-  printf 'latest_binary_version: "1.8.306"\n' >phase4-coordinator/coordinator.yaml.example
-  printf 'latest_binary_version: "1.8.306"\n' >phase4-coordinator/dist/coordinator.yaml.example
+  printf '1.8.306\n' >ops/coordinator-policy/latest-binary-version.txt
+  printf '<dict>\n\t<string>1.8.307</string>\n</dict>\n' >phase3-binary/app/Sources/Malibu/Info.plist
   commit_all base >/dev/null; git rev-parse HEAD
   printf 'enum CoordinatorClient {\n    static let binaryVersion = "1.8.308"\n}\n' \
     >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
-  printf 'latest_binary_version: "1.8.307"\n' >phase4-coordinator/dist/coordinator.yaml
-  printf 'latest_binary_version: "1.8.307"\n' >phase4-coordinator/coordinator.yaml.example
-  printf 'latest_binary_version: "1.8.307"\n' >phase4-coordinator/dist/coordinator.yaml.example
+  printf '1.8.307\n' >ops/coordinator-policy/latest-binary-version.txt
+  printf '<dict>\n\t<string>1.8.308</string>\n</dict>\n' >phase3-binary/app/Sources/Malibu/Info.plist
   commit_all stage >/dev/null
 }
 assert_detect "version-only staging PR" setup_version_only_staging true true "version_only=true"
@@ -436,70 +383,61 @@ setup_version_plus_swift_code() {
 assert_detect "binaryVersion + Swift code edit (fail open)" setup_version_plus_swift_code true true "version_only=false"
 
 setup_version_plus_config_edit() {
-  mkdir -p phase4-coordinator/dist
-  printf 'latest_binary_version: "1.8.306"\nport: 8444\n' >phase4-coordinator/dist/coordinator.yaml
+  mkdir -p ops/coordinator-policy
+  printf '1.8.306\n# note\n' >ops/coordinator-policy/latest-binary-version.txt
   commit_all base >/dev/null; git rev-parse HEAD
-  printf 'latest_binary_version: "1.8.307"\nport: 9999\n' >phase4-coordinator/dist/coordinator.yaml
+  printf '1.8.307\n# modified note\n' >ops/coordinator-policy/latest-binary-version.txt
   commit_all sneak >/dev/null
 }
-assert_detect "latest_binary_version + config edit (fail open)" setup_version_plus_config_edit false true "version_only=false"
+assert_detect "latest_binary_version + extra edit (fail open)" setup_version_plus_config_edit false true "version_only=false"
 
 setup_version_plus_extra_file() {
-  mkdir -p phase3-binary/Sources/macprovider-cli phase4-coordinator/internal
+  mkdir -p phase3-binary/Sources/macprovider-cli scripts
   printf 'static let binaryVersion = "1.8.307"\n' >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
-  printf 'package x\n' >phase4-coordinator/internal/a.go
+  printf 'print(1)\n' >scripts/extra.py
   commit_all base >/dev/null; git rev-parse HEAD
   printf 'static let binaryVersion = "1.8.308"\n' >phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift
-  printf 'package x // edit\n' >phase4-coordinator/internal/a.go
+  printf 'print(2)\n' >scripts/extra.py
   commit_all extra >/dev/null
 }
 assert_detect "version edit + extra file (fail open)" setup_version_plus_extra_file true true "version_only=false catalog_only=false"
 
 setup_catalog_only() {
-  mkdir -p phase3-binary/catalog/autotune phase3-binary/dist/static phase3-binary/Sources/macprovider-cli phase4-coordinator/internal/autotune
+  mkdir -p phase3-binary/catalog/autotune phase3-binary/dist/static phase3-binary/Sources/macprovider-cli
   echo '{}' >phase3-binary/catalog/autotune/release.json
   echo '{}' >phase3-binary/dist/static/rate-card.json
   echo '// gen' >phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift
-  echo 'package autotune' >phase4-coordinator/internal/autotune/rejected_release_ids.generated.go
   commit_all base >/dev/null; git rev-parse HEAD
   echo '{"v":2}' >phase3-binary/catalog/autotune/release.json
   echo '{"v":2}' >phase3-binary/dist/static/rate-card.json
   echo '// gen 2' >phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift
-  echo 'package autotune // 2' >phase4-coordinator/internal/autotune/rejected_release_ids.generated.go
   commit_all catalog >/dev/null
 }
 assert_detect "catalog-only PR" setup_catalog_only true true "catalog_only=true version_only=false"
 
 setup_catalog_plus_code() {
-  mkdir -p phase3-binary/catalog/autotune phase4-coordinator/internal/billing
+  mkdir -p phase3-binary/catalog/autotune scripts
   echo '{}' >phase3-binary/catalog/autotune/release.json
-  echo 'package billing' >phase4-coordinator/internal/billing/formula.go
+  echo 'print(1)' >scripts/helper.py
   commit_all base >/dev/null; git rev-parse HEAD
   echo '{"v":2}' >phase3-binary/catalog/autotune/release.json
-  echo 'package billing // edit' >phase4-coordinator/internal/billing/formula.go
+  echo 'print(2)' >scripts/helper.py
   commit_all mixed >/dev/null
 }
-assert_detect "catalog + billing Go edit (fail open)" setup_catalog_plus_code true true "catalog_only=false"
-
-# Go tests read specific Swift, Malibu, and docs/evidence files; editing any of
-# them must keep go=true even though unrelated Swift/docs paths set go=false.
-assert_one_path "Go-read Malibu qwen system prompt" phase3-binary/app/Sources/Malibu/Resources/malibu-qwen-system.mjs true true "go=true"
-assert_one_path "Go-read Swift ReceiptBuilder" phase3-binary/Sources/macprovider-cli/ReceiptBuilder.swift true true "go=true"
-assert_one_path "Go-read docs/decision-log.md" docs/decision-log.md false false "go=true"
-assert_one_path "Go-read docs/evidence fixture" docs/evidence/spec-015/AUDIT_SPEC_015_IMPL_STEP_11_PROMPT.md false false "go=true"
+assert_detect "catalog + script edit (fail open)" setup_catalog_plus_code true true "catalog_only=false"
 
 # FAIL OPEN: an unresolvable base leaves every gate true (and version_only=false).
 setup_fail_open() {
-  mkdir -p phase4-coordinator; echo x >phase4-coordinator/a.go
+  mkdir -p scripts; echo x >scripts/a.sh
   commit_all base >/dev/null; git rev-parse HEAD
-  echo y >phase4-coordinator/a.go; commit_all change >/dev/null
+  echo y >scripts/a.sh; commit_all change >/dev/null
 }
 # Deliberately pass a bogus base SHA to force the fail-open branch.
 _repo="$(mktemp -d)"
 (
   cd "$_repo"; git init -q; git config user.email t@e; git config user.name t
   git config commit.gpgsign false
-  mkdir -p phase4-coordinator; echo x >phase4-coordinator/a.go
+  mkdir -p scripts; echo x >scripts/a.sh
   git add -A && git commit -qm base
 )
 _head="$(cd "$_repo" && git rev-parse HEAD)"

@@ -27,7 +27,7 @@ published_provider_identity_ok() {
   gh release download "v$version" -R "$(gh_repo)" -D "$published" \
     --clobber \
     -p checksums.txt -p checksums.txt.sig -p pearl-release.json -p pearl-release.json.sig >/dev/null 2>&1 || return 1
-  release_public_key="$REPO_ROOT/ops/pearl-updater/release-signing-public.pem"
+  release_public_key="$REPO_ROOT/security/release-signing-public.pem"
   openssl dgst -sha256 -verify "$release_public_key" \
     -signature "$published/checksums.txt.sig" "$published/checksums.txt" >/dev/null 2>&1 || return 1
   openssl dgst -sha256 -verify "$release_public_key" \

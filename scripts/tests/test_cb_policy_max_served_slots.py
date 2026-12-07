@@ -195,11 +195,13 @@ class MaxServedSlotsParityTest(unittest.TestCase):
         swift = (ROOT / "phase3-binary/Sources/macprovider-cli/ProviderStatus.swift").read_text()
         match = re.search(r"static let maxConcurrencyOverrideLimit = (\d+)", swift)
         self.assertIsNotNone(match)
-        go = (ROOT / "phase4-coordinator/internal/buyer/continuous_batching_policy_feed.go").read_text()
-        go_match = re.search(r"continuousBatchingMaxServedSlotsLimit = (\d+)", go)
-        self.assertIsNotNone(go_match)
+        go_path = ROOT / "phase4-coordinator/internal/buyer/continuous_batching_policy_feed.go"
+        if go_path.exists():
+            go = go_path.read_text()
+            go_match = re.search(r"continuousBatchingMaxServedSlotsLimit = (\d+)", go)
+            self.assertIsNotNone(go_match)
+            self.assertEqual(int(go_match.group(1)), catalog_release.CB_MAX_SERVED_SLOTS_LIMIT)
         self.assertEqual(int(match.group(1)), catalog_release.CB_MAX_SERVED_SLOTS_LIMIT)
-        self.assertEqual(int(go_match.group(1)), catalog_release.CB_MAX_SERVED_SLOTS_LIMIT)
         parser = (ROOT / "phase3-binary/Sources/macprovider-cli/ContinuousBatchingSignedPolicy.swift").read_text()
         self.assertIn('"max_served_slots"', parser)
         self.assertIn("ProviderCapacity.maxConcurrencyOverrideLimit", parser)

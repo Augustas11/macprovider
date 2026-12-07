@@ -122,7 +122,7 @@ def verify_candidate(root: Path, candidate_dir: Path, m: dict) -> None:
           '--run-attempt',str(m['acceptance_run_attempt']),'--tag',m['acceptance_tag'],
           '--candidate-sha',m['source_sha'],'--control-sha',m['acceptance_control_commit'],
           '--expected-checksums-sha256',m['checksums_sha256'],
-          '--release-public-key',str(root/'ops/pearl-updater/release-signing-public.pem')]
+          '--release-public-key',str(root/'security/release-signing-public.pem')]
     subprocess.run([sys.executable,str(tool),'verify-directory',*args],check=True,timeout=180)
     acceptance=load(candidate_dir/'acceptance-candidate.json')
     names=(candidate_dir/'release-assets.txt').read_text().splitlines()

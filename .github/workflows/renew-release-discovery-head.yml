@@ -255,7 +255,7 @@ jobs:
           printf '%s\n' "$MACPROVIDER_RELEASE_SIGNING_KEY_PEM" > "$key"
           chmod 600 "$key"
           "$OPENSSL_BIN" pkey -in "$key" -pubout -out "$RUNNER_TEMP/release-public.pem"
-          cmp "$RUNNER_TEMP/release-public.pem" ops/pearl-updater/release-signing-public.pem
+          cmp "$RUNNER_TEMP/release-public.pem" security/release-signing-public.pem
           gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
             "repos/$GITHUB_REPOSITORY/releases/tags/$PREVIOUS_TRANSPORT" \
             > "$WORK/current/release.json"
@@ -288,7 +288,7 @@ jobs:
             --head "$WORK/current/macprovider-release-discovery.json" \
             --signature "$WORK/current/macprovider-release-discovery.json.sig" \
             --artifact-index "$WORK/current/compatibility-artifact-index.json" \
-            --public-key ops/pearl-updater/release-signing-public.pem \
+            --public-key security/release-signing-public.pem \
             --repository "$GITHUB_REPOSITORY" \
             --transport-tag "$PREVIOUS_TRANSPORT" \
             --target-tag "$TAG" \
@@ -353,7 +353,7 @@ jobs:
             --issued-at "$issued_at" \
             --expires-at "$expires_at" \
             --private-key "$key" \
-            --public-key ops/pearl-updater/release-signing-public.pem \
+            --public-key security/release-signing-public.pem \
             --openssl "$OPENSSL_BIN" \
             --output "$WORK/macprovider-release-discovery.json" \
             --signature "$WORK/macprovider-release-discovery.json.sig"
@@ -374,7 +374,7 @@ jobs:
             --head "$WORK/macprovider-release-discovery.json" \
             --signature "$WORK/macprovider-release-discovery.json.sig" \
             --artifact-index "$WORK/target/compatibility-artifact-index.json" \
-            --public-key ops/pearl-updater/release-signing-public.pem \
+            --public-key security/release-signing-public.pem \
             --repository "$GITHUB_REPOSITORY" \
             --transport-tag "$transport_tag" \
             --target-tag "$TAG" \
@@ -445,7 +445,7 @@ jobs:
             --head "$WORK/macprovider-release-discovery.json" \
             --signature "$WORK/macprovider-release-discovery.json.sig" \
             --artifact-index "$WORK/compatibility-artifact-index.json" \
-            --public-key ops/pearl-updater/release-signing-public.pem \
+            --public-key security/release-signing-public.pem \
             --repository "$GITHUB_REPOSITORY" \
             --transport-tag "$TRANSPORT_TAG" \
             --target-tag "$TAG" \

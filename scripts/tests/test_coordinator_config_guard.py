@@ -25,7 +25,6 @@ REPO = Path(__file__).resolve().parents[2]
 SHELL_GUARD = REPO / "scripts/lib/coordinator-config-guard.sh"
 PY_GUARD = REPO / "scripts/lib/coordinator_config_guard.py"
 MANIFEST = REPO / "scripts/pricing-lane-installed-writers.txt"
-INSTALLER = REPO / "ops/pearl-updater/install-pearl-updater.sh"
 
 SPEC = importlib.util.spec_from_file_location("coordinator_config_guard", PY_GUARD)
 assert SPEC is not None and SPEC.loader is not None
@@ -89,13 +88,6 @@ GUARDED = {
         'guard_sha="$(shasum -a 256 "$REPO_ROOT/scripts/lib/coordinator_config_guard.py"',
         '< "$OPS_LIB_DIR/pearl-cli-config.py"',
     ),
-    # PEARL_RUNTIME_TASK=compute-integrity-enable: the overlay edit + restart
-    # goes through the same guarded pearl-cli-config.py (sha256-pinned guard).
-    "scripts/ops/pearl-runtime.sh": (
-        'PEARL_CONFIG_GUARD="${PEARL_CONFIG_GUARD:-/usr/local/share/macprovider/scripts/coordinator_config_guard.py}"',
-        '--guard-sha256 $(shasum -a 256 "$REPO_ROOT/scripts/lib/coordinator_config_guard.py"',
-        '< "$OPS_LIB_DIR/pearl-cli-config.py"',
-    ),
     # Step buyer_ux_conformance (SPEC-023 §16.11): the coordinator.yaml key
     # edit + SIGHUP/restart goes through the same guarded pearl-cli-config.py.
     "scripts/ops/catalog-activate.sh": (
@@ -118,25 +110,6 @@ GUARDED = {
     "scripts/activate-tier2-attestation.sh": ACTIVATE_MARKERS,
     "scripts/activate-tier2-behavioral-safety.sh": ACTIVATE_MARKERS,
     "scripts/activate-tier2-encrypted-leg.sh": ACTIVATE_MARKERS,
-    # Pearl-installed Python writers: deploy lock under the updater lock, then
-    # the journal refusal, for every mode.
-    "ops/pearl-updater/macprovider-pearl-update": (
-        "def coordinator_config_guard(",
-        'CONFIG_GUARD_MODULE = Path("/usr/local/share/macprovider/scripts/coordinator_config_guard.py")',
-        "with FileLock(updater.lock_path, required_uid=lock_uid), coordinator_config_guard(",
-    ),
-    "ops/pearl-updater/macprovider-tier2-enforcement-watchdog": (
-        "class ConfigGuard:",
-        'CONFIG_GUARD_MODULE = Path("/usr/local/share/macprovider/scripts/coordinator_config_guard.py")',
-        "with FileLock(), ConfigGuard():",
-    ),
-    # Delegates every config write to the guarded watchdog; pins the installed
-    # guard module and refuses up front while a journal exists.
-    "scripts/enforce-tier2-hash.sh": (
-        'PINNED_REMOTE_CONFIG_GUARD="/usr/local/share/macprovider/scripts/coordinator_config_guard.py"',
-        "test ! -e /opt/macprovider/.pricing-txn",
-        "macprovider-tier2-enforcement-watchdog",
-    ),
     # Autotune `current` + SIGHUP writer: refuses an abandoned journal; its
     # publish runs under aa_publish's flock -n on the same lock set.
     "scripts/renew-autotune-static-feed.sh": (
@@ -146,9 +119,6 @@ GUARDED = {
 }
 # S3 (the pricing lane slice) guards these itself.
 S3_OWNED = {
-    "phase4-coordinator/dist/deploy-pearl-vps.sh",
-    "phase4-coordinator/dist/coordinator-deploy-recover.sh",
-    "phase4-coordinator/dist/coordinator-pricing-recover",
     "scripts/catalog-content-release.sh",
     # Stores the reviewed rollout-runbook text; its coordinator.yaml write is
     # the deploy-pearl-vps.sh chained restore, run only through catalog-activate.sh.
@@ -158,9 +128,6 @@ S3_OWNED = {
 NOT_WRITERS = {
     "scripts/lib/coordinator-config-guard.sh": "the guard itself",
     "scripts/lib/coordinator_config_guard.py": "the guard itself",
-    "phase5-gateway/dist/deploy-pearl-vps.sh": "reads the installed coordinator config for the C2 pairing check",
-    "phase4-coordinator/dist/install-micromdm-pearl.sh": "prints an operator hint only",
-    "phase4-coordinator/dist/monitor/macprovider-monitor.py": "comment only; reads coordinator endpoints",
     "scripts/catalog-release.py": "repo coordinator.yaml; the splice writes --output, never the live path",
     "scripts/catalog-pricing-preflight.py": "reads committed coordinator.yaml via git show into a temp dir; writes nothing",
     "scripts/lab/1690-m6/write_configs.py": "#1690 M6 lab rig; writes $LAB/run/coordinator.yaml on the lab Mac",
@@ -251,21 +218,6 @@ class WriterInventoryTests(unittest.TestCase):
                         "SIGHUP outside the guarded remote shell",
                     )
 
-    def test_enforce_script_never_writes_the_config_itself(self):
-        text = (REPO / "scripts/enforce-tier2-hash.sh").read_text(encoding="utf-8")
-        self.assertNotIn("systemctl kill", text)
-        self.assertNotIn("os.replace", text)
-        self.assertNotRegex(text, r"(cp|mv|install)\s[^\n]*\$q_remote_config")
-
-    def test_retired_observe_helper_refuses_apply(self):
-        result = subprocess.run(
-            ["bash", str(REPO / "scripts/activate-tier2-observe.sh"), "--apply"],
-            text=True,
-            capture_output=True,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("--apply is retired", result.stderr)
-
     def test_classified_paths_exist(self):
         for relative in [*GUARDED, *S3_OWNED, *NOT_WRITERS]:
             with self.subTest(path=relative):
@@ -284,18 +236,9 @@ class InstalledWriterManifestTests(unittest.TestCase):
 
     def test_manifest_lists_the_pearl_installed_guard_bearing_writers(self):
         entries = dict(read_manifest())
-        self.assertEqual(entries["/usr/local/sbin/macprovider-pearl-update"], "ops/pearl-updater/macprovider-pearl-update")
-        self.assertEqual(
-            entries["/usr/local/sbin/macprovider-tier2-enforcement-watchdog"],
-            "ops/pearl-updater/macprovider-tier2-enforcement-watchdog",
-        )
         self.assertEqual(
             entries["/usr/local/share/macprovider/scripts/coordinator_config_guard.py"],
             "scripts/lib/coordinator_config_guard.py",
-        )
-        self.assertEqual(
-            entries["/opt/macprovider/coordinator-deploy-recover"],
-            "phase4-coordinator/dist/coordinator-deploy-recover.sh",
         )
         # deploy-pearl-vps.sh installs the shell guard next to deploy-recover,
         # which sources it in --pre-start.
@@ -308,14 +251,6 @@ class InstalledWriterManifestTests(unittest.TestCase):
                 text = (REPO / repo_path).read_text(encoding="utf-8")
                 for marker in GUARDED[repo_path]:
                     self.assertIn(marker, text)
-
-    def test_updater_installer_installs_each_updater_owned_manifest_entry(self):
-        installer = INSTALLER.read_text(encoding="utf-8")
-        for installed, repo_path in read_manifest():
-            if not installed.startswith("/usr/local/"):
-                continue  # /opt/macprovider entries are installed by deploy-pearl-vps.sh
-            with self.subTest(installed=installed):
-                self.assertIn(f'"$INSTALL_PREFIX{installed}"', installer)
 
 
 class PythonGuardTests(unittest.TestCase):

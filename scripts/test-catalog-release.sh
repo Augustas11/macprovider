@@ -269,25 +269,28 @@ for fixture in (
     rejected(fixture, lambda fixture=fixture: module.validate_candidate((corpus / fixture).read_bytes()))
 
 trusted = json.loads((canonical / "trusted-keys.json").read_bytes())["keys"]
-configured = {}
-in_public_keys = False
-for raw_line in coordinator_config.read_text().splitlines():
-    if raw_line == "  public_keys:":
-        in_public_keys = True
-        continue
-    if in_public_keys and raw_line.startswith("    "):
-        key_id, encoded = raw_line.strip().split(":", 1)
-        configured[key_id] = encoded.strip().strip('"')
-        continue
-    if in_public_keys:
-        break
 expected = {
     key_id: metadata["public_key_base64"]
     for key_id, metadata in trusted.items()
     if metadata["status"] != "retired"
 }
-if configured != expected:
-    raise SystemExit(f"coordinator public_keys drift from canonical keyring: {configured!r} != {expected!r}")
+if not expected:
+    raise SystemExit("canonical keyring has no active trusted keys")
+if coordinator_config.is_file():
+    configured = {}
+    in_public_keys = False
+    for raw_line in coordinator_config.read_text().splitlines():
+        if raw_line == "  public_keys:":
+            in_public_keys = True
+            continue
+        if in_public_keys and raw_line.startswith("    "):
+            key_id, encoded = raw_line.strip().split(":", 1)
+            configured[key_id] = encoded.strip().strip('"')
+            continue
+        if in_public_keys:
+            break
+    if configured != expected:
+        raise SystemExit(f"coordinator public_keys drift from canonical keyring: {configured!r} != {expected!r}")
 
 ledger = module.validate_release_ledger((canonical / "release-ledger.json").read_bytes())
 current_manifest = (canonical / "release.json").read_bytes()

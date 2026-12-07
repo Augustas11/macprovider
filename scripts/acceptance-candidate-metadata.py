@@ -522,12 +522,18 @@ def build_pearl(args: argparse.Namespace) -> dict:
         "bridge_required": {"bridge_duration_s": 86400, "enforce_provider_admission": False, "mode": "bridge_required"},
         "strict_post_migration": {"bridge_duration_s": 0, "enforce_provider_admission": True, "mode": "strict_post_migration"},
     }[args.provider_admission_policy]
-    metadata = {
-        "architecture": "linux-amd64",
-        "catalog": catalog_metadata,
-        "channel": args.channel,
-        "commit": commit,
-        "components": {
+    pearl_bins = (args.coordinator, args.coordinator_cli, args.gateway)
+    has_pearl_bins = any(path is not None for path in pearl_bins)
+    if has_pearl_bins and not all(path is not None for path in pearl_bins):
+        fail("Pearl runtime metadata: --coordinator, --coordinator-cli, and --gateway must either all be provided or all be omitted")
+    if args.runtime_only and not has_pearl_bins:
+        fail("Pearl runtime metadata: --runtime-only requires --coordinator, --coordinator-cli, and --gateway")
+    components: dict[str, dict[str, str]] = {}
+    operator_artifacts: dict[str, dict[str, str]] = {}
+    architecture = "darwin-arm64"
+    if has_pearl_bins:
+        architecture = "linux-amd64"
+        components = {
             "coordinator": {
                 "asset": args.coordinator.name,
                 "embedded_version": tag,
@@ -538,13 +544,20 @@ def build_pearl(args: argparse.Namespace) -> dict:
                 "embedded_version": tag,
                 "sha256": sha256(args.gateway, "gateway"),
             },
-        },
-        "operator_artifacts": {
+        }
+        operator_artifacts = {
             "coordinator_cli": {
                 "asset": args.coordinator_cli.name,
                 "sha256": sha256(args.coordinator_cli, "coordinator CLI"),
             }
-        },
+        }
+    metadata = {
+        "architecture": architecture,
+        "catalog": catalog_metadata,
+        "channel": args.channel,
+        "commit": commit,
+        "components": components,
+        "operator_artifacts": operator_artifacts,
         "provider_admission_rollout": rollout,
         "release_lane": release_lane,
         "release_version": tag.removeprefix("v"),
@@ -868,9 +881,9 @@ def parser() -> argparse.ArgumentParser:
     pearl.add_argument("--catalog-directory", type=pathlib.Path)
     pearl.add_argument("--runtime-only", action="store_true")
     pearl.add_argument("--provider-code-identity", type=pathlib.Path)
-    pearl.add_argument("--coordinator", required=True, type=pathlib.Path)
-    pearl.add_argument("--coordinator-cli", required=True, type=pathlib.Path)
-    pearl.add_argument("--gateway", required=True, type=pathlib.Path)
+    pearl.add_argument("--coordinator", type=pathlib.Path)
+    pearl.add_argument("--coordinator-cli", type=pathlib.Path)
+    pearl.add_argument("--gateway", type=pathlib.Path)
     pearl.add_argument("--output", required=True, type=pathlib.Path)
     pearl.set_defaults(handler=command_build_pearl)
 

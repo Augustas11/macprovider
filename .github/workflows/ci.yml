@@ -26,7 +26,6 @@ jobs:
     outputs:
       swift: ${{ steps.filter.outputs.swift }}
       code: ${{ steps.filter.outputs.code }}
-      go: ${{ steps.filter.outputs.go }}
       dist: ${{ steps.filter.outputs.dist }}
       catalog: ${{ steps.filter.outputs.catalog }}
       ops: ${{ steps.filter.outputs.ops }}
@@ -71,315 +70,6 @@ jobs:
           echo "event=$EVENT_NAME base=$base head=$head"
           bash scripts/ci-detect-changed-paths.sh "$base" "$head"
 
-  coordinator:
-    name: phase4-coordinator (go vet + test)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: changes
-    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' }}
-    # `make test-dist` runs ONLY in the dedicated `dist-tooling` job, which
-    # also owns the sealed Tier-2 verifier toolchain and full-history checkout
-    # that suite needs; duplicating it here doubled a 5+ minute suite (and its
-    # flake exposure) on every run.
-    steps:
-      - name: Checkout
-        # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
-        # when upgrading the action rather than trusting a mutable tag.
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - name: Set up Go
-        # Pinned to actions/setup-go v7.0.0. Re-resolve deliberately.
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: phase4-coordinator/go.mod
-          cache-dependency-path: phase4-coordinator/go.sum
-
-      - name: make vet-coordinator
-        run: make vet-coordinator
-
-      - name: make test-coordinator
-        run: make test-coordinator
-
-  coordinator-race:
-    name: phase4-coordinator (go test -race, advisory)
-    runs-on: ubuntu-latest
-    # Advisory: not in ci-required. Race-detector timing makes some suites
-    # flaky; failures here are triaged and fixed in batches (#1996). It gates
-    # nothing, so it runs on pushes to main only, not on pull requests.
-    if: ${{ github.event_name == 'push' }}
-    continue-on-error: true
-    timeout-minutes: 45
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: phase4-coordinator/go.mod
-          cache-dependency-path: phase4-coordinator/go.sum
-
-      - name: make test-coordinator-race
-        run: make test-coordinator-race
-
-  coordinator-billing-race:
-    name: phase4-coordinator billing (go test -race, advisory)
-    runs-on: ubuntu-latest
-    # Advisory: not in ci-required (#1996). Pushes to main only.
-    if: ${{ github.event_name == 'push' }}
-    continue-on-error: true
-    timeout-minutes: 26
-    steps:
-      - name: Checkout
-        # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
-        # when upgrading the action rather than trusting a mutable tag.
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - name: Set up Go
-        # Pinned to actions/setup-go v7.0.0. Re-resolve deliberately.
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: phase4-coordinator/go.mod
-          cache-dependency-path: phase4-coordinator/go.sum
-
-      - name: make test-coordinator-billing-race
-        run: make test-coordinator-billing-race
-
-  gateway:
-    name: phase5-gateway (go vet + test)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs: changes
-    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
-    steps:
-      - name: Checkout
-        # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
-        # when upgrading the action rather than trusting a mutable tag.
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - name: Set up Go
-        # Pinned to actions/setup-go v7.0.0. Re-resolve deliberately.
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: phase5-gateway/go.mod
-          cache-dependency-path: phase5-gateway/go.sum
-
-      - name: make vet-gateway
-        run: make vet-gateway
-
-      - name: make test-gateway
-        run: make test-gateway
-
-  phase7-verify:
-    name: phase7-verify (go vet + test)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs: changes
-    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
-    steps:
-      - name: Checkout
-        # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
-        # when upgrading the action rather than trusting a mutable tag.
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - name: Assert dependency allowlist (only golang.org/x/text permitted, per SPEC-015 v0.2 §10.3 NFC normalization exception)
-        run: |
-          # Whitelist: golang.org/x/text — required for NFC normalization in
-          # phase7-verify/internal/jcs/. No other external modules are permitted
-          # per the BUILD prompt's "Dependencies (HARD constraint)" section.
-          # The audit prompt cross-checks this allowlist.
-          DISALLOWED=$(grep -v '^golang\.org/x/text \|^golang\.org/x/text/' phase7-verify/go.sum | grep -v '^$' || true)
-          if [ -n "$DISALLOWED" ]; then
-            echo "phase7-verify/go.sum contains entries outside the allowlist:"
-            echo "$DISALLOWED"
-            echo ""
-            echo "Allowlist: golang.org/x/text only."
-            exit 1
-          fi
-
-      - name: Set up Go
-        # Pinned to actions/setup-go v7.0.0. Re-resolve deliberately.
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: phase7-verify/go.mod
-          cache-dependency-path: phase7-verify/go.sum
-
-      - name: go vet phase7-verify
-        run: cd phase7-verify && go vet ./...
-
-      - name: go test phase7-verify
-        run: cd phase7-verify && go test ./... -race -count=1
-
-      - name: Run fixture integration test
-        # Folded in from the former phase7-verify-integration job, which
-        # repeated the dependency allowlist step above.
-        run: cd phase7-verify && go test -race -count=1 -tags=integration -timeout 60s .
-
-  coordinator-lint:
-    name: phase4-coordinator (golangci-lint depguard AC-16)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    needs: changes
-    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
-    # SPEC-017 AC-16 — import-graph lint. Runs depguard + forbidigo
-    # on every PR. Step 1 adds a fixture under
-    # internal/stats/testdata/forbidden_import_fixture/ that
-    # imports internal/billing from internal/stats; the test
-    # `TestAC16ForbiddenImportFails` invokes `go vet` on the
-    # fixture and asserts the named diagnostic. The repo-wide
-    # `golangci-lint run` invoked here MUST NOT include the
-    # fixture; the fixture lives under `testdata/` which Go's
-    # toolchain excludes by convention.
-    #
-    # Also carries the SPEC-014 v0.2 Phase 2E gate (the former
-    # spec-014-v0-2-gate job): the provider portal bundle guard here plus the
-    # live pairing scenarios (./spec_014_v0_2_pairing), which the required
-    # `integration (cross-service)` job's `go test -race -count=1 -timeout 10m
-    # ./...` already covers with the same flags (#1920).
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Verify Node runtime for portal probe
-        run: node --version
-      - name: Run provider portal bundle guard (SPEC-014 v0.2 gate)
-        run: bash frontdoor/provider-portal/check-bundle.sh
-      - name: Set up Go
-        # Pinned to actions/setup-go v7.0.0. Re-resolve deliberately.
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: phase4-coordinator/go.mod
-          cache-dependency-path: phase4-coordinator/go.sum
-      - name: Restore golangci-lint binary cache
-        id: lint-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/go/bin/golangci-lint
-          key: golangci-lint-v2.12.2-${{ runner.os }}-${{ runner.arch }}
-      - name: Install golangci-lint
-        run: |
-          if [ ! -x "$(go env GOPATH)/bin/golangci-lint" ]; then
-            go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
-          fi
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-      - name: make lint-coordinator
-        run: make lint-coordinator
-      - name: gofmt every Go module (make fmt-check)
-        # #1920: no gofmt gate covered the gateway, phase7-verify, or the
-        # integration harness. Fails on any file gofmt would rewrite.
-        run: make fmt-check
-      - name: AC-16 fixture assertion (golangci-lint diagnostic fires by name)
-        # Round-1 ARCH r1 HIGH E fix: TestAC16ForbiddenImportFails
-        # + TestForbidigoOSExitRule skip when golangci-lint is
-        # absent. The default `make test-coordinator` runs before
-        # golangci-lint is installed; here, after the lint binary
-        # is on PATH, run the targeted assertions so the fixture
-        # diagnostic is actually checked in CI.
-        run: |
-          cd phase4-coordinator && go test -count=1 -run 'TestAC16ForbiddenImportFails|TestForbidigoOSExitRule' ./internal/stats/
-
-  coordinator-stats-integration:
-    name: phase4-coordinator (stats Postgres AC-9/10/19/20)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs: changes
-    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
-    # SPEC-017 Step 1 — Postgres-dependent integration tests.
-    # testcontainers-go spins ephemeral Postgres per test; the
-    # ubuntu-latest runner ships with Docker. Tests live under
-    # //go:build integration so `make test-coordinator` on a
-    # daemon-less host does not fail.
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Set up Go
-        # Pinned to actions/setup-go v7.0.0. Re-resolve deliberately.
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: phase4-coordinator/go.mod
-          cache-dependency-path: phase4-coordinator/go.sum
-      - name: make test-coordinator-integration
-        run: make test-coordinator-integration
-
-  coordinator-nginx-integration:
-    name: phase4-coordinator (nginx Step 4.B behavior smoke)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs: changes
-    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
-    # SPEC-017 Step 4.B — nginx config + behavior smoke. Validates
-    # AC-8 (60+1 anonymous rate limit), AC-3 nginx-tier (Bearer
-    # garbage → 401 envelope through nginx), AC-15 nginx-tier
-    # (access-log redaction), keyed-bypass behavior, per-endpoint
-    # isolation, and proxy_no_cache write-suppression (SECURITY r5 C1).
-    #
-    # The script header claimed CI ran this job since Step 4.B
-    # landed, but no workflow invoked the script until this entry.
-    # Without it AC-8 had zero automated regression protection on
-    # main. Filed during the SPEC-017 v0.1.8 end-of-implementation
-    # 22-AC sweep.
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Verify docker daemon
-        run: docker info >/dev/null
-      - name: Run nginx behavior smoke
-        run: bash phase4-coordinator/dist/test/check_nginx_stats_test.sh
-
-  integration:
-    name: integration (cross-service)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    needs: changes
-    if: ${{ needs.changes.outputs.go == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
-    # Closes TEST-6 / M2-9 / M3-11 (2026-06-10 repo audit).
-    # Builds REAL coordinator + gateway binaries and exercises the
-    # gateway↔coordinator HTTP boundary that
-    # phase5-gateway/internal/router/integration_test.go currently
-    # mocks via httptest. Separate job from `coordinator` and `gateway`
-    # so a failure here can be diagnosed without scrolling past either
-    # service's own vet+test logs.
-    steps:
-      - name: Checkout
-        # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
-        # when upgrading the action rather than trusting a mutable tag.
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - name: Set up Go
-        # Pinned to actions/setup-go v7.0.0. Re-resolve deliberately
-        # when upgrading instead of trusting the mutable tag in this required
-        # pairing/security gate.
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: test/integration/go.mod
-          cache-dependency-path: test/integration/go.sum
-
-      - name: Run cross-service integration and SPEC-015 AC manifest tests
-        working-directory: test/integration
-        # -count=1 disables the test cache (the harness builds REAL
-        # binaries from working-tree source; a cached pass would hide a
-        # bug in a freshly-touched coordinator/gateway file).
-        # -race catches data races in the harness goroutines (fake
-        # provider + log pumps).
-        run: go test -race -count=1 -timeout 10m ./...
-
   dist-tooling:
     name: deploy tooling (check-deploy-config gate) ${{ matrix.shard }}
     runs-on: ubuntu-latest
@@ -399,14 +89,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [catalog1, catalog2, python1, python2, release, ops, deploy]
-    # Guards the fail-closed C2 pre-deploy gate
-    # (phase4-coordinator/dist/check-deploy-config.sh), also invoked by
-    # phase5-gateway/dist/deploy-pearl-vps.sh, among the deploy and release
-    # tooling suites. Bash + python3 + node only; no service build. Catalog
-    # release tests authenticate Tier-2 with the reviewed Go verifier, so every
-    # shard installs the pinned toolchain even though none builds a service
-    # binary.
+        shard: [catalog, python1, python2, release, ops, deploy]
+    # Guards the pure-Swift deploy, catalog, and release tooling suites. Bash,
+    # python3, and node only; no service build. Catalog release tests
+    # authenticate Tier-2 with the reviewed Go verifier, so every shard
+    # installs the pinned toolchain even though none builds a service binary.
     steps:
       - name: Path gate for shard ${{ matrix.shard }}
         id: gate
@@ -421,13 +108,13 @@ jobs:
         run: |
           set -euo pipefail
           case "$SHARD" in
-            catalog1|catalog2) gate="$CATALOG_GATE" ;;
+            catalog) gate="$CATALOG_GATE" ;;
             ops) gate="$OPS_GATE" ;;
             *) gate="$DIST_GATE" ;;
           esac
           # Fail open: only an explicit false skips the shard, or a version-only
-          # staging PR (release shard only) or catalog-only PR (catalog1,
-          # catalog2, python1, python2, release shards only). The python
+          # staging PR (release shard only) or catalog-only PR (catalog,
+          # python1, python2, release shards only). The python
           # shards hold the scripts/tests modules that read catalog files.
           if [ "$gate" = "false" ]; then
             run=false
@@ -435,7 +122,7 @@ jobs:
             run=false
           elif [ "$CATALOG_ONLY_GATE" = "true" ]; then
             case "$SHARD" in
-              catalog1|catalog2|python1|python2|release) run=true ;;
+              catalog|python1|python2|release) run=true ;;
               *) run=false ;;
             esac
           else
@@ -460,7 +147,7 @@ jobs:
         if: ${{ steps.gate.outputs.run == 'true' }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version-file: phase4-coordinator/go.mod
+          go-version: '1.26.11'
           cache: false
 
       - name: Seal the Tier-2 verifier toolchain
@@ -564,16 +251,13 @@ jobs:
 
   swift-journeys:
     # Hermetic BYOM journeys and Sparkle key checks, split out of the old
-    # single Swift job (#1920), plus the Swift tampered-receipt settlement
-    # test (the former swift-settlement job). The job runs when either gate is
-    # true; the BYOM/Sparkle steps follow the swift gate and the settlement
-    # steps follow the code gate, so each keeps its own path condition.
-    name: phase3-binary (BYOM journeys, Sparkle, settlement)
+    # single Swift job (#1920).
+    name: phase3-binary (BYOM journeys, Sparkle)
     # Runner label is per job; the macOS/Xcode bump is a one-line edit here.
     runs-on: macos-26
     timeout-minutes: 45
     needs: changes
-    if: ${{ github.event_name != 'push' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' && (needs.changes.outputs.swift == 'true' || needs.changes.outputs.code == 'true') }}
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' && needs.changes.outputs.swift == 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -632,29 +316,6 @@ jobs:
         # during an operator signing session.
         if: ${{ needs.changes.outputs.swift == 'true' }}
         run: make test-byom-discovery-journey
-
-      - name: Set up Go for Swift settlement integration
-        if: ${{ needs.changes.outputs.code == 'true' }}
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: test/integration/go.mod
-          cache-dependency-path: test/integration/go.sum
-
-      - name: Build the provider for the settlement test
-        # Without the swift gate nothing has built it yet. A cold build takes
-        # about 10 minutes and used to count against the test's own timeout.
-        if: ${{ needs.changes.outputs.code == 'true' }}
-        working-directory: phase3-binary
-        run: swift build --product macprovider-cli
-
-      - name: Verify present tampered Swift settlement receipts are quarantined
-        # The Linux integration job skips the real Swift relay fixture.
-        # This deterministic local stack does not load model weights. Go
-        # verifier/gateway and integration-only changes need this test too,
-        # so it follows the code gate, not the swift gate.
-        if: ${{ needs.changes.outputs.code == 'true' }}
-        working-directory: test/integration
-        run: go test -race -count=1 -timeout 10m -run '^TestRelayBlindEnforceSettlesSwiftReceipts$' .
 
   malibu-app-tests:
     # Malibu app tests plus the installer recovery checks; neither needs the
@@ -861,34 +522,6 @@ jobs:
           path: ${{ runner.temp }}/native-mtp-release-compile
           key: spm-release-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
 
-  spec-015-acceptance:
-    name: spec-015-acceptance
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs: changes
-    # SPEC-015 AC manifest report plus the AC-9 pinned Python/Node OpenAI SDK
-    # compatibility run against the real local gateway. The other checks the
-    # runner used to repeat (integration, gateway, coordinator, Swift and
-    # nginx subsets) run in their own jobs; see run_acceptance.sh. Nothing
-    # left here needs macOS (#1920). Skipped only for docs-only PRs,
-    # version-only staging PRs, and catalog-only PRs (#2594); ci-required treats
-    # the skip as a pass.
-    if: ${{ needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: test/integration/go.mod
-          cache-dependency-path: test/integration/go.sum
-
-      - name: Run SPEC-015 acceptance runner
-        run: bash test/integration/spec015/run_acceptance.sh
-
   spec-index:
     name: spec-index
     runs-on: ubuntu-latest
@@ -953,7 +586,7 @@ jobs:
       - name: Validate authority and conformance against the real corpus
         env:
           BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: python3 scripts/check_spec_governance.py --base-ref "$BASE_REF"
+        run: python3 scripts/check_spec_governance.py --split-repo --base-ref "$BASE_REF"
 
       - name: Prove governance validator rejects seeded drift
         # These modules also run in the dist-tooling python1/python2 shards
@@ -964,79 +597,17 @@ jobs:
         if: ${{ needs.changes.outputs.dist == 'false' || needs.changes.outputs.version_only == 'true' }}
         run: python3 -m unittest -v scripts.tests.test_spec_governance scripts.tests.test_spec_pr_declaration scripts.tests.test_byom_contract_lock scripts.tests.test_buyer_paid_path_journey_result scripts.tests.test_trusted_pool_external_runtime_journey_result scripts.tests.test_trusted_pool_model_journey_result scripts.tests.test_local_consumer_endpoint_evidence_capture scripts.tests.test_local_consumer_endpoint_journey_result
 
-  golden-paths:
-    name: golden-paths (ADR lint + formal specs + drift lock + selective E2E/fuzz)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    needs: changes
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
-        with:
-          go-version-file: phase4-coordinator/go.mod
-          cache-dependency-path: |
-            phase4-coordinator/go.sum
-            phase5-gateway/go.sum
-            phase7-verify/go.sum
-            test/integration/go.sum
-
-      - name: Unbypassable ADR lint & guard self-tests (ADR-001..004)
-        run: |
-          python3 scripts/golden/lint_guards.py
-          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v scripts.tests.test_golden_guards
-
-      - name: Exhaustive formal spec verification & broken-config proofs (ADR-003)
-        run: python3 scripts/golden/verify_specs.py
-
-      - name: Drift lock & selective golden-path E2E/fuzz/DB-trace proofs (ADR-003)
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          PUSH_AFTER: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          base=""
-          head=""
-          case "$EVENT_NAME" in
-            pull_request) base="$PR_BASE_SHA"; head="$PR_HEAD_SHA" ;;
-            push) base="$PUSH_BEFORE"; head="$PUSH_AFTER" ;;
-          esac
-          if [ -n "$base" ] && [ -n "$head" ] && [ "$base" != "0000000000000000000000000000000000000000" ]; then
-            python3 scripts/golden/check_drift_lock.py --base "$base" --head "$head"
-            python3 scripts/golden/run_affected.py --base "$base" --head "$head"
-          else
-            python3 scripts/golden/check_drift_lock.py --sync-only
-            python3 scripts/golden/run_affected.py --all
-          fi
-
   ci-required:
     name: ci-required
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs:
       - changes
-      - coordinator
-      - coordinator-lint
-      - coordinator-stats-integration
-      - coordinator-nginx-integration
-      - gateway
-      - phase7-verify
-      - integration
       - dist-tooling
       - swift-tests
       - swift-journeys
       - swift-package-lock
-      - spec-015-acceptance
       - spec-index
-      - golden-paths
     if: always()
     steps:
       - name: Require all CI jobs
@@ -1045,24 +616,13 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           SWIFT_GATE: ${{ needs.changes.outputs.swift }}
-          CODE_GATE: ${{ needs.changes.outputs.code }}
-          GO_GATE: ${{ needs.changes.outputs.go }}
           VERSION_ONLY_GATE: ${{ needs.changes.outputs.version_only }}
           CATALOG_ONLY_GATE: ${{ needs.changes.outputs.catalog_only }}
-          COORDINATOR_RESULT: ${{ needs.coordinator.result }}
-          COORDINATOR_LINT_RESULT: ${{ needs.coordinator-lint.result }}
-          COORDINATOR_STATS_INTEGRATION_RESULT: ${{ needs.coordinator-stats-integration.result }}
-          NGINX_INTEGRATION_RESULT: ${{ needs.coordinator-nginx-integration.result }}
-          GATEWAY_RESULT: ${{ needs.gateway.result }}
-          PHASE7_VERIFY_RESULT: ${{ needs.phase7-verify.result }}
-          INTEGRATION_RESULT: ${{ needs.integration.result }}
           DIST_TOOLING_RESULT: ${{ needs.dist-tooling.result }}
           SWIFT_TESTS_RESULT: ${{ needs.swift-tests.result }}
           SWIFT_JOURNEYS_RESULT: ${{ needs.swift-journeys.result }}
           SWIFT_PACKAGE_LOCK_RESULT: ${{ needs.swift-package-lock.result }}
-          SPEC_015_RESULT: ${{ needs.spec-015-acceptance.result }}
           SPEC_INDEX_RESULT: ${{ needs.spec-index.result }}
-          GOLDEN_PATHS_RESULT: ${{ needs.golden-paths.result }}
         run: |
           set -euo pipefail
 
@@ -1101,18 +661,6 @@ jobs:
             esac
           }
 
-          # Validate go, version_only, and catalog_only gates (#2594).
-          case "$GO_GATE/$VERSION_ONLY_GATE" in
-            true/false) COORDINATOR_GATE=true ;;
-            false/true|false/false|true/true) COORDINATOR_GATE=false ;;
-            *) COORDINATOR_GATE="malformed:$GO_GATE/$VERSION_ONLY_GATE" ;;
-          esac
-          case "$COORDINATOR_GATE/$CATALOG_ONLY_GATE" in
-            true/false) FULL_SUITE_GATE=true ;;
-            false/true|false/false|true/true) FULL_SUITE_GATE=false ;;
-            *) FULL_SUITE_GATE="malformed:$COORDINATOR_GATE/$CATALOG_ONLY_GATE" ;;
-          esac
-
           # macOS jobs are dropped on pushes to main (branch protection already
           # enforces pull_request CI before merge).
           if [ "$EVENT_NAME" = "push" ]; then
@@ -1126,39 +674,13 @@ jobs:
             *) SWIFT_FULL_GATE="malformed:$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
           esac
 
-          # swift-journeys runs when not a main push, neither fast-path is active, and swift or code changed.
-          if [ "$EVENT_NAME" = "push" ] || [ "$VERSION_ONLY_GATE" = "true" ] || [ "$CATALOG_ONLY_GATE" = "true" ]; then
-            JOURNEYS_GATE=false
-          else
-            case "$SWIFT_GATE/$CODE_GATE" in
-              true/true|true/false|false/true) JOURNEYS_GATE=true ;;
-              false/false) JOURNEYS_GATE=false ;;
-              *) JOURNEYS_GATE="malformed:$SWIFT_GATE/$CODE_GATE" ;;
-            esac
-          fi
-
-          case "$CODE_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
-            true/false/false) SPEC_015_GATE=true ;;
-            false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) SPEC_015_GATE=false ;;
-            *) SPEC_015_GATE="malformed:$CODE_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
-          esac
-
           require_success "detect changed paths" "$CHANGES_RESULT"
-          allow_skip "phase4-coordinator (go vet + test)" "$COORDINATOR_RESULT" "$COORDINATOR_GATE"
-          allow_skip "phase4-coordinator (golangci-lint depguard AC-16)" "$COORDINATOR_LINT_RESULT" "$FULL_SUITE_GATE"
-          allow_skip "phase4-coordinator (stats Postgres AC-9/10/19/20)" "$COORDINATOR_STATS_INTEGRATION_RESULT" "$FULL_SUITE_GATE"
-          allow_skip "phase4-coordinator (nginx Step 4.B behavior smoke)" "$NGINX_INTEGRATION_RESULT" "$FULL_SUITE_GATE"
-          allow_skip "phase5-gateway (go vet + test)" "$GATEWAY_RESULT" "$FULL_SUITE_GATE"
-          allow_skip "phase7-verify (go vet + test)" "$PHASE7_VERIFY_RESULT" "$FULL_SUITE_GATE"
-          allow_skip "integration (cross-service)" "$INTEGRATION_RESULT" "$FULL_SUITE_GATE"
           # Each dist shard skips its own steps on an explicit detector false
           # and then reports success, so the matrix must always succeed.
           require_success "deploy tooling (check-deploy-config gate), all shards" "$DIST_TOOLING_RESULT"
           require_success "spec-index" "$SPEC_INDEX_RESULT"
-          require_success "golden-paths" "$GOLDEN_PATHS_RESULT"
           allow_skip "phase3-binary (swift test)" "$SWIFT_TESTS_RESULT" "$SWIFT_FULL_GATE"
           allow_skip "phase3-binary (locked SwiftPM resolve)" "$SWIFT_PACKAGE_LOCK_RESULT" "$SWIFT_GATE"
-          allow_skip "phase3-binary (BYOM journeys, Sparkle, settlement)" "$SWIFT_JOURNEYS_RESULT" "$JOURNEYS_GATE"
-          allow_skip "spec-015-acceptance" "$SPEC_015_RESULT" "$SPEC_015_GATE"
+          allow_skip "phase3-binary (BYOM journeys, Sparkle)" "$SWIFT_JOURNEYS_RESULT" "$SWIFT_FULL_GATE"
 
           exit "$failed"

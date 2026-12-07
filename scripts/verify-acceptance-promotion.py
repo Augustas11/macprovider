@@ -214,9 +214,6 @@ def verify_directory(args: argparse.Namespace) -> None:
         f"macprovider-cli-{args.tag}-darwin-arm64.tar.gz",
         f"Malibu-{args.tag}.dmg",
         "release-toolchain.json",
-        "coordinator-linux-amd64",
-        "coordinator-cli-linux-amd64",
-        "gateway-linux-amd64",
         "compatibility-set.json",
         "release.json",
         "trusted-keys.json",
@@ -297,7 +294,7 @@ def verify_directory(args: argparse.Namespace) -> None:
     if pearl.get("channel") != "production":
         fail("Pearl metadata is not on the production updater channel")
     expected_pearl_identity = {
-        "architecture": "linux-amd64",
+        "architecture": "darwin-arm64",
         "commit": args.candidate_sha,
         "release_version": args.tag.removeprefix("v"),
         "repository": args.repository,
@@ -324,27 +321,9 @@ def verify_directory(args: argparse.Namespace) -> None:
     }
     if pearl.get("provider_admission_rollout") != expected_pearl_rollout:
         fail("Pearl and compatibility admission policies differ")
-    expected_components = {
-        "coordinator": ("coordinator-linux-amd64", args.tag),
-        "gateway": ("gateway-linux-amd64", args.tag),
-    }
-    components = pearl.get("components")
-    if not isinstance(components, dict) or set(components) != set(expected_components):
+    if pearl.get("components") != {}:
         fail("Pearl component inventory differs from the production release")
-    for name, (asset_name, embedded_version) in expected_components.items():
-        row = components.get(name)
-        if row != {
-            "asset": asset_name,
-            "embedded_version": embedded_version,
-            "sha256": sha256(root / asset_name),
-        }:
-            fail(f"Pearl {name} binding differs from the accepted asset")
-    if pearl.get("operator_artifacts") != {
-        "coordinator_cli": {
-            "asset": "coordinator-cli-linux-amd64",
-            "sha256": sha256(root / "coordinator-cli-linux-amd64"),
-        }
-    }:
+    if pearl.get("operator_artifacts") != {}:
         fail("Pearl operator artifact binding differs from the accepted asset")
     catalog_names = {
         "release.json",

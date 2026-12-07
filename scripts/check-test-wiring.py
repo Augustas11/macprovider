@@ -26,10 +26,6 @@ SKIP_DIRS = {".git", "node_modules", ".build"}
 # listed file that disappears, or that becomes wired, fails the check so the
 # list cannot go stale.
 UNWIRED = {
-    "phase4-coordinator/internal/payout/testdata/eip712_js/test_digest.mjs": (
-        "fixture generator: needs the ethers npm package; the Go payout tests "
-        "check its committed output"
-    ),
     "scripts/tests/test-malibu-handoff-studio.py": (
         "Studio GUI acceptance: runs only on the designated Studio console user"
     ),

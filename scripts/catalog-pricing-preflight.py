@@ -61,8 +61,14 @@ def git(*args: str) -> str:
 def export_commit(ref: str, out: pathlib.Path) -> None:
     out.mkdir(parents=True)
     for name, path in FILES.items():
-        (out / name).write_bytes(subprocess.run(
-            ["git", "-C", str(ROOT), "show", f"{ref}:{path}"], check=True, capture_output=True).stdout)
+        proc = subprocess.run(
+            ["git", "-C", str(ROOT), "show", f"{ref}:{path}"], capture_output=True
+        )
+        if proc.returncode != 0:
+            if name == "coordinator.yaml":
+                continue
+            raise subprocess.CalledProcessError(proc.returncode, proc.args, proc.stdout, proc.stderr)
+        (out / name).write_bytes(proc.stdout)
 
 
 def resolve_refs(base: str | None, head: str) -> tuple[str, str]:
@@ -96,10 +102,12 @@ def check(cr, base_dir: pathlib.Path, head_dir: pathlib.Path) -> list[str]:
                 f"{move['new_row']!r}; add {{\"model\": {json.dumps(move['model'])}, \"from_row\": "
                 f"{json.dumps(move['old_row'])}, \"to_row\": {json.dumps(move['new_row'])}}} to "
                 f"{FILES['acknowledged-pricing-moves.json']}")
-    try:
-        cr.check_rate_card_parity(head_card, (head_dir / "coordinator.yaml").read_text())
-    except cr.CatalogError as exc:
-        reasons.append(f"coordinator rate-card parity ({FILES['coordinator.yaml']}): {exc}")
+    coordinator_yaml = head_dir / "coordinator.yaml"
+    if coordinator_yaml.is_file():
+        try:
+            cr.check_rate_card_parity(head_card, coordinator_yaml.read_text())
+        except cr.CatalogError as exc:
+            reasons.append(f"coordinator rate-card parity ({FILES['coordinator.yaml']}): {exc}")
     return reasons
 
 

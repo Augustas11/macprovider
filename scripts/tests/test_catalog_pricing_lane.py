@@ -19,13 +19,26 @@ from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
+from scripts.tests.test_catalog_artifact_feed import COORDINATOR_YAML_TEXT
 from scripts.tests.test_catalog_compare_live import CANONICAL, LEDGER, REPO, SCRIPT, STATIC, STATIC_FILES, assemble, cr, edit_json
 from scripts.tests.test_catalog_content_gate import GENERATED_AT, NO_EXCLUSIONS, NOW, correct_hash, git
 
 COORDINATOR_YAML = REPO / "phase4-coordinator" / "dist" / "coordinator.yaml"
-TRACKED = COORDINATOR_YAML.read_bytes()
 EMPTY_ACKS = json.dumps({"schema_version": cr.ACKNOWLEDGED_PRICING_MOVES_SCHEMA, "moves": []}).encode()
 SETTLEMENT_TAIL = b"\n# SPEC-015 / SPEC-022 settlement policy.\n"
+
+
+def _synthetic_tracked_coordinator_yaml() -> bytes:
+    if COORDINATOR_YAML.exists():
+        return COORDINATOR_YAML.read_bytes()
+    lines = COORDINATOR_YAML_TEXT.splitlines(keepends=True)
+    idx = lines.index("  rate_card:\n")
+    lines.insert(idx + 1, "    # Wave 1 subset\n")
+    lines[-1] = lines[-1].rstrip("\n") + "  # $1.00/M\n"
+    return "".join(lines).encode("utf-8") + SETTLEMENT_TAIL + b"  settlement_tail: true\n"
+
+
+TRACKED = _synthetic_tracked_coordinator_yaml()
 
 
 def acks(*moves: tuple[str, str, str]) -> bytes:

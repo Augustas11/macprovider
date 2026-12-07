@@ -33,6 +33,13 @@ cr = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cr)
 
 
+def coordinator_yaml_text() -> str:
+    if COORDINATOR_YAML.exists():
+        return COORDINATOR_YAML.read_text()
+    card = cr.validate_rate_card((STATIC / "rate-card.json").read_bytes())
+    return "rewards:\n  global_multiplier: 1.0\n  provider_share: 0.90\n" + cr.coordinator_rate_card_yaml(card)
+
+
 def moving_name_and_row() -> tuple[str, str]:
     """A served name and the non-default row it resolves to under another key."""
     rows = json.loads((STATIC / "rate-card.json").read_bytes())["rows"]
@@ -60,9 +67,9 @@ def acks_without(model: str) -> bytes:
 
 
 def yaml_without_row(row: str) -> str:
-    text = COORDINATOR_YAML.read_text()
+    text = coordinator_yaml_text()
     stripped, count = re.subn(r"(?m)^    " + re.escape(row) + r":.*\n(?:      .*\n)+", "", text, count=1)
-    assert count == 1, f"{row} not in {COORDINATOR_YAML}"
+    assert count == 1, f"{row} not in coordinator yaml"
     return stripped
 
 
@@ -82,7 +89,7 @@ class CatalogPricingPreflightTest(unittest.TestCase):
         shutil.copy(STATIC / "rate-card.json", head / "rate-card.json")
         shutil.copy(STATIC / "autotune-candidates.json", head / "autotune-candidates.json")
         (head / "acknowledged-pricing-moves.json").write_bytes(ACKS.read_bytes() if ack else acks_without(ARTIFACT))
-        (head / "coordinator.yaml").write_text(COORDINATOR_YAML.read_text() if rewards_row else yaml_without_row(ROW))
+        (head / "coordinator.yaml").write_text(coordinator_yaml_text() if rewards_row else yaml_without_row(ROW))
         return head
 
     def run_check(self, base: Path, head: Path) -> subprocess.CompletedProcess:

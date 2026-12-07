@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import unittest
 
 from scripts.tests import test_catalog_artifact_feed as artifact_tests
@@ -44,7 +45,7 @@ def listed_base_row() -> dict:
         return json.loads((CATALOG / name).read_text())
     candidate = load("autotune-candidates.json")["rows"][KEY]
     sha = candidate["model_sha256"]
-    lines = catalog_release.COORDINATOR_YAML_PATH.read_text().splitlines(keepends=True)
+    lines = artifact_tests.COORDINATOR_YAML_TEXT.splitlines(keepends=True)
     start = next(i for i, line in enumerate(lines) if line.startswith(f"    {KEY}:"))
     return {
         "candidate_row": candidate,
@@ -223,7 +224,7 @@ class StagedInkling2RowTests(unittest.TestCase):
             self.assertTrue(block.startswith(f"    {key}:"))
             rates = row["rate_card_row"]
             for source_field, yaml_field in catalog_release.COORDINATOR_RATE_FIELD_MAP.items():
-                self.assertIn(f"{yaml_field}: {rates[source_field]} ", block)
+                self.assertRegex(block, rf"(?m)^\s*{re.escape(yaml_field)}: {rates[source_field]}(?:\s|$)")
 
 
 if __name__ == "__main__":

@@ -53,7 +53,7 @@ internal() {
   local url='https://github.com/Augustas11/macprovider/releases/download/v1.8.224'
   curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize 1048576 --max-time 60 "$url/pearl-release.json" -o "$OPS_TMP_DIR/release.json"
   curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize 16384 --max-time 60 "$url/pearl-release.json.sig" -o "$OPS_TMP_DIR/release.sig"
-  openssl dgst -sha256 -verify "$REPO_ROOT/ops/pearl-updater/release-signing-public.pem" \
+  openssl dgst -sha256 -verify "$REPO_ROOT/security/release-signing-public.pem" \
     -signature "$OPS_TMP_DIR/release.sig" "$OPS_TMP_DIR/release.json" >&2
   local payload
   payload="$(python3 - "$OPS_TMP_DIR/release.json" <<'PY'

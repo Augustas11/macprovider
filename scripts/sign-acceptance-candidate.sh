@@ -121,6 +121,13 @@ pearl_unsigned_assets=(
   --asset "coordinator-cli-linux-amd64=$coordinator_cli"
   --asset "gateway-linux-amd64=$gateway"
 )
+has_pearl_binaries=0
+if [[ -e "$coordinator" || -e "$coordinator_cli" || -e "$gateway" || -e "$unsigned_pearl_manifest" ]]; then
+  if [[ ! -f "$coordinator" || -L "$coordinator" || ! -f "$coordinator_cli" || -L "$coordinator_cli" || ! -f "$gateway" || -L "$gateway" ]]; then
+    die "incomplete Pearl Linux inputs in $unsigned_dir"
+  fi
+  has_pearl_binaries=1
+fi
 if [[ "$catalog_artifact_bound" == bound ]]; then
   macos_unsigned_assets+=(
     --asset "autotune-artifacts.json=$artifacts_unsigned"
@@ -138,7 +145,18 @@ if [[ "$catalog_native_mtp_bound" == bound ]]; then
     macos_unsigned_assets+=(--asset "$native_name=$unsigned_dir/$native_name")
   done
 fi
-if [[ -f "$unsigned_pearl_manifest" && ! -L "$unsigned_pearl_manifest" ]]; then
+if [[ "$has_pearl_binaries" == 0 ]]; then
+  python3 "$metadata" verify-unsigned \
+    --repository "$repository" \
+    --tag "$tag" \
+    --candidate-ref "$candidate_ref" \
+    --candidate-commit "$candidate_commit" \
+    --control-commit "$control_commit" \
+    --provider-admission-policy "$provider_admission_policy" \
+    --part macos \
+    --input "$unsigned_manifest" \
+    "${macos_unsigned_assets[@]}"
+elif [[ -f "$unsigned_pearl_manifest" && ! -L "$unsigned_pearl_manifest" ]]; then
   python3 "$metadata" verify-unsigned \
     --repository "$repository" \
     --tag "$tag" \
@@ -198,7 +216,7 @@ acceptance_keychain_capture_default || die "could not capture the existing user 
 private_key="$signing_tmp/acceptance-private.pem"
 derived_public_key="$signing_tmp/acceptance-public.pem"
 release_private_key="$signing_tmp/release-private.pem"
-release_public_key="$root/ops/pearl-updater/release-signing-public.pem"
+release_public_key="$root/security/release-signing-public.pem"
 printf '%s\n' "$MACPROVIDER_ACCEPTANCE_SIGNING_KEY_PEM" > "$private_key"
 chmod 600 "$private_key"
 "$openssl_bin" pkey -in "$private_key" -pubout -out "$derived_public_key"
@@ -559,9 +577,29 @@ for sized_asset in "$provider_asset" "$malibu_asset"; do
     die "$(basename "$sized_asset") is $sized_bytes bytes; install.sh accepts at most $release_asset_max_bytes"
 done
 
-install -m 0755 "$coordinator" "$output_dir/coordinator-linux-amd64"
-install -m 0755 "$coordinator_cli" "$output_dir/coordinator-cli-linux-amd64"
-install -m 0755 "$gateway" "$output_dir/gateway-linux-amd64"
+pearl_binary_args=()
+pearl_artifact_args=()
+pearl_signed_assets=()
+if [[ "$has_pearl_binaries" == 1 ]]; then
+  install -m 0755 "$coordinator" "$output_dir/coordinator-linux-amd64"
+  install -m 0755 "$coordinator_cli" "$output_dir/coordinator-cli-linux-amd64"
+  install -m 0755 "$gateway" "$output_dir/gateway-linux-amd64"
+  pearl_binary_args=(
+    --coordinator "$output_dir/coordinator-linux-amd64"
+    --coordinator-cli "$output_dir/coordinator-cli-linux-amd64"
+    --gateway "$output_dir/gateway-linux-amd64"
+  )
+  pearl_artifact_args=(
+    --artifact "coordinator=$output_dir/coordinator-linux-amd64"
+    --artifact "coordinator_cli=$output_dir/coordinator-cli-linux-amd64"
+    --artifact "gateway=$output_dir/gateway-linux-amd64"
+  )
+  pearl_signed_assets=(
+    "$output_dir/coordinator-linux-amd64"
+    "$output_dir/coordinator-cli-linux-amd64"
+    "$output_dir/gateway-linux-amd64"
+  )
+fi
 install -m 0644 "$toolchain" "$output_dir/release-toolchain.json"
 install -m 0644 "$cli_work/compatibility-set.json" "$output_dir/compatibility-set.json"
 for catalog_name in release.json trusted-keys.json tier2-catalog.json autotune-candidates.json autotune-candidates.json.sig demand-rank.json demand-rank.json.sig rate-card.json rate-card.json.sig; do
@@ -591,9 +629,7 @@ python3 "$metadata" build-pearl \
   --channel "$pearl_channel" \
   --catalog-directory "$output_dir" \
   --provider-code-identity "$provider_code_identity" \
-  --coordinator "$output_dir/coordinator-linux-amd64" \
-  --coordinator-cli "$output_dir/coordinator-cli-linux-amd64" \
-  --gateway "$output_dir/gateway-linux-amd64" \
+  "${pearl_binary_args[@]}" \
   --output "$output_dir/pearl-release.json"
 pearl_signing_key="$private_key"
 pearl_verification_key="$derived_public_key"
@@ -609,9 +645,7 @@ fi
 artifact_arguments=(
   --artifact "provider_cli=$provider_asset"
   --artifact "malibu_app=$malibu_asset"
-  --artifact "coordinator=$output_dir/coordinator-linux-amd64"
-  --artifact "coordinator_cli=$output_dir/coordinator-cli-linux-amd64"
-  --artifact "gateway=$output_dir/gateway-linux-amd64"
+  "${pearl_artifact_args[@]}"
   --artifact "compatibility_manifest=$output_dir/compatibility-set.json"
   --artifact "catalog_manifest=$output_dir/release.json"
   --artifact "catalog_tier2=$output_dir/tier2-catalog.json"
@@ -654,9 +688,7 @@ release_assets=(
   "$provider_asset"
   "$malibu_asset"
   "$output_dir/release-toolchain.json"
-  "$output_dir/coordinator-linux-amd64"
-  "$output_dir/coordinator-cli-linux-amd64"
-  "$output_dir/gateway-linux-amd64"
+  "${pearl_signed_assets[@]}"
   "$output_dir/compatibility-set.json"
   "$output_dir/release.json"
   "$output_dir/tier2-catalog.json"

@@ -781,7 +781,7 @@ def apply_mutation(repository: dict[str, object], mutation: dict[str, object]) -
 
 class PublicSignatureVerificationTests(unittest.TestCase):
     def test_wrong_pin_and_private_pem_fail_before_process_use(self) -> None:
-        public_key = (REPO_ROOT / "ops" / "pearl-updater" / "release-signing-public.pem").read_bytes()
+        public_key = (REPO_ROOT / "security" / "release-signing-public.pem").read_bytes()
         # Assemble the deliberately fake private-key envelope at runtime so
         # repository secret scanners never encounter a PEM marker literal.
         private_label = b"PRIVATE" + b" " + b"KEY"
@@ -793,7 +793,7 @@ class PublicSignatureVerificationTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_timeout_fails_closed_with_restricted_environment(self) -> None:
-        public_key = (REPO_ROOT / "ops" / "pearl-updater" / "release-signing-public.pem").read_bytes()
+        public_key = (REPO_ROOT / "security" / "release-signing-public.pem").read_bytes()
         digest = hashlib.sha256(public_key).hexdigest()
         with mock.patch("scripts.check_spec_governance.resolve_trusted_openssl", return_value="/usr/bin/openssl") as resolver, mock.patch(
             "scripts.check_spec_governance.subprocess.run",
@@ -1475,7 +1475,7 @@ class GovernanceValidatorTests(unittest.TestCase):
 
     def test_real_spec_corpus_passes(self) -> None:
         root = Path(__file__).resolve().parents[2]
-        self.assertEqual([], validate_repository(root).errors)
+        self.assertEqual([], validate_repository(root, split_repo=not (root / "phase4-coordinator").exists()).errors)
 
     def test_all_retained_invalid_fixtures_fail_actionably(self) -> None:
         for fixture in sorted(FIXTURES.glob("*.json")):

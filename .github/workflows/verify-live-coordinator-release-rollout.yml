@@ -190,7 +190,7 @@ jobs:
             --head "$assets/macprovider-release-discovery.json" \
             --signature "$assets/macprovider-release-discovery.json.sig" \
             --artifact-index "$assets/compatibility-artifact-index.json" \
-            --public-key ops/pearl-updater/release-signing-public.pem \
+            --public-key security/release-signing-public.pem \
             --repository "$GITHUB_REPOSITORY" \
             --transport-tag "$transport_tag" \
             --target-tag "$TAG" \
@@ -279,7 +279,7 @@ jobs:
             --head "$assets/macprovider-release-discovery.json" \
             --signature "$assets/macprovider-release-discovery.json.sig" \
             --artifact-index "$assets/compatibility-artifact-index.json" \
-            --public-key ops/pearl-updater/release-signing-public.pem \
+            --public-key security/release-signing-public.pem \
             --repository "$GITHUB_REPOSITORY" \
             --transport-tag "$transport_tag" \
             --target-tag "$TAG" \

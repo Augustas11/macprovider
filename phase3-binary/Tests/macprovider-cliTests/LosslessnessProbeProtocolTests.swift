@@ -234,16 +234,9 @@ final class LosslessnessProbeProtocolTests: XCTestCase {
 
     private static func loadFixtures() throws -> [Fixture] {
         let testFile = URL(fileURLWithPath: #filePath)
-        let repoRoot = testFile
+        let url = testFile
             .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let url = repoRoot
-            .appendingPathComponent("phase4-coordinator")
-            .appendingPathComponent("test")
-            .appendingPathComponent("jcs_fixtures")
-            .appendingPathComponent("spec029")
+            .appendingPathComponent("Fixtures")
             .appendingPathComponent("losslessness_probe_v1.json")
         let raw = try Data(contentsOf: url)
         guard let entries = try JSONSerialization.jsonObject(with: raw) as? [[String: Any]] else {

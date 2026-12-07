@@ -186,14 +186,9 @@ final class PromptOutputCanonicalizerParityTests: XCTestCase {
 
     private static func fixtureURL() -> URL {
         let testFile = URL(fileURLWithPath: #filePath)
-        let repoRoot = testFile
+        return testFile
             .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        return repoRoot
-            .appendingPathComponent("phase7-verify")
-            .appendingPathComponent("testdata")
+            .appendingPathComponent("Fixtures")
             .appendingPathComponent("canon_fixtures.json")
     }
 

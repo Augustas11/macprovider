@@ -48,14 +48,12 @@ reset_fixture() {
     "$fixture/scripts" \
     "$fixture/phase3-binary/Sources/macprovider-cli" \
     "$fixture/phase3-binary/app" \
-    "$fixture/phase4-coordinator/dist"
+    "$fixture/ops/coordinator-policy"
   cp "$version_guard" "$fixture/scripts/test-coordinator-advertised-version.sh"
   cp "$source_file" "$fixture/phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift"
   cp "$app_project_file" "$fixture/phase3-binary/app/project.yml"
   cp "$repo_root/scripts/malibu-app-version.sh" "$fixture/scripts/malibu-app-version.sh"
-  cp "$repo_root/phase4-coordinator/dist/coordinator.yaml" "$fixture/phase4-coordinator/dist/coordinator.yaml"
-  cp "$repo_root/phase4-coordinator/coordinator.yaml.example" "$fixture/phase4-coordinator/coordinator.yaml.example"
-  cp "$repo_root/phase4-coordinator/dist/coordinator.yaml.example" "$fixture/phase4-coordinator/dist/coordinator.yaml.example"
+  cp "$repo_root/ops/coordinator-policy/latest-binary-version.txt" "$fixture/ops/coordinator-policy/latest-binary-version.txt"
 }
 
 run_fixture_guard() {
@@ -89,13 +87,9 @@ else
   grep -q "CLI and coordinator advertised versions are aligned at $binary_version" <<<"$base_output"
 
   reset_fixture
-  for config in \
-    "$fixture/phase4-coordinator/dist/coordinator.yaml" \
-    "$fixture/phase4-coordinator/coordinator.yaml.example" \
-    "$fixture/phase4-coordinator/dist/coordinator.yaml.example"; do
-    sed "s/latest_binary_version: \"$binary_version\"/latest_binary_version: \"$previous_patch\"/" "$config" > "$config.next"
-    mv "$config.next" "$config"
-  done
+  policy_file="$fixture/ops/coordinator-policy/latest-binary-version.txt"
+  sed "s/^$binary_version\$/$previous_patch/" "$policy_file" > "$policy_file.next"
+  mv "$policy_file.next" "$policy_file"
   if bash "$fixture/scripts/test-coordinator-advertised-version.sh" "v$binary_version" >"$work/strict-staging.out" 2>&1; then
     echo "strict version guard accepted an unpublished candidate against the previous recommendation" >&2
     exit 1

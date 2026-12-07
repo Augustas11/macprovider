@@ -303,7 +303,7 @@ if [ -f "$tmpdir/malibu-engine" ]; then
 fi
 
 if [ -f "$tmpdir/compatibility-set.json" ]; then
-  require_file "$REPO_ROOT/ops/pearl-updater/release-signing-public.pem"
+  require_file "$REPO_ROOT/security/release-signing-public.pem"
   has_manifest_engine="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("1" if "malibu_engine" in d.get("signed",{}).get("components",{}) else "0")' "$tmpdir/compatibility-set.json")"
   if [ "$has_manifest_engine" = "1" ]; then
     [ -x "$tmpdir/malibu-engine" ] || die "Stage B compatibility-set requires executable malibu-engine in payload"
@@ -314,7 +314,7 @@ if [ -f "$tmpdir/compatibility-set.json" ]; then
     --input "$tmpdir/compatibility-set.json" \
     --payload-directory "$tmpdir" \
     --require-signature \
-    --public-key "$REPO_ROOT/ops/pearl-updater/release-signing-public.pem" \
+    --public-key "$REPO_ROOT/security/release-signing-public.pem" \
     --expected-tag "v$PROVIDER_VERSION"
   log "compatibility-set manifest signature and provider version verified"
   if provider_version_at_least 1 8 39 && [ "$PROVIDER_RUNTIME_MODE" = execute ]; then

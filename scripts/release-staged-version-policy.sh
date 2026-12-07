@@ -26,27 +26,14 @@ if [[ -n "$expected_version" && "$expected_version" != "$binary_version" ]]; the
   fail "release tag v$expected_version does not match CLI binary version $binary_version"
 fi
 
-config_files=(
-  "$repo_root/phase4-coordinator/dist/coordinator.yaml"
-  "$repo_root/phase4-coordinator/coordinator.yaml.example"
-  "$repo_root/phase4-coordinator/dist/coordinator.yaml.example"
-)
-
-advertised_version=""
-for config_file in "${config_files[@]}"; do
-  [[ -f "$config_file" ]] || fail "missing coordinator config: $config_file"
-  version_lines="$(grep -E '^[[:space:]]*latest_binary_version:' "$config_file" || true)"
-  version_count="$(printf '%s\n' "$version_lines" | awk 'NF { count++ } END { print count + 0 }')"
-  [[ "$version_count" -eq 1 ]] ||
-    fail "$config_file must contain exactly one latest_binary_version (found $version_count)"
-  row="$(printf '%s\n' "$version_lines" | sed -nE 's/^[[:space:]]*latest_binary_version:[[:space:]]*"([^"]+)".*$/\1/p')"
-  [[ "$row" =~ $semver_re ]] || fail "$config_file latest_binary_version is not semver: $row"
-  if [[ -z "$advertised_version" ]]; then
-    advertised_version="$row"
-  elif [[ "$row" != "$advertised_version" ]]; then
-    fail "coordinator configs disagree: $config_file advertises $row, first config advertises $advertised_version"
-  fi
-done
+policy_file="$repo_root/ops/coordinator-policy/latest-binary-version.txt"
+[[ -f "$policy_file" ]] || fail "missing coordinator advertised version policy: $policy_file"
+version_lines="$(grep -Ev '^[[:space:]]*(#|$)' "$policy_file" || true)"
+version_count="$(printf '%s\n' "$version_lines" | awk 'NF { count++ } END { print count + 0 }')"
+[[ "$version_count" -eq 1 ]] ||
+  fail "$policy_file must contain exactly one advertised version (found $version_count)"
+advertised_version="$(printf '%s\n' "$version_lines" | head -n 1 | tr -d '[:space:]')"
+[[ "$advertised_version" =~ $semver_re ]] || fail "$policy_file version is not semver: $advertised_version"
 
 if [[ "$advertised_version" == "$binary_version" ]]; then
   staged=false

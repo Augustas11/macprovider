@@ -169,7 +169,7 @@ jobs:
             --candidate-sha "$CANDIDATE_SHA" \
             --control-sha "$CONTROL_SHA" \
             --expected-checksums-sha256 "$EXPECTED_CHECKSUMS_SHA" \
-            --release-public-key ops/pearl-updater/release-signing-public.pem \
+            --release-public-key security/release-signing-public.pem \
             --openssl "$OPENSSL_BIN"
           release_assets=()
           while IFS= read -r name; do
@@ -262,7 +262,7 @@ jobs:
             --head "$previous/macprovider-release-discovery.json" \
             --signature "$previous/macprovider-release-discovery.json.sig" \
             --artifact-index "$previous/compatibility-artifact-index.json" \
-            --public-key ops/pearl-updater/release-signing-public.pem \
+            --public-key security/release-signing-public.pem \
             --repository "$GITHUB_REPOSITORY" \
             --transport-tag "release-discovery-v1-$previous_sequence" \
             --target-tag "$previous_tag" \
@@ -286,7 +286,7 @@ jobs:
             --head "$accepted/macprovider-release-discovery.json" \
             --signature "$accepted/macprovider-release-discovery.json.sig" \
             --artifact-index "$accepted/compatibility-artifact-index.json" \
-            --public-key ops/pearl-updater/release-signing-public.pem \
+            --public-key security/release-signing-public.pem \
             --repository "$GITHUB_REPOSITORY" \
             --transport-tag "$transport_tag" \
             --target-tag "$TAG" \
@@ -353,7 +353,7 @@ jobs:
           printf '%s\n' "$MACPROVIDER_RELEASE_SIGNING_KEY_PEM" > "$key"
           chmod 600 "$key"
           "$OPENSSL_BIN" pkey -in "$key" -pubout -out "$RUNNER_TEMP/release-public.pem"
-          cmp "$RUNNER_TEMP/release-public.pem" ops/pearl-updater/release-signing-public.pem
+          cmp "$RUNNER_TEMP/release-public.pem" security/release-signing-public.pem
           "$OPENSSL_BIN" dgst -sha256 -sign "$key" \
             -out "$accepted/checksums.txt.sig" "$accepted/checksums.txt"
           release_assets=()

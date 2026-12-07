@@ -47,23 +47,16 @@ for job_name, job in (("candidate build", build), ("protected signer", protected
         raise SystemExit(f"{job_name} must not select a retired or floating Xcode")
 if "secrets." in build or "contents: write" in build or "environment:" in build:
     raise SystemExit("unprivileged candidate build gained a secret, write permission, or environment")
-if "\n  build_pearl_linux:\n" not in workflow:
-    raise SystemExit("acceptance workflow must decouple Pearl Linux Go builds into build_pearl_linux")
-pearl_linux = workflow.split("\n  build_pearl_linux:\n", 1)[1].split("\n  sign_acceptance:\n", 1)[0]
-if "    runs-on: ubuntu-latest\n" not in pearl_linux:
-    raise SystemExit("build_pearl_linux must run on ubuntu-latest")
-if "secrets." in pearl_linux or "contents: write" in pearl_linux or "environment:" in pearl_linux:
-    raise SystemExit("unprivileged build_pearl_linux gained a secret, write permission, or environment")
+if "\n  build_pearl_linux:\n" in workflow:
+    raise SystemExit("pure-Swift acceptance workflow must not define build_pearl_linux")
 if "acceptance-candidate-metadata-${{ needs.build_candidate.outputs.candidate_commit }}" not in protected:
     raise SystemExit("protected signer must upload the lightweight acceptance-candidate-metadata artifact")
 if "MACPROVIDER_PACKAGE_INCREMENTAL_BUILD=" not in build or "acceptance-spm-release-" not in build:
     raise SystemExit("build_candidate must cache SwiftPM Release build artifacts keyed on Package.resolved")
 if build.count("steps.source.outputs.candidate_ref == 'refs/heads/main' && steps.source.outputs.candidate_commit == steps.source.outputs.control_commit") < 6:
     raise SystemExit("all build_candidate cache restore/save steps must be gated on main-reviewed commits to prevent cross-candidate cache poisoning")
-if "go-version-file: candidate/phase4-coordinator/go.mod" not in build:
-    raise SystemExit("candidate Pearl build must derive Go from the candidate coordinator go.mod")
-if re.search(r'(?m)^\s*go-version\s*:', build):
-    raise SystemExit("candidate Pearl build must not hardcode a Go version")
+if "go-version: '1.26.11'" not in build or "go-version-file:" in workflow:
+    raise SystemExit("candidate build must pin Go 1.26.11 explicitly for the Tier-2 verifier")
 for value in (
     "Seal the Tier-2 verifier toolchain",
     'source_root="$(go env GOROOT)"',
@@ -79,14 +72,6 @@ for value in (
         raise SystemExit(f"candidate build does not seal the Tier-2 Go verifier: {value}")
 if build.find("Seal the Tier-2 verifier toolchain") > build.find("Build candidate CLI compatibility set"):
     raise SystemExit("Tier-2 Go verifier is sealed after package.sh needs it")
-for value in (
-    "Verify candidate Pearl Go module parity",
-    "candidate/phase4-coordinator/go.mod",
-    "candidate/phase5-gateway/go.mod",
-    "candidate Pearl Go module mismatch",
-):
-    if value not in build:
-        raise SystemExit(f"candidate Pearl Go parity guard is incomplete: {value}")
 if 'bash control/scripts/verify-app-build-inputs.sh "$CANDIDATE_COMMIT" candidate' not in build:
     raise SystemExit("candidate dependency pins must be checked by the main-owned verifier")
 if re.search(r'(^|[\s"\'/])candidate/scripts/verify-', workflow, re.M):
@@ -105,7 +90,7 @@ if "Checkout candidate as untrusted build data" in protected or "bash candidate/
     raise SystemExit("candidate code is checked out or executed in the protected signer")
 for value in (
     "Setup Go for protected Tier-2 verifier",
-    "go-version-file: phase4-coordinator/go.mod",
+    "go-version: '1.26.11'",
     "Seal the protected Tier-2 verifier toolchain",
     'source_root="$(go env GOROOT)"',
     "sudo test ! -e /private/var/macprovider-go-verifier",
@@ -132,10 +117,6 @@ if 'MACPROVIDER_PROVIDER_ADMISSION_POLICY="$PROVIDER_ADMISSION_POLICY"' not in b
 if re.search(r'^\s*strings\s+.*\|\s*grep\s+.*-q', build, re.MULTILINE):
     raise SystemExit("candidate binary version checks can fail under pipefail when grep exits early")
 for value in (
-    'strings "$RUNNER_TEMP/coordinator-linux-amd64" > "$RUNNER_TEMP/coordinator-strings.txt"',
-    'strings "$RUNNER_TEMP/gateway-linux-amd64" > "$RUNNER_TEMP/gateway-strings.txt"',
-    'grep -Fq "$TAG" "$RUNNER_TEMP/coordinator-strings.txt"',
-    'grep -Fq "$TAG" "$RUNNER_TEMP/gateway-strings.txt"',
     'provider_version="$("$payload/macprovider-cli" --version)"',
     '--expected-provider-cli-version "$provider_version"',
     '--expected-malibu-app-version "$malibu_version"',
@@ -443,6 +424,33 @@ tag=v1.8.33
 candidate_commit=1111111111111111111111111111111111111111
 control_commit=2222222222222222222222222222222222222222
 candidate_ref=refs/heads/fix/585-provider-lifecycle-option2
+cat > "$work/pure-swift-compat.json" <<JSON
+{"schema_version":"macprovider.compatibility-set-envelope.v1","signatures":[{"algorithm":"fixture"}],"signed":{"compatibility_set_id":"Augustas11/macprovider:${tag}@${candidate_commit}","components":{"provider_cli":{"version":"1.8.33"}},"release":{"commit":"${candidate_commit}","repository":"Augustas11/macprovider","tag":"${tag}","version":"1.8.33"}}}
+JSON
+cat > "$work/pure-swift-code-id.json" <<'JSON'
+{"asset":"macprovider-cli-v1.8.33-darwin-arm64.tar.gz","binary_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","binary_version":"1.8.33","member":"macprovider-cli","signing_identifier":"live.malibu.provider.cli","slices":[{"arch":"arm64","code_cdhash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"team_id":"ABCDE12345"}
+JSON
+mkdir -p "$work/pure-swift-catalog"
+find "$root/phase3-binary/catalog/autotune" "$root/phase3-binary/dist/static" -maxdepth 1 -type f -exec cp {} "$work/pure-swift-catalog/" \;
+python3 "$metadata" build-pearl \
+  --repository Augustas11/macprovider \
+  --tag "$tag" \
+  --commit "$candidate_commit" \
+  --compatibility-manifest "$work/pure-swift-compat.json" \
+  --provider-admission-policy strict_post_migration \
+  --catalog-directory "$work/pure-swift-catalog" \
+  --provider-code-identity "$work/pure-swift-code-id.json" \
+  --output "$work/pure-swift-pearl-release.json"
+python3 - "$work/pure-swift-pearl-release.json" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["architecture"] == "darwin-arm64", doc
+assert doc["components"] == {}, doc
+assert doc["operator_artifacts"] == {}, doc
+assert doc["repository"] == "Augustas11/macprovider", doc
+assert doc["provider_advertised_version"] == "1.8.33", doc
+assert doc["provider_code_identity"]["binary_version"] == "1.8.33", doc
+PY
 for name in \
   "phase3-binary-m4-${tag}.tar.gz" \
   Malibu.app.tar.gz \
@@ -591,11 +599,9 @@ expect_part_rejected "a Mac part without its bound feeds" build-unsigned "${unsi
   --part macos --output "$work/rejected.json" "${macos_part_arguments[@]:0:6}"
 expect_part_rejected "a Mac part with a Linux binary" build-unsigned "${unsigned_identity[@]}" \
   --part macos --output "$work/rejected.json" "${macos_part_arguments[@]}" "${pearl_part_arguments[@]:0:2}"
-# Every caller in the split build and signer must name its part.
-for part in macos pearl; do
-  test "$(grep -c -- "--part $part" "$root/.github/workflows/acceptance-candidate.yml")" = 1
-  test "$(grep -c -- "--part $part" "$root/scripts/sign-acceptance-candidate.sh")" = 1
-done
+# Every pure-Swift build and signer caller must name --part macos explicitly.
+test "$(grep -c -- "--part macos" "$root/.github/workflows/acceptance-candidate.yml")" = 1
+test "$(grep -c -- "--part macos" "$root/scripts/sign-acceptance-candidate.sh")" -ge 1
 
 python3 "$metadata" build-unsigned \
   --repository Augustas11/macprovider \
@@ -706,8 +712,7 @@ fi
 # This fixture is the already-published signed catalog, not a release of the
 # candidate source tree. Its runtime pin may precede Package.resolved; verify
 # its exact directory bindings without claiming admission for the new build.
-awk '/^tier2:/{on=1; next} on&&/^[^[:space:]#]/{on=0} on&&$1=="catalog_public_key:"{print $2}' \
-  "$root/phase4-coordinator/dist/coordinator.yaml" > "$work/tier2-catalog.pub"
+cp "$root/security/tier2-catalog-public.key" "$work/tier2-catalog.pub"
 [ -s "$work/tier2-catalog.pub" ] || fail "missing Tier-2 catalog trust root"
 python3 "$root/scripts/catalog-release.py" verify-directory \
   --directory "$work/pearl-catalog" --tier2-public-key-file "$work/tier2-catalog.pub"

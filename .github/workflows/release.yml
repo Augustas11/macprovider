@@ -166,18 +166,11 @@ jobs:
           sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
           bash scripts/verify-release-toolchain.sh "$RUNNER_TEMP/release-toolchain.json"
 
-      - name: Setup Go for Pearl binaries
-        # Pinned to actions/setup-go v7.0.0. Linux binaries are cross-compiled
-        # without CGO and carried as unsigned inputs into the protected signer.
-        # The promoted-candidate path still runs the final embedded-build-info
-        # verifier, so it needs the same pinned Go toolchain even though it
-        # does not compile the binaries again.
+      - name: Setup Go for Tier-2 verifier
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version-file: phase4-coordinator/go.mod
-          cache-dependency-path: |
-            phase4-coordinator/go.sum
-            phase5-gateway/go.sum
+          go-version: '1.26.11'
+          cache: false
 
       - name: Seal the Tier-2 verifier toolchain
         if: ${{ github.event.inputs.promote_run_id == '' }}
@@ -191,42 +184,6 @@ jobs:
           sudo chown -R root:wheel /private/var/macprovider-go-verifier
           sudo chmod -R go-w /private/var/macprovider-go-verifier
           sudo test -x /private/var/macprovider-go-verifier/bin/go
-
-      - name: Build Pearl linux-amd64 binaries
-        if: ${{ github.event.inputs.promote_run_id == '' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="${{ steps.release_source.outputs.tag }}"
-          (
-            cd phase4-coordinator
-            GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-              go build -mod=readonly -trimpath -buildvcs=true \
-              -ldflags "-s -w -X main.version=$tag" \
-              -o "$RUNNER_TEMP/coordinator-linux-amd64" ./cmd/coordinator
-            GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-              go build -mod=readonly -trimpath -buildvcs=true \
-              -ldflags "-s -w" \
-              -o "$RUNNER_TEMP/coordinator-cli-linux-amd64" ./cmd/coordinator-cli
-          )
-          (
-            cd phase5-gateway
-            GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-              go build -mod=readonly -trimpath -buildvcs=true \
-              -ldflags "-s -w -X main.version=$tag" \
-              -o "$RUNNER_TEMP/gateway-linux-amd64" ./cmd/gateway
-          )
-          file "$RUNNER_TEMP/coordinator-linux-amd64" \
-            "$RUNNER_TEMP/coordinator-cli-linux-amd64" \
-            "$RUNNER_TEMP/gateway-linux-amd64" \
-            | tee pearl-file.txt
-          grep -Eq "coordinator-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64" pearl-file.txt
-          grep -Eq "coordinator-cli-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64" pearl-file.txt
-          grep -Eq "gateway-linux-amd64:[[:space:]]+ELF 64-bit.*x86-64" pearl-file.txt
-          strings "$RUNNER_TEMP/coordinator-linux-amd64" > "$RUNNER_TEMP/coordinator-linux-amd64.strings"
-          strings "$RUNNER_TEMP/gateway-linux-amd64" > "$RUNNER_TEMP/gateway-linux-amd64.strings"
-          grep -Fq "$tag" "$RUNNER_TEMP/coordinator-linux-amd64.strings"
-          grep -Fq "$tag" "$RUNNER_TEMP/gateway-linux-amd64.strings"
 
       - name: Install reviewed XcodeGen artifact
         if: ${{ github.event.inputs.promote_run_id == '' }}
@@ -295,16 +252,10 @@ jobs:
             "$GITHUB_WORKSPACE/scripts/dist/malibu-v1.8.32-sparkle-public-key"
           tar czf unsigned-release-inputs/Malibu.app.tar.gz -C "$RUNNER_TEMP" Malibu.app
           cp "$RUNNER_TEMP/release-toolchain.json" unsigned-release-inputs/
-          cp "$RUNNER_TEMP/coordinator-linux-amd64" \
-            "$RUNNER_TEMP/coordinator-cli-linux-amd64" \
-            "$RUNNER_TEMP/gateway-linux-amd64" unsigned-release-inputs/
           unsigned_assets=(
             "unsigned-release-inputs/phase3-binary-m4-${tag}.tar.gz"
             unsigned-release-inputs/Malibu.app.tar.gz
             unsigned-release-inputs/release-toolchain.json
-            unsigned-release-inputs/coordinator-linux-amd64
-            unsigned-release-inputs/coordinator-cli-linux-amd64
-            unsigned-release-inputs/gateway-linux-amd64
           )
           # SPEC-023 §3.7.8 Stage A: an artifact-bound catalog release carries
           # the artifact feed and its sidecar as two more unsigned inputs (they
@@ -395,9 +346,6 @@ jobs:
             "unsigned-release-inputs/phase3-binary-m4-${tag}.tar.gz"
             unsigned-release-inputs/Malibu.app.tar.gz
             unsigned-release-inputs/release-toolchain.json
-            unsigned-release-inputs/coordinator-linux-amd64
-            unsigned-release-inputs/coordinator-cli-linux-amd64
-            unsigned-release-inputs/gateway-linux-amd64
           )
           # SPEC-023 §3.7.8 Stage A: re-derive the artifact-feed binding from
           # the provider archive itself so this reconstruction matches the
@@ -430,16 +378,6 @@ jobs:
             "${unsigned_assets[@]}"
           cmp unsigned-release-inputs/unsigned-release-manifest.json \
             "$RUNNER_TEMP/expected-unsigned-release-manifest.json"
-
-      - name: Verify staged Pearl Go binaries
-        env:
-          EXPECTED_REVISION: ${{ steps.release_source.outputs.commit }}
-        shell: bash
-        run: |
-          python3 scripts/verify-pearl-go-binaries.py \
-            unsigned-release-inputs/coordinator-linux-amd64 \
-            unsigned-release-inputs/coordinator-cli-linux-amd64 \
-            unsigned-release-inputs/gateway-linux-amd64
 
       - name: Upload unsigned build artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -482,9 +420,6 @@ jobs:
             "$unsigned_dir/phase3-binary-m4-${tag}.tar.gz"
             "$unsigned_dir/Malibu.app.tar.gz"
             "$unsigned_dir/release-toolchain.json"
-            "$unsigned_dir/coordinator-linux-amd64"
-            "$unsigned_dir/coordinator-cli-linux-amd64"
-            "$unsigned_dir/gateway-linux-amd64"
           )
           # SPEC-023 §3.7.8 Stage A: re-derive the artifact-feed binding from
           # the provider archive itself so this reconstruction matches the
@@ -581,9 +516,6 @@ jobs:
             "$unsigned_dir/phase3-binary-m4-${tag}.tar.gz"
             "$unsigned_dir/Malibu.app.tar.gz"
             "$unsigned_dir/release-toolchain.json"
-            "$unsigned_dir/coordinator-linux-amd64"
-            "$unsigned_dir/coordinator-cli-linux-amd64"
-            "$unsigned_dir/gateway-linux-amd64"
           )
           # SPEC-023 §3.7.8 Stage A: re-derive the artifact-feed binding from
           # the provider archive itself so this reconstruction matches the
@@ -619,12 +551,6 @@ jobs:
           cp "$RUNNER_TEMP/unsigned-release-inputs/phase3-binary-m4-${tag}.tar.gz" \
             "phase3-binary/dist/phase3-binary-m4-${tag}.tar.gz"
           cp "$RUNNER_TEMP/unsigned-release-inputs/release-toolchain.json" release-toolchain.json
-          for binary in coordinator-linux-amd64 coordinator-cli-linux-amd64 gateway-linux-amd64; do
-            source="$RUNNER_TEMP/unsigned-release-inputs/$binary"
-            test -f "$source"
-            test ! -L "$source"
-            install -m 0755 "$source" "$binary"
-          done
           tar xzf "$RUNNER_TEMP/unsigned-release-inputs/Malibu.app.tar.gz" -C "$RUNNER_TEMP"
           test -d "$RUNNER_TEMP/Malibu.app"
 
@@ -650,7 +576,7 @@ jobs:
         # the signed Tier-2 catalog with the root-sealed copy of this GOROOT.
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version-file: phase4-coordinator/go.mod
+          go-version: '1.26.11'
           cache: false
 
       - name: Seal the protected Tier-2 verifier toolchain
@@ -879,7 +805,7 @@ jobs:
             --input "$WORK/compatibility-set.json" \
             --payload-directory "$WORK" \
             --require-signature \
-            --public-key ops/pearl-updater/release-signing-public.pem \
+            --public-key security/release-signing-public.pem \
             --expected-tag "$tag" \
             --expected-commit "${{ needs.build.outputs.commit }}" \
             --expected-malibu-app-version "${tag#v}" \
@@ -1662,9 +1588,6 @@ jobs:
           app_asset="Malibu-${tag}.pkg"
           app_dmg_asset="Malibu-${tag}.dmg"
           appcast_asset="appcast.xml"
-          coordinator_asset="coordinator-linux-amd64"
-          coordinator_cli_asset="coordinator-cli-linux-amd64"
-          gateway_asset="gateway-linux-amd64"
           pearl_metadata="pearl-release.json"
           pearl_metadata_sig="pearl-release.json.sig"
           compatibility_manifest="compatibility-set.json"
@@ -1693,9 +1616,6 @@ jobs:
           PY
           )"
           test -f "$src"
-          test -f "$coordinator_asset"
-          test -f "$coordinator_cli_asset"
-          test -f "$gateway_asset"
           if [ -z "$MACPROVIDER_RELEASE_SIGNING_KEY_PEM" ]; then
             echo "MACPROVIDER_RELEASE_SIGNING_KEY_PEM secret is required" >&2
             exit 1
@@ -1715,7 +1635,7 @@ jobs:
             --tarball "$tar_asset" \
             --binary-version "${tag#v}" \
             --output "$provider_code_identity"
-          release_assets=("$tar_asset" "$coordinator_asset" "$coordinator_cli_asset" "$gateway_asset")
+          release_assets=("$tar_asset")
           cp "$catalog_manifest_src" release.json
           cp "$catalog_keys_src" trusted-keys.json
           cp "$catalog_tier2_src" tier2-catalog.json
@@ -1785,7 +1705,7 @@ jobs:
             --input "$compatibility_manifest" \
             --payload-directory "$compatibility_extract" \
             --require-signature \
-            --public-key ops/pearl-updater/release-signing-public.pem \
+            --public-key security/release-signing-public.pem \
             --expected-tag "$tag" \
             --expected-commit "${{ needs.build.outputs.commit }}" \
             --expected-malibu-app-version "${tag#v}" \
@@ -1815,18 +1735,8 @@ jobs:
             cp "$app_src" "$app_asset"
             release_assets+=("$app_asset")
           fi
-          coordinator_sha="$(shasum -a 256 "$coordinator_asset" | awk '{print $1}')"
-          coordinator_cli_sha="$(shasum -a 256 "$coordinator_cli_asset" | awk '{print $1}')"
-          gateway_sha="$(shasum -a 256 "$gateway_asset" | awk '{print $1}')"
-          # Lets the Pearl updater skip its DB snapshot when the schema-bearing
-          # source is unchanged (ops/runbooks/pearl-release-updater.md).
-          database_schema_fingerprint="$(python3 scripts/pearl-database-schema-fingerprint.py --commit "${{ needs.build.outputs.commit }}")"
           RELEASE_TAG="$tag" \
           RELEASE_COMMIT="${{ needs.build.outputs.commit }}" \
-          DATABASE_SCHEMA_FINGERPRINT="$database_schema_fingerprint" \
-          COORDINATOR_SHA="$coordinator_sha" \
-          COORDINATOR_CLI_SHA="$coordinator_cli_sha" \
-          GATEWAY_SHA="$gateway_sha" \
           PROVIDER_CODE_IDENTITY="$provider_code_identity" \
           python3 - <<'PY'
           import json
@@ -1883,34 +1793,17 @@ jobs:
               "tag": tag,
               "release_version": tag.removeprefix("v"),
               "commit": os.environ["RELEASE_COMMIT"],
-              "architecture": "linux-amd64",
+              "architecture": "darwin-arm64",
               "provider_advertised_version": tag.removeprefix("v"),
               "provider_code_identity": provider_code_identity,
               "provider_admission_rollout": rollout,
-              "database_schema_fingerprint": os.environ["DATABASE_SCHEMA_FINGERPRINT"],
-              "components": {
-                  "coordinator": {
-                      "asset": "coordinator-linux-amd64",
-                      "sha256": os.environ["COORDINATOR_SHA"],
-                      "embedded_version": tag,
-                  },
-                  "gateway": {
-                      "asset": "gateway-linux-amd64",
-                      "sha256": os.environ["GATEWAY_SHA"],
-                      "embedded_version": tag,
-                  },
-              },
+              "components": {},
               "catalog": {
                   "release_id": catalog_manifest["release_id"],
                   "policy_version": catalog_manifest["policy_version"],
                   "files": catalog_files,
               },
-              "operator_artifacts": {
-                  "coordinator_cli": {
-                      "asset": "coordinator-cli-linux-amd64",
-                      "sha256": os.environ["COORDINATOR_CLI_SHA"],
-                  },
-              },
+              "operator_artifacts": {},
           }
           with open("pearl-release.json", "w", encoding="utf-8") as output:
               json.dump(metadata, output, sort_keys=True, separators=(",", ":"))
@@ -1921,16 +1814,13 @@ jobs:
           "$OPENSSL_BIN" dgst -sha256 -sign "$release_signing_key" \
             -out "$pearl_metadata_sig" "$pearl_metadata"
           "$OPENSSL_BIN" dgst -sha256 \
-            -verify ops/pearl-updater/release-signing-public.pem \
+            -verify security/release-signing-public.pem \
             -signature "$pearl_metadata_sig" "$pearl_metadata"
           rm -rf "$provider_code_identity_dir"
           release_assets+=("$pearl_metadata" "$pearl_metadata_sig")
           artifact_index_arguments=(
             --artifact "provider_cli=$tar_asset"
             --artifact "malibu_app=$app_dmg_asset"
-            --artifact "coordinator=$coordinator_asset"
-            --artifact "coordinator_cli=$coordinator_cli_asset"
-            --artifact "gateway=$gateway_asset"
             --artifact "compatibility_manifest=$compatibility_manifest"
             --artifact "catalog_manifest=release.json"
             --artifact "catalog_trusted_keys=trusted-keys.json"
@@ -1964,7 +1854,7 @@ jobs:
             --compatibility-manifest "$compatibility_manifest" \
             --target-artifact-index "$compatibility_artifact_index" \
             --private-key "$release_signing_key" \
-            --public-key ops/pearl-updater/release-signing-public.pem \
+            --public-key security/release-signing-public.pem \
             --openssl "$OPENSSL_BIN" \
             --output macprovider-release-discovery.json \
             --signature macprovider-release-discovery.json.sig
@@ -2108,7 +1998,7 @@ jobs:
             --head "$previous/macprovider-release-discovery.json" \
             --signature "$previous/macprovider-release-discovery.json.sig" \
             --artifact-index "$previous/compatibility-artifact-index.json" \
-            --public-key ops/pearl-updater/release-signing-public.pem \
+            --public-key security/release-signing-public.pem \
             --repository "$GITHUB_REPOSITORY" \
             --transport-tag "release-discovery-v1-$previous_sequence" \
             --target-tag "$previous_tag" \
@@ -2132,7 +2022,7 @@ jobs:
             --head macprovider-release-discovery.json \
             --signature macprovider-release-discovery.json.sig \
             --artifact-index compatibility-artifact-index.json \
-            --public-key ops/pearl-updater/release-signing-public.pem \
+            --public-key security/release-signing-public.pem \
             --repository "$GITHUB_REPOSITORY" \
             --transport-tag "$transport_tag" \
             --target-tag "$tag" \
