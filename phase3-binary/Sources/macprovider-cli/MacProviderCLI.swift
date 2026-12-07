@@ -979,15 +979,24 @@ struct ServeCommand: AsyncParsableCommand {
               )) else { return [:] }
 
         var authorities: [String: ModelRuntimeTargetAuthority] = [:]
+        var verifiedByCatalogKey: [String: ModelRuntimeTargetAuthority] = [:]
         for target in supportedModels {
             let targetKey = target.lowercased(with: nil)
             guard let catalogEntry = catalog.rows.first(where: { entry in
                 entry.key.lowercased(with: nil) == targetKey
                     || entry.value.modelID.lowercased(with: nil) == targetKey
-            }),
-            let revision = catalogEntry.value.modelRevision,
-            let artifactSHA256 = catalogEntry.value.modelSHA256,
-            let artifact = try? artifactResolver.verifiedExistingArtifact(for: catalogEntry.value)
+            }) else { continue }
+
+            let canonicalCatalogKey = catalogEntry.key.lowercased(with: nil)
+            if let cachedAuthority = verifiedByCatalogKey[canonicalCatalogKey] {
+                authorities[target] = cachedAuthority
+                authorities[targetKey] = cachedAuthority
+                continue
+            }
+
+            guard let revision = catalogEntry.value.modelRevision,
+                  let artifactSHA256 = catalogEntry.value.modelSHA256,
+                  let artifact = try? artifactResolver.verifiedExistingArtifact(for: catalogEntry.value)
             else { continue }
 
             let authority = ModelRuntimeTargetAuthority(
@@ -995,12 +1004,13 @@ struct ServeCommand: AsyncParsableCommand {
                 artifactSHA256: artifactSHA256,
                 catalogRevision: revision
             )
+            verifiedByCatalogKey[canonicalCatalogKey] = authority
             authorities[target] = authority
-            authorities[target.lowercased(with: nil)] = authority
+            authorities[targetKey] = authority
             authorities[catalogEntry.value.modelID] = authority
             authorities[catalogEntry.value.modelID.lowercased(with: nil)] = authority
             authorities[catalogEntry.key] = authority
-            authorities[catalogEntry.key.lowercased(with: nil)] = authority
+            authorities[canonicalCatalogKey] = authority
             onVerifiedTarget?([target, catalogEntry.value.modelID, catalogEntry.key], catalogEntry.value, artifact)
         }
         return authorities
@@ -1669,7 +1679,10 @@ struct ServeCommand: AsyncParsableCommand {
                 modelCatalogKey: resolved.modelCatalogKey,
                 labStaticFeedActive: labStaticFeedActive
             )
-        var noJoinNativeMTPPreflight = !joinedCatalogPreflight && !joiningCoordinator && !servesPoolModelEntry
+        var noJoinNativeMTPPreflight = !attachEngine
+            && !joinedCatalogPreflight
+            && !joiningCoordinator
+            && !servesPoolModelEntry
             && (resolved.nativeMTPMode == .auto || noJoinLabStaticFeed)
             && !(resolved.modelCatalogKey ?? "").isEmpty
         // The catalog preflight adopts a cache-backed or non-canonical path
@@ -3662,36 +3675,31 @@ struct ServeCommand: AsyncParsableCommand {
                         socketURL: socketURL,
                         timeoutSeconds: attachTimeout
                     )
-                    let allowedSupportedTargets = Set((supportedModels ?? []).map { $0.lowercased() })
                     var attachArtifactResolver = CachedModelArtifactResolver()
                     if let configuredArtifactRoot, configuredArtifactRoot.hasPrefix("/") {
                         attachArtifactResolver.durableRoot = URL(fileURLWithPath: configuredArtifactRoot, isDirectory: true).standardizedFileURL
                     }
-                    let liveAttachCatalog = await AutotuneStaticInputs().loadCandidateCatalog().value
-                    let supportedAuthorities = Self.localRuntimeTargetAuthorities(
-                        supportedModels: supportedModels,
-                        catalog: liveAttachCatalog,
-                        artifactResolver: attachArtifactResolver
-                    )
-                    let engineModelID = ack.snapshot?.modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let isSupportedTarget = engineModelID.map { allowedSupportedTargets.contains($0.lowercased()) } ?? false
-                    let targetAuthority = engineModelID.flatMap { supportedAuthorities[$0] ?? supportedAuthorities[$0.lowercased()] }
-                    let useSupportedTarget = isSupportedTarget
-                        && targetAuthority != nil
-                        && (engineModelID?.lowercased() != configuredModel?.lowercased() || configuredArtifactSHA256 == nil)
+                    let resolverForFallback = attachArtifactResolver
+                    let initialAckSnapshot = ack.snapshot
                     do {
-                        try Self.validateAttachedEngineModel(
-                            configuredModel: useSupportedTarget ? engineModelID : configuredModel,
+                        try await Self.validateAttachedEngineSnapshot(
+                            configuredModel: configuredModel,
                             catalogModelID: catalogModelID,
                             poolModelID: poolModelID,
-                            configuredArtifactPath: useSupportedTarget ? targetAuthority?.modelArgument : configuredArtifactPath,
-                            configuredArtifactSHA256: useSupportedTarget ? targetAuthority?.artifactSHA256 : configuredArtifactSHA256,
+                            configuredArtifactPath: configuredArtifactPath,
+                            configuredArtifactSHA256: configuredArtifactSHA256,
+                            supportedModels: supportedModels,
                             joiningCoordinator: joiningCoordinator,
-                            engineSnapshot: ack.snapshot
+                            privacyRequired: privacyRequired,
+                            engineSnapshot: initialAckSnapshot,
+                            resolveSupportedTargetAuthority: { targetModelID in
+                                await Self.resolveAttachedEngineSupportedTargetAuthority(
+                                    targetModelID: targetModelID,
+                                    engineSnapshot: initialAckSnapshot,
+                                    artifactResolver: resolverForFallback
+                                )
+                            }
                         )
-                        if privacyRequired && ack.snapshot?.privacyEligible != true {
-                            throw ValidationError("attached malibu-engine is not privacy_class eligible")
-                        }
                     } catch {
                         await client.detach(keepWarm: true)
                         throw error
@@ -4335,39 +4343,32 @@ struct ServeCommand: AsyncParsableCommand {
                 let attachPoolModelID = resolved.poolModelID
                 let attachExpectedArtifactPath = resolved.modelArtifactPath
                 let attachExpectedSHA256 = startupPreflight.runtimeBinding?.loadSHA256 ?? resolved.modelArtifactSHA256
+                let attachSupportedModels = resolved.supportedModels
                 let attachJoiningCoordinator = !effectiveNoJoin
-                let allowedReconnectTargets = Set((resolved.supportedModels ?? []).map { $0.lowercased() })
-                let attachCatalog = await AutotuneStaticInputs().loadCandidateCatalog().value
-                let supportedTargetAuthorities = Self.localRuntimeTargetAuthorities(
-                    supportedModels: resolved.supportedModels,
-                    catalog: attachCatalog,
-                    artifactResolver: targetResolver
-                )
-                let validateSnapshot: @Sendable (EngineRuntimeSnapshot?) throws -> Void = { snap in
-                    let snapModelID = snap?.modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let isSupportedTarget = snapModelID.map { allowedReconnectTargets.contains($0.lowercased()) } ?? false
-                    let targetAuthority = snapModelID.flatMap {
-                        supportedTargetAuthorities[$0] ?? supportedTargetAuthorities[$0.lowercased()]
-                    }
-                    let useSupportedTarget = isSupportedTarget
-                        && targetAuthority != nil
-                        && (snapModelID?.lowercased() != attachExpectedModel?.lowercased() || attachExpectedSHA256 == nil)
-                    try Self.validateAttachedEngineModel(
-                        configuredModel: useSupportedTarget ? snapModelID : attachExpectedModel,
+                let attachPrivacyRequired = resolved.privacyClassBeta || resolved.relayBlindEnabled
+                let attachTargetResolver = targetResolver
+                let validateSnapshot: @Sendable (EngineRuntimeSnapshot?) async throws -> Void = { snap in
+                    try await Self.validateAttachedEngineSnapshot(
+                        configuredModel: attachExpectedModel,
                         catalogModelID: attachCatalogModelID,
                         poolModelID: attachPoolModelID,
-                        configuredArtifactPath: useSupportedTarget ? targetAuthority?.modelArgument : attachExpectedArtifactPath,
-                        configuredArtifactSHA256: useSupportedTarget ? targetAuthority?.artifactSHA256 : attachExpectedSHA256,
+                        configuredArtifactPath: attachExpectedArtifactPath,
+                        configuredArtifactSHA256: attachExpectedSHA256,
+                        supportedModels: attachSupportedModels,
                         joiningCoordinator: attachJoiningCoordinator,
-                        engineSnapshot: snap
+                        privacyRequired: attachPrivacyRequired,
+                        engineSnapshot: snap,
+                        resolveSupportedTargetAuthority: { targetModelID in
+                            await Self.resolveAttachedEngineSupportedTargetAuthority(
+                                targetModelID: targetModelID,
+                                engineSnapshot: snap,
+                                artifactResolver: attachTargetResolver
+                            )
+                        }
                     )
-                    if (resolved.privacyClassBeta || resolved.relayBlindEnabled)
-                        && snap?.privacyEligible != true {
-                        throw ValidationError("attached malibu-engine is not privacy_class eligible")
-                    }
                 }
                 do {
-                    try validateSnapshot(ack.snapshot)
+                    try await validateSnapshot(ack.snapshot)
                 } catch {
                     await client.detach(keepWarm: true)
                     throw error
@@ -6322,6 +6323,100 @@ struct ServeCommand: AsyncParsableCommand {
                   !actualSHA.isEmpty else {
                 throw ValidationError("Attached malibu-engine did not report verified_artifact_sha256 required for coordinator join.")
             }
+        }
+    }
+
+    static func resolveAttachedEngineSupportedTargetAuthority(
+        targetModelID: String,
+        engineSnapshot: EngineRuntimeSnapshot?,
+        artifactResolver: CachedModelArtifactResolver,
+        catalogResolver: @Sendable () async -> CandidateCatalog? = {
+            await AutotuneStaticInputs().loadCandidateCatalog().value
+        }
+    ) async -> ModelRuntimeTargetAuthority? {
+        guard let catalog = await catalogResolver() ?? (try? AutotuneStaticInputs.decodeSignedStaticCandidateCatalog(
+            Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8)
+        )) else { return nil }
+        let targetKey = targetModelID.lowercased(with: nil)
+        guard let catalogEntry = catalog.rows.first(where: { entry in
+            entry.key.lowercased(with: nil) == targetKey
+                || entry.value.modelID.lowercased(with: nil) == targetKey
+        }),
+        let revision = catalogEntry.value.modelRevision,
+        let artifactSHA256 = catalogEntry.value.modelSHA256 else {
+            return nil
+        }
+        if let snapSHA = engineSnapshot?.verifiedArtifactSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           snapSHA == artifactSHA256.lowercased(),
+           let snapPath = engineSnapshot?.verifiedArtifactPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           snapPath.hasPrefix("/") {
+            let durableRootPath = artifactResolver.durableRoot.standardizedFileURL.path
+            let standardizedSnapPath = URL(fileURLWithPath: snapPath).standardizedFileURL.path
+            if standardizedSnapPath.hasPrefix(durableRootPath + "/"),
+               FileManager.default.fileExists(atPath: standardizedSnapPath),
+               (try? artifactResolver.durableStore.validatedContainedDirectory(standardizedSnapPath)) != nil {
+                return ModelRuntimeTargetAuthority(
+                    modelArgument: standardizedSnapPath,
+                    artifactSHA256: artifactSHA256,
+                    catalogRevision: revision
+                )
+            }
+        }
+        let resolved = localRuntimeTargetAuthorities(
+            supportedModels: [targetModelID],
+            catalog: catalog,
+            artifactResolver: artifactResolver
+        )
+        return resolved[targetModelID] ?? resolved[targetKey]
+    }
+
+    static func validateAttachedEngineSnapshot(
+        configuredModel: String?,
+        catalogModelID: String?,
+        poolModelID: String?,
+        configuredArtifactPath: String? = nil,
+        configuredArtifactSHA256: String?,
+        supportedModels: [String]?,
+        joiningCoordinator: Bool,
+        privacyRequired: Bool = false,
+        expectedDecodePathDigest: String? = DecodePathIdentity.digest,
+        engineSnapshot: EngineRuntimeSnapshot?,
+        resolveSupportedTargetAuthority: @Sendable (String) async -> ModelRuntimeTargetAuthority?
+    ) async throws {
+        if privacyRequired && engineSnapshot?.privacyEligible != true {
+            throw ValidationError("attached malibu-engine is not privacy_class eligible")
+        }
+        do {
+            try validateAttachedEngineModel(
+                configuredModel: configuredModel,
+                catalogModelID: catalogModelID,
+                poolModelID: poolModelID,
+                configuredArtifactPath: configuredArtifactPath,
+                configuredArtifactSHA256: configuredArtifactSHA256,
+                joiningCoordinator: joiningCoordinator,
+                expectedDecodePathDigest: expectedDecodePathDigest,
+                engineSnapshot: engineSnapshot
+            )
+            return
+        } catch {
+            let allowedSupportedTargets = Set((supportedModels ?? []).map { $0.lowercased(with: nil) })
+            let rawEngineModel = engineSnapshot?.modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let engineModelID = rawEngineModel,
+                  !engineModelID.isEmpty,
+                  allowedSupportedTargets.contains(engineModelID.lowercased(with: nil)),
+                  let targetAuthority = await resolveSupportedTargetAuthority(engineModelID) else {
+                throw error
+            }
+            try validateAttachedEngineModel(
+                configuredModel: engineModelID,
+                catalogModelID: nil,
+                poolModelID: nil,
+                configuredArtifactPath: targetAuthority.modelArgument,
+                configuredArtifactSHA256: targetAuthority.artifactSHA256,
+                joiningCoordinator: joiningCoordinator,
+                expectedDecodePathDigest: expectedDecodePathDigest,
+                engineSnapshot: engineSnapshot
+            )
         }
     }
 
