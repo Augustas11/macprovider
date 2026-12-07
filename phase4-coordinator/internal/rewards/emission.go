@@ -127,14 +127,21 @@ func (r *Runner) accrueProviderReward(ctx context.Context, providerID string, am
 		if !st.EmissionDay.Valid || !sameUTCDay(st.EmissionDay.Time, today) {
 			st.ProviderDayMALIBU = 0
 		}
-		remaining := r.cfg.ProviderDailyCapMALIBU - st.ProviderDayMALIBU
-		if remaining <= 0 {
+		capUnits := malibuToUnits(r.cfg.ProviderDailyCapMALIBU)
+		dayUnits := malibuToUnits(st.ProviderDayMALIBU)
+		remainingUnits := capUnits - dayUnits
+		if remainingUnits <= 0 {
 			return r.recordFullyCappedAccrual(ctx, tx, providerID, "", st.TrustTier, reason, externalRef)
 		}
-		accrue := math.Min(amount, remaining)
-		if accrue <= 0 {
+		amountUnits := malibuToUnits(amount)
+		accrueUnits := amountUnits
+		if remainingUnits < accrueUnits {
+			accrueUnits = remainingUnits
+		}
+		if accrueUnits <= 0 {
 			return nil
 		}
+		accrue := unitsToMALIBU(accrueUnits)
 
 		hold := holdReasonForState(st)
 		walletCapApplied := false
@@ -460,6 +467,17 @@ func utcDay(t time.Time) time.Time {
 
 func sameUTCDay(a, b time.Time) bool {
 	return utcDay(a).Equal(utcDay(b))
+}
+
+func malibuToUnits(v float64) int64 {
+	if v <= 0 {
+		return 0
+	}
+	return int64(math.Round(v * float64(MALIBUUnitsPerToken)))
+}
+
+func unitsToMALIBU(u int64) float64 {
+	return float64(u) / float64(MALIBUUnitsPerToken)
 }
 
 func formatMALIBU(v float64) string {

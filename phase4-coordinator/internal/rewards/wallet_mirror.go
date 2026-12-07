@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/payout"
 	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 	_ "modernc.org/sqlite"
 )
@@ -49,7 +50,11 @@ func (r *Runner) runWalletMirror(ctx context.Context) error {
 		if err := rows.Scan(&addr.ProviderID, &addr.Chain, &addr.Address, &addr.PayoutAllowed, &registeredRaw); err != nil {
 			return err
 		}
-		addr.Address = normalizeAddress(addr.Address)
+		if norm, err := payout.NormalizeAddress(strings.TrimSpace(addr.Address)); err == nil {
+			addr.Address = norm
+		} else {
+			addr.Address = strings.ToLower(strings.TrimSpace(addr.Address))
+		}
 		reg, err := time.Parse(time.RFC3339, registeredRaw)
 		if err != nil {
 			reg = now
@@ -112,10 +117,6 @@ func (r *Runner) upsertProjection(ctx context.Context, addr PayoutAddress, now t
 		})
 		return err
 	})
-}
-
-func normalizeAddress(addr string) string {
-	return strings.ToLower(strings.TrimSpace(addr))
 }
 
 func tableExists(ctx context.Context, db *sql.DB, name string) bool {

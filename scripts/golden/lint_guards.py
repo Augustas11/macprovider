@@ -103,6 +103,12 @@ BANNED_DUPLICATES: list[tuple[str, re.Pattern[str], str, str]] = [
         "ADR-002",
         "Use canonical `providerid.Validate` in phase4-coordinator/internal/providerid/providerid.go and delete `shardGroupProviderIDPattern`.",
     ),
+    (
+        "normalizeAddress",
+        re.compile(r"\bfunc\s+normalizeAddress\s*\("),
+        "ADR-002",
+        "Use canonical `payout.NormalizeAddress` in phase4-coordinator/internal/payout/eip55.go and delete `normalizeAddress`.",
+    ),
 ]
 
 
