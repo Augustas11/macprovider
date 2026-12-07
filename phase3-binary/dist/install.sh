@@ -138,9 +138,15 @@ PLIST_PATH="$LAUNCHD_MANAGED_DIR/live.malibu.provider.plist"
 PLIST_BOOTSTRAP_PATH="$LAUNCHD_BOOTSTRAP_DIR/live.malibu.provider.plist"
 ENGINE_PLIST_PATH="$LAUNCHD_MANAGED_DIR/live.malibu.engine.plist"
 ENGINE_PLIST_BOOTSTRAP_PATH="$LAUNCHD_BOOTSTRAP_DIR/live.malibu.engine.plist"
-SPLIT_ENGINE="${MACPROVIDER_SPLIT_ENGINE:-0}"
 SPLIT_ENGINE_EXPLICIT=0
-[ -n "${MACPROVIDER_SPLIT_ENGINE:-}" ] && SPLIT_ENGINE_EXPLICIT=1
+if [ -n "${MACPROVIDER_SPLIT_ENGINE:-}" ]; then
+  SPLIT_ENGINE="$MACPROVIDER_SPLIT_ENGINE"
+  SPLIT_ENGINE_EXPLICIT=1
+elif [ "${HEADLESS:-0}" = "1" ]; then
+  SPLIT_ENGINE=0
+else
+  SPLIT_ENGINE=1
+fi
 LEGACY_PLIST_PATH="$LAUNCHD_MANAGED_DIR/live.streamvc.macprovider.plist"
 LEGACY_PLIST_BOOTSTRAP_PATH="$LAUNCHD_BOOTSTRAP_DIR/live.streamvc.macprovider.plist"
 LOG_DIR="$HOME/Library/Logs/macprovider"
@@ -11930,7 +11936,7 @@ use_fresh_recommendation_if_available() {
 }
 
 install_binary() {
-  : "${SPLIT_ENGINE:=0}"
+  : "${SPLIT_ENGINE:=1}"
   : "${SPLIT_ENGINE_EXPLICIT:=0}"
   : "${ENGINE_LABEL:=live.malibu.engine}"
   : "${ENGINE_PLIST_PATH:=${PLIST_PATH%/*}/live.malibu.engine.plist}"
@@ -11955,12 +11961,20 @@ install_binary() {
     incumbent_split_installed=1
   fi
 
-  if [ "${SPLIT_ENGINE_EXPLICIT:-0}" -eq 0 ] && [ "$SPLIT_ENGINE" = "0" ] && [ "$incumbent_split_installed" -eq 1 ]; then
-    if [ -f "$staging_dir/malibu-engine" ]; then
+  if [ "${SPLIT_ENGINE_EXPLICIT:-0}" -eq 0 ]; then
+    if [ "${HEADLESS:-0}" = "1" ]; then
+      SPLIT_ENGINE=0
+    elif [ ! -f "$staging_dir/malibu-engine" ]; then
+      if [ "$incumbent_split_installed" -eq 1 ] && [ "${EMERGENCY_ROLLBACK:-0}" != "1" ]; then
+        die 5 "refusing unplanned Stage B -> Stage A downgrade without malibu-engine while split-engine install is present (set MACPROVIDER_SPLIT_ENGINE=0 to opt out)"
+      fi
+      SPLIT_ENGINE=0
+    else
       SPLIT_ENGINE=1
-    elif [ "${EMERGENCY_ROLLBACK:-0}" != "1" ]; then
-      die 5 "refusing unplanned Stage B -> Stage A downgrade without malibu-engine while split-engine install is present (set MACPROVIDER_SPLIT_ENGINE=0 to opt out)"
     fi
+  fi
+  if [ "$SPLIT_ENGINE" = "1" ] && [ "${HEADLESS:-0}" = "1" ]; then
+    die 7 "MACPROVIDER_SPLIT_ENGINE=1 is not supported with MACPROVIDER_HEADLESS=1"
   fi
   if [ "$SPLIT_ENGINE" = "1" ] && [ ! -f "$staging_dir/malibu-engine" ]; then
     die 5 "MACPROVIDER_SPLIT_ENGINE=1 requires malibu-engine in release payload"

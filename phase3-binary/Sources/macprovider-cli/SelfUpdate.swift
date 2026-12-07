@@ -1511,6 +1511,14 @@ struct SelfUpdate {
             }
         }
 
+        let preEngineFingerprint = (replaceBinary == nil)
+            ? current.flatMap {
+                Self.engineReloadFingerprint(
+                    installDirectory: $0.deletingLastPathComponent(),
+                    homeDirectory: markerStore.homeDirectory
+                )
+            }
+            : nil
         do {
             if let replaceBinary {
                 try replaceBinary(newBinary)
@@ -1559,33 +1567,61 @@ struct SelfUpdate {
                 throw error
             }
         }
+        let needsEngineReload: Bool = {
+            guard replaceBinary == nil, let current else { return true }
+            let postEngineFingerprint = Self.engineReloadFingerprint(
+                installDirectory: current.deletingLastPathComponent(),
+                homeDirectory: markerStore.homeDirectory
+            )
+            return Self.shouldReloadEngineAfterActivation(
+                preFingerprint: preEngineFingerprint,
+                postFingerprint: postEngineFingerprint,
+                homeDirectory: markerStore.homeDirectory
+            )
+        }()
         let preReloadedEngineForRestart = restartLaunchd == nil
             && replaceBinary == nil
             && Self.hasInstalledProviderLaunchdPlist()
+            && needsEngineReload
         if preReloadedEngineForRestart {
             let leaseDuration = TimeInterval(max(60, compatibilityManifest?.maintenanceLeaseSeconds ?? 10 * 60))
+            let readinessTimeout = compatibilityManifest?.readinessTimeoutSeconds ?? 300
             let lease = maintenanceLease
-            let renewalTask: Task<Void, Never>? = lease.map { activeLease in
-                let store = lifecycleLeaseStore
-                return Task {
-                    while !Task.isCancelled {
-                        try? await Task.sleep(nanoseconds: 30_000_000_000)
-                        if Task.isCancelled { break }
-                        _ = try? store.renew(leaseID: activeLease.leaseID, duration: leaseDuration)
+            let leaseStoreForRenewal = lifecycleLeaseStore
+            let markerBox = PendingMarkerBox(pendingMarker)
+            let storeForRenewal = markerStore
+            let renewalTask: Task<Void, Never>? = (lease != nil || pendingMarker != nil) ? Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 30_000_000_000)
+                    if Task.isCancelled { break }
+                    if let activeLease = lease {
+                        _ = try? leaseStoreForRenewal.renew(leaseID: activeLease.leaseID, duration: leaseDuration)
                     }
+                    markerBox.extend(store: storeForRenewal, readinessTimeoutSeconds: readinessTimeout)
                 }
-            }
+            } : nil
             let homeDir = markerStore.homeDirectory
             do {
                 try await Task.detached(priority: .userInitiated) {
                     try Self.reloadRestoredEngineLaunchdIfNeeded(homeDirectory: homeDir)
                 }.value
                 renewalTask?.cancel()
+                await renewalTask?.value
                 if let lease {
                     _ = try? lifecycleLeaseStore.renew(leaseID: lease.leaseID, duration: leaseDuration)
                 }
+                if let latestMarker = markerBox.current() {
+                    pendingMarker = try markerStore.extendPendingDeadline(
+                        latestMarker,
+                        readinessTimeoutSeconds: readinessTimeout
+                    )
+                }
             } catch let restartError {
                 renewalTask?.cancel()
+                await renewalTask?.value
+                if let latestMarker = markerBox.current() {
+                    pendingMarker = latestMarker
+                }
                 do {
                     _ = try lifecycleStateStore.transition(
                         to: .rollbackInProgress,
@@ -1639,7 +1675,7 @@ struct SelfUpdate {
             if let restartLaunchd {
                 try restartLaunchd()
             } else {
-                try restartLaunchdIfInstalled(reloadEngine: !preReloadedEngineForRestart)
+                try restartLaunchdIfInstalled(reloadEngine: !preReloadedEngineForRestart && needsEngineReload)
             }
         } catch let restartError {
             do {
@@ -2247,12 +2283,38 @@ struct SelfUpdate {
         return [["bootstrap", domain, plistPath]]
     }
 
-    static func defaultWaitForEngineSocket(
-        homeDirectory: URL,
-        uid: uid_t = getuid(),
-        timeoutSeconds: TimeInterval = 900,
-        serviceLoaded: (String) throws -> Bool = { try SelfUpdate.launchctlServiceLoadedOrThrow(label: $0) }
-    ) throws {
+    private final class PendingMarkerBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var marker: AutoUpdatePendingMarker?
+
+        init(_ marker: AutoUpdatePendingMarker?) {
+            self.marker = marker
+        }
+
+        func current() -> AutoUpdatePendingMarker? {
+            lock.lock()
+            defer { lock.unlock() }
+            return marker
+        }
+
+        func extend(store: AutoUpdateMarkerStore, readinessTimeoutSeconds: Int) {
+            lock.lock()
+            let current = marker
+            lock.unlock()
+            guard let current,
+                  let updated = try? store.extendPendingDeadline(
+                      current,
+                      readinessTimeoutSeconds: readinessTimeoutSeconds
+                  ) else {
+                return
+            }
+            lock.lock()
+            marker = updated
+            lock.unlock()
+        }
+    }
+
+    static func engineSocketURL(homeDirectory: URL) -> URL {
         let launchAgents = homeDirectory.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
         let providerPlist = launchAgents.appendingPathComponent("\(launchdLabel).plist")
         var socketURL = homeDirectory.appendingPathComponent("Library/Application Support/macprovider/engine/engine.sock")
@@ -2266,6 +2328,79 @@ struct SelfUpdate {
                 socketURL = URL(fileURLWithPath: raw)
             }
         }
+        return socketURL
+    }
+
+    static func isEngineSocketReady(homeDirectory: URL) -> Bool {
+        canConnectUnixSocket(path: engineSocketURL(homeDirectory: homeDirectory).path)
+    }
+
+    static func engineReloadFingerprint(
+        installDirectory: URL,
+        homeDirectory: URL
+    ) -> String? {
+        let fm = FileManager.default
+        let markerStore = AutoUpdateMarkerStore(homeDirectory: homeDirectory, fileManager: fm)
+        func fileDigestOrAbsent(_ url: URL) -> String? {
+            guard fm.fileExists(atPath: url.path) else { return "absent" }
+            return try? AutoUpdateMarkerStore.sha256(file: url)
+        }
+        let enginePlist = homeDirectory
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+            .appendingPathComponent("\(engineLaunchdLabel).plist")
+        guard let engineDigest = fileDigestOrAbsent(installDirectory.appendingPathComponent("malibu-engine")),
+              let metallibDigest = fileDigestOrAbsent(installDirectory.appendingPathComponent("mlx.metallib")),
+              let plistDigest = fileDigestOrAbsent(enginePlist),
+              let entries = try? fm.contentsOfDirectory(
+                  at: installDirectory,
+                  includingPropertiesForKeys: nil,
+                  options: []
+              ) else {
+            return nil
+        }
+        var lines = [
+            "engine:\(engineDigest)",
+            "metallib:\(metallibDigest)",
+            "plist:\(plistDigest)",
+        ]
+        for bundle in entries.filter({ $0.lastPathComponent.hasSuffix(".bundle") })
+            .sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard let digest = try? markerStore.releaseTreeSHA256(bundle) else {
+                return nil
+            }
+            lines.append("bundle:\(bundle.lastPathComponent):\(digest)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func shouldReloadEngineAfterActivation(
+        preFingerprint: String?,
+        postFingerprint: String?,
+        homeDirectory: URL,
+        serviceLoaded: (String) throws -> Bool = { try SelfUpdate.launchctlServiceLoadedOrThrow(label: $0) },
+        socketReady: (URL) -> Bool = { SelfUpdate.isEngineSocketReady(homeDirectory: $0) }
+    ) -> Bool {
+        guard let preFingerprint, let postFingerprint, preFingerprint == postFingerprint else {
+            return true
+        }
+        let enginePlist = homeDirectory
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+            .appendingPathComponent("\(engineLaunchdLabel).plist")
+        let loaded = (try? serviceLoaded(engineLaunchdLabel)) == true
+        if !FileManager.default.fileExists(atPath: enginePlist.path) {
+            // Stage A -> Stage A still requires cleanup if an orphan engine job remained loaded.
+            return loaded
+        }
+        return !(loaded && socketReady(homeDirectory))
+    }
+
+    static func defaultWaitForEngineSocket(
+        homeDirectory: URL,
+        uid: uid_t = getuid(),
+        timeoutSeconds: TimeInterval = 900,
+        serviceLoaded: (String) throws -> Bool = { try SelfUpdate.launchctlServiceLoadedOrThrow(label: $0) }
+    ) throws {
+        let socketURL = engineSocketURL(homeDirectory: homeDirectory)
         let deadline = Date().addingTimeInterval(max(0.05, timeoutSeconds))
         while Date() < deadline {
             if canConnectUnixSocket(path: socketURL.path) {

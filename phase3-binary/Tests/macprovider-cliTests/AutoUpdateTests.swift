@@ -1857,6 +1857,109 @@ final class AutoUpdateTests: XCTestCase {
         )
     }
 
+    func testExtendPendingDeadlinePersistsUpdatedMarkerDeadline() throws {
+        let fixture = try TempHome()
+        let store = AutoUpdateMarkerStore(homeDirectory: fixture.url)
+        let (marker, _, _) = try makePendingMarkerFixture(
+            store: store,
+            fixture: fixture,
+            backupContents: "old",
+            targetContents: "new"
+        )
+        let now = Date()
+        let extended = try store.extendPendingDeadline(
+            marker,
+            readinessTimeoutSeconds: 900,
+            now: now
+        )
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        let expected = formatter.string(from: now.addingTimeInterval(960))
+        XCTAssertEqual(extended.markerDeadline, expected)
+        XCTAssertEqual(try store.readPending()?.markerDeadline, expected)
+    }
+
+    func testShouldReloadEngineAfterActivationSkipsWhenEngineArtifactsAndSocketUnchanged() throws {
+        let fixture = try TempHome()
+        let installDir = fixture.url.appendingPathComponent("macprovider", isDirectory: true)
+        let launchAgents = fixture.url.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        let bundleDir = installDir.appendingPathComponent("mlx.bundle", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: launchAgents, withIntermediateDirectories: true)
+
+        let engineURL = installDir.appendingPathComponent("malibu-engine")
+        let metallibURL = installDir.appendingPathComponent("mlx.metallib")
+        let enginePlistURL = launchAgents.appendingPathComponent("live.malibu.engine.plist")
+        let bundleFileURL = bundleDir.appendingPathComponent("weights.bin")
+
+        try Data("engine-v1".utf8).write(to: engineURL)
+        try Data("metallib-v1".utf8).write(to: metallibURL)
+        try Data("plist-v1".utf8).write(to: enginePlistURL)
+        try Data("bundle-v1".utf8).write(to: bundleFileURL)
+
+        let pre = try XCTUnwrap(SelfUpdate.engineReloadFingerprint(installDirectory: installDir, homeDirectory: fixture.url))
+        let postSame = try XCTUnwrap(SelfUpdate.engineReloadFingerprint(installDirectory: installDir, homeDirectory: fixture.url))
+        XCTAssertEqual(pre, postSame)
+
+        // Stage B -> B unchanged with live engine loaded & socket ready skips reload.
+        XCTAssertFalse(
+            SelfUpdate.shouldReloadEngineAfterActivation(
+                preFingerprint: pre,
+                postFingerprint: postSame,
+                homeDirectory: fixture.url,
+                serviceLoaded: { _ in true },
+                socketReady: { _ in true }
+            )
+        )
+        // If engine socket is unavailable or service is unloaded, must reload.
+        XCTAssertTrue(
+            SelfUpdate.shouldReloadEngineAfterActivation(
+                preFingerprint: pre,
+                postFingerprint: postSame,
+                homeDirectory: fixture.url,
+                serviceLoaded: { _ in true },
+                socketReady: { _ in false }
+            )
+        )
+        XCTAssertTrue(
+            SelfUpdate.shouldReloadEngineAfterActivation(
+                preFingerprint: pre,
+                postFingerprint: postSame,
+                homeDirectory: fixture.url,
+                serviceLoaded: { _ in false },
+                socketReady: { _ in true }
+            )
+        )
+
+        // Changing malibu-engine or metallib or bundle or engine plist forces reload.
+        try Data("engine-v2".utf8).write(to: engineURL)
+        let postEngineChanged = SelfUpdate.engineReloadFingerprint(installDirectory: installDir, homeDirectory: fixture.url)
+        XCTAssertNotEqual(pre, postEngineChanged)
+        XCTAssertTrue(
+            SelfUpdate.shouldReloadEngineAfterActivation(
+                preFingerprint: pre,
+                postFingerprint: postEngineChanged,
+                homeDirectory: fixture.url,
+                serviceLoaded: { _ in true },
+                socketReady: { _ in true }
+            )
+        )
+
+        try Data("engine-v1".utf8).write(to: engineURL)
+        try Data("bundle-v2".utf8).write(to: bundleFileURL)
+        let postBundleChanged = SelfUpdate.engineReloadFingerprint(installDirectory: installDir, homeDirectory: fixture.url)
+        XCTAssertTrue(
+            SelfUpdate.shouldReloadEngineAfterActivation(
+                preFingerprint: pre,
+                postFingerprint: postBundleChanged,
+                homeDirectory: fixture.url,
+                serviceLoaded: { _ in true },
+                socketReady: { _ in true }
+            )
+        )
+    }
+
     func testLegacyBinaryOnlyPendingMarkerEncodingOmitsReleaseSnapshotFields() throws {
         let fixture = try TempHome()
         let store = AutoUpdateMarkerStore(homeDirectory: fixture.url)

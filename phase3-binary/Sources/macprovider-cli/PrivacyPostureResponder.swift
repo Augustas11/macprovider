@@ -42,6 +42,7 @@ final class PrivacyPostureResponder: @unchecked Sendable {
     private let relayBlindRuntime: RelayBlindProviderRuntime
     private let providerID: String
     private let binaryVersion: String
+    private let additionalEligibilityCheck: (@Sendable () -> Bool)?
     private var sequence: UInt64 = 0
     private var advertisingDisabled = false
     private var decryptFailureLatched = false
@@ -59,7 +60,8 @@ final class PrivacyPostureResponder: @unchecked Sendable {
         seKeyBackend: String,
         relayBlindRuntime: RelayBlindProviderRuntime,
         providerID: String,
-        binaryVersion: String
+        binaryVersion: String,
+        additionalEligibilityCheck: (@Sendable () -> Bool)? = nil
     ) {
         self.probe = probe
         self.seSigner = seSigner
@@ -67,6 +69,7 @@ final class PrivacyPostureResponder: @unchecked Sendable {
         self.relayBlindRuntime = relayBlindRuntime
         self.providerID = providerID
         self.binaryVersion = binaryVersion
+        self.additionalEligibilityCheck = additionalEligibilityCheck
     }
 
     var isAdvertisingDisabled: Bool {
@@ -342,6 +345,10 @@ final class PrivacyPostureResponder: @unchecked Sendable {
         // #2537: no signature verdict yet. Claim nothing, and do not latch:
         // the check is still running and a later observation gets its verdict.
         if observation.codeIdentityPending { return nil }
+        if let additionalEligibilityCheck, !additionalEligibilityCheck() {
+            advertisingDisabled = true
+            return nil
+        }
         if !postureAcceptable(observation) || probe.isTracedOrDebugged() {
             advertisingDisabled = true
             return nil
