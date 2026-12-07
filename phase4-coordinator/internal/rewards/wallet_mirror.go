@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/augstar/macprovider-coordinator/internal/payout"
+	"github.com/augstar/macprovider-coordinator/internal/eip55"
 	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 	_ "modernc.org/sqlite"
 )
@@ -50,7 +50,7 @@ func (r *Runner) runWalletMirror(ctx context.Context) error {
 		if err := rows.Scan(&addr.ProviderID, &addr.Chain, &addr.Address, &addr.PayoutAllowed, &registeredRaw); err != nil {
 			return err
 		}
-		if norm, err := payout.NormalizeAddress(strings.TrimSpace(addr.Address)); err == nil {
+		if norm, err := eip55.NormalizeAddress(strings.TrimSpace(addr.Address)); err == nil {
 			addr.Address = norm
 		} else {
 			addr.Address = strings.ToLower(strings.TrimSpace(addr.Address))

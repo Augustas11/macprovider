@@ -1322,11 +1322,14 @@ func TestDemoTokenValidation(t *testing.T) {
 	}
 	assertErrorCode(t, recBadCookie.Body.String(), "invalid_demo_token")
 
-	last := "x"
-	if strings.HasSuffix(body.DemoToken, "x") {
-		last = "y"
+	// Flip a non-padding character in the HMAC signature (the 43rd char of a
+	// 32-byte RawURLEncoding digest carries 2 unused trailing bits).
+	sigPos := len(body.DemoToken) - 4
+	replacement := "x"
+	if body.DemoToken[sigPos] == 'x' {
+		replacement = "y"
 	}
-	forged := body.DemoToken[:len(body.DemoToken)-1] + last
+	forged := body.DemoToken[:sigPos] + replacement + body.DemoToken[sigPos+1:]
 	resp = assertStatus(t, h, http.MethodGet, "/v1/models", "", forged, "1.2.3.4", http.StatusUnauthorized)
 	assertErrorCode(t, resp.Body.String(), "invalid_demo_token")
 	resp = assertStatus(t, h, http.MethodGet, "/v1/models", "", body.DemoToken, "5.6.7.8", http.StatusUnauthorized)
