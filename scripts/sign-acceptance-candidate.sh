@@ -418,6 +418,9 @@ while IFS= read -r -d '' nested_bundle; do
     --sign "$signing_identity" \
     "$nested_bundle"
 done < <(find "$app/Contents/MacOS" -mindepth 1 -maxdepth 1 -type d -name '*.bundle' -print0)
+if [[ -d "$app/Contents/Frameworks/Sparkle.framework" ]]; then
+  bash "$root/scripts/sign-malibu-sparkle-framework.sh" "$app" "$signing_identity" "$keychain"
+fi
 embedded_cli_sha256="$(shasum -a 256 "$app/Contents/MacOS/macprovider-cli" | awk '{print $1}')"
 embedded_engine_sha256=""
 if [[ -f "$app/Contents/MacOS/malibu-engine" ]]; then

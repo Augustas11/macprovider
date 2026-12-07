@@ -290,6 +290,7 @@ jobs:
           mkdir -p unsigned-release-inputs
           cp "phase3-binary/dist/phase3-binary-m4-${tag}.tar.gz" unsigned-release-inputs/
           python3 "$GITHUB_WORKSPACE/scripts/prepare-malibu-bootstrap-trust-anchor.py" preflight \
+            --allow-sparkle \
             "$tag" "$RUNNER_TEMP/Malibu.app" \
             "$GITHUB_WORKSPACE/scripts/dist/malibu-v1.8.32-sparkle-public-key"
           tar czf unsigned-release-inputs/Malibu.app.tar.gz -C "$RUNNER_TEMP" Malibu.app
@@ -1125,11 +1126,10 @@ jobs:
           }
 
           # Preflight the restored app before any protected-job bundle writes.
-          # Sparkle 2.6.4 also rejects an update when the old bundle has an
-          # EdDSA key and the new bundle removes it. Inject only the frozen
-          # v1.8.32 trust anchor into the one-time v1.8.39 bridge; no feed,
-          # framework, or app-owned updater returns with it.
+          # Verify embedded Sparkle 2.6.4 posture matches the release key and
+          # feed URL before mutating app resources.
           python3 scripts/prepare-malibu-bootstrap-trust-anchor.py prepare \
+            --allow-sparkle \
             "$tag" "$APP" \
             scripts/dist/malibu-v1.8.32-sparkle-public-key
 
@@ -1174,20 +1174,22 @@ jobs:
           cp -R "$WORK/catalog-release" "$APP/Contents/Resources/catalog-release"
 
           # Re-verify after bundling and before codesign so copied payloads
-          # cannot introduce a symlink or Sparkle runtime into the target.
+          # cannot introduce a symlink or tamper with Sparkle configuration.
           python3 scripts/prepare-malibu-bootstrap-trust-anchor.py verify \
+            --allow-sparkle \
             "$APP" \
             scripts/dist/malibu-v1.8.32-sparkle-public-key
           MALIBU_LINKS="$(/usr/bin/otool -L "$APP/Contents/MacOS/Malibu")"
-          if printf '%s\n' "$MALIBU_LINKS" | /usr/bin/grep -F Sparkle >/dev/null; then
-            echo "::error::Malibu bridge must not link a Sparkle runtime" >&2
+          if ! printf '%s\n' "$MALIBU_LINKS" | /usr/bin/grep -F Sparkle >/dev/null; then
+            echo "::error::Sparkle-enabled Malibu must link Sparkle.framework" >&2
             exit 1
           fi
 
-          # Sign nested copied payloads explicitly before signing the outer
-          # app. Do not use codesign --deep here: the standalone provider CLI
-          # is already signed and must remain byte-identical to the tarball
-          # CLI after it is embedded in Malibu.app.
+          # Sign nested copied payloads and Sparkle.framework inside-out
+          # before signing the outer app. Do not use codesign --deep here:
+          # the standalone provider CLI is already signed and must remain
+          # byte-identical to the tarball CLI after it is embedded in Malibu.app.
+          bash scripts/sign-malibu-sparkle-framework.sh "$APP" "$SIGNING_ID"
           codesign --force \
             --timestamp \
             --sign "$SIGNING_ID" \

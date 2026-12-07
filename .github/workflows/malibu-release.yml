@@ -11,25 +11,9 @@ on:
           - candidate
           - publish
       version:
-        description: "Malibu marketing version, without a v prefix"
+        description: "Malibu marketing version (X.Y.Z); released as app-vX.Y.Z"
         required: true
-        default: "1.8.45"
-        type: string
-      cli_tag:
-        description: "Exact signed macprovider-cli release tag"
-        required: true
-        type: string
-      cli_version:
-        description: "Exact embedded macprovider-cli version, without a v prefix"
-        required: true
-        type: string
-      cli_sha256:
-        description: "Exact lowercase SHA-256 of the signed macprovider-cli binary"
-        required: true
-        type: string
-      cli_archive_sha256:
-        description: "Exact lowercase SHA-256 of the signed macprovider-cli archive"
-        required: true
+        default: "1.9.0"
         type: string
       source_commit:
         description: "Exact reviewed origin/main commit"
@@ -53,15 +37,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: malibu-release-${{ inputs.version }}
+  group: malibu-release-app-v${{ inputs.version }}
   cancel-in-progress: false
 
 env:
   TEAM_ID: YF7XNRJUG4
-  CLI_TAG: ${{ inputs.cli_tag }}
-  CLI_VERSION: ${{ inputs.cli_version }}
-  CLI_SHA256: ${{ inputs.cli_sha256 }}
-  CLI_ARCHIVE_SHA256: ${{ inputs.cli_archive_sha256 }}
 
 jobs:
   build_candidate:
@@ -91,36 +71,24 @@ jobs:
           set -euo pipefail
           [[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          policy_file="$RUNNER_TEMP/release-staged-policy.env"
-          bash scripts/release-staged-version-policy.sh "$CLI_TAG" > "$policy_file"
-          source "$policy_file"
-          coordinator_args=()
-          if [ "$MACPROVIDER_RELEASE_STAGED" = true ]; then
-            coordinator_args+=(
-              "--allow-previous-stable=$MACPROVIDER_RELEASE_PREVIOUS_STABLE_VERSION"
-              "--staged-candidate=$MACPROVIDER_RELEASE_CANDIDATE_VERSION"
-            )
-          fi
-          bash scripts/validate-malibu-release-cli-inputs.sh \
-            "$CLI_TAG" "$CLI_VERSION" "$CLI_SHA256" "$CLI_ARCHIVE_SHA256" \
-            "${coordinator_args[@]}"
+          app_tag="app-v${APP_VERSION}"
           test "$GITHUB_REF" = refs/heads/main
           test "$GITHUB_SHA" = "$SOURCE_COMMIT"
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
           git fetch --quiet --no-tags origin refs/heads/main:refs/remotes/origin/main
           test "$(git rev-parse refs/remotes/origin/main)" = "$SOURCE_COMMIT"
-          # SPEC-025 §3.3: the app is stamped from the release version at build
+          # SPEC-025 §3.3: the app is stamped from the release tag at build
           # time; project.yml carries only a development default.
-          bash scripts/malibu-app-version.sh "v${APP_VERSION}" >/dev/null
-          if git ls-remote --exit-code --tags origin "refs/tags/v${APP_VERSION}" >/dev/null 2>&1; then
-            echo "::error::release tag v${APP_VERSION} already exists" >&2
+          bash scripts/malibu-app-version.sh "$app_tag" >/dev/null
+          if git ls-remote --exit-code --tags origin "refs/tags/${app_tag}" >/dev/null 2>&1; then
+            echo "::error::release tag ${app_tag} already exists" >&2
             exit 1
           fi
-          if gh release view "v${APP_VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::release v${APP_VERSION} already exists" >&2
+          if gh release view "${app_tag}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release ${app_tag} already exists" >&2
             exit 1
           fi
-          echo "artifact_name=malibu-v${APP_VERSION}-${SOURCE_COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=malibu-${app_tag}-${SOURCE_COMMIT}" >> "$GITHUB_OUTPUT"
 
       - name: Select reviewed release toolchain
         shell: bash
@@ -150,7 +118,7 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/MalibuTestDerivedData" \
             test
           rm -rf "$RUNNER_TEMP/MalibuTestDerivedData"
-          version_line="$(bash "$GITHUB_WORKSPACE/scripts/malibu-app-version.sh" "v${APP_VERSION}")"
+          version_line="$(bash "$GITHUB_WORKSPACE/scripts/malibu-app-version.sh" "app-v${APP_VERSION}")"
           read -r malibu_app_version malibu_app_build <<<"$version_line"
           xcodebuild \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/MalibuSourcePackages" \
@@ -175,7 +143,13 @@ jobs:
             "$plist" | grep -qx '${{ inputs.version }}'
           /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist" |
             grep -qx "$app_build"
-          tar -czf "$RUNNER_TEMP/Malibu.app.tar.gz" -C "$RUNNER_TEMP" Malibu.app
+          /usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$plist" |
+            grep -qx 'https://download.malibu.tech/appcast.xml'
+          test -d "$RUNNER_TEMP/Malibu.app/Contents/Frameworks/Sparkle.framework"
+          bash "$GITHUB_WORKSPACE/scripts/gather-third-party-notices.sh" \
+            "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" \
+            "$RUNNER_TEMP/MalibuSourcePackages/checkouts"
+          tar -czf "$RUNNER_TEMP/Malibu.app.tar.gz" -C "$RUNNER_TEMP" Malibu.app THIRD-PARTY-NOTICES.txt
 
       - name: Upload unsigned reviewed input
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -229,6 +203,7 @@ jobs:
           set -euo pipefail
           tar -xzf "$RUNNER_TEMP/unsigned/Malibu.app.tar.gz" -C "$RUNNER_TEMP/unsigned"
           test -d "$RUNNER_TEMP/unsigned/Malibu.app"
+          test -s "$RUNNER_TEMP/unsigned/THIRD-PARTY-NOTICES.txt"
 
       - name: Import Developer ID identity
         shell: bash
@@ -256,32 +231,6 @@ jobs:
             -S apple-tool:,apple:,codesign: \
             -s -k "$keychain_pass" build.keychain
 
-      - name: Restore exact signed CLI payload
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          cli_dir="$RUNNER_TEMP/cli-release"
-          payload_dir="$RUNNER_TEMP/cli-payload"
-          mkdir -p "$cli_dir" "$payload_dir"
-          gh release download "$CLI_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --dir "$cli_dir" \
-            --pattern "macprovider-cli-${CLI_TAG}-darwin-arm64.tar.gz"
-          archive="$cli_dir/macprovider-cli-${CLI_TAG}-darwin-arm64.tar.gz"
-          test "$(shasum -a 256 "$archive" | awk '{print $1}')" = "$CLI_ARCHIVE_SHA256"
-          tar -xzf "$archive" -C "$payload_dir"
-          cli="$payload_dir/macprovider-cli"
-          test "$(shasum -a 256 "$cli" | awk '{print $1}')" = "$CLI_SHA256"
-          test "$("$cli" --version)" = "$CLI_VERSION"
-          codesign --verify --strict --verbose=2 "$cli"
-          codesign --verify --strict --verbose=2 \
-            -R="identifier \"live.malibu.provider.cli\" and anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\"" \
-            "$cli"
-          codesign -dv --verbose=4 "$cli" 2>&1 | grep -qx "TeamIdentifier=$TEAM_ID"
-          codesign -dv --verbose=4 "$cli" 2>&1 | grep -q '^Runtime Version='
-
       - name: Sign, notarize, staple, and package Malibu
         shell: bash
         env:
@@ -297,74 +246,40 @@ jobs:
           test "$APPLE_NOTARY_TEAM_ID" = "$TEAM_ID"
           test -n "$APPLE_NOTARY_APPLE_ID"
           test -n "$APPLE_NOTARY_PASSWORD"
+          app_tag="app-v${APP_VERSION}"
+          version_line="$(bash scripts/malibu-app-version.sh "$app_tag")"
+          read -r _ malibu_app_build <<<"$version_line"
           app="$RUNNER_TEMP/unsigned/Malibu.app"
-          payload_dir="$RUNNER_TEMP/cli-payload"
+          payload_dir="$RUNNER_TEMP/unsigned"
           test -d "$app"
           signing_id="$(security find-identity -v -p codesigning build.keychain | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
           test -n "$signing_id"
 
           python3 scripts/prepare-malibu-bootstrap-trust-anchor.py prepare \
-            "v${APP_VERSION}" "$app" scripts/dist/malibu-v1.8.32-sparkle-public-key
+            "$app_tag" "$app" scripts/dist/malibu-v1.8.32-sparkle-public-key
           # Embed the CLI runtime notices before the app bundle is signed.
           test -s "$payload_dir/THIRD-PARTY-NOTICES.txt"
           install -m 0644 "$payload_dir/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
           cmp "$payload_dir/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
-          cp "$payload_dir/macprovider-cli" "$app/Contents/MacOS/macprovider-cli"
-          chmod 755 "$app/Contents/MacOS/macprovider-cli"
-          cp "$payload_dir/mlx.metallib" "$app/Contents/MacOS/mlx.metallib"
-          find "$payload_dir" -mindepth 1 -maxdepth 1 -name '*.bundle' \
-            -exec cp -R {} "$app/Contents/MacOS"/ \;
-          cp "$payload_dir/compatibility-set.json" \
-            "$app/Contents/Resources/compatibility-set.json"
-          [ -d "$payload_dir/compatibility-set-local" ] || {
-            echo "::error::CLI payload lacks compatibility-set-local for Malibu.app bundled repair" >&2
-            exit 1
-          }
-          rm -rf "$app/Contents/Resources/compatibility-set-local"
-          cp -R "$payload_dir/compatibility-set-local" \
-            "$app/Contents/Resources/compatibility-set-local"
-          [ -d "$payload_dir/catalog-release" ] || {
-            echo "::error::CLI payload lacks catalog-release for Malibu.app bundled repair" >&2
-            exit 1
-          }
-          rm -rf "$app/Contents/Resources/catalog-release"
-          cp -R "$payload_dir/catalog-release" \
+          rm -f "$app/Contents/MacOS/macprovider-cli" "$app/Contents/MacOS/malibu-engine" "$app/Contents/MacOS/mlx.metallib"
+          rm -rf "$app/Contents/Resources/compatibility-set.json" \
+            "$app/Contents/Resources/compatibility-set-local" \
             "$app/Contents/Resources/catalog-release"
-          # The app must execute the exact installer authenticated by the
-          # signed compatibility set, never the source-tree post-build copy.
-          cp "$payload_dir/compatibility-set-local/install.sh" \
-            "$app/Contents/Resources/install.sh"
-          chmod 755 "$app/Contents/Resources/install.sh"
-          python3 - \
-            "$app/Contents/Resources/compatibility-set.json" \
-            "$app/Contents/Resources/install.sh" <<'PY'
-          import hashlib
-          import json
-          import pathlib
-          import sys
-
-          manifest_path = pathlib.Path(sys.argv[1])
-          installer_path = pathlib.Path(sys.argv[2])
-          envelope = json.loads(manifest_path.read_bytes())
-          expected = envelope["signed"]["components"]["launchd"]["install_contract"]["sha256"]
-          actual = hashlib.sha256(installer_path.read_bytes()).hexdigest()
-          if actual != expected:
-              raise SystemExit("embedded install.sh does not match the signed compatibility set")
-          PY
+          install -m 0755 phase3-binary/dist/install.sh "$app/Contents/Resources/install.sh"
+          cmp phase3-binary/dist/install.sh "$app/Contents/Resources/install.sh"
           /usr/libexec/PlistBuddy -c \
             'Set :MalibuBundledReferralBootstrapV1 true' \
             "$app/Contents/Info.plist"
           python3 scripts/prepare-malibu-bootstrap-trust-anchor.py verify \
-            "$app" scripts/dist/malibu-v1.8.32-sparkle-public-key
-          embedded_cli="$app/Contents/MacOS/macprovider-cli"
-          test "$(shasum -a 256 "$embedded_cli" | awk '{print $1}')" = "$CLI_SHA256"
+            --expected-tag "$app_tag" "$app" scripts/dist/malibu-v1.8.32-sparkle-public-key
 
+          # Sign Sparkle.framework XPC services, updater helpers, and framework
+          # inside-out before signing the outer Malibu bundle.
+          bash scripts/sign-malibu-sparkle-framework.sh "$app" "$signing_id"
           find "$app/Contents/MacOS" -mindepth 1 -maxdepth 1 -name '*.bundle' \
             -exec codesign --force --options runtime --timestamp --sign "$signing_id" {} \;
-          codesign --force --options runtime --timestamp --sign "$signing_id" \
-            "$app/Contents/MacOS/mlx.metallib"
           # Embed the App Attest profile and sign with the entitlements
-          # derived from it; the embedded CLI keeps none.
+          # derived from it.
           test -n "$MALIBU_APP_ATTEST_PROFILE_BASE64"
           app_attest_profile="$RUNNER_TEMP/malibu-app-attest.provisionprofile"
           malibu_entitlements="$RUNNER_TEMP/Malibu-release.entitlements"
@@ -388,11 +303,9 @@ jobs:
             --entitlements "$malibu_entitlements" \
             --profile "$app_attest_profile"
           rm -f "$app_attest_profile"
-          bash scripts/require-cli-se-entitlements.sh "$embedded_cli"
           codesign -dv --verbose=4 "$app" 2>&1 | grep -qx "TeamIdentifier=$TEAM_ID"
           codesign -dv --verbose=4 "$app" 2>&1 | grep -q '^Runtime Version='
-          test "$(shasum -a 256 "$embedded_cli" | awk '{print $1}')" = "$CLI_SHA256"
-          test "$("$embedded_cli" --version)" = "$CLI_VERSION"
+          /usr/bin/otool -L "$app/Contents/MacOS/Malibu" | /usr/bin/grep -F Sparkle >/dev/null
 
           notary_zip="$RUNNER_TEMP/Malibu-notary.zip"
           /usr/bin/ditto -c -k --keepParent "$app" "$notary_zip"
@@ -410,7 +323,7 @@ jobs:
           mkdir -p "$dist" "$stage"
           cp -R "$app" "$stage/Malibu.app"
           ln -s /Applications "$stage/Applications"
-          dmg="$dist/Malibu-v${APP_VERSION}.dmg"
+          dmg="$dist/Malibu-${app_tag}.dmg"
           hdiutil create -volname Malibu -srcfolder "$stage" -ov -format UDZO "$dmg"
           codesign --sign "$signing_id" --timestamp "$dmg"
           scripts/notarytool-submit-with-retry.sh "$dmg" \
@@ -420,14 +333,12 @@ jobs:
             --wait
           xcrun stapler staple "$dmg"
           xcrun stapler validate "$dmg"
-          bash scripts/verify-malibu-release-artifacts.sh "$dmg" --expected-cli-sha256 "$CLI_SHA256"
+          bash scripts/verify-malibu-release-artifacts.sh "$dmg" --standalone-app
 
           dmg_sha="$(shasum -a 256 "$dmg" | awk '{print $1}')"
           printf '%s  %s\n' "$dmg_sha" "$(basename "$dmg")" > "$dmg.sha256"
-          APP_VERSION="$APP_VERSION" SOURCE_COMMIT="$SOURCE_COMMIT" \
-          CLI_TAG="$CLI_TAG" CLI_VERSION="$CLI_VERSION" \
-          CLI_SHA256="$CLI_SHA256" CLI_ARCHIVE_SHA256="$CLI_ARCHIVE_SHA256" \
-          TEAM_ID="$TEAM_ID" DMG_SHA256="$dmg_sha" \
+          APP_TAG="$app_tag" APP_VERSION="$APP_VERSION" APP_BUILD="$malibu_app_build" \
+          SOURCE_COMMIT="$SOURCE_COMMIT" TEAM_ID="$TEAM_ID" DMG_SHA256="$dmg_sha" \
           GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
           python3 - "$dist/candidate-manifest.json" <<'PY'
           import json
@@ -438,15 +349,13 @@ jobs:
               "schema_version": 1,
               "repository": os.environ["GITHUB_REPOSITORY"],
               "source_commit": os.environ["SOURCE_COMMIT"],
+              "tag": os.environ["APP_TAG"],
               "malibu_version": os.environ["APP_VERSION"],
-              "malibu_build": int(os.environ["APP_VERSION"].split(".")[-1]),
+              "malibu_build": int(os.environ["APP_BUILD"]),
               "bundle_identifier": "tech.malibu.app",
+              "sparkle_enabled": True,
               "team_id": os.environ["TEAM_ID"],
-              "cli_tag": os.environ["CLI_TAG"],
-              "cli_version": os.environ["CLI_VERSION"],
-              "cli_sha256": os.environ["CLI_SHA256"],
-              "cli_archive_sha256": os.environ["CLI_ARCHIVE_SHA256"],
-              "dmg_asset": f"Malibu-v{os.environ['APP_VERSION']}.dmg",
+              "dmg_asset": f"Malibu-{os.environ['APP_TAG']}.dmg",
               "dmg_sha256": os.environ["DMG_SHA256"],
               "candidate_run_id": int(os.environ["GITHUB_RUN_ID"]),
               "candidate_run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
@@ -471,7 +380,7 @@ jobs:
         shell: bash
         run: |
           security delete-keychain build.keychain >/dev/null 2>&1 || true
-          rm -rf "${SIGNING_TMP:-}" "$RUNNER_TEMP/cli-release" "$RUNNER_TEMP/cli-payload"
+          rm -rf "${SIGNING_TMP:-}"
 
   publish:
     name: Publish physically accepted Malibu candidate
@@ -505,25 +414,14 @@ jobs:
           [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           [[ "$CANDIDATE_RUN_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$EXPECTED_DMG_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          policy_file="$RUNNER_TEMP/release-staged-policy.env"
-          bash scripts/release-staged-version-policy.sh "$CLI_TAG" > "$policy_file"
-          source "$policy_file"
-          coordinator_args=()
-          if [ "$MACPROVIDER_RELEASE_STAGED" = true ]; then
-            coordinator_args+=(
-              "--allow-previous-stable=$MACPROVIDER_RELEASE_PREVIOUS_STABLE_VERSION"
-              "--staged-candidate=$MACPROVIDER_RELEASE_CANDIDATE_VERSION"
-            )
-          fi
-          bash scripts/validate-malibu-release-cli-inputs.sh \
-            "$CLI_TAG" "$CLI_VERSION" "$CLI_SHA256" "$CLI_ARCHIVE_SHA256" \
-            "${coordinator_args[@]}"
+          app_tag="app-v${APP_VERSION}"
+          bash scripts/malibu-app-version.sh "$app_tag" >/dev/null
           test "$GITHUB_REF" = refs/heads/main
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
           git fetch --quiet origin refs/heads/main:refs/remotes/origin/main \
-            "refs/tags/v${APP_VERSION}:refs/tags/v${APP_VERSION}"
-          test "$(git rev-list -n 1 "v${APP_VERSION}")" = "$SOURCE_COMMIT"
+            "refs/tags/${app_tag}:refs/tags/${app_tag}"
+          test "$(git rev-list -n 1 "${app_tag}")" = "$SOURCE_COMMIT"
           git merge-base --is-ancestor "$SOURCE_COMMIT" refs/remotes/origin/main
           git merge-base --is-ancestor "$SOURCE_COMMIT" "$GITHUB_SHA"
           git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
@@ -540,7 +438,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          artifact_name="malibu-v${APP_VERSION}-${SOURCE_COMMIT}"
+          app_tag="app-v${APP_VERSION}"
+          artifact_name="malibu-${app_tag}-${SOURCE_COMMIT}"
           gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
             "repos/$GITHUB_REPOSITORY/actions/workflows/malibu-release.yml" \
             > "$RUNNER_TEMP/candidate-workflow.json"
@@ -605,7 +504,7 @@ jobs:
       - name: Download exact private candidate
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: malibu-v${{ inputs.version }}-${{ inputs.source_commit }}
+          name: malibu-app-v${{ inputs.version }}-${{ inputs.source_commit }}
           path: ${{ runner.temp }}/candidate
           run-id: ${{ inputs.candidate_run_id }}
           github-token: ${{ github.token }}
@@ -620,8 +519,11 @@ jobs:
           EXPECTED_DMG_SHA256: ${{ inputs.expected_dmg_sha256 }}
         run: |
           set -euo pipefail
+          app_tag="app-v${APP_VERSION}"
+          version_line="$(bash scripts/malibu-app-version.sh "$app_tag")"
+          read -r _ malibu_app_build <<<"$version_line"
           candidate="$RUNNER_TEMP/candidate"
-          dmg="$candidate/Malibu-v${APP_VERSION}.dmg"
+          dmg="$candidate/Malibu-${app_tag}.dmg"
           manifest="$candidate/candidate-manifest.json"
           checksum="$dmg.sha256"
           test -f "$dmg"
@@ -630,40 +532,36 @@ jobs:
           test "$(find "$candidate" -maxdepth 1 -type f | wc -l | tr -d ' ')" = 3
           actual_sha="$(shasum -a 256 "$dmg" | awk '{print $1}')"
           test "$actual_sha" = "$EXPECTED_DMG_SHA256"
-          grep -qx "$EXPECTED_DMG_SHA256  Malibu-v${APP_VERSION}.dmg" "$checksum"
-          python3 - "$manifest" "$APP_VERSION" "$SOURCE_COMMIT" \
-            "$CANDIDATE_RUN_ID" "$CANDIDATE_RUN_ATTEMPT" "$EXPECTED_DMG_SHA256" \
-            "$CLI_TAG" "$CLI_VERSION" "$CLI_SHA256" "$CLI_ARCHIVE_SHA256" \
-            "$TEAM_ID" <<'PY'
+          grep -qx "$EXPECTED_DMG_SHA256  Malibu-${app_tag}.dmg" "$checksum"
+          python3 - "$manifest" "$app_tag" "$APP_VERSION" "$malibu_app_build" \
+            "$SOURCE_COMMIT" "$CANDIDATE_RUN_ID" "$CANDIDATE_RUN_ATTEMPT" \
+            "$EXPECTED_DMG_SHA256" "$TEAM_ID" "$GITHUB_REPOSITORY" <<'PY'
           import json
           import sys
 
           (
               path,
+              app_tag,
               version,
+              build,
               commit,
               run_id,
               run_attempt,
               dmg_sha,
-              cli_tag,
-              cli_version,
-              cli_sha,
-              cli_archive_sha,
               team_id,
+              repo,
           ) = sys.argv[1:]
           manifest = json.load(open(path, encoding="utf-8"))
           expected = {
-              "repository": "Augustas11/macprovider",
+              "repository": repo,
               "source_commit": commit,
+              "tag": app_tag,
               "malibu_version": version,
-              "malibu_build": int(version.split(".")[-1]),
+              "malibu_build": int(build),
               "bundle_identifier": "tech.malibu.app",
+              "sparkle_enabled": True,
               "team_id": team_id,
-              "cli_tag": cli_tag,
-              "cli_version": cli_version,
-              "cli_sha256": cli_sha,
-              "cli_archive_sha256": cli_archive_sha,
-              "dmg_asset": f"Malibu-v{version}.dmg",
+              "dmg_asset": f"Malibu-{app_tag}.dmg",
               "dmg_sha256": dmg_sha,
               "candidate_run_id": int(run_id),
               "candidate_run_attempt": int(run_attempt),
@@ -674,7 +572,7 @@ jobs:
               if manifest.get(key) != value:
                   raise SystemExit(f"candidate manifest mismatch for {key}")
           PY
-          bash scripts/verify-malibu-release-artifacts.sh "$dmg" --expected-cli-sha256 "$CLI_SHA256"
+          bash scripts/verify-malibu-release-artifacts.sh "$dmg" --standalone-app
           codesign --verify --strict --verbose=2 "$dmg"
           codesign -dv --verbose=4 "$dmg" 2>&1 | grep -qx "TeamIdentifier=$TEAM_ID"
           mount_dir="$(mktemp -d "$RUNNER_TEMP/malibu-candidate.XXXXXX")"
@@ -686,13 +584,14 @@ jobs:
           hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" "$dmg" >/dev/null
           app="$mount_dir/Malibu.app"
           plist="$app/Contents/Info.plist"
-          cli="$app/Contents/MacOS/macprovider-cli"
           test -d "$app"
           test -L "$mount_dir/Applications"
           test "$(readlink "$mount_dir/Applications")" = /Applications
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = tech.malibu.app
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "$APP_VERSION"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" = "${APP_VERSION##*.}"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" = "$malibu_app_build"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$plist")" = 'https://download.malibu.tech/appcast.xml'
+          test -d "$app/Contents/Frameworks/Sparkle.framework"
           codesign --verify --strict --deep --verbose=2 "$app"
           codesign --verify --strict --verbose=2 \
             -R="identifier \"tech.malibu.app\" and anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\"" \
@@ -701,33 +600,10 @@ jobs:
           codesign -dv --verbose=4 "$app" 2>&1 | grep -q '^Runtime Version='
           xcrun stapler validate "$app"
           spctl -a -vvv -t exec "$app"
-          test -f "$cli"
-          test -x "$cli"
-          test "$(stat -f '%Lp' "$cli")" = 755
-          test "$(shasum -a 256 "$cli" | awk '{print $1}')" = "$CLI_SHA256"
-          test "$("$cli" --version)" = "$CLI_VERSION"
-          codesign --verify --strict --verbose=2 \
-            -R="identifier \"live.malibu.provider.cli\" and anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\"" \
-            "$cli"
-          codesign -dv --verbose=4 "$cli" 2>&1 | grep -qx "TeamIdentifier=$TEAM_ID"
-          codesign -dv --verbose=4 "$cli" 2>&1 | grep -q '^Runtime Version='
-          test -f "$app/Contents/Resources/compatibility-set.json"
+          test ! -e "$app/Contents/MacOS/macprovider-cli"
+          test ! -e "$app/Contents/Resources/compatibility-set.json"
           test -x "$app/Contents/Resources/install.sh"
           test "$(/usr/libexec/PlistBuddy -c 'Print :MalibuBundledReferralBootstrapV1' "$plist")" = true
-          python3 - \
-            "$app/Contents/Resources/compatibility-set.json" \
-            "$app/Contents/Resources/install.sh" <<'PY'
-          import hashlib
-          import json
-          import pathlib
-          import sys
-
-          envelope = json.loads(pathlib.Path(sys.argv[1]).read_bytes())
-          expected = envelope["signed"]["components"]["launchd"]["install_contract"]["sha256"]
-          actual = hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest()
-          if actual != expected:
-              raise SystemExit("release artifact installer/manifest mismatch")
-          PY
           cleanup_mount
           trap - EXIT
 
@@ -739,12 +615,13 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$SPARKLE_EDDSA_PRIVATE_KEY"
+          tag="app-v${APP_VERSION}"
           candidate="$RUNNER_TEMP/candidate"
-          dmg="$candidate/Malibu-v${APP_VERSION}.dmg"
+          dmg="$candidate/Malibu-${tag}.dmg"
           DMG="$dmg" APPCAST_OUT="$candidate/appcast.xml" \
-            bash scripts/generate-malibu-appcast.sh "v${APP_VERSION}"
+            bash scripts/generate-malibu-appcast.sh "$tag"
           python3 scripts/verify-malibu-sparkle-signature.py \
-            "v${APP_VERSION}" "$dmg" "$candidate/appcast.xml" \
+            "$tag" "$dmg" "$candidate/appcast.xml" \
             scripts/dist/malibu-v1.8.32-sparkle-public-key
 
       - name: Create and verify draft Malibu release
@@ -757,26 +634,22 @@ jobs:
           EXPECTED_DMG_SHA256: ${{ inputs.expected_dmg_sha256 }}
         run: |
           set -euo pipefail
-          tag="v${APP_VERSION}"
+          tag="app-v${APP_VERSION}"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::release $tag already exists" >&2
             exit 1
           fi
           candidate="$RUNNER_TEMP/candidate"
           cat > "$RUNNER_TEMP/release-notes.md" <<EOF
-          # Malibu ${APP_VERSION}
+          # Malibu ${APP_VERSION} (${tag})
 
-          Malibu ${APP_VERSION} includes the reviewed provider onboarding and monitoring
-          changes from source commit \`${SOURCE_COMMIT}\`.
-
-          macprovider-cli remains independently versioned. This Malibu artifact embeds
-          exact release \`${CLI_TAG}\` (version \`${CLI_VERSION}\`) with binary SHA-256
-          \`${CLI_SHA256}\` and archive SHA-256 \`${CLI_ARCHIVE_SHA256}\`. Malibu and CLI
-          marketing versions are intentionally independent.
+          Standalone Sparkle-managed Malibu ${APP_VERSION} desktop application from
+          source commit \`${SOURCE_COMMIT}\`. Malibu.app is released independently of
+          \`macprovider-cli\` and \`malibu-engine\` with zero coordinator compatibility pin.
           EOF
           gh release create "$tag" \
-            "$candidate/Malibu-v${APP_VERSION}.dmg" \
-            "$candidate/Malibu-v${APP_VERSION}.dmg.sha256" \
+            "$candidate/Malibu-${tag}.dmg" \
+            "$candidate/Malibu-${tag}.dmg.sha256" \
             "$candidate/candidate-manifest.json" \
             "$candidate/appcast.xml" \
             --repo "$GITHUB_REPOSITORY" \
@@ -790,8 +663,8 @@ jobs:
             --json databaseId,isDraft,tagName,targetCommitish,assets,url > "$RUNNER_TEMP/draft.json"
           jq -e --arg tag "$tag" --arg commit "$SOURCE_COMMIT" \
             '.isDraft == true and .tagName == $tag and .targetCommitish == $commit and
-             ([.assets[].name] | sort) == (["Malibu-v" + env.APP_VERSION + ".dmg",
-               "Malibu-v" + env.APP_VERSION + ".dmg.sha256", "candidate-manifest.json",
+             ([.assets[].name] | sort) == (["Malibu-" + $tag + ".dmg",
+               "Malibu-" + $tag + ".dmg.sha256", "candidate-manifest.json",
                "appcast.xml"] | sort)' \
             "$RUNNER_TEMP/draft.json" >/dev/null
           draft_id="$(jq -r .databaseId "$RUNNER_TEMP/draft.json")"
@@ -799,8 +672,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/draft-download"
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
             --dir "$RUNNER_TEMP/draft-download"
-          for asset in "Malibu-v${APP_VERSION}.dmg" \
-            "Malibu-v${APP_VERSION}.dmg.sha256" candidate-manifest.json; do
+          for asset in "Malibu-${tag}.dmg" \
+            "Malibu-${tag}.dmg.sha256" candidate-manifest.json; do
             cmp -s "$candidate/$asset" "$RUNNER_TEMP/draft-download/$asset"
           done
           cmp -s "$candidate/appcast.xml" "$RUNNER_TEMP/draft-download/appcast.xml"
@@ -817,7 +690,7 @@ jobs:
           RELEASE_POSTURE_TOKEN: ${{ secrets.RELEASE_POSTURE_TOKEN }}
         run: |
           set -euo pipefail
-          tag="v${APP_VERSION}"
+          tag="app-v${APP_VERSION}"
           candidate="$RUNNER_TEMP/candidate"
           git fetch --quiet origin refs/heads/main:refs/remotes/origin/main \
             "refs/tags/$tag:refs/tags/$tag"
@@ -837,15 +710,15 @@ jobs:
             --json databaseId,isDraft,tagName,targetCommitish,assets > "$RUNNER_TEMP/final-draft-cli.json"
           python3 - "$RUNNER_TEMP/final-draft-by-id.json" \
             "$RUNNER_TEMP/final-draft-cli.json" "$candidate" "$RELEASE_ID" \
-            "$tag" "$SOURCE_COMMIT" "$APP_VERSION" <<'PY'
+            "$tag" "$SOURCE_COMMIT" <<'PY'
           import hashlib
           import json
           import pathlib
           import sys
 
-          by_id_path, cli_path, candidate_path, release_id, tag, commit, version = sys.argv[1:]
+          by_id_path, cli_path, candidate_path, release_id, tag, commit = sys.argv[1:]
           candidate = pathlib.Path(candidate_path)
-          names = [f"Malibu-v{version}.dmg", f"Malibu-v{version}.dmg.sha256", "candidate-manifest.json", "appcast.xml"]
+          names = [f"Malibu-{tag}.dmg", f"Malibu-{tag}.dmg.sha256", "candidate-manifest.json", "appcast.xml"]
           expected_digests = {
               name: "sha256:" + hashlib.sha256((candidate / name).read_bytes()).hexdigest()
               for name in names
@@ -871,7 +744,7 @@ jobs:
                   if asset.get("digest") != expected_digests[asset["name"]]:
                       raise SystemExit(f"{label} draft asset digest mismatch for {asset['name']}")
           PY
-          test "$(shasum -a 256 "$candidate/Malibu-v${APP_VERSION}.dmg" | awk '{print $1}')" = "$EXPECTED_DMG_SHA256"
+          test "$(shasum -a 256 "$candidate/Malibu-${tag}.dmg" | awk '{print $1}')" = "$EXPECTED_DMG_SHA256"
           gh api --method PATCH -H 'X-GitHub-Api-Version: 2026-03-10' \
             "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
             -F draft=false -F prerelease=false -f make_latest=false > "$RUNNER_TEMP/published.json"
@@ -881,15 +754,15 @@ jobs:
             "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$RUNNER_TEMP/immutable-release-by-tag.json"
           python3 - "$RUNNER_TEMP/immutable-release-by-id.json" \
             "$RUNNER_TEMP/immutable-release-by-tag.json" "$candidate" "$RELEASE_ID" \
-            "$tag" "$SOURCE_COMMIT" "$APP_VERSION" <<'PY'
+            "$tag" "$SOURCE_COMMIT" <<'PY'
           import hashlib
           import json
           import pathlib
           import sys
 
-          by_id_path, by_tag_path, candidate_path, release_id, tag, commit, version = sys.argv[1:]
+          by_id_path, by_tag_path, candidate_path, release_id, tag, commit = sys.argv[1:]
           candidate = pathlib.Path(candidate_path)
-          names = [f"Malibu-v{version}.dmg", f"Malibu-v{version}.dmg.sha256", "candidate-manifest.json", "appcast.xml"]
+          names = [f"Malibu-{tag}.dmg", f"Malibu-{tag}.dmg.sha256", "candidate-manifest.json", "appcast.xml"]
           expected_digests = {
               name: "sha256:" + hashlib.sha256((candidate / name).read_bytes()).hexdigest()
               for name in names
@@ -914,8 +787,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/public-download"
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
             --dir "$RUNNER_TEMP/public-download"
-          for asset in "Malibu-v${APP_VERSION}.dmg" \
-            "Malibu-v${APP_VERSION}.dmg.sha256" candidate-manifest.json appcast.xml; do
+          for asset in "Malibu-${tag}.dmg" \
+            "Malibu-${tag}.dmg.sha256" candidate-manifest.json appcast.xml; do
             cmp -s "$candidate/$asset" "$RUNNER_TEMP/public-download/$asset"
           done
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json url,isDraft,tagName,assets
@@ -925,7 +798,6 @@ jobs:
         env:
           APP_VERSION: ${{ inputs.version }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
-          EXPECTED_CLI_SHA256: ${{ inputs.cli_sha256 }}
           MALIBU_DOWNLOAD_VPS_HOST: ${{ secrets.MALIBU_DOWNLOAD_VPS_HOST }}
           MALIBU_DOWNLOAD_SSH_KEY: ${{ secrets.MALIBU_DOWNLOAD_SSH_KEY }}
         run: |
@@ -937,18 +809,18 @@ jobs:
           candidate="$RUNNER_TEMP/candidate"
           release_json="$RUNNER_TEMP/immutable-release-by-id.json"
           manifest="$RUNNER_TEMP/malibu-publication-manifest.json"
-          tag="v${APP_VERSION}"
-          dmg="$candidate/Malibu-v${APP_VERSION}.dmg"
+          tag="app-v${APP_VERSION}"
+          dmg="$candidate/Malibu-${tag}.dmg"
           appcast="$candidate/appcast.xml"
-          checksum="$candidate/Malibu-v${APP_VERSION}.dmg.sha256"
-          python3 - "$release_json" "$manifest" "$dmg" "$appcast" "$checksum" "$tag" "$SOURCE_COMMIT" <<'PY'
+          checksum="$candidate/Malibu-${tag}.dmg.sha256"
+          python3 - "$release_json" "$manifest" "$dmg" "$appcast" "$checksum" "$tag" "$SOURCE_COMMIT" "$GITHUB_REPOSITORY" <<'PY'
           import hashlib
           import json
           import pathlib
           import sys
 
           release_path, manifest_path, dmg_path, appcast_path, checksum_path = map(pathlib.Path, sys.argv[1:6])
-          tag, commit = sys.argv[6:8]
+          tag, commit, repo = sys.argv[6:9]
           release = json.loads(release_path.read_text(encoding="utf-8"))
           if release.get("tag_name") != tag or release.get("target_commitish") != commit:
               raise SystemExit("release identity mismatch")
@@ -970,7 +842,7 @@ jobs:
           ).encode()
           manifest = {
               "schema_version": 1,
-              "repository": "Augustas11/macprovider",
+              "repository": repo,
               "tag": tag,
               "commit": commit,
               "prerelease": False,

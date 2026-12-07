@@ -22,6 +22,9 @@ packages:
   SwiftTerm:
     url: https://github.com/migueldeicaza/SwiftTerm
     exactVersion: 1.2.5
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.6.4
 
 settings:
   base:
@@ -96,6 +99,9 @@ targets:
         NSSpeechRecognitionUsageDescription: "Malibu turns speech into text on this Mac."
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        SUEnableAutomaticChecks: true
+        SUFeedURL: "https://download.malibu.tech/appcast.xml"
+        SUPublicEDKey: "JkTDWnRJfOI3YIlpfJKvasWkxb0O1j/7ObGYiIA7big="
     settings:
       base:
         PRODUCT_NAME: Malibu
@@ -105,6 +111,7 @@ targets:
         INFOPLIST_KEY_LSApplicationCategoryType: "public.app-category.utilities"
     dependencies:
       - package: SwiftTerm
+      - package: Sparkle
     postBuildScripts:
       - name: Bundle install.sh
         basedOnDependencyAnalysis: false

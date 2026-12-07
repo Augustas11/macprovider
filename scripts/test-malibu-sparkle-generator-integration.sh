@@ -98,4 +98,53 @@ PY
 xcrun swift "$root/scripts/verify-ed25519-signature.swift" \
   "$(cat "$public_key")" "$signature" "$dmg"
 
+# Also prove independent app-v1.9.0 Sparkle builds stamp monotonic build
+# numbers (1009000) and produce matching signed appcast signatures.
+app_stage="$work/dmg-stage-app"
+app_bundle="$app_stage/Malibu.app"
+mkdir -p "$app_bundle/Contents/MacOS"
+cp /usr/bin/true "$app_bundle/Contents/MacOS/Malibu"
+chmod 755 "$app_bundle/Contents/MacOS/Malibu"
+python3 - "$app_bundle/Contents/Info.plist" "$public_key" <<'PY'
+import pathlib, plistlib, sys
+public_key = pathlib.Path(sys.argv[2]).read_text(encoding="ascii")
+document = {
+    "CFBundleExecutable": "Malibu",
+    "CFBundleIdentifier": "tech.malibu.app",
+    "CFBundlePackageType": "APPL",
+    "CFBundleShortVersionString": "1.9.0",
+    "CFBundleVersion": "1009000",
+    "SUEnableAutomaticChecks": True,
+    "SUFeedURL": "https://download.malibu.tech/appcast.xml",
+    "SUPublicEDKey": public_key,
+}
+with pathlib.Path(sys.argv[1]).open("wb") as output:
+    plistlib.dump(document, output)
+PY
+codesign --force --deep --sign - "$app_bundle"
+codesign --verify --strict --deep "$app_bundle"
+app_dmg="$work/Malibu-app-v1.9.0.dmg"
+hdiutil create -quiet -volname Malibu -srcfolder "$app_stage" -ov -format UDZO "$app_dmg"
+APPCAST_OUT="$work/appcast-app.xml" DMG="$app_dmg" SPARKLE_PRIVATE_KEY_FILE="$private_key" \
+  bash "$fixture_root/scripts/generate-malibu-appcast.sh" app-v1.9.0 >/dev/null
+app_signature="$(python3 - "$work/appcast-app.xml" "$app_dmg" <<'PY'
+import base64, pathlib, sys, xml.etree.ElementTree as ET
+appcast = pathlib.Path(sys.argv[1])
+dmg = pathlib.Path(sys.argv[2])
+ns = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+root = ET.parse(appcast).getroot()
+items = root.findall("./channel/item")
+assert len(items) == 1
+assert items[0].findtext(f"{{{ns}}}shortVersionString") == "1.9.0"
+assert items[0].findtext(f"{{{ns}}}version") == "1009000"
+enclosure = items[0].find("enclosure")
+assert enclosure.get("url") == "https://download.malibu.tech/Malibu-app-v1.9.0.dmg"
+sig = enclosure.get(f"{{{ns}}}edSignature")
+assert sig and len(base64.b64decode(sig, validate=True)) == 64
+print(sig)
+PY
+)"
+xcrun swift "$root/scripts/verify-ed25519-signature.swift" \
+  "$(cat "$public_key")" "$app_signature" "$app_dmg"
+
 echo "Malibu Sparkle generator integration passed"

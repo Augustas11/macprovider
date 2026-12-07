@@ -12,19 +12,38 @@ def fail(message: str) -> None:
     raise SystemExit(f"verify-malibu-sparkle-signature: {message}")
 
 
+def parse_tag_version(tag: str) -> tuple[str, str]:
+    if tag.startswith("app-v"):
+        short_version = tag[len("app-v"):]
+        parts = short_version.split(".")
+        if len(parts) != 3 or not all(part.isdigit() for part in parts):
+            fail("tag must be app-vX.Y.Z")
+        major, minor, patch = (int(part) for part in parts)
+        if minor >= 1000 or patch >= 1000:
+            fail("app-vX.Y.Z requires minor and patch < 1000")
+        build = major * 1_000_000 + minor * 1_000 + patch
+        if build <= 0:
+            fail("app-vX.Y.Z must produce a positive build version")
+        return short_version, str(build)
+    if tag.startswith("v"):
+        short_version = tag[1:]
+        parts = short_version.split(".")
+        if len(parts) != 3 or not all(part.isdigit() for part in parts):
+            fail("tag must be vX.Y.Z")
+        patch = int(parts[2])
+        if patch <= 0:
+            fail("vX.Y.Z requires positive patch version")
+        return short_version, str(patch)
+    fail("tag must use an app-v or v prefix")
+
+
 if len(sys.argv) != 5:
-    fail("usage: TAG DMG APPCAST LEGACY_PUBLIC_KEY")
+    fail("usage: TAG DMG APPCAST PUBLIC_KEY")
 tag, dmg_name, appcast_name, public_key_name = sys.argv[1:]
 dmg = pathlib.Path(dmg_name)
 appcast = pathlib.Path(appcast_name)
 public_key_path = pathlib.Path(public_key_name)
-if not tag.startswith("v"):
-    fail("tag must use a v prefix")
-short_version = tag[1:]
-parts = short_version.split(".")
-if len(parts) != 3 or not all(part.isdigit() for part in parts):
-    fail("tag must be vX.Y.Z")
-build_version = str(int(parts[2]))
+short_version, build_version = parse_tag_version(tag)
 if any(
     not path.is_file() or path.is_symlink()
     for path in (dmg, appcast, public_key_path)

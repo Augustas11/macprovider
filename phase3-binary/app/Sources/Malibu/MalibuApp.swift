@@ -50,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Log both installed versions so support can identify a partially
         // completed compatibility-set transaction without reading the bundle.
         _ = CLIUpdateRunner.runningAppVersion
+        _ = SparkleUpdaterController.shared
         logStartupProvenance()
         if let handoff = AppInstanceHandoff() {
             instanceHandoff = handoff
@@ -168,6 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .openOnboarding: presentOnboarding()
         case .pause: if confirmPause() { Task { await agent.pause() } }
         case .resume: Task { await agent.resume() }
+        case .checkForAppUpdates: SparkleUpdaterController.shared.checkForUpdates()
         case .checkForUpdates, .updateCLI: Task { await agent.updateCLINow() }
         case .repairProviderSoftware: Task { await agent.repairProviderSoftware() }
         case .exportDiagnostics: exportDiagnostics()

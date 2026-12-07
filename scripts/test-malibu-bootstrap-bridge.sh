@@ -669,4 +669,128 @@ if bash "$generator" v1.8.40 >"$work/generator.out" 2>&1; then
 fi
 grep -q 'missing dmg:' "$work/generator.out" || fail "generator later-tag path was unclear"
 
+# Independent app-vX.Y.Z Sparkle track checks:
+# 1. prepare/verify validate embedded Sparkle.framework + feed + public key without mutating Info.plist.
+create_app_track_bundle() {
+  local destination="$1"
+  local version="$2"
+  local build="$3"
+  local key_value="$4"
+  python3 - "$destination" "$version" "$build" "$key_value" <<'PY'
+import pathlib, plistlib, sys
+dest = pathlib.Path(sys.argv[1])
+dest.joinpath("Contents", "MacOS").mkdir(parents=True)
+dest.joinpath("Contents", "Resources").mkdir(parents=True)
+dest.joinpath("Contents", "Frameworks", "Sparkle.framework", "Versions", "B").mkdir(parents=True)
+dest.joinpath("Contents", "Frameworks", "Sparkle.framework", "Versions", "Current").symlink_to("B")
+dest.joinpath("Contents", "MacOS", "Malibu").write_bytes(b"test executable\n")
+doc = {
+    "CFBundleIdentifier": "tech.malibu.app",
+    "CFBundleExecutable": "Malibu",
+    "CFBundleShortVersionString": sys.argv[2],
+    "CFBundleVersion": sys.argv[3],
+    "SUEnableAutomaticChecks": True,
+    "SUFeedURL": "https://download.malibu.tech/appcast.xml",
+    "SUPublicEDKey": sys.argv[4],
+}
+with dest.joinpath("Contents", "Info.plist").open("wb") as out:
+    plistlib.dump(doc, out)
+PY
+}
+create_app_track_bundle "$work/standalone-app.app" 1.9.0 1009000 "$frozen_key"
+cp "$work/standalone-app.app/Contents/Info.plist" "$work/standalone-app.Info.plist"
+python3 "$trust_anchor_helper" prepare app-v1.9.0 "$work/standalone-app.app" "$legacy_key" >/dev/null
+cmp "$work/standalone-app.Info.plist" "$work/standalone-app.app/Contents/Info.plist" ||
+  fail "app-v1.9.0 prepare mutated Info.plist"
+python3 "$trust_anchor_helper" verify --expected-tag app-v1.9.0 "$work/standalone-app.app" "$legacy_key" >/dev/null
+
+# 2. install-malibu-publication.sh transitions cleanly from v1.8.89 -> app-v1.9.0 -> app-v1.9.1 and blocks downgrades.
+make_app_release() {
+  local dir="$1" tag="$2" repo="$3" rid="$4"
+  local short="${tag#app-v}" build
+  build="$(python3 -c 'import sys; a,b,c=map(int, sys.argv[1].split(".")); print(a*1000000+b*1000+c)' "$short")"
+  mkdir -p "$dir"
+  printf 'dmg %s\n' "$tag" > "$dir/Malibu-${tag}.dmg"
+  python3 - "$dir/Malibu-${tag}.dmg" "$dir/appcast.xml" "$tag" "$short" "$build" <<'PY'
+import base64, pathlib, sys
+dmg, appcast, tag, short, build = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+sig = base64.b64encode(bytes(64)).decode("ascii")
+appcast.write_text(f'''<?xml version="1.0" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel><item>
+    <sparkle:version>{build}</sparkle:version>
+    <sparkle:shortVersionString>{short}</sparkle:shortVersionString>
+    <enclosure url="https://download.malibu.tech/Malibu-{tag}.dmg"
+      length="{dmg.stat().st_size}" type="application/octet-stream"
+      sparkle:edSignature="{sig}"/>
+  </item></channel>
+</rss>
+''', encoding="utf-8")
+PY
+  local dsha
+  dsha="$(shasum -a 256 "$dir/Malibu-${tag}.dmg" | awk '{print $1}')"
+  printf '%s  Malibu-%s.dmg\n' "$dsha" "$tag" > "$dir/Malibu-${tag}.dmg.sha256"
+  python3 - "$dir/release.json" "$dir/publication-manifest.json" \
+    "$dir/Malibu-${tag}.dmg" "$dir/appcast.xml" "$dir/Malibu-${tag}.dmg.sha256" \
+    "$tag" "$repo" "$rid" <<'PY'
+import hashlib, json, pathlib, sys
+rel_p, man_p, dmg_p, app_p, sha_p = map(pathlib.Path, sys.argv[1:6])
+tag, repo, rid = sys.argv[6], sys.argv[7], int(sys.argv[8])
+local = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (dmg_p, app_p, sha_p)}
+pub_id = hashlib.sha256(json.dumps({
+    "appcast_sha256": local["appcast.xml"],
+    "dmg_sha256": local[dmg_p.name],
+    "sha256_sidecar_sha256": local[sha_p.name],
+}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+assets = [
+    {"id": rid * 10 + 1, "name": dmg_p.name, "digest": "sha256:" + local[dmg_p.name]},
+    {"id": rid * 10 + 2, "name": "appcast.xml", "digest": "sha256:" + local["appcast.xml"]},
+    {"id": rid * 10 + 3, "name": sha_p.name, "digest": "sha256:" + local[sha_p.name]},
+]
+rel_p.write_text(json.dumps({
+    "id": rid, "tag_name": tag, "target_commitish": "f" * 40,
+    "draft": False, "prerelease": False, "immutable": True, "assets": assets,
+}) + "\n")
+man_p.write_text(json.dumps({
+    "schema_version": 1, "repository": repo, "tag": tag, "commit": "f" * 40,
+    "prerelease": False, "release_id": rid, "publication_id": pub_id,
+    "assets": {a["name"]: {"id": a["id"], "sha256": local[a["name"]]} for a in assets},
+}) + "\n")
+print(pub_id)
+PY
+}
+app_pub_190="$(make_app_release "$work/app-190" app-v1.9.0 Augustas11/macprovider 701)"
+if bash "$current_set_verifier" \
+  "$work/app-190/release.json" "$work/app-190/publication-manifest.json" \
+  "$work/app-190/Malibu-app-v1.9.0.dmg" "$work/app-190/appcast.xml" \
+  "$work/app-190/Malibu-app-v1.9.0.dmg.sha256" >"$work/app-190-verify.out" 2>&1; then
+  fail "unsigned app-v1.9.0 fixture passed signature verification"
+fi
+grep -q 'signature does not verify' "$work/app-190-verify.out" ||
+  fail "app-v1.9.0 current-set verifier did not reach cryptographic gate"
+MALIBU_PUBLICATION_TESTING=1 bash "$installer" \
+  "$work/provider-current-webroot" app-v1.9.0 "$app_pub_190" \
+  "$work/app-190/publication-manifest.json" "$work/app-190/Malibu-app-v1.9.0.dmg" \
+  "$work/app-190/appcast.xml" "$work/app-190/Malibu-app-v1.9.0.dmg.sha256"
+grep -q '<sparkle:version>1009000</sparkle:version>' "$work/provider-current-webroot/appcast.xml" ||
+  fail "app-v1.9.0 did not publish live appcast"
+
+app_pub_191="$(make_app_release "$work/app-191" app-v1.9.1 MalibuAI/malibu-apple 702)"
+MALIBU_PUBLICATION_TESTING=1 bash "$installer" \
+  "$work/provider-current-webroot" app-v1.9.1 "$app_pub_191" \
+  "$work/app-191/publication-manifest.json" "$work/app-191/Malibu-app-v1.9.1.dmg" \
+  "$work/app-191/appcast.xml" "$work/app-191/Malibu-app-v1.9.1.dmg.sha256"
+[[ "$(cat "$work/provider-current-webroot/latest.dmg")" == 'dmg app-v1.9.1' ]] ||
+  fail "app-v1.9.1 from MalibuAI/malibu-apple did not advance"
+
+if MALIBU_PUBLICATION_TESTING=1 bash "$installer" \
+  "$work/provider-current-webroot" app-v1.9.0 "$app_pub_190" \
+  "$work/app-190/publication-manifest.json" "$work/app-190/Malibu-app-v1.9.0.dmg" \
+  "$work/app-190/appcast.xml" "$work/app-190/Malibu-app-v1.9.0.dmg.sha256" \
+  >"$work/app-downgrade.out" 2>&1; then
+  fail "installer allowed app-v1.9.1 -> app-v1.9.0 downgrade"
+fi
+grep -q 'publication version did not advance' "$work/app-downgrade.out" ||
+  fail "app-v downgrade rejection was unclear"
+
 echo 'Malibu bootstrap bridge regression checks passed'

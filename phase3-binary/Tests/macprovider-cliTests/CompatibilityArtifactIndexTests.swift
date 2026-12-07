@@ -16,6 +16,21 @@ final class CompatibilityArtifactIndexTests: XCTestCase {
 
         XCTAssertEqual(parsed.compatibilitySetID, fixture.manifest.compatibilitySetID)
         XCTAssertEqual(parsed.artifacts["coordinator"]?.name, "coordinator-linux-amd64")
+        XCTAssertNil(parsed.artifacts["malibu_app"])
+    }
+
+    func testSignedReleaseSetWithOptionalMalibuAppIsAlsoAccepted() throws {
+        let fixture = try makeFixture(includeMalibuApp: true)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+
+        let parsed = try CompatibilityArtifactIndex.loadValidated(
+            from: fixture.index,
+            compatibilityManifest: fixture.manifest,
+            checksumsText: fixture.checksums,
+            releaseAssetNames: fixture.releaseAssetNames
+        )
+
+        XCTAssertEqual(parsed.artifacts["malibu_app"]?.name, "Malibu-v1.8.33.dmg")
     }
 
     func testCoordinatorDigestDriftIsRejectedEvenWhenLocalMembersMatch() throws {
@@ -37,7 +52,10 @@ final class CompatibilityArtifactIndexTests: XCTestCase {
         }
     }
 
-    private func makeFixture(overrides: [String: String] = [:]) throws -> (
+    private func makeFixture(
+        overrides: [String: String] = [:],
+        includeMalibuApp: Bool = false
+    ) throws -> (
         root: URL,
         index: URL,
         manifest: CompatibilitySetManifest,
@@ -81,12 +99,18 @@ final class CompatibilityArtifactIndexTests: XCTestCase {
         ]
         var artifacts: [String: Any] = [:]
         var checksums: [String] = []
-        for role in CompatibilityArtifactIndex.requiredRoles {
+        var roles = CompatibilityArtifactIndex.requiredRoles
+        if includeMalibuApp {
+            roles.append("malibu_app")
+        }
+        var releaseFiles: [String] = []
+        for role in roles {
             let digest = role == "compatibility_manifest"
                 ? manifestSHA
                 : String(repeating: String(role.utf8.reduce(0) { $0 + Int($1) } % 10), count: 64)
             artifacts[role] = ["name": names[role]!, "sha256": overrides[role] ?? digest]
             checksums.append("\(digest)  \(names[role]!)")
+            releaseFiles.append(names[role]!)
         }
         let object: [String: Any] = [
             "artifacts": artifacts,
@@ -104,7 +128,7 @@ final class CompatibilityArtifactIndexTests: XCTestCase {
         data.append(0x0a)
         let index = root.appendingPathComponent(CompatibilityArtifactIndex.fileName)
         try data.write(to: index)
-        let releaseAssetNames = Array(names.values) + [
+        let releaseAssetNames = releaseFiles + [
             CompatibilityArtifactIndex.fileName, "checksums.txt", "checksums.txt.sig",
         ]
         return (root, index, manifest, checksums.joined(separator: "\n") + "\n", releaseAssetNames)

@@ -124,6 +124,34 @@ final class CompatibilitySetManifestTests: XCTestCase {
         ))
     }
 
+    func testValidSignedDecoupledStageBManifestOmitsMalibuApp() throws {
+        let fixture = try CompatibilityManifestFixture(
+            includeEngine: true,
+            includeMalibuApp: false
+        )
+
+        let manifest = try CompatibilitySetManifest.loadValidated(
+            from: fixture.root,
+            expectedProviderVersion: fixture.providerCLIVersion,
+            publicKeyPEM: fixture.privateKey.publicKey.pemRepresentation
+        )
+        XCTAssertNil(manifest.malibuAppVersion)
+        XCTAssertTrue(manifest.includesMalibuEngine)
+        XCTAssertEqual(manifest.malibuEngineVersion, fixture.providerCLIVersion)
+        XCTAssertFalse(
+            CompatibilitySetManifest.localActivationMembers(includeEngine: true, includeMalibuApp: false)
+                .contains("malibu_app")
+        )
+    }
+
+    func testEngineTagCompatibilitySetIDIsAccepted() throws {
+        let id = "Augustas11/macprovider:engine-v1.9.0@0123456789abcdef0123456789abcdef01234567"
+        XCTAssertTrue(CompatibilitySetManifest.isCanonicalCompatibilitySetID(id))
+        let parts = try XCTUnwrap(CompatibilitySetManifest.compatibilitySetIDParts(id))
+        XCTAssertEqual(parts.repository, "Augustas11/macprovider")
+        XCTAssertEqual(parts.version, "1.9.0")
+    }
+
     func testLegacyStreamVCServiceIdentifiersRemainReadableForRollbackMigration() throws {
         let fixture = try CompatibilityManifestFixture()
         let url = fixture.root.appendingPathComponent(CompatibilitySetManifest.fileName)
@@ -355,6 +383,7 @@ final class CompatibilityManifestFixture {
     let malibuAppVersion: String
     let commit: String
     let includeEngine: Bool
+    let includeMalibuApp: Bool
     private let ownsRoot: Bool
     var compatibilitySetID: String {
         "Augustas11/macprovider:v\(version)@\(commit)"
@@ -368,7 +397,8 @@ final class CompatibilityManifestFixture {
         malibuAppVersion: String = "1.8.41",
         commit: String = "0123456789abcdef0123456789abcdef01234567",
         populateResources: Bool = true,
-        includeEngine: Bool = false
+        includeEngine: Bool = false,
+        includeMalibuApp: Bool = true
     ) throws {
         self.root = root ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("compatibility-manifest-tests-\(UUID().uuidString)", isDirectory: true)
@@ -378,6 +408,7 @@ final class CompatibilityManifestFixture {
         self.malibuAppVersion = malibuAppVersion
         self.commit = commit
         self.includeEngine = includeEngine
+        self.includeMalibuApp = includeMalibuApp
         ownsRoot = root == nil
         if ownsRoot {
             try FileManager.default.createDirectory(
@@ -423,7 +454,10 @@ final class CompatibilityManifestFixture {
         for name in templateNames {
             try Data("fixture-\(name)".utf8).write(to: local.appendingPathComponent(name))
         }
-        try CompatibilitySetRollbackPlan.canonicalSupportedData(includeEngine: includeEngine).write(
+        try CompatibilitySetRollbackPlan.canonicalSupportedData(
+            includeEngine: includeEngine,
+            includeMalibuApp: includeMalibuApp
+        ).write(
             to: local.appendingPathComponent("updater-rollback.json")
         )
     }
@@ -457,18 +491,6 @@ final class CompatibilityManifestFixture {
                 "release_id": "published-test-release",
                 "policy_version": "catalog-policy-v1",
                 "files": catalogDigests,
-            ],
-            "malibu_app": [
-                "activation": "cli_owned_if_installed",
-                "bundle_id": "tech.malibu.app",
-                "compatibility_handoff": [
-                    "delivery": "signed_dmg_transaction_member",
-                    "embedded_manifest_path": "Contents/Resources/compatibility-set.json",
-                    "provider_mutation": "forbidden",
-                    "reader_compatibility": "backward_compatible",
-                ],
-                "minimum_status_reader": 1,
-                "version": malibuAppVersion,
             ],
             "provider_cli": [
                 "activation": "local",
@@ -511,6 +533,20 @@ final class CompatibilityManifestFixture {
                 "protocol": "macprovider.compatibility-set-transaction.v1",
             ],
         ]
+        if includeMalibuApp {
+            componentsMap["malibu_app"] = [
+                "activation": "cli_owned_if_installed",
+                "bundle_id": "tech.malibu.app",
+                "compatibility_handoff": [
+                    "delivery": "signed_dmg_transaction_member",
+                    "embedded_manifest_path": "Contents/Resources/compatibility-set.json",
+                    "provider_mutation": "forbidden",
+                    "reader_compatibility": "backward_compatible",
+                ],
+                "minimum_status_reader": 1,
+                "version": malibuAppVersion,
+            ]
+        }
         if includeEngine {
             componentsMap["malibu_engine"] = [
                 "activation": "local",
@@ -523,9 +559,10 @@ final class CompatibilityManifestFixture {
                 "version": providerCLIVersion,
             ]
         }
-        let expectedMembers = includeEngine
-            ? CompatibilitySetManifest.stageBLocalActivationMembers
-            : CompatibilitySetManifest.localActivationMembers
+        let expectedMembers = CompatibilitySetManifest.localActivationMembers(
+            includeEngine: includeEngine,
+            includeMalibuApp: includeMalibuApp
+        )
         let signed: [String: Any] = [
             "schema_version": "macprovider.compatibility-set.v1",
             "compatibility_set_id": compatibilitySetID,

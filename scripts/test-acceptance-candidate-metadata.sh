@@ -289,7 +289,7 @@ if verify_with_index "$work/index-variants/missing-role/compatibility-artifact-i
   >"$work/missing-role.out" 2>&1; then
   fail "acceptance verifier accepted an artifact index with a missing role"
 fi
-grep -q 'exact required roles' "$work/missing-role.out"
+grep -q 'required roles' "$work/missing-role.out"
 
 if verify_with_index "$work/index-variants/relabelled-role/compatibility-artifact-index.json" \
   >"$work/relabelled-role.out" 2>&1; then

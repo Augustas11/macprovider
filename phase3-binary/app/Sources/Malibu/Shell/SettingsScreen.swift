@@ -85,6 +85,7 @@ struct SettingsScreen: View {
     let onResetProvider: () -> Void
 
     @ObservedObject var preferences: AppPreferences = .shared
+    @ObservedObject private var sparkleUpdater: SparkleUpdaterController = .shared
     @State private var openAtLogin = AppLoginItem.isRegistered
     @State private var loginError: String?
     @State private var loginChangeInFlight = false
@@ -233,6 +234,10 @@ struct SettingsScreen: View {
                     .font(.callout)
                     .foregroundStyle(agent.snapshot.cliUpdateLastError == nil ? Color.primary : Color.red)
                 Spacer()
+                Button(String(localized: "Check for App Updates…", comment: "Sparkle manual check button")) {
+                    sparkleUpdater.checkForUpdates()
+                }
+                .disabled(!sparkleUpdater.canCheckForUpdates)
                 if AgentSnapshotPresenter.updateAvailable(agent.snapshot) {
                     Button(agent.snapshot.cliUpdateInProgress
                            ? String(localized: "Installing…", comment: "Settings update in progress")

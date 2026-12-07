@@ -165,11 +165,10 @@ enum CLIUpdateRunner {
                 )
             },
             readinessCheck: { await waitForBuyerServing() },
-            expectedAppIdentityAfterUpdate: { strategy, runningApp in
-                try CLIUpdateRunner.expectedAppIdentityAfterUpdate(
-                    strategy: strategy,
-                    runningApp: runningApp
-                )
+            expectedAppIdentityAfterUpdate: { _, _ in
+                // Malibu.app updates independently via Sparkle (`app-vX.Y.Z`) and is
+                // no longer mutated or pinned by macprovider-cli compatibility updates.
+                return nil
             },
             isUpdaterOwnedInstall: { url in
                 isUpdaterOwnedMalibuInstall(url)
@@ -610,7 +609,12 @@ enum CLIUpdateRunner {
               !previous.isEmpty else {
             return
         }
-        guard let next = expectedIdentity?.compatibilitySetID,
+        guard let expectedIdentity else {
+            // Malibu.app updates independently via Sparkle (`app-vX.Y.Z`) and is
+            // no longer pinned to macprovider-cli compatibility-set manifests.
+            return
+        }
+        guard let next = expectedIdentity.compatibilitySetID,
               isValidCompatibilitySetID(next),
               next != previous else {
             throw Error.appUpdateProofUnavailable

@@ -490,7 +490,8 @@ struct AutoUpdater: Sendable {
             // resolved and prepared, so R005 treats this recommendation as making
             // forward progress even if a later transient (drain/restart) fails.
             forwardProgressReached = true
-            if try markerStore.preflightInstalledMalibuAppReplacement() != nil,
+            if prepared.compatibilityManifest.malibuAppVersion != nil,
+               try markerStore.preflightInstalledMalibuAppReplacement() != nil,
                prepared.stagedMalibuApp == nil {
                 await fail(
                     updateID: updateID,
@@ -741,7 +742,8 @@ struct AutoUpdater: Sendable {
                 await failR005(target: target, phase: .eligibility, failure: .other, reason: "discovery_compatibility_target_mismatch")
                 return
             }
-            if try markerStore.preflightInstalledMalibuAppReplacement() != nil,
+            if prepared.compatibilityManifest.malibuAppVersion != nil,
+               try markerStore.preflightInstalledMalibuAppReplacement() != nil,
                prepared.stagedMalibuApp == nil {
                 await failR005(target: target, phase: .eligibility, failure: .other, reason: "signed_malibu_bundle_missing")
                 return
@@ -847,6 +849,7 @@ struct AutoUpdater: Sendable {
         guard let current = currentBinaryURL() else {
             throw AutoUpdateError.currentBinaryUnknown
         }
+        let includeMalibuApp = prepared.compatibilityManifest.malibuAppVersion != nil
         let marker = try markerStore.preserveReleaseRollbackBackup(
             binaryURL: current,
             updateID: updateID,
@@ -858,7 +861,8 @@ struct AutoUpdater: Sendable {
             discoveryHeadSHA256: discoveryHead?.digest,
             updateAuthorityMode: authorityMode,
             readinessTimeoutSeconds: prepared.compatibilityManifest.readinessTimeoutSeconds,
-            previousContinuousBatching: previousContinuousBatching
+            previousContinuousBatching: previousContinuousBatching,
+            includeMalibuApp: includeMalibuApp
         )
         tracker.marker = marker
         tracker.committedBackup = true
@@ -885,7 +889,8 @@ struct AutoUpdater: Sendable {
                     newBinary: prepared.newBinary,
                     to: current,
                     stagedMalibuApp: prepared.stagedMalibuApp,
-                    rollbackMarker: marker
+                    rollbackMarker: marker,
+                    includeMalibuApp: includeMalibuApp
                 )
             }
             if let activationCriticalSection {

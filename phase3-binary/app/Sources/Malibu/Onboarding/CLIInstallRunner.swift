@@ -127,30 +127,38 @@ enum CLIInstallRunner {
         onLogLine: @escaping @Sendable @MainActor (String) -> Void
     ) async throws {
         let scriptURL = try resolveInstallScriptURL()
-        let manifestURL = try resolveCompatibilityManifestURL()
-        let verifiedScript = try BundledInstallContractVerifier.verify(
-            scriptURL: scriptURL,
-            manifestURL: manifestURL
-        )
+        let verifiedScript: Data
+        let manifestURL = try? resolveCompatibilityManifestURL()
+        if let manifestURL {
+            verifiedScript = try BundledInstallContractVerifier.verify(
+                scriptURL: scriptURL,
+                manifestURL: manifestURL
+            )
+        } else {
+            verifiedScript = try verifiedUnpinnedInstallScriptData(at: scriptURL)
+        }
         let referralFileURL = try referralCode.map { try ReferralCodeFile.create(code: $0) }
         defer {
             if let referralFileURL { try? FileManager.default.removeItem(at: referralFileURL) }
         }
         let installPort = resolveInstallPort()
+        let bundledCLIPath = try? resolveBundledCLI()
+        // Standalone Sparkle-managed Malibu.app releases omit bundled CLI and
+        // compatibility-set.json; repair falls back to verified GitHub release.
+        let effectiveRepair = repairExistingInstall && bundledCLIPath != nil && manifestURL != nil
         let resolvedPin = try resolvedPinnedVersion(
             pinnedVersion: pinnedVersion,
-            repairExistingInstall: repairExistingInstall
+            repairExistingInstall: effectiveRepair
         )
-        let bundledCLIPath = repairExistingInstall ? try resolveBundledCLI() : nil
-        let bundledAppPath = repairExistingInstall ? Bundle.main.bundleURL : nil
+        let bundledAppPath = effectiveRepair ? Bundle.main.bundleURL : nil
         let environment = try installerEnvironment(
             parentEnvironment: ProcessInfo.processInfo.environment,
             installPort: installPort,
             pinnedVersion: resolvedPin,
             referralCodeFile: referralFileURL,
             replacingIncumbentProvider: replacingIncumbentProvider,
-            repairExistingInstall: repairExistingInstall,
-            bundledCLIPath: bundledCLIPath,
+            repairExistingInstall: effectiveRepair,
+            bundledCLIPath: effectiveRepair ? bundledCLIPath : nil,
             bundledAppPath: bundledAppPath
         )
         if let installPort {
@@ -643,6 +651,34 @@ enum CLIInstallRunner {
             throw Error.compatibilityManifestNotFound
         }
         return bundled
+    }
+
+    private static func verifiedUnpinnedInstallScriptData(at scriptURL: URL) throws -> Data {
+        let maxScriptBytes: off_t = 4 * 1024 * 1024
+        var info = stat()
+        guard Darwin.lstat(scriptURL.path, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_nlink == 1 else {
+            throw Error.installScriptNotFound
+        }
+        let fd = Darwin.open(scriptURL.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            throw Error.installScriptNotFound
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var opened = stat()
+        guard Darwin.fstat(fd, &opened) == 0,
+              opened.st_dev == info.st_dev,
+              opened.st_ino == info.st_ino,
+              (opened.st_mode & S_IFMT) == S_IFREG,
+              opened.st_size > 0,
+              opened.st_size <= maxScriptBytes else {
+            throw Error.installScriptNotFound
+        }
+        guard let data = try handle.readToEnd(), !data.isEmpty else {
+            throw Error.installScriptNotFound
+        }
+        return data
     }
 
     /// Port for `install.sh`: explicit env override, existing config, else a probed free port.

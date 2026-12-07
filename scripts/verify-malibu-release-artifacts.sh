@@ -20,12 +20,13 @@ die() {
   exit 1
 }
 
-[ $# -ge 2 ] || die "usage: $0 <Malibu.app path or Malibu-*.dmg> (--provider-tarball <tar.gz> | --expected-cli-sha256 <sha256> | --legacy-app-only-no-provider-tarball)"
+[ $# -ge 2 ] || die "usage: $0 <Malibu.app path or Malibu-*.dmg> (--provider-tarball <tar.gz> | --expected-cli-sha256 <sha256> | --standalone-app | --legacy-app-only-no-provider-tarball)"
 
 target="$1"
 shift
 provider_tarball=""
 expected_cli_sha256=""
+standalone_app=0
 legacy_app_only=0
 [ -e "$target" ] || die "missing: $target"
 
@@ -43,6 +44,11 @@ while [ "$#" -gt 0 ]; do
       expected_cli_sha256="$2"
       shift 2
       ;;
+    --standalone-app)
+      [ "$standalone_app" -eq 0 ] || die "--standalone-app specified more than once"
+      standalone_app=1
+      shift
+      ;;
     --legacy-app-only-no-provider-tarball)
       [ "$legacy_app_only" -eq 0 ] || die "--legacy-app-only-no-provider-tarball specified more than once"
       legacy_app_only=1
@@ -57,9 +63,10 @@ done
 identity_mode_count=0
 [ -n "$provider_tarball" ] && identity_mode_count=$((identity_mode_count + 1))
 [ -n "$expected_cli_sha256" ] && identity_mode_count=$((identity_mode_count + 1))
+[ "$standalone_app" -eq 1 ] && identity_mode_count=$((identity_mode_count + 1))
 [ "$legacy_app_only" -eq 1 ] && identity_mode_count=$((identity_mode_count + 1))
 [ "$identity_mode_count" -eq 1 ] ||
-  die "choose exactly one CLI identity mode: --provider-tarball, --expected-cli-sha256, or --legacy-app-only-no-provider-tarball"
+  die "choose exactly one CLI identity mode: --provider-tarball, --expected-cli-sha256, --standalone-app, or --legacy-app-only-no-provider-tarball"
 [ -z "$provider_tarball" ] || [ -f "$provider_tarball" ] || die "missing provider tarball: $provider_tarball"
 if [ -n "$expected_cli_sha256" ] && ! printf '%s\n' "$expected_cli_sha256" | grep -Eq '^[0-9a-fA-F]{64}$'; then
   die "--expected-cli-sha256 must be a 64-character hex digest"
@@ -143,15 +150,36 @@ verify_embedded_cli_identity() {
 verify_update_posture() {
   local app_path="$1"
   local malibu_links
+  local has_sparkle=0
 
-  python3 "$trust_anchor_helper" verify "$app_path" "$legacy_sparkle_key"
-  verify_embedded_cli_identity "$app_path"
-  if [ "$legacy_app_only" -eq 0 ]; then
+  if [ -d "$app_path/Contents/Frameworks/Sparkle.framework" ]; then
+    has_sparkle=1
+  fi
+  if [ "$standalone_app" -eq 1 ]; then
+    [ "$has_sparkle" -eq 1 ] || die "standalone Malibu.app must embed Sparkle.framework"
+    [ ! -e "$app_path/Contents/MacOS/macprovider-cli" ] ||
+      die "standalone Malibu.app must not embed macprovider-cli"
+    python3 "$trust_anchor_helper" verify --allow-sparkle "$app_path" "$legacy_sparkle_key"
     bash "$repo_root/scripts/check-hardened-runtime.sh" "$app_path"
+  else
+    if [ "$has_sparkle" -eq 1 ]; then
+      python3 "$trust_anchor_helper" verify --allow-sparkle "$app_path" "$legacy_sparkle_key"
+    else
+      python3 "$trust_anchor_helper" verify "$app_path" "$legacy_sparkle_key"
+    fi
+    verify_embedded_cli_identity "$app_path"
+    if [ "$legacy_app_only" -eq 0 ]; then
+      bash "$repo_root/scripts/check-hardened-runtime.sh" "$app_path"
+    fi
   fi
   malibu_links="$(/usr/bin/otool -L "$app_path/Contents/MacOS/Malibu")" ||
     die "could not inspect Malibu runtime linkage"
-  if printf '%s\n' "$malibu_links" | /usr/bin/grep -F Sparkle >/dev/null; then
+  if [ "$has_sparkle" -eq 1 ]; then
+    if ! printf '%s\n' "$malibu_links" | /usr/bin/grep -F Sparkle >/dev/null; then
+      die "Sparkle-enabled Malibu must link Sparkle.framework"
+    fi
+    codesign --verify --strict --verbose=2 "$app_path/Contents/Frameworks/Sparkle.framework"
+  elif printf '%s\n' "$malibu_links" | /usr/bin/grep -F Sparkle >/dev/null; then
     die "Malibu must not link a Sparkle runtime"
   fi
 }

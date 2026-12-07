@@ -44,8 +44,8 @@ if release.get("draft") is not False or release.get("prerelease") is not False:
     raise SystemExit("release must be public stable")
 if release.get("immutable") is not True:
     raise SystemExit("release must be immutable before Pearl recovery")
-if not isinstance(tag, str) or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
-    raise SystemExit("release tag must be vX.Y.Z")
+if not isinstance(tag, str) or not re.fullmatch(r"(?:app-)?v\d+\.\d+\.\d+", tag):
+    raise SystemExit("release tag must be app-vX.Y.Z or vX.Y.Z")
 if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
     raise SystemExit("release commit is invalid")
 required = {f"Malibu-{tag}.dmg", f"Malibu-{tag}.dmg.sha256", "appcast.xml"}
@@ -59,7 +59,7 @@ print(tag, commit)
 PY
 )"
 read -r tag commit <<< "$identity"
-[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$commit" =~ ^[0-9a-f]{40}$ ]] ||
+[[ "$tag" =~ ^(app-)?v[0-9]+\.[0-9]+\.[0-9]+$ && "$commit" =~ ^[0-9a-f]{40}$ ]] ||
   die "release identity verification failed"
 
 if git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then

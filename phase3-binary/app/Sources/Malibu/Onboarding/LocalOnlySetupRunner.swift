@@ -110,6 +110,10 @@ enum LocalOnlySetupRunner {
         if isSafeExecutable(at: bundled, fileManager: fileManager, requireOwnerPrivateChainUnder: nil) {
             return bundled
         }
+        let providerHome = homeDirectory.appendingPathComponent("macprovider/macprovider-cli")
+        if isSafeExecutable(at: providerHome, fileManager: fileManager, requireOwnerPrivateChainUnder: homeDirectory) {
+            return providerHome
+        }
         let userLocal = homeDirectory.appendingPathComponent(".local/bin/macprovider-cli")
         if isSafeExecutable(at: userLocal, fileManager: fileManager, requireOwnerPrivateChainUnder: homeDirectory) {
             return userLocal

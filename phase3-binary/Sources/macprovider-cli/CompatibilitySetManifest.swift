@@ -39,7 +39,8 @@ struct CompatibilitySetRollbackPlan: Equatable, Sendable {
 
     static func loadValidated(
         from url: URL,
-        includeEngine: Bool = false
+        includeEngine: Bool = false,
+        includeMalibuApp: Bool = true
     ) throws -> CompatibilitySetRollbackPlan {
         let data = try CompatibilitySetManifest.readTrustedRegularFile(url)
         do {
@@ -61,7 +62,7 @@ struct CompatibilitySetRollbackPlan: Equatable, Sendable {
         else {
             throw UpdateError.compatibilityManifestInvalid("updater_rollback_plan_fields")
         }
-        guard data == (try canonicalSupportedData(includeEngine: includeEngine)) else {
+        guard data == (try canonicalSupportedData(includeEngine: includeEngine, includeMalibuApp: includeMalibuApp)) else {
             throw UpdateError.compatibilityManifestInvalid("updater_rollback_plan_noncanonical_or_unsupported")
         }
         return CompatibilitySetRollbackPlan(
@@ -70,9 +71,32 @@ struct CompatibilitySetRollbackPlan: Equatable, Sendable {
         )
     }
 
-    static func canonicalSupportedData(includeEngine: Bool = false) throws -> Data {
-        let checkpoints = includeEngine ? stageBActivationCheckpoints : supportedActivationCheckpoints
-        let rollbackOrder = includeEngine ? stageBRollbackOrder : supportedRollbackOrder
+    static func activationCheckpoints(includeEngine: Bool = false, includeMalibuApp: Bool = true) -> [String] {
+        var checkpoints = [
+            "owned_resources_removed",
+            "owned_resources_activated",
+            "watchdog_script_activated",
+            "provider_plist_activated",
+        ]
+        if includeEngine { checkpoints.append("engine_plist_activated") }
+        checkpoints.append("watchdog_plist_activated")
+        if includeEngine { checkpoints.append("engine_binary_activated") }
+        checkpoints.append("binary_activated")
+        if includeMalibuApp { checkpoints.append("malibu_app_activated") }
+        return checkpoints
+    }
+
+    static func rollbackOrder(includeEngine: Bool = false, includeMalibuApp: Bool = true) -> [String] {
+        var order = ["release_resources", "catalog", "updater_rollback", "watchdog", "launchd"]
+        if includeMalibuApp { order.append("malibu_app") }
+        if includeEngine { order.append("malibu_engine") }
+        order.append("provider_cli")
+        return order
+    }
+
+    static func canonicalSupportedData(includeEngine: Bool = false, includeMalibuApp: Bool = true) throws -> Data {
+        let checkpoints = activationCheckpoints(includeEngine: includeEngine, includeMalibuApp: includeMalibuApp)
+        let rollbackOrder = rollbackOrder(includeEngine: includeEngine, includeMalibuApp: includeMalibuApp)
         var data = try JSONSerialization.data(withJSONObject: [
             "activation_checkpoints": checkpoints,
             "metadata_version": 1,
@@ -103,11 +127,11 @@ struct CompatibilityArtifactIndex: Equatable, Sendable {
         "coordinator",
         "coordinator_cli",
         "gateway",
-        "malibu_app",
         "pearl_metadata",
         "pearl_metadata_signature",
         "provider_cli",
     ]
+    static let optionalRoles = ["malibu_app"]
 
     struct Artifact: Equatable, Sendable {
         let name: String
@@ -164,8 +188,13 @@ struct CompatibilityArtifactIndex: Equatable, Sendable {
             throw UpdateError.compatibilityArtifactIndexInvalid("release_identity")
         }
 
-        guard let rawArtifacts = object["artifacts"] as? [String: Any],
-              Set(rawArtifacts.keys) == Set(requiredRoles)
+        guard let rawArtifacts = object["artifacts"] as? [String: Any] else {
+            throw UpdateError.compatibilityArtifactIndexInvalid("artifact_roles")
+        }
+        let presentRoles = Set(rawArtifacts.keys)
+        let allowedRoles = Set(requiredRoles).union(optionalRoles)
+        guard presentRoles.isSuperset(of: Set(requiredRoles)),
+              presentRoles.isSubset(of: allowedRoles)
         else {
             throw UpdateError.compatibilityArtifactIndexInvalid("artifact_roles")
         }
@@ -179,7 +208,7 @@ struct CompatibilityArtifactIndex: Equatable, Sendable {
         let releaseNames = Set(releaseAssetNames)
         var artifacts: [String: Artifact] = [:]
         var seenNames = Set<String>()
-        for role in requiredRoles {
+        for role in requiredRoles + optionalRoles where presentRoles.contains(role) {
             guard let row = rawArtifacts[role] as? [String: Any],
                   Set(row.keys) == Set(["name", "sha256"]),
                   let name = row["name"] as? String,
@@ -262,10 +291,18 @@ struct CompatibilitySetManifest: Equatable, Sendable {
     static let requiredExternalGates = ["coordinator_admission"]
     static let preservedStateInvariants = ["credentials", "identity", "operator_config"]
 
+    static func localActivationMembers(includeEngine: Bool, includeMalibuApp: Bool = true) -> [String] {
+        var members = ["catalog", "launchd"]
+        if includeMalibuApp { members.append("malibu_app") }
+        if includeEngine { members.append("malibu_engine") }
+        members.append(contentsOf: ["provider_cli", "release_resources", "updater_rollback", "watchdog"])
+        return members
+    }
+
     let compatibilitySetID: String
     let envelopeSHA256: String
     let version: String
-    let malibuAppVersion: String
+    let malibuAppVersion: String?
     let providerCLIVersion: String
     let includesMalibuEngine: Bool
     let malibuEngineVersion: String?
@@ -285,12 +322,13 @@ struct CompatibilitySetManifest: Equatable, Sendable {
         malibuAppVersion: String? = nil,
         providerCLIVersion: String? = nil,
         includesMalibuEngine: Bool = false,
-        malibuEngineVersion: String? = nil
+        malibuEngineVersion: String? = nil,
+        includeMalibuApp: Bool = true
     ) {
         self.compatibilitySetID = compatibilitySetID
         self.envelopeSHA256 = envelopeSHA256
         self.version = version
-        self.malibuAppVersion = malibuAppVersion ?? version
+        self.malibuAppVersion = includeMalibuApp ? (malibuAppVersion ?? version) : malibuAppVersion
         self.providerCLIVersion = providerCLIVersion ?? version
         self.includesMalibuEngine = includesMalibuEngine
         self.malibuEngineVersion = includesMalibuEngine ? (malibuEngineVersion ?? providerCLIVersion ?? version) : nil
@@ -303,7 +341,7 @@ struct CompatibilitySetManifest: Equatable, Sendable {
     static func isCanonicalCompatibilitySetID(_ value: String) -> Bool {
         guard value.utf8.count <= 256 else { return false }
         return value.range(
-            of: #"^[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,100}:v[0-9]+\.[0-9]+\.[0-9]+@[0-9a-f]{40}$"#,
+            of: #"^[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,100}:(?:engine-)?v[0-9]+\.[0-9]+\.[0-9]+@[0-9a-f]{40}$"#,
             options: .regularExpression
         ) != nil
     }
@@ -317,7 +355,15 @@ struct CompatibilitySetManifest: Equatable, Sendable {
               let colon = value[..<at].lastIndex(of: ":")
         else { return nil }
         let repository = String(value[..<colon])
-        let version = String(value[value.index(colon, offsetBy: 2)..<at])
+        let rawTag = String(value[value.index(after: colon)..<at])
+        let version: String
+        if rawTag.hasPrefix("engine-v") {
+            version = String(rawTag.dropFirst("engine-v".count))
+        } else if rawTag.hasPrefix("v") {
+            version = String(rawTag.dropFirst(1))
+        } else {
+            return nil
+        }
         guard version.range(of: #"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"#, options: .regularExpression) != nil,
               (try? AutoUpdateRecommendation.validate(version).normalized) == version
         else { return nil }
@@ -401,10 +447,10 @@ struct CompatibilitySetManifest: Equatable, Sendable {
         }
         try requireExactKeys(release, ["commit", "repository", "tag", "version"], "release")
         let version = try requirePattern(release["version"], #"^[0-9]+\.[0-9]+\.[0-9]+$"#, "release_version")
-        let tag = try requirePattern(release["tag"], #"^v[0-9]+\.[0-9]+\.[0-9]+$"#, "release_tag")
+        let tag = try requirePattern(release["tag"], #"^(?:engine-)?v[0-9]+\.[0-9]+\.[0-9]+$"#, "release_tag")
         let commit = try requirePattern(release["commit"], #"^[0-9a-f]{40}$"#, "release_commit")
         let repository = try requirePattern(release["repository"], #"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"#, "release_repository")
-        guard tag == "v\(version)" else {
+        guard tag == "v\(version)" || tag == "engine-v\(version)" else {
             throw UpdateError.compatibilityManifestInvalid("release_tag_version")
         }
         let compatibilitySetID = try requireTrimmedString(signed["compatibility_set_id"], "compatibility_set_id")
@@ -424,16 +470,20 @@ struct CompatibilitySetManifest: Equatable, Sendable {
             throw UpdateError.compatibilityManifestInvalid("components")
         }
         let includeEngine = components["malibu_engine"] != nil
+        let includeMalibuApp = components["malibu_app"] != nil
         var expectedComponentKeys: Set<String> = [
-            "catalog", "coordinator_admission", "launchd", "malibu_app", "provider_cli",
+            "catalog", "coordinator_admission", "launchd", "provider_cli",
             "updater_rollback", "watchdog",
         ]
+        if includeMalibuApp {
+            expectedComponentKeys.insert("malibu_app")
+        }
         if includeEngine {
             expectedComponentKeys.insert("malibu_engine")
         }
         try requireExactKeys(components, expectedComponentKeys, "components")
         let catalog = try validateCatalog(components["catalog"], payloadDirectory: payloadDirectory)
-        let malibuAppVersion = try validateMalibu(components["malibu_app"])
+        let malibuAppVersion = includeMalibuApp ? try validateMalibu(components["malibu_app"]) : nil
         let providerCLIVersion = try validateCLI(components["provider_cli"])
         if let expectedProviderVersion, providerCLIVersion != expectedProviderVersion {
             throw UpdateError.compatibilityManifestVersionMismatch(
@@ -451,10 +501,19 @@ struct CompatibilitySetManifest: Equatable, Sendable {
         try validateLaunchd(components["launchd"], payloadDirectory: payloadDirectory)
         try validateWatchdog(components["watchdog"], payloadDirectory: payloadDirectory)
         try validateAdmission(components["coordinator_admission"], version: version)
-        try validateUpdater(components["updater_rollback"], payloadDirectory: payloadDirectory, includeEngine: includeEngine)
+        try validateUpdater(
+            components["updater_rollback"],
+            payloadDirectory: payloadDirectory,
+            includeEngine: includeEngine,
+            includeMalibuApp: includeMalibuApp
+        )
         try validateLocalArtifactDirectory(payloadDirectory, includeEngine: includeEngine)
 
-        let transaction = try validateTransaction(signed["transaction"], includeEngine: includeEngine)
+        let transaction = try validateTransaction(
+            signed["transaction"],
+            includeEngine: includeEngine,
+            includeMalibuApp: includeMalibuApp
+        )
         return CompatibilitySetManifest(
             compatibilitySetID: compatibilitySetID,
             envelopeSHA256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
@@ -466,7 +525,8 @@ struct CompatibilitySetManifest: Equatable, Sendable {
             malibuAppVersion: malibuAppVersion,
             providerCLIVersion: providerCLIVersion,
             includesMalibuEngine: includeEngine,
-            malibuEngineVersion: malibuEngineVersion
+            malibuEngineVersion: malibuEngineVersion,
+            includeMalibuApp: includeMalibuApp
         )
     }
 
@@ -690,7 +750,12 @@ struct CompatibilitySetManifest: Equatable, Sendable {
         else { throw UpdateError.compatibilityManifestInvalid("admission_rollout") }
     }
 
-    private static func validateUpdater(_ raw: Any?, payloadDirectory: URL, includeEngine: Bool = false) throws {
+    private static func validateUpdater(
+        _ raw: Any?,
+        payloadDirectory: URL,
+        includeEngine: Bool = false,
+        includeMalibuApp: Bool = true
+    ) throws {
         guard let value = raw as? [String: Any] else { throw UpdateError.compatibilityManifestInvalid("updater") }
         try requireExactKeys(value, ["activation", "metadata", "metadata_version", "protocol"], "updater")
         try requireString(value["activation"], equals: "local", "updater_activation")
@@ -706,12 +771,20 @@ struct CompatibilitySetManifest: Equatable, Sendable {
             from: payloadDirectory.appendingPathComponent(
                 "compatibility-set-local/updater-rollback.json"
             ),
-            includeEngine: includeEngine
+            includeEngine: includeEngine,
+            includeMalibuApp: includeMalibuApp
         )
     }
 
-    private static func validateTransaction(_ raw: Any?, includeEngine: Bool = false) throws -> (leaseSeconds: Int, readinessSeconds: Int) {
-        let expectedMembers = includeEngine ? stageBLocalActivationMembers : localActivationMembers
+    private static func validateTransaction(
+        _ raw: Any?,
+        includeEngine: Bool = false,
+        includeMalibuApp: Bool = true
+    ) throws -> (leaseSeconds: Int, readinessSeconds: Int) {
+        let expectedMembers = localActivationMembers(
+            includeEngine: includeEngine,
+            includeMalibuApp: includeMalibuApp
+        )
         guard let value = raw as? [String: Any] else { throw UpdateError.compatibilityManifestInvalid("transaction") }
         try requireExactKeys(value, ["activation", "autoupdate_scope", "maintenance_lease", "membership", "preflight", "readiness_proof", "rollback"], "transaction")
         try requireString(value["activation"], equals: "crash_recoverable_local_activation_group", "activation")
