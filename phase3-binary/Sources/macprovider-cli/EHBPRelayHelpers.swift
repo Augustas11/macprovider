@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import MacProviderCore
 
@@ -82,8 +83,10 @@ final class EHBPWSResponseBox: @unchecked Sendable {
     private let endpointAdapter: RelayBlindEndpointAdapter?
     private var requestPlaintext: Data
     private var encryptor: EHBPResponseEncryptor
+    private var outputHasher = SHA256()
     private var emittedHeader = false
     static let ssePaddingBucketBytes = 256
+    static let settlementOutputPrefix = "ehbp-output-sha256:"
 
     init(
         responseContext: EHBPServerResponseContext,
@@ -181,7 +184,20 @@ final class EHBPWSResponseBox: @unchecked Sendable {
         return emittedHeader
     }
 
+    /// Returns the deterministic ASCII settlement output string committing to
+    /// the SHA-256 of every sealed EHBP ciphertext frame emitted on the wire.
+    /// Both provider and coordinator compute this identical value without
+    /// exposing plaintext to the coordinator.
+    func settlementOutputContent() -> String {
+        lock.lock()
+        let digest = outputHasher.finalize()
+        lock.unlock()
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return Self.settlementOutputPrefix + hex
+    }
+
     private func formatLocked(_ frame: Data) -> String {
+        outputHasher.update(data: frame)
         let encoded = frame.base64EncodedString()
         if !emittedHeader {
             emittedHeader = true

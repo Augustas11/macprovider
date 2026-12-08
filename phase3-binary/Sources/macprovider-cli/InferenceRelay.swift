@@ -1513,6 +1513,9 @@ actor InferenceRelay {
         }
         let ttftMs = timeline.receiptTTFTMilliseconds(.nonStreamed)
         let terminalStateTSUnixMS = Int64(Date().timeIntervalSince1970 * 1000)
+        let nonStreamDelivered: DeliveredOutput = ehbpResponseBox.map {
+            .completeSnapshot(content: $0.settlementOutputContent(), toolCalls: nil, finishReason: "")
+        } ?? .complete
         let receiptHeader = Self.buildReceiptHeader(
             receiptBuilder: receiptBuilder,
             providerID: receiptProviderID,
@@ -1526,7 +1529,8 @@ actor InferenceRelay {
             runtimeSettlementEligible: modelRuntime.isSettlementReceiptEligible,
             settlementRuntimeSource: modelRuntime.settlementRuntimeSource,
             relayBlindSuppressed: relayBlindClaim != nil,
-            terminalStateTSUnixMS: terminalStateTSUnixMS
+            terminalStateTSUnixMS: terminalStateTSUnixMS,
+            deliveredOutput: nonStreamDelivered
         )
         if state.markTerminalSent() {
             var endFrame: [String: Any] = [
@@ -2161,13 +2165,13 @@ actor InferenceRelay {
                         relayBlindSuppressed: relayBlindClaim != nil,
                         terminalState: "buyer_cancel",
                         terminalStateTSUnixMS: terminalStateTSUnixMS,
-                        deliveredOutput: deliveredContent.map { .prefix($0) } ?? .unknown
+                        deliveredOutput: ehbpResponseBox.map { .prefix($0.settlementOutputContent()) } ?? (deliveredContent.map { .prefix($0) } ?? .unknown)
                     )
                     var endFrame: [String: Any] = [
                         "type": "inference_response_end",
                         "request_id": requestID,
                         "status": "cancelled",
-                        "chunks_sent": privacySealer == nil ? chunksSent : state.chunksSent,
+                        "chunks_sent": (privacySealer == nil && ehbpResponseBox == nil) ? chunksSent : state.chunksSent,
                         "usage": usage(cancelled),
                         "terminal_state_ts_unix_ms": terminalStateTSUnixMS,
                     ]
@@ -2249,7 +2253,12 @@ actor InferenceRelay {
                     snapshot: handle.snapshot,
                     settlementMetadata: settlementMetadata
                 )
-                let deliveredOutput = batcher.deliveredCompleteOutput(sent: chunksSent, completion: completion) ?? .unknown
+                let deliveredOutput: DeliveredOutput
+                if let ehbpResponseBox {
+                    deliveredOutput = .completeSnapshot(content: ehbpResponseBox.settlementOutputContent(), toolCalls: nil, finishReason: "")
+                } else {
+                    deliveredOutput = batcher.deliveredCompleteOutput(sent: chunksSent, completion: completion) ?? .unknown
+                }
                 let ttftMs = timeline.receiptTTFTMilliseconds(.streamed)
                 let receiptHeader = Self.buildReceiptHeader(
                     receiptBuilder: receiptBuilder,

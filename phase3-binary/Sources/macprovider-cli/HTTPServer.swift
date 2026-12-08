@@ -1384,7 +1384,8 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     maxPlaintextBytes: maxBodyBytes
                 )
                 try Self.validateEHBPExpectedModelHeader(
-                    requestHead?.headers.first(name: "X-Malibu-Expected-Model"),
+                    requestHead?.headers.first(name: "X-Malibu-Expected-Model")
+                        ?? requestHead?.headers.first(name: "X-Malibu-Model"),
                     plaintextJSON: decrypted.plaintext
                 )
                 data = decrypted.plaintext
@@ -1410,6 +1411,37 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 return
             }
         }
+        // Build the EHBP response encryptor immediately after decrypt so every
+        // post-decrypt validation error (Messages, Responses, Chat) is sealed
+        // and never echoes decrypted request text in cleartext (SPEC-054).
+        let ehbpBox: EHBPEncryptorBox?
+        if let ehbpResponseContext {
+            do {
+                ehbpBox = try EHBPEncryptorBox(context: ehbpResponseContext, keyID: ehbpIdentity.keyFingerprint)
+            } catch {
+                writeError(context: context, status: .internalServerError, message: "Failed to initialize EHBP response encryption", code: "ehbp_encryptor_failed")
+                return
+            }
+        } else {
+            ehbpBox = nil
+        }
+        let writePostDecryptRawJSON: (HTTPResponseStatus, Data) -> Void = { status, payload in
+            if let ehbpBox, let sealed = try? ehbpBox.sealFull(payload) {
+                writeRawJSON(context: context, status: status, data: sealed, extraHeaders: ehbpBox.responseHeaders)
+            } else if ehbpBox != nil {
+                self.writeError(context: context, status: .internalServerError, message: "Failed to encrypt EHBP error response", code: "ehbp_encryptor_failed")
+            } else {
+                writeRawJSON(context: context, status: status, data: payload)
+            }
+        }
+        let writePostDecryptAPIError: (APIError) -> Void = { apiErr in
+            if let ehbpBox {
+                ResponseWriter(context: context, retryAfterSeconds: self.queueWaitRetryAfterSeconds, ehbpBox: ehbpBox)
+                    .writeAPIError(apiErr)
+            } else {
+                self.writeAPIError(context: context, apiErr)
+            }
+        }
         var messagesAdapter: LocalAnthropicMessagesAdapter?
         if messages {
             do {
@@ -1418,13 +1450,13 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 data = adapter.chatRequestBody
                 messagesAdapter = adapter
             } catch let error as LocalAnthropicMessagesError {
-                writeRawJSON(context: context, status: .badRequest, data: error.errorBody)
+                writePostDecryptRawJSON(.badRequest, error.errorBody)
                 return
             } catch let error as APIError {
-                writeAPIError(context: context, error)
+                writePostDecryptAPIError(error)
                 return
             } catch {
-                writeError(context: context, status: .badRequest, message: "Invalid Messages request", code: "invalid_request")
+                writePostDecryptAPIError(APIError(status: 400, message: "Invalid Messages request", code: "invalid_request"))
                 return
             }
         }
@@ -1436,26 +1468,15 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 data = adapter.chatRequestBody
                 responsesAdapter = adapter
             } catch let error as LocalResponsesError {
-                writeRawJSON(context: context, status: .badRequest, data: error.errorBody)
+                writePostDecryptRawJSON(.badRequest, error.errorBody)
                 return
             } catch let error as APIError {
-                writeAPIError(context: context, error)
+                writePostDecryptAPIError(error)
                 return
             } catch {
-                writeError(context: context, status: .badRequest, message: "Invalid Responses request", code: "invalid_request")
+                writePostDecryptAPIError(APIError(status: 400, message: "Invalid Responses request", code: "invalid_request"))
                 return
             }
-        }
-        let ehbpBox: EHBPEncryptorBox?
-        if let ehbpResponseContext {
-            do {
-                ehbpBox = try EHBPEncryptorBox(context: ehbpResponseContext, keyID: ehbpIdentity.keyFingerprint)
-            } catch {
-                writeError(context: context, status: .internalServerError, message: "Failed to initialize EHBP response encryption", code: "ehbp_encryptor_failed")
-                return
-            }
-        } else {
-            ehbpBox = nil
         }
         let writer = ResponseWriter(
             context: context,
@@ -2020,7 +2041,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         } catch let refusal as WarmRoutingRefusal {
             // SPEC-001-R016: no `warm` member serves the named model. Nothing
             // ran, so no receipt and no buyer error count.
-            writeAPIError(context: context, refusal.error)
+            writePostDecryptAPIError(refusal.error)
         } catch let parseError as APIError {
             if localLease == nil {
                 Task { [providerStatus] in
@@ -2028,7 +2049,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 }
             }
             if let request = parsedRequest, !request.stream {
-                let writer = ResponseWriter(context: context, retryAfterSeconds: queueWaitRetryAfterSeconds)
+                let writer = ResponseWriter(context: context, retryAfterSeconds: queueWaitRetryAfterSeconds, ehbpBox: ehbpBox)
                 do {
                     // Parse-error path: the request failed to validate
                     // before any runtime snapshot was taken, so no

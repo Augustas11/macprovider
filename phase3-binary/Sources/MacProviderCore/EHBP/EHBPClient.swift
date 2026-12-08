@@ -304,7 +304,7 @@ public final class EHBPClient: @unchecked Sendable {
             responseNonce: responseNonce,
             encryptedData: data,
             requireFrame: httpResponse.statusCode < 400,
-            requireFinalFrame: httpResponse.statusCode < 400
+            requireFinalFrame: true
         )
         return (decryptedData, Self.sanitizedResponse(httpResponse))
     }
@@ -392,7 +392,7 @@ public final class EHBPClient: @unchecked Sendable {
             throw error
         }
         decryptorState.requiresFrame = httpResponse.statusCode < 400
-        decryptorState.requiresFinalFrame = httpResponse.statusCode < 400
+        decryptorState.requiresFinalFrame = true
 
         let actor = PullDrivenResponseDecryptor(
             iterator: iterator,
