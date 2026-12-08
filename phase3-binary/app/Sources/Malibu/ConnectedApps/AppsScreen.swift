@@ -226,8 +226,19 @@ struct AppsScreen: View {
 
     private var step1PickApp: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("1. Pick an app")
-                .font(.headline)
+            HStack(alignment: .firstTextBaseline) {
+                Text("1. Pick an app")
+                    .font(.headline)
+                Spacer()
+                Button(catalog.detecting ? "Checking…" : "Recheck") {
+                    Task { await catalog.redetect() }
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .disabled(catalog.detecting)
+                .help("Look again for Claude Code, Hermes, and the other app CLIs")
+                .accessibilityIdentifier("malibu.apps.recheck-harnesses")
+            }
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 148), spacing: 10)], spacing: 10) {
                 ForEach(CodingAppChoice.allCases) { app in
