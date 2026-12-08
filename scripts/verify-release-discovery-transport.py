@@ -115,7 +115,14 @@ def verify_release(args: argparse.Namespace, sequence: int) -> None:
             fail(f"release asset digest differs for {name}")
 
 
-def verify_artifact_index(args: argparse.Namespace) -> None:
+def accepted_repositories(repository: str, allow_legacy: bool) -> set[str]:
+    repos = {repository}
+    if allow_legacy and repository == "MalibuAI/malibu-apple":
+        repos.add("Augustas11/macprovider")
+    return repos
+
+
+def verify_artifact_index(args: argparse.Namespace) -> str:
     value = load_json(args.artifact_index, "artifact index", canonical_required=True)
     expected_fields = {
         "artifacts",
@@ -128,9 +135,11 @@ def verify_artifact_index(args: argparse.Namespace) -> None:
     }
     if set(value) != expected_fields or value.get("schema_version") != ARTIFACT_INDEX_SCHEMA:
         fail("artifact index schema or fields are invalid")
-    expected_set = f"{args.repository}:{args.target_tag}@{args.target_commit}"
+    actual_repo = value.get("repository")
+    allowed_repos = accepted_repositories(args.repository, args.allow_expired)
+    expected_set = f"{actual_repo}:{args.target_tag}@{args.target_commit}"
     if (
-        value.get("repository") != args.repository
+        actual_repo not in allowed_repos
         or value.get("tag") != args.target_tag
         or value.get("commit") != args.target_commit
         or value.get("compatibility_set_id") != expected_set
@@ -141,9 +150,10 @@ def verify_artifact_index(args: argparse.Namespace) -> None:
         fail("artifact index compatibility-manifest digest is invalid")
     if not isinstance(value.get("artifacts"), dict):
         fail("artifact index artifact inventory is invalid")
+    return expected_set
 
 
-def verify_head(args: argparse.Namespace) -> int:
+def verify_head(args: argparse.Namespace, expected_set: str) -> int:
     envelope = load_json(args.head, "discovery envelope", canonical_required=True)
     if set(envelope) != {"schema_version", "signed"} or envelope.get("schema_version") != ENVELOPE_SCHEMA:
         fail("discovery envelope schema or fields are invalid")
@@ -167,7 +177,6 @@ def verify_head(args: argparse.Namespace) -> int:
         fail("release sequence is invalid")
     if sequence <= args.minimum_sequence:
         fail("release sequence did not advance")
-    expected_set = f"{args.repository}:{args.target_tag}@{args.target_commit}"
     if signed.get("target_compatibility_set_id") != expected_set:
         fail("signed discovery target differs from the versioned release")
     index_digest = signed.get("target_artifact_index_sha256")
@@ -243,8 +252,8 @@ def main() -> None:
     for path in (args.head, args.signature, args.artifact_index, args.public_key):
         if not path.is_file() or path.is_symlink():
             fail(f"input is absent or unsafe: {path}")
-    verify_artifact_index(args)
-    sequence = verify_head(args)
+    expected_set = verify_artifact_index(args)
+    sequence = verify_head(args, expected_set)
     verify_release(args, sequence)
     print(sequence)
 
