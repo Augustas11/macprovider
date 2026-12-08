@@ -43,7 +43,6 @@ PEARL_UNSIGNED_NAMES = {
     "gateway-linux-amd64",
 }
 MACOS_UNSIGNED_NAMES = {
-    "Malibu.app.tar.gz",
     "release-toolchain.json",
 }
 UNSIGNED_PARTS = {

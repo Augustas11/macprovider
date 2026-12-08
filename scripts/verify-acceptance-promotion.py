@@ -210,9 +210,16 @@ def verify_directory(args: argparse.Namespace) -> None:
         for feed_name in conditional_feeds
         if (record := feed_record(root / "release.json", feed_name)) is not None
     }
+    regular(root / "compatibility-set.json", "compatibility manifest")
+    compatibility = load_json(root / "compatibility-set.json", "compatibility manifest")
+    compatibility_components = (
+        compatibility.get("signed", {}).get("components")
+        if isinstance(compatibility.get("signed"), dict)
+        else None
+    )
+    include_malibu_app = isinstance(compatibility_components, dict) and "malibu_app" in compatibility_components
     required_release_names = {
         f"macprovider-cli-{args.tag}-darwin-arm64.tar.gz",
-        f"Malibu-{args.tag}.dmg",
         "release-toolchain.json",
         "compatibility-set.json",
         "release.json",
@@ -231,6 +238,8 @@ def verify_directory(args: argparse.Namespace) -> None:
         "macprovider-release-discovery.json.sig",
         "release-provenance.json",
     }
+    if include_malibu_app:
+        required_release_names.add(f"Malibu-{args.tag}.dmg")
     for feed_name in bound_feed_records:
         required_release_names |= conditional_feeds[feed_name]
     if set(release_names) != required_release_names:
@@ -276,6 +285,7 @@ def verify_directory(args: argparse.Namespace) -> None:
         fail("release provenance is not bound to a stable production target")
 
     pearl = load_json(root / "pearl-release.json", "Pearl metadata")
+    regular(root / "compatibility-set.json", "compatibility manifest")
     compatibility = load_json(root / "compatibility-set.json", "compatibility manifest")
     try:
         signed = compatibility["signed"]

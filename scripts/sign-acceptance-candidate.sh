@@ -53,7 +53,7 @@ if [[ "$promotion_ready" == true ]]; then
   release_prerelease=false
 fi
 
-for command in python3 security codesign lipo xcrun ditto hdiutil tar shasum spctl base64 "$openssl_bin"; do
+for command in python3 security codesign lipo xcrun ditto tar shasum base64 "$openssl_bin"; do
   command -v "$command" >/dev/null 2>&1 || die "required command is unavailable: $command"
 done
 for path in "$metadata" "$compatibility" "$artifact_index" "$release_discovery" "$code_identity" "$keychain_helper" "$acceptance_public_key"; do
@@ -69,13 +69,11 @@ for secret in \
   APPLE_NOTARY_PASSWORD \
   APPLE_NOTARY_TEAM_ID \
   MACPROVIDER_RELEASE_SIGNING_KEY_PEM \
-  MACPROVIDER_ACCEPTANCE_SIGNING_KEY_PEM \
-  MALIBU_APP_ATTEST_PROFILE_BASE64; do
+  MACPROVIDER_ACCEPTANCE_SIGNING_KEY_PEM; do
   [[ -n "${!secret:-}" ]] || die "protected secret is required: $secret"
 done
 
 cli_unsigned="$unsigned_dir/phase3-binary-m4-${tag}.tar.gz"
-app_unsigned="$unsigned_dir/Malibu.app.tar.gz"
 toolchain="$unsigned_dir/release-toolchain.json"
 coordinator="$unsigned_dir/coordinator-linux-amd64"
 coordinator_cli="$unsigned_dir/coordinator-cli-linux-amd64"
@@ -113,7 +111,6 @@ cb_policy_unsigned="$unsigned_dir/continuous-batching-policy.json"
 cb_policy_sig_unsigned="$unsigned_dir/continuous-batching-policy.json.sig"
 macos_unsigned_assets=(
   --asset "phase3-binary-m4-${tag}.tar.gz=$cli_unsigned"
-  --asset "Malibu.app.tar.gz=$app_unsigned"
   --asset "release-toolchain.json=$toolchain"
 )
 pearl_unsigned_assets=(
@@ -230,32 +227,14 @@ cmp "$signing_tmp/release-public.pem" "$release_public_key" ||
   die "release private key does not match the committed compatibility public key"
 
 python3 "$metadata" validate-archive --input "$cli_unsigned" --forbid-links
-python3 "$metadata" validate-archive --input "$app_unsigned"
 cli_work="$signing_tmp/cli"
-app_work="$signing_tmp/app"
-mkdir "$cli_work" "$app_work"
+mkdir "$cli_work"
 tar -xzf "$cli_unsigned" -C "$cli_work"
-tar -xzf "$app_unsigned" -C "$app_work"
 [[ -x "$cli_work/macprovider-cli" && ! -L "$cli_work/macprovider-cli" ]] || die "candidate CLI is absent or unsafe"
 [[ -f "$cli_work/compatibility-set.json" && ! -L "$cli_work/compatibility-set.json" ]] ||
   die "PR589 compatibility-set manifest is absent"
 [[ -d "$cli_work/compatibility-set-local" && ! -L "$cli_work/compatibility-set-local" ]] ||
   die "PR589 local compatibility set is absent"
-app_root_count="$(find "$app_work" -mindepth 1 -maxdepth 1 -print | wc -l | tr -d ' ')"
-[[ "$app_root_count" == 1 && -d "$app_work/Malibu.app" ]] ||
-  die "Malibu archive must contain exactly one Malibu.app root"
-app="$app_work/Malibu.app"
-[[ -d "$app/Contents/MacOS" && -d "$app/Contents/Resources" ]] || die "Malibu.app structure is invalid"
-# SPEC-025 §3.3: the protected signer independently binds the app stamp to
-# the tag before any signature is produced.
-app_info="$app/Contents/Info.plist"
-[[ -f "$app_info" && ! -L "$app_info" ]] || die "Malibu.app Info.plist is absent or unsafe"
-app_expected_stamp="$(bash "$root/scripts/malibu-app-version.sh" "$tag")" ||
-  die "tag has no Malibu.app version stamp"
-app_actual_stamp="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app_info") $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app_info")" ||
-  die "Malibu.app Info.plist lacks version or build"
-[[ "$app_actual_stamp" == "$app_expected_stamp" ]] ||
-  die "Malibu.app version/build $app_actual_stamp does not match $tag ($app_expected_stamp)"
 
 python3 "$metadata" validate-provider-payload --directory "$cli_work"
 # The provider payload stays at exactly nine catalog names. Reconstruct the
@@ -287,7 +266,7 @@ python3 "$compatibility" validate \
   --payload-directory "$cli_work" \
   --expected-tag "$tag" \
   --expected-commit "$candidate_commit" \
-  --expected-malibu-app-version "${app_expected_stamp%% *}" \
+  --decouple-malibu-app \
   --expected-provider-admission-policy "$provider_admission_policy"
 python3 "$compatibility" sign \
   --input "$cli_work/compatibility-set.json" \
@@ -300,7 +279,7 @@ python3 "$compatibility" validate \
   --public-key "$release_public_key" \
   --expected-tag "$tag" \
   --expected-commit "$candidate_commit" \
-  --expected-malibu-app-version "${app_expected_stamp%% *}" \
+  --decouple-malibu-app \
   --expected-provider-admission-policy "$provider_admission_policy" \
   --openssl "$openssl_bin"
 
@@ -386,116 +365,6 @@ fi
   --wait
 rm -f "$cli_notary"
 
-# Embed the CLI runtime notices before the app bundle is signed.
-test -s "$cli_work/THIRD-PARTY-NOTICES.txt"
-install -m 0644 "$cli_work/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
-cmp "$cli_work/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
-install -m 0755 "$cli_work/macprovider-cli" "$app/Contents/MacOS/macprovider-cli"
-if [[ -f "$cli_work/malibu-engine" ]]; then
-  install -m 0755 "$cli_work/malibu-engine" "$app/Contents/MacOS/malibu-engine"
-fi
-install -m 0644 "$cli_work/compatibility-set.json" "$app/Contents/Resources/compatibility-set.json"
-cmp "$cli_work/compatibility-set.json" "$app/Contents/Resources/compatibility-set.json"
-[[ -d "$cli_work/catalog-release" && ! -L "$cli_work/catalog-release" ]] ||
-  die "PR589 catalog-release is absent"
-rm -rf "$app/Contents/Resources/compatibility-set-local" "$app/Contents/Resources/catalog-release"
-cp -R "$cli_work/compatibility-set-local" "$app/Contents/Resources/compatibility-set-local"
-cp -R "$cli_work/catalog-release" "$app/Contents/Resources/catalog-release"
-# Malibu.app's bundled macprovider-cli loads MLX Metal kernels and SwiftPM
-# resources from files adjacent to it in Contents/MacOS, exactly like the
-# standalone tarball payload assembled below. Copy them in before the app is
-# signed/notarized/stapled so they are sealed into the shipped bundle; without
-# them the app-bundled CLI cannot run MLX Metal inference.
-[[ -f "$cli_work/mlx.metallib" && ! -L "$cli_work/mlx.metallib" ]] ||
-  die "provider payload lacks mlx.metallib for the Malibu.app bundle"
-install -m 0644 "$cli_work/mlx.metallib" "$app/Contents/MacOS/mlx.metallib"
-app_resource_bundle_count=0
-for provider_bundle in mlx-swift_Cmlx.bundle swift-nio_NIOPosix.bundle; do
-  if [[ -d "$cli_work/$provider_bundle" && ! -L "$cli_work/$provider_bundle" ]]; then
-    rm -rf "$app/Contents/MacOS/$provider_bundle"
-    cp -R "$cli_work/$provider_bundle" "$app/Contents/MacOS/$provider_bundle"
-    app_resource_bundle_count=$((app_resource_bundle_count + 1))
-  fi
-done
-[[ "$app_resource_bundle_count" -gt 0 ]] ||
-  die "Malibu.app payload lacks a SwiftPM resource bundle"
-# Sign the copied MLX Metal library and every nested SwiftPM resource bundle
-# with the Developer ID identity BEFORE the outer app sign, matching release.yml.
-# The outer app sign is non-deep (to preserve the already-signed embedded CLI
-# bytes), so these nested payloads must carry their own signatures or
-# `codesign --verify --strict --deep` and Apple notarization reject the app.
-codesign --force \
-  --timestamp \
-  --keychain "$keychain" \
-  --sign "$signing_identity" \
-  "$app/Contents/MacOS/mlx.metallib"
-while IFS= read -r -d '' nested_bundle; do
-  codesign --force \
-    --timestamp \
-    --keychain "$keychain" \
-    --sign "$signing_identity" \
-    "$nested_bundle"
-done < <(find "$app/Contents/MacOS" -mindepth 1 -maxdepth 1 -type d -name '*.bundle' -print0)
-if [[ -d "$app/Contents/Frameworks/Sparkle.framework" ]]; then
-  bash "$root/scripts/sign-malibu-sparkle-framework.sh" "$app" "$signing_identity" "$keychain"
-fi
-embedded_cli_sha256="$(shasum -a 256 "$app/Contents/MacOS/macprovider-cli" | awk '{print $1}')"
-embedded_engine_sha256=""
-if [[ -f "$app/Contents/MacOS/malibu-engine" ]]; then
-  embedded_engine_sha256="$(shasum -a 256 "$app/Contents/MacOS/malibu-engine" | awk '{print $1}')"
-fi
-# Embed the App Attest profile and sign Malibu.app with the entitlements
-# derived from it. The embedded CLI keeps no entitlements.
-app_attest_profile="$signing_tmp/malibu-app-attest.provisionprofile"
-malibu_entitlements="$signing_tmp/Malibu-release.entitlements"
-( umask 077; printf '%s' "$MALIBU_APP_ATTEST_PROFILE_BASE64" | base64 -d > "$app_attest_profile" )
-python3 "$root/scripts/prepare-malibu-app-attest-signing.py" prepare \
-  --profile "$app_attest_profile" \
-  --team "$APPLE_NOTARY_TEAM_ID" \
-  --base "$root/phase3-binary/app/Malibu.entitlements" \
-  --app "$app" \
-  --out "$malibu_entitlements"
-codesign --force \
-  --options runtime \
-  --timestamp \
-  --entitlements "$malibu_entitlements" \
-  --keychain "$keychain" \
-  --sign "$signing_identity" \
-  "$app"
-python3 "$root/scripts/prepare-malibu-app-attest-signing.py" verify \
-  --app "$app" \
-  --team "$APPLE_NOTARY_TEAM_ID" \
-  --entitlements "$malibu_entitlements" \
-  --profile "$app_attest_profile"
-[[ "$(shasum -a 256 "$app/Contents/MacOS/macprovider-cli" | awk '{print $1}')" == "$embedded_cli_sha256" ]] ||
-  die "outer Malibu signing changed the already-signed embedded CLI"
-if [[ -n "$embedded_engine_sha256" ]]; then
-  [[ "$(shasum -a 256 "$app/Contents/MacOS/malibu-engine" | awk '{print $1}')" == "$embedded_engine_sha256" ]] ||
-    die "outer Malibu signing changed the already-signed embedded engine"
-  codesign --verify --strict --verbose=2 \
-    -R="identifier \"live.malibu.provider.engine\" and anchor apple generic and certificate leaf[subject.OU] = \"$APPLE_NOTARY_TEAM_ID\"" \
-    "$app/Contents/MacOS/malibu-engine" ||
-    die "bundled engine designated requirement is not pinned to the release Team ID"
-fi
-"$root/scripts/require-cli-se-entitlements.sh" "$app/Contents/MacOS/macprovider-cli"
-"$root/scripts/check-hardened-runtime.sh" "$app"
-codesign --verify --strict --verbose=2 --deep "$app"
-app_notary="$signing_tmp/Malibu-notary.zip"
-/usr/bin/ditto -c -k --keepParent "$app" "$app_notary"
-"$root/scripts/notarytool-submit-with-retry.sh" "$app_notary" \
-  --apple-id "$APPLE_NOTARY_APPLE_ID" \
-  --password "$APPLE_NOTARY_PASSWORD" \
-  --team-id "$APPLE_NOTARY_TEAM_ID" \
-  --wait
-rm -f "$app_notary"
-xcrun stapler staple "$app"
-xcrun stapler validate "$app"
-spctl -a -vvv -t exec "$app"
-# Fail closed if the shipped app bundle is missing the adjacent MLX Metal
-# library the bundled CLI needs (mirrors verify-tier2-provider-release.sh so a
-# packaging regression can never reach a published DMG again).
-[[ -f "$app/Contents/MacOS/mlx.metallib" ]] ||
-  die "signed Malibu.app lacks adjacent mlx.metallib for the bundled macprovider-cli"
 # Every metallib this candidate ships carries every kernel the pinned MLX core
 # loads by name (CLI 1.8.254 shipped without gather_mm_offsets), judged by the
 # candidate commit's own manifest.
@@ -508,19 +377,15 @@ else
     "https://raw.githubusercontent.com/$repository/$candidate_commit/$mlx_manifest_path" -o "$mlx_manifest" ||
     die "cannot read $mlx_manifest_path at candidate commit $candidate_commit"
 fi
-mlx_shipped_metallibs=("$cli_work/mlx.metallib" "$app/Contents/MacOS/mlx.metallib")
-for bundled_metallib in \
-  "$cli_work/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib" \
-  "$app/Contents/MacOS/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib"; do
-  [[ -f "$bundled_metallib" ]] && mlx_shipped_metallibs+=("$bundled_metallib")
-done
+mlx_shipped_metallibs=("$cli_work/mlx.metallib")
+bundled_metallib="$cli_work/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib"
+[[ -f "$bundled_metallib" ]] && mlx_shipped_metallibs+=("$bundled_metallib")
 python3 "$root/scripts/mlx-metallib-kernels.py" check \
   --manifest "$mlx_manifest" "${mlx_shipped_metallibs[@]}" ||
   die "a shipped metallib lacks kernels the pinned MLX core loads by name"
 
 mkdir "$output_dir"
 provider_asset="$output_dir/macprovider-cli-${tag}-darwin-arm64.tar.gz"
-malibu_asset="$output_dir/Malibu-${tag}.dmg"
 provider_archive_members=(
   macprovider-cli
   mlx.metallib
@@ -555,27 +420,12 @@ python3 "$code_identity" \
   --binary-version "$provider_cli_version" \
   --expect-sha256 "$(shasum -a 256 "$cli_work/macprovider-cli" | awk '{print $1}')" \
   --output "$provider_code_identity"
-dmg_stage="$signing_tmp/dmg"
-mkdir "$dmg_stage"
-cp -R "$app" "$dmg_stage/Malibu.app"
-ln -s /Applications "$dmg_stage/Applications"
-hdiutil create -volname Malibu -srcfolder "$dmg_stage" -ov -format UDZO "$malibu_asset"
-codesign --sign "$signing_identity" --keychain "$keychain" --timestamp "$malibu_asset"
-"$root/scripts/notarytool-submit-with-retry.sh" "$malibu_asset" \
-  --apple-id "$APPLE_NOTARY_APPLE_ID" \
-  --password "$APPLE_NOTARY_PASSWORD" \
-  --team-id "$APPLE_NOTARY_TEAM_ID" \
-  --wait
-xcrun stapler staple "$malibu_asset"
-xcrun stapler validate "$malibu_asset"
 # install.sh refuses any release asset above RELEASE_ASSET_MAX_BYTES.
 release_asset_max_bytes="$(sed -n 's/^RELEASE_ASSET_MAX_BYTES=\([0-9][0-9]*\)$/\1/p' "$root/phase3-binary/dist/install.sh")"
 [[ "$release_asset_max_bytes" =~ ^[0-9]+$ ]] || die "install.sh RELEASE_ASSET_MAX_BYTES not found"
-for sized_asset in "$provider_asset" "$malibu_asset"; do
-  sized_bytes="$(wc -c <"$sized_asset" | tr -d ' ')"
-  (( sized_bytes < release_asset_max_bytes )) ||
-    die "$(basename "$sized_asset") is $sized_bytes bytes; install.sh accepts at most $release_asset_max_bytes"
-done
+sized_bytes="$(wc -c <"$provider_asset" | tr -d ' ')"
+(( sized_bytes < release_asset_max_bytes )) ||
+  die "$(basename "$provider_asset") is $sized_bytes bytes; install.sh accepts at most $release_asset_max_bytes"
 
 pearl_binary_args=()
 pearl_artifact_args=()
@@ -644,7 +494,6 @@ fi
 
 artifact_arguments=(
   --artifact "provider_cli=$provider_asset"
-  --artifact "malibu_app=$malibu_asset"
   ${pearl_artifact_args[@]+"${pearl_artifact_args[@]}"}
   --artifact "compatibility_manifest=$output_dir/compatibility-set.json"
   --artifact "catalog_manifest=$output_dir/release.json"
@@ -686,7 +535,6 @@ python3 "$release_discovery" \
 
 release_assets=(
   "$provider_asset"
-  "$malibu_asset"
   "$output_dir/release-toolchain.json"
   ${pearl_signed_assets[@]+"${pearl_signed_assets[@]}"}
   "$output_dir/compatibility-set.json"

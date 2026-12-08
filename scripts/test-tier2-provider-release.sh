@@ -298,6 +298,7 @@ PATH="$WORKDIR:$PATH" \
   MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM="$PUBLIC_KEY_PEM" \
   RELEASE_TAG=v1.2.6 \
   "$VERIFIER" >"$WORKDIR/good.out" 2>"$WORKDIR/good.err"
+assert_contains "$WORKDIR/good.err" "no Malibu.app DMG entry in checksums.txt; app-track release absent"
 assert_contains "$WORKDIR/good.err" "SPEC-008 B6 provider GitHub Release verifier passed"
 
 bad_sig_fixture="$WORKDIR/bad-signature"

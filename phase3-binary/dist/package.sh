@@ -28,14 +28,18 @@ case "$TAG" in
   v[0-9]*.[0-9]*.[0-9]*) MANIFEST_TAG="$TAG" ;;
   *) MANIFEST_TAG="v$PROVIDER_CLI_VERSION" ;;
 esac
-# SPEC-025 §3.3: Malibu.app is stamped from the release tag at build time, so
-# the manifest's Malibu component is the tag version, never project.yml's
-# development default.
-MALIBU_APP_VERSION_LINE="$(bash "$REPO_ROOT/scripts/malibu-app-version.sh" "$MANIFEST_TAG")" || {
-  echo "FATAL: could not resolve Malibu app component version from $MANIFEST_TAG" >&2
-  exit 1
-}
-MALIBU_APP_VERSION="${MALIBU_APP_VERSION_LINE%% *}"
+COMPATIBILITY_SET_DECOUPLE_MALIBU_APP="${COMPATIBILITY_SET_DECOUPLE_MALIBU_APP:-1}"
+MALIBU_APP_VERSION=""
+if [ "$COMPATIBILITY_SET_DECOUPLE_MALIBU_APP" != "1" ]; then
+  # SPEC-025 §3.3: Malibu.app is stamped from the release tag at build time, so
+  # the manifest's Malibu component is the tag version, never project.yml's
+  # development default.
+  MALIBU_APP_VERSION_LINE="$(bash "$REPO_ROOT/scripts/malibu-app-version.sh" "$MANIFEST_TAG")" || {
+    echo "FATAL: could not resolve Malibu app component version from $MANIFEST_TAG" >&2
+    exit 1
+  }
+  MALIBU_APP_VERSION="${MALIBU_APP_VERSION_LINE%% *}"
+fi
 RELEASE_DIR="./build-release"
 OUT_DIR="./dist"
 TARBALL="$OUT_DIR/phase3-binary-m4-${TAG}.tar.gz"
@@ -66,33 +70,45 @@ cp "$PHASE3_DIR/dist/compatibility-set-assets/watchdog-launch-agent.plist.templa
 if [ "$COMPATIBILITY_SET_INCLUDE_ENGINE" = "1" ]; then
   cp "$PHASE3_DIR/dist/compatibility-set-assets/engine-launch-agent.plist.template" \
     "$LOCAL_COMPATIBILITY_SET_DIR/engine-launch-agent.plist.template"
-  python3 - "$LOCAL_COMPATIBILITY_SET_DIR/updater-rollback.json" <<'PY'
+fi
+if [ "$COMPATIBILITY_SET_INCLUDE_ENGINE" = "1" ] || [ "$COMPATIBILITY_SET_DECOUPLE_MALIBU_APP" = "1" ]; then
+  python3 - "$LOCAL_COMPATIBILITY_SET_DIR/updater-rollback.json" \
+    "$COMPATIBILITY_SET_INCLUDE_ENGINE" "$COMPATIBILITY_SET_DECOUPLE_MALIBU_APP" <<'PY'
 import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
+include_engine = sys.argv[2] == "1"
+include_malibu_app = sys.argv[3] != "1"
+checkpoints = [
+    "owned_resources_removed",
+    "owned_resources_activated",
+    "watchdog_script_activated",
+    "provider_plist_activated",
+]
+if include_engine:
+    checkpoints.append("engine_plist_activated")
+checkpoints.append("watchdog_plist_activated")
+if include_engine:
+    checkpoints.append("engine_binary_activated")
+checkpoints.append("binary_activated")
+if include_malibu_app:
+    checkpoints.append("malibu_app_activated")
+rollback_order = [
+    "release_resources",
+    "catalog",
+    "updater_rollback",
+    "watchdog",
+    "launchd",
+]
+if include_malibu_app:
+    rollback_order.append("malibu_app")
+if include_engine:
+    rollback_order.append("malibu_engine")
+rollback_order.append("provider_cli")
 plan = {
-    "activation_checkpoints": [
-        "owned_resources_removed",
-        "owned_resources_activated",
-        "watchdog_script_activated",
-        "provider_plist_activated",
-        "engine_plist_activated",
-        "watchdog_plist_activated",
-        "engine_binary_activated",
-        "binary_activated",
-        "malibu_app_activated",
-    ],
+    "activation_checkpoints": checkpoints,
     "metadata_version": 1,
     "protocol": "macprovider.compatibility-set-transaction.v1",
-    "rollback_order": [
-        "release_resources",
-        "catalog",
-        "updater_rollback",
-        "watchdog",
-        "launchd",
-        "malibu_app",
-        "malibu_engine",
-        "provider_cli",
-    ],
+    "rollback_order": rollback_order,
     "rollback_scope": "all_activated_local_members",
     "schema_version": "macprovider.compatibility-set-rollback-plan.v1",
 }
@@ -109,29 +125,36 @@ echo "==> Verifying immutable signed catalog release..."
 python3 "$REPO_ROOT/scripts/catalog-release.py" verify
 
 echo "==> Generating deterministic compatibility-set manifest..."
-MANIFEST_EXTRA_ARGS=()
+MANIFEST_GEN_EXTRA_ARGS=()
+MANIFEST_VAL_EXTRA_ARGS=()
+if [ "$COMPATIBILITY_SET_DECOUPLE_MALIBU_APP" = "1" ]; then
+  MANIFEST_GEN_EXTRA_ARGS+=(--decouple-malibu-app)
+  MANIFEST_VAL_EXTRA_ARGS+=(--decouple-malibu-app)
+else
+  MANIFEST_GEN_EXTRA_ARGS+=(--malibu-app-version "$MALIBU_APP_VERSION")
+  MANIFEST_VAL_EXTRA_ARGS+=(--expected-malibu-app-version "$MALIBU_APP_VERSION")
+fi
 if [ "$COMPATIBILITY_SET_INCLUDE_ENGINE" = "1" ]; then
-  MANIFEST_EXTRA_ARGS+=(--include-engine-component --malibu-engine-version "$PROVIDER_CLI_VERSION")
+  MANIFEST_GEN_EXTRA_ARGS+=(--include-engine-component --malibu-engine-version "$PROVIDER_CLI_VERSION")
 fi
 python3 "$REPO_ROOT/scripts/compatibility-set-manifest.py" generate \
   --tag "$MANIFEST_TAG" \
   --commit "$(git rev-parse HEAD)" \
   --repository "MalibuAI/malibu-apple" \
-  --malibu-app-version "$MALIBU_APP_VERSION" \
   --provider-cli-version "$PROVIDER_CLI_VERSION" \
   --provider-admission-policy "$PROVIDER_ADMISSION_POLICY" \
   --catalog-directory "$PHASE3_DIR/catalog/autotune" \
   --catalog-feed-directory "$PHASE3_DIR/dist/static" \
   --local-artifacts-directory "$LOCAL_COMPATIBILITY_SET_DIR" \
-  ${MANIFEST_EXTRA_ARGS[@]+"${MANIFEST_EXTRA_ARGS[@]}"} \
+  ${MANIFEST_GEN_EXTRA_ARGS[@]+"${MANIFEST_GEN_EXTRA_ARGS[@]}"} \
   --output "$COMPATIBILITY_SET_MANIFEST"
 python3 "$REPO_ROOT/scripts/compatibility-set-manifest.py" validate \
   --input "$COMPATIBILITY_SET_MANIFEST" \
   --expected-tag "$MANIFEST_TAG" \
   --expected-commit "$(git rev-parse HEAD)" \
-  --expected-malibu-app-version "$MALIBU_APP_VERSION" \
   --expected-provider-cli-version "$PROVIDER_CLI_VERSION" \
-  --expected-provider-admission-policy "$PROVIDER_ADMISSION_POLICY"
+  --expected-provider-admission-policy "$PROVIDER_ADMISSION_POLICY" \
+  ${MANIFEST_VAL_EXTRA_ARGS[@]+"${MANIFEST_VAL_EXTRA_ARGS[@]}"}
 
 echo "==> Building Release configuration (this takes ~5-10 min)..."
 BUILD_LOG="$PACKAGE_WORK_DIR/package-build.log"
@@ -374,9 +397,9 @@ python3 "$REPO_ROOT/scripts/compatibility-set-manifest.py" validate \
   --payload-directory "$STAGE_DIR" \
   --expected-tag "$MANIFEST_TAG" \
   --expected-commit "$(git rev-parse HEAD)" \
-  --expected-malibu-app-version "$MALIBU_APP_VERSION" \
   --expected-provider-cli-version "$PROVIDER_CLI_VERSION" \
-  --expected-provider-admission-policy "$PROVIDER_ADMISSION_POLICY"
+  --expected-provider-admission-policy "$PROVIDER_ADMISSION_POLICY" \
+  ${MANIFEST_VAL_EXTRA_ARGS[@]+"${MANIFEST_VAL_EXTRA_ARGS[@]}"}
 
 echo "==> Packaging tarball: $TARBALL"
 # Include the binary, mlx.metallib, any SwiftPM bundle resources, and

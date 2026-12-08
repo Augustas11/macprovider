@@ -203,7 +203,6 @@ accepted="$work/accepted"
 mkdir "$accepted"
 
 release_names=(
-  "Malibu-${tag}.dmg"
   "autotune-candidates.json"
   "autotune-candidates.json.sig"
   "compatibility-artifact-index.json"
