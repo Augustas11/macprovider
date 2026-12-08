@@ -76,9 +76,22 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
     @Flag(name: .customLong("decode-path-digest"), help: "Print the compiled decode-path digest and exit.")
     var decodePathDigest: Bool = false
 
+    @Flag(name: .customLong("sandbox-profile-digest"), help: "Print the SHA-256 digest of the Tier 1 Confined ZDR macOS Seatbelt profile and exit.")
+    var sandboxProfileDigest: Bool = false
+
     mutating func run() async throws {
         if decodePathDigest {
             print(DecodePathIdentity.digest)
+            return
+        }
+        if sandboxProfileDigest {
+            let policy = SandboxConfinementPolicy(
+                modelDirectory: URL(fileURLWithPath: "/tmp/malibu-models"),
+                socketDirectory: URL(fileURLWithPath: "/tmp/malibu-socket")
+            )
+            let profile = try SandboxConfinement.renderSeatbeltProfile(policy: policy)
+            try SandboxConfinement.validateSeatbeltProfile(profile)
+            print(SandboxConfinement.profileSHA256(profile))
             return
         }
         guard (1...65535).contains(enginePort) else {
