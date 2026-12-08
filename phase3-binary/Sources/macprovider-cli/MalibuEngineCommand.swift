@@ -85,11 +85,7 @@ struct MalibuEngineServeCommand: AsyncParsableCommand {
             return
         }
         if sandboxProfileDigest {
-            let policy = SandboxConfinementPolicy(
-                modelDirectory: URL(fileURLWithPath: "/tmp/malibu-models"),
-                socketDirectory: URL(fileURLWithPath: "/tmp/malibu-socket")
-            )
-            let profile = try SandboxConfinement.renderSeatbeltProfile(policy: policy)
+            let profile = SandboxConfinement.canonicalSeatbeltProfile
             try SandboxConfinement.validateSeatbeltProfile(profile)
             print(SandboxConfinement.profileSHA256(profile))
             return

@@ -1,12 +1,5 @@
 (version 1)
-;; Malibu Tier 1 Confined ZDR Seatbelt profile for malibu-engine (macOS)
-;; Default-deny confinement: read-only access to pinned MODEL_DIR,
-;; Unix domain socket IPC inside SOCKET_DIR, loopback-only TCP,
-;; and zero persistent filesystem writes or external network egress.
-
 (deny default)
-
-;; Process execution and basic Mach/sysctl/Metal runtime requirements
 (allow process-exec)
 (allow process-fork)
 (allow signal (target self))
@@ -24,8 +17,6 @@
     (iokit-user-client-class "IOAccelerator")
     (iokit-user-client-class "IOSurfaceRootUserClient")
     (iokit-user-client-class "RootDomainUserClient"))
-
-;; Read-only system libraries, frameworks, dyld cache, and character devices
 (allow file-read*
     (subpath "/System")
     (subpath "/usr/lib")
@@ -33,28 +24,20 @@
     (subpath "/bin")
     (subpath "/Library/Apple")
     (subpath "/private/var/db/dyld")
-    (subpath "/dev")
+    (literal "/dev/null")
+    (literal "/dev/zero")
+    (literal "/dev/random")
+    (literal "/dev/urandom")
+    (literal "/dev/dtracehelper")
     (literal "/"))
 (allow file-read-metadata)
-
-;; Read-only access to pinned model weights directory
-(allow file-read*
-    (subpath (param "MODEL_DIR")))
-
-;; Authenticated Unix domain socket IPC directory only
-(allow file-read* file-write*
-    (subpath (param "SOCKET_DIR")))
-(allow network-bind
-    (local unix-socket (subpath (param "SOCKET_DIR"))))
-(allow network-inbound
-    (local unix-socket (subpath (param "SOCKET_DIR"))))
-(allow network-outbound
-    (remote unix-socket (subpath (param "SOCKET_DIR"))))
-
-;; Loopback-only HTTP IPC (Seatbelt "localhost:*" covers both 127.0.0.1 and ::1)
+(allow file-read* (subpath (param "MODEL_DIR")))
+(allow file-read* (subpath (param "SOCKET_DIR")))
+(allow file-write-create file-write-unlink
+    (require-all (subpath (param "SOCKET_DIR")) (vnode-type SOCKET)))
+(allow network-bind (local unix-socket (subpath (param "SOCKET_DIR"))))
+(allow network-inbound (local unix-socket (subpath (param "SOCKET_DIR"))))
+(allow network-outbound (remote unix-socket (subpath (param "SOCKET_DIR"))))
 (allow network-bind (local ip "localhost:*"))
 (allow network-inbound (local ip "localhost:*"))
-(allow network-outbound (remote ip "localhost:*"))
-
-;; Explicit defense-in-depth denial on pinned model weights
 (deny file-write* (subpath (param "MODEL_DIR")))

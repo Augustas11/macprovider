@@ -4,7 +4,6 @@ import XCTest
 
 final class SandboxConfinementTests: XCTestCase {
     private func repoRootURL() -> URL {
-        // phase3-binary/Tests/MacProviderCoreTests/SandboxConfinementTests.swift -> repo root
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -12,47 +11,63 @@ final class SandboxConfinementTests: XCTestCase {
             .deletingLastPathComponent()
     }
 
-    func testCanonicalSeatbeltProfileValidatesAndHashes() throws {
+    func testCanonicalSeatbeltProfileMatchesEmbeddedDigestByteForByte() throws {
         let profileURL = repoRootURL()
             .appendingPathComponent("security/confinement/malibu-engine.sb")
-        let profile = try String(contentsOf: profileURL, encoding: .utf8)
-        try SandboxConfinement.validateSeatbeltProfile(profile)
+        let repoProfile = try String(contentsOf: profileURL, encoding: .utf8)
+        try SandboxConfinement.validateSeatbeltProfile(repoProfile)
+        try SandboxConfinement.validateSeatbeltProfile(SandboxConfinement.canonicalSeatbeltProfile)
 
-        let digest = SandboxConfinement.profileSHA256(profile)
-        XCTAssertEqual(digest.count, 64)
-        XCTAssertEqual(digest, digest.lowercased())
+        XCTAssertEqual(
+            SandboxConfinement.profileSHA256(SandboxConfinement.canonicalSeatbeltProfile),
+            SandboxConfinement.profileSHA256(repoProfile),
+            "embedded canonicalSeatbeltProfile must match security/confinement/malibu-engine.sb byte-for-byte"
+        )
     }
 
-    func testWeakenedSeatbeltProfilesAreRejected() {
+    func testWeakenedAndObfuscatedSeatbeltProfilesAreRejected() {
         let weakened = [
             "(version 1)\n(allow default)\n",
-            "(version 1)\n(deny default)\n(allow file-write*)\n",
-            "(version 1)\n(deny default)\n(allow network-outbound)\n",
+            "(version 1)\n(deny default)\n(allow  default)\n",
+            "(version 1)\n(deny default)\n(allow\n file-write*)\n",
+            "(version 1)\n(deny default)\n(allow file-write-data)\n",
+            "(version 1)\n(deny default)\n(allow file-write-create (subpath \"/tmp/foo\"))\n",
+            "(version 1)\n(deny default)\n(import \"bsd.sb\")\n",
+            "(version 1)\n(deny default)\n(allow network-outbound (remote ip \"*:*\"))\n",
             "(version 1)\n(deny default)\n(allow network*)\n",
             "(deny default)\n",
         ]
         for profile in weakened {
-            XCTAssertThrowsError(try SandboxConfinement.validateSeatbeltProfile(profile)) { error in
+            XCTAssertThrowsError(try SandboxConfinement.validateSeatbeltProfile(profile), "expected rejection: \(profile)") { error in
                 XCTAssertTrue(error is SandboxConfinementError, "unexpected error type: \(error)")
             }
         }
     }
 
-    func testPathInjectionIsRejected() {
+    func testPathInjectionBroadRootsAndOverlapAreRejected() {
+        let okDir = URL(fileURLWithPath: "/private/tmp/malibu-unit-sock")
         let badPaths = [
             URL(fileURLWithPath: "/"),
-            URL(fileURLWithPath: "/tmp/model\"(allow default)"),
-            URL(fileURLWithPath: "/tmp/model\n(allow file-write*)"),
-            URL(fileURLWithPath: "/tmp/model;evil"),
+            URL(fileURLWithPath: "/tmp"),
+            URL(fileURLWithPath: "/Users"),
+            URL(fileURLWithPath: "/private/tmp/model\"(allow default)"),
+            URL(fileURLWithPath: "/private/tmp/model\n(allow file-write*)"),
+            URL(fileURLWithPath: "/private/tmp/model;evil"),
         ]
-        let okDir = URL(fileURLWithPath: "/tmp/malibu-sock")
         for bad in badPaths {
             let policy = SandboxConfinementPolicy(modelDirectory: bad, socketDirectory: okDir)
             XCTAssertThrowsError(try SandboxConfinement.renderSeatbeltProfile(policy: policy))
         }
+
+        // Overlapping model and socket directories must be rejected
+        let overlap = SandboxConfinementPolicy(
+            modelDirectory: URL(fileURLWithPath: "/private/tmp/malibu-shared"),
+            socketDirectory: URL(fileURLWithPath: "/private/tmp/malibu-shared/sock")
+        )
+        XCTAssertThrowsError(try SandboxConfinement.renderSeatbeltProfile(policy: overlap))
     }
 
-    func testSandboxExecEnforcesNoDiskWriteAndNoExternalEgress() throws {
+    func testSandboxExecEnforcesNoDiskWriteEvenInSocketDirAndNoExternalEgress() throws {
         #if !os(macOS)
         throw XCTSkip("sandbox-exec confinement test requires macOS")
         #else
@@ -63,7 +78,6 @@ final class SandboxConfinementTests: XCTestCase {
         let tmpBase = FileManager.default.temporaryDirectory
             .appendingPathComponent("malibu-sb-test-\(UUID().uuidString)", isDirectory: true)
             .standardizedFileURL
-        // Resolve /var -> /private/var symlink so Seatbelt subpath rules match realpath
         try FileManager.default.createDirectory(at: tmpBase, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpBase) }
         let realBasePath = try SandboxConfinement.validateSafePath(tmpBase)
@@ -115,29 +129,29 @@ final class SandboxConfinementTests: XCTestCase {
         XCTAssertEqual(readCode, 0, "expected read of pinned model weights to succeed, stderr=\(readErr)")
         XCTAssertEqual(readOut, "SAFE-WEIGHTS-V1")
 
-        // 2. Writing outside SOCKET_DIR fails closed.
+        // 2. Writing regular file outside SOCKET_DIR fails closed.
         let leakFile = outsideDir.appendingPathComponent("prompt-leak.txt")
-        let (writeCode, _, _) = try runSandboxed(
-            "/bin/sh",
-            ["-c", "printf secret > \"$1\"", "_", leakFile.path]
-        )
-        XCTAssertNotEqual(writeCode, 0, "expected disk write outside SOCKET_DIR to fail closed under Seatbelt")
+        let (writeCode, _, _) = try runSandboxed("/bin/sh", ["-c", "printf secret > \"$1\"", "_", leakFile.path])
+        XCTAssertNotEqual(writeCode, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: leakFile.path))
 
-        // 3. Mutating pinned model weights fails closed.
-        let (mutateCode, _, _) = try runSandboxed(
-            "/bin/sh",
-            ["-c", "printf tampered > \"$1\"", "_", weightFile.path]
-        )
-        XCTAssertNotEqual(mutateCode, 0, "expected write to read-only MODEL_DIR to fail closed")
+        // 3. Writing regular file INSIDE SOCKET_DIR ALSO fails closed (SOCKET vnodes only!).
+        let sockLeakFile = sockDir.appendingPathComponent("prompt-leak.txt")
+        let (sockWriteCode, _, _) = try runSandboxed("/bin/sh", ["-c", "printf secret > \"$1\"", "_", sockLeakFile.path])
+        XCTAssertNotEqual(sockWriteCode, 0, "regular-file write inside SOCKET_DIR must fail closed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sockLeakFile.path))
+
+        // 4. Mutating pinned model weights fails closed.
+        let (mutateCode, _, _) = try runSandboxed("/bin/sh", ["-c", "printf tampered > \"$1\"", "_", weightFile.path])
+        XCTAssertNotEqual(mutateCode, 0)
         XCTAssertEqual(try String(contentsOf: weightFile, encoding: .utf8), "SAFE-WEIGHTS-V1")
 
-        // 4. External network egress fails closed with EPERM.
+        // 5. External network egress fails closed.
         let (netCode, _, _) = try runSandboxed(
             "/usr/bin/python3",
             ["-c", "import socket; s=socket.socket(); s.settimeout(2); s.connect(('1.1.1.1', 80))"]
         )
-        XCTAssertNotEqual(netCode, 0, "expected external network egress to fail closed under Seatbelt")
+        XCTAssertNotEqual(netCode, 0)
         #endif
     }
 }

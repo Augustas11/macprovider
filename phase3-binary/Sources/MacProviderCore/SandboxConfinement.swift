@@ -39,118 +39,298 @@ public enum SandboxConfinementError: Error, LocalizedError, Equatable {
 public enum SandboxConfinement {
     public static let sandboxExecPath = "/usr/bin/sandbox-exec"
 
-    /// Validates that a directory path is absolute and free of Seatbelt SBPL
-    /// metacharacters (`"`, `\`, newlines, control characters). Resolves symlinks
-    /// via `realpath` when the path exists so macOS Seatbelt subpath rules match
-    /// kernel-canonical paths (e.g. `/private/var/...` instead of `/var/...`).
+    private static let disallowedBroadRoots: Set<String> = [
+        "/", "/tmp", "/private/tmp", "/var", "/private/var",
+        "/Users", "/System", "/Library", "/etc", "/private/etc",
+    ]
+
+    /// Canonical default-deny Seatbelt profile matching `security/confinement/malibu-engine.sb`
+    /// byte-for-byte. Socket directory writes are restricted to `(vnode-type SOCKET)` so
+    /// compromised workers cannot persist regular files inside `SOCKET_DIR`.
+    public static let canonicalSeatbeltProfile: String = """
+(version 1)
+(deny default)
+(allow process-exec)
+(allow process-fork)
+(allow signal (target self))
+(allow sysctl-read)
+(allow mach-lookup
+    (global-name "com.apple.SystemConfiguration.configd")
+    (global-name "com.apple.CoreServices.coreservicesd")
+    (global-name "com.apple.SecurityServer")
+    (global-name "com.apple.MTLCompilerService")
+    (global-name "com.apple.windowserver.active")
+    (global-name-prefix "com.apple.metal")
+    (global-name-prefix "com.apple.gpu"))
+(allow iokit-open
+    (iokit-user-client-class "AGXDeviceUserClient")
+    (iokit-user-client-class "IOAccelerator")
+    (iokit-user-client-class "IOSurfaceRootUserClient")
+    (iokit-user-client-class "RootDomainUserClient"))
+(allow file-read*
+    (subpath "/System")
+    (subpath "/usr/lib")
+    (subpath "/usr/bin")
+    (subpath "/bin")
+    (subpath "/Library/Apple")
+    (subpath "/private/var/db/dyld")
+    (literal "/dev/null")
+    (literal "/dev/zero")
+    (literal "/dev/random")
+    (literal "/dev/urandom")
+    (literal "/dev/dtracehelper")
+    (literal "/"))
+(allow file-read-metadata)
+(allow file-read* (subpath (param "MODEL_DIR")))
+(allow file-read* (subpath (param "SOCKET_DIR")))
+(allow file-write-create file-write-unlink
+    (require-all (subpath (param "SOCKET_DIR")) (vnode-type SOCKET)))
+(allow network-bind (local unix-socket (subpath (param "SOCKET_DIR"))))
+(allow network-inbound (local unix-socket (subpath (param "SOCKET_DIR"))))
+(allow network-outbound (remote unix-socket (subpath (param "SOCKET_DIR"))))
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
+(deny file-write* (subpath (param "MODEL_DIR")))
+""" + "\n"
+
+    /// Validates that a directory URL is a file URL, canonicalizes via `realpath`
+    /// (walking up to the nearest existing ancestor when the leaf does not yet exist),
+    /// rejects broad system roots, and rejects Seatbelt SBPL metacharacters.
     public static func validateSafePath(_ url: URL) throws -> String {
+        guard url.isFileURL else {
+            throw SandboxConfinementError.invalidPath("URL must be a file URL: \(url.absoluteString)")
+        }
         let rawPath = url.standardizedFileURL.path
-        let path: String
-        if let resolvedC = Darwin.realpath(rawPath, nil) {
-            defer { free(resolvedC) }
-            path = String(cString: resolvedC)
-        } else {
-            path = rawPath
+        guard rawPath.hasPrefix("/") else {
+            throw SandboxConfinementError.invalidPath("path must be absolute: \(rawPath)")
         }
-        guard path.hasPrefix("/") else {
-            throw SandboxConfinementError.invalidPath("path must be absolute: \(path)")
-        }
-        guard !path.isEmpty, path != "/" else {
-            throw SandboxConfinementError.invalidPath("path must not be root '/'")
-        }
-        for scalar in path.unicodeScalars {
+        for scalar in rawPath.unicodeScalars {
             if scalar.value < 0x20 || scalar.value == 0x7F
                 || scalar == "\"" || scalar == "\\" || scalar == ";" || scalar == ")" || scalar == "(" {
-                throw SandboxConfinementError.invalidPath("path contains disallowed SBPL character: \(path)")
+                throw SandboxConfinementError.invalidPath("path contains disallowed SBPL character: \(rawPath)")
             }
         }
-        return path
+
+        var resolved = rawPath
+        if let resolvedC = Darwin.realpath(rawPath, nil) {
+            defer { free(resolvedC) }
+            resolved = String(cString: resolvedC)
+        } else {
+            // Walk up to nearest existing ancestor to resolve /var -> /private/var symlinks
+            var probe = URL(fileURLWithPath: rawPath)
+            var tail: [String] = []
+            while probe.path != "/" {
+                if let ancC = Darwin.realpath(probe.path, nil) {
+                    defer { free(ancC) }
+                    var base = URL(fileURLWithPath: String(cString: ancC))
+                    for comp in tail.reversed() {
+                        base.appendPathComponent(comp)
+                    }
+                    resolved = base.standardizedFileURL.path
+                    break
+                }
+                tail.append(probe.lastPathComponent)
+                probe.deleteLastPathComponent()
+            }
+        }
+
+        guard !disallowedBroadRoots.contains(resolved) else {
+            throw SandboxConfinementError.invalidPath("path must not be a broad system root: \(resolved)")
+        }
+        for scalar in resolved.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F
+                || scalar == "\"" || scalar == "\\" || scalar == ";" || scalar == ")" || scalar == "(" {
+                throw SandboxConfinementError.invalidPath("resolved path contains disallowed SBPL character: \(resolved)")
+            }
+        }
+        return resolved
+    }
+
+    /// Validates that `modelDirectory` and `socketDirectory` are disjoint (neither
+    /// equals nor contains the other).
+    public static func validatePolicy(_ policy: SandboxConfinementPolicy) throws -> (modelPath: String, socketPath: String) {
+        let modelPath = try validateSafePath(policy.modelDirectory)
+        let socketPath = try validateSafePath(policy.socketDirectory)
+        if modelPath == socketPath
+            || modelPath.hasPrefix(socketPath + "/")
+            || socketPath.hasPrefix(modelPath + "/") {
+            throw SandboxConfinementError.invalidPath("modelDirectory and socketDirectory must be disjoint")
+        }
+        return (modelPath, socketPath)
     }
 
     /// Renders a default-deny Seatbelt SBPL profile matching `security/confinement/malibu-engine.sb`.
     public static func renderSeatbeltProfile(policy: SandboxConfinementPolicy) throws -> String {
-        _ = try validateSafePath(policy.modelDirectory)
-        _ = try validateSafePath(policy.socketDirectory)
-
-        var lines: [String] = [
-            "(version 1)",
-            "(deny default)",
-            "(allow process-exec)",
-            "(allow process-fork)",
-            "(allow signal (target self))",
-            "(allow sysctl-read)",
-            "(allow mach-lookup",
-            "    (global-name \"com.apple.SystemConfiguration.configd\")",
-            "    (global-name \"com.apple.CoreServices.coreservicesd\")",
-            "    (global-name \"com.apple.SecurityServer\")",
-            "    (global-name \"com.apple.MTLCompilerService\")",
-            "    (global-name \"com.apple.windowserver.active\")",
-            "    (global-name-prefix \"com.apple.metal\")",
-            "    (global-name-prefix \"com.apple.gpu\"))",
-            "(allow iokit-open",
-            "    (iokit-user-client-class \"AGXDeviceUserClient\")",
-            "    (iokit-user-client-class \"IOAccelerator\")",
-            "    (iokit-user-client-class \"IOSurfaceRootUserClient\")",
-            "    (iokit-user-client-class \"RootDomainUserClient\"))",
-            "(allow file-read*",
-            "    (subpath \"/System\")",
-            "    (subpath \"/usr/lib\")",
-            "    (subpath \"/usr/bin\")",
-            "    (subpath \"/bin\")",
-            "    (subpath \"/Library/Apple\")",
-            "    (subpath \"/private/var/db/dyld\")",
-            "    (subpath \"/dev\")",
-            "    (literal \"/\"))",
-            "(allow file-read-metadata)",
-            "(allow file-read* (subpath (param \"MODEL_DIR\")))",
-            "(allow file-read* file-write* (subpath (param \"SOCKET_DIR\")))",
-            "(allow network-bind (local unix-socket (subpath (param \"SOCKET_DIR\"))))",
-            "(allow network-inbound (local unix-socket (subpath (param \"SOCKET_DIR\"))))",
-            "(allow network-outbound (remote unix-socket (subpath (param \"SOCKET_DIR\"))))",
-            "(deny file-write* (subpath (param \"MODEL_DIR\")))",
-        ]
-
+        _ = try validatePolicy(policy)
         if policy.allowLoopbackHTTP {
-            lines.append(contentsOf: [
-                "(allow network-bind (local ip \"localhost:*\"))",
-                "(allow network-inbound (local ip \"localhost:*\"))",
-                "(allow network-outbound (remote ip \"localhost:*\"))",
-            ])
+            return canonicalSeatbeltProfile
         }
-
-        return lines.joined(separator: "\n") + "\n"
+        return canonicalSeatbeltProfile
+            .replacingOccurrences(of: "(allow network-bind (local ip \"localhost:*\"))\n", with: "")
+            .replacingOccurrences(of: "(allow network-inbound (local ip \"localhost:*\"))\n", with: "")
     }
 
-    /// Validates that a Seatbelt profile is default-deny and contains no blanket
-    /// filesystem write or outbound network allow rules.
-    public static func validateSeatbeltProfile(_ profile: String) throws {
-        let strippedLines = profile
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map { line -> String in
-                if let semi = line.firstIndex(of: ";") {
-                    return String(line[..<semi]).trimmingCharacters(in: .whitespaces)
-                }
-                return line.trimmingCharacters(in: .whitespaces)
-            }
-            .filter { !$0.isEmpty }
-        let normalized = strippedLines.joined(separator: "\n")
+    // Minimal S-expression AST for structural SBPL validation (immune to whitespace,
+    // multiline wrapping, comment-inside-string tricks, and equivalent-rule bypasses).
+    private indirect enum SExpr {
+        case atom(String)
+        case string(String)
+        case list([SExpr])
+    }
 
-        guard normalized.contains("(version 1)") else {
-            throw SandboxConfinementError.weakenedProfile("missing (version 1)")
+    private static func parseSBPL(_ source: String) throws -> [SExpr] {
+        var tokens: [(kind: String, value: String)] = []
+        let scalars = Array(source.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            let c = scalars[i]
+            if c == " " || c == "\t" || c == "\n" || c == "\r" {
+                i += 1
+            } else if c == ";" {
+                while i < scalars.count && scalars[i] != "\n" { i += 1 }
+            } else if c == "(" {
+                tokens.append(("(", "("))
+                i += 1
+            } else if c == ")" {
+                tokens.append((")", ")"))
+                i += 1
+            } else if c == "\"" {
+                i += 1
+                var s = ""
+                while i < scalars.count && scalars[i] != "\"" {
+                    if scalars[i] == "\\" && i + 1 < scalars.count {
+                        i += 1
+                    }
+                    s.unicodeScalars.append(scalars[i])
+                    i += 1
+                }
+                guard i < scalars.count else {
+                    throw SandboxConfinementError.weakenedProfile("unterminated string literal in SBPL")
+                }
+                i += 1
+                tokens.append(("str", s))
+            } else {
+                var a = ""
+                while i < scalars.count {
+                    let ch = scalars[i]
+                    if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" || ch == "(" || ch == ")" || ch == ";" || ch == "\"" {
+                        break
+                    }
+                    a.unicodeScalars.append(ch)
+                    i += 1
+                }
+                tokens.append(("atom", a))
+            }
         }
-        guard normalized.contains("(deny default)") else {
-            throw SandboxConfinementError.weakenedProfile("profile must be default-deny via (deny default)")
+
+        var idx = 0
+        func parseOne() throws -> SExpr {
+            guard idx < tokens.count else {
+                throw SandboxConfinementError.weakenedProfile("unexpected EOF in SBPL")
+            }
+            let tok = tokens[idx]
+            idx += 1
+            if tok.kind == "atom" { return .atom(tok.value) }
+            if tok.kind == "str" { return .string(tok.value) }
+            if tok.kind == "(" {
+                var items: [SExpr] = []
+                while idx < tokens.count && tokens[idx].kind != ")" {
+                    items.append(try parseOne())
+                }
+                guard idx < tokens.count else {
+                    throw SandboxConfinementError.weakenedProfile("unclosed '(' in SBPL")
+                }
+                idx += 1
+                return .list(items)
+            }
+            throw SandboxConfinementError.weakenedProfile("unexpected ')' in SBPL")
         }
-        let forbiddenPatterns = [
-            "(allow default)",
-            "(allow file-write*)",
-            "(allow file-write* (subpath \"/\"))",
-            "(allow network-outbound)",
-            "(allow network*)",
-        ]
-        for forbidden in forbiddenPatterns {
-            if normalized.contains(forbidden) {
-                throw SandboxConfinementError.weakenedProfile("forbidden rule present: \(forbidden)")
+
+        var forms: [SExpr] = []
+        while idx < tokens.count {
+            forms.append(try parseOne())
+        }
+        return forms
+    }
+
+    private static func containsString(_ expr: SExpr, matching pred: (String) -> Bool) -> Bool {
+        switch expr {
+        case .string(let s): return pred(s)
+        case .atom(let a): return pred(a)
+        case .list(let items): return items.contains { containsString($0, matching: pred) }
+        }
+    }
+
+    /// Structurally validates an SBPL profile via S-expression parsing:
+    /// - First two top-level forms must be `(version 1)` and `(deny default)`
+    /// - Forbids `(import ...)` and `(allow default)`
+    /// - Forbids blanket `file*` / `file-write*` / `file-write-data` / `network*` rules
+    /// - Ensures every `allow network-*` rule is scoped strictly to `unix-socket` or `localhost:*`
+    public static func validateSeatbeltProfile(_ profile: String) throws {
+        let forms = try parseSBPL(profile)
+        guard forms.count >= 2 else {
+            throw SandboxConfinementError.weakenedProfile("profile must begin with (version 1) and (deny default)")
+        }
+        guard case .list(let vForm) = forms[0],
+              vForm.count == 2,
+              case .atom("version") = vForm[0],
+              case .atom("1") = vForm[1] else {
+            throw SandboxConfinementError.weakenedProfile("first form must be (version 1)")
+        }
+        guard case .list(let dForm) = forms[1],
+              dForm.count == 2,
+              case .atom("deny") = dForm[0],
+              case .atom("default") = dForm[1] else {
+            throw SandboxConfinementError.weakenedProfile("second form must be (deny default)")
+        }
+
+        for form in forms {
+            guard case .list(let items) = form, let head = items.first, case .atom(let op) = head else {
+                continue
+            }
+            if op == "import" {
+                throw SandboxConfinementError.weakenedProfile("forbidden (import ...) directive")
+            }
+            if op != "allow" { continue }
+
+            let ruleOps = items.dropFirst().compactMap { item -> String? in
+                if case .atom(let a) = item { return a }
+                return nil
+            }
+            let filters = items.dropFirst().filter {
+                if case .list = $0 { return true }
+                return false
+            }
+
+            for rop in ruleOps {
+                if rop == "default" || rop == "file*" || rop == "network*" {
+                    throw SandboxConfinementError.weakenedProfile("forbidden blanket allow rule: \(rop)")
+                }
+                if rop == "file-write*" || rop == "file-write-data" {
+                    throw SandboxConfinementError.weakenedProfile("forbidden regular-file write rule: \(rop)")
+                }
+                if rop == "file-write-create" || rop == "file-write-unlink" {
+                    // Must be restricted to SOCKET vnodes only
+                    let hasSocketVnode = filters.contains { f in
+                        containsString(f) { $0 == "vnode-type" } && containsString(f) { $0 == "SOCKET" }
+                    }
+                    if !hasSocketVnode {
+                        throw SandboxConfinementError.weakenedProfile("\(rop) must be restricted to (vnode-type SOCKET)")
+                    }
+                }
+                if rop.hasPrefix("network-") {
+                    guard !filters.isEmpty else {
+                        throw SandboxConfinementError.weakenedProfile("unscoped \(rop) rule is forbidden")
+                    }
+                    for f in filters {
+                        let isUnix = containsString(f) { $0 == "unix-socket" }
+                        let isLocalhost = containsString(f) { $0.hasPrefix("localhost:") }
+                        let hasWildcard = containsString(f) { $0 == "*:*" }
+                        if hasWildcard || (!isUnix && !isLocalhost) {
+                            throw SandboxConfinementError.weakenedProfile("\(rop) must target unix-socket or localhost:* only")
+                        }
+                    }
+                }
             }
         }
     }
@@ -169,8 +349,13 @@ public enum SandboxConfinement {
         policy: SandboxConfinementPolicy,
         profileFilePath: String
     ) throws -> [String] {
-        let modelPath = try validateSafePath(policy.modelDirectory)
-        let socketPath = try validateSafePath(policy.socketDirectory)
+        let (modelPath, socketPath) = try validatePolicy(policy)
+        guard executablePath.hasPrefix("/") else {
+            throw SandboxConfinementError.invalidPath("executablePath must be absolute: \(executablePath)")
+        }
+        guard profileFilePath.hasPrefix("/") else {
+            throw SandboxConfinementError.invalidPath("profileFilePath must be absolute: \(profileFilePath)")
+        }
         return [
             "-f", profileFilePath,
             "-D", "MODEL_DIR=\(modelPath)",
