@@ -2096,7 +2096,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     writer.writeAPIError(parseError)
                 }
             } else {
-                writeAPIError(context: context, parseError)
+                writePostDecryptAPIError(parseError)
             }
         } catch {
             if localLease == nil {
@@ -2104,8 +2104,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     await providerStatus.recordError()
                 }
             }
-            writeAPIError(
-                context: context,
+            writePostDecryptAPIError(
                 APIError(status: 400, message: "Invalid request", code: "invalid_request")
             )
         }
