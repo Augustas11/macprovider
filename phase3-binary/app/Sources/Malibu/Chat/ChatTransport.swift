@@ -13,7 +13,7 @@ struct ChatEndpoint: Equatable, Sendable {
 
 enum ChatFailure: Error, LocalizedError, Equatable {
     case unavailable, upgradeRequired, modelChanged, unsupportedTools, preempted
-    case malformed, limit, timeout, http(Int), unsafePath, invalidTool, contextTooLong
+    case malformed, limit, timeout, http(Int), unsafePath, invalidTool, contextTooLong, ehbpUnavailable
     var errorDescription: String? {
         switch self {
         case .unavailable: return "Start a provider and load a model to chat on this Mac."
@@ -28,6 +28,7 @@ enum ChatFailure: Error, LocalizedError, Equatable {
         case .unsafePath: return "That file is unavailable within the selected folder. Symlinks, hard links and special files are not allowed."
         case .invalidTool: return "The model requested an invalid or unsupported tool."
         case .contextTooLong: return "This chat is longer than the model's context; start a new chat or continue with fewer turns."
+        case .ehbpUnavailable: return "This model does not advertise EHBP encryption. Set EHBP to Automatic in Chat settings or choose an EHBP-capable model."
         }
     }
 }

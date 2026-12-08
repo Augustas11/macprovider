@@ -294,6 +294,8 @@ final class EndToEndAcceptanceTests: XCTestCase {
             "compatibility_set_id",
             "verification_tier",
             "probed_capabilities",
+            "ehbp_key_config",
+            "ehbp_key_id",
         ]
 
         XCTAssertEqual(hello["verification_tier"] as? String, "verified")

@@ -126,7 +126,7 @@ final class ChatStoreTests: XCTestCase {
     func testNetworkModelKeepsTheConversation() async throws {
         let transport = ControlledChatTransport()
         let gateway = FakeChatGateway()
-        gateway.models = [ConnectedModel(id: "net-model", contextWindow: 8192, maxOutputTokens: 1024, supportsTools: false)]
+        gateway.models = [ConnectedModel(id: "net-model", contextWindow: 8192, maxOutputTokens: 1024, supportsTools: false, supportsEHBP: true)]
         let store = ChatStore(transport: transport, gateway: gateway, buyerKey: { "buyer" })
         await store.refresh(port: 9042)
         try await answer(store, transport, "local question", "local answer")
@@ -1040,7 +1040,7 @@ final class ChatStoreTests: XCTestCase {
         try "the cat sat on the mat".write(to: folder.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
         let transport = ControlledChatTransport()
         let gateway = FakeChatGateway()
-        gateway.models = [ConnectedModel(id: "net-model", contextWindow: 8192, maxOutputTokens: 1024, supportsTools: false)]
+        gateway.models = [ConnectedModel(id: "net-model", contextWindow: 8192, maxOutputTokens: 1024, supportsTools: false, supportsEHBP: true)]
         let embedder = ScriptedEmbeddingClient()
         let store = ChatStore(transport: transport, gateway: gateway, buyerKey: { "buyer" }, embedder: embedder)
         await store.refresh(port: 9042)
@@ -1188,7 +1188,7 @@ final class ChatStoreTests: XCTestCase {
     func testWebSearchStaysOnThisMac() async throws {
         let transport = ControlledChatTransport()
         let gateway = FakeChatGateway()
-        gateway.models = [ConnectedModel(id: "net-model", contextWindow: 8192, maxOutputTokens: 1024, supportsTools: false)]
+        gateway.models = [ConnectedModel(id: "net-model", contextWindow: 8192, maxOutputTokens: 1024, supportsTools: false, supportsEHBP: true)]
         let store = ChatStore(transport: transport, gateway: gateway, buyerKey: { "buyer" }, webLoader: ScriptedWebLoader())
         await store.refresh(port: 9042)
         await store.refreshNetworkModels()

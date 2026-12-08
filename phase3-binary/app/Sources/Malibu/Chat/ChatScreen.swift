@@ -83,6 +83,29 @@ struct ChatScreen: View {
         return false
     }
 
+    private var ehbpBadge: (label: String, icon: String, help: String)? {
+        guard case .network = store.route else { return nil }
+        if store.isSelectedNetworkEHBPCapable {
+            if store.isNetworkEHBPActive {
+                return (
+                    label: "HPKE Encrypted",
+                    icon: "lock.shield.fill",
+                    help: "Request and response bodies are HPKE-encrypted to the advertised endpoint key. Hardware attestation pinning is not yet enabled."
+                )
+            }
+            return (
+                label: "EHBP Off",
+                icon: "lock.open",
+                help: "HPKE body encryption (EHBP) is turned off in Chat settings."
+            )
+        }
+        return (
+            label: "Unencrypted",
+            icon: "lock.open",
+            help: "This network model does not advertise EHBP encryption; requests are sent over TLS only."
+        )
+    }
+
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
@@ -106,6 +129,17 @@ struct ChatScreen: View {
                     ProgressView()
                         .controlSize(.mini)
                         .accessibilityLabel("Loading the model on this Mac")
+                }
+
+                if let badge = ehbpBadge {
+                    Label(badge.label, systemImage: badge.icon)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.quaternary.opacity(0.6), in: Capsule())
+                        .help(badge.help)
+                        .accessibilityIdentifier("malibu.chat.ehbp-badge")
                 }
 
                 Spacer(minLength: 8)

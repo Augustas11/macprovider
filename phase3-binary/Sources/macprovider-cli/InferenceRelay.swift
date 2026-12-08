@@ -96,6 +96,7 @@ actor InferenceRelay {
     private let fleetCacheCoordinator: (any FleetCacheCoordinating)?
     private let purgeFleetConversation: @Sendable (String) async -> Bool
     private let localUsageStore: LocalUsageStore?
+    private let ehbpIdentity: EHBPServerIdentity
     // T3-01: number of content-token deltas to accumulate per WS frame.
     // 1 = one frame per token (default, current behaviour).
     nonisolated let streamInterval: Int
@@ -122,6 +123,7 @@ actor InferenceRelay {
         fleetCacheCoordinator: (any FleetCacheCoordinating)? = nil,
         purgeFleetConversation: @escaping @Sendable (String) async -> Bool = { _ in false },
         localUsageStore: LocalUsageStore? = nil,
+        ehbpIdentity: EHBPServerIdentity = EHBPServerIdentity(),
         sendFrame: @escaping SendFrame
     ) {
         self.modelRuntime = modelRuntime
@@ -145,6 +147,7 @@ actor InferenceRelay {
         }
         self.purgeFleetConversation = purgeFleetConversation
         self.localUsageStore = localUsageStore
+        self.ehbpIdentity = ehbpIdentity
         self.sendFrame = sendFrame
     }
 
@@ -246,6 +249,7 @@ actor InferenceRelay {
             ? .invalid
             : (requestPrivacyClass.map(PrivacyMarker.value) ?? .absent)
         let isRelayBlind = bodyEncoding == RelayBlindEnvelope.version
+        let isEHBP = bodyEncoding == EHBPWSEncoding.encodingName
         let privacyPath = Self.privacyDispatchPath(
             mode: privacyClassBeta,
             request: requestMarker,
@@ -440,7 +444,10 @@ actor InferenceRelay {
         }
         let conversationKey: String?
         let conversationCacheOnly: Bool
-        if tier2Session != nil {
+        if isEHBP {
+            conversationKey = nil
+            conversationCacheOnly = false
+        } else if tier2Session != nil {
             conversationKey = fleetCacheGrantHandle?.conversationKey ?? decryptedConversationKey
             conversationCacheOnly = decryptedConversationCacheOnly
         } else {
@@ -449,7 +456,7 @@ actor InferenceRelay {
             conversationCacheOnly = Tier2ProviderSession.isJSONTrue(message["conversation_cache_only"])
         }
 
-        let effectiveBodyLimit = relayBlindOpened == nil
+        let effectiveBodyLimit = (relayBlindOpened == nil && !isEHBP)
             ? maxBodyBytes
             : max(maxBodyBytes, RelayBlindEnvelope.maxSerializedBytes)
         guard body.utf8.count <= effectiveBodyLimit else {
@@ -469,6 +476,43 @@ actor InferenceRelay {
             return
         }
 
+        // Decrypt EHBP requests BEFORE acquiring any warm-model lease or
+        // provider admission slot so malformed/key-mismatched ciphertexts can
+        // never leak slots or DoS provider capacity.
+        let ehbpResponseBox: EHBPWSResponseBox?
+        let effectiveBody: String
+        if isEHBP {
+            do {
+                let decoded = try EHBPWSEncoding.decodeAndDecryptRequest(
+                    body: body,
+                    identity: ehbpIdentity,
+                    maxPlaintextBytes: maxBodyBytes
+                )
+                ehbpResponseBox = try EHBPWSResponseBox(
+                    responseContext: decoded.responseContext,
+                    endpointAdapter: decoded.endpointAdapter,
+                    requestPlaintext: decoded.chatRequestBody
+                )
+                effectiveBody = String(data: decoded.chatRequestBody, encoding: .utf8) ?? ""
+                if effectiveBody.isEmpty {
+                    ehbpResponseBox?.clearRequestBody()
+                    throw EHBPError(.framingTruncated, "non-UTF8 decrypted request")
+                }
+            } catch {
+                try? await Self.sendEndFrame([
+                    "type": "inference_response_end",
+                    "request_id": requestID,
+                    "status": "error",
+                    "chunks_sent": 0,
+                    "error": EHBPWSEncoding.wsErrorCode(for: error),
+                ], requestID: requestID, stream: stream, tier2Session: tier2Session, sendFrame: sendFrame)
+                return
+            }
+        } else {
+            ehbpResponseBox = nil
+            effectiveBody = body
+        }
+
         // SPEC-001-R016: the warm member the coordinator chose is leased
         // before admission, so it cannot be evicted under this request; an
         // id with no `warm` member is refused before any inference.
@@ -477,6 +521,7 @@ actor InferenceRelay {
             do {
                 servingLease = try Self.warmServingLease(warmModels, servedModelWire: message["served_model_id"], primaryNames: [loadedModelID, catalogModelIDAlias])
             } catch {
+                ehbpResponseBox?.clearRequestBody()
                 if let relayBlindOpened {
                     try await terminateClaimedRelay(
                         relayBlindOpened, requestID: requestID, stream: stream, error: .providerUnsupported
@@ -494,6 +539,7 @@ actor InferenceRelay {
         let admission = await providerStatus.admitRequest(requestID: requestID, warmMember: servingLease?.memberKey)
         guard case .admitted(let startedAt) = admission else {
             servingLease?.release()
+            ehbpResponseBox?.clearRequestBody()
             if let relayBlindOpened {
                 try await terminateClaimedRelay(
                     relayBlindOpened, requestID: requestID, stream: stream, error: .providerUnsupported
@@ -522,6 +568,7 @@ actor InferenceRelay {
                 builder: builder
             )
         }
+
         let state = RelayRequestState(
             relayBlindSettlement: settlementAttempt,
             timeline: RequestTimeline(admittedAt: startedAt)
@@ -551,14 +598,14 @@ actor InferenceRelay {
         let stallTimeline = state.timeline
         FirstTokenStallWatchdog.shared.register(
             id: requestID,
-            promptTokens: FirstTokenStallPolicy.estimatedPromptTokens(bodyBytes: body.utf8.count),
+            promptTokens: FirstTokenStallPolicy.estimatedPromptTokens(bodyBytes: effectiveBody.utf8.count),
             firstTokenObserved: { stallTimeline.isMarked(.firstToken) }
         )
         // A lease on the boot runtime serves on `modelRuntime` with today's
         // identity; any other member (a secondary, or one promoted to
         // primary) serves on its own runtime under its own id.
         let member = servingLease.flatMap { $0.runsOn(modelRuntime) ? nil : $0 }
-        let task = Task { [weak self, modelRuntime, providerStatus, loadedModelID, catalogModelIDAlias, warmSwapEnabled, releasingSendFrame, tier2Session, state, settlementMetadata, streamInterval, relayBlindRuntime, localUsageStore, servingLease, member] in
+        let task = Task { [weak self, modelRuntime, providerStatus, loadedModelID, catalogModelIDAlias, warmSwapEnabled, releasingSendFrame, tier2Session, state, settlementMetadata, streamInterval, relayBlindRuntime, localUsageStore, servingLease, member, ehbpResponseBox] in
             defer { servingLease?.release() }
             #if DEBUG || MACPROVIDER_LAB_HARNESS
             if let hold = LabFirstTokenStall.consume() {
@@ -567,7 +614,7 @@ actor InferenceRelay {
             #endif
             await Self.process(
                 requestID: requestID,
-                body: body,
+                body: effectiveBody,
                 stream: stream,
                 state: state,
                 modelRuntime: member?.runtime ?? modelRuntime,
@@ -584,12 +631,13 @@ actor InferenceRelay {
                 maxOutputTokens: maxOutputTokens,
                 conversationKey: conversationKey?.isEmpty == false ? conversationKey : nil,
                 conversationCacheOnly: conversationCacheOnly,
-                fleetCacheGrant: fleetCacheGrantHandle,
+                fleetCacheGrant: isEHBP ? nil : fleetCacheGrantHandle,
                 startedAt: startedAt,
                 streamInterval: streamInterval,
                 relayBlindOpened: relayBlindOpened,
                 relayBlindRuntime: relayBlindRuntime,
                 localUsageStore: localUsageStore,
+                ehbpResponseBox: ehbpResponseBox,
                 sendFrame: releasingSendFrame
             )
             FirstTokenStallWatchdog.shared.finish(id: requestID)
@@ -901,6 +949,7 @@ actor InferenceRelay {
         relayBlindOpened: RelayBlindProviderRuntime.OpenedRequest?,
         relayBlindRuntime: RelayBlindProviderRuntime?,
         localUsageStore: LocalUsageStore? = nil,
+        ehbpResponseBox: EHBPWSResponseBox? = nil,
         sendFrame: @escaping SendFrame
     ) async {
         var completionResult: CompletionResult?
@@ -914,7 +963,7 @@ actor InferenceRelay {
         let privacyModel = relayBlindOpened?.request.model ?? loadedModelID ?? ""
 
         let remoteWireGrant: ChatCompletionRequestWire.FleetCacheGrantWire?
-        if case .remote(let wireGrant) = fleetCacheGrant, privacySealer == nil {
+        if case .remote(let wireGrant) = fleetCacheGrant, privacySealer == nil, ehbpResponseBox == nil {
             remoteWireGrant = wireGrant
         } else {
             remoteWireGrant = nil
@@ -925,8 +974,8 @@ actor InferenceRelay {
             let requestData = Data(body.utf8)
             // SPEC-037 FR-KVP11/R014: stamp ingest provenance. Relay and Tier-2
             // traffic persists only with a valid coordinator fleet grant, never
-            // by key shape; privacy-class work never reaches the disk tier.
-            let ingestProvenance: KVIngestProvenance = tier2Session != nil ? .tier2 : .relay
+            // by key shape; privacy-class and EHBP work never reach the disk tier.
+            let ingestProvenance: KVIngestProvenance = (ehbpResponseBox != nil || privacySealer != nil) ? .privacy : (tier2Session != nil ? .tier2 : .relay)
             var request: ChatCompletionRequest
             if let relayBlindOpened {
                 request = relayBlindOpened.request.withRequestID(requestID).withRelayBlind(true)
@@ -939,6 +988,15 @@ actor InferenceRelay {
                     case .remote(let wireGrant):
                         request = request.withConversationKey(wireGrant.conversationKey, cacheOnly: conversationCacheOnly)
                     }
+                }
+            } else if let ehbpResponseBox {
+                request = try ChatCompletionRequest.parse(data: requestData)
+                    .withConversationKey(nil, cacheOnly: false)
+                    .withRequestID(requestID)
+                    .withIngestProvenance(ingestProvenance)
+                ehbpResponseBox.clearRequestBody()
+                if let maxOutputTokens {
+                    request = request.withMaxTokensLimit(maxOutputTokens)
                 }
             } else {
                 request = try ChatCompletionRequest.parse(data: requestData)
@@ -1030,7 +1088,8 @@ actor InferenceRelay {
                     : []
                 try request.validateModelMatches(validationModelID, aliases: relayAliases)
             }
-        if stream {
+        let executeStreaming = ehbpResponseBox != nil ? request.stream : stream
+        if executeStreaming {
             if privacySealer != nil {
                 completionResult = try await processStreaming(
                     requestID: requestID,
@@ -1048,6 +1107,7 @@ actor InferenceRelay {
                     relayBlindClaim: relayBlindOpened?.claim,
                     preparedHandle: relayBlindPrepared?.handle,
                     privacySealer: privacySealer,
+                    ehbpResponseBox: ehbpResponseBox,
                     sendFrame: sendFrame
                 )
             } else {
@@ -1069,6 +1129,8 @@ actor InferenceRelay {
                         relayBlindClaim: relayBlindOpened?.claim,
                         preparedHandle: relayBlindPrepared?.handle,
                         privacySealer: nil,
+                        ehbpResponseBox: ehbpResponseBox,
+                        wireStream: stream,
                         sendFrame: sendFrame
                     )
                 }
@@ -1090,6 +1152,8 @@ actor InferenceRelay {
                 relayBlindClaim: relayBlindOpened?.claim,
                 preparedHandle: relayBlindPrepared?.handle,
                 privacySealer: privacySealer,
+                ehbpResponseBox: ehbpResponseBox,
+                wireStream: stream,
                 sendFrame: sendFrame
             )
         }
@@ -1179,7 +1243,7 @@ actor InferenceRelay {
                     sendFrame: sendFrame
                 )
                 var endFrame = relayBlindOpened == nil
-                    ? errorEndFrame(requestID: requestID, error: error, chunksSent: state.chunksSent, privacyClass: privacySealer != nil)
+                    ? errorEndFrame(requestID: requestID, error: error, chunksSent: state.chunksSent, privacyClass: privacySealer != nil || ehbpResponseBox != nil)
                     : [
                         "type": "inference_response_end",
                         "request_id": requestID,
@@ -1187,6 +1251,8 @@ actor InferenceRelay {
                         "chunks_sent": state.chunksSent,
                         "error": RelayBlindProviderError.committedFailed.code,
                     ]
+                // EHBP: never echo provider error text (may quote decrypted plaintext).
+                if ehbpResponseBox != nil, relayBlindOpened == nil, let status = endFrame["status"] as? String { endFrame["error"] = status }
                 if let evidence = relayBlindEvidence { endFrame["relay_blind_validation"] = evidence.terminalWireObject() }
                 if let opened = relayBlindOpened, let relayBlindRuntime { try? relayBlindRuntime.journal.markTerminal(opened.claim, inputTokens: relayBlindEvidence?.inputTokens) }
                 addSettlementTerminalMetadata(&endFrame, settlementMetadata: settlementMetadata)
@@ -1216,6 +1282,9 @@ actor InferenceRelay {
                     "error": relayBlindOpened == nil ? String(describing: error) : RelayBlindProviderError.committedFailed.code,
                 ]
                 if relayBlindOpened != nil { endFrame["status"] = RelayBlindProviderError.committedFailed.code }
+                // EHBP: error text can derive from the decrypted request; the end frame is
+                // cleartext to the coordinator, so carry only the status code.
+                if ehbpResponseBox != nil, relayBlindOpened == nil { endFrame["error"] = "error_internal" }
                 if let evidence = relayBlindEvidence { endFrame["relay_blind_validation"] = evidence.terminalWireObject() }
                 if let opened = relayBlindOpened, let relayBlindRuntime { try? relayBlindRuntime.journal.markTerminal(opened.claim, inputTokens: relayBlindEvidence?.inputTokens) }
                 addSettlementTerminalMetadata(&endFrame, settlementMetadata: settlementMetadata)
@@ -1274,6 +1343,8 @@ actor InferenceRelay {
         relayBlindClaim: RelayBlindExecutionJournal.Claim?,
         preparedHandle: RequestHandle?,
         privacySealer: PrivacyResponseSealerBox?,
+        ehbpResponseBox: EHBPWSResponseBox? = nil,
+        wireStream: Bool = false,
         sendFrame: @escaping SendFrame
     ) async throws -> CompletionResult {
         // SPEC-015 §M.2.2 atomic-read invariant — bind the receipt
@@ -1431,10 +1502,20 @@ actor InferenceRelay {
         } else {
             response = ordinary
         }
-        let seq = state.nextSeq()
-        try await sendChunk(requestID: requestID, stream: false, seq: seq, data: response, state: state, tier2Session: tier2Session, sendFrame: sendFrame)
+        if let ehbpResponseBox {
+            for frame in try ehbpResponseBox.sealNonStreamResponse(response) {
+                let seq = state.nextSeq()
+                try await sendChunk(requestID: requestID, stream: wireStream, seq: seq, data: frame, state: state, tier2Session: tier2Session, sendFrame: sendFrame)
+            }
+        } else {
+            let seq = state.nextSeq()
+            try await sendChunk(requestID: requestID, stream: wireStream, seq: seq, data: response, state: state, tier2Session: tier2Session, sendFrame: sendFrame)
+        }
         let ttftMs = timeline.receiptTTFTMilliseconds(.nonStreamed)
         let terminalStateTSUnixMS = Int64(Date().timeIntervalSince1970 * 1000)
+        let nonStreamDelivered: DeliveredOutput = ehbpResponseBox.map {
+            .completeSnapshot(content: $0.settlementOutputContent(), toolCalls: nil, finishReason: "")
+        } ?? .complete
         let receiptHeader = Self.buildReceiptHeader(
             receiptBuilder: receiptBuilder,
             providerID: receiptProviderID,
@@ -1448,7 +1529,8 @@ actor InferenceRelay {
             runtimeSettlementEligible: modelRuntime.isSettlementReceiptEligible,
             settlementRuntimeSource: modelRuntime.settlementRuntimeSource,
             relayBlindSuppressed: relayBlindClaim != nil,
-            terminalStateTSUnixMS: terminalStateTSUnixMS
+            terminalStateTSUnixMS: terminalStateTSUnixMS,
+            deliveredOutput: nonStreamDelivered
         )
         if state.markTerminalSent() {
             var endFrame: [String: Any] = [
@@ -1459,7 +1541,7 @@ actor InferenceRelay {
                 "usage": usage(completion),
                 "terminal_state_ts_unix_ms": terminalStateTSUnixMS,
             ]
-            attachServedPath(&endFrame, completion: completion, privacySealed: privacySealer != nil, relayBlind: relayBlindClaim != nil)
+            attachServedPath(&endFrame, completion: completion, privacySealed: privacySealer != nil || ehbpResponseBox != nil, relayBlind: relayBlindClaim != nil)
             if let receiptHeader {
                 endFrame["receipt"] = receiptHeader
                 attachShardGroupAttestation(&endFrame, receipt: receiptHeader, completion: completion, receiptBuilder: receiptBuilder, providerID: receiptProviderID)
@@ -1475,7 +1557,7 @@ actor InferenceRelay {
                 ReceiptIssuedAudit(providerID: receiptProviderID, modelID: request.model, tokensOut: Int64(completion.generatedCompletionTokens), ttftMs: ttftMs, unixTs: unixTsSeconds)
             }
             attachRelayBlindSettlementReceipt(&endFrame, state: state)
-            try await sendReceiptEndFrame(endFrame, issued: issued, requestID: requestID, stream: false, tier2Session: tier2Session, sendFrame: sendFrame)
+            try await sendReceiptEndFrame(endFrame, issued: issued, requestID: requestID, stream: wireStream, tier2Session: tier2Session, sendFrame: sendFrame)
         }
         return completion
     }
@@ -1842,6 +1924,8 @@ actor InferenceRelay {
         relayBlindClaim: RelayBlindExecutionJournal.Claim?,
         preparedHandle: RequestHandle?,
         privacySealer: PrivacyResponseSealerBox?,
+        ehbpResponseBox: EHBPWSResponseBox? = nil,
+        wireStream: Bool = true,
         sendFrame: @escaping SendFrame
     ) async throws -> CompletionResult {
         let created = Int(Date().timeIntervalSince1970)
@@ -1885,11 +1969,25 @@ actor InferenceRelay {
                 }
                 if let privacyFlusher {
                     try await privacyFlusher.push(data)
+                } else if let ehbpResponseBox {
+                    if let wire = try ehbpResponseBox.sealStreamWireString(data) {
+                        let seq = state.nextSeq()
+                        try await sendChunk(
+                            requestID: requestID,
+                            stream: wireStream,
+                            seq: seq,
+                            data: wire,
+                            state: state,
+                            tier2Session: tier2Session,
+                            privacySealer: nil,
+                            sendFrame: sendFrame
+                        )
+                    }
                 } else {
                     let seq = state.nextSeq()
                     try await sendChunk(
                         requestID: requestID,
-                        stream: true,
+                        stream: wireStream,
                         seq: seq,
                         data: data,
                         state: state,
@@ -1947,7 +2045,7 @@ actor InferenceRelay {
             let streamedToolArgs = StreamedToolCallArgs()
             // SPEC-001-R015: a privacy-class or relay-blind stream sends no
             // progress; its coordinator path would not consume it.
-            let sendsProgress = privacySealer == nil && relayBlindEvidence == nil && relayBlindClaim == nil
+            let sendsProgress = privacySealer == nil && ehbpResponseBox == nil && relayBlindEvidence == nil && relayBlindClaim == nil
             // T3-01: accumulate content-token deltas until streamInterval tokens,
             // then emit one combined SSE frame. Tool-call deltas flush any pending
             // content immediately and are never batched. The batcher serializes
@@ -2067,13 +2165,13 @@ actor InferenceRelay {
                         relayBlindSuppressed: relayBlindClaim != nil,
                         terminalState: "buyer_cancel",
                         terminalStateTSUnixMS: terminalStateTSUnixMS,
-                        deliveredOutput: deliveredContent.map { .prefix($0) } ?? .unknown
+                        deliveredOutput: ehbpResponseBox.map { .prefix($0.settlementOutputContent()) } ?? (deliveredContent.map { .prefix($0) } ?? .unknown)
                     )
                     var endFrame: [String: Any] = [
                         "type": "inference_response_end",
                         "request_id": requestID,
                         "status": "cancelled",
-                        "chunks_sent": privacySealer == nil ? chunksSent : state.chunksSent,
+                        "chunks_sent": (privacySealer == nil && ehbpResponseBox == nil) ? chunksSent : state.chunksSent,
                         "usage": usage(cancelled),
                         "terminal_state_ts_unix_ms": terminalStateTSUnixMS,
                     ]
@@ -2137,21 +2235,30 @@ actor InferenceRelay {
             )
             if state.markTerminalSent() {
                 let terminalStateTSUnixMS = Int64(Date().timeIntervalSince1970 * 1000)
+                if let ehbpResponseBox, let finalFrame = try ehbpResponseBox.finishWireString() {
+                    let seq = state.nextSeq()
+                    try await sendChunk(requestID: requestID, stream: wireStream, seq: seq, data: finalFrame, state: state, tier2Session: tier2Session, sendFrame: sendFrame)
+                }
                 var endFrame: [String: Any] = [
                     "type": "inference_response_end",
                     "request_id": requestID,
                     "status": "complete",
-                    "chunks_sent": privacySealer == nil ? chunksSent : state.chunksSent,
+                    "chunks_sent": (privacySealer == nil && ehbpResponseBox == nil) ? chunksSent : state.chunksSent,
                     "usage": usage(completion),
                     "terminal_state_ts_unix_ms": terminalStateTSUnixMS,
                 ]
-                attachServedPath(&endFrame, completion: completion, privacySealed: privacySealer != nil, relayBlind: relayBlindClaim != nil)
+                attachServedPath(&endFrame, completion: completion, privacySealed: privacySealer != nil || ehbpResponseBox != nil, relayBlind: relayBlindClaim != nil)
                 let modelHashSource = RouterHandler.resolveModelHashSource(
                     warmSwapEnabled: warmSwapEnabled,
                     snapshot: handle.snapshot,
                     settlementMetadata: settlementMetadata
                 )
-                let deliveredOutput = batcher.deliveredCompleteOutput(sent: chunksSent, completion: completion) ?? .unknown
+                let deliveredOutput: DeliveredOutput
+                if let ehbpResponseBox {
+                    deliveredOutput = .completeSnapshot(content: ehbpResponseBox.settlementOutputContent(), toolCalls: nil, finishReason: "")
+                } else {
+                    deliveredOutput = batcher.deliveredCompleteOutput(sent: chunksSent, completion: completion) ?? .unknown
+                }
                 let ttftMs = timeline.receiptTTFTMilliseconds(.streamed)
                 let receiptHeader = Self.buildReceiptHeader(
                     receiptBuilder: receiptBuilder,
@@ -2184,7 +2291,7 @@ actor InferenceRelay {
                     ReceiptIssuedAudit(providerID: receiptProviderID, modelID: request.model, tokensOut: Int64(completion.generatedCompletionTokens), ttftMs: ttftMs, unixTs: Int64(Date().timeIntervalSince1970))
                 }
                 attachRelayBlindSettlementReceipt(&endFrame, state: state)
-                try await sendReceiptEndFrame(endFrame, issued: issued, requestID: requestID, stream: true, tier2Session: tier2Session, sendFrame: sendFrame)
+                try await sendReceiptEndFrame(endFrame, issued: issued, requestID: requestID, stream: wireStream, tier2Session: tier2Session, sendFrame: sendFrame)
             }
             return completion
         } catch {
@@ -2217,7 +2324,7 @@ actor InferenceRelay {
                     )
                     addSettlementTerminalMetadata(&endFrame, settlementMetadata: settlementMetadata)
                     attachRelayBlindSettlementReceipt(&endFrame, state: state)
-                    try? await sendEndFrame(endFrame, requestID: requestID, stream: true, tier2Session: tier2Session, sendFrame: sendFrame)
+                    try? await sendEndFrame(endFrame, requestID: requestID, stream: wireStream, tier2Session: tier2Session, sendFrame: sendFrame)
                 }
                 throw RelayCancellationAcknowledged()
             }
@@ -2360,6 +2467,7 @@ actor InferenceRelay {
         state: RelayRequestState,
         tier2Session: Tier2ProviderSession?,
         privacySealer: PrivacyResponseSealerBox? = nil,
+        ehbpResponseBox: EHBPWSResponseBox? = nil,
         sendFrame: @escaping SendFrame
     ) async throws {
         do {
@@ -2367,6 +2475,11 @@ actor InferenceRelay {
             if let privacySealer {
                 let frame = try privacySealer.seal(plaintext: data, final: false)
                 wire = try privacyFrameSSE(frame)
+            } else if let ehbpResponseBox {
+                guard let sealed = try ehbpResponseBox.sealStreamWireString(data) else {
+                    return
+                }
+                wire = sealed
             } else {
                 wire = data
             }
