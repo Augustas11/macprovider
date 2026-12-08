@@ -40,8 +40,9 @@ public enum SandboxConfinement {
     public static let sandboxExecPath = "/usr/bin/sandbox-exec"
 
     private static let disallowedBroadRoots: Set<String> = [
-        "/", "/tmp", "/private/tmp", "/var", "/private/var",
-        "/Users", "/System", "/Library", "/etc", "/private/etc",
+        "/", "/tmp", "/private/tmp", "/var", "/private/var", "/private/var/folders",
+        "/private", "/Users", "/System", "/Library", "/etc", "/private/etc",
+        "/usr", "/opt", "/Applications",
     ]
 
     /// Canonical default-deny Seatbelt profile matching `security/confinement/malibu-engine.sb`
@@ -261,10 +262,63 @@ public enum SandboxConfinement {
         }
     }
 
+    private static func isExactSocketSubpathRequireAll(_ expr: SExpr) -> Bool {
+        // Must be strictly (require-all <child1> <child2> ...) with NO require-any/require-not,
+        // containing direct children (vnode-type SOCKET) and (subpath (param "SOCKET_DIR")).
+        guard case .list(let items) = expr,
+              let head = items.first,
+              case .atom("require-all") = head else {
+            return false
+        }
+        let children = Array(items.dropFirst())
+        guard !children.isEmpty else { return false }
+
+        // Reject any nested require-any or require-not inside require-all
+        for child in children {
+            if containsString(child, matching: { $0 == "require-any" || $0 == "require-not" }) {
+                return false
+            }
+        }
+
+        let hasVnodeSocket = children.contains { child in
+            guard case .list(let c) = child,
+                  c.count == 2,
+                  case .atom("vnode-type") = c[0],
+                  case .atom("SOCKET") = c[1] else {
+                return false
+            }
+            return true
+        }
+        let hasSocketDirSubpath = children.contains { child in
+            guard case .list(let c) = child,
+                  c.count == 2,
+                  case .atom("subpath") = c[0],
+                  case .list(let p) = c[1],
+                  p.count == 2,
+                  case .atom("param") = p[0],
+                  case .string("SOCKET_DIR") = p[1] else {
+                return false
+            }
+            return true
+        }
+        return hasVnodeSocket && hasSocketDirSubpath
+    }
+
+    private static func isSafeNetworkFilter(_ expr: SExpr) -> Bool {
+        if containsString(expr, matching: { $0 == "require-any" || $0 == "require-not" || $0 == "*:*" }) {
+            return false
+        }
+        let isUnix = containsString(expr) { $0 == "unix-socket" }
+        let isLocalhost = containsString(expr) { $0.hasPrefix("localhost:") }
+        return isUnix || isLocalhost
+    }
+
     /// Structurally validates an SBPL profile via S-expression parsing:
     /// - First two top-level forms must be `(version 1)` and `(deny default)`
     /// - Forbids `(import ...)` and `(allow default)`
-    /// - Forbids blanket `file*` / `file-write*` / `file-write-data` / `network*` rules
+    /// - Forbids blanket `file*`, `file-ioctl`, `network*`, and all `file-write*` rules
+    ///   except `file-write-create` / `file-write-unlink` strictly gated by
+    ///   `(require-all (subpath (param "SOCKET_DIR")) (vnode-type SOCKET))`
     /// - Ensures every `allow network-*` rule is scoped strictly to `unix-socket` or `localhost:*`
     public static func validateSeatbeltProfile(_ profile: String) throws {
         let forms = try parseSBPL(profile)
@@ -303,32 +357,23 @@ public enum SandboxConfinement {
             }
 
             for rop in ruleOps {
-                if rop == "default" || rop == "file*" || rop == "network*" {
-                    throw SandboxConfinementError.weakenedProfile("forbidden blanket allow rule: \(rop)")
-                }
-                if rop == "file-write*" || rop == "file-write-data" {
-                    throw SandboxConfinementError.weakenedProfile("forbidden regular-file write rule: \(rop)")
+                if rop == "default" || rop == "file*" || rop == "file-ioctl" || rop == "network*" {
+                    throw SandboxConfinementError.weakenedProfile("forbidden allow rule: \(rop)")
                 }
                 if rop == "file-write-create" || rop == "file-write-unlink" {
-                    // Must be restricted to SOCKET vnodes only
-                    let hasSocketVnode = filters.contains { f in
-                        containsString(f) { $0 == "vnode-type" } && containsString(f) { $0 == "SOCKET" }
+                    // Must have at least one filter, and EVERY filter must be an exact
+                    // (require-all ... (vnode-type SOCKET) ... (subpath (param "SOCKET_DIR")) ...).
+                    guard !filters.isEmpty, filters.allSatisfy(isExactSocketSubpathRequireAll) else {
+                        throw SandboxConfinementError.weakenedProfile(
+                            "\(rop) must be strictly gated by (require-all (subpath (param \"SOCKET_DIR\")) (vnode-type SOCKET))"
+                        )
                     }
-                    if !hasSocketVnode {
-                        throw SandboxConfinementError.weakenedProfile("\(rop) must be restricted to (vnode-type SOCKET)")
-                    }
+                } else if rop.hasPrefix("file-write") {
+                    throw SandboxConfinementError.weakenedProfile("forbidden file-write rule: \(rop)")
                 }
                 if rop.hasPrefix("network-") {
-                    guard !filters.isEmpty else {
-                        throw SandboxConfinementError.weakenedProfile("unscoped \(rop) rule is forbidden")
-                    }
-                    for f in filters {
-                        let isUnix = containsString(f) { $0 == "unix-socket" }
-                        let isLocalhost = containsString(f) { $0.hasPrefix("localhost:") }
-                        let hasWildcard = containsString(f) { $0 == "*:*" }
-                        if hasWildcard || (!isUnix && !isLocalhost) {
-                            throw SandboxConfinementError.weakenedProfile("\(rop) must target unix-socket or localhost:* only")
-                        }
+                    guard !filters.isEmpty, filters.allSatisfy(isSafeNetworkFilter) else {
+                        throw SandboxConfinementError.weakenedProfile("\(rop) must target unix-socket or localhost:* only")
                     }
                 }
             }
