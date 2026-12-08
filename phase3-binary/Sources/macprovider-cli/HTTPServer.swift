@@ -313,6 +313,7 @@ struct HTTPServer: Sendable {
     let engineRuntimeStatusProvider: (@Sendable () async -> EngineRuntimeSnapshot?)?
     let images: LocalImageGeneration?
     let onListening: @Sendable () throws -> Void
+    let ehbpIdentity: EHBPServerIdentity
 
     init(
         config: AppConfig,
@@ -335,8 +336,10 @@ struct HTTPServer: Sendable {
         admissionArbiter: EngineAdmissionArbiter? = nil,
         onExternalSlotsChanged: (@Sendable (Int) async -> Void)? = nil,
         engineRuntimeStatusProvider: (@Sendable () async -> EngineRuntimeSnapshot?)? = nil,
+        ehbpIdentity: EHBPServerIdentity = EHBPServerIdentity(),
         onListening: @escaping @Sendable () throws -> Void = {}
     ) {
+        self.ehbpIdentity = ehbpIdentity
         if let mlx = modelRuntime as? ModelRuntime {
             let backend = LocalSDXLBackend(backend: SDXLTurboBackend(modelDirectory:
                 ProviderBuild1LaneAStatusResolver.durableRoot(config: config).appendingPathComponent("local-images/sdxl-turbo")))
@@ -429,7 +432,8 @@ struct HTTPServer: Sendable {
                             externalTenantStore: externalTenantStore,
                             admissionArbiter: admissionArbiter,
                             onExternalSlotsChanged: onExternalSlotsChanged,
-                            engineRuntimeStatusProvider: engineRuntimeStatusProvider
+                            engineRuntimeStatusProvider: engineRuntimeStatusProvider,
+                            ehbpIdentity: ehbpIdentity
                         )
                     )
                 }
@@ -599,6 +603,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
     private let admissionArbiter: EngineAdmissionArbiter?
     private let onExternalSlotsChanged: (@Sendable (Int) async -> Void)?
     private let engineRuntimeStatusProvider: (@Sendable () async -> EngineRuntimeSnapshot?)?
+    private let ehbpIdentity: EHBPServerIdentity
     private var requestHead: HTTPRequestHead?
     private var bodyBuffer: ByteBuffer?
     private var bodyTooLarge = false
@@ -651,7 +656,8 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         externalTenantStore: EngineExternalTenantStore? = nil,
         admissionArbiter: EngineAdmissionArbiter? = nil,
         onExternalSlotsChanged: (@Sendable (Int) async -> Void)? = nil,
-        engineRuntimeStatusProvider: (@Sendable () async -> EngineRuntimeSnapshot?)? = nil
+        engineRuntimeStatusProvider: (@Sendable () async -> EngineRuntimeSnapshot?)? = nil,
+        ehbpIdentity: EHBPServerIdentity = EHBPServerIdentity()
     ) {
         self.images = images
         self.queueWaitRetryAfterSeconds = Self.queueWaitRetryAfterSeconds(continuousBatchQueueWaitTimeoutMS)
@@ -679,6 +685,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         self.admissionArbiter = admissionArbiter
         self.onExternalSlotsChanged = onExternalSlotsChanged
         self.engineRuntimeStatusProvider = engineRuntimeStatusProvider
+        self.ehbpIdentity = ehbpIdentity
     }
 
     func handlerAdded(context: ChannelHandlerContext) {
@@ -779,7 +786,12 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 try Self.validateLoopbackHostHeader(requestHead.headers, requireHostHeader: true)
                 try Self.validateBrowserRequestHeaders(requestHead.headers)
                 let isUnauthenticatedProbe = requestHead.method == .GET
-                    && (requestPath == "/v1/health" || requestPath == "/v1/status" || requestPath == "/v1/capabilities")
+                    && (requestPath == "/v1/health"
+                        || requestPath == "/v1/status"
+                        || requestPath == "/v1/capabilities"
+                        || requestPath == EHBPProtocol.keysPath
+                        || requestPath == "/v1" + EHBPProtocol.keysPath
+                        || requestPath == "/v1/ehbp/keys")
                 if !isUnauthenticatedProbe,
                    !hasValidLocalKey,
                    externalTenant == nil {
@@ -803,7 +815,10 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             case (.POST, "/v1/chat/completions"),
                  (.POST, "/v1/responses"),
                  (.POST, "/v1/messages"),
-                 (.GET, "/v1/models"):
+                 (.GET, "/v1/models"),
+                 (.GET, EHBPProtocol.keysPath),
+                 (.GET, "/v1" + EHBPProtocol.keysPath),
+                 (.GET, "/v1/ehbp/keys"):
                 allowedExternalRoute = true
             default:
                 allowedExternalRoute = false
@@ -852,6 +867,14 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             handleModelList(context: context)
         case (_, "/v1/models"):
             writeError(context: context, status: .methodNotAllowed, message: "method not allowed", code: "invalid_request")
+        case (.GET, EHBPProtocol.keysPath), (.GET, "/v1" + EHBPProtocol.keysPath):
+            handleEHBPKeysConfig(context: context)
+        case (_, EHBPProtocol.keysPath), (_, "/v1" + EHBPProtocol.keysPath):
+            writeError(context: context, status: .methodNotAllowed, message: "method not allowed", code: "invalid_request", extraHeaders: [("Allow", "GET")])
+        case (.GET, "/v1/ehbp/keys"):
+            handleEHBPKeysJSON(context: context)
+        case (_, "/v1/ehbp/keys"):
+            writeError(context: context, status: .methodNotAllowed, message: "method not allowed", code: "invalid_request", extraHeaders: [("Allow", "GET")])
         case (.GET, "/v1/health"):
             handleHealth(context: context)
         case (_, "/v1/health"):
@@ -1329,9 +1352,15 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             )
             return
         }
+        let ehbpEncHeaderVals = requestHead?.headers[EHBPProtocol.encapsulatedKeyHeader] ?? []
+        let hasEHBPHeader = !ehbpEncHeaderVals.isEmpty
         do {
             try Self.validateBrowserRequestHeaders(requestHead?.headers ?? HTTPHeaders())
-            try Self.validateJSONContentType(requestHead?.headers.first(name: "Content-Type"))
+            if hasEHBPHeader {
+                try Self.validateEHBPRequestContentType(requestHead?.headers.first(name: "Content-Type"))
+            } else {
+                try Self.validateJSONContentType(requestHead?.headers.first(name: "Content-Type"))
+            }
         } catch let apiErr as APIError {
             writeAPIError(context: context, apiErr)
             return
@@ -1345,6 +1374,74 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
 
         var body = bodyBuffer ?? context.channel.allocator.buffer(capacity: 0)
         var data = Data(body.readBytes(length: body.readableBytes) ?? [])
+        var ehbpResponseContext: EHBPServerResponseContext?
+        if hasEHBPHeader {
+            do {
+                try Self.validateContentEncoding(requestHead?.headers["Content-Encoding"] ?? [])
+                let decrypted = try ehbpIdentity.decryptFullRequest(
+                    encapsulatedKeyHeaderValues: ehbpEncHeaderVals,
+                    encryptedBody: data,
+                    maxPlaintextBytes: maxBodyBytes
+                )
+                try Self.validateEHBPExpectedModelHeader(
+                    requestHead?.headers.first(name: "X-Malibu-Expected-Model")
+                        ?? requestHead?.headers.first(name: "X-Malibu-Model"),
+                    plaintextJSON: decrypted.plaintext
+                )
+                data = decrypted.plaintext
+                ehbpResponseContext = decrypted.responseContext
+            } catch let error as EHBPError {
+                if error.code == .keyConfigMismatch || error.code == .hpkeSetupFailed {
+                    writeEHBPKeyConfigProblem(context: context)
+                } else {
+                    writeAPIError(
+                        context: context,
+                        APIError(status: 400, message: "Invalid encrypted EHBP request", code: "invalid_request")
+                    )
+                }
+                return
+            } catch let apiErr as APIError {
+                writeAPIError(context: context, apiErr)
+                return
+            } catch {
+                writeAPIError(
+                    context: context,
+                    APIError(status: 400, message: "Invalid encrypted EHBP request", code: "invalid_request")
+                )
+                return
+            }
+        }
+        // Build the EHBP response encryptor immediately after decrypt so every
+        // post-decrypt validation error (Messages, Responses, Chat) is sealed
+        // and never echoes decrypted request text in cleartext (SPEC-054).
+        let ehbpBox: EHBPEncryptorBox?
+        if let ehbpResponseContext {
+            do {
+                ehbpBox = try EHBPEncryptorBox(context: ehbpResponseContext, keyID: ehbpIdentity.keyFingerprint)
+            } catch {
+                writeError(context: context, status: .internalServerError, message: "Failed to initialize EHBP response encryption", code: "ehbp_encryptor_failed")
+                return
+            }
+        } else {
+            ehbpBox = nil
+        }
+        let writePostDecryptRawJSON: (HTTPResponseStatus, Data) -> Void = { status, payload in
+            if let ehbpBox, let sealed = try? ehbpBox.sealFull(payload) {
+                writeRawJSON(context: context, status: status, data: sealed, extraHeaders: ehbpBox.responseHeaders)
+            } else if ehbpBox != nil {
+                self.writeError(context: context, status: .internalServerError, message: "Failed to encrypt EHBP error response", code: "ehbp_encryptor_failed")
+            } else {
+                writeRawJSON(context: context, status: status, data: payload)
+            }
+        }
+        let writePostDecryptAPIError: (APIError) -> Void = { apiErr in
+            if let ehbpBox {
+                ResponseWriter(context: context, retryAfterSeconds: self.queueWaitRetryAfterSeconds, ehbpBox: ehbpBox)
+                    .writeAPIError(apiErr)
+            } else {
+                self.writeAPIError(context: context, apiErr)
+            }
+        }
         var messagesAdapter: LocalAnthropicMessagesAdapter?
         if messages {
             do {
@@ -1353,13 +1450,13 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 data = adapter.chatRequestBody
                 messagesAdapter = adapter
             } catch let error as LocalAnthropicMessagesError {
-                writeRawJSON(context: context, status: .badRequest, data: error.errorBody)
+                writePostDecryptRawJSON(.badRequest, error.errorBody)
                 return
             } catch let error as APIError {
-                writeAPIError(context: context, error)
+                writePostDecryptAPIError(error)
                 return
             } catch {
-                writeError(context: context, status: .badRequest, message: "Invalid Messages request", code: "invalid_request")
+                writePostDecryptAPIError(APIError(status: 400, message: "Invalid Messages request", code: "invalid_request"))
                 return
             }
         }
@@ -1371,17 +1468,23 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 data = adapter.chatRequestBody
                 responsesAdapter = adapter
             } catch let error as LocalResponsesError {
-                writeRawJSON(context: context, status: .badRequest, data: error.errorBody)
+                writePostDecryptRawJSON(.badRequest, error.errorBody)
                 return
             } catch let error as APIError {
-                writeAPIError(context: context, error)
+                writePostDecryptAPIError(error)
                 return
             } catch {
-                writeError(context: context, status: .badRequest, message: "Invalid Responses request", code: "invalid_request")
+                writePostDecryptAPIError(APIError(status: 400, message: "Invalid Responses request", code: "invalid_request"))
                 return
             }
         }
-        let writer = ResponseWriter(context: context, retryAfterSeconds: queueWaitRetryAfterSeconds, responsesAdapter: responsesAdapter, messagesAdapter: messagesAdapter)
+        let writer = ResponseWriter(
+            context: context,
+            retryAfterSeconds: queueWaitRetryAfterSeconds,
+            responsesAdapter: responsesAdapter,
+            messagesAdapter: messagesAdapter,
+            ehbpBox: ehbpBox
+        )
         let modelRuntime = modelRuntime
         let warmSwapEnabled = warmSwapEnabled
         let receiptBuilder = receiptBuilder
@@ -1465,17 +1568,21 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 )
             }
             try Self.validateContentEncoding(requestHead?.headers["Content-Encoding"] ?? [])
-            let rawConvKey = requestHead?.headers.first(name: "X-MacProvider-Provider-Conversation")
+            let rawConvKey = ehbpResponseContext != nil
+                ? nil
+                : requestHead?.headers.first(name: "X-MacProvider-Provider-Conversation")
             let scopedConvKey = externalTenant.flatMap {
                 EngineExternalTenantStore.namespacedConversationKey(rawConvKey, tenantID: $0.tenantID)
             } ?? rawConvKey
             var request = try ChatCompletionRequest.parse(data: data)
                 .withConversationKey(
                     scopedConvKey,
-                    cacheOnly: Self.directHTTPConversationCacheOnly(requestHead?.headers ?? HTTPHeaders())
+                    cacheOnly: ehbpResponseContext != nil
+                        ? false
+                        : Self.directHTTPConversationCacheOnly(requestHead?.headers ?? HTTPHeaders())
                 )
                 .withRequestID(Self.effectiveRequestID(inbound: inboundRequestID, audit: auditRequestID, origin: origin))
-                .withIngestProvenance(.directHTTP)  // SPEC-037 FR-KVP11: operator direct-HTTP path
+                .withIngestProvenance(ehbpResponseContext != nil ? .privacy : .directHTTP)  // SPEC-037 FR-KVP11: EHBP requests never touch persistent KV disk caches
             if request.topLevelKeys.contains("privacy_class") {
                 throw APIError(
                     status: 400,
@@ -1934,7 +2041,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         } catch let refusal as WarmRoutingRefusal {
             // SPEC-001-R016: no `warm` member serves the named model. Nothing
             // ran, so no receipt and no buyer error count.
-            writeAPIError(context: context, refusal.error)
+            writePostDecryptAPIError(refusal.error)
         } catch let parseError as APIError {
             if localLease == nil {
                 Task { [providerStatus] in
@@ -1942,7 +2049,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 }
             }
             if let request = parsedRequest, !request.stream {
-                let writer = ResponseWriter(context: context, retryAfterSeconds: queueWaitRetryAfterSeconds)
+                let writer = ResponseWriter(context: context, retryAfterSeconds: queueWaitRetryAfterSeconds, ehbpBox: ehbpBox)
                 do {
                     // Parse-error path: the request failed to validate
                     // before any runtime snapshot was taken, so no
@@ -1989,7 +2096,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     writer.writeAPIError(parseError)
                 }
             } else {
-                writeAPIError(context: context, parseError)
+                writePostDecryptAPIError(parseError)
             }
         } catch {
             if localLease == nil {
@@ -1997,8 +2104,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     await providerStatus.recordError()
                 }
             }
-            writeAPIError(
-                context: context,
+            writePostDecryptAPIError(
                 APIError(status: 400, message: "Invalid request", code: "invalid_request")
             )
         }
@@ -2039,6 +2145,39 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 code: "request_content_type_unsupported",
                 param: "Content-Type"
             )
+        }
+    }
+
+    static func validateEHBPRequestContentType(_ value: String?) throws {
+        guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        let mediaType = value.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: true)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard mediaType == "application/json" || mediaType == "application/octet-stream" else {
+            throw APIError(
+                status: 415,
+                message: "Encrypted EHBP requests accept `application/json` or `application/octet-stream` content types.",
+                code: "request_content_type_unsupported",
+                param: "Content-Type"
+            )
+        }
+    }
+
+    static func validateEHBPExpectedModelHeader(_ expectedHeader: String?, plaintextJSON: Data) throws {
+        guard let rawExpected = expectedHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawExpected.isEmpty else {
+            return
+        }
+        guard let jsonObject = try? JSONSerialization.jsonObject(with: plaintextJSON) as? [String: Any],
+              let bodyModel = (jsonObject["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bodyModel.isEmpty else {
+            throw APIError(status: 400, message: "Missing model in decrypted EHBP payload", code: "ehbp_model_mismatch")
+        }
+        guard bodyModel.caseInsensitiveCompare(rawExpected) == .orderedSame else {
+            throw APIError(status: 400, message: "Decrypted EHBP model does not match expected route model", code: "ehbp_model_mismatch")
         }
     }
 
@@ -4273,6 +4412,86 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         }
     }
 
+    private func writeEHBPKeyConfigProblem(context: ChannelHandlerContext) {
+        let payload: [String: String] = [
+            "type": EHBPProtocol.keyConfigProblemType,
+            "title": "stale EHBP key configuration",
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes]) else {
+            context.close(promise: nil)
+            return
+        }
+        writeRawBytes(
+            context: context,
+            status: .unprocessableEntity,
+            contentType: EHBPProtocol.problemJSONMediaType,
+            data: data,
+            extraHeaders: [("X-Content-Type-Options", "nosniff")]
+        )
+    }
+
+    private func handleEHBPKeysConfig(context: ChannelHandlerContext) {
+        let configBytes = ehbpIdentity.configBytes
+        writeRawBytes(
+            context: context,
+            status: .ok,
+            contentType: EHBPProtocol.keysMediaType,
+            data: configBytes,
+            extraHeaders: [
+                ("X-Content-Type-Options", "nosniff"),
+                ("Cache-Control", "public, max-age=60"),
+                ("X-Malibu-EHBP-Key-ID", ehbpIdentity.keyFingerprint),
+                ("X-Malibu-EHBP-Boundary", "provider"),
+            ]
+        )
+    }
+
+    private func handleEHBPKeysJSON(context: ChannelHandlerContext) {
+        let configBytes = ehbpIdentity.configBytes
+        writeJSON(
+            context: context,
+            status: .ok,
+            body: [
+                "key_id": ehbpIdentity.keyFingerprint,
+                "config_hex": configBytes.ehbpHexString,
+                "config_base64": configBytes.base64EncodedString(),
+                "kem": "DHKEM(X25519, HKDF-SHA256)",
+                "kdf": "HKDF-SHA256",
+                "aead": "AES-256-GCM",
+                "boundary": "provider",
+            ],
+            extraHeaders: [
+                ("Cache-Control", "public, max-age=60"),
+                ("X-Malibu-EHBP-Key-ID", ehbpIdentity.keyFingerprint),
+                ("X-Malibu-EHBP-Boundary", "provider"),
+            ]
+        )
+    }
+
+    private func writeRawBytes(
+        context: ChannelHandlerContext,
+        status: HTTPResponseStatus,
+        contentType: String,
+        data: Data,
+        extraHeaders: [(String, String)] = []
+    ) {
+        var headers = HTTPHeaders()
+        headers.add(name: "content-type", value: contentType)
+        headers.add(name: "content-length", value: "\(data.count)")
+        headers.add(name: "connection", value: "close")
+        for (name, value) in extraHeaders {
+            headers.add(name: name, value: value)
+        }
+        let head = HTTPResponseHead(version: .http1_1, status: status, headers: headers)
+        context.write(wrapOutboundOut(.head(head)), promise: nil)
+
+        var buffer = context.channel.allocator.buffer(capacity: data.count)
+        buffer.writeBytes(data)
+        context.write(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
+        context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
+        context.close(promise: nil)
+    }
+
     private func path(from uri: String) -> String {
         String(uri.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)[0])
     }
@@ -4327,6 +4546,53 @@ private final class PeerCloseMonitor: ChannelInboundHandler {
     }
 }
 
+private final class EHBPEncryptorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var encryptor: EHBPResponseEncryptor
+    let responseNonceHex: String
+    let keyID: String?
+
+    init(context: EHBPServerResponseContext, keyID: String?) throws {
+        let (nonceHex, enc) = try context.makeResponseEncryptor()
+        self.responseNonceHex = nonceHex
+        self.encryptor = enc
+        self.keyID = keyID
+    }
+
+    var responseHeaders: [(String, String)] {
+        var headers: [(String, String)] = [
+            (EHBPProtocol.responseNonceHeader, responseNonceHex),
+            ("X-Malibu-EHBP-Boundary", "provider"),
+        ]
+        if let keyID, !keyID.isEmpty {
+            headers.append(("X-Malibu-EHBP-Key-ID", keyID))
+        }
+        return headers
+    }
+
+    func sealFull(_ data: Data) throws -> Data {
+        try lock.withLock {
+            var out = try encryptor.sealFrame(data)
+            if let finalFrame = try encryptor.finish() {
+                out.append(finalFrame)
+            }
+            return out
+        }
+    }
+
+    func sealChunk(_ data: Data) throws -> Data {
+        try lock.withLock {
+            try encryptor.sealFrame(data)
+        }
+    }
+
+    func finish() throws -> Data? {
+        try lock.withLock {
+            try encryptor.finish()
+        }
+    }
+}
+
 private struct ResponseWriter: @unchecked Sendable {
     let context: ChannelHandlerContext
     /// SPEC-038 `:614` bounded retry guidance, in seconds. Applied by
@@ -4336,17 +4602,20 @@ private struct ResponseWriter: @unchecked Sendable {
     // Mutable adapter state is confined to the channel event loop.
     let responsesAdapter: LocalResponsesAdapter?
     let messagesAdapter: LocalAnthropicMessagesAdapter?
+    let ehbpBox: EHBPEncryptorBox?
 
     init(
         context: ChannelHandlerContext,
         retryAfterSeconds: Int = RouterHandler.queueWaitRetryAfterSeconds(nil),
         responsesAdapter: LocalResponsesAdapter? = nil,
-        messagesAdapter: LocalAnthropicMessagesAdapter? = nil
+        messagesAdapter: LocalAnthropicMessagesAdapter? = nil,
+        ehbpBox: EHBPEncryptorBox? = nil
     ) {
         self.context = context
         self.retryAfterSeconds = retryAfterSeconds
         self.responsesAdapter = responsesAdapter
         self.messagesAdapter = messagesAdapter
+        self.ehbpBox = ehbpBox
     }
 
     func writeJSON(
@@ -4357,6 +4626,7 @@ private struct ResponseWriter: @unchecked Sendable {
     ) {
         do {
             let data = try encodeJSONObject(body)
+            let ehbpBox = self.ehbpBox
             context.eventLoop.execute {
                 do {
                     let output: Data
@@ -4365,11 +4635,27 @@ private struct ResponseWriter: @unchecked Sendable {
                     } else {
                         output = try status == .ok ? (responsesAdapter?.translateResponse(data) ?? data) : data
                     }
-                    writeRawJSON(context: context, status: status, data: output, extraHeaders: extraHeaders, completion: completion)
+                    if let ehbpBox {
+                        let sealed = try ehbpBox.sealFull(output)
+                        writeRawJSON(
+                            context: context,
+                            status: status,
+                            data: sealed,
+                            extraHeaders: ehbpBox.responseHeaders + extraHeaders,
+                            completion: completion
+                        )
+                    } else {
+                        writeRawJSON(context: context, status: status, data: output, extraHeaders: extraHeaders, completion: completion)
+                    }
                 } catch {
                     let failure = APIError(status: 500, message: "Invalid inference response", type: "server_error", code: "internal_error")
                     if let encoded = try? encodeJSONObject(failure.envelope) {
-                        writeRawJSON(context: context, status: .internalServerError, data: messagesAdapter == nil ? encoded : LocalAnthropicMessagesAdapter.translateError(encoded))
+                        let fallback = messagesAdapter == nil ? encoded : LocalAnthropicMessagesAdapter.translateError(encoded)
+                        if let ehbpBox, let sealedFallback = try? ehbpBox.sealFull(fallback) {
+                            writeRawJSON(context: context, status: .internalServerError, data: sealedFallback, extraHeaders: ehbpBox.responseHeaders)
+                        } else {
+                            writeRawJSON(context: context, status: .internalServerError, data: fallback)
+                        }
                     } else {
                         context.close(promise: nil)
                     }
@@ -4402,10 +4688,12 @@ private struct ResponseWriter: @unchecked Sendable {
     }
 
     func startSSE(extraHeaders: [(String, String)] = []) {
+        let ehbpBox = self.ehbpBox
         context.eventLoop.execute {
-            writeRawSSEHead(context: context, extraHeaders: extraHeaders)
+            let headHeaders = (ehbpBox?.responseHeaders ?? []) + extraHeaders
+            writeRawSSEHead(context: context, extraHeaders: headHeaders)
             for frame in messagesAdapter?.startStream() ?? responsesAdapter?.startStream() ?? [] {
-                writeRawSSEPayload(context: context, payload: frame)
+                writeRawSSEPayload(context: context, payload: frame, ehbpBox: ehbpBox)
             }
         }
     }
@@ -4424,9 +4712,13 @@ private struct ResponseWriter: @unchecked Sendable {
     /// write on this ordered channel) reached the socket.
     func writeSSEDone(trailers: [(String, String)] = [], completion: (@Sendable (Bool) -> Void)? = nil) {
         writeSSEData("[DONE]")
+        let ehbpBox = self.ehbpBox
         context.eventLoop.execute {
             for frame in messagesAdapter?.finishStream() ?? responsesAdapter?.finishStream() ?? [] {
-                writeRawSSEPayload(context: context, payload: frame)
+                writeRawSSEPayload(context: context, payload: frame, ehbpBox: ehbpBox)
+            }
+            if let ehbpBox, let emptyFrame = try? ehbpBox.finish(), !emptyFrame.isEmpty {
+                writeRawSSEBytes(context: context, data: emptyFrame)
             }
             var headers: HTTPHeaders?
             if !trailers.isEmpty {
@@ -4454,24 +4746,26 @@ private struct ResponseWriter: @unchecked Sendable {
     }
 
     private func writeSSEData(_ payload: String) {
+        let ehbpBox = self.ehbpBox
         context.eventLoop.execute {
             if let messagesAdapter {
                 for frame in messagesAdapter.consumeStream("data: \(payload)\n\n") {
-                    writeRawSSEPayload(context: context, payload: frame)
+                    writeRawSSEPayload(context: context, payload: frame, ehbpBox: ehbpBox)
                 }
             } else if let responsesAdapter {
                 for frame in responsesAdapter.consumeStream("data: \(payload)\n\n") {
-                    writeRawSSEPayload(context: context, payload: frame)
+                    writeRawSSEPayload(context: context, payload: frame, ehbpBox: ehbpBox)
                 }
             } else {
-                writeRawSSEData(context: context, payload: payload)
+                writeRawSSEData(context: context, payload: payload, ehbpBox: ehbpBox)
             }
         }
     }
 
     func writeRawSSE(_ payload: String) {
+        let ehbpBox = self.ehbpBox
         context.eventLoop.execute {
-            writeRawSSEPayload(context: context, payload: payload)
+            writeRawSSEPayload(context: context, payload: payload, ehbpBox: ehbpBox)
         }
     }
 }
@@ -4509,15 +4803,30 @@ private func writeRawSSEHead(context: ChannelHandlerContext, extraHeaders: [(Str
     context.writeAndFlush(NIOAny(HTTPServerResponsePart.head(head)), promise: nil)
 }
 
-private func writeRawSSEData(context: ChannelHandlerContext, payload: String) {
+private func writeRawSSEData(context: ChannelHandlerContext, payload: String, ehbpBox: EHBPEncryptorBox? = nil) {
     let line = "data: \(payload)\n\n"
-    writeRawSSEPayload(context: context, payload: line)
+    writeRawSSEPayload(context: context, payload: line, ehbpBox: ehbpBox)
 }
 
-private func writeRawSSEPayload(context: ChannelHandlerContext, payload: String) {
-    let line = payload
-    var buffer = context.channel.allocator.buffer(capacity: line.utf8.count)
-    buffer.writeString(line)
+private func writeRawSSEPayload(context: ChannelHandlerContext, payload: String, ehbpBox: EHBPEncryptorBox? = nil) {
+    let raw = Data(payload.utf8)
+    guard let ehbpBox else {
+        writeRawSSEBytes(context: context, data: raw)
+        return
+    }
+    // SPEC-054 §2: pad every encrypted SSE event to the 256-byte bucket, same as the WS relay path.
+    guard let sealed = try? ehbpBox.sealChunk(EHBPWSResponseBox.padSSEBucket(raw)) else {
+        context.close(promise: nil)
+        return
+    }
+    if !sealed.isEmpty {
+        writeRawSSEBytes(context: context, data: sealed)
+    }
+}
+
+private func writeRawSSEBytes(context: ChannelHandlerContext, data: Data) {
+    var buffer = context.channel.allocator.buffer(capacity: data.count)
+    buffer.writeBytes(data)
     context.writeAndFlush(NIOAny(HTTPServerResponsePart.body(.byteBuffer(buffer))), promise: nil)
 }
 

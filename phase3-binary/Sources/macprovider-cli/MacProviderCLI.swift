@@ -5352,6 +5352,7 @@ struct ServeCommand: AsyncParsableCommand {
         let socketURL = ControlSocketPaths.resolve(ctlSocketPath: resolved.ctlSocketPath)
         let watchdogCleanup = ControlSocketWatchdogCleanup(socketPath: socketURL)
         let localUsageStore: LocalUsageStore? = (autotuneCandidate || isolateLifecycle) ? nil : (try? LocalUsageStore())
+        let ehbpIdentity = EHBPServerIdentity()
         let coordinatorClient = Self.makeCoordinatorClient(
             noJoin: effectiveNoJoin,
             donorMode: resolved.donorMode,
@@ -5425,6 +5426,7 @@ struct ServeCommand: AsyncParsableCommand {
                 lifecycleOperationID: lifecycleOperationID,
                 operatorPausedInitially: operatorPausedInitially,
                 localUsageStore: localUsageStore,
+                ehbpIdentity: ehbpIdentity,
                 watchdogExitPreparation: {
                     watchdogCleanup.prepareForWatchdogExit()
                 }
@@ -5673,6 +5675,7 @@ struct ServeCommand: AsyncParsableCommand {
                     await remote.currentEngineRuntimeSnapshot()
                 }
             },
+            ehbpIdentity: ehbpIdentity,
             onListening: {
                 _ = try lifecycleStateStore.transition(
                     to: lifecycleReadyState,

@@ -6582,6 +6582,8 @@ final class CoordinatorClientTests: XCTestCase {
             heartbeatWithoutHardware.removeValue(forKey: "verification_tier") as? String,
             "verified"
         )
+        XCTAssertNotNil(heartbeatWithoutHardware.removeValue(forKey: "ehbp_key_config") as? String)
+        XCTAssertNotNil(heartbeatWithoutHardware.removeValue(forKey: "ehbp_key_id") as? String)
         var helloWithoutCapabilities = await client.helloMessage()
         let helloCapabilities = try XCTUnwrap(
             helloWithoutCapabilities.removeValue(forKey: "tool_selection_capabilities") as? [[String: Any]]
@@ -6591,6 +6593,8 @@ final class CoordinatorClientTests: XCTestCase {
             helloWithoutCapabilities.removeValue(forKey: "verification_tier") as? String,
             "verified"
         )
+        XCTAssertNotNil(helloWithoutCapabilities.removeValue(forKey: "ehbp_key_config") as? String)
+        XCTAssertNotNil(helloWithoutCapabilities.removeValue(forKey: "ehbp_key_id") as? String)
         let heartbeatJSON = Self.jsonString(heartbeatWithoutHardware)
         let helloJSON = Self.jsonString(helloWithoutCapabilities)
         let expectedHeartbeat = """
