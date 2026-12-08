@@ -2,15 +2,18 @@
 #
 # CI path-gate detector.
 #
-# Emits seven booleans that gate jobs and dist-tooling shards in
+# Emits ten booleans that gate jobs and dist-tooling shards in
 # .github/workflows/ci.yml:
-#   swift        -> phase3-binary (swift test) + locked SwiftPM resolve jobs
-#   code         -> spec-index and the Swift settlement steps
-#   dist         -> dist-tooling python1/python2/release/deploy shards
-#   catalog      -> dist-tooling catalog shard
-#   ops          -> dist-tooling ops shard (scripts/ops test suites)
-#   version_only -> fast-path for version-only staging PRs
-#   catalog_only -> fast-path for catalog-only release PRs
+#   swift           -> true when either cli_swift or app_swift is true
+#   cli_swift       -> SwiftPM CLI test shards, BYOM journeys, locked SwiftPM resolve
+#   app_swift       -> Malibu.app XcodeGen tests and macOS recovery checks
+#   release_compile -> 16-minute macOS Release CLI compile & qualification isolation
+#   code            -> spec-index and the Swift settlement steps
+#   dist            -> dist-tooling python1/python2/release/deploy shards
+#   catalog         -> dist-tooling catalog shard
+#   ops             -> dist-tooling ops shard (scripts/ops test suites)
+#   version_only    -> fast-path for version-only staging PRs
+#   catalog_only    -> fast-path for catalog-only release PRs
 #
 # Usage: ci-detect-changed-paths.sh <base_sha> <head_sha>
 # Prints "name=<bool>" lines to stdout, appends the same to $GITHUB_OUTPUT
@@ -39,6 +42,9 @@ base="${1:-}"
 head="${2:-}"
 
 swift=true
+cli_swift=true
+app_swift=true
+release_compile=true
 code=true
 dist=true
 catalog=true
@@ -47,6 +53,9 @@ version_only=false
 catalog_only=false
 zero="0000000000000000000000000000000000000000"
 matched_swift=0
+matched_cli_swift=0
+matched_app_swift=0
+matched_release_compile=0
 matched_code=0
 matched_dist=0
 matched_catalog=0
@@ -75,20 +84,47 @@ docs_read() {
   return 1
 }
 
-# Root Markdown files that a non-doc file names (tests use AGENTS.md as the
-# repo-root marker; the onboarding check requires README.md). The self-test
-# derives this set by scanning the repo and fails when one is missing here.
+# Root Markdown files whose contents or presence a non-doc test reads
+# (tests use AGENTS.md as the repo-root marker). README.md existence is
+# checked by verify-agent-onboarding-skill.py, never its contents, and
+# any deletion/rename already forces dist/catalog/ops=true via deleted=1.
 root_md_read() {
   case "$1" in
-    AGENTS.md|CLAUDE.md|README.md|SECURITY.md) return 0 ;;
+    AGENTS.md|CLAUDE.md|SECURITY.md) return 0 ;;
   esac
   return 1
 }
 
-# True when the path cannot change a Linux dist shard: root Markdown and the
-# docs/ pages no test reads.
+# Files under phase3-binary/app/ that a Linux dist or ops shard reads
+# (entitlements, build inputs, capabilities manifest, payout-signer, Qwen
+# system prompt). Ordinary Malibu Swift sources and XCTest files are not
+# read by any Linux dist/catalog/ops shard.
+app_dist_read() {
+  case "$1" in
+    phase3-binary/app/project.yml|\
+    phase3-binary/app/Package.resolved|\
+    phase3-binary/app/Malibu.entitlements|\
+    phase3-binary/app/MalibuLocal.entitlements|\
+    phase3-binary/app/Sources/Malibu/Info.plist|\
+    phase3-binary/app/Sources/Malibu/Resources/malibu-qwen-system.mjs|\
+    phase3-binary/app/Sources/Malibu/Resources/MalibuModelCapabilities.json|\
+    phase3-binary/app/Sources/Malibu/Resources/payout-signer/*|\
+    phase3-binary/app/*.test.mjs|\
+    phase3-binary/app/*/test_*.mjs|\
+    phase3-binary/app/*/test-*.mjs|\
+    phase3-binary/app/test_*.mjs|\
+    phase3-binary/app/test-*.mjs)
+      return 0 ;;
+  esac
+  return 1
+}
+
+# True when the path cannot change a Linux dist shard: ordinary Malibu.app
+# Swift/test files, root Markdown no test reads (including in-place README.md
+# edits), and the docs/ pages no test reads.
 dist_exempt() {
   case "$1" in
+    phase3-binary/app/*) app_dist_read "$1" && return 1; return 0 ;;
     docs/*) docs_read "$1" && return 1; return 0 ;;
     */*) return 1 ;;
     *.md) root_md_read "$1" && return 1; return 0 ;;
@@ -119,8 +155,11 @@ ops_exempt() {
 classify() {
   # Reads NUL-delimited `git diff --name-status -z` records (status, path)
   # on stdin; sets the gates and counters.
-  local f status deleted
+  local f status deleted hit_swift
   swift=false
+  cli_swift=false
+  app_swift=false
+  release_compile=false
   code=false
   dist=false
   catalog=false
@@ -129,25 +168,34 @@ classify() {
     [ -n "$f" ] || continue
     case "$status" in D*) deleted=1 ;; *) deleted=0 ;; esac
     total=$((total + 1))
+    hit_swift=0
     case "$f" in
-      # phase3-binary sources; the build/xcodegen/sparkle scripts the Swift
-      # job invokes; the Makefile; this workflow; root .gitattributes (eol/
-      # filter rules can change how the Swift job's checked-out scripts run);
-      # AND the shared cross-language fixtures the Swift parity/losslessness/
-      # settlement suites read from other modules. Keep this list in sync with
-      # the Swift tests under phase3-binary/Tests and phase3-binary/app/Tests.
-      # test/e2e/byom/* is the hermetic BYOM CLI onboarding harness the Swift
-      # job runs via `make test-byom-e2e`; a harness-only edit must still gate.
-      #
-      # scripts/ is matched file by file (#1920) so a script-only PR does not
-      # run the macOS Swift job. Listed: what the Swift job's steps run (the
-      # test-shard runner, Sparkle checks, XcodeGen install, SwiftPM lock, the
-      # BYOM discovery-journey gate and the Python it imports), the fixtures
-      # Swift tests read, any Swift source, and this detector. test-ci-detect-changed-paths.sh fails if a
-      # Swift test reads a repo path this list does not cover.
-      phase3-binary/*|Makefile|.gitattributes|.github/workflows/ci.yml|\
-      test/e2e/byom/*|test/fixtures/*|\
-      testdata/*|\
+      # Malibu.app-only paths: run malibu-app-tests, skip CLI SwiftPM shards,
+      # BYOM journeys, and locked SwiftPM resolve (#2739).
+      phase3-binary/app/*|scripts/install-pinned-xcodegen.sh|\
+      scripts/resolve-app-packages.sh|scripts/verify-app-package-lock.py)
+        app_swift=true
+        matched_app_swift=$((matched_app_swift + 1))
+        hit_swift=1 ;;
+      # Non-app phase3-binary paths (including shared ../Sources/... files
+      # imported by phase3-binary/app/project.yml, dist/install.sh bundled by
+      # the app, and recovery tests run in malibu-app-tests), shared cross-
+      # language fixtures read by both CLI tests and MalibuTests
+      # (test/fixtures/*, testdata/*), plus workflow, Makefile, .gitattributes,
+      # and this detector: run BOTH cli_swift and app_swift.
+      phase3-binary/*|test/fixtures/*|testdata/*|\
+      Makefile|.gitattributes|.github/workflows/ci.yml|\
+      scripts/ci-detect-changed-paths.sh)
+        cli_swift=true
+        app_swift=true
+        matched_cli_swift=$((matched_cli_swift + 1))
+        matched_app_swift=$((matched_app_swift + 1))
+        hit_swift=1 ;;
+      # CLI-only Swift fixtures, harnesses, and scripts: run cli_swift jobs
+      # (swift-test-shard, swift-journeys, swift-package-lock). Keep this list
+      # in sync with phase3-binary/Tests; test-ci-detect-changed-paths.sh fails
+      # if a Swift test reads a repo path this list does not cover.
+      test/e2e/byom/*|\
       docs/research/spec048-r015/policy-template.json|\
       docs/research/spec048-r015/glm53-flash-r015-v2/policy.json|\
       docs/evidence/glm53-flash-t4-2026-10-17/README.md|\
@@ -155,10 +203,10 @@ classify() {
       scripts/lab/1690-m6/testdata/*|scripts/lab/dsv4/dsv4-dspark-requests.json|\
       scripts/lab/cb-studio/gemma4-12b-mtp/*|\
       scripts/lab/privacy-class-beta/extract-primary-evidence.py|\
-      scripts/ci-detect-changed-paths.sh|scripts/ci-swift-test-shard.py|\
+      scripts/ci-swift-test-shard.py|\
       scripts/test-malibu-sparkle-generator-integration.sh|\
       scripts/test-malibu-sparkle-validator-integration.sh|\
-      scripts/generate-malibu-appcast.sh|scripts/install-pinned-xcodegen.sh|\
+      scripts/generate-malibu-appcast.sh|\
       scripts/verify-swift-package-lock.sh|scripts/test-byom-discovery-journey.sh|\
       scripts/build-byom-discovery-journey-result.py|scripts/byom_journey_evidence.py|\
       scripts/capture-byom-journey-evidence.py|scripts/preflight-signed-journey-promotion.py|\
@@ -168,8 +216,30 @@ classify() {
       scripts/native_mtp_journey_evidence.py|scripts/pool_promotion_transition.py|\
       scripts/privacy_class_beta_journey_evidence.py|\
       scripts/check_mlx_core_streams.py|scripts/read_swiftpm_pins.py)
-        swift=true
-        matched_swift=$((matched_swift + 1)) ;;
+        cli_swift=true
+        matched_cli_swift=$((matched_cli_swift + 1))
+        hit_swift=1 ;;
+    esac
+    if [ "$hit_swift" = 1 ]; then
+      swift=true
+      matched_swift=$((matched_swift + 1))
+    fi
+    case "$f" in
+      # Gate swift-package-lock's 16-minute macOS Release compile fail-closed
+      # (ADR-004, #2739): skip ONLY when no CLI source/manifest/lock/workflow/
+      # unknown path changed (e.g. app-only or phase3-binary/Tests/*-only PRs).
+      # ANY change to phase3-binary/Sources/*, Package.swift, Package.resolved,
+      # other non-app/non-test phase3-binary/*, build/workflow/lock files, or
+      # unknown paths triggers release_compile=true.
+      phase3-binary/app/*|phase3-binary/Tests/*) : ;;
+      phase3-binary/*|Makefile|.gitattributes|.github/workflows/ci.yml|\
+      scripts/ci-detect-changed-paths.sh|scripts/verify-swift-package-lock.sh)
+        release_compile=true
+        matched_release_compile=$((matched_release_compile + 1)) ;;
+      docs/*|ops/*|specs/*|schemas/*|security/*|scripts/*|test/*|testdata/*|*.md) : ;;
+      *)
+        release_compile=true
+        matched_release_compile=$((matched_release_compile + 1)) ;;
     esac
     case "$f" in
       # spec-015-acceptance is skipped only for documentation-only PRs: the
@@ -184,6 +254,17 @@ classify() {
     if [ "$deleted" = 1 ] || ! catalog_exempt "$f"; then catalog=true; matched_catalog=$((matched_catalog + 1)); fi
     if [ "$deleted" = 1 ] || ! ops_exempt "$f"; then ops=true; matched_ops=$((matched_ops + 1)); fi
   done
+  # Fail closed on an empty diff (0 changed files): run every gated job.
+  if [ "$total" -eq 0 ]; then
+    swift=true
+    cli_swift=true
+    app_swift=true
+    release_compile=true
+    code=true
+    dist=true
+    catalog=true
+    ops=true
+  fi
 }
 
 # Strict version-only staging check (#2594): true ONLY when every changed file
@@ -282,8 +363,8 @@ else
   resolved=no
 fi
 
-outputs="$(printf 'swift=%s\ncode=%s\ndist=%s\ncatalog=%s\nops=%s\nversion_only=%s\ncatalog_only=%s' \
-  "$swift" "$code" "$dist" "$catalog" "$ops" "$version_only" "$catalog_only")"
+outputs="$(printf 'swift=%s\ncli_swift=%s\napp_swift=%s\nrelease_compile=%s\ncode=%s\ndist=%s\ncatalog=%s\nops=%s\nversion_only=%s\ncatalog_only=%s' \
+  "$swift" "$cli_swift" "$app_swift" "$release_compile" "$code" "$dist" "$catalog" "$ops" "$version_only" "$catalog_only")"
 printf '%s\n' "$outputs"
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   printf '%s\n' "$outputs" >>"$GITHUB_OUTPUT"
@@ -297,7 +378,10 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "- changed files: ${total}"
     echo "- version-only staging fast-path: **${version_only}**"
     echo "- catalog-only release fast-path: **${catalog_only}**"
-    echo "- swift-tests / locked SwiftPM resolve: **$(verdict "$swift")** (matched ${matched_swift})"
+    echo "- swift (any): **$(verdict "$swift")** (matched ${matched_swift})"
+    echo "- cli_swift (SwiftPM shards, journeys, lock): **$(verdict "$cli_swift")** (matched ${matched_cli_swift})"
+    echo "- app_swift (Malibu.app tests, recovery): **$(verdict "$app_swift")** (matched ${matched_app_swift})"
+    echo "- release_compile (SwiftPM Release isolation): **$(verdict "$release_compile")** (matched ${matched_release_compile})"
     echo "- spec-index / Swift settlement: **$(verdict "$code")** (matched ${matched_code})"
     echo "- dist-tooling python, release, deploy: **$(verdict "$dist")** (matched ${matched_dist})"
     echo "- dist-tooling catalog: **$(verdict "$catalog")** (matched ${matched_catalog})"
