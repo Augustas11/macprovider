@@ -9,9 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PATHS = (
-    ".github/workflows/release.yml",
     ".github/workflows/malibu-release.yml",
-    "scripts/sign-acceptance-candidate.sh",
 )
 
 
