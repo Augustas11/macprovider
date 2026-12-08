@@ -275,7 +275,7 @@ final class LaunchProviderController: ObservableObject {
             stage = .runningCLIInstall
             installLogLines = []
             if ProviderConfig.readLocalOnly() {
-                try? ProviderConfig.clearLocalOnlyFlagIfPresent()
+                try? await ProviderConfig.clearLocalOnlyFlagViaControlSocketOrLocal()
             }
             try await dependencies.runCLIInstall(
                 referralCode,
@@ -607,9 +607,20 @@ struct StartupState: Equatable {
 
         var backgroundProviderHealthy = false
         let isLocalOnly = ProviderConfig.readLocalOnly(paths: paths)
-        if (isLocalOnly || ProviderConfig.readProviderID(paths: paths) != nil),
-           let port = ProviderConfig.readHTTPPort(paths: paths),
-           launchdInstallEvidenceExists {
+        if case let .serviceStatusResponse(liveStatus) = try? await ControlSocketClient.request(
+            .serviceStatusRequest,
+            socketPath: paths.controlSocket.path,
+            connectTimeout: 0.35,
+            responseTimeout: 1.0
+        ), liveStatus.providerPID > 0 {
+            if let livePort = liveStatus.httpPort ?? ProviderConfig.readHTTPPort(paths: paths) {
+                backgroundProviderHealthy = await InstalledProviderMonitor.isHealthy(port: livePort)
+            } else {
+                backgroundProviderHealthy = true
+            }
+        } else if (isLocalOnly || ProviderConfig.readProviderID(paths: paths) != nil),
+                  let port = ProviderConfig.readHTTPPort(paths: paths),
+                  launchdInstallEvidenceExists {
             backgroundProviderHealthy = await InstalledProviderMonitor.isHealthy(port: port)
         }
         let providerRepairState = InstalledProviderMonitor.launchdServiceRepairState(

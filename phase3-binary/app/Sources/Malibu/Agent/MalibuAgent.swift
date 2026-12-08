@@ -2237,21 +2237,47 @@ final class MalibuAgent: ObservableObject {
         return ProviderLogDiagnostics.staleLaunchAgentMessage
     }
 
+    /// Runs App Attest CDHash rotation immediately at Malibu.app startup
+    /// whenever `enrolledBuild != currentBuildFingerprint()` (#2735), before
+    /// advertising readiness on `attestor.sock` / Mach `v2`.
+    func scheduleStartupAppAttestRotationIfNeeded(providerIDOverride: String? = nil) {
+        guard !isShuttingDown,
+              let providerID = providerIDOverride ?? ProviderConfig.readProviderID(),
+              appAttestEnrollment.needsBuildRotation(providerID: providerID) else {
+            return
+        }
+        scheduleAppAttestEnrollment(providerIDOverride: providerID)
+    }
+
     /// One-time App Attest enrollment once the installed provider answers
-    /// locally. Detached and best effort: it never gates start or serving.
-    private func scheduleAppAttestEnrollment() {
+    /// locally (or immediately at startup when a Sparkle upgrade changed the
+    /// app's CDHash). When rotating for a new build fingerprint, enrollment
+    /// completes before `attestor.sock` / Mach `v2` starts advertising
+    /// readiness to minimize transient `code_bound_attested` -> `device-bound`
+    /// downgrades (#2735).
+    private func scheduleAppAttestEnrollment(providerIDOverride: String? = nil) {
         guard appAttestEnrollmentTask == nil, !isShuttingDown,
-              let providerID = ProviderConfig.readProviderID() else { return }
-        startPrivacyCodeBoundAttestor()
+              let providerID = providerIDOverride ?? ProviderConfig.readProviderID() else { return }
+        let deferAttestorUntilRotation = appAttestEnrollment.needsBuildRotation(providerID: providerID)
+        if !deferAttestorUntilRotation {
+            startPrivacyCodeBoundAttestor()
+        }
         let enrollment = appAttestEnrollment
         appAttestEnrollmentTask = Task.detached(priority: .utility) { [weak self] in
             _ = await enrollment.run(providerID: providerID)
-            await self?.finishAppAttestEnrollment()
+            await self?.finishAppAttestEnrollment(startAttestorIfDeferred: deferAttestorUntilRotation)
         }
     }
 
-    private func finishAppAttestEnrollment() {
+    private func finishAppAttestEnrollment(startAttestorIfDeferred: Bool = false) {
         appAttestEnrollmentTask = nil
+        if startAttestorIfDeferred && !isShuttingDown {
+            startPrivacyCodeBoundAttestor()
+        }
+    }
+
+    func awaitAppAttestEnrollmentForTesting() async {
+        await appAttestEnrollmentTask?.value
     }
 
     /// Starts the SPEC-049-R035 attestor once. A failure only leaves the

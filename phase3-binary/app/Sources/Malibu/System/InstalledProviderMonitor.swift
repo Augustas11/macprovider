@@ -185,10 +185,33 @@ enum InstalledProviderMonitor {
     static let providerLaunchdLabel = "live.malibu.provider"
     static let engineLaunchdLabel = "live.malibu.engine"
 
+    /// Queries the live daemon over authenticated `ctl.sock` for process/program
+    /// metadata before falling back to `/bin/launchctl` (#2735).
+    static func serviceStatusViaControlSocket(
+        socketPath: String = ProviderPaths.current.controlSocket.path,
+        timeout: TimeInterval = 0.5
+    ) -> ControlServiceStatusReply? {
+        guard case let .serviceStatusResponse(reply)? = ControlSocketClient.requestSync(
+            .serviceStatusRequest,
+            socketPath: socketPath,
+            timeout: timeout
+        ) else {
+            return nil
+        }
+        return reply
+    }
+
     static func launchdEnginePID(
         uid: uid_t = getuid(),
-        launchctlURL: URL = URL(fileURLWithPath: "/bin/launchctl")
+        launchctlURL: URL = URL(fileURLWithPath: "/bin/launchctl"),
+        controlSocketPath: String? = nil
     ) -> Int? {
+        if let controlSocketPath,
+           let status = serviceStatusViaControlSocket(socketPath: controlSocketPath),
+           let enginePID = status.enginePID,
+           enginePID > 0 {
+            return enginePID
+        }
         guard let inspection = inspectLaunchdService(
             uid: uid,
             label: engineLaunchdLabel,
@@ -205,8 +228,14 @@ enum InstalledProviderMonitor {
 
     static func launchdServicePID(
         uid: uid_t = getuid(),
-        launchctlURL: URL = URL(fileURLWithPath: "/bin/launchctl")
+        launchctlURL: URL = URL(fileURLWithPath: "/bin/launchctl"),
+        controlSocketPath: String? = nil
     ) -> Int? {
+        if let controlSocketPath,
+           let status = serviceStatusViaControlSocket(socketPath: controlSocketPath),
+           status.providerPID > 0 {
+            return status.providerPID
+        }
         for label in [providerLaunchdLabel, legacyProviderLaunchdLabel] {
             guard let inspection = inspectLaunchdService(
                 uid: uid,

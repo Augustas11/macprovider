@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import MalibuIPCProtocol
 
 public struct ReferralPendingAdvocacy: Codable, Equatable, Sendable {
     public let expiresAt: String
@@ -67,27 +68,6 @@ public struct ReferralStatusSnapshot: Codable, Equatable, Sendable {
             pendingChallenge: pendingChallenge
         )
     }
-}
-
-public enum ReferralControlOperation: String, Codable, Equatable, Sendable {
-    case status
-    case challenge
-    case verify
-    case cancel
-}
-
-public enum ReferralControlErrorCode: String, Codable, Equatable, Sendable {
-    case authenticationRequired = "authentication_required"
-    case featureUnavailable = "feature_unavailable"
-    case rateLimited = "rate_limited"
-    case temporarilyUnavailable = "temporarily_unavailable"
-    case invalidResponse = "invalid_response"
-    case invalidPostURL = "invalid_post_url"
-    case firstServingRequired = "first_serving_required"
-    case challengeUnavailable = "challenge_unavailable"
-    case challengeInvalid = "challenge_invalid"
-    case postNotVerified = "post_not_verified"
-    case referralLocked = "referral_locked"
 }
 
 enum ReferralCoordinatorClientError: Error, Equatable {

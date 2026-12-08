@@ -2,26 +2,7 @@ import Darwin
 import Foundation
 import MacProviderCore
 import MalibuEngineProtocol
-
-public enum SwitchAckReason: String, Sendable, Equatable {
-    case loadingInProgress = "loading_in_progress"
-    case cooldown
-    case notInSupportedModels = "not_in_supported_models"
-    case other
-}
-
-public enum SwitchProgressState: String, Sendable, Equatable {
-    case loading
-    case draining
-    case loaded
-    case failed
-}
-
-public enum ReceiptKeyRotationResultStatus: String, Sendable, Equatable {
-    case accepted
-    case rejected
-    case committedUnconfirmed = "committed_unconfirmed"
-}
+@_exported import MalibuIPCProtocol
 
 struct ProviderControlCommandResult: Equatable, Sendable {
     let accepted: Bool
@@ -31,92 +12,6 @@ struct ProviderControlCommandResult: Equatable, Sendable {
 
     static func rejected(_ reason: String) -> ProviderControlCommandResult {
         ProviderControlCommandResult(accepted: false, reason: reason)
-    }
-}
-
-/// One warm-set member in a `warm_set_response`: the `warm_models` wire
-/// entry fields plus the requests holding it (`leases`).
-public struct WarmSetControlEntry: Codable, Equatable, Sendable {
-    public var modelID: String
-    public var state: String
-    public var primary: Bool
-    public var pinned: Bool
-    public var leases: Int
-    public var slotsTotal: Int
-    /// Absent unless `warm`.
-    public var slotsFree: Int?
-    public var maxContextTokens: Int?
-    public var throughputTPSEstimate: Double?
-    public var modelParamsB: Double?
-    public var modelHash: String?
-    public var modelHashAlgorithm: String?
-    public var weightsManifestSHA256: String?
-
-    enum CodingKeys: String, CodingKey {
-        case modelID = "model_id"
-        case state
-        case primary
-        case pinned
-        case leases
-        case slotsTotal = "slots_total"
-        case slotsFree = "slots_free"
-        case maxContextTokens = "max_context_tokens"
-        case throughputTPSEstimate = "throughput_tps_estimate"
-        case modelParamsB = "model_params_b"
-        case modelHash = "model_hash"
-        case modelHashAlgorithm = "model_hash_algorithm"
-        case weightsManifestSHA256 = "weights_manifest_sha256"
-    }
-}
-
-/// The running process's own load decision for a `warm_set check`
-/// (`SharedModelMemoryRules.LoadDecision`): the measured resident bytes of
-/// the loaded members, the new model's estimate, what the load needs in
-/// all and the limit it is held to, and the members it would unload first.
-public struct WarmSetCheckReport: Codable, Equatable, Sendable {
-    /// `fits`, `fits_after_eviction`, `insufficient_memory` or
-    /// `limit_unavailable`.
-    public var decision: String
-    public var limitBytes: Int?
-    public var requiredBytes: Int
-    public var loadedResidentBytes: Int
-    public var estimatedResidentBytes: Int
-    public var evict: [String]
-
-    enum CodingKeys: String, CodingKey {
-        case decision
-        case limitBytes = "limit_bytes"
-        case requiredBytes = "required_bytes"
-        case loadedResidentBytes = "loaded_resident_bytes"
-        case estimatedResidentBytes = "estimated_resident_bytes"
-        case evict
-    }
-}
-
-/// The reply to every `warm_set_request`. `status` is `ok` for `status`, the
-/// load outcome (`loaded`, `already_warm`, `insufficient_memory`,
-/// `unsupported_model`, `command_buffer_budget_conflict`, `load_failed`),
-/// the check outcome (`fits`,
-/// `fits_after_eviction`, or the load outcome a load would get), the
-/// unload outcome (`unloaded`, `not_loaded`, `primary`, `busy`, `failed`),
-/// `invalid_request`, or `unavailable` when the process has no warm set.
-/// `entries` is the warm set after the action; `check` rides on a check
-/// that reached the memory decision.
-public struct WarmSetControlReply: Codable, Equatable, Sendable {
-    public var action: String
-    public var status: String
-    public var modelID: String?
-    public var detail: String?
-    public var entries: [WarmSetControlEntry]
-    public var check: WarmSetCheckReport? = nil
-
-    enum CodingKeys: String, CodingKey {
-        case action
-        case status
-        case modelID = "model_id"
-        case detail
-        case entries
-        case check
     }
 }
 
@@ -202,13 +97,14 @@ public enum ControlSocketFrame: Equatable, Sendable {
     /// `contextTokens` / `slots`: a `load`'s own limits (optional).
     case warmSetRequest(action: String, modelID: String?, contextTokens: Int? = nil, slots: Int? = nil)
     case warmSetResponse(WarmSetControlReply)
-}
 
-public enum RewardAuditControlErrorCode: String, Sendable, Equatable {
-    case authenticationRequired = "authentication_required"
-    case rateLimited = "rate_limited"
-    case temporarilyUnavailable = "temporarily_unavailable"
-    case invalidResponse = "invalid_response"
+    /// #2735: authenticated runtime config mutations and live daemon/engine
+    /// service status over `ctl.sock` so Malibu.app avoids direct config.yaml
+    /// races and /bin/launchctl calls while the daemon is running.
+    case configUpdateRequest(ControlConfigUpdateRequest)
+    case configUpdateResponse(ControlConfigUpdateReply)
+    case serviceStatusRequest
+    case serviceStatusResponse(ControlServiceStatusReply)
 }
 
 public enum ControlSocketCodec {
@@ -480,7 +376,15 @@ public enum ControlSocketCodec {
             if let slots { frame["slots"] = slots }
             object = frame
         case let .warmSetResponse(reply):
-            object = try Self.object(encoding: reply, adding: ["type": "warm_set_response"])
+            object = try Self.object(encoding: reply, adding: ["type": ControlSocketFrameType.warmSetResponse])
+        case let .configUpdateRequest(request):
+            object = try Self.object(encoding: request, adding: ["type": ControlSocketFrameType.configUpdateRequest])
+        case let .configUpdateResponse(reply):
+            object = try Self.object(encoding: reply, adding: ["type": ControlSocketFrameType.configUpdateResponse])
+        case .serviceStatusRequest:
+            object = ["type": ControlSocketFrameType.serviceStatusRequest]
+        case let .serviceStatusResponse(reply):
+            object = try Self.object(encoding: reply, adding: ["type": ControlSocketFrameType.serviceStatusResponse])
         }
 
         var data = try JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])
@@ -799,8 +703,16 @@ public enum ControlSocketCodec {
                 action: try stringField("action", in: object), modelID: object["model_id"] as? String,
                 contextTokens: optionalIntField("context_tokens", in: object),
                 slots: optionalIntField("slots", in: object))
-        case "warm_set_response":
+        case ControlSocketFrameType.warmSetResponse:
             return .warmSetResponse(try decode(WarmSetControlReply.self, from: object, removing: "type"))
+        case ControlSocketFrameType.configUpdateRequest:
+            return .configUpdateRequest(try decode(ControlConfigUpdateRequest.self, from: object, removing: "type"))
+        case ControlSocketFrameType.configUpdateResponse:
+            return .configUpdateResponse(try decode(ControlConfigUpdateReply.self, from: object, removing: "type"))
+        case ControlSocketFrameType.serviceStatusRequest:
+            return .serviceStatusRequest
+        case ControlSocketFrameType.serviceStatusResponse:
+            return .serviceStatusResponse(try decode(ControlServiceStatusReply.self, from: object, removing: "type"))
         default:
             throw ControlSocketError.unknownType(type)
         }
@@ -1324,6 +1236,8 @@ actor ControlSocketServer {
     /// adoption frames go to it; nil (no warm set) means `modelRuntime`. The
     /// KV disk tier frames stay on `modelRuntime`, which holds the tier.
     private let primaryRuntime: (@Sendable () -> (any EngineControlProviding)?)?
+    private let configUpdateHandler: (@Sendable (ControlConfigUpdateRequest) async -> ControlConfigUpdateReply)?
+    private let serviceStatusProvider: (@Sendable () async -> ControlServiceStatusReply)?
     private let tracker = ControlSocketSwitchTracker()
     private var listenerFD: Int32?
     private var acceptTask: Task<Void, Never>?
@@ -1350,9 +1264,13 @@ actor ControlSocketServer {
         kvDiskTier: KVDiskTier? = nil,
         legacyProviderKVPurge: (@Sendable (_ mode: String, _ key: String?) async -> (entriesRemoved: Int, bytesFreed: Int, failed: Bool)?)? = nil,
         warmSet: (any WarmSetControl)? = nil,
-        primaryRuntime: (@Sendable () -> (any EngineControlProviding)?)? = nil
+        primaryRuntime: (@Sendable () -> (any EngineControlProviding)?)? = nil,
+        configUpdateHandler: (@Sendable (ControlConfigUpdateRequest) async -> ControlConfigUpdateReply)? = nil,
+        serviceStatusProvider: (@Sendable () async -> ControlServiceStatusReply)? = nil
     ) {
         self.primaryRuntime = primaryRuntime
+        self.configUpdateHandler = configUpdateHandler
+        self.serviceStatusProvider = serviceStatusProvider
         self.socketPath = socketPath
         self.modelRuntime = modelRuntime
         self.supportedModels = supportedModels
@@ -1480,6 +1398,8 @@ actor ControlSocketServer {
                 legacyProviderKVPurge: self.legacyProviderKVPurge,
                 warmSet: self.warmSet,
                 primaryRuntime: self.primaryRuntime,
+                configUpdateHandler: self.configUpdateHandler,
+                serviceStatusProvider: self.serviceStatusProvider,
                 server: self
             )
         }
@@ -1552,6 +1472,8 @@ actor ControlSocketServer {
         legacyProviderKVPurge: (@Sendable (_ mode: String, _ key: String?) async -> (entriesRemoved: Int, bytesFreed: Int, failed: Bool)?)?,
         warmSet: (any WarmSetControl)?,
         primaryRuntime: (@Sendable () -> (any EngineControlProviding)?)?,
+        configUpdateHandler: (@Sendable (ControlConfigUpdateRequest) async -> ControlConfigUpdateReply)?,
+        serviceStatusProvider: (@Sendable () async -> ControlServiceStatusReply)?,
         server: ControlSocketServer
     ) async {
         while !Task.isCancelled {
@@ -1593,7 +1515,9 @@ actor ControlSocketServer {
                     kvDiskTier: kvDiskTier,
                     legacyProviderKVPurge: legacyProviderKVPurge,
                     warmSet: warmSet,
-                    primaryRuntime: primaryRuntime
+                    primaryRuntime: primaryRuntime,
+                    configUpdateHandler: configUpdateHandler,
+                    serviceStatusProvider: serviceStatusProvider
                 )
                 await server.removeClientDescriptor(id: taskID)
             }
@@ -1621,7 +1545,9 @@ actor ControlSocketServer {
         kvDiskTier: KVDiskTier? = nil,
         legacyProviderKVPurge: (@Sendable (_ mode: String, _ key: String?) async -> (entriesRemoved: Int, bytesFreed: Int, failed: Bool)?)? = nil,
         warmSet: (any WarmSetControl)? = nil,
-        primaryRuntime: (@Sendable () -> (any EngineControlProviding)?)? = nil
+        primaryRuntime: (@Sendable () -> (any EngineControlProviding)?)? = nil,
+        configUpdateHandler: (@Sendable (ControlConfigUpdateRequest) async -> ControlConfigUpdateReply)? = nil,
+        serviceStatusProvider: (@Sendable () async -> ControlServiceStatusReply)? = nil
     ) async {
         let connection = ControlSocketConnection(descriptor: descriptor)
         let currentRuntime: @Sendable () -> any EngineControlProviding = { primaryRuntime?() ?? bootRuntime }
@@ -1821,6 +1747,37 @@ actor ControlSocketServer {
                                 action: action, modelID: modelID, warmSet: nil,
                                 contextTokens: contextTokens, slots: slots)))
                     }
+                case let .configUpdateRequest(request):
+                    let reply: ControlConfigUpdateReply
+                    if let configUpdateHandler {
+                        reply = await configUpdateHandler(request)
+                    } else {
+                        reply = ControlConfigUpdateReply(
+                            action: request.action,
+                            status: "unavailable",
+                            detail: "config_update_handler_unavailable"
+                        )
+                    }
+                    try await connection.send(.configUpdateResponse(reply))
+                case .serviceStatusRequest:
+                    let reply: ControlServiceStatusReply
+                    if let serviceStatusProvider {
+                        reply = await serviceStatusProvider()
+                    } else {
+                        let snapshot = await modelRuntime.currentSnapshot()
+                        let state = snapshot.state == .failed ? SwapState.ready : snapshot.state
+                        reply = ControlServiceStatusReply(
+                            providerPID: Int(getpid()),
+                            enginePID: nil,
+                            programPath: CommandLine.arguments.first,
+                            configPath: nil,
+                            httpPort: nil,
+                            localOnly: false,
+                            currentModelID: snapshot.modelID ?? "",
+                            runtimeState: state.rawValue
+                        )
+                    }
+                    try await connection.send(.serviceStatusResponse(reply))
                 default:
                     FileHandle.standardError.write(Data("control socket received unexpected frame type; closing connection\n".utf8))
                     await connection.close()
@@ -2605,4 +2562,193 @@ private func unixAddress(path: String) throws -> (sockaddr: sockaddr_un, length:
         bytes[pathBytes.count] = 0
     }
     return (address, socklen_t(address.sun_len))
+}
+
+/// Applies authenticated runtime config mutations received over `ctl.sock`
+/// (#2735) under the config mutation flock so `Malibu.app` never races with
+/// the running daemon on `config.yaml`.
+enum ControlConfigUpdater {
+    static func apply(
+        _ request: ControlConfigUpdateRequest,
+        configURL: URL
+    ) -> ControlConfigUpdateReply {
+        let fm = FileManager.default
+        let configDir = configURL.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(
+                at: configDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let lockURL = configDir.appendingPathComponent(".config.yaml.lock")
+            let lockFD = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            guard lockFD >= 0 else {
+                return ControlConfigUpdateReply(action: request.action, status: "failed", detail: "lock_open_failed")
+            }
+            defer {
+                _ = flock(lockFD, LOCK_UN)
+                _ = Darwin.close(lockFD)
+            }
+            guard flock(lockFD, LOCK_EX) == 0 else {
+                return ControlConfigUpdateReply(action: request.action, status: "failed", detail: "lock_failed")
+            }
+
+            let existing = (try? String(contentsOf: configURL, encoding: .utf8)) ?? ""
+            switch request.action {
+            case .enableLocalAPIKey:
+                let keyURL = configDir.appendingPathComponent("local-api.key")
+                let existingKeyPath = parseTopLevelValue(named: "local_api_key_path", from: existing)
+                let targetPath: String
+                if let existingKeyPath, !existingKeyPath.isEmpty {
+                    targetPath = (existingKeyPath.hasPrefix("~") || existingKeyPath.hasPrefix("/"))
+                        ? existingKeyPath
+                        : configDir.appendingPathComponent(existingKeyPath).path
+                    _ = try LocalAPIKeyStore.loadOrCreate(path: targetPath)
+                    return ControlConfigUpdateReply(
+                        action: .enableLocalAPIKey,
+                        status: "ok",
+                        localAPIKeyPath: LocalAPIKeyStore.resolvedURL(path: targetPath).path
+                    )
+                }
+                _ = try LocalAPIKeyStore.loadOrCreate(path: keyURL.path)
+                let defaultConfigURL = URL(fileURLWithPath: NSString(string: AppConfig.defaultConfigPath).expandingTildeInPath).standardizedFileURL
+                let persistedPath = configURL.standardizedFileURL.path == defaultConfigURL.path
+                    ? LocalAPIKeyStore.defaultKeyPath
+                    : keyURL.path
+                let escaped = persistedPath
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                let updated = upsertTopLevelLine(
+                    named: "local_api_key_path",
+                    line: "local_api_key_path: \"\(escaped)\"",
+                    into: existing
+                )
+                try atomicWrite0600(Data(updated.utf8), to: configURL)
+                return ControlConfigUpdateReply(
+                    action: .enableLocalAPIKey,
+                    status: "ok",
+                    localAPIKeyPath: keyURL.path
+                )
+
+            case .setWarmModels:
+                guard let warmModels = request.warmModels else {
+                    return ControlConfigUpdateReply(action: .setWarmModels, status: "invalid_request", detail: "missing_warm_models")
+                }
+                var updated = existing
+                let currentSnapshot = try WarmSetConfigText.read(updated)
+                for old in currentSnapshot.warmModels where !warmModels.contains(where: { WarmSetConfigText.fold($0) == WarmSetConfigText.fold(old) }) {
+                    updated = try WarmSetConfigText.removing(old, from: updated)
+                }
+                for modelID in warmModels {
+                    updated = try WarmSetConfigText.setting(modelID, limits: nil, in: updated)
+                }
+                try atomicWrite0600(Data(updated.utf8), to: configURL)
+                let finalSnapshot = try WarmSetConfigText.read(updated)
+                return ControlConfigUpdateReply(
+                    action: .setWarmModels,
+                    status: "ok",
+                    warmModels: finalSnapshot.warmModels
+                )
+
+            case .clearLocalOnly:
+                let updated = upsertTopLevelLine(
+                    named: "local_only",
+                    line: "local_only: false",
+                    into: existing
+                )
+                try atomicWrite0600(Data(updated.utf8), to: configURL)
+                return ControlConfigUpdateReply(action: .clearLocalOnly, status: "ok")
+
+            case .setLinkState:
+                guard let state = request.linkState,
+                      ["pending_link", "linked", "unlink_pending"].contains(state) else {
+                    return ControlConfigUpdateReply(action: .setLinkState, status: "invalid_request", detail: "invalid_link_state")
+                }
+                let updated = upsertTopLevelLine(
+                    named: "link_state",
+                    line: "link_state: \(state)",
+                    into: existing
+                )
+                try atomicWrite0600(Data(updated.utf8), to: configURL)
+                return ControlConfigUpdateReply(action: .setLinkState, status: "ok")
+            }
+        } catch {
+            return ControlConfigUpdateReply(
+                action: request.action,
+                status: "failed",
+                detail: String(describing: error)
+            )
+        }
+    }
+
+    private static func parseTopLevelValue(named key: String, from contents: String) -> String? {
+        for rawLine in contents.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+            guard rawLine.first != " " && rawLine.first != "\t" else { continue }
+            let prefix = "\(key):"
+            guard line.hasPrefix(prefix) else { continue }
+            var value = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            if (value.hasPrefix("\"") && value.hasSuffix("\"")) || (value.hasPrefix("'") && value.hasSuffix("'")) {
+                value = String(value.dropFirst().dropLast())
+            }
+            return value.isEmpty ? nil : value
+        }
+        return nil
+    }
+
+    private static func upsertTopLevelLine(named key: String, line: String, into contents: String) -> String {
+        let normalized = contents
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var lines = normalized.isEmpty ? [] : normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if lines.last == "" { lines.removeLast() }
+        let prefix = "\(key):"
+        var replaced = false
+        for idx in lines.indices {
+            let raw = lines[idx]
+            if raw.first != " " && raw.first != "\t",
+               raw.trimmingCharacters(in: .whitespaces).hasPrefix(prefix) {
+                lines[idx] = line
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            lines.append(line)
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func atomicWrite0600(_ data: Data, to destination: URL) throws {
+        let dir = destination.deletingLastPathComponent()
+        let tempURL = dir.appendingPathComponent(".\(destination.lastPathComponent).tmp-\(UUID().uuidString)")
+        let fd = Darwin.open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        do {
+            try data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var written = 0
+                while written < data.count {
+                    let count = Darwin.write(fd, base.advanced(by: written), data.count - written)
+                    guard count > 0 else {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    written += count
+                }
+            }
+            _ = Darwin.fsync(fd)
+            _ = Darwin.close(fd)
+            guard Darwin.rename(tempURL.path, destination.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            _ = Darwin.chmod(destination.path, 0o600)
+        } catch {
+            _ = Darwin.close(fd)
+            try? FileManager.default.removeItem(at: tempURL)
+            throw error
+        }
+    }
 }

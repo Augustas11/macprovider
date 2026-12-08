@@ -249,6 +249,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleStartup() async {
+        // #2735: if a Sparkle update changed the app's CDHash, begin App Attest
+        // rotation immediately before advertising attestor readiness.
+        agent.scheduleStartupAppAttestRotationIfNeeded()
         let route = await StartupState.detect().route()
         await handleStartupRoute(route)
     }

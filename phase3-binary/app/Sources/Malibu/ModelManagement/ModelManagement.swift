@@ -2194,6 +2194,13 @@ final class MalibuModelCLI: MalibuModelCLIRunning {
     }
 
     private func launchdProgramPath() -> String? {
+        // #2735: query live daemon over ctl.sock first before falling back to
+        // /bin/launchctl print when the daemon is stopped/unstarted.
+        if let status = InstalledProviderMonitor.serviceStatusViaControlSocket(
+            socketPath: ProviderPaths.current.controlSocket.path
+        ), let programPath = status.programPath, !programPath.isEmpty {
+            return programPath
+        }
         let process = Process()
         let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")

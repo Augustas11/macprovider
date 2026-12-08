@@ -158,6 +158,26 @@ enum LocalOnlySetupRunner {
                 onLogLine: onLogLine
             )
         }
+        // #2735: if the daemon is already running in local-only mode on ctl.sock,
+        // switch models over authenticated ctl.sock without bouncing launchd.
+        if case let .serviceStatusResponse(status) = try? await ControlSocketClient.request(
+            .serviceStatusRequest,
+            socketPath: paths.controlSocket.path,
+            connectTimeout: 0.5,
+            responseTimeout: 1.5
+        ), status.localOnly {
+            await onLogLine("[malibu-local] Local engine already running (PID \(status.providerPID)); requesting model switch via ctl.sock.")
+            let requestedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+            if case let .switchAck(accepted, _, _, _) = try? await ControlSocketClient.request(
+                .switchRequest(targetModelID: model, requestedAtMs: requestedAtMs),
+                socketPath: paths.controlSocket.path,
+                connectTimeout: 0.5,
+                responseTimeout: 3.0
+            ), accepted {
+                await onLogLine("[malibu-local] Model switch accepted over ctl.sock without daemon restart.")
+                return
+            }
+        }
         await onLogLine("[malibu-local] Writing local-only configuration for \(model) on 127.0.0.1:\(port).")
         try ProviderConfig.writeLocalOnlyConfig(model: model, port: port, paths: paths)
 

@@ -167,13 +167,6 @@ struct RewardActivityEvent: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
-enum RewardAuditControlErrorCode: String, Sendable, Equatable {
-    case authenticationRequired = "authentication_required"
-    case rateLimited = "rate_limited"
-    case temporarilyUnavailable = "temporarily_unavailable"
-    case invalidResponse = "invalid_response"
-}
-
 enum RewardActivityPresentation {
     static func title(for event: RewardActivityEvent) -> String {
         switch event.eventType {

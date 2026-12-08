@@ -4,14 +4,15 @@ import Foundation
 // SPEC-049 §4.13 v2 attestor channel: one Mach message per request. The kernel
 // attaches the sending process's audit token to the message itself, and the
 // attestor identifies the requester from nothing else (SPEC-049-R035 item 3).
-// Compiled into both macprovider-cli and Malibu.app, like
-// PrivacyCodeBoundShared.swift. Malibu.app has no launchd job, so it cannot host
-// an XPC service; this is the same kernel identity XPC uses.
+// Shared via the `MalibuIPCProtocol` SwiftPM target (and compiled into
+// Malibu.app from the same path in phase3-binary/app/project.yml). Malibu.app
+// has no launchd job, so it cannot host an XPC service; this is the same kernel
+// identity XPC uses.
 
-enum PrivacyCodeBoundMach {
-    static let serviceName = "tech.malibu.app.privacy-code-bound"
-    static let requestID: mach_msg_id_t = 0x4D50_4331
-    static let replyID: mach_msg_id_t = 0x4D50_4332
+public enum PrivacyCodeBoundMach {
+    public static let serviceName = "tech.malibu.app.privacy-code-bound"
+    public static let requestID: mach_msg_id_t = 0x4D50_4331
+    public static let replyID: mach_msg_id_t = 0x4D50_4332
 
     private static let headerBytes = MemoryLayout<mach_msg_header_t>.size
     private static let maxFrameBytes = PrivacyCodeBoundFrame.headerBytes + PrivacyCodeBoundConstants.maxChannelFrameBytes
@@ -24,25 +25,32 @@ enum PrivacyCodeBoundMach {
     private static let copySend: UInt32 = 19
     private static let makeSendOnce: UInt32 = 21
 
-    struct Message {
-        let id: mach_msg_id_t
+    public struct Message {
+        public let id: mach_msg_id_t
         /// The right to answer on, owned by the receiver; 0 when there is none
         /// or the sender has already given up.
-        let replyPort: mach_port_t
+        public let replyPort: mach_port_t
         /// The kernel's audit token of the process that sent this message.
-        let sender: audit_token_t
-        let object: [String: Any]
+        public let sender: audit_token_t
+        public let object: [String: Any]
+
+        public init(id: mach_msg_id_t, replyPort: mach_port_t, sender: audit_token_t, object: [String: Any]) {
+            self.id = id
+            self.replyPort = replyPort
+            self.sender = sender
+            self.object = object
+        }
     }
 
     // MARK: Names
 
     /// The receive right for name in this login session, or nil.
-    static func checkIn(_ name: String) -> mach_port_t? {
+    public static func checkIn(_ name: String) -> mach_port_t? {
         bootstrap("bootstrap_check_in", name)
     }
 
     /// A send right to name, owned by the caller, or nil when nothing serves it.
-    static func lookUp(_ name: String) -> mach_port_t? {
+    public static func lookUp(_ name: String) -> mach_port_t? {
         bootstrap("bootstrap_look_up", name)
     }
 
@@ -62,7 +70,7 @@ enum PrivacyCodeBoundMach {
 
     /// Receives one message. Anything that is not one plain channel frame with
     /// an audit trailer is destroyed and reported as nil.
-    static func receive(on port: mach_port_t, timeoutMilliseconds: UInt32) -> Message? {
+    public static func receive(on port: mach_port_t, timeoutMilliseconds: UInt32) -> Message? {
         let capacity = headerBytes + maxFrameBytes + MemoryLayout<mach_msg_max_trailer_t>.size
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 16)
         defer { buffer.deallocate() }
@@ -92,7 +100,7 @@ enum PrivacyCodeBoundMach {
     }
 
     /// Answers a request, consuming its reply right.
-    static func reply(_ object: [String: Any], to message: Message) {
+    public static func reply(_ object: [String: Any], to message: Message) {
         guard message.replyPort != 0 else { return }
         if !send(object, id: replyID, to: message.replyPort, disposition: moveSendOnce, replyPort: 0, timeoutMilliseconds: 0) {
             mach_port_deallocate(mach_task_self_, message.replyPort)
@@ -128,7 +136,7 @@ enum PrivacyCodeBoundMach {
     }
 
     /// Sends one request to name and returns the reply, within one deadline.
-    static func exchange(_ object: [String: Any], name: String, timeout: TimeInterval) -> [String: Any]? {
+    public static func exchange(_ object: [String: Any], name: String, timeout: TimeInterval) -> [String: Any]? {
         let deadline = DispatchTime.now() + timeout
         guard let service = lookUp(name) else { return nil }
         defer { mach_port_deallocate(mach_task_self_, service) }

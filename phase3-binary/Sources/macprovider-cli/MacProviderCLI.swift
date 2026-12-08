@@ -5621,7 +5621,34 @@ struct ServeCommand: AsyncParsableCommand {
             kvDiskTier: kvDiskTier,
             legacyProviderKVPurge: legacyProviderKVPurge,
             warmSet: warmSet,
-            primaryRuntime: warmSet.map { warmSet in { warmSet.table.primaryRuntime() } }
+            primaryRuntime: warmSet.map { warmSet in { warmSet.table.primaryRuntime() } },
+            configUpdateHandler: { [configPath = self.config] request in
+                let rawPath = configPath
+                    ?? ProcessInfo.processInfo.environment["MACPROVIDER_CONFIG"]
+                    ?? AppConfig.defaultConfigPath
+                let expanded = NSString(string: rawPath).expandingTildeInPath
+                return ControlConfigUpdater.apply(request, configURL: URL(fileURLWithPath: expanded))
+            },
+            serviceStatusProvider: { [configPath = self.config, resolvedPort = resolved.port, resolvedLocalOnly = resolved.localOnly, resolvedModel = resolved.model, controlRuntime, warmSet] in
+                let activeRuntime = warmSet?.table.primaryRuntime() ?? controlRuntime
+                let snapshot = await activeRuntime.currentSnapshot()
+                let state = snapshot.state == .failed ? SwapState.ready : snapshot.state
+                let rawPath = configPath
+                    ?? ProcessInfo.processInfo.environment["MACPROVIDER_CONFIG"]
+                    ?? AppConfig.defaultConfigPath
+                let expandedConfig = NSString(string: rawPath).expandingTildeInPath
+                let programPath = Bundle.main.executableURL?.path ?? CommandLine.arguments.first
+                return ControlServiceStatusReply(
+                    providerPID: Int(getpid()),
+                    enginePID: nil,
+                    programPath: programPath,
+                    configPath: expandedConfig,
+                    httpPort: resolvedPort,
+                    localOnly: resolvedLocalOnly,
+                    currentModelID: snapshot.modelID ?? resolvedModel ?? "",
+                    runtimeState: state.rawValue
+                )
+            }
         )
         } else {
             // SPEC-046 loopback serving runtime (#1569) exposes no MLX warm-swap,
