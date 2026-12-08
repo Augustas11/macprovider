@@ -2286,17 +2286,20 @@ final class MalibuAgent: ObservableObject {
 
     static func resolveCLIExecutable(
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        bundleURL: URL = Bundle.main.bundleURL
+        bundleURL: URL = Bundle.main.bundleURL,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        codesignValidator: ProviderCLIResolver.CodesignValidator = ProviderCLIResolver.defaultCodesignValidator
     ) throws -> URL {
-        if let override = environment["MALIBU_CLI_PATH"], !override.isEmpty {
-            #if DEBUG
-            return URL(fileURLWithPath: override)
-            #endif
+        guard let resolved = ProviderCLIResolver.resolve(
+            environment: environment,
+            bundleURL: bundleURL,
+            homeDirectory: homeDirectory,
+            includeUserLocal: true,
+            codesignValidator: codesignValidator
+        ) else {
+            throw POSIXError(.ENOENT)
         }
-        let bundled = bundleURL
-            .appendingPathComponent("Contents/MacOS/macprovider-cli")
-        if FileManager.default.isExecutableFile(atPath: bundled.path) { return bundled }
-        throw POSIXError(.ENOENT)
+        return resolved
     }
 }
 

@@ -66,12 +66,7 @@ enum BundledInstallContractVerifier {
 
     private static let maximumManifestBytes = 1_048_576
     private static let maximumInstallScriptBytes = 8_388_608
-    private static let releasePublicKeyPEM = """
-    -----BEGIN PUBLIC KEY-----
-    MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwwd0Vzj35OP8DlZU+0lUa8vI9gHK
-    09J48LDizWScsH6rutnZLkKnGQ4X5Q8lT9L5mglF8Ba0DDoUXKrFfSAX4Q==
-    -----END PUBLIC KEY-----
-    """
+    private static var releasePublicKeyPEM: String { ReleaseSigningTrust.releasePublicKeyPEM }
 
     static func verify(
         scriptURL: URL,
@@ -88,11 +83,16 @@ enum BundledInstallContractVerifier {
             label: "compatibility-set.json",
             maximumBytes: maximumManifestBytes
         )
-        let stageAComponents: Set<String> = [
-            "catalog", "coordinator_admission", "launchd", "malibu_app",
+        let baseComponents: Set<String> = [
+            "catalog", "coordinator_admission", "launchd",
             "provider_cli", "updater_rollback", "watchdog",
         ]
-        let stageBComponents = stageAComponents.union(["malibu_engine"])
+        let validComponentSets: Set<Set<String>> = [
+            baseComponents,
+            baseComponents.union(["malibu_app"]),
+            baseComponents.union(["malibu_engine"]),
+            baseComponents.union(["malibu_app", "malibu_engine"]),
+        ]
         guard let object = try? JSONSerialization.jsonObject(with: manifestData),
               let envelope = object as? [String: Any],
               Set(envelope.keys) == ["schema_version", "signatures", "signed"],
@@ -114,7 +114,7 @@ enum BundledInstallContractVerifier {
               ],
               signed["schema_version"] as? String == "macprovider.compatibility-set.v1",
               let components = signed["components"] as? [String: Any],
-              Set(components.keys) == stageAComponents || Set(components.keys) == stageBComponents,
+              validComponentSets.contains(Set(components.keys)),
               let launchd = components["launchd"] as? [String: Any],
               Set(launchd.keys) == ["activation", "contract", "install_contract", "label", "plist_template"],
               launchd["activation"] as? String == "local",

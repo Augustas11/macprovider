@@ -268,24 +268,25 @@ struct ProviderDetailsContent: View {
         liveProbeRunning = true
         liveProbeMessage = nil
         Task.detached {
-            let cliURL = Bundle.main.bundleURL
-                .appendingPathComponent("Contents/MacOS/macprovider-cli")
-            guard FileManager.default.isExecutableFile(atPath: cliURL.path) else {
+            guard let cliURL = try? CLIUpdateRunner.resolveExecutableURL(),
+                  FileManager.default.isExecutableFile(atPath: cliURL.path) else {
                 await MainActor.run {
                     liveProbeRunning = false
-                    liveProbeMessage = "Bundled macprovider-cli executable not found."
+                    liveProbeMessage = "Provider CLI is not installed yet. Complete onboarding first."
                 }
                 return
             }
             let process = Process()
             process.executableURL = cliURL
             process.arguments = ["probe", "--live"]
+            process.standardInput = FileHandle.nullDevice
             let outPipe = Pipe()
             let errPipe = Pipe()
             process.standardOutput = outPipe
             process.standardError = errPipe
             let resultMessage: String
             do {
+                process.environment = try ProcessEnvironmentSanitizer.sanitized()
                 try process.run()
                 let deadline = DispatchTime.now() + .seconds(30)
                 let timeoutWork = DispatchWorkItem {
@@ -294,11 +295,27 @@ struct ProviderDetailsContent: View {
                     }
                 }
                 DispatchQueue.global().asyncAfter(deadline: deadline, execute: timeoutWork)
-                // Drain pipes before waitUntilExit to avoid >64KiB pipe buffer deadlocks.
-                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                // Drain stdout and stderr concurrently to avoid >64KiB pipe buffer deadlocks.
+                final class PipeBox: @unchecked Sendable { var data = Data() }
+                let outBox = PipeBox()
+                let errBox = PipeBox()
+                let group = DispatchGroup()
+                let q = DispatchQueue.global(qos: .userInitiated)
+                group.enter()
+                q.async {
+                    outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+                group.enter()
+                q.async {
+                    errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
                 process.waitUntilExit()
                 timeoutWork.cancel()
+                group.wait()
+                let outData = outBox.data
+                let errData = errBox.data
                 let out = String(data: outData, encoding: .utf8)?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let err = String(data: errData, encoding: .utf8)?

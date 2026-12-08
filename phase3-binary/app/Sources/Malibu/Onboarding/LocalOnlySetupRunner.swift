@@ -104,43 +104,16 @@ enum LocalOnlySetupRunner {
     static func resolveCLIBinary(
         bundleURL: URL = Bundle.main.bundleURL,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        codesignValidator: ProviderCLIResolver.CodesignValidator = ProviderCLIResolver.defaultCodesignValidator
     ) -> URL? {
-        let bundled = bundleURL.appendingPathComponent("Contents/MacOS/macprovider-cli")
-        if isSafeExecutable(at: bundled, fileManager: fileManager, requireOwnerPrivateChainUnder: nil) {
-            return bundled
-        }
-        let providerHome = homeDirectory.appendingPathComponent("macprovider/macprovider-cli")
-        if isSafeExecutable(at: providerHome, fileManager: fileManager, requireOwnerPrivateChainUnder: homeDirectory) {
-            return providerHome
-        }
-        let userLocal = homeDirectory.appendingPathComponent(".local/bin/macprovider-cli")
-        if isSafeExecutable(at: userLocal, fileManager: fileManager, requireOwnerPrivateChainUnder: homeDirectory) {
-            return userLocal
-        }
-        return nil
-    }
-
-    private static func isSafeExecutable(
-        at url: URL,
-        fileManager: FileManager,
-        requireOwnerPrivateChainUnder homeDirectory: URL?
-    ) -> Bool {
-        guard fileManager.isExecutableFile(atPath: url.path) else { return false }
-        if let homeDirectory,
-           !InstalledProviderMonitor.isSafePrivateDirectoryChain(url.deletingLastPathComponent(), under: homeDirectory) {
-            return false
-        }
-        var info = stat()
-        guard Darwin.lstat(url.path, &info) == 0,
-              (info.st_mode & S_IFMT) == S_IFREG,
-              (info.st_mode & (S_IWGRP | S_IWOTH)) == 0 else {
-            return false
-        }
-        if homeDirectory != nil, info.st_uid != getuid() {
-            return false
-        }
-        return true
+        ProviderCLIResolver.resolve(
+            bundleURL: bundleURL,
+            homeDirectory: homeDirectory,
+            fileManager: fileManager,
+            includeUserLocal: true,
+            codesignValidator: codesignValidator
+        )
     }
 
     static func launchAgentPlistData(
@@ -175,8 +148,15 @@ enum LocalOnlySetupRunner {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         onLogLine: @escaping @Sendable @MainActor (String) -> Void
     ) async throws {
-        guard let cliURL = resolveCLIBinary(homeDirectory: homeDirectory) else {
-            throw Error.cliBinaryNotFound
+        let cliURL: URL
+        if let resolved = resolveCLIBinary(homeDirectory: homeDirectory) {
+            cliURL = resolved
+        } else {
+            await onLogLine("[malibu-local] Local runtime not found; downloading signed Malibu CLI + Engine...")
+            cliURL = try await SignedCLIBootstrapper.ensureInstalled(
+                homeDirectory: homeDirectory,
+                onLogLine: onLogLine
+            )
         }
         await onLogLine("[malibu-local] Writing local-only configuration for \(model) on 127.0.0.1:\(port).")
         try ProviderConfig.writeLocalOnlyConfig(model: model, port: port, paths: paths)
@@ -187,6 +167,9 @@ enum LocalOnlySetupRunner {
 
         let launchAgentsDir = homeDirectory.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
         try fm.createDirectory(at: launchAgentsDir, withIntermediateDirectories: true)
+        guard InstalledProviderMonitor.isSafePrivateDirectoryChain(launchAgentsDir, under: homeDirectory) else {
+            throw Error.launchctlFailed(-1, "LaunchAgents directory failed owner-private safety check")
+        }
         let plistURL = launchAgentsDir.appendingPathComponent("\(InstalledProviderMonitor.providerLaunchdLabel).plist")
         let plistData = try launchAgentPlistData(
             cliPath: cliURL.path,
@@ -200,9 +183,15 @@ enum LocalOnlySetupRunner {
         let uid = getuid()
         let domain = "gui/\(uid)"
         let service = "\(domain)/\(InstalledProviderMonitor.providerLaunchdLabel)"
+        let engine = "\(domain)/\(InstalledProviderMonitor.engineLaunchdLabel)"
         let watchdog = "\(domain)/\(InstalledProviderMonitor.watchdogLaunchdLabel)"
         _ = runLaunchctl(["bootout", watchdog])
         _ = runLaunchctl(["bootout", service])
+        _ = runLaunchctl(["bootout", engine])
+        for _ in 0..<10 {
+            if runLaunchctl(["print", service]).0 != 0 { break }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
         let (code, stderr) = runLaunchctl(["bootstrap", domain, plistURL.path])
         if code != 0 {
             throw Error.launchctlFailed(code, stderr.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -210,17 +199,26 @@ enum LocalOnlySetupRunner {
         await onLogLine("[malibu-local] Local engine started. Loading model weights...")
     }
 
-    private static func runLaunchctl(_ arguments: [String]) -> (Int32, String) {
+    private static func runLaunchctl(_ arguments: [String], timeoutSeconds: Int = 15) -> (Int32, String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
         let errPipe = Pipe()
         process.standardError = errPipe
         process.standardOutput = FileHandle.nullDevice
         do {
             try process.run()
+            let timeout = DispatchWorkItem {
+                if process.isRunning { process.terminate() }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + .seconds(timeoutSeconds),
+                execute: timeout
+            )
             let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
+            timeout.cancel()
             return (process.terminationStatus, String(data: errData, encoding: .utf8) ?? "")
         } catch {
             return (-1, error.localizedDescription)
