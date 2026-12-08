@@ -346,7 +346,7 @@ let package = Package(
         ),
         .package(
             url: "https://github.com/jpsim/Yams.git",
-            exact: "6.2.2"
+            exact: "6.3.0"
         )
     ],
     targets: [
