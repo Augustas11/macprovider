@@ -25,6 +25,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       swift: ${{ steps.filter.outputs.swift }}
+      cli_swift: ${{ steps.filter.outputs.cli_swift }}
+      app_swift: ${{ steps.filter.outputs.app_swift }}
+      release_compile: ${{ steps.filter.outputs.release_compile }}
       code: ${{ steps.filter.outputs.code }}
       dist: ${{ steps.filter.outputs.dist }}
       catalog: ${{ steps.filter.outputs.catalog }}
@@ -180,8 +183,9 @@ jobs:
     timeout-minutes: 60
     needs: changes
     # Drop macOS jobs on main pushes (branch protection enforces pull_request
-    # CI before merge), version-only staging PRs, and catalog-only PRs (#2594).
-    if: ${{ github.event_name != 'push' && needs.changes.outputs.swift == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
+    # CI before merge), version-only staging PRs, catalog-only PRs (#2594),
+    # and Malibu.app-only PRs (#2739).
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.cli_swift == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -257,7 +261,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     needs: changes
-    if: ${{ github.event_name != 'push' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' && needs.changes.outputs.swift == 'true' }}
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' && needs.changes.outputs.cli_swift == 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -282,11 +286,11 @@ jobs:
           echo "hash=$(xcodebuild -version | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
       - name: Verify one-time Malibu Sparkle generator integration
-        if: ${{ needs.changes.outputs.swift == 'true' }}
+        if: ${{ needs.changes.outputs.cli_swift == 'true' }}
         run: bash scripts/test-malibu-sparkle-generator-integration.sh
 
       - name: Verify Sparkle 2.6.4 target key continuity
-        if: ${{ needs.changes.outputs.swift == 'true' }}
+        if: ${{ needs.changes.outputs.cli_swift == 'true' }}
         run: bash scripts/test-malibu-sparkle-validator-integration.sh
 
       - name: Restore SwiftPM cache
@@ -305,7 +309,7 @@ jobs:
         # admission surface end to end. It was manual-only and silently
         # regressed; gate it here so canSubmit/dry-run drift fails a required
         # check. Builds macprovider-cli on top of the restored SwiftPM cache.
-        if: ${{ needs.changes.outputs.swift == 'true' }}
+        if: ${{ needs.changes.outputs.cli_swift == 'true' }}
         run: make test-byom-e2e
 
       - name: Run BYOM discovery-journey driver and evidence pipeline (hermetic)
@@ -314,7 +318,7 @@ jobs:
         # manifest and the governance step/requirement/observation tables (or the
         # fail-closed redaction scan) fails a required check instead of surfacing
         # during an operator signing session.
-        if: ${{ needs.changes.outputs.swift == 'true' }}
+        if: ${{ needs.changes.outputs.cli_swift == 'true' }}
         run: make test-byom-discovery-journey
 
   malibu-app-tests:
@@ -325,7 +329,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 30
     needs: changes
-    if: ${{ github.event_name != 'push' && needs.changes.outputs.swift == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.app_swift == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.catalog_only != 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -412,21 +416,36 @@ jobs:
       - name: Require every split Swift job
         shell: bash
         env:
+          CLI_SWIFT_GATE: ${{ needs.changes.outputs.cli_swift }}
+          APP_SWIFT_GATE: ${{ needs.changes.outputs.app_swift }}
           SHARD_RESULT: ${{ needs.swift-test-shard.result }}
           JOURNEYS_RESULT: ${{ needs.swift-journeys.result }}
           APP_RESULT: ${{ needs.malibu-app-tests.result }}
         run: |
           set -euo pipefail
           failed=0
-          for pair in "swift test shards=$SHARD_RESULT" \
-                      "BYOM journeys, Sparkle, settlement=$JOURNEYS_RESULT" \
-                      "Malibu app tests, recovery=$APP_RESULT"; do
-            echo "$pair"
-            if [ "${pair##*=}" != "success" ]; then
-              echo "${pair%=*} result=${pair##*=} (expected success)" >&2
-              failed=1
-            fi
-          done
+          check_job() {
+            local name="$1" result="$2" gate="$3"
+            echo "$name=$result (gate=$gate)"
+            case "$gate" in
+              true)
+                if [ "$result" != "success" ]; then
+                  echo "$name result=$result gate=true (expected success)" >&2
+                  failed=1
+                fi ;;
+              false)
+                if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
+                  echo "$name result=$result gate=false (expected success or skipped)" >&2
+                  failed=1
+                fi ;;
+              *)
+                echo "$name gate=$gate malformed detector output" >&2
+                failed=1 ;;
+            esac
+          }
+          check_job "swift test shards" "$SHARD_RESULT" "$CLI_SWIFT_GATE"
+          check_job "BYOM journeys, Sparkle, settlement" "$JOURNEYS_RESULT" "$CLI_SWIFT_GATE"
+          check_job "Malibu app tests, recovery" "$APP_RESULT" "$APP_SWIFT_GATE"
           exit "$failed"
 
   swift-package-lock:
@@ -434,14 +453,15 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 55
     needs: changes
-    # Same path gate as swift-tests: Package.resolved lives under
-    # phase3-binary/, and a Go-only PR cannot drift the Swift lock.
-    # ci-required treats a skip as a pass only when the detector is false.
-    # Must use the pinned Xcode 26.6 — the default Xcode.app on macos-26 floats
-    # and can resolve a different graph, hiding the #1360 incomplete-lock failure.
-    # Dropped on main pushes (branch protection already enforces pull_request CI);
-    # still runs on version-only staging PRs to verify the Release build (#2594).
-    if: ${{ github.event_name != 'push' && needs.changes.outputs.swift == 'true' }}
+    # Gated on cli_swift: Package.resolved lives under phase3-binary/ and
+    # Malibu.app-only PRs verify phase3-binary/app/Package.resolved inside
+    # malibu-app-tests (#2739). ci-required treats a skip as a pass only when
+    # cli_swift is false. Must use the pinned Xcode 26.6 — the default
+    # Xcode.app on macos-26 floats and can resolve a different graph, hiding
+    # the #1360 incomplete-lock failure. Dropped on main pushes (branch
+    # protection already enforces pull_request CI); still runs on version-only
+    # staging PRs to verify the Release build (#2594).
+    if: ${{ github.event_name != 'push' && needs.changes.outputs.cli_swift == 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -464,6 +484,7 @@ jobs:
 
       - name: Restore SwiftPM Release cache
         id: spm-release-cache
+        if: ${{ needs.changes.outputs.release_compile != 'false' }}
         # Pinned to actions/cache v4.2.2 (restore half; saved below on a miss).
         # The `spm-release-` prefix keeps this Release scratch path apart from
         # the debug `spm-` .build cache of the swift test shards; neither key
@@ -478,8 +499,11 @@ jobs:
       # Compile ordinary SwiftPM Release registration without overriding dependency
       # macro flags. Signing and canonical dist/package.sh packaging remain
       # release gates; this compile/isolation check does not prove either.
+      # Gated on release_compile (fail-closed: runs unless explicitly 'false')
+      # so routine CLI PRs verify Package.resolved without a 16-min Release build (#2739).
       - name: Compile SwiftPM Release qualification command isolation
         id: release-build
+        if: ${{ needs.changes.outputs.release_compile != 'false' }}
         working-directory: phase3-binary
         timeout-minutes: 45
         run: |
@@ -516,7 +540,7 @@ jobs:
       - name: Save SwiftPM Release cache
         # Only after the Release compile and isolation check succeeded, and only
         # on a miss, so a broken or partial scratch path is never cached.
-        if: ${{ always() && steps.release-build.outcome == 'success' && steps.spm-release-cache.outputs.cache-hit != 'true' }}
+        if: ${{ always() && needs.changes.outputs.release_compile != 'false' && steps.release-build.outcome == 'success' && steps.spm-release-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/native-mtp-release-compile
@@ -616,6 +640,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           SWIFT_GATE: ${{ needs.changes.outputs.swift }}
+          CLI_SWIFT_GATE: ${{ needs.changes.outputs.cli_swift }}
           VERSION_ONLY_GATE: ${{ needs.changes.outputs.version_only }}
           CATALOG_ONLY_GATE: ${{ needs.changes.outputs.catalog_only }}
           DIST_TOOLING_RESULT: ${{ needs.dist-tooling.result }}
@@ -665,13 +690,21 @@ jobs:
           # enforces pull_request CI before merge).
           if [ "$EVENT_NAME" = "push" ]; then
             SWIFT_GATE=false
+            CLI_SWIFT_GATE=false
           fi
 
-          # swift-tests runs when not a main push, swift changed, and neither fast-path is active.
+          # swift-tests runs when not a main push, swift (cli or app) changed, and neither fast-path is active.
           case "$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
             true/false/false) SWIFT_FULL_GATE=true ;;
             false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) SWIFT_FULL_GATE=false ;;
             *) SWIFT_FULL_GATE="malformed:$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
+          esac
+
+          # swift-journeys runs when not a main push, cli_swift changed, and neither fast-path is active.
+          case "$CLI_SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
+            true/false/false) CLI_SWIFT_FULL_GATE=true ;;
+            false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) CLI_SWIFT_FULL_GATE=false ;;
+            *) CLI_SWIFT_FULL_GATE="malformed:$CLI_SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
           esac
 
           require_success "detect changed paths" "$CHANGES_RESULT"
@@ -680,7 +713,7 @@ jobs:
           require_success "deploy tooling (check-deploy-config gate), all shards" "$DIST_TOOLING_RESULT"
           require_success "spec-index" "$SPEC_INDEX_RESULT"
           allow_skip "phase3-binary (swift test)" "$SWIFT_TESTS_RESULT" "$SWIFT_FULL_GATE"
-          allow_skip "phase3-binary (locked SwiftPM resolve)" "$SWIFT_PACKAGE_LOCK_RESULT" "$SWIFT_GATE"
-          allow_skip "phase3-binary (BYOM journeys, Sparkle)" "$SWIFT_JOURNEYS_RESULT" "$SWIFT_FULL_GATE"
+          allow_skip "phase3-binary (locked SwiftPM resolve)" "$SWIFT_PACKAGE_LOCK_RESULT" "$CLI_SWIFT_GATE"
+          allow_skip "phase3-binary (BYOM journeys, Sparkle)" "$SWIFT_JOURNEYS_RESULT" "$CLI_SWIFT_FULL_GATE"
 
           exit "$failed"

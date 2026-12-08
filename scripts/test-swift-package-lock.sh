@@ -46,8 +46,8 @@ if "runs-on: macos-26\n" not in lock_job:
     raise SystemExit("locked-resolve job must run on macos-26")
 if "needs: changes" not in lock_job:
     raise SystemExit("locked-resolve job must be path-gated by the changes detector")
-if "needs.changes.outputs.swift == 'true'" not in lock_job:
-    raise SystemExit("locked-resolve job must share the swift path gate")
+if "needs.changes.outputs.cli_swift == 'true'" not in lock_job:
+    raise SystemExit("locked-resolve job must share the cli_swift path gate")
 if "/Applications/Xcode_26.6.app/Contents/Developer" not in lock_job:
     raise SystemExit("locked-resolve job must select the reviewed Xcode 26.6 path")
 if "/Applications/Xcode.app/Contents/Developer" in lock_job:
@@ -64,9 +64,9 @@ if "SWIFT_PACKAGE_LOCK_RESULT" not in required:
     raise SystemExit("ci-required must consume the locked-resolve job result")
 if (
     'allow_skip "phase3-binary (locked SwiftPM resolve)" '
-    '"$SWIFT_PACKAGE_LOCK_RESULT" "$SWIFT_GATE"'
+    '"$SWIFT_PACKAGE_LOCK_RESULT" "$CLI_SWIFT_GATE"'
 ) not in required:
-    raise SystemExit("ci-required must allow-skip locked-resolve only when the swift gate is false")
+    raise SystemExit("ci-required must allow-skip locked-resolve only when the cli_swift gate is false")
 
 if "/Applications/Xcode_26.6.app/Contents/Developer" not in verify:
     raise SystemExit("verify-swift-package-lock.sh must require Xcode 26.6")

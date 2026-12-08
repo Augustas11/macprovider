@@ -73,15 +73,16 @@ setup_swift_only() {
   commit_all base >/dev/null; git rev-parse HEAD
   echo y >phase3-binary/Sources/a.swift; commit_all change >/dev/null
 }
-assert_detect "Swift-only PR" setup_swift_only true true
+assert_detect "Swift-only PR (triggers both cli & app)" setup_swift_only true true \
+  "cli_swift=true app_swift=true release_compile=false dist=true catalog=true ops=true"
 
 setup_docs_only() {
   mkdir -p docs; echo a >CHANGES.md; echo b >docs/guide.md
   commit_all base >/dev/null; git rev-parse HEAD
   echo a2 >CHANGES.md; echo b2 >docs/guide.md; commit_all change >/dev/null
 }
-assert_detect "docs-only PR (skip both)" setup_docs_only false false \
-  "dist=false catalog=false ops=false"
+assert_detect "docs-only PR (skip all)" setup_docs_only false false \
+  "cli_swift=false app_swift=false release_compile=false dist=false catalog=false ops=false"
 
 # HIGH: rename detection must not hide the Swift pre-image behind docs/.
 setup_rename_swift_to_docs() {
@@ -208,11 +209,13 @@ assert_one_path() {
 # docs/ pages no test reads skip every Linux dist shard; the release train and
 # runbooks are read by the ops and release suites, so they run them.
 assert_one_path "unread docs page (skip dist shards)" docs/operations/x.md false false \
-  "dist=false catalog=false ops=false"
+  "cli_swift=false app_swift=false release_compile=false dist=false catalog=false ops=false"
 assert_one_path "unread root markdown (skip dist shards)" NOTES-UNREAD.md false false \
-  "dist=false catalog=false ops=false"
-assert_one_path "root README modified (run dist shards)" README.md false false \
-  "dist=true catalog=true ops=true"
+  "cli_swift=false app_swift=false release_compile=false dist=false catalog=false ops=false"
+assert_one_path "root README modified (skip dist shards)" README.md false false \
+  "cli_swift=false app_swift=false release_compile=false dist=false catalog=false ops=false"
+assert_one_path "docs/adrs change (run dist shards)" docs/adrs/ADR-004-unbypassable-guards.md false false \
+  "cli_swift=false app_swift=false dist=true catalog=true ops=true"
 
 # A deletion or rename never skips a dist shard: tests may need the file.
 setup_readme_deleted() {
@@ -255,15 +258,33 @@ assert_one_path "spec text" specs/SPEC-023-autotune.md false true \
   "dist=true catalog=true ops=true"
 assert_one_path "unknown top-level dir" newtree/x.txt false true \
   "dist=true catalog=true ops=true"
-# The Malibu app and Swift tests are not read by the catalog shard; the ops
-# shard reads the app (Malibu system prompt) so it runs for both.
-assert_one_path "Malibu app (skip catalog)" phase3-binary/app/Sources/Malibu/App.swift true true \
-  "dist=true catalog=false ops=true"
-assert_one_path "Swift test (skip catalog)" phase3-binary/Tests/macprovider-cliTests/XTests.swift true true \
-  "dist=true catalog=false ops=true"
+# Ordinary Malibu.app Swift sources run only app_swift (skip cli_swift,
+# release_compile, and Linux dist/catalog/ops shards). App build/security
+# inputs read by Linux dist/ops tests still trigger dist/ops.
+assert_one_path "Malibu app Swift (app_swift only)" phase3-binary/app/Sources/Malibu/App.swift true true \
+  "cli_swift=false app_swift=true release_compile=false dist=false catalog=false ops=false"
+assert_one_path "Malibu app project.yml (app + dist/ops)" phase3-binary/app/project.yml true true \
+  "cli_swift=false app_swift=true release_compile=false dist=true catalog=false ops=true"
+assert_one_path "Malibu app entitlements (app + dist/ops)" phase3-binary/app/Malibu.entitlements true true \
+  "cli_swift=false app_swift=true release_compile=false dist=true catalog=false ops=true"
+# Shared CLI sources under phase3-binary/Sources/ run BOTH cli_swift and
+# app_swift (project.yml imports shared files from ../Sources/...), while
+# skipping the 16-min Release compile unless manifest/lock/qualification changed.
+assert_one_path "CLI routine source (cli + app, no release)" phase3-binary/Sources/macprovider-cli/Routine.swift true true \
+  "cli_swift=true app_swift=true release_compile=false dist=true catalog=true ops=true"
+assert_one_path "Package.resolved (triggers release_compile)" phase3-binary/Package.resolved true true \
+  "cli_swift=true app_swift=true release_compile=true dist=true catalog=true ops=true"
+assert_one_path "Package.swift (triggers release_compile)" phase3-binary/Package.swift true true \
+  "cli_swift=true app_swift=true release_compile=true dist=true catalog=true ops=true"
+assert_one_path "MacProviderCLI.swift (triggers release)" phase3-binary/Sources/macprovider-cli/MacProviderCLI.swift true true \
+  "cli_swift=true app_swift=true release_compile=true dist=true catalog=true ops=true"
+assert_one_path "NativeMTPQualification (triggers release)" phase3-binary/Sources/macprovider-cli/NativeMTPQualificationCommand.swift true true \
+  "cli_swift=true app_swift=true release_compile=true dist=true catalog=true ops=true"
+assert_one_path "Swift test (skip catalog, no release)" phase3-binary/Tests/macprovider-cliTests/XTests.swift true true \
+  "cli_swift=true app_swift=true release_compile=false dist=true catalog=false ops=true"
 # check-catalog-swift-fixtures.py (catalog2) reads this test's fixture keys.
 assert_one_path "Swift fixture test (run catalog)" phase3-binary/Tests/macprovider-cliTests/AutotuneRecommendTests.swift true true \
-  "dist=true catalog=true ops=true"
+  "cli_swift=true app_swift=true release_compile=false dist=true catalog=true ops=true"
 
 # Every docs/ page a non-doc file refers to must run the dist shards. Joined
 # path forms ("docs" / "runbooks") count as references too.
@@ -310,12 +331,15 @@ shard_read_paths() {
 }
 
 # Every root Markdown file a non-doc file names (not as the tail of a longer
-# path such as phase7-verify/README.md) must run the dist shards.
+# path such as phase7-verify/README.md) must run the dist shards, except
+# README.md whose existence (never contents) is checked by
+# verify-agent-onboarding-skill.py and guarded by the deletion rule above.
 root_md_read_paths() {
   local root f
   root="$(cd "$SCRIPT_DIR/.." && pwd)"
   for f in "$root"/*.md; do
     f="$(basename "$f")"
+    [ "$f" = "README.md" ] && continue
     if git -C "$root" grep -qIE "(^|[^A-Za-z0-9_./-])${f%.md}[.]md" -- \
         ':!docs' ':!*.md' ':!scripts/ci-detect-changed-paths.sh' \
         ':!scripts/tests/test-ci-detect-changed-paths.sh'; then
@@ -445,14 +469,36 @@ _rc=0
 _out="$(cd "$_repo" && GITHUB_OUTPUT="" GITHUB_STEP_SUMMARY="" bash "$DETECT" "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "$_head")" || _rc=$?
 if [ "$_rc" -eq 0 ] && \
    [ "$(printf '%s' "$_out" | sed -n 's/^swift=//p')" = "true" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^cli_swift=//p')" = "true" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^app_swift=//p')" = "true" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^release_compile=//p')" = "true" ] && \
    [ "$(printf '%s' "$_out" | sed -n 's/^code=//p')" = "true" ] && \
    [ "$(printf '%s' "$_out" | sed -n 's/^dist=//p')" = "true" ] && \
    [ "$(printf '%s' "$_out" | sed -n 's/^catalog=//p')" = "true" ] && \
    [ "$(printf '%s' "$_out" | sed -n 's/^ops=//p')" = "true" ] && \
-   [ "$(printf '%s' "$_out" | sed -n 's/^version_only=//p')" = "false" ]; then
-  echo "PASS | fail-open on unknown base                all gates true, version_only=false"
+   [ "$(printf '%s' "$_out" | sed -n 's/^version_only=//p')" = "false" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^catalog_only=//p')" = "false" ]; then
+  echo "PASS | fail-closed on unknown base              all gates true, fast-paths false"
 else
-  echo "FAIL | fail-open on unknown base rc=$_rc -> $_out"; fail=1
+  echo "FAIL | fail-closed on unknown base rc=$_rc -> $_out"; fail=1
+fi
+# FAIL CLOSED: an empty diff (base == head, 0 changed files) must also run everything.
+_rc=0
+_out="$(cd "$_repo" && GITHUB_OUTPUT="" GITHUB_STEP_SUMMARY="" bash "$DETECT" "$_head" "$_head")" || _rc=$?
+if [ "$_rc" -eq 0 ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^swift=//p')" = "true" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^cli_swift=//p')" = "true" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^app_swift=//p')" = "true" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^release_compile=//p')" = "true" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^code=//p')" = "true" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^dist=//p')" = "true" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^catalog=//p')" = "true" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^ops=//p')" = "true" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^version_only=//p')" = "false" ] && \
+   [ "$(printf '%s' "$_out" | sed -n 's/^catalog_only=//p')" = "false" ]; then
+  echo "PASS | fail-closed on empty diff                all gates true, fast-paths false"
+else
+  echo "FAIL | fail-closed on empty diff rc=$_rc -> $_out"; fail=1
 fi
 cleanup_repo "$_repo"
 
