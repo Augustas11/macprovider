@@ -10387,10 +10387,7 @@ match = re.fullmatch(
 if match is None:
     raise SystemExit(1)
 repo, tag, _commit = match.groups()
-allowed_repos = {expected_repo}
-if expected_repo == "MalibuAI/malibu-apple":
-    allowed_repos.add("Augustas11/macprovider")
-if repo not in allowed_repos:
+if repo != expected_repo:
     raise SystemExit(1)
 if hint_tag and tag != hint_tag:
     raise SystemExit(1)
@@ -10402,11 +10399,17 @@ def parse_time(val):
 
 issued = parse_time(signed.get("issued_at"))
 expires = parse_time(signed.get("expires_at"))
+now = dt.datetime.now(dt.timezone.utc)
 if expires <= issued or expires - issued > dt.timedelta(days=7):
+    raise SystemExit(1)
+if issued > now + dt.timedelta(seconds=300) or now > expires:
     raise SystemExit(1)
 
 def semver_tuple(ver):
     return tuple(int(p) for p in ver.lstrip("v").split("."))
+
+if semver_tuple(tag) < (1, 8, 328):
+    raise SystemExit(1)
 
 minimum = signed.get("signed_policy_minimum")
 if minimum is not None:

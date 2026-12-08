@@ -115,13 +115,16 @@ if not isinstance(signed_assets, dict) or not all(
 expected_names = set(signed_assets) | {"release-provenance.json", "checksums.txt", "checksums.txt.sig"}
 if set(api_assets) != expected_names:
     fail("numeric release asset names differ from the signed release set")
+dmg_name = f"Malibu-{tag}.dmg"
+include_malibu_app = dmg_name in signed_assets
 required_local = {
-    f"Malibu-{tag}.dmg",
     "compatibility-artifact-index.json",
     "release-provenance.json",
     "checksums.txt",
     "checksums.txt.sig",
 }
+if include_malibu_app:
+    required_local.add(dmg_name)
 if runtime_only:
     required_local = expected_names
 if not required_local <= set(local_assets):
@@ -150,14 +153,18 @@ if runtime_only:
         }
     }
 else:
-    dmg_name = f"Malibu-{tag}.dmg"
     index_name = "compatibility-artifact-index.json"
-    if dmg_name not in local_assets or index_name not in local_assets:
-        fail("publication requires Malibu DMG and compatibility artifact index")
+    if index_name not in local_assets:
+        fail("publication requires compatibility artifact index")
+    if include_malibu_app and dmg_name not in local_assets:
+        fail("publication requires Malibu DMG when declared in signed provenance")
     publication_content = {
         "compatibility_artifact_index_sha256": local_assets[index_name][1],
-        "dmg_sha256": local_assets[dmg_name][1],
     }
+    if include_malibu_app:
+        publication_content["dmg_sha256"] = local_assets[dmg_name][1]
+    else:
+        publication_content["release_provenance_sha256"] = local_assets["release-provenance.json"][1]
     if "appcast.xml" in local_assets:
         publication_content["appcast_sha256"] = local_assets["appcast.xml"][1]
 release_sequence = None
