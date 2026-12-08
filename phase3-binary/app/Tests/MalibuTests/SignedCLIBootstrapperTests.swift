@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import XCTest
 @testable import Malibu
@@ -16,7 +17,11 @@ final class SignedCLIBootstrapperTests: XCTestCase {
         return dir
     }
 
-    private func makeTarball(entries: [(name: String, content: Data)], symlink: (name: String, target: String)? = nil) throws -> Data {
+    private func makeTarball(
+        entries: [(name: String, content: Data)],
+        symlink: (name: String, target: String)? = nil,
+        hardlink: (name: String, target: String)? = nil
+    ) throws -> Data {
         let root = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: root) }
         let src = root.appendingPathComponent("src", isDirectory: true)
@@ -32,6 +37,11 @@ final class SignedCLIBootstrapperTests: XCTestCase {
         if let symlink {
             let linkURL = src.appendingPathComponent(symlink.name)
             try FileManager.default.createSymbolicLink(atPath: linkURL.path, withDestinationPath: symlink.target)
+        }
+        if let hardlink {
+            let srcURL = src.appendingPathComponent(hardlink.target)
+            let dstURL = src.appendingPathComponent(hardlink.name)
+            try FileManager.default.linkItem(at: srcURL, to: dstURL)
         }
         let archiveURL = root.appendingPathComponent("out.tar.gz")
         let tar = Process()
@@ -96,6 +106,23 @@ final class SignedCLIBootstrapperTests: XCTestCase {
         }
     }
 
+    func testDiscoverLatestVersionFallsBackToGitHubWhenCoordinatorBelowFloor() async throws {
+        let fetcher: SignedCLIBootstrapper.HTTPFetcher = { url in
+            if url.host == "coordinator.malibu.tech" {
+                return .init(statusCode: 200, data: Data(#"{"recommended_binary_version":"1.8.327"}"#.utf8))
+            }
+            if url.host == "api.github.com" {
+                return .init(statusCode: 200, data: Data(#"{"tag_name":"v1.8.328"}"#.utf8))
+            }
+            return .init(statusCode: 404, data: Data())
+        }
+        let version = try await SignedCLIBootstrapper.discoverLatestVersion(
+            minimumVersion: "1.8.328",
+            fetcher: fetcher
+        )
+        XCTAssertEqual(version, "1.8.328")
+    }
+
     func testDiscoverLatestVersionReportsOfflineWhenNetworkUnavailable() async {
         let fetcher: SignedCLIBootstrapper.HTTPFetcher = { _ in
             throw NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)
@@ -110,9 +137,9 @@ final class SignedCLIBootstrapperTests: XCTestCase {
         }
     }
 
-    func testDownloadAssetFallsBackToMirrorWhenGitHubRateLimited() async throws {
+    func testDownloadAssetFallsBackToMirrorWhenGitHubRateLimitedOrReturnsHTML() async throws {
         let payload = Data("mirror-bytes".utf8)
-        let fetcher: SignedCLIBootstrapper.HTTPFetcher = { url in
+        let rateLimitedFetcher: SignedCLIBootstrapper.HTTPFetcher = { url in
             if url.host == "github.com" {
                 return .init(statusCode: 403, data: Data("rate limited".utf8))
             }
@@ -124,14 +151,34 @@ final class SignedCLIBootstrapperTests: XCTestCase {
         let downloaded = try await SignedCLIBootstrapper.downloadAsset(
             tag: "v1.8.328",
             filename: "checksums.txt",
-            fetcher: fetcher
+            fetcher: rateLimitedFetcher
         )
         XCTAssertEqual(downloaded, payload)
+
+        let htmlPortalFetcher: SignedCLIBootstrapper.HTTPFetcher = { url in
+            if url.host == "github.com" {
+                return .init(statusCode: 200, data: Data("<!DOCTYPE html><html>captive portal</html>".utf8))
+            }
+            if url.host == "download.malibu.tech" {
+                return .init(statusCode: 200, data: payload)
+            }
+            return .init(statusCode: 404, data: Data())
+        }
+        let fromMirror = try await SignedCLIBootstrapper.downloadAsset(
+            tag: "v1.8.328",
+            filename: "checksums.txt",
+            fetcher: htmlPortalFetcher
+        )
+        XCTAssertEqual(fromMirror, payload)
     }
 
-    func testEnsureInstalledEndToEndVerifiesAndInstallsRuntime() async throws {
+    func testEnsureInstalledEndToEndVerifiesAndInstallsRuntimeIncludingDynamicBundles() async throws {
         let home = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: home) }
+        let emptyBundle = try makeTempDir()
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            try? FileManager.default.removeItem(at: emptyBundle)
+        }
 
         let privateKey = P256.Signing.PrivateKey()
         let publicKeyPEM = privateKey.publicKey.pemRepresentation
@@ -141,6 +188,7 @@ final class SignedCLIBootstrapperTests: XCTestCase {
             ("macprovider-cli", cliBytes),
             ("malibu-engine", engineBytes),
             ("mlx.metallib", Data("fake-metallib".utf8)),
+            ("future-swiftpm_Extra.bundle/Info.plist", Data("plist".utf8)),
         ])
         let sha = SignedCLIBootstrapper.sha256Hex(of: tarball)
         let checksums = Data("\(sha)  macprovider-cli-v1.8.328-darwin-arm64.tar.gz\n".utf8)
@@ -164,6 +212,7 @@ final class SignedCLIBootstrapperTests: XCTestCase {
 
         let installedCLI = try await SignedCLIBootstrapper.ensureInstalled(
             homeDirectory: home,
+            bundleURL: emptyBundle,
             publicKeyPEM: publicKeyPEM,
             minimumVersion: "1.8.328",
             fetcher: fetcher,
@@ -175,51 +224,131 @@ final class SignedCLIBootstrapperTests: XCTestCase {
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: installedCLI.path))
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: home.appendingPathComponent("macprovider/malibu-engine").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent("macprovider/mlx.metallib").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent("macprovider/future-swiftpm_Extra.bundle/Info.plist").path))
     }
 
-    func testExtractAndInstallRejectsSymlinkArchive() throws {
+    func testEnsureInstalledRejectsTarballChecksumMismatch() async throws {
         let home = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: home) }
+        let emptyBundle = try makeTempDir()
+        defer {
+            try? FileManager.default.removeItem(at: home)
+            try? FileManager.default.removeItem(at: emptyBundle)
+        }
 
-        let tarball = try makeTarball(
-            entries: [("macprovider-cli", Data("#!/bin/sh\n".utf8))],
-            symlink: ("evil-link", "/etc/passwd")
-        )
-        XCTAssertThrowsError(
-            try SignedCLIBootstrapper.extractAndInstall(
-                tarballData: tarball,
+        let privateKey = P256.Signing.PrivateKey()
+        let publicKeyPEM = privateKey.publicKey.pemRepresentation
+        let tarball = try makeTarball(entries: [("macprovider-cli", Data("#!/bin/sh\n".utf8))])
+        let wrongSHA = String(repeating: "a", count: 64)
+        let checksums = Data("\(wrongSHA)  macprovider-cli-v1.8.328-darwin-arm64.tar.gz\n".utf8)
+        let sig = try privateKey.signature(for: checksums).derRepresentation
+
+        let fetcher: SignedCLIBootstrapper.HTTPFetcher = { url in
+            if url.host == "coordinator.malibu.tech" {
+                return .init(statusCode: 200, data: Data(#"{"recommended_binary_version":"1.8.328"}"#.utf8))
+            }
+            if url.lastPathComponent == "checksums.txt" { return .init(statusCode: 200, data: checksums) }
+            if url.lastPathComponent == "checksums.txt.sig" { return .init(statusCode: 200, data: sig) }
+            if url.lastPathComponent == "macprovider-cli-v1.8.328-darwin-arm64.tar.gz" {
+                return .init(statusCode: 200, data: tarball)
+            }
+            return .init(statusCode: 404, data: Data())
+        }
+
+        do {
+            _ = try await SignedCLIBootstrapper.ensureInstalled(
                 homeDirectory: home,
-                codesignValidator: { _, _ in true }
+                bundleURL: emptyBundle,
+                publicKeyPEM: publicKeyPEM,
+                minimumVersion: "1.8.328",
+                fetcher: fetcher,
+                codesignValidator: { _, _ in true },
+                onLogLine: { _ in }
             )
-        ) { error in
-            guard case SignedCLIBootstrapper.Error.archiveUnsafe = error else {
-                XCTFail("Expected archiveUnsafe, got \(error)")
+            XCTFail("Expected checksumMismatch")
+        } catch let error as SignedCLIBootstrapper.Error {
+            guard case .checksumMismatch = error else {
+                XCTFail("Expected checksumMismatch, got \(error)")
                 return
             }
         }
     }
 
-    func testExtractAndInstallRejectsInvalidCodesign() throws {
+    func testExtractAndInstallRejectsSymlinkAndHardlinkArchives() throws {
         let home = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: home) }
 
-        let tarball = try makeTarball(entries: [("macprovider-cli", Data("#!/bin/sh\n".utf8))])
+        let symlinkTarball = try makeTarball(
+            entries: [("macprovider-cli", Data("#!/bin/sh\n".utf8))],
+            symlink: ("evil-link", "/etc/passwd")
+        )
+        XCTAssertThrowsError(
+            try SignedCLIBootstrapper.extractAndInstall(
+                tarballData: symlinkTarball,
+                homeDirectory: home,
+                codesignValidator: { _, _ in true }
+            )
+        ) { error in
+            guard case SignedCLIBootstrapper.Error.archiveUnsafe = error else {
+                XCTFail("Expected archiveUnsafe for symlink, got \(error)")
+                return
+            }
+        }
+
+        let hardlinkTarball = try makeTarball(
+            entries: [("macprovider-cli", Data("#!/bin/sh\n".utf8))],
+            hardlink: ("hardlink-cli", "macprovider-cli")
+        )
+        XCTAssertThrowsError(
+            try SignedCLIBootstrapper.extractAndInstall(
+                tarballData: hardlinkTarball,
+                homeDirectory: home,
+                codesignValidator: { _, _ in true }
+            )
+        ) { error in
+            guard case SignedCLIBootstrapper.Error.archiveUnsafe = error else {
+                XCTFail("Expected archiveUnsafe for hardlink, got \(error)")
+                return
+            }
+        }
+    }
+
+    func testExtractAndInstallRejectsInvalidCLIAndEngineCodesign() throws {
+        let home = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let tarball = try makeTarball(entries: [
+            ("macprovider-cli", Data("#!/bin/sh\n".utf8)),
+            ("malibu-engine", Data("#!/bin/sh\n".utf8)),
+        ])
         XCTAssertThrowsError(
             try SignedCLIBootstrapper.extractAndInstall(
                 tarballData: tarball,
                 homeDirectory: home,
-                codesignValidator: { _, _ in false }
+                codesignValidator: { _, id in id != ReleaseSigningTrust.cliSigningIdentifier }
             )
         ) { error in
             guard case SignedCLIBootstrapper.Error.codesignVerificationFailed = error else {
-                XCTFail("Expected codesignVerificationFailed, got \(error)")
+                XCTFail("Expected codesignVerificationFailed for cli, got \(error)")
+                return
+            }
+        }
+
+        XCTAssertThrowsError(
+            try SignedCLIBootstrapper.extractAndInstall(
+                tarballData: tarball,
+                homeDirectory: home,
+                codesignValidator: { _, id in id != ReleaseSigningTrust.engineSigningIdentifier }
+            )
+        ) { error in
+            guard case SignedCLIBootstrapper.Error.codesignVerificationFailed = error else {
+                XCTFail("Expected codesignVerificationFailed for engine, got \(error)")
                 return
             }
         }
     }
 
     @MainActor
-    func testMalibuAgentResolvesInstalledCLIWhenThinBundleHasNoBundledCLI() throws {
+    func testProviderCLIResolverPrefersInstalledAndRejectsSymlinkOrUnsigned() throws {
         let home = try makeTempDir()
         let emptyBundle = try makeTempDir()
         defer {
@@ -237,11 +366,34 @@ final class SignedCLIBootstrapperTests: XCTestCase {
         try Data("#!/bin/sh\necho 1.8.328\n".utf8).write(to: cliURL)
         _ = Darwin.chmod(cliURL.path, 0o755)
 
+        // Unsigned rejected by default validator
+        XCTAssertNil(
+            ProviderCLIResolver.resolve(
+                environment: [:],
+                bundleURL: emptyBundle,
+                homeDirectory: home
+            )
+        )
+
+        // Accepted when validator approves
         let resolved = try MalibuAgent.resolveCLIExecutable(
             environment: [:],
             bundleURL: emptyBundle,
-            homeDirectory: home
+            homeDirectory: home,
+            codesignValidator: { _ in true }
         )
         XCTAssertEqual(resolved.path, cliURL.path)
+
+        // Symlink rejected even if validator returns true
+        try FileManager.default.removeItem(at: cliURL)
+        try FileManager.default.createSymbolicLink(atPath: cliURL.path, withDestinationPath: "/bin/sh")
+        XCTAssertNil(
+            ProviderCLIResolver.resolve(
+                environment: [:],
+                bundleURL: emptyBundle,
+                homeDirectory: home,
+                codesignValidator: { _ in true }
+            )
+        )
     }
 }

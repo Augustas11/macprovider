@@ -279,12 +279,14 @@ struct ProviderDetailsContent: View {
             let process = Process()
             process.executableURL = cliURL
             process.arguments = ["probe", "--live"]
+            process.standardInput = FileHandle.nullDevice
             let outPipe = Pipe()
             let errPipe = Pipe()
             process.standardOutput = outPipe
             process.standardError = errPipe
             let resultMessage: String
             do {
+                process.environment = try ProcessEnvironmentSanitizer.sanitized()
                 try process.run()
                 let deadline = DispatchTime.now() + .seconds(30)
                 let timeoutWork = DispatchWorkItem {
@@ -293,11 +295,24 @@ struct ProviderDetailsContent: View {
                     }
                 }
                 DispatchQueue.global().asyncAfter(deadline: deadline, execute: timeoutWork)
-                // Drain pipes before waitUntilExit to avoid >64KiB pipe buffer deadlocks.
-                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                // Drain stdout and stderr concurrently to avoid >64KiB pipe buffer deadlocks.
+                var outData = Data()
+                var errData = Data()
+                let group = DispatchGroup()
+                let q = DispatchQueue.global(qos: .userInitiated)
+                group.enter()
+                q.async {
+                    outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+                group.enter()
+                q.async {
+                    errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
                 process.waitUntilExit()
                 timeoutWork.cancel()
+                group.wait()
                 let out = String(data: outData, encoding: .utf8)?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let err = String(data: errData, encoding: .utf8)?

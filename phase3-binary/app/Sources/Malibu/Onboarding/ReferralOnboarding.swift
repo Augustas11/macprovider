@@ -66,12 +66,7 @@ enum BundledInstallContractVerifier {
 
     private static let maximumManifestBytes = 1_048_576
     private static let maximumInstallScriptBytes = 8_388_608
-    private static let releasePublicKeyPEM = """
-    -----BEGIN PUBLIC KEY-----
-    MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwwd0Vzj35OP8DlZU+0lUa8vI9gHK
-    09J48LDizWScsH6rutnZLkKnGQ4X5Q8lT9L5mglF8Ba0DDoUXKrFfSAX4Q==
-    -----END PUBLIC KEY-----
-    """
+    private static var releasePublicKeyPEM: String { ReleaseSigningTrust.releasePublicKeyPEM }
 
     static func verify(
         scriptURL: URL,

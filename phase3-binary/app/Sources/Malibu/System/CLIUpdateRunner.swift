@@ -95,22 +95,22 @@ enum CLIUpdateRunner {
         NSHomeDirectory() + "/macprovider/macprovider-cli"
     }
 
-    static func resolveExecutableURL() throws -> URL {
-        let installed = URL(fileURLWithPath: installedCLIPath())
-        if FileManager.default.isExecutableFile(atPath: installed.path) {
-            return installed
+    static func resolveExecutableURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        bundleURL: URL = Bundle.main.bundleURL,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        codesignValidator: ProviderCLIResolver.CodesignValidator = ProviderCLIResolver.defaultCodesignValidator
+    ) throws -> URL {
+        guard let resolved = ProviderCLIResolver.resolve(
+            environment: environment,
+            bundleURL: bundleURL,
+            homeDirectory: homeDirectory,
+            includeUserLocal: true,
+            codesignValidator: codesignValidator
+        ) else {
+            throw Error.cliNotFound
         }
-        if let override = ProcessInfo.processInfo.environment["MALIBU_CLI_PATH"], !override.isEmpty {
-            #if DEBUG
-            return URL(fileURLWithPath: override)
-            #endif
-        }
-        let bundled = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/MacOS/macprovider-cli")
-        if FileManager.default.isExecutableFile(atPath: bundled.path) {
-            return bundled
-        }
-        throw Error.cliNotFound
+        return resolved
     }
 
     static func strategy(
