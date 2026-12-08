@@ -2009,7 +2009,14 @@ final class MalibuModelCLI: MalibuModelCLIRunning {
         priority: ModelCLIWorkPriority = .interactive,
         onLine: @escaping @MainActor @Sendable (String) -> Void
     ) async throws -> ModelCLIResult {
-        let executable = try resolveExecutable(peer: peer)
+        let ctlProgramPath: String?
+        if peer != nil {
+            let status = await InstalledProviderMonitor.serviceStatusViaControlSocketAsync()
+            ctlProgramPath = status?.programPath
+        } else {
+            ctlProgramPath = nil
+        }
+        let executable = try resolveExecutable(peer: peer, ctlProgramPath: ctlProgramPath)
         let environment = try ProcessEnvironmentSanitizer.sanitized()
         let cancellation = self.cancellation
         let maxOutputBytes = self.maxOutputBytes
@@ -2118,7 +2125,8 @@ final class MalibuModelCLI: MalibuModelCLIRunning {
     func resolveExecutable(
         peer: MalibuModelPeerEvidence? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        bundleURL: URL = Bundle.main.bundleURL
+        bundleURL: URL = Bundle.main.bundleURL,
+        ctlProgramPath: String? = nil
     ) throws -> URL {
         if let peer {
             guard peer.contractCompatible,
@@ -2140,7 +2148,7 @@ final class MalibuModelCLI: MalibuModelCLIRunning {
         // A production model operation must use the exact launchd-managed
         // peer whose status evidence enabled the action.
         if let peer {
-            guard let launchdPath = launchdProgramPath(),
+            guard let launchdPath = launchdProgramPath(ctlProgramPath: ctlProgramPath),
                   InstalledProviderMonitor.isOwnerPrivateExecutable(atPath: launchdPath) else {
                 throw Error.executableUnavailable
             }
@@ -2193,12 +2201,17 @@ final class MalibuModelCLI: MalibuModelCLIRunning {
         return expectedHash == runningHash
     }
 
-    private func launchdProgramPath() -> String? {
-        // #2735: query live daemon over ctl.sock first before falling back to
-        // /bin/launchctl print when the daemon is stopped/unstarted.
-        if let status = InstalledProviderMonitor.serviceStatusViaControlSocket(
-            socketPath: ProviderPaths.current.controlSocket.path
-        ), let programPath = status.programPath, !programPath.isEmpty {
+    private func launchdProgramPath(ctlProgramPath: String? = nil) -> String? {
+        // #2735: prefer the async ctl.sock programPath resolved off @MainActor;
+        // only fall back to synchronous ctl.sock probe when already off main thread,
+        // and to /bin/launchctl print only when the daemon is stopped/unstarted.
+        if let ctlProgramPath, !ctlProgramPath.isEmpty {
+            return ctlProgramPath
+        }
+        if !Thread.isMainThread,
+           let status = InstalledProviderMonitor.serviceStatusViaControlSocket(
+               socketPath: ProviderPaths.current.controlSocket.path
+           ), let programPath = status.programPath, !programPath.isEmpty {
             return programPath
         }
         let process = Process()

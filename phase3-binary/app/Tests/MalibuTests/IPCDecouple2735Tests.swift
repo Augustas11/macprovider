@@ -50,7 +50,9 @@ final class IPCDecouple2735Tests: XCTestCase {
         let tempDir = try makeTempDir("cfg-ctl")
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let paths = makeTestPaths(root: tempDir)
-        let daemonKeyURL = tempDir.appendingPathComponent("daemon-created-local-api.key")
+        let configDir = paths.configFile.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let daemonKeyURL = configDir.appendingPathComponent("local-api.key")
         let expectedKey = try LocalAPIKeyStore.loadOrCreate(path: daemonKeyURL.path)
 
         let recorder = RequestRecorder()
@@ -72,6 +74,28 @@ final class IPCDecouple2735Tests: XCTestCase {
         XCTAssertEqual(recorded?.socketPath, paths.controlSocket.path)
         // Crucial: Malibu.app did NOT touch config.yaml directly when ctl.sock handled it.
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.configFile.path))
+    }
+
+    func testEnableLocalAPIKeyRejectsReplyPathOutsideConfigDir() async throws {
+        let tempDir = try makeTempDir("cfg-escape")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let paths = makeTestPaths(root: tempDir)
+        let outsideKeyURL = tempDir.appendingPathComponent("outside-local-api.key")
+
+        let key = try await ProviderConfig.enableLocalAPIKeyViaControlSocketOrLocal(
+            paths: paths,
+            requester: { _, _ in
+                ControlConfigUpdateReply(
+                    action: .enableLocalAPIKey,
+                    status: "ok",
+                    localAPIKeyPath: outsideKeyURL.path
+                )
+            }
+        )
+
+        XCTAssertTrue(key.hasPrefix(LocalAPIKeyStore.keyPrefix))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outsideKeyURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.configFile.path))
     }
 
     func testEnableLocalAPIKeyFallsBackToLocalFileWhenDaemonStopped() async throws {

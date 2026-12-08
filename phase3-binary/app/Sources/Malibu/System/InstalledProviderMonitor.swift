@@ -201,6 +201,48 @@ enum InstalledProviderMonitor {
         return reply
     }
 
+    /// Asynchronous off-MainActor `ctl.sock` service status query (#2735).
+    static func serviceStatusViaControlSocketAsync(
+        socketPath: String = ProviderPaths.current.controlSocket.path,
+        connectTimeout: TimeInterval = 0.35,
+        responseTimeout: TimeInterval = 1.0
+    ) async -> ControlServiceStatusReply? {
+        guard case let .serviceStatusResponse(reply) = try? await ControlSocketClient.request(
+            .serviceStatusRequest,
+            socketPath: socketPath,
+            connectTimeout: connectTimeout,
+            responseTimeout: responseTimeout
+        ) else {
+            return nil
+        }
+        return reply
+    }
+
+    /// Resolves live provider & engine PIDs off `@MainActor` using authenticated
+    /// `ctl.sock` first, falling back to `/bin/launchctl` off-actor only when
+    /// `ctl.sock` is unreachable or omits a PID (#2735).
+    static func resolveServicePIDs(
+        controlSocketPath: String = ProviderPaths.current.controlSocket.path,
+        uid: uid_t = getuid(),
+        launchctlURL: URL = URL(fileURLWithPath: "/bin/launchctl")
+    ) async -> (providerPID: Int?, enginePID: Int?) {
+        if let status = await serviceStatusViaControlSocketAsync(socketPath: controlSocketPath),
+           status.providerPID > 0 {
+            if let enginePID = status.enginePID, enginePID > 0 {
+                return (status.providerPID, enginePID)
+            }
+            let fallbackEnginePID = await Task.detached(priority: .utility) {
+                launchdEnginePID(uid: uid, launchctlURL: launchctlURL, controlSocketPath: nil)
+            }.value
+            return (status.providerPID, fallbackEnginePID)
+        }
+        return await Task.detached(priority: .utility) {
+            let provider = launchdServicePID(uid: uid, launchctlURL: launchctlURL, controlSocketPath: nil)
+            let engine = launchdEnginePID(uid: uid, launchctlURL: launchctlURL, controlSocketPath: nil)
+            return (provider, engine)
+        }.value
+    }
+
     static func launchdEnginePID(
         uid: uid_t = getuid(),
         launchctlURL: URL = URL(fileURLWithPath: "/bin/launchctl"),

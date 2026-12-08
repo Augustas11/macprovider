@@ -5627,7 +5627,7 @@ struct ServeCommand: AsyncParsableCommand {
                     ?? ProcessInfo.processInfo.environment["MACPROVIDER_CONFIG"]
                     ?? AppConfig.defaultConfigPath
                 let expanded = NSString(string: rawPath).expandingTildeInPath
-                return ControlConfigUpdater.apply(request, configURL: URL(fileURLWithPath: expanded))
+                return await ControlConfigUpdater.applyAsync(request, configURL: URL(fileURLWithPath: expanded))
             },
             serviceStatusProvider: { [configPath = self.config, resolvedPort = resolved.port, resolvedLocalOnly = resolved.localOnly, resolvedModel = resolved.model, controlRuntime, warmSet] in
                 let activeRuntime = warmSet?.table.primaryRuntime() ?? controlRuntime

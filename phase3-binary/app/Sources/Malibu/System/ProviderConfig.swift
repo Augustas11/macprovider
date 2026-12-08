@@ -249,10 +249,26 @@ enum ProviderConfig {
             paths.controlSocket.path
         ), reply.status == "ok",
            let keyPath = reply.localAPIKeyPath,
-           !keyPath.isEmpty {
+           !keyPath.isEmpty,
+           isSafeLocalAPIKeyReplyPath(keyPath, paths: paths) {
             return try LocalAPIKeyStore.loadOrCreate(path: keyPath)
         }
         return try enableLocalAPIKey(paths: paths)
+    }
+
+    /// Constrains a `ctl.sock`-reported `local_api_key_path` to reside inside
+    /// `paths.configFile.deletingLastPathComponent()` so a compromised or
+    /// misconfigured peer cannot redirect key reads/creates to arbitrary paths.
+    static func isSafeLocalAPIKeyReplyPath(_ rawPath: String, paths: ProviderPaths) -> Bool {
+        let resolvedKeyURL = LocalAPIKeyStore.resolvedURL(path: rawPath)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        let configDirURL = paths.configFile
+            .deletingLastPathComponent()
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        let keyParent = resolvedKeyURL.deletingLastPathComponent().path
+        return keyParent == configDirURL.path && resolvedKeyURL.lastPathComponent == "local-api.key"
     }
 
     /// Routes warm-set `warm_models` persistence through authenticated

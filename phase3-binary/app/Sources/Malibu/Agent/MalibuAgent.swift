@@ -670,6 +670,7 @@ final class MalibuAgent: ObservableObject {
         reconnectTask?.cancel(); reconnectTask = nil
         healthPollTask?.cancel(); healthPollTask = nil
         cliUpdateTask?.cancel(); cliUpdateTask = nil
+        appAttestEnrollmentTask?.cancel(); appAttestEnrollmentTask = nil
         let repairSoftwareTask = providerSoftwareRepairTask
         providerSoftwareRepairTask = nil
         repairSoftwareTask?.cancel()
@@ -795,13 +796,15 @@ final class MalibuAgent: ObservableObject {
 
     private func applyProviderSnapshot(port: Int) async {
         async let healthTask = InstalledProviderMonitor.fetchHealth(port: port)
+        async let pidsTask = InstalledProviderMonitor.resolveServicePIDs()
         let status = await InstalledProviderMonitor.fetchStatus(port: port)
+        let pids = await pidsTask
         await applyInstalledProviderObservation(
             status: status,
             health: await healthTask,
             expectedProviderID: ProviderConfig.readProviderID(),
-            launchdPID: InstalledProviderMonitor.launchdServicePID(),
-            enginePID: InstalledProviderMonitor.launchdEnginePID(),
+            launchdPID: pids.providerPID,
+            enginePID: pids.enginePID,
             liveCodeMatches: ProviderCredentialHandoffRunner.validatedInstalledProcessMatches(pid:)
         )
         refreshLatestReleaseIfNeeded()
