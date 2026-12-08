@@ -10289,30 +10289,15 @@ signed_discovery_latest_release_tag() {
     head_file="$workdir/macprovider-release-discovery.json"
     sig_file="$workdir/macprovider-release-discovery.json.sig"
     payload_file="$workdir/macprovider-release-discovery.signed.json"
-    latest_file="$workdir/mirror-latest.json"
-    rm -f "$head_file" "$sig_file" "$payload_file" "$latest_file"
-    hint_tag=""
+    rm -f "$head_file" "$sig_file" "$payload_file"
     if [ "$source" = "github" ]; then
       head_url="https://github.com/${GITHUB_REPO}/releases/latest/download/macprovider-release-discovery.json"
       sig_url="https://github.com/${GITHUB_REPO}/releases/latest/download/macprovider-release-discovery.json.sig"
     else
-      if ! capped_download "$RELEASE_METADATA_MAX_BYTES" "$latest_file" -fsS --proto '=https' \
-          --connect-timeout 10 --max-time 30 --retry 2 --retry-connrefused \
-          "${RELEASE_MIRROR_BASE}/latest.json" 2>/dev/null; then
-        continue
-      fi
-      hint_tag="$(python3 - "$latest_file" <<'PY' 2>/dev/null || true
-import json, pathlib, re, sys
-doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-tag = doc.get("tag_name") if isinstance(doc, dict) else None
-if not isinstance(tag, str) or not re.fullmatch(r"v(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})", tag):
-    raise SystemExit(1)
-sys.stdout.write(tag)
-PY
-      )"
-      [ -n "$hint_tag" ] || continue
-      head_url="${RELEASE_MIRROR_BASE}/${hint_tag}/macprovider-release-discovery.json"
-      sig_url="${RELEASE_MIRROR_BASE}/${hint_tag}/macprovider-release-discovery.json.sig"
+      # Never let unsigned latest.json select historical/prerelease per-tag heads;
+      # fetch only the top-level current signed discovery head from the mirror.
+      head_url="${RELEASE_MIRROR_BASE}/macprovider-release-discovery.json"
+      sig_url="${RELEASE_MIRROR_BASE}/macprovider-release-discovery.json.sig"
     fi
     if ! capped_download "$RELEASE_METADATA_MAX_BYTES" "$head_file" -fsS --proto '=https' \
         --connect-timeout 10 --max-time 30 --retry 2 --retry-connrefused "$head_url" 2>/dev/null; then
@@ -10322,14 +10307,14 @@ PY
         --connect-timeout 10 --max-time 30 --retry 2 --retry-connrefused "$sig_url" 2>/dev/null; then
       continue
     fi
-    discovered="$(python3 - "$head_file" "$payload_file" "$GITHUB_REPO" "$hint_tag" <<'PY' 2>/dev/null || true
+    discovered="$(python3 - "$head_file" "$payload_file" "$GITHUB_REPO" <<'PY' 2>/dev/null || true
 import datetime as dt
 import json
 import pathlib
 import re
 import sys
 
-head_path, payload_path, expected_repo, hint_tag = sys.argv[1:5]
+head_path, payload_path, expected_repo = sys.argv[1:4]
 raw = pathlib.Path(head_path).read_bytes()
 
 def canonical(value):
@@ -10388,8 +10373,6 @@ if match is None:
     raise SystemExit(1)
 repo, tag, _commit = match.groups()
 if repo != expected_repo:
-    raise SystemExit(1)
-if hint_tag and tag != hint_tag:
     raise SystemExit(1)
 
 def parse_time(val):

@@ -1686,14 +1686,18 @@ GITHUB_REPO="MalibuAI/malibu-apple"
 # coordinator /healthz and GitHub Releases API fail/rate-limit.
 ################################################################
 make_signed_discovery_head() {
-  local out_dir="$1" repo="$2" tag="$3" key_priv="$4"
+  local out_dir="$1" repo="$2" tag="$3" key_priv="$4" age_days="${5:-0}"
   mkdir -p "$out_dir"
-  python3 - "$out_dir/macprovider-release-discovery.json" "$out_dir/signed.json" "$repo" "$tag" <<'PY'
-import json, pathlib, sys
-head_path, signed_path, repo, tag = sys.argv[1:5]
+  python3 - "$out_dir/macprovider-release-discovery.json" "$out_dir/signed.json" "$repo" "$tag" "$age_days" <<'PY'
+import datetime as dt, json, pathlib, sys
+head_path, signed_path, repo, tag, age_days = sys.argv[1:6]
+now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+issued = now - dt.timedelta(days=int(age_days))
+expires = issued + dt.timedelta(days=7)
+fmt = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")
 signed = {
-    "expires_at": "2026-12-15T00:00:00Z",
-    "issued_at": "2026-12-08T00:00:00Z",
+    "expires_at": fmt(expires),
+    "issued_at": fmt(issued),
     "release_sequence": 123456789,
     "schema_version": "macprovider.release-discovery.v1",
     "signed_policy_minimum": None,
@@ -1734,20 +1738,19 @@ report "t1-rate-limited-signed-discovery-github" "v1.8.330" "$tag"
 report "t1-fetched-github-latest-download" 1 \
   "$(grep -c '^https://github.com/MalibuAI/malibu-apple/releases/latest/download/macprovider-release-discovery.json$' "$FETCH_LOG" | tr -d ' ')"
 
-# T2 — coordinator down + GitHub unreachable -> falls back to mirror latest.json
-# hint + signed discovery head from mirror, verified against embedded P-256 key.
+# T2 — coordinator down + GitHub unreachable -> falls back to top-level signed
+# discovery head on the mirror (no unsigned latest.json per-tag indirection).
 reset_mocks
 coordinator_base="https://coordinator.malibu.tech"
 MOCK_COORDINATOR_DOWN=1
 MOCK_GITHUB_DOWN=1
-MOCK_MIRROR_LATEST_JSON='{"tag_name":"v1.8.330"}'
 MOCK_DISCOVERY_HEAD_FILE="$workdir/t-valid/macprovider-release-discovery.json"
 MOCK_DISCOVERY_SIG_FILE="$workdir/t-valid/macprovider-release-discovery.json.sig"
 MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM="$T_PUB_PEM"
 tag="$(discover_latest_release_tag 2>/dev/null)"
 report "t2-mirror-only-signed-discovery" "v1.8.330" "$tag"
 report "t2-fetched-mirror-discovery" 1 \
-  "$(grep -c '^https://download.malibu.tech/releases/v1.8.330/macprovider-release-discovery.json$' "$FETCH_LOG" | tr -d ' ')"
+  "$(grep -c '^https://download.malibu.tech/releases/macprovider-release-discovery.json$' "$FETCH_LOG" | tr -d ' ')"
 
 # T3 — tampered discovery head fails P-256 signature verification (fail-closed).
 reset_mocks
@@ -1764,7 +1767,7 @@ rc=0
 ( discover_latest_release_tag ) >/dev/null 2>&1 || rc=$?
 report "t3-tampered-discovery-fails-closed" 3 "$rc"
 report "t3-sig-failure-logged" 1 \
-  "$(grep -c 'P-256 signature verification failed' "$LOG_FILE" | tr -d ' ')"
+  "$(grep -q 'P-256 signature verification failed' "$LOG_FILE" && echo 1 || echo 0)"
 
 # T4 — signed discovery head bound to another repo is rejected (fail-closed).
 make_signed_discovery_head "$workdir/t-wrong-repo" "evil/fork" "v1.8.330" "$t_key_dir/priv.pem"
@@ -1797,20 +1800,20 @@ rc=0
 rm -f "$BINARY_PATH"
 report "t5-downgrade-discovery-refused" 3 "$rc"
 report "t5-downgrade-logged" 1 \
-  "$(grep -c 'would downgrade installed v1.8.340' "$LOG_FILE" | tr -d ' ')"
+  "$(grep -q 'would downgrade installed v1.8.340' "$LOG_FILE" && echo 1 || echo 0)"
 
-# T6 — mirror latest.json hint disagreeing with signed discovery head fails closed.
+# T6 — expired signed discovery head fails closed.
+make_signed_discovery_head "$workdir/t-expired" "MalibuAI/malibu-apple" "v1.8.330" "$t_key_dir/priv.pem" 10
 reset_mocks
 coordinator_base="https://coordinator.malibu.tech"
 MOCK_COORDINATOR_DOWN=1
-MOCK_GITHUB_DOWN=1
-MOCK_MIRROR_LATEST_JSON='{"tag_name":"v1.8.329"}'
-MOCK_DISCOVERY_HEAD_FILE="$workdir/t-valid/macprovider-release-discovery.json"
-MOCK_DISCOVERY_SIG_FILE="$workdir/t-valid/macprovider-release-discovery.json.sig"
+MOCK_GITHUB_API_STATUS=403
+MOCK_DISCOVERY_HEAD_FILE="$workdir/t-expired/macprovider-release-discovery.json"
+MOCK_DISCOVERY_SIG_FILE="$workdir/t-expired/macprovider-release-discovery.json.sig"
 MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM="$T_PUB_PEM"
 rc=0
 ( discover_latest_release_tag ) >/dev/null 2>&1 || rc=$?
-report "t6-mirror-hint-mismatch-fails-closed" 3 "$rc"
+report "t6-expired-discovery-fails-closed" 3 "$rc"
 
 if [ "$fail" -ne 0 ]; then
   printf '[install-version-pin-test] %d failed, %d passed\n' "$fail" "$pass" >&2
