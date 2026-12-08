@@ -2,16 +2,16 @@
   "challenge_bank_signer_key_id": "streamvc-autotune-static-v4",
   "entry": {
     "artifact_manifest_sha256": "3d0f97bd2f62f1ce129c55c6abedc8d0e25fd3e84fd9307e1402ba0da0a0041e",
-    "challenge_bank_sha256": "a688b636c67ba132beeafa2aac3977c858662461a72c77139921d2abfbfd6a3c",
+    "challenge_bank_sha256": "462cfb6526e328052d5e10cdd0ab37754a4950dd5b8a0ab72bf84e21b97f7d04",
     "live_executable_cdhash": "16dc2d1bc968cbf6f4114cf14303577eb65987de",
     "provider_revision": "41597f20143932dedad31de799fb0268a6d54c7a",
     "reproducible_build_sha256": "c89c876ffe6fd3d86fc404818a49f365475100ea83e33bd4ee7366f82d93cf02",
     "source_commit": "41597f20143932dedad31de799fb0268a6d54c7a"
   },
-  "expires_at": "2027-03-06T00:00:00Z",
-  "issued_at": "2026-12-07T00:00:00Z",
+  "expires_at": "2027-03-07T00:00:00Z",
+  "issued_at": "2026-12-08T00:00:00Z",
   "provider_decode_path_digest": "c0679667e6e1177ef24dcc8f37407dee62793f539d68f422cea33b9f336849fd",
-  "release_id": "published-2026-12-07-router-backend-phase-b-v309",
+  "release_id": "published-2026-12-08-nvidia-uncensored-gguf-v310",
   "revocation_signer_key_id": "streamvc-autotune-static-v4",
   "schema_version": "macprovider.native-mtp-admission-release-input.v1",
   "signer_key_id": "streamvc-autotune-static-v4"

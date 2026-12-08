@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "fd55d290b9c7176fbdcd0e4ed20dd176e69d1dcdd3c73bbece371b606060a4fd",
-  "generated_at": "2026-12-07T00:00:00Z",
+  "autotune_candidates_sha256": "4ef42d6645740e056acdb4ae9974811c24efc2e01c1ace05b71d0e84c1f64f36",
+  "generated_at": "2026-12-08T00:00:00Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -249,6 +249,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-07-router-backend-phase-b-v309",
+  "release_id": "published-2026-12-08-nvidia-uncensored-gguf-v310",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }
