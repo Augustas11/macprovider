@@ -105,6 +105,7 @@ enum ProviderCLIResolver {
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW)
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
+        errno = 0
         guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else {
             return errno == ENOENT || errno == ENOTSUP
         }

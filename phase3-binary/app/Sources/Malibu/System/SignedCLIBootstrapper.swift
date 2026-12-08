@@ -695,6 +695,15 @@ enum SignedCLIBootstrapper {
         if Darwin.lstat(dst.path, &dstInfo) == 0, (dstInfo.st_mode & S_IFMT) == S_IFLNK {
             throw Error.installFailed("refusing to replace symlink at \(dst.lastPathComponent)")
         }
+        var srcInfo = stat()
+        let srcIsRegular = Darwin.lstat(src.path, &srcInfo) == 0 && (srcInfo.st_mode & S_IFMT) == S_IFREG
+        if srcIsRegular {
+            // POSIX rename atomically replaces regular files without inheriting stale destination ACLs.
+            guard Darwin.rename(src.path, dst.path) == 0 else {
+                throw Error.installFailed("rename failed for \(dst.lastPathComponent): \(String(cString: strerror(errno)))")
+            }
+            return
+        }
         if FileManager.default.fileExists(atPath: dst.path) {
             _ = try FileManager.default.replaceItemAt(dst, withItemAt: src, backupItemName: nil, options: [])
         } else {
@@ -797,6 +806,10 @@ enum SignedCLIBootstrapper {
         return Darwin.lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
     }
 
+    private final class PipeBuffer: @unchecked Sendable {
+        var data = Data()
+    }
+
     private static func runBoundedProcess(
         executable: String,
         arguments: [String],
@@ -811,8 +824,8 @@ enum SignedCLIBootstrapper {
         process.standardOutput = outPipe
         process.standardError = errPipe
 
-        var outData = Data()
-        var errData = Data()
+        let outBox = PipeBuffer()
+        let errBox = PipeBuffer()
         let group = DispatchGroup()
         let q = DispatchQueue.global(qos: .userInitiated)
 
@@ -824,24 +837,24 @@ enum SignedCLIBootstrapper {
 
         group.enter()
         q.async {
-            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
             group.leave()
         }
         group.enter()
         q.async {
-            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
             group.leave()
         }
         process.waitUntilExit()
         timeoutWork.cancel()
         group.wait()
 
-        let outText = String(data: outData, encoding: .utf8) ?? ""
-        let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let outText = String(data: outBox.data, encoding: .utf8) ?? ""
+        let errText = String(data: errBox.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return (outText, errText, process.terminationStatus)
     }
 
-    private final class ReleaseRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private final class BoundedChunkSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         private static let allowedExactHosts: Set<String> = [
             "coordinator.malibu.tech",
             "api.github.com",
@@ -852,6 +865,26 @@ enum SignedCLIBootstrapper {
             ".github.com",
             ".githubusercontent.com",
         ]
+
+        private let maxBytes: Int
+        private let lock = NSLock()
+        private var statusCode: Int = 0
+        private var buffer = Data()
+        private var overflowError: Swift.Error?
+        private var continuation: CheckedContinuation<HTTPResponse, Swift.Error>?
+
+        init(maxBytes: Int, continuation: CheckedContinuation<HTTPResponse, Swift.Error>) {
+            self.maxBytes = maxBytes
+            self.continuation = continuation
+        }
+
+        private func finish(with result: Result<HTTPResponse, Swift.Error>) {
+            lock.lock()
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(with: result)
+        }
 
         func urlSession(
             _ session: URLSession,
@@ -871,17 +904,58 @@ enum SignedCLIBootstrapper {
             }
             completionHandler(request)
         }
-    }
 
-    private static let ephemeralSession: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 300
-        return URLSession(configuration: config, delegate: ReleaseRedirectDelegate(), delegateQueue: nil)
-    }()
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            lock.lock()
+            statusCode = status
+            if response.expectedContentLength > 0, response.expectedContentLength > Int64(maxBytes) {
+                overflowError = Error.downloadFailed("response exceeds \(maxBytes) byte limit")
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            if response.expectedContentLength > 0 {
+                buffer.reserveCapacity(min(Int(response.expectedContentLength), maxBytes))
+            }
+            lock.unlock()
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            lock.lock()
+            if buffer.count + data.count > maxBytes {
+                overflowError = Error.downloadFailed("response exceeds \(maxBytes) byte limit")
+                lock.unlock()
+                dataTask.cancel()
+                return
+            }
+            buffer.append(data)
+            lock.unlock()
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Swift.Error?) {
+            defer { session.finishTasksAndInvalidate() }
+            lock.lock()
+            let overflow = overflowError
+            let status = statusCode
+            let data = buffer
+            lock.unlock()
+
+            if let overflow {
+                finish(with: .failure(overflow))
+            } else if let error {
+                finish(with: .failure(error))
+            } else {
+                finish(with: .success(HTTPResponse(statusCode: status, data: data)))
+            }
+        }
+    }
 
     static func defaultHTTPFetcher(_ url: URL) async throws -> HTTPResponse {
         var request = URLRequest(url: url)
@@ -890,22 +964,19 @@ enum SignedCLIBootstrapper {
         request.setValue("Malibu-App-Bootstrapper/1.0", forHTTPHeaderField: "User-Agent")
 
         let maxBytes = url.pathExtension == "gz" ? maxTarballBytes : maxMetadataBytes
-        let (bytes, response) = try await ephemeralSession.bytes(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        var buffer = Data()
-        if let expected = response.expectedContentLength > 0 ? Int(response.expectedContentLength) : nil {
-            if expected > maxBytes {
-                throw Error.downloadFailed("response exceeds \(maxBytes) byte limit")
-            }
-            buffer.reserveCapacity(min(expected, maxBytes))
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 300
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let delegate = BoundedChunkSessionDelegate(maxBytes: maxBytes, continuation: continuation)
+            let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+            let task = session.dataTask(with: request)
+            task.resume()
         }
-        for try await byte in bytes {
-            if buffer.count >= maxBytes {
-                throw Error.downloadFailed("response exceeds \(maxBytes) byte limit")
-            }
-            buffer.append(byte)
-        }
-        return HTTPResponse(statusCode: status, data: buffer)
     }
 
     static func defaultCodesignValidator(_ url: URL, expectedIdentifier: String) -> Bool {

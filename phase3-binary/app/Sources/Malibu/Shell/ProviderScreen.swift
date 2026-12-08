@@ -296,23 +296,26 @@ struct ProviderDetailsContent: View {
                 }
                 DispatchQueue.global().asyncAfter(deadline: deadline, execute: timeoutWork)
                 // Drain stdout and stderr concurrently to avoid >64KiB pipe buffer deadlocks.
-                var outData = Data()
-                var errData = Data()
+                final class PipeBox: @unchecked Sendable { var data = Data() }
+                let outBox = PipeBox()
+                let errBox = PipeBox()
                 let group = DispatchGroup()
                 let q = DispatchQueue.global(qos: .userInitiated)
                 group.enter()
                 q.async {
-                    outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
                     group.leave()
                 }
                 group.enter()
                 q.async {
-                    errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
                     group.leave()
                 }
                 process.waitUntilExit()
                 timeoutWork.cancel()
                 group.wait()
+                let outData = outBox.data
+                let errData = errBox.data
                 let out = String(data: outData, encoding: .utf8)?
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let err = String(data: errData, encoding: .utf8)?
