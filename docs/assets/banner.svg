@@ -1,101 +1,135 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="440" viewBox="0 0 1280 440">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="420" viewBox="0 0 1280 420" role="img" aria-label="Malibu for Apple Silicon">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1280" y2="440" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0c0d10"/>
-      <stop offset="100%" stop-color="#111316"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="1280" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#07151f"/>
+      <stop offset="52%" stop-color="#0b2231"/>
+      <stop offset="100%" stop-color="#0e2c3d"/>
     </linearGradient>
-    <marker id="arr" markerWidth="7" markerHeight="7" refX="5" refY="3.5" orient="auto">
-      <path d="M0,0 L0,7 L7,3.5 z" fill="#323743"/>
+    <radialGradient id="horizonGlow" cx="50%" cy="32%" r="55%">
+      <stop offset="0%" stop-color="#ef8170" stop-opacity="0.22"/>
+      <stop offset="45%" stop-color="#1d6f82" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#07151f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sunGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ff9a7b"/>
+      <stop offset="55%" stop-color="#ef8170"/>
+      <stop offset="100%" stop-color="#d95b4e"/>
+    </linearGradient>
+    <linearGradient id="waveGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1d6f82" stop-opacity="0.0"/>
+      <stop offset="25%" stop-color="#38a3b8" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#ef8170" stop-opacity="0.55"/>
+      <stop offset="75%" stop-color="#38a3b8" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#1d6f82" stop-opacity="0.0"/>
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0" y1="0" x2="1280" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#295266" stop-opacity="0.8"/>
+      <stop offset="50%" stop-color="#ef8170" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#295266" stop-opacity="0.8"/>
+    </linearGradient>
+    <clipPath id="sunClip">
+      <rect x="576" y="42" width="128" height="44"/>
+    </clipPath>
+    <marker id="arrowTeal" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M0,1 L0,7 L7,4 z" fill="#4fb3c8"/>
     </marker>
-    <marker id="arr-a" markerWidth="7" markerHeight="7" refX="5" refY="3.5" orient="auto">
-      <path d="M0,0 L0,7 L7,3.5 z" fill="#7c6af6"/>
+    <marker id="arrowCoral" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M0,1 L0,7 L7,4 z" fill="#ef8170"/>
     </marker>
   </defs>
 
-  <!-- Background -->
-  <rect width="1280" height="440" fill="url(#bg)"/>
-  <rect x="0.5" y="0.5" width="1279" height="439" fill="none" stroke="#252830" stroke-width="1"/>
+  <!-- Rounded Pacific Night Frame -->
+  <rect width="1280" height="420" rx="22" fill="url(#bg)"/>
+  <rect width="1280" height="420" rx="22" fill="url(#horizonGlow)"/>
+  <rect x="1" y="1" width="1278" height="418" rx="21" fill="none" stroke="url(#borderGrad)" stroke-width="1.5"/>
 
-  <!-- Subtle grid -->
-  <g opacity="0.025" stroke="#e1e3e8" stroke-width="1">
-    <line x1="0" y1="110" x2="1280" y2="110"/><line x1="0" y1="220" x2="1280" y2="220"/>
-    <line x1="0" y1="330" x2="1280" y2="330"/>
-    <line x1="320" y1="0" x2="320" y2="440"/><line x1="640" y1="0" x2="640" y2="440"/>
-    <line x1="960" y1="0" x2="960" y2="440"/>
+  <!-- Subtle Coastal Horizon Lines -->
+  <line x1="120" y1="86" x2="1160" y2="86" stroke="url(#waveGrad)" stroke-width="1.2"/>
+  <path d="M 220 96 Q 430 88 640 96 T 1060 96" fill="none" stroke="#38a3b8" stroke-opacity="0.22" stroke-width="1.2"/>
+  <path d="M 320 105 Q 480 99 640 105 T 960 105" fill="none" stroke="#ef8170" stroke-opacity="0.18" stroke-width="1"/>
+
+  <!-- Geometric Malibu Sunset Emblem -->
+  <g>
+    <circle cx="640" cy="86" r="28" fill="url(#sunGrad)" clip-path="url(#sunClip)"/>
+    <line x1="600" y1="86" x2="680" y2="86" stroke="#f4efe6" stroke-opacity="0.85" stroke-width="1.5" stroke-linecap="round"/>
   </g>
 
-  <!-- Accent glow -->
-  <ellipse cx="640" cy="155" rx="380" ry="90" fill="#7c6af6" opacity="0.05"/>
+  <!-- Eyebrow Pill -->
+  <g>
+    <rect x="536" y="120" width="208" height="24" rx="12" fill="#102d3f" stroke="#285870" stroke-width="1"/>
+    <text x="640" y="136"
+      font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, sans-serif"
+      font-size="11" font-weight="600" letter-spacing="0.14em" text-anchor="middle" fill="#8ad2e0">
+      APPLE SILICON RUNTIME
+    </text>
+  </g>
 
-  <!-- Brand -->
-  <text x="640" y="140"
-    font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
-    font-size="84" font-weight="700" text-anchor="middle" letter-spacing="-3"
-    fill="#e1e3e8">Mac<tspan fill="#7c6af6">Provider</tspan></text>
-
-  <!-- Tagline -->
-  <text x="640" y="192"
-    font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
-    font-size="21" text-anchor="middle" fill="#878d99">
-    Pooled Apple Silicon inference · Outbound-only · OpenAI-compatible
+  <!-- Main Wordmark -->
+  <text x="640" y="206"
+    font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, sans-serif"
+    font-size="72" font-weight="700" text-anchor="middle" letter-spacing="-2.4" fill="#fbf9f5">
+    Malibu <tspan fill="#ef8170" font-weight="600">Apple</tspan>
   </text>
 
-  <!-- ── Network diagram ── -->
+  <!-- Tagline -->
+  <text x="640" y="242"
+    font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, sans-serif"
+    font-size="18.5" font-weight="400" text-anchor="middle" fill="#b7ccd6">
+    Native macOS app, CLI, and split-process MLX inference engine for the Malibu network
+  </text>
 
-  <!-- PROVIDERS label -->
-  <text x="168" y="252" font-family="-apple-system, sans-serif" font-size="10"
-    font-weight="600" letter-spacing="0.1em" text-anchor="middle" fill="#4a5060">PROVIDERS</text>
+  <!-- 3-Card Split Architecture Strip -->
+  <g>
+    <!-- Card 1: Malibu.app & CLI -->
+    <rect x="86" y="274" width="320" height="72" rx="14" fill="#0d2535" stroke="#265066" stroke-width="1.2"/>
+    <circle cx="114" cy="300" r="5" fill="#4fb3c8"/>
+    <text x="130" y="305"
+      font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+      font-size="14" font-weight="600" fill="#fbf9f5">Malibu.app · malibu-cli</text>
+    <text x="130" y="328"
+      font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+      font-size="12.5" fill="#8fb0bf">Menu-bar UI, local console, signed updates</text>
 
-  <!-- Provider nodes -->
-  <rect x="68" y="262" width="200" height="38" rx="7" fill="#16181d" stroke="#252830"/>
-  <circle cx="92" cy="281" r="5" fill="#22c55e"/>
-  <text x="108" y="277" font-family="ui-monospace,Menlo,monospace" font-size="12" fill="#e1e3e8">M1 Mac</text>
-  <text x="108" y="293" font-family="ui-monospace,Menlo,monospace" font-size="11" fill="#4a5060">MLX inference</text>
+    <!-- Arrow 1 -> 2 -->
+    <line x1="408" y1="310" x2="472" y2="310" stroke="#4fb3c8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrowTeal)"/>
+    <text x="441" y="298"
+      font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+      font-size="10" text-anchor="middle" fill="#77a3b5">IPC</text>
 
-  <rect x="68" y="314" width="200" height="38" rx="7" fill="#16181d" stroke="#252830"/>
-  <circle cx="92" cy="333" r="5" fill="#22c55e"/>
-  <text x="108" y="329" font-family="ui-monospace,Menlo,monospace" font-size="12" fill="#e1e3e8">M2 Mac</text>
-  <text x="108" y="345" font-family="ui-monospace,Menlo,monospace" font-size="11" fill="#4a5060">MLX inference</text>
+    <!-- Card 2: malibu-engine -->
+    <rect x="480" y="274" width="320" height="72" rx="14" fill="#122c3c" stroke="#ef8170" stroke-opacity="0.7" stroke-width="1.4"/>
+    <circle cx="508" cy="300" r="5" fill="#ef8170"/>
+    <text x="524" y="305"
+      font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+      font-size="14" font-weight="600" fill="#fbf9f5">malibu-engine</text>
+    <text x="524" y="328"
+      font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+      font-size="12.5" fill="#d8b9b2">Isolated MLX worker · Metal · M1–M5</text>
 
-  <rect x="68" y="366" width="200" height="38" rx="7" fill="#16181d" stroke="#7c6af6" stroke-opacity="0.6"/>
-  <circle cx="92" cy="385" r="5" fill="#7c6af6"/>
-  <text x="108" y="381" font-family="ui-monospace,Menlo,monospace" font-size="12" fill="#7c6af6">M4 Mac</text>
-  <text x="108" y="397" font-family="ui-monospace,Menlo,monospace" font-size="11" fill="#4a5060">MLX inference</text>
+    <!-- Arrow 2 -> 3 -->
+    <line x1="802" y1="310" x2="866" y2="310" stroke="#ef8170" stroke-width="1.6" marker-end="url(#arrowCoral)"/>
+    <text x="835" y="298"
+      font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+      font-size="10" text-anchor="middle" fill="#e59a8e">outbound WS</text>
 
-  <!-- Arrows: providers → center cloud -->
-  <line x1="268" y1="281" x2="496" y2="330" stroke="#323743" stroke-width="1.5" marker-end="url(#arr)"/>
-  <line x1="268" y1="333" x2="496" y2="345" stroke="#323743" stroke-width="1.5" marker-end="url(#arr)"/>
-  <line x1="268" y1="385" x2="496" y2="360" stroke="#7c6af6" stroke-width="1.5" stroke-opacity="0.5" marker-end="url(#arr-a)"/>
+    <!-- Card 3: Malibu Network -->
+    <rect x="874" y="274" width="320" height="72" rx="14" fill="#0d2535" stroke="#265066" stroke-width="1.2"/>
+    <circle cx="902" cy="300" r="5" fill="#46d18a"/>
+    <text x="918" y="305"
+      font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+      font-size="14" font-weight="600" fill="#fbf9f5">api.malibu.tech/v1</text>
+    <text x="918" y="328"
+      font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
+      font-size="12.5" fill="#8fb0bf">Zero open ports · signed receipts · payouts</text>
+  </g>
 
-  <!-- outbound WS label -->
-  <text x="382" y="308" font-family="-apple-system, sans-serif" font-size="10" text-anchor="middle" fill="#4a5060">outbound WS</text>
-
-  <!-- CENTER: MacProvider network cloud -->
-  <rect x="500" y="308" width="280" height="72" rx="12" fill="#16181d" stroke="#7c6af6" stroke-width="1.5"/>
-  <text x="640" y="340" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
-    font-size="15" font-weight="700" text-anchor="middle" fill="#7c6af6">MacProvider</text>
-  <text x="640" y="360" font-family="ui-monospace,Menlo,monospace" font-size="10"
-    text-anchor="middle" fill="#4a5060">pool · routing · billing</text>
-
-  <!-- Arrows: cloud → right -->
-  <line x1="780" y1="332" x2="870" y2="310" stroke="#323743" stroke-width="1.5" marker-end="url(#arr)"/>
-  <line x1="780" y1="358" x2="870" y2="382" stroke="#7c6af6" stroke-width="1.5" stroke-opacity="0.5" marker-end="url(#arr-a)"/>
-
-  <!-- RIGHT label -->
-  <text x="1020" y="252" font-family="-apple-system, sans-serif" font-size="10"
-    font-weight="600" letter-spacing="0.1em" text-anchor="middle" fill="#4a5060">BUYERS &amp; OPERATORS</text>
-
-  <!-- API node -->
-  <rect x="874" y="282" width="292" height="42" rx="8" fill="#16181d" stroke="#252830"/>
-  <text x="894" y="299" font-family="ui-monospace,Menlo,monospace" font-size="12" fill="#e1e3e8">api.malibu.tech/v1</text>
-  <text x="894" y="316" font-family="ui-monospace,Menlo,monospace" font-size="11" fill="#4a5060">OpenAI-compatible API</text>
-
-  <!-- Console node -->
-  <rect x="874" y="354" width="292" height="42" rx="8" fill="#16181d" stroke="#7c6af6" stroke-opacity="0.7"/>
-  <text x="894" y="371" font-family="ui-monospace,Menlo,monospace" font-size="12" fill="#7c6af6">malibu.tech/console</text>
-  <text x="894" y="388" font-family="ui-monospace,Menlo,monospace" font-size="11" fill="#4a5060">chat · manage · monitor</text>
-
-  <!-- Install pill at bottom -->
-  <rect x="440" y="418" width="400" height="14" rx="7" fill="#111316" stroke="#252830"/>
-  <text x="640" y="429" font-family="ui-monospace,Menlo,monospace" font-size="10" text-anchor="middle" fill="#4a5060">curl -fsSL https://get.malibu.tech/install.sh | bash</text>
+  <!-- Install Command Pill -->
+  <g>
+    <rect x="404" y="368" width="472" height="30" rx="15" fill="#071620" stroke="#254c61" stroke-width="1"/>
+    <text x="640" y="388"
+      font-family="ui-monospace, 'SF Mono', Menlo, monospace"
+      font-size="12.5" text-anchor="middle" fill="#f4efe6">
+      <tspan fill="#ef8170">$</tspan> curl -fsSL https://get.malibu.tech/install.sh | bash
+    </text>
+  </g>
 </svg>
