@@ -74,7 +74,7 @@ setup_swift_only() {
   echo y >phase3-binary/Sources/a.swift; commit_all change >/dev/null
 }
 assert_detect "Swift-only PR (triggers both cli & app)" setup_swift_only true true \
-  "cli_swift=true app_swift=true release_compile=false dist=true catalog=true ops=true"
+  "cli_swift=true app_swift=true release_compile=true dist=true catalog=true ops=true"
 
 setup_docs_only() {
   mkdir -p docs; echo a >CHANGES.md; echo b >docs/guide.md
@@ -163,14 +163,14 @@ setup_script_only() {
 }
 assert_detect "script-only PR (skip swift)" setup_script_only false true
 
-# Every repo path outside phase3-binary that a Swift test reads, plus the
-# scripts the Swift job runs, must trip the swift gate.
-swift_read_paths() {
+# Every repo path outside phase3-binary that a CLI Swift test reads, plus the
+# scripts the CLI Swift jobs run, must trip cli_swift=true.
+cli_swift_read_paths() {
   local root
   root="$(cd "$SCRIPT_DIR/.." && pwd)"
   {
     grep -rhoE 'appendingPathComponent\("(scripts|docs|test|testdata|ops|specs|schemas)/[^"\\]+"' \
-      "$root/phase3-binary/Tests" "$root/phase3-binary/app/Tests" 2>/dev/null |
+      "$root/phase3-binary/Tests" 2>/dev/null |
       sed -E 's/^appendingPathComponent\("//; s/"$//'
     grep -rhoE '"\.\./\.\./\.\./[a-z][^"\\]*' "$root/phase3-binary/Tests" 2>/dev/null |
       sed -E 's#^"\.\./\.\./\.\./##'
@@ -179,7 +179,21 @@ swift_read_paths() {
     echo docs/research/spec048-r015/policy-template.json
   } | sed -E 's#/$#/fixture.json#' | sort -u
 }
-swift_read_paths >"${TMPDIR:-/tmp}/swift-read-paths.$$"
+# Every repo path outside phase3-binary that a MalibuTests test reads, plus
+# the scripts malibu-app-tests invokes, must trip app_swift=true.
+app_swift_read_paths() {
+  local root
+  root="$(cd "$SCRIPT_DIR/.." && pwd)"
+  {
+    grep -rhoE 'appendingPathComponent\("(scripts|docs|test|testdata|ops|specs|schemas)/[^"\\]+"' \
+      "$root/phase3-binary/app/Tests" 2>/dev/null |
+      sed -E 's/^appendingPathComponent\("//; s/"$//'
+    echo scripts/install-pinned-xcodegen.sh
+    echo scripts/resolve-app-packages.sh
+    echo scripts/verify-app-package-lock.py
+  } | sed -E 's#/$#/fixture.json#' | sort -u
+}
+cli_swift_read_paths >"${TMPDIR:-/tmp}/cli-swift-read-paths.$$"
 while IFS= read -r read_path; do
   [ -n "$read_path" ] || continue
   setup_swift_read_path() {
@@ -189,9 +203,22 @@ while IFS= read -r read_path; do
   }
   # docs/ paths legitimately skip spec-015-acceptance (code=false).
   case "$read_path" in docs/*) want_code=false ;; *) want_code=true ;; esac
-  assert_detect "Swift-read path $read_path" setup_swift_read_path true "$want_code"
-done <"${TMPDIR:-/tmp}/swift-read-paths.$$"
-rm -f "${TMPDIR:-/tmp}/swift-read-paths.$$"
+  assert_detect "CLI Swift-read path $read_path" setup_swift_read_path true "$want_code" "cli_swift=true"
+done <"${TMPDIR:-/tmp}/cli-swift-read-paths.$$"
+rm -f "${TMPDIR:-/tmp}/cli-swift-read-paths.$$"
+
+app_swift_read_paths >"${TMPDIR:-/tmp}/app-swift-read-paths.$$"
+while IFS= read -r read_path; do
+  [ -n "$read_path" ] || continue
+  setup_app_read_path() {
+    mkdir -p "$(dirname "$read_path")"; echo x >"$read_path"
+    commit_all base >/dev/null; git rev-parse HEAD
+    echo y >"$read_path"; commit_all change >/dev/null
+  }
+  case "$read_path" in docs/*) want_code=false ;; *) want_code=true ;; esac
+  assert_detect "App Swift-read path $read_path" setup_app_read_path true "$want_code" "app_swift=true"
+done <"${TMPDIR:-/tmp}/app-swift-read-paths.$$"
+rm -f "${TMPDIR:-/tmp}/app-swift-read-paths.$$"
 
 # --- dist / catalog / ops shard gates ---------------------------------------
 
@@ -257,33 +284,41 @@ assert_one_path "generated catalog Swift" phase3-binary/Sources/macprovider-cli/
 assert_one_path "spec text" specs/SPEC-023-autotune.md false true \
   "dist=true catalog=true ops=true"
 assert_one_path "unknown top-level dir" newtree/x.txt false true \
-  "dist=true catalog=true ops=true"
+  "release_compile=true dist=true catalog=true ops=true"
+# Shared cross-language fixtures read by both CLI tests and MalibuTests run both gates.
+assert_one_path "testdata fixture (both cli & app)" testdata/spec047/pool_scoped_status_v1.json true true \
+  "cli_swift=true app_swift=true release_compile=false dist=true catalog=true ops=true"
+assert_one_path "test/fixtures fixture (both cli & app)" test/fixtures/swarm-hosted-requests.json true true \
+  "cli_swift=true app_swift=true release_compile=false dist=true catalog=true ops=true"
 # Ordinary Malibu.app Swift sources run only app_swift (skip cli_swift,
 # release_compile, and Linux dist/catalog/ops shards). App build/security
-# inputs read by Linux dist/ops tests still trigger dist/ops.
+# inputs and JS tests read/checked by Linux dist/ops tests still trigger dist/ops.
 assert_one_path "Malibu app Swift (app_swift only)" phase3-binary/app/Sources/Malibu/App.swift true true \
   "cli_swift=false app_swift=true release_compile=false dist=false catalog=false ops=false"
 assert_one_path "Malibu app project.yml (app + dist/ops)" phase3-binary/app/project.yml true true \
   "cli_swift=false app_swift=true release_compile=false dist=true catalog=false ops=true"
 assert_one_path "Malibu app entitlements (app + dist/ops)" phase3-binary/app/Malibu.entitlements true true \
   "cli_swift=false app_swift=true release_compile=false dist=true catalog=false ops=true"
-# Shared CLI sources under phase3-binary/Sources/ run BOTH cli_swift and
-# app_swift (project.yml imports shared files from ../Sources/...), while
-# skipping the 16-min Release compile unless manifest/lock/qualification changed.
-assert_one_path "CLI routine source (cli + app, no release)" phase3-binary/Sources/macprovider-cli/Routine.swift true true \
-  "cli_swift=true app_swift=true release_compile=false dist=true catalog=true ops=true"
+assert_one_path "Malibu app *.test.mjs (app + dist)" phase3-binary/app/Tests/MalibuTests/new-feature.test.mjs true true \
+  "cli_swift=false app_swift=true release_compile=false dist=true catalog=false ops=true"
+assert_one_path "Malibu app test_*.mjs (app + dist)" phase3-binary/app/Tests/MalibuTests/test_widget.mjs true true \
+  "cli_swift=false app_swift=true release_compile=false dist=true catalog=false ops=true"
+assert_one_path "Malibu app test-*.mjs (app + dist)" phase3-binary/app/Tests/MalibuTests/test-widget.mjs true true \
+  "cli_swift=false app_swift=true release_compile=false dist=true catalog=false ops=true"
+assert_one_path "verify-app-package-lock.py (app + dist)" scripts/verify-app-package-lock.py true true \
+  "cli_swift=false app_swift=true release_compile=false dist=true catalog=true ops=true"
+# ANY change under phase3-binary/Sources/ triggers cli_swift, app_swift, AND
+# release_compile (ADR-004: no brittle filename allowlist for Release compile).
+assert_one_path "CLI source (cli + app + release)" phase3-binary/Sources/macprovider-cli/Routine.swift true true \
+  "cli_swift=true app_swift=true release_compile=true dist=true catalog=true ops=true"
 assert_one_path "Package.resolved (triggers release_compile)" phase3-binary/Package.resolved true true \
   "cli_swift=true app_swift=true release_compile=true dist=true catalog=true ops=true"
 assert_one_path "Package.swift (triggers release_compile)" phase3-binary/Package.swift true true \
   "cli_swift=true app_swift=true release_compile=true dist=true catalog=true ops=true"
-assert_one_path "MacProviderCLI.swift (triggers release)" phase3-binary/Sources/macprovider-cli/MacProviderCLI.swift true true \
-  "cli_swift=true app_swift=true release_compile=true dist=true catalog=true ops=true"
-assert_one_path "NativeMTPQualification (triggers release)" phase3-binary/Sources/macprovider-cli/NativeMTPQualificationCommand.swift true true \
-  "cli_swift=true app_swift=true release_compile=true dist=true catalog=true ops=true"
-assert_one_path "Swift test (skip catalog, no release)" phase3-binary/Tests/macprovider-cliTests/XTests.swift true true \
+assert_one_path "Swift test (skip catalog & release)" phase3-binary/Tests/macprovider-cliTests/XTests.swift true true \
   "cli_swift=true app_swift=true release_compile=false dist=true catalog=false ops=true"
 # check-catalog-swift-fixtures.py (catalog2) reads this test's fixture keys.
-assert_one_path "Swift fixture test (run catalog)" phase3-binary/Tests/macprovider-cliTests/AutotuneRecommendTests.swift true true \
+assert_one_path "Swift fixture test (run catalog, skip release)" phase3-binary/Tests/macprovider-cliTests/AutotuneRecommendTests.swift true true \
   "cli_swift=true app_swift=true release_compile=false dist=true catalog=true ops=true"
 
 # Every docs/ page a non-doc file refers to must run the dist shards. Joined

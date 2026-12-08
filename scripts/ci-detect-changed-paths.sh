@@ -109,7 +109,11 @@ app_dist_read() {
     phase3-binary/app/Sources/Malibu/Resources/malibu-qwen-system.mjs|\
     phase3-binary/app/Sources/Malibu/Resources/MalibuModelCapabilities.json|\
     phase3-binary/app/Sources/Malibu/Resources/payout-signer/*|\
-    phase3-binary/app/Tests/MalibuTests/payout-signer-chain.test.mjs)
+    phase3-binary/app/*.test.mjs|\
+    phase3-binary/app/*/test_*.mjs|\
+    phase3-binary/app/*/test-*.mjs|\
+    phase3-binary/app/test_*.mjs|\
+    phase3-binary/app/test-*.mjs)
       return 0 ;;
   esac
   return 1
@@ -168,16 +172,19 @@ classify() {
     case "$f" in
       # Malibu.app-only paths: run malibu-app-tests, skip CLI SwiftPM shards,
       # BYOM journeys, and locked SwiftPM resolve (#2739).
-      phase3-binary/app/*|scripts/install-pinned-xcodegen.sh|scripts/resolve-app-packages.sh)
+      phase3-binary/app/*|scripts/install-pinned-xcodegen.sh|\
+      scripts/resolve-app-packages.sh|scripts/verify-app-package-lock.py)
         app_swift=true
         matched_app_swift=$((matched_app_swift + 1))
         hit_swift=1 ;;
       # Non-app phase3-binary paths (including shared ../Sources/... files
       # imported by phase3-binary/app/project.yml, dist/install.sh bundled by
-      # the app, and recovery tests run in malibu-app-tests), plus workflow,
-      # Makefile, .gitattributes, and this detector: run BOTH cli_swift and
-      # app_swift.
-      phase3-binary/*|Makefile|.gitattributes|.github/workflows/ci.yml|\
+      # the app, and recovery tests run in malibu-app-tests), shared cross-
+      # language fixtures read by both CLI tests and MalibuTests
+      # (test/fixtures/*, testdata/*), plus workflow, Makefile, .gitattributes,
+      # and this detector: run BOTH cli_swift and app_swift.
+      phase3-binary/*|test/fixtures/*|testdata/*|\
+      Makefile|.gitattributes|.github/workflows/ci.yml|\
       scripts/ci-detect-changed-paths.sh)
         cli_swift=true
         app_swift=true
@@ -188,8 +195,7 @@ classify() {
       # (swift-test-shard, swift-journeys, swift-package-lock). Keep this list
       # in sync with phase3-binary/Tests; test-ci-detect-changed-paths.sh fails
       # if a Swift test reads a repo path this list does not cover.
-      test/e2e/byom/*|test/fixtures/*|\
-      testdata/*|\
+      test/e2e/byom/*|\
       docs/research/spec048-r015/policy-template.json|\
       docs/research/spec048-r015/glm53-flash-r015-v2/policy.json|\
       docs/evidence/glm53-flash-t4-2026-10-17/README.md|\
@@ -219,28 +225,21 @@ classify() {
       matched_swift=$((matched_swift + 1))
     fi
     case "$f" in
-      # Gate swift-package-lock's 16-minute macOS Release compile on SwiftPM
-      # manifest/lock, root CLI command registration, version staging, and
-      # qualification/LAB command sources (#2739). Locked Package.resolved
-      # verification still runs whenever cli_swift=true.
-      phase3-binary/Package.swift|phase3-binary/Package.resolved|\
-      phase3-binary/Sources/macprovider-cli/MacProviderCLI.swift|\
-      phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift|\
-      phase3-binary/Sources/macprovider-cli/*Qualification*.swift|\
-      phase3-binary/Sources/macprovider-cli/*Bench*.swift|\
-      phase3-binary/Sources/macprovider-cli/*Parity*.swift|\
-      phase3-binary/Sources/macprovider-cli/*HardwareE2E*.swift|\
-      phase3-binary/Sources/macprovider-cli/*JourneyE2E*.swift|\
-      phase3-binary/Sources/macprovider-cli/*Lab*.swift|\
-      Makefile|.gitattributes|.github/workflows/ci.yml|\
+      # Gate swift-package-lock's 16-minute macOS Release compile fail-closed
+      # (ADR-004, #2739): skip ONLY when no CLI source/manifest/lock/workflow/
+      # unknown path changed (e.g. app-only or phase3-binary/Tests/*-only PRs).
+      # ANY change to phase3-binary/Sources/*, Package.swift, Package.resolved,
+      # other non-app/non-test phase3-binary/*, build/workflow/lock files, or
+      # unknown paths triggers release_compile=true.
+      phase3-binary/app/*|phase3-binary/Tests/*) : ;;
+      phase3-binary/*|Makefile|.gitattributes|.github/workflows/ci.yml|\
       scripts/ci-detect-changed-paths.sh|scripts/verify-swift-package-lock.sh)
         release_compile=true
         matched_release_compile=$((matched_release_compile + 1)) ;;
-      phase3-binary/Sources/*)
-        if [ "$deleted" = 1 ]; then
-          release_compile=true
-          matched_release_compile=$((matched_release_compile + 1))
-        fi ;;
+      docs/*|ops/*|specs/*|schemas/*|security/*|scripts/*|test/*|testdata/*|*.md) : ;;
+      *)
+        release_compile=true
+        matched_release_compile=$((matched_release_compile + 1)) ;;
     esac
     case "$f" in
       # spec-015-acceptance is skipped only for documentation-only PRs: the
