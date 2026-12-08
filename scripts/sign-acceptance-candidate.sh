@@ -178,7 +178,7 @@ elif [[ -f "$unsigned_pearl_manifest" && ! -L "$unsigned_pearl_manifest" ]]; the
     --input "$unsigned_pearl_manifest" \
     "${pearl_unsigned_assets[@]}"
 else
-  unsigned_assets=("${macos_unsigned_assets[@]}" "${pearl_unsigned_assets[@]}")
+  unsigned_assets=("${macos_unsigned_assets[@]}" ${pearl_unsigned_assets[@]+"${pearl_unsigned_assets[@]}"})
   python3 "$metadata" verify-unsigned \
     --repository "$repository" \
     --tag "$tag" \
@@ -629,7 +629,7 @@ python3 "$metadata" build-pearl \
   --channel "$pearl_channel" \
   --catalog-directory "$output_dir" \
   --provider-code-identity "$provider_code_identity" \
-  "${pearl_binary_args[@]}" \
+  ${pearl_binary_args[@]+"${pearl_binary_args[@]}"} \
   --output "$output_dir/pearl-release.json"
 pearl_signing_key="$private_key"
 pearl_verification_key="$derived_public_key"
@@ -645,7 +645,7 @@ fi
 artifact_arguments=(
   --artifact "provider_cli=$provider_asset"
   --artifact "malibu_app=$malibu_asset"
-  "${pearl_artifact_args[@]}"
+  ${pearl_artifact_args[@]+"${pearl_artifact_args[@]}"}
   --artifact "compatibility_manifest=$output_dir/compatibility-set.json"
   --artifact "catalog_manifest=$output_dir/release.json"
   --artifact "catalog_tier2=$output_dir/tier2-catalog.json"
@@ -688,7 +688,7 @@ release_assets=(
   "$provider_asset"
   "$malibu_asset"
   "$output_dir/release-toolchain.json"
-  "${pearl_signed_assets[@]}"
+  ${pearl_signed_assets[@]+"${pearl_signed_assets[@]}"}
   "$output_dir/compatibility-set.json"
   "$output_dir/release.json"
   "$output_dir/tier2-catalog.json"
