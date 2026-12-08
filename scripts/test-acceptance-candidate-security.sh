@@ -53,7 +53,7 @@ if "acceptance-candidate-metadata-${{ needs.build_candidate.outputs.candidate_co
     raise SystemExit("protected signer must upload the lightweight acceptance-candidate-metadata artifact")
 if "MACPROVIDER_PACKAGE_INCREMENTAL_BUILD=" not in build or "acceptance-spm-release-" not in build:
     raise SystemExit("build_candidate must cache SwiftPM Release build artifacts keyed on Package.resolved")
-if build.count("steps.source.outputs.candidate_ref == 'refs/heads/main' && steps.source.outputs.candidate_commit == steps.source.outputs.control_commit") < 6:
+if build.count("steps.source.outputs.candidate_ref == 'refs/heads/main' && steps.source.outputs.candidate_commit == steps.source.outputs.control_commit") < 4:
     raise SystemExit("all build_candidate cache restore/save steps must be gated on main-reviewed commits to prevent cross-candidate cache poisoning")
 if "go-version: '1.26.11'" not in build or "go-version-file:" in workflow:
     raise SystemExit("candidate build must pin Go 1.26.11 explicitly for the Tier-2 verifier")
@@ -119,19 +119,13 @@ if re.search(r'^\s*strings\s+.*\|\s*grep\s+.*-q', build, re.MULTILINE):
 for value in (
     'provider_version="$("$payload/macprovider-cli" --version)"',
     '--expected-provider-cli-version "$provider_version"',
-    '--expected-malibu-app-version "$malibu_version"',
+    '--decouple-malibu-app',
 ):
     if value not in build:
         raise SystemExit(f"candidate binary version check is incomplete: {value}")
-for value in (
-    'bash ../../../control/scripts/resolve-app-packages.sh "$PWD" "$RUNNER_TEMP/MalibuSourcePackages"',
-    '-onlyUsePackageVersionsFromResolvedFile -disableAutomaticPackageResolution',
-    '-clonedSourcePackagesDirPath "$RUNNER_TEMP/MalibuSourcePackages"',
-):
-    if value not in build:
-        raise SystemExit(f"candidate Malibu dependency handling is incomplete: {value}")
-if 'if [ -f Package.resolved ]; then' in build:
-    raise SystemExit("candidate Malibu may not treat its reviewed lockfile as optional")
+for forbidden_app in ("Malibu.app.tar.gz", "Build candidate Malibu.app", "Malibu.xcodeproj"):
+    if forbidden_app in build:
+        raise SystemExit(f"decoupled acceptance workflow must not build Malibu.app: {forbidden_app}")
 if "retention-days: 1" not in protected or "actions/upload-artifact@cf430e03" not in protected:
     raise SystemExit("private acceptance artifact is not short-lived and action-pinned")
 for secret in (
@@ -243,45 +237,11 @@ if "--entitlements phase3-binary/dist/macprovider-cli.entitlements" in signer:
     raise SystemExit("acceptance signer must not attach CLI keychain-access-groups entitlements")
 if "require-cli-se-entitlements.sh" not in signer:
     raise SystemExit("acceptance signer must prove the signed CLI has no restricted entitlements")
-# The candidate Malibu.app carries the App Attest profile.
-attest_prepare = signer.find("prepare-malibu-app-attest-signing.py\" prepare")
-attest_codesign = signer.find('--entitlements "$malibu_entitlements"')
-attest_verify = signer.find("prepare-malibu-app-attest-signing.py\" verify")
-if min(attest_prepare, attest_codesign, attest_verify) < 0 or not (attest_prepare < attest_codesign < attest_verify):
-    raise SystemExit("acceptance signer must embed and verify the App Attest profile around the outer codesign")
-if "--entitlements \"$root/phase3-binary/app/Malibu.entitlements\"" in signer:
-    raise SystemExit("acceptance Malibu codesign must use the profile-derived entitlements")
-if "MALIBU_APP_ATTEST_PROFILE_BASE64" not in signer or "MALIBU_APP_ATTEST_PROFILE_BASE64: ${{ secrets.MALIBU_APP_ATTEST_PROFILE_BASE64 }}" not in protected:
-    raise SystemExit("acceptance signer must require the App Attest profile secret")
-if signer.count('shasum -a 256 "$app/Contents/MacOS/macprovider-cli"') != 2:
-    raise SystemExit("acceptance signer must prove embedded CLI bytes before and after outer app signing")
-for value in (
-    'cp -R "$cli_work/compatibility-set-local" "$app/Contents/Resources/compatibility-set-local"',
-    'cp -R "$cli_work/catalog-release" "$app/Contents/Resources/catalog-release"',
-):
-    if value not in signer:
-        raise SystemExit(f"acceptance Malibu.app omits bundled repair payload: {value}")
-# The bundled CLI loads MLX Metal kernels and SwiftPM resources from files
-# adjacent to it in Contents/MacOS; the app must ship them like the tarball or
-# app-installed providers cannot run Metal inference (regression that shipped a
-# metallib-less Malibu.app in v1.8.120).
-for value in (
-    'install -m 0644 "$cli_work/mlx.metallib" "$app/Contents/MacOS/mlx.metallib"',
-    'cp -R "$cli_work/$provider_bundle" "$app/Contents/MacOS/$provider_bundle"',
-):
-    if value not in signer:
-        raise SystemExit(f"acceptance Malibu.app omits adjacent MLX Metal resource: {value}")
-# The nested MLX Metal library and SwiftPM resource bundles must be signed with
-# the Developer ID identity BEFORE the non-deep outer app sign, or
-# `codesign --verify --strict --deep` and Apple notarization reject the app
-# (the copied payloads are otherwise unsigned nested bundles). mlx.metallib
-# appears three times once signed: install, codesign, post-staple assertion.
-if signer.count('"$app/Contents/MacOS/mlx.metallib"') < 3:
-    raise SystemExit("acceptance signer must codesign the copied mlx.metallib before the outer app sign")
-if 'find "$app/Contents/MacOS" -mindepth 1 -maxdepth 1 -type d -name \'*.bundle\' -print0' not in signer:
-    raise SystemExit("acceptance signer must codesign every nested SwiftPM resource bundle before the outer app sign")
-if 'die "signed Malibu.app lacks adjacent mlx.metallib' not in signer:
-    raise SystemExit("acceptance signer must fail closed when the signed app lacks the adjacent MLX Metal library")
+for forbidden_app in ("MALIBU_APP_ATTEST_PROFILE_BASE64", "Malibu.app.tar.gz", 'Malibu-${tag}.dmg'):
+    if forbidden_app in signer or forbidden_app in protected:
+        raise SystemExit(f"decoupled acceptance signer must not carry Malibu.app signing/DMG state: {forbidden_app}")
+if 'mlx_shipped_metallibs=("$cli_work/mlx.metallib")' not in signer or "mlx-metallib-kernels.py" not in signer:
+    raise SystemExit("acceptance signer must verify MLX Metal kernel coverage for the CLI payload")
 for value in (
     'keychain="acceptance-signing-${run_id}-${run_attempt}-${keychain_nonce}.keychain"',
     'acceptance_keychain_capture_default || die',
@@ -453,7 +413,6 @@ assert doc["provider_code_identity"]["binary_version"] == "1.8.33", doc
 PY
 for name in \
   "phase3-binary-m4-${tag}.tar.gz" \
-  Malibu.app.tar.gz \
   release-toolchain.json \
   coordinator-linux-amd64 \
   coordinator-cli-linux-amd64 \
@@ -462,7 +421,6 @@ for name in \
 done
 unsigned_arguments=(
   --asset "phase3-binary-m4-${tag}.tar.gz=$work/assets/phase3-binary-m4-${tag}.tar.gz"
-  --asset "Malibu.app.tar.gz=$work/assets/Malibu.app.tar.gz"
   --asset "release-toolchain.json=$work/assets/release-toolchain.json"
   --asset "coordinator-linux-amd64=$work/assets/coordinator-linux-amd64"
   --asset "coordinator-cli-linux-amd64=$work/assets/coordinator-cli-linux-amd64"
@@ -492,7 +450,6 @@ with tarfile.open(sys.argv[1], "w:gz") as archive:
 PY
 bound_unsigned_arguments=(
   --asset "phase3-binary-m4-${tag}.tar.gz=$work/bound/phase3-binary-m4-${tag}.tar.gz"
-  --asset "Malibu.app.tar.gz=$work/assets/Malibu.app.tar.gz"
   --asset "release-toolchain.json=$work/assets/release-toolchain.json"
   --asset "coordinator-linux-amd64=$work/assets/coordinator-linux-amd64"
   --asset "coordinator-cli-linux-amd64=$work/assets/coordinator-cli-linux-amd64"
@@ -566,7 +523,6 @@ pearl_part_arguments=(
 )
 macos_part_arguments=(
   --asset "phase3-binary-m4-${tag}.tar.gz=$work/bound/phase3-binary-m4-${tag}.tar.gz"
-  --asset "Malibu.app.tar.gz=$work/assets/Malibu.app.tar.gz"
   --asset "release-toolchain.json=$work/assets/release-toolchain.json"
   --asset "autotune-artifacts.json=$work/assets/autotune-artifacts.json"
   --asset "autotune-artifacts.json.sig=$work/assets/autotune-artifacts.json.sig"

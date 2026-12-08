@@ -219,6 +219,11 @@ if grep -q '^discover_latest_release_tag()' "$INSTALLER"; then
     extract_function capped_download >> "$LIB"
     grep -E '^RELEASE_(ASSET|METADATA|DISCOVERY)_MAX_BYTES=[0-9]+$' "$INSTALLER" >> "$LIB" || true
   fi
+  if grep -q '^signed_discovery_latest_release_tag()' "$INSTALLER"; then
+    extract_function write_checksum_public_key >> "$LIB"
+    extract_function signed_discovery_latest_release_tag >> "$LIB"
+    grep -E '^RELEASE_MIRROR_BASE="[^"]+"$' "$INSTALLER" >> "$LIB" || true
+  fi
   MIN_SUPPORTED_VERSION="$(sed -n 's/^MACPROVIDER_MIN_SUPPORTED_VERSION="\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' "$INSTALLER" | head -n 1)"
   [ -n "$MIN_SUPPORTED_VERSION" ] || alarm "served install.sh has no MACPROVIDER_MIN_SUPPORTED_VERSION rollback floor"
 fi

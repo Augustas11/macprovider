@@ -131,10 +131,6 @@ jobs:
           sudo chmod -R go-w /private/var/macprovider-go-verifier
           sudo test -x /private/var/macprovider-go-verifier/bin/go
 
-      - name: Install main-reviewed XcodeGen artifact
-        shell: bash
-        run: bash control/scripts/install-pinned-xcodegen.sh "$RUNNER_TEMP/xcodegen-2.45.4"
-
       - name: Restore SwiftPM Release build cache
         id: spm-release-cache
         # Pinned to actions/cache v4.2.2. Only main-reviewed commits may read
@@ -208,56 +204,6 @@ jobs:
           path: ${{ runner.temp }}/mlx-metallib-cache
           key: acceptance-mlx-metallib-${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_hash }}-${{ hashFiles('candidate/phase3-binary/Package.resolved', 'candidate/phase3-binary/scripts/build-mlx-metallib.sh', 'candidate/phase3-binary/dist/package.sh') }}
 
-      - name: Restore Malibu.app build cache
-        id: malibu-app-cache
-        if: ${{ steps.source.outputs.candidate_ref == 'refs/heads/main' && steps.source.outputs.candidate_commit == steps.source.outputs.control_commit }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ${{ runner.temp }}/MalibuDerivedData
-            ${{ runner.temp }}/MalibuSourcePackages
-          key: acceptance-malibu-app-${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_hash }}-${{ hashFiles('candidate/phase3-binary/app/project.yml', 'candidate/phase3-binary/app/Package.resolved') }}
-
-      - name: Build candidate Malibu.app
-        id: malibu-build
-        shell: bash
-        env:
-          TAG: ${{ steps.source.outputs.tag }}
-        run: |
-          set -euo pipefail
-          # SPEC-025 §3.3: the release tag stamps the app version; project.yml
-          # carries only a development default.
-          version_line="$(bash control/scripts/malibu-app-version.sh "$TAG")"
-          read -r malibu_app_version malibu_app_build <<<"$version_line"
-          cd candidate/phase3-binary/app
-          "$RUNNER_TEMP/xcodegen-2.45.4/xcodegen/bin/xcodegen" generate
-          bash ../../../control/scripts/resolve-app-packages.sh "$PWD" "$RUNNER_TEMP/MalibuSourcePackages"
-          xcodebuild \
-            -derivedDataPath "$RUNNER_TEMP/MalibuDerivedData" \
-            -clonedSourcePackagesDirPath "$RUNNER_TEMP/MalibuSourcePackages" \
-            -onlyUsePackageVersionsFromResolvedFile -disableAutomaticPackageResolution \
-            -project Malibu.xcodeproj \
-            -scheme Malibu \
-            -configuration Release \
-            -destination "generic/platform=macOS" \
-            -archivePath "$RUNNER_TEMP/Malibu.xcarchive" \
-            archive \
-            ARCHS=arm64 \
-            CODE_SIGNING_ALLOWED=NO \
-            MARKETING_VERSION="$malibu_app_version" \
-            CURRENT_PROJECT_VERSION="$malibu_app_build"
-          cp -R "$RUNNER_TEMP/Malibu.xcarchive/Products/Applications/Malibu.app" \
-            "$RUNNER_TEMP/Malibu.app"
-
-      - name: Save Malibu.app build cache
-        if: ${{ steps.source.outputs.candidate_ref == 'refs/heads/main' && steps.source.outputs.candidate_commit == steps.source.outputs.control_commit && steps.malibu-build.outcome == 'success' && steps.malibu-app-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            ${{ runner.temp }}/MalibuDerivedData
-            ${{ runner.temp }}/MalibuSourcePackages
-          key: acceptance-malibu-app-${{ runner.os }}-xcode-${{ steps.toolchain.outputs.xcode_hash }}-${{ hashFiles('candidate/phase3-binary/app/project.yml', 'candidate/phase3-binary/app/Package.resolved') }}
-
       - name: Verify candidate release and component versions
         shell: bash
         env:
@@ -271,18 +217,6 @@ jobs:
           tar -xzf "candidate/phase3-binary/dist/phase3-binary-m4-${TAG}.tar.gz" \
             -C "$payload"
           provider_version="$("$payload/macprovider-cli" --version)"
-          malibu_version="$(/usr/libexec/PlistBuddy \
-            -c 'Print :CFBundleShortVersionString' \
-            "$RUNNER_TEMP/Malibu.app/Contents/Info.plist")"
-          malibu_build="$(/usr/libexec/PlistBuddy \
-            -c 'Print :CFBundleVersion' \
-            "$RUNNER_TEMP/Malibu.app/Contents/Info.plist")"
-          version_line="$(bash control/scripts/malibu-app-version.sh "$TAG")"
-          read -r expected_malibu_version expected_malibu_build <<<"$version_line"
-          [[ "$malibu_version" = "$expected_malibu_version" && "$malibu_build" = "$expected_malibu_build" ]] || {
-            echo "::error::Malibu.app Info.plist reports $malibu_version/$malibu_build, expected $expected_malibu_version/$expected_malibu_build for $TAG" >&2
-            exit 1
-          }
           python3 control/scripts/compatibility-set-manifest.py validate \
             --input "$payload/compatibility-set.json" \
             --payload-directory "$payload" \
@@ -290,7 +224,7 @@ jobs:
             --expected-commit "$CANDIDATE_COMMIT" \
             --expected-provider-admission-policy "$PROVIDER_ADMISSION_POLICY" \
             --expected-provider-cli-version "$provider_version" \
-            --expected-malibu-app-version "$malibu_version"
+            --decouple-malibu-app
 
       - name: Capture exact unsigned acceptance inputs
         shell: bash
@@ -305,11 +239,9 @@ jobs:
           destination="$RUNNER_TEMP/unsigned-acceptance-inputs"
           mkdir "$destination"
           cp "candidate/phase3-binary/dist/phase3-binary-m4-${TAG}.tar.gz" "$destination/"
-          tar -czf "$destination/Malibu.app.tar.gz" -C "$RUNNER_TEMP" Malibu.app
           cp "$RUNNER_TEMP/release-toolchain.json" "$destination/"
           unsigned_asset_arguments=(
             --asset "phase3-binary-m4-${TAG}.tar.gz=$destination/phase3-binary-m4-${TAG}.tar.gz"
-            --asset "Malibu.app.tar.gz=$destination/Malibu.app.tar.gz"
             --asset "release-toolchain.json=$destination/release-toolchain.json"
           )
           # SPEC-023 §3.7.8 Stage A: an artifact-bound catalog release (the
@@ -472,7 +404,6 @@ jobs:
           APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
           MACPROVIDER_RELEASE_SIGNING_KEY_PEM: ${{ secrets.MACPROVIDER_RELEASE_SIGNING_KEY_PEM }}
           MACPROVIDER_ACCEPTANCE_SIGNING_KEY_PEM: ${{ secrets.MACPROVIDER_ACCEPTANCE_SIGNING_KEY_PEM }}
-          MALIBU_APP_ATTEST_PROFILE_BASE64: ${{ secrets.MALIBU_APP_ATTEST_PROFILE_BASE64 }}
           CANDIDATE_REF: ${{ needs.build_candidate.outputs.candidate_ref }}
           CANDIDATE_COMMIT: ${{ needs.build_candidate.outputs.candidate_commit }}
           CONTROL_COMMIT: ${{ needs.build_candidate.outputs.control_commit }}

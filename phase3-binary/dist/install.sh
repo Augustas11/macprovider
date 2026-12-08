@@ -10259,13 +10259,199 @@ sys.stdout.write(version if version.startswith("v") else "v" + version)
   printf '%s' "$advertised"
 }
 
-# Release discovery (#1737, #2036). For the default repository the tag is the
-# coordinator-advertised release, installed from the Malibu release mirror or
-# GitHub Releases (mirror_latest_release_tag), so an unpinned install never
-# spends the anonymous api.github.com budget (60 requests per hour per source
-# IP, shared by every Mac behind one NAT). The GitHub Releases API is only the
-# fallback when the coordinator advertises no installable release, and a fork
-# uses GitHub alone. log goes to stderr: callers capture stdout.
+# Signed release discovery fallback (#2734). When both coordinator /healthz and
+# the GitHub Releases API are unavailable or rate-limited (e.g. anonymous NAT
+# hitting the 60 req/hr api.github.com limit, or mirror-only paths), fetch
+# macprovider-release-discovery.json + .sig from GitHub's non-API download URL
+# or the Malibu mirror and verify the P-256 signature against the embedded
+# release signing public key before trusting the discovered tag. Fail closed
+# on any missing, malformed, tampered, or downgrading discovery head.
+signed_discovery_latest_release_tag() {
+  local sources source workdir head_file sig_file payload_file pubkey_file latest_file
+  local head_url sig_url hint_tag="" discovered=""
+  local installed_version installed_tag
+  if ! release_mirror_enabled; then
+    sources="github"
+  elif [ "${RELEASE_MIRROR_FIRST:-0}" = "1" ] || [ "${RELEASE_GITHUB_UNREACHABLE:-0}" = "1" ]; then
+    sources="mirror github"
+  else
+    sources="github mirror"
+  fi
+  workdir="$(mktemp -d "${TMPDIR:-/tmp}/macprovider-signed-discovery.XXXXXX")" || return 1
+  pubkey_file="$workdir/release-signing-public.pem"
+  write_checksum_public_key > "$pubkey_file"
+  if ! grep -q -- "-----BEGIN PUBLIC KEY-----" "$pubkey_file" \
+      || grep -q "REPLACE_WITH_MACPROVIDER" "$pubkey_file"; then
+    rm -rf "$workdir"
+    return 1
+  fi
+  for source in $sources; do
+    head_file="$workdir/macprovider-release-discovery.json"
+    sig_file="$workdir/macprovider-release-discovery.json.sig"
+    payload_file="$workdir/macprovider-release-discovery.signed.json"
+    rm -f "$head_file" "$sig_file" "$payload_file"
+    if [ "$source" = "github" ]; then
+      head_url="https://github.com/${GITHUB_REPO}/releases/latest/download/macprovider-release-discovery.json"
+      sig_url="https://github.com/${GITHUB_REPO}/releases/latest/download/macprovider-release-discovery.json.sig"
+    else
+      # Never let unsigned latest.json select historical/prerelease per-tag heads;
+      # fetch only the top-level current signed discovery head from the mirror.
+      head_url="${RELEASE_MIRROR_BASE}/macprovider-release-discovery.json"
+      sig_url="${RELEASE_MIRROR_BASE}/macprovider-release-discovery.json.sig"
+    fi
+    if ! capped_download "$RELEASE_METADATA_MAX_BYTES" "$head_file" -fsS --proto '=https' \
+        --connect-timeout 10 --max-time 30 --retry 2 --retry-connrefused "$head_url" 2>/dev/null; then
+      continue
+    fi
+    if ! capped_download "$RELEASE_METADATA_MAX_BYTES" "$sig_file" -fsS --proto '=https' \
+        --connect-timeout 10 --max-time 30 --retry 2 --retry-connrefused "$sig_url" 2>/dev/null; then
+      continue
+    fi
+    discovered="$(python3 - "$head_file" "$payload_file" "$GITHUB_REPO" <<'PY' 2>/dev/null || true
+import datetime as dt
+import json
+import pathlib
+import re
+import sys
+
+head_path, payload_path, expected_repo = sys.argv[1:4]
+raw = pathlib.Path(head_path).read_bytes()
+
+def canonical(value):
+    return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+def reject_duplicates(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("duplicate key")
+        out[k] = v
+    return out
+
+def reject_bad(token):
+    raise ValueError(f"invalid constant {token}")
+
+envelope = json.loads(
+    raw.decode("utf-8"),
+    object_pairs_hook=reject_duplicates,
+    parse_constant=reject_bad,
+    parse_float=reject_bad,
+)
+if not isinstance(envelope, dict) or raw != canonical(envelope):
+    raise SystemExit(1)
+if set(envelope) != {"schema_version", "signed"} or envelope.get("schema_version") != "macprovider.release-discovery-envelope.v1":
+    raise SystemExit(1)
+signed = envelope.get("signed")
+expected_fields = {
+    "expires_at",
+    "issued_at",
+    "release_sequence",
+    "schema_version",
+    "signed_policy_minimum",
+    "signed_policy_revoked",
+    "target_artifact_index_sha256",
+    "target_compatibility_set_id",
+}
+if not isinstance(signed, dict) or set(signed) != expected_fields:
+    raise SystemExit(1)
+if signed.get("schema_version") != "macprovider.release-discovery.v1":
+    raise SystemExit(1)
+seq = signed.get("release_sequence")
+if type(seq) is not int or seq <= 0 or seq > (1 << 64) - 1:
+    raise SystemExit(1)
+idx_sha = signed.get("target_artifact_index_sha256")
+if not isinstance(idx_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", idx_sha):
+    raise SystemExit(1)
+set_id = signed.get("target_compatibility_set_id")
+if not isinstance(set_id, str):
+    raise SystemExit(1)
+match = re.fullmatch(
+    r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+):(v(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8}))@([0-9a-f]{40})",
+    set_id,
+)
+if match is None:
+    raise SystemExit(1)
+repo, tag, _commit = match.groups()
+if repo != expected_repo:
+    raise SystemExit(1)
+
+def parse_time(val):
+    if not isinstance(val, str) or not val.endswith("Z"):
+        raise SystemExit(1)
+    return dt.datetime.strptime(val, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+
+issued = parse_time(signed.get("issued_at"))
+expires = parse_time(signed.get("expires_at"))
+now = dt.datetime.now(dt.timezone.utc)
+if expires <= issued or expires - issued > dt.timedelta(days=7):
+    raise SystemExit(1)
+if issued > now + dt.timedelta(seconds=300) or now > expires:
+    raise SystemExit(1)
+
+def semver_tuple(ver):
+    return tuple(int(p) for p in ver.lstrip("v").split("."))
+
+if semver_tuple(tag) < (1, 8, 328):
+    raise SystemExit(1)
+
+minimum = signed.get("signed_policy_minimum")
+if minimum is not None:
+    if not isinstance(minimum, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", minimum):
+        raise SystemExit(1)
+    if semver_tuple(tag) < semver_tuple(minimum):
+        raise SystemExit(1)
+revoked = signed.get("signed_policy_revoked")
+if not isinstance(revoked, list) or any(
+    not isinstance(item, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", item)
+    for item in revoked
+):
+    raise SystemExit(1)
+if tag[1:] in revoked:
+    raise SystemExit(1)
+
+pathlib.Path(payload_path).write_bytes(canonical(signed))
+sys.stdout.write(tag)
+PY
+    )"
+    [ -n "$discovered" ] || continue
+    if ! openssl dgst -sha256 -verify "$pubkey_file" -signature "$sig_file" "$payload_file" >/dev/null 2>&1; then
+      log "Refusing signed release discovery head from $source: P-256 signature verification failed." >&2
+      continue
+    fi
+    if ! discovered_release_tag_acceptable "$discovered"; then
+      log "Ignoring signed release discovery tag $discovered: not an installable vMAJOR.MINOR.PATCH at or above $MACPROVIDER_MIN_SUPPORTED_VERSION." >&2
+      continue
+    fi
+    if [ -x "$BINARY_PATH" ]; then
+      installed_version="$("$BINARY_PATH" --version 2>/dev/null | tr -d '\r\n')"
+      case "$installed_version" in
+        v*) installed_tag="$installed_version" ;;
+        *) installed_tag="v$installed_version" ;;
+      esac
+      if [[ "$installed_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+          && [ "$installed_tag" != "$discovered" ] \
+          && version_at_least "$installed_tag" "$discovered"; then
+        log "Refusing signed release discovery tag $discovered: it would downgrade installed $installed_tag. To repair the installed release, rerun with MACPROVIDER_VERSION=$installed_tag." >&2
+        continue
+      fi
+    fi
+    rm -rf "$workdir"
+    printf '%s' "$discovered"
+    return 0
+  done
+  rm -rf "$workdir"
+  return 1
+}
+
+# Release discovery (#1737, #2036, #2734). For the default repository the tag
+# is the coordinator-advertised release, installed from the Malibu release
+# mirror or GitHub Releases (mirror_latest_release_tag), so an unpinned install
+# never spends the anonymous api.github.com budget (60 requests per hour per
+# source IP, shared by every Mac behind one NAT). When the coordinator
+# advertises no installable release, try the GitHub Releases API and finally
+# fall back to verifying the P-256-signed macprovider-release-discovery.json
+# head (which bypasses api.github.com rate limits and works on mirror-only
+# paths). A fork uses GitHub alone. log goes to stderr: callers capture stdout.
 discover_latest_release_tag() {
   local discovered=""
   if release_mirror_enabled; then
@@ -10280,10 +10466,16 @@ discover_latest_release_tag() {
     printf '%s' "$discovered"
     return 0
   fi
-  if release_mirror_enabled; then
-    die 3 "could not resolve the latest release from the coordinator advertisement or GitHub Releases"
+  log "GitHub Releases API unavailable; trying signed release discovery fallback." >&2
+  if discovered="$(signed_discovery_latest_release_tag)"; then
+    log "Latest release (verified signed release discovery): $discovered" >&2
+    printf '%s' "$discovered"
+    return 0
   fi
-  die 3 "failed to resolve the latest release from GitHub Releases for $GITHUB_REPO"
+  if release_mirror_enabled; then
+    die 3 "could not resolve the latest release from the coordinator advertisement, GitHub Releases, or signed release discovery"
+  fi
+  die 3 "failed to resolve the latest release from GitHub Releases or signed release discovery for $GITHUB_REPO"
 }
 
 # fetch_release_asset <asset-name> <destination>: download one asset of release

@@ -45,6 +45,12 @@ awk '
 ' "$INSTALL_SH" >> "$lib"
 
 awk '
+  /^write_checksum_public_key\(\)/ { emit = 1 }
+  emit { print }
+  emit && /^\}$/ { exit }
+' "$INSTALL_SH" >> "$lib"
+
+awk '
   /^checksum_for_asset\(\)/ { emit = 1 }
   emit { print }
   emit && /^\}$/ { exit }
@@ -110,7 +116,7 @@ awk '
   emit && /^\}$/ { exit }
 ' "$INSTALL_SH" >> "$lib"
 
-for symbol in latest_release_tag release_redirect_allowed capped_download fetch_release_asset validate_macprovider_version_tag resolve_release_tag validated_acceptance_asset_dir download_release verify_sha256 validate_staged_entries headless_acceptance_repair_mode installed_provider_binary_path validate_acceptance_upgrade_target validate_acceptance_provider_component_target validate_staged_acceptance_provider_component validate_non_emergency_pinned_target validate_emergency_target verify_emergency_coordinator_advertisement validate_emergency_config_backup stage_emergency_config_backup disable_staged_autoupdate verify_emergency_config_activation config_without_provider_token_sha256 preserve_failed_bootstrap_identity; do
+for symbol in latest_release_tag signed_discovery_latest_release_tag write_checksum_public_key release_redirect_allowed capped_download fetch_release_asset validate_macprovider_version_tag resolve_release_tag validated_acceptance_asset_dir download_release verify_sha256 validate_staged_entries headless_acceptance_repair_mode installed_provider_binary_path validate_acceptance_upgrade_target validate_acceptance_provider_component_target validate_staged_acceptance_provider_component validate_non_emergency_pinned_target validate_emergency_target verify_emergency_coordinator_advertisement validate_emergency_config_backup stage_emergency_config_backup disable_staged_autoupdate verify_emergency_config_activation config_without_provider_token_sha256 preserve_failed_bootstrap_identity; do
   grep -q "^${symbol}()" "$lib" || fatal "could not extract $symbol from $INSTALL_SH"
 done
 
@@ -285,6 +291,14 @@ curl() {
     *"/checksums.txt")
       printf '%s\n' "$MOCK_CHECKSUMS" > "$out"
       ;;
+    *"/macprovider-release-discovery.json.sig")
+      [ -n "${MOCK_DISCOVERY_SIG_FILE:-}" ] && [ -f "$MOCK_DISCOVERY_SIG_FILE" ] || return 22
+      cp "$MOCK_DISCOVERY_SIG_FILE" "$out"
+      ;;
+    *"/macprovider-release-discovery.json")
+      [ -n "${MOCK_DISCOVERY_HEAD_FILE:-}" ] && [ -f "$MOCK_DISCOVERY_HEAD_FILE" ] || return 22
+      cp "$MOCK_DISCOVERY_HEAD_FILE" "$out"
+      ;;
     *".pkg")
       printf '%s\n' "$url" >> "$DOWNLOAD_LOG"
       printf 'pkg' > "$out"
@@ -333,6 +347,9 @@ reset_mocks() {
   MOCK_GITHUB_API_STATUS=""
   MOCK_GITHUB_API_REMAINING=0
   MOCK_MIRROR_LATEST_JSON=""
+  MOCK_DISCOVERY_HEAD_FILE=""
+  MOCK_DISCOVERY_SIG_FILE=""
+  MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM=""
   RELEASE_MIRROR_FIRST=0
   RELEASE_GITHUB_UNREACHABLE=0
   GITHUB_REPO="MalibuAI/malibu-apple"
@@ -1663,6 +1680,140 @@ got=0
 release_redirect_allowed https://github.com/someone/fork/a https://download.malibu.tech/releases/b && got=1
 report "s13-fork-no-mirror-redirect" 0 "$got"
 GITHUB_REPO="MalibuAI/malibu-apple"
+
+################################################################
+# Case T — #2734 signed release discovery fallback when both
+# coordinator /healthz and GitHub Releases API fail/rate-limit.
+################################################################
+make_signed_discovery_head() {
+  local out_dir="$1" repo="$2" tag="$3" key_priv="$4" age_days="${5:-0}"
+  mkdir -p "$out_dir"
+  python3 - "$out_dir/macprovider-release-discovery.json" "$out_dir/signed.json" "$repo" "$tag" "$age_days" <<'PY'
+import datetime as dt, json, pathlib, sys
+head_path, signed_path, repo, tag, age_days = sys.argv[1:6]
+now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+issued = now - dt.timedelta(days=int(age_days))
+expires = issued + dt.timedelta(days=7)
+fmt = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")
+signed = {
+    "expires_at": fmt(expires),
+    "issued_at": fmt(issued),
+    "release_sequence": 123456789,
+    "schema_version": "macprovider.release-discovery.v1",
+    "signed_policy_minimum": None,
+    "signed_policy_revoked": [],
+    "target_artifact_index_sha256": "a" * 64,
+    "target_compatibility_set_id": f"{repo}:{tag}@{'b' * 40}",
+}
+envelope = {
+    "schema_version": "macprovider.release-discovery-envelope.v1",
+    "signed": signed,
+}
+canonical = lambda v: (json.dumps(v, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+pathlib.Path(head_path).write_bytes(canonical(envelope))
+pathlib.Path(signed_path).write_bytes(canonical(signed))
+PY
+  openssl dgst -sha256 -sign "$key_priv" \
+    -out "$out_dir/macprovider-release-discovery.json.sig" "$out_dir/signed.json"
+}
+
+t_key_dir="$workdir/t-keys"
+mkdir -p "$t_key_dir"
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$t_key_dir/priv.pem" >/dev/null 2>&1
+openssl pkey -in "$t_key_dir/priv.pem" -pubout -out "$t_key_dir/pub.pem" >/dev/null 2>&1
+T_PUB_PEM="$(cat "$t_key_dir/pub.pem")"
+make_signed_discovery_head "$workdir/t-valid" "MalibuAI/malibu-apple" "v1.8.330" "$t_key_dir/priv.pem"
+
+# T1 — coordinator down + GitHub API rate-limited (403) -> falls back to
+# GitHub /releases/latest/download/macprovider-release-discovery.json + .sig.
+reset_mocks
+coordinator_base="https://coordinator.malibu.tech"
+MOCK_COORDINATOR_DOWN=1
+MOCK_GITHUB_API_STATUS=403
+MOCK_DISCOVERY_HEAD_FILE="$workdir/t-valid/macprovider-release-discovery.json"
+MOCK_DISCOVERY_SIG_FILE="$workdir/t-valid/macprovider-release-discovery.json.sig"
+MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM="$T_PUB_PEM"
+tag="$(discover_latest_release_tag 2>/dev/null)"
+report "t1-rate-limited-signed-discovery-github" "v1.8.330" "$tag"
+report "t1-fetched-github-latest-download" 1 \
+  "$(grep -c '^https://github.com/MalibuAI/malibu-apple/releases/latest/download/macprovider-release-discovery.json$' "$FETCH_LOG" | tr -d ' ')"
+
+# T2 — coordinator down + GitHub unreachable -> falls back to top-level signed
+# discovery head on the mirror (no unsigned latest.json per-tag indirection).
+reset_mocks
+coordinator_base="https://coordinator.malibu.tech"
+MOCK_COORDINATOR_DOWN=1
+MOCK_GITHUB_DOWN=1
+MOCK_DISCOVERY_HEAD_FILE="$workdir/t-valid/macprovider-release-discovery.json"
+MOCK_DISCOVERY_SIG_FILE="$workdir/t-valid/macprovider-release-discovery.json.sig"
+MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM="$T_PUB_PEM"
+tag="$(discover_latest_release_tag 2>/dev/null)"
+report "t2-mirror-only-signed-discovery" "v1.8.330" "$tag"
+report "t2-fetched-mirror-discovery" 1 \
+  "$(grep -c '^https://download.malibu.tech/releases/macprovider-release-discovery.json$' "$FETCH_LOG" | tr -d ' ')"
+
+# T3 — tampered discovery head fails P-256 signature verification (fail-closed).
+reset_mocks
+cp -R "$workdir/t-valid" "$workdir/t-tampered"
+sed 's/v1\.8\.330/v1.8.331/' "$workdir/t-valid/macprovider-release-discovery.json" \
+  > "$workdir/t-tampered/macprovider-release-discovery.json"
+coordinator_base="https://coordinator.malibu.tech"
+MOCK_COORDINATOR_DOWN=1
+MOCK_GITHUB_API_STATUS=403
+MOCK_DISCOVERY_HEAD_FILE="$workdir/t-tampered/macprovider-release-discovery.json"
+MOCK_DISCOVERY_SIG_FILE="$workdir/t-tampered/macprovider-release-discovery.json.sig"
+MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM="$T_PUB_PEM"
+rc=0
+( discover_latest_release_tag ) >/dev/null 2>&1 || rc=$?
+report "t3-tampered-discovery-fails-closed" 3 "$rc"
+report "t3-sig-failure-logged" 1 \
+  "$(grep -q 'P-256 signature verification failed' "$LOG_FILE" && echo 1 || echo 0)"
+
+# T4 — signed discovery head bound to another repo is rejected (fail-closed).
+make_signed_discovery_head "$workdir/t-wrong-repo" "evil/fork" "v1.8.330" "$t_key_dir/priv.pem"
+reset_mocks
+coordinator_base="https://coordinator.malibu.tech"
+MOCK_COORDINATOR_DOWN=1
+MOCK_GITHUB_API_STATUS=403
+MOCK_DISCOVERY_HEAD_FILE="$workdir/t-wrong-repo/macprovider-release-discovery.json"
+MOCK_DISCOVERY_SIG_FILE="$workdir/t-wrong-repo/macprovider-release-discovery.json.sig"
+MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM="$T_PUB_PEM"
+rc=0
+( discover_latest_release_tag ) >/dev/null 2>&1 || rc=$?
+report "t4-wrong-repo-discovery-fails-closed" 3 "$rc"
+
+# T5 — signed discovery head older than installed CLI refuses downgrade.
+reset_mocks
+cat > "$BINARY_PATH" <<'SH'
+#!/usr/bin/env bash
+printf '1.8.340\n'
+SH
+chmod +x "$BINARY_PATH"
+coordinator_base="https://coordinator.malibu.tech"
+MOCK_COORDINATOR_DOWN=1
+MOCK_GITHUB_API_STATUS=403
+MOCK_DISCOVERY_HEAD_FILE="$workdir/t-valid/macprovider-release-discovery.json"
+MOCK_DISCOVERY_SIG_FILE="$workdir/t-valid/macprovider-release-discovery.json.sig"
+MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM="$T_PUB_PEM"
+rc=0
+( discover_latest_release_tag ) >/dev/null 2>&1 || rc=$?
+rm -f "$BINARY_PATH"
+report "t5-downgrade-discovery-refused" 3 "$rc"
+report "t5-downgrade-logged" 1 \
+  "$(grep -q 'would downgrade installed v1.8.340' "$LOG_FILE" && echo 1 || echo 0)"
+
+# T6 — expired signed discovery head fails closed.
+make_signed_discovery_head "$workdir/t-expired" "MalibuAI/malibu-apple" "v1.8.330" "$t_key_dir/priv.pem" 10
+reset_mocks
+coordinator_base="https://coordinator.malibu.tech"
+MOCK_COORDINATOR_DOWN=1
+MOCK_GITHUB_API_STATUS=403
+MOCK_DISCOVERY_HEAD_FILE="$workdir/t-expired/macprovider-release-discovery.json"
+MOCK_DISCOVERY_SIG_FILE="$workdir/t-expired/macprovider-release-discovery.json.sig"
+MACPROVIDER_CHECKSUM_PUBLIC_KEY_PEM="$T_PUB_PEM"
+rc=0
+( discover_latest_release_tag ) >/dev/null 2>&1 || rc=$?
+report "t6-expired-discovery-fails-closed" 3 "$rc"
 
 if [ "$fail" -ne 0 ]; then
   printf '[install-version-pin-test] %d failed, %d passed\n' "$fail" "$pass" >&2

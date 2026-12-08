@@ -76,7 +76,9 @@ class AppPackageLockTests(unittest.TestCase):
             guard.verify(self.app)
 
     def test_every_workflow_uses_same_locked_resolver(self):
-        for workflow in ("ci", "malibu-release", "acceptance-candidate", "release"):
+        # Only ci.yml and malibu-release.yml build Malibu.app; CLI/acceptance trains
+        # are decoupled (#2734) and no longer build or package Malibu.app.
+        for workflow in ("ci", "malibu-release"):
             text = (ROOT / f".github/workflows/{workflow}.yml").read_text()
             self.assertIn('/resolve-app-packages.sh "$PWD" "$RUNNER_TEMP/MalibuSourcePackages"', text)
             self.assertIn('-onlyUsePackageVersionsFromResolvedFile -disableAutomaticPackageResolution', text)

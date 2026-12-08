@@ -189,60 +189,16 @@ UNSIGNED_UPLOAD_STEP = (
     "          if-no-files-found: error\n"
     "          retention-days: 7"
 )
-MALIBU_CANDIDATE_PREFLIGHT = (
-    '          python3 "$GITHUB_WORKSPACE/scripts/prepare-malibu-bootstrap-trust-anchor.py" preflight \\\n'
-    '            --allow-sparkle \\\n'
-    '            "$tag" "$RUNNER_TEMP/Malibu.app" \\\n'
-    '            "$GITHUB_WORKSPACE/scripts/dist/malibu-v1.8.32-sparkle-public-key"'
-)
-MALIBU_BUILD_STEP = r'''        if: ${{ github.event.inputs.promote_run_id == '' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="${{ steps.release_source.outputs.tag }}"
-          # SPEC-025 §3.3: the release tag stamps the app version and build.
-          version_line="$(bash scripts/malibu-app-version.sh "$tag")"
-          read -r version build <<<"$version_line"
-          cd phase3-binary/app
-          "$RUNNER_TEMP/xcodegen-2.45.4/xcodegen/bin/xcodegen" generate
-          bash ../../scripts/resolve-app-packages.sh "$PWD" "$RUNNER_TEMP/MalibuSourcePackages"
-          xcodebuild \
-            -clonedSourcePackagesDirPath "$RUNNER_TEMP/MalibuSourcePackages" \
-            -onlyUsePackageVersionsFromResolvedFile -disableAutomaticPackageResolution \
-            -project Malibu.xcodeproj \
-            -scheme Malibu \
-            -configuration Release \
-            -destination "generic/platform=macOS" \
-            -archivePath "$RUNNER_TEMP/Malibu.xcarchive" \
-            archive \
-            ARCHS=arm64 \
-            CODE_SIGNING_ALLOWED=NO \
-            MARKETING_VERSION="$version" \
-            CURRENT_PROJECT_VERSION="$build"
-          cp -R "$RUNNER_TEMP/Malibu.xcarchive/Products/Applications/Malibu.app" \
-            "$RUNNER_TEMP/Malibu.app"
-          actual_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$RUNNER_TEMP/Malibu.app/Contents/Info.plist")"
-          actual_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$RUNNER_TEMP/Malibu.app/Contents/Info.plist")"
-          [[ "$actual_version" = "$version" && "$actual_build" = "$build" ]] || {
-            echo "::error::Malibu.app Info.plist reports $actual_version/$actual_build, expected $version/$build" >&2
-            exit 1
-          }'''
-MALIBU_CAPTURE_STEP = r'''        if: ${{ github.event.inputs.promote_run_id == '' }}
+UNSIGNED_CAPTURE_STEP = r'''        if: ${{ github.event.inputs.promote_run_id == '' }}
         shell: bash
         run: |
           set -euo pipefail
           tag="${{ steps.release_source.outputs.tag }}"
           mkdir -p unsigned-release-inputs
           cp "phase3-binary/dist/phase3-binary-m4-${tag}.tar.gz" unsigned-release-inputs/
-          python3 "$GITHUB_WORKSPACE/scripts/prepare-malibu-bootstrap-trust-anchor.py" preflight \
-            --allow-sparkle \
-            "$tag" "$RUNNER_TEMP/Malibu.app" \
-            "$GITHUB_WORKSPACE/scripts/dist/malibu-v1.8.32-sparkle-public-key"
-          tar czf unsigned-release-inputs/Malibu.app.tar.gz -C "$RUNNER_TEMP" Malibu.app
           cp "$RUNNER_TEMP/release-toolchain.json" unsigned-release-inputs/
           unsigned_assets=(
             "unsigned-release-inputs/phase3-binary-m4-${tag}.tar.gz"
-            unsigned-release-inputs/Malibu.app.tar.gz
             unsigned-release-inputs/release-toolchain.json
           )
           # SPEC-023 §3.7.8 Stage A: an artifact-bound catalog release carries
@@ -337,7 +293,6 @@ PROTECTED_OPENSSL_CONSUMERS = (
     ("Require an advancing immutable discovery head", 2, 2),
     ("Create verified draft GitHub release", 1, 1),
     ("Publish only the revalidated numeric draft", 2, 2),
-    ("Publish Malibu download alias to Pearl", 0, 0),
 )
 
 
@@ -371,25 +326,21 @@ def validate_candidate_openssl(preflight, build_job):
         )
 
 
-def validate_malibu_candidate_preflight(job):
-    build_app = unique_step(job, "Build Malibu.app")
+def validate_unsigned_candidate_capture(job):
     capture = unique_step(job, "Capture unsigned build artifact")
     promoted_restore = unique_step(job, "Restore promoted unsigned candidate artifact")
-    if build_app.strip("\n") != MALIBU_BUILD_STEP:
+    if capture.strip("\n") != UNSIGNED_CAPTURE_STEP:
         raise SystemExit(
-            "candidate Malibu build must retain the exact reviewed step"
+            "candidate artifact capture must retain the exact fail-closed capture step"
         )
-    if capture.strip("\n") != MALIBU_CAPTURE_STEP:
-        raise SystemExit(
-            "candidate artifact capture must retain the exact fail-closed preflight step"
-        )
-    build_marker = "\n      - name: Build Malibu.app\n"
+    build_marker = "\n      - name: Build package\n"
     capture_marker = "\n      - name: Capture unsigned build artifact\n"
     restore_marker = "\n      - name: Restore promoted unsigned candidate artifact\n"
     upload_marker = "\n      - name: Upload unsigned build artifact\n"
-    if job.count(build_marker + build_app + capture_marker) != 1:
+    package_build = unique_step(job, "Build package")
+    if job.count(build_marker + package_build + capture_marker) != 1:
         raise SystemExit(
-            "candidate Malibu build and fail-closed capture must remain adjacent"
+            "candidate CLI package build and fail-closed capture must remain adjacent"
         )
     if job.count(capture_marker + capture + restore_marker + promoted_restore + upload_marker) != 1:
         raise SystemExit(
@@ -400,23 +351,9 @@ def validate_malibu_candidate_preflight(job):
             raise SystemExit(
                 f"promoted candidate restore step lacks exact gate: {requirement}"
             )
-    preflight_position = capture.find(MALIBU_CANDIDATE_PREFLIGHT)
-    tar_position = capture.find(
-        "tar czf unsigned-release-inputs/Malibu.app.tar.gz"
-    )
-    if preflight_position < 0 or tar_position < preflight_position:
-        raise SystemExit(
-            "candidate Malibu trust preflight must immediately guard captured app bytes"
-        )
-    if job.count(MALIBU_CANDIDATE_PREFLIGHT + "\n") != 1:
-        raise SystemExit(
-            "candidate build must run the exact Malibu trust preflight once"
-        )
-    if job.find("- name: Build Malibu.app") > job.find(
-        "- name: Capture unsigned build artifact"
-    ):
-        raise SystemExit("candidate Malibu trust preflight must precede artifact capture")
-    return build_app
+    for forbidden_app in ("Build Malibu.app", "Malibu.app.tar.gz"):
+        if forbidden_app in job:
+            raise SystemExit(f"decoupled CLI release build must not include {forbidden_app}")
 
 
 def validate_tier2_verifier_toolchain(job):
@@ -679,12 +616,9 @@ for requirement in ("MACPROVIDER_PROVIDER_ADMISSION_POLICY",):
 for requirement in (
     "scripts/compatibility-set-manifest.py sign",
     "--require-signature",
+    "--decouple-malibu-app",
     'cp "$WORK/compatibility-set.json" "$PKG_ROOT/compatibility-set.json"',
     'cp -R "$WORK/compatibility-set-local" "$PKG_ROOT/compatibility-set-local"',
-    '"$APP/Contents/Resources/compatibility-set.json"',
-    'cmp "$WORK/compatibility-set.json" "$APP/Contents/Resources/compatibility-set.json"',
-    'cp -R "$WORK/compatibility-set-local" "$APP/Contents/Resources/compatibility-set-local"',
-    'cp -R "$WORK/catalog-release" "$APP/Contents/Resources/catalog-release"',
     'release_assets+=("$compatibility_manifest")',
     'cmp "$compatibility_manifest" "$compatibility_extract/compatibility-set.json"',
 ):
@@ -692,10 +626,14 @@ for requirement in (
         raise SystemExit(f"protected publication omits compatibility-set binding: {requirement}")
 if "scripts/verify-github-release-posture.sh" not in publish:
     raise SystemExit("publish job must verify external repository posture")
-if publish.find("Verify Malibu release cryptographic bindings") > publish.find("Create verified draft GitHub release"):
-    raise SystemExit("Apple verification must run before draft release creation")
-if "scripts/verify-malibu-release-artifacts.sh" not in publish:
-    raise SystemExit("publish job must verify Apple signatures and notarization")
+for forbidden_app in (
+    "Sign + notarize + staple Malibu.app",
+    "Publish Malibu download alias to Pearl",
+    "publish-malibu-latest-dmg.sh",
+    "MALIBU_APP_ATTEST_PROFILE_BASE64",
+):
+    if forbidden_app in publish or forbidden_app in build:
+        raise SystemExit(f"decoupled CLI release workflow must not own Malibu.app DMG publication: {forbidden_app}")
 for required_sparkle in ("Sparkle", "SUFeedURL", "SUPublicEDKey"):
     if required_sparkle not in current_app:
         raise SystemExit(f"current Malibu app omits Sparkle posture: {required_sparkle}")
@@ -703,86 +641,6 @@ for required_sparkle in ("Sparkle", "SUFeedURL", "SUPublicEDKey"):
 import runpy
 package_guard = runpy.run_path(str(pathlib.Path(sys.argv[1]).parent.parent.parent / "scripts/verify-app-package-lock.py"))
 package_guard["verify"](pathlib.Path(sys.argv[1]).parent.parent.parent / "phase3-binary/app")
-app_sign = publish.split("- name: Sign + notarize + staple Malibu.app", 1)[1].split(
-    "\n      - name:", 1
-)[0]
-first_bundle_write = app_sign.find(
-    'cp "$WORK/macprovider-cli" "$APP/Contents/MacOS/macprovider-cli"'
-)
-compatibility_copy = app_sign.find(
-    'cp "$WORK/compatibility-set.json" "$APP/Contents/Resources/compatibility-set.json"'
-)
-anchor_prepare = app_sign.find("prepare-malibu-bootstrap-trust-anchor.py prepare")
-anchor_verify = app_sign.find("prepare-malibu-bootstrap-trust-anchor.py verify")
-sparkle_framework_sign = app_sign.find("scripts/sign-malibu-sparkle-framework.sh")
-nested_payload_sign = app_sign.find('--sign "$SIGNING_ID" \\\n            "$APP/Contents/MacOS/mlx.metallib"')
-app_attest_prepare = app_sign.find("prepare-malibu-app-attest-signing.py prepare")
-app_codesign = app_sign.find('--entitlements "$MALIBU_ENTITLEMENTS"')
-app_attest_verify = app_sign.find("prepare-malibu-app-attest-signing.py verify")
-if min(
-    first_bundle_write,
-    compatibility_copy,
-    anchor_prepare,
-    anchor_verify,
-    sparkle_framework_sign,
-    nested_payload_sign,
-    app_codesign,
-) < 0 or not (
-    anchor_prepare
-    < first_bundle_write
-    < compatibility_copy
-    < anchor_verify
-    < sparkle_framework_sign
-    < nested_payload_sign
-    < app_codesign
-):
-    raise SystemExit(
-        "Malibu app must be preflighted before bundle writes, reverified, "
-        "and explicitly sign Sparkle.framework + nested payloads before outer codesign"
-    )
-if "codesign --force --deep" in app_sign:
-    raise SystemExit("Malibu app signing must not recursively re-sign the embedded provider CLI")
-# The App Attest profile is embedded and validated before the outer codesign,
-# the outer codesign uses the derived entitlements, and the signed set is
-# verified before any later step. The CLI stays entitlement-free.
-if min(app_attest_prepare, app_codesign, app_attest_verify) < 0 or not (
-    nested_payload_sign < app_attest_prepare < app_codesign < app_attest_verify
-):
-    raise SystemExit("Malibu app must embed the App Attest profile before outer codesign and verify it after")
-for requirement in (
-    "MALIBU_APP_ATTEST_PROFILE_BASE64: ${{ secrets.MALIBU_APP_ATTEST_PROFILE_BASE64 }}",
-    "--base phase3-binary/app/Malibu.entitlements",
-    '--team "$APPLE_NOTARY_TEAM_ID"',
-    'rm -f "$APP_ATTEST_PROFILE"',
-):
-    if requirement not in app_sign:
-        raise SystemExit(f"Malibu signing omits App Attest profile control: {requirement}")
-if "--entitlements phase3-binary/app/Malibu.entitlements" in app_sign:
-    raise SystemExit("Malibu outer codesign must use the profile-derived entitlements, not the bare base")
-if app_sign.find("require-cli-se-entitlements.sh") < app_codesign:
-    raise SystemExit("embedded CLI entitlement proof must run after the outer Malibu codesign")
-if "MALIBU_APP_ATTEST_PROFILE_BASE64" in build:
-    raise SystemExit("the unprivileged build job must not see the App Attest profile")
-if app_sign.count("prepare-malibu-bootstrap-trust-anchor.py prepare") != 1:
-    raise SystemExit("Malibu signing must prepare the Sparkle trust anchor exactly once")
-if app_sign.count("prepare-malibu-bootstrap-trust-anchor.py verify") != 1:
-    raise SystemExit("Malibu signing must reverify the bundled trust posture exactly once")
-if 'mkdir -p "$APP/Contents/Resources"' in app_sign:
-    raise SystemExit("Malibu signing must not mutate bundle paths before trust preflight")
-for requirement in (
-    'tag="${{ needs.build.outputs.tag }}"',
-    "scripts/dist/malibu-v1.8.32-sparkle-public-key",
-    '/usr/bin/otool -L "$APP/Contents/MacOS/Malibu"',
-    "Sparkle-enabled Malibu must link Sparkle.framework",
-    "source_cli_sha256",
-    "bundled_cli_sha256",
-    "Malibu embedded CLI sha256 differs from standalone CLI",
-    "scripts/sign-malibu-sparkle-framework.sh",
-    '"$APP/Contents/MacOS/mlx.metallib"',
-    "nested_bundle",
-):
-    if requirement not in app_sign:
-        raise SystemExit(f"Malibu signing omits trust-continuity guard: {requirement}")
 for requirement in (
     'EXPECTED_PUBLIC_KEY = "JkTDWnRJfOI3YIlpfJKvasWkxb0O1j/7ObGYiIA7big="',
     'TAG_PATTERN = re.compile(r"^(?:app-)?v[0-9]+\\.[0-9]+\\.[0-9]+$")',
@@ -811,56 +669,12 @@ for requirement in (
 ):
     if requirement not in malibu_artifact_verifier:
         raise SystemExit(f"final Malibu artifact verification omits: {requirement}")
-if publish.count("Generate one-time Malibu 1.8.32 bootstrap bridge") != 1:
-    raise SystemExit("release workflow must contain exactly one named bootstrap generator")
-if publish.count("Publish Malibu download alias to Pearl") != 1:
-    raise SystemExit("release workflow must contain exactly one named Malibu alias publisher")
-bridge = publish.split("- name: Generate one-time Malibu 1.8.32 bootstrap bridge", 1)[1].split(
-    "\n      - name:", 1
-)[0]
-pearl_bridge = publish.split(
-    "- name: Publish Malibu download alias to Pearl", 1
-)[1].split("\n      - name:", 1)[0]
-if "if: needs.build.outputs.tag == 'v1.8.39'" not in bridge:
-    raise SystemExit("legacy appcast generation is not frozen to v1.8.39")
-if "SPARKLE_EDDSA_PRIVATE_KEY" not in bridge or "verify-malibu-sparkle-signature.py" not in bridge:
-    raise SystemExit("legacy appcast lacks protected signing or frozen-key verification")
-if "if: needs.build.outputs.prerelease == 'false'" not in pearl_bridge:
-    raise SystemExit("Pearl Malibu alias publication is not stable-only")
-if "MALIBU_PUBLICATION_EXPECTED_REPOSITORY: ${{ github.repository }}" not in pearl_bridge:
-    raise SystemExit("Pearl Malibu alias publication is not bound to the workflow repository")
-if "scripts/release-staged-version-policy.sh" not in pearl_bridge:
-    raise SystemExit("Pearl Malibu alias publication does not derive staged policy")
-if "MALIBU_PUBLICATION_ALLOW_PREVIOUS_STABLE=\"$MACPROVIDER_RELEASE_PREVIOUS_STABLE_VERSION\"" not in pearl_bridge:
-    raise SystemExit("Pearl Malibu alias publication does not export derived previous-stable policy")
-if "MALIBU_PUBLICATION_STAGED_CANDIDATE=\"$MACPROVIDER_RELEASE_CANDIDATE_VERSION\"" not in pearl_bridge:
-    raise SystemExit("Pearl Malibu alias publication does not export derived candidate policy")
-for stale_literal in ('MALIBU_PUBLICATION_ALLOW_PREVIOUS_STABLE: "1.', 'MALIBU_PUBLICATION_STAGED_CANDIDATE: "1.'):
-    if stale_literal in pearl_bridge:
-        raise SystemExit("Pearl Malibu alias publication hardcodes stale staged policy")
-if 'appcast="scripts/dist/malibu-frozen-bridge-appcast.xml"' not in pearl_bridge:
-    raise SystemExit("current provider publication does not use the frozen bridge appcast")
-if 'current provider release must not publish a generated appcast asset' not in pearl_bridge:
-    raise SystemExit("current provider publication does not reject generated appcast assets")
-for requirement in (
-    "publish-malibu-latest-dmg.sh",
-    "publication-manifest.json",
-    "compatibility-artifact-index.json",
-    "macprovider-release-discovery.json",
-    "checksums.txt.sig",
-):
-    if requirement not in pearl_bridge:
-        raise SystemExit(f"Pearl bootstrap publication omits {requirement}")
-if publish.find("Publish Malibu download alias to Pearl") < publish.find(
-    "cmp final-draft-manifest.json publication-manifest.json"
-):
-    raise SystemExit("Pearl alias must publish only after immutable GitHub publication")
 team_requirement = (
     '-R="identifier \\"live.malibu.provider.cli\\" and anchor apple generic '
     'and certificate leaf[subject.OU] = \\"$APPLE_NOTARY_TEAM_ID\\""'
 )
-if publish.count(team_requirement) != 2:
-    raise SystemExit("CLI and bundled CLI must evaluate the exact Team ID requirement semantically")
+if publish.count(team_requirement) != 1:
+    raise SystemExit("CLI must evaluate the exact Team ID requirement semantically")
 cli_sign = publish.split("- name: Sign + notarize binary", 1)[1].split(
     "\n      - name:", 1
 )[0]
@@ -1024,7 +838,7 @@ if re.search(r"(?m)^\s*openssl\s+dgst", checksums_guard):
 if "actions/upload-artifact@v" in text or "actions/download-artifact@v" in text:
     raise SystemExit("artifact actions must be pinned by commit")
 validate_candidate_openssl(openssl_preflight, build)
-validate_malibu_candidate_preflight(build)
+validate_unsigned_candidate_capture(build)
 validate_tier2_verifier_toolchain(build)
 validate_protected_openssl(publish)
 
@@ -1124,24 +938,7 @@ sealed_requirement_removal_mutation = build.replace(
     "",
     1,
 )
-malibu_preflight_removal_mutation = build.replace(
-    MALIBU_CANDIDATE_PREFLIGHT,
-    "",
-    1,
-)
-malibu_preflight_suppression_mutation = build.replace(
-    MALIBU_CANDIDATE_PREFLIGHT,
-    MALIBU_CANDIDATE_PREFLIGHT + " || true",
-    1,
-)
-malibu_preflight_group_suppression_mutation = build.replace(
-    MALIBU_CANDIDATE_PREFLIGHT,
-    "          {\n"
-    + MALIBU_CANDIDATE_PREFLIGHT
-    + "\n          } || true",
-    1,
-)
-malibu_step_continue_on_error_mutation = build.replace(
+capture_step_continue_on_error_mutation = build.replace(
     "\n      - name: Capture unsigned build artifact\n"
     "        if: ${{ github.event.inputs.promote_run_id == '' }}\n"
     "        shell: bash\n",
@@ -1151,23 +948,10 @@ malibu_step_continue_on_error_mutation = build.replace(
     "        shell: bash\n",
     1,
 )
-malibu_intermediate_mutation_step = build.replace(
-    "\n      - name: Capture unsigned build artifact\n",
-    "\n      - name: Mutate Malibu after build\n"
-    "        run: mkdir -p \"$RUNNER_TEMP/Malibu.app/Contents/Frameworks/Sparkle.framework\"\n"
-    "\n      - name: Capture unsigned build artifact\n",
-    1,
-)
-malibu_in_capture_mutation = build.replace(
-    "          tar czf unsigned-release-inputs/Malibu.app.tar.gz",
-    '          mkdir -p "$RUNNER_TEMP/Malibu.app/Contents/Frameworks/Sparkle.framework"\n'
-    "          tar czf unsigned-release-inputs/Malibu.app.tar.gz",
-    1,
-)
-malibu_post_capture_mutation = build.replace(
+capture_post_tamper_mutation = build.replace(
     "\n      - name: Upload unsigned build artifact\n",
-    "\n      - name: Mutate captured Malibu archive\n"
-    '        run: printf tamper >> unsigned-release-inputs/Malibu.app.tar.gz\n'
+    "\n      - name: Mutate captured archive\n"
+    '        run: printf tamper >> unsigned-release-inputs/release-toolchain.json\n'
     "\n      - name: Upload unsigned build artifact\n",
     1,
 )
@@ -1287,22 +1071,11 @@ except SystemExit:
 else:
     raise SystemExit("ungated candidate build mutation unexpectedly passed")
 for description, mutation in (
-    ("candidate Malibu preflight removal", malibu_preflight_removal_mutation),
-    ("candidate Malibu preflight failure suppression", malibu_preflight_suppression_mutation),
-    (
-        "candidate Malibu grouped preflight failure suppression",
-        malibu_preflight_group_suppression_mutation,
-    ),
-    (
-        "candidate Malibu step-level failure suppression",
-        malibu_step_continue_on_error_mutation,
-    ),
-    ("post-build Malibu mutation step", malibu_intermediate_mutation_step),
-    ("in-capture Malibu mutation", malibu_in_capture_mutation),
-    ("post-capture Malibu archive mutation", malibu_post_capture_mutation),
+    ("candidate capture step-level failure suppression", capture_step_continue_on_error_mutation),
+    ("post-capture archive mutation", capture_post_tamper_mutation),
 ):
     try:
-        validate_malibu_candidate_preflight(mutation)
+        validate_unsigned_candidate_capture(mutation)
     except SystemExit:
         continue
     raise SystemExit(f"{description} mutation unexpectedly passed")
@@ -1364,14 +1137,8 @@ if (
     or 'release_assets+=("$compatibility_artifact_index")' not in prepare
 ):
     raise SystemExit("exact compatibility artifact index must bind Pearl metadata before provenance")
-appcast_position = prepare.find('release_assets+=("$appcast_asset")')
-if appcast_position < 0 or appcast_position > provenance_position:
-    raise SystemExit("v1.8.39 appcast must enter signed provenance and checksums")
-if 'if [ "$tag" = v1.8.39 ]' not in prepare or 'legacy appcast must exist only for v1.8.39' not in prepare:
-    raise SystemExit("release assets do not fail closed outside the one-time bridge tag")
 for requirement in (
     "provider_cli=$tar_asset",
-    "malibu_app=$app_dmg_asset",
     "compatibility_manifest=$compatibility_manifest",
     "catalog_trusted_keys=trusted-keys.json",
     "catalog_tier2=tier2-catalog.json",
@@ -1382,6 +1149,8 @@ for requirement in (
 ):
     if requirement not in prepare:
         raise SystemExit(f"compatibility artifact index omits required role: {requirement}")
+if "malibu_app=" in prepare or "appcast_asset" in prepare:
+    raise SystemExit("decoupled CLI release assets must not bind malibu_app or appcast")
 if "security/release-signing-public.pem" not in prepare:
     raise SystemExit("Pearl metadata signature is not checked against the updater trust anchor")
 for asset in (
@@ -1428,10 +1197,10 @@ for index, line in enumerate(lines):
         raise SystemExit("workflow input expression is interpolated into a run block")
 if "brew install xcodegen" in text:
     raise SystemExit("release workflow must not install mutable XcodeGen")
-if "scripts/install-pinned-xcodegen.sh" not in build or "scripts/verify-app-build-inputs.sh" not in build:
-    raise SystemExit("unsigned app build must use reviewed generator and dependency inputs")
+if "scripts/verify-app-build-inputs.sh" not in build:
+    raise SystemExit("unsigned build must verify reviewed dependency inputs")
 toolchain_position = build.find("scripts/verify-release-toolchain.sh")
-if toolchain_position < 0 or toolchain_position > build.find("Install reviewed XcodeGen artifact"):
+if toolchain_position < 0 or toolchain_position > build.find("Build package"):
     raise SystemExit("exact release toolchain must be verified before build tooling or compilation")
 if "sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer" not in build:
     raise SystemExit("release build must select the reviewed Xcode 26.6 app path")
@@ -1451,9 +1220,9 @@ if "actions/checkout v6.0.3" not in build:
 if "Clean Apple signing material after notarization" not in publish:
     raise SystemExit("Apple keychain and private material must be deleted after notarization")
 if publish.find("Clean Apple signing material after notarization") > publish.find(
-    "Generate one-time Malibu 1.8.32 bootstrap bridge"
+    "Tier-2 provider artifact preflight"
 ):
-    raise SystemExit("Apple private material must be removed before third-party Sparkle tools run")
+    raise SystemExit("Apple private material must be removed before post-notarization preflight")
 create = publish.split("- name: Create verified draft GitHub release", 1)[1].split("\n      - name:", 1)[0]
 verify_draft = publish.split("- name: Verify draft release assets by numeric ID", 1)[1].split("\n      - name:", 1)[0]
 make_public = publish.split("- name: Publish only the revalidated numeric draft", 1)[1].split("\n      - name:", 1)[0]

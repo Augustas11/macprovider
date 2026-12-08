@@ -32,7 +32,7 @@
 #   3 candidate_env_approval  production-release approval (owner account)
 #   4 signed_byte_verification  checksums, pearl-release.json signature,
 #                           codesign CDHash/Team/Identifier vs provider_code_identity,
-#                           verify-malibu-release-artifacts.sh
+#                           and verify-malibu-release-artifacts.sh when Malibu-v*.dmg is present
 #   4a privacy_release_setup  one-time Pearl setup of privacy_class.release_code_identities
 #                           (next --run: _pearl-config edit + restart, then stages 4b); done
 #                           while Pearl's config names it. This key is startup-only.
@@ -1500,15 +1500,19 @@ for k, (a, b) in checks.items():
 sys.exit(1 if bad else 0)
 PY
 
-    log "comparing the Malibu embedded CLI with the standalone tarball on canary"
-    tar -cf - -C "$REPO_ROOT" \
-      scripts/verify-malibu-release-artifacts.sh \
-      scripts/require-cli-se-entitlements.sh \
-      scripts/check-hardened-runtime.sh \
-      scripts/prepare-malibu-bootstrap-trust-anchor.py \
-      scripts/dist/malibu-v1.8.32-sparkle-public-key |
-      studio_ssh "td=\$(mktemp -d '$remote_dir/.verify-malibu.XXXXXX'); trap 'rm -rf \"\$td\"' EXIT; tar -xf - -C \"\$td\" && bash \"\$td/scripts/verify-malibu-release-artifacts.sh\" '$remote_dir/Malibu-v$V.dmg' --provider-tarball '$remote_dir/macprovider-cli-v$V-darwin-arm64.tar.gz'" ||
-      die "Malibu release artifact verification failed on canary"
+    if studio_ssh "test -f '$remote_dir/Malibu-v$V.dmg'" >/dev/null 2>&1; then
+      log "comparing the Malibu embedded CLI with the standalone tarball on canary"
+      tar -cf - -C "$REPO_ROOT" \
+        scripts/verify-malibu-release-artifacts.sh \
+        scripts/require-cli-se-entitlements.sh \
+        scripts/check-hardened-runtime.sh \
+        scripts/prepare-malibu-bootstrap-trust-anchor.py \
+        scripts/dist/malibu-v1.8.32-sparkle-public-key |
+        studio_ssh "td=\$(mktemp -d '$remote_dir/.verify-malibu.XXXXXX'); trap 'rm -rf \"\$td\"' EXIT; tar -xf - -C \"\$td\" && bash \"\$td/scripts/verify-malibu-release-artifacts.sh\" '$remote_dir/Malibu-v$V.dmg' --provider-tarball '$remote_dir/macprovider-cli-v$V-darwin-arm64.tar.gz'" ||
+        die "Malibu release artifact verification failed on canary"
+    else
+      log "Malibu-v$V.dmg absent (decoupled app track); skipping Malibu DMG verification on canary"
+    fi
 
     canary_bytes_dir="$remote_dir"
     mark_done "$OPS_SCOPE" signed_byte_verification "verified run $run_id (canary direct)" \
@@ -1528,7 +1532,7 @@ PY
   prj="$(first_file pearl-release.json)"
   prjsig="$(first_file pearl-release.json.sig)"
   compat="$(first_file compatibility-set.json)"
-  for f in checksums tarball dmg prj prjsig compat; do
+  for f in checksums tarball prj prjsig compat; do
     [ -n "${!f}" ] || die "acceptance artifact lacks $f"
   done
 
@@ -1578,8 +1582,12 @@ for k, (a, b) in checks.items():
 sys.exit(1 if bad else 0)
 PY
 
-  log "comparing the Malibu embedded CLI with the standalone tarball"
-  bash "$REPO_ROOT/scripts/verify-malibu-release-artifacts.sh" "$dmg" --provider-tarball "$tarball"
+  if [ -n "$dmg" ]; then
+    log "comparing the Malibu embedded CLI with the standalone tarball"
+    bash "$REPO_ROOT/scripts/verify-malibu-release-artifacts.sh" "$dmg" --provider-tarball "$tarball"
+  else
+    log "Malibu-v$V.dmg absent (decoupled app track); skipping Malibu DMG verification"
+  fi
 
   cs="$(shasum -a 256 "$checksums" | awk '{print $1}')"
   compat_id="$(json_field "$compat" 'd["signed"]["compatibility_set_id"]')"
