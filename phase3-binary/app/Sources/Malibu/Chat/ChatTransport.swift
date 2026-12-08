@@ -28,7 +28,7 @@ enum ChatFailure: Error, LocalizedError, Equatable {
         case .unsafePath: return "That file is unavailable within the selected folder. Symlinks, hard links and special files are not allowed."
         case .invalidTool: return "The model requested an invalid or unsupported tool."
         case .contextTooLong: return "This chat is longer than the model's context; start a new chat or continue with fewer turns."
-        case .ehbpUnavailable: return "This model does not advertise EHBP encryption. Turn off EHBP in Chat settings or choose an EHBP-capable model."
+        case .ehbpUnavailable: return "This model does not advertise EHBP encryption. Set EHBP to Automatic in Chat settings or choose an EHBP-capable model."
         }
     }
 }

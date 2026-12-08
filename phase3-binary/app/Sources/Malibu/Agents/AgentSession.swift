@@ -20,14 +20,17 @@ final class AgentModelTransport {
     private let buyerKey: () throws -> String
     private let port: () -> Int?
     private let swarmContext: SwarmRequestContext?
+    private let chatSettings: () -> ChatSettings
     private var ehbpSupportedModels: Set<String> = []
     private var ehbpPinnedModels: Set<String> = []
     init(local: (any ChatTransport)? = nil, gateway: ConnectedGatewayClient = ConnectedGatewayClient(),
          buyerKey: @escaping () throws -> String = ConnectedBuyerKeychain.read,
          port: @escaping () -> Int? = { ProviderConfig.readHTTPPort() },
-         swarmContext: SwarmRequestContext? = nil) {
+         swarmContext: SwarmRequestContext? = nil,
+         chatSettings: @escaping () -> ChatSettings = { ChatSettingsStore().load() ?? ChatSettings() }) {
         self.local = local ?? LocalChatTransport(); self.gateway = gateway
         self.buyerKey = buyerKey; self.port = port; self.swarmContext = swarmContext
+        self.chatSettings = chatSettings
     }
     func prepare(_ agent: AgentDefinition) async throws -> ChatCapability {
         switch agent.target {
@@ -42,7 +45,10 @@ final class AgentModelTransport {
             ehbpSupportedModels = currentEHBP
             ehbpPinnedModels.formUnion(currentEHBP)
             guard models.contains(where: { $0.id == agent.model }) else { throw ChatFailure.unsupportedTools }
-            if ehbpPinnedModels.contains(agent.model) && !currentEHBP.contains(agent.model) {
+            // A model seen with EHBP this session never silently downgrades; Required
+            // (persisted in Chat settings) fails closed across restarts too.
+            if (ehbpPinnedModels.contains(agent.model) || chatSettings().isEHBPRequired)
+                && !currentEHBP.contains(agent.model) {
                 throw ChatFailure.ehbpUnavailable
             }
             return ChatCapability(model: agent.model, generation: nil, guaranteedTools: true)
@@ -61,10 +67,12 @@ final class AgentModelTransport {
             guard !response.truncated else { throw ChatFailure.limit }
             return response
         case .network:
-            let useEHBP = ehbpSupportedModels.contains(agent.model)
-            if ehbpPinnedModels.contains(agent.model) && !useEHBP {
+            let settings = chatSettings()
+            let supported = ehbpSupportedModels.contains(agent.model)
+            if (ehbpPinnedModels.contains(agent.model) || settings.isEHBPRequired) && !supported {
                 throw ChatFailure.ehbpUnavailable
             }
+            let useEHBP = supported && settings.isEHBPEnabled
             return try await gateway.complete(
                 body: body,
                 key: buyerKey(),

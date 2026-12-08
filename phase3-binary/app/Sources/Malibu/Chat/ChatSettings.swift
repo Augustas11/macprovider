@@ -20,10 +20,15 @@ struct ChatSettings: Codable, Equatable {
     var sampling = ChatSettings.defaultSampling
     /// Absent in settings saved before MCP. Nil and empty mean no servers.
     var servers: [MCPServerConfiguration]? = nil
-    /// Absent or nil means enabled by default for EHBP-capable network models (#2696).
+    /// EHBP mode (#2696). nil = automatic: encrypt whenever the selected network
+    /// model advertises EHBP, plaintext otherwise (the activity line says which).
+    /// true = required: fail closed on any model without EHBP. false = off.
     var encryptEHBP: Bool? = nil
 
-    var isEHBPEnabled: Bool { encryptEHBP ?? true }
+    /// Encrypt when the model supports it (automatic or required).
+    var isEHBPEnabled: Bool { encryptEHBP != false }
+    /// Refuse to send network prompts without EHBP.
+    var isEHBPRequired: Bool { encryptEHBP == true }
 
     static var defaultSampling: AgentSampling {
         var sampling = AgentSampling()
@@ -144,9 +149,13 @@ struct ChatSettingsForm: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 4) {
-                Toggle("Encrypt network chat bodies (EHBP)", isOn: ehbpBinding)
-                    .accessibilityIdentifier("malibu.chat.ehbp-toggle")
-                Text("HPKE-encrypts prompts and replies to the advertised endpoint key. Hardware key attestation is not yet enabled.")
+                Picker("Encrypt network chat bodies (EHBP)", selection: ehbpBinding) {
+                    Text("Automatic").tag(Bool?.none)
+                    Text("Required").tag(Bool?.some(true))
+                    Text("Off").tag(Bool?.some(false))
+                }
+                .accessibilityIdentifier("malibu.chat.ehbp-toggle")
+                Text("Automatic HPKE-encrypts prompts and replies whenever the model advertises EHBP. Required refuses models without it. Hardware key attestation is not yet enabled.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -222,8 +231,8 @@ struct ChatSettingsForm: View {
                 set: { settings.sampling.stop = AgentSampling.stops(from: $0) })
     }
 
-    private var ehbpBinding: Binding<Bool> {
-        Binding(get: { settings.isEHBPEnabled },
+    private var ehbpBinding: Binding<Bool?> {
+        Binding(get: { settings.encryptEHBP },
                 set: { settings.encryptEHBP = $0 })
     }
 }

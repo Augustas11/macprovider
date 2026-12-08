@@ -769,7 +769,7 @@ final class ChatStore: ObservableObject {
                 round = expected
                 let listed = networkModels.first { $0.id == modelID }
                 let supportsEHBP = listed?.supportsEHBP ?? false
-                if settings.isEHBPEnabled && !supportsEHBP {
+                if settings.isEHBPRequired && !supportsEHBP {
                     throw ChatFailure.ehbpUnavailable
                 }
                 let useEHBP = settings.isEHBPEnabled && supportsEHBP

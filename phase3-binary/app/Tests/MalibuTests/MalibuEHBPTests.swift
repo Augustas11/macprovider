@@ -31,6 +31,10 @@ final class MalibuEHBPTests: XCTestCase {
         var settings = try JSONDecoder().decode(ChatSettings.self, from: Data(legacyJSON.utf8))
         XCTAssertNil(settings.encryptEHBP)
         XCTAssertTrue(settings.isEHBPEnabled)
+        XCTAssertFalse(settings.isEHBPRequired)
+        settings.encryptEHBP = true
+        XCTAssertTrue(settings.isEHBPEnabled)
+        XCTAssertTrue(settings.isEHBPRequired)
 
         settings.encryptEHBP = false
         XCTAssertFalse(settings.isEHBPEnabled)
@@ -67,10 +71,16 @@ final class MalibuEHBPTests: XCTestCase {
         store.route = .network("plain-model")
         XCTAssertFalse(store.isSelectedNetworkEHBPCapable)
         XCTAssertFalse(store.isNetworkEHBPActive)
-        // Default EHBP-on fails closed on a non-EHBP model instead of silently sending plaintext.
+        // Automatic (the default) keeps chat working on a model without EHBP and says so.
+        store.send("Automatic plaintext")
+        try await waitUntil { !store.isRunning }
+        XCTAssertEqual(gateway.recordedUseEHBP, [true, false, false])
+
+        // Required fails closed on a non-EHBP model instead of sending plaintext.
+        store.settings.encryptEHBP = true
         store.send("Must not downgrade")
         try await waitUntil { !store.isRunning }
-        XCTAssertEqual(gateway.recordedUseEHBP, [true, false])
+        XCTAssertEqual(gateway.recordedUseEHBP, [true, false, false])
         XCTAssertEqual(store.notice, ChatFailure.ehbpUnavailable.localizedDescription)
     }
 

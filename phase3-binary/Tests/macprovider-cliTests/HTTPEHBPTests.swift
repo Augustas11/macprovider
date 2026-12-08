@@ -81,6 +81,8 @@ final class HTTPEHBPTests: XCTestCase {
             XCTAssertEqual(streamHTTP.statusCode, 200)
             var combined = Data()
             for try await chunk in stream {
+                // SPEC-054 §2: every encrypted SSE frame carries a 256-byte-bucket padded event.
+                XCTAssertEqual(chunk.count % 256, 0, "unpadded SSE frame of \(chunk.count) bytes")
                 combined.append(chunk)
             }
             let sseText = String(decoding: combined, as: UTF8.self)

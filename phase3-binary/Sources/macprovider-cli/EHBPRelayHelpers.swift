@@ -83,7 +83,7 @@ final class EHBPWSResponseBox: @unchecked Sendable {
     private var requestPlaintext: Data
     private var encryptor: EHBPResponseEncryptor
     private var emittedHeader = false
-    private static let ssePaddingBucketBytes = 256
+    static let ssePaddingBucketBytes = 256
 
     init(
         responseContext: EHBPServerResponseContext,
@@ -111,7 +111,7 @@ final class EHBPWSResponseBox: @unchecked Sendable {
 
     /// Pads an SSE event frame to a 256-byte boundary using a valid SSE comment
     /// (`: <spaces>\n`) so encrypted chunk lengths do not leak per-token sizes.
-    private static func padSSEBucket(_ raw: Data) -> Data {
+    static func padSSEBucket(_ raw: Data) -> Data {
         guard !raw.isEmpty else { return raw }
         let rem = raw.count % ssePaddingBucketBytes
         guard rem != 0 else { return raw }

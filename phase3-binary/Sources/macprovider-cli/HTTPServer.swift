@@ -4794,7 +4794,8 @@ private func writeRawSSEPayload(context: ChannelHandlerContext, payload: String,
         writeRawSSEBytes(context: context, data: raw)
         return
     }
-    guard let sealed = try? ehbpBox.sealChunk(raw) else {
+    // SPEC-054 §2: pad every encrypted SSE event to the 256-byte bucket, same as the WS relay path.
+    guard let sealed = try? ehbpBox.sealChunk(EHBPWSResponseBox.padSSEBucket(raw)) else {
         context.close(promise: nil)
         return
     }

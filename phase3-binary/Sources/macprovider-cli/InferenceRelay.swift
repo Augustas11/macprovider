@@ -1243,7 +1243,7 @@ actor InferenceRelay {
                     sendFrame: sendFrame
                 )
                 var endFrame = relayBlindOpened == nil
-                    ? errorEndFrame(requestID: requestID, error: error, chunksSent: state.chunksSent, privacyClass: privacySealer != nil)
+                    ? errorEndFrame(requestID: requestID, error: error, chunksSent: state.chunksSent, privacyClass: privacySealer != nil || ehbpResponseBox != nil)
                     : [
                         "type": "inference_response_end",
                         "request_id": requestID,
@@ -1251,6 +1251,8 @@ actor InferenceRelay {
                         "chunks_sent": state.chunksSent,
                         "error": RelayBlindProviderError.committedFailed.code,
                     ]
+                // EHBP: never echo provider error text (may quote decrypted plaintext).
+                if ehbpResponseBox != nil, relayBlindOpened == nil, let status = endFrame["status"] as? String { endFrame["error"] = status }
                 if let evidence = relayBlindEvidence { endFrame["relay_blind_validation"] = evidence.terminalWireObject() }
                 if let opened = relayBlindOpened, let relayBlindRuntime { try? relayBlindRuntime.journal.markTerminal(opened.claim, inputTokens: relayBlindEvidence?.inputTokens) }
                 addSettlementTerminalMetadata(&endFrame, settlementMetadata: settlementMetadata)
@@ -1280,6 +1282,9 @@ actor InferenceRelay {
                     "error": relayBlindOpened == nil ? String(describing: error) : RelayBlindProviderError.committedFailed.code,
                 ]
                 if relayBlindOpened != nil { endFrame["status"] = RelayBlindProviderError.committedFailed.code }
+                // EHBP: error text can derive from the decrypted request; the end frame is
+                // cleartext to the coordinator, so carry only the status code.
+                if ehbpResponseBox != nil, relayBlindOpened == nil { endFrame["error"] = "error_internal" }
                 if let evidence = relayBlindEvidence { endFrame["relay_blind_validation"] = evidence.terminalWireObject() }
                 if let opened = relayBlindOpened, let relayBlindRuntime { try? relayBlindRuntime.journal.markTerminal(opened.claim, inputTokens: relayBlindEvidence?.inputTokens) }
                 addSettlementTerminalMetadata(&endFrame, settlementMetadata: settlementMetadata)
