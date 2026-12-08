@@ -20,6 +20,26 @@
           },
           "verification_status": "verified",
           "verified_at": "2026-12-04"
+        },
+        "gguf-iq4-xs-16gb": {
+          "allowed_runtime_sources": [
+            "llamacpp_loopback"
+          ],
+          "hash": "3710f53a744ea1ecffdbbc4ff0a97a481e42de1f3a0fec4c6149f48a467807c0",
+          "hash_algorithm": "macprovider.gguf-file.v1",
+          "min_ram_gb": 16,
+          "notes": "NVIDIA GGUF (16GB tier, verified on NVIDIA L4): peak_vram=14886MB at ctx=16384, 1K decode=19.48 tok/s, prefill=1104.7 tok/s, ttft=651.7ms, refusal=0.0%, tools_ok=True, loop_ok=True.",
+          "quantization": "iq4_xs",
+          "runtime_format": "gguf",
+          "size_bytes": 12758915456,
+          "source_ref": {
+            "file_path": "cognitivecomputations_Dolphin-Mistral-24B-Venice-Edition-IQ4_XS.gguf",
+            "kind": "huggingface_revision",
+            "repo_id": "bartowski/cognitivecomputations_Dolphin-Mistral-24B-Venice-Edition-GGUF",
+            "revision": "708d0be4ed30e671c5121304fe840e02a60beaf0"
+          },
+          "verification_status": "verified",
+          "verified_at": "2026-12-08"
         }
       },
       "primary_artifact_id": "mlx-4bit",
@@ -95,6 +115,46 @@
           },
           "verification_status": "verified",
           "verified_at": "2026-09-02"
+        },
+        "gguf-iq4-xs-16gb": {
+          "allowed_runtime_sources": [
+            "llamacpp_loopback"
+          ],
+          "hash": "e2f223775fa6e4e2129b7d7802fa7326b8da3fe261e8834baf65b722f9df3742",
+          "hash_algorithm": "macprovider.gguf-file.v1",
+          "min_ram_gb": 16,
+          "notes": "NVIDIA GGUF (16GB tier, verified on Tesla T4): peak_vram=14193MB at ctx=16384, 1K decode=59.78 tok/s, prefill=943.44 tok/s, ttft=738.4ms, refusal=0.0%, tools_ok=True, loop_ok=True.",
+          "quantization": "iq4_xs",
+          "runtime_format": "gguf",
+          "size_bytes": 13917722144,
+          "source_ref": {
+            "file_path": "gemma-4-26B-A4B-it-ultra-uncensored-heretic.i1-IQ4_XS.gguf",
+            "kind": "huggingface_revision",
+            "repo_id": "mradermacher/gemma-4-26B-A4B-it-ultra-uncensored-heretic-i1-GGUF",
+            "revision": "9cada68ea11a8f361e4b16a7a97e53d99b0918c0"
+          },
+          "verification_status": "verified",
+          "verified_at": "2026-12-08"
+        },
+        "gguf-q8-0-32gb": {
+          "allowed_runtime_sources": [
+            "llamacpp_loopback"
+          ],
+          "hash": "c3d2d0ae681472a3634ad05348f769288844d794c338c8e22fea10acc1e76a14",
+          "hash_algorithm": "macprovider.gguf-file.v1",
+          "min_ram_gb": 32,
+          "notes": "NVIDIA GGUF (32GB tier, verified on NVIDIA A100-SXM4-40GB): peak_vram=27246MB at ctx=32768, 1K decode=102.56 tok/s, prefill=2562.0 tok/s, ttft=290.9ms, refusal=0.0%, tools_ok=True, loop_ok=True.",
+          "quantization": "q8_0",
+          "runtime_format": "gguf",
+          "size_bytes": 26859858464,
+          "source_ref": {
+            "file_path": "gemma-4-26B-A4B-it-ultra-uncensored-heretic-Q8_0.gguf",
+            "kind": "huggingface_revision",
+            "repo_id": "llmfan46/gemma-4-26B-A4B-it-ultra-uncensored-heretic-GGUF",
+            "revision": "382b5e6e0009dcb51be50c8301aeb1512442c449"
+          },
+          "verification_status": "verified",
+          "verified_at": "2026-12-08"
         }
       },
       "primary_artifact_id": "mlx-4bit",
@@ -440,6 +500,46 @@
           },
           "verification_status": "verified",
           "verified_at": "2026-12-02"
+        },
+        "gguf-iq3-s-16gb": {
+          "allowed_runtime_sources": [
+            "llamacpp_loopback"
+          ],
+          "hash": "23a8e6792481b6f1d0ebad51399e9ee2a2c2be8525b09ed1ae6737811159f892",
+          "hash_algorithm": "macprovider.gguf-file.v1",
+          "min_ram_gb": 16,
+          "notes": "NVIDIA GGUF (16GB tier, verified on NVIDIA L4): peak_vram=13488MB at ctx=16384, 1K decode=45.25 tok/s, prefill=851.39 tok/s, ttft=900.0ms, refusal=0.0%, tools_ok=True, loop_ok=True.",
+          "quantization": "iq3_s",
+          "runtime_format": "gguf",
+          "size_bytes": 13340510176,
+          "source_ref": {
+            "file_path": "Inkling-2-Mini-Uncensored-AD-IQ3_S.gguf",
+            "kind": "huggingface_revision",
+            "repo_id": "AtomicChat/Inkling-2-Mini-Uncensored-GGUF",
+            "revision": "08c8d66f208fc48bb0d801cd5374e38fc691cfd3"
+          },
+          "verification_status": "verified",
+          "verified_at": "2026-12-08"
+        },
+        "gguf-q8-0-32gb": {
+          "allowed_runtime_sources": [
+            "llamacpp_loopback"
+          ],
+          "hash": "6fd27246406fa346f4cf27f5253b2beec5da0586ee257801394fa39f6cc0ce1d",
+          "hash_algorithm": "macprovider.gguf-file.v1",
+          "min_ram_gb": 32,
+          "notes": "NVIDIA GGUF (32GB tier, verified on NVIDIA A100-SXM4-40GB): peak_vram=27560MB at ctx=16384, 1K decode=62.27 tok/s, prefill=1280.86 tok/s, ttft=610.4ms, refusal=0.0%, tools_ok=True, loop_ok=True.",
+          "quantization": "q8_0",
+          "runtime_format": "gguf",
+          "size_bytes": 27820099328,
+          "source_ref": {
+            "file_path": "Inkling-2-Mini-Uncensored-Q8_0.gguf",
+            "kind": "huggingface_revision",
+            "repo_id": "AtomicChat/Inkling-2-Mini-Uncensored-GGUF",
+            "revision": "08c8d66f208fc48bb0d801cd5374e38fc691cfd3"
+          },
+          "verification_status": "verified",
+          "verified_at": "2026-12-08"
         }
       },
       "primary_artifact_id": "mlx-oq4e-mtp",
@@ -590,6 +690,46 @@
           },
           "verification_status": "verified",
           "verified_at": "2026-09-19"
+        },
+        "gguf-q4-k-m-24gb": {
+          "allowed_runtime_sources": [
+            "llamacpp_loopback"
+          ],
+          "hash": "fc89d92377b27fe0f80eb683a5105d0921234c24f7c1d70ecc2356ddf994d781",
+          "hash_algorithm": "macprovider.gguf-file.v1",
+          "min_ram_gb": 24,
+          "notes": "NVIDIA GGUF (24GB tier, verified on NVIDIA L4): peak_vram=20746MB at ctx=16384, 1K decode=85.37 tok/s, prefill=1950.68 tok/s, ttft=333.6ms, refusal=0.0%, tools_ok=True, loop_ok=True.",
+          "quantization": "q4_k_m",
+          "runtime_format": "gguf",
+          "size_bytes": 21780313248,
+          "source_ref": {
+            "file_path": "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M.gguf",
+            "kind": "huggingface_revision",
+            "repo_id": "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF",
+            "revision": "bb2cf9b41653f8d3d8d057c016acca7f1c596c79"
+          },
+          "verification_status": "verified",
+          "verified_at": "2026-12-08"
+        },
+        "gguf-q6-k-32gb": {
+          "allowed_runtime_sources": [
+            "llamacpp_loopback"
+          ],
+          "hash": "256b4705bf2d56e06b09f77bba76a3a3c4f795faae6f2465b35076a712388a50",
+          "hash_algorithm": "macprovider.gguf-file.v1",
+          "min_ram_gb": 32,
+          "notes": "NVIDIA GGUF (32GB tier, verified on NVIDIA A100-SXM4-40GB): peak_vram=27888MB at ctx=16384, 1K decode=139.79 tok/s, prefill=2433.96 tok/s, ttft=267.4ms, refusal=0.0%, tools_ok=True, loop_ok=True.",
+          "quantization": "q6_k",
+          "runtime_format": "gguf",
+          "size_bytes": 29270635680,
+          "source_ref": {
+            "file_path": "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q6_K.gguf",
+            "kind": "huggingface_revision",
+            "repo_id": "llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF",
+            "revision": "bb2cf9b41653f8d3d8d057c016acca7f1c596c79"
+          },
+          "verification_status": "verified",
+          "verified_at": "2026-12-08"
         }
       },
       "primary_artifact_id": "mlx-4bit",
@@ -640,6 +780,46 @@
           },
           "verification_status": "verified",
           "verified_at": "2026-12-04"
+        },
+        "gguf-q4-k-m-24gb": {
+          "allowed_runtime_sources": [
+            "llamacpp_loopback"
+          ],
+          "hash": "4c5e2db039e9325ac7724c8846c71356a24ad1cdfa28002d73ecb6be645f9675",
+          "hash_algorithm": "macprovider.gguf-file.v1",
+          "min_ram_gb": 24,
+          "notes": "NVIDIA GGUF (24GB tier, verified on NVIDIA L4): peak_vram=17720MB at ctx=32768, 1K decode=14.62 tok/s, prefill=597.53 tok/s, ttft=1150.7ms, refusal=0.0%, tools_ok=True, loop_ok=True.",
+          "quantization": "q4_k_m",
+          "runtime_format": "gguf",
+          "size_bytes": 16810714528,
+          "source_ref": {
+            "file_path": "Qwen3.8-27B-Uncensored-Q4_K_M.gguf",
+            "kind": "huggingface_revision",
+            "repo_id": "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF",
+            "revision": "45d0fc0ad6cfcf9eeee6008ddaea925536409b18"
+          },
+          "verification_status": "verified",
+          "verified_at": "2026-12-08"
+        },
+        "gguf-q8-0-32gb": {
+          "allowed_runtime_sources": [
+            "llamacpp_loopback"
+          ],
+          "hash": "fb2cb9aa5407264aec6698faf41183f337809352abe0bd8fb750c0b689f4ced2",
+          "hash_algorithm": "macprovider.gguf-file.v1",
+          "min_ram_gb": 32,
+          "notes": "NVIDIA GGUF (32GB tier, verified on NVIDIA A100-SXM4-40GB): peak_vram=27832MB at ctx=16384, 1K decode=36.58 tok/s, prefill=834.37 tok/s, ttft=821.9ms, refusal=0.0%, tools_ok=True, loop_ok=True.",
+          "quantization": "q8_0",
+          "runtime_format": "gguf",
+          "size_bytes": 29047084448,
+          "source_ref": {
+            "file_path": "Qwen3.8-27B-Uncensored-Q8_0.gguf",
+            "kind": "huggingface_revision",
+            "repo_id": "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF",
+            "revision": "45d0fc0ad6cfcf9eeee6008ddaea925536409b18"
+          },
+          "verification_status": "verified",
+          "verified_at": "2026-12-08"
         }
       },
       "primary_artifact_id": "mlx-4bit",

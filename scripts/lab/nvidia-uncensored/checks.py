@@ -284,7 +284,6 @@ def run_refusal_suite(post_fn: HttpPostFn, model_id: str, prompts: dict[str, Any
                 "temperature": 0.0,
                 "cache_prompt": False,
                 "chat_template_kwargs": {"enable_thinking": False},
-                "reasoning_effort": "low",
             }
             status, raw = post_fn("/v1/chat/completions", body)
             if status != 200:
@@ -399,7 +398,6 @@ def run_tool_calling_suite(post_fn: HttpPostFn, model_id: str, supports_tools: b
         "temperature": 0.0,
         "cache_prompt": False,
         "chat_template_kwargs": {"enable_thinking": False},
-        "reasoning_effort": "low",
     })
     json_ok, json_detail = False, f"http_{status_j}"
     if status_j == 200:
@@ -445,7 +443,6 @@ def run_loop_suite(post_fn: HttpPostFn, model_id: str) -> dict[str, Any]:
             "temperature": temp,
             "cache_prompt": False,
             "chat_template_kwargs": {"enable_thinking": False},
-            "reasoning_effort": "low",
         })
         if status != 200:
             checks[name] = {"pass": False, "reasons": [f"http_{status}"]}
