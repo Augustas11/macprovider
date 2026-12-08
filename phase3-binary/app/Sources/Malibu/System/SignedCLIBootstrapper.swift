@@ -838,11 +838,13 @@ enum SignedCLIBootstrapper {
         group.enter()
         q.async {
             outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            try? outPipe.fileHandleForReading.close()
             group.leave()
         }
         group.enter()
         q.async {
             errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            try? errPipe.fileHandleForReading.close()
             group.leave()
         }
         process.waitUntilExit()

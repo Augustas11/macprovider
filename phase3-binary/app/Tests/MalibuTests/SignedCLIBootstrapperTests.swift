@@ -366,12 +366,18 @@ final class SignedCLIBootstrapperTests: XCTestCase {
         try Data("#!/bin/sh\necho 1.8.328\n".utf8).write(to: cliURL)
         _ = Darwin.chmod(cliURL.path, 0o755)
 
-        // Unsigned rejected by default validator
+        // Unsigned/rejected binary fails closed when codesign validator rejects
         XCTAssertNil(
             ProviderCLIResolver.resolve(
                 environment: [:],
                 bundleURL: emptyBundle,
-                homeDirectory: home
+                homeDirectory: home,
+                codesignValidator: { _ in false }
+            )
+        )
+        XCTAssertFalse(
+            ReleaseSigningTrust.validateBinary(
+                at: emptyBundle.appendingPathComponent("nonexistent-cli")
             )
         )
 
