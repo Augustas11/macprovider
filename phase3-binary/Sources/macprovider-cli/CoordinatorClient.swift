@@ -705,6 +705,7 @@ actor CoordinatorClient {
 
     private var inferenceRelay: InferenceRelay?
     private let localUsageStore: LocalUsageStore?
+    private let ehbpIdentity: EHBPServerIdentity
     private static let fleetConversationCacheAuthority = FleetConversationCacheAuthority()
     private let fleetConversationCacheAuthorityOverride: FleetConversationCacheAuthority?
     private var localFleetConversationCacheAuthority: FleetConversationCacheAuthority {
@@ -1059,6 +1060,7 @@ actor CoordinatorClient {
         lifecycleOperationID: String? = nil,
         operatorPausedInitially: Bool = false,
         localUsageStore: LocalUsageStore? = nil,
+        ehbpIdentity: EHBPServerIdentity = EHBPServerIdentity(),
         fleetConversationCacheAuthority: FleetConversationCacheAuthority? = nil,
         watchdogExitPreparation: @escaping @Sendable () -> Void = {},
         // Issue #189: injectable in tests; production uses Darwin.exit(1)
@@ -1116,6 +1118,7 @@ actor CoordinatorClient {
         self.appConfig = config
         self.providerStatus = providerStatus
         self.localUsageStore = localUsageStore
+        self.ehbpIdentity = ehbpIdentity
         self.fleetConversationCacheAuthorityOverride = fleetConversationCacheAuthority
         self.drainTimeoutSeconds = config.drainTimeoutSeconds
         // SPEC-001 v1.1.2 / SPEC-002 v1.0.4 F-2: provider_id is the operator-issued
@@ -2695,6 +2698,7 @@ actor CoordinatorClient {
                 return await runtime.purgeFleetConversation(conversationKey: conversationKey)
             },
             localUsageStore: localUsageStore,
+            ehbpIdentity: ehbpIdentity,
             sendFrame: sendFrame
         )
     }
@@ -8724,6 +8728,7 @@ actor CoordinatorClient {
         }
         appendRelayBlindKeyRecords(to: &payload)
         appendPrivacyKeyRecords(to: &payload)
+        appendEHBPKeyConfig(to: &payload)
         var specDecodeTelemetryMatchesRuntime = true
         var specDecodeTelemetryRuntimeEligible = true
         if warmSwapEnabled {
@@ -9636,6 +9641,7 @@ actor CoordinatorClient {
         warmModelsSessionModels = resolvedCatalog
         appendRelayBlindKeyRecords(to: &message)
         appendPrivacyKeyRecords(to: &message)
+        appendEHBPKeyConfig(to: &message)
         if publishesSupportedModels {
             message["publishes_supported_models"] = true
         }
@@ -9843,6 +9849,7 @@ actor CoordinatorClient {
             message["runtime_source"] = runtimeSource
         }
         appendPrivacyKeyRecords(to: &message)
+        appendEHBPKeyConfig(to: &message)
         let visionSnapshot = await modelRuntime.currentSnapshot()
         Self.appendNativeVisionCapability(
             to: &message, snapshot: visionSnapshot,
@@ -9894,6 +9901,11 @@ actor CoordinatorClient {
         if !records.isEmpty, let claim = privacyPostureResponder.enrollmentClaim() {
             message["privacy_enrollment"] = claim
         }
+    }
+
+    private func appendEHBPKeyConfig(to message: inout [String: Any]) {
+        message["ehbp_key_config"] = ehbpIdentity.configBytes.base64EncodedString()
+        message["ehbp_key_id"] = ehbpIdentity.keyFingerprint
     }
 
     /// Production SE failure exits. `CoordinatorClient.init` returning nil does not stop `serve`.

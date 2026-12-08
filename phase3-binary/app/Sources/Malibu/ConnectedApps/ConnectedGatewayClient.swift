@@ -9,9 +9,52 @@ final class ConnectedRedirectBlocker: NSObject, URLSessionTaskDelegate, @uncheck
     }
 }
 
+private final class ConnectedEHBPKeyCache: @unchecked Sendable {
+    static let shared = ConnectedEHBPKeyCache()
+    private let lock = NSLock()
+    private var entries: [String: EHBPIdentity] = [:]
+
+    func get(key: String) -> EHBPIdentity? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[key]
+    }
+
+    func set(_ identity: EHBPIdentity, for key: String) {
+        lock.lock()
+        entries[key] = identity
+        lock.unlock()
+    }
+
+    func remove(key: String) {
+        lock.lock()
+        entries.removeValue(forKey: key)
+        lock.unlock()
+    }
+
+    func reset() {
+        lock.lock()
+        entries.removeAll()
+        lock.unlock()
+    }
+}
+
 struct ConnectedGatewayClient {
-    var baseURL: URL = ConnectedAppConfiguration.gateway
+    var baseURL: URL
+    private let makeSession: @Sendable () -> URLSession
     static let maximumResponseBytes = 262_144
+
+    init(
+        baseURL: URL = ConnectedAppConfiguration.gateway,
+        makeSession: @escaping @Sendable () -> URLSession = ConnectedGatewayClient.ephemeralSession
+    ) {
+        self.baseURL = baseURL
+        self.makeSession = makeSession
+    }
+
+    static func resetEHBPKeyCache() {
+        ConnectedEHBPKeyCache.shared.reset()
+    }
 
     /// Coding agents send long system prompts and tool schemas: the picker
     /// lists only models that call tools and have at least this context.
@@ -47,10 +90,13 @@ struct ConnectedGatewayClient {
                   seen.insert(id).inserted else { return nil }
             let context = row["max_context_tokens"] as? Int
             let output = row["max_output_tokens"] as? Int
-            let tools = (row["capabilities"] as? [String: Any])?["tools"] as? Bool ?? false
+            let capabilities = row["capabilities"] as? [String: Any]
+            let tools = capabilities?["tools"] as? Bool ?? false
+            let ehbp = capabilities?["ehbp"] as? Bool ?? false
             return ConnectedModel(id: id, contextWindow: context.flatMap { $0 > 0 ? $0 : nil },
                                   maxOutputTokens: output.flatMap { $0 > 0 ? $0 : nil },
-                                  supportsTools: tools)
+                                  supportsTools: tools,
+                                  supportsEHBP: ehbp)
         }.sorted { $0.id < $1.id }
     }
 
@@ -168,8 +214,11 @@ struct ConnectedGatewayClient {
     }
 
     /// Agents share the same fixed-origin, redirect-blocked, bounded gateway path.
-    func complete(body: [String: Any], key: String, swarmContext: SwarmRequestContext? = nil) async throws -> ChatCompletion {
+    func complete(body: [String: Any], key: String, swarmContext: SwarmRequestContext? = nil, useEHBP: Bool = false) async throws -> ChatCompletion {
         defer { NotificationCenter.default.post(name: .malibuBuyerRequestFinished, object: nil) }
+        if useEHBP {
+            return try await completeEHBP(body: body, key: key, swarmContext: swarmContext)
+        }
         let data = try await request(path: "chat/completions", key: key, body: body, swarmContext: swarmContext)
         return try Self.chatCompletion(from: data)
     }
@@ -180,17 +229,17 @@ struct ConnectedGatewayClient {
     func completeStreaming(
         body: [String: Any],
         key: String,
+        swarmContext: SwarmRequestContext? = nil,
+        useEHBP: Bool = false,
         onText: @escaping @MainActor (String) -> Void,
         onReasoning: @escaping @MainActor (String) -> Void
     ) async throws -> ChatCompletion {
         defer { NotificationCenter.default.post(name: .malibuBuyerRequestFinished, object: nil) }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = LocalChatTransport.idleTimeout
-        configuration.timeoutIntervalForResource = LocalChatTransport.resourceTimeout
-        configuration.httpShouldSetCookies = false
-        configuration.urlCredentialStorage = nil
-        configuration.urlCache = nil
-        let session = URLSession(configuration: configuration, delegate: ConnectedRedirectBlocker(), delegateQueue: nil)
+        if useEHBP {
+            return try await completeStreamingEHBP(body: body, key: key, swarmContext: swarmContext,
+                                                   onText: onText, onReasoning: onReasoning)
+        }
+        let session = makeSession()
         defer { session.invalidateAndCancel() }
 
         var urlRequest = URLRequest(url: baseURL.appendingPathComponent("chat/completions"))
@@ -206,26 +255,7 @@ struct ConnectedGatewayClient {
             guard (200 ... 299).contains(http.statusCode) else { throw ConnectedAppsError.http(http.statusCode) }
             let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
             if contentType.hasPrefix("text/event-stream") {
-                var decoder = ChatSSEDecoder()
-                var accumulator = ChatStreamAccumulator()
-                var stall = ChatDataStallGuard(limit: .seconds(LocalChatTransport.idleTimeout))
-                for try await byte in stream {
-                    try Task.checkCancellation()
-                    if byte == 10 { try stall.check() }
-                    if let event = try decoder.feed(byte) {
-                        stall.noteData()
-                        if let fragment = try accumulator.accept(event) {
-                            await onText(fragment)
-                        }
-                        if let thought = accumulator.lastReasoning {
-                            await onReasoning(thought)
-                        }
-                        if accumulator.done {
-                            return try accumulator.result()
-                        }
-                    }
-                }
-                throw ConnectedAppsError.invalidResponse
+                return try await Self.consumeSSEBytes(stream, onText: onText, onReasoning: onReasoning)
             }
             var data = Data()
             for try await byte in stream {
@@ -250,6 +280,263 @@ struct ConnectedGatewayClient {
         } catch {
             throw ConnectedAppsError.network
         }
+    }
+
+    private func completeEHBP(body: [String: Any], key: String, swarmContext: SwarmRequestContext?) async throws -> ChatCompletion {
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+        let model = body["model"] as? String
+        let chatPath = Self.ehbpChatPath(from: baseURL)
+        let bodyData = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await withEHBPRetry(model: model, session: session) { client in
+            let headers = Self.ehbpHeaders(key: key, identity: client.identity, body: body, streaming: false, swarmContext: swarmContext)
+            return try await client.request(method: "POST", path: chatPath, headers: headers, body: bodyData)
+        }
+        guard (200 ... 299).contains(response.statusCode) else { throw ConnectedAppsError.http(response.statusCode) }
+        guard data.count <= Self.maximumResponseBytes else { throw ConnectedAppsError.invalidResponse }
+        return try Self.chatCompletion(from: data)
+    }
+
+    private func completeStreamingEHBP(
+        body: [String: Any],
+        key: String,
+        swarmContext: SwarmRequestContext?,
+        onText: @escaping @MainActor (String) -> Void,
+        onReasoning: @escaping @MainActor (String) -> Void
+    ) async throws -> ChatCompletion {
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+        let model = body["model"] as? String
+        let chatPath = Self.ehbpChatPath(from: baseURL)
+        let bodyData = try JSONSerialization.data(withJSONObject: body)
+        do {
+            let (encryptedStream, response) = try await withEHBPRetry(model: model, session: session) { client in
+                let headers = Self.ehbpHeaders(key: key, identity: client.identity, body: body, streaming: true, swarmContext: swarmContext)
+                return try await client.requestStream(method: "POST", path: chatPath, headers: headers, body: bodyData)
+            }
+            guard (200 ... 299).contains(response.statusCode) else { throw ConnectedAppsError.http(response.statusCode) }
+            let contentType = response.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+            if contentType.hasPrefix("text/event-stream") {
+                return try await Self.consumeSSEChunks(encryptedStream, onText: onText, onReasoning: onReasoning)
+            }
+            var data = Data()
+            for try await chunk in encryptedStream {
+                try Task.checkCancellation()
+                guard data.count + chunk.count <= Self.maximumResponseBytes else { throw ConnectedAppsError.invalidResponse }
+                data.append(chunk)
+            }
+            return try Self.chatCompletion(from: data)
+        } catch let error as ConnectedAppsError {
+            throw error
+        } catch let error as ChatFailure {
+            switch error {
+            case .malformed:
+                throw ConnectedAppsError.invalidResponse
+            default:
+                throw error
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw ConnectedAppsError.network
+        }
+    }
+
+    private static func consumeSSEBytes(
+        _ stream: URLSession.AsyncBytes,
+        onText: @escaping @MainActor (String) -> Void,
+        onReasoning: @escaping @MainActor (String) -> Void
+    ) async throws -> ChatCompletion {
+        var decoder = ChatSSEDecoder()
+        var accumulator = ChatStreamAccumulator()
+        var stall = ChatDataStallGuard(limit: .seconds(LocalChatTransport.idleTimeout))
+        for try await byte in stream {
+            if let completion = try await feedSSEByte(
+                byte, decoder: &decoder, accumulator: &accumulator, stall: &stall,
+                onText: onText, onReasoning: onReasoning
+            ) {
+                return completion
+            }
+        }
+        throw ConnectedAppsError.invalidResponse
+    }
+
+    private static func consumeSSEChunks(
+        _ stream: AsyncThrowingStream<Data, Error>,
+        onText: @escaping @MainActor (String) -> Void,
+        onReasoning: @escaping @MainActor (String) -> Void
+    ) async throws -> ChatCompletion {
+        var decoder = ChatSSEDecoder()
+        var accumulator = ChatStreamAccumulator()
+        var stall = ChatDataStallGuard(limit: .seconds(LocalChatTransport.idleTimeout))
+        for try await chunk in stream {
+            for byte in chunk {
+                if let completion = try await feedSSEByte(
+                    byte, decoder: &decoder, accumulator: &accumulator, stall: &stall,
+                    onText: onText, onReasoning: onReasoning
+                ) {
+                    return completion
+                }
+            }
+        }
+        throw ConnectedAppsError.invalidResponse
+    }
+
+    private static func feedSSEByte(
+        _ byte: UInt8,
+        decoder: inout ChatSSEDecoder,
+        accumulator: inout ChatStreamAccumulator,
+        stall: inout ChatDataStallGuard,
+        onText: @escaping @MainActor (String) -> Void,
+        onReasoning: @escaping @MainActor (String) -> Void
+    ) async throws -> ChatCompletion? {
+        try Task.checkCancellation()
+        if byte == 10 { try stall.check() }
+        guard let event = try decoder.feed(byte) else { return nil }
+        stall.noteData()
+        if let fragment = try accumulator.accept(event) {
+            await onText(fragment)
+        }
+        if let thought = accumulator.lastReasoning {
+            await onReasoning(thought)
+        }
+        return accumulator.done ? try accumulator.result() : nil
+    }
+
+    private func withEHBPRetry<T>(
+        model: String?,
+        session: URLSession,
+        operation: (EHBPClient) async throws -> T
+    ) async throws -> T {
+        let origin = try Self.ehbpOriginURL(from: baseURL)
+        let keysPath = Self.ehbpKeysPath(from: baseURL, model: model)
+        let cacheKey = "\(origin)|\(model ?? "")"
+        do {
+            let client = try await resolveEHBPClient(origin: origin, keysPath: keysPath, cacheKey: cacheKey,
+                                                     session: session, forceRefresh: false)
+            return try await operation(client)
+        } catch let err as EHBPError where err.code == .keyConfigMismatch {
+            ConnectedEHBPKeyCache.shared.remove(key: cacheKey)
+            let freshClient = try await resolveEHBPClient(origin: origin, keysPath: keysPath, cacheKey: cacheKey,
+                                                          session: session, forceRefresh: true)
+            do {
+                return try await operation(freshClient)
+            } catch let retryErr as EHBPError {
+                throw Self.mapEHBPError(retryErr)
+            }
+        } catch let err as EHBPError {
+            if err.code == .invalidKeyConfig {
+                ConnectedEHBPKeyCache.shared.remove(key: cacheKey)
+            }
+            throw Self.mapEHBPError(err)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch let error as ConnectedAppsError {
+            throw error
+        } catch let error as ChatFailure {
+            throw error
+        } catch {
+            throw ConnectedAppsError.network
+        }
+    }
+
+    private func resolveEHBPClient(
+        origin: String,
+        keysPath: String,
+        cacheKey: String,
+        session: URLSession,
+        forceRefresh: Bool
+    ) async throws -> EHBPClient {
+        if !forceRefresh, let cached = ConnectedEHBPKeyCache.shared.get(key: cacheKey) {
+            return EHBPClient(baseURL: origin, identity: cached, session: session)
+        }
+        let discovered = try await EHBPClient.discover(baseURL: origin, keysPath: keysPath,
+                                                       timeoutInterval: 10, session: session)
+        ConnectedEHBPKeyCache.shared.set(discovered.identity, for: cacheKey)
+        return discovered
+    }
+
+    private static func mapEHBPError(_ error: EHBPError) -> ConnectedAppsError {
+        switch error.code {
+        case .keyConfigMismatch:
+            return .http(422)
+        case .invalidKeyConfig, .unsupportedSuite:
+            return .ehbpUnavailable
+        case nil:
+            return .network
+        default:
+            return .invalidResponse
+        }
+    }
+
+    private static func ephemeralSession() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = LocalChatTransport.idleTimeout
+        configuration.timeoutIntervalForResource = LocalChatTransport.resourceTimeout
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration, delegate: ConnectedRedirectBlocker(), delegateQueue: nil)
+    }
+
+    private static func ehbpOriginURL(from baseURL: URL) throws -> String {
+        guard let components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host else {
+            throw ConnectedAppsError.ehbpUnavailable
+        }
+        let port = components.port.map { ":\($0)" } ?? ""
+        return "\(scheme)://\(host)\(port)"
+    }
+
+    private static func ehbpKeysPath(from baseURL: URL, model: String?) -> String {
+        let rawPrefix = baseURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let prefixPath = (rawPrefix.isEmpty || rawPrefix == "v1") ? EHBPProtocol.keysPath : "/\(rawPrefix)/\(EHBPProtocol.keysPath.dropFirst())"
+        var components = URLComponents()
+        components.path = prefixPath
+        if let model, !model.isEmpty {
+            components.queryItems = [URLQueryItem(name: "model", value: model)]
+        }
+        return components.string ?? prefixPath
+    }
+
+    private static func ehbpChatPath(from baseURL: URL) -> String {
+        let endpointURL = baseURL.appendingPathComponent("chat/completions")
+        return URLComponents(url: endpointURL, resolvingAgainstBaseURL: false)?.path ?? "/v1/chat/completions"
+    }
+
+    private static func ehbpHeaders(
+        key: String,
+        identity: EHBPIdentity,
+        body: [String: Any],
+        streaming: Bool,
+        swarmContext: SwarmRequestContext?
+    ) -> [String: String] {
+        var headers: [String: String] = [
+            "Authorization": "Bearer " + key,
+            "Accept": streaming ? "text/event-stream" : "application/json",
+            "Content-Type": "application/json",
+            "X-Malibu-EHBP-Family": "chat_completions",
+            "X-Malibu-EHBP-Key-ID": identity.keyFingerprint,
+            "X-Malibu-Stream": streaming ? "true" : "false",
+        ]
+        if let model = body["model"] as? String, !model.isEmpty {
+            headers["X-Malibu-Model"] = model
+        }
+        if let maxTokens = (body["max_tokens"] as? Int) ?? (body["max_output_tokens"] as? Int), maxTokens > 0 {
+            headers["X-Malibu-Max-Tokens"] = String(maxTokens)
+        }
+        if let swarmContext,
+           SwarmTagValidation.isValid(swarmContext.swarmID),
+           SwarmTagValidation.isValid(swarmContext.seatID) {
+            headers["X-Malibu-Swarm-Id"] = swarmContext.swarmID
+            headers["X-Malibu-Seat-Id"] = swarmContext.seatID
+        }
+        return headers
     }
 
     /// The buyer's own usage, limits and recent requests (#2536).
@@ -311,15 +598,7 @@ struct ConnectedGatewayClient {
     private func request(path: String, key: String, body: [String: Any]?, query: [URLQueryItem] = [], swarmContext: SwarmRequestContext? = nil) async throws -> Data {
         // Production metadata uses the fixed HTTPS gateway. Inference tests use
         // only the fixed loopback consumer and its local token.
-        let configuration = URLSessionConfiguration.ephemeral
-        // Same stall guard as local Chat: a non-streaming agent round can take
-        // minutes. There is no 90 s run limit; the resource limit is a backstop.
-        configuration.timeoutIntervalForRequest = LocalChatTransport.idleTimeout
-        configuration.timeoutIntervalForResource = LocalChatTransport.resourceTimeout
-        configuration.httpShouldSetCookies = false
-        configuration.urlCredentialStorage = nil
-        configuration.urlCache = nil
-        let session = URLSession(configuration: configuration, delegate: ConnectedRedirectBlocker(), delegateQueue: nil)
+        let session = makeSession()
         defer { session.invalidateAndCancel() }
         var url = baseURL.appendingPathComponent(path)
         if !query.isEmpty, var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {

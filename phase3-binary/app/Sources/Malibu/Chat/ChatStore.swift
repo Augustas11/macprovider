@@ -12,15 +12,27 @@ enum ChatRoute: Hashable {
 protocol ChatGateway {
     func chatModels(key: String) async throws -> [ConnectedModel]
     func complete(body: [String: Any], key: String) async throws -> ChatCompletion
+    func complete(body: [String: Any], key: String, useEHBP: Bool) async throws -> ChatCompletion
     func completeStreaming(
         body: [String: Any],
         key: String,
         onText: @escaping @MainActor (String) -> Void,
         onReasoning: @escaping @MainActor (String) -> Void
     ) async throws -> ChatCompletion
+    func completeStreaming(
+        body: [String: Any],
+        key: String,
+        useEHBP: Bool,
+        onText: @escaping @MainActor (String) -> Void,
+        onReasoning: @escaping @MainActor (String) -> Void
+    ) async throws -> ChatCompletion
 }
 
 extension ChatGateway {
+    func complete(body: [String: Any], key: String, useEHBP: Bool) async throws -> ChatCompletion {
+        try await complete(body: body, key: key)
+    }
+
     func completeStreaming(
         body: [String: Any],
         key: String,
@@ -34,6 +46,16 @@ extension ChatGateway {
         if !completion.text.isEmpty { onText(completion.text) }
         return completion
     }
+
+    func completeStreaming(
+        body: [String: Any],
+        key: String,
+        useEHBP: Bool,
+        onText: @escaping @MainActor (String) -> Void,
+        onReasoning: @escaping @MainActor (String) -> Void
+    ) async throws -> ChatCompletion {
+        try await completeStreaming(body: body, key: key, onText: onText, onReasoning: onReasoning)
+    }
 }
 
 /// Keeps gateway calls on the chat actor. The client itself stays nonisolated.
@@ -42,7 +64,10 @@ struct ChatGatewayClient: ChatGateway {
     var base = ConnectedGatewayClient()
     func chatModels(key: String) async throws -> [ConnectedModel] { try await base.chatModels(key: key) }
     func complete(body: [String: Any], key: String) async throws -> ChatCompletion {
-        try await base.complete(body: body, key: key)
+        try await base.complete(body: body, key: key, useEHBP: false)
+    }
+    func complete(body: [String: Any], key: String, useEHBP: Bool) async throws -> ChatCompletion {
+        try await base.complete(body: body, key: key, useEHBP: useEHBP)
     }
     func completeStreaming(
         body: [String: Any],
@@ -50,7 +75,16 @@ struct ChatGatewayClient: ChatGateway {
         onText: @escaping @MainActor (String) -> Void,
         onReasoning: @escaping @MainActor (String) -> Void
     ) async throws -> ChatCompletion {
-        try await base.completeStreaming(body: body, key: key, onText: onText, onReasoning: onReasoning)
+        try await base.completeStreaming(body: body, key: key, useEHBP: false, onText: onText, onReasoning: onReasoning)
+    }
+    func completeStreaming(
+        body: [String: Any],
+        key: String,
+        useEHBP: Bool,
+        onText: @escaping @MainActor (String) -> Void,
+        onReasoning: @escaping @MainActor (String) -> Void
+    ) async throws -> ChatCompletion {
+        try await base.completeStreaming(body: body, key: key, useEHBP: useEHBP, onText: onText, onReasoning: onReasoning)
     }
 }
 
@@ -186,6 +220,16 @@ final class ChatStore: ObservableObject {
             guard let model = networkModels.first(where: { $0.id == id }) else { return false }
             return !ConnectedGatewayClient.agentReady([model]).isEmpty
         }
+    }
+
+    var isSelectedNetworkEHBPCapable: Bool {
+        guard case .network(let id) = route,
+              let model = networkModels.first(where: { $0.id == id }) else { return false }
+        return model.supportsEHBP
+    }
+
+    var isNetworkEHBPActive: Bool {
+        isSelectedNetworkEHBPCapable && settings.isEHBPEnabled
     }
     @Published private(set) var pendingAttachments: [ChatAttachment] = []
     @Published private(set) var pendingApproval: AgentToolApproval?
@@ -722,9 +766,16 @@ final class ChatStore: ObservableObject {
                 if !knowledgeText.isEmpty { throw KnowledgeFailure.localOnly }
                 guard runID == id else { throw CancellationError() }
                 guard workspace == nil || expected.guaranteedTools else { throw ChatFailure.unsupportedTools }
-                activity = workspace == nil ? "Replying on the Malibu network…" : "Working within the selected folder…"
                 round = expected
                 let listed = networkModels.first { $0.id == modelID }
+                let supportsEHBP = listed?.supportsEHBP ?? false
+                if settings.isEHBPEnabled && !supportsEHBP {
+                    throw ChatFailure.ehbpUnavailable
+                }
+                let useEHBP = settings.isEHBPEnabled && supportsEHBP
+                activity = useEHBP
+                    ? (workspace == nil ? "Encrypting via EHBP on the Malibu network…" : "Encrypting EHBP folder request…")
+                    : (workspace == nil ? "Replying on the Malibu network…" : "Working within the selected folder…")
                 let cap = outputCap(for: expected, model: listed)
                 var sampling = settings.sampling
                 sampling.maxTokens = min(sampling.maxTokens, cap)
@@ -735,6 +786,7 @@ final class ChatStore: ObservableObject {
                     response = try await gateway.completeStreaming(
                         body: body,
                         key: try buyerKey(),
+                        useEHBP: useEHBP,
                         onText: { [weak self] fragment in
                             guard let self, self.runID == id,
                                   let index = self.turns.firstIndex(where: { $0.id == id }) else { return }
@@ -747,7 +799,7 @@ final class ChatStore: ObservableObject {
                         }
                     )
                 } else {
-                    response = try await gateway.complete(body: body, key: try buyerKey())
+                    response = try await gateway.complete(body: body, key: try buyerKey(), useEHBP: useEHBP)
                 }
                 noteCitations(knowledgeCitations, on: id)
             } else {

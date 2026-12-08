@@ -20,6 +20,10 @@ struct ChatSettings: Codable, Equatable {
     var sampling = ChatSettings.defaultSampling
     /// Absent in settings saved before MCP. Nil and empty mean no servers.
     var servers: [MCPServerConfiguration]? = nil
+    /// Absent or nil means enabled by default for EHBP-capable network models (#2696).
+    var encryptEHBP: Bool? = nil
+
+    var isEHBPEnabled: Bool { encryptEHBP ?? true }
 
     static var defaultSampling: AgentSampling {
         var sampling = AgentSampling()
@@ -139,6 +143,17 @@ struct ChatSettingsForm: View {
 
             Divider()
 
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Encrypt network chat bodies (EHBP)", isOn: ehbpBinding)
+                    .accessibilityIdentifier("malibu.chat.ehbp-toggle")
+                Text("HPKE-encrypts prompts and replies to the advertised endpoint key. Hardware key attestation is not yet enabled.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("MCP servers")
@@ -205,5 +220,10 @@ struct ChatSettingsForm: View {
     private var stopText: Binding<String> {
         Binding(get: { settings.sampling.stop.joined(separator: ", ") },
                 set: { settings.sampling.stop = AgentSampling.stops(from: $0) })
+    }
+
+    private var ehbpBinding: Binding<Bool> {
+        Binding(get: { settings.isEHBPEnabled },
+                set: { settings.encryptEHBP = $0 })
     }
 }

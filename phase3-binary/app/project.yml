@@ -65,6 +65,11 @@ targets:
       - path: ../Sources/MacProviderCore/LocalUsageStore.swift
       # #2672: shared 0600 local-api.key creation for unified Apps flow.
       - path: ../Sources/MacProviderCore/LocalAPIKeyStore.swift
+      # #2696: shared HPKE HTTP body encryption (EHBP) client/protocol implementation.
+      - path: ../Sources/MacProviderCore/EHBP/EHBPProtocol.swift
+      - path: ../Sources/MacProviderCore/EHBP/EHBPDerive.swift
+      - path: ../Sources/MacProviderCore/EHBP/EHBPIdentity.swift
+      - path: ../Sources/MacProviderCore/EHBP/EHBPClient.swift
     resources:
       # payout-signer is deliberately EXCLUDED here and copied as a directory
       # by the "Bundle payout-signer" post-build step below. XcodeGen 2.45.4's

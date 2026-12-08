@@ -20,6 +20,8 @@ final class AgentModelTransport {
     private let buyerKey: () throws -> String
     private let port: () -> Int?
     private let swarmContext: SwarmRequestContext?
+    private var ehbpSupportedModels: Set<String> = []
+    private var ehbpPinnedModels: Set<String> = []
     init(local: (any ChatTransport)? = nil, gateway: ConnectedGatewayClient = ConnectedGatewayClient(),
          buyerKey: @escaping () throws -> String = ConnectedBuyerKeychain.read,
          port: @escaping () -> Int? = { ProviderConfig.readHTTPPort() },
@@ -36,7 +38,13 @@ final class AgentModelTransport {
             return capability
         case .network:
             let models = try await gateway.models(key: buyerKey())
+            let currentEHBP = Set(models.filter(\.supportsEHBP).map(\.id))
+            ehbpSupportedModels = currentEHBP
+            ehbpPinnedModels.formUnion(currentEHBP)
             guard models.contains(where: { $0.id == agent.model }) else { throw ChatFailure.unsupportedTools }
+            if ehbpPinnedModels.contains(agent.model) && !currentEHBP.contains(agent.model) {
+                throw ChatFailure.ehbpUnavailable
+            }
             return ChatCapability(model: agent.model, generation: nil, guaranteedTools: true)
         }
     }
@@ -53,7 +61,16 @@ final class AgentModelTransport {
             guard !response.truncated else { throw ChatFailure.limit }
             return response
         case .network:
-            return try await gateway.complete(body: body, key: buyerKey(), swarmContext: swarmContext)
+            let useEHBP = ehbpSupportedModels.contains(agent.model)
+            if ehbpPinnedModels.contains(agent.model) && !useEHBP {
+                throw ChatFailure.ehbpUnavailable
+            }
+            return try await gateway.complete(
+                body: body,
+                key: buyerKey(),
+                swarmContext: swarmContext,
+                useEHBP: useEHBP
+            )
         }
     }
 }

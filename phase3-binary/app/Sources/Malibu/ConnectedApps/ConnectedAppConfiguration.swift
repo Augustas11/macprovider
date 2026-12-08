@@ -26,12 +26,15 @@ struct ConnectedModel: Identifiable, Equatable {
     /// The gateway's `capabilities.tools` for this model (#2107); false when
     /// the gateway publishes no capability metadata.
     let supportsTools: Bool
+    /// True when the gateway advertises `capabilities.ehbp` (#2696).
+    let supportsEHBP: Bool
 
-    init(id: String, contextWindow: Int?, maxOutputTokens: Int?, supportsTools: Bool = false) {
+    init(id: String, contextWindow: Int?, maxOutputTokens: Int?, supportsTools: Bool = false, supportsEHBP: Bool = false) {
         self.id = id
         self.contextWindow = contextWindow
         self.maxOutputTokens = maxOutputTokens
         self.supportsTools = supportsTools
+        self.supportsEHBP = supportsEHBP
     }
 }
 
@@ -39,6 +42,7 @@ enum ConnectedAppsError: Error, LocalizedError {
     case unsafeFile, conflict, invalidConfiguration, unavailableMetadata, credential, invalidResponse
     case openCodeSetupUpgrade, launcherSetupUpgrade
     case privacyUnavailable, privacyIdentityUnavailable, privacyBudgetInvalid, privacyConfigurationChanged, privacySetupUpgrade
+    case ehbpUnavailable
     case http(Int), network
     var errorDescription: String? {
         switch self {
@@ -47,6 +51,7 @@ enum ConnectedAppsError: Error, LocalizedError {
         case .privacyBudgetInvalid: "Enter a positive buyer session cap in USD, with at most six decimal places."
         case .privacyConfigurationChanged: "The private endpoint is already running with different buyer settings. Existing sessions keep their original cap; quit Malibu before changing those settings."
         case .privacySetupUpgrade: "This managed profile uses the ordinary gateway. Restore setup, then Preview setup and Set up to use the private endpoint."
+        case .ehbpUnavailable: "End-to-end encrypted key discovery failed for this model. Check connectivity or retry without stale cached keys."
         case .unsafeFile: "Configuration is not a bounded, user-owned regular file in a safe directory."
         case .conflict: "Configuration changed since preview or setup. No restore was performed; preserve your newer edits."
         case .launcherSetupUpgrade: "This managed launcher predates Malibu’s protected key handoff. Choose Restore setup, then Preview setup and Set up before launching. Your buyer key stays in Keychain."
