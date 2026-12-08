@@ -50,7 +50,7 @@ internal() {
   [ "${MACPROVIDER_OPS_ENTRYPOINT:-}" = 1 ] || refuse 'use next --run'
   if [ "${1:-}" = _disable ]; then remote_state disable; return; fi
   [ "${1:-}" = _approve ] || die 'unknown internal command'
-  local url='https://github.com/Augustas11/macprovider/releases/download/v1.8.224'
+  local url='https://github.com/MalibuAI/malibu-apple/releases/download/v1.8.224'
   curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize 1048576 --max-time 60 "$url/pearl-release.json" -o "$OPS_TMP_DIR/release.json"
   curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize 16384 --max-time 60 "$url/pearl-release.json.sig" -o "$OPS_TMP_DIR/release.sig"
   openssl dgst -sha256 -verify "$REPO_ROOT/security/release-signing-public.pem" \

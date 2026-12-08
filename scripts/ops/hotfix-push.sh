@@ -43,7 +43,7 @@
 #     decode_path_digest.py) -> decode_path_digest.py --check
 #   scripts/test-*.sh -> that script; any test file or Makefile -> check-test-wiring.py
 #
-# Env: HOTFIX_PUSH_REMOTE (origin), MACPROVIDER_GH_REPO (Augustas11/macprovider),
+# Env: HOTFIX_PUSH_REMOTE (origin), MACPROVIDER_GH_REPO (MalibuAI/malibu-apple),
 # HOTFIX_PUSH_CI_WAIT_SECONDS (90; how long --cancel-ci waits for the run to appear).
 set -euo pipefail
 
@@ -62,7 +62,7 @@ while [ $# -gt 0 ]; do
 done
 
 REMOTE="${HOTFIX_PUSH_REMOTE:-origin}"
-GH_REPO="${MACPROVIDER_GH_REPO:-Augustas11/macprovider}"
+GH_REPO="${MACPROVIDER_GH_REPO:-MalibuAI/malibu-apple}"
 refuse() { printf 'hotfix-push: REFUSED: %s\n' "$*" >&2; exit 3; }
 log() { printf 'hotfix-push: %s\n' "$*" >&2; }
 

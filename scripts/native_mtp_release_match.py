@@ -112,7 +112,7 @@ def release_directory(repo: pathlib.Path, state: pathlib.Path, explicit: pathlib
              'macprovider-release-discovery.json.sig', 'native-mtp-admission.json',
              'native-mtp-admission.json.sig', f'macprovider-cli-v{version}-darwin-arm64.tar.gz']
     if not all((cache / name).is_file() for name in names):
-        args = ['gh', 'release', 'download', f'v{version}', '-R', 'Augustas11/macprovider', '-D', str(cache), '--clobber']
+        args = ['gh', 'release', 'download', f'v{version}', '-R', 'MalibuAI/malibu-apple', '-D', str(cache), '--clobber']
         for name in names:
             args += ['-p', name]
         run(args, 'release_payload')
@@ -121,12 +121,19 @@ def release_directory(repo: pathlib.Path, state: pathlib.Path, explicit: pathlib
 
 def verify_release(repo: pathlib.Path, directory: pathlib.Path, commit: str, version: str) -> tuple[dict, dict, dict]:
     key = repo / 'security/release-signing-public.pem'
+    allowed_repos = {'MalibuAI/malibu-apple', 'Augustas11/macprovider'}
+    metadata = load_json(directory / 'pearl-release.json')
+    run(['openssl', 'dgst', '-sha256', '-verify', str(key), '-signature', str(directory / 'pearl-release.json.sig'),
+         str(directory / 'pearl-release.json')], 'release_signature')
+    signed_repo = metadata.get('repository')
+    require(metadata['commit'] == commit and metadata['tag'] == f'v{version}' and signed_repo in allowed_repos,
+            'source_commit', 'signed release identity differs')
     discovery = load_module(repo, 'verify-release-discovery-transport')
     head = load_json(directory / 'macprovider-release-discovery.json')
     args = argparse.Namespace(head=directory / 'macprovider-release-discovery.json',
         signature=directory / 'macprovider-release-discovery.json.sig',
         artifact_index=directory / 'compatibility-artifact-index.json', public_key=key,
-        repository='Augustas11/macprovider', target_tag=f'v{version}', target_commit=commit,
+        repository=signed_repo, target_tag=f'v{version}', target_commit=commit,
         minimum_sequence=0, allow_expired=True, openssl='openssl')
     discovery.verify_artifact_index(args)
     discovery.verify_head(args)
@@ -137,16 +144,11 @@ def verify_release(repo: pathlib.Path, directory: pathlib.Path, commit: str, ver
                        ('compatibility_manifest', directory / 'compatibility-set.json')]:
         record = index['artifacts'][role]
         require(record['name'] == path.name and digest(path) == record['sha256'], 'release_payload', f'{role} hash mismatch')
-    run(['openssl', 'dgst', '-sha256', '-verify', str(key), '-signature', str(directory / 'pearl-release.json.sig'),
-         str(directory / 'pearl-release.json')], 'release_signature')
-    metadata = load_json(directory / 'pearl-release.json')
-    require(metadata['commit'] == commit and metadata['tag'] == f'v{version}' and metadata['repository'] == 'Augustas11/macprovider',
-            'source_commit', 'signed release identity differs')
     compatibility = load_module(repo, 'compatibility-set-manifest')
     manifest_path = directory / 'compatibility-set.json'
     manifest = compatibility.validate_envelope(manifest_path.read_bytes(), True)
     compatibility.verify_signature(manifest, key, 'openssl')
-    require(manifest['signed']['release'] == dict(commit=commit, tag=f'v{version}', version=version, repository='Augustas11/macprovider'),
+    require(manifest['signed']['release'] == dict(commit=commit, tag=f'v{version}', version=version, repository=signed_repo),
             'source_commit', 'compatibility manifest differs')
     code = load_module(repo, 'provider-code-identity')
     code.validate_identity(metadata['provider_code_identity'], tag=f'v{version}', binary_version=version)

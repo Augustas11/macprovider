@@ -334,6 +334,13 @@ def compat_repo(item):
     return m.group(1)
 
 
+EQUIVALENT_COMPAT_REPOS = frozenset({"Augustas11/macprovider", "MalibuAI/malibu-apple"})
+
+
+def same_compat_repo(lhs, rhs):
+    return lhs is not None and (lhs == rhs or (lhs in EQUIVALENT_COMPAT_REPOS and rhs in EQUIVALENT_COMPAT_REPOS))
+
+
 def compat_verdict(target, revoked, compat_id):
     """SPEC-002-R004 buyer-serving rejection of compat_id, or ''
     (config.CompatibilitySetConfig.RejectionCode)."""
@@ -342,7 +349,7 @@ def compat_verdict(target, revoked, compat_id):
     repo = compat_repo(compat_id)
     if repo is None:
         return "compatibility_set_invalid"
-    if compat_repo(target) != repo:
+    if not same_compat_repo(compat_repo(target), repo):
         return "compatibility_set_repository_mismatch"
     if compat_id in revoked:
         return "provider_release_revoked"

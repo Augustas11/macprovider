@@ -24,7 +24,7 @@ die() {
 target_tag="$1"
 target_commit="$2"
 transport_tag="$3"
-repository="${GITHUB_REPOSITORY:-Augustas11/macprovider}"
+repository="${GITHUB_REPOSITORY:-MalibuAI/malibu-apple}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/v1855-discovery-bridge.XXXXXX")"
 trap 'rm -rf "$work"' EXIT

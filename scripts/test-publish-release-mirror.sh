@@ -56,7 +56,7 @@ assets = []
 for name in sorted(os.listdir(assets_dir), reverse=True):
     data = open(os.path.join(assets_dir, name), "rb").read()
     assets.append({"name": name, "size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
-                   "browser_download_url": f"https://github.com/Augustas11/macprovider/releases/download/{tag}/{name}"})
+                   "browser_download_url": f"https://github.com/MalibuAI/malibu-apple/releases/download/{tag}/{name}"})
 release = {"tag_name": tag, "draft": draft == "true", "prerelease": prerelease == "true", "assets": assets}
 if edit:
     exec(edit)
@@ -69,7 +69,7 @@ cat > "$BIN/gh" <<EOF
 set -euo pipefail
 case "\$1 \$2" in
   "api -H")
-    [ "\$4" = "repos/Augustas11/macprovider/releases/tags/$TAG" ] || exit 1
+    [ "\$4" = "repos/MalibuAI/malibu-apple/releases/tags/$TAG" ] || exit 1
     cat "$FIXTURE/release.json"
     ;;
   "release download")
@@ -108,7 +108,7 @@ chmod +x "$BIN"/*
 
 run_stage() { # <out-dir> [args...]
   local dir="$1"; shift
-  PATH="$BIN:$PATH" GITHUB_REPOSITORY="Augustas11/macprovider" \
+  PATH="$BIN:$PATH" GITHUB_REPOSITORY="MalibuAI/malibu-apple" \
     bash "$FAKE_ROOT/scripts/publish-release-mirror.sh" --tag "$TAG" --stage-only "$dir" "$@"
 }
 
@@ -160,7 +160,7 @@ expect_refusal() { # <name> <out-dir> [env assignments...] -- [args...]
   [ "${1:-}" != "--" ] || shift
   # Bash 3.2 with nounset rejects expanding an empty array, so append the
   # required environment after optional overrides before expanding it.
-  envs+=("PATH=$BIN:$PATH" "GITHUB_REPOSITORY=Augustas11/macprovider")
+  envs+=("PATH=$BIN:$PATH" "GITHUB_REPOSITORY=MalibuAI/malibu-apple")
   if env "${envs[@]}" \
     bash "$FAKE_ROOT/scripts/publish-release-mirror.sh" --tag "$TAG" --stage-only "$dir" "$@" >/dev/null 2>&1; then
     fail "$name: expected refusal"
@@ -282,7 +282,7 @@ chmod +x "$UP/bin"/* "$REMOTE_BIN"/*
 printf 'dummy key\n' > "$UP/key"
 
 run_upload() {
-  PATH="$UP/bin:$PATH" GITHUB_REPOSITORY="Augustas11/macprovider" \
+  PATH="$UP/bin:$PATH" GITHUB_REPOSITORY="MalibuAI/malibu-apple" \
     MALIBU_DOWNLOAD_SSH_KEY="$UP/key" MALIBU_DOWNLOAD_VPS_HOST=127.0.0.1 MALIBU_DOWNLOAD_WEBROOT="$WEBROOT" \
     MALIBU_DOWNLOAD_KNOWN_HOSTS="$REPO_ROOT/scripts/dist/malibu-download-known_hosts" \
     bash "$FAKE_ROOT/scripts/publish-release-mirror.sh" --tag "$TAG" "$@"

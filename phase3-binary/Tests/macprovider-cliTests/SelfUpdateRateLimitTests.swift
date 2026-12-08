@@ -16,8 +16,8 @@ final class SelfUpdateRateLimitTests: XCTestCase {
     private let mirrorIndex = URL(string: "https://download.malibu.tech/releases/index/v1.9.0.json")!
     private let mirrorChecksums = URL(string: "https://download.malibu.tech/releases/v1.9.0/checksums.txt")!
     private let mirrorSignature = URL(string: "https://download.malibu.tech/releases/v1.9.0/checksums.txt.sig")!
-    private let gitHubChecksums = URL(string: "https://github.com/Augustas11/macprovider/releases/download/v1.9.0/checksums.txt")!
-    private let gitHubSignature = URL(string: "https://github.com/Augustas11/macprovider/releases/download/v1.9.0/checksums.txt.sig")!
+    private let gitHubChecksums = URL(string: "https://github.com/MalibuAI/malibu-apple/releases/download/v1.9.0/checksums.txt")!
+    private let gitHubSignature = URL(string: "https://github.com/MalibuAI/malibu-apple/releases/download/v1.9.0/checksums.txt.sig")!
     private let resetEpoch: TimeInterval = 1_790_000_000
     private var home: URL!
 

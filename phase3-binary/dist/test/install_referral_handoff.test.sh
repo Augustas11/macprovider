@@ -12,7 +12,7 @@ source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 
 capture = 'REFERRAL_CODE_SOURCE_FILE="${MACPROVIDER_REFERRAL_CODE_FILE:-}"'
 unset = "unset MACPROVIDER_REFERRAL_CODE_FILE"
-first_child = 'GITHUB_REPO="${MACPROVIDER_GITHUB_REPO:-Augustas11/macprovider}"'
+first_child = 'GITHUB_REPO="${MACPROVIDER_GITHUB_REPO:-MalibuAI/malibu-apple}"'
 assert capture in source
 assert unset in source
 assert source.index(capture) < source.index(unset) < source.index(first_child)

@@ -34,14 +34,14 @@ unset MACPROVIDER_REPAIR_EXISTING_INSTALL
 unset MACPROVIDER_BUNDLED_CLI
 unset MACPROVIDER_BUNDLED_APP
 
-GITHUB_REPO="${MACPROVIDER_GITHUB_REPO:-Augustas11/macprovider}"
+GITHUB_REPO="${MACPROVIDER_GITHUB_REPO:-MalibuAI/malibu-apple}"
 # Issue #1737: Macs that cannot reach github.com (mainland China) fetch the same
-# release bytes from a byte-identical mirror of Augustas11/macprovider releases:
+# release bytes from a byte-identical mirror of MalibuAI/malibu-apple releases:
 #   $RELEASE_MIRROR_BASE/<tag>/<asset>   every GitHub release asset
 # The mirror is untrusted transport. checksums.txt.sig under the embedded key
 # stays the only authority for every byte, whichever host served it.
 RELEASE_MIRROR_BASE="https://download.malibu.tech/releases"
-RELEASE_MIRROR_REPO="Augustas11/macprovider"
+RELEASE_MIRROR_REPO="MalibuAI/malibu-apple"
 # Hard caps on the bytes streamed from any download host (GitHub or the
 # mirror), enforced while the body streams by capped_download (#2036). The
 # largest release asset is under 50 MB today, so the asset cap leaves ample
@@ -10175,7 +10175,7 @@ latest_release_tag() {
   printf "%s" "$tag"
 }
 
-# The release mirror only carries Augustas11/macprovider; a MACPROVIDER_GITHUB_REPO
+# The release mirror only carries MalibuAI/malibu-apple; a MACPROVIDER_GITHUB_REPO
 # fork never falls back to it.
 release_mirror_enabled() {
   [ "$GITHUB_REPO" = "$RELEASE_MIRROR_REPO" ]
@@ -10421,8 +10421,8 @@ resolve_release_tag() {
   if [ "$acceptance_identity_fields" -ne 0 ] && [ -n "${MACPROVIDER_ACCEPTANCE_ASSET_DIR:-}" ]; then
     [ "$acceptance_identity_fields" -eq 6 ] \
       || die 7 "acceptance candidates require version, candidate/control commits, and run id/attempt together"
-    [ "$GITHUB_REPO" = "Augustas11/macprovider" ] \
-      || die 7 "acceptance candidates are bound to repository Augustas11/macprovider"
+    [ "$GITHUB_REPO" = "MalibuAI/malibu-apple" ] \
+      || die 7 "acceptance candidates are bound to repository MalibuAI/malibu-apple"
     [[ "$MACPROVIDER_ACCEPTANCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
       || die 7 "MACPROVIDER_ACCEPTANCE_COMMIT must be exactly 40 lowercase hex characters"
     [[ "$MACPROVIDER_ACCEPTANCE_CONTROL_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
@@ -10777,7 +10777,7 @@ if not isinstance(value, dict) or set(value) != fields or metadata != canonical:
     raise SystemExit("noncanonical metadata")
 if value.get("schema_version") != "macprovider.acceptance-candidate.v1" or value.get("channel") != "acceptance":
     raise SystemExit("wrong domain")
-if repository != "Augustas11/macprovider" or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+if repository != "MalibuAI/malibu-apple" or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
     raise SystemExit("invalid expected identity")
 if not re.fullmatch(r"[0-9a-f]{40}", candidate_commit) or not re.fullmatch(r"[0-9a-f]{40}", control_commit):
     raise SystemExit("invalid expected identity")
@@ -14553,11 +14553,12 @@ def reject_duplicate_keys(pairs):
 value = json.loads(sys.argv[1], object_pairs_hook=reject_duplicate_keys)
 version = value.get("version")
 compatibility_set_id = value.get("compatibility_set_id")
+allowed_repos = {"MalibuAI/malibu-apple", "Augustas11/macprovider"} if sys.argv[2] == "MalibuAI/malibu-apple" else {sys.argv[2]}
+repo_pattern = "|".join(re.escape(repo) for repo in sorted(allowed_repos))
 identity_match = None
 if isinstance(compatibility_set_id, str):
     identity_match = re.fullmatch(
-        re.escape(sys.argv[2])
-        + r":v([0-9]+\.[0-9]+\.[0-9]+)@[0-9a-f]{40}",
+        rf"(?:{repo_pattern}):v([0-9]+\.[0-9]+\.[0-9]+)@[0-9a-f]{{40}}",
         compatibility_set_id,
     )
 if set(value) != {"compatibility_set_id", "status", "version"} \

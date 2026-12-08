@@ -177,8 +177,8 @@ def fetch_key_status(
 
 def check_actions_proposal(repository: str, *, now: dt.datetime, max_age_hours: float) -> None:
     """Check completed producer output, independent of the proposal's review queue."""
-    if repository != "Augustas11/macprovider":
-        fail("Actions proposal freshness only trusts Augustas11/macprovider")
+    if repository not in {"MalibuAI/malibu-apple", "Augustas11/macprovider"}:
+        fail("Actions proposal freshness only trusts MalibuAI/malibu-apple")
     try:
         from scripts import openrouter_pricing_engine as engine
     except ModuleNotFoundError:

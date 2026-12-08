@@ -49,9 +49,9 @@ print(
 )
 PY
 )
-expected_publication_repository="${MALIBU_PUBLICATION_EXPECTED_REPOSITORY:-Augustas11/macprovider}"
-[[ "$expected_publication_repository" == "Augustas11/macprovider" ]] ||
-  die "Malibu publication is restricted to Augustas11/macprovider"
+expected_publication_repository="${MALIBU_PUBLICATION_EXPECTED_REPOSITORY:-MalibuAI/malibu-apple}"
+[[ "$expected_publication_repository" == "MalibuAI/malibu-apple" || "$expected_publication_repository" == "Augustas11/macprovider" ]] ||
+  die "Malibu publication is restricted to MalibuAI/malibu-apple"
 [[ "$repository" == "$expected_publication_repository" ]] || die "manifest repository is invalid"
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "manifest tag is invalid"
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "manifest commit is invalid"

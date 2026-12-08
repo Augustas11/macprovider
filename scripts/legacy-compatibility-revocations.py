@@ -6,7 +6,7 @@ repository. Releases older than a cutoff are kept off buyer traffic by an
 exact, plain list in compatibility_set.revoked_ids: they still connect
 update-only and receive the recommendation, so they update themselves.
 
-  generate [--below 1.8.207] [--repo Augustas11/macprovider]
+  generate [--below 1.8.207] [--repo MalibuAI/malibu-apple]
       Network (gh, git ls-remote): every non-draft GitHub release whose tag is
       vMAJOR.MINOR.PATCH below the cutoff and that ships compatibility-set.json.
       Its signed.compatibility_set_id must be canonical and equal
@@ -126,7 +126,7 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     g = sub.add_parser("generate")
     g.add_argument("--below", default="1.8.207")
-    g.add_argument("--repo", default="Augustas11/macprovider")
+    g.add_argument("--repo", default="MalibuAI/malibu-apple")
     sub.add_parser("check")
     args = p.parse_args()
     if args.cmd == "generate":

@@ -35,7 +35,7 @@
         "status": {"enum": ["declared", "pending-reconciliation", "deprecated"]},
         "requires_signed_journey_result": {"type": "boolean"},
         "owner": {"type": "string", "pattern": "^@[A-Za-z0-9-]+$"},
-        "issue": {"type": "string", "pattern": "^https://github\\.com/Augustas11/macprovider/issues/[0-9]+$"}
+        "issue": {"type": "string", "pattern": "^https://github\\.com/(?:Augustas11/macprovider|MalibuAI/malibu-apple)/issues/[0-9]+$"}
       }
     }
   }

@@ -89,7 +89,7 @@ for requirement in (
     "darwin-arm64",
     "get.malibu.tech/install.sh",
     "no secrets, no writes, no deploy",
-    "Augustas11/macprovider",
+    "MalibuAI/malibu-apple",
     "--proto '=https'",
     "--proto-redir '=https'",
     "--tlsv1.2",

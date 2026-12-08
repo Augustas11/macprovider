@@ -156,6 +156,13 @@ def block(text, header):
     return start, end
 
 
+EQUIVALENT_COMPAT_REPOS = frozenset({"Augustas11/macprovider", "MalibuAI/malibu-apple"})
+
+
+def same_compat_repo(lhs, rhs):
+    return lhs is not None and (lhs == rhs or (lhs in EQUIVALENT_COMPAT_REPOS and rhs in EQUIVALENT_COMPAT_REPOS))
+
+
 def compat_repo(item):
     """owner/repo of a canonical compatibility_set_id, or None."""
     m = COMPAT_ID.fullmatch(item) if isinstance(item, str) else None
@@ -227,7 +234,7 @@ def plan(text, args, now):
         if not VERSION.match(version):
             raise Refused("bad version")
         repo = compat_repo(new_target)
-        if repo is None or repo != compat_repo(target):
+        if repo is None or not same_compat_repo(repo, compat_repo(target)):
             raise Refused("the new target %s is malformed or not from the current target's repository" % new_target)
         if new_target in [str(x) for x in compat.get("revoked_ids") or []]:
             raise Refused("the new target %s is in compatibility_set.revoked_ids" % new_target)
@@ -242,7 +249,7 @@ def plan(text, args, now):
     if args.revoke:
         existing = [str(x) for x in compat.get("revoked_ids") or []]
         for item in args.revoke:
-            if compat_repo(item) is None or compat_repo(item) != compat_repo(target):
+            if compat_repo(item) is None or not same_compat_repo(compat_repo(item), compat_repo(target)):
                 raise Refused("revocation %s is malformed or not from the target's repository" % item)
             # The target after this edit may not be revoked. With --recommend
             # that is the new target, so revoking the release being moved off

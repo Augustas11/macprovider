@@ -349,14 +349,15 @@ def validate_security_artifact(q: Path, *, repo: Path, source: dict, recipe: dic
     require(type(frozen["run_id"]) is int and frozen["run_id"] > 0 and frozen["source_commit"] == source["source_commit"], "security Actions source/run identity")
     def fetch(endpoint):
         return json.loads(_run(["gh", "api", endpoint]), object_pairs_hook=_pairs)
-    run = fetch(f"repos/Augustas11/macprovider/actions/runs/{frozen['run_id']}")
-    require(run.get("id") == frozen["run_id"] and run.get("head_sha") == frozen["source_commit"] and run.get("status") == "completed" and run.get("conclusion") == "success" and run.get("path") == ".github/workflows/ci.yml" and run.get("repository", {}).get("full_name") == "Augustas11/macprovider", "fresh successful security CI run required")
+    allowed_repos = {"MalibuAI/malibu-apple", "Augustas11/macprovider"}
+    run = fetch(f"repos/MalibuAI/malibu-apple/actions/runs/{frozen['run_id']}")
+    require(run.get("id") == frozen["run_id"] and run.get("head_sha") == frozen["source_commit"] and run.get("status") == "completed" and run.get("conclusion") == "success" and run.get("path") == ".github/workflows/ci.yml" and run.get("repository", {}).get("full_name") in allowed_repos, "fresh successful security CI run required")
     artifacts = frozen["artifacts"]
     require(isinstance(artifacts, list) and len(artifacts) == 4 and [a.get("shard") for a in artifacts] == [1, 2, 3, 4], "all four security CI shards required")
     actual, seen, report_digests = set(), set(), {}
     for item in artifacts:
         require(set(item) == {"shard", "artifact_id", "artifact_sha256"} and type(item["artifact_id"]) is int and item["artifact_id"] > 0, "security artifact binding fields")
-        artifact = fetch(f"repos/Augustas11/macprovider/actions/artifacts/{item['artifact_id']}")
+        artifact = fetch(f"repos/MalibuAI/malibu-apple/actions/artifacts/{item['artifact_id']}")
         name = recipe["security_artifact_name"].format(shard=item["shard"], sha=source["source_commit"])
         require(artifact.get("id") == item["artifact_id"] and artifact.get("name") == name and artifact.get("expired") is False and artifact.get("workflow_run", {}).get("id") == frozen["run_id"] and artifact.get("workflow_run", {}).get("head_sha") == frozen["source_commit"], "fresh security artifact identity mismatch")
         archive_path = q / f"security-tests-{item['shard']}.zip"

@@ -37,7 +37,7 @@
 #                   back to the full --promote-latest path in the same run.
 #
 # Env:
-#   GITHUB_REPOSITORY          must be Augustas11/macprovider (default)
+#   GITHUB_REPOSITORY          must be MalibuAI/malibu-apple (default)
 #   GH_TOKEN                   read access for gh release download
 #   MALIBU_DOWNLOAD_SSH_KEY    path to the Pearl root deploy key (required to upload)
 #   MALIBU_DOWNLOAD_VPS_HOST   Pearl host (required)
@@ -49,7 +49,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-MIRROR_REPOSITORY="Augustas11/macprovider"
+MIRROR_REPOSITORY="MalibuAI/malibu-apple"
 MIRROR_ORIGIN="https://download.malibu.tech"
 COORDINATOR_HEALTHZ="https://coordinator.malibu.tech/healthz"
 INSTALL_SH="$REPO_ROOT/phase3-binary/dist/install.sh"

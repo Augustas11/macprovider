@@ -89,8 +89,13 @@ PY
 
 gh_repo() {
   if [ -n "${MACPROVIDER_GH_REPO:-}" ]; then printf '%s\n' "$MACPROVIDER_GH_REPO"; return; fi
-  git -C "$REPO_ROOT" remote get-url origin 2>/dev/null |
-    sed -E 's#^(git@[^:]+:|https?://[^/]+/)##; s#\.git$##'
+  local repo
+  repo="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null |
+    sed -E 's#^(git@[^:]+:|https?://[^/]+/)##; s#\.git$##')"
+  case "$repo" in
+    Augustas11/macprovider) repo="MalibuAI/malibu-apple" ;;
+  esac
+  printf '%s\n' "$repo"
 }
 
 # http_get URL OUTFILE -> prints HTTP status (000 on transport failure)

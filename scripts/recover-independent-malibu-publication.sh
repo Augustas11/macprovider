@@ -10,7 +10,7 @@ die() {
 [[ "$#" == 1 ]] || die "usage: RELEASE_ID"
 release_id="$1"
 [[ "$release_id" =~ ^[1-9][0-9]*$ ]] || die "release id must be numeric"
-repo="${REPO:-Augustas11/macprovider}"
+repo="${REPO:-MalibuAI/malibu-apple}"
 [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "repository must be owner/name"
 [[ -n "${GH_TOKEN:-}" ]] || die "GH_TOKEN is required"
 

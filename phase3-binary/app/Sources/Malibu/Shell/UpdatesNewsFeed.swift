@@ -69,7 +69,7 @@ private final class UpdatesNewsNoRedirect: NSObject, URLSessionTaskDelegate, @un
 @MainActor
 final class UpdatesNewsStore: ObservableObject {
     static let newsFeedURL = URL(string: "https://www.malibu.tech/news.json")!
-    static let gitHubReleasesURL = URL(string: "https://api.github.com/repos/Augustas11/macprovider/releases?per_page=8")!
+    static let gitHubReleasesURL = URL(string: "https://api.github.com/repos/MalibuAI/malibu-apple/releases?per_page=8")!
 
     @Published private(set) var items: [MalibuNewsItem] = UpdatesNewsStore.bundledHighlights
     @Published private(set) var isRefreshing = false

@@ -10,7 +10,7 @@ final class SelfUpdateTests: XCTestCase {
     func testDefaultReleaseRepositoryMatchesPublicInstaller() {
         XCTAssertEqual(
             SelfUpdate.defaultReleasesAPIURL,
-            "https://api.github.com/repos/Augustas11/macprovider/releases/latest"
+            "https://api.github.com/repos/MalibuAI/malibu-apple/releases/latest"
         )
     }
 

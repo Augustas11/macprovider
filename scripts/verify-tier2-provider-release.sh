@@ -6,7 +6,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-GITHUB_REPO="${GITHUB_REPO:-Augustas11/macprovider}"
+GITHUB_REPO="${GITHUB_REPO:-MalibuAI/malibu-apple}"
 RELEASE_TAG="${RELEASE_TAG:-v1.2.6}"
 INSTALL_SH="${INSTALL_SH:-$REPO_ROOT/phase3-binary/dist/install.sh}"
 CHECKER="${CHECKER:-$REPO_ROOT/scripts/check-tier2-provider-artifact.sh}"
@@ -40,7 +40,7 @@ assessment. This script is read-only against GitHub and does not mutate local
 release state unless KEEP_DOWNLOADS=1 is set.
 
 Environment:
-  GITHUB_REPO                         default: Augustas11/macprovider
+  GITHUB_REPO                         default: MalibuAI/malibu-apple
   RELEASE_TAG                         default: v1.2.6
   INSTALL_SH                          default: phase3-binary/dist/install.sh
   CHECKER                             default: scripts/check-tier2-provider-artifact.sh
