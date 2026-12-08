@@ -268,12 +268,11 @@ struct ProviderDetailsContent: View {
         liveProbeRunning = true
         liveProbeMessage = nil
         Task.detached {
-            let cliURL = Bundle.main.bundleURL
-                .appendingPathComponent("Contents/MacOS/macprovider-cli")
-            guard FileManager.default.isExecutableFile(atPath: cliURL.path) else {
+            guard let cliURL = try? CLIUpdateRunner.resolveExecutableURL(),
+                  FileManager.default.isExecutableFile(atPath: cliURL.path) else {
                 await MainActor.run {
                     liveProbeRunning = false
-                    liveProbeMessage = "Bundled macprovider-cli executable not found."
+                    liveProbeMessage = "Provider CLI is not installed yet. Complete onboarding first."
                 }
                 return
             }

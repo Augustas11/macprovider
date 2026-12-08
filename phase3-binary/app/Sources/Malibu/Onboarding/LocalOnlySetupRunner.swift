@@ -175,8 +175,15 @@ enum LocalOnlySetupRunner {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         onLogLine: @escaping @Sendable @MainActor (String) -> Void
     ) async throws {
-        guard let cliURL = resolveCLIBinary(homeDirectory: homeDirectory) else {
-            throw Error.cliBinaryNotFound
+        let cliURL: URL
+        if let resolved = resolveCLIBinary(homeDirectory: homeDirectory) {
+            cliURL = resolved
+        } else {
+            await onLogLine("[malibu-local] Local runtime not found; downloading signed Malibu CLI + Engine...")
+            cliURL = try await SignedCLIBootstrapper.ensureInstalled(
+                homeDirectory: homeDirectory,
+                onLogLine: onLogLine
+            )
         }
         await onLogLine("[malibu-local] Writing local-only configuration for \(model) on 127.0.0.1:\(port).")
         try ProviderConfig.writeLocalOnlyConfig(model: model, port: port, paths: paths)

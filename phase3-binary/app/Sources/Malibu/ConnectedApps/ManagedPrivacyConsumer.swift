@@ -79,8 +79,10 @@ final class ManagedPrivacyConsumer: ObservableObject {
         }
         starting = true
         defer { starting = false }
-        let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/macprovider-cli")
-        guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw ConnectedAppsError.privacyUnavailable }
+        guard let executable = try? CLIUpdateRunner.resolveExecutableURL(),
+              FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw ConnectedAppsError.privacyUnavailable
+        }
         let child = Process()
         child.executableURL = executable
         child.arguments = ["consume", "run", "--bind", "127.0.0.1", "--port", "11435", "--privacy-class",

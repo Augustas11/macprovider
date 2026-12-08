@@ -635,6 +635,7 @@ enum CLIInstallRunner {
         if let bundled = Bundle.main.url(forResource: "install", withExtension: "sh") {
             return bundled
         }
+        #if DEBUG
         let devRelative = Bundle.main.bundleURL
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -643,6 +644,7 @@ enum CLIInstallRunner {
         if FileManager.default.isReadableFile(atPath: devRelative.path) {
             return devRelative
         }
+        #endif
         throw Error.installScriptNotFound
     }
 
