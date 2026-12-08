@@ -15,6 +15,10 @@ let package = Package(
             name: "MalibuEngineProtocol",
             targets: ["MalibuEngineProtocol"]
         ),
+        .library(
+            name: "MalibuIPCProtocol",
+            targets: ["MalibuIPCProtocol"]
+        ),
         .executable(
             name: "macprovider-cli",
             targets: ["macprovider-cli"]
@@ -383,10 +387,19 @@ let package = Package(
             ]
         ),
         .target(
+            name: "MalibuIPCProtocol",
+            dependencies: [],
+            path: "Sources/MalibuIPCProtocol",
+            swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency")
+            ]
+        ),
+        .target(
             name: "MacProviderCLILib",
             dependencies: [
                 "MacProviderCore",
                 "MalibuEngineProtocol",
+                "MalibuIPCProtocol",
                 "MacProviderImageGen",
                 .product(name: "MLXLLM", package: "mlx-swift-lm"),
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
@@ -437,6 +450,7 @@ let package = Package(
             dependencies: [
                 "MacProviderCore",
                 "MacProviderCLILib",
+                "MalibuIPCProtocol",
                 // Real-model paged-KV parity fixtures (PagedKVParityTests) load MLX models
                 // from the local HF cache and drive the paged gather. Test-target only —
                 // the shipped product dependency set / pins are unchanged.
@@ -471,6 +485,13 @@ let package = Package(
                 .product(name: "NIOEmbedded", package: "swift-nio"),
             ],
             path: "Tests/MalibuEngineProtocolTests"
+        ),
+        .testTarget(
+            name: "MalibuIPCProtocolTests",
+            dependencies: [
+                "MalibuIPCProtocol",
+            ],
+            path: "Tests/MalibuIPCProtocolTests"
         ),
         .testTarget(
             name: "mlx-stage-spikeTests",

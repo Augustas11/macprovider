@@ -259,8 +259,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ) async {
         switch route {
         case .startAgent:
+            // #2735: if a Sparkle update changed the app's CDHash, begin App Attest
+            // rotation on normal startup before advertising attestor readiness.
+            agent.scheduleStartupAppAttestRotationIfNeeded()
             await agent.start()
         case .startAgentAndRepairWatchdog:
+            agent.scheduleStartupAppAttestRotationIfNeeded()
             await agent.start()
             // Starting a healthy provider is safe to do automatically, but
             // reinstalling it can replace the running binary and launchd

@@ -185,10 +185,75 @@ enum InstalledProviderMonitor {
     static let providerLaunchdLabel = "live.malibu.provider"
     static let engineLaunchdLabel = "live.malibu.engine"
 
-    static func launchdEnginePID(
+    /// Queries the live daemon over authenticated `ctl.sock` for process/program
+    /// metadata before falling back to `/bin/launchctl` (#2735).
+    static func serviceStatusViaControlSocket(
+        socketPath: String = ProviderPaths.current.controlSocket.path,
+        timeout: TimeInterval = 0.5
+    ) -> ControlServiceStatusReply? {
+        guard case let .serviceStatusResponse(reply)? = ControlSocketClient.requestSync(
+            .serviceStatusRequest,
+            socketPath: socketPath,
+            timeout: timeout
+        ) else {
+            return nil
+        }
+        return reply
+    }
+
+    /// Asynchronous off-MainActor `ctl.sock` service status query (#2735).
+    static func serviceStatusViaControlSocketAsync(
+        socketPath: String = ProviderPaths.current.controlSocket.path,
+        connectTimeout: TimeInterval = 0.35,
+        responseTimeout: TimeInterval = 1.0
+    ) async -> ControlServiceStatusReply? {
+        guard case let .serviceStatusResponse(reply) = try? await ControlSocketClient.request(
+            .serviceStatusRequest,
+            socketPath: socketPath,
+            connectTimeout: connectTimeout,
+            responseTimeout: responseTimeout
+        ) else {
+            return nil
+        }
+        return reply
+    }
+
+    /// Resolves live provider & engine PIDs off `@MainActor` using authenticated
+    /// `ctl.sock` first, falling back to `/bin/launchctl` off-actor only when
+    /// `ctl.sock` is unreachable or omits a PID (#2735).
+    static func resolveServicePIDs(
+        controlSocketPath: String = ProviderPaths.current.controlSocket.path,
         uid: uid_t = getuid(),
         launchctlURL: URL = URL(fileURLWithPath: "/bin/launchctl")
+    ) async -> (providerPID: Int?, enginePID: Int?) {
+        if let status = await serviceStatusViaControlSocketAsync(socketPath: controlSocketPath),
+           status.providerPID > 0 {
+            if let enginePID = status.enginePID, enginePID > 0 {
+                return (status.providerPID, enginePID)
+            }
+            let fallbackEnginePID = await Task.detached(priority: .utility) {
+                launchdEnginePID(uid: uid, launchctlURL: launchctlURL, controlSocketPath: nil)
+            }.value
+            return (status.providerPID, fallbackEnginePID)
+        }
+        return await Task.detached(priority: .utility) {
+            let provider = launchdServicePID(uid: uid, launchctlURL: launchctlURL, controlSocketPath: nil)
+            let engine = launchdEnginePID(uid: uid, launchctlURL: launchctlURL, controlSocketPath: nil)
+            return (provider, engine)
+        }.value
+    }
+
+    static func launchdEnginePID(
+        uid: uid_t = getuid(),
+        launchctlURL: URL = URL(fileURLWithPath: "/bin/launchctl"),
+        controlSocketPath: String? = nil
     ) -> Int? {
+        if let controlSocketPath,
+           let status = serviceStatusViaControlSocket(socketPath: controlSocketPath),
+           let enginePID = status.enginePID,
+           enginePID > 0 {
+            return enginePID
+        }
         guard let inspection = inspectLaunchdService(
             uid: uid,
             label: engineLaunchdLabel,
@@ -205,8 +270,14 @@ enum InstalledProviderMonitor {
 
     static func launchdServicePID(
         uid: uid_t = getuid(),
-        launchctlURL: URL = URL(fileURLWithPath: "/bin/launchctl")
+        launchctlURL: URL = URL(fileURLWithPath: "/bin/launchctl"),
+        controlSocketPath: String? = nil
     ) -> Int? {
+        if let controlSocketPath,
+           let status = serviceStatusViaControlSocket(socketPath: controlSocketPath),
+           status.providerPID > 0 {
+            return status.providerPID
+        }
         for label in [providerLaunchdLabel, legacyProviderLaunchdLabel] {
             guard let inspection = inspectLaunchdService(
                 uid: uid,

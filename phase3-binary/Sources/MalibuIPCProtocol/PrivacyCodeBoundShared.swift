@@ -2,27 +2,28 @@ import Darwin
 import Foundation
 
 // SPEC-049 §4.13 code-bound evidence and the local attestor channel
-// (SPEC-049-R033, SPEC-049-R035). This one file is compiled into both
-// macprovider-cli and Malibu.app (phase3-binary/app/project.yml), so both
-// sides frame the statement and the channel messages from the same source. It
-// must stay free of types that exist in only one of the two targets.
+// (SPEC-049-R033, SPEC-049-R035). Shared via the `MalibuIPCProtocol` SwiftPM
+// target (and compiled into Malibu.app from the same path in
+// phase3-binary/app/project.yml), so both sides frame the statement and the
+// channel messages from one source. It must stay free of types that exist in
+// only one of the two targets.
 
 /// The §4.13 statement versions. Each has its own attestor channel, signing
 /// domain, and evidence message type, so one never verifies as the other.
-enum PrivacyCodeBoundStatementVersion: String, Sendable {
+public enum PrivacyCodeBoundStatementVersion: String, Sendable {
     /// Asserted over the per-user Unix socket.
     case v1 = "privacy-code-bound-v1"
     /// Asserted over the Mach service (PrivacyCodeBoundMach).
     case v2 = "privacy-code-bound-v2"
 
-    var domain: String {
+    public var domain: String {
         switch self {
         case .v1: return "macprovider/spec049/code-bound/v1"
         case .v2: return "macprovider/spec049/code-bound/v2"
         }
     }
 
-    var evidenceType: String {
+    public var evidenceType: String {
         switch self {
         case .v1: return "privacy_code_bound_evidence"
         case .v2: return "privacy_code_bound_evidence_v2"
@@ -30,64 +31,64 @@ enum PrivacyCodeBoundStatementVersion: String, Sendable {
     }
 }
 
-enum PrivacyCodeBoundConstants {
-    static let privacyClass = "operator_constrained_beta_v1"
-    static let runtimeSigningIdentifier = "live.malibu.provider.cli"
-    static let requestType = "code_bound_assert_request"
-    static let resultType = "code_bound_assert_result"
-    static let statusAsserted = "asserted"
-    static let statusUnavailable = "unavailable"
-    static let channelVersion = 1
+public enum PrivacyCodeBoundConstants {
+    public static let privacyClass = "operator_constrained_beta_v1"
+    public static let runtimeSigningIdentifier = "live.malibu.provider.cli"
+    public static let requestType = "code_bound_assert_request"
+    public static let resultType = "code_bound_assert_result"
+    public static let statusAsserted = "asserted"
+    public static let statusUnavailable = "unavailable"
+    public static let channelVersion = 1
     /// CS_VALID | CS_HARD | CS_KILL | CS_RUNTIME.
-    static let requiredCSFlags: UInt64 = 0x0001_0301
+    public static let requiredCSFlags: UInt64 = 0x0001_0301
     /// CS_ADHOC | CS_GET_TASK_ALLOW | CS_INVALID_ALLOWED | CS_DEBUGGED.
-    static let forbiddenCSFlags: UInt64 = 0x1000_0026
-    static let maxChannelFrameBytes = 16384
-    static let maxAssertionBytes = 2048
-    static let maxEvidenceBytes = 8192
-    static let maxIdentifierBytes = 128
+    public static let forbiddenCSFlags: UInt64 = 0x1000_0026
+    public static let maxChannelFrameBytes = 16384
+    public static let maxAssertionBytes = 2048
+    public static let maxEvidenceBytes = 8192
+    public static let maxIdentifierBytes = 128
     /// The attestor socket, relative to the user's home directory.
-    static let socketRelativePath = "Library/Application Support/Malibu/privacy/attestor.sock"
-    static let unavailableReasons: Set<String> = [
+    public static let socketRelativePath = "Library/Application Support/Malibu/privacy/attestor.sock"
+    public static let unavailableReasons: Set<String> = [
         "unsupported", "no_key", "key_invalid", "peer_rejected", "rate_limited", "invalid_request", "assertion_failed",
     ]
 
-    static func socketURL(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+    public static func socketURL(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
         home.appendingPathComponent(socketRelativePath)
     }
 
-    static func csFlagsAcceptable(_ flags: UInt64) -> Bool {
+    public static func csFlagsAcceptable(_ flags: UInt64) -> Bool {
         flags <= 0xffff_ffff && flags & requiredCSFlags == requiredCSFlags && flags & forbiddenCSFlags == 0
     }
 }
 
-enum PrivacyCodeBoundWireError: Error, Equatable, CustomStringConvertible {
+public enum PrivacyCodeBoundWireError: Error, Equatable, CustomStringConvertible {
     case invalid
 
-    var description: String { "privacy_code_bound_invalid_message" }
+    public var description: String { "privacy_code_bound_invalid_message" }
 }
 
 // MARK: - Request
 
 /// What the runtime asks the attestor to vouch for: §4.13 fields 1..8 minus
 /// the constants. The attestor fills fields 9..14 itself.
-struct PrivacyCodeBoundRequest: Equatable, Sendable {
-    var providerID: String
-    var assignedSession: String
+public struct PrivacyCodeBoundRequest: Equatable, Sendable {
+    public var providerID: String
+    public var assignedSession: String
     /// base64url of the 32-byte posture challenge nonce.
-    var nonce: String
+    public var nonce: String
     /// base64url SHA-256 of the posture framing.
-    var postureDigest: String
+    public var postureDigest: String
     /// Standard base64 of the raw 64-byte X || Y Secure Enclave public key.
-    var sePublicKey: String
+    public var sePublicKey: String
     /// base64url of the raw 32-byte Ed25519 identity public key.
-    var identityPublicKey: String
+    public var identityPublicKey: String
 
-    static let fieldNames: Set<String> = [
+    public static let fieldNames: Set<String> = [
         "type", "version", "provider_id", "assigned_session", "nonce", "posture_digest", "se_public_key", "identity_public_key",
     ]
 
-    var wireObject: [String: Any] {
+    public var wireObject: [String: Any] {
         [
             "type": PrivacyCodeBoundConstants.requestType,
             "version": PrivacyCodeBoundConstants.channelVersion,
@@ -100,7 +101,7 @@ struct PrivacyCodeBoundRequest: Equatable, Sendable {
         ]
     }
 
-    init(providerID: String, assignedSession: String, nonce: String, postureDigest: String, sePublicKey: String, identityPublicKey: String) {
+    public init(providerID: String, assignedSession: String, nonce: String, postureDigest: String, sePublicKey: String, identityPublicKey: String) {
         self.providerID = providerID
         self.assignedSession = assignedSession
         self.nonce = nonce
@@ -110,7 +111,7 @@ struct PrivacyCodeBoundRequest: Equatable, Sendable {
     }
 
     /// Closed decode.
-    init(object: [String: Any]) throws {
+    public init(object: [String: Any]) throws {
         let reader = try PrivacyCodeBoundReader(object, keys: Self.fieldNames)
         guard try reader.string("type") == PrivacyCodeBoundConstants.requestType else { throw PrivacyCodeBoundWireError.invalid }
         try reader.requireVersion()
@@ -125,7 +126,7 @@ struct PrivacyCodeBoundRequest: Equatable, Sendable {
         try validate()
     }
 
-    func validate() throws {
+    public func validate() throws {
         guard cbVisibleASCII(providerID, maxBytes: PrivacyCodeBoundConstants.maxIdentifierBytes),
               cbVisibleASCII(assignedSession, maxBytes: PrivacyCodeBoundConstants.maxIdentifierBytes),
               cbFixed(nonce, count: 32) != nil,
@@ -140,29 +141,29 @@ struct PrivacyCodeBoundRequest: Equatable, Sendable {
 // MARK: - Statement
 
 /// The closed code-bound statement (§4.13), in either version.
-struct PrivacyCodeBoundStatement: Equatable, Sendable {
-    var version: PrivacyCodeBoundStatementVersion
-    var privacyClass: String = PrivacyCodeBoundConstants.privacyClass
-    var providerID: String
-    var assignedSession: String
-    var nonce: String
-    var postureDigest: String
-    var sePublicKey: String
-    var identityPublicKey: String
-    var appAttestKeyID: String
-    var runtimeTeamID: String
-    var runtimeSigningIdentifier: String
-    var runtimeCDHash: String
-    var runtimeCSFlags: UInt64
-    var checkedAtUnix: Int64
+public struct PrivacyCodeBoundStatement: Equatable, Sendable {
+    public var version: PrivacyCodeBoundStatementVersion
+    public var privacyClass: String = PrivacyCodeBoundConstants.privacyClass
+    public var providerID: String
+    public var assignedSession: String
+    public var nonce: String
+    public var postureDigest: String
+    public var sePublicKey: String
+    public var identityPublicKey: String
+    public var appAttestKeyID: String
+    public var runtimeTeamID: String
+    public var runtimeSigningIdentifier: String
+    public var runtimeCDHash: String
+    public var runtimeCSFlags: UInt64
+    public var checkedAtUnix: Int64
 
-    static let fieldNames: Set<String> = [
+    public static let fieldNames: Set<String> = [
         "version", "privacy_class", "provider_id", "assigned_session", "nonce", "posture_digest", "se_public_key",
         "identity_public_key", "app_attest_key_id", "runtime_team_id", "runtime_signing_identifier", "runtime_cdhash",
         "runtime_cs_flags", "checked_at_unix",
     ]
 
-    init(
+    public init(
         version: PrivacyCodeBoundStatementVersion = .v1,
         request: PrivacyCodeBoundRequest,
         appAttestKeyID: String,
@@ -188,7 +189,7 @@ struct PrivacyCodeBoundStatement: Equatable, Sendable {
     }
 
     /// Closed decode of exactly the §4.13 fields.
-    init(object: [String: Any]) throws {
+    public init(object: [String: Any]) throws {
         let r = try PrivacyCodeBoundReader(object, keys: Self.fieldNames)
         guard let version = PrivacyCodeBoundStatementVersion(rawValue: try r.string("version")) else {
             throw PrivacyCodeBoundWireError.invalid
@@ -210,14 +211,14 @@ struct PrivacyCodeBoundStatement: Equatable, Sendable {
         try validate()
     }
 
-    var request: PrivacyCodeBoundRequest {
+    public var request: PrivacyCodeBoundRequest {
         PrivacyCodeBoundRequest(
             providerID: providerID, assignedSession: assignedSession, nonce: nonce,
             postureDigest: postureDigest, sePublicKey: sePublicKey, identityPublicKey: identityPublicKey
         )
     }
 
-    var wireObject: [String: Any] {
+    public var wireObject: [String: Any] {
         [
             "version": version.rawValue,
             "privacy_class": privacyClass,
@@ -236,7 +237,7 @@ struct PrivacyCodeBoundStatement: Equatable, Sendable {
         ]
     }
 
-    func validate() throws {
+    public func validate() throws {
         guard privacyClass == PrivacyCodeBoundConstants.privacyClass,
               cbFixed(appAttestKeyID, count: 32) != nil,
               cbTeamID(runtimeTeamID),
@@ -251,7 +252,7 @@ struct PrivacyCodeBoundStatement: Equatable, Sendable {
     /// The §4.13 signing framing: the domain, then every field in order;
     /// strings u32-framed, the nonce, posture digest and key id as their raw
     /// 32 bytes, the flags as u64 and the time as i64.
-    func framing() throws -> Data {
+    public func framing() throws -> Data {
         try validate()
         guard let nonceBytes = cbFixed(nonce, count: 32),
               let digestBytes = cbFixed(postureDigest, count: 32),
@@ -278,12 +279,12 @@ struct PrivacyCodeBoundStatement: Equatable, Sendable {
 
 // MARK: - Reply
 
-enum PrivacyCodeBoundReply: Equatable, Sendable {
+public enum PrivacyCodeBoundReply: Equatable, Sendable {
     /// `assertion` is canonical base64url of the App Attest assertion object.
     case asserted(statement: PrivacyCodeBoundStatement, assertion: String)
     case unavailable(reason: String)
 
-    var wireObject: [String: Any] {
+    public var wireObject: [String: Any] {
         switch self {
         case let .asserted(statement, assertion):
             return [
@@ -304,7 +305,7 @@ enum PrivacyCodeBoundReply: Equatable, Sendable {
     }
 
     /// Closed decode of either reply shape.
-    init(object: [String: Any]) throws {
+    public init(object: [String: Any]) throws {
         switch object["status"] as? String {
         case PrivacyCodeBoundConstants.statusAsserted:
             let r = try PrivacyCodeBoundReader(object, keys: ["type", "version", "status", "statement", "assertion"])
@@ -331,7 +332,7 @@ enum PrivacyCodeBoundReply: Equatable, Sendable {
 }
 
 /// The §4.13 evidence message for an asserted statement.
-func privacyCodeBoundEvidenceMessage(statement: PrivacyCodeBoundStatement, assertion: String) -> [String: Any] {
+public func privacyCodeBoundEvidenceMessage(statement: PrivacyCodeBoundStatement, assertion: String) -> [String: Any] {
     [
         "type": statement.version.evidenceType,
         "version": 1,
@@ -343,10 +344,10 @@ func privacyCodeBoundEvidenceMessage(statement: PrivacyCodeBoundStatement, asser
 // MARK: - Channel framing
 
 /// u32 big-endian body length (1..16384) followed by canonical JSON.
-enum PrivacyCodeBoundFrame {
-    static let headerBytes = 4
+public enum PrivacyCodeBoundFrame {
+    public static let headerBytes = 4
 
-    static func canonicalJSON(_ object: [String: Any]) throws -> Data {
+    public static func canonicalJSON(_ object: [String: Any]) throws -> Data {
         guard JSONSerialization.isValidJSONObject(object) else { throw PrivacyCodeBoundWireError.invalid }
         do {
             return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
@@ -355,7 +356,7 @@ enum PrivacyCodeBoundFrame {
         }
     }
 
-    static func encode(_ object: [String: Any]) throws -> Data {
+    public static func encode(_ object: [String: Any]) throws -> Data {
         let body = try canonicalJSON(object)
         guard (1...PrivacyCodeBoundConstants.maxChannelFrameBytes).contains(body.count) else {
             throw PrivacyCodeBoundWireError.invalid
@@ -366,7 +367,7 @@ enum PrivacyCodeBoundFrame {
         return frame
     }
 
-    static func bodyLength(header: Data) throws -> Int {
+    public static func bodyLength(header: Data) throws -> Int {
         guard header.count == headerBytes else { throw PrivacyCodeBoundWireError.invalid }
         let bytes = Array(header)
         let length = Int(bytes[0]) << 24 | Int(bytes[1]) << 16 | Int(bytes[2]) << 8 | Int(bytes[3])
@@ -377,7 +378,7 @@ enum PrivacyCodeBoundFrame {
     }
 
     /// Only canonical JSON is accepted, so one message has one encoding.
-    static func decodeBody(_ body: Data) throws -> [String: Any] {
+    public static func decodeBody(_ body: Data) throws -> [String: Any] {
         guard (1...PrivacyCodeBoundConstants.maxChannelFrameBytes).contains(body.count),
               let object = try? JSONSerialization.jsonObject(with: body, options: []) as? [String: Any],
               try canonicalJSON(object) == body else {
@@ -388,7 +389,7 @@ enum PrivacyCodeBoundFrame {
 
     /// One frame followed by zero padding to a 4-byte boundary, which is how a
     /// Mach message carries it.
-    static func decode(paddedFrame data: Data) throws -> [String: Any] {
+    public static func decode(paddedFrame data: Data) throws -> [String: Any] {
         let length = try bodyLength(header: Data(data.prefix(headerBytes)))
         let rest = data.dropFirst(headerBytes)
         let padding = rest.dropFirst(length)
@@ -401,7 +402,7 @@ enum PrivacyCodeBoundFrame {
     /// Whole-frame I/O on a stream socket within one monotonic deadline
     /// (SPEC-049-R035 item 4): every read and write first polls for the time
     /// left, so a peer that drips bytes cannot stretch the exchange.
-    static func write(_ object: [String: Any], to fd: Int32, deadline: DispatchTime) throws {
+    public static func write(_ object: [String: Any], to fd: Int32, deadline: DispatchTime) throws {
         let frame = try encode(object)
         var offset = 0
         try frame.withUnsafeBytes { raw in
@@ -416,7 +417,7 @@ enum PrivacyCodeBoundFrame {
         }
     }
 
-    static func read(from fd: Int32, deadline: DispatchTime) throws -> [String: Any] {
+    public static func read(from fd: Int32, deadline: DispatchTime) throws -> [String: Any] {
         let header = try readExactly(fd, count: headerBytes, deadline: deadline)
         return try decodeBody(try readExactly(fd, count: try bodyLength(header: header), deadline: deadline))
     }
@@ -454,8 +455,8 @@ enum PrivacyCodeBoundFrame {
 
 // MARK: - Encoding helpers
 
-enum PrivacyCodeBoundBase64URL {
-    static func encode(_ data: Data) -> String {
+public enum PrivacyCodeBoundBase64URL {
+    public static func encode(_ data: Data) -> String {
         data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
@@ -463,7 +464,7 @@ enum PrivacyCodeBoundBase64URL {
     }
 
     /// Canonical unpadded base64url only.
-    static func decode(_ text: String) -> Data? {
+    public static func decode(_ text: String) -> Data? {
         guard !text.isEmpty,
               text.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5a) || ($0 >= 0x61 && $0 <= 0x7a) || $0 == 0x2d || $0 == 0x5f }),
               text.utf8.count % 4 != 1 else {
@@ -477,7 +478,7 @@ enum PrivacyCodeBoundBase64URL {
     }
 
     /// App Attest key ids are standard base64 of 32 bytes; the wire uses base64url.
-    static func fromAppAttestKeyID(_ keyID: String) -> String? {
+    public static func fromAppAttestKeyID(_ keyID: String) -> String? {
         guard let data = Data(base64Encoded: keyID), data.count == 32, data.base64EncodedString() == keyID else {
             return nil
         }
@@ -532,27 +533,27 @@ private struct PrivacyCodeBoundReader {
     }
 }
 
-func cbFixed(_ text: String, count: Int) -> Data? {
+public func cbFixed(_ text: String, count: Int) -> Data? {
     guard let data = PrivacyCodeBoundBase64URL.decode(text), data.count == count else { return nil }
     return data
 }
 
-func cbVisibleASCII(_ value: String, maxBytes: Int) -> Bool {
+public func cbVisibleASCII(_ value: String, maxBytes: Int) -> Bool {
     let bytes = Array(value.utf8)
     return !bytes.isEmpty && bytes.count <= maxBytes && bytes.allSatisfy { $0 >= 0x21 && $0 <= 0x7e }
 }
 
-func cbCDHash(_ value: String) -> Bool {
+public func cbCDHash(_ value: String) -> Bool {
     let bytes = Array(value.utf8)
     return bytes.count == 40 && bytes.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
 }
 
-func cbTeamID(_ value: String) -> Bool {
+public func cbTeamID(_ value: String) -> Bool {
     let bytes = Array(value.utf8)
     return bytes.count == 10 && bytes.allSatisfy { ($0 >= 0x41 && $0 <= 0x5a) || ($0 >= 0x30 && $0 <= 0x39) }
 }
 
-extension Data {
+public extension Data {
     mutating func cbAppendUnsigned32(_ value: UInt32) {
         append(contentsOf: [UInt8(value >> 24 & 0xff), UInt8(value >> 16 & 0xff), UInt8(value >> 8 & 0xff), UInt8(value & 0xff)])
     }

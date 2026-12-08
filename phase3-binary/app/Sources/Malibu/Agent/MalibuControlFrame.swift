@@ -1,16 +1,7 @@
 import Foundation
 
-enum ReferralWireDate {
-    static func parse(_ value: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
-    }
-}
-
-// Wire-format mirror of ControlSocketFrame in Sources/macprovider-cli/ControlSocket.swift.
-// Duplicated for P0. Extract to a shared `MacProviderControl` library target so the
-// CLI and the app share one source of truth (SPEC-025 §12 conflict #9 — followup).
+// App-side ControlFrame enum built on the shared `MalibuIPCProtocol` wire
+// types and frame constants (`Sources/MalibuIPCProtocol/ControlSocketFrame.swift`).
 
 enum ControlFrame: Sendable, Equatable {
     case statusRequest
@@ -61,24 +52,13 @@ enum ControlFrame: Sendable, Equatable {
     case referralChallengeCancelRequest
     case referralChallengeCancelAck(status: ReferralStatusProjection?)
     case referralError(operation: ReferralControlOperation, code: ReferralControlErrorCode, retryAfterSeconds: Int?)
-}
 
-enum ReferralControlOperation: String, Sendable, Equatable {
-    case status, challenge, verify, cancel
-}
-
-enum ReferralControlErrorCode: String, Sendable, Equatable {
-    case authenticationRequired = "authentication_required"
-    case featureUnavailable = "feature_unavailable"
-    case rateLimited = "rate_limited"
-    case temporarilyUnavailable = "temporarily_unavailable"
-    case invalidResponse = "invalid_response"
-    case invalidPostURL = "invalid_post_url"
-    case firstServingRequired = "first_serving_required"
-    case challengeUnavailable = "challenge_unavailable"
-    case challengeInvalid = "challenge_invalid"
-    case postNotVerified = "post_not_verified"
-    case referralLocked = "referral_locked"
+    case warmSetRequest(action: String, modelID: String?, contextTokens: Int? = nil, slots: Int? = nil)
+    case warmSetResponse(WarmSetControlReply)
+    case configUpdateRequest(ControlConfigUpdateRequest)
+    case configUpdateResponse(ControlConfigUpdateReply)
+    case serviceStatusRequest
+    case serviceStatusResponse(ControlServiceStatusReply)
 }
 
 enum ControlCodec {
@@ -207,13 +187,45 @@ enum ControlCodec {
             return payload
         case let .referralError(operation, code, retryAfterSeconds):
             var payload: [String: Any] = [
-                "type": "referral_error",
+                "type": ControlSocketFrameType.referralError,
                 "operation": operation.rawValue,
                 "code": code.rawValue,
             ]
             if let retryAfterSeconds { payload["retry_after_seconds"] = retryAfterSeconds }
             return payload
+        case let .warmSetRequest(action, modelID, contextTokens, slots):
+            var payload: [String: Any] = ["type": ControlSocketFrameType.warmSetRequest, "action": action]
+            if let modelID { payload["model_id"] = modelID }
+            if let contextTokens { payload["context_tokens"] = contextTokens }
+            if let slots { payload["slots"] = slots }
+            return payload
+        case let .warmSetResponse(reply):
+            return try encodeCodablePayload(reply, type: ControlSocketFrameType.warmSetResponse)
+        case let .configUpdateRequest(request):
+            return try encodeCodablePayload(request, type: ControlSocketFrameType.configUpdateRequest)
+        case let .configUpdateResponse(reply):
+            return try encodeCodablePayload(reply, type: ControlSocketFrameType.configUpdateResponse)
+        case .serviceStatusRequest:
+            return ["type": ControlSocketFrameType.serviceStatusRequest]
+        case let .serviceStatusResponse(reply):
+            return try encodeCodablePayload(reply, type: ControlSocketFrameType.serviceStatusResponse)
         }
+    }
+
+    private static func encodeCodablePayload<T: Encodable>(_ value: T, type: String) throws -> [String: Any] {
+        let encoded = try JSONEncoder().encode(value)
+        guard var obj = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else {
+            throw DecodeError.malformed
+        }
+        obj["type"] = type
+        return obj
+    }
+
+    private static func decodeCodablePayload<T: Decodable>(_ type: T.Type, from dict: [String: Any]) throws -> T {
+        var copy = dict
+        copy.removeValue(forKey: "type")
+        let data = try JSONSerialization.data(withJSONObject: copy)
+        return try JSONDecoder().decode(type, from: data)
     }
 
     private static func frame(from type: String, dict: [String: Any]) throws -> ControlFrame {
@@ -310,7 +322,7 @@ enum ControlCodec {
                 return .referralChallengeCancelAck(status: try referralStatusValue(status))
             }
             return .referralChallengeCancelAck(status: nil)
-        case "referral_error":
+        case ControlSocketFrameType.referralError:
             guard let operationRaw = dict["operation"] as? String,
                   let operation = ReferralControlOperation(rawValue: operationRaw),
                   let codeRaw = dict["code"] as? String,
@@ -320,6 +332,24 @@ enum ControlCodec {
                 code: code,
                 retryAfterSeconds: intValue(dict["retry_after_seconds"])
             )
+        case ControlSocketFrameType.warmSetRequest:
+            guard let action = dict["action"] as? String else { throw DecodeError.malformed }
+            return .warmSetRequest(
+                action: action,
+                modelID: dict["model_id"] as? String,
+                contextTokens: intValue(dict["context_tokens"]),
+                slots: intValue(dict["slots"])
+            )
+        case ControlSocketFrameType.warmSetResponse:
+            return .warmSetResponse(try decodeCodablePayload(WarmSetControlReply.self, from: dict))
+        case ControlSocketFrameType.configUpdateRequest:
+            return .configUpdateRequest(try decodeCodablePayload(ControlConfigUpdateRequest.self, from: dict))
+        case ControlSocketFrameType.configUpdateResponse:
+            return .configUpdateResponse(try decodeCodablePayload(ControlConfigUpdateReply.self, from: dict))
+        case ControlSocketFrameType.serviceStatusRequest:
+            return .serviceStatusRequest
+        case ControlSocketFrameType.serviceStatusResponse:
+            return .serviceStatusResponse(try decodeCodablePayload(ControlServiceStatusReply.self, from: dict))
         default: throw DecodeError.unknownType(type)
         }
     }

@@ -2008,3 +2008,65 @@ private final class RecordingWarmSetControl: WarmSetControl, @unchecked Sendable
 
     private func record(_ call: String) { lock.lock(); recorded.append(call); lock.unlock() }
 }
+
+final class ControlConfigUpdaterAuditTests: XCTestCase {
+    func testDoesNotWipeInvalidUTF8ConfigOnUpdate() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctl-cfg-audit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let configURL = dir.appendingPathComponent("config.yaml")
+        let corruptBytes = Data([0xFF, 0xFE, 0xFD, 0x80])
+        try corruptBytes.write(to: configURL)
+        _ = Darwin.chmod(configURL.path, 0o600)
+
+        let reply = ControlConfigUpdater.apply(
+            ControlConfigUpdateRequest(action: .clearLocalOnly),
+            configURL: configURL
+        )
+        XCTAssertEqual(reply.status, "failed")
+        XCTAssertEqual(try Data(contentsOf: configURL), corruptBytes)
+    }
+
+    func testRejectsOversizedAndInvalidWarmModelsBeforeWrite() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctl-warm-audit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let configURL = dir.appendingPathComponent("config.yaml")
+        let initial = "model: mlx-community/Qwen3-8B-4bit\n"
+        try initial.write(to: configURL, atomically: true, encoding: .utf8)
+        _ = Darwin.chmod(configURL.path, 0o600)
+
+        let tooMany = (0..<65).map { "org/model-\($0)" }
+        XCTAssertEqual(
+            ControlConfigUpdater.apply(ControlConfigUpdateRequest(action: .setWarmModels, warmModels: tooMany), configURL: configURL).status,
+            "invalid_request"
+        )
+        let tooLong = [String(repeating: "a", count: 257)]
+        XCTAssertEqual(
+            ControlConfigUpdater.apply(ControlConfigUpdateRequest(action: .setWarmModels, warmModels: tooLong), configURL: configURL).status,
+            "invalid_request"
+        )
+        let unicodeSep = ["org/model\u{2028}injected: true"]
+        XCTAssertEqual(
+            ControlConfigUpdater.apply(ControlConfigUpdateRequest(action: .setWarmModels, warmModels: unicodeSep), configURL: configURL).status,
+            "invalid_request"
+        )
+        XCTAssertEqual(try String(contentsOf: configURL, encoding: .utf8), initial)
+    }
+
+    func testUpsertDeduplicatesKeysAndStripsInlineComments() {
+        let yaml = """
+        local_only: true # comment
+        model: "org/a"
+        local_only: true
+        """
+        XCTAssertEqual(ControlConfigUpdater.parseTopLevelValue(named: "local_only", from: yaml), "true")
+        let updated = ControlConfigUpdater.upsertTopLevelLine(named: "local_only", line: "local_only: false", into: yaml)
+        let occurrences = updated.split(separator: "\n").filter { $0.hasPrefix("local_only:") }
+        XCTAssertEqual(occurrences, ["local_only: false"])
+    }
+}

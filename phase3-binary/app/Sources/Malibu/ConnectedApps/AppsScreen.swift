@@ -785,11 +785,13 @@ struct AppsScreen: View {
 
     private func enableLocalAPINow() {
         localKeyError = nil
-        do {
-            localKey = try ProviderConfig.enableLocalAPIKey()
-            Task { await probeLocalCapabilities() }
-        } catch {
-            localKeyError = "Could not create ~/.config/macprovider/local-api.key."
+        Task { @MainActor in
+            do {
+                localKey = try await ProviderConfig.enableLocalAPIKeyViaControlSocketOrLocal()
+                await probeLocalCapabilities()
+            } catch {
+                localKeyError = "Could not create ~/.config/macprovider/local-api.key."
+            }
         }
     }
 

@@ -53,10 +53,10 @@ targets:
           # Resources entries. They are packaged as a folder by the
           # "Bundle payout-signer" post-build step instead.
           - "Resources/payout-signer/**"
-      # SPEC-049 §4.13: the code-bound statement and attestor channel are
-      # framed from one source shared with macprovider-cli.
-      - path: ../Sources/macprovider-cli/PrivacyCodeBoundShared.swift
-      - path: ../Sources/macprovider-cli/PrivacyCodeBoundMach.swift
+      # #2735: shared IPC wire protocol (ctl.sock + SPEC-049 §4.13 attestor
+      # channel) compiled from the MalibuIPCProtocol SwiftPM target shared with
+      # macprovider-cli so both sides cannot drift on wire framing.
+      - path: ../Sources/MalibuIPCProtocol
       # SPEC-001-R017: the config's warm-set keys are edited by one source
       # shared with macprovider-cli.
       - path: ../Sources/macprovider-cli/WarmSetConfigText.swift

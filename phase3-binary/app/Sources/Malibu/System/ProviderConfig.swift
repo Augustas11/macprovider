@@ -223,6 +223,100 @@ enum ProviderConfig {
         return key
     }
 
+    typealias ControlSocketConfigRequester = @Sendable (ControlConfigUpdateRequest, String) async throws -> ControlConfigUpdateReply
+
+    static let defaultControlSocketConfigRequester: ControlSocketConfigRequester = { request, socketPath in
+        let response = try await ControlSocketClient.request(
+            .configUpdateRequest(request),
+            socketPath: socketPath
+        )
+        guard case let .configUpdateResponse(reply) = response else {
+            throw ControlSocketClientRequestError.closed
+        }
+        return reply
+    }
+
+    /// Routes `enableLocalAPIKey` through authenticated `ctl.sock` when the
+    /// daemon is running (#2735), falling back to direct `config.yaml` write
+    /// only when the daemon is stopped/unstarted.
+    @discardableResult
+    static func enableLocalAPIKeyViaControlSocketOrLocal(
+        paths: ProviderPaths = .current,
+        requester: ControlSocketConfigRequester = defaultControlSocketConfigRequester
+    ) async throws -> String {
+        if let reply = try? await requester(
+            ControlConfigUpdateRequest(action: .enableLocalAPIKey),
+            paths.controlSocket.path
+        ), reply.status == "ok",
+           let keyPath = reply.localAPIKeyPath,
+           !keyPath.isEmpty,
+           isSafeLocalAPIKeyReplyPath(keyPath, paths: paths) {
+            return try LocalAPIKeyStore.loadOrCreate(path: keyPath)
+        }
+        return try enableLocalAPIKey(paths: paths)
+    }
+
+    /// Constrains a `ctl.sock`-reported `local_api_key_path` to reside inside
+    /// `paths.configFile.deletingLastPathComponent()` so a compromised or
+    /// misconfigured peer cannot redirect key reads/creates to arbitrary paths.
+    static func isSafeLocalAPIKeyReplyPath(_ rawPath: String, paths: ProviderPaths) -> Bool {
+        let resolvedKeyURL = LocalAPIKeyStore.resolvedURL(path: rawPath)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        let configDirURL = paths.configFile
+            .deletingLastPathComponent()
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        let keyParent = resolvedKeyURL.deletingLastPathComponent().path
+        return keyParent == configDirURL.path && resolvedKeyURL.lastPathComponent == "local-api.key"
+    }
+
+    /// Routes warm-set `warm_models` persistence through authenticated
+    /// `ctl.sock` when the daemon is running (#2735), falling back to local
+    /// `WarmSetConfigText` file mutation only when the daemon is stopped.
+    @discardableResult
+    static func updateWarmModelsViaControlSocketOrLocal(
+        _ warmModels: [String],
+        paths: ProviderPaths = .current,
+        requester: ControlSocketConfigRequester = defaultControlSocketConfigRequester
+    ) async throws -> [String] {
+        if let reply = try? await requester(
+            ControlConfigUpdateRequest(action: .setWarmModels, warmModels: warmModels),
+            paths.controlSocket.path
+        ), reply.status == "ok" {
+            return reply.warmModels ?? warmModels
+        }
+        try paths.ensureDirectories()
+        let lockFD = try acquireConfigMutationLock(paths: paths)
+        defer { releaseConfigMutationLock(lockFD) }
+        var updated = (try? String(contentsOf: paths.configFile, encoding: .utf8)) ?? ""
+        let existingSnapshot = try WarmSetConfigText.read(updated)
+        for old in existingSnapshot.warmModels where !warmModels.contains(where: { WarmSetConfigText.fold($0) == WarmSetConfigText.fold(old) }) {
+            updated = try WarmSetConfigText.removing(old, from: updated)
+        }
+        for modelID in warmModels {
+            updated = try WarmSetConfigText.setting(modelID, limits: nil, in: updated)
+        }
+        try atomicWrite0600(Data(updated.utf8), to: paths.configFile)
+        return (try WarmSetConfigText.read(updated)).warmModels
+    }
+
+    /// Routes `clearLocalOnlyFlagIfPresent` through authenticated `ctl.sock`
+    /// when the daemon is running (#2735), falling back to local file mutation
+    /// when stopped.
+    static func clearLocalOnlyFlagViaControlSocketOrLocal(
+        paths: ProviderPaths = .current,
+        requester: ControlSocketConfigRequester = defaultControlSocketConfigRequester
+    ) async throws {
+        if let reply = try? await requester(
+            ControlConfigUpdateRequest(action: .clearLocalOnly),
+            paths.controlSocket.path
+        ), reply.status == "ok" {
+            return
+        }
+        try clearLocalOnlyFlagIfPresent(paths: paths)
+    }
+
     static func writeLocalOnlyConfig(
         model: String,
         port: Int = 8080,

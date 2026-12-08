@@ -13561,10 +13561,10 @@
         "phase3-binary/app/Sources/Malibu/Agent/PrivacyCodeBoundAttestor.swift:final class PrivacyCodeBoundAttestorServer",
         "phase3-binary/app/Sources/Malibu/Agent/PrivacyCodeBoundAttestor.swift:struct KernelPrivacyCodeBoundPeerInspector",
         "phase3-binary/app/Sources/Malibu/Agent/AppAttestEnrollment.swift:func run(providerID: String) async -> Outcome",
-        "phase3-binary/Sources/macprovider-cli/PrivacyCodeBoundShared.swift:struct PrivacyCodeBoundStatement",
+        "phase3-binary/Sources/MalibuIPCProtocol/PrivacyCodeBoundShared.swift:public struct PrivacyCodeBoundStatement",
         "phase3-binary/Sources/macprovider-cli/PrivacyCodeBound.swift:struct PrivacyCodeBoundSocketAttestor",
         "phase3-binary/Sources/macprovider-cli/PrivacyCodeBound.swift:struct PrivacyCodeBoundMachAttestor",
-        "phase3-binary/Sources/macprovider-cli/PrivacyCodeBoundMach.swift:enum PrivacyCodeBoundMach",
+        "phase3-binary/Sources/MalibuIPCProtocol/PrivacyCodeBoundMach.swift:public enum PrivacyCodeBoundMach",
         "phase3-binary/Sources/macprovider-cli/PrivacyCodeBound.swift:enum PrivacyCodeBoundEvidence",
         "phase3-binary/Sources/macprovider-cli/PrivacyPostureResponder.swift:respondWithCodeBound"
       ],

@@ -186,6 +186,17 @@ struct AppAttestEnrollment: Sendable {
         return unique.map { String(format: "%02x", $0) }.joined()
     }
 
+    /// True when this provider already has an enrolled App Attest key, but the
+    /// running Malibu.app build fingerprint (CDHash/version) differs from the
+    /// enrolled build (e.g., right after a Sparkle UI update). Used on startup
+    /// to rotate before advertising readiness on attestor.sock / Mach v2 (#2735).
+    func needsBuildRotation(providerID: String) -> Bool {
+        guard keyService.isSupported else { return false }
+        guard store.isDone(providerID), store.keyID(providerID) != nil else { return false }
+        guard let currentBuild = buildFingerprint() else { return false }
+        return store.enrolledBuild(providerID) != currentBuild
+    }
+
     func run(providerID: String) async -> Outcome {
         guard keyService.isSupported else { return .unsupported }
         let currentKeyID = store.keyID(providerID)
