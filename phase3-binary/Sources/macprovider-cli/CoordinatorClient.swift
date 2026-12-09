@@ -751,6 +751,8 @@ actor CoordinatorClient {
     // session resets.
     private var currentCoordinatorRecommendation: String?
     private var acceptedRecoveryReobservationInFlight = false
+    private var acceptedRecoveryReobservationTask: Task<Void, Never>?
+    private var acceptedRecoveryReobservationGeneration: UInt64 = 0
     private var lastAcceptedRecoveryReobservation: Date?
     // SPEC-020-R005 (re-audit HIGH-1): the normalized identity of the coordinator
     // recommendation whose PRIMARY (mutating) rail is currently in flight. The
@@ -766,6 +768,7 @@ actor CoordinatorClient {
     private var coordinatorRecommendationGeneration = 0
     private var signedRecoveryInvocationStubbedForTest = false
     #if DEBUG
+    private var signedRecoveryTestHook: (@Sendable () async -> Void)?
     // Test-only trust override, compiled out of release builds so it can never
     // bypass the real autoupdate trust gate in production.
     private var autoupdateTrustOverrideForTest: (@Sendable () -> AutoUpdateTrustState)?
@@ -791,6 +794,7 @@ actor CoordinatorClient {
     private var connectionEpoch: UInt64 = 0
     private var webSocket: ProviderWebSocketTask?
     private var coordinatorSessionAccepted = false
+    private var acceptedSessionCount: UInt64 = 0
     private var runTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     // Stale heartbeats first request a reconnect. Process exit is reserved for
@@ -1442,6 +1446,9 @@ actor CoordinatorClient {
         stopNativeMTPTupleOfferRetry()
         heartbeatTask?.cancel()
         stopHeartbeatWatchdog()
+        acceptedRecoveryReobservationGeneration &+= 1
+        acceptedRecoveryReobservationTask?.cancel()
+        acceptedRecoveryReobservationTask = nil
         admissionPendingReadinessWatchTask?.cancel()
         activeBuyerServingHold = nil
         swapHeartbeatTask?.cancel()
@@ -1731,6 +1738,7 @@ actor CoordinatorClient {
                     compatibilitySetID: installedCompatibilitySetID()
                 )
             }
+            let acceptedBeforeAttempt = acceptedSessionCount
             do {
                 try await connectAndRunOnce()
                 await cleanupConnection()
@@ -1794,6 +1802,11 @@ actor CoordinatorClient {
                 consecutiveAuthProtocolFailures = 0
             } catch {
                 await cleanupConnection()
+                if acceptedSessionCount != acceptedBeforeAttempt {
+                    backoffNanoseconds = reconnectInitialBackoffNanoseconds
+                    failedAttempts = 0
+                    consecutiveAuthProtocolFailures = 0
+                }
                 guard !signalShutdownStarted else { return }
                 // #767: a 4004 version_unsupported close is TERMINAL. Retrying
                 // cannot succeed until the binary is upgraded, and a below-floor
@@ -4579,6 +4592,7 @@ actor CoordinatorClient {
     /// Marks the session accepted without starting the heartbeat task.
     func acceptAssignedSessionForTest(assignedID: String) {
         coordinatorSessionAccepted = true
+        acceptedSessionCount &+= 1
         acceptedAssignedProviderID = assignedID
     }
 
@@ -4797,6 +4811,16 @@ actor CoordinatorClient {
     func stubSignedRecoveryInvocationForTest() {
         signedRecoveryInvocationStubbedForTest = true
     }
+
+    #if DEBUG
+    func setSignedRecoveryTestHookForTest(_ hook: (@Sendable () async -> Void)?) {
+        signedRecoveryTestHook = hook
+    }
+
+    func scheduleAcceptedSessionRecoveryReobservationForTest(now: Date = Date()) {
+        scheduleAcceptedSessionRecoveryReobservationIfDue(now: now)
+    }
+    #endif
 
     func reobserveAcceptedSessionRecoveryForTest(now: Date) async {
         await reobserveAcceptedSessionRecoveryIfDue(now: now)
@@ -5552,6 +5576,7 @@ actor CoordinatorClient {
             catalogReleaseID == nil || payload["catalog_compatible"] as? Bool == true
         )
         coordinatorSessionAccepted = true
+        acceptedSessionCount &+= 1
         if let tier = payload["tier"] as? String {
             print("Coordinator tier: \(tier)")
         }
@@ -7127,9 +7152,9 @@ actor CoordinatorClient {
                     // SPEC-020-R005 (HIGH-1): re-observe a stuck coordinator
                     // recommendation on the periodic tick so the accepted-session
                     // recovery counter can accumulate to the threshold. Self-
-                    // throttled and single-in-flight; a no-op unless accepted and
-                    // a recommendation is pending.
-                    await self?.reobserveAcceptedSessionRecoveryIfDue()
+                    // throttled and single-in-flight; runs off the heartbeat loop
+                    // so signed-recovery downloads never stall keepalives.
+                    await self?.scheduleAcceptedSessionRecoveryReobservationIfDue()
                 } catch {
                     Self.keepaliveDebug("keepalive_send_error error=\(error)")
                     await self?.requestHeartbeatRecovery(generation: generation)
@@ -7557,6 +7582,9 @@ actor CoordinatorClient {
         heartbeatTask?.cancel()
         heartbeatTask = nil
         stopHeartbeatWatchdog()
+        acceptedRecoveryReobservationGeneration &+= 1
+        acceptedRecoveryReobservationTask?.cancel()
+        acceptedRecoveryReobservationTask = nil
     }
 
     func drainForExit(reason: String) async {
@@ -7899,6 +7927,28 @@ actor CoordinatorClient {
     /// is present, routes that observation through the counter. This is what keeps
     /// it from racing the primary rail (HIGH-1) or re-arming after forward progress
     /// via a re-triggered cooldown (HIGH-2).
+    private func scheduleAcceptedSessionRecoveryReobservationIfDue(now: Date = Date()) {
+        guard !signalShutdownStarted, !stopped, coordinatorSessionAccepted else { return }
+        guard acceptedRecoveryReobservationTask == nil, !acceptedRecoveryReobservationInFlight else { return }
+        guard currentCoordinatorRecommendation != nil else { return }
+        if let last = lastAcceptedRecoveryReobservation,
+           now.timeIntervalSince(last) < 300 {
+            return
+        }
+        acceptedRecoveryReobservationGeneration &+= 1
+        let generation = acceptedRecoveryReobservationGeneration
+        acceptedRecoveryReobservationTask = Task { [weak self] in
+            guard let self else { return }
+            await self.reobserveAcceptedSessionRecoveryIfDue(now: now)
+            await self.clearAcceptedRecoveryReobservationTask(generation: generation)
+        }
+    }
+
+    private func clearAcceptedRecoveryReobservationTask(generation: UInt64) {
+        guard acceptedRecoveryReobservationGeneration == generation else { return }
+        acceptedRecoveryReobservationTask = nil
+    }
+
     private func reobserveAcceptedSessionRecoveryIfDue(now: Date = Date()) async {
         guard coordinatorSessionAccepted else { return }
         guard let recommended = currentCoordinatorRecommendation else { return }
@@ -8127,6 +8177,11 @@ actor CoordinatorClient {
         if signedRecoveryInvocationStubbedForTest {
             testSignedRecoveryInvocationCount += 1
             testLastSignedRecoveryWasAcceptedRecovery = acceptedRecovery
+            #if DEBUG
+            if let hook = signedRecoveryTestHook {
+                await hook()
+            }
+            #endif
             return
         }
         // AC-V0.1-R005-4: an accepted-session recovery that still holds a live
