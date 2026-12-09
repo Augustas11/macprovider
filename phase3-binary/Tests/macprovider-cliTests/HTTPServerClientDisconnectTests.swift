@@ -299,9 +299,9 @@ final class HTTPServerClientDisconnectTests: XCTestCase {
             "stream_options": ["include_usage": true],
         ])
         let bodyText = String(decoding: bodyData, as: UTF8.self)
-        let cases: [([String], [ToolCall]?, String)] = [
+        let cases: [([String], [MacProviderCLILib.ToolCall]?, String)] = [
             (["t0", "t1"], nil, "stop"),
-            ([], [ToolCall(id: "call_1", functionName: "lookup", arguments: "{\"q\":\"test\"}")], "tool_calls"),
+            ([], [MacProviderCLILib.ToolCall(id: "call_1", functionName: "lookup", arguments: "{\"q\":\"test\"}")], "tool_calls"),
         ]
 
         for (tokens, toolCalls, expectedFinishReason) in cases {
@@ -486,7 +486,7 @@ private enum DisconnectProbeMode: Sendable {
     /// does when its delivery buffer refuses an event — the post-token half
     /// of `.backpressure`, which is a different outcome.
     case schedulerDeliveryBackpressure(Int)
-    case completeWithEmptyFinishReason([String], toolCalls: [ToolCall]?)
+    case completeWithEmptyFinishReason([String], toolCalls: [MacProviderCLILib.ToolCall]?)
     case schedulerDuplicateMismatch
 }
 
