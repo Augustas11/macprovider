@@ -528,7 +528,7 @@ private actor DisconnectProbeRuntime: ModelRuntimeServing {
     ) async throws -> CompletionResult {
         switch mode {
         case .awaitDisconnect:
-            try await waitForCancel(shouldCancel)
+            return try await waitForCancel(shouldCancel)
         case .schedulerBackpressure:
             throw try XCTUnwrap(ContinuousBatchSchedulerError.backpressure.asAPIError())
         case .schedulerDeliveryBackpressure:
