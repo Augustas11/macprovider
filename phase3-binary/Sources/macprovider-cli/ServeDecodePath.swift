@@ -41,7 +41,9 @@ extension ModelRuntime {
         serialPrefillStride: Bool = false,
         serialPrefillReservesLastToken: Bool = false,
         widePrefillChunkTokens: Int? = nil,
-        prefillTimeShare: Bool = false
+        prefillTimeShare: Bool = false,
+        tokenDeliveryTaskLimit: Int = ContinuousBatchSchedulerConfiguration.productionTokenDeliveryTaskLimit,
+        tokenDeliveryTimeoutNanoseconds: UInt64 = ContinuousBatchSchedulerConfiguration.productionTokenDeliveryTimeoutNanoseconds
     ) -> ContinuousBatchSchedulerConfiguration {
         // The family ceiling is the chunk unless the operator set
         // `prefill_step_size`, which may only lower it (SPEC-038 FR-CB2).
@@ -77,6 +79,8 @@ extension ModelRuntime {
             nativeMTPPromptRowsJoinRaggedPrefill: nativeMTPPromptRowsJoinRaggedPrefill,
             nativeMTPDrafterPromptWindow: nativeMTPDrafterPromptWindow,
             tokenDeliveryBufferLimit: ContinuousBatchSchedulerConfiguration.productionTokenDeliveryBufferLimit,
+            tokenDeliveryTaskLimit: tokenDeliveryTaskLimit,
+            tokenDeliveryTimeoutNanoseconds: tokenDeliveryTimeoutNanoseconds,
             queueWaitTimeoutNanoseconds: Self.queueWaitTimeoutNanoseconds(queueWaitTimeoutMS),
             // The row cap is the served context, not the scheduler's
             // 131,072 test default: a 200k-context provider must batch

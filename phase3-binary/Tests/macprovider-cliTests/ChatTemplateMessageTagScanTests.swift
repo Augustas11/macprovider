@@ -71,7 +71,22 @@ final class ChatTemplateMessageTagScanTests: XCTestCase {
                 XCTAssertTrue(prompt.hasSuffix("<|assistant|><think>"), "\(effort): \(body)")
             }
         }
-        XCTAssertTrue(try render(text, messages: user("[L9] hello")).contains("Reasoning effort: Proteus — [L10]"))
+        let defaultPrompt = try render(text, messages: user("[L9] hello"))
+        XCTAssertFalse(defaultPrompt.contains("Reasoning effort:"))
+        XCTAssertFalse(defaultPrompt.contains("<|system|>"))
+        XCTAssertTrue(defaultPrompt.hasSuffix("<|assistant|><think>"))
+    }
+
+    func testOmittedReasoningEffortStripsDefaultProteusSystemHeader() throws {
+        let text = try rewritten()
+        let minimal = try render(text, messages: user("hello"))
+        XCTAssertEqual(minimal, "[gMASK]<sop><|user|>hello<|assistant|><think>")
+
+        let withSystem = try render(text, messages: [
+            ["role": "system", "content": "Be brief."],
+            ["role": "user", "content": "hello"],
+        ])
+        XCTAssertEqual(withSystem, "[gMASK]<sop><|system|>Be brief.<|user|>hello<|assistant|><think>")
     }
 
     func testTemplateVariablesStillDisableThinking() throws {
@@ -88,7 +103,10 @@ final class ChatTemplateMessageTagScanTests: XCTestCase {
         let text = try rewritten()
         XCTAssertNotEqual(text, original)
         let messages = toolTurn("plain result") + [["role": "assistant", "content": "Done."], ["role": "user", "content": "Again."]]
-        for effort in [nil, "low", "high"] as [String?] {
+        let defaultTools = try render(text, messages: messages, tools: [Self.tool], effort: nil)
+        XCTAssertFalse(defaultTools.contains("Reasoning effort: Proteus — [L10]"))
+        XCTAssertFalse(defaultTools.hasPrefix("[gMASK]<sop><|system|>Reasoning effort:"))
+        for effort in ["low", "high", "max"] as [String?] {
             XCTAssertEqual(try render(text, messages: messages, tools: [Self.tool], effort: effort),
                            try render(original, messages: messages, tools: [Self.tool], effort: effort))
         }

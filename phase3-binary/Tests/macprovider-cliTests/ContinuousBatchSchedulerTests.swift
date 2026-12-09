@@ -2611,6 +2611,31 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
         XCTAssertEqual(delivered.tokens, [0, 1], "the racing offer must be delivered, in order")
     }
 
+    func testActiveDrainProgressExtendsDeliveryTimeoutUnderLoad() async throws {
+        let delivered = DeliveredTokenLog()
+        let delivery = ContinuousBatchTokenDelivery(
+            bufferLimit: 32,
+            timeoutNanoseconds: 30_000_000,
+            capacity: ContinuousBatchTokenDeliveryCapacity(limit: 4),
+            sink: { event in
+                try? await Task.sleep(nanoseconds: 10_000_000)
+                delivered.append(event.token)
+            }
+        )
+        for token in 0..<10 {
+            XCTAssertTrue(delivery.offer(Self.deliveryEvent(token: token)))
+        }
+        let terminal = expectation(description: "slow active drain finishes without timing out")
+        let outcome = DeliveredTokenLog()
+        delivery.finish(afterDraining: { completedBeforeTimeout in
+            outcome.append(completedBeforeTimeout ? 1 : 0)
+            terminal.fulfill()
+        })
+        await fulfillment(of: [terminal], timeout: 5)
+        XCTAssertEqual(outcome.tokens, [1], "active drain making progress must not trip stall timeout")
+        XCTAssertEqual(delivered.tokens, Array(0..<10))
+    }
+
     private static func deliveryEvent(token: Int) -> ContinuousBatchSchedulerTokenEvent {
         ContinuousBatchSchedulerTokenEvent(
             requestID: "race",

@@ -2389,9 +2389,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     Task { await modelRuntime.unregisterInFlight(handle.registrationID) }
                 }
                 await idlePrewarmer?.cancelInflightPrewarm()
-                if externalTenant != nil {
-                    externalTokenTracker.recordPromptFloor(Self.conservativeExternalPromptTokenFloor(request))
-                }
+                externalTokenTracker.recordPromptFloor(Self.conservativeExternalPromptTokenFloor(request))
                 try await modelRuntime.preflight(request, with: handle)
 
                 writer.startSSE(extraHeaders: Self.streamingTrailerHeadHeaders(settlementMetadata: settlementMetadata) + [
@@ -2445,9 +2443,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         emittedBuyerToken.set()
                         switch chunk {
                         case .content(let text):
-                            if externalTenant != nil {
-                                externalTokenTracker.noteStreamedCharacters(text.count)
-                            }
+                            externalTokenTracker.noteStreamedCharacters(text.count)
                             writer.writeSSEJSON(
                                 Self.chatCompletionChunk(
                                     id: id,
@@ -2458,9 +2454,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                                 )
                             )
                         case .reasoning(let text):
-                            if externalTenant != nil {
-                                externalTokenTracker.noteStreamedCharacters(text.count)
-                            }
+                            externalTokenTracker.noteStreamedCharacters(text.count)
                             writer.writeSSEJSON(
                                 Self.chatCompletionChunk(
                                     id: id,
@@ -2471,11 +2465,9 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                                 )
                             )
                         case .toolCallDelta(let toolDelta):
-                            if externalTenant != nil {
-                                externalTokenTracker.noteStreamedCharacters(
-                                    (toolDelta.functionName?.count ?? 0) + (toolDelta.arguments?.count ?? 0)
-                                )
-                            }
+                            externalTokenTracker.noteStreamedCharacters(
+                                (toolDelta.functionName?.count ?? 0) + (toolDelta.arguments?.count ?? 0)
+                            )
                             if toolCallOpenEmitted.setIfUnset() {
                                 let unixMs = Int64(Date().timeIntervalSince1970 * 1000)
                                 writer.writeRawSSE(": macprovider_tool_call_open unix_ms=\(unixMs)\n\n")
@@ -2543,13 +2535,16 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     )
                 }
 
+                let terminalFinishReason = completion.finishReason.isEmpty
+                    ? (completion.toolCalls?.isEmpty == false ? "tool_calls" : "stop")
+                    : completion.finishReason
                 writer.writeSSEJSON(
                     Self.chatCompletionChunk(
                         id: id,
                         created: created,
                         model: request.model,
                         delta: [:],
-                        finishReason: completion.finishReason,
+                        finishReason: terminalFinishReason,
                         stopSequence: writer.messagesAdapter != nil ? completion.stopSequence : nil
                     )
                 )
@@ -2580,7 +2575,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         request: request,
                         outputContent: completion.content,
                         outputToolCalls: completion.toolCalls,
-                        finishReason: completion.finishReason,
+                        finishReason: terminalFinishReason,
                         promptTokens: Int64(completion.promptTokens),
                         ttftMs: ttftMs,
                         tokensOut: Int64(completion.generatedCompletionTokens),
@@ -2624,8 +2619,15 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 if disconnect.isDisconnected {
                     writer.close()
                 } else if sseStarted {
-                    writer.writeSSEJSON(preempted.envelope)
-                    writer.writeSSEDone()
+                    Self.emitDirectSSEErrorTerminal(
+                        writer: writer,
+                        id: id,
+                        created: created,
+                        model: request.model,
+                        finishReason: "error",
+                        errorEnvelope: preempted.envelope,
+                        usage: Self.streamErrorUsage(tracked: externalTokenTracker.snapshot(), billedUsage: nil)
+                    )
                 } else {
                     writer.writeAPIError(preempted)
                 }
@@ -2640,14 +2642,26 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     // cannot be a response header. It goes in the terminal
                     // error payload itself — see `sseErrorEnvelope` — and
                     // also rides the trailer channel for raw readers.
-                    writer.writeSSEJSON(RouterHandler.sseErrorEnvelope(
-                        error,
-                        retryAfterSeconds: writer.retryAfterSeconds
-                    ))
-                    writer.writeSSEDone(trailers: RouterHandler.retryGuidanceHeaders(
-                        code: error.code,
-                        seconds: writer.retryAfterSeconds
-                    ))
+                    let errorFinishReason = ["response_byte_cap_exceeded", "stream_output_exceeded"].contains(error.code)
+                        ? "length"
+                        : "error"
+                    Self.emitDirectSSEErrorTerminal(
+                        writer: writer,
+                        id: id,
+                        created: created,
+                        model: request.model,
+                        finishReason: errorFinishReason,
+                        skipOpenAITerminalChunks: error.code == "buyer_cancelled",
+                        errorEnvelope: RouterHandler.sseErrorEnvelope(
+                            error,
+                            retryAfterSeconds: writer.retryAfterSeconds
+                        ),
+                        usage: Self.streamErrorUsage(tracked: externalTokenTracker.snapshot(), billedUsage: error.billedUsage),
+                        trailers: RouterHandler.retryGuidanceHeaders(
+                            code: error.code,
+                            seconds: writer.retryAfterSeconds
+                        )
+                    )
                 } else {
                     writer.writeAPIError(error)
                 }
@@ -2691,8 +2705,15 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 }
                 await releaseArbiterIfNeeded()
                 if sseStarted {
-                    writer.writeSSEJSON(Self.swapDrainTimeoutEnvelope())
-                    writer.writeSSEDone()
+                    Self.emitDirectSSEErrorTerminal(
+                        writer: writer,
+                        id: id,
+                        created: created,
+                        model: request.model,
+                        finishReason: "error",
+                        errorEnvelope: Self.swapDrainTimeoutEnvelope(),
+                        usage: Self.streamErrorUsage(tracked: externalTokenTracker.snapshot(), billedUsage: nil)
+                    )
                 } else {
                     writer.writeJSON(status: .serviceUnavailable, body: Self.swapDrainTimeoutEnvelope())
                 }
@@ -2707,8 +2728,15 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                 )
                 await releaseArbiterIfNeeded()
                 if sseStarted {
-                    writer.writeSSEJSON(apiError.envelope)
-                    writer.writeSSEDone()
+                    Self.emitDirectSSEErrorTerminal(
+                        writer: writer,
+                        id: id,
+                        created: created,
+                        model: request.model,
+                        finishReason: "error",
+                        errorEnvelope: apiError.envelope,
+                        usage: Self.streamErrorUsage(tracked: externalTokenTracker.snapshot(), billedUsage: apiError.billedUsage)
+                    )
                 } else {
                     writer.writeAPIError(apiError)
                 }
@@ -2814,6 +2842,66 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         body["retry_after"] = retryAfterSeconds
         envelope["error"] = body
         return envelope
+    }
+
+    private static func streamErrorUsage(
+        tracked: (promptTokens: Int, completionTokens: Int),
+        billedUsage: APIError.BilledUsage?
+    ) -> [String: Any] {
+        if let billedUsage {
+            var usage: [String: Any] = [
+                "prompt_tokens": billedUsage.promptTokens,
+                "cached_prompt_tokens": billedUsage.cachedPromptTokens,
+                "completion_tokens": billedUsage.completionTokens,
+                "total_tokens": billedUsage.promptTokens + billedUsage.completionTokens,
+            ]
+            if billedUsage.reasoningTokens > 0 {
+                usage["completion_tokens_details"] = ["reasoning_tokens": billedUsage.reasoningTokens]
+            }
+            return usage
+        }
+        let promptTokens = max(0, tracked.promptTokens)
+        let completionTokens = max(0, tracked.completionTokens)
+        return [
+            "prompt_tokens": promptTokens,
+            "cached_prompt_tokens": 0,
+            "completion_tokens": completionTokens,
+            "total_tokens": promptTokens + completionTokens,
+        ]
+    }
+
+    private static func emitDirectSSEErrorTerminal(
+        writer: ResponseWriter,
+        id: String,
+        created: Int,
+        model: String,
+        finishReason: String,
+        skipOpenAITerminalChunks: Bool = false,
+        errorEnvelope: Any,
+        usage: [String: Any],
+        trailers: [(String, String)] = []
+    ) {
+        if !skipOpenAITerminalChunks && writer.messagesAdapter == nil && writer.responsesAdapter == nil {
+            writer.writeSSEJSON(
+                chatCompletionChunk(
+                    id: id,
+                    created: created,
+                    model: model,
+                    delta: [:],
+                    finishReason: finishReason
+                )
+            )
+            writer.writeSSEJSON([
+                "id": id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [],
+                "usage": usage,
+            ])
+        }
+        writer.writeSSEJSON(errorEnvelope)
+        writer.writeSSEDone(trailers: trailers)
     }
 
     /// `Retry-After` for a queue-pressure rejection, empty for anything else.

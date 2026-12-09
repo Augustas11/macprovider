@@ -599,6 +599,12 @@ struct ContinuousBatchSchedulerConfiguration: Sendable, Equatable {
     /// initializer default of 16.
     static let productionTokenDeliveryBufferLimit = 8_192
 
+    /// Production token delivery worker limit and stall timeout. Higher than test
+    /// defaults so concurrent active streams draining long replies do not hit
+    /// delivery backpressure or spurious 5s timeouts under load.
+    static let productionTokenDeliveryTaskLimit = 64
+    static let productionTokenDeliveryTimeoutNanoseconds: UInt64 = 30_000_000_000
+
     /// SPEC-038 AC-25 bounded admission wait. An unbounded queue wait has no
     /// API-visible terminal outcome at all, so the serve path defaults to 30s
     /// unless the operator sets `continuous_batch_queue_wait_timeout_ms`.
@@ -2261,6 +2267,7 @@ final class ContinuousBatchTokenDelivery: @unchecked Sendable {
     private var drainGeneration: UUID?
     private var deliveryTask: Task<Void, Never>?
     private var timeoutTask: Task<Void, Never>?
+    private var lastProgressNanoseconds: UInt64 = DispatchTime.now().uptimeNanoseconds
     /// Test seam: runs after the drain loop sees an empty queue and before it
     /// decides whether to finish, the window an `offer()` can land in.
     var afterDrainSawEmptyQueueForTest: (@Sendable () -> Void)?
@@ -2371,19 +2378,61 @@ final class ContinuousBatchTokenDelivery: @unchecked Sendable {
         }
     }
 
+    private enum TimeoutCheck {
+        case done
+        case sleepMore(UInt64)
+        case fireTimeout
+    }
+
+    private func noteDeliveryProgress() {
+        lock.lock()
+        lastProgressNanoseconds = DispatchTime.now().uptimeNanoseconds
+        lock.unlock()
+    }
+
+    private func timeoutCheckResult() -> TimeoutCheck {
+        lock.lock()
+        defer { lock.unlock() }
+        guard drainGeneration != nil, drainCompletion != nil, !timedOut else {
+            return .done
+        }
+        guard timeoutNanoseconds > 0 else {
+            return .fireTimeout
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let elapsed = now >= lastProgressNanoseconds ? now - lastProgressNanoseconds : 0
+        if elapsed >= timeoutNanoseconds {
+            return .fireTimeout
+        }
+        return .sleepMore(timeoutNanoseconds - elapsed)
+    }
+
     private func startTimeout() {
         lock.lock()
         guard drainCompletion != nil, timeoutTask == nil else {
             lock.unlock()
             return
         }
-        let task = Task { [timeoutNanoseconds] in
-            do {
-                try await Task.sleep(nanoseconds: timeoutNanoseconds)
-            } catch {
-                return
+        lastProgressNanoseconds = DispatchTime.now().uptimeNanoseconds
+        let task = Task { [weak self, timeoutNanoseconds] in
+            var waitNanoseconds = timeoutNanoseconds
+            while true {
+                do {
+                    try await Task.sleep(nanoseconds: waitNanoseconds)
+                } catch {
+                    return
+                }
+                guard let self else { return }
+                switch self.timeoutCheckResult() {
+                case .done:
+                    return
+                case .sleepMore(let remaining):
+                    waitNanoseconds = max(1, remaining)
+                case .fireTimeout:
+                    self.timeout()
+                    return
+                }
             }
-            self.timeout()
         }
         timeoutTask = task
         lock.unlock()
@@ -2393,6 +2442,7 @@ final class ContinuousBatchTokenDelivery: @unchecked Sendable {
         while true {
             while let event = nextEvent(generation: generation) {
                 await sink(event)
+                noteDeliveryProgress()
                 if Task.isCancelled { break }
             }
             afterDrainSawEmptyQueueForTest?()
