@@ -231,6 +231,138 @@ final class UXOverhaul2672Tests: XCTestCase {
         XCTAssertNil(UpdatesNewsStore.parseNewsFeed(Data(#"{"items":[]}"#.utf8)))
     }
 
+    func testUpdatesNewsFeedParsesUnifiedSchemaFiltersSurfacesAndBlocksInternalNames() throws {
+        let blockedGeneric = ["Up", "stream ", "part", "ner release"].joined()
+        let blockedLegacyPlan = ["Whole", "sale Pass announcement"].joined()
+        let json = """
+        {
+          "schema_version": 1,
+          "updated_at": "2026-12-09",
+          "items": [
+            {
+              "id": "deepseek-v41-flash-plans-2026-12-09",
+              "date": "2026-12-09",
+              "title": "DeepSeek V4.1 Flash at $0.014/$0.105 per 1M on Malibu Plans",
+              "summary": "Deposit $19 and keep 100% as credits.",
+              "badge": "PRICING",
+              "cta_label": "See Plans",
+              "cta_url": "/plans/",
+              "pinned_banner": true,
+              "surfaces": ["web_banner", "console", "macos_app"],
+              "price_pill": "$0.014 / 1M"
+            },
+            {
+              "id": "web-only-item",
+              "date": "2026-12-09",
+              "title": "Web Banner Only",
+              "summary": "Should not appear in macOS app.",
+              "badge": "NEW",
+              "cta_label": "Open",
+              "cta_url": "/models/",
+              "pinned_banner": false,
+              "surfaces": ["web_banner"]
+            },
+            {
+              "id": "internal-leak-item",
+              "date": "2026-12-09",
+              "title": "\(blockedGeneric)",
+              "summary": "Should be filtered out.",
+              "badge": "NEW",
+              "cta_label": "Open",
+              "cta_url": "/models/",
+              "pinned_banner": false,
+              "surfaces": ["macos_app"]
+            },
+            {
+              "id": "legacy-plan-item",
+              "date": "2026-12-09",
+              "title": "\(blockedLegacyPlan)",
+              "summary": "Should be filtered out.",
+              "badge": "NEW",
+              "cta_label": "Open",
+              "cta_url": "/plans/",
+              "pinned_banner": false,
+              "surfaces": ["macos_app"]
+            }
+          ]
+        }
+        """
+        let parsed = try XCTUnwrap(UpdatesNewsStore.parseNewsFeed(Data(json.utf8)))
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed[0].id, "deepseek-v41-flash-plans-2026-12-09")
+        XCTAssertEqual(parsed[0].category, .pricing)
+        XCTAssertEqual(parsed[0].badgeLabel, "PRICING")
+        XCTAssertEqual(parsed[0].ctaLabel, "See Plans")
+        XCTAssertEqual(parsed[0].pricePill, "$0.014 / 1M")
+        XCTAssertEqual(parsed[0].url?.absoluteString, "https://malibu.tech/plans/")
+        XCTAssertNotNil(parsed[0].publishedAt)
+
+        XCTAssertEqual(UpdatesNewsStore.validatedExternalURL("/plans/")?.absoluteString, "https://malibu.tech/plans/")
+        XCTAssertNil(UpdatesNewsStore.validatedExternalURL("//evil.example/foo"))
+        XCTAssertTrue(UpdatesNewsStore.containsForbiddenTerm("Internal \(["mac", "provider-cli"].joined()) build"))
+        XCTAssertTrue(UpdatesNewsStore.containsForbiddenTerm("\(["Whole", "sale Pass"].joined()) pricing"))
+    }
+
+    func testUpdatesNewsStorePersistsOfflineDiskCacheAndRestoresWithoutGitHubReleases() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("malibu-news-cache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            MockNewsURLProtocol.setHandler(nil)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let feedURL = URL(string: "https://malibu.tech/news.json")!
+        let liveJSON = """
+        {
+          "schema_version": 1,
+          "updated_at": "2026-12-09",
+          "items": [
+            {
+              "id": "malibu-plans-live-2026-12-09",
+              "date": "2026-12-09",
+              "title": "Malibu Plans are live: $9 Starter & $19 Builder",
+              "summary": "$0 effective fee, 100% stays as credits.",
+              "badge": "NEW",
+              "cta_label": "See Plans",
+              "cta_url": "/plans/",
+              "surfaces": ["web_banner", "console", "macos_app"],
+              "price_pill": "$0 fee"
+            }
+          ]
+        }
+        """
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockNewsURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        MockNewsURLProtocol.setHandler { req in
+            let response = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["ETag": "\"v1\""])!
+            return (response, Data(liveJSON.utf8))
+        }
+
+        let prefs = AppPreferences(fileURL: dir.appendingPathComponent("prefs.json"))
+        let cacheFile = dir.appendingPathComponent("news-cache.json")
+        let store = UpdatesNewsStore(feedURL: feedURL, cacheFileURL: cacheFile, session: session, preferences: prefs)
+        await store.refresh(force: true)
+        XCTAssertEqual(store.items.map(\.id), ["malibu-plans-live-2026-12-09"])
+        XCTAssertNil(store.sourceNote)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheFile.path))
+
+        // Offline restart loads from disk cache and reports offline cache note.
+        MockNewsURLProtocol.setHandler { _ in throw URLError(.notConnectedToInternet) }
+        let offlineStore = UpdatesNewsStore(feedURL: feedURL, cacheFileURL: cacheFile, session: session, preferences: prefs)
+        XCTAssertEqual(offlineStore.items.map(\.id), ["malibu-plans-live-2026-12-09"])
+        await offlineStore.refresh(force: true)
+        XCTAssertEqual(offlineStore.items.map(\.id), ["malibu-plans-live-2026-12-09"])
+        XCTAssertEqual(offlineStore.sourceNote, "Showing cached news (offline).")
+        XCTAssertEqual(UpdatesNewsStore.newsFeedURL.absoluteString, "https://malibu.tech/news.json")
+        for highlight in UpdatesNewsStore.bundledHighlights {
+            XCTAssertFalse(UpdatesNewsStore.containsForbiddenTerm(highlight.title + " " + highlight.summary))
+        }
+    }
+
     func testIsManagedSetupReadyRejectsPrefixSubstringModelMismatch() throws {
         let temporary = FileManager.default.temporaryDirectory
             .appendingPathComponent("malibu-apps-model-match-\(UUID().uuidString)", isDirectory: true)
@@ -267,4 +399,40 @@ final class UXOverhaul2672Tests: XCTestCase {
         XCTAssertTrue(store.isManagedSetupReady(for: .openCode, expectedModelID: fullModel.id), store.status)
         XCTAssertFalse(store.isManagedSetupReady(for: .openCode, expectedModelID: prefixModel.id))
     }
+}
+
+private final class MockNewsURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    static func setHandler(_ next: ((URLRequest) throws -> (HTTPURLResponse, Data))?) {
+        lock.lock()
+        handler = next
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        let active = Self.handler
+        Self.lock.unlock()
+        guard let active else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unknown))
+            return
+        }
+        do {
+            let (response, data) = try active(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if !data.isEmpty {
+                client?.urlProtocol(self, didLoad: data)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }
