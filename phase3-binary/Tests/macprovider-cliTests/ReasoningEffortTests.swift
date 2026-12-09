@@ -162,7 +162,9 @@ final class ReasoningEffortTests: XCTestCase {
         for effort in ["none", "minimal", "low"] {
             let rendered = try render(path, request: request(model: model, effort: effort))
             XCTAssertTrue(rendered.contains("Reasoning effort: Apollo — [L2]"), "\(effort): \(rendered)")
-            XCTAssertTrue(rendered.hasSuffix("<|assistant|><think>"), "\(effort): \(rendered)")
+            // For GLM models, explicit `reasoning_effort: "none"` disables thinking per SPEC-018-R010.
+            let expectedSuffix = effort == "none" ? "<|assistant|><think></think>" : "<|assistant|><think>"
+            XCTAssertTrue(rendered.hasSuffix(expectedSuffix), "\(effort): \(rendered)")
         }
         let maxRendered = try render(path, request: request(model: model, effort: "max"))
         XCTAssertTrue(maxRendered.contains("Reasoning effort: Proteus — [L10]"), maxRendered)

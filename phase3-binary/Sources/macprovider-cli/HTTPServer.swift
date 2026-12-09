@@ -1830,6 +1830,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         // disconnect, not a completion. No usage, receipt,
                         // or completion telemetry, and nothing is written.
                         if providerRequestStarted {
+                            providerRequestStarted = false
                             await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: false, localLease: localLease, warmMember: warmMember)
                         }
                         if settlementMetadata != nil {
@@ -1847,6 +1848,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     )
                     let unixTsSeconds = Int64(Date().timeIntervalSince1970)
                     if providerRequestStarted {
+                        providerRequestStarted = false
                         await providerStatus.finishRequest(startedAt: startedAt, completion: completion, failed: false, localLease: localLease, warmMember: warmMember)
                     }
                     if externalTenant == nil {

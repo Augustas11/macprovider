@@ -64,6 +64,27 @@ final class KVCacheTelemetryTests: XCTestCase {
         XCTAssertEqual(object["provider_id"] as? String, "")
         XCTAssertEqual(object["kv_cache_reuse_ratio"] as? Double, 0.25)
     }
+
+    func testRequestCompletedPayloadNormalizesEmptyFinishReason() throws {
+        let completion = CompletionResult(
+            content: "",
+            finishReason: "",
+            promptTokens: 5,
+            completionTokens: 2,
+            toolCalls: [ToolCall(id: "call_1", functionName: "get_weather", arguments: "{}")],
+            settlementDisposition: .eligibleOwner
+        )
+
+        let payload = try KVCacheTelemetry.requestCompletedPayload(
+            providerID: "provider-a",
+            requestID: "req-3",
+            modelID: "model-a",
+            stream: true,
+            completion: completion
+        )
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        XCTAssertEqual(object["finish_reason"] as? String, "tool_calls")
+    }
 }
 
 private final class KVCacheTelemetryCapture: @unchecked Sendable {

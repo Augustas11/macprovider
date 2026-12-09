@@ -292,50 +292,59 @@ final class HTTPServerClientDisconnectTests: XCTestCase {
     }
 
     func testNormalCompletionNormalizesEmptyFinishReasonAndEmitsUsage() async throws {
-        let probe = DisconnectProbe()
-        let runtime = DisconnectProbeRuntime(mode: .completeWithEmptyFinishReason(["t0", "t1"]), probe: probe)
-
         let bodyData = try JSONSerialization.data(withJSONObject: [
             "model": "fixture-model",
             "messages": [["role": "user", "content": "hello"]],
             "stream": true,
             "stream_options": ["include_usage": true],
         ])
-        let response = try await withDisconnectHTTPServer(runtime: runtime) { port in
-            try sendRawRequestAndRead(
-                port: port,
-                requestString: "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Type: application/json\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n" + String(decoding: bodyData, as: UTF8.self)
+        let bodyText = String(decoding: bodyData, as: UTF8.self)
+        let cases: [([String], [ToolCall]?, String)] = [
+            (["t0", "t1"], nil, "stop"),
+            ([], [ToolCall(id: "call_1", functionName: "lookup", arguments: "{\"q\":\"test\"}")], "tool_calls"),
+        ]
+
+        for (tokens, toolCalls, expectedFinishReason) in cases {
+            let runtime = DisconnectProbeRuntime(
+                mode: .completeWithEmptyFinishReason(tokens, toolCalls: toolCalls),
+                probe: DisconnectProbe()
             )
-        }
+            let streamResponse = try await withDisconnectHTTPServer(runtime: runtime) { port in
+                try sendRawRequestAndRead(
+                    port: port,
+                    requestString: "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nContent-Type: application/json\r\nContent-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n" + bodyText
+                )
+            }
 
-        XCTAssertEqual(response.statusCode, 200, response.body)
-        let frames = sseDataPayloads(response.body)
-        XCTAssertEqual(frames.last, "[DONE]", response.body)
-        XCTAssertEqual(frames.compactMap { contentDelta(in: $0) }.filter { !$0.isEmpty }, ["t0", "t1"], response.body)
-        let parsedFrames = frames.compactMap { payload -> [String: Any]? in
-            guard payload != "[DONE]",
-                  let data = payload.data(using: .utf8) else { return nil }
-            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        }
-        let finishReasons = parsedFrames.compactMap { frame -> String? in
-            guard let choices = frame["choices"] as? [[String: Any]],
-                  let first = choices.first else { return nil }
-            return first["finish_reason"] as? String
-        }
-        XCTAssertEqual(finishReasons, ["stop"], response.body)
-        let usages = parsedFrames.compactMap { $0["usage"] as? [String: Any] }
-        XCTAssertEqual(usages.count, 1, response.body)
-        XCTAssertEqual(try XCTUnwrap(usages.first?["prompt_tokens"] as? Int), 5)
-        XCTAssertEqual(try XCTUnwrap(usages.first?["completion_tokens"] as? Int), 2)
+            XCTAssertEqual(streamResponse.statusCode, 200, streamResponse.body)
+            let frames = sseDataPayloads(streamResponse.body)
+            XCTAssertEqual(frames.last, "[DONE]", streamResponse.body)
+            XCTAssertEqual(frames.compactMap { contentDelta(in: $0) }.filter { !$0.isEmpty }, tokens, streamResponse.body)
+            let parsedFrames = frames.compactMap { payload -> [String: Any]? in
+                guard payload != "[DONE]",
+                      let data = payload.data(using: .utf8) else { return nil }
+                return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            }
+            let finishReasons = parsedFrames.compactMap { frame -> String? in
+                guard let choices = frame["choices"] as? [[String: Any]],
+                      let first = choices.first else { return nil }
+                return first["finish_reason"] as? String
+            }
+            XCTAssertEqual(finishReasons, [expectedFinishReason], streamResponse.body)
+            let usages = parsedFrames.compactMap { $0["usage"] as? [String: Any] }
+            XCTAssertEqual(usages.count, 1, streamResponse.body)
+            XCTAssertEqual(try XCTUnwrap(usages.first?["prompt_tokens"] as? Int), 5)
+            XCTAssertEqual(try XCTUnwrap(usages.first?["completion_tokens"] as? Int), tokens.count)
 
-        // Non-streaming /v1/chat/completions normalizes empty finishReason consistently too.
-        let nonStream = try await withDisconnectHTTPServer(runtime: runtime) { port in
-            try sendChatCompletionAndRead(port: port, stream: false)
+            // Non-streaming /v1/chat/completions normalizes empty finishReason consistently too.
+            let nonStream = try await withDisconnectHTTPServer(runtime: runtime) { port in
+                try sendChatCompletionAndRead(port: port, stream: false)
+            }
+            XCTAssertEqual(nonStream.statusCode, 200, nonStream.body)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(nonStream.body.utf8)) as? [String: Any])
+            let firstChoice = try XCTUnwrap((json["choices"] as? [[String: Any]])?.first)
+            XCTAssertEqual(firstChoice["finish_reason"] as? String, expectedFinishReason)
         }
-        XCTAssertEqual(nonStream.statusCode, 200, nonStream.body)
-        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(nonStream.body.utf8)) as? [String: Any])
-        let firstChoice = try XCTUnwrap((json["choices"] as? [[String: Any]])?.first)
-        XCTAssertEqual(firstChoice["finish_reason"] as? String, "stop")
     }
 
     /// The pre-admission and post-token classifications are two different
@@ -477,7 +486,7 @@ private enum DisconnectProbeMode: Sendable {
     /// does when its delivery buffer refuses an event — the post-token half
     /// of `.backpressure`, which is a different outcome.
     case schedulerDeliveryBackpressure(Int)
-    case completeWithEmptyFinishReason([String])
+    case completeWithEmptyFinishReason([String], toolCalls: [ToolCall]?)
     case schedulerDuplicateMismatch
 }
 
@@ -524,12 +533,13 @@ private actor DisconnectProbeRuntime: ModelRuntimeServing {
             throw try XCTUnwrap(ContinuousBatchSchedulerError.backpressure.asAPIError())
         case .schedulerDeliveryBackpressure:
             throw try XCTUnwrap(ContinuousBatchSchedulerError.deliveryBackpressure.asAPIError())
-        case .completeWithEmptyFinishReason(let tokens):
+        case .completeWithEmptyFinishReason(let tokens, let toolCalls):
             return CompletionResult(
                 content: tokens.joined(),
                 finishReason: "",
                 promptTokens: 5,
                 completionTokens: tokens.count,
+                toolCalls: toolCalls,
                 settlementDisposition: .eligibleOwner
             )
         case .schedulerDuplicateMismatch:
@@ -560,7 +570,7 @@ private actor DisconnectProbeRuntime: ModelRuntimeServing {
                 onChunk(.content("t\(index)"))
             }
             throw try XCTUnwrap(ContinuousBatchSchedulerError.deliveryBackpressure.asAPIError())
-        case .completeWithEmptyFinishReason(let tokens):
+        case .completeWithEmptyFinishReason(let tokens, let toolCalls):
             for token in tokens {
                 onChunk(.content(token))
             }
@@ -569,6 +579,7 @@ private actor DisconnectProbeRuntime: ModelRuntimeServing {
                 finishReason: "",
                 promptTokens: 5,
                 completionTokens: tokens.count,
+                toolCalls: toolCalls,
                 settlementDisposition: .eligibleOwner
             )
         case .schedulerDuplicateMismatch:
@@ -722,7 +733,15 @@ private func sendAll(descriptor: Int32, data: Data) throws {
 
 private func connectSocketAndSend(port: Int, data: Data) throws -> Int32 {
     let descriptor = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-    XCTAssertGreaterThanOrEqual(descriptor, 0)
+    guard descriptor >= 0 else {
+        throw POSIXError(.EBADF)
+    }
+    var closeOnFailure = true
+    defer {
+        if closeOnFailure {
+            close(descriptor)
+        }
+    }
     var timeout = timeval(tv_sec: 10, tv_usec: 0)
     setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
@@ -736,9 +755,12 @@ private func connectSocketAndSend(port: Int, data: Data) throws -> Int32 {
             Darwin.connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
         }
     }
-    XCTAssertEqual(connected, 0)
+    guard connected == 0 else {
+        throw POSIXError(.ECONNREFUSED)
+    }
 
     try sendAll(descriptor: descriptor, data: data)
+    closeOnFailure = false
     return descriptor
 }
 
