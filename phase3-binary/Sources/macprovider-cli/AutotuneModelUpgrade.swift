@@ -90,12 +90,75 @@ enum AutotuneModelUpgrade {
         return modelIDs
     }
 
+    static let unmeasuredBenchGateProvenanceSources: Set<String> = [
+        "never_benched",
+        "runtime_validated_only",
+    ]
+
+    /// Runtime SLA floor applied in place of unmeasured catalog advisory
+    /// defaults (`never_benched` / `runtime_validated_only`): zero swap/throttle,
+    /// finite throughput at or above the viable floor, and bounded TTFT.
+    static let unmeasuredSLAFloorMinSustainedTPS: Double = 2.0
+    static let unmeasuredSLAFloorMax4KTTFTMS: Int = 60_000
+
+    private static let denseUnmeasuredPrefetchTPSScale: Double = 0.25
+    private static let denseUnmeasuredPrefetchTPSCap: Double = 4.0
+    private static let moeUnmeasuredPrefetchTPSScale: Double = 2.5
+
+    static func looksLikeExpertModel(catalogKey: String, modelID: String) -> Bool {
+        for identifier in [catalogKey, modelID] {
+            let lower = identifier.lowercased()
+            if lower.contains("mixtral")
+                || lower.contains("moe")
+                || lower.contains("gpt-oss")
+                || lower.contains("inkling-2")
+                || lower.contains("inkling2")
+                || lower.contains("glm-4.5-air")
+                || lower.contains("glm-5.3-flash")
+                || lower.contains("deepseek-v4")
+                || lower.contains("minimax-m3") {
+                return true
+            }
+            if lower.range(of: #"(^|[-_/])a[0-9]+(\.[0-9]+)?b($|[-_/])"#, options: .regularExpression) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Estimates sustained TPS for R029 step 2 download ordering. Prefers a
+    /// local cached probe, then the signed `measured_sustained_tps` field, then
+    /// `min_sustained_tps`. For unmeasured catalog rows without signed
+    /// measurements, discounts and caps large dense rows and credits sparse MoE
+    /// rows so inflated uncalibrated dense floors cannot exhaust the run
+    /// download cap first.
+    static func estimatedPrefetchTPS(
+        catalogKey: String,
+        row: CandidateCatalog.Row,
+        cachedBenchmark: CandidateBenchmark?
+    ) -> Double {
+        if let cachedBenchmark {
+            return cachedBenchmark.sustainedTPS
+        }
+        if let measured = row.benchGate.measuredSustainedTPS {
+            return measured
+        }
+        let floor = row.benchGate.minSustainedTPS
+        guard unmeasuredBenchGateProvenanceSources.contains(row.benchGate.provenance.source) else {
+            return floor
+        }
+        if looksLikeExpertModel(catalogKey: catalogKey, modelID: row.modelID) {
+            return floor * moeUnmeasuredPrefetchTPSScale
+        }
+        if row.minRAMGB >= 16 {
+            return min(floor * denseUnmeasuredPrefetchTPSScale, denseUnmeasuredPrefetchTPSCap)
+        }
+        return floor
+    }
+
     /// R029 step 2 download order: the incumbent first, then every other row
     /// by its estimated expected-earnings score, so the likely winners are
-    /// fetched before the disk reserve runs out. The estimate is the engine's
-    /// own score with each row's cached probe TPS on this Mac, else its signed
-    /// `measured_sustained_tps` when the catalog carries one, else its catalog
-    /// `min_sustained_tps` (SPEC-023 v0.22.55, #2530 1.4).
+    /// fetched before the disk reserve runs out.
     static func prefetchOrder(
         request: AutotuneRecommendRequest,
         incumbentKey: String,
@@ -105,7 +168,7 @@ enum AutotuneModelUpgrade {
         estimate.benchmarks = Dictionary(uniqueKeysWithValues: request.candidateCatalog.rows.map { key, row in
             (key, cachedBenchmarks[key] ?? CandidateBenchmark(
                 modelKey: key,
-                sustainedTPS: row.benchGate.measuredSustainedTPS ?? row.benchGate.minSustainedTPS,
+                sustainedTPS: estimatedPrefetchTPS(catalogKey: key, row: row, cachedBenchmark: nil),
                 ttftMS: row.benchGate.max4KTTFTMS,
                 swapDetected: false,
                 thermalThrottleDetected: false,
@@ -143,12 +206,23 @@ enum AutotuneModelUpgrade {
         return outcome.artifacts.sorted { $0.modelKey < $1.modelKey }
     }
 
-    /// R029 step 5: the catalog bench gate is hard for an automatic switch.
-    /// A measured TPS below `min_sustained_tps` or a 4k TTFT above
-    /// `max_4k_ttft_ms` disqualifies the row; manual `--recommend` keeps the
-    /// gate advisory.
+    /// R029 step 5: measured catalog bench gates are hard for an automatic
+    /// switch. Unmeasured advisory rows (`never_benched`, `runtime_validated_only`)
+    /// are instead checked against a hard runtime SLA floor (zero swap/thermal
+    /// throttle, minimum viable sustained TPS, and bounded 4k TTFT) so uncalibrated
+    /// defaults do not block working challengers on Tier B/C Macs.
     static func clearsHardBenchGate(_ benchmark: CandidateBenchmark?, row: CandidateCatalog.Row?) -> Bool {
         guard let benchmark, let row else { return false }
+        guard !benchmark.swapDetected,
+              !benchmark.thermalThrottleDetected,
+              benchmark.sustainedTPS.isFinite,
+              benchmark.sustainedTPS > 0,
+              benchmark.ttftMS >= 0
+        else { return false }
+        if unmeasuredBenchGateProvenanceSources.contains(row.benchGate.provenance.source) {
+            return benchmark.sustainedTPS >= unmeasuredSLAFloorMinSustainedTPS
+                && benchmark.ttftMS <= unmeasuredSLAFloorMax4KTTFTMS
+        }
         return AutotuneRecommendEngine.advisoryBenchmarkWarnings(benchmark, candidate: row).isEmpty
     }
 
@@ -244,12 +318,20 @@ enum AutotuneModelUpgrade {
         var nativeMTP: Set<String> = []
         var continuousBatchingNotDefaultOn: Set<String> = []
         var unverified: Set<String> = []
+        /// Catalog keys whose live local `/v1/status` affirmatively confirmed
+        /// Native MTP is inactive/unqualified on this Mac. Kept outside
+        /// `nativeMTP` so `upgradeInputDigests` stays a pure function of signed
+        /// feeds while `trades(from:to:)` avoids hardware-blind MTP lock-in.
+        var localNativeMTPInactiveKeys: Set<String> = []
 
         func trades(from incumbent: String, to challenger: String) -> Bool {
-            (continuousBatching.contains(incumbent)
+            let tradesCB = continuousBatching.contains(incumbent)
                 && continuousBatchingNotDefaultOn.contains(challenger)
-                && !continuousBatching.contains(challenger))
-                || (nativeMTP.contains(incumbent) && !nativeMTP.contains(challenger))
+                && !continuousBatching.contains(challenger)
+            let incumbentHasActiveNativeMTP = nativeMTP.contains(incumbent)
+                && !localNativeMTPInactiveKeys.contains(incumbent)
+            let tradesMTP = incumbentHasActiveNativeMTP && !nativeMTP.contains(challenger)
+            return tradesCB || tradesMTP
         }
 
         /// An unverified native-MTP set blocks every switch. An unverified
@@ -294,10 +376,64 @@ enum AutotuneModelUpgrade {
         })
     }
 
-    /// Rows the signed native-MTP admission sidecar names, matched as the
-    /// loader matches (`model_key` and `artifact_hash`; an entry without both
-    /// strings counts as a match). `model_key` is the served model name, so a
-    /// row matches by its catalog key, `model_id` or rate-card served key.
+    struct LocalNativeMTPQualification: Equatable, Sendable {
+        var modelNames: Set<String>
+        var qualifiedOrActive: Bool
+
+        init(modelNames: Set<String>, qualifiedOrActive: Bool) {
+            self.modelNames = Set(modelNames.map { $0.lowercased() })
+            self.qualifiedOrActive = qualifiedOrActive
+        }
+    }
+
+    static func localNativeMTPQualification(fromStatus status: [String: Any]) -> LocalNativeMTPQualification? {
+        guard let nativeMTP = status["native_mtp"] as? [String: Any] else { return nil }
+        if let rawLoaded = status["model_loaded"] {
+            guard let loaded = rawLoaded as? Bool, loaded else { return nil }
+        }
+        if let rawState = status["status"] {
+            guard let state = rawState as? String, ["ready", "busy", "degraded"].contains(state) else {
+                return nil
+            }
+        }
+        let supported = (nativeMTP["supported"] as? Bool) == true
+        let enabled = (nativeMTP["enabled"] as? Bool) == true
+        let mode = (nativeMTP["mode"] as? String) ?? "off"
+        // `degraded_depth_zero` is a transient per-batch adaptive depth throttle
+        // on an active, qualified Native MTP provider (`enabled == true`).
+        let qualifiedOrActive = supported && enabled && ["active", "eligible", "degraded_depth_zero"].contains(mode)
+        var names: Set<String> = []
+        for raw in [status["model"] as? String, status["model_catalog_key"] as? String] {
+            if let name = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                names.insert(name.lowercased())
+            }
+        }
+        guard !names.isEmpty else { return nil }
+        return LocalNativeMTPQualification(modelNames: names, qualifiedOrActive: qualifiedOrActive)
+    }
+
+    /// Catalog keys matching a live `/v1/status` report that affirmatively
+    /// confirms Native MTP is inactive/unqualified on this Mac. Returns `[]`
+    /// when local status is unavailable or confirms active/qualified MTP
+    /// (`SPEC-048-R013` fail-closed).
+    static func localNativeMTPInactiveKeys(
+        localQualification: LocalNativeMTPQualification?,
+        catalog: CandidateCatalog,
+        servedModelNames: [String: String] = [:]
+    ) -> Set<String> {
+        guard let localQualification, !localQualification.qualifiedOrActive else { return [] }
+        let normalizedLocalModels = Set(localQualification.modelNames.map { $0.lowercased() })
+        guard !normalizedLocalModels.isEmpty else { return [] }
+        return Set(catalog.rows.compactMap { key, row -> String? in
+            let lowerNames = Set(([key, row.modelID] + (servedModelNames[key].map { [$0] } ?? [])).map { $0.lowercased() })
+            return normalizedLocalModels.isDisjoint(with: lowerNames) ? nil : key
+        })
+    }
+
+    /// Rows the signed native-MTP admission sidecar names (`SPEC-048-R013`
+    /// model-keyed admission). Entries missing a non-empty `model_key` or
+    /// `artifact_hash` fail closed. `model_key` is the served model name, so a
+    /// row matches by its catalog key, `model_id`, or rate-card served key.
     static func nativeMTPAdmittedKeys(
         sidecar: Data,
         catalog: CandidateCatalog,
@@ -311,9 +447,9 @@ enum AutotuneModelUpgrade {
             let names = Set([key, row.modelID] + (servedModelNames[key].map { [$0] } ?? []))
             let named = entries.contains { entry in
                 guard let object = entry as? [String: Any],
-                      let modelKey = object["model_key"] as? String,
-                      let artifactHash = object["artifact_hash"] as? String
-                else { return true }
+                      let modelKey = object["model_key"] as? String, !modelKey.isEmpty,
+                      let artifactHash = object["artifact_hash"] as? String, !artifactHash.isEmpty
+                else { return false }
                 return names.contains(modelKey) && artifactHash == sha256
             }
             return named ? key : nil
@@ -332,7 +468,12 @@ enum AutotuneModelUpgrade {
         fetchNativeMTPMembers: () async throws -> NativeMTPAdmissionFeed.Members = {
             try await NativeMTPAdmissionFeed.fetchMembers(baseURL: NativeMTPAdmissionFeed.productionBaseURL)
         },
-        nativeMTPRoot: URL = NativeMTPAdmissionFeed.defaultRoot()
+        nativeMTPRoot: URL = NativeMTPAdmissionFeed.defaultRoot(),
+        localStatusPort: Int? = nil,
+        preFetchedLocalQualification: LocalNativeMTPQualification? = nil,
+        fetchLocalStatus: (Int) async throws -> [String: Any] = {
+            try await LocalStatusClient.fetch(port: $0, timeoutSeconds: 2.0)
+        }
     ) async -> AccelerationAdmissions {
         let policy: ContinuousBatchingPolicyLoadResult
         if let loadCBPolicy {
@@ -371,6 +512,12 @@ enum AutotuneModelUpgrade {
                 FileHandle.standardError.write(Data("model_upgrade: no signed native-MTP admission set for this release; no switch is made\n".utf8))
             }
         }
+        var localQualification = preFetchedLocalQualification
+        if localQualification == nil,
+           let localStatusPort,
+           let status = try? await fetchLocalStatus(localStatusPort) {
+            localQualification = localNativeMTPQualification(fromStatus: status)
+        }
         var unverified = Set<String>()
         if policy.status != .liveVerified {
             FileHandle.standardError.write(Data("model_upgrade: CB policy is \(policy.status.rawValue); CB revocations unavailable, default-on CB assumed\n".utf8))
@@ -381,9 +528,20 @@ enum AutotuneModelUpgrade {
         }
         return AccelerationAdmissions(
             continuousBatching: continuousBatchingAdmittedKeys(policy, catalog: catalog.value),
-            nativeMTP: sidecar.map { nativeMTPAdmittedKeys(sidecar: $0, catalog: catalog.value, servedModelNames: servedNames) } ?? [],
+            nativeMTP: sidecar.map {
+                nativeMTPAdmittedKeys(
+                    sidecar: $0,
+                    catalog: catalog.value,
+                    servedModelNames: servedNames
+                )
+            } ?? [],
             continuousBatchingNotDefaultOn: continuousBatchingNotDefaultOnKeys(policy, catalog: catalog.value),
-            unverified: unverified
+            unverified: unverified,
+            localNativeMTPInactiveKeys: localNativeMTPInactiveKeys(
+                localQualification: localQualification,
+                catalog: catalog.value,
+                servedModelNames: servedNames
+            )
         )
     }
 

@@ -638,6 +638,51 @@ final class PagedKVInkling2Tests: XCTestCase {
         }
     }
 
+    func testUncensoredInkling2MiniSharesAllowlistLayoutAndKeyNormalizationWithBase() throws {
+        let baseID = "thinkingmachines/inkling-2-mini"
+        let uncensoredID = "openuncensored/inkling-2-mini-uncensored"
+        let configData = Data(Self.miniConfig.utf8)
+
+        let baseCaps = ModelRuntime.pagedKVModelCapabilities(modelID: baseID, configJSONData: configData)
+        let uncensoredCaps = ModelRuntime.pagedKVModelCapabilities(modelID: uncensoredID, configJSONData: configData)
+        XCTAssertEqual(uncensoredCaps.modelFamily, "inkling2")
+        XCTAssertTrue(uncensoredCaps.hybridDecoderArchitectureVerified)
+        XCTAssertEqual(uncensoredCaps.recurrentStateLayout, .inkling2ConvTailFourSlot)
+        XCTAssertEqual(uncensoredCaps, baseCaps)
+
+        let layout = try XCTUnwrap(uncensoredCaps.inkling2Layout)
+        XCTAssertEqual(layout, try XCTUnwrap(baseCaps.inkling2Layout))
+        XCTAssertEqual(layout.expectedCacheKinds.count, 96)
+
+        let caches: [KVCache] = [
+            CacheList(KVCacheSimple(), ConvolutionTailCache(size: 4)),
+            KVCacheSimple(),
+            KVCacheSimple(),
+        ]
+        XCTAssertEqual(PagedKVInkling2Layout.flattened(caches).count, 4)
+
+        let rateCard = try AutotuneStaticInputs.decodeRateCard(Data(AutotuneStaticInputs.bakedRateCardJSON.utf8))
+        let inklingMatch = try XCTUnwrap(rateCard.rowForRecommendation(modelKey: uncensoredID))
+        XCTAssertEqual(
+            AutotuneModelKeyNormalizer.normalize(uncensoredID),
+            "openuncensored/inkling-2-mini-uncensored"
+        )
+        XCTAssertEqual(
+            rateCard.servedModelKey(modelKey: uncensoredID, rateCardKey: inklingMatch.key),
+            uncensoredID
+        )
+        let qwenUncensoredID = "qwen/qwen3.8-27b-uncensored"
+        let qwenMatch = try XCTUnwrap(rateCard.rowForRecommendation(modelKey: qwenUncensoredID))
+        XCTAssertEqual(
+            AutotuneModelKeyNormalizer.normalize(qwenUncensoredID),
+            "qwen3.8-27b-uncensored"
+        )
+        XCTAssertEqual(
+            rateCard.servedModelKey(modelKey: qwenUncensoredID, rateCardKey: qwenMatch.key),
+            qwenUncensoredID
+        )
+    }
+
     private static func makeInklingAdmissionCapability(
         modelID: String,
         modelSHA: String,

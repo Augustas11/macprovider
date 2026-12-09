@@ -7012,12 +7012,17 @@ struct AutotuneRecommendationBenchmarker {
     }
 
     /// #2530 item 1.3: a valid feasible probe whose TPS is below the row's
-    /// `min_sustained_tps` or whose TTFT, recorded as `ttftMS`, is above its
-    /// `max_4k_ttft_ms`. Infeasible and invalid probes are not gate misses.
+    /// hard gate (or runtime SLA floor for unmeasured advisory rows) or whose
+    /// TTFT, recorded as `ttftMS`, is above its ceiling. Infeasible and invalid
+    /// probes are not gate misses.
     static func missesBenchGate(_ probe: Stage1ProbeResult, row: CandidateCatalog.Row) -> Bool {
         guard case let .feasible(medianTPS, p95TTFTMS) = probe,
               invalidFeasibleDiagnostic(medianTPS: medianTPS, p95TTFTMS: p95TTFTMS) == nil
         else { return false }
+        if AutotuneModelUpgrade.unmeasuredBenchGateProvenanceSources.contains(row.benchGate.provenance.source) {
+            return medianTPS < AutotuneModelUpgrade.unmeasuredSLAFloorMinSustainedTPS
+                || Int(p95TTFTMS.rounded(.up)) > AutotuneModelUpgrade.unmeasuredSLAFloorMax4KTTFTMS
+        }
         return medianTPS < row.benchGate.minSustainedTPS
             || Int(p95TTFTMS.rounded(.up)) > row.benchGate.max4KTTFTMS
     }

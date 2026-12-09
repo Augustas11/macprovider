@@ -230,6 +230,176 @@ final class PagedKVRuntimeBridgeTests: XCTestCase {
         ).hybridDecoderArchitectureVerified)
     }
 
+    func testQwen3827BUncensoredHybridAllowlistAndGemma426BExclusion() throws {
+        let qwen35Config = try JSONSerialization.data(withJSONObject: [
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "model_type": "qwen3_5",
+            "text_config": [
+                "num_hidden_layers": 64,
+                "full_attention_interval": 4,
+            ],
+        ])
+        let base = ModelRuntime.pagedKVModelCapabilities(modelID: "qwen/qwen3.8-27b", configJSONData: qwen35Config)
+        let uncensored = ModelRuntime.pagedKVModelCapabilities(
+            modelID: "qwen/qwen3.8-27b-uncensored",
+            configJSONData: qwen35Config
+        )
+        XCTAssertEqual(uncensored, base)
+        XCTAssertEqual(uncensored.modelFamily, "qwen")
+        XCTAssertTrue(uncensored.hybridDecoderArchitectureVerified)
+        XCTAssertFalse(uncensored.requiresMoEDispatch)
+        XCTAssertTrue(PagedKVAttachGate.supportsCacheClass(
+            "mixed",
+            hybridDecoderArchitectureVerified: uncensored.hybridDecoderArchitectureVerified
+        ))
+
+        // `google-gemma-4-26b-a4b-it` (`gemma4` / `gemma4_text`) requires a
+        // dedicated heterogeneous MoE layout and must remain excluded.
+        let gemma426BConfig = try JSONSerialization.data(withJSONObject: [
+            "model_type": "gemma4",
+            "architectures": ["Gemma4ForConditionalGeneration"],
+            "text_config": [
+                "model_type": "gemma4_text",
+                "num_hidden_layers": 30,
+                "enable_moe_block": true,
+            ],
+        ])
+        let gemma426BCaps = ModelRuntime.pagedKVModelCapabilities(
+            modelID: "google-gemma-4-26b-a4b-it",
+            configJSONData: gemma426BConfig
+        )
+        XCTAssertEqual(gemma426BCaps.modelFamily, "gemma4")
+        XCTAssertFalse(gemma426BCaps.hybridDecoderArchitectureVerified)
+        XCTAssertNil(gemma426BCaps.slidingWindowAttention)
+    }
+
+    func testMistralFamilyClassificationAndCacheClassGate() throws {
+        XCTAssertTrue(PagedKVAttachGate.recognizedModelFamilies.contains("mistral"))
+
+        for modelID in [
+            "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+            "mlx-community/Dolphin-Mistral-24B-Venice-Edition-4bit",
+            "mistralai/Mistral-Small-24B-Instruct-2501",
+        ] {
+            let idOnly = ModelRuntime.pagedKVModelCapabilities(modelID: modelID, configJSONData: nil)
+            XCTAssertEqual(idOnly.modelFamily, "mistral", modelID)
+            XCTAssertFalse(idOnly.requiresMoEDispatch, modelID)
+        }
+
+        let standardGQAConfig = try JSONSerialization.data(withJSONObject: [
+            "model_type": "mistral",
+            "architectures": ["MistralForCausalLM"],
+            "sliding_window": NSNull(),
+        ])
+        let standardCaps = ModelRuntime.pagedKVModelCapabilities(
+            modelID: "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+            configJSONData: standardGQAConfig
+        )
+        XCTAssertEqual(standardCaps.modelFamily, "mistral")
+        XCTAssertFalse(standardCaps.requiresMoEDispatch)
+
+        let mistral3Config = try JSONSerialization.data(withJSONObject: [
+            "model_type": "mistral3",
+            "architectures": ["Mistral3ForConditionalGeneration"],
+        ])
+        XCTAssertEqual(
+            ModelRuntime.pagedKVModelCapabilities(
+                modelID: "unrecognized-custom-alias",
+                configJSONData: mistral3Config
+            ).modelFamily,
+            "mistral"
+        )
+
+        let mixtralConfig = try JSONSerialization.data(withJSONObject: [
+            "model_type": "mixtral",
+            "architectures": ["MixtralForCausalLM"],
+        ])
+        XCTAssertEqual(
+            ModelRuntime.pagedKVModelCapabilities(
+                modelID: "mistralai/Mixtral-8x7B-Instruct-v0.1",
+                configJSONData: nil
+            ).modelFamily,
+            "unknown"
+        )
+        XCTAssertEqual(
+            ModelRuntime.pagedKVModelCapabilities(
+                modelID: "mistralai/Mixtral-8x7B-Instruct-v0.1",
+                configJSONData: mixtralConfig
+            ).modelFamily,
+            "unknown"
+        )
+
+        let modelID = "cognitivecomputations/dolphin-mistral-24b-venice-edition"
+        let modelSHA = String(repeating: "a", count: 64)
+        let metallibSHA = String(repeating: "b", count: 64)
+        let kernelID = "macprovider_paged_kv_gather_v1"
+        let parityLabel = "sdpa-parity-v1"
+        let proof = PagedKVHardwareSizingProof(
+            modelID: modelID,
+            modelSHA256: modelSHA,
+            tokenizerSHA256: nil,
+            chatTemplateSHA256: nil,
+            modelFamily: "mistral",
+            hardwareClass: "apple-silicon-test",
+            metallibSHA256: metallibSHA,
+            kernelIdentifier: kernelID,
+            blockSizeTokens: 32,
+            maxPhysicalBlocks: 64,
+            maxResidentTokens: 32 * 64,
+            parityLabel: parityLabel
+        )
+        let observedIdentity = PagedKVObservedRuntimeIdentity(
+            hardwareClass: "apple-silicon-test",
+            metallibSHA256: metallibSHA,
+            kernelIdentifier: kernelID,
+            parityLabel: parityLabel,
+            moeDispatchProven: false,
+            poolEpoch: proof.poolEpoch,
+            source: .runtimeMeasurement
+        )
+        let gates = PagedKVGates(
+            identityAvailable: true,
+            observedHardwareClass: "apple-silicon-test",
+            metallibAvailable: true,
+            kernelRegistered: true,
+            parityEstablished: true,
+            hardwareSizingProof: proof,
+            observedMetallibSHA256: metallibSHA,
+            observedKernelIdentifier: kernelID,
+            observedParityLabel: parityLabel,
+            engineBridgeAvailable: true,
+            observedRuntimeIdentity: observedIdentity
+        )
+        let config = PagedKVConfig(enabled: true, blockSizeTokens: 32, maxPhysicalBlocks: 64)
+        let simpleDecision = ModelRuntime.pagedKVAttachDecision(
+            config: config,
+            modelID: modelID,
+            modelHash: modelSHA,
+            tokenizerSHA256: nil,
+            chatTemplateSHA256: nil,
+            kvBitsOverride: nil,
+            runtimeCacheClass: "KVCacheSimple",
+            gates: gates,
+            modelCapabilities: standardCaps
+        )
+        XCTAssertNotNil(simpleDecision.descriptor)
+
+        // Sliding-window Mistral variants construct `RotatingKVCache` at runtime
+        // and must remain rejected on the `KVCacheSimple` cache-class gate.
+        let rotatingDecision = ModelRuntime.pagedKVAttachDecision(
+            config: config,
+            modelID: modelID,
+            modelHash: modelSHA,
+            tokenizerSHA256: nil,
+            chatTemplateSHA256: nil,
+            kvBitsOverride: nil,
+            runtimeCacheClass: "RotatingKVCache",
+            gates: gates,
+            modelCapabilities: standardCaps
+        )
+        XCTAssertEqual(rotatingDecision, .fallback(.cacheClass))
+    }
+
     func testBonsai2BHybridRequiresExactIdentitySchemaAndLayout() throws {
         let id = "prism-ml/Ternary-Bonsai-2-2B-mlx-2bit"
         let config = Self.bonsai2BHybridConfig()

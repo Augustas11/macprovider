@@ -1,4 +1,5 @@
 import ArgumentParser
+import CryptoKit
 import Foundation
 import MacProviderCore
 import XCTest
@@ -346,11 +347,17 @@ final class AutotuneModelUpgradeTests: XCTestCase {
         let catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
         let demand = try AutotuneStaticInputs.decodeDemandRank(Data(AutotuneStaticInputs.bakedDemandRankJSON.utf8))
         let rateCard = try AutotuneStaticInputs.decodeRateCard(Data(AutotuneStaticInputs.bakedRateCardJSON.utf8))
-        let slowKey = "qwen/qwen3.6-27b"
-        let slow = try XCTUnwrap(catalog.rows[slowKey])
+        let measuredSlowKey = "qwen3-coder-30b-a3b-instruct"
+        let measuredSlow = try XCTUnwrap(catalog.rows[measuredSlowKey])
+        let unmeasuredBelowAdvisoryKey = "qwen/qwen3.6-27b"
+        let unmeasuredBelowAdvisory = try XCTUnwrap(catalog.rows[unmeasuredBelowAdvisoryKey])
+        let unmeasuredBelowSLAKey = "qwen/qwen3.8-27b"
+        let unmeasuredBelowSLA = try XCTUnwrap(catalog.rows[unmeasuredBelowSLAKey])
         let incumbent = try XCTUnwrap(catalog.rows[Self.threeBKey])
         let cached = [
-            slowKey: Self.benchmark(key: slowKey, row: slow, tps: 5.0),
+            measuredSlowKey: Self.benchmark(key: measuredSlowKey, row: measuredSlow, tps: 5.0),
+            unmeasuredBelowAdvisoryKey: Self.benchmark(key: unmeasuredBelowAdvisoryKey, row: unmeasuredBelowAdvisory, tps: 5.0),
+            unmeasuredBelowSLAKey: Self.benchmark(key: unmeasuredBelowSLAKey, row: unmeasuredBelowSLA, tps: 1.0),
             Self.threeBKey: Self.benchmark(key: Self.threeBKey, row: incumbent, tps: 1.0),
         ]
 
@@ -363,9 +370,11 @@ final class AutotuneModelUpgradeTests: XCTestCase {
             cachedBenchmarks: cached
         )
 
-        XCTAssertFalse(plan.contains(slow.modelID))
+        XCTAssertFalse(plan.contains(measuredSlow.modelID))
+        XCTAssertTrue(plan.contains(unmeasuredBelowAdvisory.modelID))
+        XCTAssertFalse(plan.contains(unmeasuredBelowSLA.modelID))
         XCTAssertTrue(plan.contains(incumbent.modelID))
-        XCTAssertTrue(plan.contains("mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit"))
+        XCTAssertTrue(plan.contains("mlx-community/gpt-oss-20b-MXFP4-Q8"))
     }
 
     func testPrefetchOrderPutsTheIncumbentFirstThenLikelyWinners() throws {
@@ -2658,6 +2667,451 @@ extension AutotuneModelUpgradeTests {
             AutotuneModelUpgrade.upgradeFreeSpaceFloorBytes(memoryGB: 32)
         )
         XCTAssertNotNil(prefetcher.artifactResolver.downloader.loadableModelType)
+    }
+
+    func testMalformedNativeMTPSidecarEntriesFailClosed() throws {
+        let catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
+        let qwenRow = try XCTUnwrap(catalog.rows[Self.qwen8BKey])
+        let qwenSHA = try XCTUnwrap(qwenRow.modelSHA256)
+
+        // Incomplete entries (missing model_key, missing artifact_hash, non-object,
+        // or empty strings) must never fail open to mark other rows admitted.
+        let malformedOnly = try JSONSerialization.data(withJSONObject: [
+            "entries": [
+                ["model_key": qwenRow.modelID],
+                ["artifact_hash": qwenSHA],
+                ["model_key": "", "artifact_hash": ""],
+                "malformed-entry",
+            ] as [Any],
+        ])
+        XCTAssertEqual(
+            AutotuneModelUpgrade.nativeMTPAdmittedKeys(sidecar: malformedOnly, catalog: catalog),
+            []
+        )
+
+        let mixed = try JSONSerialization.data(withJSONObject: [
+            "entries": [
+                ["model_key": "unmatched-row"],
+                ["artifact_hash": String(repeating: "f", count: 64)],
+                ["model_key": qwenRow.modelID, "artifact_hash": qwenSHA],
+            ] as [Any],
+        ])
+        XCTAssertEqual(
+            AutotuneModelUpgrade.nativeMTPAdmittedKeys(sidecar: mixed, catalog: catalog),
+            [Self.qwen8BKey]
+        )
+    }
+
+    func testHardwareBlindNativeMTPLockInUnblocksNonMTPMacsWhilePreservingActiveOrSelfCheckedMTP() async throws {
+        let incumbentKey = "qwen/qwen3.8-27b"
+        let challengerKey = "qwen/qwen3.6-35b-a3b"
+        let otherMTPKey = "qwen/qwen3.6-27b"
+        let request = try makeSmallDenseRequest(
+            benchmarkTPS: [
+                incumbentKey: 6.0,
+                challengerKey: 30.0,
+                otherMTPKey: 6.0,
+            ],
+            keep: [incumbentKey, challengerKey, otherMTPKey],
+            memoryGB: 32
+        )
+        let incumbentRow = try XCTUnwrap(request.candidateCatalog.rows[incumbentKey])
+        let otherMTPRow = try XCTUnwrap(request.candidateCatalog.rows[otherMTPKey])
+        let incumbentSHA = try XCTUnwrap(incumbentRow.modelSHA256)
+        let otherMTPSHA = try XCTUnwrap(otherMTPRow.modelSHA256)
+        let result = AutotuneRecommendEngine().recommend(request)
+        XCTAssertEqual(result.selectedCandidate?.catalogKey, challengerKey)
+
+        let key = Curve25519.Signing.PrivateKey()
+        let releaseID = request.candidateCatalog.version
+        let sidecarObject: [String: Any] = [
+            "release_id": releaseID,
+            "signer_key_id": AutotuneStaticInputs.keyID,
+            "schema_version": "macprovider.native-mtp-admission.v1",
+            "entries": [
+                [
+                    "model_key": incumbentKey,
+                    "artifact_hash": incumbentSHA,
+                    "hardware_class": "apple-m3-ultra",
+                    "ram_bytes": 274_877_906_944,
+                ],
+                [
+                    "model_key": otherMTPKey,
+                    "artifact_hash": otherMTPSHA,
+                    "hardware_class": "apple-m3-ultra",
+                    "ram_bytes": 274_877_906_944,
+                ],
+            ],
+        ]
+        let sidecarData = try JSONSerialization.data(withJSONObject: sidecarObject, options: [.sortedKeys])
+        let signatureEnvelope = try JSONSerialization.data(withJSONObject: [
+            "alg": "ed25519",
+            "key_id": AutotuneStaticInputs.keyID,
+            "signature": (try key.signature(for: sidecarData)).base64EncodedString(),
+        ])
+        let members = NativeMTPAdmissionFeed.Members(
+            sidecar: sidecarData,
+            signature: signatureEnvelope,
+            manifest: Data("{}".utf8),
+            bank: Data("{}".utf8),
+            bankSignature: Data("{}".utf8)
+        )
+        let staticInputs = AutotuneStaticInputs(
+            trustedPublicKeys: [AutotuneStaticInputs.keyID: key.publicKey.rawRepresentation.base64EncodedString()]
+        )
+        let catalogSelection = AutotuneStaticSelection(
+            value: request.candidateCatalog,
+            selectedBytes: Data(),
+            warnings: [],
+            usedFallback: false
+        )
+        func loadAdmissions(
+            localStatusPort: Int?,
+            preFetched: AutotuneModelUpgrade.LocalNativeMTPQualification? = nil,
+            statusPayload: [String: Any]? = nil
+        ) async -> AutotuneModelUpgrade.AccelerationAdmissions {
+            await AutotuneModelUpgrade.loadAccelerationAdmissions(
+                catalog: catalogSelection,
+                rateCard: request.rateCard,
+                staticInputs: staticInputs,
+                loadCBPolicy: { _ in
+                    ContinuousBatchingPolicyLoadResult(
+                        selection: .emptyOff,
+                        status: .liveVerified,
+                        policySHA256: nil,
+                        signerKeyID: nil
+                    )
+                },
+                fetchNativeMTPMembers: { members },
+                nativeMTPRoot: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),
+                localStatusPort: localStatusPort,
+                preFetchedLocalQualification: preFetched,
+                fetchLocalStatus: { _ in
+                    if let statusPayload { return statusPayload }
+                    throw URLError(.cannotConnectToHost)
+                }
+            )
+        }
+
+        // 1. Live /v1/status affirmatively shows Native MTP inactive on this Mac ->
+        // unblocks upgrade while keeping deterministic signed `nativeMTP` (stable inputsKey).
+        let inactive = await loadAdmissions(
+            localStatusPort: 8080,
+            statusPayload: [
+                "model": incumbentKey,
+                "model_loaded": true,
+                "status": "ready",
+                "native_mtp": ["supported": false, "enabled": false, "mode": "off"],
+            ]
+        )
+        XCTAssertEqual(inactive.nativeMTP, [incumbentKey, otherMTPKey])
+        XCTAssertEqual(inactive.localNativeMTPInactiveKeys, [incumbentKey])
+        XCTAssertEqual(
+            AutotuneModelUpgrade.decide(
+                result: result,
+                incumbentKey: incumbentKey,
+                benchmarks: request.benchmarks,
+                catalog: request.candidateCatalog,
+                acceleration: inactive
+            ),
+            .switchModel(from: incumbentKey, to: challengerKey, reason: "strictly_higher_expected_earnings")
+        )
+
+        // 2. Indeterminate status (unreachable, starting/unloaded, or missing model)
+        // fails closed per SPEC-048-R013 and never mutates `upgradeInputDigests`.
+        let unreachable = await loadAdmissions(localStatusPort: 8080, statusPayload: nil)
+        XCTAssertEqual(unreachable.nativeMTP, [incumbentKey, otherMTPKey])
+        XCTAssertEqual(unreachable.localNativeMTPInactiveKeys, [])
+        XCTAssertEqual(
+            AutotuneModelUpgrade.upgradeInputDigests(
+                catalog: Data("c".utf8), rateCard: Data("r".utf8), demandRank: Data("d".utf8), acceleration: inactive
+            ),
+            AutotuneModelUpgrade.upgradeInputDigests(
+                catalog: Data("c".utf8), rateCard: Data("r".utf8), demandRank: Data("d".utf8), acceleration: unreachable
+            )
+        )
+        XCTAssertEqual(
+            AutotuneModelUpgrade.decide(
+                result: result,
+                incumbentKey: incumbentKey,
+                benchmarks: request.benchmarks,
+                catalog: request.candidateCatalog,
+                acceleration: unreachable
+            ),
+            .keep(reason: "challenger_lacks_incumbent_acceleration")
+        )
+        XCTAssertNil(AutotuneModelUpgrade.localNativeMTPQualification(fromStatus: [
+            "model_loaded": true,
+            "status": "ready",
+            "native_mtp": ["supported": false, "enabled": false, "mode": "off"],
+        ]))
+        XCTAssertNil(AutotuneModelUpgrade.localNativeMTPQualification(fromStatus: [
+            "model": incumbentKey,
+            "model_loaded": "not-a-bool",
+            "status": "ready",
+            "native_mtp": ["supported": false, "enabled": false, "mode": "off"],
+        ]))
+
+        // 3. SPEC-048-R013: when local /v1/status reports Native MTP eligible, active,
+        // or transiently degraded_depth_zero on this Mac, preservation blocks downgrading
+        // to a non-MTP challenger while permitting an upgrade to another MTP-admitted row.
+        for activeMode in ["eligible", "active", "degraded_depth_zero"] {
+            let qualified = await loadAdmissions(
+                localStatusPort: 8080,
+                statusPayload: [
+                    "model": incumbentKey,
+                    "model_loaded": true,
+                    "status": "ready",
+                    "native_mtp": ["supported": true, "enabled": true, "mode": activeMode],
+                ]
+            )
+            XCTAssertEqual(qualified.nativeMTP, [incumbentKey, otherMTPKey], activeMode)
+            XCTAssertEqual(qualified.localNativeMTPInactiveKeys, [], activeMode)
+            XCTAssertFalse(qualified.trades(from: incumbentKey, to: otherMTPKey), activeMode)
+            XCTAssertTrue(qualified.trades(from: incumbentKey, to: challengerKey), activeMode)
+            XCTAssertEqual(
+                AutotuneModelUpgrade.decide(
+                    result: result,
+                    incumbentKey: incumbentKey,
+                    benchmarks: request.benchmarks,
+                    catalog: request.candidateCatalog,
+                    acceleration: qualified
+                ),
+                .keep(reason: "challenger_lacks_incumbent_acceleration"),
+                activeMode
+            )
+        }
+
+        // 4. Two-step upgrade path: preFetchedLocalQualification captured before provider
+        // isolation is honored even after the live provider has been stopped.
+        let preFetchedInactive = AutotuneModelUpgrade.LocalNativeMTPQualification(
+            modelNames: [incumbentKey.uppercased()],
+            qualifiedOrActive: false
+        )
+        let twoStepInactive = await loadAdmissions(
+            localStatusPort: nil,
+            preFetched: preFetchedInactive
+        )
+        XCTAssertEqual(twoStepInactive.localNativeMTPInactiveKeys, [incumbentKey])
+        XCTAssertEqual(
+            AutotuneModelUpgrade.decide(
+                result: result,
+                incumbentKey: incumbentKey,
+                benchmarks: request.benchmarks,
+                catalog: request.candidateCatalog,
+                acceleration: twoStepInactive
+            ),
+            .switchModel(from: incumbentKey, to: challengerKey, reason: "strictly_higher_expected_earnings")
+        )
+        let preFetchedActive = AutotuneModelUpgrade.LocalNativeMTPQualification(
+            modelNames: [incumbentKey.uppercased()],
+            qualifiedOrActive: true
+        )
+        let twoStepActive = await loadAdmissions(
+            localStatusPort: nil,
+            preFetched: preFetchedActive
+        )
+        XCTAssertEqual(twoStepActive.localNativeMTPInactiveKeys, [])
+        XCTAssertEqual(
+            AutotuneModelUpgrade.decide(
+                result: result,
+                incumbentKey: incumbentKey,
+                benchmarks: request.benchmarks,
+                catalog: request.candidateCatalog,
+                acceleration: twoStepActive
+            ),
+            .keep(reason: "challenger_lacks_incumbent_acceleration")
+        )
+    }
+
+    func testUnmeasuredAdvisoryGatesUseRuntimeSLAFloorWhileMeasuredGatesStayHard() throws {
+        let catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
+
+        // Unmeasured rows (`never_benched`, `runtime_validated_only`): clearing
+        // the runtime SLA floor passes even below advisory min_tps or above
+        // advisory 2.5-4s TTFT defaults.
+        for key in [
+            "openuncensored/inkling-2-mini-uncensored",
+            "qwen/qwen3.8-27b-uncensored",
+            "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+            "nvidia/nemotron-3-nano-30b-a3b",
+        ] {
+            var row = try XCTUnwrap(catalog.rows[key], key)
+            XCTAssertTrue(
+                AutotuneModelUpgrade.unmeasuredBenchGateProvenanceSources.contains(row.benchGate.provenance.source),
+                key
+            )
+            var passing = Self.benchmark(key: key, row: row, tps: 5.8)
+            passing.ttftMS = 8_500
+            XCTAssertTrue(AutotuneModelUpgrade.clearsHardBenchGate(passing, row: row), key)
+            XCTAssertFalse(
+                AutotuneRecommendationBenchmarker.missesBenchGate(.feasible(medianTPS: 5.8, p95TTFTMS: 8_500), row: row),
+                key
+            )
+
+            var belowMinViableTPS = passing
+            belowMinViableTPS.sustainedTPS = 1.5
+            XCTAssertFalse(AutotuneModelUpgrade.clearsHardBenchGate(belowMinViableTPS, row: row), key)
+            XCTAssertTrue(
+                AutotuneRecommendationBenchmarker.missesBenchGate(.feasible(medianTPS: 1.5, p95TTFTMS: 8_500), row: row),
+                key
+            )
+
+            for badTPS in [0.0, Double.nan, Double.infinity, -Double.infinity] {
+                var invalid = passing
+                invalid.sustainedTPS = badTPS
+                XCTAssertFalse(AutotuneModelUpgrade.clearsHardBenchGate(invalid, row: row), "\(key) tps=\(badTPS)")
+            }
+
+            var negativeTTFT = passing
+            negativeTTFT.ttftMS = -1
+            XCTAssertFalse(AutotuneModelUpgrade.clearsHardBenchGate(negativeTTFT, row: row), key)
+
+            var swapPressure = passing
+            swapPressure.swapDetected = true
+            XCTAssertFalse(AutotuneModelUpgrade.clearsHardBenchGate(swapPressure, row: row), key)
+
+            var thermalThrottle = passing
+            thermalThrottle.thermalThrottleDetected = true
+            XCTAssertFalse(AutotuneModelUpgrade.clearsHardBenchGate(thermalThrottle, row: row), key)
+
+            // Even if an unmeasured row carries a huge catalog max_4k_ttft_ms, the
+            // 60 s runtime SLA ceiling stays bounded.
+            row.benchGate.max4KTTFTMS = 300_000
+            var ttftTimeout = passing
+            ttftTimeout.ttftMS = AutotuneModelUpgrade.unmeasuredSLAFloorMax4KTTFTMS + 1
+            XCTAssertFalse(AutotuneModelUpgrade.clearsHardBenchGate(ttftTimeout, row: row), key)
+            XCTAssertTrue(
+                AutotuneRecommendationBenchmarker.missesBenchGate(
+                    .feasible(medianTPS: 5.8, p95TTFTMS: Double(AutotuneModelUpgrade.unmeasuredSLAFloorMax4KTTFTMS + 1)),
+                    row: row
+                ),
+                key
+            )
+        }
+
+        // Unmeasured challenger (`qwen/qwen3.8-27b-uncensored`) wins an upgrade when
+        // clearing the SLA floor despite beating neither advisory 10 TPS nor 3s TTFT.
+        let challengerKey = "qwen/qwen3.8-27b-uncensored"
+        let incumbentKey = Self.threeBKey
+        var request = try makeSmallDenseRequest(
+            benchmarkTPS: [
+                incumbentKey: 1.0,
+                challengerKey: 5.8,
+            ],
+            keep: [incumbentKey, challengerKey],
+            memoryGB: 32
+        )
+        request.benchmarks[challengerKey]?.ttftMS = 7_500
+        let result = AutotuneRecommendEngine().recommend(request)
+        XCTAssertEqual(
+            AutotuneModelUpgrade.decide(
+                result: result,
+                incumbentKey: incumbentKey,
+                benchmarks: request.benchmarks,
+                catalog: request.candidateCatalog,
+                acceleration: .init()
+            ),
+            .switchModel(from: incumbentKey, to: challengerKey, reason: "strictly_higher_expected_earnings")
+        )
+
+        // Measured / policy / legacy rows still strictly enforce their catalog gates
+        // plus finite positive TPS and non-negative TTFT.
+        for measuredKey in ["qwen3-coder-30b-a3b-instruct", "openai/gpt-oss-120b", Self.llama8BKey] {
+            let measuredRow = try XCTUnwrap(catalog.rows[measuredKey], measuredKey)
+            let belowMeasuredTPS = Self.benchmark(
+                key: measuredKey,
+                row: measuredRow,
+                tps: max(0.5, measuredRow.benchGate.minSustainedTPS - 1.0)
+            )
+            XCTAssertFalse(AutotuneModelUpgrade.clearsHardBenchGate(belowMeasuredTPS, row: measuredRow), measuredKey)
+            var aboveMeasuredTTFT = Self.benchmark(
+                key: measuredKey,
+                row: measuredRow,
+                tps: measuredRow.benchGate.minSustainedTPS + 5
+            )
+            aboveMeasuredTTFT.ttftMS = measuredRow.benchGate.max4KTTFTMS + 1
+            XCTAssertFalse(AutotuneModelUpgrade.clearsHardBenchGate(aboveMeasuredTTFT, row: measuredRow), measuredKey)
+            var negativeMeasuredTTFT = aboveMeasuredTTFT
+            negativeMeasuredTTFT.ttftMS = -5
+            XCTAssertFalse(AutotuneModelUpgrade.clearsHardBenchGate(negativeMeasuredTTFT, row: measuredRow), measuredKey)
+        }
+    }
+
+    func testPrefetchOrderPrioritizesFittingMoEAndMeasuredOverInflatedUnmeasuredDenseUnder64GiBCap() throws {
+        XCTAssertTrue(AutotuneModelUpgrade.looksLikeExpertModel(
+            catalogKey: "thinkingmachines/inkling-2-mini",
+            modelID: "mlx-community/Inkling-2-Mini-oQ4e-mtp"
+        ))
+        XCTAssertTrue(AutotuneModelUpgrade.looksLikeExpertModel(
+            catalogKey: "openuncensored/inkling-2-mini-uncensored",
+            modelID: "aug11/Inkling-2-Mini-oQ4e-mtp-uncensored"
+        ))
+
+        var demand = try AutotuneStaticInputs.decodeDemandRank(Data(AutotuneStaticInputs.bakedDemandRankJSON.utf8))
+        var catalog = try AutotuneStaticInputs.decodeCandidateCatalog(Data(AutotuneStaticInputs.bakedCandidateCatalogJSON.utf8))
+        let rateCard = try AutotuneStaticInputs.decodeRateCard(Data(AutotuneStaticInputs.bakedRateCardJSON.utf8))
+        let denseKeys = [
+            "qwen/qwen3.6-27b",
+            "qwen/qwen3.5-27b",
+            "qwen/qwen3.8-27b-uncensored",
+            "qwen/qwen3.8-27b",
+        ]
+        let moeKeys = [
+            "qwen/qwen3.5-35b-a3b",
+            "qwen/qwen3.6-35b-a3b",
+            "qwen3-coder-30b-a3b-instruct",
+        ]
+        let keep = Set([Self.qwen8BKey] + denseKeys + moeKeys)
+        demand.rows = demand.rows.filter { keep.contains($0.key) }
+        catalog.rows = catalog.rows.filter { keep.contains($0.key) }
+        for denseKey in denseKeys {
+            catalog.rows[denseKey]?.benchGate.minSustainedTPS = 100
+        }
+        let request = AutotuneRecommendRequest(
+            hardware: Self.hardware(memoryGB: 32),
+            demandRank: demand,
+            candidateCatalog: catalog,
+            candidateCatalogSHA256: "",
+            rateCard: rateCard,
+            benchmarks: [:],
+            warnings: [],
+            generatedAt: Date(),
+            donorMode: false,
+            buyerTTFTCeilingMS: 0
+        )
+
+        let order = AutotuneModelUpgrade.prefetchOrder(
+            request: request,
+            incumbentKey: Self.qwen8BKey,
+            cachedBenchmarks: [:]
+        )
+        XCTAssertEqual(order.first, Self.qwen8BKey)
+
+        // Simulate the 64 GiB 32 GB Mac download cap with ~16 GiB per 27B dense row
+        // and ~19 GiB per 30B-35B MoE row: fast fitting MoEs must fit under the
+        // budget before dense unmeasured rows consume all 64 GiB.
+        let simulatedGiB: [String: Int64] = [
+            Self.qwen8BKey: 0, // incumbent already on disk
+            "qwen/qwen3.6-27b": 16,
+            "qwen/qwen3.5-27b": 16,
+            "qwen/qwen3.8-27b-uncensored": 16,
+            "qwen/qwen3.8-27b": 16,
+            "qwen/qwen3.5-35b-a3b": 20,
+            "qwen/qwen3.6-35b-a3b": 20,
+            "qwen3-coder-30b-a3b-instruct": 18,
+        ]
+        let budget = RunDownloadBudget(limitBytes: AutotuneModelUpgrade.runDownloadCapBytes(memoryGB: 32))
+        XCTAssertEqual(budget.limitBytes, 64 * 1_073_741_824)
+        var fetched: [String] = []
+        for key in order where key != Self.qwen8BKey {
+            let bytes = (simulatedGiB[key] ?? 16) * 1_073_741_824
+            if (try? budget.reserve(bytes: bytes, modelID: key)) != nil {
+                fetched.append(key)
+            }
+        }
+        XCTAssertTrue(fetched.contains("qwen/qwen3.5-35b-a3b"), "order=\(order) fetched=\(fetched)")
+        XCTAssertTrue(fetched.contains("qwen/qwen3.6-35b-a3b"), "order=\(order) fetched=\(fetched)")
     }
 
     private static func prefetchAll(

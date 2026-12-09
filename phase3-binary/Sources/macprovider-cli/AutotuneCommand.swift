@@ -247,8 +247,19 @@ struct AutotuneCommand: AsyncParsableCommand {
             // holds the serving model and the probe model at the same time.
             // The non-mutating freshness, prefetch, and check-only paths have
             // already returned above and deliberately do not drain.
+            // For two-step `--upgrade --prefetch-receipt`, sample live `/v1/status`
+            // Native MTP qualification before stopping the provider.
+            var preIsolationLocalNativeMTP: AutotuneModelUpgrade.LocalNativeMTPQualification?
+            if upgrade,
+               let port = (try? ConfigLoader.load(cli: CLIOverrides(configPath: config)))?.port,
+               let status = try? await LocalStatusClient.fetch(port: port, timeoutSeconds: 2.0) {
+                preIsolationLocalNativeMTP = AutotuneModelUpgrade.localNativeMTPQualification(fromStatus: status)
+            }
             try await withRecommendLiveServeIsolation(dependencies: dependencies) {
-                try await runAutotuneRecommend()
+                try await runAutotuneRecommend(
+                    preIsolationLocalNativeMTP: preIsolationLocalNativeMTP,
+                    liveProviderStoppedForIsolation: true
+                )
             }
             return
         }
@@ -1126,7 +1137,9 @@ struct AutotuneCommand: AsyncParsableCommand {
         upgradeReceipt: AutotuneArtifactPrefetchReceipt? = nil,
         upgradeKeep: AutotuneModelUpgrade.RunKeep? = nil,
         upgradeAcceleration: AutotuneModelUpgrade.AccelerationAdmissions? = nil,
-        upgradeLeaseHeld: (() -> Bool)? = nil
+        upgradeLeaseHeld: (() -> Bool)? = nil,
+        preIsolationLocalNativeMTP: AutotuneModelUpgrade.LocalNativeMTPQualification? = nil,
+        liveProviderStoppedForIsolation: Bool = false
     ) async throws {
         // ARCH-M-1 orphan-child fix: become process-group leader BEFORE
         // spawning any CandidateProviderRunner subprocess. Combined with the
@@ -1398,7 +1411,12 @@ struct AutotuneCommand: AsyncParsableCommand {
             if let upgradeAcceleration {
                 acceleration = upgradeAcceleration
             } else {
-                acceleration = await AutotuneModelUpgrade.loadAccelerationAdmissions(catalog: catalog, rateCard: rateCard.value)
+                acceleration = await AutotuneModelUpgrade.loadAccelerationAdmissions(
+                    catalog: catalog,
+                    rateCard: rateCard.value,
+                    localStatusPort: liveProviderStoppedForIsolation ? nil : resolvedConfig?.port,
+                    preFetchedLocalQualification: preIsolationLocalNativeMTP
+                )
             }
             upgradeAccelerationUsed = acceleration
             let decision = AutotuneModelUpgrade.decide(
@@ -2226,7 +2244,8 @@ struct AutotuneCommand: AsyncParsableCommand {
         // same admission sets, and the decision reads exactly these.
         let acceleration = await AutotuneModelUpgrade.loadAccelerationAdmissions(
             catalog: inputs.candidate,
-            rateCard: inputs.rateCard.value
+            rateCard: inputs.rateCard.value,
+            localStatusPort: resolvedConfig.port
         )
         if unattended {
             let gate = AutotuneModelUpgrade.unattendedGate(
