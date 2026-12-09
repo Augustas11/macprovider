@@ -150,4 +150,22 @@ final class ReasoningEffortTests: XCTestCase {
             XCTAssertTrue(prompt.hasSuffix(effort == "none" ? "</think>" : "<think>"), prompt)
         }
     }
+
+    func testSolsticeGLM53UncensoredOmitsDefaultHeaderAndPreservesExplicitEfforts() throws {
+        let path = "glm53-uncensored-chat-template/chat_template.jinja"
+        let model = "zai-org/glm-5.3-flash-uncensored"
+        let omitted = try render(path, request: request(model: model, effort: nil))
+        XCTAssertFalse(omitted.contains("<|system|>"), omitted)
+        XCTAssertFalse(omitted.contains("Proteus"), omitted)
+        XCTAssertTrue(omitted.hasSuffix("<|assistant|><think>"), omitted)
+
+        for effort in ["none", "minimal", "low"] {
+            let rendered = try render(path, request: request(model: model, effort: effort))
+            XCTAssertTrue(rendered.contains("Reasoning effort: Apollo — [L2]"), "\(effort): \(rendered)")
+            XCTAssertTrue(rendered.hasSuffix("<|assistant|><think>"), "\(effort): \(rendered)")
+        }
+        let maxRendered = try render(path, request: request(model: model, effort: "max"))
+        XCTAssertTrue(maxRendered.contains("Reasoning effort: Proteus — [L10]"), maxRendered)
+        XCTAssertTrue(maxRendered.hasSuffix("<|assistant|><think>"), maxRendered)
+    }
 }

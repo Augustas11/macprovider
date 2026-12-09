@@ -77,8 +77,9 @@ enum ChatTemplateCompatibility {
     /// 1) strips the message-text mode/tag scan so user/tool messages never select
     ///    a reasoning mode, and
     /// 2) suppresses the ~160-token default `inst_proteus` system header when
-    ///    neither `reasoning_effort` nor `thinking_level` selects a mode
-    ///    (`target_mode == ''`), while preserving explicit modes (`max` still
+    ///    `target_mode == ''` (when `reasoning_effort` is omitted or empty; note
+    ///    the upstream template initializes `store.reasoning_effort` to `''`),
+    ///    while preserving explicit `reasoning_effort` modes (`max` still
     ///    selects `inst_proteus`) and `<|assistant|><think>` (SPEC-018-R010).
     private static func removingMessageTagScan(_ template: String) -> (template: String?, kept: Bool) {
         guard isMessageTagScanTemplate(Data(template.utf8)) else {

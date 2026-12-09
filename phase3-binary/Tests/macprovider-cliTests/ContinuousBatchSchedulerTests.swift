@@ -7645,6 +7645,8 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
             promptChunkCeiling: ModelRuntime.pagedMLAPromptChunkTokens,
             widePrefillChunkTokens: ModelRuntime.pagedMLAWidePrefillTokens
         )
+        XCTAssertEqual(configuration.tokenDeliveryTaskLimit, ContinuousBatchSchedulerConfiguration.productionTokenDeliveryTaskLimit)
+        XCTAssertEqual(configuration.tokenDeliveryTimeoutNanoseconds, ContinuousBatchSchedulerConfiguration.productionTokenDeliveryTimeoutNanoseconds)
         let scheduler = ContinuousBatchScheduler(
             configuration: configuration,
             allocator: try PagedKVBlockAllocator(blockSizeTokens: 256, maxPhysicalBlocks: 64),

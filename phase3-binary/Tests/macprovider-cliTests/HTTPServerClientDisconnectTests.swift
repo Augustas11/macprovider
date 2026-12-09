@@ -289,27 +289,9 @@ final class HTTPServerClientDisconnectTests: XCTestCase {
         XCTAssertEqual(error["retryable"] as? Bool, false)
         XCTAssertNil(error["retry_after"], response.body)
         XCTAssertFalse(response.body.contains("Retry-After:"), response.body)
-
-        // Issue #2770: mid-stream non-cancel errors also emit a terminal
-        // finish_reason and usage chunk before [DONE].
-        let parsedFrames = frames.compactMap { payload -> [String: Any]? in
-            guard payload != "[DONE]",
-                  let data = payload.data(using: .utf8) else { return nil }
-            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        }
-        let finishReasons = parsedFrames.compactMap { frame -> String? in
-            guard let choices = frame["choices"] as? [[String: Any]],
-                  let first = choices.first else { return nil }
-            return first["finish_reason"] as? String
-        }
-        XCTAssertEqual(finishReasons, ["error"], response.body)
-        let usages = parsedFrames.compactMap { $0["usage"] as? [String: Any] }
-        XCTAssertEqual(usages.count, 1, response.body)
-        XCTAssertGreaterThan(try XCTUnwrap(usages.first?["prompt_tokens"] as? Int), 0)
-        XCTAssertEqual(try XCTUnwrap(usages.first?["completion_tokens"] as? Int), 2)
     }
 
-    func testStreamingWithStreamOptionsIncludeUsageEmitsFinishReasonAndUsage() async throws {
+    func testNormalCompletionNormalizesEmptyFinishReasonAndEmitsUsage() async throws {
         let probe = DisconnectProbe()
         let runtime = DisconnectProbeRuntime(mode: .completeWithEmptyFinishReason(["t0", "t1"]), probe: probe)
 
@@ -345,6 +327,15 @@ final class HTTPServerClientDisconnectTests: XCTestCase {
         XCTAssertEqual(usages.count, 1, response.body)
         XCTAssertEqual(try XCTUnwrap(usages.first?["prompt_tokens"] as? Int), 5)
         XCTAssertEqual(try XCTUnwrap(usages.first?["completion_tokens"] as? Int), 2)
+
+        // Non-streaming /v1/chat/completions normalizes empty finishReason consistently too.
+        let nonStream = try await withDisconnectHTTPServer(runtime: runtime) { port in
+            try sendChatCompletionAndRead(port: port, stream: false)
+        }
+        XCTAssertEqual(nonStream.statusCode, 200, nonStream.body)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(nonStream.body.utf8)) as? [String: Any])
+        let firstChoice = try XCTUnwrap((json["choices"] as? [[String: Any]])?.first)
+        XCTAssertEqual(firstChoice["finish_reason"] as? String, "stop")
     }
 
     /// The pre-admission and post-token classifications are two different

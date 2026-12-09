@@ -20743,6 +20743,12 @@ struct CompletionResult: Sendable {
     /// frame. Nil on a replayed result and on every non-MLX, non-shard runtime.
     var servedPath: ServedPath?
 
+    /// Guarantees a non-empty terminal finish reason across direct HTTP, local adapters,
+    /// receipts, and the relay when a runtime omits or clears `finishReason`.
+    var normalizedFinishReason: String {
+        finishReason.isEmpty ? (toolCalls?.isEmpty == false ? "tool_calls" : "stop") : finishReason
+    }
+
     init(
         content: String,
         finishReason: String,
