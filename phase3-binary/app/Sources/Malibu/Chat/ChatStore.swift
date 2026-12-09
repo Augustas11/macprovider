@@ -595,8 +595,18 @@ final class ChatStore: ObservableObject {
             notice = ChatAttachmentIntake.agentImageHint
             return false
         }
+        if webSearch {
+            notice = "Turn Web search off to send an image."
+            return false
+        }
         if !(settings.servers ?? []).isEmpty {
             notice = ChatAttachmentIntake.mcpImageHint
+            return false
+        }
+        if case .network(let modelID) = route,
+           let model = networkModels.first(where: { $0.id == modelID }),
+           !model.supportsVision {
+            notice = "This model is text-only. Switch to a vision model to send images."
             return false
         }
         return true

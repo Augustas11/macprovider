@@ -93,10 +93,12 @@ struct ConnectedGatewayClient {
             let capabilities = row["capabilities"] as? [String: Any]
             let tools = capabilities?["tools"] as? Bool ?? false
             let ehbp = capabilities?["ehbp"] as? Bool ?? false
+            let vision = capabilities?["vision"] as? Bool ?? false
             return ConnectedModel(id: id, contextWindow: context.flatMap { $0 > 0 ? $0 : nil },
                                   maxOutputTokens: output.flatMap { $0 > 0 ? $0 : nil },
                                   supportsTools: tools,
-                                  supportsEHBP: ehbp)
+                                  supportsEHBP: ehbp,
+                                  supportsVision: vision)
         }.sorted { $0.id < $1.id }
     }
 
@@ -252,7 +254,10 @@ struct ConnectedGatewayClient {
         do {
             let (stream, response) = try await session.bytes(for: urlRequest)
             guard let http = response as? HTTPURLResponse else { throw ConnectedAppsError.invalidResponse }
-            guard (200 ... 299).contains(http.statusCode) else { throw ConnectedAppsError.http(http.statusCode) }
+            guard (200 ... 299).contains(http.statusCode) else {
+                let errData = try await Self.readBoundedErrorBody(stream)
+                throw Self.mappedHTTPError(statusCode: http.statusCode, body: errData)
+            }
             let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
             if contentType.hasPrefix("text/event-stream") {
                 return try await Self.consumeSSEBytes(stream, onText: onText, onReasoning: onReasoning)
@@ -292,7 +297,9 @@ struct ConnectedGatewayClient {
             let headers = Self.ehbpHeaders(key: key, identity: client.identity, body: body, streaming: false, swarmContext: swarmContext)
             return try await client.request(method: "POST", path: chatPath, headers: headers, body: bodyData)
         }
-        guard (200 ... 299).contains(response.statusCode) else { throw ConnectedAppsError.http(response.statusCode) }
+        guard (200 ... 299).contains(response.statusCode) else {
+            throw Self.mappedHTTPError(statusCode: response.statusCode, body: data)
+        }
         guard data.count <= Self.maximumResponseBytes else { throw ConnectedAppsError.invalidResponse }
         return try Self.chatCompletion(from: data)
     }
@@ -314,7 +321,10 @@ struct ConnectedGatewayClient {
                 let headers = Self.ehbpHeaders(key: key, identity: client.identity, body: body, streaming: true, swarmContext: swarmContext)
                 return try await client.requestStream(method: "POST", path: chatPath, headers: headers, body: bodyData)
             }
-            guard (200 ... 299).contains(response.statusCode) else { throw ConnectedAppsError.http(response.statusCode) }
+            guard (200 ... 299).contains(response.statusCode) else {
+                let errData = try await Self.readBoundedErrorChunks(encryptedStream)
+                throw Self.mappedHTTPError(statusCode: response.statusCode, body: errData)
+            }
             let contentType = response.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
             if contentType.hasPrefix("text/event-stream") {
                 return try await Self.consumeSSEChunks(encryptedStream, onText: onText, onReasoning: onReasoning)
@@ -622,7 +632,10 @@ struct ConnectedGatewayClient {
         do {
             let (stream, response) = try await session.bytes(for: request)
             guard let response = response as? HTTPURLResponse else { throw ConnectedAppsError.invalidResponse }
-            guard (200 ... 299).contains(response.statusCode) else { throw ConnectedAppsError.http(response.statusCode) }
+            guard (200 ... 299).contains(response.statusCode) else {
+                let errData = try await Self.readBoundedErrorBody(stream)
+                throw Self.mappedHTTPError(statusCode: response.statusCode, body: errData)
+            }
             guard response.expectedContentLength <= Int64(Self.maximumResponseBytes) else { throw ConnectedAppsError.invalidResponse }
             var data = Data()
             for try await byte in stream {
@@ -641,5 +654,56 @@ struct ConnectedGatewayClient {
             if Task.isCancelled { throw CancellationError() }
             throw ConnectedAppsError.network
         }
+    }
+
+    private static let maximumErrorBodyBytes = 8192
+
+    private static func readBoundedErrorBody(_ bytes: URLSession.AsyncBytes) async throws -> Data {
+        var data = Data()
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            data.append(byte)
+            if data.count >= maximumErrorBodyBytes { break }
+        }
+        return data
+    }
+
+    private static func readBoundedErrorChunks<S: AsyncSequence>(_ stream: S) async throws -> Data where S.Element == Data {
+        var data = Data()
+        for try await chunk in stream {
+            try Task.checkCancellation()
+            let remaining = maximumErrorBodyBytes - data.count
+            if remaining <= 0 { break }
+            data.append(chunk.prefix(remaining))
+            if data.count >= maximumErrorBodyBytes { break }
+        }
+        return data
+    }
+
+    static func mappedHTTPError(statusCode: Int, body: Data?) -> ConnectedAppsError {
+        var code = ""
+        var message = ""
+        if let body, !body.isEmpty,
+           let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+           let err = root["error"] as? [String: Any] {
+            code = ((err["code"] as? String) ?? (err["type"] as? String) ?? "").lowercased()
+            message = ((err["message"] as? String) ?? "").lowercased()
+        }
+        if statusCode == 413 || code == "request_too_large" {
+            return .payloadTooLarge
+        }
+        if statusCode == 400 && (
+            code == "unsupported_media"
+            || code == "unsupported_content_shape"
+            || message.contains("image")
+            || message.contains("vision")
+            || message.contains("unsupported")
+        ) {
+            return .unsupportedMedia
+        }
+        if statusCode == 503 && code == "vision_capacity_unavailable" {
+            return .visionUnavailable
+        }
+        return .http(statusCode)
     }
 }
