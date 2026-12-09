@@ -1830,6 +1830,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         // disconnect, not a completion. No usage, receipt,
                         // or completion telemetry, and nothing is written.
                         if providerRequestStarted {
+                            providerRequestStarted = false
                             await providerStatus.finishRequest(startedAt: startedAt, completion: nil, failed: false, localLease: localLease, warmMember: warmMember)
                         }
                         if settlementMetadata != nil {
@@ -1847,6 +1848,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     )
                     let unixTsSeconds = Int64(Date().timeIntervalSince1970)
                     if providerRequestStarted {
+                        providerRequestStarted = false
                         await providerStatus.finishRequest(startedAt: startedAt, completion: completion, failed: false, localLease: localLease, warmMember: warmMember)
                     }
                     if externalTenant == nil {
@@ -1882,7 +1884,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         request: request,
                         outputContent: completion.content,
                         outputToolCalls: completion.toolCalls,
-                        finishReason: completion.finishReason,
+                        finishReason: completion.normalizedFinishReason,
                         promptTokens: Int64(completion.promptTokens),
                         ttftMs: ttftMs,
                         tokensOut: Int64(completion.generatedCompletionTokens),
@@ -2504,6 +2506,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     completionTokens: completion.completionTokens
                 )
                 if providerRequestStarted {
+                    providerRequestStarted = false
                     await providerStatus.finishRequest(startedAt: startedAt, completion: completion, failed: false, localLease: localLease, warmMember: warmMember)
                 }
                 if externalTenant == nil {
@@ -2543,13 +2546,14 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     )
                 }
 
+                let terminalFinishReason = completion.normalizedFinishReason
                 writer.writeSSEJSON(
                     Self.chatCompletionChunk(
                         id: id,
                         created: created,
                         model: request.model,
                         delta: [:],
-                        finishReason: completion.finishReason,
+                        finishReason: terminalFinishReason,
                         stopSequence: writer.messagesAdapter != nil ? completion.stopSequence : nil
                     )
                 )
@@ -2580,7 +2584,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                         request: request,
                         outputContent: completion.content,
                         outputToolCalls: completion.toolCalls,
-                        finishReason: completion.finishReason,
+                        finishReason: terminalFinishReason,
                         promptTokens: Int64(completion.promptTokens),
                         ttftMs: ttftMs,
                         tokensOut: Int64(completion.generatedCompletionTokens),
@@ -3525,7 +3529,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         let created = Int(Date().timeIntervalSince1970)
         var choice: [String: Any] = [
             "index": 0, "message": Self.chatCompletionMessage(completion),
-            "finish_reason": completion.finishReason,
+            "finish_reason": completion.normalizedFinishReason,
         ]
         if includeStopSequence, let stopSequence = completion.stopSequence { choice["stop_sequence"] = stopSequence }
         return [

@@ -1769,7 +1769,7 @@ actor InferenceRelay {
             settlementContent = completion.content
             settlementComplete = true
             settlementToolCalls = completion.toolCalls
-            settlementFinishReason = completion.finishReason
+            settlementFinishReason = completion.normalizedFinishReason
         case .completeSnapshot(let content, let toolCalls, let finishReason):
             settlementContent = content
             settlementComplete = true
@@ -2206,7 +2206,7 @@ actor InferenceRelay {
                 created: created,
                 model: request.model,
                 delta: [:],
-                finishReason: completion.finishReason
+                finishReason: completion.normalizedFinishReason
             )))
             batcher.enqueue(sseEvent([
                 "id": id,
@@ -2572,7 +2572,7 @@ actor InferenceRelay {
                 [
                     "index": 0,
                     "message": chatCompletionMessage(completion),
-                    "finish_reason": completion.finishReason,
+                    "finish_reason": completion.normalizedFinishReason,
                 ]
             ],
             "usage": usage(completion),
@@ -3393,7 +3393,7 @@ final class RelayStreamBatcher: @unchecked Sendable {
         return .completeSnapshot(
             content: enqueuedContent,
             toolCalls: completion.toolCalls,
-            finishReason: completion.finishReason
+            finishReason: completion.normalizedFinishReason
         )
     }
 

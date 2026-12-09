@@ -53,7 +53,7 @@ enum KVCacheTelemetry {
                 "request_id": requestID,
                 "model_id": modelID,
                 "stream": stream,
-                "finish_reason": completion.finishReason,
+                "finish_reason": completion.normalizedFinishReason,
                 "prompt_tokens": completion.promptTokens,
                 "cached_prompt_tokens": completion.cachedPromptTokens,
                 "completion_tokens": completion.completionTokens,

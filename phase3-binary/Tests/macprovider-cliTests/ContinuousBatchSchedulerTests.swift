@@ -2611,6 +2611,31 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
         XCTAssertEqual(delivered.tokens, [0, 1], "the racing offer must be delivered, in order")
     }
 
+    func testActiveDrainProgressExtendsDeliveryTimeoutUnderLoad() async throws {
+        let delivered = DeliveredTokenLog()
+        let delivery = ContinuousBatchTokenDelivery(
+            bufferLimit: 32,
+            timeoutNanoseconds: 1_000_000_000,
+            capacity: ContinuousBatchTokenDeliveryCapacity(limit: 4),
+            sink: { event in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                delivered.append(event.token)
+            }
+        )
+        for token in 0..<12 {
+            XCTAssertTrue(delivery.offer(Self.deliveryEvent(token: token)))
+        }
+        let terminal = expectation(description: "slow active drain finishes without timing out")
+        let outcome = DeliveredTokenLog()
+        delivery.finish(afterDraining: { completedBeforeTimeout in
+            outcome.append(completedBeforeTimeout ? 1 : 0)
+            terminal.fulfill()
+        })
+        await fulfillment(of: [terminal], timeout: 15)
+        XCTAssertEqual(outcome.tokens, [1], "active drain making progress must not trip stall timeout")
+        XCTAssertEqual(delivered.tokens, Array(0..<12))
+    }
+
     private static func deliveryEvent(token: Int) -> ContinuousBatchSchedulerTokenEvent {
         ContinuousBatchSchedulerTokenEvent(
             requestID: "race",
@@ -7620,6 +7645,8 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
             promptChunkCeiling: ModelRuntime.pagedMLAPromptChunkTokens,
             widePrefillChunkTokens: ModelRuntime.pagedMLAWidePrefillTokens
         )
+        XCTAssertEqual(configuration.tokenDeliveryTaskLimit, ContinuousBatchSchedulerConfiguration.productionTokenDeliveryTaskLimit)
+        XCTAssertEqual(configuration.tokenDeliveryTimeoutNanoseconds, ContinuousBatchSchedulerConfiguration.productionTokenDeliveryTimeoutNanoseconds)
         let scheduler = ContinuousBatchScheduler(
             configuration: configuration,
             allocator: try PagedKVBlockAllocator(blockSizeTokens: 256, maxPhysicalBlocks: 64),

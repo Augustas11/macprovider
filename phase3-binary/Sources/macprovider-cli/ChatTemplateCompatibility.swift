@@ -73,6 +73,14 @@ enum ChatTemplateCompatibility {
         return fields.count > 1 ? fields.joined(separator: " ") + "\n" : nil
     }
 
+    /// Rewrites the pinned Solstice-AI GLM-5.3-Flash-Uncensored template:
+    /// 1) strips the message-text mode/tag scan so user/tool messages never select
+    ///    a reasoning mode, and
+    /// 2) suppresses the ~160-token default `inst_proteus` system header when
+    ///    `target_mode == ''` (when `reasoning_effort` is omitted or empty; note
+    ///    the upstream template initializes `store.reasoning_effort` to `''`),
+    ///    while preserving explicit `reasoning_effort` modes (`max` still
+    ///    selects `inst_proteus`) and `<|assistant|><think>` (SPEC-018-R010).
     private static func removingMessageTagScan(_ template: String) -> (template: String?, kept: Bool) {
         guard isMessageTagScanTemplate(Data(template.utf8)) else {
             return (nil, template.contains("PROTIUM-1.0") && template.contains("{REASON:"))
@@ -82,6 +90,11 @@ enum ChatTemplateCompatibility {
             ("{%- for msg in messages %}\n    {%- if msg.content is string and ('[regular]'", "{%- endfor %}\n", ""),
             ("{%- for msg in messages -%}\n    {%- set txt = msg.content", "{%- endfor -%}\n{%- set target_mode", "{%- set target_mode"),
             ("{{- t | replace('[regular]', '')", "-}}", "{{- t -}}"),
+            (
+                "{%- else -%}\n    {%- set reasoning_instructions = inst_proteus -%}\n",
+                "{%- endif -%}\n{%- if reasoning_instructions -%}",
+                "{%- elif target_mode == '' -%}\n    {%- set reasoning_instructions = '' -%}\n{%- else -%}\n    {%- set reasoning_instructions = inst_proteus -%}\n{%- endif -%}\n{%- if reasoning_instructions -%}"
+            ),
         ]
         for (start, end, replacement) in spans {
             guard let lower = text.range(of: start),
