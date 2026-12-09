@@ -1275,15 +1275,45 @@ final class MalibuAgent: ObservableObject {
     /// is open, so Earn and the sidebar follow a request starting and
     /// finishing (#2535). Only the local provider is read; a finished request
     /// adds one throttled earnings refresh over the control socket.
-    func runLiveActivityPolling(intervalNanoseconds: UInt64 = 1_000_000_000) async {
+    func runLiveActivityPolling(
+        intervalNanoseconds: UInt64 = 1_000_000_000,
+        failureThreshold: Int = 2,
+        fetchHealth: (@Sendable (Int) async -> InstalledProviderMonitor.HealthSnapshot?)? = nil
+    ) async {
+        let reader = fetchHealth ?? { port in
+            await InstalledProviderMonitor.fetchHealth(port: port, timeout: 3)
+        }
+        var consecutiveFailures = 0
         while !Task.isCancelled {
             if !isShuttingDown, let port = ProviderConfig.readHTTPPort() {
-                let health = await InstalledProviderMonitor.fetchHealth(port: port, timeout: 1)
+                let health = await reader(port)
                 guard !Task.isCancelled else { return }
-                applyLiveHealth(health)
+                consecutiveFailures = applyLiveHealthPollResult(
+                    health,
+                    consecutiveFailures: consecutiveFailures,
+                    failureThreshold: failureThreshold
+                )
             }
             try? await Task.sleep(nanoseconds: intervalNanoseconds)
         }
+    }
+
+    @discardableResult
+    func applyLiveHealthPollResult(
+        _ health: InstalledProviderMonitor.HealthSnapshot?,
+        consecutiveFailures: Int,
+        failureThreshold: Int = 2,
+        now: Date = Date()
+    ) -> Int {
+        if let health {
+            applyLiveHealth(health, now: now)
+            return 0
+        }
+        let nextFailures = consecutiveFailures + 1
+        if nextFailures >= max(1, failureThreshold) {
+            applyLiveHealth(nil, now: now)
+        }
+        return nextFailures
     }
 
     /// Applies one fast health read. Lifecycle state keeps coming from the

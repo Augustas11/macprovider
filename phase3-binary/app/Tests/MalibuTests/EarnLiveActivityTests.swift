@@ -170,6 +170,35 @@ final class EarnLiveActivityTests: XCTestCase {
         XCTAssertFalse(agent.liveActivity.healthReachable)
     }
 
+    func testLiveHealthPollDebouncesTransientFailureBeforeMarkingUnavailable() {
+        let agent = MalibuAgent(initialSnapshot: servingSnapshot())
+        func health(inFlight: Int, total: Int) -> InstalledProviderMonitor.HealthSnapshot {
+            var snapshot = InstalledProviderMonitor.HealthSnapshot(
+                ready: true, model: "m", requestsTotal: total, requestsToday: total,
+                inputTokensToday: 0, outputTokensToday: 0, inputTokensAllTime: 0, outputTokensAllTime: 0,
+                uptimeSeconds: 10, restartCount: 0
+            )
+            snapshot.requestsInFlight = inFlight
+            return snapshot
+        }
+
+        var failures = agent.applyLiveHealthPollResult(health(inFlight: 0, total: 1), consecutiveFailures: 0, now: now)
+        XCTAssertEqual(failures, 0)
+        XCTAssertTrue(agent.liveActivity.healthReachable)
+
+        failures = agent.applyLiveHealthPollResult(nil, consecutiveFailures: failures, failureThreshold: 2, now: now.addingTimeInterval(1))
+        XCTAssertEqual(failures, 1)
+        XCTAssertTrue(agent.liveActivity.healthReachable, "single transient timeout must not flash Live activity is unavailable")
+
+        failures = agent.applyLiveHealthPollResult(nil, consecutiveFailures: failures, failureThreshold: 2, now: now.addingTimeInterval(2))
+        XCTAssertEqual(failures, 2)
+        XCTAssertFalse(agent.liveActivity.healthReachable, "consecutive failures must mark live activity unavailable")
+
+        failures = agent.applyLiveHealthPollResult(health(inFlight: 0, total: 1), consecutiveFailures: failures, failureThreshold: 2, now: now.addingTimeInterval(3))
+        XCTAssertEqual(failures, 0)
+        XCTAssertTrue(agent.liveActivity.healthReachable)
+    }
+
     func testActivityPanelWaitsForServingOrHistory() {
         var activity = EarnLiveActivity()
         var stopped = servingSnapshot()

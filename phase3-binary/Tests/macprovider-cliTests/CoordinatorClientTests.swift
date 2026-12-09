@@ -4024,6 +4024,141 @@ final class CoordinatorClientTests: XCTestCase {
         XCTAssertEqual(lastWasAccepted, true)
     }
 
+    func testHeartbeatContinuesWhileAcceptedSessionRecoveryDownloadBlocks() async throws {
+        actor HookGate {
+            private var entered = false
+            private var released = false
+            private var continuation: CheckedContinuation<Void, Never>?
+
+            func waitInHook() async {
+                entered = true
+                if released { return }
+                await withCheckedContinuation { continuation in
+                    self.continuation = continuation
+                }
+            }
+
+            func hasEntered() -> Bool { entered }
+
+            func release() {
+                released = true
+                continuation?.resume()
+                continuation = nil
+            }
+        }
+
+        let recorder = CoordinatorFrameRecorder()
+        let status = ProviderStatus(
+            modelID: "model-a",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
+        )
+        let client = try await makeClient(status: status, recorder: recorder)
+        let socket = FakeProviderWebSocketTask(receiveResults: [])
+        await client.setWebSocketForTest(socket)
+        try await client.handleCoordinatorPayloadForTest([
+            "type": "hello_ack",
+            "assigned_id": "r005-hb-nonblocking",
+            "heartbeat_interval_s": 1,
+            "compatibility_policy": "unconfigured",
+        ])
+
+        await client.configureAcceptedRecoveryForTest(accepted: true, recommendation: "v99.9.9", compatibilitySetID: nil)
+        await client.setAutoupdateTrustOverrideForTest { CoordinatorClientTests.r005EligibleTrust() }
+        await client.setHeadlessTopologyOverrideForTest { false }
+        await client.stubSignedRecoveryInvocationForTest()
+
+        let hookGate = HookGate()
+        await client.setSignedRecoveryTestHookForTest {
+            await hookGate.waitInHook()
+        }
+
+        let past = Date().addingTimeInterval(-800)
+        await client.reobserveAcceptedSessionRecoveryForTest(now: past)
+        await client.reobserveAcceptedSessionRecoveryForTest(now: past.addingTimeInterval(400))
+        let countBefore = await client.acceptedSessionRecoveryFailureCountForTest()
+        XCTAssertEqual(countBefore, 2)
+
+        try await Self.waitUntil(timeoutNanoseconds: 5_000_000_000) {
+            await hookGate.hasEntered()
+        }
+        let heartbeatsAtEntry = await recorder.frames.filter { $0["type"] as? String == "heartbeat" }.count
+
+        // Heartbeat tick must keep firing while the signed-recovery download hook stays blocked.
+        try await Self.waitUntil(timeoutNanoseconds: 5_000_000_000) {
+            let count = await recorder.frames.filter { $0["type"] as? String == "heartbeat" }.count
+            return count >= heartbeatsAtEntry + 2
+        }
+
+        XCTAssertEqual(socket.cancelCountSnapshot(), 0)
+        await hookGate.release()
+        await client.stop()
+    }
+
+    func testReconnectBackoffResetsAfterAcceptedSessionDisconnects() async throws {
+        actor AttemptProbe {
+            private var attempts = 0
+            private var attempt6FinishedAt: Date?
+            private var attempt7StartedAt: Date?
+            private weak var client: CoordinatorClient?
+
+            func setClient(_ client: CoordinatorClient) {
+                self.client = client
+            }
+
+            func runAttempt() async throws {
+                attempts += 1
+                let current = attempts
+                if current <= 5 {
+                    throw URLError(.cannotConnectToHost)
+                }
+                if current == 6 {
+                    await client?.acceptAssignedSessionForTest(assignedID: "accepted-before-drop")
+                    attempt6FinishedAt = Date()
+                    throw URLError(.networkConnectionLost)
+                }
+                if current == 7 {
+                    attempt7StartedAt = Date()
+                }
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                throw CancellationError()
+            }
+
+            func reconnectGapSeconds() -> TimeInterval? {
+                guard let attempt6FinishedAt, let attempt7StartedAt else { return nil }
+                return attempt7StartedAt.timeIntervalSince(attempt6FinishedAt)
+            }
+        }
+
+        let status = ProviderStatus(
+            modelID: "model-a",
+            modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: 20_000, maxConcurrencyOverride: 1)
+        )
+        let probe = AttemptProbe()
+        let client = try await makeClient(
+            status: status,
+            recorder: CoordinatorFrameRecorder(),
+            reconnectInitialBackoffNanoseconds: 20_000_000,
+            connectAndRunOverride: {
+                try await probe.runAttempt()
+            }
+        )
+        await probe.setClient(client)
+        await client.suppressSignedRecoveryDiscoveryForTest()
+        await client.start()
+
+        try await Self.waitUntil(timeoutNanoseconds: 5_000_000_000) {
+            await probe.reconnectGapSeconds() != nil
+        }
+
+        let observedGap = await probe.reconnectGapSeconds()
+        let gap = try XCTUnwrap(observedGap)
+        // Without resetting backoff on session acceptance, 5 failures grow backoff to 640ms.
+        XCTAssertLessThan(gap, 0.20, "Accepted session disconnect must reset reconnect backoff to initial (20ms), got \(gap)s")
+        await client.stop()
+    }
+
     // SPEC-020 R-4.13: a headless_fleet / system-domain provider is operator-managed,
     // never "stuck." Its accepted-session re-observation MUST classify no stuck signal
     // (even a newer missing-target recommendation that would otherwise count), so the
