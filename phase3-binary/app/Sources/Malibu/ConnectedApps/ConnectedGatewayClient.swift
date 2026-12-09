@@ -255,7 +255,8 @@ struct ConnectedGatewayClient {
             let (stream, response) = try await session.bytes(for: urlRequest)
             guard let http = response as? HTTPURLResponse else { throw ConnectedAppsError.invalidResponse }
             guard (200 ... 299).contains(http.statusCode) else {
-                let errData = try await Self.readBoundedErrorBody(stream)
+                try Task.checkCancellation()
+                let errData = try? await Self.readBoundedErrorBody(stream)
                 throw Self.mappedHTTPError(statusCode: http.statusCode, body: errData)
             }
             let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
@@ -322,7 +323,8 @@ struct ConnectedGatewayClient {
                 return try await client.requestStream(method: "POST", path: chatPath, headers: headers, body: bodyData)
             }
             guard (200 ... 299).contains(response.statusCode) else {
-                let errData = try await Self.readBoundedErrorChunks(encryptedStream)
+                try Task.checkCancellation()
+                let errData = try? await Self.readBoundedErrorChunks(encryptedStream)
                 throw Self.mappedHTTPError(statusCode: response.statusCode, body: errData)
             }
             let contentType = response.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
@@ -633,7 +635,8 @@ struct ConnectedGatewayClient {
             let (stream, response) = try await session.bytes(for: request)
             guard let response = response as? HTTPURLResponse else { throw ConnectedAppsError.invalidResponse }
             guard (200 ... 299).contains(response.statusCode) else {
-                let errData = try await Self.readBoundedErrorBody(stream)
+                try Task.checkCancellation()
+                let errData = try? await Self.readBoundedErrorBody(stream)
                 throw Self.mappedHTTPError(statusCode: response.statusCode, body: errData)
             }
             guard response.expectedContentLength <= Int64(Self.maximumResponseBytes) else { throw ConnectedAppsError.invalidResponse }
@@ -689,15 +692,20 @@ struct ConnectedGatewayClient {
             code = ((err["code"] as? String) ?? (err["type"] as? String) ?? "").lowercased()
             message = ((err["message"] as? String) ?? "").lowercased()
         }
-        if statusCode == 413 || code == "request_too_large" {
+        if statusCode == 413
+            || code == "request_too_large"
+            || code == "request_body_too_large"
+            || code == "image_input_too_large" {
             return .payloadTooLarge
         }
         if statusCode == 400 && (
             code == "unsupported_media"
-            || code == "unsupported_content_shape"
-            || message.contains("image")
-            || message.contains("vision")
-            || message.contains("unsupported")
+            || code == "invalid_image_input"
+            || (code == "unsupported_content_shape" && (
+                message.contains("image")
+                || message.contains("vision")
+                || message.contains("media")
+            ))
         ) {
             return .unsupportedMedia
         }

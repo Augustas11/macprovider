@@ -882,6 +882,40 @@ final class ConnectedAppsTests: XCTestCase {
         XCTAssertThrowsError(try ConnectedGatewayClient.decodeModels(Data(#"{"data":[],"data":[]}"#.utf8)))
     }
 
+    func testDecodeModelsParsesVisionCapabilityAndMappedHTTPErrors() throws {
+        let raw = Data(#"{"data":[{"id":"vis-model","max_context_tokens":32768,"capabilities":{"vision":true,"tools":true}},{"id":"text-model","capabilities":{"tools":true}}]}"#.utf8)
+        let models = try ConnectedGatewayClient.decodeModels(raw)
+        XCTAssertEqual(models.first(where: { $0.id == "vis-model" })?.supportsVision, true)
+        XCTAssertEqual(models.first(where: { $0.id == "text-model" })?.supportsVision, false)
+
+        if case .payloadTooLarge = ConnectedGatewayClient.mappedHTTPError(statusCode: 413, body: nil) {} else {
+            XCTFail("expected payloadTooLarge for 413")
+        }
+        for code in ["request_too_large", "request_body_too_large", "image_input_too_large"] {
+            let body = Data(#"{"error":{"code":"\#(code)"}}"#.utf8)
+            if case .payloadTooLarge = ConnectedGatewayClient.mappedHTTPError(statusCode: 400, body: body) {} else {
+                XCTFail("expected payloadTooLarge for \(code)")
+            }
+        }
+        for code in ["unsupported_media", "invalid_image_input"] {
+            let body = Data(#"{"error":{"code":"\#(code)"}}"#.utf8)
+            if case .unsupportedMedia = ConnectedGatewayClient.mappedHTTPError(statusCode: 400, body: body) {} else {
+                XCTFail("expected unsupportedMedia for \(code)")
+            }
+        }
+        let nonMedia400 = Data(#"{"error":{"code":"unsupported_parameter","message":"unsupported parameter: frequency_penalty"}}"#.utf8)
+        if case .http(400) = ConnectedGatewayClient.mappedHTTPError(statusCode: 400, body: nonMedia400) {} else {
+            XCTFail("non-image 400 must remain .http(400)")
+        }
+        let vis503 = Data(#"{"error":{"code":"vision_capacity_unavailable"}}"#.utf8)
+        if case .visionUnavailable = ConnectedGatewayClient.mappedHTTPError(statusCode: 503, body: vis503) {} else {
+            XCTFail("expected visionUnavailable for vision_capacity_unavailable")
+        }
+        if case .http(503) = ConnectedGatewayClient.mappedHTTPError(statusCode: 503, body: nil) {} else {
+            XCTFail("generic 503 must remain .http(503)")
+        }
+    }
+
     private func temporary(_ body: (URL) throws -> Void) throws {
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("connected-apps-test-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

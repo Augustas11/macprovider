@@ -780,6 +780,28 @@ final class ChatStoreTests: XCTestCase {
         XCTAssertTrue(transport.bodies.isEmpty)
     }
 
+    func testTextOnlyNetworkModelAndWebSearchBlockImageAttachments() async throws {
+        let transport = ControlledChatTransport()
+        let gateway = FakeChatGateway()
+        gateway.models = [ConnectedModel(id: "text-only", contextWindow: 8192, maxOutputTokens: 1024, supportsTools: false, supportsVision: false)]
+        let store = ChatStore(transport: transport, gateway: gateway, buyerKey: { "buyer" })
+        await store.refreshNetworkModels()
+        store.route = .network("text-only")
+        store.stageForEdit([ChatAttachment(id: UUID(), name: "a.png", imageDataURL: "data:image/png;base64,aaaa")])
+        store.send("look")
+        XCTAssertEqual(store.notice, "This model is text-only. Switch to a vision model to send images.")
+        XCTAssertTrue(store.turns.isEmpty)
+        XCTAssertTrue(gateway.bodies.isEmpty)
+
+        store.route = .thisMac
+        await store.refresh(port: 9042)
+        store.setWebSearch(true)
+        store.send("look")
+        XCTAssertEqual(store.notice, "Turn Web search off to send an image.")
+        XCTAssertTrue(store.turns.isEmpty)
+        XCTAssertTrue(transport.bodies.isEmpty)
+    }
+
     func testWriteWaitsForApprovalAndDenyLeavesTheFile() async throws {
         let transport = ControlledChatTransport()
         let store = ChatStore(transport: transport)
