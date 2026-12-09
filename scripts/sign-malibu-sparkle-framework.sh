@@ -39,7 +39,11 @@ for target in "${targets[@]}"; do
     echo "[sign-malibu-sparkle-framework] ERROR: missing Sparkle component: $target" >&2
     exit 1
   }
-  codesign --force --options runtime --timestamp "${keychain_args[@]}" --sign "$identity" "$target"
+  if [[ "${#keychain_args[@]}" -gt 0 ]]; then
+    codesign --force --options runtime --timestamp "${keychain_args[@]}" --sign "$identity" "$target"
+  else
+    codesign --force --options runtime --timestamp --sign "$identity" "$target"
+  fi
 done
 
 codesign --verify --strict "$framework"
