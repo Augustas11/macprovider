@@ -106,6 +106,11 @@ struct ChatScreen: View {
         )
     }
 
+    private var activeNetworkSupportsVision: Bool {
+        guard case .network(let modelID) = store.route else { return false }
+        return store.networkModels.first(where: { $0.id == modelID })?.supportsVision == true
+    }
+
     private var header: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
@@ -140,6 +145,17 @@ struct ChatScreen: View {
                         .background(.quaternary.opacity(0.6), in: Capsule())
                         .help(badge.help)
                         .accessibilityIdentifier("malibu.chat.ehbp-badge")
+                }
+
+                if activeNetworkSupportsVision {
+                    Label("Vision", systemImage: "eye")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.quaternary.opacity(0.6), in: Capsule())
+                        .help("This model supports image attachments")
+                        .accessibilityIdentifier("malibu.chat.vision-badge")
                 }
 
                 Spacer(minLength: 8)

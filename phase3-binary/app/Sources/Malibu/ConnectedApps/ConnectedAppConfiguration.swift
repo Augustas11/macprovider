@@ -28,13 +28,23 @@ struct ConnectedModel: Identifiable, Equatable {
     let supportsTools: Bool
     /// True when the gateway advertises `capabilities.ehbp` (#2696).
     let supportsEHBP: Bool
+    /// True when the gateway advertises `capabilities.vision`.
+    let supportsVision: Bool
 
-    init(id: String, contextWindow: Int?, maxOutputTokens: Int?, supportsTools: Bool = false, supportsEHBP: Bool = false) {
+    init(
+        id: String,
+        contextWindow: Int?,
+        maxOutputTokens: Int?,
+        supportsTools: Bool = false,
+        supportsEHBP: Bool = false,
+        supportsVision: Bool = false
+    ) {
         self.id = id
         self.contextWindow = contextWindow
         self.maxOutputTokens = maxOutputTokens
         self.supportsTools = supportsTools
         self.supportsEHBP = supportsEHBP
+        self.supportsVision = supportsVision
     }
 }
 
@@ -43,6 +53,7 @@ enum ConnectedAppsError: Error, LocalizedError {
     case openCodeSetupUpgrade, launcherSetupUpgrade
     case privacyUnavailable, privacyIdentityUnavailable, privacyBudgetInvalid, privacyConfigurationChanged, privacySetupUpgrade
     case ehbpUnavailable
+    case unsupportedMedia, payloadTooLarge, visionUnavailable
     case http(Int), network
     var errorDescription: String? {
         switch self {
@@ -52,6 +63,9 @@ enum ConnectedAppsError: Error, LocalizedError {
         case .privacyConfigurationChanged: "The private endpoint is already running with different buyer settings. Existing sessions keep their original cap; quit Malibu before changing those settings."
         case .privacySetupUpgrade: "This managed profile uses the ordinary gateway. Restore setup, then Preview setup and Set up to use the private endpoint."
         case .ehbpUnavailable: "End-to-end encrypted key discovery failed for this model. Check connectivity or retry without stale cached keys."
+        case .unsupportedMedia: "This model does not support images. Switch to a vision-capable model."
+        case .payloadTooLarge: "Image attachment is too large for the gateway. Try a smaller image."
+        case .visionUnavailable: "No vision capacity is currently available for this model. Try again shortly."
         case .unsafeFile: "Configuration is not a bounded, user-owned regular file in a safe directory."
         case .conflict: "Configuration changed since preview or setup. No restore was performed; preserve your newer edits."
         case .launcherSetupUpgrade: "This managed launcher predates Malibu’s protected key handoff. Choose Restore setup, then Preview setup and Set up before launching. Your buyer key stays in Keychain."
