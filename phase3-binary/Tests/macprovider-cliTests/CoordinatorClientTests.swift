@@ -4152,7 +4152,8 @@ final class CoordinatorClientTests: XCTestCase {
             await probe.reconnectGapSeconds() != nil
         }
 
-        let gap = try XCTUnwrap(await probe.reconnectGapSeconds())
+        let observedGap = await probe.reconnectGapSeconds()
+        let gap = try XCTUnwrap(observedGap)
         // Without resetting backoff on session acceptance, 5 failures grow backoff to 640ms.
         XCTAssertLessThan(gap, 0.20, "Accepted session disconnect must reset reconnect backoff to initial (20ms), got \(gap)s")
         await client.stop()
