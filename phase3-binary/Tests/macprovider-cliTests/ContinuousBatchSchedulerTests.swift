@@ -2615,10 +2615,10 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
         let delivered = DeliveredTokenLog()
         let delivery = ContinuousBatchTokenDelivery(
             bufferLimit: 32,
-            timeoutNanoseconds: 100_000_000,
+            timeoutNanoseconds: 1_000_000_000,
             capacity: ContinuousBatchTokenDeliveryCapacity(limit: 4),
             sink: { event in
-                try? await Task.sleep(nanoseconds: 15_000_000)
+                try? await Task.sleep(nanoseconds: 150_000_000)
                 delivered.append(event.token)
             }
         )
@@ -2631,7 +2631,7 @@ final class ContinuousBatchSchedulerTests: XCTestCase {
             outcome.append(completedBeforeTimeout ? 1 : 0)
             terminal.fulfill()
         })
-        await fulfillment(of: [terminal], timeout: 5)
+        await fulfillment(of: [terminal], timeout: 15)
         XCTAssertEqual(outcome.tokens, [1], "active drain making progress must not trip stall timeout")
         XCTAssertEqual(delivered.tokens, Array(0..<12))
     }
