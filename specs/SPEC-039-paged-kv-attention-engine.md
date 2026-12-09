@@ -1145,6 +1145,9 @@ be individually measured before it is added. The v1 allowlist is:
   MUST additionally pass cross-row MoE expert-dispatch isolation);
 - `qwen/qwen3.8-27b` with `Qwen3_5ForConditionalGeneration` in the artifact's
   `config.json` architectures (dense hybrid decoder).
+- `qwen/qwen3.8-27b-uncensored` with `Qwen3_5ForConditionalGeneration` in the
+  artifact's `config.json` architectures (dense hybrid decoder; shares the base
+  `qwen/qwen3.8-27b` topology, #2760).
 - (v0.1.38) `radixark/daisyrose-27b` with
   `Qwen3_5ForConditionalGeneration` in the artifact's `config.json`
   architectures (dense hybrid decoder; artifact
@@ -1316,6 +1319,24 @@ parity label, ring order and fail-closed cases are the `gpt_oss` class's.
   probes and the automatic FR-CB10 self-check; it is not parity evidence, a
   signed grant or production qualification, and attach fails closed until
   those gates pass. It authorizes ordinary CB only, never native MTP.
+- (provisional, SPEC-first, #2760) the uncensored Inkling 2 Mini identity
+  `openuncensored/inkling-2-mini-uncensored`, whose verified artifact is
+  `aug11/Inkling-2-Mini-oQ4e-mtp-uncensored`, with
+  `architectures == ["Inkling2LoopForConditionalGeneration"]` and top-level
+  `model_type` `inkling2_loop` in the artifact's `config.json`. It shares the
+  identical `inkling2` mixed class and `PagedKVInkling2Layout` flattening as
+  `thinkingmachines/inkling-2-mini`, subject to the same attach-time parity,
+  cross-row MoE isolation, and FR-CB10 self-check gates.
+
+**Standard GQA `mistral` family (#2760).** `PagedKVAttachGate.recognizedModelFamilies`
+recognizes `mistral` (`model_type`/`architectures` containing `mistral`, or
+model name containing `mistral` after `/` so org prefixes such as
+`mistralai/Mixtral-*` and `mistralai/Pixtral-*` remain unrecognized). Standard
+GQA Mistral models (`sliding_window: null`, runtime `KVCacheSimple`, e.g.,
+`cognitivecomputations/dolphin-mistral-24b-venice-edition`) attach through the
+base `KVCacheSimple` allowlist; sliding-window Mistral variants that construct
+`RotatingKVCache` remain rejected on `allowedCacheClasses`. `google-gemma-4-26b-a4b-it`
+(`gemma4` / `gemma4_text`) remains excluded from the allowlist.
 
 **`inkling2` mixed class (v0.1.39).** The runtime cache identity is `mixed`.
 `text_config` MUST have `model_type` `inkling2_loop_text`, a positive

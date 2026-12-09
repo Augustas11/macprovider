@@ -3561,7 +3561,12 @@ use it.
    order: the incumbent first, then the rest by estimated §4 ordering score
    (the row's cached probe TPS on this Mac, else its signed
    `bench_gate.measured_sustained_tps` when present (v0.22.55), else its
-   catalog `min_sustained_tps`), so the likely winners are fetched first. Every
+   catalog `min_sustained_tps` — for unmeasured `never_benched` /
+   `runtime_validated_only` rows without `measured_sustained_tps`, sparse MoE
+   rows are credited `2.5×` and large dense rows with `min_ram_gb >= 16` are
+   discounted `0.25×` capped at `4.0` tok/s so uncalibrated dense floors do not
+   exhaust the run download cap ahead of fast fitting MoEs, #2762), so the
+   likely winners are fetched first. Every
    download MUST leave the advertised artifact size plus the upgrade's
    free-space floor, `max(memory_gb, 16)` GiB, available on its volumes, or
    it is refused before any byte is written. The floor is one memory's worth
@@ -3627,11 +3632,18 @@ use it.
    feasible probe that misses the step 5 bench gate is probed once more
    with a fresh provider before it is recorded or cached; the re-measure
    replaces it only when it is itself feasible (v0.22.51).
-5. **Decision.** The catalog bench gate is hard for the automatic switch:
-   a row whose measured sustained TPS is below its `bench_gate.min_sustained_tps`
-   (or not finite), or whose 4k TTFT exceeds `bench_gate.max_4k_ttft_ms`,
-   MUST NOT be switched to. The gate stays advisory for a manual
-   `--recommend`, which still selects and reports such a row. Let I be the
+5. **Decision.** The catalog bench gate is hard for the automatic switch for
+   measured/policy rows: a row whose measured sustained TPS is below its
+   `bench_gate.min_sustained_tps` (or not finite/positive), or whose 4k TTFT
+   exceeds `bench_gate.max_4k_ttft_ms` (or is negative), MUST NOT be switched
+   to. For unmeasured advisory rows (`bench_gate.provenance.source` in
+   `never_benched` or `runtime_validated_only`, #2762), both the automatic
+   switch gate (`clearsHardBenchGate`) and the step 4 re-probe check
+   (`missesBenchGate`) evaluate against a hard runtime SLA floor instead of
+   uncalibrated advisory defaults: zero swap and zero sustained thermal
+   throttle, finite sustained TPS `>= 2.0`, and `0 <= ttft_ms <= 60_000`. The
+   gate stays advisory for a manual `--recommend`, which still selects and
+   reports such a row. Let I be the
    incumbent. The challengers are the eligible rows the engine orders ahead
    of I (every eligible row when I is not eligible), in engine order; rows
    failing the hard gate are skipped, and so is a challenger whose rate-card
@@ -3646,9 +3658,15 @@ use it.
    strict greater-than applies. The client has no hysteresis constant, and
    the demand-rank `min_dwell_hours` field is not client selection policy.
    An automatic switch never gives up an acceleration S would not have
-   (v0.22.59): a challenger is skipped when I holds an entry in the
-   release's signed native-MTP admission set (matched by served model and
-   artifact hash) and S does not, or when I holds a positive, unrevoked
+   (v0.22.59, #2762): a challenger is skipped when I holds an entry in the
+   release's signed native-MTP admission set (matched by non-empty served model
+   and artifact hash; malformed sidecar entries fail closed) and S does not —
+   unless live local `/v1/status` (sampled before provider isolation)
+   affirmatively confirms Native MTP is inactive/unqualified on this Mac for
+   the served incumbent (when `/v1/status` is unavailable, starting, or reports
+   `active` / `eligible` / `degraded_depth_zero`, preservation stays fail-closed
+   per `SPEC-048-R013` and `inputsKey` hashes only the deterministic signed
+   sidecar set) — or when I holds a positive, unrevoked
    entry in the live-verified continuous-batching policy, S's CB is not
    default-on (SPEC-038 v0.3.15 and v0.3.75: a row whose artifact a signed
    revocation names) and S holds no such entry (keep reason

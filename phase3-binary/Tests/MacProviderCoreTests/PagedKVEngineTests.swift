@@ -1709,6 +1709,65 @@ final class PagedKVEngineTests: XCTestCase {
         XCTAssertEqual(PagedKVDType.fp16.byteWidth, 2)
         XCTAssertEqual(PagedKVDType.bf16.rawValue, "bf16")
     }
+
+    func testAttachGateAdmitsMistralKVCacheSimpleAndRejectsRotatingKVCache() throws {
+        XCTAssertTrue(PagedKVAttachGate.recognizedModelFamilies.contains("mistral"))
+        let config = PagedKVConfig(enabled: true, blockSizeTokens: 32, maxPhysicalBlocks: 64)
+        let proof = sizingProof(modelFamily: "mistral", blockSizeTokens: 32, maxPhysicalBlocks: 64)
+        let gates = attachableGates(proof: proof)
+
+        let simpleDecision = decide(
+            config: config,
+            runtimeCacheClass: "KVCacheSimple",
+            kvBits: nil,
+            modelFamily: "mistral",
+            requiresMoEDispatch: false,
+            gates: gates
+        )
+        let descriptor = try XCTUnwrap(simpleDecision.descriptor)
+        XCTAssertTrue(descriptor.admits(
+            modelID: proofModelID,
+            modelSHA256: proofModelSHA256,
+            tokenizerSHA256: proofTokenizerSHA256,
+            chatTemplateSHA256: proofChatTemplateSHA256,
+            cacheClass: "KVCacheSimple",
+            kvDType: .fp16,
+            requiresMoE: false,
+            hardwareClass: "apple-silicon-test",
+            metallibSHA256: proof.metallibSHA256,
+            kernelIdentifier: proof.kernelIdentifier,
+            parityLabel: proof.parityLabel,
+            poolEpoch: proof.poolEpoch
+        ))
+
+        let rotatingDecision = decide(
+            config: config,
+            runtimeCacheClass: "RotatingKVCache",
+            kvBits: nil,
+            modelFamily: "mistral",
+            requiresMoEDispatch: false,
+            gates: gates
+        )
+        XCTAssertEqual(rotatingDecision, .fallback(.cacheClass))
+
+        let strictConfig = PagedKVConfig(
+            enabled: true,
+            blockSizeTokens: 32,
+            maxPhysicalBlocks: 64,
+            fallbackPolicy: .strict
+        )
+        XCTAssertEqual(
+            decide(
+                config: strictConfig,
+                runtimeCacheClass: "RotatingKVCache",
+                kvBits: nil,
+                modelFamily: "mistral",
+                requiresMoEDispatch: false,
+                gates: gates
+            ),
+            .rejected(.preflightReject)
+        )
+    }
 }
 
 private struct EmptyContiguousCacheBridge: PagedKVContiguousCacheBridge {

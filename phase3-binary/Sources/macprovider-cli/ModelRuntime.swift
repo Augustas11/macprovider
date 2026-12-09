@@ -3982,6 +3982,8 @@ maxTokens: 1,
         let lower = modelID?.lowercased() ?? ""
         if lower.contains("qwen") { return "qwen" }
         if lower.contains("llama") { return "llama" }
+        let modelName = lower.split(separator: "/", omittingEmptySubsequences: false).last.map(String.init) ?? lower
+        if modelName.contains("mistral") { return "mistral" }
         return "unknown"
     }
 
@@ -4021,6 +4023,7 @@ maxTokens: 1,
         }
         if normalizedLabels.contains(where: { $0.contains("qwen") }) { return "qwen" }
         if normalizedLabels.contains(where: { $0.contains("llama") }) { return "llama" }
+        if normalizedLabels.contains(where: { $0.contains("mistral") }) { return "mistral" }
         if normalizedLabels.contains(where: { $0.contains("gptoss") }) { return "gpt_oss" }
         if normalizedLabels.contains(where: { $0.contains("gemma4") }) { return "gemma4" }
         if normalizedLabels.contains(where: { $0 == "lfm2moe" || $0 == "lfm2moeforcausallm" }) {
@@ -4099,6 +4102,7 @@ maxTokens: 1,
             "qwen/qwen3.6-27b": "Qwen3_5ForConditionalGeneration",
             "qwen/qwen3.6-35b-a3b": "Qwen3_5MoeForConditionalGeneration",
             "qwen/qwen3.8-27b": "Qwen3_5ForConditionalGeneration",
+            "qwen/qwen3.8-27b-uncensored": "Qwen3_5ForConditionalGeneration",
             "radixark/daisyrose-27b": "Qwen3_5ForConditionalGeneration",
             "zai-org/glm-5.3-flash": "Glm5NextForConditionalGeneration",
             "zai-org/glm-5.3-flash-abliterated": "Glm5NextForConditionalGeneration",
@@ -4110,6 +4114,7 @@ maxTokens: 1,
             "minimaxai/minimax-m3.1-flash-abliterated": "MiniMaxM3SparseForConditionalGeneration",
             "latent-variable/qwen3.8-flash-next-heretic-2-oq4e-mtp": "Qwen4ExpForConditionalGeneration",
             "thinkingmachines/inkling-2-mini": "Inkling2LoopForConditionalGeneration",
+            "openuncensored/inkling-2-mini-uncensored": "Inkling2LoopForConditionalGeneration",
         ]
         let configObject = configJSONData.flatMap {
             try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
