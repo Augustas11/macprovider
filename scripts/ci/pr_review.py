@@ -247,7 +247,7 @@ def parse_review(text: str) -> dict:
 def clip(value, key: str) -> str:
     text = value if isinstance(value, str) else ("" if value is None else str(value))
     limit = MAX_FIELD_CHARS[key]
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    return text if len(text) <= limit else text[: limit - 1] + "..."
 
 
 def normalize_review(data) -> dict:
@@ -381,7 +381,7 @@ SKIP_MESSAGES = {
 
 def sanitize(text: str) -> str:
     """Neutralize marker look-alikes, mentions, issue references and GitHub links in untrusted text."""
-    zwsp = "​"
+    zwsp = "\u200b"
     text = MARKER_RE.sub("&lt;!--", text)
     text = text.replace("@", "@" + zwsp)
     text = re.sub(r"#(\d)", "#" + zwsp + r"\1", text)
@@ -448,9 +448,9 @@ def format_comment(result: dict, sha: str, head: str | None) -> tuple[str, bool]
             lines += ["", f"_Not reviewed (lockfiles, snapshots, binaries, generated): {inline(', '.join(skipped[:20]))}"
                           + (f" and {len(skipped) - 20} more" if len(skipped) > 20 else "") + "._"]
     if skip:
-        footer = "<sub>pr-reviewer · model not called</sub>"
+        footer = "<sub>pr-reviewer | model not called</sub>"
     else:
-        footer = f"<sub>pr-reviewer · model `{inline(result.get('model') or '-')}` · {float(result.get('elapsed') or 0):.0f}s</sub>"
+        footer = f"<sub>pr-reviewer | model `{inline(result.get('model') or '-')}` | {float(result.get('elapsed') or 0):.0f}s</sub>"
     body = "\n".join(lines)
     if len(body) > MAX_COMMENT_CHARS:
         body = body[:MAX_COMMENT_CHARS] + "\n\n_(truncated)_"

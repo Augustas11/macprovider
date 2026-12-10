@@ -181,7 +181,7 @@ class VerdictTests(unittest.TestCase):
         self.assertTrue(ready)
         self.assertIn("No actionable findings.", comment)
         self.assertTrue(comment.rstrip().endswith(f"<!-- pr-reviewer sha={self.SHA} ready=true -->"))
-        self.assertIn("model `m` · 3s", comment)
+        self.assertIn("model `m` | 3s", comment)
         self.assertEqual(pr.status_for(self.result("ready"), "7"), ("success", "PR #7: no actionable items"))
 
     def test_ready_with_low_findings(self):
