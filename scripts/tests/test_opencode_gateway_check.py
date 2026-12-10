@@ -394,7 +394,7 @@ class ModelTests(unittest.TestCase):
                 data = json.loads(MODULE._config(model, 16384, "http://127.0.0.1:1/v1"))
                 provider = data["provider"]["malibu"]
                 sampling = {"temperature": 0.7, "top_p": 0.8, "top_k": 20}
-                if model in ("qwen3-coder-30b-a3b-instruct",
+                if model in ("qwen3-coder-30b", "qwen3-coder-30b-a3b-instruct",
                              "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit"):
                     sampling["repetition_penalty"] = 1.05
                 self.assertEqual(set(provider["models"]), {model})
@@ -416,6 +416,7 @@ class ModelTests(unittest.TestCase):
             "qwen3-30b-a3b-instruct-2507-extra",
             "mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit",
             "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit-extra",
+            "qwen3-coder-30b-extra", "QWEN3-CODER-30B", "malibu/qwen3-coder-30b",
         ):
             with self.subTest(model=model):
                 data = json.loads(MODULE._config(model, 16384, "http://127.0.0.1:1/v1"))
@@ -426,6 +427,10 @@ class ModelTests(unittest.TestCase):
 
     def test_gateway_aliases_have_closed_qualified_artifact_bindings(self):
         self.assertEqual(MODULE.MODEL_BINDINGS, {
+            "qwen3-coder-30b":
+                "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit",
+            "qwen3-30b-2507":
+                "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit",
             "qwen3-coder-30b-a3b-instruct":
                 "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit",
             "qwen3-30b-a3b-instruct-2507":

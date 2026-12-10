@@ -7,9 +7,10 @@ import { MalibuQwenSystem } from "../../phase3-binary/app/Sources/Malibu/Resourc
 // Unmodified MIT-licensed upstream fixture; see fixtures/opencode-LICENSE.txt.
 // https://github.com/anomalyco/opencode/blob/v1.17.9/packages/opencode/src/session/prompt/default.txt
 const stock = await readFile(new URL("./fixtures/opencode-1.17.9-default.txt", import.meta.url), "utf8");
+// Each family: catalog key, served MLX artifact, clean public ID (MalibuAI/malibu-core#117).
 const bindings = [
-  ["qwen3-coder-30b-a3b-instruct", "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit"],
-  ["qwen3-30b-a3b-instruct-2507", "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit"],
+  ["qwen3-coder-30b-a3b-instruct", "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit", "qwen3-coder-30b"],
+  ["qwen3-30b-a3b-instruct-2507", "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit", "qwen3-30b-2507"],
 ];
 const model = (id = bindings[0][0], apiID = id, providerID = "malibu") => ({ id, providerID, api: { id: apiID } });
 const suffix = "\nWorkspace: /tmp/example\nFollow AGENTS.md.\nUser instruction: leave secrets untouched. 😀";
@@ -43,7 +44,9 @@ test("model switches, near identities, cross-family remaps and other providers d
   const transform = await hook();
   for (const selected of [model(), model("other/model"), model(), model(bindings[0][0] + "-extra"),
     model(bindings[0][0], bindings[0][0], "other"), model(bindings[0][0], bindings[1][1]),
-    model(bindings[0][0], "other/model"), model("QWEN3-CODER-30B-A3B-INSTRUCT")]) {
+    model(bindings[0][0], "other/model"), model("QWEN3-CODER-30B-A3B-INSTRUCT"),
+    model(bindings[0][2], bindings[1][2]), model("QWEN3-CODER-30B"), model("malibu/qwen3-coder-30b"),
+    model(bindings[0][2] + "-extra")]) {
     const output = { system: [stock + suffix] };
     await transform({ model: selected }, output);
     const expected = selected.id === bindings[0][0] && selected.api.id === bindings[0][0] && selected.providerID === "malibu";

@@ -107,11 +107,16 @@ enum ConnectedAppConfiguration {
     static let piVerifyURL = URL(string: "https://malibu.tech/verify/")!
     static let piConsoleKeysURL = MalibuConsoleLink.keys.url
     static let openCodeToolDisclosure = "For Qwen3 Coder 30B A3B Instruct and Qwen3 30B A3B Instruct 2507, launch with OpenCode 1.17.9 and Malibu's managed profile for model-scoped sampling and tool instructions. Custom agent prompts are preserved. Check the session's actual tool activity before relying on file access or edits. Managed-profile checks do not verify production gateway tool use."
-    private static let openCodeQwenModelIDs: Set<String> = [
-        "qwen3-coder-30b-a3b-instruct", "qwen3-30b-a3b-instruct-2507",
-        "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit",
-        "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit"
+    /// Each Qwen model's gateway IDs: the clean public ID (MalibuAI/malibu-core#117),
+    /// the catalog key, and the served MLX artifact. Keep in step with malibu-qwen-system.mjs.
+    private static let openCodeQwenCoderModelIDs: Set<String> = [
+        "qwen3-coder-30b", "qwen3-coder-30b-a3b-instruct",
+        "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit"
     ]
+    private static let openCodeQwenModelIDs: Set<String> = openCodeQwenCoderModelIDs.union([
+        "qwen3-30b-2507", "qwen3-30b-a3b-instruct-2507",
+        "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit"
+    ])
 
     static func json(_ object: [String: Any]) throws -> Data {
         try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) + Data("\n".utf8)
@@ -174,8 +179,7 @@ enum ConnectedAppConfiguration {
                 // adapter forwards model options using their HTTP request field names.
                 entry["temperature"] = true
                 var sampling: [String: Double] = ["temperature": 0.7, "top_p": 0.8, "top_k": 20]
-                if model.id == "qwen3-coder-30b-a3b-instruct" ||
-                    model.id == "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit" {
+                if openCodeQwenCoderModelIDs.contains(model.id) {
                     sampling["repetition_penalty"] = 1.05
                 }
                 entry["options"] = sampling
