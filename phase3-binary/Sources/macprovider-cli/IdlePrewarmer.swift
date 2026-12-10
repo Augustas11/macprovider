@@ -103,6 +103,19 @@ private final class IdlePrewarmCancellationToken: @unchecked Sendable {
     }
 }
 
+private final class ResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+    init(_ continuation: CheckedContinuation<Bool, Never>) { self.continuation = continuation }
+    func resume(_ value: Bool) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: value)
+    }
+}
+
 private struct IdlePrewarmRun: Sendable {
     let id: UUID
     let startedAt: Date
@@ -137,6 +150,8 @@ actor IdlePrewarmer {
     private let logger: IdlePrewarmLogger
     private var loopTask: Task<Void, Never>?
     private var inflight: IdlePrewarmRun?
+    /// Warmups an operator pause cancelled that have not been seen to finish.
+    private var pauseCancelledRuns: [Task<Void, Never>] = []
     private var stopped = false
 
     init(
@@ -208,6 +223,59 @@ actor IdlePrewarmer {
         cancelInflight(logRealRequest: true)
     }
 
+    /// #2772: an operator pause cancels a warmup already running. Ticks that
+    /// follow skip on the pause fence, so nothing restarts until resume.
+    func cancelForOperatorPause() {
+        guard let run = inflight else { return }
+        inflight = nil
+        pauseCancelledRuns.append(run.task)
+        run.token.cancel()
+        run.task.cancel()
+        log([
+            "event": "idle_prewarm_cancelled_by_operator_pause",
+            "elapsed_ms": Self.elapsedMilliseconds(since: run.startedAt),
+        ])
+    }
+
+    /// Waits, bounded, until a warmup the pause cancelled has let go of the
+    /// model, so the pause release frees the weights instead of leaving them
+    /// pinned by a warmup still paging them in (#2772).
+    /// Every caller (a repeated pause included) waits on every cancelled
+    /// warmup not yet seen to finish.
+    func waitForOperatorPauseCancellation(timeoutSeconds: Double = 120) async {
+        let tasks = pauseCancelledRuns
+        guard !tasks.isEmpty else { return }
+        let nanoseconds = UInt64(max(0, timeoutSeconds) * 1_000_000_000)
+        let finished = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let once = ResumeOnce(continuation)
+            let timer = Task { try? await Task.sleep(nanoseconds: nanoseconds); once.resume(false) }
+            Task {
+                for task in tasks { await task.value }
+                timer.cancel()
+                once.resume(true)
+            }
+        }
+        if finished {
+            let done = Set(tasks)
+            pauseCancelledRuns.removeAll { done.contains($0) }
+        }
+    }
+
+    /// #2772 skip reasons and the pause cancellation are local diagnostics;
+    /// the coordinator's `idle_prewarm_event` schema does not carry them.
+    static func forwardsToCoordinator(event: String, reason: String?) -> Bool {
+        if event == "idle_prewarm_cancelled_by_operator_pause" { return false }
+        if let reason, ["operator_paused", "memory_pressure"].contains(reason) { return false }
+        return true
+    }
+
+    static func memoryPressureBlocksPrewarm(_ pressure: ProviderMemoryPressure) -> Bool {
+        switch pressure {
+        case .normal: false
+        case .warning, .critical: true
+        }
+    }
+
     func runOneTickForTest(now: Date? = nil) async {
         await runTick(now: now)
     }
@@ -217,6 +285,19 @@ actor IdlePrewarmer {
         guard inflight == nil else { return }
         guard config.enabled else {
             logSkipped("disabled")
+            return
+        }
+        // #2772: a paused provider must never page its weights back in for a
+        // dummy token, and a host already under memory pressure must not be
+        // pushed further into swap by one.
+        let paused = await providerStatus.operatorPauseFence
+        guard !shouldStopTick() else { return }
+        guard !paused else {
+            logSkipped("operator_paused")
+            return
+        }
+        guard !Self.memoryPressureBlocksPrewarm(providerStatus.currentMemoryPressure()) else {
+            logSkipped("memory_pressure")
             return
         }
 
@@ -267,6 +348,18 @@ actor IdlePrewarmer {
         guard !shouldStopTick() else { return }
         guard finalIdleSeconds >= config.idleThresholdSeconds else {
             logSkipped("not_idle_yet")
+            return
+        }
+        // The checks above suspend; a pause or pressure change in between
+        // must still win over the warmup.
+        let finalPaused = await providerStatus.operatorPauseFence
+        guard !shouldStopTick() else { return }
+        guard !finalPaused else {
+            logSkipped("operator_paused")
+            return
+        }
+        guard !Self.memoryPressureBlocksPrewarm(providerStatus.currentMemoryPressure()) else {
+            logSkipped("memory_pressure")
             return
         }
 

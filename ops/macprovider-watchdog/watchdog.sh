@@ -101,6 +101,13 @@ case "$RESTART_GATE_SECONDS" in
   *) RESTART_GATE_SECONDS=5 ;;
 esac
 RESTART_GATE_FDS=""
+# #2772: one tick at a time. A tick holds a non-blocking flock on this file
+# for its whole run, so a slow tick under memory pressure can never stack
+# overlapping watchdog processes; a tick that finds it held exits at once.
+TICK_LOCK_PATH="$STATE_DIR/tick.lock"
+# #2772: the provider PID whose operator pause was last logged, so a pause is
+# logged once per transition instead of on every tick.
+OPERATOR_PAUSE_LOGGED_FILE="$STATE_DIR/operator_pause_logged"
 if [ "$KICK_GRACE_SECONDS" -lt 60 ] || [ "$KICK_GRACE_SECONDS" -gt 3600 ]; then
   KICK_GRACE_SECONDS=300
 fi
@@ -432,6 +439,59 @@ restart_gate_release() {
     eval "exec ${gate_fd}<&-"
   done
   RESTART_GATE_FDS=""
+}
+
+note_operator_pause() {
+  paused_pid="$1"
+  logged_pid="$(cat "$OPERATOR_PAUSE_LOGGED_FILE" 2>/dev/null || true)"
+  [ "$logged_pid" = "$paused_pid" ] && return 0
+  log "provider process $paused_pid is operator-paused per the persisted lifecycle record; watchdog never restarts a paused provider (health probes skipped until resume)"
+  printf "%s" "$paused_pid" > "$OPERATOR_PAUSE_LOGGED_FILE" 2>/dev/null || true
+}
+
+note_operator_pause_cleared() {
+  [ -f "$OPERATOR_PAUSE_LOGGED_FILE" ] || return 0
+  rm -f "$OPERATOR_PAUSE_LOGGED_FILE"
+  log "operator pause no longer recorded; watchdog resumes health probes"
+}
+
+# #2772: take the tick lock without waiting. fd 6 stays open in this shell, so
+# the flock lives exactly as long as the tick (released even on a crash).
+# Returns 0 when held, 1 when another tick holds it, 2 when it cannot be taken
+# (the tick then runs unlocked rather than lose wedge recovery). The lock file
+# is owner-only: in headless mode the state dir is world-traversable, and a
+# readable lock would let any local user hold it and stop the root watchdog.
+tick_lock_acquire() {
+  tick_lock_umask="$(umask)"
+  umask 077
+  tick_lock_open=0
+  { exec 6>>"$TICK_LOCK_PATH"; } 2>/dev/null || tick_lock_open=1
+  umask "$tick_lock_umask"
+  [ "$tick_lock_open" -eq 0 ] || return 2
+  tick_lock_status=0
+  "${MACPROVIDER_PYTHON3:-python3}" - <<'PY' 2>/dev/null || tick_lock_status=$?
+import fcntl
+import os
+import stat
+import sys
+
+try:
+    info = os.fstat(6)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+        sys.exit(2)
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        os.fchmod(6, 0o600)
+    fcntl.flock(6, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(1)
+except OSError:
+    sys.exit(2)
+PY
+  case "$tick_lock_status" in
+    0) return 0 ;;
+    1) exec 6>&-; return 1 ;;
+    *) exec 6>&-; return 2 ;;
+  esac
 }
 
 local_provider_health_ok() {
@@ -1043,7 +1103,7 @@ autoupdate_recovery_tick() {
   # deadlines, dead owner, provider identity and all marker/lease bindings;
   # refusal is a no-op. Never interpret authority or restart services here.
   if [ -x "$BINARY_PATH" ]; then
-    if "$BINARY_PATH" recover-update --prepared-handoff-only >> "$LOG_PATH" 2>&1; then
+    if "$BINARY_PATH" recover-update --prepared-handoff-only >> "$LOG_PATH" 2>&1 6>&-; then
       log "autoupdate prepared-handoff recovery checked by CLI; exit-restart remains owned by launchd"
     fi
   fi
@@ -1146,7 +1206,7 @@ bootstrap_unloaded_provider() {
   fi
   printf "%s" "$now" > "$LAST_BOOTSTRAP_FILE" 2>/dev/null || true
   launchctl_bin="${MACPROVIDER_LAUNCHCTL:-launchctl}"
-  "$launchctl_bin" bootstrap "gui/$(id -u)" "$PROVIDER_PLIST_PATH" >/dev/null 2>&1 7<&- 8<&- 9<&- &
+  "$launchctl_bin" bootstrap "gui/$(id -u)" "$PROVIDER_PLIST_PATH" >/dev/null 2>&1 6>&- 7<&- 8<&- 9<&- &
   boot_pid=$!
   boot_wait=0
   boot_limit=$((RESTART_GATE_SECONDS * 60))
@@ -1204,6 +1264,14 @@ run_tick() {
     return 0
   fi
   rm -f "$UNLOADED_SINCE_FILE"
+  # #2772: a paused provider answers /v1/health non-2xx by design and is never
+  # restarted, so skip the listener, health and lease probes entirely.
+  if operator_pause_recorded; then
+    rm -f "$STATUS_NO_ANSWER_FILE"
+    note_operator_pause "$provider_pid"
+    return 0
+  fi
+  note_operator_pause_cleared
   boot_id="$(current_boot_id)"
   # Fail-closed: never proceed through the arming/restart gate with an empty
   # boot id (a failed sysctl). The arming check compares against boot_id, so an
@@ -1268,7 +1336,7 @@ run_tick() {
     # abort it while the gate is still held, then release: any kick still
     # happened under the gate, and the gate is never held across an
     # unbounded kickstart.
-    kickstart_provider "local_health_failed_after_arming" 7<&- 8<&- 9<&- &
+    kickstart_provider "local_health_failed_after_arming" 6>&- 7<&- 8<&- 9<&- &
     kick_pid=$!
     kick_wait=0
     kick_limit=$((RESTART_GATE_SECONDS * 10))
@@ -1344,6 +1412,12 @@ main() {
   TICK_RESTART=0
   TICK_DEFERRAL=0
   TICK_COOLDOWN=armed
+  tick_lock_rc=0
+  tick_lock_acquire || tick_lock_rc=$?
+  if [ "$tick_lock_rc" -eq 1 ]; then
+    log "watchdog tick skipped: the previous tick is still running"
+    return 0
+  fi
   trap 'emit_tick_beacon' EXIT
   run_tick
 }

@@ -58,7 +58,9 @@ struct ChatCapability: Equatable, Sendable {
         guard let responses = cap["responses"] as? [String: Any],
               responses["available"] as? Bool == true,
               let model = responses["model"] as? String, !model.isEmpty,
-              state["model_loaded"] as? Bool == true,
+              // #2772: a paused provider that released its weights reloads
+              // them on the first local request, so chat stays available.
+              state["model_loaded"] as? Bool == true || state["model_released_for_operator_pause"] as? Bool == true,
               state["model"] as? String == model
         else { throw ChatFailure.unavailable }
         let modes = responses["tool_choice_modes"] as? [String] ?? []

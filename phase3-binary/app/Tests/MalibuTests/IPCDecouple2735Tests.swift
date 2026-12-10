@@ -314,6 +314,112 @@ final class IPCDecouple2735Tests: XCTestCase {
         XCTAssertEqual(Darwin.kill(pid_t(enginePID), 0), 0)
     }
 
+    // MARK: - #2773 Older daemons that reject service_status_request
+
+    func testRejectedServiceStatusRequestIsNotResentUntilTheDaemonRestarts() async throws {
+        let socketURL = try makeShortTempSocketURL("rej")
+        defer { try? FileManager.default.removeItem(at: socketURL.deletingLastPathComponent()) }
+        let support = ControlServiceStatusSupport()
+        let requests = EventTimeline()
+
+        // An older daemon logs a decode error and closes without answering.
+        let oldDaemon = try MockControlSocketServer(socketPath: socketURL.path) { frame in
+            requests.append(String(describing: frame))
+            return nil
+        }
+        XCTAssertNil(InstalledProviderMonitor.serviceStatusViaControlSocket(socketPath: socketURL.path, timeout: 2, support: support))
+        XCTAssertNil(InstalledProviderMonitor.serviceStatusViaControlSocket(socketPath: socketURL.path, support: support))
+        let asyncStatus = await InstalledProviderMonitor.serviceStatusViaControlSocketAsync(
+            socketPath: socketURL.path, support: support)
+        XCTAssertNil(asyncStatus)
+        XCTAssertEqual(requests.snapshot().count, 1, "a rejected request must not be repeated on every poll")
+        oldDaemon.stop()
+
+        // A restart or upgrade binds a new socket at the same path.
+        let newDaemon = try MockControlSocketServer(socketPath: socketURL.path) { frame in
+            requests.append(String(describing: frame))
+            guard case .serviceStatusRequest = frame else { return nil }
+            return .serviceStatusResponse(Self.serviceStatusReply)
+        }
+        defer { newDaemon.stop() }
+        let status = InstalledProviderMonitor.serviceStatusViaControlSocket(socketPath: socketURL.path, support: support)
+        XCTAssertEqual(status?.providerPID, Self.serviceStatusReply.providerPID)
+        XCTAssertEqual(requests.snapshot().count, 2)
+    }
+
+    func testAsyncRejectionAlsoSuppressesTheSyncPoll() async throws {
+        let socketURL = try makeShortTempSocketURL("arej")
+        defer { try? FileManager.default.removeItem(at: socketURL.deletingLastPathComponent()) }
+        let support = ControlServiceStatusSupport()
+        let requests = EventTimeline()
+        let oldDaemon = try MockControlSocketServer(socketPath: socketURL.path) { frame in
+            requests.append(String(describing: frame))
+            return nil
+        }
+        defer { oldDaemon.stop() }
+
+        let first = await InstalledProviderMonitor.serviceStatusViaControlSocketAsync(
+            socketPath: socketURL.path, connectTimeout: 1, responseTimeout: 1, support: support)
+        XCTAssertNil(first)
+        XCTAssertNil(InstalledProviderMonitor.serviceStatusViaControlSocket(socketPath: socketURL.path, support: support))
+        XCTAssertEqual(requests.snapshot().count, 1)
+    }
+
+    func testUnexpectedReplyOrMissingSocketIsNotARejection() throws {
+        let socketURL = try makeShortTempSocketURL("odd")
+        defer { try? FileManager.default.removeItem(at: socketURL.deletingLastPathComponent()) }
+        let support = ControlServiceStatusSupport()
+
+        // No daemon listening: nothing to remember.
+        XCTAssertNil(InstalledProviderMonitor.serviceStatusViaControlSocket(socketPath: socketURL.path, support: support))
+        XCTAssertNotNil(support.daemonToQuery(socketPath: socketURL.path))
+
+        let requests = EventTimeline()
+        let daemon = try MockControlSocketServer(socketPath: socketURL.path) { frame in
+            requests.append(String(describing: frame))
+            return .statusResponse(currentModelID: "fixture-model", runtimeState: "ready")
+        }
+        defer { daemon.stop() }
+        XCTAssertNil(InstalledProviderMonitor.serviceStatusViaControlSocket(socketPath: socketURL.path, support: support))
+        XCTAssertNil(InstalledProviderMonitor.serviceStatusViaControlSocket(socketPath: socketURL.path, support: support))
+        XCTAssertEqual(requests.snapshot().count, 2, "only a close without a reply marks the daemon")
+    }
+
+    func testRejectionIsKeyedByDaemonIdentity() {
+        let current = IdentityBox(ControlServiceStatusSupport.SocketIdentity(
+            device: 1, inode: 10, birthSeconds: 100, birthNanoseconds: 0))
+        let support = ControlServiceStatusSupport(identify: { _ in current.value })
+
+        let daemon = try? XCTUnwrap(support.daemonToQuery(socketPath: "/ctl.sock"))
+        support.recordRejected(socketPath: "/ctl.sock", daemon: daemon ?? .init(identity: nil))
+        XCTAssertNil(support.daemonToQuery(socketPath: "/ctl.sock"))
+        XCTAssertNotNil(support.daemonToQuery(socketPath: "/other.sock"))
+
+        // A rejection observed against a daemon that has since restarted is
+        // never pinned on the new one.
+        let stale = ControlServiceStatusSupport.Daemon(identity: .init(device: 1, inode: 9, birthSeconds: 90, birthNanoseconds: 0))
+        current.value = .init(device: 1, inode: 11, birthSeconds: 200, birthNanoseconds: 0)
+        XCTAssertNotNil(support.daemonToQuery(socketPath: "/ctl.sock"))
+        support.recordRejected(socketPath: "/ctl.sock", daemon: stale)
+        XCTAssertNotNil(support.daemonToQuery(socketPath: "/ctl.sock"))
+
+        support.recordRejected(socketPath: "/ctl.sock", daemon: .init(identity: current.value))
+        XCTAssertNil(support.daemonToQuery(socketPath: "/ctl.sock"))
+        support.reset()
+        XCTAssertNotNil(support.daemonToQuery(socketPath: "/ctl.sock"))
+    }
+
+    private static let serviceStatusReply = ControlServiceStatusReply(
+        providerPID: 55101,
+        enginePID: 55102,
+        programPath: "/usr/local/bin/macprovider-cli",
+        configPath: "/tmp/config.yaml",
+        httpPort: 8080,
+        localOnly: false,
+        currentModelID: "mlx-community/Qwen3-8B-4bit",
+        runtimeState: "ready"
+    )
+
     // MARK: - Helpers
 
     private func makeTestPaths(root: URL) -> ProviderPaths {
@@ -357,6 +463,16 @@ private actor RequestRecorder {
 
     func last() -> (request: ControlConfigUpdateRequest, socketPath: String)? {
         entries.last
+    }
+}
+
+private final class IdentityBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: ControlServiceStatusSupport.SocketIdentity?
+    init(_ value: ControlServiceStatusSupport.SocketIdentity?) { current = value }
+    var value: ControlServiceStatusSupport.SocketIdentity? {
+        get { lock.withLock { current } }
+        set { lock.withLock { current = newValue } }
     }
 }
 

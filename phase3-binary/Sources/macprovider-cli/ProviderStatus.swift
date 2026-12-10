@@ -730,6 +730,9 @@ actor ProviderStatus {
     /// Closed by a process-exit or update drain until the provider is reset
     /// to ready; an operator pause never closes it.
     private var localAdmissionClosed = false
+    /// A process-exit or update drain closed local admission (#2772: an
+    /// operator-pause release ending must not reopen it).
+    private var preemptingDrainClosedAdmission = false
     private var nativeMTPAdmissionPending: NativeMTPAdmissionPendingStatus?
     /// SPEC-048-R013: set while the provider waits to restart for a new
     /// native-MTP admission. No path may publish `ready` or `busy` or reopen
@@ -1551,6 +1554,15 @@ actor ProviderStatus {
         _ lease: LocalPreemptionLease,
         isCancelled: @escaping @Sendable () -> Bool = { false }
     ) async -> LocalAdmission {
+        // Never reload for an exit, update or restart drain that will refuse
+        // the request anyway.
+        if operatorPauseFence, !modelLoaded || operatorPauseReleaseFence, !localCreativeHold,
+           !restartDrainFence, !preemptingDrainClosedAdmission,
+           !isCancelled(), !Task.isCancelled,
+           let reload = operatorPauseLocalReloadHandler {
+            // The queue wait bounds waiting for a slot, not this one-time reload.
+            await reload()
+        }
         let deadline = Date().addingTimeInterval(Double(localPriorityPolicy.queueWaitMS) / 1000)
         var queued = false
         defer { if queued { localQueuedCount -= 1 } }
@@ -1705,10 +1717,34 @@ actor ProviderStatus {
         }
     }
 
+    /// #2772: while set, a language-model release for an operator pause holds
+    /// local admission closed; a local request arriving then waits on the
+    /// pause reload hook instead of being admitted onto weights going away.
+    private var operatorPauseReleaseFence = false
+
+    /// Closes local admission for an operator-pause model release, atomically
+    /// with the check that no buyer, local or external work is in flight or
+    /// queued. False, with nothing changed, when the release must wait.
+    func beginOperatorPauseModelRelease() -> Bool {
+        guard operatorPauseFence, !localCreativeHold, !restartDrainFence, !operatorPauseReleaseFence,
+              !localAdmissionClosed, !hasInferenceWork(), localQueuedCount == 0 else { return false }
+        operatorPauseReleaseFence = true
+        localAdmissionClosed = true
+        return true
+    }
+
+    func endOperatorPauseModelRelease() {
+        guard operatorPauseReleaseFence else { return }
+        operatorPauseReleaseFence = false
+        localAdmissionClosed = restartDrainFence || preemptingDrainClosedAdmission
+        wakeLocalCapacityWaiters()
+    }
+
     /// Reopens local admission after a process-exit or update drain that did
     /// not end the process.
     func reopenLocalAdmission() {
         guard !restartDrainFence else { return }
+        preemptingDrainClosedAdmission = false
         localAdmissionClosed = false
     }
 
@@ -1719,13 +1755,17 @@ actor ProviderStatus {
         let deadline = Date().addingTimeInterval(TimeInterval(max(0, timeoutSeconds)))
         if preemptingLocal {
             localAdmissionClosed = true
+            preemptingDrainClosedAdmission = true
             localLeases.forEach { $0.preempt() }
             wakeLocalCapacityWaiters()
         }
         while requestsInFlight > 0 || externalRequestsInFlight > 0 || (preemptingLocal && (!localLeases.isEmpty || localQueuedCount > 0)) {
             if Date() >= deadline || (cancellationAware && Task.isCancelled) {
                 // A drain that timed out leaves the provider serving.
-                if preemptingLocal { localAdmissionClosed = restartDrainFence }
+                if preemptingLocal {
+                    preemptingDrainClosedAdmission = false
+                    localAdmissionClosed = restartDrainFence || operatorPauseReleaseFence
+                }
                 return false
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
@@ -1967,15 +2007,27 @@ actor ProviderStatus {
     /// CoordinatorClient does on resume alone, re-opens routing.
     private(set) var operatorPauseFence = false
     private(set) var localCreativeHold = false
+    /// #2772: reloads a language model released for an operator pause before
+    /// a local request is admitted, so the Mac can still use its own model.
+    private var operatorPauseLocalReloadHandler: (@Sendable () async -> Void)?
+
+    func setOperatorPauseLocalReloadHandler(_ handler: (@Sendable () async -> Void)?) {
+        operatorPauseLocalReloadHandler = handler
+    }
+
+    /// Host memory pressure as the kernel last reported it.
+    nonisolated func currentMemoryPressure() -> ProviderMemoryPressure {
+        memoryPressureProvider.currentMemoryPressure()
+    }
     private var creativeHoldReleaseHandler: (@Sendable () async -> Void)?
 
     func setCreativeHoldReleaseHandler(_ handler: (@Sendable () async -> Void)?) {
         creativeHoldReleaseHandler = handler
     }
 
-    func markLanguageUnloadedForCreativeHold() {
+    func markLanguageUnloadedForCreativeHold(reason: String = "local_creative_hold") {
         modelLoaded = false
-        transition(to: .unavailable, reason: "local_creative_hold")
+        transition(to: .unavailable, reason: reason)
     }
 
     func setLocalCreativeHold(_ held: Bool) async {

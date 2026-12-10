@@ -468,7 +468,8 @@ listener_case() {
   : > "$TMP/logs/watchdog.log"
   : > "$TMP/launchctl.log"
   : > "$WATCHDOG_TEST_LISTENER_CALLS"
-  rm -f "$TMP/home/.local/share/macprovider-watchdog/state/last_kick" "$state_record" "$TMP/state-target.json"
+  rm -f "$TMP/home/.local/share/macprovider-watchdog/state/last_kick" "$state_record" "$TMP/state-target.json" \
+    "$TMP/home/.local/share/macprovider-watchdog/state/operator_pause_logged"
   case "$record" in
     paused) record_json paused_by_operator true > "$state_record" ;;
     paused_state) record_json paused_by_operator false > "$state_record" ;;
@@ -547,6 +548,133 @@ for mode in foreign none; do
   fi
 done
 listener_case foreign none kick
+
+# #2772: a paused tick reads the lifecycle record and stops there: no listener
+# probe, no /v1/health or /v1/status request, no lease or restart work. The
+# pause is logged once per transition (and again for a new provider process),
+# and its end once.
+cat > "$TMP/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+[ -z "${WATCHDOG_TEST_CURL_CALLS:-}" ] || echo "$*" >> "$WATCHDOG_TEST_CURL_CALLS"
+case "$*" in
+  *127.0.0.1:18080/v1/health*) exit "$WATCHDOG_TEST_HEALTH_STATUS" ;;
+  *127.0.0.1:18080/v1/status*)
+    if [ "$WATCHDOG_TEST_STATUS_EXIT" -ne 0 ]; then
+      exit "$WATCHDOG_TEST_STATUS_EXIT"
+    fi
+    printf '%s\n' "$WATCHDOG_TEST_STATUS_BODY"
+    ;;
+  *) exit 7 ;;
+esac
+EOF
+chmod +x "$TMP/bin/curl"
+WATCHDOG_TEST_CURL_CALLS="$TMP/curl-calls"
+export WATCHDOG_TEST_CURL_CALLS
+watchdog_state_dir="$TMP/home/.local/share/macprovider-watchdog/state"
+pause_marker="$watchdog_state_dir/operator_pause_logged"
+rm -f "$pause_marker" "$watchdog_state_dir/last_kick"
+: > "$TMP/logs/watchdog.log"
+: > "$TMP/launchctl.log"
+: > "$WATCHDOG_TEST_LISTENER_CALLS"
+: > "$WATCHDOG_TEST_CURL_CALLS"
+record_json paused_by_operator true > "$state_record"
+chmod 600 "$state_record"
+WATCHDOG_TEST_LISTENER_MODE=foreign
+WATCHDOG_TEST_STATUS_BODY="$unpaused_unavailable"
+WATCHDOG_TEST_STATUS_EXIT=0
+export WATCHDOG_TEST_LISTENER_MODE WATCHDOG_TEST_STATUS_BODY WATCHDOG_TEST_STATUS_EXIT
+for tick in 1 2 3; do
+  run_watchdog
+done
+if [ -s "$WATCHDOG_TEST_CURL_CALLS" ] || [ -s "$WATCHDOG_TEST_LISTENER_CALLS" ]; then
+  echo "a paused tick must not probe /v1/health, /v1/status or the listener" >&2
+  exit 1
+fi
+if grep -F 'kickstart' "$TMP/launchctl.log" >/dev/null || grep -F 'does not recommend watchdog restart' "$TMP/logs/watchdog.log" >/dev/null; then
+  echo "a paused tick must stop before any health or restart evaluation" >&2
+  exit 1
+fi
+if [ "$(grep -cF 'operator-paused per the persisted lifecycle record' "$TMP/logs/watchdog.log")" -ne 1 ]; then
+  echo "an operator pause must be logged once per transition, not every tick" >&2
+  exit 1
+fi
+WATCHDOG_TEST_SERVICE_PID=4343
+export WATCHDOG_TEST_SERVICE_PID
+run_watchdog
+WATCHDOG_TEST_SERVICE_PID=4242
+export WATCHDOG_TEST_SERVICE_PID
+if [ "$(grep -cF 'operator-paused per the persisted lifecycle record' "$TMP/logs/watchdog.log")" -ne 2 ]; then
+  echo "a new paused provider process must be logged once" >&2
+  exit 1
+fi
+record_json serving_buyers false > "$state_record"
+chmod 600 "$state_record"
+WATCHDOG_TEST_LISTENER_MODE=owned
+WATCHDOG_TEST_HEALTH_STATUS=0
+export WATCHDOG_TEST_LISTENER_MODE WATCHDOG_TEST_HEALTH_STATUS
+run_watchdog
+run_watchdog
+if [ "$(grep -cF 'operator pause no longer recorded' "$TMP/logs/watchdog.log")" -ne 1 ] || [ -e "$pause_marker" ]; then
+  echo "the end of an operator pause must be logged once" >&2
+  exit 1
+fi
+[ -s "$WATCHDOG_TEST_CURL_CALLS" ] || {
+  echo "an unpaused tick must resume health probes" >&2
+  exit 1
+}
+WATCHDOG_TEST_HEALTH_STATUS=22
+export WATCHDOG_TEST_HEALTH_STATUS
+echo "operator pause fast path ok"
+
+# #2772: a tick that finds the previous tick still holding the tick lock exits
+# at once instead of stacking behind it; the lock dies with its holder.
+tick_lock="$watchdog_state_dir/tick.lock"
+rm -f "$watchdog_state_dir/last_kick" "$TMP/lock-ready"
+: > "$TMP/logs/watchdog.log"
+: > "$TMP/launchctl.log"
+: > "$WATCHDOG_TEST_LISTENER_CALLS"
+: > "$WATCHDOG_TEST_CURL_CALLS"
+WATCHDOG_TEST_LISTENER_MODE=foreign
+export WATCHDOG_TEST_LISTENER_MODE
+/usr/bin/python3 - "$tick_lock" "$TMP/lock-ready" <<'PY' &
+import fcntl
+import os
+import sys
+import time
+
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+time.sleep(30)
+PY
+lock_holder_pid=$!
+for _ in $(seq 1 100); do
+  [ -e "$TMP/lock-ready" ] && break
+  sleep 0.05
+done
+[ -e "$TMP/lock-ready" ] || { echo "tick lock holder did not start" >&2; exit 1; }
+run_watchdog
+kill "$lock_holder_pid" >/dev/null 2>&1 || true
+wait "$lock_holder_pid" >/dev/null 2>&1 || true
+grep -F 'watchdog tick skipped: the previous tick is still running' "$TMP/logs/watchdog.log" >/dev/null
+if [ -s "$TMP/launchctl.log" ] || [ -s "$WATCHDOG_TEST_CURL_CALLS" ] || [ -s "$WATCHDOG_TEST_LISTENER_CALLS" ]; then
+  echo "a tick blocked by the tick lock must not run any probe" >&2
+  exit 1
+fi
+run_watchdog
+[ -s "$WATCHDOG_TEST_LISTENER_CALLS" ] || {
+  echo "the tick lock must be released when its holder exits" >&2
+  exit 1
+}
+# The lock is owner-only so no other local user can hold it.
+chmod 644 "$tick_lock"
+run_watchdog
+if [ "$(python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode))[2:])' "$tick_lock")" != 600 ]; then
+  echo "the tick lock must be owner-only (mode 0600)" >&2
+  exit 1
+fi
+unset WATCHDOG_TEST_CURL_CALLS
+echo "watchdog tick lock ok"
 
 # Restart gate: the final vetoes and the kickstart request run while the
 # watchdog holds the lifecycle stores' own flocks; a busy store defers.

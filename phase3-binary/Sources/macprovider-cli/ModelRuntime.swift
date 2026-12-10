@@ -6651,9 +6651,60 @@ maxTokens: 1,
         return (capacity.maxContextTokens, capacity.maxContextSource)
     }
 
+    /// #2772: true while the language model is unloaded for an operator pause.
+    /// The saved restore target and serving state are the creative hold's.
+    private(set) var operatorPauseReleased = false
+    private var operatorPauseRestoreTask: Task<Void, Error>?
+
+    var isReleasedForOperatorPause: Bool { operatorPauseReleased }
+
+    /// Unloads the drained language model for an operator pause so a paused
+    /// Mac returns its memory. False when nothing was released: no model, a
+    /// creative hold already owns the restore target, or already released.
+    func releaseForOperatorPause() async throws -> Bool {
+        guard !operatorPauseReleased, operatorPauseRestoreTask == nil,
+              creativeRestoreTarget == nil, currentModelID != nil else { return false }
+        try await unloadLanguageRetainingRestoreTarget(reason: "operator_paused_model_released")
+        operatorPauseReleased = true
+        return true
+    }
+
+    /// Reloads the model an operator pause released through the verified
+    /// creative-hold restoration. Concurrent callers share one reload. False
+    /// when nothing was released for a pause.
+    @discardableResult
+    func restoreAfterOperatorPause() async throws -> Bool {
+        if let running = operatorPauseRestoreTask {
+            try await running.value
+            return true
+        }
+        guard operatorPauseReleased else { return false }
+        let task = Task { try await self.restoreAfterLocalCreativeHold() }
+        operatorPauseRestoreTask = task
+        do {
+            try await task.value
+        } catch {
+            operatorPauseRestoreTask = nil
+            throw error
+        }
+        operatorPauseRestoreTask = nil
+        operatorPauseReleased = false
+        return true
+    }
+
     /// Drops all runtime owners after admission has been fenced and both local
     /// and buyer rows have drained. Restoration reuses the verified swap loader.
     func unloadForLocalCreativeHold() async throws {
+        if operatorPauseReleased, operatorPauseRestoreTask == nil {
+            // An operator pause already released the weights. The creative hold
+            // takes over the saved restore target; its own restoration reloads.
+            operatorPauseReleased = false
+            return
+        }
+        try await unloadLanguageRetainingRestoreTarget(reason: "local_creative_hold")
+    }
+
+    private func unloadLanguageRetainingRestoreTarget(reason: String) async throws {
         guard state == .ready, inFlightCancellations.isEmpty,
               preparedAdoptionReservationID == nil, let currentModelID else {
             throw APIError(status: 409, message: "The language model is busy switching or draining.", code: "local_creative_hold_unavailable")
@@ -6713,7 +6764,7 @@ maxTokens: 1,
         currentDraftTargetModelID = nil
         // Creative inference inherits the process budget, not the unloaded LFM cap.
         finalizeMLXCacheLimitAfterSwap(nil, nativeLoad: hadMLXModel)
-        await providerStatus?.markLanguageUnloadedForCreativeHold()
+        await providerStatus?.markLanguageUnloadedForCreativeHold(reason: reason)
         await SharedModelMemoryBudget.shared.unregister(memberID: memoryBudgetMemberID)
         // Fixture runtimes own no MLX allocations and must not initialize a GPU.
         if hadMLXModel { Memory.clearCache() }
@@ -6907,7 +6958,8 @@ maxTokens: 1,
         finalizeMLXCacheLimitAfterSwap(nil, nativeLoad: testLoader == nil)
         await conversationCache.purgeAllHot()
         await SharedModelMemoryBudget.shared.unregister(memberID: memoryBudgetMemberID)
-        await providerStatus?.markLanguageUnloadedForCreativeHold()
+        await providerStatus?.markLanguageUnloadedForCreativeHold(
+            reason: operatorPauseReleased ? "operator_paused_model_released" : "local_creative_hold")
         state = .ready
         targetModelID = nil
     }
@@ -6984,6 +7036,22 @@ maxTokens: 1,
         // Before any guard, so every guard sees the state after the await.
         if !creativeRestore {
             await resolveLateSwitchTargetIfNeeded(targetModelID, carriesServeKnobs: adoptionKnobs != nil)
+        }
+        if !creativeRestore, operatorPauseReleased || operatorPauseRestoreTask != nil {
+            // Never reload for a switch that warm swap would refuse anyway.
+            guard warmSwapEnabled else { throw WarmSwapDisabledError() }
+            // #2772: a switch while paused starts from the served model, so
+            // reload the weights the pause released through the verified path.
+            // A reload that fails gives up the release, so a switch is always
+            // a way out of a pause whose model can no longer be reloaded.
+            do {
+                try await restoreAfterOperatorPause()
+            } catch {
+                if operatorPauseReleased, operatorPauseRestoreTask == nil {
+                    await abandonLocalCreativeHold()
+                    operatorPauseReleased = false
+                }
+            }
         }
         guard creativeRestoreTarget == nil || creativeRestore else {
             throw APIError(status: 409, message: "A local creative hold owns the language model.", code: "local_creative_hold")
@@ -9656,6 +9724,15 @@ maxTokens: 1,
 
 
     func localResponsesCapabilities() async -> LocalResponsesCapabilities {
+        if operatorPauseReleased, let target = creativeRestoreTarget {
+            // #2772: released for an operator pause; the first local request
+            // reloads this same model, so local clients keep seeing it.
+            return .loaded(model: target, modelHash: currentModelHash,
+                           generation: selfCheckGeneration, runtime: "mlx_cache",
+                           toolSelectionModelID: Self.toolSelectionModelID(
+                               loadedModelID: target, configuredModelID: modelID,
+                               catalogModelIDAlias: catalogModelIDAlias))
+        }
         guard state == .ready else { return .unavailable }
         let snapshot = requestStartSnapshot()
         guard snapshot.state == .ready, snapshot.container != nil, let model = snapshot.modelID else {

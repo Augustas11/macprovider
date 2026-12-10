@@ -252,6 +252,71 @@ final class IdlePrewarmerTests: XCTestCase {
         XCTAssertEqual(cancelledCompletions, 1)
     }
 
+    // MARK: - #2772 operator pause and memory pressure
+
+    func testPrewarmSkipsWhileOperatorPaused() async throws {
+        let fixture = try await Fixture(idleThreshold: 0)
+        await fixture.status.setOperatorPauseFence(true)
+
+        await fixture.prewarmer.runOneTickForTest()
+
+        let calls = await fixture.probe.calls
+        XCTAssertEqual(calls, 0)
+        XCTAssertEqual(fixture.events.names, ["idle_prewarm_skipped"])
+        XCTAssertEqual(fixture.events.last?["reason"] as? String, "operator_paused")
+    }
+
+    func testPrewarmSkipsUnderWarningAndCriticalMemoryPressure() async throws {
+        for pressure in [ProviderMemoryPressure.warning, .critical] {
+            let fixture = try await Fixture(idleThreshold: 0, memoryPressure: pressure)
+
+            await fixture.prewarmer.runOneTickForTest()
+
+            let calls = await fixture.probe.calls
+            XCTAssertEqual(calls, 0, pressure.rawValue)
+            XCTAssertEqual(fixture.events.last?["reason"] as? String, "memory_pressure", pressure.rawValue)
+        }
+    }
+
+    func testPrewarmStillFiresUnderNormalMemoryPressure() async throws {
+        let fixture = try await Fixture(idleThreshold: 0, memoryPressure: .normal)
+
+        await fixture.prewarmer.runOneTickForTest()
+
+        try await waitUntil { await fixture.probe.calls == 1 }
+    }
+
+    func testOperatorPauseCancelsInflightPrewarmAndSuppressesLaterTicks() async throws {
+        let fixture = try await Fixture(idleThreshold: 0, blocksWarmup: true)
+        await fixture.prewarmer.runOneTickForTest()
+        try await waitUntil { await fixture.probe.calls == 1 }
+
+        await fixture.prewarmer.cancelForOperatorPause()
+        await fixture.prewarmer.waitForOperatorPauseCancellation()
+        let finished = await fixture.probe.cancelledCompletions
+        XCTAssertEqual(finished, 1, "the pause release waits for the cancelled warmup")
+        await fixture.status.setOperatorPauseFence(true)
+        XCTAssertTrue(fixture.events.names.contains("idle_prewarm_cancelled_by_operator_pause"))
+
+        for _ in 0..<3 {
+            await fixture.prewarmer.runOneTickForTest()
+        }
+        let calls = await fixture.probe.calls
+        XCTAssertEqual(calls, 1, "no prewarm may start while paused")
+        XCTAssertEqual(fixture.events.last?["reason"] as? String, "operator_paused")
+
+        await fixture.status.setOperatorPauseFence(false)
+        await fixture.prewarmer.runOneTickForTest()
+        try await waitUntil { await fixture.probe.calls == 2 }
+        await fixture.prewarmer.stop()
+    }
+
+    func testCancelForOperatorPauseWithoutInflightPrewarmLogsNothing() async throws {
+        let fixture = try await Fixture(idleThreshold: 0)
+        await fixture.prewarmer.cancelForOperatorPause()
+        XCTAssertEqual(fixture.events.names, [])
+    }
+
     func testSlotsFreeInvariantBeforeDuringAfterPrewarm() async throws {
         let fixture = try await Fixture(idleThreshold: 0, blocksWarmup: true, maxConcurrency: 4)
         let before = await fixture.status.snapshot()
@@ -265,6 +330,31 @@ final class IdlePrewarmerTests: XCTestCase {
         XCTAssertEqual(before.slotsFree, 4)
         XCTAssertEqual(during.slotsFree, before.slotsFree)
         XCTAssertEqual(after.slotsFree, before.slotsFree)
+    }
+
+    func testRepeatedPauseWaitsOnTheSameCancelledWarmup() async throws {
+        let fixture = try await Fixture(idleThreshold: 0, blocksWarmup: true)
+        await fixture.prewarmer.runOneTickForTest()
+        try await waitUntil { await fixture.probe.calls == 1 }
+
+        await fixture.prewarmer.cancelForOperatorPause()
+        // A second pause request finds nothing running but must still wait.
+        await fixture.prewarmer.cancelForOperatorPause()
+        async let first: Void = fixture.prewarmer.waitForOperatorPauseCancellation()
+        async let second: Void = fixture.prewarmer.waitForOperatorPauseCancellation()
+        _ = await (first, second)
+        let finished = await fixture.probe.cancelledCompletions
+        XCTAssertEqual(finished, 1)
+        await fixture.prewarmer.stop()
+    }
+
+    func testPauseAndPressureTelemetryStaysLocal() {
+        // #2772: the coordinator's idle_prewarm_event schema predates these.
+        XCTAssertFalse(IdlePrewarmer.forwardsToCoordinator(event: "idle_prewarm_skipped", reason: "operator_paused"))
+        XCTAssertFalse(IdlePrewarmer.forwardsToCoordinator(event: "idle_prewarm_skipped", reason: "memory_pressure"))
+        XCTAssertFalse(IdlePrewarmer.forwardsToCoordinator(event: "idle_prewarm_cancelled_by_operator_pause", reason: nil))
+        XCTAssertTrue(IdlePrewarmer.forwardsToCoordinator(event: "idle_prewarm_skipped", reason: "busy"))
+        XCTAssertTrue(IdlePrewarmer.forwardsToCoordinator(event: "idle_prewarm_fired", reason: nil))
     }
 }
 
@@ -284,7 +374,8 @@ private struct Fixture {
         runOnBattery: Bool = false,
         blocksWarmup: Bool = false,
         warmupError: Error? = nil,
-        maxConcurrency: Int = 1
+        maxConcurrency: Int = 1,
+        memoryPressure: ProviderMemoryPressure = .normal
     ) async throws {
         let probe = WarmupProbe(blocks: blocksWarmup, error: warmupError)
         let hash = String(repeating: "a", count: 64)
@@ -303,7 +394,8 @@ private struct Fixture {
             modelLoaded: true,
             capacity: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: maxConcurrency),
             modelHash: hash,
-            thermalGate: thermalGate
+            thermalGate: thermalGate,
+            memoryPressureProvider: FixedMemoryPressure(pressure: memoryPressure)
         )
         await runtime.setProviderStatus(status)
         let events = EventCapture()
@@ -414,6 +506,11 @@ private final class DataCapture: @unchecked Sendable {
 private struct FixedPowerSource: PowerSourceReporting {
     let state: PowerSourceState
     func currentPowerSourceState() -> PowerSourceState { state }
+}
+
+private struct FixedMemoryPressure: MemoryPressureProviding {
+    let pressure: ProviderMemoryPressure
+    func currentMemoryPressure() -> ProviderMemoryPressure { pressure }
 }
 
 private struct FixedThermalProvider: ThermalStateProviding {

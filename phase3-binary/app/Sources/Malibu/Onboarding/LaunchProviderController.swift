@@ -607,8 +607,7 @@ struct StartupState: Equatable {
 
         var backgroundProviderHealthy = false
         let isLocalOnly = ProviderConfig.readLocalOnly(paths: paths)
-        if case let .serviceStatusResponse(liveStatus) = try? await ControlSocketClient.request(
-            .serviceStatusRequest,
+        if let liveStatus = await InstalledProviderMonitor.serviceStatusViaControlSocketAsync(
             socketPath: paths.controlSocket.path,
             connectTimeout: 0.35,
             responseTimeout: 1.0

@@ -2856,6 +2856,157 @@ final class ModelRuntimeSwapTests: XCTestCase {
         XCTAssertEqual(config.swapDrainTimeoutSeconds, 33)
     }
 
+    // MARK: - #2772 operator pause model release
+
+    func testOperatorPauseReleaseUnloadsAndResumeReloadsTheSameModel() async throws {
+        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true,
+                                  completion: { _, _ in throw TestError.loadFailed })
+        try await runtime.beginSwap(targetModelID: "model-b").value
+        let status = ProviderStatus(
+            modelID: "model-b", modelLoaded: true,
+            capacity: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: 1))
+        await runtime.setProviderStatus(status)
+        await status.setOperatorPauseFence(true)
+
+        let released = try await runtime.releaseForOperatorPause()
+        XCTAssertTrue(released)
+        let unloaded = await runtime.currentSnapshot()
+        XCTAssertNil(unloaded.modelID)
+        var releasedFlag = await runtime.isReleasedForOperatorPause
+        XCTAssertTrue(releasedFlag)
+        let releasedAgain = try await runtime.releaseForOperatorPause()
+        XCTAssertFalse(releasedAgain, "a second pause release is a no-op")
+        let statusSnapshot = await status.snapshot()
+        XCTAssertFalse(statusSnapshot.modelLoaded)
+
+        let restored = try await runtime.restoreAfterOperatorPause()
+        XCTAssertTrue(restored)
+        let reloaded = await runtime.currentSnapshot()
+        XCTAssertEqual(reloaded.modelID, "model-b")
+        releasedFlag = await runtime.isReleasedForOperatorPause
+        XCTAssertFalse(releasedFlag)
+        let restoredAgain = try await runtime.restoreAfterOperatorPause()
+        XCTAssertFalse(restoredAgain, "nothing left to restore")
+    }
+
+    func testReleasedModelStaysDiscoverableForLocalClients() async throws {
+        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true)
+        try await runtime.beginSwap(targetModelID: "model-b").value
+        _ = try await runtime.releaseForOperatorPause()
+
+        let capabilities = await runtime.localResponsesCapabilities()
+        XCTAssertTrue(capabilities.available)
+        XCTAssertEqual(capabilities.model, "model-b")
+
+        let providerStatus = ProviderStatus(modelID: "model-b", modelLoaded: false,
+                                            capacity: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: 1))
+        let status = RouterHandler.statusResponse(
+            await providerStatus.snapshot(), providerID: nil, coordinatorURL: nil, modelReleasedForOperatorPause: true)
+        XCTAssertEqual(status["model_released_for_operator_pause"] as? Bool, true)
+        XCTAssertEqual(status["model_loaded"] as? Bool, true, "older clients keep local chat while paused")
+    }
+
+    func testConcurrentOperatorPauseRestoresShareOneReload() async throws {
+        let loads = LoadCounter()
+        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true, loader: { target in
+            await loads.increment()
+            try await Task.sleep(nanoseconds: 20_000_000)
+            return (target, nil)
+        }, completion: { _, _ in throw TestError.loadFailed })
+        try await runtime.beginSwap(targetModelID: "model-b").value
+        let loadsBefore = await loads.value
+        _ = try await runtime.releaseForOperatorPause()
+
+        async let first = runtime.restoreAfterOperatorPause()
+        async let second = runtime.restoreAfterOperatorPause()
+        let results = try await [first, second]
+        XCTAssertEqual(results, [true, true])
+        let loadsAfter = await loads.value
+        XCTAssertEqual(loadsAfter - loadsBefore, 1)
+        let snapshot = await runtime.currentSnapshot()
+        XCTAssertEqual(snapshot.modelID, "model-b")
+    }
+
+    func testCreativeHoldTakesOverAnOperatorPauseRelease() async throws {
+        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true,
+                                  completion: { _, _ in throw TestError.loadFailed })
+        try await runtime.beginSwap(targetModelID: "model-b").value
+        _ = try await runtime.releaseForOperatorPause()
+
+        // The weights are already gone; the hold adopts the saved target.
+        try await runtime.unloadForLocalCreativeHold()
+        let releasedFlag = await runtime.isReleasedForOperatorPause
+        XCTAssertFalse(releasedFlag)
+        let pauseRestore = try await runtime.restoreAfterOperatorPause()
+        XCTAssertFalse(pauseRestore, "the creative hold now owns restoration")
+
+        try await runtime.restoreAfterLocalCreativeHold()
+        let snapshot = await runtime.currentSnapshot()
+        XCTAssertEqual(snapshot.modelID, "model-b")
+    }
+
+    func testCreativeHoldOwnershipBlocksOperatorPauseRelease() async throws {
+        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true,
+                                  completion: { _, _ in throw TestError.loadFailed })
+        try await runtime.beginSwap(targetModelID: "model-b").value
+        try await runtime.unloadForLocalCreativeHold()
+
+        let released = try await runtime.releaseForOperatorPause()
+        XCTAssertFalse(released)
+        try await runtime.restoreAfterLocalCreativeHold()
+        let snapshot = await runtime.currentSnapshot()
+        XCTAssertEqual(snapshot.modelID, "model-b")
+    }
+
+    func testModelSwitchWhilePauseReleasedReloadsThenSwitches() async throws {
+        let loads = LoadCounter()
+        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true, loader: { target in
+            await loads.increment()
+            return (target, nil)
+        }, completion: { _, _ in throw TestError.loadFailed })
+        try await runtime.beginSwap(targetModelID: "model-b").value
+        _ = try await runtime.releaseForOperatorPause()
+
+        let loadsBefore = await loads.value
+        try await runtime.beginSwap(targetModelID: "model-c").value
+        let loadsAfter = await loads.value
+        XCTAssertEqual(loadsAfter - loadsBefore, 2, "reload the paused model, then switch")
+        let snapshot = await runtime.currentSnapshot()
+        XCTAssertEqual(snapshot.modelID, "model-c")
+        let releasedFlag = await runtime.isReleasedForOperatorPause
+        XCTAssertFalse(releasedFlag)
+    }
+
+    func testFailedOperatorPauseRestoreKeepsTheReleaseForRetry() async throws {
+        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true) { _ in
+            throw TestError.loadFailed
+        }
+        _ = try await runtime.releaseForOperatorPause()
+        do {
+            try await runtime.restoreAfterOperatorPause()
+            XCTFail("a failed reload must throw")
+        } catch {}
+        let releasedFlag = await runtime.isReleasedForOperatorPause
+        XCTAssertTrue(releasedFlag, "a later local request, resume or switch retries the reload")
+        let snapshot = await runtime.currentSnapshot()
+        XCTAssertNil(snapshot.modelID)
+    }
+
+    func testSwitchIsAWayOutWhenThePausedModelCannotBeReloaded() async throws {
+        // The released model's reload fails; a switch to another model gives
+        // up the release and loads the new target.
+        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true) { target in
+            if target == "model-a" { throw TestError.loadFailed }
+            return (target, nil)
+        }
+        _ = try await runtime.releaseForOperatorPause()
+        try await runtime.beginSwap(targetModelID: "model-b").value
+        let released = await runtime.isReleasedForOperatorPause
+        let snapshot = await runtime.currentSnapshot()
+        XCTAssertFalse(released)
+        XCTAssertEqual(snapshot.modelID, "model-b")
+    }
+
     private func makeRuntime(
         modelID: String?,
         modelHash: String? = nil,
@@ -3160,6 +3311,11 @@ private final class CachePolicySwapRecorder: @unchecked Sendable {
         defer { lock.unlock() }
         return bytes
     }
+}
+
+private actor LoadCounter {
+    private(set) var value = 0
+    func increment() { value += 1 }
 }
 
 private enum TestError: Error {

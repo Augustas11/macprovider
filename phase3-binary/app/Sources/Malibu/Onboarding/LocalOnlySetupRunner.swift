@@ -160,8 +160,7 @@ enum LocalOnlySetupRunner {
         }
         // #2735: if the daemon is already running in local-only mode on ctl.sock,
         // switch models over authenticated ctl.sock without bouncing launchd.
-        if case let .serviceStatusResponse(status) = try? await ControlSocketClient.request(
-            .serviceStatusRequest,
+        if let status = await InstalledProviderMonitor.serviceStatusViaControlSocketAsync(
             socketPath: paths.controlSocket.path,
             connectTimeout: 0.5,
             responseTimeout: 1.5

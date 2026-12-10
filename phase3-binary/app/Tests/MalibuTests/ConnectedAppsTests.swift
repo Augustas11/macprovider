@@ -21,10 +21,14 @@ final class ConnectedAppsTests: XCTestCase {
 
     func testOpenCodeUsesServedContextAndBoundedOutputInsteadOfClientDefault() throws {
         for (context, declaredOutput, expectedOutput) in [
-            (8192, nil as Int?, 1024),
-            (512, nil, 512),
+            (8192, nil as Int?, ConnectedAppConfiguration.fallbackOutputTokens),
+            (512, nil, 256),
             (8192, 256, 256),
-            (8192, 32768, 1024)
+            (8192, 32768, 4096),
+            (32768, 0, ConnectedAppConfiguration.fallbackOutputTokens),
+            // #2769: the advertised output limit flows through, no 1024 clamp.
+            (131072, 16384, 16384),
+            (262144, 131072, 131072)
         ] {
             let selected = ConnectedModel(id: "actual-gateway-model", contextWindow: context, maxOutputTokens: declaredOutput)
             let bytes = try ConnectedAppConfiguration.configuration(app: .openCode, model: selected, original: nil)
@@ -424,6 +428,30 @@ final class ConnectedAppsTests: XCTestCase {
         XCTAssertThrowsError(try ConnectedAppConfiguration.codexCatalog(model: unknown))
         for app in [ConnectedApp.openCode, .goose, .crush] {
             XCTAssertThrowsError(try ConnectedAppConfiguration.configuration(app: app, model: unknown, original: nil))
+        }
+    }
+
+    func testCrushPassesAdvertisedOutputBoundedByContext() throws {
+        for (context, declaredOutput, expectedOutput) in [
+            (131072, 65536 as Int?, 65536),
+            (16384, 32768, 8192),
+            (32768, nil, ConnectedAppConfiguration.fallbackOutputTokens),
+            (2048, nil, 1024)
+        ] {
+            let selected = ConnectedModel(id: "actual-gateway-model", contextWindow: context, maxOutputTokens: declaredOutput)
+            let text = String(decoding: try ConnectedAppConfiguration.configuration(app: .crush, model: selected, original: nil),
+                              as: UTF8.self)
+            XCTAssertTrue(text.contains("--context-window \(context) --default-max-tokens \(expectedOutput)\n"), text)
+        }
+    }
+
+    func testCodexCatalogAdvertisesImageInputOnlyForVisionModels() throws {
+        let vision = ConnectedModel(id: "vision-model", contextWindow: 32768, maxOutputTokens: nil, supportsVision: true)
+        for (selected, expected) in [(vision, ["text", "image"]), (model, ["text"])] {
+            let bytes = try ConnectedAppConfiguration.codexCatalog(model: selected)
+            let root = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            let entry = try XCTUnwrap((root["models"] as? [[String: Any]])?.first)
+            XCTAssertEqual(entry["input_modalities"] as? [String], expected, selected.id)
         }
     }
 

@@ -195,7 +195,11 @@ let launchd own the part launchd is actually good at:
    agent does exactly one mutating thing: `launchctl kickstart -k` when armed +
    `/v1/health` fails + `/v1/status` recommends + not paused + outside cooldown.
    It keeps boot-arming, lease grace, operator-pause, and cooldown. It writes
-   **only** its boot-arm/cooldown markers. It performs **no** artifact writes,
+   **only** its boot-arm/cooldown and probe-state markers, an owner-only `tick.lock` that keeps
+   ticks single-instance (a tick that finds it held skips without a beacon; the
+   holder emits that tick's beacon), and the `operator_pause_logged` marker that
+   logs a pause once per provider PID (#2772; a paused tick skips its health
+   probes). It performs **no** artifact writes,
    **no** update, **no** rollback — normatively, not just by current
    convention.
 3. **Update/rollback authority stays with the transaction owner (J8),** exactly

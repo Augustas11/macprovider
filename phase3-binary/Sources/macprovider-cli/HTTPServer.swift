@@ -1331,7 +1331,8 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     compatibilitySetManifest: compatibilitySetManifest,
                     localImageStatus: await images?.status(),
                     warmModels: warmModels?.views.value,
-                    engineRuntimeSnapshot: engineRuntimeSnapshot
+                    engineRuntimeSnapshot: engineRuntimeSnapshot,
+                    modelReleasedForOperatorPause: await (modelRuntime as? ModelRuntime)?.isReleasedForOperatorPause ?? false
                 )
             )
         }
@@ -3713,7 +3714,8 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         compatibilitySetManifest: CompatibilitySetManifest? = nil,
         localImageStatus: [String: Any]? = nil,
         warmModels: [WarmModelMemberView]? = nil,
-        engineRuntimeSnapshot: EngineRuntimeSnapshot? = nil
+        engineRuntimeSnapshot: EngineRuntimeSnapshot? = nil,
+        modelReleasedForOperatorPause: Bool = false
     ) -> [String: Any] {
         let observedAt = Date()
         let observationID = UUID().uuidString.lowercased()
@@ -3782,7 +3784,12 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             "coordinator_origin": jsonNullable(ProviderVerifier.coordinatorOrigin(coordinatorURL)),
             "status": snapshot.status.rawValue,
             "model": effectiveModelID ?? NSNull(),
-            "model_loaded": effectiveModelLoaded,
+            // #2772: weights released for an operator pause still serve: the
+            // first local request reloads them. `model_loaded` stays true so
+            // clients that predate the release flag (older Malibu.app builds
+            // on the separate app train) keep local chat while paused.
+            "model_loaded": effectiveModelLoaded || modelReleasedForOperatorPause,
+            "model_released_for_operator_pause": modelReleasedForOperatorPause,
             "verification_tier": CoordinatorClient.verificationTier(runtimeSource: snapshot.coordinatorRuntimeSource),
             "probed_capabilities": effectiveModelLoaded
                 ? (CapabilityProbeEvaluator.evaluateLoadedRuntime(

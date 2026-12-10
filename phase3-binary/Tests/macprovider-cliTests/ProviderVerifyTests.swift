@@ -352,6 +352,24 @@ final class ProviderVerifyTests: XCTestCase {
         XCTAssertEqual(report.exitCode, 2)
     }
 
+    /// #2772: a paused serve that released its weights for the pause (and
+    /// reloads them on demand) is still the pause exception, not a fault.
+    func testPausedServeWithReleasedModelIsNotServingNotLocalNotReady() async throws {
+        let stub = HTTPStub(routes: [
+            localModelsURL: (503, Data(#"{"error":{"code":"provider_paused"}}"#.utf8)),
+            localStatusURL: (200, statusBody(status: "unavailable", modelLoaded: false, networkState: "not_buyer_serving",
+                                             lifecycleState: "paused_by_operator", releasedForPause: true)),
+            feedURL: (200, feedBody(generatedAt: "2026-09-23T10:04:48Z")),
+        ])
+
+        let report = await verifier(stub, timeout: 0).run()
+
+        XCTAssertEqual(report.outcome, .networkNotServing)
+        XCTAssertEqual(report.exitCode, 3)
+        let local = try XCTUnwrap(report.layers.first { $0.layer == .local })
+        XCTAssertEqual(local.reason, "paused by operator (resume it from Malibu or its control socket)")
+    }
+
     func testDeadlineOnAStaleFeedIsTheFeedTimeout() async throws {
         let stub = HTTPStub(routes: [
             localModelsURL: (200, modelsBody(["mlx-community/Qwen3.6-27B-4bit"])),
@@ -553,7 +571,8 @@ final class ProviderVerifyTests: XCTestCase {
         connected: Bool = true,
         contextSource: String? = nil,
         coordinatorOrigin: String? = "wss://coordinator.example",
-        lifecycleState: String? = nil
+        lifecycleState: String? = nil,
+        releasedForPause: Bool? = nil
     ) -> Data {
         var body: [String: Any] = [
             "provider_id": "mp-studio",
@@ -573,6 +592,7 @@ final class ProviderVerifyTests: XCTestCase {
             ],
         ]
         body["buyer_serving_hold"] = hold ?? NSNull()
+        if let releasedForPause { body["model_released_for_operator_pause"] = releasedForPause }
         if let lifecycleState {
             body["lifecycle"] = ["record_state": "valid", "state": lifecycleState]
         }

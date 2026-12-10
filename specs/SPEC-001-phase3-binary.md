@@ -1,6 +1,23 @@
 # SPEC-001 — Phase 3 Binary: Mac Provider Inference CLI
 
-**Version:** 1.9.68 (2026-12-06, a turn whose tool calls were all dropped ends in tool_calls_dropped)
+**Version:** 1.9.69 (2026-12-10, a paused provider releases its model memory and stops idle prewarm)
+
+**Change log v1.9.69 (2026-12-10, Related: #2772):** FR-16: idle prewarm
+also skips while the operator pause fence is set (`operator_paused`) and under
+`warning` or `critical` host memory pressure (`memory_pressure`); an operator
+pause cancels a running prewarm (`idle_prewarm_cancelled_by_operator_pause`).
+These reasons and that event are logged locally and not forwarded on the
+coordinator wire.
+§SPEC-001-R011 item 4: once paused and idle, the native MLX primary releases
+its weights through the creative-hold unload path; `/v1/status` then reports
+`model_released_for_operator_pause=true` and keeps `model_loaded=true`
+(local clients that predate the flag still see a usable model), and the
+first admitted local request reloads the same verified model before it runs.
+A reloaded model idle for 300 s is released again. Resume reloads before the
+pause fence is cleared and is refused (`model_reload_failed`) while the
+reload fails. `provider verify` keeps the pause exception for a released
+paused serve. `/v1/status` gains `model_released_for_operator_pause`; no
+coordinator wire field, trust tier or attestation label changes.
 
 **Change log v1.9.68 (2026-12-06, Related: #2675):** FR-27 and §6.5: a new
 `inference_response_end` status, `tool_calls_dropped` (`retryable:false`),
@@ -514,8 +531,9 @@ model's declared maximum, and `status --advanced` reports a context × slots
 KV estimate that does not fit or a generated value serve lowered. The
 resource check lists other serve processes neutrally, excluding the serve
 listening on the provider port. `provider verify` names an operator pause
-(`paused_by_operator`) as the network reason, and for a loaded paused serve
-(which reports `status: unavailable`) as the local reason too, exiting `3`
+(`paused_by_operator`) as the network reason, and for a loaded paused serve or
+one whose model was released for the pause (#2772), both reporting
+`status: unavailable`, as the local reason too, exiting `3`
 (not serving) rather than `2`. `provider verify` gains an internal expected-context gate
 used after a restart; after a rollback to a config without an override it
 requires the default serve resolves (`ram_tier_default` or `draft_clamp`).
@@ -1562,8 +1580,13 @@ time since the last inference. The idle threshold
 (`idle_prewarm.idle_threshold_seconds`, default 30s, range 5…3600) is a
 **necessary but not sufficient** trigger: a run fires only when *all* of the
 following also hold (`IdlePrewarmer.swift`) — prewarm is enabled, there are
-zero in-flight requests, thermal state is acceptable (thermal-gated), the power
-source is permitted, and a model with a known hash is loaded; a second
+zero in-flight requests, the operator pause fence is not set, host memory
+pressure is `normal` (not `warning` or `critical`), thermal state is acceptable
+(thermal-gated), the power source is permitted, and a model with a known hash
+is loaded (#2772: the pause and memory-pressure checks repeat immediately
+before the run; their skip reasons `operator_paused` and `memory_pressure`, and
+`idle_prewarm_cancelled_by_operator_pause` when a pause cancels a run, are
+logged locally only and never forwarded to the coordinator); a second
 busy/idle re-check immediately before the run guards against a request arriving
 during setup. When they hold it runs a synthetic `ModelRuntime`
 `runInternalWarmup` — a short fixed prompt (`idle_prewarm.prompt`, default
@@ -2210,7 +2233,8 @@ URL requested. Each poll evaluates three layers:
 1. **Local** passes when `GET 127.0.0.1:<port>/v1/status` reports
    `model_loaded=true` with `status` `ready` or `busy`, and `GET /v1/models`
    lists that `model`.
-   Pause exception: a serve reporting `model_loaded=true` whose `lifecycle.state`
+   Pause exception: a serve reporting `model_loaded=true` (or
+   `model_released_for_operator_pause=true`, #2772) whose `lifecycle.state`
    is `paused_by_operator` (it reports `status` `unavailable`) fails this layer
    with the pause reason below, and the outcome is `network_not_serving`
    (exit `3`), not `local_not_ready`, because resuming it, not a local repair,
@@ -2892,8 +2916,14 @@ engine path:
    already completed when preemption takes effect completes normally.
 4. An operator pause fences network work only: its drain waits for network
    work and leaves local work running, and while paused local work MAY use
-   every slot (*R* = 0). A draining provider or one with no loaded model MUST
-   reject new local work with the same 503 `provider_paused` a buyer gets.
+   every slot (*R* = 0). A paused native MLX provider MAY release its model
+   weights once no work is in flight (#2772); while released, a new local
+   request first reloads the same verified model and is then admitted, and
+   status reports `model_released_for_operator_pause=true` with
+   `model_loaded=true`. A draining
+   provider or one with no loaded model (other than one released for an
+   operator pause) MUST reject new local work with the same 503
+   `provider_paused` a buyer gets.
    A coordinator-initiated drain leaves admitted local work running. A runtime
    (warm-swap) drain preempts admitted local work. Process-exit
    and update drains MUST preempt admitted local work, settle queued local

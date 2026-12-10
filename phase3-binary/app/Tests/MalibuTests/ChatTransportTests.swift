@@ -105,6 +105,14 @@ final class ChatTransportTests: XCTestCase {
         XCTAssertThrowsError(try ChatCapability.parse(capabilities: cap, status: Self.status(model: "different")))
         XCTAssertThrowsError(try ChatCapability.parse(capabilities: Data("{}".utf8), status: status))
     }
+    func testCapabilityKeepsChatAvailableWhileWeightsAreReleasedForAPause() throws {
+        // #2772: the first local request reloads the released weights.
+        let parsed = try ChatCapability.parse(capabilities: Self.capability(),
+                                              status: Self.status(loaded: false, releasedForPause: true))
+        XCTAssertEqual(parsed.model, "fixture-model")
+        XCTAssertThrowsError(try ChatCapability.parse(capabilities: Self.capability(),
+                                                      status: Self.status(loaded: false, releasedForPause: false)))
+    }
     func testCompletionRequestCarriesExplicitLocalOriginMarker() throws {
         let request = LocalChatTransport.completionRequest(at: try ChatEndpoint(port: 9042), body: Data("{}".utf8))
         XCTAssertEqual(request.url?.absoluteString, "http://127.0.0.1:9042/v1/chat/completions")
@@ -211,9 +219,11 @@ final class ChatTransportTests: XCTestCase {
             "responses": ["available": true, "model": "fixture-model", "generation": 2, "tool_choice_modes": modes]
         ])
     }
-    static func status(localUsage: Bool = true, loaded: Bool = true, model: String = "fixture-model") -> Data {
+    static func status(localUsage: Bool = true, loaded: Bool = true, model: String = "fixture-model",
+                       releasedForPause: Bool? = nil) -> Data {
         var value: [String: Any] = ["model": model, "model_loaded": loaded,
                                    "local_status_contract": ["capabilities": ["local_chat_priority_v1"]]]
+        if let releasedForPause { value["model_released_for_operator_pause"] = releasedForPause }
         if localUsage { value["local_usage"] = ["requests_total": 0, "billable": false, "heartbeat_counted": false, "priority": "customers_first"] }
         return try! JSONSerialization.data(withJSONObject: value)
     }

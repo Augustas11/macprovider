@@ -186,36 +186,40 @@ enum InstalledProviderMonitor {
     static let engineLaunchdLabel = "live.malibu.engine"
 
     /// Queries the live daemon over authenticated `ctl.sock` for process/program
-    /// metadata before falling back to `/bin/launchctl` (#2735).
+    /// metadata before falling back to `/bin/launchctl` (#2735). A daemon that
+    /// rejected the request is not asked again until it restarts (#2773).
     static func serviceStatusViaControlSocket(
         socketPath: String = ProviderPaths.current.controlSocket.path,
-        timeout: TimeInterval = 0.5
+        timeout: TimeInterval = 0.5,
+        support: ControlServiceStatusSupport = .shared
     ) -> ControlServiceStatusReply? {
-        guard case let .serviceStatusResponse(reply)? = ControlSocketClient.requestSync(
-            .serviceStatusRequest,
-            socketPath: socketPath,
-            timeout: timeout
-        ) else {
+        guard let daemon = support.daemonToQuery(socketPath: socketPath) else { return nil }
+        switch ControlSocketClient.requestSyncOutcome(.serviceStatusRequest, socketPath: socketPath, timeout: timeout) {
+        case let .frame(.serviceStatusResponse(reply)):
+            return reply
+        case .closedWithoutReply:
+            support.recordRejected(socketPath: socketPath, daemon: daemon)
+            return nil
+        case .frame, .failed:
             return nil
         }
-        return reply
     }
 
-    /// Asynchronous off-MainActor `ctl.sock` service status query (#2735).
+    /// Asynchronous off-MainActor `ctl.sock` service status query (#2735), with
+    /// the same per-daemon rejection memory (#2773).
     static func serviceStatusViaControlSocketAsync(
         socketPath: String = ProviderPaths.current.controlSocket.path,
         connectTimeout: TimeInterval = 0.35,
-        responseTimeout: TimeInterval = 1.0
+        responseTimeout: TimeInterval = 1.0,
+        support: ControlServiceStatusSupport = .shared
     ) async -> ControlServiceStatusReply? {
-        guard case let .serviceStatusResponse(reply) = try? await ControlSocketClient.request(
-            .serviceStatusRequest,
-            socketPath: socketPath,
-            connectTimeout: connectTimeout,
-            responseTimeout: responseTimeout
-        ) else {
-            return nil
-        }
-        return reply
+        // Runs the synchronous exchange off the caller's actor so only a clean
+        // close with no reply bytes counts as a rejection; a reset, framing
+        // error or undecodable reply never marks the daemon.
+        let timeout = connectTimeout + responseTimeout
+        return await Task.detached {
+            serviceStatusViaControlSocket(socketPath: socketPath, timeout: timeout, support: support)
+        }.value
     }
 
     /// Resolves live provider & engine PIDs off `@MainActor` using authenticated
