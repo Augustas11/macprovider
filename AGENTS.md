@@ -87,6 +87,30 @@ scripts/ops/pearl-runtime.sh status        # Pearl runtime train
 - `test/integration/` — Cross-service coordinator/gateway E2E harness (seeded SQLite DBs).
 - `specs/` — Normative protocol specs (`SPEC-NNN-*.md`, `AUTHORITY.json`, `CONFORMANCE.json`).
 
+## 2-Surface Product Boundary
+
+Malibu has exactly two user surfaces. Put each feature on one of them.
+
+- **`malibu.tech/console` (`MalibuAI/malibu`) is the single source of truth
+  for all Buyer & API UX:** billing and credits (USDC/USDT, Malibu Plans), API
+  keys and budgets, activity and spend debugging, the full model catalog,
+  agent snippets and migration pills, and cloud chat and image studio.
+- **`Malibu.app` (`MalibuAI/malibu-apple`) owns only native macOS features:**
+  1. Menu bar and local Mac node / MLX daemon control: pause/resume,
+     thermal and RAM fit, earnings and node status, Sparkle updates.
+  2. 1-click local Connected Apps config writing
+     (`ConnectedApps/ConnectedAppConfiguration.swift` for Pi, OpenCode,
+     Claude Code, Codex, Crush, Cursor).
+  3. Local offline MLX chat.
+- **Never rebuild Console buyer screens in SwiftUI.** Deep-link to
+  `https://malibu.tech/console/<tab>` instead through `MalibuConsoleLink`
+  (`phase3-binary/app/Sources/Malibu/Shell/MalibuConsoleLink.swift`):
+  `balance`, `keys`, `activity`, `models`, and `chat(model:)` for
+  `/console/?model=<id>`. Those routes are a contract guarded on both sides
+  (`MalibuConsoleLinkTests` here, `test/console-deep-links.test.mjs` in
+  `MalibuAI/malibu`). Existing buyer views such as the Usage screen's network
+  tab are frozen: fix bugs, but add new buyer features in the Console.
+
 ## Operational Discipline (Human-Judged)
 
 - **One CI run at a time.** Only the next-to-merge PR runs CI (macOS runner pool is fixed). Cancel out-of-turn `CI` workflow runs (`gh run cancel <id>`); never cancel `PR Review Request` or `PR Reviewer` runs.
