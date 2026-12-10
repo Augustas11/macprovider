@@ -1,0 +1,25 @@
+name: PR Review Request
+
+# Only a trigger for PR Reviewer (workflow_run), which finds the pull request from the run GitHub reports and does all
+# checks and writes itself. A pull request can change or delete this file, so PR Reviewer trusts nothing from it.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+
+# No concurrency group: cancelling a run here (for example by a quick title edit after a push) would leave the head
+# without a review. PR Reviewer ignores runs whose head has moved.
+permissions: {}
+
+jobs:
+  request:
+    if: |
+      github.repository == 'MalibuAI/malibu-apple' &&
+      !github.event.pull_request.draft &&
+      (github.event.action != 'edited' || github.event.changes.base != null)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Request review
+        run: echo "PR Reviewer reviews this commit after this run succeeds."

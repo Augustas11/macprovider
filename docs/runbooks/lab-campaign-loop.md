@@ -40,10 +40,11 @@ for that e2e, proven on a locally built CLI before anyone waits on GitHub.
    branch.
 5. If it fails: change code, rebuild locally, re-run. Push commits to the
    draft PR. Do not merge. Do not cut a signed CLI. Do not Pearl-apply.
-6. Four-lane audits (code, security, architecture, adversarial verifier; Claude subagents or GLM via pi, see `AGENTS.md` "Audit Gate") run **once**, on the freeze diff, after
-   the lab e2e PASSes. Not per commit. Not on an incomplete slice.
-7. Mark the PR ready only when the campaign checklist in the PR body is green.
-   CI green is not the merge gate.
+6. Mark the PR ready once the lab e2e PASSes (the reviewer skips drafts).
+7. Four-lane audits (code, security, architecture, adversarial verifier; Claude subagents or GLM via pi, see `AGENTS.md` merge rules) run **once**, on the freeze diff, after
+   `pr-reviewer` passes on the freeze head (see the freeze order below). Not
+   per commit. Not on an incomplete slice. The PR lands only when the campaign
+   checklist in the PR body is green. CI green is not the merge gate.
 
 ### Loop B — production land (once)
 
@@ -98,17 +99,28 @@ Lab binary: Studio local release build | off-train package <tag>
 Lab target: isolated 127.0.0.1:<port> (live 8080 untouched: yes/no)
 E2E command: <exact>
 Lab result: PASS / FAIL / in progress
-Freeze audit: not started | 0C/0H/0M <date>
-Ready to land: no until lab PASS + freeze audit
+Freeze audit: not started | done (record kept privately, never in this public PR)
+Ready to land: no until lab PASS + pr-reviewer SUCCESS + freeze audit
 Buyer flags in this PR: unchanged / listed
 ```
 
-Ready-for-review means lab PASS + freeze audit. Auto-merge-when-CI-green does
-**not** apply to a draft campaign, and does not apply to a ready campaign
-whose lab checklist is still red.
+Ready-for-review means lab PASS. Ready to land means lab PASS, `pr-reviewer`
+`SUCCESS` on the freeze head, and the freeze audit. Never arm auto-merge on a
+campaign PR.
+
+Order at freeze: mark the PR ready, get `pr-reviewer` `SUCCESS` on the freeze
+head (fix its findings first), then run the 4-lane audit on that exact SHA.
+Any later commit with code changes needs a delta audit of those commits and a
+fresh `pr-reviewer` result before merge (see `AGENTS.md`). A base-only
+"Update branch" merge needs only the fresh `pr-reviewer` result and CI.
+
+If the freeze diff is too large for the reviewer or carries binary evidence
+(such as `.gz`), the bot cannot pass it: it lands by `AGENTS.md` break-glass
+with a hand review. Keep `.gz` evidence out of the code PR where possible.
 
 Evidence-only markdown after the code has already landed (runbook, decision
-log) goes direct to `origin/main`. Do not open a docs PR. Do not wait for CI.
+log) lands by its own small PR: `main` is protected and accepts no direct
+pushes.
 
 ## What one campaign may include
 

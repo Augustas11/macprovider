@@ -1361,7 +1361,8 @@ while the binary is dated 2026-09-23.
 
 - Update this file when a coordinator-affecting PR merges, a coordinator tag is cut or
   applied, or a catalog-content release goes live. If the update is **only**
-  this file (or other docs), push direct to `origin/main`: no PR, and do not
-  wait for CI. If it rides with a code change, put it in that PR.
+  this file (or other docs), land it by its own small PR (`main` is protected
+  and accepts no direct pushes; see `AGENTS.md`). If it rides with a code
+  change, put it in that PR.
 - If a live incident needs a hotfix coordinator cut, record the owner and the tag
   here **before** dispatch, so a parallel session does not cut the same number.

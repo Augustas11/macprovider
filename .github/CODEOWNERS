@@ -26,6 +26,10 @@ phase3-binary/catalog/autotune/acknowledged-pricing-moves.json @Augustas11
 # CI and agent-rule controls for the sensitive paths.
 .github/CODEOWNERS @Augustas11
 .github/workflows/ci.yml @Augustas11
+# Any workflow can post commit statuses, including the required pr-reviewer
+# status, so every workflow and the reviewer config need owner review.
+.github/workflows/** @Augustas11
+.opencode/** @Augustas11
 AGENTS.md @Augustas11
 CLAUDE.md @Augustas11
 Makefile @Augustas11
