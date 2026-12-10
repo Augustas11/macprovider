@@ -27,7 +27,7 @@ import sys
 import time
 import urllib.request
 
-LAB = pathlib.Path(os.environ.get("LAB", "/Users/a1/lab-1690-m6"))
+LAB = pathlib.Path(os.environ.get("LAB", os.path.expanduser("~/lab-1690-m6")))
 HERE = pathlib.Path(__file__).resolve().parent
 CAPTURES = LAB / "captures"
 RESULTS = []

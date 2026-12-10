@@ -2,11 +2,11 @@
 # Issue #1906: split the CB depth plateau into decode ceiling and prefill cost.
 # Model-level decode only (msb-throughput, no HTTP or prefill), then the serve
 # with short prompts so decode dominates. Run under bench.sh.
-#   bench.sh /Users/a1/lab-1906/depth-split-1906.sh <out-dir>
+#   bench.sh ~/lab-1906/depth-split-1906.sh <out-dir>
 set -u
 export PATH=/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin
-LAB=/Users/a1/lab-1906
-B=/Users/a1/macprovider-1906-cb-depth/phase3-binary/.build/release/macprovider-cli
+LAB=$HOME/lab-1906
+B=$HOME/macprovider-1906-cb-depth/phase3-binary/.build/release/macprovider-cli
 M=$(grep '^model_artifact_path:' "$LAB/cfg/config.yaml" | sed 's/^model_artifact_path: *//; s/"//g')
 OUT=$1; PORT=18090
 mkdir -p "$OUT"

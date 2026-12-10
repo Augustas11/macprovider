@@ -10,20 +10,20 @@
 #
 # The ref's coordinator, gateway, labtool and provider CLI are built (rig.sh
 # build with LAB_BUILD_REF); the harness itself runs from this worktree, which
-# must be clean. LAB defaults to /Users/a1/lab-1690-m6/pearl-<ref9>; an
+# must be clean. LAB defaults to ~/lab-1690-m6/pearl-<ref9>; an
 # existing LAB is moved aside to <LAB>.prev-<utc>, never deleted. Lab inputs
 # are cloned (cp -c) from ASSETS: the pinned Qwen2.5-0.5B GGUF (llama-server
 # --jinja), the Ollama binary and its qwen2.5:0.5b store.
 #
 # Safety: lab ports 19101-19131 only (+19103 latency proxy); never 8080/8443/
-# 8444; never ~/.config/macprovider, /Users/a1/macprovider or
-# /Users/a1/malibu-m1-pool (read once for the Ollama binary and metallib copy);
+# 8444; never ~/.config/macprovider, ~/macprovider or
+# ~/malibu-m1-pool (read once for the Ollama binary and metallib copy);
 # no production host; processes are signalled only through pidguard.sh.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WT="$(cd "$HERE/../../.." && pwd)"
 RIG="$HERE/../1690-m6/rig.sh"
-ASSETS="${ASSETS:-${LAB_ROOT:-/Users/a1/lab-1690-m6}/assets}"
+ASSETS="${ASSETS:-${LAB_ROOT:-$HOME/lab-1690-m6}/assets}"
 CMD="${1:-}"; shift || true
 REF="" ENGINES="llamacpp ollama" SAMPLES=24
 while [[ $# -gt 0 ]]; do
@@ -38,11 +38,11 @@ done
 REF=$(git -C "$WT" rev-parse --verify "$REF^{commit}")
 # Canonical LAB strictly beneath LAB_ROOT (no ./.., no symlink), checked
 # before anything is moved, created or written; rig.sh checks it again.
-export LAB_ROOT="${LAB_ROOT:-/Users/a1/lab-1690-m6}"
+export LAB_ROOT="${LAB_ROOT:-$HOME/lab-1690-m6}"
 LAB=$(python3 "$HERE/../1690-m6/lab_guard.py" --strict "${LAB:-$LAB_ROOT/pearl-${REF:0:9}}") || exit 2
 export LAB
 export LAB_BUILD_REF=$REF
-export LLAMA_DIR="${LLAMA_DIR:-/Users/a1/lab-1816-final/tools/llama-b11149}"
+export LLAMA_DIR="${LLAMA_DIR:-$HOME/lab-1816-final/tools/llama-b11149}"
 export METALLIB="${METALLIB:-$ASSETS/mlx.metallib}"
 # shellcheck source=env.sh
 . "$HERE/env.sh"

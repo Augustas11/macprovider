@@ -3,8 +3,8 @@
 # to find where serving loses time against model-level decode. Run under bench.sh.
 set -u
 export PATH=/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin
-LAB=/Users/a1/lab-1906
-B=/Users/a1/macprovider-1906-cb-depth/phase3-binary/.build/release/macprovider-cli
+LAB=$HOME/lab-1906
+B=$HOME/macprovider-1906-cb-depth/phase3-binary/.build/release/macprovider-cli
 OUT=$1; ROWS=${2:-16}; PORT=18090
 mkdir -p "$OUT"
 LP=

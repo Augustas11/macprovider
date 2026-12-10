@@ -3,7 +3,7 @@
 # temp-derived path redirected under $LAB, so nothing touches the live
 # provider's ~/.config/macprovider, lifecycle, locks, or control socket.
 set -euo pipefail
-LAB="${LAB:-/Users/a1/lab-1690-m6}"
+LAB="${LAB:-$HOME/lab-1690-m6}"
 export CFFIXED_USER_HOME="$LAB/home"
 export TMPDIR="$LAB/tmp/"
 export MACPROVIDER_CONFIG="$LAB/provider/config.yaml"

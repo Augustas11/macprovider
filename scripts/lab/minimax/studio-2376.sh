@@ -21,7 +21,8 @@ RES=$SCR/results
 LOCKSH=$POC/scratchpad/studio-lock.sh
 OWNER=minimax-2376
 STALL_MIN=30
-SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 macstudio)
+STUDIO_SSH=${STUDIO_SSH:-}  # ssh host of the lab Studio; required before the first remote call
+SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 "$STUDIO_SSH")
 say() { echo "$(date '+%H:%M:%S') $*" | tee -a "$LOG"; }
 blocker() { say "BLOCKER: $*"; }
 case "${JOB_SCRIPT:-job-2376.sh}" in job-2376*.sh) ;; *) echo "BLOCKER: JOB_SCRIPT must be a job-2376*.sh name" >&2; exit 2 ;; esac
@@ -29,11 +30,12 @@ case "${JOB_SCRIPT:-}" in */*) echo "BLOCKER: JOB_SCRIPT must be a bare name" >&
 mkdir -p "$SCR" "$RES"
 : > "$LOG"
 
+[ -n "$STUDIO_SSH" ] || { blocker "STUDIO_SSH is unset; set it to the lab Studio ssh host"; exit 2; }
 pre=$("${SSH[@]}" 'u=$(id -u)
   if lsof -nP -iTCP:8080 -sTCP:LISTEN -t >/dev/null 2>&1; then echo LISTEN_8080; fi
   launchctl print gui/$u/live.malibu.provider >/dev/null 2>&1 && echo LIVE_LOADED
   pgrep -f "[m]acprovider-cli serve" >/dev/null 2>&1 && echo SERVE_RUNNING
-  echo done') || { blocker "ssh macstudio failed"; exit 2; }
+  echo done') || { blocker "ssh $STUDIO_SSH failed"; exit 2; }
 case "$pre" in
   done) say "preflight ok: :8080 free, live.malibu.provider absent, no serve process" ;;
   *) blocker "refusing to start, the Studio is not paused: $(echo "$pre" | grep -v '^done$' | tr '\n' ' ')"; exit 3 ;;
@@ -44,12 +46,12 @@ esac
 "${SSH[@]}" 'mkdir -p ~/lab-2376/job/data ~/lab-2376/logs ~/lab-2376/results' || { blocker "mkdir failed"; exit 2; }
 rsync -a "$HERE/minimax_ablate.py" "$HERE/publish_abliterated.py" "$HERE/minimax_parity_oracle.py" "$HERE/job-2376.sh" \
   "$HERE/job-2376-publish.sh" "$HERE/job-2376-parity.sh" "$HERE/../cb-studio/glm53_bench_vlm.py" "$HERE/../cb-studio/glm53_oracle_json.py" \
-  "$SCR/data.sha256" macstudio:lab-2376/job/ >> "$LOG" 2>&1 \
-  && rsync -a --delete "$DATA/" macstudio:lab-2376/job/data/ >> "$LOG" 2>&1 || { blocker "copy failed"; exit 2; }
+  "$SCR/data.sha256" "$STUDIO_SSH":lab-2376/job/ >> "$LOG" 2>&1 \
+  && rsync -a --delete "$DATA/" "$STUDIO_SSH":lab-2376/job/data/ >> "$LOG" 2>&1 || { blocker "copy failed"; exit 2; }
 if [ "${JOB_SCRIPT:-}" = job-2376-parity.sh ]; then
   # The lab-harness build compiles this checkout's provider sources on the Studio.
   "${SSH[@]}" 'mkdir -p ~/lab-2376/src' && rsync -a --delete --exclude '.build*' --exclude '.swiftpm' \
-    "$HERE/../../../phase3-binary/" macstudio:lab-2376/src/phase3-binary/ >> "$LOG" 2>&1 || { blocker "source copy failed"; exit 2; }
+    "$HERE/../../../phase3-binary/" "$STUDIO_SSH":lab-2376/src/phase3-binary/ >> "$LOG" 2>&1 || { blocker "source copy failed"; exit 2; }
 fi
 say "2376_START commit=$(git -C "$HERE" rev-parse --short HEAD) args=\"${ABLATE_ARGS:-}\""
 
@@ -59,8 +61,8 @@ finish() {
     say "remote job still running at exit; killing its process group $PID"
     "${SSH[@]}" "kill -TERM -- -$PID 2>/dev/null; sleep 15; kill -KILL -- -$PID 2>/dev/null"
   fi
-  rsync -a "macstudio:lab-2376/results/" "$RES/" >> "$LOG" 2>&1
-  rsync -a "macstudio:lab-2376/logs/" "$SCR/logs/" >> "$LOG" 2>&1
+  rsync -a "$STUDIO_SSH:lab-2376/results/" "$RES/" >> "$LOG" 2>&1
+  rsync -a "$STUDIO_SSH:lab-2376/logs/" "$SCR/logs/" >> "$LOG" 2>&1
   [ "$HAVE_GPU" = 1 ] && STUDIO_LANE=gpu bash "$LOCKSH" release "$OWNER" >> "$LOG" 2>&1
   say "LOCKS_RELEASED $(bash "$LOCKSH" status 2>&1 | tr '\n' ' ')"
   [ -f "$RES/summary.txt" ] && tee -a "$LOG" < "$RES/summary.txt"

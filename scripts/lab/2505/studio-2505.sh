@@ -27,7 +27,8 @@ LOG=$SCR/studio-2505-$RUN_ID.log
 LOCKSH=$POC/scratchpad/studio-lock.sh
 OWNER=t2505
 STALL_MIN=30
-SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 macstudio)
+STUDIO_SSH=${STUDIO_SSH:-}  # ssh host of the lab Studio; required before the first remote call
+SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 "$STUDIO_SSH")
 SHIP=(phase3-binary scripts/lab/2505)
 RC=99
 mkdir -p "$SCR" "$RES"; : > "$LOG"
@@ -49,18 +50,19 @@ BIN_ENV=""; [ -n "${BIN:-}" ] && BIN_ENV=" BIN=$BIN"
 SRC_REMOTE=lab-2505/src-${COMMIT:0:12}
 say "T2505_START run=$RUN_ID commit=${COMMIT:0:12} fork=${FORK_REF:0:12} steps=\"$STEPS\" dry_run=$DRY log=$LOG"
 if [ "$DRY" = 1 ]; then
-  say "DRY git archive $COMMIT ${SHIP[*]} | ssh macstudio tar -x -C $SRC_REMOTE"
+  say "DRY git archive $COMMIT ${SHIP[*]} | ssh $STUDIO_SSH tar -x -C $SRC_REMOTE"
   say "DRY studio$ RUN_ID=$RUN_ID SRC=~/$SRC_REMOTE COMMIT=$COMMIT FORK_REF=$FORK_REF STEPS=\"$STEPS\" nohup bash job.sh (own pgid) + memguard 10%"
   RC=0; final; exit 0
 fi
 
+[ -n "$STUDIO_SSH" ] || { blocker "STUDIO_SSH is unset; set it to the lab Studio ssh host"; final; exit 2; }
 pre=$("${SSH[@]}" 'u=$(id -u)
   lsof -nP -iTCP:8080 -sTCP:LISTEN -t >/dev/null 2>&1 && echo LISTEN_8080
   launchctl print gui/$u/live.malibu.provider >/dev/null 2>&1 && echo LIVE_LOADED
   pgrep -f "[m]acprovider-cli serve" >/dev/null 2>&1 && echo SERVE_RUNNING
   launchctl list | grep -q com.flop && echo FLOP_AGENT
   echo "FREE_GB $(df -g ~ | awk "NR==2{print \$4}")"
-  echo done') || { blocker "ssh macstudio failed"; final; exit 2; }
+  echo done') || { blocker "ssh $STUDIO_SSH failed"; final; exit 2; }
 busy=$(echo "$pre" | grep -vE '^(done|FREE_GB .*)$')
 [ -z "$busy" ] || { blocker "refusing to start, the Studio is not paused: $(echo "$busy" | tr '\n' ' ')"; final; exit 3; }
 free_gb=$(echo "$pre" | awk '/^FREE_GB/{print $2}')
@@ -75,8 +77,8 @@ finish() {
     "${SSH[@]}" "kill -TERM -- -$PID 2>/dev/null; sleep 10; kill -KILL -- -$PID 2>/dev/null; true"
   fi
   mkdir -p "$RES/$RUN_ID"
-  rsync -a --exclude '*metallib' "macstudio:lab-2505/results/$RUN_ID/" "$RES/$RUN_ID/" >> "$LOG" 2>&1 || blocker "results pull failed"
-  rsync -a "macstudio:lab-2505/logs/job-$RUN_ID.log" "macstudio:lab-2505/logs/memguard-$RUN_ID.log" "$RES/$RUN_ID/" >> "$LOG" 2>&1
+  rsync -a --exclude '*metallib' "$STUDIO_SSH:lab-2505/results/$RUN_ID/" "$RES/$RUN_ID/" >> "$LOG" 2>&1 || blocker "results pull failed"
+  rsync -a "$STUDIO_SSH:lab-2505/logs/job-$RUN_ID.log" "$STUDIO_SSH:lab-2505/logs/memguard-$RUN_ID.log" "$RES/$RUN_ID/" >> "$LOG" 2>&1
   STUDIO_LANE=gpu bash "$LOCKSH" release "$OWNER" >> "$LOG" 2>&1; say "LOCK_RELEASED $OWNER"
   local jl=$RES/$RUN_ID/job-$RUN_ID.log line
   line=$(grep -h ' T2505 rc=' "$jl" 2>/dev/null | tail -1)

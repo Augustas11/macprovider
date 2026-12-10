@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 
 
-LAB = pathlib.Path(os.environ.get("LAB", "/Users/a1/lab-build1-private-staging"))
+LAB = pathlib.Path(os.environ.get("LAB", os.path.expanduser("~/lab-build1-private-staging")))
 WT = pathlib.Path(os.environ["WT"])
 MODEL_ID = os.environ["LAB_MLX_ID"]
 HF_CACHE = pathlib.Path(os.environ["BUILD1_PRIVATE_HF_CACHE"])

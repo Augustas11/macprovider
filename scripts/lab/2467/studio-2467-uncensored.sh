@@ -43,11 +43,13 @@ STALL_MIN=30
 FORK_DIR=${FORK_DIR:-$HOME/mlx-swift-lm-2467}
 FORK_BRANCH=${FORK_BRANCH:-macprovider/2467-inkling2}
 EVIDENCE=docs/evidence/inkling-2-mini-intake-2026-11-24/openuncensored-source-050f1cec.manifest
-SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 macstudio)
+STUDIO_SSH=${STUDIO_SSH:-}  # ssh host of the lab Studio; required before the first remote call
+SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 "$STUDIO_SSH")
 mkdir -p "$SCR" "$RES"
 : > "$LOG"
 say() { echo "$(date '+%H:%M:%S') $*" | tee -a "$LOG"; }
 blocker() { say "BLOCKER: $*"; }
+[ "$DRY" = 1 ] || [ -n "$STUDIO_SSH" ] || { blocker "STUDIO_SSH is unset; set it to the lab Studio ssh host"; exit 2; }
 # st CMD: one remote command; printed to stderr (and not run) in a dry run, so callers capture nothing.
 st() {
   if [ "$DRY" = 1 ]; then printf 'DRY studio$ %s\n' "$*" | tee -a "$LOG" >&2; return 0; fi
@@ -90,7 +92,7 @@ pre=$(st 'u=$(id -u)
   launchctl print gui/$u/live.malibu.provider >/dev/null 2>&1 && echo LIVE_LOADED
   pgrep -f "[m]acprovider-cli serve" >/dev/null 2>&1 && echo SERVE_RUNNING
   launchctl list | grep -q com.flop && echo FLOP_AGENT
-  echo done') || { blocker "ssh macstudio failed"; exit 2; }
+  echo done') || { blocker "ssh $STUDIO_SSH failed"; exit 2; }
 case "$pre" in
   "") say "preflight: dry run, the paused-Studio check was printed, not run" ;;
   done) say "preflight ok: :8080 free, live.malibu.provider absent, no serve process, no FLOP agent" ;;
@@ -106,8 +108,8 @@ finish() {
     "${SSH[@]}" "kill -TERM -- -$PID 2>/dev/null; sleep 15; kill -KILL -- -$PID 2>/dev/null; pkill -KILL -f '/lab-2467/venv-vlm-' 2>/dev/null; true"
   fi
   mkdir -p "$RES/$RUN_ID"
-  rsync -a "macstudio:lab-2467/results/$RUN_ID/" "$RES/$RUN_ID/" >> "$LOG" 2>&1 || blocker "results pull failed"
-  rsync -a "macstudio:lab-2467/logs/job-$RUN_ID.log" "$RES/$RUN_ID/" >> "$LOG" 2>&1
+  rsync -a "$STUDIO_SSH:lab-2467/results/$RUN_ID/" "$RES/$RUN_ID/" >> "$LOG" 2>&1 || blocker "results pull failed"
+  rsync -a "$STUDIO_SSH:lab-2467/logs/job-$RUN_ID.log" "$RES/$RUN_ID/" >> "$LOG" 2>&1
   [ "$HAVE_GPU" = 1 ] && STUDIO_LANE=gpu bash "$LOCKSH" release "$OWNER" >> "$LOG" 2>&1
   say "LOCK_RELEASED $OWNER"
   local jl=$RES/$RUN_ID/job-$RUN_ID.log published=1
@@ -154,7 +156,7 @@ else
   tar -C "$STAGE" -cf - job | "${SSH[@]}" "tar -x -C $SRC_REMOTE" || { blocker "job file copy to the Studio failed"; rm -rf "$STAGE"; exit 2; }
 fi
 rm -rf "$STAGE"
-say "SHIPPED fork $FORK_COMMIT + job files -> macstudio:~/lab-2467/src-$SHORT"
+say "SHIPPED fork $FORK_COMMIT + job files -> $STUDIO_SSH:~/lab-2467/src-$SHORT"
 
 # set -m: the job leads its own process group, so finish() and the memory guard stop all of it.
 if [ "$DRY" = 1 ]; then
@@ -177,7 +179,7 @@ echo "$jp"
 REMOTE
 )
 case "$PID" in ''|*[!0-9]*) blocker "remote job did not start (pid='$PID')"; PID=""; exit 4 ;; esac
-say "JOB_STARTED pid=$PID log=macstudio:~/lab-2467/logs/job-$RUN_ID.log"
+say "JOB_STARTED pid=$PID log=$STUDIO_SSH:~/lab-2467/logs/job-$RUN_ID.log"
 
 PROGRESS='^[0-9:]+ (BLOCKER|JOB_|BUILD_|VENV_|DISK|CLONE_|DOWNLOAD_|FETCH_|DIFF_|NUMERIC|SPLICE_|ORACLE_|PARITY_|BASE_|REFUSAL_|PROVENANCE|SOURCE_|ARTIFACT_|PUBLISH_)|^(PARITY_ROW|PARITY_LEVERS|BASE_PARITY|REFUSAL_|PUBLISH_)'
 seen=0 stalled=0 sshfail=0

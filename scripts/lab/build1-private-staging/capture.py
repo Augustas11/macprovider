@@ -17,7 +17,7 @@ import sys
 import urllib.request
 
 
-LAB = pathlib.Path(os.environ.get("LAB", "/Users/a1/lab-build1-private-staging"))
+LAB = pathlib.Path(os.environ.get("LAB", os.path.expanduser("~/lab-build1-private-staging")))
 WT = pathlib.Path(os.environ["WT"])
 SNAPSHOT = pathlib.Path(os.environ["BUILD1_PRIVATE_SNAPSHOT"])
 MODEL_ID = "orcarouter/Qwen3.8-27B-Uncensored-MLX"

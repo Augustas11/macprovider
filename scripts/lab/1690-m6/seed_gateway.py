@@ -19,7 +19,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-LAB = pathlib.Path(os.environ.get("LAB", "/Users/a1/lab-1690-m6"))
+LAB = pathlib.Path(os.environ.get("LAB", os.path.expanduser("~/lab-1690-m6")))
 ACCOUNT = sys.argv[1] if len(sys.argv) > 1 else "acct-lab-1690-buyer"
 DB = LAB / "db" / "gateway.db"
 

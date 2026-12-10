@@ -591,12 +591,12 @@ final class ServeCommandTests: XCTestCase {
     func testIsolatedNoJoinLabKeepsConfiguredControlPaths() {
         let root = URL(fileURLWithPath: "/private/tmp/macprovider-autotune-test", isDirectory: true)
         let configured = ServeCommand.isolatedNoJoinLabControlPaths(
-            configuredCtlSocketPath: "/Users/a1/lab/swap/tmp/ctl.sock",
-            configuredSwitchStatePath: "/Users/a1/lab/swap/tmp/last-switch.ts",
+            configuredCtlSocketPath: "/private/tmp/operator-lab/lab/swap/tmp/ctl.sock",
+            configuredSwitchStatePath: "/private/tmp/operator-lab/lab/swap/tmp/last-switch.ts",
             rootDirectory: root
         )
-        XCTAssertEqual(configured.ctlSocketPath, "/Users/a1/lab/swap/tmp/ctl.sock")
-        XCTAssertEqual(configured.switchStatePath, "/Users/a1/lab/swap/tmp/last-switch.ts")
+        XCTAssertEqual(configured.ctlSocketPath, "/private/tmp/operator-lab/lab/swap/tmp/ctl.sock")
+        XCTAssertEqual(configured.switchStatePath, "/private/tmp/operator-lab/lab/swap/tmp/last-switch.ts")
         for unset in [nil, ""] as [String?] {
             let isolated = ServeCommand.isolatedNoJoinLabControlPaths(
                 configuredCtlSocketPath: unset,

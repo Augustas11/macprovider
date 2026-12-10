@@ -21,6 +21,9 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+# The extractor's default --home-prefix is the runner's home folder.
+LAB_HOME = os.path.expanduser("~").rstrip("/")
+
 import privacy_class_beta_journey_evidence as contract
 
 SEED = bytes(range(32))
@@ -235,7 +238,7 @@ def build_raw(raw: Path, bundle: Path, *, needles: dict[str, str] | None = None)
         create(db, "usage_events", list(usage[0]), usage)
     with contextlib.closing(sqlite3.connect(raw / "db" / "provider_connection_events.db")) as db, db:
         create(db, "provider_connection_events", ["id", "provider_id", "session_id", "occurred_at_utc", "kind", "outcome", "diagnostic"], [
-            {"id": 1, "provider_id": privacy, "session_id": "sess-" + privacy, "occurred_at_utc": utc_text(start + 3), "kind": "auth_accepted", "outcome": "success", "diagnostic": "dial /Users/a1/journey-1839/state ok"},
+            {"id": 1, "provider_id": privacy, "session_id": "sess-" + privacy, "occurred_at_utc": utc_text(start + 3), "kind": "auth_accepted", "outcome": "success", "diagnostic": f"dial {LAB_HOME}/journey-1839/state ok"},
             {"id": 2, "provider_id": plain, "session_id": "sess-fault", "occurred_at_utc": utc_text(base15 + 20), "kind": "auth_accepted", "outcome": "success", "diagnostic": ""},
         ])
     with contextlib.closing(sqlite3.connect(raw / "db" / "coordinator-audit.db")) as db, db:
@@ -250,7 +253,7 @@ def build_raw(raw: Path, bundle: Path, *, needles: dict[str, str] | None = None)
     ]
     (raw / "logs" / "coordinator.log").write_text("".join(json.dumps(event) + "\n" for event in events))
     (raw / "logs" / "gateway.log").write_text(json.dumps({"time": local_time(start), "level": "info", "message": "privacy class enabled"}) + "\n")
-    (raw / "logs" / "provider-privacy.log").write_text("malibu-cli config\n  coordinator_url: ws://127.0.0.1:19302/ws/provider\n  config: /Users/a1/journey-1839/provider/privacy/config.yaml\n")
+    (raw / "logs" / "provider-privacy.log").write_text("malibu-cli config\n  coordinator_url: ws://127.0.0.1:19302/ws/provider\n  config: " + LAB_HOME + "/journey-1839/provider/privacy/config.yaml\n")
     (raw / "logs" / "provider-plain.log").write_text("malibu-cli config\n  coordinator_url: ws://127.0.0.1:19302/ws/provider\nmalibu-cli config\n  coordinator_url: ws://127.0.0.1:19302/ws/provider\n")
     (raw / "logs" / "provider-old.log").write_text("malibu-cli config\n  coordinator_url: ws://127.0.0.1:19302/ws/provider\n")
     (raw / "logs" / "unified-provider-96156.log").write_text(

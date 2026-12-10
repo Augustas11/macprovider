@@ -4,7 +4,7 @@
 Usage:
   extract-primary-evidence.py --raw RAW_DIR --out OUT_DIR --needles NEEDLES.tsv \\
       [--needles MORE.tsv ...] [--kit-script run-journey.sh] \\
-      [--home-prefix /Users/a1] [--log-utc-offset=-07:00]
+      [--home-prefix ~] [--log-utc-offset=-07:00]
 
 RAW_DIR is the frozen run directory (db/, logs/, evidence/). Every SQLite file is
 opened read-only with `file:...?immutable=1`; nothing under RAW_DIR is written.
@@ -745,7 +745,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", required=True)
     parser.add_argument("--needles", action="append", required=True, help="CLASS<TAB>TEXT file (repeatable); never copied")
     parser.add_argument("--kit-script", default=None)
-    parser.add_argument("--home-prefix", default="/Users/a1")
+    parser.add_argument("--home-prefix", default=os.path.expanduser("~"))
     parser.add_argument("--log-utc-offset", default="-07:00")
     args = parser.parse_args(argv)
 
