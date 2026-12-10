@@ -447,7 +447,10 @@ def format_comment(result: dict, sha: str, head: str | None) -> tuple[str, bool]
         if skipped:
             lines += ["", f"_Not reviewed (lockfiles, snapshots, binaries, generated): {inline(', '.join(skipped[:20]))}"
                           + (f" and {len(skipped) - 20} more" if len(skipped) > 20 else "") + "._"]
-    footer = f"<sub>pr-reviewer · model `{inline(result.get('model') or '-')}` · {result.get('elapsed', 0):.0f}s</sub>"
+    if skip:
+        footer = "<sub>pr-reviewer · model not called</sub>"
+    else:
+        footer = f"<sub>pr-reviewer · model `{inline(result.get('model') or '-')}` · {float(result.get('elapsed') or 0):.0f}s</sub>"
     body = "\n".join(lines)
     if len(body) > MAX_COMMENT_CHARS:
         body = body[:MAX_COMMENT_CHARS] + "\n\n_(truncated)_"
@@ -561,6 +564,7 @@ def cmd_post(args) -> int:
     else:
         result = json.loads(Path(args.result).read_text(encoding="utf-8"))
         review = normalize_review(result)  # the result crossed a job boundary; validate it again
+        review["dropped_findings"] += int(result.get("dropped_findings") or 0)
         result.update(review)
 
     head = gh("GET", f"/repos/{repo}/pulls/{number}", token).get("head", {}).get("sha")

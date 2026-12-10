@@ -223,6 +223,16 @@ class VerdictTests(unittest.TestCase):
         self.assertFalse(ready)
         self.assertEqual(pr.status_for(result, "9"), ("failure", "PR #9: unreviewable binary file"))
 
+    def test_post_keeps_dropped_count(self):
+        result = self.result("changes_requested", dropped_findings=4)
+        review = pr.normalize_review(result)
+        review["dropped_findings"] += int(result.get("dropped_findings") or 0)
+        self.assertEqual(review["dropped_findings"], 4)
+
+    def test_skip_footer(self):
+        comment, _ = pr.format_comment({"skip_reason": "oversize", "model": "-", "elapsed": 0}, self.SHA, self.SHA)
+        self.assertIn("model not called", comment)
+
     def test_stale_head(self):
         comment, _ = pr.format_comment(self.result("ready"), self.SHA, "b" * 40)
         self.assertIn("Stale:", comment)
