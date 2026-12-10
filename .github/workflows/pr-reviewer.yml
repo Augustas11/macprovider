@@ -287,7 +287,7 @@ jobs:
   review:
     needs: [verify, start]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     concurrency:
       group: pr-reviewer-${{ needs.verify.outputs.number }}-${{ needs.verify.outputs.sha }}
       cancel-in-progress: true
@@ -459,7 +459,7 @@ jobs:
         if: steps.prepare.outputs.skip_reason == ''
         env:
           MALIBU_API_KEY: ${{ secrets.MALIBU_API_KEY }}
-          REVIEWER_MODEL: ${{ vars.PR_REVIEWER_MODEL || 'malibu/z-ai/glm-5.3' }}
+          REVIEWER_MODELS: ${{ vars.PR_REVIEWER_MODELS || vars.PR_REVIEWER_MODEL || 'malibu/z-ai/glm-5.3,malibu/deepseek/deepseek-v4.1-flash,malibu/anthropic/claude-sonnet-5.5' }}
           OPENCODE_DISABLE_AUTOUPDATE: "1"
           OPENCODE_DISABLE_DEFAULT_PLUGINS: "1"
           OPENCODE_DISABLE_MODELS_FETCH: "1"
@@ -472,24 +472,51 @@ jobs:
             echo "::error::MALIBU_API_KEY secret is not configured."
             exit 1
           fi
-          if ! [[ "$REVIEWER_MODEL" =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$ ]]; then
-            echo "::error::Invalid PR_REVIEWER_MODEL format."
+
+          IFS=',' read -r -a raw_models <<< "$REVIEWER_MODELS"
+          models=()
+          for raw in "${raw_models[@]}"; do
+            m="$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            if [[ -z "$m" ]]; then
+              continue
+            fi
+            if ! [[ "$m" =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$ ]]; then
+              echo "::error::Invalid PR_REVIEWER_MODELS entry: $m"
+              exit 1
+            fi
+            models+=("$m")
+          done
+          if [[ "${#models[@]}" -eq 0 ]]; then
+            echo "::error::PR_REVIEWER_MODELS resolved to an empty list."
             exit 1
           fi
 
           EVENTS_FILE="$RUNNER_TEMP/pr-reviewer-events.jsonl"
           PARTS_FILE="$RUNNER_TEMP/pr-reviewer-parts.json"
+          PROMPT_FILE="$RUNNER_TEMP/pr-reviewer-prompt.txt"
           export PR_REVIEW_READY_FILE="$RUNNER_TEMP/pr-reviewer-ready"
-          rm -f "$PR_REVIEW_READY_FILE"
 
-          opencode run --agent pr-reviewer -m "$REVIEWER_MODEL" --format json > "$EVENTS_FILE" <<'EOF'
+          cat <<'EOF' > "$PROMPT_FILE"
           Review this pull request using the trusted reviewer instructions. Start with `.pr-review/pull-request.json`, `.pr-review/diff.patch`, and `AGENTS.md`. Read relevant `specs/`, `schemas/`, `ops/`, `phase3-binary/`, and nearby default-branch files when relevant to the changed files. Read all of `.pr-review/diff.patch`, paging with offset until a read reports the end of the file (a clean verdict counts only if your reads cover every line); lines longer than 1000 bytes are wrapped. Use only the read, glob, grep, and mark-pr-ready tools. Return only the final review comment in the agent's required output format. Never include progress narration or passed-check summaries.
           EOF
 
-          # Keep every text part: findings written before a later "no findings" part must not be dropped.
-          jq -s '[.[] | select(.type == "text") | .part.text | select(type == "string" and test("\\S"))]' "$EVENTS_FILE" > "$PARTS_FILE"
-          if ! jq -e 'length > 0' "$PARTS_FILE" > /dev/null; then
-            echo "Pull request reviewer did not produce a final response." >&2
+          succeeded=false
+          for model in "${models[@]}"; do
+            rm -f "$PR_REVIEW_READY_FILE" "$EVENTS_FILE" "$PARTS_FILE"
+            echo "::notice::Attempting PR review with model $model"
+            if timeout 360s opencode run --agent pr-reviewer -m "$model" --format json < "$PROMPT_FILE" > "$EVENTS_FILE"; then
+              # Keep every text part: findings written before a later "no findings" part must not be dropped.
+              if jq -s '[.[] | select(.type == "text") | .part.text | select(type == "string" and test("\\S"))]' "$EVENTS_FILE" > "$PARTS_FILE" && jq -e 'length > 0' "$PARTS_FILE" > /dev/null; then
+                succeeded=true
+                echo "::notice::PR review succeeded with model $model"
+                break
+              fi
+            fi
+            echo "::warning::PR review attempt with model $model failed or produced no final response; trying next fallback if available."
+          done
+
+          if [[ "$succeeded" != true ]]; then
+            echo "Pull request reviewer did not produce a final response across all configured models." >&2
             exit 1
           fi
 
