@@ -459,7 +459,7 @@ jobs:
         if: steps.prepare.outputs.skip_reason == ''
         env:
           MALIBU_API_KEY: ${{ secrets.MALIBU_API_KEY }}
-          REVIEWER_MODELS: ${{ vars.PR_REVIEWER_MODELS || vars.PR_REVIEWER_MODEL || 'malibu/z-ai/glm-5.3,malibu/deepseek/deepseek-v4.1-flash,malibu/anthropic/claude-sonnet-5.5' }}
+          REVIEWER_MODELS: ${{ vars.PR_REVIEWER_MODELS || vars.PR_REVIEWER_MODEL || 'malibu/deepseek/deepseek-v4.1-flash,malibu/z-ai/glm-5.3,malibu/anthropic/claude-sonnet-5.5' }}
           OPENCODE_DISABLE_AUTOUPDATE: "1"
           OPENCODE_DISABLE_DEFAULT_PLUGINS: "1"
           OPENCODE_DISABLE_MODELS_FETCH: "1"
@@ -500,30 +500,33 @@ jobs:
           Review this pull request using the trusted reviewer instructions. Start with `.pr-review/pull-request.json`, `.pr-review/diff.patch`, and `AGENTS.md`. Read relevant `specs/`, `schemas/`, `ops/`, `phase3-binary/`, and nearby default-branch files when relevant to the changed files. Read all of `.pr-review/diff.patch`, paging with offset until a read reports the end of the file (a clean verdict counts only if your reads cover every line); lines longer than 1000 bytes are wrapped. Use only the read, glob, grep, and mark-pr-ready tools. Return only the final review comment in the agent's required output format. Never include progress narration or passed-check summaries.
           EOF
 
-          # Tiered per-attempt budgets fit inside timeout-minutes (28m) and the 30m pending-staleness window:
-          # primary gets 900s (15m) for large diffs, fallback 1 gets 360s (6m), fallback 2+ gets 300s (5m).
+          # Bounded per-attempt budgets (including 30s SIGKILL backstop per attempt) fit well inside timeout-minutes (28m)
+          # and the 30m pending-staleness window (1800s): attempts 1 and 2 get 300s (5m) each, and attempt 3+ gets 360s (6m)
+          # (worst-case 330 + 330 + 390 = 1050s = 17.5m), so a stalling model fails over promptly.
           succeeded=false
           attempt_idx=0
           for model in "${models[@]}"; do
-            if (( attempt_idx == 0 )); then
-              attempt_timeout=900
-            elif (( attempt_idx == 1 )); then
-              attempt_timeout=360
-            else
-              attempt_timeout=300
-            fi
             attempt_idx=$((attempt_idx + 1))
+            if (( attempt_idx <= 2 )); then
+              attempt_timeout=300
+            else
+              attempt_timeout=360
+            fi
             rm -f "$PR_REVIEW_READY_FILE" "$EVENTS_FILE" "$PARTS_FILE"
-            echo "::notice::Attempting PR review with model $model (timeout ${attempt_timeout}s)"
-            if timeout --kill-after=30s "${attempt_timeout}s" opencode run --agent pr-reviewer -m "$model" --format json < "$PROMPT_FILE" > "$EVENTS_FILE"; then
+            echo "::notice::Attempting PR review with model $model (attempt ${attempt_idx}, timeout ${attempt_timeout}s)"
+            attempt_start=$SECONDS
+            rc=0
+            timeout --kill-after=30s "${attempt_timeout}s" opencode run --agent pr-reviewer -m "$model" --format json < "$PROMPT_FILE" > "$EVENTS_FILE" || rc=$?
+            elapsed=$((SECONDS - attempt_start))
+            if (( rc == 0 )); then
               # Keep every text part: findings written before a later "no findings" part must not be dropped.
               if jq -s '[.[] | select(.type == "text") | .part.text | select(type == "string" and test("\\S"))]' "$EVENTS_FILE" > "$PARTS_FILE" && jq -e 'length > 0' "$PARTS_FILE" > /dev/null; then
                 succeeded=true
-                echo "::notice::PR review succeeded with model $model"
+                echo "::notice::PR review succeeded with model $model (attempt ${attempt_idx}, elapsed=${elapsed}s)"
                 break
               fi
             fi
-            echo "::warning::PR review attempt with model $model failed or produced no final response; trying next fallback if available."
+            echo "::warning::attempt ${attempt_idx} model=${model} exit=${rc} elapsed=${elapsed}s"
           done
 
           if [[ "$succeeded" != true ]]; then
