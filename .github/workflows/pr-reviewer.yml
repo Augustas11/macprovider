@@ -427,7 +427,7 @@ jobs:
                 echo "::error::grep -P lacks Unicode Extended_Pictographic support; the hidden-Unicode check cannot run."
                 exit 1
               fi
-              LC_ALL=C.UTF-8 grep -qaP "[\x{00AD}\x{034F}\x{061C}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180B}-\x{180F}\x{200B}\x{200C}\x{200E}\x{200F}\x{2028}-\x{202E}\x{2060}-\x{206F}\x{3164}\x{FE00}-\x{FE0E}\x{FEFF}\x{FFA0}\x{FFF0}-\x{FFF8}\x{1BCA0}-\x{1BCA3}\x{1D173}-\x{1D17A}\x{E0000}-\x{E0FFF}]|(?<!\p{Extended_Pictographic})(?<![0-9#*])\x{FE0F}|(?<=[0-9#*])\x{FE0F}(?!\x{20E3})|(?<![\p{Extended_Pictographic}\x{FE0F}])\x{200D}|\x{200D}(?!\p{Extended_Pictographic})" \
+              LC_ALL=C.UTF-8 grep -qaP "[\x{00AD}\x{034F}\x{061C}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180B}-\x{180F}\x{200B}\x{200C}\x{200E}\x{200F}\x{2028}-\x{202E}\x{2060}-\x{206F}\x{3164}\x{FE00}-\x{FE0E}\x{FEFF}\x{FFA0}\x{FFF0}-\x{FFF8}\x{1BCA0}-\x{1BCA3}\x{1D173}-\x{1D17A}\x{E0000}-\x{E0FFF}]|(?<!\p{Extended_Pictographic})(?<![0-9#*])\x{FE0F}|(?<=[0-9#*])\x{FE0F}(?!\x{20E3})|(?<![\p{Extended_Pictographic}\x{1F3FB}-\x{1F3FF}\x{FE0F}])\x{200D}|\x{200D}(?!\p{Extended_Pictographic})" \
                 "$RUNNER_TEMP/added-lines.txt" .pr-review/pull-request.json || hidden=$?
               # Allowed: known media/font types added or changed, and any deletion. The whole line must match.
               grep -aE '^Binary files ' .pr-review/diff.patch > "$RUNNER_TEMP/binary-files.txt" || true
@@ -639,7 +639,7 @@ jobs:
           # Break @-mentions and #references with a zero-width space so injected text cannot ping or backlink.
           # Files, not a pipe into head, so an early-closing reader cannot fail the step under pipefail.
           SAFE_FILE="$RUNNER_TEMP/pr-reviewer-safe.md"
-          sed -e 's/<!--/\&lt;!--/g' -e "s/@/@${zwsp}/g" -e "s/#\([0-9]\)/#${zwsp}\1/g" -e "s#github\.com/#github.com/${zwsp}#g" -e "s/GH-\([0-9]\)/GH-${zwsp}\1/g" \
+          sed -e 's/<!--/\&lt;!--/g' -e "s/@/@${zwsp}/g" -e "s/#\([0-9]\)/#${zwsp}\1/g" -e "s#github\.com/#github.com/${zwsp}#g" -e "s/\([Gg][Hh]\)-\([0-9]\)/\1-${zwsp}\2/g" \
             "$RESPONSE_FILE" > "$SAFE_FILE"
           {
             if [[ "$head" != "$RUN_HEAD_SHA" ]]; then
@@ -698,8 +698,12 @@ jobs:
             echo "::notice::Leaving the newer $(jq -r .state <<< "$newest") status from another run in place."
             exit 0
           fi
+          reason="review did not finish"
+          if [[ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]]; then
+            reason="re-run refused; dispatch a new review"
+          fi
           gh api "repos/$GITHUB_REPOSITORY/statuses/$RUN_HEAD_SHA" -f state=error -f context=pr-reviewer \
-            -f description="PR #$PR_NUMBER: review did not finish" -f target_url="$this_run" > /dev/null
+            -f description="PR #$PR_NUMBER: $reason" -f target_url="$this_run" > /dev/null
 
   # Runs after every run that found the pull request, even when verify skipped the review or the review failed: the
   # label stays only while the current head's latest pr-reviewer status is a success for this pull request.
