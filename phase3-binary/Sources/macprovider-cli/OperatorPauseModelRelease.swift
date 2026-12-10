@@ -108,6 +108,9 @@ actor OperatorPauseModelRelease {
         guard paused else { return }
         await serialized { controller in
             guard await controller.paused else { return }
+            // Counts as activity, so the idle release cannot undo this reload
+            // before the waiting local request is admitted.
+            await controller.providerStatus.noteRealRequestStart()
             await controller.restore(trigger: "local_request_while_paused")
         }
     }

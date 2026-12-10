@@ -2903,6 +2903,7 @@ final class ModelRuntimeSwapTests: XCTestCase {
         let status = RouterHandler.statusResponse(
             await providerStatus.snapshot(), providerID: nil, coordinatorURL: nil, modelReleasedForOperatorPause: true)
         XCTAssertEqual(status["model_released_for_operator_pause"] as? Bool, true)
+        XCTAssertEqual(status["model_loaded"] as? Bool, true, "older clients keep local chat while paused")
     }
 
     func testConcurrentOperatorPauseRestoresShareOneReload() async throws {

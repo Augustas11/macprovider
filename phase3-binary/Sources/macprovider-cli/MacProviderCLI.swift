@@ -5556,6 +5556,8 @@ struct ServeCommand: AsyncParsableCommand {
             if result.accepted {
                 // A tick during the drain (before the fence) may have fired.
                 await idlePrewarmer?.cancelForOperatorPause()
+                // Release only once a cancelled warmup has let go of the weights.
+                await idlePrewarmer?.waitForOperatorPauseCancellation()
                 await operatorPauseRelease?.operatorPaused()
             }
             return result

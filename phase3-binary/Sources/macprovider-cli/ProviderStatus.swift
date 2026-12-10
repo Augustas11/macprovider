@@ -1554,7 +1554,10 @@ actor ProviderStatus {
         _ lease: LocalPreemptionLease,
         isCancelled: @escaping @Sendable () -> Bool = { false }
     ) async -> LocalAdmission {
+        // Never reload for an exit, update or restart drain that will refuse
+        // the request anyway.
         if operatorPauseFence, !modelLoaded || operatorPauseReleaseFence, !localCreativeHold,
+           !restartDrainFence, !preemptingDrainClosedAdmission,
            !isCancelled(), !Task.isCancelled,
            let reload = operatorPauseLocalReloadHandler {
             // The queue wait bounds waiting for a slot, not this one-time reload.

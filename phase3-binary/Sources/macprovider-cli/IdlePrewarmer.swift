@@ -103,6 +103,19 @@ private final class IdlePrewarmCancellationToken: @unchecked Sendable {
     }
 }
 
+private final class ResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    init(_ continuation: CheckedContinuation<Void, Never>) { self.continuation = continuation }
+    func resume() {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume()
+    }
+}
+
 private struct IdlePrewarmRun: Sendable {
     let id: UUID
     let startedAt: Date
@@ -137,6 +150,7 @@ actor IdlePrewarmer {
     private let logger: IdlePrewarmLogger
     private var loopTask: Task<Void, Never>?
     private var inflight: IdlePrewarmRun?
+    private var pauseCancelledRun: Task<Void, Never>?
     private var stopped = false
 
     init(
@@ -213,12 +227,27 @@ actor IdlePrewarmer {
     func cancelForOperatorPause() {
         guard let run = inflight else { return }
         inflight = nil
+        pauseCancelledRun = run.task
         run.token.cancel()
         run.task.cancel()
         log([
             "event": "idle_prewarm_cancelled_by_operator_pause",
             "elapsed_ms": Self.elapsedMilliseconds(since: run.startedAt),
         ])
+    }
+
+    /// Waits, bounded, until a warmup the pause cancelled has let go of the
+    /// model, so the pause release frees the weights instead of leaving them
+    /// pinned by a warmup still paging them in (#2772).
+    func waitForOperatorPauseCancellation(timeoutSeconds: Double = 120) async {
+        guard let task = pauseCancelledRun else { return }
+        pauseCancelledRun = nil
+        let nanoseconds = UInt64(max(0, timeoutSeconds) * 1_000_000_000)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let once = ResumeOnce(continuation)
+            Task { await task.value; once.resume() }
+            Task { try? await Task.sleep(nanoseconds: nanoseconds); once.resume() }
+        }
     }
 
     /// #2772 skip reasons and the pause cancellation are local diagnostics;

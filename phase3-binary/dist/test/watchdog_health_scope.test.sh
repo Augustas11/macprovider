@@ -669,7 +669,7 @@ run_watchdog
 # The lock is owner-only so no other local user can hold it.
 chmod 644 "$tick_lock"
 run_watchdog
-if [ "$(/usr/bin/stat -f '%Lp' "$tick_lock")" != 600 ]; then
+if [ "$(python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode))[2:])' "$tick_lock")" != 600 ]; then
   echo "the tick lock must be owner-only (mode 0600)" >&2
   exit 1
 fi

@@ -292,8 +292,10 @@ final class IdlePrewarmerTests: XCTestCase {
         try await waitUntil { await fixture.probe.calls == 1 }
 
         await fixture.prewarmer.cancelForOperatorPause()
+        await fixture.prewarmer.waitForOperatorPauseCancellation()
+        let finished = await fixture.probe.cancelledCompletions
+        XCTAssertEqual(finished, 1, "the pause release waits for the cancelled warmup")
         await fixture.status.setOperatorPauseFence(true)
-        try await waitUntil { await fixture.probe.cancelledCompletions == 1 }
         XCTAssertTrue(fixture.events.names.contains("idle_prewarm_cancelled_by_operator_pause"))
 
         for _ in 0..<3 {

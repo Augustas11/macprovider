@@ -10,12 +10,14 @@ These reasons and that event are logged locally and not forwarded on the
 coordinator wire.
 §SPEC-001-R011 item 4: once paused and idle, the native MLX primary releases
 its weights through the creative-hold unload path; `/v1/status` then reports
-`model_loaded=false` with `model_released_for_operator_pause=true`, and the
+`model_released_for_operator_pause=true` and keeps `model_loaded=true`
+(local clients that predate the flag still see a usable model), and the
 first admitted local request reloads the same verified model before it runs.
 A reloaded model idle for 300 s is released again. Resume reloads before the
 pause fence is cleared and is refused (`model_reload_failed`) while the
 reload fails. `provider verify` keeps the pause exception for a released
-paused serve. No wire field, trust tier or attestation label changes.
+paused serve. `/v1/status` gains `model_released_for_operator_pause`; no
+coordinator wire field, trust tier or attestation label changes.
 
 **Change log v1.9.68 (2026-12-06, Related: #2675):** FR-27 and §6.5: a new
 `inference_response_end` status, `tool_calls_dropped` (`retryable:false`),
@@ -2917,7 +2919,8 @@ engine path:
    every slot (*R* = 0). A paused native MLX provider MAY release its model
    weights once no work is in flight (#2772); while released, a new local
    request first reloads the same verified model and is then admitted, and
-   status reports `model_released_for_operator_pause=true`. A draining
+   status reports `model_released_for_operator_pause=true` with
+   `model_loaded=true`. A draining
    provider or one with no loaded model (other than one released for an
    operator pause) MUST reject new local work with the same 503
    `provider_paused` a buyer gets.
