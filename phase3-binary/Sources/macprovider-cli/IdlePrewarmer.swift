@@ -208,6 +208,26 @@ actor IdlePrewarmer {
         cancelInflight(logRealRequest: true)
     }
 
+    /// #2772: an operator pause cancels a warmup already running. Ticks that
+    /// follow skip on the pause fence, so nothing restarts until resume.
+    func cancelForOperatorPause() {
+        guard let run = inflight else { return }
+        inflight = nil
+        run.token.cancel()
+        run.task.cancel()
+        log([
+            "event": "idle_prewarm_cancelled_by_operator_pause",
+            "elapsed_ms": Self.elapsedMilliseconds(since: run.startedAt),
+        ])
+    }
+
+    static func memoryPressureBlocksPrewarm(_ pressure: ProviderMemoryPressure) -> Bool {
+        switch pressure {
+        case .normal: false
+        case .warning, .critical: true
+        }
+    }
+
     func runOneTickForTest(now: Date? = nil) async {
         await runTick(now: now)
     }
@@ -217,6 +237,19 @@ actor IdlePrewarmer {
         guard inflight == nil else { return }
         guard config.enabled else {
             logSkipped("disabled")
+            return
+        }
+        // #2772: a paused provider must never page its weights back in for a
+        // dummy token, and a host already under memory pressure must not be
+        // pushed further into swap by one.
+        let paused = await providerStatus.operatorPauseFence
+        guard !shouldStopTick() else { return }
+        guard !paused else {
+            logSkipped("operator_paused")
+            return
+        }
+        guard !Self.memoryPressureBlocksPrewarm(providerStatus.currentMemoryPressure()) else {
+            logSkipped("memory_pressure")
             return
         }
 
@@ -267,6 +300,18 @@ actor IdlePrewarmer {
         guard !shouldStopTick() else { return }
         guard finalIdleSeconds >= config.idleThresholdSeconds else {
             logSkipped("not_idle_yet")
+            return
+        }
+        // The checks above suspend; a pause or pressure change in between
+        // must still win over the warmup.
+        let finalPaused = await providerStatus.operatorPauseFence
+        guard !shouldStopTick() else { return }
+        guard !finalPaused else {
+            logSkipped("operator_paused")
+            return
+        }
+        guard !Self.memoryPressureBlocksPrewarm(providerStatus.currentMemoryPressure()) else {
+            logSkipped("memory_pressure")
             return
         }
 

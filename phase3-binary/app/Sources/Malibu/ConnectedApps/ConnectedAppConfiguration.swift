@@ -157,9 +157,8 @@ enum ConnectedAppConfiguration {
             """.utf8)
         case .openCode:
             guard let context = model.contextWindow, context > 0 else { throw ConnectedAppsError.unavailableMetadata }
-            // Explicit client policy prevents OpenCode defaulting to a generation
-            // budget larger than the served context. It is not a model maximum claim.
-            let output = min(context, model.maxOutputTokens ?? 1024, 1024)
+            // The gateway's advertised output limit, bounded by the served context (#2769).
+            let output = outputBudget(context: context, model: model)
             var root: [String: Any] = [:]
             if let original, !original.isEmpty {
                 try MalibuStrictJSON.rejectDuplicateKeys(original)
@@ -214,8 +213,8 @@ enum ConnectedAppConfiguration {
         case .crush:
             guard original == nil || original?.isEmpty == true else { throw ConnectedAppsError.invalidConfiguration }
             guard let context = model.contextWindow, context > 0 else { throw ConnectedAppsError.unavailableMetadata }
-            // This is our client output budget, not a claim about the model capability.
-            let output = min(context, model.maxOutputTokens ?? 1024, 1024)
+            // The gateway's advertised output limit, bounded by the served context (#2769).
+            let output = outputBudget(context: context, model: model)
             return Data("""
             provider add malibu --type openai-compat --base-url \(shell(base)) --api-key "$MALIBU_API_KEY"
             model add \(shell("malibu/" + model.id)) --name \(shell(model.id)) --context-window \(context) --default-max-tokens \(output)
@@ -223,6 +222,16 @@ enum ConnectedAppConfiguration {
 
             """.utf8)
         }
+    }
+
+    /// Output budget used when the gateway does not advertise `max_output_tokens`.
+    static let fallbackOutputTokens = 4096
+
+    /// #2769: pass the gateway's `max_output_tokens` through, bounded only by
+    /// the served context; without one, a conservative fallback.
+    static func outputBudget(context: Int, model: ConnectedModel) -> Int {
+        let declared = model.maxOutputTokens.flatMap { $0 > 0 ? $0 : nil } ?? fallbackOutputTokens
+        return max(1, min(context, declared))
     }
 
     /// Schema verified against Codex CLI 0.163.0. Context is gateway metadata;
@@ -236,7 +245,9 @@ enum ConnectedAppConfiguration {
             "supported_reasoning_levels": [], "shell_type": "unified_exec", "visibility": "list",
             "supported_in_api": true, "priority": 1, "support_verbosity": false,
             "truncation_policy": ["mode": "tokens", "limit": min(10000, context)],
-            "experimental_supported_tools": [], "input_modalities": ["text"],
+            "experimental_supported_tools": [],
+            // #2769: advertise image input only when the gateway reports vision.
+            "input_modalities": model.supportsVision ? ["text", "image"] : ["text"],
             "context_window": context, "max_context_window": context,
             "upgrade": NSNull(), "apply_patch_tool_type": NSNull(),
             "supports_reasoning_summary_parameter": false, "tool_mode": "direct",

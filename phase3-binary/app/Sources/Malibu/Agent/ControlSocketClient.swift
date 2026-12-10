@@ -301,23 +301,43 @@ actor ControlSocketClient {
         socketPath: String,
         timeout: TimeInterval = 0.5
     ) -> ControlFrame? {
-        guard let payload = try? ControlSocketLineFraming.framePayload(try ControlCodec.encode(frame)) else {
+        guard case let .frame(reply) = requestSyncOutcome(frame, socketPath: socketPath, timeout: timeout) else {
             return nil
         }
+        return reply
+    }
+
+    /// The outcome of one synchronous exchange. `closedWithoutReply` means the
+    /// daemon accepted the connection and the request, then closed it without
+    /// answering: how a daemon rejects a frame type it does not know (#2773).
+    enum SyncOutcome: Equatable {
+        case frame(ControlFrame)
+        case closedWithoutReply
+        case failed
+    }
+
+    static func requestSyncOutcome(
+        _ frame: ControlFrame,
+        socketPath: String,
+        timeout: TimeInterval = 0.5
+    ) -> SyncOutcome {
+        guard let payload = try? ControlSocketLineFraming.framePayload(try ControlCodec.encode(frame)) else {
+            return .failed
+        }
         let sock = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard sock >= 0 else { return nil }
+        guard sock >= 0 else { return .failed }
         defer { Darwin.close(sock) }
         configureSocket(sock)
 
         let statusFlags = fcntl(sock, F_GETFL)
         guard statusFlags >= 0, fcntl(sock, F_SETFL, statusFlags | O_NONBLOCK) == 0 else {
-            return nil
+            return .failed
         }
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let pathCapacity = MemoryLayout.size(ofValue: addr.sun_path)
-        guard socketPath.utf8.count < pathCapacity else { return nil }
+        guard socketPath.utf8.count < pathCapacity else { return .failed }
         socketPath.withCString { src in
             withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: pathCapacity) { dst in
@@ -348,12 +368,12 @@ actor ControlSocketClient {
             }
         }
         if connectRC != 0 {
-            guard errno == EINPROGRESS || errno == EAGAIN else { return nil }
-            guard pollReady(Int16(POLLOUT)) else { return nil }
+            guard errno == EINPROGRESS || errno == EAGAIN else { return .failed }
+            guard pollReady(Int16(POLLOUT)) else { return .failed }
             var soError: Int32 = 0
             var soLen = socklen_t(MemoryLayout<Int32>.size)
             guard getsockopt(sock, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0, soError == 0 else {
-                return nil
+                return .failed
             }
         }
 
@@ -369,19 +389,21 @@ actor ControlSocketClient {
             }
             return true
         }
-        guard wroteAll else { return nil }
+        guard wroteAll else { return .failed }
 
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
         while true {
-            guard pollReady(Int16(POLLIN)) else { return nil }
+            guard pollReady(Int16(POLLIN)) else { return .failed }
             let n = chunk.withUnsafeMutableBufferPointer { Darwin.read(sock, $0.baseAddress, $0.count) }
             if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { continue }
-            guard n > 0 else { return nil }
+            if n == 0 { return buffer.isEmpty ? .closedWithoutReply : .failed }
+            guard n > 0 else { return .failed }
             buffer.append(chunk, count: n)
-            guard let lines = try? ControlSocketLineFraming.extractLines(from: &buffer) else { return nil }
+            guard let lines = try? ControlSocketLineFraming.extractLines(from: &buffer) else { return .failed }
             if let first = lines.first {
-                return try? ControlCodec.decode(first)
+                guard let decoded = try? ControlCodec.decode(first) else { return .failed }
+                return .frame(decoded)
             }
         }
     }

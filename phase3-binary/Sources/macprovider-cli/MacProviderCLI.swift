@@ -5488,13 +5488,13 @@ struct ServeCommand: AsyncParsableCommand {
         let lifecycleControlModelID = resolved.model
         let lifecycleControlCompatibilitySetID = installedCompatibilityManifest?.compatibilitySetID
         let lifecycleControlDrainTimeout = resolved.drainTimeoutSeconds
-        let pauseProvider: @Sendable () async -> ProviderControlCommandResult
-        let resumeProvider: @Sendable () async -> ProviderControlCommandResult
+        let basePauseProvider: @Sendable () async -> ProviderControlCommandResult
+        let baseResumeProvider: @Sendable () async -> ProviderControlCommandResult
         if let coordinatorClient {
-            pauseProvider = { await coordinatorClient.pauseByOperator() }
-            resumeProvider = { await coordinatorClient.resumeByOperator() }
+            basePauseProvider = { await coordinatorClient.pauseByOperator() }
+            baseResumeProvider = { await coordinatorClient.resumeByOperator() }
         } else {
-            pauseProvider = {
+            basePauseProvider = {
                 await LocalOnlyOperatorPause.pause(
                     providerStatus: providerStatus,
                     drainTimeoutSeconds: lifecycleControlDrainTimeout,
@@ -5512,7 +5512,7 @@ struct ServeCommand: AsyncParsableCommand {
                     }
                 )
             }
-            resumeProvider = {
+            baseResumeProvider = {
                 await LocalOnlyOperatorPause.resume(
                     providerStatus: providerStatus,
                     resumeLeaseStore: ProviderLifecycleLeaseStore(
@@ -5532,6 +5532,37 @@ struct ServeCommand: AsyncParsableCommand {
                     }
                 )
             }
+        }
+        // #2772: a paused provider returns its model memory. Pause cancels a
+        // running idle prewarm before draining and releases the primary MLX
+        // model once paused; a local request while paused reloads it on
+        // demand; resume reloads it before the pause fence is cleared.
+        let operatorPauseRelease: OperatorPauseModelRelease? = attachEngine ? nil
+            : (modelRuntime as? ModelRuntime).map { mlxRuntime in
+                OperatorPauseModelRelease(
+                    runtime: { warmSet?.table.primaryRuntime() ?? mlxRuntime },
+                    providerStatus: providerStatus,
+                    log: { IdlePrewarmLogger.stdout.emit($0) })
+            }
+        if let operatorPauseRelease {
+            await providerStatus.setOperatorPauseLocalReloadHandler {
+                await operatorPauseRelease.reloadForLocalUse()
+            }
+        }
+        let pauseProvider: @Sendable () async -> ProviderControlCommandResult = {
+            await idlePrewarmer?.cancelForOperatorPause()
+            let result = await basePauseProvider()
+            if result.accepted { await operatorPauseRelease?.operatorPaused() }
+            return result
+        }
+        let resumeProvider: @Sendable () async -> ProviderControlCommandResult = {
+            await operatorPauseRelease?.operatorResuming()
+            let result = await baseResumeProvider()
+            if !result.accepted, await providerStatus.operatorPauseFence {
+                // Still paused: release again rather than hold the reloaded weights.
+                await operatorPauseRelease?.operatorPaused()
+            }
+            return result
         }
         // Every serve instance exposes the same owner-only control contract.
         // Malibu must not lose lifecycle/earnings visibility merely because
@@ -5667,6 +5698,10 @@ struct ServeCommand: AsyncParsableCommand {
             throw ExitCode(1)
         }
         await idlePrewarmer?.start()
+        if operatorPausedInitially {
+            // A pause restored at boot releases the weights just loaded.
+            await operatorPauseRelease?.operatorPaused()
+        }
         await firstTokenStallMonitor?.start()
         let lifecycleProviderID = resolved.providerID
         let lifecycleModelID = resolved.model

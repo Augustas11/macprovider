@@ -1086,7 +1086,14 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         let writer = ResponseWriter(context: context)
         let runtime = modelRuntime
         let providerStatus = providerStatus
+        // #2772: Malibu chat polls this while open. A non-browser loopback
+        // client counts as local use of a paused provider's model.
+        let headers = requestHead?.headers ?? HTTPHeaders()
+        let localModelInterest = Self.isLoopbackPeer(context.remoteAddress)
+            && (try? Self.validateLoopbackHostHeader(headers)) != nil
+            && (try? Self.validateBrowserRequestHeaders(headers)) != nil
         Task {
+            if localModelInterest { await providerStatus.noteLocalModelInterest() }
             let responses = await runtime.localResponsesCapabilities()
             let utilities = await runtime.localTokenUtilityCapabilities()
             let localUsage = await providerStatus.currentLocalUsage()
