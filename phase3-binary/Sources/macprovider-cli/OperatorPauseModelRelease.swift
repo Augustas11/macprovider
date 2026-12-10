@@ -112,6 +112,8 @@ actor OperatorPauseModelRelease {
             // before the waiting local request is admitted.
             await controller.providerStatus.noteRealRequestStart()
             await controller.restore(trigger: "local_request_while_paused")
+            // Again once loaded: a slow reload must not already look idle.
+            await controller.providerStatus.noteRealRequestStart()
         }
     }
 

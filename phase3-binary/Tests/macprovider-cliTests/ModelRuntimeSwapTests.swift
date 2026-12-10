@@ -2912,7 +2912,7 @@ final class ModelRuntimeSwapTests: XCTestCase {
             await loads.increment()
             try await Task.sleep(nanoseconds: 20_000_000)
             return (target, nil)
-        })
+        }, completion: { _, _ in throw TestError.loadFailed })
         try await runtime.beginSwap(targetModelID: "model-b").value
         let loadsBefore = await loads.value
         _ = try await runtime.releaseForOperatorPause()
@@ -2928,7 +2928,8 @@ final class ModelRuntimeSwapTests: XCTestCase {
     }
 
     func testCreativeHoldTakesOverAnOperatorPauseRelease() async throws {
-        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true)
+        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true,
+                                  completion: { _, _ in throw TestError.loadFailed })
         try await runtime.beginSwap(targetModelID: "model-b").value
         _ = try await runtime.releaseForOperatorPause()
 
@@ -2945,7 +2946,8 @@ final class ModelRuntimeSwapTests: XCTestCase {
     }
 
     func testCreativeHoldOwnershipBlocksOperatorPauseRelease() async throws {
-        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true)
+        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true,
+                                  completion: { _, _ in throw TestError.loadFailed })
         try await runtime.beginSwap(targetModelID: "model-b").value
         try await runtime.unloadForLocalCreativeHold()
 
@@ -2957,11 +2959,18 @@ final class ModelRuntimeSwapTests: XCTestCase {
     }
 
     func testModelSwitchWhilePauseReleasedReloadsThenSwitches() async throws {
-        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true)
+        let loads = LoadCounter()
+        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true, loader: { target in
+            await loads.increment()
+            return (target, nil)
+        }, completion: { _, _ in throw TestError.loadFailed })
         try await runtime.beginSwap(targetModelID: "model-b").value
         _ = try await runtime.releaseForOperatorPause()
 
+        let loadsBefore = await loads.value
         try await runtime.beginSwap(targetModelID: "model-c").value
+        let loadsAfter = await loads.value
+        XCTAssertEqual(loadsAfter - loadsBefore, 2, "reload the paused model, then switch")
         let snapshot = await runtime.currentSnapshot()
         XCTAssertEqual(snapshot.modelID, "model-c")
         let releasedFlag = await runtime.isReleasedForOperatorPause

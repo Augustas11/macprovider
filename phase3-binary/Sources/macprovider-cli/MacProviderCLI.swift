@@ -5558,7 +5558,10 @@ struct ServeCommand: AsyncParsableCommand {
                 await idlePrewarmer?.cancelForOperatorPause()
                 // Release only once a cancelled warmup has let go of the weights.
                 await idlePrewarmer?.waitForOperatorPauseCancellation()
-                await operatorPauseRelease?.operatorPaused()
+                // A resume during the wait already cleared the pause.
+                if await providerStatus.operatorPauseFence {
+                    await operatorPauseRelease?.operatorPaused()
+                }
             }
             return result
         }

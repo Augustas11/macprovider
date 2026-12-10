@@ -332,6 +332,22 @@ final class IdlePrewarmerTests: XCTestCase {
         XCTAssertEqual(after.slotsFree, before.slotsFree)
     }
 
+    func testRepeatedPauseWaitsOnTheSameCancelledWarmup() async throws {
+        let fixture = try await Fixture(idleThreshold: 0, blocksWarmup: true)
+        await fixture.prewarmer.runOneTickForTest()
+        try await waitUntil { await fixture.probe.calls == 1 }
+
+        await fixture.prewarmer.cancelForOperatorPause()
+        // A second pause request finds nothing running but must still wait.
+        await fixture.prewarmer.cancelForOperatorPause()
+        async let first: Void = fixture.prewarmer.waitForOperatorPauseCancellation()
+        async let second: Void = fixture.prewarmer.waitForOperatorPauseCancellation()
+        _ = await (first, second)
+        let finished = await fixture.probe.cancelledCompletions
+        XCTAssertEqual(finished, 1)
+        await fixture.prewarmer.stop()
+    }
+
     func testPauseAndPressureTelemetryStaysLocal() {
         // #2772: the coordinator's idle_prewarm_event schema predates these.
         XCTAssertFalse(IdlePrewarmer.forwardsToCoordinator(event: "idle_prewarm_skipped", reason: "operator_paused"))

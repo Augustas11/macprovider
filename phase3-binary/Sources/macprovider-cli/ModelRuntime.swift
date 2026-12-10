@@ -7037,8 +7037,9 @@ maxTokens: 1,
         if !creativeRestore {
             await resolveLateSwitchTargetIfNeeded(targetModelID, carriesServeKnobs: adoptionKnobs != nil)
         }
-        guard warmSwapEnabled || creativeRestore else { throw WarmSwapDisabledError() }
         if !creativeRestore, operatorPauseReleased || operatorPauseRestoreTask != nil {
+            // Never reload for a switch that warm swap would refuse anyway.
+            guard warmSwapEnabled else { throw WarmSwapDisabledError() }
             // #2772: a switch while paused starts from the served model, so
             // reload the weights the pause released through the verified path.
             // A reload that fails gives up the release, so a switch is always
@@ -7055,6 +7056,7 @@ maxTokens: 1,
         guard creativeRestoreTarget == nil || creativeRestore else {
             throw APIError(status: 409, message: "A local creative hold owns the language model.", code: "local_creative_hold")
         }
+        guard warmSwapEnabled || creativeRestore else { throw WarmSwapDisabledError() }
         pruneAdoptionTransactions(now: now)
         if let reservationID = preparedAdoptionReservationID {
             guard reservationID == adoptionTransactionID else {
