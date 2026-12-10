@@ -107,6 +107,11 @@ Ready-for-review means lab PASS + freeze audit. Auto-merge-when-CI-green does
 **not** apply to a draft campaign, and does not apply to a ready campaign
 whose lab checklist is still red.
 
+Order at freeze: mark the PR ready, get `pr-reviewer` `SUCCESS` on the freeze
+head (fix its findings first), then run the 4-lane audit on that exact SHA.
+Any later commit needs a delta audit of the new commits and a fresh
+`pr-reviewer` result before merge (see `AGENTS.md`).
+
 Evidence-only markdown after the code has already landed (runbook, decision
 log) lands by its own small PR: `main` is protected and accepts no direct
 pushes.

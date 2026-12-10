@@ -111,11 +111,20 @@ jobs:
           fi
           echo "sha=$RUN_HEAD_SHA" >> "$GITHUB_OUTPUT"
 
-          # Automatic reviews run only for branches in this repository opened by a person: only writers can push those
-          # branches. Fork and bot pull requests wait for a maintainer, who reads the head commit and dispatches a review
-          # pinned to its SHA; their title, body, and branch name are then left out of the reviewer's input.
+          # Automatic reviews run only for branches in this repository opened by a person with write access. Anyone
+          # can open a pull request from an existing branch of a public repository, so the author's permission is
+          # checked, not just where the branch lives. Everything else waits for a maintainer, who reads the head commit
+          # and dispatches a review pinned to its SHA; title, body, and branch name are then left out of the input.
+          # A failed permission lookup counts as no write access (fails closed into a hold).
+          is_writer() {
+            local login="$1" permission
+            [[ "$login" =~ ^[A-Za-z0-9-]{1,39}$ ]] || return 1
+            permission="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$login/permission" --jq '.permission' 2> /dev/null || true)"
+            [[ "$permission" == admin || "$permission" == write ]]
+          }
           trusted=false
-          if jq -e --arg repo "$GITHUB_REPOSITORY" '.[0].head.repo.full_name == $repo and .[0].user.type == "User"' "$prs" > /dev/null; then
+          if jq -e --arg repo "$GITHUB_REPOSITORY" '.[0].head.repo.full_name == $repo and .[0].user.type == "User"' "$prs" > /dev/null &&
+            is_writer "$(jq -r '.[0].user.login // ""' "$prs")"; then
             trusted=true
           fi
           echo "trusted=$trusted" >> "$GITHUB_OUTPUT"
@@ -136,16 +145,18 @@ jobs:
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&per_page=100" > "$open_prs"
           others="$(jq -s --arg sha "$RUN_HEAD_SHA" --argjson number "$number" --arg repo "$GITHUB_REPOSITORY" '
               [add[] | select(.state == "open" and .base.ref == "main" and .head.sha == $sha and .number != $number)
-                | {number, same: (.head.repo.full_name == $repo)}]
+                | select(.head.repo.full_name == $repo and .user.type == "User") | .user.login]
             ' "$open_prs")"
           if [[ "$(jq 'length' <<< "$others")" != 0 ]]; then
             if [[ "$trusted" != true ]]; then
               echo "::notice::Not reviewing #$number: its head commit is also the head of another open pull request."
               exit 0
             fi
-            if jq -e 'any(.[]; .same)' <<< "$others" > /dev/null; then
-              hold "head commit is shared with another open pull request; close the duplicate, then dispatch"
-            fi
+            while IFS= read -r other_login; do
+              if is_writer "$other_login"; then
+                hold "head commit is shared with another open pull request; close the duplicate, then dispatch"
+              fi
+            done < <(jq -r '.[]' <<< "$others")
           fi
 
           # One review per pull request and commit. A latest error, or a pending older than 30 minutes, can be retried.
@@ -179,7 +190,11 @@ jobs:
           fi
 
           if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && "$trusted" != true ]]; then
-            hold "fork or bot pull request; a maintainer must dispatch a review"
+            if [[ "$state" == error ]]; then
+              echo "::notice::Not reviewing #$number: waiting for a maintainer to dispatch a review."
+              exit 0
+            fi
+            hold "pull request from a fork, a bot, or an author without write access; a maintainer must dispatch"
           fi
           echo "review=true" >> "$GITHUB_OUTPUT"
 
@@ -205,6 +220,17 @@ jobs:
           fi
           if ! [[ "$HOLD_REASON" =~ ^[A-Za-z0-9\ \;\,\._-]{1,110}$ ]]; then
             HOLD_REASON="not reviewed; dispatch to review"
+          fi
+          # Never overwrite a pending, success, or failure that another run wrote for this pull request: an older or
+          # cancelled run must not clobber a newer live review or its result.
+          this_run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          newest="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RUN_HEAD_SHA/statuses?per_page=100" |
+            jq -c --arg prefix "PR #$PR_NUMBER:" '[.[] | select(.context == "pr-reviewer")] | first // {}
+              | select((.description // "") | startswith($prefix)) // {}')"
+          if jq -e --arg run "$this_run" '(.state // "") as $s | ($s == "pending" or $s == "success" or $s == "failure")
+              and (.target_url // "") != $run' <<< "$newest" > /dev/null; then
+            echo "::notice::Leaving the newer $(jq -r .state <<< "$newest") status from another run in place."
+            exit 0
           fi
           gh api "repos/$GITHUB_REPOSITORY/statuses/$RUN_HEAD_SHA" -f state=error -f context=pr-reviewer \
             -f description="PR #$PR_NUMBER: $HOLD_REASON" \
@@ -289,6 +315,15 @@ jobs:
           test -x "$HOME/.opencode/bin/opencode"
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
+      - name: Install pinned reviewer dependencies
+        # opencode installs @opencode-ai/plugin into .opencode at startup. Installing the committed lockfile first,
+        # without lifecycle scripts and before the API key is present, pins every transitive package by integrity hash.
+        working-directory: .opencode
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          sha256sum package.json package-lock.json > "$RUNNER_TEMP/opencode-lock.sha256"
+
       - name: Prepare pull request context
         id: prepare
         env:
@@ -347,11 +382,22 @@ jobs:
             changed="$(jq -r '.changed_files // 0' "$pr")"
             if (( lines > MAX_DIFF_LINES || bytes > MAX_DIFF_BYTES || files < changed )); then
               skip_reason=oversize
-            elif LC_ALL=C.UTF-8 grep -qaP '[\x{00AD}\x{034F}\x{061C}\x{115F}\x{1160}\x{180E}\x{200B}-\x{200F}\x{2028}-\x{202E}\x{2060}-\x{2064}\x{2066}-\x{2069}\x{3164}\x{FE00}-\x{FE0F}\x{FEFF}\x{FFA0}\x{E0000}-\x{E007F}\x{E0100}-\x{E01EF}]' \
-              .pr-review/diff.patch .pr-review/pull-request.json; then
-              skip_reason=hidden-unicode
-            elif grep -aE '^Binary files ' .pr-review/diff.patch |
-              grep -qviE '\.(png|jpe?g|gif|webp|avif|ico|icns|bmp|tiff?|pdf|woff2?|ttf|otf|eot|mp3|mp4|m4a|wav|webm|mov)( differ)$'; then
+            else
+              # Invisible and bidirectional-control characters (Unicode default-ignorable code points and bidi controls).
+              # grep exit 1 means none; any other failure fails closed.
+              hidden=0
+              LC_ALL=C.UTF-8 grep -qaP '[\x{00AD}\x{034F}\x{061C}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180B}-\x{180F}\x{200B}-\x{200F}\x{2028}-\x{202E}\x{2060}-\x{206F}\x{3164}\x{FE00}-\x{FE0F}\x{FEFF}\x{FFA0}\x{FFF0}-\x{FFF8}\x{1BCA0}-\x{1BCA3}\x{1D173}-\x{1D17A}\x{E0000}-\x{E0FFF}]' \
+                .pr-review/diff.patch .pr-review/pull-request.json || hidden=$?
+              grep -aE '^Binary files ' .pr-review/diff.patch > "$RUNNER_TEMP/binary-files.txt" || true
+              unknown_binary=0
+              grep -viE '(\.(png|jpe?g|gif|webp|avif|ico|icns|bmp|tiff?|pdf|woff2?|ttf|otf|eot|mp3|mp4|m4a|wav|webm|mov)|/dev/null) differ$' \
+                "$RUNNER_TEMP/binary-files.txt" > /dev/null || unknown_binary=$?
+            fi
+            if [[ -n "$skip_reason" ]]; then
+              :
+            elif [[ "$hidden" == 0 || "$hidden" -gt 1 ]]; then
+              skip_reason="hidden-unicode"
+            elif [[ "$unknown_binary" == 0 || "$unknown_binary" -gt 1 ]]; then
               skip_reason=binary
             else
               # The reviewer's read tool shortens very long lines, so wrap them; nothing past a long line stays hidden.
@@ -405,12 +451,21 @@ jobs:
             exit 1
           fi
 
-          # Hand the result to the post job. Job outputs are size-limited; very long output collapses into one part,
-          # which can never be the clean verdict.
+          if ! sha256sum -c --quiet "$RUNNER_TEMP/opencode-lock.sha256"; then
+            echo "::error::opencode changed the pinned .opencode dependencies; refusing the result."
+            exit 1
+          fi
+
+          # Hand the result to the post job through a job output, which reaches it as an environment variable (one
+          # variable is limited to 128 KiB). Output over 90 KB collapses into one truncated part, which is never clean.
           ready=false
           [[ -f "$PR_REVIEW_READY_FILE" ]] && ready=true
-          jq -c 'if (tojson | length) > 600000 then [(join("\n\n") | .[0:500000]) + "\n\n_(reviewer output truncated)_"] else . end' \
-            "$PARTS_FILE" > "$RUNNER_TEMP/parts.min.json"
+          jq -c . "$PARTS_FILE" > "$RUNNER_TEMP/parts.min.json"
+          if (( $(wc -c < "$RUNNER_TEMP/parts.min.json") > 90000 )); then
+            jq -r 'join("\n\n")' "$PARTS_FILE" > "$RUNNER_TEMP/parts.all.txt"
+            head -c 60000 "$RUNNER_TEMP/parts.all.txt" > "$RUNNER_TEMP/parts.cut.txt"
+            jq -Rsc '[. + "\n\n_(reviewer output truncated)_"]' "$RUNNER_TEMP/parts.cut.txt" > "$RUNNER_TEMP/parts.min.json"
+          fi
           {
             echo "ready=$ready"
             echo "parts=$(base64 -w0 "$RUNNER_TEMP/parts.min.json")"
@@ -512,7 +567,8 @@ jobs:
           # Break @-mentions and #references with a zero-width space so injected text cannot ping or backlink.
           # Files, not a pipe into head, so an early-closing reader cannot fail the step under pipefail.
           SAFE_FILE="$RUNNER_TEMP/pr-reviewer-safe.md"
-          sed -e 's/<!--/\&lt;!--/g' -e "s/@/@${zwsp}/g" -e "s/#\([0-9]\)/#${zwsp}\1/g" "$RESPONSE_FILE" > "$SAFE_FILE"
+          sed -e 's/<!--/\&lt;!--/g' -e "s/@/@${zwsp}/g" -e "s/#\([0-9]\)/#${zwsp}\1/g" -e "s#github\.com/#github.com/${zwsp}#g" \
+            "$RESPONSE_FILE" > "$SAFE_FILE"
           {
             if [[ "$head" != "$RUN_HEAD_SHA" ]]; then
               printf '> [!NOTE]\n> Stale: this reviews %s, but the pull request head is now %s.\n\n' "$RUN_HEAD_SHA" "$head"
@@ -554,10 +610,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ && "$RUN_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            gh api "repos/$GITHUB_REPOSITORY/statuses/$RUN_HEAD_SHA" -f state=error -f context=pr-reviewer \
-              -f description="PR #$PR_NUMBER: review did not finish" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
+          if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ && "$RUN_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            exit 0
           fi
+          # Never overwrite a pending, success, or failure that another run wrote for this pull request: an older or
+          # cancelled run must not clobber a newer live review or its result.
+          this_run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          newest="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RUN_HEAD_SHA/statuses?per_page=100" |
+            jq -c --arg prefix "PR #$PR_NUMBER:" '[.[] | select(.context == "pr-reviewer")] | first // {}
+              | select((.description // "") | startswith($prefix)) // {}')"
+          if jq -e --arg run "$this_run" '(.state // "") as $s | ($s == "pending" or $s == "success" or $s == "failure")
+              and (.target_url // "") != $run' <<< "$newest" > /dev/null; then
+            echo "::notice::Leaving the newer $(jq -r .state <<< "$newest") status from another run in place."
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$RUN_HEAD_SHA" -f state=error -f context=pr-reviewer \
+            -f description="PR #$PR_NUMBER: review did not finish" -f target_url="$this_run" > /dev/null
 
   # Runs after every run that found the pull request, even when verify skipped the review or the review failed: the
   # label stays only while the current head's latest pr-reviewer status is a success for this pull request.
