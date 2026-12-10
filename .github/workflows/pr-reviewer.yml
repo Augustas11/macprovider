@@ -513,20 +513,27 @@ jobs:
               attempt_timeout=360
             fi
             rm -f "$PR_REVIEW_READY_FILE" "$EVENTS_FILE" "$PARTS_FILE"
-            echo "::notice::Attempting PR review with model $model (attempt ${attempt_idx}, timeout ${attempt_timeout}s)"
+            echo "::notice::Attempting PR review with model $model (attempt=${attempt_idx} timeout=${attempt_timeout}s)"
             attempt_start=$SECONDS
-            rc=0
-            timeout --kill-after=30s "${attempt_timeout}s" opencode run --agent pr-reviewer -m "$model" --format json < "$PROMPT_FILE" > "$EVENTS_FILE" || rc=$?
+            attempt_rc=0
+            timeout --kill-after=30s "${attempt_timeout}s" opencode run --agent pr-reviewer -m "$model" --format json < "$PROMPT_FILE" > "$EVENTS_FILE" || attempt_rc=$?
             elapsed=$((SECONDS - attempt_start))
-            if (( rc == 0 )); then
+            if (( attempt_rc == 0 )); then
               # Keep every text part: findings written before a later "no findings" part must not be dropped.
-              if jq -s '[.[] | select(.type == "text") | .part.text | select(type == "string" and test("\\S"))]' "$EVENTS_FILE" > "$PARTS_FILE" && jq -e 'length > 0' "$PARTS_FILE" > /dev/null; then
+              jq_rc=0
+              jq -s '[.[] | select(.type == "text") | .part.text | select(type == "string" and test("\\S"))]' "$EVENTS_FILE" > "$PARTS_FILE" || jq_rc=$?
+              if (( jq_rc == 0 )) && [[ -s "$PARTS_FILE" ]] && jq -e 'length > 0' "$PARTS_FILE" > /dev/null 2>&1; then
                 succeeded=true
-                echo "::notice::PR review succeeded with model $model (attempt ${attempt_idx}, elapsed=${elapsed}s)"
+                echo "::notice::PR review succeeded with model $model (attempt=${attempt_idx} elapsed=${elapsed}s)"
                 break
               fi
+              attempt_rc=${jq_rc:-1}
+              if (( attempt_rc == 0 )); then
+                attempt_rc=1
+              fi
             fi
-            echo "::warning::attempt ${attempt_idx} model=${model} exit=${rc} elapsed=${elapsed}s"
+            echo "::warning::attempt=${attempt_idx} model=${model} rc=${attempt_rc} elapsed=${elapsed}s"
+            continue
           done
 
           if [[ "$succeeded" != true ]]; then
