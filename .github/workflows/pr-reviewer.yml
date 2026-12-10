@@ -119,8 +119,8 @@ jobs:
           is_writer() {
             local login="$1" permission
             [[ "$login" =~ ^[A-Za-z0-9-]{1,39}$ ]] || return 1
-            permission="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$login/permission" --jq '.permission' 2> /dev/null || true)"
-            [[ "$permission" == admin || "$permission" == write ]]
+            permission="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$login/permission" --jq '.permission' 2> /dev/null)" || return 2
+            [[ "$permission" == admin || "$permission" == maintain || "$permission" == write ]]
           }
           trusted=false
           if jq -e --arg repo "$GITHUB_REPOSITORY" '.[0].head.repo.full_name == $repo and .[0].user.type == "User"' "$prs" > /dev/null &&
@@ -153,7 +153,9 @@ jobs:
               exit 0
             fi
             while IFS= read -r other_login; do
-              if is_writer "$other_login"; then
+              other_writer=0
+              is_writer "$other_login" || other_writer=$?
+              if [[ "$other_writer" != 1 ]]; then
                 hold "head commit is shared with another open pull request; close the duplicate, then dispatch"
               fi
             done < <(jq -r '.[]' <<< "$others")
@@ -227,7 +229,9 @@ jobs:
           newest="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RUN_HEAD_SHA/statuses?per_page=100" |
             jq -c --arg prefix "PR #$PR_NUMBER:" '[.[] | select(.context == "pr-reviewer")] | first // {}
               | select((.description // "") | startswith($prefix)) // {}')"
-          if jq -e --arg run "$this_run" '(.state // "") as $s | ($s == "pending" or $s == "success" or $s == "failure")
+          if jq -e --arg run "$this_run" '(.state // "") as $s
+              | (($s == "pending" and ((now - ((.created_at // "1970-01-01T00:00:00Z") | fromdateiso8601)) < 1800))
+                 or $s == "success" or $s == "failure")
               and (.target_url // "") != $run' <<< "$newest" > /dev/null; then
             echo "::notice::Leaving the newer $(jq -r .state <<< "$newest") status from another run in place."
             exit 0
@@ -322,7 +326,8 @@ jobs:
         run: |
           set -euo pipefail
           npm ci --ignore-scripts --no-audit --no-fund
-          sha256sum package.json package-lock.json > "$RUNNER_TEMP/opencode-lock.sha256"
+          # Paths relative to the workspace root, where the reviewer step checks them.
+          (cd .. && sha256sum .opencode/package.json .opencode/package-lock.json) > "$RUNNER_TEMP/opencode-lock.sha256"
 
       - name: Prepare pull request context
         id: prepare
@@ -619,7 +624,9 @@ jobs:
           newest="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RUN_HEAD_SHA/statuses?per_page=100" |
             jq -c --arg prefix "PR #$PR_NUMBER:" '[.[] | select(.context == "pr-reviewer")] | first // {}
               | select((.description // "") | startswith($prefix)) // {}')"
-          if jq -e --arg run "$this_run" '(.state // "") as $s | ($s == "pending" or $s == "success" or $s == "failure")
+          if jq -e --arg run "$this_run" '(.state // "") as $s
+              | (($s == "pending" and ((now - ((.created_at // "1970-01-01T00:00:00Z") | fromdateiso8601)) < 1800))
+                 or $s == "success" or $s == "failure")
               and (.target_url // "") != $run' <<< "$newest" > /dev/null; then
             echo "::notice::Leaving the newer $(jq -r .state <<< "$newest") status from another run in place."
             exit 0
