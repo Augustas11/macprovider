@@ -40,7 +40,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-LAB = pathlib.Path(os.environ.get("LAB", "/Users/a1/lab-1690-m6"))
+LAB = pathlib.Path(os.environ.get("LAB", os.path.expanduser("~/lab-1690-m6")))
 ADMIN = "http://127.0.0.1:19102"
 CREATOR = "acct-lab-1690-creator"
 APPROVAL = "approval-lab-1690-v1"

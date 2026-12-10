@@ -2,7 +2,7 @@
 # Issue 2431 driver, run on the dev Mac. Run ONLY inside a Studio window whose owner already paused the
 # live provider and the runner's Studio target; this script never pauses, restores or restarts either.
 #
-# 1. Refuses when :8080 listens on host macstudio, live.malibu.provider is loaded, a macprovider-cli serve
+# 1. Refuses when :8080 listens on host <server-host>, live.malibu.provider is loaded, a macprovider-cli serve
 #    runs, or ~/lab-heavy.lock.d exists.
 # 2. Exports phase3-binary of origin/main (fetched now) and of this branch's HEAD (git archive: committed
 #    bytes only) and rsyncs them to ~/lab-2431/{main,branch} (.git and .build* excluded).
@@ -25,7 +25,8 @@ STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 OUTDIR=$POC/scratchpad/ablit-perf/startup-timing/$STAMP
 RUNS=${RUNS:-2}
 STALL_MIN=30
-SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 macstudio)
+STUDIO_SSH=${STUDIO_SSH:-}  # ssh host of the lab Studio; required before the first remote call
+SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 "$STUDIO_SSH")
 # GLM defaults of scripts/lab/ablit-perf/job.sh
 MODEL_ID=zai-org/glm-5.3-flash-uncensored
 MODEL_SHA=242f8fcfd34d4ecfd62180c1767f910bda925216948772126dc98c673d1c8919
@@ -46,12 +47,13 @@ BRANCH_COMMIT=$(git -C "$REPO" rev-parse HEAD)
 BRANCH_NAME=$(git -C "$REPO" rev-parse --abbrev-ref HEAD)
 [ "$MAIN_COMMIT" != "$BRANCH_COMMIT" ] || { blocker "branch HEAD equals origin/main; nothing to compare"; exit 2; }
 
+[ -n "$STUDIO_SSH" ] || { blocker "STUDIO_SSH is unset; set it to the lab Studio ssh host"; exit 2; }
 pre=$("${SSH[@]}" 'u=$(id -u)
   if lsof -nP -iTCP:8080 -sTCP:LISTEN -t >/dev/null 2>&1; then echo LISTEN_8080; fi
   launchctl print gui/$u/live.malibu.provider >/dev/null 2>&1 && echo LIVE_LOADED
   pgrep -f "[m]acprovider-cli serve" >/dev/null 2>&1 && echo SERVE_RUNNING
   [ -e ~/lab-heavy.lock.d ] && echo "LOCK_HELD:$(cat ~/lab-heavy.lock.d/owner 2>/dev/null)"
-  echo done') || { blocker "ssh macstudio failed"; exit 2; }
+  echo done') || { blocker "ssh $STUDIO_SSH failed"; exit 2; }
 [ "$pre" = done ] || { blocker "refusing to start, the Studio is busy or not paused: $(echo "$pre" | grep -v '^done$' | tr '\n' ' ')"; exit 3; }
 say "preflight ok: :8080 free, live.malibu.provider absent, no serve process, no heavy lock"
 
@@ -64,10 +66,10 @@ say "START_2431 stamp=$STAMP main=$MAIN_COMMIT branch=$BRANCH_NAME@$BRANCH_COMMI
 
 "${SSH[@]}" 'mkdir -p ~/lab-2431/main ~/lab-2431/branch ~/lab-2431/job ~/lab-2431/out ~/lab-2431/logs' || { blocker "mkdir failed"; exit 2; }
 for t in main branch; do
-  rsync -a --delete --exclude .git --exclude '.build*' --exclude .swiftpm "$STG/$t/phase3-binary/" macstudio:lab-2431/$t/phase3-binary/ >> "$LOG" 2>&1 \
+  rsync -a --delete --exclude .git --exclude '.build*' --exclude .swiftpm "$STG/$t/phase3-binary/" "$STUDIO_SSH":lab-2431/$t/phase3-binary/ >> "$LOG" 2>&1 \
     || { blocker "copy of the $t tree to the Studio failed"; exit 2; }
 done
-rsync -a "$HERE/measure.sh" macstudio:lab-2431/job/ >> "$LOG" 2>&1 || { blocker "copy of measure.sh failed"; exit 2; }
+rsync -a "$HERE/measure.sh" "$STUDIO_SSH":lab-2431/job/ >> "$LOG" 2>&1 || { blocker "copy of measure.sh failed"; exit 2; }
 
 # The Studio side: build both, then measure. Written as a file so the detached job needs no quoting.
 "${SSH[@]}" 'cat > ~/lab-2431/job/remote.sh' <<'REMOTE' || { blocker "remote script copy failed"; exit 2; }
@@ -121,8 +123,8 @@ finish() {
     say "remote job still running at exit; killing its process group $PID"
     "${SSH[@]}" "kill -TERM -- -$PID 2>/dev/null; sleep 15; kill -KILL -- -$PID 2>/dev/null"
   fi
-  rsync -a "macstudio:lab-2431/out/$STAMP/" "$OUTDIR/" >> "$LOG" 2>&1 || blocker "results pull failed"
-  rsync -a "macstudio:lab-2431/logs/job-$STAMP.log" "$OUTDIR/" >> "$LOG" 2>&1
+  rsync -a "$STUDIO_SSH:lab-2431/out/$STAMP/" "$OUTDIR/" >> "$LOG" 2>&1 || blocker "results pull failed"
+  rsync -a "$STUDIO_SSH:lab-2431/logs/job-$STAMP.log" "$OUTDIR/" >> "$LOG" 2>&1
   [ "$HAVE_BUILD" = 1 ] && STUDIO_LANE=build bash "$LOCKSH" release startup-2431 >> "$LOG" 2>&1
   [ -f "$OUTDIR/measure/table.md" ] && { say "TABLE $OUTDIR/measure/table.md"; cat "$OUTDIR/measure/table.md" | tee -a "$LOG"; }
   if grep -q 'JOB_PASS' "$OUTDIR/job-$STAMP.log" 2>/dev/null; then

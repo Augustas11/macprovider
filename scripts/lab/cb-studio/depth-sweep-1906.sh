@@ -1,11 +1,11 @@
 #!/bin/bash
 # Issue #1906 CB depth sweep on the Studio: fused and stock MoE decode on an
 # isolated loopback serve. Run under bench.sh so live is paused and resumed.
-#   bench.sh /Users/a1/lab-1906/depth-sweep-1906.sh <out-dir> [depths] [window]
+#   bench.sh ~/lab-1906/depth-sweep-1906.sh <out-dir> [depths] [window]
 set -u
 export PATH=/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin
-LAB=/Users/a1/lab-1906
-B=/Users/a1/macprovider-1906-cb-depth/phase3-binary/.build/release/macprovider-cli
+LAB=$HOME/lab-1906
+B=$HOME/macprovider-1906-cb-depth/phase3-binary/.build/release/macprovider-cli
 OUT=$1; DEPTHS=${2:-4,8,12,16,24,32}; WINDOW=${3:-90}
 PORT=18090; MODEL=qwen/qwen3.6-35b-a3b
 mkdir -p "$OUT"

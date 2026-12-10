@@ -6,9 +6,9 @@
 #   C: model-level paged vs contiguous KV, 8/16 rows     -> paged cache effect
 set -u
 export PATH=/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin
-LAB=/Users/a1/lab-1906; R=$LAB/runtimes; OUT=$1; PORT=18097
+LAB=$HOME/lab-1906; R=$LAB/runtimes; OUT=$1; PORT=18097
 A=$(readlink "$R/omlx-models/qwen3.6-35b-a3b")
-B=/Users/a1/macprovider-1906-cb-depth/phase3-binary/.build-lab/release/macprovider-cli
+B=$HOME/macprovider-1906-cb-depth/phase3-binary/.build-lab/release/macprovider-cli
 mkdir -p "$OUT"; SP=
 trap 'kill $SP 2>/dev/null; sleep 5; kill -9 $SP 2>/dev/null' EXIT
 SHAPES=${SHAPES:-"1536,256,prompt-heavy 1800,1024,output-heavy"}

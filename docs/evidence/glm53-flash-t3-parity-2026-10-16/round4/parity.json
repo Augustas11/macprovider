@@ -3,7 +3,7 @@
   "mlx_cache_limit_mb" : 4096,
   "mlx_swift_lm_revision" : "e2c8ed2a48c72e0b414e357513b789b12a42ebd1",
   "mlx_swift_revision" : "0c9854fc147a6669b36c7e9d0f1c325ab0c6aa91",
-  "model_dir" : "\/Users\/a1\/lab-glm53\/models\/GLM-5.3-Flash-oQ4e-mtp",
+  "model_dir" : "<home-dir>\/lab-glm53\/models\/GLM-5.3-Flash-oQ4e-mtp",
   "model_family" : "glm5_next",
   "paged_kv_family_recognized" : false,
   "peak_phys_footprint_mb" : 188084,

@@ -54,7 +54,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-LAB = pathlib.Path(os.environ.get("LAB", "/Users/a1/lab-1690-m6/e2e"))
+LAB = pathlib.Path(os.environ.get("LAB", os.path.expanduser("~/lab-1690-m6/e2e")))
 STATE = LAB / "e2e"
 REQS = STATE / "requests.jsonl"
 MODEL = os.environ.get("E2E_MODEL", "mlx-community/Qwen2.5-0.5B-Instruct-4bit")

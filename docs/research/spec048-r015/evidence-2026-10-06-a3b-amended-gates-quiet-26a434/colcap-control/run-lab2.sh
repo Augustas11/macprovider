@@ -1,11 +1,11 @@
 #!/bin/bash
 # Long-generation follow-up (o4096 budget) for the column-cap fix: new then old. In-process only: no ports, no join.
 set -uo pipefail
-R=/Users/a1/mtp-colcap-7b5fbd675
-FIX=/Users/a1/.cache/macprovider-mtp-e2e/q36-a3b-cat
-OLD=/Users/a1/mtp-r015-amended-26a434-20261006/src/phase3-binary/.build/arm64-apple-macosx/release/macprovider-cli
+R=$HOME/mtp-colcap-7b5fbd675
+FIX=$HOME/.cache/macprovider-mtp-e2e/q36-a3b-cat
+OLD=$HOME/mtp-r015-amended-26a434-20261006/src/phase3-binary/.build/arm64-apple-macosx/release/macprovider-cli
 NEW=$R/src/phase3-binary/.build/arm64-apple-macosx/release/macprovider-cli
-LOCK=/Users/a1/.lab-window.lock
+LOCK=$HOME/.lab-window.lock
 S=$R/status2.txt
 until mkdir "$LOCK" 2>/dev/null; do sleep 30; done
 echo "colcap-7b5fbd675 longgen2 (claude executor, branch mtp/step-overhead) $(date -u +%FT%TZ) pid $$" > "$LOCK/owner"

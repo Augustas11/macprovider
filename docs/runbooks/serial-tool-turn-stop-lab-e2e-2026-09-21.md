@@ -31,9 +31,9 @@ token counts, PIDs. No buyer keys, no `settings.json` edits, no live
 
 | Role | Path | SHA-256 | Identity |
 | --- | --- | --- | --- |
-| Isolated lab CLI | `/Users/a1/macprovider-serial-tool-stop/phase3-binary/.build/release/macprovider-cli` | `725e8ef032bafafd7f9226a1c4af0a8026a338cbb6b60559bae6004462538e73` | `swift build -c release` after freeze-audit REVISE (`hasCompletedValidToolCall` parser-valid only; non-stream stop; parallel fallback opener); `--version` still `1.8.123` |
+| Isolated lab CLI | `<home-dir>/macprovider-serial-tool-stop/phase3-binary/.build/release/macprovider-cli` | `725e8ef032bafafd7f9226a1c4af0a8026a338cbb6b60559bae6004462538e73` | `swift build -c release` after freeze-audit REVISE (`hasCompletedValidToolCall` parser-valid only; non-stream stop; parallel fallback opener); `--version` still `1.8.123` |
 | Isolated serve | PID **2635** (prior 99111 then 98803) | same SHA | `--port 18081 --no-join --no-idle-prewarm` |
-| Live 8080 | `/Users/a1/macprovider/macprovider-cli` | not used | PID 80741 throughout |
+| Live 8080 | `<home-dir>/macprovider/macprovider-cli` | not used | PID 80741 throughout |
 | CB canary 18080 | worktree `macprovider-cb-serve-prefill` | not used | PID 93055 throughout |
 
 ## Curl stream (serial tool, omitted `parallel_tool_calls`)

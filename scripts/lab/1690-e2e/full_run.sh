@@ -8,7 +8,7 @@
 #      on NO (native-only observe pool), and on pool A; pin off/on
 # Mixed-version pairings run separately (mix_setup.sh + run_matrix.sh).
 set -euo pipefail
-export LAB="${LAB:-/Users/a1/lab-1690-m6/e2e}"
+export LAB="${LAB:-$HOME/lab-1690-m6/e2e}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 RIG="$HERE/../1690-m6/rig.sh"
 . "$HERE/env.sh"

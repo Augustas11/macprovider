@@ -68,7 +68,7 @@ def classify(req, check, obs, ev=None):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--prefix", default="")
-    p.add_argument("--lab", default=os.environ.get("LAB", "/Users/a1/lab-1690-m6/e2e"))
+    p.add_argument("--lab", default=os.environ.get("LAB", os.path.expanduser("~/lab-1690-m6/e2e")))
     a = p.parse_args()
     files = sorted(pathlib.Path(a.lab, "e2e", "results").glob(f"{a.prefix}*.json"))
     print("| Label | Requests | HTTP status | Checks passed | Failed checks by finding | Still held |")

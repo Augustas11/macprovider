@@ -5,9 +5,9 @@
 #   bench.sh glm53-t2.sh <out-dir> <omlx|vlm>
 set -u
 export PATH=/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin
-G=/Users/a1/lab-glm53; OUT=$1; LANE=$2; PORT=18095
+G=$HOME/lab-glm53; OUT=$1; LANE=$2; PORT=18095
 MODEL_DIR=$G/models; MODEL=GLM-5.3-Flash-oQ4e-mtp
-SWEEP=/Users/a1/lab-1906/depth_sweep.py
+SWEEP=$HOME/lab-1906/depth_sweep.py
 mkdir -p "$OUT"
 SP=
 trap 'kill $SP 2>/dev/null; sleep 5; kill -9 $SP 2>/dev/null' EXIT

@@ -4,8 +4,8 @@
 # not need live paused.
 set -u
 export PATH=/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin
-LAB=/Users/a1/lab-1906
-B=/Users/a1/macprovider-1906-cb-depth/phase3-binary/.build-lab/release/macprovider-cli
+LAB=$HOME/lab-1906
+B=$HOME/macprovider-1906-cb-depth/phase3-binary/.build-lab/release/macprovider-cli
 OUT=$1; PORT=18091
 mkdir -p "$OUT"
 SP=

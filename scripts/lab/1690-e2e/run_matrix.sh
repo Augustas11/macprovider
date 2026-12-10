@@ -12,7 +12,7 @@
 # never credit them. Output: LAB/e2e/results/<label>.json and
 # LAB/e2e/logs/<RUN>-<ENGINE>.log. Lab only (rig.sh/pidguard safety).
 set -euo pipefail
-export LAB="${LAB:-/Users/a1/lab-1690-m6/e2e}"
+export LAB="${LAB:-$HOME/lab-1690-m6/e2e}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 RIG="$HERE/../1690-m6/rig.sh"
 # shellcheck source=env.sh

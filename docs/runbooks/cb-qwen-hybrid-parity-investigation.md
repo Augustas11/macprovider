@@ -62,8 +62,8 @@ Build the current CLI on the Studio and run the harness per model (loopback only
 never touch live :8080):
 
 ```bash
-ssh macstudio 'CLI=/path/to/release/macprovider-cli
-ART="/Users/a1/Library/Application Support/macprovider/models/<repo-dir>/<rev>/<sha>"
+ssh <server-host> 'CLI=/path/to/release/macprovider-cli
+ART="<home-dir>/Library/Application Support/macprovider/models/<repo-dir>/<rev>/<sha>"
 "$CLI" msb-throughput --model "$ART" --engine scheduler --no-compile \
   --scenario leftovers --rows 4 --prompt-tokens 512 --parity-tokens 48 --runs 1 --stdout-only'
 ```

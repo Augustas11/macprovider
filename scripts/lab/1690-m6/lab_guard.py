@@ -4,7 +4,7 @@
 The lab scripts move, delete and write keys and configs under LAB, so LAB must
 be an absolute path with no `.`/`..` components that resolves to itself (no
 symlink anywhere on it) and lies within LAB_ROOT (default
-/Users/a1/lab-1690-m6, itself absolute and symlink-free).
+~/lab-1690-m6, itself absolute and symlink-free).
 
   lab_guard.py [--strict] <LAB> [<SUBDIR>...]   print the canonical LAB, or exit 2
 
@@ -20,7 +20,7 @@ import os
 import stat
 import sys
 
-DEFAULT_ROOT = "/Users/a1/lab-1690-m6"
+DEFAULT_ROOT = os.path.expanduser("~/lab-1690-m6")
 
 
 def check(lab, root=None, strict=False):

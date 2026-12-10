@@ -6,19 +6,19 @@ set -euo pipefail
 PATH=/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin
 export PATH
 
-LAB=/Users/a1/lab-cb-sampling
-BINARY=/Users/a1/lab-cb-sampling/bin-tools/macprovider-cli
-CONFIG=/Users/a1/.config/macprovider/config.yaml
-OUTPUT=/Users/a1/lab-cb-sampling/m2-leftovers
-READY=/Users/a1/lab-cb-sampling/m2-leftovers/READY
-STOP=/Users/a1/lab-cb-sampling/m2-leftovers/STOP
-LOG=/Users/a1/lab-cb-sampling/m2-leftovers/provider.log
+LAB=$HOME/lab-cb-sampling
+BINARY=$HOME/lab-cb-sampling/bin-tools/macprovider-cli
+CONFIG=$HOME/.config/macprovider/config.yaml
+OUTPUT=$HOME/lab-cb-sampling/m2-leftovers
+READY=$HOME/lab-cb-sampling/m2-leftovers/READY
+STOP=$HOME/lab-cb-sampling/m2-leftovers/STOP
+LOG=$HOME/lab-cb-sampling/m2-leftovers/provider.log
 MODEL=qwen/qwen3.6-27b
 CATALOG_MODEL_ID=mlx-community/Qwen3.6-27B-4bit
 MODEL_HASH=518ef47c298783d8547b50406e84548e5bf7705b82355a38f9eaef1368817931
 CATALOG_KEY=qwen/qwen3.6-27b
 MODELS=qwen/qwen3.6-27b,mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit
-SOURCE_TREE=/Users/a1/macprovider-cb-sampling
+SOURCE_TREE=$HOME/macprovider-cb-sampling
 START_EPOCH=$(/bin/date +%s)
 # Leave 30 seconds inside the 18-minute bench window for forced cleanup.
 DEADLINE_EPOCH=$((START_EPOCH + 1050))
@@ -91,8 +91,8 @@ on_signal() {
 trap cleanup EXIT
 trap on_signal INT TERM
 
-if [ "$LAB" != /Users/a1/lab-cb-sampling ] ||
-   [ "$OUTPUT" != /Users/a1/lab-cb-sampling/m2-leftovers ]; then
+if [ "$LAB" != $HOME/lab-cb-sampling ] ||
+   [ "$OUTPUT" != $HOME/lab-cb-sampling/m2-leftovers ]; then
   error "internal path guard failed"
   exit 2
 fi
@@ -138,16 +138,17 @@ BINARY_SHA=$(/usr/bin/shasum -a 256 "$BINARY" | /usr/bin/awk '{print $1}')
 # group. The candidate receives a minimal environment: all provider behavior,
 # including continuous-batching settings and identity, comes from CONFIG.
 /usr/bin/python3 -c '
+import getpass
 import os
 import sys
 os.setsid()
 environment = {
-    "CFFIXED_USER_HOME": "/Users/a1",
-    "HOME": "/Users/a1",
-    "LOGNAME": "a1",
+    "CFFIXED_USER_HOME": os.path.expanduser("~"),
+    "HOME": os.path.expanduser("~"),
+    "LOGNAME": getpass.getuser(),
     "PATH": "/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin",
     "TMPDIR": "/private/tmp",
-    "USER": "a1",
+    "USER": getpass.getuser(),
 }
 os.execve(sys.argv[1], sys.argv[1:], environment)
 ' "$BINARY" serve \

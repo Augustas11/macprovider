@@ -10,14 +10,14 @@
 # Exactness only (live provider keeps serving; tok/s not comparable):
 #   hybrid-window-proof.sh <out-dir>
 # Exactness plus throughput (live paused and resumed by bench.sh):
-#   bench.sh /Users/a1/lab-1906/hybrid-window-proof.sh <out-dir>
+#   bench.sh ~/lab-1906/hybrid-window-proof.sh <out-dir>
 #
 # Optional: <rows> <prompt-tokens> <decode-tokens> (defaults 16 1536 256);
 # env B (binary), M (model artifact path), LAB (config dir).
 set -u
 export PATH=/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin
-LAB=${LAB:-/Users/a1/lab-1906}
-B=${B:-/Users/a1/macprovider-hybrid-window/phase3-binary/.build/release/macprovider-cli}
+LAB=${LAB:-$HOME/lab-1906}
+B=${B:-$HOME/macprovider-hybrid-window/phase3-binary/.build/release/macprovider-cli}
 M=${M:-$(grep '^model_artifact_path:' "$LAB/cfg/config.yaml" | sed 's/^model_artifact_path: *//; s/"//g')}
 OUT=${1:?usage: hybrid-window-proof.sh <out-dir> [rows] [prompt-tokens] [decode-tokens]}
 ROWS=${2:-16}; PROMPT=${3:-1536}; DECODE=${4:-256}

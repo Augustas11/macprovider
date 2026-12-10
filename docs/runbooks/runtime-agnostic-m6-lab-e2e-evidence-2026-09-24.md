@@ -41,8 +41,8 @@ and the legacy HTTP disconnect fix `45d0702c`. The final audit replaced the
 rig's own gateway `pool_operator_attested` / schema v14 change, which was not
 merged. Coordinator, coordinator-cli, gateway, labtool, the lab CLI, and the
 spoof CLI were all rebuilt from that tree on the Studio, with `mlx.metallib`
-from `/Users/a1/bench-1690/run/`. The run started from scratch in
-`/Users/a1/lab-1690-m6/run3`, with fresh lab keys, static release, Tier-2
+from `<home-dir>/bench-1690/run/`. The run started from scratch in
+`<home-dir>/lab-1690-m6/run3`, with fresh lab keys, static release, Tier-2
 catalog, provider token, buyer key, and pools. It used the same
 127.0.0.1:19101-19131 ports. Every lab process was stopped at the end
 (`rig.sh down`, no 191xx listener left).
@@ -122,7 +122,7 @@ Run 3 findings:
 ## Rig design
 
 Everything binds `127.0.0.1` on 19101-19131, every key is a lab key generated
-under `/Users/a1/lab-1690-m6`, and nothing touches the live provider
+under `<home-dir>/lab-1690-m6`, and nothing touches the live provider
 (`:8080`, `~/.config/macprovider`, `live.malibu.*`, its control socket) or any
 production host. `lsof` on the serve PID showed only loopback sockets.
 
@@ -389,7 +389,7 @@ concurrent non-streaming requests all served.
 **Branch:** `wip/1690-m7` at `71b8b8b2` (M7a `20f606c9` SPEC-006 0.9.34 /
 SPEC-042 0.0.33, M7b gateway + coordinator). Coordinator, coordinator-cli,
 gateway, labtool, and the lab CLI were rebuilt from that tree on the Studio
-(`rig.sh build`). The run started from scratch in `/Users/a1/lab-1690-m6/m7`
+(`rig.sh build`). The run started from scratch in `<home-dir>/lab-1690-m6/m7`
 with fresh lab keys, static release, Tier-2 catalog, provider token, buyer
 key, and pool A (v2, `runtime_allowlist = ["llamacpp_loopback"]`), on the
 same 127.0.0.1:19101-19131 ports. The only member of pool A is the
@@ -427,7 +427,7 @@ each selection picks its own class (covered by the coordinator test
 engine refusals (unit tests); Ollama serving (M8).
 
 **Teardown.** Each lab PID's command line was checked against
-`/Users/a1/lab-1690-m6/m7` (or `usage_tap.py` on 1913x) before a TERM. The
+`<home-dir>/lab-1690-m6/m7` (or `usage_tap.py` on 1913x) before a TERM. The
 live provider (PID 811) was not touched, and no 191xx listener was left.
 
 ## M8: more engines, mlx_lm.server and Ollama (run 5, f6b34f61)
@@ -437,7 +437,7 @@ SPEC-023 v0.17.0 / SPEC-042 0.0.34 / SPEC-046 0.3.0 / SPEC-006 0.9.35 /
 SPEC-047 0.2.1 / SPEC-032 v0.3.1; M8b the CLI leg, coordinator and gateway).
 Everything ran on the Mac Studio. Coordinator, coordinator-cli, gateway,
 labtool, and the lab CLI were rebuilt from that tree (`rig.sh build`). The run
-started from scratch in `/Users/a1/lab-1690-m6/m8` with fresh lab keys, a
+started from scratch in `<home-dir>/lab-1690-m6/m8` with fresh lab keys, a
 fresh static release, Tier-2 catalog, provider token, and buyer key, on the
 same 127.0.0.1:19101-19131 ports. Only one model server ran at a time.
 
@@ -456,7 +456,7 @@ an integrity failure.
 
 **Engines.**
 
-- mlx_lm.server: `mlx-lm` 0.31.3 in `/Users/a1/lab-1690-m6/m8/venv`
+- mlx_lm.server: `mlx-lm` 0.31.3 in `<home-dir>/lab-1690-m6/m8/venv`
   (Python 3.12), serving the snapshot downloaded into
   `$LAB/models/mlx/Qwen2.5-0.5B-Instruct-4bit` (`.cache` removed). `HF_HOME`
   is `$LAB/home/hf`, and `HF_HUB_OFFLINE=1`.
@@ -520,12 +520,12 @@ SPEC-046-R009).
 **Teardown.** `rig.sh down` stopped every lab process by its recorded,
 re-verified identity. No `lab-1690-m6/m8`, `mlx_lm.server`, `ollama serve`,
 or 191xx listener was left. The live provider (PID 811,
-`/Users/a1/macprovider/`) was not touched.
+`<home-dir>/macprovider/`) was not touched.
 
 ### M8 audit R1 re-run (main worktree `bench/1690-loopback-vs-native`)
 
 The lab binaries were rebuilt from the R1 fix commit, in the same
-`/Users/a1/lab-1690-m6/m8` lab, and run with `ENGINE=mlxlm`. The first
+`<home-dir>/lab-1690-m6/m8` lab, and run with `ENGINE=mlxlm`. The first
 `mlxlm_paid` attempt returned 503 because of lab state: the mlxlm candidate
 had been revoked (`runtime_identity_drift`) when the same provider later
 served Ollama and llama.cpp in run 5. The rig reuses an existing offer file.

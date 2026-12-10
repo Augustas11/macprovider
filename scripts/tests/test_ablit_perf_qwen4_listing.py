@@ -318,7 +318,7 @@ class LauncherTests(unittest.TestCase):
         text = LAUNCHER.read_text()
         self.assertIn("|job-qwen4-cb.sh|job-qwen4-listing.sh|", text)
         self.assertIn("|MEM_CONTEXTS|MEM_OUTPUT|BUX_SAMPLES|", text)
-        self.assertIn('rsync -a "$REPO/scripts/buyer_ux_conformance.py" macstudio:lab-ablit-perf/job/bux/', text)
+        self.assertIn('rsync -a "$REPO/scripts/buyer_ux_conformance.py" "$STUDIO_SSH":lab-ablit-perf/job/bux/', text)
         self.assertIn("scripts/buyer_ux_conformance.py)", text)  # in the uncommitted-changes check
         self.assertIn("|LISTING_|IDENTITY|MEM_|BUX_|", text)
 

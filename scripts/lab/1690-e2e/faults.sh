@@ -11,7 +11,7 @@
 #   faults.sh RUN [proxy] [rotate] [kill]
 # Assumes the rig is up on ENGINE=llamacpp. Lab only.
 set -euo pipefail
-export LAB="${LAB:-/Users/a1/lab-1690-m6/e2e}"
+export LAB="${LAB:-$HOME/lab-1690-m6/e2e}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 RIG="$HERE/../1690-m6/rig.sh"
 CLI="$HERE/../1690-m6/cli.sh"

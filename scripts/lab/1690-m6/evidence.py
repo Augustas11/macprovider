@@ -14,7 +14,7 @@ import os
 import pathlib
 import sqlite3
 
-LAB = pathlib.Path(os.environ.get("LAB", "/Users/a1/lab-1690-m6"))
+LAB = pathlib.Path(os.environ.get("LAB", os.path.expanduser("~/lab-1690-m6")))
 
 SNAPSHOT_KEYS = ("pool_id", "manifest_version", "manifest_core_digest", "runtime_source", "pool_generation",
                  "pool_operator_account_id", "provider_id", "route_snapshot_mode", "model_id", "provider_reported_model_hash",

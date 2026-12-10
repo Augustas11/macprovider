@@ -5,7 +5,7 @@
 #   bench.sh runtime-compare-1906.sh <out-dir> <ours-w1|ours-w16|mlxlm|omlx|lmstudio>
 set -u
 export PATH=/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin
-LAB=/Users/a1/lab-1906; R=$LAB/runtimes
+LAB=$HOME/lab-1906; R=$LAB/runtimes
 OUT=$1; RT=$2; PORT=18095
 A=$(readlink "$R/omlx-models/qwen3.6-35b-a3b")
 mkdir -p "$OUT"
@@ -15,7 +15,7 @@ case $RT in
   ours-w1|ours-w16)
     W=${RT#ours-w}; MODEL=qwen/qwen3.6-35b-a3b
     sed "s/^port: .*/port: $PORT/" "$LAB/cfg/config.yaml" > "$OUT/cfg-$RT.yaml"
-    MACPROVIDER_LAB_HYBRID_DECODE_WINDOW=$W /Users/a1/macprovider-1906-cb-depth/phase3-binary/.build-lab/release/macprovider-cli \
+    MACPROVIDER_LAB_HYBRID_DECODE_WINDOW=$W $HOME/macprovider-1906-cb-depth/phase3-binary/.build-lab/release/macprovider-cli \
       serve --config "$OUT/cfg-$RT.yaml" --port $PORT --no-join --autotune-candidate --no-idle-prewarm > "$OUT/serve-$RT.log" 2>&1 & ;;
   mlxlm)
     MODEL=$A

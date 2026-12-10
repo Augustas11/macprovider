@@ -170,7 +170,7 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("grep -q glm5NextPrefillSlicesKey HEAD", text)
         self.assertIn("|SKIP_FORK_TESTS|", text)
         self.assertIn("|WIDE_|FORK_TEST)'", text)
-        self.assertIn("macstudio:lab-ablit-perf/src-main/phase3-binary/", text)
+        self.assertIn('"$STUDIO_SSH":lab-ablit-perf/src-main/phase3-binary/', text)
         self.assertIn("--include='main-a/serve/cb-self-check.json'", text)
 
     def test_launcher_refuses_an_unknown_job_before_ssh(self):
