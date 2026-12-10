@@ -1,0 +1,39 @@
+name: PR Reviewer Script
+
+# Unit tests for scripts/ci/pr_review.py (stdlib only, no network, no secrets).
+on:
+  pull_request:
+    paths:
+      - scripts/ci/pr_review.py
+      - scripts/ci/pr_review_prompt.md
+      - scripts/ci/test_pr_review.py
+      - .github/workflows/pr-reviewer.yml
+      - .github/workflows/pr-reviewer-script.yml
+  push:
+    branches: [main]
+    paths:
+      - scripts/ci/pr_review.py
+      - scripts/ci/pr_review_prompt.md
+      - scripts/ci/test_pr_review.py
+      - .github/workflows/pr-reviewer.yml
+      - .github/workflows/pr-reviewer-script.yml
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: pr-reviewer script tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Compile
+        run: python3 -m py_compile scripts/ci/pr_review.py scripts/ci/test_pr_review.py
+
+      - name: Unit tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/ci -p 'test_pr_review.py' -v

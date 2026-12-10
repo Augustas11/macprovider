@@ -3,7 +3,8 @@ name: PR Reviewer
 # Runs from the default branch (main) when PR Review Request completes, or by hand for one pull request.
 # PR Review Request comes from the pull request, so nothing from it is trusted:
 # - verify finds the open pull request whose head is the run's head SHA (set by GitHub) and decides whether to review it
-# - review runs the OpenCode reviewer on the trusted main checkout with PR metadata and diff fetched from the GitHub API
+# - review runs scripts/ci/pr_review.py (one model call, stdlib Python) on the trusted main checkout with PR metadata
+#   and diff fetched from the GitHub API
 # - hold posts an error status when no review runs for the head: pull requests from forks or bots (a maintainer reads
 #   the commit, then dispatches a review pinned to its SHA), a review request that did not succeed, or a head shared by
 #   several pull requests
@@ -13,8 +14,8 @@ name: PR Reviewer
 # The pr-reviewer commit status is the commit-bound result. Its description starts with "PR #<number>:" and it is
 # pending while a review runs, success when the reviewer found nothing actionable, failure when it found actionable
 # items or the diff could not be reviewed (too large, binary, hidden Unicode), and error when the review run failed or was
-# cancelled, was not run (fork or bot pull request, failed request, shared head), or ended without a confirmed
-# verdict. Dispatch with the head sha re-reviews; add force=true for a commit that already has a success or failure.
+# cancelled, or was not run (fork or bot pull request, failed request, shared head). Dispatch with the head sha
+# re-reviews; add force=true for a commit that already has a success or failure.
 on:
   workflow_run: # zizmor: ignore[dangerous-triggers] the run is only used to find the pull request, see above
     workflows: [PR Review Request]
@@ -34,6 +35,10 @@ on:
         required: false
         type: boolean
         default: false
+      model:
+        description: Optional model id for this review only (overrides the PR_REVIEWER_MODELS variable)
+        required: false
+        type: string
 
 permissions: {}
 
@@ -244,8 +249,8 @@ jobs:
             -f description="PR #$PR_NUMBER: $HOLD_REASON" \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
 
-  # The review runs in three jobs so that opencode, its runtime npm dependencies, and the model never share a runner
-  # with a token that can write: start (pending status, label) -> review (read-only token, API key) -> post.
+  # The review runs in three jobs so that the model API key never shares a runner with a token that can write:
+  # start (pending status, label) -> review (read-only token, API key) -> post (write token, no API key).
   start:
     needs: verify
     if: needs.verify.outputs.review == 'true'
@@ -287,7 +292,7 @@ jobs:
   review:
     needs: [verify, start]
     runs-on: ubuntu-latest
-    timeout-minutes: 28
+    timeout-minutes: 12
     concurrency:
       group: pr-reviewer-${{ needs.verify.outputs.number }}-${{ needs.verify.outputs.sha }}
       cancel-in-progress: true
@@ -296,13 +301,10 @@ jobs:
       pull-requests: read
     outputs:
       skip_reason: ${{ steps.prepare.outputs.skip_reason }}
-      ready: ${{ steps.reviewer.outputs.ready }}
-      parts: ${{ steps.reviewer.outputs.parts }}
+      result: ${{ steps.reviewer.outputs.result }}
     env:
       PR_NUMBER: ${{ needs.verify.outputs.number }}
       RUN_HEAD_SHA: ${{ needs.verify.outputs.sha }}
-      MAX_DIFF_LINES: "6000"
-      MAX_DIFF_BYTES: "250000"
       TRUSTED_AUTHOR: ${{ needs.verify.outputs.trusted }}
 
     steps:
@@ -318,43 +320,6 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-
-      - name: Install opencode
-        run: |
-          set -euo pipefail
-          OPENCODE_VERSION="1.19.4"
-          OPENCODE_ARCHIVE="opencode-linux-x64.tar.gz"
-          OPENCODE_SHA256="849bd6b3d959a1d2ef200ed1634a51c79a45ca236aa26665d75debd694805cce"
-          curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/${OPENCODE_ARCHIVE}" \
-            -o "$RUNNER_TEMP/${OPENCODE_ARCHIVE}"
-          echo "${OPENCODE_SHA256}  $RUNNER_TEMP/${OPENCODE_ARCHIVE}" | sha256sum -c -
-          # Outside $HOME/.opencode: opencode installs packages into that global folder when it exists.
-          bin="$RUNNER_TEMP/reviewer-bin"
-          mkdir -p "$bin"
-          tar -xzf "$RUNNER_TEMP/${OPENCODE_ARCHIVE}" -C "$bin"
-          chmod 755 "$bin/opencode"
-          test -x "$bin/opencode"
-          # opencode downloads ripgrep without a hash check when rg is not on PATH; provide a pinned copy.
-          RG_VERSION="15.1.0"
-          RG_ARCHIVE="ripgrep-${RG_VERSION}-x86_64-unknown-linux-musl.tar.gz"
-          RG_SHA256="1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599"
-          curl -fsSL "https://github.com/BurntSushi/ripgrep/releases/download/${RG_VERSION}/${RG_ARCHIVE}" \
-            -o "$RUNNER_TEMP/${RG_ARCHIVE}"
-          echo "${RG_SHA256}  $RUNNER_TEMP/${RG_ARCHIVE}" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/${RG_ARCHIVE}" -C "$RUNNER_TEMP" --strip-components=1 "ripgrep-${RG_VERSION}-x86_64-unknown-linux-musl/rg"
-          install -m 755 "$RUNNER_TEMP/rg" "$bin/rg"
-          "$bin/rg" --version > /dev/null
-          echo "$bin" >> "$GITHUB_PATH"
-
-      - name: Install pinned reviewer dependencies
-        # opencode installs @opencode-ai/plugin into .opencode at startup. Installing the committed lockfile first,
-        # without lifecycle scripts and before the API key is present, pins every transitive package by integrity hash.
-        working-directory: .opencode
-        run: |
-          set -euo pipefail
-          npm ci --ignore-scripts --no-audit --no-fund
-          # Paths relative to the workspace root, where the reviewer step checks them.
-          (cd .. && sha256sum .opencode/package.json .opencode/package-lock.json) > "$RUNNER_TEMP/opencode-lock.sha256"
 
       - name: Prepare pull request context
         id: prepare
@@ -398,9 +363,10 @@ jobs:
             -H "Accept: application/vnd.github.v3.diff" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/compare/${base_sha}...${head_owner}:${RUN_HEAD_SHA}")"
-          # skip_reason: oversize (too large, truncated, or refused by GitHub), hidden-unicode, or binary (a binary file
-          # that is not a known media or font type, whose content the reviewer cannot see). Each fails the review without
-          # running the model; see the break-glass runbook in AGENTS.md.
+          # skip_reason: oversize (refused or truncated by GitHub), hidden-unicode, or binary (a binary file that is not a
+          # known media or font type, whose content the reviewer cannot see). Each fails the review without running the
+          # model; see the break-glass runbook in AGENTS.md. Diffs over the reviewer's own size budget are cut by
+          # scripts/ci/pr_review.py, which then withholds a clean verdict.
           skip_reason=""
           if [[ "$code" == 406 ]]; then
             skip_reason=oversize
@@ -408,13 +374,9 @@ jobs:
             echo "::error::Fetching the diff for pull request #$PR_NUMBER failed with HTTP $code."
             exit 1
           else
-            # opencode's reader ends a line at a lone CR, which wc and fold do not count; show each one as <CR>.
-            LC_ALL=C perl -pi -e 's/\r(?!\n)/<CR>/g' .pr-review/diff.patch
-            lines="$(wc -l < .pr-review/diff.patch | tr -d ' ')"
-            bytes="$(wc -c < .pr-review/diff.patch | tr -d ' ')"
             files="$(grep -c '^diff --git ' .pr-review/diff.patch || true)"
             changed="$(jq -r '.changed_files // 0' "$pr")"
-            if (( lines > MAX_DIFF_LINES || bytes > MAX_DIFF_BYTES || files < changed )); then
+            if (( files < changed )); then
               skip_reason=oversize
             else
               # Invisible and bidirectional-control characters (Unicode default-ignorable code points and bidi controls).
@@ -441,10 +403,6 @@ jobs:
               skip_reason="hidden-unicode"
             elif [[ "$unknown_binary" == 0 || "$unknown_binary" -gt 1 ]]; then
               skip_reason=binary
-            else
-              # The reviewer's read tool shortens very long lines, so wrap them; nothing past a long line stays hidden.
-              fold -b -w 1000 .pr-review/diff.patch > "$RUNNER_TEMP/diff.folded"
-              mv "$RUNNER_TEMP/diff.folded" .pr-review/diff.patch
             fi
           fi
           echo "skip_reason=$skip_reason" >> "$GITHUB_OUTPUT"
@@ -459,133 +417,14 @@ jobs:
         if: steps.prepare.outputs.skip_reason == ''
         env:
           MALIBU_API_KEY: ${{ secrets.MALIBU_API_KEY }}
-          REVIEWER_MODELS: ${{ vars.PR_REVIEWER_MODELS || vars.PR_REVIEWER_MODEL || 'malibu/deepseek/deepseek-v4.1-flash,malibu/z-ai/glm-5.3,malibu/anthropic/claude-sonnet-5.5' }}
-          OPENCODE_DISABLE_AUTOUPDATE: "1"
-          OPENCODE_DISABLE_DEFAULT_PLUGINS: "1"
-          OPENCODE_DISABLE_MODELS_FETCH: "1"
-          OPENCODE_DISABLE_LSP_DOWNLOAD: "1"
-          OPENCODE_DISABLE_SHARE: "1"
-          OPENCODE_PERMISSION: '{"*":"deny","read":{"*":"allow",".git":"deny",".git/**":"deny","*.env":"deny","*.env.*":"deny","**/.env":"deny","**/.env.*":"deny"},"glob":"allow","grep":"allow","mark-pr-ready":"allow","external_directory":"deny"}'
+          PR_REVIEWER_MODELS: ${{ vars.PR_REVIEWER_MODELS || vars.PR_REVIEWER_MODEL || 'deepseek/deepseek-v4.1-flash' }}
+          PR_REVIEWER_MODEL_OVERRIDE: ${{ inputs.model }}
         run: |
           set -euo pipefail
-          if [[ -z "${MALIBU_API_KEY:-}" ]]; then
-            echo "::error::MALIBU_API_KEY secret is not configured."
-            exit 1
-          fi
-
-          IFS=',' read -r -a raw_models <<< "$REVIEWER_MODELS"
-          models=()
-          for raw in "${raw_models[@]}"; do
-            m="$(printf '%s' "$raw" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-            if [[ -z "$m" ]]; then
-              continue
-            fi
-            if ! [[ "$m" =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$ ]]; then
-              echo "::error::Invalid PR_REVIEWER_MODELS entry: $m"
-              exit 1
-            fi
-            models+=("$m")
-          done
-          if [[ "${#models[@]}" -eq 0 ]]; then
-            echo "::error::PR_REVIEWER_MODELS resolved to an empty list."
-            exit 1
-          fi
-
-          EVENTS_FILE="$RUNNER_TEMP/pr-reviewer-events.jsonl"
-          PARTS_FILE="$RUNNER_TEMP/pr-reviewer-parts.json"
-          PROMPT_FILE="$RUNNER_TEMP/pr-reviewer-prompt.txt"
-          export PR_REVIEW_READY_FILE="$RUNNER_TEMP/pr-reviewer-ready"
-
-          cat <<'EOF' > "$PROMPT_FILE"
-          Review this pull request using the trusted reviewer instructions. Start with `.pr-review/pull-request.json`, `.pr-review/diff.patch`, and `AGENTS.md`. Read relevant `specs/`, `schemas/`, `ops/`, `phase3-binary/`, and nearby default-branch files when relevant to the changed files. Read all of `.pr-review/diff.patch`, paging with offset until a read reports the end of the file (a clean verdict counts only if your reads cover every line); lines longer than 1000 bytes are wrapped. Use only the read, glob, grep, and mark-pr-ready tools. Return only the final review comment in the agent's required output format. Never include progress narration or passed-check summaries.
-          EOF
-
-          # Bounded per-attempt budgets (including 30s SIGKILL backstop per attempt) fit well inside timeout-minutes (28m)
-          # and the 30m pending-staleness window (1800s): attempts 1 and 2 get 300s (5m) each, and attempt 3+ gets 360s (6m)
-          # (worst-case 330 + 330 + 390 = 1050s = 17.5m), so a stalling model fails over promptly.
-          succeeded=false
-          attempt_idx=0
-          for model in "${models[@]}"; do
-            attempt_idx=$((attempt_idx + 1))
-            if (( attempt_idx <= 2 )); then
-              attempt_timeout=300
-            else
-              attempt_timeout=360
-            fi
-            rm -f "$PR_REVIEW_READY_FILE" "$EVENTS_FILE" "$PARTS_FILE"
-            echo "::notice::Attempting PR review with model $model (attempt=${attempt_idx} timeout=${attempt_timeout}s)"
-            attempt_start=$SECONDS
-            attempt_rc=0
-            timeout --kill-after=30s "${attempt_timeout}s" opencode run --agent pr-reviewer -m "$model" --format json < "$PROMPT_FILE" > "$EVENTS_FILE" || attempt_rc=$?
-            elapsed=$((SECONDS - attempt_start))
-            if (( attempt_rc == 0 )); then
-              # Keep every text part: findings written before a later "no findings" part must not be dropped.
-              jq_rc=0
-              jq -s '[.[] | select(.type == "text") | .part.text | select(type == "string" and test("\\S"))]' "$EVENTS_FILE" > "$PARTS_FILE" || jq_rc=$?
-              if (( jq_rc == 0 )) && [[ -s "$PARTS_FILE" ]] && jq -e 'length > 0' "$PARTS_FILE" > /dev/null 2>&1; then
-                succeeded=true
-                echo "::notice::PR review succeeded with model $model (attempt=${attempt_idx} elapsed=${elapsed}s)"
-                break
-              fi
-              attempt_rc=${jq_rc:-1}
-              if (( attempt_rc == 0 )); then
-                attempt_rc=1
-              fi
-            fi
-            echo "::warning::attempt=${attempt_idx} model=${model} rc=${attempt_rc} elapsed=${elapsed}s"
-            continue
-          done
-
-          if [[ "$succeeded" != true ]]; then
-            echo "Pull request reviewer did not produce a final response across all configured models." >&2
-            exit 1
-          fi
-
-          if ! sha256sum -c --quiet "$RUNNER_TEMP/opencode-lock.sha256"; then
-            echo "::error::opencode changed the pinned .opencode dependencies; refusing the result."
-            exit 1
-          fi
-
-          # A clean verdict counts only if the reviewer's completed reads of the diff cover every line. The ranges come
-          # from the read tool's metadata, not from file text or the model; the line count is computed here.
-          diff_lines="$(wc -l < .pr-review/diff.patch | tr -d ' ')"
-          if [[ -s .pr-review/diff.patch && "$(tail -c 1 .pr-review/diff.patch | od -An -tx1 | tr -d ' ')" != 0a ]]; then
-            diff_lines=$((diff_lines + 1))
-          fi
-          covered="$(jq -s '
-              [.[] | select(.type == "tool_use" and .part.tool == "read" and .part.state.status == "completed")
-                | select((.part.state.input.filePath // "") | test("(^|/)\\.pr-review/diff\\.patch$"))
-                | .part.state.metadata.display | select(.lineStart != null and .lineEnd != null)
-                | {from: (.lineStart | tonumber), to: (.lineEnd | tonumber)}]
-              | sort_by(.from)
-              | reduce .[] as $r (0; if $r.from <= . + 1 and $r.to > . then $r.to else . end)
-            ' "$EVENTS_FILE")"
-          read_all=false
-          if [[ "$covered" =~ ^[0-9]+$ ]] && (( covered >= diff_lines )); then
-            read_all=true
-          else
-            echo "::warning::The reviewer read lines 1-${covered:-0} of ${diff_lines} in the diff; a clean verdict will not count."
-          fi
-
-          # Hand the result to the post job through a job output, which reaches it as an environment variable (one
-          # variable is limited to 128 KiB). Output over 90 KB collapses into one truncated part, which is never clean.
-          ready=false
-          [[ -f "$PR_REVIEW_READY_FILE" && "$read_all" == true ]] && ready=true
-          jq -c . "$PARTS_FILE" > "$RUNNER_TEMP/parts.min.json"
-          if (( $(wc -c < "$RUNNER_TEMP/parts.min.json") > 90000 )); then
-            jq -r 'join("\n\n")' "$PARTS_FILE" > "$RUNNER_TEMP/parts.all.txt"
-            keep=60000
-            while :; do
-              head -c "$keep" "$RUNNER_TEMP/parts.all.txt" > "$RUNNER_TEMP/parts.cut.txt"
-              jq -Rsc '[. + "\n\n_(reviewer output truncated)_"]' "$RUNNER_TEMP/parts.cut.txt" > "$RUNNER_TEMP/parts.min.json"
-              (( $(wc -c < "$RUNNER_TEMP/parts.min.json") <= 90000 )) && break
-              keep=$((keep / 2))
-            done
-          fi
-          {
-            echo "ready=$ready"
-            echo "parts=$(base64 -w0 "$RUNNER_TEMP/parts.min.json")"
-          } >> "$GITHUB_OUTPUT"
+          result="$RUNNER_TEMP/pr-review-result.json"
+          python3 scripts/ci/pr_review.py review --out "$result"
+          # The script caps findings and field lengths, so the result stays well under the 128 KiB job output limit.
+          echo "result=$(base64 -w0 "$result")" >> "$GITHUB_OUTPUT"
 
   post:
     needs: [verify, start, review]
@@ -593,6 +432,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       issues: write
       pull-requests: write
       statuses: write
@@ -600,16 +440,19 @@ jobs:
       PR_NUMBER: ${{ needs.verify.outputs.number }}
       RUN_HEAD_SHA: ${{ needs.verify.outputs.sha }}
       READY_LABEL: "reviewer: ready"
-      MAX_DIFF_LINES: "6000"
-      MAX_DIFF_BYTES: "250000"
     steps:
+      - name: Checkout trusted default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          persist-credentials: false
+
       - name: Post review
         env:
           GH_TOKEN: ${{ github.token }}
           REVIEW_RESULT: ${{ needs.review.result }}
           SKIP_REASON: ${{ needs.review.outputs.skip_reason }}
-          REVIEW_READY: ${{ needs.review.outputs.ready }}
-          REVIEW_PARTS: ${{ needs.review.outputs.parts }}
+          REVIEW_RESULT_B64: ${{ needs.review.outputs.result }}
         run: |
           set -euo pipefail
           if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ && "$RUN_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -624,104 +467,12 @@ jobs:
             echo "::error::The review job ended with $REVIEW_RESULT."
             exit 1
           fi
-          if [[ -n "$SKIP_REASON" && ! "$SKIP_REASON" =~ ^(oversize|hidden-unicode|binary)$ ]]; then
-            echo "::error::Unknown skip reason."
-            exit 1
-          fi
-          PARTS_FILE="$RUNNER_TEMP/pr-reviewer-parts.json"
-          if [[ -z "$SKIP_REASON" ]]; then
-            base64 -d <<< "$REVIEW_PARTS" > "$PARTS_FILE"
-            if ! jq -e 'type == "array" and length > 0 and all(.[]; type == "string")' "$PARTS_FILE" > /dev/null; then
-              echo "::error::The review job returned no usable response."
-              exit 1
-            fi
-          fi
-          RESPONSE_FILE="$RUNNER_TEMP/pr-reviewer-response.md"
-          COMMENT_FILE="$RUNNER_TEMP/pr-reviewer-comment.md"
-
-          # Verdicts:
-          # - skip_reason set (oversize, hidden-unicode): failure, a maintainer reviews by hand.
-          # - ready: the reviewer called mark-pr-ready, its last text part is exactly the no-findings sentence, and no
-          #   text part mentions action items or a severity tag. Anything looser fails closed.
-          # - unconfirmed: the no-findings sentence without mark-pr-ready is an error (retryable), not a verdict.
-          # - otherwise failure, and the comment carries every text part so no finding is dropped.
-          verdict=failure
-          if [[ "$SKIP_REASON" == oversize ]]; then
-            printf '## Action items\n- **[high] [violation]** `.pr-review/diff.patch` - **Check:** Automated review size limit. **Why:** The diff exceeds %s lines or %s bytes, or GitHub refused or truncated it, so it was not reviewed. **Action:** A maintainer must review this pull request by hand.\n' \
-              "$MAX_DIFF_LINES" "$MAX_DIFF_BYTES" > "$RESPONSE_FILE"
-          elif [[ "$SKIP_REASON" == binary ]]; then
-            printf '## Action items\n- **[high] [violation]** `.pr-review/diff.patch` - **Check:** Unreviewable binary file. **Why:** The diff contains a binary file that is not a known media or font type, so its content could not be reviewed. **Action:** Replace it with a text form, or a maintainer must review this pull request by hand.\n' \
-              > "$RESPONSE_FILE"
-          elif [[ -n "$SKIP_REASON" ]]; then
-            printf '## Action items\n- **[high] [violation]** `.pr-review/diff.patch` - **Check:** Hidden Unicode. **Why:** The diff, title, or body contains zero-width, bidirectional-control, or tag characters, which can hide content from reviewers, so it was not reviewed. **Action:** Remove those characters, or a maintainer must review this pull request by hand.\n' \
-              > "$RESPONSE_FILE"
+          if [[ -n "$SKIP_REASON" ]]; then
+            python3 scripts/ci/pr_review.py post --skip-reason "$SKIP_REASON"
           else
-            last="$(jq -r 'last' "$PARTS_FILE" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | sed '/^$/d')"
-            clean=false
-            if [[ "$last" == 'No actionable findings.' || "$last" == '`No actionable findings.`' ]] &&
-              ! jq -e 'any(.[]; test("action[ _-]*items?"; "i") or test("\\[(critical|high|medium|low)\\]"; "i"))' "$PARTS_FILE" > /dev/null; then
-              clean=true
-            fi
-            if [[ "$clean" == true && "$REVIEW_READY" == true ]]; then
-              verdict=success
-              printf 'No actionable findings.\n' > "$RESPONSE_FILE"
-            elif [[ "$clean" == true ]]; then
-              verdict=error
-            else
-              jq -r 'join("\n\n")' "$PARTS_FILE" > "$RESPONSE_FILE"
-            fi
-          fi
-
-          if [[ "$verdict" == error ]]; then
-            gh api "repos/$GITHUB_REPOSITORY/statuses/$RUN_HEAD_SHA" -f state=error -f context=pr-reviewer \
-              -f description="PR #$PR_NUMBER: reviewer did not confirm its verdict or read the whole diff; dispatch to retry" \
-              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
-            exit 0
-          fi
-          ready=false
-          [[ "$verdict" == success ]] && ready=true
-
-          head="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')"
-          zwsp="$(printf '\342\200\213')"
-          # Escape every HTML comment opener so nothing can pose as our marker; the real one is the last line.
-          # Break @-mentions and #references with a zero-width space so injected text cannot ping or backlink.
-          # Files, not a pipe into head, so an early-closing reader cannot fail the step under pipefail.
-          SAFE_FILE="$RUNNER_TEMP/pr-reviewer-safe.md"
-          sed -e 's/<!--/\&lt;!--/g' -e "s/@/@${zwsp}/g" -e "s/#\([0-9]\)/#${zwsp}\1/g" -e "s#github\.com/#github.com/${zwsp}#g" -e "s/\([Gg][Hh]\)-\([0-9]\)/\1-${zwsp}\2/g" \
-            "$RESPONSE_FILE" > "$SAFE_FILE"
-          {
-            if [[ "$head" != "$RUN_HEAD_SHA" ]]; then
-              printf '> [!NOTE]\n> Stale: this reviews %s, but the pull request head is now %s.\n\n' "$RUN_HEAD_SHA" "$head"
-            fi
-            # Stay under GitHub's comment size limit.
-            if (( $(wc -c < "$SAFE_FILE") > 60000 )); then
-              head -c 60000 "$SAFE_FILE"
-              printf '\n\n_(truncated)_\n'
-            else
-              cat "$SAFE_FILE"
-            fi
-            printf '\n<!-- pr-reviewer sha=%s ready=%s -->\n' "$RUN_HEAD_SHA" "$ready"
-          } > "$COMMENT_FILE"
-
-          comment_url="$(gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$COMMENT_FILE")"
-
-          if [[ "$ready" == true ]]; then
-            state=success description="PR #$PR_NUMBER: no actionable items"
-          elif [[ "$SKIP_REASON" == oversize ]]; then
-            state=failure description="PR #$PR_NUMBER: diff too large for automated review"
-          elif [[ "$SKIP_REASON" == binary ]]; then
-            state=failure description="PR #$PR_NUMBER: unreviewable binary file"
-          elif [[ -n "$SKIP_REASON" ]]; then
-            state=failure description="PR #$PR_NUMBER: hidden Unicode; not reviewed"
-          else
-            state=failure description="PR #$PR_NUMBER: review found actionable items"
-          fi
-          # The status is the gate, so set it before the informational label.
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$RUN_HEAD_SHA" -f state="$state" -f context=pr-reviewer \
-            -f description="$description" -f target_url="$comment_url" > /dev/null
-          if [[ "$ready" == true && "$head" == "$RUN_HEAD_SHA" ]]; then
-            gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label "$READY_LABEL" ||
-              echo "::warning::Could not add the $READY_LABEL label."
+            result="$RUNNER_TEMP/pr-review-result.json"
+            base64 -d <<< "$REVIEW_RESULT_B64" > "$result"
+            python3 scripts/ci/pr_review.py post --result "$result"
           fi
 
       - name: Mark review errored

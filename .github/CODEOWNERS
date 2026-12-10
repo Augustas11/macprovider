@@ -27,9 +27,9 @@ phase3-binary/catalog/autotune/acknowledged-pricing-moves.json @Augustas11
 .github/CODEOWNERS @Augustas11
 .github/workflows/ci.yml @Augustas11
 # Any workflow can post commit statuses, including the required pr-reviewer
-# status, so every workflow and the reviewer config need owner review.
+# status, so every workflow and the reviewer script and prompt need owner review.
 .github/workflows/** @Augustas11
-.opencode/** @Augustas11
+scripts/ci/pr_review* @Augustas11
 AGENTS.md @Augustas11
 CLAUDE.md @Augustas11
 Makefile @Augustas11
