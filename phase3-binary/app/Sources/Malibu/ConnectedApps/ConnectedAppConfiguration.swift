@@ -105,7 +105,7 @@ enum ConnectedAppConfiguration {
     static let piProviderPackageURL = URL(string: "https://www.npmjs.com/package/@malibu-ai/pi-provider")!
     static let piModelsURL = URL(string: "https://malibu.tech/models")!
     static let piVerifyURL = URL(string: "https://malibu.tech/verify/")!
-    static let piConsoleKeysURL = URL(string: "https://malibu.tech/console/keys/")!
+    static let piConsoleKeysURL = MalibuConsoleLink.keys.url
     static let openCodeToolDisclosure = "For Qwen3 Coder 30B A3B Instruct and Qwen3 30B A3B Instruct 2507, launch with OpenCode 1.17.9 and Malibu's managed profile for model-scoped sampling and tool instructions. Custom agent prompts are preserved. Check the session's actual tool activity before relying on file access or edits. Managed-profile checks do not verify production gateway tool use."
     private static let openCodeQwenModelIDs: Set<String> = [
         "qwen3-coder-30b-a3b-instruct", "qwen3-30b-a3b-instruct-2507",
