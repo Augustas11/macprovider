@@ -1625,7 +1625,7 @@ mainland-provider installer handoff.
   Pearl **v1.8.174**. Artifacts:
   `~/.local/state/macprovider/openrouter-readiness/openrouter-readiness-<run-id>-qwen30-studio-176-wholesale.json`
   (idle + ladder + sat) and
-  `…T130616Z-qwen30-studio-176-wholesale-soak100.json`.
+  `<run-id>-qwen30-studio-176-wholesale-soak100.json`.
   Soak 100@4 **FAIL** 45/100 HTTP 200, **55× 429** `no_provider_available`,
   **0× 503**. Idle 16/16 200 but TTFT p95 6362ms (gate ≤5000). Sat 16@8:
   2×200 + 6×429. Ladder clean only through conc=2; conc=4 sheds 5/8.
