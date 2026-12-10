@@ -4,15 +4,17 @@ name: PR Reviewer
 # PR Review Request comes from the pull request, so nothing from it is trusted:
 # - verify finds the open pull request whose head is the run's head SHA (set by GitHub) and decides whether to review it
 # - review runs the OpenCode reviewer on the trusted main checkout with PR metadata and diff fetched from the GitHub API
-# - hold marks pull requests from authors without write access; a maintainer reviews the diff, then dispatches a review
+# - hold posts an error status when no review runs for the head: pull requests from forks or bots (a maintainer reads
+#   the commit, then dispatches a review pinned to its SHA), a review request that did not succeed, or a head shared by
+#   several pull requests
 # - label keeps "reviewer: ready" in line with the pr-reviewer commit status (informational only; the status is the gate)
 # Pull request code is never checked out or executed.
 #
 # The pr-reviewer commit status is the commit-bound result. Its description starts with "PR #<number>:" and it is
 # pending while a review runs, success when the reviewer found nothing actionable, failure when it found actionable
-# items or the diff is too large for automated review, and error when the review run failed, was cancelled, is
-# waiting for a maintainer (outside author), or ended without a confirmed verdict. Dispatch with force=true re-reviews
-# a commit that already has a success or failure.
+# items or the diff could not be reviewed (too large, hidden Unicode), and error when the review run failed or was
+# cancelled, was not run (fork or bot pull request, failed request, shared head), or ended without a confirmed
+# verdict. Dispatch with the head sha re-reviews; add force=true for a commit that already has a success or failure.
 on:
   workflow_run: # zizmor: ignore[dangerous-triggers] the run is only used to find the pull request, see above
     workflows: [PR Review Request]
@@ -21,6 +23,10 @@ on:
     inputs:
       pr:
         description: Pull request number to review again (same checks as an automatic review)
+        required: true
+        type: string
+      sha:
+        description: Full head commit SHA you read; the review runs only if it is still the pull request head
         required: true
         type: string
       force:
@@ -48,7 +54,8 @@ jobs:
       number: ${{ steps.verify.outputs.number }}
       sha: ${{ steps.verify.outputs.sha }}
       review: ${{ steps.verify.outputs.review }}
-      external: ${{ steps.verify.outputs.external }}
+      trusted: ${{ steps.verify.outputs.trusted }}
+      hold_reason: ${{ steps.verify.outputs.hold_reason }}
 
     steps:
       - name: Find pull request
@@ -57,6 +64,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DISPATCH_PR: ${{ inputs.pr }}
           DISPATCH_FORCE: ${{ inputs.force }}
+          DISPATCH_SHA: ${{ inputs.sha }}
           RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
@@ -89,35 +97,55 @@ jobs:
           fi
           echo "number=$number" >> "$GITHUB_OUTPUT"
 
-          if [[ "$RUN_CONCLUSION" != "success" ]]; then
-            echo "::notice::Not reviewing #$number: PR Review Request ended with $RUN_CONCLUSION."
-            exit 0
-          fi
           if ! jq -e --arg sha "$RUN_HEAD_SHA" '.[0].head.sha == $sha' "$prs" > /dev/null; then
             echo "::notice::Not reviewing #$number: its head moved past this run; the newer push gets its own review."
             exit 0
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$DISPATCH_SHA" != "$RUN_HEAD_SHA" ]]; then
+            echo "::error::The sha input is not the head of #$number ($RUN_HEAD_SHA). Read that commit, then dispatch with its full SHA."
+            exit 1
           fi
           if ! jq -e '(.[0].draft | not)' "$prs" > /dev/null; then
             echo "::notice::Not reviewing #$number: pull request is a draft."
             exit 0
           fi
+          echo "sha=$RUN_HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+          # Every remaining exit leaves a visible status on the head: either a review runs, or hold posts an error.
+          hold() {
+            echo "::notice::Not reviewing #$number: $1"
+            echo "hold_reason=$1" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
 
           # The status lives on the commit, so the commit must be the head of this pull request only. Pull requests
-          # that merely contain the commit (stacked branches) don't count.
-          if ! gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&per_page=100" |
-            jq -se --arg sha "$RUN_HEAD_SHA" --argjson number "$number" '
+          # that merely contain the commit (stacked branches) don't count. An API failure fails this job.
+          open_prs="$RUNNER_TEMP/open-pull-requests.json"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&per_page=100" > "$open_prs"
+          if ! jq -se --arg sha "$RUN_HEAD_SHA" --argjson number "$number" '
               [add[] | select(.state == "open" and .base.ref == "main" and .head.sha == $sha) | .number] == [$number]
-            ' > /dev/null; then
-            echo "::notice::Not reviewing #$number: $RUN_HEAD_SHA is not the head of exactly one open pull request into main."
-            exit 0
+            ' "$open_prs" > /dev/null; then
+            hold "head commit is shared with another open pull request; close the duplicate, then dispatch"
           fi
 
           # One review per pull request and commit. A latest error, or a pending older than 30 minutes, can be retried.
-          read -r state age < <(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$RUN_HEAD_SHA/statuses?per_page=100" |
-            jq -rs --arg prefix "PR #$number:" '
+          statuses="$RUNNER_TEMP/statuses.json"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$RUN_HEAD_SHA/statuses?per_page=100" > "$statuses"
+          read -r state age < <(jq -rs --arg prefix "PR #$number:" '
               [add[] | select(.context == "pr-reviewer" and ((.description // "") | startswith($prefix)))]
               | first // {} | "\(.state // "none") \(if .created_at then (now - (.created_at | fromdateiso8601) | floor) else 0 end)"
-            ')
+            ' "$statuses")
+
+          # A request run that did not succeed (cancelled, skipped edit event, first-time fork awaiting approval) only
+          # leaves a visible error when the head has no review yet; it never replaces an existing result.
+          if [[ "$RUN_CONCLUSION" != "success" ]]; then
+            if [[ "$state" == none ]]; then
+              hold "review request ended $RUN_CONCLUSION; dispatch to review"
+            fi
+            echo "::notice::Not reviewing #$number: PR Review Request ended with $RUN_CONCLUSION."
+            exit 0
+          fi
+
           force=false
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "${DISPATCH_FORCE:-false}" == true ]]; then
             force=true
@@ -127,39 +155,44 @@ jobs:
             exit 0
           fi
 
-          echo "sha=$RUN_HEAD_SHA" >> "$GITHUB_OUTPUT"
-
-          # Automatic reviews run only for authors with write access. A maintainer reads other pull requests first and
-          # then dispatches a review, so outside authors cannot spend the API key or steer the reviewer unattended.
-          association="$(jq -r '.[0].author_association // ""' "$prs")"
-          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]] && [[ "$association" != OWNER && "$association" != MEMBER && "$association" != COLLABORATOR ]]; then
-            echo "::notice::Not reviewing #$number automatically: author association is ${association:-unknown}."
-            echo "external=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          # Automatic reviews run only for branches in this repository opened by a person: only writers can push those
+          # branches. Fork and bot pull requests wait for a maintainer, who reads the head commit and dispatches a review
+          # pinned to its SHA; their title and body are then left out of the reviewer's input.
+          trusted=false
+          if jq -e --arg repo "$GITHUB_REPOSITORY" '.[0].head.repo.full_name == $repo and .[0].user.type == "User"' "$prs" > /dev/null; then
+            trusted=true
+          fi
+          echo "trusted=$trusted" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && "$trusted" != true ]]; then
+            hold "fork or bot pull request; a maintainer must dispatch a review"
           fi
           echo "review=true" >> "$GITHUB_OUTPUT"
 
   hold:
     needs: verify
-    if: needs.verify.outputs.external == 'true'
+    if: needs.verify.outputs.hold_reason != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       statuses: write
     steps:
-      - name: Wait for a maintainer
+      - name: Post not-reviewed status
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.verify.outputs.number }}
           RUN_HEAD_SHA: ${{ needs.verify.outputs.sha }}
+          HOLD_REASON: ${{ needs.verify.outputs.hold_reason }}
         run: |
           set -euo pipefail
           if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ && "$RUN_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Invalid pull request number or head SHA."
             exit 1
           fi
+          if ! [[ "$HOLD_REASON" =~ ^[A-Za-z0-9\ \;\,\._-]{1,110}$ ]]; then
+            HOLD_REASON="not reviewed; dispatch to review"
+          fi
           gh api "repos/$GITHUB_REPOSITORY/statuses/$RUN_HEAD_SHA" -f state=error -f context=pr-reviewer \
-            -f description="PR #$PR_NUMBER: outside author; a maintainer must dispatch PR Reviewer" \
+            -f description="PR #$PR_NUMBER: $HOLD_REASON" \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
 
   review:
@@ -179,8 +212,9 @@ jobs:
       PR_NUMBER: ${{ needs.verify.outputs.number }}
       RUN_HEAD_SHA: ${{ needs.verify.outputs.sha }}
       READY_LABEL: "reviewer: ready"
-      MAX_DIFF_LINES: "20000"
-      MAX_DIFF_BYTES: "1500000"
+      MAX_DIFF_LINES: "6000"
+      MAX_DIFF_BYTES: "250000"
+      TRUSTED_AUTHOR: ${{ needs.verify.outputs.trusted }}
 
     steps:
       - name: Start review
@@ -194,10 +228,13 @@ jobs:
           fi
           gh api "repos/$GITHUB_REPOSITORY/statuses/$RUN_HEAD_SHA" -f state=pending -f context=pr-reviewer \
             -f description="PR #$PR_NUMBER: review in progress" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
-          gh label create "$READY_LABEL" --repo "$GITHUB_REPOSITORY" --color "0E8A16" --description "Automated review found no actionable items" --force
+          # The label is informational; failing to sync it must not fail the review.
+          gh label create "$READY_LABEL" --repo "$GITHUB_REPOSITORY" --color "0E8A16" --description "Automated review found no actionable items" --force ||
+            echo "::warning::Could not create the $READY_LABEL label."
           labels="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json labels --jq '.labels[].name')"
           if grep -Fxq "$READY_LABEL" <<< "$labels"; then
-            gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "$READY_LABEL"
+            gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "$READY_LABEL" ||
+              echo "::warning::Could not remove the $READY_LABEL label."
           fi
 
       - name: Checkout trusted default branch
@@ -242,10 +279,10 @@ jobs:
             exit 1
           fi
 
-          jq '{
+          jq --arg trusted "$TRUSTED_AUTHOR" '{
             number: .number,
-            title: .title,
-            body: .body,
+            title: (if $trusted == "true" then .title else "(omitted: fork or bot pull request)" end),
+            body: (if $trusted == "true" then .body else "(omitted: fork or bot pull request)" end),
             author: .user.login,
             base: .base.ref,
             head: .head.ref
@@ -259,20 +296,31 @@ jobs:
             -H "Accept: application/vnd.github.v3.diff" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/compare/${base_sha}...${head_owner}:${RUN_HEAD_SHA}")"
-          oversize=false
-          if [[ "$code" == 406 || "$code" == 422 ]]; then
-            oversize=true
+          # skip_reason: oversize (too large, truncated, or refused by GitHub) or hidden-unicode. Either fails the
+          # review without running the model; see the break-glass runbook in AGENTS.md.
+          skip_reason=""
+          if [[ "$code" == 406 ]]; then
+            skip_reason=oversize
           elif [[ "$code" != 200 ]]; then
             echo "::error::Fetching the diff for pull request #$PR_NUMBER failed with HTTP $code."
             exit 1
           else
             lines="$(wc -l < .pr-review/diff.patch | tr -d ' ')"
             bytes="$(wc -c < .pr-review/diff.patch | tr -d ' ')"
-            if (( lines > MAX_DIFF_LINES || bytes > MAX_DIFF_BYTES )); then
-              oversize=true
+            files="$(grep -c '^diff --git ' .pr-review/diff.patch || true)"
+            changed="$(jq -r '.changed_files // 0' "$pr")"
+            if (( lines > MAX_DIFF_LINES || bytes > MAX_DIFF_BYTES || files < changed )); then
+              skip_reason=oversize
+            elif LC_ALL=C.UTF-8 grep -qaP '[\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}-\x{2064}\x{2066}-\x{2069}\x{E0000}-\x{E007F}]' \
+              .pr-review/diff.patch .pr-review/pull-request.json; then
+              skip_reason=hidden-unicode
+            else
+              # The reviewer's read tool shortens very long lines, so wrap them; nothing past a long line stays hidden.
+              fold -b -w 1000 .pr-review/diff.patch > "$RUNNER_TEMP/diff.folded"
+              mv "$RUNNER_TEMP/diff.folded" .pr-review/diff.patch
             fi
           fi
-          echo "oversize=$oversize" >> "$GITHUB_OUTPUT"
+          echo "skip_reason=$skip_reason" >> "$GITHUB_OUTPUT"
 
           if [[ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')" != "$RUN_HEAD_SHA" ]]; then
             echo "::error::Pull request #$PR_NUMBER head moved during context preparation; the newer push gets its own review."
@@ -280,10 +328,11 @@ jobs:
           fi
 
       - name: Run pull request reviewer
-        if: steps.prepare.outputs.oversize != 'true'
+        if: steps.prepare.outputs.skip_reason == ''
         env:
           MALIBU_API_KEY: ${{ secrets.MALIBU_API_KEY }}
           REVIEWER_MODEL: ${{ vars.PR_REVIEWER_MODEL || 'malibu/z-ai/glm-5.3' }}
+          OPENCODE_DISABLE_AUTOUPDATE: "1"
           OPENCODE_PERMISSION: '{"*":"deny","read":{"*":"allow",".git":"deny",".git/**":"deny","*.env":"deny","*.env.*":"deny","**/.env":"deny","**/.env.*":"deny"},"glob":"allow","grep":"allow","mark-pr-ready":"allow","external_directory":"deny"}'
         run: |
           set -euo pipefail
@@ -302,7 +351,7 @@ jobs:
           rm -f "$PR_REVIEW_READY_FILE"
 
           opencode run --agent pr-reviewer -m "$REVIEWER_MODEL" --format json > "$EVENTS_FILE" <<'EOF'
-          Review this pull request using the trusted reviewer instructions. Start with `.pr-review/pull-request.json`, `.pr-review/diff.patch`, and `AGENTS.md`. Read relevant `specs/`, `schemas/`, `ops/`, `phase3-binary/`, and nearby default-branch files when relevant to the changed files. Read all of `.pr-review/diff.patch`, paging through it if a read returns only part of it. Use only the read, glob, grep, and mark-pr-ready tools. Return only the final review comment in the agent's required output format. Never include progress narration or passed-check summaries.
+          Review this pull request using the trusted reviewer instructions. Start with `.pr-review/pull-request.json`, `.pr-review/diff.patch`, and `AGENTS.md`. Read relevant `specs/`, `schemas/`, `ops/`, `phase3-binary/`, and nearby default-branch files when relevant to the changed files. Read all of `.pr-review/diff.patch`, paging through it if a read returns only part of it; lines longer than 1000 bytes are wrapped. Use only the read, glob, grep, and mark-pr-ready tools. Return only the final review comment in the agent's required output format. Never include progress narration or passed-check summaries.
           EOF
 
           # Keep every text part: findings written before a later "no findings" part must not be dropped.
@@ -315,7 +364,7 @@ jobs:
       - name: Post review
         env:
           GH_TOKEN: ${{ github.token }}
-          OVERSIZE: ${{ steps.prepare.outputs.oversize }}
+          SKIP_REASON: ${{ steps.prepare.outputs.skip_reason }}
         run: |
           set -euo pipefail
           PARTS_FILE="$RUNNER_TEMP/pr-reviewer-parts.json"
@@ -323,20 +372,23 @@ jobs:
           COMMENT_FILE="$RUNNER_TEMP/pr-reviewer-comment.md"
 
           # Verdicts:
-          # - oversize: failure, a maintainer reviews by hand.
+          # - skip_reason set (oversize, hidden-unicode): failure, a maintainer reviews by hand.
           # - ready: the reviewer called mark-pr-ready, its last text part is exactly the no-findings sentence, and no
-          #   text part mentions action items. Anything looser fails closed.
+          #   text part mentions action items or a severity tag. Anything looser fails closed.
           # - unconfirmed: the no-findings sentence without mark-pr-ready is an error (retryable), not a verdict.
           # - otherwise failure, and the comment carries every text part so no finding is dropped.
           verdict=failure
-          if [[ "$OVERSIZE" == true ]]; then
-            printf '## Action items\n- **[high] [violation]** `.pr-review/diff.patch` - **Check:** Automated review size limit. **Why:** The diff exceeds %s lines or %s bytes, or GitHub refused to render it, so it was not reviewed. **Action:** A maintainer must review this pull request by hand.\n' \
+          if [[ "$SKIP_REASON" == oversize ]]; then
+            printf '## Action items\n- **[high] [violation]** `.pr-review/diff.patch` - **Check:** Automated review size limit. **Why:** The diff exceeds %s lines or %s bytes, or GitHub refused or truncated it, so it was not reviewed. **Action:** A maintainer must review this pull request by hand.\n' \
               "$MAX_DIFF_LINES" "$MAX_DIFF_BYTES" > "$RESPONSE_FILE"
+          elif [[ -n "$SKIP_REASON" ]]; then
+            printf '## Action items\n- **[high] [violation]** `.pr-review/diff.patch` - **Check:** Hidden Unicode. **Why:** The diff, title, or body contains zero-width, bidirectional-control, or tag characters, which can hide content from reviewers, so it was not reviewed. **Action:** Remove those characters, or a maintainer must review this pull request by hand.\n' \
+              > "$RESPONSE_FILE"
           else
             last="$(jq -r 'last' "$PARTS_FILE" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | sed '/^$/d')"
             clean=false
             if [[ "$last" == 'No actionable findings.' || "$last" == '`No actionable findings.`' ]] &&
-              ! jq -e 'any(.[]; test("action[ _-]*items?"; "i"))' "$PARTS_FILE" > /dev/null; then
+              ! jq -e 'any(.[]; test("action[ _-]*items?"; "i") or test("\\[(critical|high|medium|low)\\]"; "i"))' "$PARTS_FILE" > /dev/null; then
               clean=true
             fi
             if [[ "$clean" == true && -f "$RUNNER_TEMP/pr-reviewer-ready" ]]; then
@@ -359,30 +411,40 @@ jobs:
           [[ "$verdict" == success ]] && ready=true
 
           head="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')"
+          zwsp="$(printf '\342\200\213')"
           {
             if [[ "$head" != "$RUN_HEAD_SHA" ]]; then
               printf '> [!NOTE]\n> Stale: this reviews %s, but the pull request head is now %s.\n\n' "$RUN_HEAD_SHA" "$head"
             fi
-            # Drop anything in the response that looks like our marker; the real one is the last line.
-            # Neutralize @-mentions with a zero-width space so injected text cannot ping people.
-            { grep -viE '<!--[[:space:]]*pr-reviewer' "$RESPONSE_FILE" || true; } | sed $'s/@/@\u200b/g'
+            # Drop every HTML comment opener so nothing can pose as our marker; the real one is the last line.
+            # Break @-mentions and #references with a zero-width space so injected text cannot ping or backlink.
+            # Stay under GitHub's comment size limit.
+            { grep -vF '<!--' "$RESPONSE_FILE" || true; } |
+              sed -e "s/@/@${zwsp}/g" -e "s/#\([0-9]\)/#${zwsp}\1/g" | head -c 60000
+            if (( $(wc -c < "$RESPONSE_FILE") > 60000 )); then
+              printf '\n\n_(truncated)_\n'
+            fi
             printf '\n<!-- pr-reviewer sha=%s ready=%s -->\n' "$RUN_HEAD_SHA" "$ready"
           } > "$COMMENT_FILE"
 
           comment_url="$(gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$COMMENT_FILE")"
-          if [[ "$ready" == true && "$head" == "$RUN_HEAD_SHA" ]]; then
-            gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label "$READY_LABEL"
-          fi
 
           if [[ "$ready" == true ]]; then
             state=success description="PR #$PR_NUMBER: no actionable items"
-          elif [[ "$OVERSIZE" == true ]]; then
+          elif [[ "$SKIP_REASON" == oversize ]]; then
             state=failure description="PR #$PR_NUMBER: diff too large for automated review"
+          elif [[ -n "$SKIP_REASON" ]]; then
+            state=failure description="PR #$PR_NUMBER: hidden Unicode; not reviewed"
           else
             state=failure description="PR #$PR_NUMBER: review found actionable items"
           fi
+          # The status is the gate, so set it before the informational label.
           gh api "repos/$GITHUB_REPOSITORY/statuses/$RUN_HEAD_SHA" -f state="$state" -f context=pr-reviewer \
             -f description="$description" -f target_url="$comment_url" > /dev/null
+          if [[ "$ready" == true && "$head" == "$RUN_HEAD_SHA" ]]; then
+            gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label "$READY_LABEL" ||
+              echo "::warning::Could not add the $READY_LABEL label."
+          fi
 
       - name: Mark review errored
         if: failure() || cancelled()

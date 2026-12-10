@@ -93,7 +93,20 @@ scripts/ops/pearl-runtime.sh status        # Pearl runtime train
 - **Every change goes through a PR.** `main` is protected (required checks, no direct pushes, admins included), so docs-only changes also land by PR.
 - **One campaign, one PR.** Check `gh pr list --state open --search "<issue>"` before opening a new PR; freeze green campaign PRs.
 - **Every PR needs a 4-lane audit** (code, security, architecture, adversarial verifier; 0 CRITICAL/HIGH/MEDIUM) before merge; give sensitive paths the closest scrutiny: `phase4-coordinator/internal/{billing,buyer,auth,payout,requestlog}/` and `phase5-gateway/internal/{router,auth,settlement}/`. This repo is public: store audit write-ups only in private `macprovider-internal` and never post audit summaries or findings on GitHub.
-- **Merge gate:** both required checks, `ci-required` and `pr-reviewer`, must be `SUCCESS`, and `gh pr view <num> --comments` must show no unaddressed bot findings. The `pr-reviewer` commit status is the gate; the `reviewer: ready` label is informational. To re-review a commit (false positive, or a `failure`/`error`), run `gh workflow run pr-reviewer.yml -f pr=<num> -f force=true`; evidence for the bot goes in the PR description, since it does not read comments. PRs from authors without write access get an `error` status until a maintainer reads the diff and dispatches a review.
-- **Break-glass (reviewer outage only):** if `pr-reviewer` cannot run (model API down, key out of balance), an admin removes `pr-reviewer` from `main`'s required checks with `gh api`, merges after `ci-required` and the private audit pass, restores the required check immediately, and records the event in `macprovider-internal`.
+- **Merge gate:** both required checks, `ci-required` and `pr-reviewer`, must be `SUCCESS`, the ruleset's approval and code-owner review must pass, and `gh pr view <num> --comments` must show no unaddressed bot findings. The `pr-reviewer` commit status is the gate; the `reviewer: ready` label is informational. Every new head (including "Update branch") gets a fresh review.
+  - **No status, `error`, or a wrong `failure`:** read the head commit, then run
+    `gh workflow run pr-reviewer.yml -f pr=<num> -f sha=<full head sha>` (add `-f force=true` when the commit already
+    has a `success`/`failure`). The review runs only if `sha` is still the head. Fork PRs and bot PRs (Dependabot,
+    automation) are never reviewed automatically and always need this dispatch; drafts are skipped until ready.
+  - **Evidence for the bot** goes in the PR description (it does not read comments) and must be public-safe facts
+    only: test commands and results, spec references. Never paste audit content, security analysis, or internal
+    details; if a rebuttal needs those, use break-glass.
+  - **Break-glass** (admin only; reviewer outage, diff too large or refused, hidden-Unicode false alarm, or a
+    false positive that survives a forced re-review): review the PR by hand, then remove the check, merge, and
+    restore it immediately; record the event privately.
+    `gh api -X PATCH repos/MalibuAI/malibu-apple/branches/main/protection/required_status_checks --input - <<< '{"strict":false,"checks":[{"context":"ci-required","app_id":15368}]}'`
+    then after the merge
+    `gh api -X PATCH repos/MalibuAI/malibu-apple/branches/main/protection/required_status_checks --input - <<< '{"strict":false,"checks":[{"context":"ci-required","app_id":15368},{"context":"pr-reviewer","app_id":15368}]}'`
+    and confirm with `gh api repos/MalibuAI/malibu-apple/branches/main/protection/required_status_checks`.
 - **Hardware / Studio campaigns:** Measure the end-to-end goal metric first; hold a paused Studio window through quick fixes instead of restore-fix-re-pause; speed (>=95% of reference) is part of done for every model port (`docs/runbooks/lab-campaign-loop.md`).
 - **No expiry dates on live features** and **proven changes ship enabled by default**.

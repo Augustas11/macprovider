@@ -7,11 +7,9 @@ on:
     branches: [main]
     types: [opened, reopened, synchronize, ready_for_review, edited]
 
+# No concurrency group: cancelling a run here (for example by a quick title edit after a push) would leave the head
+# without a review. PR Reviewer ignores runs whose head has moved.
 permissions: {}
-
-concurrency:
-  group: pr-review-request-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
 
 jobs:
   request:
