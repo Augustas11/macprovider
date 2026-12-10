@@ -287,7 +287,7 @@ jobs:
   review:
     needs: [verify, start]
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 28
     concurrency:
       group: pr-reviewer-${{ needs.verify.outputs.number }}-${{ needs.verify.outputs.sha }}
       cancel-in-progress: true
@@ -500,11 +500,22 @@ jobs:
           Review this pull request using the trusted reviewer instructions. Start with `.pr-review/pull-request.json`, `.pr-review/diff.patch`, and `AGENTS.md`. Read relevant `specs/`, `schemas/`, `ops/`, `phase3-binary/`, and nearby default-branch files when relevant to the changed files. Read all of `.pr-review/diff.patch`, paging with offset until a read reports the end of the file (a clean verdict counts only if your reads cover every line); lines longer than 1000 bytes are wrapped. Use only the read, glob, grep, and mark-pr-ready tools. Return only the final review comment in the agent's required output format. Never include progress narration or passed-check summaries.
           EOF
 
+          # Tiered per-attempt budgets fit inside timeout-minutes (28m) and the 30m pending-staleness window:
+          # primary gets 900s (15m) for large diffs, fallback 1 gets 360s (6m), fallback 2+ gets 300s (5m).
           succeeded=false
+          attempt_idx=0
           for model in "${models[@]}"; do
+            if (( attempt_idx == 0 )); then
+              attempt_timeout=900
+            elif (( attempt_idx == 1 )); then
+              attempt_timeout=360
+            else
+              attempt_timeout=300
+            fi
+            attempt_idx=$((attempt_idx + 1))
             rm -f "$PR_REVIEW_READY_FILE" "$EVENTS_FILE" "$PARTS_FILE"
-            echo "::notice::Attempting PR review with model $model"
-            if timeout 360s opencode run --agent pr-reviewer -m "$model" --format json < "$PROMPT_FILE" > "$EVENTS_FILE"; then
+            echo "::notice::Attempting PR review with model $model (timeout ${attempt_timeout}s)"
+            if timeout --kill-after=30s "${attempt_timeout}s" opencode run --agent pr-reviewer -m "$model" --format json < "$PROMPT_FILE" > "$EVENTS_FILE"; then
               # Keep every text part: findings written before a later "no findings" part must not be dropped.
               if jq -s '[.[] | select(.type == "text") | .part.text | select(type == "string" and test("\\S"))]' "$EVENTS_FILE" > "$PARTS_FILE" && jq -e 'length > 0' "$PARTS_FILE" > /dev/null; then
                 succeeded=true
