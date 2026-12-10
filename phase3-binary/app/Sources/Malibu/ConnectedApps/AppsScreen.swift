@@ -88,7 +88,7 @@ struct AppsScreen: View {
         }
 
         var supportsThisMac: Bool { localHarness != nil }
-        var supportsNetwork: Bool { connectedApp != nil || self == .claudeCode }
+        var supportsNetwork: Bool { connectedApp != nil || self == .claudeCode || self == .pi }
     }
 
     @ObservedObject var workspace: TerminalWorkspace
@@ -306,6 +306,8 @@ struct AppsScreen: View {
                         Text("\(selectedApp.rawValue) connects directly to This Mac's local OpenAI endpoint. Switch to This Mac above to launch it.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
+                    } else if selectedApp == .pi {
+                        piNetworkActivationBody
                     } else {
                         networkActivationBody
                     }
@@ -373,6 +375,23 @@ struct AppsScreen: View {
              : "Customer work keeps priority; local requests never count as earnings.")
             .font(.caption)
             .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder
+    private var piNetworkActivationBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(ConnectedAppConfiguration.piProviderSummary)
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 14) {
+                Link("Get API key", destination: ConnectedAppConfiguration.piConsoleKeysURL)
+                Link("Models", destination: ConnectedAppConfiguration.piModelsURL)
+                Link("Verify TEE", destination: ConnectedAppConfiguration.piVerifyURL)
+                Link("npm package", destination: ConnectedAppConfiguration.piProviderPackageURL)
+            }
+            .font(.caption)
+        }
+        .accessibilityIdentifier("malibu.apps.pi.network-summary")
     }
 
     @ViewBuilder
@@ -488,8 +507,77 @@ struct AppsScreen: View {
                 .accessibilityIdentifier("malibu.local-api-quick-connect")
             }
         } else if target == .network && selectedApp.supportsNetwork {
-            ShellPanel("3. Launch \(selectedApp.rawValue) on Malibu Network") {
-                if selectedApp == .cursor {
+            ShellPanel(selectedApp == .pi ? "3. Set up Pi on Malibu Network" : "3. Launch \(selectedApp.rawValue) on Malibu Network") {
+                if selectedApp == .pi {
+                    VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("1. Install the native provider")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                copyButton(id: "pi-install", label: "Copy install", text: ConnectedAppConfiguration.piInstallCommand)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .accessibilityIdentifier("malibu.apps.pi.copy-install")
+                            }
+                            Text(ConnectedAppConfiguration.piInstallCommand)
+                                .font(.system(.caption2, design: .monospaced))
+                                .textSelection(.enabled)
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("2. Authenticate inside pi (or export MALIBU_API_KEY)")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                copyButton(id: "pi-login", label: "Copy /login", text: ConnectedAppConfiguration.piLoginCommand)
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .accessibilityIdentifier("malibu.apps.pi.copy-login")
+                            }
+                            Text(ConnectedAppConfiguration.piLoginCommand)
+                                .font(.system(.caption2, design: .monospaced))
+                                .textSelection(.enabled)
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color(nsColor: .textBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                        }
+
+                        HStack(spacing: 10) {
+                            Button("Open Terminal", systemImage: "terminal") {
+                                if let active = tabs.add(.shell, customTitle: "Pi · Network") {
+                                    if let folder = validatedWorkspaceFolder() {
+                                        active.workingDirectory = folder
+                                    }
+                                    if !active.started {
+                                        active.start(executable: nil, model: nil, loginPath: nil)
+                                    }
+                                }
+                                workspace.showingSetupOnly = false
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(tabs.sessions.count >= TerminalTabs.limit)
+                            .accessibilityIdentifier("malibu.apps.pi.open-terminal")
+
+                            if resolvedExecutable(for: .pi) == nil {
+                                Button("Locate Pi CLI…") {
+                                    chooseCustomExecutable(for: .pi)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+
+                            Spacer()
+
+                            Link("Integration guide", destination: ConnectedAppConfiguration.piProviderDocsURL)
+                                .font(.caption)
+                        }
+                    }
+                } else if selectedApp == .cursor {
                     Text(ConnectedAppConfiguration.cursorDisclosure)
                         .font(.caption)
                     Text(ConnectedAppConfiguration.cursorSetup)
@@ -568,10 +656,12 @@ struct AppsScreen: View {
                     }
                     .font(.caption)
                 }
-                Text(connectedStore.status)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("connected-apps-status")
+                if selectedApp != .pi {
+                    Text(connectedStore.status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("connected-apps-status")
+                }
             }
         }
     }

@@ -72,4 +72,15 @@ final class LocalAPIHarnessTests: XCTestCase {
         let cursor = LocalAPIHarness.cursor.launchSpec(baseURL: "http://127.0.0.1:8080", model: hostileModel).shellOneLiner
         XCTAssertFalse(cursor.contains("\n"))
     }
+
+    func testPiCodingAppSupportsMalibuNetworkNativeProvider() {
+        XCTAssertTrue(AppsScreen.CodingAppChoice.pi.supportsThisMac)
+        XCTAssertTrue(AppsScreen.CodingAppChoice.pi.supportsNetwork)
+        XCTAssertEqual(ConnectedAppConfiguration.piProviderPackage, "@malibu-ai/pi-provider")
+        XCTAssertEqual(ConnectedAppConfiguration.piInstallCommand, "pi install npm:@malibu-ai/pi-provider")
+        XCTAssertEqual(ConnectedAppConfiguration.piLoginCommand, "/login malibu")
+        XCTAssertEqual(ConnectedAppConfiguration.piProviderPackageURL.absoluteString, "https://www.npmjs.com/package/@malibu-ai/pi-provider")
+        XCTAssertEqual(ConnectedAppConfiguration.piModelsURL.absoluteString, "https://malibu.tech/models")
+        XCTAssertEqual(ConnectedAppConfiguration.piVerifyURL.absoluteString, "https://malibu.tech/verify/")
+    }
 }
