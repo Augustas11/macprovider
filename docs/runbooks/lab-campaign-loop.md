@@ -24,7 +24,7 @@ for that e2e, proven on a locally built CLI before anyone waits on GitHub.
    Further e2e findings belong on this PR, not a new branch.
 2. Sync sources to the Studio (or build there). Install identity is irrelevant.
    ```bash
-   ssh macstudio 'cd /Users/a1/<worktree>/phase3-binary && \
+   ssh <server-host> 'cd <home-dir>/<worktree>/phase3-binary && \
      swift build -c release --product macprovider-cli'
    ```
 3. Serve on an **isolated loopback** (`127.0.0.1`, a non-8080 port, `--no-join`
