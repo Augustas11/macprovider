@@ -98,7 +98,7 @@ Lab binary: Studio local release build | off-train package <tag>
 Lab target: isolated 127.0.0.1:<port> (live 8080 untouched: yes/no)
 E2E command: <exact>
 Lab result: PASS / FAIL / in progress
-Freeze audit: not started | 0C/0H/0M <date>
+Freeze audit: not started | done (record kept privately, never in this public PR)
 Ready to land: no until lab PASS + freeze audit
 Buyer flags in this PR: unchanged / listed
 ```
@@ -108,7 +108,8 @@ Ready-for-review means lab PASS + freeze audit. Auto-merge-when-CI-green does
 whose lab checklist is still red.
 
 Evidence-only markdown after the code has already landed (runbook, decision
-log) goes direct to `origin/main`. Do not open a docs PR. Do not wait for CI.
+log) lands by its own small PR: `main` is protected and accepts no direct
+pushes.
 
 ## What one campaign may include
 
