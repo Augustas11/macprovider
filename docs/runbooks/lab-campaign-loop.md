@@ -40,12 +40,11 @@ for that e2e, proven on a locally built CLI before anyone waits on GitHub.
    branch.
 5. If it fails: change code, rebuild locally, re-run. Push commits to the
    draft PR. Do not merge. Do not cut a signed CLI. Do not Pearl-apply.
-6. Four-lane audits (code, security, architecture, adversarial verifier; Claude subagents or GLM via pi, see `AGENTS.md` merge rules) run **once**, on the freeze diff, after
-   the lab e2e PASSes and `pr-reviewer` passes on the freeze head (see the
-   freeze order below). Not per commit. Not on an incomplete slice.
-7. Mark the PR ready once the lab e2e PASSes (the reviewer skips drafts). It
-   lands only when the campaign checklist in the PR body is green. CI green is
-   not the merge gate.
+6. Mark the PR ready once the lab e2e PASSes (the reviewer skips drafts).
+7. Four-lane audits (code, security, architecture, adversarial verifier; Claude subagents or GLM via pi, see `AGENTS.md` merge rules) run **once**, on the freeze diff, after
+   `pr-reviewer` passes on the freeze head (see the freeze order below). Not
+   per commit. Not on an incomplete slice. The PR lands only when the campaign
+   checklist in the PR body is green. CI green is not the merge gate.
 
 ### Loop B — production land (once)
 

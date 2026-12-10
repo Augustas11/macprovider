@@ -12,7 +12,7 @@ name: PR Reviewer
 #
 # The pr-reviewer commit status is the commit-bound result. Its description starts with "PR #<number>:" and it is
 # pending while a review runs, success when the reviewer found nothing actionable, failure when it found actionable
-# items or the diff could not be reviewed (too large, hidden Unicode), and error when the review run failed or was
+# items or the diff could not be reviewed (too large, binary, hidden Unicode), and error when the review run failed or was
 # cancelled, was not run (fork or bot pull request, failed request, shared head), or ended without a confirmed
 # verdict. Dispatch with the head sha re-reviews; add force=true for a commit that already has a success or failure.
 on:
@@ -306,6 +306,13 @@ jobs:
       TRUSTED_AUTHOR: ${{ needs.verify.outputs.trusted }}
 
     steps:
+      - name: Refuse re-runs
+        run: |
+          if [[ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]]; then
+            echo "::error::Re-running pr-reviewer jobs is not supported; dispatch a new review instead (see AGENTS.md)."
+            exit 1
+          fi
+
       - name: Checkout trusted default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -401,6 +408,8 @@ jobs:
             echo "::error::Fetching the diff for pull request #$PR_NUMBER failed with HTTP $code."
             exit 1
           else
+            # opencode's reader ends a line at a lone CR, which wc and fold do not count; show each one as <CR>.
+            LC_ALL=C perl -pi -e 's/\r(?!\n)/<CR>/g' .pr-review/diff.patch
             lines="$(wc -l < .pr-review/diff.patch | tr -d ' ')"
             bytes="$(wc -c < .pr-review/diff.patch | tr -d ' ')"
             files="$(grep -c '^diff --git ' .pr-review/diff.patch || true)"
@@ -414,13 +423,16 @@ jobs:
               # presentation selector (U+FE0F) or joiner (U+200D) is allowed only right after an emoji.
               hidden=0
               grep -aE '^\+' .pr-review/diff.patch > "$RUNNER_TEMP/added-lines.txt" || true
-              emoji='\x{00A9}\x{00AE}\x{203C}-\x{3299}\x{1F000}-\x{1FAFF}'
-              LC_ALL=C.UTF-8 grep -qaP "[\x{00AD}\x{034F}\x{061C}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180B}-\x{180F}\x{200B}\x{200C}\x{200E}\x{200F}\x{2028}-\x{202E}\x{2060}-\x{206F}\x{3164}\x{FE00}-\x{FE0E}\x{FEFF}\x{FFA0}\x{FFF0}-\x{FFF8}\x{1BCA0}-\x{1BCA3}\x{1D173}-\x{1D17A}\x{E0000}-\x{E0FFF}]|(?<![${emoji}])\x{FE0F}|(?<![${emoji}\x{FE0F}])\x{200D}|\x{200D}(?![${emoji}])" \
+              if ! printf '\342\235\244a' | LC_ALL=C.UTF-8 grep -qP '^\p{Extended_Pictographic}(?!\p{Extended_Pictographic})'; then
+                echo "::error::grep -P lacks Unicode Extended_Pictographic support; the hidden-Unicode check cannot run."
+                exit 1
+              fi
+              LC_ALL=C.UTF-8 grep -qaP "[\x{00AD}\x{034F}\x{061C}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180B}-\x{180F}\x{200B}\x{200C}\x{200E}\x{200F}\x{2028}-\x{202E}\x{2060}-\x{206F}\x{3164}\x{FE00}-\x{FE0E}\x{FEFF}\x{FFA0}\x{FFF0}-\x{FFF8}\x{1BCA0}-\x{1BCA3}\x{1D173}-\x{1D17A}\x{E0000}-\x{E0FFF}]|(?<!\p{Extended_Pictographic})(?<![0-9#*])\x{FE0F}|(?<=[0-9#*])\x{FE0F}(?!\x{20E3})|(?<![\p{Extended_Pictographic}\x{FE0F}])\x{200D}|\x{200D}(?!\p{Extended_Pictographic})" \
                 "$RUNNER_TEMP/added-lines.txt" .pr-review/pull-request.json || hidden=$?
               # Allowed: known media/font types added or changed, and any deletion. The whole line must match.
               grep -aE '^Binary files ' .pr-review/diff.patch > "$RUNNER_TEMP/binary-files.txt" || true
               unknown_binary=0
-              grep -viE '^Binary files ((a/.+|/dev/null) and b/.+\.(png|jpe?g|gif|webp|avif|ico|icns|bmp|tiff?|pdf|woff2?|ttf|otf|eot|mp3|mp4|m4a|wav|webm|mov)|a/.+ and /dev/null) differ$' \
+              grep -viP '^Binary files (("?a/.+"?|/dev/null) and "?b/.+\.(png|jpe?g|gif|webp|avif|ico|icns|bmp|tiff?|pdf|woff2?|ttf|otf|eot|mp3|mp4|m4a|wav|webm|mov)"?|"?a/(?:(?! and "?b/).)+"? and /dev/null) differ$' \
                 "$RUNNER_TEMP/binary-files.txt" > /dev/null || unknown_binary=$?
             fi
             if [[ -n "$skip_reason" ]]; then
@@ -627,7 +639,7 @@ jobs:
           # Break @-mentions and #references with a zero-width space so injected text cannot ping or backlink.
           # Files, not a pipe into head, so an early-closing reader cannot fail the step under pipefail.
           SAFE_FILE="$RUNNER_TEMP/pr-reviewer-safe.md"
-          sed -e 's/<!--/\&lt;!--/g' -e "s/@/@${zwsp}/g" -e "s/#\([0-9]\)/#${zwsp}\1/g" -e "s#github\.com/#github.com/${zwsp}#g" \
+          sed -e 's/<!--/\&lt;!--/g' -e "s/@/@${zwsp}/g" -e "s/#\([0-9]\)/#${zwsp}\1/g" -e "s#github\.com/#github.com/${zwsp}#g" -e "s/GH-\([0-9]\)/GH-${zwsp}\1/g" \
             "$RESPONSE_FILE" > "$SAFE_FILE"
           {
             if [[ "$head" != "$RUN_HEAD_SHA" ]]; then
