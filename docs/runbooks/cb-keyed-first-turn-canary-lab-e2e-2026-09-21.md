@@ -28,9 +28,9 @@ No buyer keys, no conversation-key values beyond lab prefixes, no live
 
 | Role | Path | SHA-256 | Identity |
 | --- | --- | --- | --- |
-| Isolated lab CLI | `/Users/a1/macprovider-cb-keyed-canary/phase3-binary/.build/release/macprovider-cli` | `12de60d0c0462b9452fd59fa8dfc29dd274039a810f3d90b250da02853051b01` | `swift build -c release --product macprovider-cli`; `--version` still `1.8.123` |
+| Isolated lab CLI | `<home-dir>/macprovider-cb-keyed-canary/phase3-binary/.build/release/macprovider-cli` | `12de60d0c0462b9452fd59fa8dfc29dd274039a810f3d90b250da02853051b01` | `swift build -c release --product macprovider-cli`; `--version` still `1.8.123` |
 | Isolated serve | PID **39458** | same SHA | `--port 18084 --no-join --no-idle-prewarm --continuous-batching canary --max-batch 4 --paged-kv-enabled` |
-| Live 8080 | `/Users/a1/macprovider/macprovider-cli` | `27a8ceac…` | PID **24569** throughout; not swapped |
+| Live 8080 | `<home-dir>/macprovider/macprovider-cli` | `27a8ceac…` | PID **24569** throughout; not swapped |
 
 ## Load-time attach (8B)
 

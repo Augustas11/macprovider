@@ -15,4 +15,4 @@ r015 step '--only-cell s4-p1536-o512 --phase matrix' start 2026-10-19T02:03:57Z
 r015 step '--only-cell s4-p1536-o512 --phase matrix' rc=0 end 2026-10-19T02:27:37Z lines=     133
 r015 step '--phase sustained' start 2026-10-19T02:27:37Z
 r015 step '--phase sustained' rc=0 end 2026-10-19T03:04:00Z lines=     169
-a0acbd83c625f970ef2f3a89fc76ab5315ae61561afe0240447bb708d2768b10  /Users/a1/lab-glm53-r015v2/window-20261019T010258Z/r015-glm53.jsonl
+a0acbd83c625f970ef2f3a89fc76ab5315ae61561afe0240447bb708d2768b10  <home-dir>/lab-glm53-r015v2/window-20261019T010258Z/r015-glm53.jsonl

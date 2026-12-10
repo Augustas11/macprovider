@@ -32,8 +32,8 @@ prompts, no conversation keys, no bearer headers.
 
 | Role | Path | SHA-256 | Identity |
 | --- | --- | --- | --- |
-| 8k smoke + 30-cycle lab CLI | `/Users/a1/.local/state/kvs-01a/run-v013/macprovider-cli` | `9be5e2f18f0c7db0a11253480f511b5ab2641f0df3ef6d872c2175a47c74d5f0` | worktree build of `origin/main` `@711f46bf` (#1655 1 GiB ceiling); `--version` still `1.8.123` |
-| Packaged Studio canary | `/Users/a1/macprovider/macprovider-cli` | `7bd43fe8582206043b70e95b8bc232eb0826511832fc43ff0ffe91555c92ac60` | `Augustas11/macprovider:v1.8.172@c512d342b1df6c495afeabbe49eaca74a98107c4` (256 MiB promotion hard cap; not used for 8k) |
+| 8k smoke + 30-cycle lab CLI | `<home-dir>/.local/state/kvs-01a/run-v013/macprovider-cli` | `9be5e2f18f0c7db0a11253480f511b5ab2641f0df3ef6d872c2175a47c74d5f0` | worktree build of `origin/main` `@711f46bf` (#1655 1 GiB ceiling); `--version` still `1.8.123` |
+| Packaged Studio canary | `<home-dir>/macprovider/macprovider-cli` | `7bd43fe8582206043b70e95b8bc232eb0826511832fc43ff0ffe91555c92ac60` | `Augustas11/macprovider:v1.8.172@c512d342b1df6c495afeabbe49eaca74a98107c4` (256 MiB promotion hard cap; not used for 8k) |
 
 `--version` prints `1.8.123` on the lab CLI: candidate tags do not bump
 `binaryVersion`. Packaged 172 cannot hold an 8k FP16 snapshot under the
